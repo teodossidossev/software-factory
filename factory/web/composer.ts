@@ -65,7 +65,8 @@ function renderComposer(): void {
     cs.push(status);
   }
   const finished = TERMINAL_STATES.includes(job.state);
-  if (finished) {
+  const own = shownDetail()?.job.own_workflow !== undefined;
+  if (finished && !own) {
     cs.push(el('span', 'muted', 'The message box is hidden on a finished job.'));
   }
   const earlyStep = job.early_step === true;
@@ -78,15 +79,15 @@ function renderComposer(): void {
   renderPlanner(job);
   const card = cardOffer() !== null;
   cardOwned = card;
-  msg.hidden = finished || card || (earlyStep && !answers);
+  msg.hidden = finished || card || ((earlyStep || own) && !answers);
   msg.disabled = !(job.availability?.say === '' || pausedTurn(job) || answers);
   const resumeWord = job.state === 'waiting_limit' ? 'Resume now' : 'Resume';
   msg.placeholder = answers ? 'Words with your answer, if you write any' : job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
     : (msg.disabled ? PLACEHOLDER_OFF[job.state] : undefined) ?? PLACEHOLDER[job.state] ?? 'Message';
-  const shownHere = listedActions(job).filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action))
-    && !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''));
-  const delivery = shownHere.find((shown) => MR_SCREEN_ACTIONS.includes(shown.action));
-  const buttons: HTMLButtonElement[] = shownHere.filter((shown) => !MR_SCREEN_ACTIONS.includes(shown.action))
+  const offered = listedActions(job).filter((shown) => !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''));
+  const shownHere = offered.filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action)));
+  const delivery = own ? undefined : shownHere.find((shown) => MR_SCREEN_ACTIONS.includes(shown.action));
+  const buttons: HTMLElement[] = own ? ownWorkflowActs(job, offered, answers) : shownHere.filter((shown) => !MR_SCREEN_ACTIONS.includes(shown.action))
     .map((shown) => actionButton(job, shown.action, TRY_AGAIN.includes(shown.action) && !earlyStep ? 'Try again' : shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
   if (delivery !== undefined) {
     buttons.unshift(mrLinkButton(job, `btn${delivery.primary ? ' primary' : ''}`));
@@ -102,6 +103,30 @@ function renderComposer(): void {
   composerRow().hidden = job.state === 'handed_over' || (ready && !readyAsk.has(keyOf(job))) || (card && buttons.length === 0);
   renderJobTools();
   renderMrChecks();
+}
+
+const PAUSE_NOTES: Readonly<Partial<Record<OwnStepView['kind'], string>>> = {
+  skill: 'Pause stops the step; Resume runs it again.',
+  command: 'Pause cuts off a running command. Resume then starts it or asks you how to go on.',
+};
+
+// All that is offered on a workflow without an Implementer, in the server's order but for two things:
+// what leads on from a stop comes first, and Abort last. No session is there to read a message.
+function ownWorkflowActs(job: JobSummary, offered: readonly ShownAction[], answers: boolean): HTMLElement[] {
+  const rank = ({ action }: ShownAction): number => (action === 'abort' ? 2 : job.state === 'needs_human' && (action === 'retry' || action === 'restart') ? 0 : 1);
+  const shown = offered.filter(({ action }) => answers || (action !== 'goon' && !MESSAGE_ACTIONS.includes(action))).sort((a, b) => rank(a) - rank(b));
+  const lead = shown.find(({ danger }) => !danger);
+  const note = job.state === 'running_step' && job.own_step !== undefined ? PAUSE_NOTES[job.own_step.kind] : undefined;
+  return shown.flatMap((each) => {
+    const node = actionButton(job, each.action, jobActionLabel(job, each), `btn${each === lead ? ' primary' : ''}${each.danger ? ' danger' : ''}`);
+    if (each.action !== 'pause' || note === undefined) {
+      return [node];
+    }
+    const line = el('span', 'muted pause-note', note);
+    line.id = 'pause-note';
+    node.setAttribute('aria-describedby', line.id);
+    return [node, line];
+  });
 }
 
 function renderJobTools(): void {
@@ -510,12 +535,17 @@ function cardAct(target: HTMLElement): void {
 
 const JOB_MENU_ACTIONS: readonly string[] = ['pause', 'resume', 'abort', 'restart', 'archive'];
 
+// The words of the Job menu, also for the buttons below the Stream.
+const jobActionLabel = (job: JobSummary | null, { action, label }: ShownAction): string =>
+  (action === 'abort' && job?.state !== 'needs_human' ? 'Stop…' : action === 'archive' ? 'Archive…' : label);
+
 function jobMenuControls(job: JobRow | null): HTMLElement[] {
   const listed = job === null ? [] : listedActions(job).filter((item) => JOB_MENU_ACTIONS.includes(item.action));
   const shown = listed.filter((item) => availability(item.action, job) === '');
   const nodes: HTMLElement[] = [];
   const resume = shown.find((item) => item.action === 'resume');
-  if (job !== null && (job.state === 'paused' || job.state === 'waiting_limit') && resume !== undefined) {
+  // A workflow without an Implementer has its Resume below the Stream.
+  if (job !== null && job.own_workflow === undefined && (job.state === 'paused' || job.state === 'waiting_limit') && resume !== undefined) {
     nodes.push(actionButton(job, 'resume', resume.label, 'btn small primary'));
   }
   const wrap = el('div', 'job-more');
@@ -531,8 +561,7 @@ function jobMenuControls(job: JobRow | null): HTMLElement[] {
   menu.setAttribute('aria-label', 'Job');
   menu.hidden = !state.jobMenu || shown.length === 0;
   for (const item of shown) {
-    const label = item.action === 'abort' ? (job?.state === 'needs_human' ? item.label : 'Stop…') : item.action === 'archive' ? 'Archive…' : item.label;
-    const entry = button(`ho-item${item.action === 'abort' ? ' danger' : ''}`, label, { act: item.action });
+    const entry = button(`ho-item${item.action === 'abort' ? ' danger' : ''}`, jobActionLabel(job, item), { act: item.action });
     entry.id = `job-${item.action}`;
     entry.setAttribute('role', 'menuitem');
     if (state.confirm !== null) {

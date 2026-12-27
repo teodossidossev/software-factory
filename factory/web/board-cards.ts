@@ -159,7 +159,9 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
     return { say, sayClass: 'err', action: button('btn small', 'Restart or archive', { open: key, focus: 'composer' }) };
   }
   if (job.state === 'completed') {
-    return { say: 'Workflow completed.', sayClass: '', action: button('btn small', 'Open the results', { open: key }) };
+    // The last line of what the workflow said last, on one line of the card.
+    const last = job.own_workflow?.result?.split('\n').findLast((line) => line.trim() !== '');
+    return { say: last?.trim() ?? 'Workflow completed.', sayClass: last === undefined ? '' : 'result', action: button('btn small', 'Open the results', { open: key }) };
   }
   if (job.state === 'pushed') {
     return { say: 'Pushed and waiting for merge', sayClass: '', action: discussAction(job) };
@@ -319,7 +321,7 @@ function youGroups(placed: Placed): HTMLElement[] {
   ];
   const folded: ReadonlyArray<[name: string, label: string, jobs: JobRow[]]> = [
     ['stopped', 'Stopped, waiting for restart or archive', placed.stopped],
-    ['completed', 'Completed, waiting for archive', placed.completed],
+    ['completed', 'Results to read', placed.completed],
     ['pushed', 'Pushed, waiting for merge', placed.pushed],
   ];
   return [

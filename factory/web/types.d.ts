@@ -44,6 +44,9 @@ interface OwnStepView {
 interface OwnStepsView { steps: OwnStepView[]; current: number | null }
 // The step in place. Its number is counted from 1.
 type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits'> & { number: number; total: number };
+// Marks a job whose workflow has no Implementer. The result is the last thing that one of its steps
+// said. It is null before the workflow has completed and when no step said anything.
+interface OwnWorkflowView { result: string | null }
 
 interface JobSummary {
   workspace: string;
@@ -65,6 +68,8 @@ interface JobSummary {
   early_step?: true;
   // Only in a workflow without an Implementer, while a step is in place.
   own_step?: OwnStepSummary;
+  // In the detail for every workflow without an Implementer, in the Board's row once it has completed.
+  own_workflow?: OwnWorkflowView;
   fixes: number;
   gate_fixes: number;
   gate_tokens: number;

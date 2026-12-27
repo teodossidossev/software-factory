@@ -119,9 +119,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // the job's screens also the workflow agents' two stops (SF-9, SF-10), a pinned skill's stop (SF-15),
     // a failed hook's (SF-16) and the board; the Merge request screen's files every Merge request
     // screen: the ready job's, the landing job's and the archived run's.
-    // The composer's also the running step's, which has no message box, and that of the stop whose
-    // message box takes the words of an answer.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
+    // The composer's also those of a workflow without an Implementer, which has its actions there: the
+    // running step's, the completed job's, a command's two stops and the question's.
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, ...LANDING_MR]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
@@ -469,7 +469,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', GARDEN, J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR];
+  const hashes = ['#board', GARDEN, J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, ...LANDING_MR];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -1147,6 +1147,16 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     ['SF-17', 'running_step', true, 0, ['pause', 'abort']], ['SF-18', 'completed', undefined, 0, ['archive']],
   ]);
   assert.deepEqual(own.map((row) => typeof row.completion_note), ['undefined', 'string']);
+  // The completed one has the last words of its last step, on the Board and on its page, which is
+  // ready once the Result, Archive and both steps of the Stream stand there. The others have the mark
+  // of a workflow without an Implementer on their page alone.
+  const [compared] = (jsonOf('/api/jobs/fixture/SF-18/stream', 'from=0') as StreamPage).entries.flatMap((entry) => (entry.t === 'own_step' && entry.step === 'compare_greetings' ? [entry.summary] : []));
+  assert.ok(compared);
+  assert.deepEqual(own.map((row) => row.own_workflow), [undefined, { result: compared }]);
+  assert.deepEqual(['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-23', 'SF-1'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).job.own_workflow), [{ result: null }, { result: compared }, { result: null }, { result: null }, { result: null }, undefined]);
+  assert.deepEqual([Date.parse(own[1]!.updated_at) - Date.parse(own[1]!.created_at), PAGES.get(COMPLETED)], [2 * 3600_000, {
+    selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed',
+  }]);
   assert.deepEqual(own.map((row) => row.own_step), [{ id: 'group_by_theme', kind: 'skill', state: 'running', visits: 1, number: 3, total: 20 }, undefined]);
   for (const [row, steps] of [[own[0]!, ['read_feedback', 'check_tone', 'read_feedback', 'check_tone']],[own[1]!, ['read_greetings', 'count_letters', 'go_on', 'compare_greetings']]] as const) {
     const key = `fixture/${row.ticket}`;

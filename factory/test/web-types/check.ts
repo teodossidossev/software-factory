@@ -218,6 +218,7 @@ export interface Checks {
   OwnStepsView: Copy<OwnStepsView, NonNullable<ServerDetail['own_steps']>>;
   OwnStepView: Copy<OwnStepView, NonNullable<ServerDetail['own_steps']>['steps'][number]>;
   OwnStepSummary: Copy<OwnStepSummary, NonNullable<ServerJobRow['own_step']>>;
+  OwnWorkflowView: Copy<OwnWorkflowView, NonNullable<ServerDetail['job']['own_workflow']>>;
   LastReviewView: Copy<LastReviewView, NonNullable<ServerDetail['last_review']>>;
   LastReviewComment: Copy<LastReviewComment, NonNullable<ServerDetail['last_review']>['comments'][number]>;
   ReviewResultStep: Same<ReviewResultStep, NonNullable<ServerDetail['review_results']>[number]['step']>;

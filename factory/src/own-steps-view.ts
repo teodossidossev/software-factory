@@ -141,24 +141,59 @@ export function ownStepSummary(view: OwnStepsView | undefined): OwnStepSummary |
   return step === undefined ? undefined : { id: step.id, kind: step.kind, state: step.state, visits: step.visits, number: view!.current! + 1, total: view!.steps.length };
 }
 
-// Never throws. Undefined leaves the pages as they are without a list. Only the job's detail reads
-// the saved results, and only the detail shows a job that cannot have a step in place.
-export async function readOwnSteps(jobs: JobStore, job: Job, detail = false): Promise<OwnStepsView | undefined> {
-  if (oldRun(job) || job.iteration !== 0 || (!detail && !STEP_STATES.includes(job.state))) {
+const COMMAND_LINES = 4;
+
+// The last thing that a step said, from its latest result alone: the summary of a skill, or the last
+// lines of a command's output without the blank ones at its end, also of a command that failed. A
+// person's answer is no result. The results come in the order of the visits.
+export function lastWords(results: ReadonlyMap<string, ReviewResult>): string | null {
+  for (const { own: said } of [...results.values()].reverse()) {
+    if (said === undefined || said.answer !== undefined || said.summary.trim() === '') {
+      continue;
+    }
+    if (said.exit_code === undefined) {
+      return said.summary;
+    }
+    const lines = said.summary.split('\n');
+    const end = lines.findLastIndex((line) => line.trim() !== '') + 1;
+    return lines.slice(Math.max(0, end - COMMAND_LINES), end).join('\n');
+  }
+  return null;
+}
+
+// The mark of a job whose verified workflow has the workspace's own steps alone. Its result is null
+// before the workflow has completed and when no step said anything.
+export interface OwnWorkflowView { result: string | null }
+
+// Without a view the job's list of steps cannot be shown.
+export interface OwnWorkflow { view?: OwnStepsView; own_workflow: OwnWorkflowView }
+
+// Never throws. Undefined leaves the pages as they are for a workflow with an Implementer. The saved
+// results are read for the job's detail and for a completed job, and only the detail shows a job that
+// neither can have a step in place nor has completed.
+export async function readOwnSteps(jobs: JobStore, job: Job, detail = false): Promise<OwnWorkflow | undefined> {
+  const completed = job.state === 'completed';
+  if (oldRun(job) || job.iteration !== 0 || (!detail && !completed && !STEP_STATES.includes(job.state))) {
+    return undefined;
+  }
+  const dir = jobs.dir(job.workspace, job.ticket);
+  let snapshot: Awaited<ReturnType<typeof readVerifiedSnapshot>>;
+  try {
+    snapshot = await readVerifiedSnapshot(dir, job.engine);
+  } catch { // The saved workflow cannot be read or is invalid: nothing says that its steps are own ones.
+    return undefined;
+  }
+  if (snapshot === undefined || !ownSequence(snapshot.payload.workflow)) {
     return undefined;
   }
   try {
-    const dir = jobs.dir(job.workspace, job.ticket);
-    const snapshot = await readVerifiedSnapshot(dir, job.engine);
-    if (snapshot === undefined || !ownSequence(snapshot.payload.workflow)) {
-      return undefined;
-    }
     const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
-    if (checkpoint === undefined || checkpoint.snapshot_digest !== snapshot.digest) {
-      return undefined;
+    if (checkpoint !== undefined && checkpoint.snapshot_digest === snapshot.digest) {
+      const saved = detail || completed ? await latestResults(jobs, job, checkpoint) : undefined;
+      const view = projectOwnSteps(snapshot.payload.workflow, checkpoint, job, saved);
+      return { ...(view === undefined ? {} : { view }), own_workflow: { result: completed && saved !== undefined ? lastWords(saved) : null } };
     }
-    return projectOwnSteps(snapshot.payload.workflow, checkpoint, job, detail ? await latestResults(jobs, job, checkpoint) : undefined);
-  } catch { // The saved workflow or its checkpoint cannot be read or is invalid: the job has no list.
-    return undefined;
+  } catch { // The checkpoint cannot be read or is invalid: the job has no list and no result.
   }
+  return { own_workflow: { result: null } };
 }

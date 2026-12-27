@@ -13,16 +13,16 @@ import { jobDetail, jobsPayload } from '../src/dashboard-payloads.js';
 import type { Job } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { FactoryError } from '../src/errors.js';
-import { type OwnStepsView, projectOwnSteps, readOwnSteps } from '../src/own-steps-view.js';
+import { lastWords, type OwnStepsView, projectOwnSteps, readOwnSteps } from '../src/own-steps-view.js';
 import { recordLaunchedResult } from '../src/review-result-store.js';
-import { type ReviewResult, skillResult } from '../src/review-results.js';
+import { type OwnResultDetails, type ReviewResult, skillResult } from '../src/review-results.js';
 import { followJobs } from '../src/runner.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { taskSha256 } from '../src/task-file.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import type { Node, Predicate, Step, Template } from '../src/workflow-schema.js';
-import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { readVerifiedSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { temp } from './support/harness.js';
 
 const error = (reply: Reply): { status: number; code: string } => ({ status: reply.status, code: JSON.parse(reply.body).error.code });
@@ -622,6 +622,8 @@ test('own steps: a condition on one pass or fail, and the edges that lead somewh
   assert.deepEqual(wordless.map(conditionOf), wordless.map(() => undefined));
 });
 
+// What a visit said: a skill its summary, a command its output with an exit code, a person an answer.
+type Said = Pick<OwnResultDetails, 'summary' | 'exit_code' | 'answer'>;
 // A saved job of a workflow of own steps at record, its command score bound to a saved result with exit code 0.
 async function savedOwnJob(name: string) {
   const { jobs, job } = await fixture(name);
@@ -632,22 +634,31 @@ async function savedOwnJob(name: string) {
   const digest = workflowSnapshotDigest(payload);
   await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
   const checkpoint = ownCheckpoint('record', [['theme', 'pass'], ['like_it', 'pass'], ['score', 'pass'], ['draw', 'fail'], ['record', 'active']], digest);
-  const [visit, session] = [ownAttempt(3), ownAttempt(42)];
-  const published = await recordLaunchedResult(jobs, own, 0, session, (_scrub, attempt) => ({
-    ...skillResult(0, 'score', { status: 'pass', reason: null, findings: [] }, { model: null, model_version: null, effort: null, seconds: 1, cost_usd: 0, tokens: null, role: 'advisory' }, attempt),
-    own: { workflow_attempt: visit, started_at: OWN_TS, ended_at: OWN_TS, summary: 'Success', left_out: 0, routable: true, error: null, exit_code: 0 },
-  }));
-  const result = join(dir, published!.path);
-  Object.assign(checkpoint.attempts[visit]!, {
-    own_launch: { session, iteration: 0 }, adapterAttempt: session,
-    resultRef: { path: published!.path, attempt: session, iteration: 0, step: 'skill', sha256: createHash('sha256').update(await readFile(result)).digest('hex') },
-  });
+  let sessions = 41;
+  // Save what the nth visit said and bind the visit to it, as the engine does. Returns the result's file.
+  const bind = async (to: WorkflowCheckpointV1, n: number, said: Said): Promise<string> => {
+    sessions += 1;
+    const [visit, session] = [ownAttempt(n), ownAttempt(sessions)];
+    const { stepId } = to.attempts[visit]!;
+    const failed = to.results[stepId]!.attempt === visit && to.results[stepId]!.status === 'fail';
+    const published = await recordLaunchedResult(jobs, own, 0, session, (_scrub, attempt) => ({
+      ...skillResult(0, stepId, { status: failed ? 'fail' : 'pass', reason: null, findings: [] }, { model: null, model_version: null, effort: null, seconds: 1, cost_usd: 0, tokens: null, role: 'advisory' }, attempt),
+      own: { workflow_attempt: visit, started_at: OWN_TS, ended_at: OWN_TS, left_out: 0, routable: said.exit_code !== null, error: failed ? 'It failed.' : null, ...said },
+    }));
+    const file = join(dir, published!.path);
+    Object.assign(to.attempts[visit]!, {
+      own_launch: { session, iteration: 0 }, adapterAttempt: session,
+      resultRef: { path: published!.path, attempt: session, iteration: 0, step: 'skill', sha256: createHash('sha256').update(await readFile(file)).digest('hex') },
+    });
+    return file;
+  };
+  const result = await bind(checkpoint, 3, { summary: 'Success', exit_code: 0 });
   const save = (next: unknown): Promise<void> => writeFile(join(dir, CHECKPOINT_FILE), typeof next === 'string' ? next : JSON.stringify(next));
   await save(checkpoint);
   const [setup, actions] = [fakeSetup(), fakeActions()];
   const row = async (ticket = own.ticket) => (await jobsPayload(jobs, setup, actions, new ToolCallCounter())).jobs.find((found) => found.ticket === ticket)!;
   const detail = (of: Job = own) => jobDetail(jobs, of, true, actions, setup);
-  return { jobs, job, own, dir, digest, checkpoint, result, save, row, detail };
+  return { jobs, job, own, dir, digest, checkpoint, result, bind, save, row, detail };
 }
 
 test('own steps: a job\'s row has its step in place and the detail all steps with the details of their bound results; a job of another kind has neither', async () => {
@@ -664,11 +675,13 @@ test('own steps: a job\'s row has its step in place and the detail all steps wit
   // The row reads them only in a state that can have a step in place; the detail also after the end.
   const at = (state: Job['state'], full = false) => readOwnSteps(jobs, { ...own, state }, full);
   for (const state of ['running_step', 'needs_human', 'paused', 'waiting_limit', 'aborted'] as const) {
-    assert.equal((await at(state))?.current, 5, state);
+    assert.equal((await at(state))?.view?.current, 5, state);
   }
-  for (const state of ['starting', 'working', 'completed', 'failed'] as const) {
+  for (const state of ['starting', 'working', 'failed'] as const) {
     assert.equal(await at(state), undefined, state);
+    assert.deepEqual((await at(state, true))?.own_workflow, { result: null }, state);
   }
+  assert.deepEqual([(await at('completed'))?.view?.current, (await at('completed'))?.own_workflow], [null, { result: 'Success' }]);
   const completed = await detail({ ...own, state: 'completed' });
   assert.deepEqual([completed.own_steps!.current, Object.hasOwn(completed.job, 'own_step')], [null, false]);
   // A result that cannot be read takes its own details with it, and nothing else.
@@ -687,6 +700,8 @@ test('own steps: an old run, a job past its first change and a checkpoint that i
   const absent = async (what: string): Promise<void> => {
     const shown = await detail();
     assert.deepEqual([Object.hasOwn(await row(), 'own_step'), Object.hasOwn(shown.job, 'own_step'), Object.hasOwn(shown, 'own_steps'), shown.job.state], [false, false, false, 'running_step'], what);
+    // The verified workflow alone says that its steps are own ones, and nothing says what they said.
+    assert.deepEqual([shown.job.own_workflow, (await detail({ ...own, state: 'completed' })).job.own_workflow, await readOwnSteps(jobs, { ...own, state: 'completed' })], [{ result: null }, { result: null }, { own_workflow: { result: null } }], what);
   };
   await save({ ...checkpoint, snapshot_digest: 'f'.repeat(64) });
   await absent('of another workflow');
@@ -694,6 +709,79 @@ test('own steps: an old run, a job past its first change and a checkpoint that i
   await absent('unreadable');
   await rm(join(dir, CHECKPOINT_FILE));
   await absent('missing');
+  // Without its saved workflow, nothing marks the job.
+  await rm(join(dir, SNAPSHOT_FILE));
+  await jobs.write({ ...own, state: 'completed' });
+  assert.deepEqual([Object.hasOwn((await detail({ ...own, state: 'completed' })).job, 'own_workflow'), Object.hasOwn(await row(), 'own_workflow')], [false, false]);
+});
+
+test('own workflow: a completed job carries the last words of its steps in the row and the detail, from the bound results in the order of the visits', async () => {
+  const { jobs, own, digest, bind, save, row, detail } = await savedOwnJob('own-workflow-result');
+  const completed: Job = { ...own, state: 'completed', completion_note: 'Nothing to change.' };
+  await jobs.write(completed);
+  const output = ['one', 'two', 'three', '', 'five', 'six  ', '', ' '].join('\n');
+  const long = `First line.\n\n${'A greeting. '.repeat(160)}`;
+  // Each visit with what it said, or without a saved result.
+  const cases: Array<[what: string, visits: Array<[...OwnVisit, Said?]>, result: string | null]> = [
+    ['a skill last, with its whole summary', [['theme', 'pass', { summary: 'A theme.' }], ['score', 'pass', { summary: output, exit_code: 0 }], ['record', 'pass', { summary: long }]], long],
+    ['a command last, with its last lines', [['theme', 'pass', { summary: 'A theme.' }], ['score', 'pass', { summary: output, exit_code: 0 }]], 'three\n\nfive\nsix  '],
+    ['a short output', [['score', 'pass', { summary: 'done\n', exit_code: 0 }]], 'done'],
+    ['a failed command that an edge leads on from', [['theme', 'pass', { summary: 'A theme.' }], ['score', 'fail', { summary: output, exit_code: 3 }], ['record', 'pass', { summary: ' \n' }]], 'three\n\nfive\nsix  '],
+    ['a later answer', [['theme', 'pass', { summary: 'A theme.' }], ['record', 'pass', { summary: 'Take the second one.', answer: 'yes' }]], 'A theme.'],
+    ['a later No', [['theme', 'pass', { summary: 'A theme.' }], ['like_it', 'fail', { summary: 'Another one.', answer: 'no' }]], 'A theme.'],
+    ['a step that ran again and said nothing', [['draw', 'pass', { summary: 'The first drawing.' }], ['theme', 'pass', { summary: 'A theme.' }], ['draw', 'pass', { summary: '' }]], 'A theme.'],
+    ['a step that ran again', [['draw', 'pass', { summary: 'The first drawing.' }], ['theme', 'pass', { summary: 'A theme.' }], ['draw', 'pass', { summary: 'The second drawing.' }]], 'The second drawing.'],
+    ['a missing bound result', [['theme', 'pass', { summary: 'A theme.' }], ['record', 'pass']], 'A theme.'],
+    // Nothing follows such an end, so the visit has no bound answer.
+    ['a command that ended without an exit code', [['theme', 'pass', { summary: 'A theme.' }], ['score', 'fail', { summary: output, exit_code: null }]], 'A theme.'],
+    ['blank texts alone', [['theme', 'pass', { summary: ' \n\t' }], ['score', 'pass', { summary: '\n\n', exit_code: 0 }]], null],
+    ['no visit', [], null],
+  ];
+  for (const [what, visits, result] of cases) {
+    const checkpoint = ownCheckpoint(visits.at(-1)?.[0] ?? 'root', visits.map(([step, end]): OwnVisit => [step, end]), digest);
+    for (const [index, [, , said]] of visits.entries()) {
+      if (said !== undefined) {
+        await bind(checkpoint, index + 1, said);
+      }
+    }
+    await save(checkpoint);
+    const shown = await detail(completed);
+    assert.deepEqual([shown.job.own_workflow, (await row()).own_workflow], [{ result }, { result }], what);
+    assert.equal(shown.job.completion_note, 'Nothing to change.');
+  }
+  // Another text under the bound name is not the result of the visit.
+  const checkpoint = ownCheckpoint('record', [['theme', 'pass'], ['record', 'pass']], digest);
+  await bind(checkpoint, 1, { summary: 'A theme.' });
+  const changed = await bind(checkpoint, 2, { summary: 'Recorded.' });
+  await save(checkpoint);
+  await writeFile(changed, (await readFile(changed, 'utf8')).replace('Recorded.', 'Forged.'));
+  assert.deepEqual([(await detail(completed)).job.own_workflow, (await row()).own_workflow], [{ result: 'A theme.' }, { result: 'A theme.' }]);
+  // The words of a command are known by its exit code, also by a missing one.
+  const said = (own: Said): ReviewResult => ({ own }) as unknown as ReviewResult;
+  assert.equal(lastWords(new Map([['theme', said({ summary: 'A theme.' })], ['score', said({ summary: output, exit_code: null })]])), 'three\n\nfive\nsix  ');
+});
+
+test('own workflow: before the end the detail has the mark without a result and the row has none; a workflow with an Implementer has none at iteration 0', async () => {
+  const { jobs, own, dir, row, detail } = await savedOwnJob('own-workflow-mark');
+  const states: Array<Partial<Job>> = [{ state: 'starting' }, { state: 'running_step' }, { state: 'paused' }, { state: 'waiting_limit' }, { state: 'needs_human', error: { code: 'own_step_failed', message: 'It failed.' } }, { state: 'aborted' }];
+  for (const at of states) {
+    await jobs.write({ ...own, ...at });
+    assert.deepEqual([(await detail({ ...own, ...at })).job.own_workflow, Object.hasOwn(await row(), 'own_workflow')], [{ result: null }, false], at.state);
+  }
+  // The own step of such a workflow stands right after its Implementer.
+  const plain = ownWorkflow([{ id: 'implement', action: 'implement', executor: 'claude' }, skill('theme')]);
+  const mixed: Template = { ...plain, bindings: { ...plain.bindings, actions: { ...plain.bindings.actions, implement: { executor: 'claude', handler: 'implement' } } } };
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: mixed.id, workflow: mixed, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const digest = workflowSnapshotDigest(payload);
+  await rm(join(dir, SNAPSHOT_FILE));
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
+  await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(ownCheckpoint('theme', [['implement', 'pass'], ['theme', 'active']], digest)));
+  assert.equal((await readVerifiedSnapshot(dir, 'workflow'))?.digest, digest);
+  for (const state of ['running_step', 'completed'] as const) {
+    await jobs.write({ ...own, state });
+    const shown = await detail({ ...own, state });
+    assert.deepEqual([Object.hasOwn(shown.job, 'own_workflow'), Object.hasOwn(shown, 'own_steps'), Object.hasOwn(await row(), 'own_workflow'), Object.hasOwn(await row(), 'own_step')], [false, false, false, false], state);
+  }
 });
 
 test('own steps: the follower tells the pages of the next step after a write of the checkpoint alone, once, and of nothing when the list is the same', async () => {

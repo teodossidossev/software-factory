@@ -404,6 +404,40 @@ test('stream client: the entries from before the first Implementer prompt are th
   assert.deepEqual(['b', 'c', 'v'].map((k) => whoOf(both, k)), ['Workflow step', 'Workflow step', 'Claude review']);
 });
 
+test('stream client: in a workflow without an Implementer an entry has its step\'s name and how it ended, without a change or a fix, and an answer is what the reader said; the words follow the job\'s mark when it comes', async () => {
+  const start: Entry = { k: 'a', ts: at(1), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null };
+  const own = (k: string, extra: Record<string, unknown>): Entry => ({ k, ts: at(2), it: 0, who: 'claude', t: 'own_step', step: 'read_notes', summary: '', comments: 0, to_fix: 0, error: null, findings: [], ...extra } as unknown as Entry);
+  const no = { who: 'you', step: 'go', answer: 'no', error: 'The answer is No.' };
+  const finding = { severity: 'major', path: 'src/a.ts', line: 3, text: '[change] Say why.', source: 'read_notes' };
+  const failure = 'It ended with exit code 3.';
+  const entries = [
+    start, own('b', { who: 'you', step: 'go', answer: 'yes', summary: 'Clear skies.' }), own('c', { ...no, summary: 'Too windy.' }), own('d', { who: 'you', step: 'go', answer: 'yes' }), own('e', no),
+    own('f', { summary: 'Two notes.', comments: 2, to_fix: 1, findings: [finding] }), own('g', { comments: 1, to_fix: 1 }), own('h', { error: 'The session ended: no answer.' }),
+    own('i', { who: 'factory', step: 'launch', exit_code: 0, summary: 'pad A\nis clear' }), own('j', { who: 'factory', step: 'launch', exit_code: 3, error: failure, summary: 'pad B' }), own('l', { who: 'factory', step: 'launch', exit_code: 3, error: failure }),
+    own('m', { who: 'factory', step: 'launch', exit_code: 0 }),
+  ];
+  const plain = job('running_step', { iteration: 0, early_step: true });
+  const marked = { ...plain, own_workflow: { result: null } };
+  const page = await withEntries(marked, detail(marked), entries);
+  const shown = (k: string): Array<string | undefined> => {
+    const [body] = byClass(entryOf(page, k), 'body');
+    return [byClass(body!, 'bh')[0]?.textContent ?? byClass(body!, 'line')[0]!.textContent, byClass(body!, 'summary')[0]?.textContent, body!.querySelector('pre')?.textContent];
+  };
+  assert.deepEqual(['b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'l', 'm'].map(shown), [
+    ['Go You said Yes', 'Clear skies.', undefined], ['Go You said No', 'Too windy.', undefined], ['Go: You said Yes', undefined, undefined], ['Go: You said No', undefined, undefined],
+    ['Read notes 2 comments', 'Two notes.', undefined], ['Read notes 1 comment', undefined, undefined], ['Read notes failed: The session ended: no answer.', undefined, undefined],
+    ['Launch exit code 0', undefined, 'pad A\nis clear'], [`Launch failed: ${failure}`, undefined, 'pad B'], [`Launch failed: ${failure}`, undefined, undefined], ['Launch exit code 0', undefined, undefined],
+  ]);
+  assert.deepEqual(entryOf(page, 'f').querySelectorAll('li.finding').map((item) => item.querySelector('.problem')!.textContent), ['[change] Say why.']);
+  // The mark comes and goes with the detail; the entries that stand there take the words with it.
+  page.streams.at(-1)!.emit('job', detail(plain));
+  await page.flush();
+  assert.deepEqual([shown('d')[0], shown('g')[0]], ['Go: the answer is Yes', 'Read notes · before the first change 1 comment, it goes to a fix']);
+  page.streams.at(-1)!.emit('job', detail(marked));
+  await page.flush();
+  assert.deepEqual([shown('d')[0], shown('g')[0]], ['Go: You said Yes', 'Read notes 1 comment']);
+});
+
 test('stream client: a stop whose sentence is the job\'s message holds it once, also in the Details of an explanation; a stop with a sentence of its own keeps the message under it', async () => {
   const early = { iteration: 0, early_step: true };
   const message = 'The step launch has no edge for its end.';

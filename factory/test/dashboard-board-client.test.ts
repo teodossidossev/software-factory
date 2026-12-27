@@ -305,8 +305,10 @@ test('board client: a job at a workflow step before the first change works or is
   const jobs = [
     job('W-1', 'working'), job('W-2', 'running_step', { ...early, cost_usd: 0.5 }),
     job('P-1', 'paused', { ...early, cost_usd: 0.75, paused: { from: 'running_step', step: 'workflow_step', at: minutesAgo(5) } }),
-    job('X-1', 'failed'), job('U-1', 'pushed'), job('C-1', 'completed', { iteration: 0, completion_note: note }), job('C-2', 'completed', { iteration: 0 }),
+    job('X-1', 'failed'), job('U-1', 'pushed'), job('C-1', 'completed', { iteration: 0, completion_note: note, own_workflow: { result: 'Compared both files.\n\nThe <b>second</b> greeting is warmer.\n  \n' } }),
+    job('C-2', 'completed', { iteration: 0, own_workflow: { result: null } }),
   ];
+  const said = 'The <b>second</b> greeting is warmer.';
   const page = await openBoard(jobs, [ticket('app/C-1', { job: 'completed' })], { queue: QUEUE });
   // The running step: among the running jobs, the factory at work, its cost so far.
   assert.deepEqual(keys(page, 'working').sort(), ['app/W-1', 'app/W-2']);
@@ -316,25 +318,27 @@ test('board client: a job at a workflow step before the first change works or is
   groupHead(page, 'working:paused').click();
   assert.equal(part(card(page, 'app/P-1'), 'meta')!.textContent, 'Paused by you during a workflow step');
   // The completed ones: their group after the stopped jobs, folded, with its number, which no other count has.
-  assert.deepEqual(groups(page, 'you'), ['Stopped, waiting for restart or archive 1 (folded)', 'Completed, waiting for archive 2 (folded)', 'Pushed, waiting for merge 1 (folded)']);
+  assert.deepEqual(groups(page, 'you'), ['Stopped, waiting for restart or archive 1 (folded)', 'Results to read 2 (folded)', 'Pushed, waiting for merge 1 (folded)']);
   assert.deepEqual([page.$('count-you').textContent, page.document.title, keys(page, 'you'), keys(page, 'landed')], ['0', 'Board · Software Factory', [], []]);
   groupHead(page, 'you:completed').click();
   assert.deepEqual(keys(page, 'you').sort(), ['app/C-1', 'app/C-2']);
   assert.deepEqual(['app/C-1', 'app/C-2'].map((key) => [part(card(page, key), 'say')!.textContent, part(card(page, key), 'note')?.textContent, actions(card(page, key))]), [
-    ['Workflow completed.', note, ['Open the results']], ['Workflow completed.', undefined, ['Open the results']],
+    [said, note, ['Open the results']], ['Workflow completed.', undefined, ['Open the results']],
   ]);
+  // The last line that is not blank stands as text, on one line of the card.
+  assert.deepEqual(['app/C-1', 'app/C-2'].map((key) => part(card(page, key), 'say')!.classList.contains('result')), [true, false]);
   // Its button opens the Stream; the page has no message box, and Archive is the job's only action.
   button(card(page, 'app/C-1'), 'Open the results')!.click();
   await page.flush();
   page.streams.at(-1)!.emit('job', detail(jobs[5]!));
   await page.flush();
   assert.deepEqual([onJobPage(page), page.location.hash, page.$('scrStream').hidden, page.$('msg').hidden], [true, '#app/C-1', false, true]);
-  assert.deepEqual([page.$('acts').children.length, page.$('jhead').querySelectorAll('[role="menuitem"]').map((item) => item.textContent)], [0, ['Archive…']]);
+  assert.deepEqual([page.$('acts').querySelectorAll('button').map((item) => item.textContent), page.$('jhead').querySelectorAll('[role="menuitem"]').map((item) => item.textContent)], [['Archive…'], ['Archive…']]);
   page.$('jhead').querySelector('[data-back]')!.click();
   // Queued again: the ticket stands in Waiting with its page, and the card is gone.
   const tickets = (extra: Record<string, unknown>): void => page.streams.at(-1)!.emit('tickets', ticketsEvent([ticket('app/C-1', { job: 'completed', ...extra })], { queue: QUEUE }));
   tickets({ queue_position: 1 });
-  assert.deepEqual([keys(page, 'waiting'), keys(page, 'you'), groups(page, 'you')[1]], [['app/C-1'], ['app/C-2'], 'Completed, waiting for archive 1']);
+  assert.deepEqual([keys(page, 'waiting'), keys(page, 'you'), groups(page, 'you')[1]], [['app/C-1'], ['app/C-2'], 'Results to read 1']);
   card(page, 'app/C-1').click();
   button(card(page, 'app/C-1'), 'Open the plan')!.click();
   await page.flush();
@@ -345,7 +349,7 @@ test('board client: a job at a workflow step before the first change works or is
   assert.equal(part(card(page, 'app/C-1'), 'say')!.textContent, 'The planner waits for your answer');
   // Out of the queue the card is back.
   tickets({});
-  assert.deepEqual([keys(page, 'waiting'), keys(page, 'you').sort(), part(card(page, 'app/C-1'), 'say')!.textContent, page.$('count-you').textContent], [[], ['app/C-1', 'app/C-2'], 'Workflow completed.', '0']);
+  assert.deepEqual([keys(page, 'waiting'), keys(page, 'you').sort(), part(card(page, 'app/C-1'), 'say')!.textContent, page.$('count-you').textContent], [[], ['app/C-1', 'app/C-2'], said, '0']);
 
   // A stop before the first change: the job's page has its choices. One after Implement and a pending
   // decision keep their buttons.
@@ -2573,7 +2577,7 @@ test('board client: a plan whose planner waits stands beside the ended job of it
   const tickets = [waiting('app/T-1', 'aborted'), waiting('app/T-2', 'aborted'), waiting('app/T-3', 'completed'), waiting('app/T-4', 'needs_human'), waiting('app/T-5', 'pushed')];
   const page = await openBoard(jobs, tickets);
   assert.deepEqual([waits(page), youCounts(page).slice(0, 2)], [[['app/T-1', 'app/T-2', 'app/T-3'], ['app/T-2', 'app/T-4'], null, null], ['5', '5']]);
-  assert.deepEqual(groups(page, 'you').slice(2), ['Stopped, waiting for restart or archive 1 (folded)', 'Completed, waiting for archive 1 (folded)', 'Pushed, waiting for merge 1 (folded)']);
+  assert.deepEqual(groups(page, 'you').slice(2), ['Stopped, waiting for restart or archive 1 (folded)', 'Results to read 1 (folded)', 'Pushed, waiting for merge 1 (folded)']);
   groupHead(page, 'you:stopped').click();
   const find = (kind: 'open' | 'ticket', key: string): FakeElement => page.$('list-you').all().find((item) => isCard(item) && item.dataset[kind] === key)!;
   const redraw = (): void => page.streams.at(-1)!.emit('jobs', { jobs, landings: [] });

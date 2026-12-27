@@ -294,8 +294,8 @@ function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
   }
 }
 
-// How a workflow step without a session ended. Undefined for a session. Keep these words in sync
-// with the own_step lines of src/watch.ts.
+// How a workflow step without a session ended, in the words of Review results. Undefined for a
+// session. Keep these words in sync with the own_step lines of src/watch.ts.
 function ownEnd({ exit_code: code, answer }: { exit_code?: number | null; answer?: 'yes' | 'no' }): string | undefined {
   if (answer !== undefined) {
     return `the answer is ${answer === 'yes' ? 'Yes' : 'No'}`;
@@ -380,18 +380,21 @@ function ownStepCounts(comments: number, toFix: number): string {
   return toFix === 0 ? lead : `${lead}, ${comments === 1 ? 'it goes' : toFix === 1 ? '1 goes' : `${toFix} go`} to a fix`;
 }
 
+// A workflow without an Implementer makes no change and no fix, so its entries name neither, and an
+// answer there is what the reader said.
 function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElement {
   const name = wpHuman(entry.step);
+  const alone = shownDetail()?.job.own_workflow !== undefined;
   const end = ownEnd(entry);
-  const said = entry.answer === undefined ? undefined : end;
+  const said = entry.answer === undefined ? undefined : alone ? `You said ${entry.answer === 'yes' ? 'Yes' : 'No'}` : end;
   const failed = typeof entry.error === 'string' ? `failed: ${firstLine(entry.error)}` : undefined;
   if (entry.summary === '' && (said ?? failed) !== undefined) {
     return el('div', 'line', said === undefined ? `${name} ${failed}` : `${name}: ${said}`);
   }
   const block = el('div', 'block');
   block.dataset.ownStep = entry.step;
-  const head = el('div', 'bh', `${name} · ${rrIteration(entry.it)} `);
-  head.append(el('span', 'muted light', said ?? failed ?? end ?? ownStepCounts(entry.comments, entry.to_fix)));
+  const head = el('div', 'bh', alone ? `${name} ` : `${name} · ${rrIteration(entry.it)} `);
+  head.append(el('span', 'muted light', said ?? failed ?? end ?? ownStepCounts(entry.comments, alone ? 0 : entry.to_fix)));
   block.append(head);
   if (entry.exit_code !== undefined && entry.summary !== '') {
     block.append(el('pre', 'raw', entry.summary));

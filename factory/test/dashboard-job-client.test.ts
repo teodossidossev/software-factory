@@ -182,6 +182,7 @@ async function follow(page: Page, row: Job, extra: Record<string, unknown> = {})
   await show(page, detail(row, extra as Partial<Omit<Detail, 'job'>>));
 }
 const actLabels = (page: Page): string[] => page.$('acts').querySelectorAll('button').map((node) => node.textContent);
+const actButtons = (page: Page): string[][] => page.$('acts').querySelectorAll('button').map((node) => [node.textContent, node.className]);
 const menuLabels = (page: Page): string[] => page.$('jhead').querySelectorAll('[role="menuitem"]').map((node) => node.textContent);
 const headTitle = (page: Page): string => page.$('jhead').querySelector('.sentence')!.getAttribute('title')!;
 
@@ -308,11 +309,18 @@ test('job client: words that no answer took stay in the box when the job moves o
   assert.deepEqual(answersSent(page), [{ answer: 'yes', at: '2026-11-01T10:07:00.000Z', text: 'It landed.' }]);
 });
 
-test('job client: a question of a workflow step has Yes and No, and words written in the message box go with the answer', async () => {
-  const question = job('needs_human', { ...EARLY, error: { code: 'workflow_question', message: 'The step go asks: The route is ready. Do we fly?' } });
+test('job client: a question of a workflow step has Yes, No and then Abort, and words written in the message box go with the answer', async () => {
+  const question = job('needs_human', { ...EARLY, own_workflow: { result: null }, error: { code: 'workflow_question', message: 'The step go asks: The route is ready. Do we fly?' } });
   const page = await openJob(detail(question));
   assert.match(page.$('scrStream').textContent, /The step go asks: The route is ready\. Do we fly\?/);
-  assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, page.$('acts').querySelectorAll('button').map((node) => node.textContent), page.$('composer-sentence').textContent.includes('takes no messages')], [false, false, ['Yes', 'No'], false]);
+  assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, actButtons(page), page.$('composer-sentence').textContent.includes('takes no messages')], [false, false, [['Yes', 'btn primary'], ['No', 'btn'], ['Abort…', 'btn danger']], false]);
+  // Abort asks first, and takes no words with it.
+  typeMessage(page, 'Not yet.');
+  page.$('abort-button').click();
+  assert.equal(page.$('confirm-title').textContent, 'Abort app/T-1?');
+  page.$('confirm-cancel').click();
+  assert.deepEqual([page.$('msg').value, posted(page)], ['Not yet.', []]);
+  typeMessage(page, '');
   // Without words the request has none.
   page.$('answer-yes-button').click();
   await page.flush();
@@ -2425,11 +2433,12 @@ test('job client (SF-467): a read started before a refusal ends none of it when 
 interface OwnStep { id: string; kind: string; state: string; visits: number; edges: unknown[]; [detail: string]: unknown }
 const ownStep = (id: string, kind = 'skill', state = 'waiting', extra: Record<string, unknown> = {}): OwnStep =>
   ({ id, kind, state, visits: state === 'waiting' || state === 'left_out' ? 0 : 1, edges: [], ...extra });
-// A job as the server sends it with its steps: the row has the step in place, the detail all of them.
+// A job as the server sends it with its steps: the row has the step in place, the detail all of them
+// and the mark of a workflow without an Implementer.
 function ownDetail(state: string, steps: OwnStep[], current: number | null, extra: Record<string, unknown> = {}): Detail {
   const place = current === null ? undefined : steps[current]!;
   const row = job(state, {
-    iteration: 0, ...(place === undefined ? {} : { early_step: true, own_step: { id: place.id, kind: place.kind, state: place.state, visits: place.visits, number: current! + 1, total: steps.length } }), ...extra,
+    iteration: 0, own_workflow: { result: null }, ...(place === undefined ? {} : { early_step: true, own_step: { id: place.id, kind: place.kind, state: place.state, visits: place.visits, number: current! + 1, total: steps.length } }), ...extra,
   });
   return detail(row, { own_steps: { steps, current } } as Partial<Omit<Detail, 'job'>>);
 }
@@ -2608,4 +2617,140 @@ test('job client: the head takes the step from the detail when the list of jobs 
   page.streams.at(-1)!.emit('jobs', { jobs: [paused] });
   await page.flush();
   assert.deepEqual([facts(page)[0], ownCell(page, 'Listen')!.children[1]!.textContent], ['Paused at Listen', 'paused']);
+});
+
+const DONE = [ownStep('read_notes', 'skill', 'passed'), ownStep('compare', 'command', 'passed', { exit_code: 0 })];
+const resultPanel = (page: Page): FakeElement => page.$('last-review');
+const resultTexts = (page: Page): string[] => texts(resultPanel(page).querySelector('.block')!);
+// The row and its detail as the server's two events bring them. The row has the mark once completed.
+async function bring(page: Page, shown: Detail): Promise<void> {
+  const { own_workflow: mark, ...row } = shown.job as Job & { own_workflow?: unknown };
+  page.streams.at(-1)!.emit('jobs', { jobs: [row.state === 'completed' ? { ...row, own_workflow: mark } : row] });
+  await show(page, shown);
+}
+
+test('job client: a completed workflow of own steps shows its Result above the Stream: how long it took, its last words and the note as plain text; what is absent is left out', async () => {
+  const result = 'The second greeting is warmer.\n\n# Not a heading, <b>not bold</b>, https://example.com';
+  const note = completedStays('/wt/T-1', 'T-1-demo', 'the worktree has local files or changes');
+  const page = await openJob(ownDetail('completed', DONE, null, { own_workflow: { result }, completion_note: note }));
+  const panel = resultPanel(page);
+  assert.deepEqual([panel.hidden, panel.getAttribute('aria-label'), panel.getAttribute('role'), resultTexts(page)], [false, 'Result', 'region', ['ResultWorkflow completed in 5 min.', result, note]]);
+  assert.deepEqual([panel.querySelectorAll('a').length, panel.querySelectorAll('b').length, panel.querySelectorAll('button').length], [0, 0, 0]);
+  const order = (page.$('scrStream').all()).map((node) => node.id).filter((id) => ['last-review', 'stream', 'acts'].includes(id));
+  assert.deepEqual(order, ['last-review', 'stream', 'acts']);
+  for (const [extra, expected] of [
+    [{ own_workflow: { result } }, ['ResultWorkflow completed in 5 min.', result]],
+    [{ own_workflow: { result: null }, completion_note: note }, ['ResultWorkflow completed in 5 min.', note]],
+    [{ own_workflow: { result: null }, completion_note: ' \n ' }, ['ResultWorkflow completed in 5 min.']],
+    [{ updated_at: '2026-11-01T12:00:00.000Z' }, ['ResultWorkflow completed in 2 h 0 min.']],
+    [{ updated_at: 'soon' }, ['ResultWorkflow completed.']], [{ created_at: 'once' }, ['ResultWorkflow completed.']],
+  ] as Array<[Record<string, unknown>, string[]]>) {
+    assert.deepEqual(resultTexts(await openJob(ownDetail('completed', DONE, null, extra))), expected, JSON.stringify(extra));
+  }
+});
+
+test('job client: the Result comes with the end of the workflow while the page is open, follows the detail, and leaves the panel to the last review on another job; no workflow with an Implementer has one', async () => {
+  const other = { ...job('completed', { iteration: 0 }), ticket: 'T-2', branch: 'T-2-demo' };
+  const running = [DONE[0]!, ownStep('compare', 'command', 'running')];
+  const page = await openJob(ownDetail('running_step', running, 1), (path) => (path === 'api/jobs/app/T-2' ? detail(other) : undefined), undefined, [other]);
+  const panel = resultPanel(page);
+  assert.deepEqual([panel.hidden, panel.getAttribute('aria-label')], [true, 'Last review']);
+  // The list of jobs can be first. The panel goes by the detail alone.
+  const completed = ownDetail('completed', DONE, null, { own_workflow: { result: 'Both are warm.' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [completed.job, other] });
+  await page.flush();
+  assert.equal(panel.hidden, true);
+  await show(page, completed);
+  assert.deepEqual([panel.hidden, resultTexts(page)], [false, ['ResultWorkflow completed in 5 min.', 'Both are warm.']]);
+  await show(page, ownDetail('completed', DONE, null, { own_workflow: { result: 'Both are warm.' }, completion_note: 'It stays.' }));
+  assert.deepEqual(resultTexts(page), ['ResultWorkflow completed in 5 min.', 'Both are warm.', 'It stays.']);
+  page.location.hash = '#app/T-2';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  // At once, before the other job's detail is there, and with it.
+  const left = (): unknown[] => [t1(page).textContent, panel.hidden, panel.getAttribute('aria-label'), panel.getAttribute('role'), panel.getAttribute('tabindex'), panel.classList.contains('result')];
+  assert.deepEqual(left(), ['T-2Demo', true, 'Last review', null, null, false]);
+  await show(page, detail(other));
+  assert.deepEqual(left(), ['T-2Demo', true, 'Last review', null, null, false]);
+  assert.deepEqual([actLabels(page), menuLabels(page)], [[], ['Archive…']]);
+});
+
+test('job client: the actions of a workflow of own steps stand below the Stream in their order, the first one that is not dangerous as the main one and Abort last; the Job menu keeps its own', async () => {
+  const page = await openJob(ownDetail('running_step', PLACED, 2));
+  const place = [ownStep('launch', 'command', 'running')];
+  const cut = { paused: CUT_STEP };
+  const stop = (code: string, message = 'It stopped.'): Record<string, unknown> => ({ error: { code, message } });
+  const [stopIt, abort] = [['Stop…', 'btn danger'], ['Abort…', 'btn danger']];
+  for (const [state, steps, extra, acts, menu] of [
+    ['starting', undefined, {}, [['Pause', 'btn primary'], stopIt], ['Stop…']],
+    ['running_step', place, {}, [['Pause', 'btn primary'], stopIt], ['Pause', 'Stop…']],
+    ['paused', place, cut, [['Resume', 'btn primary'], ['Restart…', 'btn'], stopIt], ['Resume', 'Restart…', 'Stop…']],
+    ['waiting_limit', place, { ...cut, limit: { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' } }, [['Resume now', 'btn primary'], stopIt], ['Resume now', 'Stop…']],
+    ['needs_human', place, stop('own_command_failed'), [['Retry', 'btn primary'], abort], ['Abort…']],
+    ['needs_human', place, stop('workflow_edge_cap'), [['Restart…', 'btn primary'], abort], ['Restart…', 'Abort…']],
+    ['needs_human', place, stop('own_command_unknown', NO_RESULT), [['Retry', 'btn primary'], ['It passed', 'btn'], ['It failed', 'btn'], abort], ['Abort…']],
+    ['completed', undefined, {}, [['Archive…', 'btn primary']], ['Archive…']],
+    ['aborted', place, {}, [['Restart…', 'btn primary'], ['Archive…', 'btn']], ['Restart…', 'Archive…']],
+  ] as Array<[string, OwnStep[] | undefined, Record<string, unknown>, string[][], string[]]>) {
+    const what = `${state} ${JSON.stringify(extra)}`;
+    await bring(page, ownDetail(state, steps ?? DONE, steps === undefined ? null : 0, extra));
+    assert.deepEqual([actButtons(page), menuLabels(page)], [acts, menu], what);
+    // Beside the menu there is no second Resume, and the box is open only where an answer can have words.
+    assert.deepEqual([page.$('jhead').querySelector('.tools')!.querySelector('.btn.primary'), page.$('msg').hidden], [null, !what.includes('own_command_unknown')], what);
+    assert.doesNotMatch(page.$('composer-sentence').textContent, /The message box is hidden/, what);
+    // Pause is offered before it can be used, with the server's reason.
+    const pause = page.document.getElementById('pause-button');
+    assert.deepEqual([pause?.disabled, pause?.getAttribute('title') ?? null], state === 'starting' ? [true, 'only while the Implementer works or the reviewers review.'] : [pause === null ? undefined : false, null], what);
+  }
+});
+
+test('job client: a line beside Pause says what Pause does to a skill and to a command, and belongs to the button; a step that is not known, a question and another state have none', async () => {
+  const page = await openJob(ownDetail('running_step', [ownStep('read_notes', 'skill', 'running')], 0));
+  const lines = (): Array<string | null | undefined> => [page.document.getElementById('pause-button')?.getAttribute('aria-describedby'), page.document.getElementById('pause-note')?.textContent];
+  assert.deepEqual([lines(), texts(page.$('acts'))], [['pause-note', 'Pause stops the step; Resume runs it again.'], ['Pause', 'Pause stops the step; Resume runs it again.', 'Stop…']]);
+  await bring(page, ownDetail('running_step', [ownStep('launch', 'command', 'running')], 0));
+  assert.deepEqual(lines(), ['pause-note', 'Pause cuts off a running command. Resume then starts it or asks you how to go on.']);
+  for (const shown of [ownDetail('running_step', [ownStep('go', 'question', 'running')], 0), ownDetail('running_step', DONE, null), ownDetail('starting', DONE, null)]) {
+    await bring(page, shown);
+    assert.deepEqual([lines(), actLabels(page)], [[null, undefined], ['Pause', 'Stop…']], shown.job.state);
+  }
+});
+
+test('job client: the buttons below the Stream take the ways of the Job menu: Stop…, Restart… and Archive… ask first, Pause, Resume and Retry go at once, and from another device they ask for the ticket', async () => {
+  const place = [ownStep('launch', 'command', 'running')];
+  const page = await openJob(ownDetail('running_step', place, 0));
+  const press = async (id: string): Promise<void> => {
+    page.$(id).click();
+    await page.flush();
+  };
+  const question = (): string[] => [page.$('confirm-title').textContent, page.$('confirm-ok').textContent];
+  await press('abort-button');
+  assert.deepEqual([question(), posted(page)], [['Stop app/T-1?', 'Stop, keep the worktree'], []]);
+  await press('confirm-cancel');
+  // One request; the button waits for its answer.
+  await press('pause-button');
+  assert.deepEqual([posted(page), page.$('pause-button').disabled], [[['api/jobs/app/T-1/pause', {}]], true]);
+  posts(page, 'pause')[0]!.respond(200, { ok: true, result: { state: 'paused', step: 'workflow_step', iteration: 0, branch: 'T-1-demo' } });
+  await page.flush();
+  await bring(page, ownDetail('paused', place, 0, { paused: CUT_STEP }));
+  await press('restart-button');
+  assert.deepEqual(question(), ['Restart app/T-1?', 'Restart']);
+  await press('confirm-cancel');
+  await press('resume-button');
+  assert.deepEqual(posted(page).at(-1), ['api/jobs/app/T-1/resume', {}]);
+  posts(page, 'resume')[0]!.respond(200, { ok: true, result: { state: 'running_step', step: 'workflow_step', iteration: 0, branch: 'T-1-demo', task_changed: false } });
+  await page.flush();
+  await bring(page, ownDetail('completed', DONE, null));
+  await press('archive-button');
+  assert.deepEqual([question(), posted(page).length], [['Archive app/T-1?', 'Archive'], 2]);
+  await press('confirm-ok');
+  assert.deepEqual(posted(page).at(-1), ['api/jobs/app/T-1/archive', {}]);
+
+  const failed = ownDetail('needs_human', place, 0, { error: { code: 'own_command_failed', message: 'The step launch failed.' } });
+  const remote = await openJob({ ...failed, confirm_actions: ['retry'] } as Detail);
+  remote.streams.at(-1)!.emit('jobs', { jobs: [failed.job], remote: true });
+  await remote.flush();
+  remote.$('retry-button').click();
+  await remote.flush();
+  assert.deepEqual([remote.$('remote-confirm').hidden, posted(remote)], [false, []]);
 });

@@ -6,24 +6,26 @@ import type { Redactor } from './redact.js';
 import { taskWorkflow } from './task-workflow.js';
 import { formatDiagnostic, loadWorkflow, WorkflowError } from './workflow.js';
 import { handlerIn, place } from './workflow-graph.js';
-import { isGroup, plainShell, type Step, type Template } from './workflow-schema.js';
+import { questionLine } from './workflow-own.js';
+import { isGroup, OWN_QUESTION_HANDLER, plainShell, type Step, type Template } from './workflow-schema.js';
 import { taskLabel } from './workflow-snapshot.js';
 
 const MAX_FAULT_CHARS = 1000;
-const MAX_SHELL_CHARS = 200;
+const MAX_TEXT_CHARS = 200;
 
 const refused = (reason: string): { error: string } => ({ error: `The Task's workflow cannot be used: ${reason}`.slice(0, MAX_FAULT_CHARS) });
 
-// As JSON, which keeps the spaces and shows a line break. Redact before the cut, which could leave
-// part of a token.
-function quoted(shell: string, redactor: Redactor): string {
-  const text = [...redactor.freeText(shell)];
-  return JSON.stringify(text.length > MAX_SHELL_CHARS ? `${text.slice(0, MAX_SHELL_CHARS).join('')}…` : text.join(''));
+// As JSON, which keeps the spaces and shows a line break. The text comes redacted, because the cut
+// could leave part of a token.
+function quoted(redacted: string): string {
+  const shown = [...redacted];
+  return JSON.stringify(shown.length > MAX_TEXT_CHARS ? `${shown.slice(0, MAX_TEXT_CHARS).join('')}…` : redacted);
 }
 
-function stepLine({ id, command, skills = [], when }: Step, bindings: Template['bindings'], redactor: Redactor): string {
-  const does = command === undefined ? `a read-only session with the skills ${skills.join(', ')}`
-    : `the command ${quoted(plainShell(bindings, command) ?? command, redactor)}, with a read-only tree and no network`;
+function stepLine({ id, action, command, text, skills = [], when }: Step, bindings: Template['bindings'], redactor: Redactor): string {
+  const does = handlerIn(bindings.actions, action) === OWN_QUESTION_HANDLER && typeof text === 'string' ? `the question ${quoted(questionLine(text, redactor))}, which a person answers with Yes or No`
+    : command === undefined ? `a read-only session with the skills ${skills.join(', ')}`
+    : `the command ${quoted(redactor.freeText(plainShell(bindings, command) ?? command))}, with a read-only tree and no network`;
   return `${id}: ${does}${when === undefined ? '' : `; it runs only when ${JSON.stringify(when)}`}`;
 }
 

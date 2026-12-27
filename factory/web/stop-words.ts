@@ -150,6 +150,10 @@ const STOPS = {
     reason: 'Sandbox unavailable', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `The Implementer's sandbox could not start${said(job)}. Fix it on this machine, then tell it to go on.`,
   },
+  workflow_question: {
+    reason: 'Question', button: () => 'Answer',
+    sentence: (job: JobRow) => job.error?.message || 'A workflow step asks a question.',
+  },
   workflow_auth_refresh_required: {
     reason: 'Agent sign-in required', button: (job: JobRow) => (job.early_step === true ? 'Retry' : 'Tell it to go on'),
     sentence: (job: JobRow) => (job.early_step === true ? 'Sign in to the agent on this machine, then retry the step.' : 'Sign in to the agent on this machine, then tell it to go on.'),

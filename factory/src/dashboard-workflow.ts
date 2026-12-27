@@ -15,13 +15,15 @@ import type { JobStore } from './jobs.js';
 import { messageAddress } from './landing-message-parts.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { shownChatGptList, type SkillList } from './planning-skills.js';
+import { Redactor } from './redact.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
-  type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
+  type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
+import { questionLine } from './workflow-own.js';
 import { isOwnFile, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply } from './workspace-engine.js';
 
@@ -46,6 +48,8 @@ export type WorkflowViewStep = {
   executor_handler: string | null;
   action: string;
   action_handler: string | null;
+  // What a question asks, redacted.
+  question: string | null;
   action_settings: Array<{ field: string; setting: string }>;
   launch_settings: WorkflowViewLaunchSettings | null;
   model: string | null;
@@ -269,8 +273,14 @@ export function predicateCopy(value: Predicate): Predicate {
 export const sessionCopy = (value: NonNullable<Step['session']>): 'fresh' | { resume: string } => (value === 'fresh' ? 'fresh' : { resume: value.resume });
 export const budgetCopy = (value: NonNullable<Step['budget']>): { cost_usd: number | null; codex_tokens: number | null } => ({ cost_usd: value.cost_usd ?? null, codex_tokens: value.codex_tokens ?? null });
 
-const NOT_AGENT_ONLY: Readonly<Partial<Record<(typeof PATCH_FIELDS)[number], string>>> = { model: 'null', effort: 'null', session: 'fresh', escalate: 'false' };
+type PatchField = (typeof PATCH_FIELDS)[number];
+const NOT_AGENT_ONLY: Readonly<Partial<Record<PatchField, string>>> = { model: 'null', effort: 'null', session: 'fresh', escalate: 'false' };
+const asks = (step: Step, handler: string | undefined): step is Step & { text: string } => handler === OWN_QUESTION_HANDLER && typeof step.text === 'string';
+
 function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean, handler: string | undefined): string[] {
+  if (asks(step, handler)) {
+    return [`steps.${step.id}.when`, ...(step.optional === true ? [`steps.${step.id}.enabled`] : [])];
+  }
   if (origin === 'inserted') {
     return ['insert_after[].step'];
   }
@@ -316,6 +326,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
     type: 'step', id: value.id, parent, origin, added_in: fileOf(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
+    question: asks(value, action?.handler) ? questionLine(value.text,new Redactor({ cwd: '' })) : null,
     action_settings: Object.entries(action?.settings ?? {}).filter(([field]) => !(listedReview && field === 'skill')).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
     launch_settings: kind !== 'agent' || action === undefined ? null : launchSettingsOf(action),
     model: modelOrNull(value.model) ?? null, model_from: sourceOf(value, 'model', workflow), model_in: ownIn('model'),

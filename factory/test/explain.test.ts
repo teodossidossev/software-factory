@@ -332,6 +332,14 @@ test('explain: at sf serve\'s start a stopped job without an explanation gets on
   await errored.idle();
   assert.equal(fake.calls.length, count + 1);
 
+  // A question of the workflow is its own explanation: none.
+  await jobs.write({ ...job, error: { code: 'workflow_question', message: 'The step go asks: Do we fly?' } });
+  await writeFile(explanationPath(jobs, 'app', 'T-1'), '{}');
+  const asked = new Explainer({ jobs, configDir: config, model: fake.model });
+  await asked.start();
+  await asked.idle();
+  assert.equal(fake.calls.length, count + 1);
+
   // A job that is not in needs_human: none.
   await jobs.write({ ...job, state: 'working' });
   await writeFile(explanationPath(jobs, 'app', 'T-1'), '{}');
@@ -550,6 +558,7 @@ test('a workflow step that failed before the first change: the answers are exact
   for (const [code, answers] of [
     ['own_step_failed', [retry, abort]], ['own_command_failed', [retry, abort]],
     ['own_command_unknown', [retry, { label: 'It passed', command: 'sf answer app T-1 yes' }, { label: 'It failed', command: 'sf answer app T-1 no' }, abort]],
+    ['workflow_question', [{ label: 'Yes', command: 'sf answer app T-1 yes' }, { label: 'No', command: 'sf answer app T-1 no' }, abort]],
   ] as const) {
     const job = stopped(code, { iteration: 0 });
     const facts = { ledger: [], review: undefined, earlyStep: true };

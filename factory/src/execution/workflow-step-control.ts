@@ -95,7 +95,7 @@ export async function checkStepRequest(jobs: Pick<JobStore, 'dir'>, job: Job, re
       throw new FactoryError('invalid_state', 'The job has moved on since the page showed this stop. Look at it again.');
     }
     if (job.state !== 'needs_human' || oldRun(job) || !ANSWERED_STOPS.includes(job.error?.code ?? '')) {
-      throw new FactoryError('invalid_state', `An answer needs a workflow step whose command has no result. The job is ${job.state}.`);
+      throw new FactoryError('invalid_state', `An answer needs a workflow step that asks a question, or whose command has no result. The job is ${job.state}.`);
     }
     return true;
   }
@@ -113,16 +113,17 @@ export async function checkStepRequest(jobs: Pick<JobStore, 'dir'>, job: Job, re
 }
 
 type AnswerRequest = Extract<RunnerRequest, { kind: 'answer' }>;
+export const WORKFLOW_QUESTION = 'workflow_question';
 
 // An answer on its way to the step that waits for it. The step says when it is saved. One that never
 // got that far, because a read failed first or the runner is about to end, was not saved either.
 export interface StepAnswer extends OwnAnswer { stepId: string; saved: boolean }
 
-// Without the mark of a launch nothing says which run the answer is for, and the step would start its
-// command.
-export function stepAnswer({ answer, text }: AnswerRequest, checkpoint: WorkflowCheckpointV1 | undefined): StepAnswer {
+// Without the mark of a launch nothing says which run of a command the answer is for, and the step
+// would start it. A question has no launch and needs no mark.
+export function stepAnswer({ answer, text }: AnswerRequest, checkpoint: WorkflowCheckpointV1 | undefined, question = false): StepAnswer {
   const { stepId, attempt } = checkpoint?.position ?? {};
-  if (stepId === undefined || checkpoint?.attempts[attempt ?? '']?.own_launch === undefined) {
+  if (stepId === undefined || (!question && checkpoint?.attempts[attempt ?? '']?.own_launch === undefined)) {
     throw new FactoryError('invalid_state', 'The run that this answer is for is no longer saved. Retry the step, or abort the job.');
   }
   return { stepId, yes: answer === 'yes', text, saved: false };
@@ -131,8 +132,15 @@ export function stepAnswer({ answer, text }: AnswerRequest, checkpoint: Workflow
 export const ANSWER_UNSAVED = 'The last answer could not be saved.';
 export const answerUnsaved = (): FactoryError => new FactoryError('answer_unsaved', `${ANSWER_UNSAVED} Answer again.`);
 
+export const NO_TRANSITION_FOR_NO = 'The last answer was No, and this workflow has no transition for it.';
+
+// The question is one line, and always the first. Only the second line says how the last answer ended.
+export const questionAsked = (stepId: string, question: string, last?: string): { code: string; message: string } => ({
+  code: WORKFLOW_QUESTION, message: `The step ${stepId} asks: ${question}${last === undefined ? '' : `\n${last}`}`,
+});
+
 // Yes is a pass with the words as the summary, and No is a failure. The text is redacted.
-export function answerOutcome({ yes, text }: OwnAnswer, at: string): OwnStepOutcome {
+export function answerOutcome({ yes, text }: OwnAnswer, at: string, question = false): OwnStepOutcome {
   const given = { answer: { yes, text }, model: null, startedAt: at, endedAt: at };
-  return yes ? { ok: true, output: { summary: text, comments: [] }, costUsd: null, ...given } : { ok: false, message: 'A person said that its command failed.', ...given };
+  return yes ? { ok: true, output: { summary: text, comments: [] }, costUsd: null, ...given } : { ok: false, message: question ? 'The answer is No.' : 'A person said that its command failed.', ...given };
 }

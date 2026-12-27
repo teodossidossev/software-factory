@@ -3354,8 +3354,9 @@ test('workflow step: a command of a workspace\'s own workflow says what runs and
     return [own(row, 'wp-title')[0]!.querySelector('.wp-when')!.textContent, own(row, 'wp-does')[0]!.textContent];
   };
   const run = { action_handler: 'run', executor_kind: 'command', skills: [] };
+  const after = 'once, right after Implement';
   const command = await withStep('launch', run);
-  assert.deepEqual(said(command, 'launch'), ['once, right after Implement', COMMAND]);
+  assert.deepEqual(said(command, 'launch'), [after, COMMAND]);
   stepButton(command, 'launch').click();
   assert.equal(settingRows(command)['Time limit'], '10 min · the factory\'s own');
   const limited = await withStep('launch', { ...run, timeout_ms: 5 * 60_000 });
@@ -3368,6 +3369,12 @@ test('workflow step: a command of a workspace\'s own workflow says what runs and
     assert.equal(stepButton(named, 'tests').textContent.includes('Tests'), true);
     // The page's own line about the stops of the step evidence is no line of an own step.
     assert.equal(own(rowOf(await withStep('evidence', more), 'evidence'), 'wp-stops').length, 0);
+  }
+  // A question, under a name of its own and under the ID of a step that the page describes.
+  for (const id of ['go_ahead', 'tests']) {
+    const asking = await withStep(id, { action_handler: 'question', executor_kind: 'builtin', skills: [], origin: 'template', question: 'Do we fly?' });
+    assert.deepEqual(said(asking, id), [after, 'The job stops and asks you: “Do we fly?” Yes is a pass, No is a fail.']);
+    assert.deepEqual(own(rowOf(asking, id), 'wp-title')[0]!.querySelectorAll('.wp-tag').map(({ textContent }) => textContent), ['You']);
   }
 });
 

@@ -33,7 +33,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 37);
+    assert.equal(STATE_VERSION, 38);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -972,6 +972,19 @@ test('the migration 36 → 37 rewrites nothing: a job that stands at a command w
     assert.deepEqual(parseCheckpoint(JSON.parse(old[1]!)).attempts[visit]?.own_launch, { session, iteration: 0 });
     // An older runner (format 36) refuses the state: it knows no request of the kind answer.
     await assert.rejects(checkStateVersion(dir, { current: 36 }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 37 → 38 changes only the version, and a runner that cannot load questions refuses the new state', async () => {
+  const dir = await stateDir();
+  try {
+    const path = join(dir, STATE_VERSION_FILE);
+    await writeFile(path, '37\n');
+    assert.deepEqual(await checkStateVersion(dir), { found: 37, version: 38, migrated: [37] });
+    await assert.rejects(checkStateVersion(dir, { current: 37 }), { code: 'state_too_new' });
+    assert.equal(await versionIn(dir), '38');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

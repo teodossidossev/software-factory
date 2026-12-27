@@ -3,7 +3,7 @@
 import { mrFormProblems } from './mr-form.js';
 import { takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
 // Alternatives let diagnostics cite an overlay field that caused the same problem.
@@ -536,22 +536,43 @@ export function ownStep(workflow: Pick<Template, 'flow' | 'bindings'>): { step: 
 
 // The longest delay that a timer takes.
 const MAX_COMMAND_MS = 2 ** 31 - 1;
+const MAX_QUESTION_CHARS = 500;
+const QUESTION_FIELDS: ReadonlySet<string> = new Set(['id', 'action', 'executor', 'text', 'when', 'optional', 'enabled']);
+
+function executorKindProblems({ executors = {}, actions = {} }: Template['bindings'], { action, executor }: Step, kind: 'command' | 'builtin', path: Path): Problem[] {
+  // The step can name another executor than its action is bound to. Only the fields that name one of a
+  // wrong kind, and that kind, are alternatives: a settings file may also set one that is right.
+  const named: Array<[string, Path]> = [[executor, [...path, 'executor']], ...(Object.hasOwn(actions, action) ? [[actions[action]!.executor, ['bindings', 'actions', action, 'executor']] satisfies [string, Path]] : [])];
+  const wrong = named.filter(([name]) => Object.hasOwn(executors, name) && executors[name]!.kind !== kind);
+  return wrong.length === 0 ? [] : [{
+    path: [...path, 'action'], message: `Bind the action ${action} to an executor of the kind ${kind}.`,
+    alternatives: [...wrong.map(([, at]) => at), ...wrong.map(([name]): Path => ['bindings', 'executors', name, 'kind'])],
+  }];
+}
 
 // The binding, the listed command and the values that a step with the handler run may have. What
 // such a step takes under no value is refused in ownStepProblems.
-export function commandProblems(bindings: Template['bindings'], { action, command, executor, lock, ports, skills, timeout_ms: limit }: Step, path: Path): Problem[] {
-  const { executors = {}, actions = {}, commands = {} } = bindings;
-  // The step can name another executor than its action is bound to.
-  const bound = [executor, Object.hasOwn(actions, action) ? actions[action]!.executor : executor];
+export function commandProblems(bindings: Template['bindings'], step: Step, path: Path): Problem[] {
+  const { command, lock, ports, skills, timeout_ms: limit } = step;
+  const { commands = {} } = bindings;
   const listed = command !== undefined && Object.hasOwn(commands, command) && plainShell(bindings, command) === undefined ? commands[command] : undefined;
   const none = (field: string): Problem => ({ path: [...path, field], message: `Remove ${field}. A step with the action run takes none.` });
   return [
-    ...(bound.some((name) => Object.hasOwn(executors, name) && executors[name]!.kind !== 'command') ? [{ path: [...path, 'action'], message: `Bind the action ${action} to an executor of the kind command.`, alternatives: [['bindings', 'actions', action, 'executor']] }] : []),
+    ...executorKindProblems(bindings, step, 'command', path),
     ...(listed === undefined ? [] : [{ path: ['bindings', 'commands', command!, 'setting' in listed ? 'setting' : 'credentials'], message: 'A step with the action run takes a shell command without credentials.' }]),
     ...((lock ?? null) === null ? [] : [none('lock')]),
     ...((ports ?? []).length === 0 ? [] : [none('ports')]),
     ...((skills ?? []).length === 0 ? [] : [none('skills')]),
     ...((limit ?? 0) <= MAX_COMMAND_MS ? [] : [{ path: [...path, 'timeout_ms'], message: `Write at most ${MAX_COMMAND_MS}, which is 24 days.` }]),
+  ];
+}
+
+export function questionProblems(bindings: Template['bindings'], step: Step, path: Path): Problem[] {
+  const { text } = step;
+  return [
+    ...executorKindProblems(bindings, step, 'builtin', path),
+    ...(typeof text === 'string' && text.trim() !== '' && text.length <= MAX_QUESTION_CHARS ? []
+      : [{ path: [...path, 'text'], message: `Write the question in text, in at most ${MAX_QUESTION_CHARS} characters.`, alternatives: [[...path, 'action']] }]),
   ];
 }
 
@@ -584,6 +605,11 @@ export function ownStepProblems(workflow: Template): Problem[] {
       problems.push(...(sequence ? [] : [{ path: at('action'), message: 'A step with the action run stands only in a workflow that has the workspace\'s own steps alone (workflows/<workspace>/<id>.yaml).' }]),
         ...commandProblems(workflow.bindings, step, placed.path),
         ...Object.keys(NOT_ON_OWN_STEP).filter((field) => Object.hasOwn(step, field)).map((field) => ({ path: at(field), message: `A step with the action run takes no ${field}.`, alternatives: byAction })));
+    }
+    if (handler === OWN_QUESTION_HANDLER) {
+      problems.push(...(sequence ? [] : [{ path: at('action'), message: 'A step with the action ask stands only in a workflow that has the workspace\'s own steps alone (workflows/<workspace>/<id>.yaml).' }]),
+        ...questionProblems(workflow.bindings, step, placed.path),
+        ...Object.keys(step).filter((field) => !QUESTION_FIELDS.has(field)).map((field) => ({ path: at(field), message: `A step with the action ask takes no ${field}.`, alternatives: byAction })));
     }
     if (handler !== OWN_STEP_HANDLER) {
       const resumes = standing !== undefined && typeof step.session === 'object' && step.session.resume === standing.id;

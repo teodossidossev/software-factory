@@ -78,6 +78,7 @@ export const STOPS = {
   // A command that failed, and one that ended without an exit code. The factory never retries either.
   own_command_failed: row('error', [RETRY, ABORT]),
   own_command_unknown: row('error', [RETRY, action('answer-yes', 'It passed'), action('answer-no', 'It failed'), ABORT]),
+  workflow_question: row('decision', [action('answer-yes', 'Yes'), action('answer-no', 'No'), ABORT]),
   serve_restarted: row('error', [GO_ON, RESTART, ABORT]),
   usage_limit: row('error', [GO_ON, ABORT]),
   session_failed: row('error', [GO_ON, RESTART, ABORT], { aliases: ['turn_failed', 'permission_mode_mismatch'] }),
@@ -250,14 +251,14 @@ function stopRowOf(job: Job, now: Date): HeldStop | null {
 }
 
 // The stops that only a step before the first change has.
-export const OWN_STEP_STOPS: readonly string[] = ['own_step_failed', 'own_command_failed', 'own_command_unknown'] satisfies StopCode[];
+export const OWN_STEP_STOPS: readonly string[] = ['own_step_failed', 'own_command_failed', 'own_command_unknown', 'workflow_question'] satisfies StopCode[];
 // A person answers these with Yes or No.
-export const ANSWERED_STOPS: readonly string[] = ['own_command_unknown'] satisfies StopCode[];
+export const ANSWERED_STOPS: readonly string[] = ['own_command_unknown', 'workflow_question'] satisfies StopCode[];
 
 // Before the first published change no Implementer can be told to go on. These stops run the step
 // again and every other one restarts the job. A pending decision and a stop that takes an answer keep
 // their row.
-export const EARLY_RETRY_STOPS: readonly string[] = [...OWN_STEP_STOPS, ...(['workflow_auth_refresh_required', 'sandbox_unavailable'] satisfies StopCode[])];
+export const EARLY_RETRY_STOPS: readonly string[] = [...OWN_STEP_STOPS.filter((code) => code !== 'workflow_question'), ...(['workflow_auth_refresh_required', 'sandbox_unavailable'] satisfies StopCode[])];
 
 function heldActions({ code, row }: HeldStop, facts: JobFacts): readonly StopAction[] {
   if (facts.earlyStep === true && code !== DECISION_REQUESTED && !ANSWERED_STOPS.includes(code)) {
@@ -352,7 +353,7 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
       return `not available while the job is ${job.state}.`;
     case 'answer-yes':
     case 'answer-no':
-      return job.state === 'needs_human' && ANSWERED_STOPS.includes(job.error?.code ?? '') ? '' : 'only while the command of a workflow step has no result.';
+      return job.state === 'needs_human' && ANSWERED_STOPS.includes(job.error?.code ?? '') ? '' : 'only while a workflow step asks a question, or its command has no result.';
     case 'abort':
       return terminal ? `the job is already ${job.state}.` : '';
     case 'archive':

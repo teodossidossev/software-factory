@@ -32,7 +32,7 @@ export type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits
 type SavedPlace = Pick<WorkflowCheckpointV1, 'position' | 'attempts' | 'results'> & { context: Pick<WorkflowCheckpointV1['context'], 'edgeCapSettings'> };
 type StepAt = Placed & { node: Step; kind: OwnStepView['kind'] };
 
-const KINDS: Readonly<Record<string, OwnStepView['kind']>> = { skill: 'skill', run: 'command', ask: 'question' };
+const KINDS: Readonly<Record<string, OwnStepView['kind']>> = { skill: 'skill', run: 'command', question: 'question' };
 // The states in which a job at iteration 0 can have a step in place.
 const STEP_STATES: readonly JobState[] = ['running_step', 'needs_human', 'paused', 'waiting_limit', 'aborted'];
 const FAILED_STOPS: readonly string[] = ['own_step_failed', 'own_command_failed'];

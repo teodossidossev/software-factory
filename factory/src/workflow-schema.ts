@@ -67,7 +67,10 @@ const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must b
 export const OWN_STEP_HANDLER = 'skill';
 // A shell command in a workspace's own workflow.
 export const OWN_COMMAND_HANDLER = 'run';
-export const OWN_HANDLERS: readonly string[] = [OWN_STEP_HANDLER, OWN_COMMAND_HANDLER];
+// A question to a person in a workspace's own workflow, whose action is ask. A template's handler ask
+// is something else, which no job runs.
+export const OWN_QUESTION_HANDLER = 'question';
+export const OWN_HANDLERS: readonly string[] = [OWN_STEP_HANDLER, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER];
 export const isOwnHandler = (handler: string | undefined): boolean => handler !== undefined && OWN_HANDLERS.includes(handler);
 // These are action handlers. The step IDs may differ.
 export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review', OWN_STEP_HANDLER] as const;

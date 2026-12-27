@@ -95,7 +95,7 @@ function wpActor(executor: WorkflowViewPlanningStage['executors'][number]): WpAc
 }
 
 function wpStepActor(step: WorkflowViewStep): WpActor {
-  if (step.executor_kind === 'human') {
+  if (step.executor_kind === 'human' || step.question != null) {
     return WP_YOU;
   }
   if (step.executor_kind === 'builtin' || step.executor_kind === 'command') {
@@ -132,7 +132,7 @@ const wpReadsPlan = (step: WorkflowViewStep): boolean => step.parent === 'task_c
 const wpSteps = (shown: WfShown): WorkflowViewStep[] => [...shown.planning?.steps ?? [], ...shown.nodes.filter((node) => node.type === 'step')];
 
 // A step of the workspace's own may have the ID of a step that the page describes.
-const wpOwnStep = (step: WorkflowViewStep): boolean => step.action_handler === 'skill' || step.action_handler === 'run';
+const wpOwnStep = (step: WorkflowViewStep): boolean => step.action_handler === 'skill' || step.action_handler === 'run' || step.question != null;
 
 // Use the effective condition when an override changes the template’s timing.
 function wpStepWords(step: WorkflowViewStep, always = 'In sequence', shown?: WfShown): { name: string; when: string; does: string } {
@@ -156,6 +156,9 @@ function wpOwnDoes(step: WorkflowViewStep): string | null {
   const { action_handler: handler, skills, findings } = step;
   if (handler === 'run') {
     return 'The factory runs this step\'s command. Exit code 0 is a pass.';
+  }
+  if (step.question != null) {
+    return `The job stops and asks you: “${step.question}” Yes is a pass, No is a fail.`;
   }
   if (handler !== 'skill' || skills.length === 0) {
     return null;

@@ -177,6 +177,7 @@ test('a workflow step before the first published change: what each state and sto
   const ended = 'messages need working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is completed.';
   const retry = ['*retry:Retry', '!abort:Abort…'];
   const answered = ['*retry:Retry', 'answer-yes:It passed', 'answer-no:It failed', '!abort:Abort…'];
+  const question = ['*answer-yes:Yes', 'answer-no:No', '!abort:Abort…'];
   const restart = ['*restart:Restart…', '!abort:Abort…'];
   const resume = ['*resume:Resume', 'restart:Restart…', '!abort:Abort…'];
   // The job, its facts, what is offered, then why not: a message and Go on, Retry, Restart.
@@ -190,6 +191,7 @@ test('a workflow step before the first published change: what each state and sto
     ['failed', step('own_step_failed'), early, retry, controls, '', ''],
     ['a failed command', step('own_command_failed'), early, retry, controls, '', ''],
     ['a command without a result', step('own_command_unknown'), early, answered, controls, '', ''],
+    ['a question', step('workflow_question'), early, question, controls, stepRetry, ''],
     ['the sign-in', step('workflow_auth_refresh_required'), early, retry, controls, '', ''],
     ['the sandbox', step('sandbox_unavailable'), early, retry, controls, '', ''],
     ['a used-up edge', step('workflow_edge_cap'), early, restart, controls, stepRetry, ''],
@@ -209,16 +211,16 @@ test('a workflow step before the first published change: what each state and sto
     assert.notEqual(reason(step('own_step_failed'), id, early), '', id);
   }
   assert.deepEqual([reason(job('completed'), 'archive'), reason(job('completed'), 'archive', { landing: 'unresolved' }) === ''], ['', false]);
-  assert.deepEqual([...OWN_STEP_STOPS], ['own_step_failed', 'own_command_failed', 'own_command_unknown']);
-  for (const code of ['own_step_failed', 'own_command_failed', 'own_command_unknown'] as const) {
+  assert.deepEqual([...OWN_STEP_STOPS], ['own_step_failed', 'own_command_failed', 'own_command_unknown', 'workflow_question']);
+  for (const code of ['own_step_failed', 'own_command_failed', 'own_command_unknown', 'workflow_question'] as const) {
     const { kind, aliases, group, settle, fix } = STOPS[code];
-    assert.deepEqual({ kind, aliases, group, settle, fix }, { kind: 'error', aliases: [], group: null, settle: null, fix: false }, code);
+    assert.deepEqual({ kind, aliases, group, settle, fix }, { kind: code === 'workflow_question' ? 'decision' : 'error', aliases: [], group: null, settle: null, fix: false }, code);
     // A caller without the fact gets the same from the row.
-    assert.deepEqual(shown(step(code)), code === 'own_command_unknown' ? answered : retry, code);
+    assert.deepEqual(shown(step(code)), code === 'workflow_question' ? question : code === 'own_command_unknown' ? answered : retry, code);
   }
   // No other stop takes an answer, and no other state.
   for (const subject of [step('own_step_failed'), step('own_command_failed'), step('decision_requested'), job('running_step', { iteration: 0 }), job('completed', { iteration: 0 })]) {
-    assert.deepEqual((['answer-yes', 'answer-no'] as const).map((id) => reason(subject, id, early)), Array(2).fill('only while the command of a workflow step has no result.'), subject.error?.code ?? subject.state);
+    assert.deepEqual((['answer-yes', 'answer-no'] as const).map((id) => reason(subject, id, early)), Array(2).fill('only while a workflow step asks a question, or its command has no result.'), subject.error?.code ?? subject.state);
   }
 });
 

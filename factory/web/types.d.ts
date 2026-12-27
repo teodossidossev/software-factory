@@ -1368,6 +1368,8 @@ interface WorkflowViewStep {
   executor_handler: string | null;
   action: string;
   action_handler: string | null;
+  // What a question asks, redacted. Null for every other step.
+  question?: string | null;
   // Setting names only. Their values are in the selection's settings.
   action_settings?: Array<{ field: string; setting: string }>;
   // Names of fallback model and effort settings. A null name leaves the choice to the agent.

@@ -69,8 +69,10 @@ Label example:
   Escape closes it and gives the focus back, Tab and a click outside close it. It opens on its first
   entry, with Up on its last, and goes round at both ends. An entry that was chosen closes it, and the
   focus goes to the menu's button, unless the page that opens puts it elsewhere.
-- The bar stays in sight: a panel of a page begins under it, and the bar's own menus lie over the
-  page. Only what lies over the whole window, a file or a question, lies over the bar too.
+- The bar stays in sight: a panel of a page and a short message begin under it, and the bar's own
+  menus lie over the page. Only what lies over the whole window, a file, a picture or a question, lies
+  over the bar too. On a phone the bar scrolls away with Home and the Board, which scroll with the
+  window; a page with its own scrolling keeps it in sight there too.
 - A page has one link in the bar and one name. The name in the bar is the page's title. The
   browser's tab shows the count of what waits for the user, when something does, and then that name:
   "(3) Stats · Software Factory". For a job, a plan and an archived merge request the name is the
@@ -99,7 +101,9 @@ Label example:
   first field. The link that opened the page can name another place: a card's action, a part of a page.
   A way back (Escape, a crumb, the browser's Back) goes to the card that opened the page while the Board
   shows it; the entry Board in the bar goes to the Board's title. The
-  first tab stop of every page, "Skip to the content", leads to the title or the crumb.
+  first tab stop of every page, "Skip to the content", leads to the title or the crumb. A choice in the
+  select of the narrow bar leaves the focus on the select, because an arrow key can be a choice there;
+  only the Workflow page takes it.
 - Escape closes what is open first: a menu, a panel, a job's view. The last Escape leads to the
   Board, from the New ticket form to the page where it was opened.
 - Below 1100 px the bar shows the pages as one select in the bar's order, with the parts of Settings

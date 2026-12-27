@@ -79,7 +79,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
   [RUNNING_STEP_PAGE, { selector: '#job:has(#stream [data-own-step="read_feedback"]) #job-own-steps [aria-current="step"]', text: 'Group by theme' }],
-  [COMPLETED_PAGE, { selector: '#stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed' }],
+  [COMPLETED_PAGE, { selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed' }],
   [`${COMPLETED_PAGE}/changes`, { selector: '#scrChanges .dempty', text: 'There are no published changes. Workflow step results appear in the Stream.' }],
   [`${COMPLETED_PAGE}/mr`, { selector: '#scrMr .mr-none', text: 'This workflow ended without one. Its results are in the Stream.' }],
   [COMMAND_STOP_PAGES[0]!, { selector: '#stopblock', text: 'Workflow command failed' }],
@@ -111,7 +111,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'],
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMMAND_STOP_PAGES[1]!], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE],
+  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE],
   'review-results.ts': [J, `${J}/mr`, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
   'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
@@ -192,8 +192,10 @@ const RUNNING_STEP = jobRow('SF-17', 'Collect what the readers said about the gr
   actions: [{ action: 'pause', label: 'Pause', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
   availability: { pause: '', abort: '', say: 'the workflow step is running.', goon: 'the workflow step is running.' },
 });
+// The last step of the workflow has the last word.
+const COMPARED = COMPLETED_STREAM.flatMap((entry) => (entry.t === 'own_step' && entry.step === 'compare_greetings' ? [entry.summary] : []))[0]!;
 const COMPLETED = jobRow('SF-18', 'Compare three ways to greet', 'completed', {
-  iteration: 0, files: 0, review: null, cost_usd: 2 * SESSION_COST, worktree: '/fixture/SF-18',
+  own_workflow: { result: COMPARED }, iteration: 0, files: 0, review: null, cost_usd: 2 * SESSION_COST, worktree: '/fixture/SF-18',
   completion_note: 'The worktree /fixture/SF-18 and the branch SF-18-fixture stay: the worktree has local files or changes.',
   actions: [{ action: 'archive', label: 'Archive', primary: false, danger: false }], availability: { archive: '' },
 });
@@ -454,7 +456,8 @@ function detail(row: JobRow): JobDetail {
   const previewed = previewedJob(row);
   const steps = OWN_STREAMS.get(row);
   return {
-    job: row, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
+    // Every workflow without an Implementer has its mark in the detail, also before it has a result.
+    job: steps === undefined ? row : { own_workflow: { result: null }, ...row }, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
     mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
     ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps), own_steps: OWN_STEPS[row.ticket]! }), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,

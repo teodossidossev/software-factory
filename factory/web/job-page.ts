@@ -40,6 +40,8 @@ function roundLine(job: JobRow): string {
 
 function renderHead(): void {
   renderReviewResults();
+  // Until the detail of a job arrives, the panel of the job before it would stand there.
+  renderLastReview();
   const job = shownJob();
   if (job === null) {
     return;
@@ -109,11 +111,13 @@ function renderHead(): void {
 const mrAvailable = (): boolean => shownDetail()?.mr === true;
 
 function renderDetail(detail: JobDetail): void {
-  const before = shownDetail()?.own_steps;
+  const before = shownDetail();
   state.detail = detail;
   renderHead();
-  // The head of the group "Workflow steps" counts the steps that are done.
-  if (JSON.stringify(before) !== JSON.stringify(shownDetail()?.own_steps)) {
+  // The head of the group "Workflow steps" counts the steps that are done, and the entries of a
+  // workflow without an Implementer have words of their own.
+  const now = shownDetail();
+  if (JSON.stringify(before?.own_steps) !== JSON.stringify(now?.own_steps) || (before?.job.own_workflow === undefined) !== (now?.job.own_workflow === undefined)) {
     renderRounds();
   }
   // Keep the displayed Changes index until its replacement arrives.
@@ -128,7 +132,6 @@ function renderDetail(detail: JobDetail): void {
   }
   renderComposer();
   refreshStop();
-  renderLastReview();
   renderWorkflowConfirmation(detail);
   openWantedConfirm();
   applyWantedFocus();

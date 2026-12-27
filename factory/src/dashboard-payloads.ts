@@ -381,8 +381,11 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
     const handsOver = await shared(reads, `hands-over:${job.workspace}`, () => handsOverOf(setup, job.workspace));
     const facts = await boardFacts(jobs, store, job);
     const preparation = job.state === 'preparing_mr' ? await readPreparation(jobs.eventsPath(job.workspace, job.ticket), job, Date.now()) : undefined;
+    const own = await readOwnSteps(jobs, job);
     return {
-      ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current }), await technicalRetryNote(jobs, job), ownStepSummary(await readOwnSteps(jobs, job))),
+      ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current }), await technicalRetryNote(jobs, job), ownStepSummary(own?.view)),
+      // The Board shows only the result of a workflow that has completed.
+      ...(own !== undefined && job.state === 'completed' ? { own_workflow: own.own_workflow } : {}),
       ...preparationFields(preparation, 'board'), title: await setup.taskTitle(job.workspace, job.ticket, reads), ...facts,
       now: await nowOf(jobs, job, facts, preparation), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(store, job),
       planner: await plannerOf(jobs, setup, job, reads),
@@ -602,10 +605,13 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
   const readyToTest = await readReadyToTest(jobs, job);
   const progress = await progressFor(jobs, job);
   const preparation = job.state === 'preparing_mr' ? preparationOf(job, events, Date.now()) : undefined;
-  const ownSteps = await readOwnSteps(jobs, job, true);
+  const own = await readOwnSteps(jobs, job, true);
   return {
-    job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress, await technicalRetryNote(jobs, job), ownStepSummary(ownSteps)), ...preparationFields(preparation, 'detail'), planner: await plannerOf(jobs, setup, job) },
-    ...(ownSteps === undefined ? {} : { own_steps: ownSteps }),
+    job: {
+      ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress, await technicalRetryNote(jobs, job), ownStepSummary(own?.view)),
+      ...(own === undefined ? {} : { own_workflow: own.own_workflow }), ...preparationFields(preparation, 'detail'), planner: await plannerOf(jobs, setup, job),
+    },
+    ...(own?.view === undefined ? {} : { own_steps: own.view }),
     iterations,
     mr: mrText !== undefined,
     // The title comes from the saved MR text, which can differ from the title on the host.

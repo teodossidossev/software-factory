@@ -1,6 +1,11 @@
-// last-review.js, last review panel for choosing comments to send or dismiss.
+// last-review.js, the panel above the Stream: the last review's comments, to send or dismiss, or the
+// result of a completed workflow without an Implementer.
 'use strict';
 
+// The panel's two names for a screen reader. The first is also in dashboard.html, the second is also
+// the heading of the result.
+const LR_LABEL = 'Last review';
+const RESULT_LABEL = 'Result';
 const LR_PENDING = "the last review's request is out; waiting for its outcome.";
 const LR_NONE_CHOSEN = 'choose a comment first.';
 const LR_REST_DISMISSED = 'Sending dismisses the comments not chosen.';
@@ -153,8 +158,58 @@ function lastReviewBlock(key: string, job: JobRow, view: LastReviewView): HTMLEl
   return block;
 }
 
+// The texts are the workflow's own words, so they stand as they are, without links or headings.
+function workflowResultBlock(job: JobSummary, { result }: OwnWorkflowView): HTMLElement {
+  const took = Date.parse(job.updated_at) - Date.parse(job.created_at);
+  const block = el('div', 'block');
+  const head = el('div', 'bh', RESULT_LABEL);
+  head.append(el('span', 'muted light', Number.isFinite(took) ? `Workflow completed in ${dur(took)}.` : 'Workflow completed.'));
+  block.append(head);
+  if (result !== null) {
+    block.append(el('div', 'summary', result));
+  }
+  if (typeof job.completion_note === 'string' && job.completion_note.trim() !== '') {
+    block.append(el('div', 'summary muted', job.completion_note));
+  }
+  return block;
+}
+
+// False when the shown job has no such result. The panel then belongs to the last review again, with
+// its label and without the tab stop that lets the keyboard scroll a long result.
+function renderWorkflowResult(panel: HTMLElement): boolean {
+  const job = shownDetail()?.job;
+  if (job?.state !== 'completed' || job.own_workflow === undefined) {
+    if (panel.getAttribute('role') !== null) {
+      panel.setAttribute('aria-label', LR_LABEL);
+      panel.removeAttribute('role');
+      panel.removeAttribute('tabindex');
+      panel.classList.remove('result');
+      lrDrawn = '';
+    }
+    return false;
+  }
+  if (lrDrawnKey !== null) {
+    lrChosen.delete(lrDrawnKey);
+    lrDrawnKey = null;
+  }
+  const signature = JSON.stringify([keyOf(job), job.created_at, job.updated_at, job.own_workflow, job.completion_note]);
+  if (signature !== lrDrawn || panel.hidden) {
+    panel.replaceChildren(workflowResultBlock(job, job.own_workflow));
+    panel.setAttribute('aria-label', RESULT_LABEL);
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('tabindex', '0');
+    panel.classList.add('result');
+    panel.hidden = false;
+    lrDrawn = signature;
+  }
+  return true;
+}
+
 function renderLastReview(): void {
   const panel = byId('last-review');
+  if (renderWorkflowResult(panel)) {
+    return;
+  }
   const shown = lastReviewShown();
   if (shown === null) {
     if (lrDrawnKey !== null) {

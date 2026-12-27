@@ -61,7 +61,8 @@ _Avoid_: app, app_id, project, work checkout
 The one Markdown file per Ticket, `.software-factory/<ticket>.md` in the work checkout, excluded
 from Git locally. It holds a short header (base branch, title), the task, and every Fix section
 appended later, and a `## Review brief` for the Reviews. It is the complete instruction for the
-Implementer and the complete brief for the Reviews.
+Implementer and the complete brief for the Reviews. A Task without code, whose workflow has no
+Implementer, holds a goal and an outcome for the steps of that workflow, and no Review brief.
 _Avoid_: instruction, instruction.md, spec
 
 **Ticket draft**:
@@ -78,8 +79,9 @@ Task file, its images, the Task files of the Tickets it builds on (`builds_on`) 
 at the Task's base, in a checkout of its own: never the Context
 owner's conversation, the Jobs or the Ledger. It paraphrases the Task first, then lists findings (a decision left to the Implementer, a
 contradiction with the code, something missing, an overreach, an unclear passage), each with a
-Severity, and the files it expects to change. It is `ready` without a blocker or major finding,
-`not_ready` otherwise; a failed one is never ready. It is kept per version of the Task file, and
+Severity, and the files it expects to change. Of a Task without code it asks for the goal, for the
+outcome and for what a step would have to guess, and expects no files. It is `ready` without a
+blocker or major finding, `not_ready` otherwise; a failed one is never ready. It is kept per version of the Task file, and
 one of an earlier version is stale. It only advises: Start stays the User's call. `sf serve` runs it
 by itself 60 s after the last change of a Task file that needs one (unless
 `SF_TASK_CHECK_AUTO=off`), and the User runs it with Check on the board or `sf check-task`; the

@@ -473,6 +473,13 @@ test('lineEntries (SF-528): a workspace\'s own step is one entry with its summar
   const entry = { t: 'own_step', who: 'claude', step: 'human_review', summary: 'Two things.', comments: 2, to_fix: 1, error: null, findings: stored.findings, k: '7', ts: TS, it: 2 };
   assert.equal(stored.findings.length, 2);
   assert.deepEqual(await one(record, { results: { 2: [ownStepResult(2, 'copy_check', output, true, metrics, scrub, other), stored] } }), entry);
+  // Who did it: the factory runs a command, and a person answers.
+  const plain = { ...entry, comments: 0, to_fix: 0, findings: [] };
+  const bare = { ...record, comments: 0, to_fix: 0 };
+  assert.deepEqual(await one({ ...bare, exit_code: 0 }), { ...plain, who: 'factory', exit_code: 0 });
+  assert.deepEqual(await one({ ...bare, exit_code: null, error: 'Its time was up.' }), { ...plain, who: 'factory', exit_code: null, error: 'Its time was up.' });
+  assert.deepEqual(await one({ ...bare, answer: 'yes' }), { ...plain, who: 'you', answer: 'yes' });
+  assert.deepEqual(await one({ ...bare, answer: 'no', error: 'The answer is No.' }), { ...plain, who: 'you', answer: 'no', error: 'The answer is No.' });
   // The result is gone, a gap, another attempt, step, iteration or kind, or the context has no reader: no comments.
   const alone = { ...entry, findings: [] };
   const elsewhere: Array<[string, Record<string, unknown>, Files]> = [
@@ -827,7 +834,7 @@ test('lineEntries: a workflow step\'s changes of state and its interruptions kee
     assert.deepEqual([entry.t, entry.from, entry.to, entry.it], ['state', from, to, 0]);
   }
   assert.deepEqual(await one({ type: 'interrupted', step: 'workflow_step', iteration: 0 }), {
-    t: 'note', who: 'factory', text: 'Workflow step interrupted. It runs again on Resume.', k: '7', ts: TS, it: 0,
+    t: 'note', who: 'factory', text: 'Workflow step interrupted. Resume goes on with it.', k: '7', ts: TS, it: 0,
   });
   // After Implement the step's own iteration stays.
   assert.equal((await one({ type: 'interrupted', step: 'workflow_step' })).it, 2);

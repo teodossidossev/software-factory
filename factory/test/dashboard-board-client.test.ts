@@ -344,11 +344,13 @@ test('board client: a job at a workflow step before the first change works or is
   const stopped = [
     job('E-1', 'needs_human', { ...early, error: { code: 'own_step_failed', message: 'The step read failed.' } }), job('E-2', 'needs_human', { error: { code: 'review_failed', message: 'No verdict.' } }),
     job('E-3', 'needs_human', { ...early, error: cap }), job('E-4', 'needs_human', { ...early, error: { code: 'decision_requested', message: 'Is that right?' } }), job('E-5', 'needs_human', { error: cap }),
+    job('E-6', 'needs_human', { ...early, error: { code: 'own_command_failed', message: 'The step launch failed.' } }), job('E-7', 'needs_human', { ...early, error: { code: 'own_command_unknown', message: 'The step launch has no result.' } }),
   ];
   const [stops, decide] = [await openBoard(stopped, []), await openBoard(stopped, [], { hash: '#home' })];
   for (const find of [(key: string) => card(stops, key), (key: string) => homeCard(decide, key)]) {
     assert.deepEqual(stopped.map((row) => [part(find(`app/${row.ticket}`), 'say')!.textContent, ...actions(find(`app/${row.ticket}`))]), [
       ['Workflow step failed', 'Open the job'], ['Claude review could not run', 'Restart or archive'], ['Workflow stopped', 'Open the job'], ['Waiting for a decision', 'Open the decision'], ['Stopped', 'Restart or archive'],
+      ['Workflow command failed', 'Open the job'], ['Workflow command has no result', 'Open the job'],
     ]);
   }
   button(card(stops, 'app/E-3'), 'Open the job')!.click();

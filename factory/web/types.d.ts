@@ -375,6 +375,12 @@ interface JobDetail {
     visual?: VisualFactsRow;
     // For a skill result, this is the workflow step ID that produced it.
     step_id?: string;
+    // What a workflow step's launch left. Only a command has exit_code, null when it ended without
+    // one. Only a step that a person answered has answer.
+    own?: {
+      workflow_attempt: string; started_at: string; ended_at: string; summary: string; error: string | null; left_out: number;
+      exit_code?: number | null; answer?: 'yes' | 'no'; routable: boolean;
+    };
     findings: Array<{ severity: 'blocker' | 'major' | 'nit' | 'advice'; path: string | null; line: number | null; text: string; source: string }>;
     // A missing Task check executor means Claude. Its supplemental Codex run is separate.
     metrics: {
@@ -628,7 +634,7 @@ type StreamEntry = { k: string; ts: string | null; it: number; who: StreamWho } 
   | { t: 'changes'; files: number; paths: string[] }
   | { t: 'simplify'; suggestions: Suggestion[]; saves_lines: number }
   | { t: 'last_review'; comments: number; error: string | null }
-  | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
+  | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; exit_code?: number | null; answer?: 'yes' | 'no'; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
   // Missing check means the test command. A null failing count means the count is unknown.
   // A GitHub no_result means the factory runs the tests locally.
   | { t: 'tests'; run: string; command: string; check?: 'e2e'; github?: { url: string } }

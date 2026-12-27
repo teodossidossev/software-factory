@@ -120,6 +120,14 @@ const STOPS = {
     reason: 'Workflow step failed', button: () => 'Retry',
     sentence: (job: JobRow) => firstLine(job.error?.message) || 'The workflow step failed. Retry it, or abort the job.',
   },
+  own_command_failed: {
+    reason: 'Workflow command failed', button: () => 'Retry',
+    sentence: (job: JobRow) => job.error?.message || 'The step\'s command failed. Retry or abort the job.',
+  },
+  own_command_unknown: {
+    reason: 'Workflow command has no result', button: () => 'Retry',
+    sentence: (job: JobRow) => job.error?.message || 'Nobody knows what the step\'s command did. Check that, then retry or abort the job.',
+  },
   serve_restarted: {
     reason: 'Interrupted by a restart', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `sf serve restarted while iteration ${shownIteration(job)} ran. Tell the Implementer to go on.`,

@@ -4,7 +4,7 @@ import { access, constants, readdir } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobStore, oldRun } from '../jobs.js';
 import type { RunnerRequest } from '../runner.js';
-import { EARLY_RETRY_STOPS } from '../stops.js';
+import { EARLY_RETRY_STOPS, OWN_STEP_STOPS } from '../stops.js';
 import { checkpointRedactor, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
 import { ownSequence } from '../workflow-graph.js';
@@ -20,8 +20,8 @@ export async function atEarlyOwnStep(jobs: Pick<JobStore, 'dir'>, job: Job): Pro
   if (job.state !== 'needs_human') {
     return false;
   }
-  // Only such a step stops with this code, so the answer needs no saved workflow.
-  if (job.error?.code === 'own_step_failed') {
+  // Only such a step stops with these codes, so the answer needs no saved workflow.
+  if (OWN_STEP_STOPS.includes(job.error?.code ?? '')) {
     return true;
   }
   if (job.iteration !== 0 || oldRun(job)) {

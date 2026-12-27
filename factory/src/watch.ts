@@ -331,13 +331,17 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (record.type === 'own_step') {
     const ignored = record.ignored === true ? ' (ignored: the job had moved on)' : '';
     const step = `${prefix} own step ${oneLine(String(record.step))}`;
+    if (record.answer === 'yes' || record.answer === 'no') {
+      const said = oneLine(String(record.summary ?? ''));
+      return [`${step}: the answer is ${record.answer === 'yes' ? 'Yes' : 'No'}${said === '' ? '' : `: ${said}`}${ignored}`];
+    }
     if (record.timed_out === true) {
       return [`${step} timed out${ignored}`];
     }
     if (typeof record.error === 'string') {
       return [`${step} failed: ${oneLine(record.error)}${ignored}`];
     }
-    return [`${step}: ${ownStepCounts(record)}${ignored}`];
+    return [`${step}: ${typeof record.exit_code === 'number' ? `exit code ${record.exit_code}` : ownStepCounts(record)}${ignored}`];
   }
   if (record.type === 'visual_capture') {
     const cases = typeof record.cases === 'number' ? record.cases : 0;
@@ -352,7 +356,7 @@ function recordLines(record: Record<string, unknown>): string[] {
   }
   if (record.type === 'interrupted') {
     if (record.step === 'workflow_step') {
-      return [`${prefix} Workflow step interrupted. It runs again on Resume.`];
+      return [`${prefix} Workflow step interrupted. Resume goes on with it.`];
     }
     const cut = typeof record.step === 'string' ? MR_LIMIT_CUTS[record.step] : undefined;
     if (cut !== undefined) {

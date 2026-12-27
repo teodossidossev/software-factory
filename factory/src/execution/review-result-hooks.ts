@@ -12,10 +12,10 @@ import { type GateOverride, type GateRecord, type Job, type JobStore, now, type 
 import { withoutEmptyReasons } from '../review-delta.js';
 import { LAST_REVIEWER, lastReviewComments, type LastReviewOutput } from '../last-review.js';
 import { type LedgerEntry, SIMPLIFIER } from '../ledger.js';
-import { ownStepResult } from '../own-step-result.js';
+import { endField, leftText, type OwnStepOutcome, ownStepResult } from '../own-step-result.js';
 import { type RecordedSkills, REVIEWER, type ReviewOutcome, type ReviewOutput, type StructuredOutcome, type Verdict } from '../review.js';
 import { readReviewerResult, recordLaunchedResult, recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
-import { lastReviewResult, metricsOf, type ResultRole, type ReviewResult, safeText, type Scrub, simplifyResult, verdictResult } from '../review-results.js';
+import { lastReviewResult, metricsOf, parseResult, type ResultRole, type ReviewResult, safeText, type Scrub, simplifyResult, verdictResult } from '../review-results.js';
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
 import type { EventRecord } from '../job-events.js';
 import type { TestsRecord } from '../test-command.js';
@@ -216,20 +216,30 @@ export async function recordLastReview(jobs: JobStore, job: Job, iteration: numb
 export interface OwnStepLaunch { visit: string; session: string; routable: boolean }
 
 // With a launch, the result keeps the session's ID and what recovery needs without the event log.
-export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number, stepId: string, outcome: StructuredOutcome<LastReviewOutput>, fix: boolean, settings: ClaudeSettings, cancelled = false, launch?: OwnStepLaunch): Promise<ResultAttemptRef | undefined> {
+export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number, stepId: string, outcome: OwnStepOutcome, fix: boolean, settings: ClaudeSettings, cancelled = false, launch?: OwnStepLaunch): Promise<ResultAttemptRef | undefined> {
+  const session = outcome.command === undefined && outcome.answer === undefined;
   const make = (scrub: Scrub, attempt: string): ReviewResult => ownStepResult(iteration, stepId, outcome.ok ? outcome.output : undefined, fix, metricsOf({
-    startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null,
-    model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort, role: 'advisory',
+    startedAt: outcome.startedAt, endedAt: outcome.endedAt, role: 'advisory',
+    // A command and a person's answer have no model and are free. A null cost would make the job's unknown.
+    ...(session ? { costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null, model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort } : { costUsd: 0 }),
   }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined);
   if (launch === undefined) {
+    if (!session) {
+      throw new Error('A command or an answer needs its launch: only with one is its end saved.');
+    }
     return recordPublishedResult(jobs, job, 'skill', iteration, outcome.startedAt, make);
   }
   return recordLaunchedResult(jobs, job, iteration, launch.session, (scrub, attempt) => {
     // Redact before the cut, which could leave part of a secret visible.
-    const kept = outcome.ok ? lastReviewComments({ ...outcome.output, summary: safeText(outcome.output.summary, scrub) }) : undefined;
-    return { ...make(scrub, attempt), own: {
-      workflow_attempt: launch.visit, started_at: outcome.startedAt, ended_at: outcome.endedAt, summary: kept?.summary ?? '', error: outcome.ok ? null : safeText(outcome.message, scrub),
-      left_out: kept?.dropped ?? 0, routable: launch.routable,
+    const kept = outcome.ok ? lastReviewComments({ ...outcome.output, summary: leftText(outcome, scrub) }) : undefined;
+    const result: ReviewResult = { ...make(scrub, attempt), own: {
+      workflow_attempt: launch.visit, started_at: outcome.startedAt, ended_at: outcome.endedAt, summary: kept?.summary ?? leftText(outcome, scrub), error: outcome.ok ? null : safeText(outcome.message, scrub),
+      left_out: kept?.dropped ?? 0, routable: launch.routable, ...endField(outcome),
     } };
+    // Nobody could read back an end that contradicts itself, so it is a gap like one that was not saved.
+    if (!session && parseResult(result) === undefined) {
+      throw new Error('The end of this command or this answer contradicts itself.');
+    }
+    return result;
   });
 }

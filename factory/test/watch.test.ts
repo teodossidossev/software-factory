@@ -160,7 +160,7 @@ test('the park on a usage limit and the resume from it (SF-072): their own lines
     ['10:11:12 [1] The usage limit cut the conflict turn of the move onto the base; the rebase was undone.'],
     ['10:11:12 [1] turn interrupted by the pause (no verdict; it runs again on Resume)'],
   ]);
-  assert.deepEqual(formatEvent(interrupted('workflow_step')), ['10:11:12 [1] Workflow step interrupted. It runs again on Resume.']);
+  assert.deepEqual(formatEvent(interrupted('workflow_step')), ['10:11:12 [1] Workflow step interrupted. Resume goes on with it.']);
 });
 
 test('a Task file changed while the job was paused: in use; while an MR preparation was parked (applied: false): not used', () => {
@@ -179,6 +179,13 @@ test('a workspace\'s own step (SF-528): its comments and how many go to a fix, i
     [{}, 'own step human_review: no comments'],
     [{ error: 'The session ended:\nno answer.' }, 'own step human_review failed: The session ended: no answer.'],
     [{ error: 'Stopped after 30 min.', timed_out: true }, 'own step human_review timed out'],
+    [{ exit_code: 0 }, 'own step human_review: exit code 0'],
+    [{ exit_code: 3, error: 'It ended with exit code 3.' }, 'own step human_review failed: It ended with exit code 3.'],
+    [{ exit_code: null, error: 'It reached its time limit of 10 minutes.' }, 'own step human_review failed: It reached its time limit of 10 minutes.'],
+    [{ answer: 'yes', summary: '' }, 'own step human_review: the answer is Yes'],
+    [{ answer: 'no', summary: '', error: 'The answer is No.' }, 'own step human_review: the answer is No'],
+    [{ answer: 'no', summary: 'Too much\nwind.', error: 'The answer is No.' }, 'own step human_review: the answer is No: Too much wind.'],
+    [{ answer: 'yes', summary: 'far\nout '.repeat(40) }, `own step human_review: the answer is Yes: ${'far out '.repeat(40).slice(0, 199)}…`],
   ];
   for (const [extra, line] of lines) {
     assert.deepEqual(own(extra), [`10:11:12 [2] ${line}`]);

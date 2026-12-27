@@ -373,6 +373,17 @@ test('a workflow step\'s result from before the first change says so in the plac
   ]);
 });
 
+test('a workflow step without a session says how its command ended, or the answer, and names no model, no cost and no count of comments', async () => {
+  const own = (attempt: string, status: string, end: object) => ({ ...result('skill', attempt, 0, status, [], { role: 'advisory', seconds: 5, cost_usd: 0 }), step_id: 'launch', own: end });
+  const page = await openJob(detail([
+    own('20261211T101600000Z-00000021', 'pass', { exit_code: 0 }), own('20261211T101700000Z-00000022', 'fail', { exit_code: 3 }), own('20261211T101800000Z-00000023', 'fail', { exit_code: null }),
+    own('20261211T101900000Z-00000024', 'pass', { answer: 'yes' }), own('20261211T102000000Z-00000025', 'fail', { answer: 'no' }),
+  ]));
+  assert.deepEqual(page.$('review-results-body').querySelectorAll('[data-attempt]').map((attempt) => [attempt.querySelector('.verdict')!.textContent, attempt.querySelector('.muted')!.textContent, attempt.querySelector('.expected')?.textContent]), [
+    ['pass', 'exit code 0 · 5 s', undefined], ['failed', 'exit code 3 · 5 s', undefined], ['failed', 'no exit code · 5 s', undefined], ['pass', 'the answer is Yes · 5 s', undefined], ['failed', 'the answer is No · 5 s', undefined],
+  ]);
+});
+
 test('a last-review finding at "./src/b.ts" is shown as stored, and its link opens Changes at "src/b.ts" and its line', async () => {
   const page = await openJob(detail([result('last_review', '20261211T103000000Z-00000005', 2, 'pass', [finding('advice', './src/b.ts', 7, '[change] Rename.', 'last_review')], { role: 'advisory' })]));
   const link = section(page).querySelector('.pathlink')!;

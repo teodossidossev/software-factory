@@ -303,6 +303,13 @@ test('a workflow step before the first change is retried as often as its workflo
       assert.deepEqual([w.commands, w.sent.map((sent) => sent.code), (await w.job()).state], [Array<string>(attempts).fill('retry'), [code], 'needs_human'], `${code}, ${retries}`);
     }
   }
+  // A command may have had an effect before it failed, so only a person runs it again.
+  for (const code of ['own_command_failed', 'own_command_unknown']) {
+    const w = await world(2, 'running_step', { iteration: 0 });
+    await w.stops(1, code, 'The step launch has no result.');
+    await w.looks(6);
+    assert.deepEqual([w.commands, w.sent.map((sent) => sent.code), (await w.job()).state], [[], [code], 'needs_human'], code);
+  }
 });
 
 test('a workflow step before the first change whose records cannot be read is told at once; one without a checkpoint gets its attempt', async () => {

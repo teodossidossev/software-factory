@@ -20,7 +20,7 @@ import { tryLock } from '../src/pid-lock.js';
 import { explainPrompt } from '../src/prompts.js';
 import { saveRegistry } from '../src/registry.js';
 import { lockPath } from '../src/runner.js';
-import { jobActions, NO_FACTS, SETTLE_LABELS, STOP_CODES, STOPS } from '../src/stops.js';
+import { jobActions, NO_FACTS, OWN_STEP_STOPS, SETTLE_LABELS, STOP_CODES, STOPS } from '../src/stops.js';
 import type { StructuredOutcome } from '../src/review.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { READ_ONLY_SCRUB } from '../src/workflow-checkpoint-budget.js';
@@ -525,8 +525,8 @@ test('stopAnswers (SF-131): at iteration_limit Accept whatever the last verdict,
 test('stopAnswers (SF-129): per row, its commands are those of the actions the job page shows, then the settlements, Send a message and Abort; they cannot disagree', () => {
   const ledger = [entry('R1', 'escalated'), entry('R2', 'contested'), entry('R3', 'open')];
   const REVIEWS: Array<ReviewRecord | undefined> = [CLEAN_REVIEW, FIX_REVIEW, undefined];
-  // decision_requested, hook_failed, design_proof_required and own_step_failed take no message: their own tests below.
-  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => !['usage_limit', 'other', 'decision_requested', 'hook_failed', 'design_proof_required', 'own_step_failed'].includes(code)).map((code): [string, string] => [code, `The stop of ${code}.`]),
+  // decision_requested, hook_failed, design_proof_required and the stops of own steps take no message: their own tests below.
+  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => !['usage_limit', 'other', 'decision_requested', 'hook_failed', 'design_proof_required', ...OWN_STEP_STOPS].includes(code)).map((code): [string, string] => [code, `The stop of ${code}.`]),
     ['session_failed', "You've hit your limit · resets 3am"], ['odd_code', 'Odd.'],
     ...STOP_CODES.flatMap((code) => STOPS[code].aliases.map((alias): [string, string] => [alias, 'Aliased.']))];
   for (const [code, message] of cases) {
@@ -546,10 +546,12 @@ test('stopAnswers (SF-129): per row, its commands are those of the actions the j
 });
 
 test('a workflow step that failed before the first change: the answers are exactly Retry and Abort, the actions the job page shows; no Send', () => {
-  const job = stopped('own_step_failed', { iteration: 0 });
-  const facts = { ledger: [], review: undefined, earlyStep: true };
-  assert.deepEqual(jobActions(job, { ...NO_FACTS, ...facts }, new Date()).actions.map((action) => actionCommand(job, action.action)), ['sf retry app T-1', 'sf abort app T-1']);
-  assert.deepEqual(stopAnswers(job, facts), [{ label: 'Retry', command: 'sf retry app T-1' }, { label: 'Abort', command: 'sf abort app T-1' }]);
+  for (const code of ['own_step_failed', 'own_command_failed', 'own_command_unknown']) {
+    const job = stopped(code, { iteration: 0 });
+    const facts = { ledger: [], review: undefined, earlyStep: true };
+    assert.deepEqual(jobActions(job, { ...NO_FACTS, ...facts }, new Date()).actions.map((action) => actionCommand(job, action.action)), ['sf retry app T-1', 'sf abort app T-1'], code);
+    assert.deepEqual(stopAnswers(job, facts), [{ label: 'Retry', command: 'sf retry app T-1' }, { label: 'Abort', command: 'sf abort app T-1' }], code);
+  }
 });
 
 // Saves a run's frozen workflow with an own step right after implement, and its checkpoint at stepId.
@@ -593,6 +595,8 @@ test('the explanation, the dashboard\'s list and its detail read the saved job: 
   const today = ['sf say app T-1 "Go on."', 'sf say app T-1 "<message>"', 'sf abort app T-1'];
   const cases: Array<[string, Job, string | undefined, boolean, string[], string[]]> = [
     ['failed', stopped('own_step_failed', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
+    ['command-failed', stopped('own_command_failed', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
+    ['command-unknown', stopped('own_command_unknown', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
     ['own-step', stopped(SIGN_IN, { iteration: 0 }), 'read_feedback', true, early, ['retry', 'abort']],
     ['implement', stopped(SIGN_IN, { iteration: 0 }), 'implement', false, today, ['goon', 'abort']],
     ['unreadable', stopped(SIGN_IN, { iteration: 0 }), 'read_feedback', false, today, ['goon', 'abort']],

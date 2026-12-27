@@ -1631,6 +1631,9 @@ function settle(id: string, decision: string): void {
   void run('settle', keyOf(job), { id, decision, note: cardText() });
 }
 
+// The sentence of some stops is the job's message itself, so the stop's block shows no message under it.
+const saysMessage = (job: JobRow, message: string): boolean => jobStop(job).sentence(job).trim() === message.trim();
+
 // With a stop explanation, keep actionable content visible and put full details behind the toggle.
 function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'controls' | 'text' = 'all'): HTMLElement[] {
   const code = job.stop_code ?? 'other';
@@ -1639,7 +1642,7 @@ function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'contr
     return [];
   }
   const message = typeof job.error?.message === 'string' ? job.error.message : '';
-  const whole = (): HTMLElement[] => (message === '' ? [] : [el('pre', 'raw', message)]);
+  const whole = (): HTMLElement[] => (message === '' || saysMessage(job, message) ? [] : [el('pre', 'raw', message)]);
   const last = detail === null ? null : iterationOf(detail, job.iteration);
   const findings = (items: readonly FindingLike[]): HTMLElement[] => {
     const list = el('ul', 'findings');
@@ -1732,7 +1735,7 @@ function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
     const more = el('div', 'stop-details');
     const text = stopInline(job, detail, 'text');
     const message = String(job.error?.message ?? '');
-    more.append(el('div', '', stop.sentence(job)), ...text, ...(message === '' || text.some((node) => node.textContent === message) ? [] : [el('pre', 'raw', message)]));
+    more.append(el('div', '', stop.sentence(job)), ...text, ...(message === '' || saysMessage(job, message) || text.some((node) => node.textContent === message) ? [] : [el('pre', 'raw', message)]));
     block.append(more);
   }
   return block;

@@ -323,7 +323,7 @@ test('stream client: the entries from before the first Implementer prompt are th
   // The server gives the entries of a step's session iteration 1.
   const said: Entry = { k: 'b', ts: at(2), it: 1, who: 'claude', t: 'text', text: 'Reading the file.' };
   const read: Entry = { k: 'c', ts: at(3), it: 0, who: 'claude', t: 'own_step', step: 'read', summary: 'One question.', comments: 1, to_fix: 0, error: null, findings: [{ severity: 'advice', path: 'src/a.ts', line: 3, text: '[question] Why?', source: 'read' }] };
-  const cut: Entry = { k: 'd', ts: at(4), it: 0, who: 'factory', t: 'note', text: 'Workflow step interrupted. It runs again on Resume.' };
+  const cut: Entry = { k: 'd', ts: at(4), it: 0, who: 'factory', t: 'note', text: 'Workflow step interrupted. Resume goes on with it.' };
   const bodyOf = (page: Page, k: string): string => byClass(entryOf(page, k), 'body')[0]!.textContent;
   const whoOf = (page: Page, k: string): string => (entryOf(page, k).children[1] as FakeElement).textContent;
   const count = (page: Page): string => page.$('rounds-bar').querySelector('.rcount')!.textContent;
@@ -341,7 +341,7 @@ test('stream client: the entries from before the first Implementer prompt are th
     const block = byClass(entryOf(page, 'c'), 'block')[0]!;
     assert.deepEqual([whoOf(page, 'c'), entryOf(page, 'c').classList.contains('who-claude'), block.children[0]!.textContent], ['Workflow step', true, 'Read · before the first change 1 comment']);
     assert.deepEqual([byClass(block, 'path')[0]!.textContent, block.querySelectorAll('.pathlink').length], ['src/a.ts:3', 0]);
-    assert.deepEqual([whoOf(page, 'd'), bodyOf(page, 'd')], ['Factory', 'Workflow step interrupted. It runs again on Resume.']);
+    assert.deepEqual([whoOf(page, 'd'), bodyOf(page, 'd')], ['Factory', 'Workflow step interrupted. Resume goes on with it.']);
   };
   assert.deepEqual(keysIn(page, 'Workflow steps'), ['a', 'c', 'd']);
   result();
@@ -364,6 +364,29 @@ test('stream client: the entries from before the first Implementer prompt are th
   assert.match(stoppedPage.$('stopblock').textContent, /The workflow stopped: Workflow edge repeat reached limit 1\. Restart it from the beginning, or abort\./);
   assert.equal(count(stoppedPage), '1 stop');
 
+  // A command shows its exit code and the lines it left, also when it failed.
+  const command = (k: string, extra: Record<string, unknown>): Entry => ({ ...read, k, who: 'factory', step: 'launch', summary: 'pad A\nis clear', comments: 0, findings: [], ...extra } as unknown as Entry);
+  const failure = 'It ended with exit code 3.';
+  const commands = await withEntries(row, detail(row), [
+    started, command('g', { exit_code: 0 }), command('h', { exit_code: 3, error: failure }), command('i', { exit_code: 3, error: failure, summary: '' }),
+    command('j', { exit_code: null, error: 'Its time was up.' }), command('l', { exit_code: 0, summary: '' }), command('m', { exit_code: null, error: 'Its time was up.', summary: '' }),
+  ]);
+  const blockOf = (page: Page, k: string): Array<string | undefined> => {
+    const [block] = byClass(entryOf(page, k), 'block');
+    return [whoOf(page, k), block?.children[0]!.textContent ?? byClass(entryOf(page, k), 'line')[0]!.textContent, entryOf(page, k).querySelector('pre')?.textContent];
+  };
+  assert.deepEqual(['g', 'h', 'i', 'j', 'l', 'm'].map((k) => blockOf(commands, k)), [
+    ['Factory', 'Launch · before the first change exit code 0', 'pad A\nis clear'], ['Factory', `Launch · before the first change failed: ${failure}`, 'pad A\nis clear'], ['Factory', `Launch failed: ${failure}`, undefined],
+    ['Factory', 'Launch · before the first change failed: Its time was up.', 'pad A\nis clear'], ['Factory', 'Launch · before the first change exit code 0', undefined], ['Factory', 'Launch failed: Its time was up.', undefined],
+  ]);
+  // An answer is the user's, with the words written beside it.
+  const answer = (k: string, extra: Record<string, unknown>): Entry => ({ ...read, k, who: 'you', step: 'go', comments: 0, findings: [], ...extra } as unknown as Entry);
+  const refusal = { answer: 'no', error: 'The answer is No.' };
+  const answers = await withEntries(row, detail(row), [started, answer('g', { answer: 'yes', summary: 'Clear skies.' }), answer('h', { ...refusal, summary: 'Too windy.' }), answer('i', { answer: 'yes', summary: '' }), answer('j', { ...refusal, summary: '' })]);
+  assert.deepEqual(['g', 'h', 'i', 'j'].map((k) => [...blockOf(answers, k).slice(0, 2), byClass(entryOf(answers, k), 'summary')[0]?.textContent]), [
+    ['You', 'Go · before the first change the answer is Yes', 'Clear skies.'], ['You', 'Go · before the first change the answer is No', 'Too windy.'], ['You', 'Go: the answer is Yes', undefined], ['You', 'Go: the answer is No', undefined],
+  ]);
+
   // Rounds after the group: they begin at 1, and the line above counts the group's stop with theirs.
   const reset = step('r', 5, 'waiting_limit', 'running_step', { text: 'Resumed after the usage limit reset' });
   const later: Entry = { k: 'p', ts: at(7), it: 1, who: 'factory', t: 'prompt', kind: 'implement', text: 'Go.', first: 'Go.', task_changed: false };
@@ -379,6 +402,30 @@ test('stream client: the entries from before the first Implementer prompt are th
   // The group tells who speaks, not the iteration of the entry.
   showEverything(both);
   assert.deepEqual(['b', 'c', 'v'].map((k) => whoOf(both, k)), ['Workflow step', 'Workflow step', 'Claude review']);
+});
+
+test('stream client: a stop whose sentence is the job\'s message holds it once, also in the Details of an explanation; a stop with a sentence of its own keeps the message under it', async () => {
+  const early = { iteration: 0, early_step: true };
+  const message = 'The step launch has no edge for its end.';
+  // The code, where the job stands, its message, and whether the message stands below the sentence.
+  const signIn = 'Sign in to the agent on this machine, then retry the step.';
+  const cases: Array<[string, Record<string, unknown>, string, boolean]> = [
+    ['own_step_failed', early, message, false], ['own_command_failed', early, message, false], ['own_command_unknown', early, message, false],
+    ['workflow_auth_refresh_required', early, signIn, false], ['workflow_auth_refresh_required', early, message, true], ['workflow_sandbox_unavailable', {}, message, true],
+  ];
+  for (const [code, where, said, below] of cases) {
+    const row = job('needs_human', { ...where, error: { code, message: said } });
+    const entries: Entry[] = [
+      { k: 'a', ts: at(1), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+      { k: 's', ts: at(6), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code, msg: said, stop_code: code, stop_kind: 'error' },
+    ];
+    const stop = (await withEntries(row, detail(row), entries)).$('stopblock');
+    assert.deepEqual([stop.textContent.split(said).length - 1, byClass(stop, 'raw').length], [1, below ? 1 : 0], `${code}: ${stop.textContent}`);
+    const explained = await withEntries(row, detail(row, { explanation: explanationOf(row) }), entries);
+    buttonIn(explained.$('stopblock'), 'Details').click();
+    const [details] = byClass(explained.$('stopblock'), 'stop-details');
+    assert.deepEqual([details!.textContent.split(said).length - 1, byClass(details!, 'raw').length], [1, below ? 1 : 0], `${code}, explained: ${details!.textContent}`);
+  }
 });
 
 test('stream client (SF-528): a workspace\'s own step is a block in the round it read, in the short view of an earlier round too: the step in words, its counts, its summary and each comment as Review results draws a finding; a failure is one line', async () => {

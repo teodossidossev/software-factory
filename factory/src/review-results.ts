@@ -88,18 +88,25 @@ export interface ResultOmission {
   reason: OmissionReason;
 }
 
-// What the session of a workspace's own step leaves for the visit of the step that launched it.
+// What a workspace's own step leaves for the visit that launched it: a session's answer, a command's
+// end or a person's Yes or No.
 export interface OwnResultDetails {
   // The visit's attempt ID in the workflow checkpoint.
   workflow_attempt: string;
   started_at: string;
   ended_at: string;
-  // Both texts are redacted. A null error means the session answered.
+  // Both texts are redacted. A null error means the session answered, the command
+  // ended with code 0 or the person said Yes.
   summary: string;
   error: string | null;
   // Comments past the limit that the result does not hold.
   left_out: number;
-  // False when the session was cancelled, superseded or held, so its answer is not to be followed.
+  // Only on a command. Null when it ended without an exit code.
+  exit_code?: number | null;
+  // Only where a person answered.
+  answer?: 'yes' | 'no';
+  // False when the session was cancelled, superseded or held, so its answer is not to be followed,
+  // and when a command ended without an exit code.
   routable: boolean;
 }
 
@@ -108,7 +115,7 @@ export interface ReviewResult {
   step: ResultStep;
   // Skill results require the workflow step ID. Other results omit it.
   step_id?: string;
-  // Only on a skill result whose session ID was chosen before its launch.
+  // Only on a skill result whose ID was chosen before the launch.
   own?: OwnResultDetails;
   // IDs sort by UTC start time to the millisecond. The suffix distinguishes attempts.
   attempt: string;
@@ -494,16 +501,23 @@ function readOmission(value: unknown): ResultOmission | undefined {
     : undefined;
 }
 
+// A shell and the sandbox report a signal, 1 to 64, as 128 and its number.
+export const bySignal = (code: number | null): boolean => code !== null && code > 128 && code <= 192;
+
+// A command's exit code and a person's answer agree with the error beside them, and nothing follows
+// an end without a code. A code that reports a signal proves nothing, so its writer saves none.
 function readOwnDetails(value: unknown): OwnResultDetails | undefined {
   if (!isObject(value)) {
     return undefined;
   }
-  const { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable } = value;
+  const { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, exit_code: exitCode, answer } = value;
   if (typeof visit !== 'string' || !ATTEMPT_ID.test(visit) || !isIsoUtc(startedAt) || !isIsoUtc(endedAt) || !utcInOrder(startedAt, endedAt)
-    || typeof summary !== 'string' || !nullableString(error) || !count(leftOut) || typeof routable !== 'boolean') {
+    || typeof summary !== 'string' || !nullableString(error) || !count(leftOut) || typeof routable !== 'boolean' || !(exitCode === undefined || exitCode === null || count(exitCode)) || !(answer === undefined || answer === 'yes' || answer === 'no')
+    || (exitCode !== undefined && (answer !== undefined || (exitCode === 0) !== (error === null) || (exitCode === null) === routable || bySignal(exitCode)))
+    || (answer !== undefined && (answer === 'yes') !== (error === null))) {
     return undefined;
   }
-  return { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable };
+  return { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, ...(exitCode === undefined ? {} : { exit_code: exitCode }), ...(answer === undefined ? {} : { answer }) };
 }
 
 // Default absent reason fields and reused_from to null, and omissions to an empty list.
@@ -577,6 +591,13 @@ export function parseResult(value: unknown, delivery?: readonly DeliveryStep[]):
   const beyond = readBeyond(value, value.step as ResultStep, value.attempt);
   const visual = value.step === VISUAL_STEP && beyond !== undefined ? readVisual(value.visual, { ...beyond, attempt: value.attempt, status: value.status as ResultStatus, findings: value.findings }) : undefined;
   if (findings.some((finding) => finding === undefined) || metrics === undefined || beyond === undefined || (value.step === VISUAL_STEP && visual === undefined)) {
+    return undefined;
+  }
+  // A command or an answer passes exactly when it has no error. Only a command that was cut off has
+  // a reason, and it left no code.
+  const { own, reason } = beyond;
+  if ((own?.exit_code !== undefined || own?.answer !== undefined)
+    && (value.status !== (own.error === null ? 'pass' : 'fail') || !(reason === null || (reason === 'cancelled' && own.exit_code === null)))) {
     return undefined;
   }
   return result(value.step as ResultStep, iteration as number | null, value.status as ResultStatus, findings as ResultFinding[], metrics, value.attempt, { ...beyond, visual });

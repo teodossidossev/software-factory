@@ -2,7 +2,7 @@
 import { FactoryError } from '../errors.js';
 import { internalError } from '../http.js';
 import type { Job } from '../jobs.js';
-import { codesWith, GUARDED_RETRY_STOPS, storedCodesWithAction } from '../stops.js';
+import { codesWith, GUARDED_RETRY_STOPS, OWN_STEP_STOPS, storedCodesWithAction } from '../stops.js';
 
 export const GATE_OVERRIDE_CODES: readonly string[] = codesWith('gate');
 
@@ -14,8 +14,8 @@ const RETRY_ORDER: readonly string[] = [
   'fetch_failed', 'mr_serve_restarted', 'mr_interrupted', 'mr_commit_failed', 'mr_rebase_failed', 'mr_failed', 'guard_hit', 'guard_terms_invalid', 'guard_failed', 'tests_unavailable', 'builds_on_not_ready',
 ];
 const retryRank = (code: string): number => (RETRY_ORDER.includes(code) ? RETRY_ORDER.indexOf(code) : RETRY_ORDER.length);
-// Include stored aliases. Guarded workflow stops and a failed workflow step have their own Retry.
-export const MR_RETRY_CODES: readonly string[] = storedCodesWithAction('retry').filter((code) => code !== 'own_step_failed' && !GUARDED_RETRY_STOPS.includes(code)).sort((a, b) => retryRank(a) - retryRank(b));
+// Include stored aliases. Workflow steps and guarded stops have their own Retry paths.
+export const MR_RETRY_CODES: readonly string[] = storedCodesWithAction('retry').filter((code) => !OWN_STEP_STOPS.includes(code) && !GUARDED_RETRY_STOPS.includes(code)).sort((a, b) => retryRank(a) - retryRank(b));
 
 export const RETRY_NEEDS_REVIEW = 'The MR preparation published a change that no reviewer saw; tell the Implementer to go on (the iteration is reviewed again).';
 

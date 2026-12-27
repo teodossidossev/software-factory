@@ -38,6 +38,7 @@ import type { WorkflowViewPayload } from '../src/dashboard-workflow.js';
 import type { OpenedOverlay } from '../src/workflow-overlay.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
 import { type IterationMeta, JobStore } from '../src/jobs.js';
+import { parseResult, type ReviewResult } from '../src/review-results.js';
 import { type DashboardShot, MAX_DASHBOARD_ATTEMPT_BYTES, saveDashboardScreenshots } from '../src/result-evidence.js';
 import { MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
 import { readCommandAttempt } from '../src/review-result-store.js';
@@ -67,6 +68,8 @@ const LANDING_MR = ['#software-factory/SF-6/mr', '#archive/software-factory/SF-6
 // completed workflow's Stream, Changes and Merge request view.
 const RUNNING_STEP = '#fixture/SF-17';
 const COMPLETED = '#fixture/SF-18';
+// The two stops of a workflow step's command.
+const COMMANDS = ['#fixture/SF-19', '#fixture/SF-20'];
 const OWN_WORKFLOW = [RUNNING_STEP, COMPLETED, `${COMPLETED}/changes`, `${COMPLETED}/mr`];
 // The Merge request screens of the four managed previews, in PAGES order.
 const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixture/${ticket}/mr`);
@@ -108,7 +111,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // a failed hook's (SF-16) and the board; the Merge request screen's files every Merge request
     // screen: the ready job's, the landing job's and the archived run's.
     // The composer's also the running step's, which has no message box.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16']], ['review-results.ts', [J, `${J}/mr`]],
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
@@ -1013,6 +1016,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
     '/api/jobs/fixture/SF-17', '/api/jobs/fixture/SF-17/stream', '/api/jobs/fixture/SF-18', '/api/jobs/fixture/SF-18/stream', '/api/jobs/fixture/SF-18/changes',
+    '/api/jobs/fixture/SF-19', '/api/jobs/fixture/SF-19/stream', '/api/jobs/fixture/SF-20', '/api/jobs/fixture/SF-20/stream',
   ];
   for (const path of reads) {
     assert.equal(fixtureReply(path, new URLSearchParams())?.kind, 'json', path);
@@ -1034,7 +1038,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     ['SF-17', 'running_step', true, 0, ['pause', 'abort']], ['SF-18', 'completed', undefined, 0, ['archive']],
   ]);
   assert.deepEqual(own.map((row) => typeof row.completion_note), ['undefined', 'string']);
-  for (const [row, steps] of [[own[0]!, ['read_feedback']], [own[1]!, ['read_greetings', 'compare_greetings']]] as const) {
+  for (const [row, steps] of [[own[0]!, ['read_feedback']], [own[1]!, ['read_greetings', 'count_letters', 'go_on', 'compare_greetings']]] as const) {
     const key = `fixture/${row.ticket}`;
     assert.deepEqual(streamEvents(key).at(-1), { event: 'job', data: jsonOf(`/api/jobs/${key}`) });
     const { entries } = jsonOf(`/api/jobs/${key}/stream`, 'from=0') as StreamPage;
@@ -1042,6 +1046,27 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     const first = entries[0]!;
     assert.deepEqual([first.t === 'state' && first.to, entries.every(({ it }) => it === 0)], ['running_step', true]);
   }
+  // The two jobs at a command's stop, with Retry and Abort.
+  const stops = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => COMMANDS.includes(`#fixture/${row.ticket}`));
+  assert.deepEqual(stops.map((row) => [row.ticket, row.state, row.early_step, row.error?.code, row.stop_code, row.actions.map(({ action }) => action)]), [
+    ['SF-19', 'needs_human', true, 'own_command_failed', 'own_command_failed', ['retry', 'abort']], ['SF-20', 'needs_human', true, 'own_command_unknown', 'own_command_unknown', ['retry', 'abort']],
+  ]);
+  // Each of their steps has its result beside the entry, which the parser of a saved result reads
+  // whole: its step, status, end and cost, the words of the entry, and the time it took.
+  const ends = ['SF-17', 'SF-18', 'SF-19', 'SF-20'].map((ticket) => {
+    const saved = (jsonOf(`/api/jobs/fixture/${ticket}`) as { review_results: unknown[] }).review_results;
+    const results = saved.map((value) => parseResult(JSON.parse(JSON.stringify(value))) as ReviewResult);
+    assert.deepEqual(results, saved, ticket);
+    const { entries } = jsonOf(`/api/jobs/fixture/${ticket}/stream`, 'from=0') as StreamPage;
+    assert.deepEqual(results.map(({ step_id: id, own: end }) => [id, end!.summary, end!.error, end!.exit_code, end!.answer, end!.ended_at]), entries.flatMap((entry) => (entry.t === 'own_step' ? [[entry.step, entry.summary, entry.error, entry.exit_code, entry.answer, entry.ts]] : [])), ticket);
+    assert.deepEqual(results.map(({ metrics }) => metrics.seconds), results.map(({ own: end }) => (Date.parse(end!.ended_at) - Date.parse(end!.started_at)) / 1000), ticket);
+    return results.map(({ step_id: id, status, own: end, metrics }) => [id, status, end!.exit_code, end!.answer, metrics.cost_usd, metrics.seconds]);
+  });
+  assert.deepEqual(ends, [
+    [['read_feedback', 'pass', undefined, undefined, 0.4, 960]],
+    [['read_greetings', 'pass', undefined, undefined, 0.4, 360], ['count_letters', 'pass', 0, undefined, 0, 60], ['go_on', 'pass', undefined, 'yes', 0, 180], ['compare_greetings', 'pass', undefined, undefined, 0.4, 420]],
+    [['count_letters', 'fail', 2, undefined, 0, 60]], [['publish_page', 'fail', null, undefined, 0, 600]],
+  ]);
   assert.deepEqual(jsonOf('/api/jobs/fixture/SF-18/changes'), { base: { ref: 'main', commit: null }, iterations: [] });
   // The planned ticket's check: the step that read the plan beside it, with what its session took.
   assert.deepEqual((jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage).check?.step_lines, [

@@ -160,9 +160,9 @@ export const POST_ROUTES = {
 
   // Queue positions start at 1. The queue checks the allowed limit.
   'queue-add': queue({
-    shape: '{"workspace": string, "ticket": string, "at"?: integer >= 1}',
-    body: z.strictObject({ workspace: z.string(), ticket: z.string(), at: z.number().int().min(1).optional() }), command: 'queue-add',
-    call: (_actions, q, _key, body) => q.add(body.workspace, body.ticket, body.at),
+    shape: '{"workspace": string, "ticket": string, "at"?: integer >= 1, "first"?: true}',
+    body: z.strictObject({ workspace: z.string(), ticket: z.string(), at: z.number().int().min(1).optional(), first: z.literal(true).optional() }), command: 'queue-add',
+    call: (_actions, q, _key, body) => q.add(body.workspace, body.ticket, body.at, body.first),
   }),
   'queue-remove': queue({
     shape: '{"workspace": string, "ticket": string}', body: z.strictObject({ workspace: z.string(), ticket: z.string() }), command: 'queue-remove',

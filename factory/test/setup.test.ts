@@ -6,21 +6,28 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { loadConfig } from '../src/config.js';
 import { conversationUrl, ticketConversation } from '../src/conversation.js';
 import { ticketsPayload } from '../src/dashboard-payloads.js';
 import { targetMarks } from '../src/digest-jobs.js';
 import { FactoryError } from '../src/errors.js';
 import type { ExclusiveScope } from '../src/execution.js';
 import { type Job, JobStore } from '../src/jobs.js';
-import { loadRegistry, saveRegistry, workspaceColor } from '../src/registry.js';
-import { defaultBranch, draftContent, DRAFT_MARKER, DRAFT_NOTE, isDraft, MAX_REQUEST_BYTES, MERGE_CHECK_TTL_MS, Setup } from '../src/setup.js';
+import { readPlanningSource } from '../src/planning-source.js';
+import { loadRegistry, resolveWorkspace, saveRegistry, workspaceColor } from '../src/registry.js';
+import { defaultBranch, DRAFT_MARKER, DRAFT_NOTE, draftContent, isDraft, MAX_REQUEST_BYTES, MERGE_CHECK_TTL_MS, requestFile, Setup } from '../src/setup.js';
 import { ticketLandedAt, ticketMerged } from '../src/setup-dependencies.js';
 import { taskDisplay } from '../src/setup-display.js';
-import { MAX_TASK_BYTES, parseFrontMatter, taskSha256, withTaskWriteLock } from '../src/task-file.js';
+import { MAX_TASK_BYTES, parseFrontMatter, taskSha256, withTaskWriteLock, writeTask } from '../src/task-file.js';
+import { skillMembers } from '../src/skills.js';
+import { ticketWorkflows } from '../src/ticket-workflows.js';
+import { CAP_MISSING, loadWorkflow } from '../src/workflow.js';
+import { prepareWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { taskWorkflow } from '../src/task-workflow.js';
 import { TicketHistory } from '../src/ticket-history.js';
-import { git, newEnv, newRepo, putTask, temp } from './support/harness.js';
+import { git, newEnv, newRepo, processEnv, putTask, temp } from './support/harness.js';
 
 // These tests have no finished job to retire: a call would be a bug.
 const NO_RETIREMENT: ExclusiveScope = {
@@ -65,6 +72,157 @@ test('setup: draftContent is the skeleton without the user\'s words; isDraft kno
   assert.equal(isDraft(content), true);
   assert.equal(isDraft(content.replace(`${DRAFT_MARKER}\n\n${DRAFT_NOTE}\n`, '## Acceptance\n- done\n')), false);
   assert.equal(isDraft(`---\nticket: T-1\n---\n  ${DRAFT_MARKER}  \n`), true);
+});
+
+test('new ticket workflows isolate faults, preserve the draft selection, and refuse a stale selection before writing', async () => {
+  const env = await newEnv('setup-workflow-choice');
+  const repo = await newRepo(env, 'setup-workflow-repo', false);
+  const setup = setupOf(env.config, new JobStore(env.state));
+  const folder = join(env.config, 'workflows', 'app');
+  const overlay = join(folder, '..', 'app.yaml');
+  const own = (id: string, steps: string, description = ''): string => `schema_version: 1\nid: ${id}\n${description}flow:\n  id: read\n  kind: sequential\n  children:\n    - ${steps}\n`;
+  const notes = '{id: like_it, action: run, shell: "./ask.sh"}\n    - {id: extra, action: run, shell: "./skip.sh", optional: true, enabled: false}';
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, 'notes.yaml'), own('notes', notes));
+  await writeFile(join(folder, 'bad.yaml'), 'broken: [');
+  await writeFile(join(folder, 'classic.yaml'), own('classic', notes));
+  await writeFile(join(folder, 'missing.yaml'), own('missing', '{id: read_it, action: skill, skills: [no-such-ticket-skill]}', 'description: Reads the guide.\n'));
+  const catalog = await ticketWorkflows('app', env.config);
+  assert.deepEqual(catalog.map(({ id, code, default: primary, problem }) => [id, code, primary, Boolean(problem)]), [
+    ['classic', true, true, false], ['bad', false, false, true], ['missing', false, false, true], ['notes', false, false, false], ['classic.yaml', false, false, true],
+  ]);
+  assert.equal(catalog.find(({ id }) => id === 'notes')?.description, 'Like it');
+  assert.deepEqual(catalog.find(({ id }) => id === 'missing'), { id: 'missing', description: 'Reads the guide.', code: false, default: false, problem: 'This workflow names a skill that is not installed.' });
+  await writeFile(overlay, 'schema_version: 1\nextends: bad\n');
+  // Every row says the same then, also the file with an invalid name, which stays the last one.
+  const brokenDefault = await ticketWorkflows('app', env.config);
+  assert.deepEqual(brokenDefault, ['classic', 'bad', 'missing', 'notes', 'classic.yaml'].map((id) => ({
+    id, description: '', code: false, default: false, problem: 'This workflow could not be loaded. Run sf workflow validate for details.',
+  })));
+  // A missing skill in the settings stops every job of the workspace, also one of another workflow.
+  await writeFile(overlay, 'schema_version: 1\nextends: classic\nsteps:\n  fix: {skills: [no-such-ticket-skill]}\n');
+  await assert.rejects(loadWorkflow('app', env.config, { label: 'Task file', workflow: 'notes', overrides: [] }, undefined, undefined, () => skillMembers()), /is not installed/);
+  const unusable = await ticketWorkflows('app', env.config);
+  assert.deepEqual(unusable, brokenDefault);
+  await refused(setup.createTicket({ workspace: 'app', ticket: 'T-1', title: 'Choose', request: '', workflow: 'classic' }), 'ticket_workflow_changed');
+  await rm(overlay);
+  const draft = { workspace: 'app', ticket: 'T-1', title: 'Choose', request: 'Read this' };
+  const path = (key: string) => join(repo, '.software-factory', `${key}.md`);
+  await setup.createTicket({ ...draft, workflow: 'classic' });
+  assert.equal(await readFile(path('T-1'), 'utf8'), draftContent('T-1', 'Choose', 'main'));
+
+  await writeFile(overlay, 'schema_version: 1\nextends: notes\n');
+  const changed = await ticketWorkflows('app', env.config);
+  assert.deepEqual(changed.slice(0, 2).map(({ id, default: primary }) => [id, primary]), [['notes', true], ['classic', false]]);
+  await setup.createTicket({ ...draft, ticket: 'T-2', workflow: 'classic' });
+  const skeleton = await readFile(path('T-2'), 'utf8');
+  assert.equal(parseFrontMatter(skeleton)?.get('workflow'), 'classic');
+  // A planner that writes over the draft keeps the choice. A person's own save writes what it says.
+  const written = draftContent('T-2', 'Choose', 'main').split(DRAFT_MARKER)[0]! + '## Goal\n\nRead.\n';
+  await writeTask(await resolveWorkspace('app', env.config), 'T-2', written, new JobStore(env.state));
+  const planned = await readFile(path('T-2'), 'utf8');
+  assert.equal(parseFrontMatter(planned)?.get('workflow'), 'classic');
+  await setup.saveTask('app', 'T-2', written, taskSha256(planned));
+  assert.equal(await readFile(path('T-2'), 'utf8'), written);
+  await setup.createTicket({ ...draft, ticket: 'T-13', workflow: 'classic' });
+  await setup.saveTask('app', 'T-13', written.replaceAll('T-2', 'T-13'), taskSha256(await readFile(path('T-13'), 'utf8')));
+  assert.equal(await readFile(path('T-13'), 'utf8'), written.replaceAll('T-2', 'T-13'));
+
+  await setup.createTicket({ ...draft, ticket: 'T-3' });
+  const legacy = await readFile(path('T-3'), 'utf8');
+  assert.equal(legacy, draftContent('T-3', 'Choose', 'main'));
+  assert.equal((await loadWorkflow('app', env.config, taskWorkflow(legacy))).workflow.id, 'notes');
+
+  const direct = { ...draft, ticket: 'T-4', workflow: 'notes', request: 'Read the guide.\n\n- each step\n- each link', outcome: 'A list of what **no longer** works.' };
+  const created = await setup.createTicket(direct);
+  const complete = await readFile(path('T-4'), 'utf8');
+  assert.deepEqual(created.plan, { text: complete, sha256: taskSha256(complete) });
+  assert.equal(isDraft(complete), false);
+  assert.equal(taskWorkflow(complete).workflow, 'notes');
+  assert.ok(complete.endsWith(`## Goal\n\n${direct.request}\n\n## Outcome\n\n${direct.outcome}\n`));
+  await refused(setup.createTicket(direct), 'ticket_exists');
+  // A text that begins with a code block keeps the indent of its first line.
+  await setup.createTicket({ ...direct, ticket: 'T-14', request: '\n    npm ci\n    npm test\n\nRun these.  \n' });
+  assert.ok((await readFile(path('T-14'), 'utf8')).includes('## Goal\n\n    npm ci\n    npm test\n\nRun these.\n\n## Outcome\n'));
+  // A text that is too long is refused for its length, also a blank one and one that marks a draft.
+  for (const long of ['x'.repeat(MAX_REQUEST_BYTES + 1), ' '.repeat(MAX_REQUEST_BYTES + 1), `## Status: draft\n${'x'.repeat(MAX_REQUEST_BYTES)}`]) {
+    for (const extra of [{ request: long }, { outcome: long }, { request: ' ', outcome: long }]) {
+      await refused(setup.createTicket({ ...direct, ticket: 'T-15', ...extra }), 'invalid_content');
+    }
+  }
+  // An empty text gets the sentence of the form. The form with a planner keeps its own for the title.
+  const lineOf = 'The title must be one line of 1 to 200 characters.';
+  for (const [input, code, message] of [
+    [{ ...direct, title: ' \n' }, 'invalid_content', 'Enter a title.'], [{ ...direct, title: 'Two\nlines' }, 'invalid_content', lineOf],
+    [{ ...draft, title: ' ', workflow: 'classic' }, 'invalid_content', lineOf], [{ ...draft, title: ' ' }, 'invalid_content', lineOf],
+    [{ ...direct, request: ' ' }, 'ticket_goal_invalid', 'Say what you want.'], [{ ...direct, outcome: '\n' }, 'ticket_outcome_invalid', 'Say how you will see that it is done.'],
+  ] as const) {
+    await assert.rejects(setup.createTicket({ ...input, ticket: 'T-16' }), { code, message });
+  }
+
+  // With screenshots on their way the same Task is a draft by one line, which their save removes.
+  const waiting = await setup.createTicket({ ...direct, ticket: 'T-11', draft: true });
+  const text = await readFile(path('T-11'), 'utf8');
+  assert.deepEqual([isDraft(text), waiting.plan], [true, { text, sha256: taskSha256(text) }]);
+  assert.equal(text.replace('## Status: draft\n\n', ''), complete.replaceAll('T-4', 'T-11'));
+  // A picture of this Task has no upload yet, whatever a deleted Task left in its folder.
+  const orphan = join(dirname(path('T-12')), 'T-12', '1.png');
+  await mkdir(dirname(orphan), { recursive: true });
+  await writeFile(orphan, 'left');
+  for (const field of ['request', 'outcome']) {
+    await refused(setup.createTicket({ ...direct, ticket: 'T-12', [field]: 'See ![it](T-12/1.png).' }), 'attachment_missing');
+  }
+  assert.equal(await readFile(orphan, 'utf8'), 'left');
+  // A creation that succeeds takes nothing over from that ticket, so its own first picture has a free name.
+  const left = [undefined, 'owner', 'chat'].map((ext) => requestFile(env.state, 'app', 'T-12', ext));
+  await mkdir(dirname(left[0]!), { recursive: true });
+  await Promise.all(left.map((file) => writeFile(file, 'left')));
+  await setup.createTicket({ ...direct, ticket: 'T-12', draft: true });
+  for (const file of [orphan, ...left]) await assert.rejects(readFile(file), { code: 'ENOENT' }, file);
+  await writeFile(overlay, 'schema_version: 1\nextends: classic\n');
+  assert.equal((await loadWorkflow('app', env.config, taskWorkflow(complete))).workflow.id, 'notes');
+  await writeFile(join(folder, 'notes.yaml'), own('notes', notes, 'description: New words.\n'));
+  await setup.createTicket({ ...direct, ticket: 'T-5' });
+
+  await refused(setup.createTicket({ ...draft, ticket: 'T-6', workflow: 'notes' }), 'ticket_workflow_changed');
+  await refused(setup.createTicket({ ...direct, ticket: 'T-7', workflow: 'classic' }), 'ticket_workflow_changed');
+  await refused(setup.createTicket({ ...direct, ticket: 'T-9', request: 'Read it.\n## Status: draft' }), 'ticket_goal_invalid');
+  await refused(setup.createTicket({ ...direct, ticket: 'T-10', outcome: DRAFT_MARKER }), 'ticket_outcome_invalid');
+  await rm(join(folder, 'notes.yaml'));
+  await refused(setup.createTicket({ ...direct, ticket: 'T-8' }), 'ticket_workflow_changed');
+  for (const ticket of ['T-6', 'T-7', 'T-8', 'T-9', 'T-10', 'T-15', 'T-16']) await assert.rejects(readFile(path(ticket)), { code: 'ENOENT' });
+});
+
+test('new ticket workflows: a plan revision switched on without rounds stops no choice, because it stops no job; the source of a plan is still checked with the rounds', async () => {
+  const env = await newEnv('setup-workflow-rounds');
+  const repo = await newRepo(env, 'setup-workflow-rounds-repo', false, 'npm test');
+  const setup = setupOf(env.config, new JobStore(env.state));
+  const folder = join(env.config, 'workflows', 'app');
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, 'notes.yaml'), 'schema_version: 1\nid: notes\nflow:\n  id: read\n  kind: sequential\n  children:\n    - {id: like_it, action: run, shell: "./ask.sh"}\n');
+  await writeFile(`${folder}.yaml`, 'schema_version: 1\nextends: classic\nplanning: {plan_revision: {enabled: true}}\n');
+
+  assert.deepEqual((await ticketWorkflows('app', env.config)).map(({ id, code, default: usual, problem }) => [id, code, usual, problem]), [
+    ['classic', true, true, null], ['notes', false, false, null],
+  ]);
+  const draft = { workspace: 'app', title: 'Choose', request: 'Read the guide.' };
+  await setup.createTicket({ ...draft, ticket: 'T-1', workflow: 'classic' });
+  await setup.createTicket({ ...draft, ticket: 'T-2', workflow: 'notes', outcome: 'A list.' });
+  // The claim of a job takes both Tasks as they were written.
+  const workspace = await resolveWorkspace('app', env.config);
+  const config = loadConfig(processEnv(env));
+  for (const [ticket, id] of [['T-1', 'classic'], ['T-2', 'notes']] as const) {
+    const task = await readFile(join(repo, '.software-factory', `${ticket}.md`), 'utf8');
+    const bytes = await prepareWorkflowSnapshot(workspace, config, task, undefined, env.config, { members: () => skillMembers() });
+    assert.equal((JSON.parse(bytes.toString('utf8')) as { payload: { template_id: string } }).payload.template_id, id);
+  }
+
+  // A plan from Jira needs settings that pass the check with the rounds, also with a chosen workflow.
+  const { planning_source: source, planning_problem: problem } = await readPlanningSource('app', env.config);
+  assert.equal(source, 'planner');
+  assert.ok(problem?.includes(CAP_MISSING), String(problem));
+  assert.equal(await refused(setup.createTicket({ ...draft, ticket: 'T-3', workflow: 'classic', planning_source: 'jira' }), 'invalid_content'), problem);
+  await assert.rejects(readFile(join(repo, '.software-factory', 'T-3.md')), { code: 'ENOENT' });
 });
 
 test('setup: workspaces, add with the CLI rules, remove and its live-job guard', async () => {

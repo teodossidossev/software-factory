@@ -459,14 +459,14 @@
 
   <!-- New ticket (planning-source.js): the title and Cancel, the form on the left, What happens
        next on the right (the workspace's workflow). A workspace that reads Jira issues shows the Jira
-       issue (its key becomes the ticket's; Key shows while it is empty); one whose plans are Jira
-       issues asks only for the issue (Create and check). -->
+       issue (its key becomes the ticket's; Key shows while it is empty); a Jira plan asks for the
+       issue. A workflow without code takes the goal and outcome here. -->
   <section id="new-ticket" class="nt" hidden aria-labelledby="nt-title">
     <div class="nt-wrap">
       <div class="nt-head">
         <div>
           <h2 id="nt-title" tabindex="-1">New ticket</h2>
-          <p class="nt-lede">Say what you want. A planner talks it through with you and writes the plan.</p>
+          <p id="nt-lede" class="nt-lede">Say what you want. A planner talks it through with you and writes the plan.</p>
         </div>
         <button id="nt-cancel" type="button" class="btn">Cancel</button>
       </div>
@@ -494,6 +494,15 @@
               <p id="ticket-key-error" class="nt-err" hidden></p>
             </div>
           </div>
+          <fieldset id="ticket-workflow" class="nt-planner nt-workflows" tabindex="-1" aria-describedby="ticket-workflow-error ticket-workflow-status">
+            <legend>Workflow</legend>
+            <div id="ticket-workflows"></div>
+            <div>
+              <span id="ticket-workflow-status" class="hint" role="status" hidden></span>
+              <button id="ticket-workflow-retry" type="button" class="linkbtn" hidden>Try again</button>
+            </div>
+            <p id="ticket-workflow-error" class="nt-err" hidden></p>
+          </fieldset>
           <p id="ticket-source" class="hint" hidden></p>
           <div class="field" id="ticket-title-field">
             <label for="ticket-title">Title</label>
@@ -501,17 +510,24 @@
             <p id="ticket-title-error" class="nt-err" hidden></p>
           </div>
           <div class="field" id="ticket-request-field">
-            <label for="ticket-request">What you want <span class="nt-opt">in your words</span></label>
+            <label for="ticket-request">What you want <span id="ticket-request-opt" class="nt-opt">in your words</span></label>
+            <p id="ticket-goal-hint" class="hint" hidden>What this ticket is about. The steps of the workflow read it.</p>
             <textarea id="ticket-request" rows="6" placeholder="What is wrong today, what you want instead, anything the planner should know…" aria-describedby="ticket-request-error"></textarea>
             <p id="ticket-request-error" class="nt-err" hidden></p>
-            <p class="hint">The planner starts the conversation from these words. The plan is written from that conversation, not copied from here.</p>
+            <p id="ticket-request-hint" class="hint">The planner starts the conversation from these words. The plan is written from that conversation, not copied from here.</p>
+          </div>
+          <div class="field" id="ticket-done-field" hidden>
+            <label for="ticket-done">How you will see that it is done</label>
+            <p id="ticket-done-hint" class="hint">The result you expect at the end.</p>
+            <textarea id="ticket-done" rows="3" aria-describedby="ticket-done-hint ticket-done-error"></textarea>
+            <p id="ticket-done-error" class="nt-err" hidden></p>
           </div>
           <!-- Images: pasted anywhere in the form (Ctrl+V), dropped or chosen; uploaded once the ticket is created. -->
           <div class="field">
             <span class="nt-label">Screenshots <span class="nt-opt">optional</span></span>
             <div id="ticket-drop" class="drop nt-drop">
               <span class="nt-drop-text"><b>Paste with Ctrl+V anywhere in this form, or drop images here.</b>
-                <span>PNG, JPEG, WebP or GIF, up to 5 MB each, 10 at most. The planner reads them.</span></span>
+                <span>PNG, JPEG, WebP or GIF, up to 5 MB each, 10 at most.<span id="ticket-image-hint"> The planner reads them.</span></span></span>
               <button id="ticket-choose" type="button" class="btn">Choose files</button>
               <input id="ticket-files" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" hidden>
             </div>
@@ -535,7 +551,7 @@
           <h3 id="nt-next-title">What happens next</h3>
           <p id="nt-next-for" class="hint"></p>
           <ol id="nt-rail" class="nt-rail"></ol>
-          <p class="nt-links">The workspace's settings decide the check and the approval: <button id="nt-open-workspaces" type="button" class="linkbtn">Workspaces</button>. The whole path: <button id="nt-open-workflow" type="button" class="linkbtn">Workflows</button>.</p>
+          <p class="nt-links">The workspace's settings decide the check and the approval: <button id="nt-open-workspaces" type="button" class="linkbtn">Workspaces</button>.<span id="nt-code-path"> The whole path: <button id="nt-open-workflow" type="button" class="linkbtn">Workflows</button>.</span></p>
         </aside>
       </div>
     </div>

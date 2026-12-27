@@ -81,7 +81,7 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   'mr-reset': { body: {}, call: ['resetMr', 'app', 'T-1'], refresh: 'job' },
   // SF-397: Confirm screenshots, by the SHA-256 of the current visual result; it lets the automatic landing merge.
   'screenshots-confirm': { body: { sha256: 'c'.repeat(64) }, call: ['confirmScreenshots', 'app', 'T-1', 'c'.repeat(64), 'dashboard'], refresh: 'job', command: 'screenshots-confirm', confirm: true },
-  'queue-add': { body: { workspace: 'app', ticket: 'T-5', at: 2 }, call: ['add', 'app', 'T-5', 2], refresh: 'setup', command: 'queue-add' },
+  'queue-add': { body: { workspace: 'app', ticket: 'T-5', at: 2, first: true }, call: ['add', 'app', 'T-5', 2, true], refresh: 'setup', command: 'queue-add' },
   'queue-remove': { body: { workspace: 'app', ticket: 'T-5' }, call: ['remove', 'app', 'T-5'], refresh: 'setup', command: 'queue-remove' },
   'queue-move': { body: { workspace: 'app', ticket: 'T-5', to: 1 }, call: ['move', 'app', 'T-5', 1], refresh: 'setup', command: 'queue-move' },
   'queue-limit': { body: { max_running: 4 }, call: ['limit', 4], refresh: 'setup', command: 'queue-limit' },
@@ -698,7 +698,7 @@ function fakeQueue(view: QueueView): DashboardQueue & { calls: unknown[][]; answ
       }
       return fake.answer ?? { done: name };
     },
-    add: (workspace: string, ticket: string, at?: number) => fake.change('add', workspace, ticket, at),
+    add: (workspace: string, ticket: string, at?: number, first?: true) => fake.change('add', workspace, ticket, at, ...(first === undefined ? [] : [first])),
     remove: (workspace: string, ticket: string) => fake.change('remove', workspace, ticket),
     move: (workspace: string, ticket: string, to: number) => fake.change('move', workspace, ticket, to),
     limit: (max: number) => fake.change('limit', max),
@@ -753,7 +753,7 @@ test('dashboard queue (SF-071, SF-072, SF-086): the eight POST routes with stric
     assert.equal((await act(base, 'api/queue/add', { workspace: 'app', ticket: 'T-5' }, { headers: { origin: 'http://evil.example' } })).status, 403);
     // Strict bodies.
     const bad: Array<[string, unknown]> = [
-      ['add', {}], ['add', { workspace: 'app', ticket: 'T-5', at: 0 }], ['add', { workspace: 'app', ticket: 'T-5', at: 1.5 }], ['add', { workspace: 'app', ticket: 'T-5', extra: 1 }],
+      ['add', {}], ['add', { workspace: 'app', ticket: 'T-5', at: 0 }], ['add', { workspace: 'app', ticket: 'T-5', at: 1.5 }], ['add', { workspace: 'app', ticket: 'T-5', first: false }], ['add', { workspace: 'app', ticket: 'T-5', extra: 1 }],
       ['remove', { workspace: 'app' }], ['move', { workspace: 'app', ticket: 'T-5' }], ['move', { workspace: 'app', ticket: 'T-5', to: '2' }],
       ['limit', {}], ['limit', { max_running: '3' }], ['hold', { reason: null }], ['hold', { reason: 1 }], ['release', { now: true }],
       ['force', { workspace: 'app' }], ['force', { workspace: 'app', ticket: 'T-5', force: true }],

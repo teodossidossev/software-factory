@@ -161,7 +161,7 @@ async function setupRequest(what: string, path: string, body: unknown, statusId:
 // Fetch the prefill URL after uploads so its first message can name the attached images.
 // Use the Jira estimate only for the matching workspace and issue.
 async function submitTicket(plan = false): Promise<void> {
-  if (ntBusy()) {
+  if (ntBusy() || !ntCanCreate()) {
     return;
   }
   if (ntJiraPlan()) {
@@ -173,10 +173,14 @@ async function submitTicket(plan = false): Promise<void> {
     return;
   }
   const submission = newTicketSubmission();
+  if (input.outcome !== undefined) {
+    await submitCompleteTicket(submission, { ...input, outcome: input.outcome });
+    return;
+  }
   const tab = plan ? openPlanningTab() : undefined;
   const owner = byIdAs('owner-claude', 'input').checked ? 'claude_code' : 'chatgpt';
   const estimate = fillEstimateFor(input.workspace, input.ticket);
-  const body = { workspace: input.workspace, ticket: input.ticket, title: input.title, request: input.request, owner, planning_source: 'planner', ...(estimate !== undefined ? { jira_points: estimate } : {}) };
+  const body = { workspace: input.workspace, ticket: input.ticket, title: input.title, request: input.request, owner, planning_source: 'planner', ...(estimate !== undefined ? { jira_points: estimate } : {}), ...ntWorkflowBody() };
   const done = await createWithImages(submission, body, input.source);
   if (done === undefined) {
     tab?.close();
@@ -192,11 +196,69 @@ async function submitTicket(plan = false): Promise<void> {
   finishCreate(submission, done, created, note, planned);
 }
 
+// The mark of a draft in a Task without an Implementer whose screenshots are on their way.
+// Match OLD_DRAFT_MARKER and completeTaskContent in src/task-file.ts.
+const NT_DRAFT_LINE = '## Status: draft';
+const NT_DRAFT_NOTE = ` Add what is missing on its page, then delete the line “${NT_DRAFT_LINE}” there.`;
+
+async function submitCompleteTicket(submission: number, input: { workspace: string; ticket: string; title: string; request: string; outcome: string; source: string }): Promise<void> {
+  const { workspace, ticket, title, request, outcome, source } = input;
+  const done = await createWithImages(submission, { workspace, ticket, title, request, outcome, ...ntWorkflowBody() }, source);
+  if (done === undefined) return;
+
+  const path = `api/tickets/${jobPath(done.key)}`;
+  nt.started = done.key;
+  state.setupPending.add('ticket-start');
+  renderSetup();
+  // A newer draft, another page and a question about leaving that stands stay where they are.
+  const alone = (): boolean => submission === state.ticketSubmits && ui.screen === 'new-ticket' && !ntHolds();
+  let action = 'save screenshot links';
+  let draft = done.attached.length + done.failed.length > 0;
+  try {
+    if (done.attached.length > 0) {
+      const plan = fieldOf(done.result, 'plan');
+      const text = fieldOf(plan, 'text');
+      const sha256 = fieldOf(plan, 'sha256');
+      if (typeof text !== 'string' || typeof sha256 !== 'string') throw new ActionError('plan_unreadable', 'The saved plan could not be read.');
+      const links = done.attached.map((file) => `![Screenshot ${file}](${ticket}/${file})`).join('\n');
+      // The save that names all of them makes the Task complete.
+      const heading = done.failed.length === 0 ? `\n${NT_DRAFT_LINE}\n\n## Goal\n\n` : '\n## Goal\n\n';
+      await post(`${path}/task`, { content: text.replace(heading, `\n## Goal\n\n${links}\n\n`), sha256 });
+    }
+    if (done.failed.length > 0) {
+      action = 'attach screenshots';
+      throw new ActionError('attachments_refused', done.failed.join(', '));
+    }
+    draft = false;
+    action = 'add it to the queue';
+    // The factory can queue and even run a complete Task by itself before this request, and it runs once.
+    await post('api/queue/add', { workspace, ticket, first: true }).catch((error: unknown) => {
+      if (!(error instanceof ActionError) || !['already_queued', 'job_exists'].includes(error.code)) throw error;
+    });
+  } catch (error) {
+    // Without an answer the request may have done its work, so nothing is said about a draft.
+    toast({ level: 'error', text: !(error instanceof ActionError) ? `Saved ${ticket}. The request failed (${errorMessage(error)}); it may have taken effect. Its page shows the current state.`
+      : draft ? `Saved ${ticket} as a draft. Could not ${action}. ${error.message}${NT_DRAFT_NOTE}`
+        : `Saved ${ticket}. Could not ${action}. ${error.message}` });
+    if (alone()) {
+      finishTicketForm(submission, done.key);
+    }
+    return;
+  } finally {
+    state.setupPending.delete('ticket-start');
+    renderSetup();
+  }
+  if (alone()) {
+    showMain('board');
+  }
+}
+
 interface CreatedDraft {
   result: unknown;
   key: string;
   count: number;
   failed: string[];
+  attached: string[];
 }
 
 // Wait for pending image reads. An image refused while waiting cancels this attempt.
@@ -212,17 +274,18 @@ async function createWithImages(submission: number, body: Readonly<Record<string
     return undefined;
   }
   const sending = snapshotNewImages();
+  const draft = body.outcome !== undefined && sending.length > 0;
   setSetupStatus('ticket-status', { level: 'pending', text: 'Creating the ticket…' });
   renderSetup();
   let result: unknown;
   try {
-    result = await post('api/tickets', body);
+    result = await post('api/tickets', draft ? { ...body, draft } : body);
   } catch (error) {
     state.setupPending.delete('ticket');
     releaseNewImages();
     // Report a refusal only on the draft that sent the request.
     if (submission === state.ticketSubmits) {
-      ntRefusal(error, source);
+      ntRefusal(error, body.workspace, source);
     }
     renderSetup();
     return undefined;
@@ -231,7 +294,7 @@ async function createWithImages(submission: number, body: Readonly<Record<string
   if (submission !== state.ticketSubmits) {
     // The server completed the create. Report it and skip uploads for the discarded draft.
     releaseNewImages();
-    createdBeforeDiscard(result, body.workspace, null);
+    createdBeforeDiscard(result, body.workspace, null, draft ? NT_DRAFT_NOTE : '');
     renderSetup();
     return undefined;
   }
@@ -240,7 +303,7 @@ async function createWithImages(submission: number, body: Readonly<Record<string
   const key = `${fieldOf(result, 'workspace') ?? body.workspace}/${fieldOf(result, 'ticket') ?? body.ticket}`;
   state.highlight = key;
   state.highlightShown = false;
-  let uploaded: { count: number; failed: string[] } = { count: 0, failed: [] };
+  let uploaded: Pick<CreatedDraft, 'count' | 'failed' | 'attached'> = { count: 0, failed: [], attached: [] };
   if (sending.length > 0) {
     state.setupPending.add('ticket-images');
     setSetupStatus('ticket-status', { level: 'pending', text: `Ticket created; attaching ${counted(sending.length, 'image')}…` });
@@ -250,13 +313,66 @@ async function createWithImages(submission: number, body: Readonly<Record<string
   }
   releaseNewImages();
   if (submission !== state.ticketSubmits) {
-    createdBeforeDiscard(result, body.workspace, uploaded);
+    createdBeforeDiscard(result, body.workspace, uploaded, draft ? NT_DRAFT_NOTE : '');
     renderSetup();
     return undefined;
   }
   setSetupStatus('ticket-status', null);
   renderSetup();
   return { result, key, ...uploaded };
+}
+
+// Match ISSUE_KEY_PATTERN in src/issue-import.ts.
+const NT_ISSUE_KEY = /^[A-Z][A-Z0-9_]{0,19}-[0-9]{1,10}$/;
+
+// Send empty title and request fields because the server reads the Jira issue afresh.
+async function submitJiraPlan(): Promise<void> {
+  if (ntBusy() || !ntCanCreate() || !ntJiraPlan()) {
+    return;
+  }
+  const workspace = byIdAs('ticket-workspace', 'select').value;
+  const issue = ntValue('ticket-issue');
+  const problem = workspace === '' || issue === '' ? 'Add the Jira issue: it is the plan, such as ABC-123.'
+    : !NT_ISSUE_KEY.test(issue) ? 'A Jira issue is its project\'s capital letters, a "-" and its number, such as ABC-123.' : null;
+  if (problem !== null) {
+    ntFieldError('ticket-issue', problem);
+    setSetupStatus('ticket-status', { level: 'error', text: problem });
+    byId('ticket-issue').focus();
+    return;
+  }
+  ntFieldError('ticket-issue', null);
+  const submission = newTicketSubmission();
+  const done = await createWithImages(submission, { workspace, ticket: issue, title: '', request: '', planning_source: 'jira', ...ntWorkflowBody() }, 'ticket-issue');
+  if (done === undefined) {
+    return;
+  }
+  let check: string;
+  try {
+    await post(`api/tickets/${jobPath(done.key)}/check`, {});
+    check = ' Its check has started.';
+  } catch (error) {
+    check = error instanceof ActionError && error.code === 'check_running' ? ' Its check is already running.' : ` Its check did not start (${refusalText(error)}): start it on its page.`;
+  }
+  finishCreate(submission, done, `Saved ${fieldOf(done.result, 'path')} in ${fieldOf(done.result, 'workspace') ?? workspace} (base ${fieldOf(done.result, 'base')}) from the Jira issue.${check}`, '', true);
+}
+
+// Null means the discard was seen before image uploads started.
+function createdBeforeDiscard(result: unknown, workspace: string, images: { count: number; failed: string[] } | null, note: string): void {
+  const failed = images?.failed ?? [];
+  const sent = images === null || images.count === 0 ? 'No image was attached' : `${counted(images.count - failed.length, 'image')} attached${failed.length > 0 ? ` (not attached: ${failed.join('; ')})` : ''}`;
+  toast({ level: failed.length > 0 ? 'error' : 'ok', text: `Ticket created before the discard: ${fieldOf(result, 'path')} in ${fieldOf(result, 'workspace') ?? workspace}. ${sent} and nothing was started: open it from the board.${note}` });
+}
+
+// An image upload failure keeps the form open so the user can see what failed.
+// Report it in a toast if a newer submission owns the form.
+function finishCreate(submission: number, done: CreatedDraft, created: string, note: string, planned: boolean): void {
+  if (done.failed.length > 0) {
+    setSetupStatus(submission === state.ticketSubmits ? 'ticket-status' : 'toast', { level: 'error', text: `${created} Not attached: ${done.failed.join('; ')}. Add ${done.failed.length === 1 ? 'it' : 'them'} on the ticket's page: paste or drop on its Screenshots card.${note}` });
+    renderBoard();
+    return;
+  }
+  toast({ level: 'ok', text: `${created}${done.count > 0 ? ` ${counted(done.count, 'image')} attached.` : ''}${note}` });
+  finishTicketForm(submission, planned ? done.key : null);
 }
 
 // Return true when the server confirms the action.

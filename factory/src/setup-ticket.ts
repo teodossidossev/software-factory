@@ -4,7 +4,7 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
-import { canHaveAttachments } from './attachments.js';
+import { attachmentReferences, canHaveAttachments } from './attachments.js';
 import type { TicketOwner } from './conversation.js';
 import { FactoryError } from './errors.js';
 import type { ExclusiveScope } from './execution.js';
@@ -15,7 +15,8 @@ import { createSource, type IssueImporter, planSettings, requireLoadingWorkflow 
 import { resolveWorkspace, type Workspace } from './registry.js';
 import { checkNames, defaultBranch, MAX_REQUEST_BYTES, MAX_TITLE_CHARS, type TicketInput } from './setup.js';
 import { refuseTakenKey } from './setup-ticket-keys.js';
-import { draftContent, jiraDraftRaw, readTask, type RecordWrite, TASK_DIR, taskSha256, writeTask, writeTaskWithText } from './task-file.js';
+import { resolveTicketWorkflow } from './ticket-workflows.js';
+import { completeTaskContent, draftContent, isDraft, jiraDraftRaw, readTask, type RecordWrite, TASK_DIR, taskSha256, writeTask, writeTaskWithText, withTaskWorkflow } from './task-file.js';
 import type { PlanningSource } from './workflow-schema.js';
 
 export interface TicketDeps {
@@ -25,7 +26,7 @@ export interface TicketDeps {
   withTicket: (<T>(workspace: string, ticket: string, work: () => Promise<T>) => Promise<T>) | undefined;
   record(name: string, ticket: string, kind: 'created' | 'edited'): RecordWrite | undefined;
   writeOwner(name: string, ticket: string, owner: TicketOwner): Promise<void>;
-  requestPath(name: string, ticket: string): string;
+  requestPath(name: string, ticket: string, ext?: string): string;
   importer: IssueImporter | undefined;
 }
 
@@ -37,6 +38,7 @@ export interface CreatedTicket {
   base: string;
   planning_source: PlanningSource;
   auto_planner?: true;
+  plan?: { text: string; sha256: string };
 }
 
 export interface RefreshedPlan {
@@ -63,8 +65,24 @@ async function sameCheckout(deps: TicketDeps, name: string, ticket: string, befo
 
 export async function createTicket(deps: TicketDeps, input: TicketInput): Promise<CreatedTicket> {
   checkNames(input.workspace);
-  const source = await createSource(input.workspace, deps.configDir, input.planning_source);
-  return source === 'jira' ? createJiraTicket(deps, input) : createPlannerTicket(deps, input);
+  if (input.outcome !== undefined) return createLocalTicket(deps, input);
+  const source = () => createSource(input.workspace, deps.configDir, input.planning_source);
+  // Check an explicit choice before a Jira read, which runs outside the write lock.
+  const planning = input.workflow === undefined ? await source() : await deps.exclusive(async () => {
+    await checkedWorkflow(deps, input);
+    return source();
+  });
+  return planning === 'jira' ? createJiraTicket(deps, input) : createLocalTicket(deps, input);
+}
+
+async function checkedWorkflow(deps: TicketDeps, input: TicketInput) {
+  if (input.workflow !== undefined) {
+    return resolveTicketWorkflow(input.workspace, deps.configDir, input.workflow, input.outcome !== undefined);
+  }
+  if (input.outcome !== undefined) {
+    throw new FactoryError('invalid_content', 'Choose a workflow for a complete Task.');
+  }
+  return { code: true as const, header: undefined };
 }
 
 // Read the issue with the workspace's import settings before locking. Recheck the
@@ -81,12 +99,13 @@ async function createJiraTicket(deps: TicketDeps, input: TicketInput): Promise<C
   const settings = await planSettings(name, deps.configDir);
   const issue = await importer.plan(name, ticket, { settings });
   return deps.exclusive(async () => {
+    const { header } = await checkedWorkflow(deps, input);
     await createSource(name, deps.configDir, 'jira');
     const workspace = await sameCheckout(deps, name, ticket, before);
     await planSettings(name, deps.configDir, { settings });
     const base = await defaultBranch(workspace.workCheckout);
     const path = `${TASK_DIR}/${ticket}.md`;
-    await writeTask(workspace, ticket, renderJiraPlan(ticket, settings.site, base, issue), deps.jobs, {
+    await writeTask(workspace, ticket, withTaskWorkflow(renderJiraPlan(ticket, settings.site, base, issue), header), deps.jobs, {
       createOnly: true, refreshJira: true, refuseIf: () => refuseTakenKey(workspace, ticket, deps.jobs), record: deps.record(name, ticket, 'created'),
     });
     // After the Task write succeeds, remove any images left by a manually deleted Task.
@@ -99,35 +118,73 @@ async function createJiraTicket(deps: TicketDeps, input: TicketInput): Promise<C
   });
 }
 
-// Recheck the planning source under the lock in case it changed after Create began.
-async function createPlannerTicket(deps: TicketDeps, input: TicketInput): Promise<CreatedTicket> {
+// Write a planner's skeleton, or the complete Task of a workflow without an Implementer.
+// Recheck a skeleton's planning source under the lock in case it changed after Create began.
+async function createLocalTicket(deps: TicketDeps, input: TicketInput): Promise<CreatedTicket> {
   return deps.exclusive(async () => {
     const { workspace: name, ticket } = input;
     checkNames(name, ticket);
-    await createSource(name, deps.configDir, 'planner');
+    const { code, header } = await checkedWorkflow(deps, input);
+    if (code) await createSource(name, deps.configDir, 'planner');
     const title = input.title.trim();
+    if (!code && title === '') {
+      throw new FactoryError('invalid_content', 'Enter a title.');
+    }
     if (title === '' || /[\r\n\0]/.test(title) || title.length > MAX_TITLE_CHARS) {
       throw new FactoryError('invalid_content', `The title must be one line of 1 to ${MAX_TITLE_CHARS} characters.`);
     }
     const request = input.request;
-    if (request.includes('\0') || /\p{Surrogate}/u.test(request) || Buffer.byteLength(request, 'utf8') > MAX_REQUEST_BYTES) {
-      throw new FactoryError('invalid_content', `The request must be at most ${MAX_REQUEST_BYTES} UTF-8 bytes and contain no NUL or unpaired surrogate.`);
+    const outcome = input.outcome ?? '';
+    // Both lengths come before the words: a text that is too long is refused for that, also a blank one.
+    checkContent(request, code ? 'request' : 'text');
+    if (!code) {
+      checkContent(outcome, 'text');
+      checkWords(request, 'ticket_goal_invalid', 'Say what you want.');
+      checkWords(outcome, 'ticket_outcome_invalid', 'Say how you will see that it is done.');
     }
     const workspace = await resolveWorkspace(name, deps.configDir);
-    const jiraRaw = jiraDraftRaw(input.jira_points, ticket);
     const path = `${TASK_DIR}/${ticket}.md`;
     const base = await defaultBranch(workspace.workCheckout);
-    await writeTask(workspace, ticket, draftContent(ticket, title, base, jiraRaw), deps.jobs, {
+    const text = code ? draftContent(ticket, title, base, jiraDraftRaw(input.jira_points, ticket), header)
+      : completeTaskContent(ticket, title, base, request, outcome, header, input.draft);
+    // Nothing is uploaded yet, whatever a deleted Task of this key left in the folder.
+    const named = code ? [] : attachmentReferences(ticket, text).map(({ name: file }) => file);
+    if (named.length > 0) {
+      throw new FactoryError('attachment_missing', `The Task refers to images ${ticket} does not have yet: ${named.join(', ')}. Add them under Screenshots instead.`);
+    }
+    const written = await writeTask(workspace, ticket, text, deps.jobs, {
       createOnly: true, refuseIf: () => refuseTakenKey(workspace, ticket, deps.jobs), record: deps.record(name, ticket, 'created'),
     });
     // After the Task write succeeds, remove any images left by a manually deleted Task.
     if (canHaveAttachments(ticket)) {
       await rm(join(workspace.workCheckout, TASK_DIR, ticket), { recursive: true, force: true });
     }
+    if (!code) {
+      // No planner reads this Task: remove the request, owner and chat of a deleted one too.
+      await Promise.all([undefined, 'owner', 'chat'].map((ext) => rm(deps.requestPath(name, ticket, ext), { force: true })));
+      return { workspace: name, ticket, path, base, planning_source: 'planner', plan: { text, sha256: written.sha256 } };
+    }
     await deps.writeOwner(name, ticket, input.owner ?? 'chatgpt');
     await writeFileAtomic(deps.requestPath(name, ticket), Buffer.from(request.trim() === '' ? '' : request.replace(/\r\n/g, '\n'), 'utf8'));
     return { workspace: name, ticket, path, base, planning_source: 'planner', ...(workspace.autoPlanner === true ? { auto_planner: true as const } : {}) };
   });
+}
+
+function checkContent(text: string, name: 'request' | 'text'): void {
+  if (text.includes('\0') || /\p{Surrogate}/u.test(text) || Buffer.byteLength(text, 'utf8') > MAX_REQUEST_BYTES) {
+    throw new FactoryError('invalid_content', `The ${name} must be at most ${MAX_REQUEST_BYTES} UTF-8 bytes and contain no NUL or unpaired surrogate.`);
+  }
+}
+
+// The words of a complete Task. code names the field that a refusal belongs to, and required is the
+// sentence for a blank text. Words that open a planning conversation may be blank and are not checked here.
+function checkWords(text: string, code: string, required: string): void {
+  if (text.trim() === '') {
+    throw new FactoryError(code, required);
+  }
+  if (isDraft(text)) {
+    throw new FactoryError(code, 'Change the line that starts with "## Status:". It marks a plan that is still being written.');
+  }
 }
 
 // Use the saved Jira site even if the workspace's planning source changes.

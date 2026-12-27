@@ -1575,8 +1575,18 @@ type WorkflowViewSelection =
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
+interface TicketWorkflowChoice {
+  id: string;
+  description: string;
+  code: boolean;
+  default: boolean;
+  problem: string | null;
+}
+
 interface WorkflowViewPayload {
   workspaces: string[];
+  // The workflows that New ticket offers for this workspace.
+  ticket_workflows?: TicketWorkflowChoice[] | null;
   selection: WorkflowViewSelection | null;
   // True when this listener serves the overlay editor's API, regardless of the selection.
   can_edit_overlay: boolean;

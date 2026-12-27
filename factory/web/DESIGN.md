@@ -157,6 +157,8 @@ Label example:
 ## Board and job view
 
 - The board stays a kanban.
+- A check of older inputs is stale. The Board and the ticket use this one word for it from their next
+  read on, and the ticket offers Check again.
 - The job view stays full width, with one chronological stream and the job's files one click
   away.
 - The steps of a workflow without an Implementer stand in one row above the Stream, by the owner's

@@ -1821,14 +1821,16 @@ runs it by itself after each change of a Task file (below); the user can always 
   and `Codex verdict:`) before the `Verdict:` line, and exits 1 only when the Claude check failed.
 - **A workspace's steps that read the plan** (`src/plan-steps.ts`; their rules in
   `src/workflow-places.ts`). A settings file, the shared one too, inserts them with `insert_after` and
-  `after: task_check`: `executor: claude`, `action: skill`, at least one skill, and only `model`, `effort`,
+  `after: task_check`: `executor: claude` or `executor: codex`, `action: skill`, at least one skill, and only `model`, `effort`,
   `timeout_ms`, `findings`, `optional` and `enabled` beside them. They stand in `planning.steps` of the
   effective workflow, the shared file's first; a job's snapshot has none of them, and a
   Task's `overrides:` cannot change one.
   - Every check, whoever reads in it (Claude, Codex or both), reads the settings files afresh and starts
-    each step that is on beside its own sessions: a Claude session in the same checkout with the check's
-    tools, denials, guard, sandbox and turns, the check's model and effort where the step names none, and 10
-    minutes or its `timeout_ms`. `SF_REVIEW=off` does not switch it off. The prompt is the check's with the
+    each step that is on beside its own sessions, in the same checkout, for up to 10 minutes or its
+    `timeout_ms`. Claude uses the check's tools, denials, guard, sandbox and turns, and inherits its model
+    and effort. Codex requires the read-only Codex check sandbox and inherits `SF_CODEX_MODEL` and
+    `SF_CODEX_EFFORT`, then Codex's own defaults. An answer over `SF_GATE_MAX_TOKENS` fails its step.
+    `SF_REVIEW=off` does not switch these steps off. The prompt is the check's with the
     step's own opening and instructions and its skills. In a follow-up check the step starts from the
     difference and its own findings of the last check, when that check has its answer and the same skills in
     the same order; otherwise it reads the whole plan.
@@ -1845,6 +1847,7 @@ runs it by itself after each change of a Task file (below); the user can always 
   - The record's `own_steps` holds each step that ran, whatever came of the check: `id`, `findings`,
     `output`, `previous` (in a follow-up, what became of its earlier findings), `error`, `model`, `effort`, `skills`, `cost_usd` and its times. The record's `cost_usd` is
     the check's and the steps' together, null when a part is unknown; its times are the check's own.
+    A Codex step records its reader and any token usage without adding to the dollar cost.
   - The ticket's page and `sf check-task` say of each step what it found or why it did not finish; the page
     also names each step that is on and has not read the plan as it is now (`step_lines`). When the last
     check is of another version, the page shows the findings of the current plan's own record, if it has one

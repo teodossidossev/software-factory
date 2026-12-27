@@ -62,8 +62,8 @@ Label example:
   its workflow ("None yet" at both without one), "7 in use" at Skills, the times or "Not scheduled"
   at Digest settings, "On, 8h a day" or "Off" at Worklog settings. Before the first read a line says
   "Loading…", after a failed one "Could not be read". A line that could not be read again keeps its
-  last words, without a sign; the page behind it says when a read failed. Opening the menu reads again
-  what no read has brought yet; the words stay until the answer comes.
+  last words, without a sign; the page behind it says when a read failed. Opening the menu reads the
+  skills when no read has brought them yet; the other lines come with the live updates of the page.
 - The entry of the open page is marked, also for a page that belongs to it: the Board for a job, a
   plan and an archived merge request, Settings for every page that its menu holds.
 - A menu opens with Enter, Space, Up and Down. Up and Down move in it, Home and End go to its ends,
@@ -77,12 +77,14 @@ Label example:
 - While a question stands that wants its answer first, before a form is left or before a ticket's
   action, the bar and "Skip to the content" take no click and no key.
 - A panel of a page closes when that page, or the part of Settings that has it, is left, also by Back.
+  Only the Workflow page keeps the step that is open in it, with what was typed there.
   The picture of a plan does not hold the focus yet: the plan's controls and the bar behind it work,
   and a plan that is opened again shows the picture that was open.
 - A page has one link in the bar and one name. The name in the bar is the page's title. The
   browser's tab shows the count of what waits for the user, when something does, and then that name:
   "(3) Stats · Software Factory". For a job, a plan and an archived merge request the name is the
-  ticket. While Settings is one long page, the name is "Settings" for each of its parts.
+  ticket. While Settings is one long page, the name is "Settings" for each part that stands on it; the
+  Workflow page, which is a page of its own already, is "Workflows".
 - The bar's links are real links with the page's address. An address that once worked keeps
   working: it opens its page, or the page that took over what stood there. A click that opens a new tab
   is the browser's: the page, an open menu and the focus stay, and nothing asks.
@@ -120,6 +122,7 @@ Label example:
   A page that is no entry of its own, such as "Board › SF-12" or "New ticket", stands in it as a line
   that cannot be chosen, so that every entry can. The Worklog's address opens its page also while the
   daily worklog is off or not read yet: then it is such a line, and no entry of the bar is marked.
+  An entry that goes while it has the focus gives it to Settings.
 - These rules come in the four steps of ADR 0007. What a later step brings stays as it is until then.
   The first step sets the focus of Goals, Stats, Digest and Worklog only. The other pages keep theirs,
   and so do the entry Board, every way back, and Escape on Home, until the Board's own step.

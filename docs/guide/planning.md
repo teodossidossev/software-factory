@@ -452,6 +452,16 @@ A step can also ask you something, and the job waits for your answer:
 - **What it means.** Yes is a pass. No is a failure: the workflow follows the step's failure
   transition, and without one the step asks again.
 
+Each step sees what the steps before it left: the latest result of each, with its summary and
+comments, the exit code of a command, and your answer with your words. A skill reads it with the Task.
+A command has it as JSON in `SF_STEP_RESULTS`, for example the summary of the step `route`:
+
+```bash
+printf %s "$SF_STEP_RESULTS" | jq -r '.[] | select(.step == "route") | .summary'
+```
+
+A command runs in `/bin/sh`. Its `echo` can change such a text, so print it with `printf`.
+
 For any workflow of your own:
 
 - **Check it** with `sf workflow validate <workspace> quick-look`. Each error names its line and what

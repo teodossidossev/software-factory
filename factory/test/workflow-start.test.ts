@@ -4,8 +4,8 @@
 // retired; a blocked publication fails the Start with start_failed before launch and a retry
 // replaces the bytes a failed claim left; the tests slot stays without a test command, the e2e
 // step only with an e2e command; an overlay saved by the dashboard's editor is what the next manual
-// and queued claims freeze; the frozen reviewer flags match the job's own choice at the claim, also
-// from the settings files' claude_review; where the workspace requires plan approval, every new claim
+// and queued claims freeze, and an own workflow saved there reaches a waiting Task and no running
+// job; the frozen reviewer flags match the job's own choice at the claim, also from the settings files' claude_review; where the workspace requires plan approval, every new claim
 // (manual, queued, Restart with or without kept files) needs the approval of the exact text it read, and an edit after
 // it reaches none of the first copies; a Task's design claim is admitted, approved, frozen and published at every claim,
 // and its Implement and Fix launches mount the pinned prototype (the section at the end). Those tests run a real Execution in this process (the fake Claude Code as the
@@ -41,6 +41,7 @@ import { discardRestartHold } from '../src/execution/restart-retirement.js';
 import { RetirementError, removeOwnWorktree, restoreRetiredWorktree, retireWorktree } from '../src/worktree.js';
 import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
 import { pinnedLaunch } from '../src/execution/workflow-skill-launch.js';
+import { saveWorkflowFile } from '../src/workflow-file-edit.js';
 import { saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { isGroup, type Node, type Step } from '../src/workflow-schema.js';
 import { STOCK_EDGES } from '../src/workflow-graph.js';
@@ -356,6 +357,44 @@ test('an overlay saved by the dashboard\'s editor (saveWorkflowOverlay) is what 
       assert.equal(implement.model, 'claude-opus-4-1', ticket);
     }
   } finally {
+    await shutdown(w);
+  }
+});
+
+test('a save of the workspace\'s own workflow (saveWorkflowFile) starts nothing and leaves a running job\'s snapshot byte for byte; the Task that waited in the queue freezes the new definition when its slot is free', TIMEOUT, async () => {
+  const w = await world('wf-own-save');
+  const queue = new RunQueue(new QueueStore(w.env.state, 1), w.execution, new Setup({ configDir: w.env.config, jobs: w.jobs, exclusive: (work) => work({} as ExclusiveScope) }), w.jobs, { resolve: (name) => resolveWorkspace(name, w.env.config) });
+  try {
+    const look = (...ids: string[]): string => `schema_version: 1\nid: look\nflow:\n  id: job\n  kind: sequential\n  children:\n${ids.map((id) => `    - {id: ${id}, action: skill, skills: [tdd]}\n`).join('')}`;
+    const service = { config: w.config, configRoot: w.env.config };
+    const first = await saveWorkflowFile('app', { id: 'look', content: look('first') }, null, service);
+    await putTask(w, 'W-8', 'workflow: look');
+    await putTask(w, 'W-9', 'workflow: look');
+    await queue.add('app', 'W-8');
+    await queue.add('app', 'W-9');
+    await queue.schedule();
+    await queue.idle();
+    const waiting = async (): Promise<string[]> => (await queue.view()).entries.map(({ ticket }) => ticket);
+    assert.deepEqual(await waiting(), ['W-9']);
+    const frozen = await readSnapshot(w, 'W-8');
+    assert.deepEqual(stepIds(frozen.payload.workflow.flow), ['first']);
+
+    const saved = await saveWorkflowFile('app', { id: 'look', content: look('first', 'second') }, first.sha256, service);
+    assert.equal(saved.sha256, sha(look('first', 'second')));
+    await queue.schedule();
+    await queue.idle();
+    assert.deepEqual([await waiting(), (await w.jobs.list()).map(({ ticket }) => ticket)], [['W-9'], ['W-8']]);
+    await nothingOf(w, 'W-9');
+    assert.deepEqual((await readSnapshot(w, 'W-8')).bytes, frozen.bytes);
+
+    await w.execution.abort('app', 'W-8', false);
+    await queue.schedule();
+    await queue.idle();
+    assert.deepEqual(await waiting(), []);
+    assert.deepEqual(stepIds((await readSnapshot(w, 'W-9')).payload.workflow.flow), ['first', 'second']);
+    assert.deepEqual((await readSnapshot(w, 'W-8')).bytes, frozen.bytes);
+  } finally {
+    queue.close();
     await shutdown(w);
   }
 });

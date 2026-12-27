@@ -101,6 +101,8 @@ export type Target =
   | { kind: 'workspace-edit'; name: string | undefined }
   // The overlay accepts GET and POST. Draft validation is POST only.
   | { kind: 'workflow-overlay'; name: string | undefined; validate: boolean }
+  // Check and Save of one of the workspace's own workflows are POST only.
+  | { kind: 'workflow-file'; name: string | undefined; validate: boolean }
   | { kind: 'digest-settings' }
   | { kind: 'digest-run' }
   | { kind: 'ticket-action'; action: 'archive' | 'restore' | 'delete' | 'start' | 'plan-approve'; workspace: string | undefined; ticket: string | undefined }
@@ -145,6 +147,9 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'workspaces' && b === 'workflow-overlay' && (path.length === 4 || (path.length === 5 && c === 'validate'))) {
     return { kind: 'workflow-overlay', name: a, validate: path.length === 5 };
+  }
+  if (kind === 'workspaces' && b === 'workflow-file' && (path.length === 4 || (path.length === 5 && c === 'validate'))) {
+    return { kind: 'workflow-file', name: a, validate: path.length === 5 };
   }
   if (kind === 'digest-settings' && path.length === 2) {
     return { kind: 'digest-settings' };

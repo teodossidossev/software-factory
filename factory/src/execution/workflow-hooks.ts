@@ -95,8 +95,11 @@ export function referencedHooks(workflow: EffectiveWorkflow): string[] {
   return [...new Set(steps.flatMap((step) => [...(step.hooks?.before ?? []), ...(step.hooks?.during?.started ?? []), ...(step.hooks?.after ?? [])]))];
 }
 
-// Check the exact claim snapshot before archiving the job or retiring its worktree.
-export async function verifyClaimHooks(snapshot: Buffer, root: string = configDir()): Promise<void> {
+// id names the binding and script its file in the hooks folder.
+export type ClaimHookProblem = { id: string; script: string; message: string };
+
+// The first hook of the snapshot whose script a claim refuses.
+export async function claimHookProblem(snapshot: Buffer, root: string = configDir()): Promise<ClaimHookProblem | undefined> {
   const { workflow } = parseSnapshot(snapshot).payload;
   for (const id of referencedHooks(workflow)) {
     const binding = workflow.bindings.hooks?.[id];
@@ -106,8 +109,17 @@ export async function verifyClaimHooks(snapshot: Buffer, root: string = configDi
     const read = await readHookScript(root, binding.script);
     const reason = 'reason' in read ? read.reason : scriptSha256(read.bytes) !== binding.sha256 ? 'script_changed' : undefined;
     if (reason !== undefined) {
-      throw new FactoryError('invalid_content', `hooks/${HOOK_ID_PATTERN.test(binding.script) ? binding.script : '?'}.sh: bindings.hooks.${id}: ${CLAIM_WORDS[reason]}`);
+      return { id, script: `hooks/${HOOK_ID_PATTERN.test(binding.script) ? binding.script : '?'}.sh`, message: `bindings.hooks.${id}: ${CLAIM_WORDS[reason]}` };
     }
+  }
+  return undefined;
+}
+
+// Check the exact claim snapshot before archiving the job or retiring its worktree.
+export async function verifyClaimHooks(snapshot: Buffer, root: string = configDir()): Promise<void> {
+  const problem = await claimHookProblem(snapshot, root);
+  if (problem !== undefined) {
+    throw new FactoryError('invalid_content', `${problem.script}: ${problem.message}`);
   }
 }
 

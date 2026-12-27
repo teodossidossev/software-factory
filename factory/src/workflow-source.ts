@@ -1,6 +1,6 @@
 // Read workflow templates, settings and workspaces' own workflows as YAML restricted to JSON-compatible data.
 // Read and parse errors report locations where available and omit source values and excerpts.
-import { constants, existsSync } from 'node:fs';
+import { constants, existsSync, type Stats } from 'node:fs';
 import { type FileHandle, lstat, open, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -164,33 +164,85 @@ export async function readTemplate(id: string): Promise<string | undefined> {
   }
 }
 
+// Whether an installed template has this name. Its text is not read, and an entry of any kind counts.
+export async function hasTemplate(id: string, folder: string = TEMPLATES): Promise<boolean> {
+  try {
+    await lstat(join(folder, `${id}.yaml`));
+    return true;
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
 const unread = (label: string, message: string): WorkflowError => new WorkflowError([{ file: label, path: '(root)', message }]);
 
-// Only ENOENT counts as absent. The callback opens relative to the folder handle so a replacement
-// folder cannot redirect the read. Where /proc/self/fd is absent, use the path with that race.
-async function inFolder<T>(path: string, name: string, label: string, read: (base: string) => Promise<T>): Promise<T | undefined> {
-  let folder: FileHandle;
+// link: a symbolic link. kind: no folder, or no regular file, where one is asked for. links: a file
+// with more than one hard link.
+export type UnsafeReason = 'link' | 'kind' | 'links';
+
+// An entry that is there and must not be used. Any other failure of a read keeps its own error.
+export class UnsafeEntry extends Error {
+  readonly reason: UnsafeReason;
+
+  constructor(reason: UnsafeReason) {
+    super(`unsafe entry: ${reason}`);
+    this.name = 'UnsafeEntry';
+    this.reason = reason;
+  }
+}
+
+// Open a folder without following a link. Undefined means only that nothing has this name.
+export async function openFolder(path: string): Promise<FileHandle | undefined> {
   try {
-    folder = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    return await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   } catch (error) {
     const code = errorCode(error);
     if (code === 'ENOENT') {
       return undefined;
     }
-    // Linux can return ENOTDIR for a symlink. Use lstat only to choose the error text.
-    const link = code === 'ELOOP' || (code === 'ENOTDIR' && (await lstat(path).then((stats) => stats.isSymbolicLink(), () => false)));
-    throw unread(label, link ? `The ${name} is a symbolic link.` : code === 'ENOTDIR' ? `The ${name} is not a folder.` : `The ${name} could not be read (${code}).`);
+    if (code !== 'ELOOP' && code !== 'ENOTDIR') {
+      throw error;
+    }
+    // Linux can return ENOTDIR for a symlink. Use lstat only to choose the reason.
+    const link = code === 'ELOOP' || (await lstat(path).then((stats) => stats.isSymbolicLink(), () => false));
+    throw new UnsafeEntry(link ? 'link' : 'kind');
+  }
+}
+
+// A path through the open folder leads to it also after another folder took its name.
+export const pinnedFolder = (folder: FileHandle): string => `/proc/self/fd/${folder.fd}`;
+
+// Only ENOENT counts as absent. The callback opens relative to the folder handle so a replacement
+// folder cannot redirect the read. Where /proc/self/fd is absent, use the path with that race.
+async function inFolder<T>(path: string, name: string, label: string, read: (base: string) => Promise<T>): Promise<T | undefined> {
+  const folder = await openFolder(path).catch((error: unknown) => {
+    throw unread(label, !(error instanceof UnsafeEntry) ? `The ${name} could not be read (${errorCode(error)}).` : error.reason === 'link' ? `The ${name} is a symbolic link.` : `The ${name} is not a folder.`);
+  });
+  if (folder === undefined) {
+    return undefined;
   }
   try {
-    const pinned = `/proc/self/fd/${folder.fd}`;
+    const pinned = pinnedFolder(folder);
     return await read(existsSync(pinned) ? pinned : path);
   } finally {
     await folder.close();
   }
 }
 
+function refuseUnsafe(stats: Stats, oneLink: boolean): void {
+  if (!stats.isFile()) {
+    throw new UnsafeEntry(stats.isSymbolicLink() ? 'link' : 'kind');
+  }
+  if (oneLink && stats.nlink > 1) {
+    throw new UnsafeEntry('links');
+  }
+}
+
 // Only ENOENT counts as absent. The open rejects symlinks and avoids FIFO blocks.
-async function readRegular(path: string, label: string, oneLink: boolean): Promise<string | undefined> {
+async function withRegular<T>(path: string, oneLink: boolean, read: (file: FileHandle) => Promise<T>): Promise<T | undefined> {
   let file: FileHandle;
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -199,21 +251,58 @@ async function readRegular(path: string, label: string, oneLink: boolean): Promi
     if (code === 'ENOENT') {
       return undefined;
     }
-    throw unread(label, code === 'ELOOP' ? 'The workflow file is a symbolic link.' : `The workflow file could not be read (${code}).`);
+    throw code === 'ELOOP' ? new UnsafeEntry('link') : error;
   }
   try {
-    const stats = await file.stat();
-    if (!stats.isFile()) {
-      throw unread(label, 'The workflow file is not a regular file.');
-    }
-    if (oneLink && stats.nlink > 1) {
-      throw unread(label, 'The workflow file has more than one link.');
-    }
-    return await file.readFile('utf8');
-  } catch (error) {
-    throw error instanceof WorkflowError ? error : unread(label, `The workflow file could not be read (${errorCode(error)}).`);
+    refuseUnsafe(await file.stat(), oneLink);
+    return await read(file);
   } finally {
     await file.close();
+  }
+}
+
+const FILE_WORDS: Readonly<Record<UnsafeReason, string>> = {
+  link: 'The workflow file is a symbolic link.', kind: 'The workflow file is not a regular file.', links: 'The workflow file has more than one link.',
+};
+
+const readRegular = (path: string, label: string, oneLink: boolean): Promise<string | undefined> => withRegular(path, oneLink, (file) => file.readFile('utf8')).catch((error: unknown) => {
+  throw unread(label, error instanceof UnsafeEntry ? FILE_WORDS[error.reason] : `The workflow file could not be read (${errorCode(error)}).`);
+});
+
+// Refuse an entry that is unsafe to edit without opening it, so that a missing right to read it does
+// not matter. The result is the size of the file. Undefined means only that there is none.
+export async function lookForEdit(path: string): Promise<number | undefined> {
+  try {
+    const stats = await lstat(path);
+    refuseUnsafe(stats, true);
+    return stats.size;
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+// The raw bytes of a file that an editor replaces. Undefined means only that there is none.
+export async function readForEdit(path: string, maxBytes: number): Promise<Buffer | 'too_large' | undefined> {
+  try {
+    return await withRegular(path, true, async (file) => {
+      // Read one byte past the limit, also in case the file grows during the read.
+      const buffer = Buffer.alloc(maxBytes + 1);
+      let length = 0;
+      for (;;) {
+        const { bytesRead } = await file.read(buffer, length, buffer.length - length, null);
+        length += bytesRead;
+        if (bytesRead === 0 || length === buffer.length) {
+          break;
+        }
+      }
+      return length > maxBytes ? 'too_large' : buffer.subarray(0, length);
+    });
+  } catch (error) {
+    // Opening a socket can give ENXIO.
+    throw errorCode(error) === 'ENXIO' ? new UnsafeEntry('kind') : error;
   }
 }
 
@@ -235,12 +324,14 @@ export const isOwnFile = (label: string, workspace: string): boolean => label.st
 const inOwnFolder = <T>(root: string, workspace: string, label: string, read: (base: string) => Promise<T>): Promise<T | undefined> =>
   inFolder(join(root, 'workflows'), 'workflows folder', label, (base) => inFolder(join(base, workspace), 'folder of the workspace\'s own workflows', label, read));
 
+export const parseOwnWorkflow = (workspace: string, id: string, text: string): Source => parseSource(ownFileLabel(workspace, id), text, fixSyntax);
+
 // Read one of the workspace's own workflows. Undefined means that there is no such file, so a
 // template can have the name. Nothing is read under a taken name.
 export async function readOwnWorkflow(root: string, workspace: string, id: string): Promise<Source | undefined> {
   const label = ownFileLabel(workspace, id);
   const text = isOwnId(id) ? await inOwnFolder(root, workspace, label, (base) => readRegular(join(base, `${id}.yaml`), label, true)) : undefined;
-  return text === undefined ? undefined : parseSource(label, text, fixSyntax);
+  return text === undefined ? undefined : parseOwnWorkflow(workspace, id, text);
 }
 
 // List the workspace's own workflows in the order of their IDs. Every entry that ends in .yaml

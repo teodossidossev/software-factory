@@ -74,8 +74,8 @@ Label example:
   scrolls away with it. A page with its own scrolling keeps the bar in sight there too.
 - While a question stands that wants its answer first, before a form is left or before a ticket's
   action, the bar and "Skip to the content" take no click and no key.
-- A panel of a page closes when the page is left, also by Back. Workflows keeps the step that is
-  open in it, with what was typed there.
+- A panel of a page closes when the page is left, also by Back. Workflow settings keeps the step that
+  is open in it, with what was typed there.
   The picture of a plan does not hold the focus yet: the plan's controls and the bar work beside it,
   and a plan that is opened again shows the picture that was open.
 - A page has one link in the bar and one name. The name in the bar is the page's title. The
@@ -97,7 +97,10 @@ Label example:
   settings. The other names stand as text. A workflow that can be used offers New ticket with that
   workflow chosen and the draft kept as on a choice by hand. A workspace's own file can be exported, also
   when it fails its checks. An invalid name is plain text with no actions. On a phone the row stacks.
-- The old workflow addresses still open the settings of a workspace's default and the shared settings.
+- `#workflow` and the addresses under it open the settings of a workspace's default and the shared
+  settings. That page belongs to Workflows and is called "Workflow settings", also in the browser's tab.
+  Its crumbs are "Workflows › Workflow settings", and the select of the narrow bar shows that line. The
+  entry Workflows is marked while it is open. A link to it has its name.
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands in "With the coordinator" under Working, after the running jobs and before the folded

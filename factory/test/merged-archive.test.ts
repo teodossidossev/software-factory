@@ -27,6 +27,7 @@ import { readLandings } from '../src/landings.js';
 import { type FindingsRecord, readFindings } from '../src/mr-findings.js';
 import { type Notification, SILENT_LINES, stateNotifier } from '../src/notify.js';
 import { describeEvent } from '../src/watch.js';
+import { completedStays } from '../src/worktree.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { git, putTask } from './support/harness.js';
 import {
@@ -486,6 +487,43 @@ test('Archive of a Done job: with an active Task file the Task file goes to the 
   assert.equal((await w.jobs.read('app', 'T-4'))?.state, 'needs_human');
   assert.deepEqual((await readdir(join(w.repo, '.software-factory', 'archive'))).sort(), ['T-1.md', 'T-3.md']);
   assert.equal(git(w.repo, 'for-each-ref', '--format=%(refname) %(objectname)'), before);
+});
+
+test('Archive of a run completed without a change: its record goes, with the Task file, merge request text and pictures while the workspace has them; its worktree with the files in it, its branch and every ref stay; the reply has the saved note', TIMEOUT, async () => {
+  const w = await world('archive-completed');
+  const commit = pushedBranch(w, 'T-1-one', 'one.txt');
+  const worktree = join(w.env.state, 'worktrees', 'app', 'T-1');
+  git(w.repo, 'worktree', 'add', '-q', worktree, 'T-1-one');
+  await writeFile(join(worktree, 'one.txt'), 'edited\n');
+  await writeFile(join(worktree, 'left.txt'), 'untracked\n');
+  await putTask(w.env, w.repo, 'T-1', 'One');
+  const tasks = join(w.repo, '.software-factory');
+  await writeFile(join(tasks, 'T-1.mr.md'), '# One\n');
+  await mkdir(join(tasks, 'T-1'));
+  await writeFile(join(tasks, 'T-1', 'one.png'), 'png');
+  const note = completedStays(worktree, 'T-1-one', 'the worktree has local files or changes');
+  const completed = (ticket: string, extra: Partial<Job>): Job => ({ ...pushedJob(ticket, `${ticket}-one`, commit), state: 'completed', prepared_commit: null, ...extra });
+  await w.jobs.write(completed('T-1', { worktree, completion_note: note }));
+  await w.jobs.write(completed('T-2', {}));
+  const view = (): string[] => [
+    git(w.repo, 'for-each-ref', '--format=%(refname) %(objectname)'), git(w.repo, 'worktree', 'list', '--porcelain'), git(worktree, 'status', '--porcelain'), checkoutView(w.repo),
+  ];
+  const before = view();
+
+  const { archived, ...reply } = await w.execution.archiveFinished('app', 'T-1');
+  assert.match(archived, /^jobs\/app\/T-1\.\d{8}T\d{6}Z$/);
+  assert.deepEqual([reply.completed, reply.completion_note], [true, note]);
+  // No Task file, no note: the record alone.
+  const alone = await w.execution.archiveFinished('app', 'T-2');
+  assert.deepEqual([alone.completed, alone.completion_note], [true, undefined]);
+  for (const ticket of ['T-1', 'T-2']) {
+    assert.equal(await w.jobs.read('app', ticket), undefined, ticket);
+    assert.deepEqual((await archivedDirs(w, ticket)).map((dir) => dir.job.state), ['completed'], ticket);
+  }
+  assert.deepEqual((await readdir(join(tasks, 'archive'))).sort(), ['T-1', 'T-1.md', 'T-1.mr.md']);
+  assert.deepEqual(await readdir(join(tasks, 'archive', 'T-1')), ['one.png']);
+  assert.deepEqual(view(), before);
+  assert.deepEqual([await readFile(join(worktree, 'one.txt'), 'utf8'), await readFile(join(worktree, 'left.txt'), 'utf8')], ['edited\n', 'untracked\n']);
 });
 
 // The MR findings record of the ticket's archived job directories, oldest first.

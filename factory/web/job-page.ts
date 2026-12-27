@@ -212,10 +212,16 @@ function setOutcome(key: string, outcome: Outcome | null): void {
 
 const actionResult = (result: unknown): ActionResult => (result !== null && typeof result === 'object' ? (result as ActionResult) : {});
 
+// The note of a completed job says what of it stays. Without one nothing is added.
+const withNote = (text: string, note: string | undefined): string => (typeof note === 'string' && note.trim() !== '' ? `${text} ${note}` : text);
+
 // A successful HTTP response can report a failed job action.
 function describeOutcome(action: string, result: unknown, earlyStep: boolean): Outcome {
   const data = actionResult(result);
   const detail = data.error ? `${data.error.code}: ${data.error.message}` : '';
+  if (action === 'archive' && data.completed === true) {
+    return { level: 'ok', text: withNote(`Archived the job's record in ${data.archived ?? 'the state directory'}.`, data.completion_note) };
+  }
   if (action === 'archive') {
     return { level: 'ok', text: `Archived: the job left the list (its history is in ${data.archived ?? 'the state directory'}); the branch ${data.branch ?? ''} is untouched.` };
   }
@@ -336,6 +342,11 @@ const DONE_TEXT: Readonly<Record<string, string>> = {
   'merged-archive': 'Merged and archived', 'screenshots-confirm': 'Screenshots confirmed',
   'last-review-send': 'Comments sent', 'last-review-dismiss': 'Comments dismissed',
 };
+
+function doneText(action: string, result: unknown): string {
+  const data = actionResult(result);
+  return action === 'archive' && data.completed === true ? withNote('Archived the job\'s record.', data.completion_note) : DONE_TEXT[action] ?? 'Done';
+}
 
 // The jobs payload's remote flag identifies which dashboard port served the page.
 function jobsOf(text: string): JobRow[] {
@@ -500,12 +511,14 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   renderLastReview();
   renderBoard();
   let outcome: Outcome | undefined;
+  let done = '';
   let unknownReason: string | undefined;
   // Capture the run before awaiting MR status so a restart cannot inherit the result.
   const runAt = jobByKey(key)?.created_at ?? '';
   try {
     const result = await post(`api/jobs/${jobPath(key)}/${action}`, body);
     outcome = describeOutcome(action, result, earlyStep);
+    done = doneText(action, result);
     if (action === 'mr-status') {
       noteMrRead(key, runAt, actionResult(result));
     }
@@ -544,7 +557,7 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   }
   setOutcome(key, outcome);
   if (outcome.level === 'ok' && key === ui.job) {
-    toast({ level: 'ok', text: DONE_TEXT[action] ?? 'Done' });
+    toast({ level: 'ok', text: done });
   }
   renderComposer();
   refreshStop();
@@ -675,7 +688,9 @@ function openConfirm(action: string): void {
       ? `Pushes branch ${pushed} to origin from your checkout: the factory's commit when you did not commit on the branch, else your commits on the job's base. Your uncommitted changes stay in your checkout and are not pushed.`
       : `Pushes branch ${pushed} to origin: the one commit the factory prepared at Clean, rebased onto ${onto}. Nothing is committed or rebased now; a tip edited by hand is refused unless pushed as it is.`,
     abort: `Ends the job on branch ${job.branch}: ${job.early_step === true ? 'its workflow step stops' : 'the Implementer session stops and queued messages are dropped'}. The branch and its worktree stay as they are.`,
-    archive: job.state === 'completed' ? 'Archives the job\'s record. Any remaining worktree and branch stay in place.' : `Archives the job: its worktree is removed and ${job.ticket} leaves the board. The branch ${job.branch} and its commits stay.`,
+    archive: job.state === 'completed'
+      ? withNote('Archives the job\'s record and, if the Task file is still in the workspace, the file with its merge request text and pictures.', job.completion_note)
+      : `Archives the job: its worktree is removed and ${job.ticket} leaves the board. The branch ${job.branch} and its commits stay.`,
     restart: `Starts ${job.ticket} again from its current Task file, as a new job on a fresh worktree and branch from ${job.base}. Thrown away: ${job.early_step === true ? '' : `the Implementer session${job.state === 'paused' || job.state === 'needs_human' ? ' and its queued messages' : ''}, `}the worktree${typeof job.worktree === 'string' ? ` ${job.worktree}` : ''} with its uncommitted changes (unless kept below) and the branch ${job.branch}, deleted only when it has no commit beyond the base and was never pushed: otherwise nothing is touched and the restart is refused. The job's history is archived as sf reset does.`,
     accept: job.stop_code === 'e2e_failed' || job.stop_code === 'e2e_unavailable'
       ? `Accepts iteration ${job.iteration} without passing e2e specs; the job records it, and so does the merge request's text where it lists the checks.`

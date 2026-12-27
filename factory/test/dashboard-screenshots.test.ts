@@ -1143,6 +1143,13 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     [['count_letters', 'fail', 2, undefined, 0, 60]], [['publish_page', 'fail', null, undefined, 0, 600]],
   ]);
   assert.deepEqual(jsonOf('/api/jobs/fixture/SF-18/changes'), { base: { ref: 'main', commit: null }, iterations: [] });
+  // The Digest's Today has the completed run, at the moment its Stream says it completed, and the digest was made after it.
+  const digest = jsonOf(`/api/digests/${(jsonOf('/api/digests') as DigestList).digests[0]!.id}`) as DigestRecord;
+  const completed = digest.daily_sources.flatMap((source) => source.jobs ?? []).filter((row) => row.state === 'completed');
+  const { entries } = jsonOf('/api/jobs/fixture/SF-18/stream', 'from=0') as StreamPage;
+  const end = entries.find((entry) => entry.t === 'state' && entry.to === 'completed')!.ts;
+  assert.deepEqual(completed.map(({ workspace, ticket, title, at }) => [workspace, ticket, title, at]), [['fixture', 'SF-18', 'Compare three ways to greet', end]]);
+  assert.ok(completed.every(({ at }) => at > digest.daily_days!.today.from && at <= digest.daily_days!.today.to));
   // The planned ticket's check: the step that read the plan beside it, with what its session took.
   assert.deepEqual((jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage).check?.step_lines, [
     { text: 'Plan security read this plan and found nothing. Read the plan and the greeting it changes.', failed: false, run: { model: 'claude-opus-5-5', cost_usd: 0.31, ms: 125_000 } },

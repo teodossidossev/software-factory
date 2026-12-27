@@ -28,7 +28,7 @@ const target = (ticket: string, archived: boolean) => ({ kind: 'job', workspace:
 const PAYLOAD = {
   generated_at: '2026-12-13T15:33:00.000Z', days: null, weeks: 6, workspace: null, period: { from: '2026-11-02', to: '2026-12-13' }, workspaces: [WS, 'product-frontend'],
   now: { running: 3, waiting_for_you: 1, paused: 0, queued: 2 },
-  totals: { cost_usd: 4037.2, codex_tokens: { input: 300_000_000, cached_input: 120_000_000, output: 31_100_000 }, jobs_started: 242, jobs_finished: { total: 228, pushed: 217, aborted: 4, failed: 7 }, median_time_to_ready_s: 5820, median_iterations: 2 },
+  totals: { cost_usd: 4037.2, codex_tokens: { input: 300_000_000, cached_input: 120_000_000, output: 31_100_000 }, jobs_started: 242, jobs_finished: { total: 231, pushed: 217, aborted: 4, failed: 7, completed: 3 }, median_time_to_ready_s: 5820, median_iterations: 2 },
   days_rows: [], roles: [{ role: 'implementer', cost_usd: 4000, complete: true, tokens: null, runs: 240 }], by_workspace: [], stages: [], task_check_modes: [],
   second_opinion: { codex_after_claude: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] }, claude_after_codex: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] } },
   arms: [], arms_fix_session: [], arms_findings_checklist: [], simplify: { offered: 0, taken: 0, skipped: 0 },
@@ -36,6 +36,9 @@ const PAYLOAD = {
     ...Array.from({ length: 28 }, (_, index) => statsJob(index)),
     statsJob(40, { archived: true, state: 'pushed' }), statsJob(41, { archived: true, state: 'aborted' }),
   ],
+  completed_runs: {
+    weeks: [['2026-12-07', 2], ['2026-11-30', 0], ['2026-11-23', 1], ['2026-11-16', 0], ['2026-11-09', 0], ['2026-11-02', 0]].map(([week, count]) => ({ week, count })), median_elapsed_s: 5820, cost_usd: 3.5, cost_complete: false,
+  },
   warnings: [
     { kind: 'job_unusual', text: `SF-400: cost $103.93 (usual $14.83); 9.7M Codex gate tokens (usual 1.3M); 12 iterations (usual 2.5) — compared with the last 30 finished jobs of ${WS}.`, at: '2026-12-13T15:29:00.000Z', target: target('SF-400', false) },
     { kind: 'review_churn', text: 'SF-399: review churn, finding R5 was reopened 2 times.', at: '2026-12-13T15:20:00.000Z', target: target('SF-399', false) },
@@ -145,6 +148,19 @@ for (const [width, height] of [[1280, 900], [390, 844]] as const) {
     });
     assert.deepEqual(inside, { more: true, left: true, right: true });
     assert.equal(await fx.page.locator('#stats .st-scroll').evaluateAll((nodes) => nodes.every((node) => node.getBoundingClientRect().right <= window.innerWidth)), true);
+
+    // The runs that completed without a change: their own section before the weekly delivery, a row a week.
+    const sections = await fx.page.locator('.st-numbers-body section > h3').allTextContents();
+    assert.deepEqual(sections.slice(0, 3), ['Jobs in the period', 'Completed without a change', 'Weekly delivery']);
+    const completed = fx.page.locator('[data-st="scroll-completed"]');
+    assert.deepEqual(await completed.locator('tr').evaluateAll((rows) => rows.map((row) => [...row.children].map((cell) => cell.textContent))), [
+      ['Week starting', 'Completed runs'], ['2026-12-07', '2'], ['2026-11-30', '0'], ['2026-11-23', '1'], ['2026-11-16', '0'], ['2026-11-09', '0'], ['2026-11-02', '0'],
+    ]);
+    assert.equal(await completed.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      const inner = node.querySelector('table')!.getBoundingClientRect();
+      return box.height > 0 && box.left >= 0 && box.right <= window.innerWidth && (inner.right <= box.right + 1 || getComputedStyle(node).overflowX === 'auto');
+    }), true);
 
     const opener = fx.page.locator('[data-st="week-2026-10-05"]');
     await opener.scrollIntoViewIfNeeded();

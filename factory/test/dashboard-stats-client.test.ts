@@ -724,10 +724,48 @@ test('stats client: the tickets snapshot updates the archived keys; every live s
   const states = [['starting', 'Starting', 'run'], ['working', 'Working', 'run'], ['awaiting_review', 'In review', 'run'], ['preparing_mr', 'Preparing merge request', 'run'],
     ['waiting_limit', 'Waiting for limits', 'you'], ['paused', 'Paused', 'off'], ['needs_human', 'Needs you', 'you'], ['ready_for_human_review', 'Ready for you', 'you'],
     ['handed_over', 'Handed over', 'you'], ['pushed', 'Pushed', 'ok'], ['aborted', 'Aborted', 'bad'], ['failed', 'Failed', 'bad'],
-    ['running_step', 'Running a workflow step', 'run'], ['completed', 'Workflow completed', 'ok']] as const;
+    ['running_step', 'Running a workflow step', 'run'], ['completed', 'Completed without a change', 'ok']] as const;
   const all = await openStats(payload({ jobs: states.map(([state], index) => statsJob(`S-${index}`, { state })) }));
   assert.deepEqual(jobRows(all).map((row) => [row.querySelector('.st-chip')!.textContent, row.querySelector('.st-chip')!.className]),
     states.map(([, label, tone]) => [label, `st-chip st-chip-${tone}`]));
+});
+
+test('stats client: a run completed without a change says so with its end, active and archived; another row has no end', async () => {
+  const completed = (ticket: string, extra: Record<string, unknown>) => statsJob(ticket, { state: 'completed', completed_at: '2026-11-06T22:40:00.000Z', ...extra });
+  const page = await openStats(payload({ jobs: [completed('D-1', {}), completed('D-2', { archived: true }), statsJob('A-1', { archived: true, state: 'aborted' })] }));
+  assert.deepEqual(jobRows(page).map((row) => [row.children[1]!.textContent, row.querySelector('.st-chip')!.className]), [
+    ['Completed without a changeEnded 2026-11-07 00:40', 'st-chip st-chip-ok'], ['Completed without a changeEnded 2026-11-07 00:40', 'st-chip st-chip-ok'], ['Archived', 'st-chip st-chip-off'],
+  ]);
+});
+
+test('stats client: the runs completed without a change stand in Jobs finished and in a section after it, in both periods, from the answer of the jobs alone; a period without one has neither', async () => {
+  const finished = { total: 230, pushed: 217, aborted: 4, failed: 7 };
+  const totals = (completed?: number) => ({ ...payload().totals, jobs_finished: { ...finished, ...(completed === undefined ? {} : { completed }) } });
+  const sections = (page: Page): string[] => body(page).querySelectorAll('.st-numbers-body section').map((section) => section.querySelector('h3')!.textContent);
+  const section = (page: Page): FakeElement => body(page).querySelectorAll('.st-numbers-body section').find((one) => one.querySelector('h3')!.textContent === 'Completed without a change')!;
+  const runs = { weeks: [{ week: '2026-11-02', count: 2 }, { week: '2026-10-26', count: 0 }], median_elapsed_s: 5820, cost_usd: 3.5, cost_complete: true };
+  // The delivery's read is still out.
+  const page = await openStats(payload({ totals: totals(2), completed_runs: runs }));
+  assert.deepEqual(sections(page), ['Jobs in the period', 'Completed without a change']);
+  assert.equal(tilesOf(page, 'Jobs in the period')[3], 'Jobs finished230217 pushed, 4 aborted, 7 failed, 2 completed without a change');
+  assert.equal(section(page).querySelector('p')!.textContent, '2 runs completed without a change. Median time from Start to completion was 1.6h. Measured cost was $3.50.');
+  assert.deepEqual(section(page).querySelectorAll('thead th').map((node) => node.textContent), ['Week starting', 'Completed runs']);
+  assert.deepEqual(section(page).querySelectorAll('tbody tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent)), [['2026-11-02', '2'], ['2026-10-26', '0']]);
+  await answer(page, 'delivery', delivery(4));
+  assert.deepEqual(sections(page).slice(0, 3), ['Jobs in the period', 'Completed without a change', 'Weekly delivery']);
+
+  // Twelve weeks: that answer's own numbers.
+  periodButton(page, 12).click();
+  await page.flush();
+  await answer(page, 'jobs', payload({ weeks: 12, totals: totals(1), completed_runs: { weeks: [{ week: '2026-11-02', count: 1 }], median_elapsed_s: null, cost_usd: 0, cost_complete: false } }));
+  assert.equal(section(page).querySelector('p')!.textContent, '1 run completed without a change. No completion time could be measured. Measured cost was at least $0.00.');
+  const free = await openStats(payload({ totals: totals(1), completed_runs: { ...runs, weeks: [{ week: '2026-11-02', count: 1 }], cost_usd: null, cost_complete: false } }));
+  assert.match(section(free).querySelector('p')!.textContent, / No cost was recorded\.$/);
+
+  for (const weeks of [6, 12]) {
+    const none = await openStats(payload({ weeks, totals: totals() }));
+    assert.deepEqual([sections(none), tilesOf(none, 'Jobs in the period')[3]], [['Jobs in the period'], 'Jobs finished230217 pushed, 4 aborted, 7 failed']);
+  }
 });
 
 test('stats client: the chips follow the landing evidence without a read: seeded by the stream after the answer, replayed, then gone', async () => {

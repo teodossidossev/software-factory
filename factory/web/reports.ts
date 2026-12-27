@@ -459,7 +459,7 @@ const ST_KINDS: Readonly<Record<string, string>> = { job_unusual: 'Unusual job',
 const ST_OPENS: Readonly<Record<StatsTarget['kind'], string>> = { job: 'Open the job', ticket: 'Open the ticket', digest: 'Open the Digest' };
 const ST_STATES: Readonly<Record<string, readonly [string, string]>> = {
   starting: ['Starting', 'run'], working: ['Working', 'run'], running_step: ['Running a workflow step', 'run'], awaiting_review: ['In review', 'run'], preparing_mr: ['Preparing merge request', 'run'],
-  completed: ['Workflow completed', 'ok'], waiting_limit: ['Waiting for limits', 'you'], paused: ['Paused', 'off'], needs_human: ['Needs you', 'you'], ready_for_human_review: ['Ready for you', 'you'],
+  completed: ['Completed without a change', 'ok'], waiting_limit: ['Waiting for limits', 'you'], paused: ['Paused', 'off'], needs_human: ['Needs you', 'you'], ready_for_human_review: ['Ready for you', 'you'],
   handed_over: ['Handed over', 'you'], pushed: ['Pushed', 'ok'], aborted: ['Aborted', 'bad'], failed: ['Failed', 'bad'],
 };
 const ST_COLUMNS: ReadonlyArray<{ key: StSortKey; name: string; num: boolean }> = [
@@ -468,7 +468,7 @@ const ST_COLUMNS: ReadonlyArray<{ key: StSortKey; name: string; num: boolean }> 
 ];
 // Keep this copy aligned with the warning rules in src/stats.ts.
 const ST_RULES = [
-  'A job costs more than three times the median of the last 30 finished jobs of its workspace, and at least $5 (with at least 5 such jobs).',
+  'A job costs more than three times the median of the last 30 finished jobs of its workspace, and at least $5 (with at least 5 such jobs). Runs completed without a change are not compared.',
   'A job uses more than three times the median Codex gate tokens of those jobs.',
   'A job takes more than three times the median iterations of those jobs, and at least 5.',
   'A job gives one line, which lists each of these measures it is unusual on.',
@@ -645,9 +645,9 @@ function stWarnings(data: StatsPayload): HTMLElement {
 }
 
 // Match the landing to this run's created_at as well as its workspace and ticket.
-// The landing record counts even if merged_at is null.
+// The landing record counts even if merged_at is null. A completed run reads the same live and archived.
 function stChip(row: StatsJobRow): readonly [string, string] {
-  if (!row.archived) {
+  if (!row.archived || row.state === 'completed') {
     return ST_STATES[row.state] ?? [row.state.replace(/_/g, ' '), 'off'];
   }
   if (row.state !== 'pushed') {
@@ -757,7 +757,7 @@ function stJobs(data: StatsPayload): HTMLElement {
     const [label, tone] = stChip(row);
     const tr = el('tr');
     const chip = el('td');
-    chip.append(el('span', `st-chip st-chip-${tone}`, label));
+    chip.append(el('span', `st-chip st-chip-${tone}`, label), ...(row.completed_at === undefined ? [] : [el('div', 'muted fs12', `Ended ${localTime(row.completed_at).slice(0, 16)}`)]));
     const num = (text: string): HTMLElement => el('td', 'num', text);
     tr.append(stTicketCell(row, !row.archived && warned.has(`${row.workspace}/${row.ticket}`)), chip, el('td', '', localTime(row.created_at).slice(0, 16) || '—'),
       num(String(row.iterations)), num(row.cost_complete ? stMoney(row.cost_usd) : `at least ${stMoney(row.cost_usd)}`), num(stDuration(row.time_to_ready_s)));

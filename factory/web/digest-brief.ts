@@ -32,6 +32,7 @@ const DG_WORDS = {
   unscheduled: ['No digest is scheduled', 'Няма насрочен обзор'],
   changeTime: ['Change the time in Settings', 'Смени часа в Настройки'],
   ageToday: ['today', 'днес'],
+  completed: ['completed without a change', 'завърши без промяна'],
 } as const satisfies Record<string, DgWords>;
 const dgLandedOn = (main: string): DgWords => [`Landed on ${main}`, `Слято в ${main}`];
 const dgPendingDays = (n: number): DgWords => (n === 1 ? ['1 day waits for your approval', '1 ден чака твоето одобрение'] : [`${n} days wait for your approval`, `${n} дни чакат твоето одобрение`]);
@@ -194,6 +195,39 @@ function dgLine(record: DigestRecord, entry: DgEntry, lang: DgLang): HTMLElement
   return item;
 }
 
+type DgDay = 'yesterday' | 'today';
+
+// The digest's Yesterday can begin days back, so a run from before the last calendar day has its date.
+function dgCompletedLine(record: DigestRecord, job: { ticket: string; title: string; at: string }): DigestText {
+  const at = new Date(job.at);
+  const start = new Date(record.started_at);
+  const early = at < new Date(start.getFullYear(), start.getMonth(), start.getDate() - 1);
+  const [, month, day] = localTime(job.at).slice(0, 10).split('-');
+  const line = (words: string): string => `${job.ticket} ${job.title} · ${words} · ${early ? `${day}.${month} ` : ''}${dgClock(at)}`;
+  const [english, bulgarian] = DG_WORDS.completed;
+  return { text: line(dgBulgarian(record) ? bulgarian : english), en: line(english) };
+}
+
+// The app's runs that completed without a change on one of the digest's two days, oldest first. The
+// midnight between the days is in both saved windows and counts for today.
+function dgCompleted(record: DigestRecord, app: string, day: DgDay): DigestText[] {
+  const span = record.daily_days?.[day];
+  if (span === undefined) {
+    return [];
+  }
+  const [from, to] = [Date.parse(span.from), Date.parse(span.to)];
+  const runs = (record.daily_sources ?? []).filter((source) => source.app === app).flatMap((source) => source.jobs ?? []).filter((job) => {
+    const at = Date.parse(job.at);
+    return job.state === 'completed' && at >= from && (day === 'today' ? at <= to : at < to);
+  });
+  return runs.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).map((job) => dgCompletedLine(record, job));
+}
+
+// What is done on a day, in the card and in the copy: the model's items, then the completed runs.
+function dgDoneOn(record: DigestRecord, daily: DigestDaily, day: DgDay): Array<DigestItem | DigestText> {
+  return [...((day === 'yesterday' ? daily.yesterday : daily.today_done) ?? []), ...dgCompleted(record, daily.app, day)];
+}
+
 function dgCopyItem(record: DigestRecord, value: DigestItem | DigestText, lang: 'local' | 'en'): string {
   if (!dgIsItem(value)) {
     return dgIn(value, lang);
@@ -203,20 +237,20 @@ function dgCopyItem(record: DigestRecord, value: DigestItem | DigestText, lang: 
   return `${dgIn(value.topic, lang)}${named}: ${dgIn(value.text, lang)}`;
 }
 
-// In Both, a daily with only plain, untranslated text needs just one block.
+// In Both, a daily with only plain, untranslated text needs just one block, and so do two blocks with
+// the same words.
 function dgCopyText(record: DigestRecord, daily: DigestDaily, lang: DgLang): string {
-  const done = daily.today_done ?? [];
   const parts: ReadonlyArray<readonly [DgWords, ReadonlyArray<{ value: DigestItem | DigestText; done: boolean }>]> = [
-    [dgYesterdayWords(record), (daily.yesterday ?? []).map((value) => ({ value, done: false }))],
-    [DG_WORDS.today, [...done.map((value) => ({ value, done: true })), ...[...(daily.next ?? []), ...(daily.plan ?? [])].map((value) => ({ value, done: false }))]],
+    [dgYesterdayWords(record), dgDoneOn(record, daily, 'yesterday').map((value) => ({ value, done: false }))],
+    [DG_WORDS.today, [...dgDoneOn(record, daily, 'today').map((value) => ({ value, done: true })), ...[...(daily.next ?? []), ...(daily.plan ?? [])].map((value) => ({ value, done: false }))]],
     [DG_WORDS.problems, (daily.problems ?? []).map((value) => ({ value, done: false }))],
   ];
   const texts = parts.flatMap(([, entries]) => entries.map((entry) => entry.value));
   const english = texts.length === 0 || texts.some((value) => dgIsItem(value) || dgPair(value).en !== null);
   const blocks: ReadonlyArray<'local' | 'en'> = lang !== 'both' ? [lang] : english ? ['local', 'en'] : ['local'];
-  return blocks.map((block) => parts.flatMap(([title, entries]) => (entries.length === 0 ? [] : [
+  return [...new Set(blocks.map((block) => parts.flatMap(([title, entries]) => (entries.length === 0 ? [] : [
     `${dgHead(record, title, block)}:`, ...entries.map((entry) => `- ${entry.done ? 'done: ' : ''}${dgCopyItem(record, entry.value, block)}`),
-  ])).join('\n')).join('\n\n');
+  ])).join('\n')))].join('\n\n');
 }
 
 async function copyDaily(app: string, text: string): Promise<void> {

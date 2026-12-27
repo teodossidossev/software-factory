@@ -543,11 +543,18 @@ function modelInput(workspaces: DigestWorkspace[], dailies: DailySource[], perio
       landed, branches: workspace.track ? git.branches : git.branches.filter((branch) => branch.mine), my_commits: myCommits,
     };
   });
-  const daily = dailies.map((source) => {
+  // The page shows the completed runs from the saved sources. The model gets nothing of them: no row, no
+  // app that has only them, and no workspace that is in the source for them alone.
+  const readable = new Set(repos.map((repo) => repo.name));
+  const daily = dailies.flatMap((source) => {
+    const jobs = source.jobs.filter((job) => job.state !== 'completed').map((job) => ({ ...job }));
+    if (source.commits.length === 0 && jobs.length === 0 && source.open_branches.length === 0) {
+      return [];
+    }
     const commits = source.commits.map((commit) => ({ ...commit, landed: commit.landed === true, ticket: ticketKey(commit.subject, commit.ref) }));
     cut.push(...commits);
-    const jobs = source.jobs.map((job) => ({ ...job }));
-    return { app: source.app, workspaces: source.workspaces, commits, jobs, open_branches: source.open_branches.map((branch) => ({ workspace: branch.workspace, name: branch.name, ahead: branch.ahead, behind: branch.behind, overlap: branch.overlap ?? [], ticket: branch.ticket })) };
+    const names = source.workspaces.filter((name) => readable.has(name) || jobs.some((job) => job.workspace === name));
+    return { app: source.app, workspaces: names, commits, jobs, open_branches: source.open_branches.map((branch) => ({ workspace: branch.workspace, name: branch.name, ahead: branch.ahead, behind: branch.behind, overlap: branch.overlap ?? [], ticket: branch.ticket })) };
   });
   const apps: Record<string, string[]> = {};
   for (const workspace of workspaces) {

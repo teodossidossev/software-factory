@@ -1523,3 +1523,24 @@ test('the shared scan (src/budget-calibration-records.ts): at a fixed clock the 
   const limited = await new Goals(env.state, jobs, { now: () => NOW, maxJobs: 1 }).compute({ workspace: 'app' });
   assert.deepEqual([limited.notes.truncated, limited.budget_calibration!.coverage.truncated, limited.coverage.completed], [2, 2, 1]);
 });
+
+test('a completed run is no delivery: one of a ticket that landed already, and one of a ticket that never landed, leave every number of the deliveries and of the calibration as it was', async () => {
+  const env = await newEnv('goals-completed-run');
+  const jobs = new JobStore(env.state);
+  // P-1 landed in its archived run, P-2 a week later.
+  await makeJob(jobs, 'app', 'P-1.20261105T100000Z', job('app', 'P-1', { points: 3 }), [1.5]);
+  await event(jobs, 'app', 'P-1.20261105T100000Z', on('2026-11-04'), onTarget);
+  await makeJob(jobs, 'app', 'P-2', job('app', 'P-2', { points: 2, created_at: on('2026-11-08', '09:00') }), [2]);
+  await event(jobs, 'app', 'P-2', on('2026-11-10'), onTarget);
+  const compute = async (): Promise<Omit<GoalsPayload, 'generated_at'>> => {
+    const { generated_at: _at, ...payload } = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'app' });
+    return payload;
+  };
+  const before = await compute();
+  assert.deepEqual([before.coverage.completed, ticketOf(before as GoalsPayload, 'app/P-1').landed_at], [2, on('2026-11-04')]);
+  for (const [ticket, points] of [['P-1', 3], ['P-9', 5]] as const) {
+    await makeJob(jobs, 'app', ticket, job('app', ticket, { points, state: 'completed', created_at: on('2026-11-09', '09:00'), updated_at: on('2026-11-09') }), [40]);
+    await event(jobs, 'app', ticket, on('2026-11-09'), { state: { from: 'running_step', to: 'completed' } });
+  }
+  assert.deepEqual(await compute(), before);
+});

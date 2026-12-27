@@ -6,6 +6,7 @@ import { DIGEST_ID, DigestStore } from './digest-run.js';
 import { explanationPath, readExplanation } from './explain.js';
 import { GATE_REVIEWER } from './gate.js';
 import { type CostEntry, costOf, costSum, keptJobCosts } from './job-cost.js';
+import { completionTime, jobFinish } from './job-outcome.js';
 import { type GateTokens, type Job, type JobDir, type JobState, type JobStore, RUNNING_STATES, statesWith, TERMINAL_STATES } from './jobs.js';
 import { type LedgerEntry, SIMPLIFIER } from './ledger.js';
 import { dateOf, firstMonday, localTime } from './local-time.js';
@@ -13,6 +14,7 @@ import { entryOf, type Outcome, type Outcomes, outcomeOf } from './metrics.js';
 import { QueueStore } from './queue.js';
 import { REVIEWER, type ReviewItem, type Severity } from './review.js';
 import { type ArmRow, armRows, type FindingsChecklistArmRow, findingsChecklistArmRows, type FixSessionArmRow, fixSessionArmRows, median } from './stats-arms.js';
+import { type CompletedRun, type CompletedRuns, completedRuns } from './stats-completed.js';
 import { archivedEventSums, type EventSums } from './stats-event-cache.js';
 import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
@@ -141,6 +143,8 @@ export interface JobRow {
   title: string | null;
   state: JobState;
   created_at: string;
+  // Only a completed job has it: the time of its finish.
+  completed_at?: string;
   iterations: number;
   cost_usd: number;
   cost_complete: boolean;
@@ -197,10 +201,13 @@ export interface StatsPayload {
     cost_usd: number;
     codex_tokens: GateTokens;
     jobs_started: number;
-    jobs_finished: { total: number; pushed: number; aborted: number; failed: number };
+    // completed is absent when no run completed without a change.
+    jobs_finished: { total: number; pushed: number; aborted: number; failed: number; completed?: number };
     median_time_to_ready_s: number | null;
     median_iterations: number | null;
   };
+  // Only in an answer to weeks in which a run completed without a change.
+  completed_runs?: CompletedRuns;
   days_rows: DayRow[];
   roles: RoleRow[];
   by_workspace: WorkspaceRow[];
@@ -227,7 +234,9 @@ const SPIKE_DAYS = 30;
 const WAITING_STATES = statesWith('waiting');
 const READY_STATES: readonly string[] = statesWith('ready');
 const CHURN_CODES: readonly string[] = codesWith('ledger');
-const EVENT_MARKS = ['"type":"result"', '"type":"review"', '"type":"review_failed"', '"type":"simplify_chosen"', '"state":{'];
+// Only a line with one of these is parsed. "state" stands alone, as in the Digest's scan, so whitespace
+// after it hides no change of state.
+const EVENT_MARKS = ['"type":"result"', '"type":"review"', '"type":"review_failed"', '"type":"simplify_chosen"', '"state"'];
 const CHECK_FILE = /^[0-9a-f]{16}\.json$/;
 const READ_CHUNK = 1024 * 1024;
 
@@ -261,8 +270,8 @@ const noOutcomes = (): Outcomes => ({ fixed: 0, contested: 0, accepted: 0, nit: 
 const noGateTokens = (): GateTokens => ({ input: 0, cached_input: 0, output: 0 });
 const noClaudeTokens = (): ClaudeTokens => ({ input: 0, output: 0 });
 const isTerminal = (state: JobState): boolean => TERMINAL_STATES.includes(state);
-// A completed workflow delivered no change, so it is not counted or compared with finished jobs.
-const isFinished = (state: JobState): boolean => isTerminal(state) && state !== 'completed';
+// A run that completed without a change counts as finished but is not compared with other jobs.
+const isCompared = (state: JobState): boolean => isTerminal(state) && state !== 'completed';
 const sumCosts = (cost: Record<string, number>): number => Object.values(cost).reduce((total, value) => total + value, 0);
 
 export const money = (value: number): string => `$${value.toFixed(2)}`;
@@ -337,9 +346,10 @@ interface JobData {
   events: EventSums | null;
 }
 
-const emptySums = (): EventSums => ({ tokens: new Map(), runs: [], ready: null, pushed: null, stops: [], chosen: [] });
+const emptySums = (): EventSums => ({ tokens: new Map(), runs: [], ready: null, pushed: null, completed: null, stops: [], chosen: [] });
 const copySums = (sums: EventSums): EventSums => ({
-  tokens: new Map([...sums.tokens].map(([key, value]) => [key, { ...value }])), runs: [...sums.runs], ready: sums.ready, pushed: sums.pushed ?? null, stops: [...sums.stops], chosen: [...sums.chosen],
+  tokens: new Map([...sums.tokens].map(([key, value]) => [key, { ...value }])), runs: [...sums.runs], ready: sums.ready, pushed: sums.pushed ?? null,
+  completed: sums.completed ?? null, stops: [...sums.stops], chosen: [...sums.chosen],
 });
 const tokenKey = (role: string, day: string): string => `${role}\n${day}`;
 
@@ -398,6 +408,7 @@ function addLine(sums: EventSums, line: string): void {
   if (day === undefined) {
     return;
   }
+  sums.completed ??= completionTime(record) ?? null;
   const add = (role: Role, tokens: ClaudeTokens): void => {
     const key = tokenKey(role, day);
     const sum = sums.tokens.get(key) ?? noClaudeTokens();
@@ -889,6 +900,7 @@ export class Stats {
     const readyTimes: number[] = [];
     const pushedIterations: number[] = [];
     const jobRows: Array<JobRow & { data: JobData }> = [];
+    const completed: CompletedRun[] = [];
     const planChecks = new Map<string, { plan_checks: number; plan_check_usd: number; plan_check_usd_complete: boolean }>();
     for (const record of checks.records) {
       const key = `${record.workspace}/${record.ticket}`;
@@ -940,15 +952,18 @@ export class Stats {
           wsRow.jobs_started += 1;
         }
       }
-      // Use the first push when available so recovery cannot move the reported finish.
-      const firstPush = events?.pushed ?? null;
-      const finishedState = firstPush !== null ? 'pushed' : job.state;
-      const finishedRow = firstPush !== null || isFinished(job.state) ? rows.get(dayOf(firstPush ?? job.updated_at) ?? '') : undefined;
-      if (finishedRow !== undefined) {
+      const cost = costSum(costs);
+      const finish = jobFinish(job, { pushed: events?.pushed ?? null, completed: events?.completed ?? null });
+      const completedAt = finish?.outcome === 'completed' ? finish.at : undefined;
+      if (completedAt !== undefined) {
+        completed.push({ created_at: job.created_at, completed_at: completedAt, cost });
+      }
+      const finishedRow = finish === undefined ? undefined : rows.get(dayOf(finish.at) ?? '');
+      if (finish !== undefined && finishedRow !== undefined) {
         finishedRow.finished += 1;
         totals.jobs_finished.total += 1;
-        totals.jobs_finished[finishedState as 'pushed' | 'aborted' | 'failed'] += 1;
-        if (finishedState === 'pushed') {
+        totals.jobs_finished[finish.outcome] = (totals.jobs_finished[finish.outcome] ?? 0) + 1;
+        if (finish.outcome === 'pushed') {
           pushedIterations.push(job.iteration);
         }
       }
@@ -1017,10 +1032,9 @@ export class Stats {
         }
       }
 
-      if (inPeriod(job.created_at) || inPeriod(job.updated_at) || !isTerminal(job.state)) {
+      if (inPeriod(job.created_at) || inPeriod(completedAt ?? job.updated_at) || !isTerminal(job.state)) {
         const claude = noFindings();
         const codex = noFindings();
-        const cost = costSum(costs);
         for (const record of summary.reviews.values()) {
           addFindings(claude, findingsOf(record.items));
         }
@@ -1029,7 +1043,7 @@ export class Stats {
         }
         jobRows.push({
           workspace: dir.workspace, ticket: job.ticket, dir: dir.name, archived: dir.archived, title: summary.title, state: job.state, created_at: job.created_at,
-          iterations: job.iteration, cost_usd: cost.usd ?? 0, cost_complete: cost.complete,
+          ...(completedAt === undefined ? {} : { completed_at: completedAt }), iterations: job.iteration, cost_usd: cost.usd ?? 0, cost_complete: cost.complete,
           codex_tokens: job.gate_tokens, claude, codex, time_to_ready_s: timeToReady,
           ...(planChecks.get(`${dir.workspace}/${job.ticket}`) ?? { plan_checks: 0, plan_check_usd: 0, plan_check_usd_complete: true }),
           claude_review: job.claude_review ?? null, data,
@@ -1113,6 +1127,8 @@ export class Stats {
     ].sort((a, b) => b.at.localeCompare(a.at) || warningTicket(a).localeCompare(warningTicket(b)));
 
     const current = dirs.filter((dir): dir is ReadableDir => !dir.archived && dir.job !== undefined && chosen(dir.workspace)).map((dir) => dir.job.state);
+    const compared = jobRows.filter((row) => row.state !== 'completed');
+    const completedNumbers = query.weeks === undefined ? undefined : completedRuns(completed, periodDays);
     let queued: number | null;
     try {
       queued = (await new QueueStore(this.#stateDir, 1).read()).entries.filter((entry) => chosen(entry.workspace)).length;
@@ -1133,6 +1149,7 @@ export class Stats {
         queued,
       },
       totals,
+      ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
       days_rows: [...rows.values()],
       roles: [...roles.values()],
       by_workspace: [...byWorkspace.values()].sort((a, b) => a.workspace.localeCompare(b.workspace)).map(({ ready, ...row }) => ({
@@ -1141,9 +1158,9 @@ export class Stats {
       stages: [stages.claude_review, stages.codex_gate, stages.task_check],
       task_check_modes: [...modes.values()],
       second_opinion: { codex_after_claude: secondOpinion(codexAfterClaude), claude_after_codex: secondOpinion(claudeAfterCodex) },
-      arms: armRows(jobRows, inPeriod),
-      arms_fix_session: fixSessionArmRows(jobRows, inPeriod),
-      arms_findings_checklist: findingsChecklistArmRows(jobRows, inPeriod),
+      arms: armRows(compared, inPeriod),
+      arms_fix_session: fixSessionArmRows(compared, inPeriod),
+      arms_findings_checklist: findingsChecklistArmRows(compared, inPeriod),
       simplify,
       jobs: jobRows.sort((a, b) => b.cost_usd - a.cost_usd || b.created_at.localeCompare(a.created_at)).slice(0, MAX_JOB_ROWS).map(({ data: _data, ...row }) => row),
       warnings,
@@ -1183,7 +1200,7 @@ const jobTarget = (data: JobData): WarningTarget => ({ kind: 'job', workspace: d
 // A churn stop must also fall in the recent window.
 function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { data: JobData }>, recent: (ts: unknown) => boolean): StatsWarning[] {
   const warnings: StatsWarning[] = [];
-  const finished = read.filter((data) => isFinished(data.job.state)).sort((a, b) => b.job.updated_at.localeCompare(a.job.updated_at));
+  const finished = read.filter((data) => isCompared(data.job.state)).sort((a, b) => b.job.updated_at.localeCompare(a.job.updated_at));
   const costs = new Map(rows.map((row) => [row.data, row.cost_usd]));
   const costOfJob = (data: JobData): number => costs.get(data) ?? costSum(data.costs).usd ?? 0;
   for (const row of rows) {

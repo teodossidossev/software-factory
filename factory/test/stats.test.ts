@@ -10,6 +10,7 @@ import { appendFileSync } from 'node:fs';
 import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
+import { jobsOf } from '../src/digest-jobs.js';
 import { DigestStore } from '../src/digest-run.js';
 import { recordOwnStep } from '../src/execution/review-result-hooks.js';
 import { type EventRecord, type GateRecord, type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
@@ -297,7 +298,7 @@ test('warnings: a job far above the usual cost, iterations and gate tokens with 
   assert.equal(ref.notes.digest_excluded, true);
 });
 
-test('a completed workflow is no finished job, no reference for an unusual one and never unusual itself, and its cost counts; a result of iteration zero is in no review stage', async () => {
+test('a completed run is a finished job, no reference for an unusual one and never unusual itself, and its cost counts; a result of iteration zero is in no review stage', async () => {
   const env = await newEnv('stats-completed');
   const jobs = new JobStore(env.state);
   // X-1 has its five references. Y-1 has four: with C-2 among them it would be unusual.
@@ -313,10 +314,136 @@ test('a completed workflow is no finished job, no reference for an unusual one a
   }, false, { reviewModel: 'm', reviewEffort: 'high' }, false, { visit: '20261106T090000000Z-11111111', session: '20261106T090000001Z-22222222', routable: true });
   assert.equal(early?.path, 'iterations/000/skill.result-20261106T090000001Z-22222222.json');
   const after = await stats(env.state, jobs).compute({ days: 7, workspace: null });
-  assert.deepEqual([after.totals.jobs_finished, after.warnings, after.stages], [before.totals.jobs_finished, before.warnings, before.stages]);
+  assert.deepEqual([after.warnings, after.stages], [before.warnings, before.stages]);
+  assert.equal(Object.hasOwn(before.totals.jobs_finished, 'completed'), false);
+  assert.deepEqual(after.totals.jobs_finished, { ...before.totals.jobs_finished, total: before.totals.jobs_finished.total + 2, completed: 2 });
+  assert.deepEqual([dayRow(after, '2026-11-05').finished - dayRow(before, '2026-11-05').finished, dayRow(after, '2026-11-06').finished - dayRow(before, '2026-11-06').finished], [1, 1]);
   assert.deepEqual(after.warnings.map((warning) => [warning.kind, warning.text.slice(0, 4)]), [['job_unusual', 'X-1:']]);
   assert.equal(after.totals.cost_usd - before.totals.cost_usd, 50);
-  assert.deepEqual(after.jobs.filter((row) => row.ticket.startsWith('C-')).map((row) => row.state), ['completed', 'completed']);
+  assert.deepEqual(after.jobs.filter((row) => row.ticket.startsWith('C-')).map((row) => [row.state, row.completed_at]), [['completed', on('2026-11-06')], ['completed', on('2026-11-05')]]);
+});
+
+const completedMark = (ts: string): Record<string, unknown> => ({ ts, state: { from: 'running_step', to: 'completed' } });
+
+test('completed runs: each run once on the day of its first mark, two of one ticket as two, a Sunday mark in the week before a Monday update; broken and unfinished records fall back to the last update; both query forms and the workspace', async () => {
+  const env = await newEnv('stats-completed-runs');
+  const jobs = new JobStore(env.state);
+  // The first run ended on Sunday, a minute before the last write of its record on Monday.
+  await makeJob(jobs, 'app', 'TW-1', [{ ended: on('2026-11-01'), cost: 2 }], { state: 'completed', created_at: on('2026-10-30', '09:00'), updated_at: on('2026-11-02', '00:00') });
+  await event(jobs, 'app', 'TW-1', completedMark(on('2026-11-01', '23:59')));
+  await event(jobs, 'app', 'TW-1', completedMark(on('2026-11-03')));
+  await jobs.archive('app', 'TW-1');
+  // The second run cost a recorded zero.
+  await makeJob(jobs, 'app', 'TW-1', [{ ended: on('2026-11-04'), cost: 0 }], { state: 'completed', created_at: on('2026-11-04', '09:00'), updated_at: on('2026-11-04', '10:00') });
+  await event(jobs, 'app', 'TW-1', completedMark(on('2026-11-04', '10:00')));
+  // No record of this log is a mark, and the run has no cost at all.
+  await makeJob(jobs, 'app', 'BR-1', [], { state: 'completed', created_at: on('2026-11-05', '09:00'), updated_at: on('2026-11-06', '11:00') });
+  const log = jobs.eventsPath('app', 'BR-1');
+  await event(jobs, 'app', 'BR-1', { ...completedMark(on('2026-11-02')), type: 'note' });
+  await event(jobs, 'app', 'BR-1', { ...completedMark(on('2026-11-02')), iteration: '1' });
+  await event(jobs, 'app', 'BR-1', completedMark('yesterday'));
+  await appendFile(log, `{"ts":"${on('2026-11-02')}","iteration":1,"state":{"to":"completed"}\n`);
+  await appendFile(log, JSON.stringify({ iteration: 1, ...completedMark(on('2026-11-05', '10:00')) }));
+  // It ends before it starts, so its time does not count.
+  await makeJob(jobs, 'app', 'RV-1', [{ ended: on('2026-11-05'), cost: 1 }], { state: 'completed', created_at: on('2026-11-06', '09:00'), updated_at: on('2026-11-06') });
+  await event(jobs, 'app', 'RV-1', completedMark(on('2026-11-05')));
+  // A first push stays the finish of a job that failed at its landing; an aborted job has its last update.
+  await makeJob(jobs, 'app', 'PU-1', [], { state: 'failed', created_at: on('2026-10-30'), updated_at: on('2026-11-06') });
+  await event(jobs, 'app', 'PU-1', { ts: on('2026-10-31'), state: { from: 'handed_over', to: 'pushed' } });
+  await event(jobs, 'app', 'PU-1', { ts: on('2026-11-05'), state: { from: 'handed_over', to: 'pushed' } });
+  await makeJob(jobs, 'app', 'AB-1', [], { state: 'aborted' });
+  await makeJob(jobs, 'web', 'WB-1', [{ ended: on('2026-11-05'), cost: 4 }], { state: 'completed', updated_at: on('2026-11-05', '10:00') });
+
+  let clock = NOW.getTime();
+  const counter = stats(env.state, jobs, { now: () => new Date(clock) });
+  const days = await counter.compute({ days: 7, workspace: 'app' });
+  assert.deepEqual(days.totals.jobs_finished, { total: 5, pushed: 0, aborted: 1, failed: 0, completed: 4 });
+  assert.deepEqual(days.days_rows.map((row) => row.finished), [1, 0, 0, 1, 1, 2, 0]);
+  assert.equal(Object.hasOwn(days, 'completed_runs'), false);
+  const ends = (payload: StatsPayload): unknown => payload.jobs.filter((row) => row.state === 'completed').map((row) => [row.ticket, row.archived, row.completed_at]).sort();
+  assert.deepEqual(ends(days), [
+    ['BR-1', false, on('2026-11-06', '11:00')], ['RV-1', false, on('2026-11-05')], ['TW-1', false, on('2026-11-04', '10:00')], ['TW-1', true, on('2026-11-01', '23:59')],
+  ]);
+  assert.deepEqual(days.jobs.filter((row) => row.state !== 'completed' && Object.hasOwn(row, 'completed_at')), []);
+
+  const six = await counter.compute({ weeks: 6, workspace: 'app' });
+  assert.deepEqual(six.totals.jobs_finished, { total: 6, pushed: 1, aborted: 1, failed: 0, completed: 4 });
+  assert.equal(dayRow(six, '2026-10-31').finished, 1);
+  const weeks = (first: number, second: number): unknown => [
+    { week: '2026-11-02', count: first }, { week: '2026-10-26', count: second }, ...['2026-10-19', '2026-10-12', '2026-10-05', '2026-09-28'].map((week) => ({ week, count: 0 })),
+  ];
+  // 26 hours is the middle of one hour, 26 hours and almost 63.
+  assert.deepEqual(six.completed_runs, { weeks: weeks(3, 1), median_elapsed_s: 26 * 3600, cost_usd: 3, cost_complete: false });
+  assert.deepEqual((await counter.compute({ weeks: 6, workspace: null })).completed_runs?.weeks, weeks(4, 1));
+  assert.deepEqual((await counter.compute({ weeks: 6, workspace: 'web' })).completed_runs, { weeks: weeks(1, 0), median_elapsed_s: 3600, cost_usd: 4, cost_complete: true });
+
+  // The last line of BR-1 is a mark once it has its newline.
+  await appendFile(log, '\n');
+  clock += STATS_CACHE_MS + 1;
+  assert.equal((await counter.compute({ days: 7, workspace: 'app' })).jobs.find((row) => row.ticket === 'BR-1')!.completed_at, on('2026-11-05', '10:00'));
+});
+
+test('completed runs: a mark with whitespace between its JSON tokens is one, for Stats and the Digest alike: the run ends in the week of the mark, not of its last update', async () => {
+  const env = await newEnv('stats-completed-whitespace');
+  const jobs = new JobStore(env.state);
+  const end = on('2026-10-29');
+  const marks: Record<string, string> = {
+    'WS-1': `{"ts": "${end}", "iteration": 1, "state": {"from": "running_step", "to": "completed"}}`,
+    'WS-2': `{ "ts" : "${end}" , "iteration" : 1 , "state"\t: \t{ "to" : "completed" } }\r`,
+  };
+  for (const [ticket, mark] of Object.entries(marks)) {
+    await makeJob(jobs, 'app', ticket, [], { state: 'completed', created_at: on('2026-10-29', '10:00'), updated_at: on('2026-11-05') });
+    await writeFile(jobs.eventsPath('app', ticket), `${mark}\n`);
+  }
+  const { jobs: rows, completed_runs: runs, days_rows: days } = await stats(env.state, jobs).compute({ weeks: 6, workspace: 'app' });
+  assert.deepEqual(runs?.weeks.slice(0, 2), [{ week: '2026-11-02', count: 0 }, { week: '2026-10-26', count: 2 }]);
+  assert.deepEqual([runs?.median_elapsed_s, days.filter((row) => row.finished > 0).map((row) => [row.day, row.finished])], [7200, [['2026-10-29', 2]]]);
+  const { done } = await jobsOf(jobs, ['app'], {
+    yesterday: { from: on('2026-10-29', '00:00'), to: on('2026-10-30', '00:00') }, today: { from: on('2026-10-30', '00:00'), to: on('2026-10-30') },
+  });
+  assert.deepEqual(done.map((row) => [row.ticket, row.at]).sort(), [['WS-1', end], ['WS-2', end]]);
+  assert.deepEqual(rows.map((row) => [row.ticket, row.completed_at]).sort(), done.map((row) => [row.ticket, row.at]).sort());
+});
+
+test('completed runs: only the finish and the start decide a row; the weekly numbers count a run that the 200 rows leave out; a measured zero is a whole cost, an unknown one none', async () => {
+  const env = await newEnv('stats-completed-limit');
+  const jobs = new JobStore(env.state);
+  // Started before the seven days, completed before them and written again within them: no row.
+  await makeJob(jobs, 'late', 'L-1', [{ ended: on('2026-10-30'), cost: null }], { state: 'completed', created_at: on('2026-10-30', '09:00'), updated_at: on('2026-11-02') });
+  await event(jobs, 'late', 'L-1', completedMark(on('2026-10-31')));
+  assert.deepEqual((await stats(env.state, jobs).compute({ days: 7, workspace: 'late' })).jobs, []);
+  const late = await stats(env.state, jobs).compute({ weeks: 6, workspace: 'late' });
+  assert.deepEqual([late.jobs.map((row) => row.ticket), late.completed_runs?.cost_usd, late.completed_runs?.cost_complete], [['L-1'], null, false]);
+
+  for (let index = 0; index < 200; index += 1) {
+    await makeJob(jobs, 'app', `D-${index}`, [{ ended: on('2026-11-05'), cost: 9 }], { state: 'pushed' });
+  }
+  assert.equal(Object.hasOwn(await stats(env.state, jobs).compute({ weeks: 6, workspace: 'app' }), 'completed_runs'), false);
+  await makeJob(jobs, 'app', 'C-1', [{ ended: on('2026-11-05'), cost: 0 }], { state: 'completed', updated_at: on('2026-11-05', '10:00') });
+  const { jobs: rows, totals, completed_runs: runs } = await stats(env.state, jobs).compute({ weeks: 6, workspace: 'app' });
+  assert.deepEqual([rows.length, rows.some((row) => row.ticket === 'C-1'), totals.jobs_finished.completed], [200, false, 1]);
+  assert.deepEqual([runs?.weeks[0], runs?.median_elapsed_s, runs?.cost_usd, runs?.cost_complete], [{ week: '2026-11-02', count: 1 }, 3600, 0, true]);
+});
+
+test('completed runs: a run whose settings fit an arm of all three comparisons leaves each of them as it was', async () => {
+  const env = await newEnv('stats-completed-arms');
+  const jobs = new JobStore(env.state);
+  const settings = { claude_review: true, fix_session: 'fresh', findings_checklist: 'a'.repeat(64) } as const;
+  const arms = async (): Promise<unknown> => {
+    const payload = await stats(env.state, jobs).compute({ days: 7, workspace: null });
+    return [payload.arms, payload.arms_fix_session, payload.arms_findings_checklist];
+  };
+  const make = async (ticket: string, state: Job['state']): Promise<void> => {
+    await makeJob(jobs, 'app', ticket, [{ ended: on('2026-11-05'), cost: 1 }, { ended: on('2026-11-05'), cost: 2 }], { ...settings, state });
+    await jobs.writeGate('app', ticket, 1, gate([item('a', 'A.', 'blocker')], on('2026-11-05')));
+  };
+  await make('P-1', 'pushed');
+  const before = await arms();
+  await make('C-1', 'completed');
+  assert.deepEqual(await arms(), before);
+  // The same run counts in each of the three when it ended otherwise.
+  await make('C-1', 'aborted');
+  assert.deepEqual((await arms() as Array<Array<{ jobs: number }>>).map(([first]) => first!.jobs), [2, 2, 2]);
 });
 
 // A job still working, iterations of cost each, last updated at updated.
@@ -1022,12 +1149,13 @@ test('archived event sums (SF-354): the first computation reads the log and save
     assert.equal(first.jobs.find((row) => row.ticket === 'C-1')!.time_to_ready_s, 7200);
     assert.equal((await stat(saved)).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(await readFile(saved, 'utf8')), {
-      version: 2, zone: 'Europe/Sofia', log: await logFields(log),
+      version: 3, zone: 'Europe/Sofia', log: await logFields(log),
       sums: {
         tokens: [['implementer\n2026-11-05', { input: 100, output: 10 }], ['claude_review\n2026-11-05', { input: 50, output: 5 }]],
         runs: [{ ts: on('2026-11-05', '10:30'), reviewer: 'claude', failed: false }, { ts: on('2026-11-05', '10:40'), reviewer: 'codex', failed: true }],
         ready: on('2026-11-05', '11:00'),
         pushed: null,
+        completed: null,
         stops: [{ ts: on('2026-11-05', '12:00'), code: 'review_churn' }],
         chosen: [{ ts: on('2026-11-06'), choice: 'skip' }],
       },
@@ -1133,8 +1261,11 @@ test('archived event sums (SF-354): a record of another version or zone, bad JSO
   };
   const addTokens = (pair: unknown[]): string => withSums((sums) => void (sums.tokens as unknown[]).push(pair));
   const bad: Record<string, string> = {
-    'another version': JSON.stringify({ ...record(), version: 3 }),
+    'another version': JSON.stringify({ ...record(), version: 4 }),
     'the version before the first push was kept': JSON.stringify({ ...record(), version: 1 }),
+    'the version before the completion was kept': JSON.stringify({ ...record(), version: 2 }),
+    'no completion': withSums((sums) => void delete sums.completed),
+    'a malformed completion': withSums((sums) => void (sums.completed = 'yesterday')),
     'a malformed first push': withSums((sums) => void (sums.pushed = 'yesterday')),
     'another zone': JSON.stringify({ ...record(), zone: 'UTC' }),
     'another inode': JSON.stringify({ ...record(), log: { ...record().log, ino: record().log.ino! + 1 } }),
@@ -1179,6 +1310,34 @@ test('archived event sums (SF-354): a record of another version or zone, bad JSO
     }
     assert.ok((await stat(saved)).isDirectory());
     assert.deepEqual((await readdir(jobs.dir('app', name))).filter((file) => file.endsWith('.tmp')), []);
+  } finally {
+    spy.restore();
+  }
+});
+
+test('archived event sums: the completion of an archived run is saved and read back; a version 2 record is rebuilt from the log; one that cannot be saved leaves the scanned time', async () => {
+  const env = await newEnv('stats-archived-completed');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'C-4', [], { state: 'completed', updated_at: on('2026-11-06') });
+  await event(jobs, 'app', 'C-4', completedMark(on('2026-11-05', '15:00')));
+  const name = await jobs.archive('app', 'C-4');
+  const log = jobs.eventsPath('app', name);
+  const saved = join(jobs.dir('app', name), EVENT_SUMS_FILE);
+  const spy = await readSpy(log);
+  const read = async (): Promise<[unknown, number]> => {
+    spy.positions.length = 0;
+    const payload = await stats(env.state, jobs).compute(WEEK);
+    return [payload.jobs[0]!.completed_at, spy.positions.length];
+  };
+  try {
+    assert.deepEqual([await read(), await read()], [[on('2026-11-05', '15:00'), 1], [on('2026-11-05', '15:00'), 0]]);
+    const good = await readFile(saved, 'utf8');
+    const { sums: { completed: _none, ...sums }, ...record } = JSON.parse(good) as { sums: Record<string, unknown> };
+    await writeFile(saved, JSON.stringify({ ...record, version: 2, sums }));
+    assert.deepEqual([await read(), await readFile(saved, 'utf8')], [[on('2026-11-05', '15:00'), 1], good]);
+    await rm(saved);
+    await mkdir(saved);
+    assert.deepEqual([await read(), await read()], [[on('2026-11-05', '15:00'), 1], [on('2026-11-05', '15:00'), 1]]);
   } finally {
     spy.restore();
   }

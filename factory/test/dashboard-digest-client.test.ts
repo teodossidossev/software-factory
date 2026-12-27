@@ -455,6 +455,55 @@ test('digest client: Copy for the stand-up: Since Friday, Today (done first) and
   assert.doesNotMatch(await copy(plain.page, plain.copied), /\n\n/);
 });
 
+// A run of an app that completed without a change, as the digest saves it.
+const completedRun = (ticket: string, at: string) => ({ workspace: 'api', ticket, title: `The ${ticket} question`, state: 'completed', at, branch: ticket });
+const sourceOf = (app: string, jobs: unknown[], commits: unknown[] = []) => ({ app, workspaces: ['api'], commits, jobs, open_branches: [] });
+
+test('digest client: the runs completed without a change stand after the model\'s items of their day, midnight today alone, and in the copy; an earlier day than yesterday has its date; the fold counts the merged job without them', async () => {
+  const merged = record().daily_sources[0]!.jobs[0]!;
+  const { page, copied } = await openDigest(record({
+    daily_sources: [sourceOf('shop', [
+      // Out of order; Friday and Sunday of the window since Friday, then midnight and the digest's own moment.
+      completedRun('SHOP-33', '2026-11-08T22:00:00.000Z'), completedRun('SHOP-32', '2026-11-08T21:59:00.000Z'), merged, completedRun('SHOP-31', '2026-11-06T07:05:00.000Z'), completedRun('SHOP-34', '2026-11-09T05:00:00.000Z'),
+    ])],
+  }));
+  const lines = (name: string, selector: string): string[] => part(page, 'shop', name).querySelectorAll(selector).map((node) => node.textContent);
+  assert.deepEqual(lines('yesterday', '.dg-tx').slice(3), ['SHOP-31 The SHOP-31 question · завърши без промяна · 06.11 09:05', 'SHOP-32 The SHOP-32 question · завърши без промяна · 23:59']);
+  assert.deepEqual(lines('yesterday', '.dg-en').slice(3), ['SHOP-31 The SHOP-31 question · completed without a change · 06.11 09:05', 'SHOP-32 The SHOP-32 question · completed without a change · 23:59']);
+  assert.deepEqual(lines('today', '.dg-done .dg-tx').slice(1), ['SHOP-33 The SHOP-33 question · завърши без промяна · 00:00', 'SHOP-34 The SHOP-34 question · завърши без промяна · 07:00']);
+  assert.equal(sourceFold(page).querySelector('summary')!.textContent, 'Съставен от 0 комита и 1 изпълнение · Made from 0 commits and 1 job');
+  const both = (await copy(page, copied)).split('\n\n');
+  assert.equal(both.length, 2);
+  assert.match(both[0]!, /^От петък:\n(- .*\n){3}- SHOP-31 .* · завърши без промяна · 06\.11 09:05\n- SHOP-32 .* · 23:59\nДнес:\n- done: Плащания .*\n- done: SHOP-33 .* · завърши без промяна · 00:00\n- done: SHOP-34 .* · 07:00\n- SHOP-8: довърши\./);
+  assert.match(both[1]!, /- SHOP-31 The SHOP-31 question · completed without a change · 06\.11 09:05\n/);
+  assert.doesNotMatch(both[1]!, /завърши/);
+});
+
+test('digest client: an app with only runs completed without a change has a card with them and the copy, no fold; so it is without a model answer; a digest in English has one text', async () => {
+  const sources = [...record().daily_sources, sourceOf('docs', [completedRun('DOC-5', '2026-11-09T04:20:00.000Z')]), sourceOf('lab', [completedRun('LAB-1', '2026-11-08T10:00:00.000Z')])];
+  const { page, copied } = await openDigest(record({ daily_sources: sources }));
+  assert.deepEqual(digest(page).querySelectorAll('.dg-card').map((node) => [node.dataset.app, node.querySelector('[data-dg="copy"]') !== null]), [['shop', true], ['docs', true], ['lab', true], ['tools', false]]);
+  // Its work under way stands on the same card.
+  assert.deepEqual([part(page, 'docs', 'yesterday'), texts(part(page, 'docs', 'today').querySelectorAll('.dg-done .dg-tx')), texts(card(page, 'docs').querySelectorAll('.dg-key'))],
+    [null, ['DOC-5 The DOC-5 question · завърши без промяна · 06:20'], ['DOC-1', 'DOC-2']]);
+  assert.equal(await copy(page, copied, 'docs'), 'Днес:\n- done: DOC-5 The DOC-5 question · завърши без промяна · 06:20\n\nToday:\n- done: DOC-5 The DOC-5 question · completed without a change · 06:20');
+  assert.deepEqual([part(page, 'lab', 'today'), card(page, 'lab').querySelectorAll('details').length], [null, 0]);
+  // The model's own daily changes nothing of the fold: a source of completed runs alone has none.
+  const alone = await openDigest(record({ in_progress: [], daily_sources: [sourceOf('shop', [completedRun('SHOP-31', '2026-11-09T04:20:00.000Z')])] }));
+  assert.equal(card(alone.page, 'shop').querySelectorAll('details').length, 0);
+  // With a commit beside them it has.
+  const commit = await openDigest(record({ in_progress: [], daily_sources: [sourceOf('shop', [completedRun('SHOP-31', '2026-11-09T04:20:00.000Z')], record().daily_sources[0]!.commits)] }));
+  assert.equal(sourceFold(commit.page).querySelector('summary')!.textContent, 'Съставен от 1 комит и 0 изпълнения · Made from 1 commit and 0 jobs');
+
+  const failed = await openDigest(record({ language: 'English', output: null, error: 'The model failed.', in_progress: [], daily_sources: sources }));
+  assert.deepEqual(digest(failed.page).querySelectorAll('.dg-card').map((node) => node.dataset.app), ['docs', 'lab']);
+  const english = 'Today:\n- done: DOC-5 The DOC-5 question · completed without a change · 06:20';
+  assert.equal(await copy(failed.page, failed.copied, 'docs'), english);
+  // A language without words of the page's own has the English line in both texts: one block in Both.
+  const german = await openDigest(record({ language: 'Deutsch', in_progress: [], daily_sources: sources }));
+  assert.deepEqual([langButtons(german.page)[2]!.getAttribute('aria-pressed'), await copy(german.page, german.copied, 'docs')], ['true', english]);
+});
+
 test('digest client: an older record: its plain and {text, en} texts as they are, no today_done, no in_progress, no daily jobs; Copy in Both gives the local block alone for plain strings', async () => {
   const old = record({
     in_progress: undefined,

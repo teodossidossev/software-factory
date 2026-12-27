@@ -302,7 +302,7 @@ ping never holds up a local look. The wait writes nothing.
 | `ready <workspace>/<ticket>` | the job is `ready_for_human_review` or `handed_over` (the checkout hand-over can reach it straight from MR preparation) | the job's state | its `updated_at` |
 | `completed <workspace>/<ticket>` | the current run is `completed`; an archived run does not count | the job's state | its `updated_at` |
 | `landed <workspace>/<ticket>` | the current run, else the newest readable archived one, has a dated landing mark (`merged_on_target`, or `merge_request` with `mr_state` `merged`, whatever its MR fields) or a merge request recorded `merged` | `merged` | the earliest mark's valid `merged_at`, else its `ts` (a tie: the first in the log); with no mark, the MR's valid `merged_at`, else the look's time |
-| `checked <workspace>/<ticket>` | a finished check (`failed` too) of the current Task file, its images and `builds_on` chain as they are now, that still counts | `<verdict> <blockers>/<majors>`, the combined verdict and counts with the Codex check's | its `ended_at` |
+| `checked <workspace>/<ticket>` | a finished check that still counts (`failed` too) | `<verdict> <blockers>/<majors>`, the combined verdict and counts with the Codex check's | its `ended_at` |
 | `idle <workspace>/<ticket>` | the job is `needs_human`, `paused`, `waiting_limit`, `ready_for_human_review`, `handed_over`, `pushed`, `completed`, `aborted` or `failed`; or it has no current job | the job's state, or `gone` | its `updated_at`, or the look's time for `gone` |
 | `held` | the run queue is held by hand (saved in `queue.json`) or by a job parked on a usage limit, as `sf queue list` shows | `saved` (also when both apply), else `usage_limit` | the look's time |
 | `updated` | no updating marker, before the ping and once it is answered, and `sf serve` answers the ping (its smoke may still run) | `up` | the look's time |
@@ -1460,8 +1460,8 @@ starts no runner.
 When the marker goes away (whoever removed it: a new `sf serve`, or `sf update` on a give-up, a
 rollback or `--abandon`), the catch-up runs: a runner for each job awaiting review that recovery
 left without one, one run-queue pass (which also resumes parked jobs whose limit reset), one pass of
-the plan revisions, the hand-over of the jobs waiting with `config_locked`, and a check of each trigger in
-`update-skipped-checks.json` whose current Task file still has no stored check; then that file is
+the plan revisions, the hand-over of the jobs waiting with `config_locked`, and a check for each ticket in
+`update-skipped-checks.json` that has no check that counts; then that file is
 deleted.
 
 Every runner of a resumed job is a new one: the drain waits until no runner lives, and a runner
@@ -1625,17 +1625,16 @@ runs it by itself after each change of a Task file (below); the user can always 
   not needed, with the reason `small: N scope entries, N words`. A Task that needs no check gets no
   automatic one (a trigger of it is dropped when it fires, and the queue's trigger schedules none);
   `write_task` answers `check: "not_needed"` with `check_reason`; the run queue starts it with no
-  check of its current version (plan state `not_needed`, no reason on the card); the board's
+  check that counts (plan state `not_needed`, no reason on the card); the board's
   summary is `not_needed` with `check_reason` (no Start note). A manual Check (the board, `sf
-  check-task`) always runs, and a record of the current version counts as for any Task: a
-  `not_ready` one holds the queue.
+  check-task`) always runs. A `not_ready` result that still counts holds the queue.
 
 - **Automatic runs** (SF-086, `src/task-check-auto.ts`, `AutoChecks`; only in `sf serve`, unless
   `SF_TASK_CHECK_AUTO=off`):
   - **Triggers**, per workspace and ticket: the MCP tool `write_task` after its write; the watcher
-    (below); a ticket added to the run queue (the board, `sf queue add`, `queue_add`) whose current
-    Task file has no check and no check of it runs (a pending one is rescheduled, as by any trigger);
-    a queued ticket that a pass of the run queue finds with no check of its current version once
+    (below); a ticket added to the run queue (the board, `sf queue add`, `queue_add`) with no check
+    that counts and none running (a pending one is rescheduled, as by any trigger);
+    a queued ticket that a pass of the run queue finds with no check that counts once
     nothing else holds it (section Run queue, The plan must be ready).
   - **One rule for timing**: every trigger (re)schedules a check of the ticket 60 s after its last
     trigger, so `write_task`'s own write and the watcher's event for it make one check. A new
@@ -1887,24 +1886,27 @@ runs it by itself after each change of a Task file (below); the user can always 
     A Codex step records its reader and any token usage without adding to the dollar cost.
   - The ticket's page and `sf check-task` say of each step what it found or why it did not finish; the page
     also names each step that is on and has not read the plan as it is now (`step_lines`). When the last
-    check is of another version, the page shows the findings of the current plan's own record, if it has one
-    (`own_steps` of the view), and marks the last check's as found before the plan changed. A plan that
+    check is stale, the page shows the step findings of the check that counts, if there is one
+    (`own_steps` of the view), and labels the stale findings as from the earlier check. A plan that
     needs no check starts without the steps.
-- **The open notes in the job** (`src/execution/check-notes.ts`): a job that starts on exactly the
-  text a finished check read gets that check's findings, both checkers' and of every severity, as a
+- **The open notes in the job** (`src/execution/check-notes.ts`): a job with a finished check
+  that still counts at Start gets its findings, both checkers' and of every severity, as a
   `<task_check_notes>` block in the Implementer's first prompt, and both reviewers get the same block
   in every round. It is made once at the launch, redacted, at most 12,000 characters of notes, and
   stored as the job's `check-notes.md`; an error on the way never stops a Start (one `warning:` line
   on stderr, no notes), and a record with broken JSON counts as no check.
-- **Storage**: `<state>/checks/<ws>/<ticket>/<first 16 hex of the Task file's sha256>.json`: the
+- **Storage**: `<state>/checks/<ws>/<ticket>/<first 16 hex of the check's sha256>.json`: the
   output, the model, the estimated cost and the times, and the Codex check's part (`codex`: its
   reason, status, output or error, `model`, `model_source`, `reasoning_effort`,
   `reasoning_effort_source`, tokens and times; the settings as in `gate.json`, section Jobs) when
-  Codex checked that version; never
-  in the work checkout. A later check
-  of the same Task file replaces it. A check of another version of the Task file than the current
-  one, or made before a Task file it builds on changed, is **stale**. So is one whose reading of
-  the ticket its Task builds on is no longer the one a check would make (`buildsOnHolds` in
+  Codex checks that version. It is never in the work checkout.
+  A check is **stale** when the Task file, one of its images or a Task file it builds on changes.
+  For a Task that runs a workspace's own workflow, any edit to that file or to the workspace
+  settings file that extends it makes the check stale. So does a missing or unreadable file.
+  A workflow edit alone sends no notice to the open page and schedules no check. The next read sees
+  whether the check counts. The next eligible queue pass asks for a check with the usual delay.
+  A check is also stale when its reading of the ticket it builds on differs from what a check would
+  read (`buildsOnHolds` in
   `src/builds-on.ts`, by what the job store records): it read that ticket's prepared commit, and the
   ticket's job no longer offers that commit (another one, none, or no job any more, archived merged
   or not) or its merge is recorded (`merged_on_target`, or its merge request merged), when a check
@@ -1913,7 +1915,7 @@ runs it by itself after each change of a Task file (below); the user can always 
   the pass of merged jobs records it. A record that read the Task file keeps counting once the
   ticket is merged and its job archived. `CheckStore.read` does not return a record that does not
   count, to any reader (the run queue then says "plan not checked"); its sha256 does not change,
-  and the next check of the same Task file replaces it. A failed check (an error, a turn limit, no or an invalid output) is stored as
+  and a check with the same sha256 replaces it. A failed check (an error, a turn limit, no or an invalid output) is stored as
   `failed` with its error, withheld or redacted like a failed review's (SF-045); it never counts
   as ready.
 - **Where it runs and shows**: `sf check-task <workspace> <ticket>` runs one in its own process
@@ -1927,7 +1929,7 @@ runs it by itself after each change of a Task file (below); the user can always 
   or `check not needed` with the reason as its title, SF-130); the tickets of the stream carry the
   summary (`check`, with `state` `not_needed` and `check_reason` for a Task that needs no check).
   `GET api/tickets/<ws>/<ticket>/check` is the last check with `stale`, `running`, the current
-  sha256 and `check_reason` (the reason when the current version has no check and needs none, else
+  sha256 and `check_reason` (the reason when no check counts and the Task needs none, else
   null); the planned ticket page shows it in its Plan check card (section Dashboard, SF-081: the
   tag `not needed` and the reason for such a Task; under it the ticket's rounds, `N rounds · $X`,
   `at least $X` when a cost is unknown, or `no rounds yet`, from the page payload's `check_rounds`,
@@ -1937,14 +1939,14 @@ runs it by itself after each change of a Task file (below); the user can always 
   needed: <reason>.` for such a Task). Start's confirmation adds "Task
   check: not checked", "stale", "check failed" or "not ready: N blocker, M major" when that is the
   case, and starts anyway once confirmed. The Context owner reads it with the read-only MCP tool
-  `task_check` (`{workspace, ticket}`): the check of the current Task file (`verdict` `ready`,
+  `task_check` (`{workspace, ticket}`): the check that counts (`verdict` `ready`,
   `not_ready` or `failed`, the paraphrase, findings and files, and `codex`, the Codex part
   (`verdict`, `reason`, `findings`, `error`, `model`) or null), or `verdict: "none"` when the
-  current version has none, so ChatGPT can rewrite the Task from the findings; `running` (a check
+  Task has no check that counts, so ChatGPT can rewrite the Task from the findings; `running` (a check
   of the ticket runs now) and `pending` (an automatic one is scheduled and has not started) say
   whether to wait. It cannot run one: the factory runs it after `write_task`, whose answer says
   `check: "scheduled"` (with `check_after_seconds: 60`), `"off"` (`SF_TASK_CHECK_AUTO=off`),
-  `"already_checked"` (this exact text has a check), `"draft"` (a Task with a draft status line)
+  `"already_checked"` (the current inputs have a check), `"draft"` (a Task with a draft status line)
   or `"not_needed"` (SF-130: the Task needs no check, with `check_reason`), in that order.
 
 ## Development
@@ -2176,12 +2178,13 @@ SF-065. The agents of a job see the images its Task file refers to without havin
 - **The Task check** gets them as blocks too, read by the factory from the checkout's folder (the
   check's session may not read `.software-factory/`); a missing or unusable one stores a failed
   check naming it, and no session runs. A check is stored and found by `taskCheckSha256`: the
-  Task text's sha256 without a reference, otherwise the sha256 of the text, a newline and the
+  Task text's sha256 when there are no extra lines, otherwise the sha256 of the text, a newline and the
   sorted `<name>:<sha256>` lines of the referenced images (`<name>:missing` for one that cannot
   be read; an archived Task file's images are read from `archive/<ticket>/`), so a changed image
   makes the check stale. For a Task with `builds_on` the lines of its chain follow the image
   lines, in the chain's order (`builds_on <ticket>:<sha256>`, `chainLines` in
-  `src/builds-on.ts`), so a changed Task file in the chain makes the check stale too. `write_task`'s sha256 and `job.json`'s `task_sha256` stay text-only.
+  `src/builds-on.ts`). A workspace's own workflow and the workspace settings file that extends it
+  add their file hashes after those lines. `write_task`'s sha256 and `job.json`'s `task_sha256` stay text-only.
 - **Logs**: the `prompt` event records the image names, types and sizes (`images`), never the
   bytes; image data in a logged SDK message (a Read of an image) is replaced by a note of its
   length. The Stream shows "Images: 1.png, 2.png" under the prompt. A Task file without a
@@ -5668,20 +5671,20 @@ last started a queued ticket, written with the entry's removal before each start
   Until then that ticket is listed in the entry's `waits_for` with its dependency state, as a
   `lands_after` one is (once, when it is in both).
 - **The plan must be ready** (SF-086): the scheduler starts a queued ticket only when the Task
-  check of its current Task file is `ready` (section Task check), or its entry has `force: true`.
-  A Task that needs no check (SF-130, section Task check, Where it pays) and has no check of its
-  current version is `not_needed`: it starts as a ready one does, with no reason on its card; a
-  record of its current version (a manual Check) counts as for any Task.
+  check that counts is `ready` (section Task check), or its entry has `force: true`.
+  A Task that needs no check (SF-130, section Task check, Where it pays) and has no check that
+  counts is `not_needed`: it starts as a ready one does, with no reason on its card; a
+  manual Check counts as for any Task.
   Otherwise the entry is skipped and kept in place, and its card says why: "plan not ready: N
   blocker, M major", "plan check failed", "plan being checked" (a check runs or is pending) or
-  "plan not checked" (no check of this version; also with `SF_TASK_CHECK_AUTO=off`: press Check or
+  "plan not checked" (no check that counts; also with `SF_TASK_CHECK_AUTO=off`: press Check or
   force it). A "plan check failed" entry is retried by itself, and a "plan not ready" one checked
   again once a ticket its Task lists in `lands_after` landed after its check started (section Task
   check, Re-checks of a queued ticket). A "plan not checked" one gets its check asked for in every pass once nothing else holds
   it (not forced, no next try ahead, its `lands_after` tickets merged and the ticket it builds on
   merged or with a prepared commit to build on), whatever the free slots (`onUnchecked`;
-  `sf serve`: `AutoChecks.triggerIfUnchecked`, which does nothing when a check of that version
-  exists or runs, or the Task needs none). A pending or running check reads "plan being checked",
+  `sf serve`: `AutoChecks.triggerIfUnchecked`, which does nothing when a check counts or
+  runs, or the Task needs none). A pending or running check reads "plan being checked",
   so a pass never asks for it again. The end of every Task check asks for a pass. The last look at
   the plan and the start run under the queue's lock of the ticket (`RunQueue.withTicket`), which `write_task` and the
   planned ticket page's Save also take around their write: such a write lands before that look
@@ -6027,7 +6030,7 @@ the card and on the job's page: the one under way while the Implementer works on
 
 A **Waiting row** shows, for a queued ticket, its position in the global queue, then the ticket
 key, the workspace chip, the Task check's note at the right (`checking…`, `check: ready`, `not
-ready: 1 blocker, 2 major`, `check failed`, each with ` · stale` when the Task file changed since,
+ready: 1 blocker, 2 major`, `check failed`, with ` · stale` when the last check no longer counts,
 `check not needed` with the reason as its title, `not checked`, or `draft`), the title and what it
 lands after, short: **Waits for** with the first two tickets as chips, then "+ N
 more"; on a queued row "Start failed: <message>" when the queue's start of it failed (SF-071), the
@@ -6272,7 +6275,7 @@ On the right, one under the other:
 
 | Block | What it shows |
 | --- | --- |
-| **Plan check** | The verdict (Ready, Not ready, Failed, Not checked, Checking…, Not needed, and *stale* when the plan changed since), "N to fix · M notes", who checked and when, what it spent; the start guidance that applies ("It starts on its own once the check says ready. Start now starts it anyway."); **Check again** (also before the first check; `POST api/tickets/<ws>/<ticket>/check`). The blockers and majors numbered, each with its severity, its kind in words (Needs a decision, Contradicts itself, Something is missing, Does more than asked, Unclear), where, the problem and the expected result; *What the check understood* and *Notes (N)* folded. The current revision's points proposal or split advice with its reason. It only advises. |
+| **Plan check** | The verdict (Ready, Not ready, Failed, Not checked, Checking…, Not needed, and *stale* when the last check no longer counts), "N to fix · M notes", who checked and when, what it spent; the start guidance that applies ("It starts on its own once the check says ready. Start now starts it anyway."); **Check again** (also before the first check; `POST api/tickets/<ws>/<ticket>/check`). The blockers and majors numbered, each with its severity, its kind in words (Needs a decision, Contradicts itself, Something is missing, Does more than asked, Unclear), where, the problem and the expected result; *What the check understood* and *Notes (N)* folded. The current revision's points proposal or split advice with its reason. It only advises. |
 | **Planning** | *Plan with: ChatGPT · Claude Code*; **Plan** (below) and one *Open the conversation ↗*; "The planner's new version replaces this Task. The factory checks it automatically when a check is due." (with the automatic checks off: "… Use Check again to check it."); the planner session's line and **End**; the prototypes, newest first, each its time and `<name> ↗`, which opens it full-screen in a new tab (`/prototypes/<ws>/<ticket>/<name>`, at the root, through the cookie); *First message* folded, with Copy and the field *Planning chat link* (SF-208) with Save and Remove. A Jira plan shows its **Jira source** card here instead (section A Jira issue as the plan). |
 | **Screenshots** | The ticket's images (SF-064, section Ticket images): a thumbnail opens the image whole in the page's dialog (Close or Escape closes it), with **Copy image** and ×; **Add a screenshot** (a file picker), and "Paste a screenshot here (Ctrl+V) or drop one.". |
 | **Details** (folded) | Size, kind and points; Starts from (`base`); Files it will change (`scope` and `may_touch`, by folder, 🔒 on a `may_touch` entry, or "No list: the job may change any file, and nothing is checked."); the files the check expects to change, by folder, with + create, ~ modify, − delete; Lands after (`lands_after`, each with its state in words and the Job stage's link) and Needed by; History (below, with the current enqueue time); the plan checks and their cost. |
@@ -7346,7 +7349,7 @@ end), in a browser:
    screenshots into "What you want". Two thumbnails `1.png`, `2.png` appear with ×. After
    *Create only*, both images are in `.software-factory/<ticket>/` and the first message names them.
    Check: on the page click Check again: "Checking…", then the verdict a few minutes later without
-   a reload. Save a change: the check says "The plan changed after this check", and Start now…'s
+   a reload. Save a change. The card says "This check is stale. Check again." Start now…'s
    dialog says "Task check: stale" (and what the ticket lands after) and starts once confirmed;
    the page moves to the job's Stream.
 4. Job page: click a job card: the job opens as a full page next to the prototype's job page
@@ -7874,7 +7877,7 @@ right before its closing `---`, then the saved `points:` line when its front mat
 `points:` key (one of its own, an empty one included, stays and is checked at Start as usual); the
 inserted lines end as the line before the closing `---` does, and every other byte stays. The
 content and image checks and the sha256 are the written text's, and `write_task`'s automatic Task
-check is decided on that text (`already_checked` when it was checked before).
+check uses the saved text and the other current inputs (`already_checked` when their check counts).
 
 ## Workspace registry
 

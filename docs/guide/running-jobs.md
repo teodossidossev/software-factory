@@ -56,8 +56,8 @@ when the branch exists already (`branch_exists`), a worktree of the ticket is le
    running.
 2. **The first turn** (`working`): the Implementer runs `/implement .software-factory/APP-12.md` in
    the worktree, inside Claude Code's sandbox, with the factory's rules (no Git commands, no edits to
-   the Task file, the Report template) and the coding rules. When the Task check of exactly this
-   text left findings open, the first message holds them too, so you need not copy them into a
+   the Task file, the Report template) and the coding rules. When a Task check still counts at Start,
+   the first message holds its open findings too, so you need not copy them into a
    message. A turn may use up to `SF_MAX_TURNS`
    steps; a turn that hits the limit while still changing files goes on by itself
    (`SF_TURN_LIMIT_CONTINUES`).

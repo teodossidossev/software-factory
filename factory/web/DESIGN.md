@@ -12,8 +12,7 @@ change against them; a screen that breaks one is a finding.
 
 ## Names before IDs
 
-- Put the plain-language name first. Show technical IDs (step, job and workflow IDs) only behind
-  a toggle or in the detail panel.
+- Put the plain-language name first. Show technical IDs (step, job and workflow IDs) only behind a toggle or in the detail panel. In the question at a used-up edge cap, use the workflow's source and destination step IDs as the terminal does.
 - Keep environment variable and setting names off the canvas.
 - Show each setting in the detail panel with its current value for the selected workspace and
   where it is set (default, `workspaces.json`, environment).
@@ -137,6 +136,8 @@ Label example:
   Paused. It counts with Working.
   Each of these groups shows the oldest first. A job's card there also says its rounds, or the step
   of its workflow, its measured cost and the comments not sent yet.
+- A question at a used-up edge cap stays under Needs you. Its card and the Stream show the stop's
+  question. Open the decision leads to Yes, No and the words box. Job ▾ keeps Restart… and Abort….
 - A question's card says "The coordinator asks". A question whose time cannot be read says
   "waiting" in place of its age and comes after those with one. At the same time a question comes
   before a plan.
@@ -205,7 +206,8 @@ Label example:
 - A check of older inputs is stale. The Board and the ticket use this one word for it from their next
   read on, and the ticket offers Check again.
 - The job view stays full width with one chronological Stream. A step's files stand under its own
-  visit in the Stream and under its latest visit in Review results.
+  visit in the Stream and under its latest visit in Review results, also when that visit asks for
+  changes.
 - A step's picture uses the Task picture's thumbnail and size limit and opens in a new tab, as the
   evidence of the job page does. Sound uses the browser's named player. Text starts closed and opens
   as plain text, with a word when some was left out. A file that is there has Download beside its

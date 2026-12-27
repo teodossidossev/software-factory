@@ -947,17 +947,18 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   the Task's overrides.` `last_review:enabled` is refused as any step's `enabled` is.
 - **A step of a workspace's own** (ADR 0006, amendment 2026-12-24; `src/execution/own-step.ts`). A
   settings file inserts it with `insert_after` right after `implement`, with `executor: claude`,
-  `action: skill` and at least one skill: a read-only Claude session, the last review's in its tools,
-  sandbox and answer, reads the version Implement ended with. `findings` says where its comments of the
-  kind `change` lead: `fix` (also when the field is absent) to one Fix before the reviews, by the
-  transition `<id>-fix` that the loader adds after the template's; `comments` nowhere, they stay on the
-  job's page. Only such a step takes `findings`, and a workspace's file may change it on a step the
-  shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
+  `action: skill` and at least one skill: a read-only Claude session, the last review's in its
+  tools, sandbox and answer, reads the version Implement ended with. `findings` says where its
+  comments of the kind `change` lead: `fix` (also when the field is absent) to one Fix before the
+  reviews, by the transition `<id>-fix` that the loader adds after the template's; `comments`
+  nowhere, they stay on the job's page. A third value, `fail`, stands only in a workflow of own
+  steps alone (below). Only such a step takes `findings`, and a workspace's file may change it on a
+  step the shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
   `SF_REVIEW_EFFORT` and 10 minutes. The step has no `session`, `hooks`, `principles`, `escalate`,
-  `budget` or `floor`, and after `implement` stands at most one step with the action `skill` (those with
-  `after: task_check` read the plan: section Task check). It does not run with
-  `SF_REVIEW=off`. What it says is redacted, recorded per session (`skill.result-<attempt>.json`, an
-  `own_step` event) and, for a session that was cut, not used. Without a valid answer the job stops at
+  `budget` or `floor`, and after `implement` stands at most one step with the action `skill` (those
+  with `after: task_check` read the plan: section Task check). It does not run with `SF_REVIEW=off`.
+  What it says is redacted, recorded per session (`skill.result-<attempt>.json`, an `own_step`
+  event) and, for a session that was cut, not used. Without a valid answer the job stops at
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
   comments that cannot start stops the job there too, and both then send that Fix; so does a failed
   write of the checkpoint once the answer is recorded, and both then go on from that answer.
@@ -1004,6 +1005,14 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   for each step whose latest result has files, copied from the job's folder and compared with their
   hashes before the launch. A difference, or a step with `files` whose result is lost, stops the job at
   `own_command_failed` before the command starts; Retry compares them again.
+- **A judge of a workspace's own** (`src/own-step-result.ts`). In a workflow of own steps alone a
+  step with `action: skill` may say `findings: fail`; without the line it is `comments`. Its answer
+  then fails the step when it holds a comment of the kind `change`: the result has the status
+  `fail`, `own.changes_requested` with the number of them, also of those over the 30 that are kept,
+  and `error` “It asks for 2 changes.”; its comments stand there as advice. The transition for
+  `fail` leads on. Without one the job stops at `own_step_failed`, and
+  `limits.technical_failure_retries` does not count for it: the attempt in the checkpoint is marked
+  `judged`, and only Retry runs the step again.
 - **The form of the merge request** (`src/mr-form.ts`). `title` and `template` of the step with the
   handler `mr_text`, and of no other. `title` is one line with the words `{summary}` (once), `{type}`
   and `{ticket}`; `template` is Markdown whose `## ` headings, all of them, in their order and no

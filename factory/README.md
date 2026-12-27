@@ -106,8 +106,7 @@ bin/sf run <workspace> <ticket>                # the job's runner (section Jobs)
 bin/sf service install|uninstall|status        # sf serve as a systemd user service with its watchdog (section Service); install refuses while an sf serve started by hand answers; run while the service runs, it rewrites the units and restarts the service
 bin/sf update [--check|--abandon] [--no-smoke] # update this Git install to origin/main, drained first, rolled back on a failed build (section Updating the install)
 npm run typecheck && npm test
-npm run browsers                               # once: Playwright's Chromium for the browser tests (npm install downloads no browser)
-npm run test:browser                           # the dashboard's browser tests (section Browser tests); not part of npm test
+npm run test:browser                           # the dashboard's browser tests, in the installed Chrome (section Browser tests); not part of npm test
 ```
 
 Tests (SF-097): `npm run typecheck` checks the types without writing anything; `npm test` builds,
@@ -7091,17 +7090,19 @@ and the other pages keep their desktop layout, which fits there; from 1024 px no
 ### Browser tests
 
 `npm test` runs the page's script against a stand-in document (`test/support/fake-dom.ts`). The
-browser tests (SF-091, `test/browser/`) open the dashboard in a real Chromium through Playwright, so
+browser tests (SF-091, `test/browser/`) open the dashboard in a real Chrome through Playwright, so
 they see what the stand-in cannot: CSS, layout, focus, real key and drag events and the browser's
-own behaviour. They are separate from `npm test`, which neither runs them nor needs a browser:
+own behaviour. It is the Chrome that takes the dashboard's pictures: `SF_DASHBOARD_CHROME`, or the
+installed Chrome or Chromium. They are separate from `npm test`, which neither runs them nor needs a
+browser:
 
 ```
-npm run browsers       # once per machine: playwright install chromium (Chromium only)
-npm run test:browser   # build, check that Chromium is installed, then node --test dist/test/browser/*.test.js
+npm run test:browser   # build, look for Chrome, then node --test dist/test/browser/*.test.js
 ```
 
-Without the browser, `npm run test:browser` stops before any test with `No browser: run npm run
-browsers` (`scripts/check-browser.mjs`). The tests need no network and no `sf serve`: each test
+Without a Chrome, `npm run test:browser` ends before any test with exit code 127 and the line
+`E2E-CANNOT-RUN: ` with the reason (`scripts/check-browser.mjs`), as an `e2e_command` tells the
+factory that it cannot run on this machine. A workspace of the factory's own code can name it there. The tests need no network and no `sf serve`: each test
 starts the dashboard in-process on a free loopback port over a state directory of its own (six jobs
 in the states the tests need, the planned tickets SF-T1 to SF-T4 with their queue and history),
 with fake actions, setup and run queue that record each call and answer as the real ones do, and a
@@ -7122,8 +7123,8 @@ and tablet layout at 360, 390 and 768 px (no sideways scroll on any screen, also
 every group open, the board as one list and two by two at 768 px, 44 px buttons, the page select's
 seven destinations, Changes unified, SF-119), the ready panel at 360 and 390 px (its row wraps with 44 px
 buttons and no sideways scroll; More ▾ a sheet inside the screen that Escape closes) and at 768 and
-1200 px (More ▾ above its toggle), with the hand-over off and on, and the Home (`test/browser/home.test.ts`: the empty hash opens it with its headline,
-Decide and Review; Review opens the Merge request screen and ← Home returns with the focus on the
+1200 px (More ▾ above its toggle), and the Home (`test/browser/home.test.ts`: the empty hash opens it with its headline,
+Decide and Review; Review opens the Merge request screen and *Home* returns with the focus on the
 card, Escape from a stop's job too, and a job without a Home card returns the focus to the
 heading; *Open the hand-over* opens the hand-over panel, Parked holds a paused job and an abort
 older than 7 days; *Open the Board* keeps the filter, and Back and Forward move between the Home and the

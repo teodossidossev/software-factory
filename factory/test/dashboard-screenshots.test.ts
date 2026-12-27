@@ -35,7 +35,9 @@ import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
 import { chatLink } from '../src/coordinator.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
 import type { MessageView } from '../src/dashboard-messages.js';
-import type { WorkflowViewPayload } from '../src/dashboard-workflow.js';
+import { readWorkflowFile, type WorkflowFilePayload, type WorkflowViewPayload } from '../src/dashboard-workflow.js';
+import { loadConfig } from '../src/config.js';
+import { saveRegistry } from '../src/registry.js';
 import type { WorkflowListPayload } from '../src/dashboard-workflow-catalog.js';
 import type { OpenedOverlay } from '../src/workflow-overlay.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
@@ -81,6 +83,9 @@ const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixtur
 // The shared pages: the preparing job's page (S6) too, as app.css wraps its strip's Cypress note, and
 // every Merge request screen, so a change of factory/static/ shows each.
 const SHARED = ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
+// The pages of two workflows of the list: one that can be used, and one that names a missing skill.
+const SYMPHONY = '#workflows?ws=fixture&id=symphony';
+const READ_GUIDE = '#workflows?ws=fixture&id=read-guide';
 // The pages of Settings, in the order of its menu. Workflows, its other page, is #workflows.
 const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'];
 const FACTORY = { name: 'software-factory' };
@@ -93,12 +98,14 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['board.ts', ['#board', GARDEN]], ['board-cards.ts', ['#board', GARDEN]], ['coordinator.ts', ['#board', GARDEN]], ['home.ts', ['#board']],
     // The list of the workflows, and the same names and marks in New ticket.
     ['workflows.ts', ['#workflows', '#new-ticket']],
+    // The page of one of them: its steps, which the scripts of the settings draw, and a file with a problem.
+    ['workflow-file.ts', [SYMPHONY, READ_GUIDE]],
     // The page's head with the button of the third view, and that view.
-    ['workflow-view.ts', ['#workflow', '#workflow?view=compare']], ['workflow-compare.ts', ['#workflow?view=compare']], ['workflow-graph.ts', ['#workflow']],
+    ['workflow-view.ts', ['#workflow', '#workflow?view=compare', SYMPHONY]], ['workflow-compare.ts', ['#workflow?view=compare']], ['workflow-graph.ts', ['#workflow']],
     // The planning rows, and a model in words, which the planned ticket's page writes too.
-    ['workflow-planning.ts', ['#workflow', '#fixture/SF-4/ticket']],
+    ['workflow-planning.ts', ['#workflow', SYMPHONY, '#fixture/SF-4/ticket']],
     // The workspace's file as the page's second view: what keeps it, and what draws it.
-    ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml']], ['workflow-yaml.ts', ['#workflow?view=yaml']],
+    ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml']], ['workflow-yaml.ts', ['#workflow?view=yaml', READ_GUIDE]],
     // "Add a step", a row of the rail.
     ['workflow-step.ts', ['#workflow']],
     // The rows of the form's values and their controls: the pages of one step, of the plan check and of
@@ -106,7 +113,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The part after the job, and a message's details, which the details' own script opens too.
     ['workflow-landing.ts', ['#workflow', '#workflow/tell_team']],
     // The comparison has the words of the rows, and a panel of the details once a cell is open.
-    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare']], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
+    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY]], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare', SYMPHONY]], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     // The page of Stats, and what it draws of the weekly delivery; its warnings and jobs share a script with the Digest.
     ['stats-page.ts', ['#stats']], ['goals.ts', ['#stats']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the controls of Digest settings share one script; the
@@ -175,12 +182,20 @@ test('each file of factory/web/ shows its pages; every other file there and ever
 // The shared pages of a capture without labels, in the order of its pages: Goals was a page of its own.
 const LEGACY_SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board and no list of workflows; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts and workflows.ts the shared pages', () => {
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board, no list of workflows and no page of one; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts, workflows.ts and workflow-file.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
-  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
+  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/workflow-file.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
     assert.deepEqual(legacyOf([path]), LEGACY_SHARED, path);
+  }
+  // The scripts that also draw the page of one workflow keep their pages of then.
+  for (const [name, hashes] of [
+    ['workflow-view.ts', ['#workflow', '#workflow?view=compare']], ['workflow-planning.ts', ['#workflow', '#fixture/SF-4/ticket']], ['workflow-yaml.ts', ['#workflow?view=yaml']],
+    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare']],
+    ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare']],
+  ] as const) {
+    assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
   }
   assert.deepEqual([legacyOf(['factory/web/goals.ts']), legacyOf(['factory/web/reports.ts'])], [['#goals'], ['#digest', '#stats']]);
   for (const [name, hashes] of [
@@ -191,7 +206,7 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   }
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : hash === GARDEN || hash === '#workflows' ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
   assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
@@ -652,7 +667,7 @@ test('a capture with the factory\'s installation and the browser under hidden pa
   await writeFile(join(folder, 'locales', 'credentials.txt'), 'secret');
   // The installation (factory/ of this checkout) under a hidden parent: the checkout's own folder.
   const factory = realpathSync(fileURLToPath(PACKAGE_ROOT));
-  const hashes = ['#workflow', '#workflow?view=compare'];
+  const hashes = ['#workflow', '#workflow?view=compare', SYMPHONY];
   const captured = await captureDashboard({ worktree: await worktree('wt-hidden'), paths: ['factory/web/workflow-view.ts'], hidden: [dirname(factory), chromeHome], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: chrome.path }, tmp, bwrap });
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
   assert.deepEqual(await scratchLeft(tmp), []);
@@ -855,7 +870,7 @@ test('with the real browser (through a pass-through bwrap): an older api/workflo
   // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
-  const hashes = ['#workflow', '#workflow?view=compare'];
+  const hashes = ['#workflow', '#workflow?view=compare', SYMPHONY];
   const { shots } = await captureDashboard({ worktree: tree, paths: ['factory/web/workflow-view.ts'], hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
   for (const shot of shots) {
@@ -893,7 +908,7 @@ test('in the real bubblewrap with the real browser: #workflow is captured in bot
   }
   await seedFixturePackage(tree);
   await writeFile(join(tree, 'probe.mjs'), 'import { readFileSync } from \'node:fs\';\nconst seen = {};\nfor (const path of process.argv.slice(2)) {\n  try {\n    readFileSync(path);\n    seen[path] = \'read\';\n  } catch (error) {\n    seen[path] = error.code;\n  }\n}\nprocess.stdout.write(JSON.stringify(seen));\n');
-  const hashes = ['#workflow', '#workflow?view=compare'];
+  const hashes = ['#workflow', '#workflow?view=compare', SYMPHONY];
   const { shots } = await captureDashboard({ worktree: tree, paths: ['factory/web/workflow-view.ts'], hidden: [checkout, home], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: join(folder, basename(real)) }, tmp, bwrap });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
   for (const shot of shots) {
@@ -1315,6 +1330,15 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   });
   assert.equal(ALL.indexOf('#workflows') + 1, ALL.indexOf('#workflow'));
   assert.equal(fixtureReply('/api/workflow-export', new URLSearchParams('workspace=fixture&id=symphony')), undefined);
+  // The page of one of them: the first waits for the details of its first step and its last step on the
+  // rail, the second for the reason over the file and the line of the skill. The default is only named.
+  assert.deepEqual(PAGES.get(SYMPHONY), { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' });
+  assert.deepEqual(PAGES.get(READ_GUIDE), { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' });
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow?view=compare'), ALL.indexOf('#digest') + 1), ['#workflow?view=compare', SYMPHONY, READ_GUIDE, '#digest']);
+  assert.deepEqual(['workspace=fixture&id=classic', 'workspace=software-factory&id=classic'].map((query) => jsonOf('/api/workflow', query)), [{ default: true }, { default: true }]);
+  for (const query of ['', 'workspace=fixture&id=nope', 'workspace=software-factory&id=symphony', 'workspace=constructor&id=symphony']) {
+    assert.equal(fixtureReply('/api/workflow', new URLSearchParams(query)), undefined, query);
+  }
   // The settings of all workspaces: their file sets Implement's effort, which the first of the two takes.
   const all = jsonOf('/api/workflows', 'workspace=_shared') as WorkflowViewPayload;
   assert.ok(all.selection?.state === 'ok');
@@ -1378,6 +1402,43 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 8), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow/tell_team', '#workflow?view=yaml', '#workflow?view=compare']);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
+});
+
+test('the fixture\'s two workflow files are answered as the dashboard answers the same files: the steps of the one, the reason and the line of the skill of the other', async () => {
+  const [config, skills] = [join(root, 'workflow-files'), join(root, 'workflow-skills')];
+  const before = process.env.SF_SKILLS_DIR;
+  const answers = ['symphony', 'read-guide'].map((id) => fixtureReply('/api/workflow', new URLSearchParams({ workspace: 'fixture', id }))!.body as WorkflowFilePayload);
+  await mkdir(join(config, 'workflows', 'fixture'), { recursive: true });
+  await saveRegistry({ workspaces: { fixture: { read_checkout: '/fixture' }, 'software-factory': { read_checkout: '/fixture' } } }, config);
+  for (const { id, saved_text: text } of answers) {
+    await writeFile(join(config, 'workflows', 'fixture', `${id}.yaml`), text!);
+  }
+  const installed = ['invent-melody', 'write-score', 'check-voices'];
+  for (const name of installed) {
+    await mkdir(join(skills, 'skills', name), { recursive: true });
+    await writeFile(join(skills, 'skills', name, 'SKILL.md'), `---\nname: ${name}\ndescription: ${name}\n---\n`);
+  }
+  await writeFile(join(skills, '.skill-lock.json'), JSON.stringify({ skills: Object.fromEntries(installed.map((name) => [name, {}])) }));
+  process.env.SF_SKILLS_DIR = join(skills, 'skills');
+  try {
+    for (const answer of answers) {
+      const real = await readWorkflowFile('fixture', answer.id, config, loadConfig({})) as WorkflowFilePayload;
+      const { description: _description, ...expected } = JSON.parse(JSON.stringify(real)) as WorkflowFilePayload;
+      const { description, ...shown } = JSON.parse(JSON.stringify(answer)) as WorkflowFilePayload;
+      assert.deepEqual(shown, expected, answer.id);
+      assert.notEqual(description, '', answer.id);
+    }
+    const [symphony, guide] = answers.map(({ selection }) => selection);
+    assert.ok(symphony?.state === 'ok' && guide?.state === 'invalid');
+    assert.deepEqual(symphony.nodes.flatMap((node) => (node.type === 'step' ? [node.id] : [])), ['idea', 'like_it', 'score']);
+    assert.deepEqual([guide.diagnostic.message, answers[1]!.saved_text!.split('\n')[guide.diagnostic.line! - 1]], ['This workflow names a skill that is not installed.', '      skills: [new-reader] # not installed on every machine']);
+  } finally {
+    if (before === undefined) {
+      delete process.env.SF_SKILLS_DIR;
+    } else {
+      process.env.SF_SKILLS_DIR = before;
+    }
+  }
 });
 
 test('the worker serves exactly the scripts dashboard.html loads: the dashboard\'s own, in its order', async () => {

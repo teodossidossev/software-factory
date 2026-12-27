@@ -16,15 +16,24 @@ function wpEntryName(workspace: string): string {
   const draft = workspace === wf.workspace ? undefined : ed.drafts.get(workspace);
   return `${workspace === WP_ALL ? 'All workspaces' : workspace}${draft !== undefined && edDirty(draft) ? ' · not saved' : ''}`;
 }
+// Whether a value says where it comes from. Only the page of one workflow leaves that out.
+const wpSay = { sources: true };
+const wpSourced = (value: string, source: string): string => (wpSay.sources ? `${value}${source}` : value);
+
 // Keep draw synchronous so other work cannot see the column’s workspace in the page globals.
-// Restore the page globals even if drawing throws.
-function wpWithWorkspace<T>(data: WorkflowViewPayload, draw: () => T): T {
+// Restore the page globals and the two switches even if drawing throws.
+function wpWithWorkspace<T>(data: WorkflowViewPayload, draw: () => T, { ids = wp.ids, sources = wpSay.sources }: { ids?: boolean; sources?: boolean } = {}): T {
   const { workspace, selection, form, canEdit, codex } = wf;
+  const before = { ids: wp.ids, sources: wpSay.sources };
   try {
     Object.assign(wf, { workspace: data.selection?.workspace ?? null, selection: data.selection, form: data.form ?? null, canEdit: data.can_edit_overlay, codex: data.codex_defaults ?? WP_NO_CODEX } satisfies Partial<typeof wf>);
+    wp.ids = ids;
+    wpSay.sources = sources;
     return draw();
   } finally {
     Object.assign(wf, { workspace, selection, form, canEdit, codex });
+    wp.ids = before.ids;
+    wpSay.sources = before.sources;
   }
 }
 const wpHere = (words: string): string => (wpAll() ? words : `${words} in this workspace`);
@@ -265,7 +274,7 @@ function wfDuration(ms: number): string {
 
 function wfSettingText(setting: WorkflowViewSetting, unset: string, format: (value: string | number) => string = String): string {
   const value = wpEachOwn(setting.value, setting.source) ? WP_EACH_OWN : setting.value === null ? unset : typeof setting.value === 'boolean' ? (setting.value ? 'yes' : 'no') : format(setting.value);
-  return `${value} (${setting.name}${setting.source === null ? '' : `, ${setting.source}`})`;
+  return wpSourced(value, ` (${setting.name}${setting.source === null ? '' : `, ${setting.source}`})`);
 }
 
 const WF_FIELDS_ALL: Readonly<Record<string, string>> = { ports: 'End-to-end ports', mode: 'Hand-over' };
@@ -281,8 +290,8 @@ const WF_FACTORY_SET = 'set for the whole factory';
 const WF_FACTORY_OWN = 'the factory\'s own';
 const WP_AS_CHECK = 'as the plan check';
 
-const wfTakenText = (setting: WorkflowViewSetting, words: string): string => (setting.source === 'environment' ? `${words} · ${WF_FACTORY_SET} (${setting.name})`
-  : setting.source === 'default' ? `${words} · ${WF_FACTORY_OWN} (${setting.name} is not set)` : wfSettingText(setting, '', () => words));
+const wfTakenText = (setting: WorkflowViewSetting, words: string): string => (setting.source === 'environment' ? wpSourced(words, ` · ${WF_FACTORY_SET} (${setting.name})`)
+  : setting.source === 'default' ? wpSourced(words, ` · ${WF_FACTORY_OWN} (${setting.name} is not set)`) : wfSettingText(setting, '', () => words));
 
 // An omitted enabled_in leaves the source unknown. Null allows a setting or factory default.
 function wfEnabledText({ enabled, enabled_in: file, enabled_setting: setting }: WorkflowViewStep): string {
@@ -290,7 +299,7 @@ function wfEnabledText({ enabled, enabled_in: file, enabled_setting: setting }: 
   if (file === undefined) {
     return words;
   }
-  return file === null && setting != null ? wfTakenText(setting, words) : `${words} · ${file === null ? WF_FACTORY_OWN : wfFileWords(file)}`;
+  return file === null && setting != null ? wfTakenText(setting, words) : wpSourced(words, ` · ${file === null ? WF_FACTORY_OWN : wfFileWords(file)}`);
 }
 
 const WP_OFF: Readonly<Record<string, string>> = {
@@ -351,18 +360,23 @@ function wpNoSwitch(shown: WfShown, step: WorkflowViewStep): string | null {
   return file === null ? null : `It has no switch. For one, add the line "optional: true" to this step in ${file}.`;
 }
 
+// What an agent takes by itself. A Codex step says all of it on every page, also the setting that is
+// not set: its value is read from Codex's own files, which neither the workflow's file nor the
+// settings name.
+const wpUnset = (codex: boolean, field: WpField, setting: string | null): string => wpUnsetText(codex, field, codex || wpSay.sources ? setting : null);
+
 function wfAgentText(shown: WfShown, step: WorkflowViewStep, field: WpField): string {
   if (step[`${field}_from`] === 'task_check') {
-    return `${wpValueWords(false, field, step[field])} · ${WP_AS_CHECK}`;
+    return wpSourced(wpValueWords(false, field, step[field]), ` · ${WP_AS_CHECK}`);
   }
   const literal = step[field];
   if (literal !== null) {
     const file = step[`${field}_in`];
-    return `${wpFieldWords(field, literal)} · ${file ? wfFileWords(file) : WF_FACTORY_OWN}`;
+    return wpSourced(wpFieldWords(field, literal), ` · ${file ? wfFileWords(file) : WF_FACTORY_OWN}`);
   }
   const setting = wpLaunchSetting(shown, step, field);
   if (setting === undefined || setting.value === null) {
-    return wpUnsetText(step.executor_handler === 'codex', field, setting?.name ?? null);
+    return wpUnset(step.executor_handler === 'codex', field, setting?.name ?? null);
   }
   return wfTakenText(setting, wpFieldWords(field, String(setting.value)));
 }
@@ -372,7 +386,7 @@ function wfSkillsText(of: Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'ski
   if (of.skills_from == null) {
     return of.skills.length === 0 ? null : of.skills.join(', ');
   }
-  return `${of.skills.join(', ') || 'none'} · ${of.skills_in ? wfFileWords(of.skills_in) : WF_FACTORY_OWN}`;
+  return wpSourced(of.skills.join(', ') || 'none', ` · ${of.skills_in ? wfFileWords(of.skills_in) : WF_FACTORY_OWN}`);
 }
 
 // Identify form rows by YAML path because action settings can have the same label.
@@ -477,15 +491,15 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
   };
   const findings = wpStepFindings(step);
   const extra: Array<WfSettingRow | [name: string, text: null, at?: string]> = [
-    ['Time limit', step.timeout_ms !== null ? `${wfDuration(step.timeout_ms)} (this step)` : step.action_handler === 'run' ? `10 min · ${WF_FACTORY_OWN}` : null, at('timeout_ms')],
+    ['Time limit', step.timeout_ms !== null ? wpSourced(wfDuration(step.timeout_ms), ' (this step)') : step.action_handler === 'run' ? wpSourced('10 min', ` · ${WF_FACTORY_OWN}`) : null, at('timeout_ms')],
     ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`, at('session')],
     ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate', at('escalate')],
     ['Skills', wfSkillsText(step), at('skills')],
-    [findings?.label ?? '', findings === null ? null : `${wpItemWords(false, findings.field, findings.item)} · ${step.findings_in ? wfFileWords(step.findings_in) : WF_FACTORY_OWN}`, at('findings')],
+    [findings?.label ?? '', findings === null ? null : wpSourced(wpItemWords(false, findings.field, findings.item), ` · ${step.findings_in ? wfFileWords(step.findings_in) : WF_FACTORY_OWN}`), at('findings')],
     ['Principles', step.principles.length === 0 ? null : step.principles.join(', '), at('principles')],
     ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none', at('budget')],
     ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor, at('floor')],
-    ['Optional', step.optional ? 'yes: a workspace may turn it off' : null, at('optional')],
+    ['Optional', step.optional ? wpSourced('yes', ': a workspace may turn it off') : null, at('optional')],
     ['Enabled', step.optional || step.origin === 'inserted' ? wfEnabledText(step) : null, at('enabled')],
     ['Command', step.command, at('command')],
     ['Lock', step.command === null ? null : step.lock ?? 'none', at('lock')],
@@ -526,8 +540,8 @@ function wfCheckRules(stage: WorkflowViewPlanningStage, shown: WfShown): Array<[
   const known = (setting: WorkflowViewSetting | undefined): string | null => (setting === undefined || (setting.value === null && !wpEachOwn(setting.value, setting.source)) ? null : wfSettingText(setting, ''));
   const rounds = registered('plan_revision.rounds', revision?.rounds);
   if (rounds !== undefined || revision != null) {
-    const cap = revision?.rounds.source === 'overlay' || revision?.rounds.source === 'shared' ? `${revision.rounds.value} (${wfFileWords(revision.rounds.source)})` : known(rounds);
-    const force = known(registered('plan_revision.force_majors', revision?.force_majors)) ?? (revision == null ? null : 'no (plan_revision.force_majors, default)');
+    const cap = revision?.rounds.source === 'overlay' || revision?.rounds.source === 'shared' ? wpSourced(String(revision.rounds.value), ` (${wfFileWords(revision.rounds.source)})`) : known(rounds);
+    const force = known(registered('plan_revision.force_majors', revision?.force_majors)) ?? (revision == null ? null : wpSourced('no', ' (plan_revision.force_majors, default)'));
     rows.push(['Plan revision', revision?.enabled.value === false || cap === null ? `A Task enters plan revision only when queued; ${wpHere('off')}`
       : `A Task enters plan revision only when queued: ${cap}${force === null ? '' : `; majors alone start the job at the cap: ${force}`}`]);
   }
@@ -546,12 +560,12 @@ const WP_EXECUTORS: Readonly<Record<string, string>> = {
 function wpPolicyText(item: WorkflowViewPolicyValue, unset: string, words: (value: string) => string = (value) => value): string {
   const value = item.value === null ? unset : words(item.value);
   if (item.from === 'overlay' || item.from === 'shared') {
-    return `${value} · ${wfFileWords(item.from)}`;
+    return wpSourced(value, ` · ${wfFileWords(item.from)}`);
   }
   if (item.from === 'setting') {
-    return item.value === null && item.setting !== null ? `${item.setting} decides; its value is not known here` : `${value} · ${WF_FACTORY_SET}${item.setting === null ? '' : ` (${item.setting})`}`;
+    return item.value === null && item.setting !== null ? `${item.setting} decides; its value is not known here` : wpSourced(value, ` · ${WF_FACTORY_SET}${item.setting === null ? '' : ` (${item.setting})`}`);
   }
-  return `${value} · ${WF_FACTORY_OWN}${item.setting === null ? '' : ` (${item.setting} is not set)`}`;
+  return wpSourced(value, ` · ${WF_FACTORY_OWN}${item.setting === null ? '' : ` (${item.setting} is not set)`}`);
 }
 
 // Claude’s turn limit needs its own YAML path for the cursor because it has no form choice.
@@ -560,7 +574,7 @@ function wpPolicyRows(policy: WorkflowViewCheckPolicy): WfSettingRow[] {
   const { claude: { max_turns: turns }, rules_max_bytes: budget } = policy;
   const agent = (codex: boolean, field: WpField): string => {
     const item = policy[codex ? 'codex' : 'claude'][field];
-    return item.value === null && item.from === 'default' ? wpUnsetText(codex, field, item.setting) : wpPolicyText(item, '', (value) => wpFieldWords(field, value));
+    return item.value === null && item.from === 'default' ? wpUnset(codex, field, item.setting) : wpPolicyText(item, '', (value) => wpFieldWords(field, value));
   };
   return [
     [wpHere('Automatic checks'), wpPolicyText(policy.enabled, 'on')],
@@ -581,12 +595,12 @@ type WpRevisionValue = WorkflowViewRevisionPolicy[keyof WorkflowViewRevisionPoli
 function wpRevisionText(item: WpRevisionValue, registry: string, unset: string, why: string): string {
   const value = wpEachOwn(item.value, item.source) ? WP_EACH_OWN : item.value === null ? unset : typeof item.value === 'boolean' ? (item.value ? 'on' : 'off') : String(item.value);
   if (item.source === 'overlay' || item.source === 'shared') {
-    return `${value} · ${wfFileWords(item.source)}`;
+    return wpSourced(value, ` · ${wfFileWords(item.source)}`);
   }
   if (item.source === 'workspaces.json') {
-    return `${value} (workspaces.json: ${registry})`;
+    return wpSourced(value, ` (workspaces.json: ${registry})`);
   }
-  return item.source === 'default' ? `${value} · ${WF_FACTORY_OWN} (${why})` : `${value} · ${WF_FACTORY_SET} (${item.source})`;
+  return wpSourced(value, item.source === 'default' ? ` · ${WF_FACTORY_OWN} (${why})` : ` · ${WF_FACTORY_SET} (${item.source})`);
 }
 
 function wpRevisionRows(policy: WorkflowViewRevisionPolicy): WfSettingRow[] {

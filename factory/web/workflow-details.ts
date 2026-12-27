@@ -95,9 +95,9 @@ function wfLinks(links: ReadonlyArray<{ key: string; name: string; when: string 
 }
 
 // In Steps, focus the page's heading if there is no button for the linked step.
-function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElement[] {
+function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage, onSelect?: (key: string) => void): HTMLElement[] {
   const links = (shown.planning?.steps ?? []).filter((step) => step.parent === stage.id && step.enabled).map((step) => ({ key: step.id, name: wpStepWords(step).name, when: '' }));
-  return links.length === 0 ? [] : [wfPart('Also reads this plan', wfLinks(links, (key) => {
+  return links.length === 0 ? [] : [wfPart('Also reads this plan', wfLinks(links, onSelect ?? ((key) => {
     if (cwShows()) {
       cwStep(key);
       return;
@@ -111,10 +111,27 @@ function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElem
     } else if (wfStepButton(key) === undefined) {
       wfHeading()?.focus();
     }
-  }))];
+  })))];
 }
 
-function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
+// The values without the controls that choose them, each with what it means.
+function wfValues(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): HTMLElement {
+  const list = el('dl', 'wf-dl');
+  for (const [name, text, at] of rows) {
+    const value = el('dd', '', text);
+    const means = at === undefined ? null : wpMeaning(shown, found, at);
+    if (means !== null) {
+      value.append(el('p', 'muted fs12', means));
+    }
+    list.append(el('dt', '', name), value);
+  }
+  return list;
+}
+
+// With onSelect the details are read-only and belong to another page than the settings. They have
+// no controls, no notes of a draft and nothing about a settings file, and a link to a step calls it.
+function wfDetails(shown: WfShown, found: WfFound, onSelect?: (key: string) => void): HTMLElement[] {
+  const readOnly = onSelect !== undefined;
   if (found.kind === 'message') {
     return wlDetails(shown, found.message);
   }
@@ -137,21 +154,25 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     ? 'Runs whenever the plan check runs, at the same time and in a session of its own. A plan that needs no plan check starts without it.' : `Runs ${wfLower(when)}.`)];
   const settings = step === null ? wfStageSettings(shown, stage!) : wfStepSettings(shown, step);
   parts.push(wfPart(
-    'Settings', ...fmLocked(shown, settings), ...wpPair(shown, found, settings), ...fmNoteApart(shown, wf.step),
-    settings.length === 0 ? el('p', 'muted fs12', 'It has no settings of its own.') : fmRows(shown, found, settings),
+    'Settings', ...(readOnly ? [] : [...fmLocked(shown, settings), ...wpPair(shown, found, settings), ...fmNoteApart(shown, wf.step)]),
+    settings.length === 0 ? el('p', 'muted fs12', 'It has no settings of its own.') : readOnly ? wfValues(shown, found, settings) : fmRows(shown, found, settings),
   ));
   if (plans) {
     parts.push(wfPart('Cost', el('p', 'fs13', `One more ${step?.executor_handler === 'codex' ? 'Codex' : 'Claude'} session at every check of a plan. What it took stands on the ticket's page.`)));
   }
   // After-job stages can share IDs with planning stages. Skip planning routes and readers for them.
   const landing = stage !== null && wlIsStage(shown, stage);
-  parts.push(...(stage === null || landing ? [] : wfAlsoReads(shown, stage)));
+  parts.push(...(stage === null || landing ? [] : wfAlsoReads(shown, stage, onSelect)));
   const routes = stage === null || landing ? [] : wfStageRoutes(shown, stage);
   if (routes.length > 0) {
     parts.push(wfPart('Routes', wfLines('wf-routes', routes)));
   }
   if (step !== null) {
     parts.push(...wfStepStops(shown, step, groups));
+  }
+  const id = wp.ids ? [wfStepId(step === null ? stage!.id : step.id)] : [];
+  if (readOnly) {
+    return [...parts, ...id];
   }
   const paths = step === null ? stage!.overlay_paths : step.overlay_paths;
   const overlay = paths.length === 0 ? [el('p', 'muted fs12', landing ? wlMayChange(stage) : 'Nothing: the planning is the template\'s.')] : [el('p', 'fs12', `${wpAll() ? 'The shared settings' : 'A workspace overlay'} may change "a step's fields, an optional step on or off, a step added after a named one."`), (() => {
@@ -169,10 +190,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
   })()];
   parts.push(wfPart(`What the ${wpAll() ? 'shared settings' : 'workspace overlay'} may change`, ...overlay));
   parts.push(step?.origin !== 'inserted' ? el('p', 'wf-origin', 'Template step')
-    : step.added_in == null ? el('p', 'wf-origin', 'Inserted step') : wfFileOrigin(shown, step.id, step.added_in));
-  if (wp.ids) {
-    parts.push(wfStepId(step === null ? stage!.id : step.id));
-  }
+    : step.added_in == null ? el('p', 'wf-origin', 'Inserted step') : wfFileOrigin(shown, step.id, step.added_in), ...id);
   return step === null || wf.view === 'compare' ? parts : [...parts, ...wsRemoval(shown, step)];
 }
 

@@ -1,6 +1,7 @@
 // workflows.js, the page Workflows at #workflows: the registered workspaces with the workflows that
-// their tickets can have. New ticket shows the same names and marks, so its choices are drawn here,
-// and so is what it does with the workflow that a row of the page asks for.
+// their tickets can have. A name leads to the page of that workflow (workflow-file.ts). New ticket
+// shows the same names and marks, so its choices are drawn here, and so is what it does with the
+// workflow that a row of the page asks for.
 'use strict';
 
 // reads numbers the reads, so that a reply is dropped once another read began or the page was left.
@@ -27,7 +28,8 @@ function wflOutdated(): boolean {
   return names !== wfl.registered;
 }
 
-function openWorkflows(): void {
+// replace is for an address that is in the history already.
+function openWorkflows(replace = false): void {
   if (ui.job !== null) {
     leaveJob();
   }
@@ -44,7 +46,7 @@ function openWorkflows(): void {
   leavePages();
   byId('workflows').hidden = false;
   void readWorkflowList();
-  setHash();
+  setHash(replace);
   focusHeading('workflows');
 }
 
@@ -132,17 +134,19 @@ function wflSections({ workspaces }: WorkflowListPayload): HTMLElement[] {
   return [wflSection(workspaces.find(({ workspace }) => workspace === filter) ?? { workspace: filter, rows: null })];
 }
 
-function wflLink(text: string, workspace: string, key: string): HTMLAnchorElement {
+function wflLink(text: string, address: string, key: string): HTMLAnchorElement {
   const link = el('a', '', text);
-  link.setAttribute('href', `#workflow?${new URLSearchParams({ ws: workspace }).toString()}`);
+  link.setAttribute('href', address);
   link.dataset.wfl = key;
   return link;
 }
+const wflSettings = (workspace: string): string => `#workflow?${new URLSearchParams({ ws: workspace }).toString()}`;
+const wflFile = (workspace: string, id: string): string => `#workflows?${new URLSearchParams({ ws: workspace, id }).toString()}`;
 
 function wflShared(): HTMLElement {
   const section = el('section', 'wfl-sec');
   const line = el('p', 'wfl-shared');
-  line.append(wflLink('Settings for all workspaces', WP_ALL, 'shared'), el('span', 'muted', 'These settings hold for workspaces that use them.'));
+  line.append(wflLink('Settings for all workspaces', wflSettings(WP_ALL), 'shared'), el('span', 'muted', 'These settings hold for workspaces that use them.'));
   section.append(el('h3', '', 'All workspaces'), line);
   return section;
 }
@@ -176,7 +180,7 @@ function wflRow(workspace: string, row: WorkflowListRow): HTMLElement {
   const about = el('div', 'wfl-about');
   const name = workflowName(row);
   const key = (what: string): string => `${what} ${workspace} ${row.id}`;
-  about.append(workflowTitle(row, row.default ? wflLink(name, workspace, key('settings')) : name));
+  about.append(workflowTitle(row, row.default ? wflLink(name, wflSettings(workspace), key('settings')) : row.source === 'invalid-name' ? name : wflLink(name, wflFile(workspace, row.id), key('open'))));
   if (row.description !== '') {
     about.append(el('span', '', row.description));
   }
@@ -209,8 +213,8 @@ function wflRow(workspace: string, row: WorkflowListRow): HTMLElement {
   return item;
 }
 
-// The names and marks of both pages. The ID of a file with an invalid name is that file name.
-const workflowName = ({ id }: TicketWorkflowChoice): string => (id.endsWith('.yaml') ? id : wpHuman(id));
+// The names and marks of the pages. The ID of a file with an invalid name is that file name.
+const workflowName = ({ id }: Pick<TicketWorkflowChoice, 'id'>): string => (id.endsWith('.yaml') ? id : wpHuman(id));
 
 function workflowTitle(choice: TicketWorkflowChoice, name: Node | string): HTMLElement {
   const title = el('b');

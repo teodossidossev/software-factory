@@ -12,7 +12,7 @@ import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plan
 import { landingsOf } from './dashboard-landings.js';
 import { type MessageView, readMessageViews } from './dashboard-messages.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
-import { modelOrNull, plainOrNull, readWorkflowView, type WorkflowViewPayload } from './dashboard-workflow.js';
+import { modelOrNull, plainOrNull, readWorkflowFile, readWorkflowView, type WorkflowFileAnswer, type WorkflowViewPayload } from './dashboard-workflow.js';
 import { exportedWorkflow, workflowList } from './dashboard-workflow-catalog.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
@@ -145,6 +145,7 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/stats', handler: ({ res, query }) => statsView(res, query) },
     { pattern: 'api/goals', handler: ({ res, query }) => goalsView(res, query) },
     { pattern: 'api/workflows', handler: ({ res, query }) => workflowsView(res, query) },
+    { pattern: 'api/workflow', handler: ({ res, query }) => workflowFileRead(res, query) },
     { pattern: 'api/workflow-list', when: noQuery, handler: ({ res }) => hostRead(res, workflowList(workflowEditor?.configRoot)) },
     { pattern: 'api/workflow-export', handler: ({ res, query }) => workflowExport(res, query) },
     { pattern: 'api/workspaces/*/workflow-overlay', when: (query) => overlayRead !== undefined && noQuery(query), handler: ({ res, params: [workspace] }) => overlayRead!(res, workspace!) },
@@ -384,9 +385,10 @@ export function readHandlers(ctx: DashboardContext) {
   }
 
   // Expose only the Codex defaults and their profile names, through the page's name filters.
-  async function withCodexDefaults(read: Promise<WorkflowViewPayload | undefined>): Promise<WorkflowViewPayload | undefined> {
+  // The answer that names the default alone shows no workflow and passes as it is.
+  async function withCodexDefaults(read: Promise<WorkflowViewPayload | WorkflowFileAnswer | undefined>): Promise<WorkflowViewPayload | WorkflowFileAnswer | undefined> {
     const payload = await read;
-    if (payload?.selection?.state !== 'ok') {
+    if (payload === undefined || 'default' in payload || payload.selection?.state !== 'ok') {
       return payload;
     }
     const codex = await codexRunSettings({});
@@ -412,14 +414,26 @@ export function readHandlers(ctx: DashboardContext) {
     await hostRead(res, withCodexDefaults(readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined, workflowEditor?.config, jobs)));
   }
 
+  // The workspace and the ID of a request that names both once and nothing else.
+  function workflowQuery(query: URLSearchParams): [workspace: string, id: string] | undefined {
+    const [workspace, id] = [query.get('workspace'), query.get('id')];
+    return [...query.keys()].length !== 2 || workspace === null || id === null ? undefined : [workspace, id];
+  }
+
+  async function workflowFileRead(res: ServerResponse, query: URLSearchParams): Promise<void> {
+    const asked = workflowQuery(query);
+    await hostRead(res, asked === undefined ? Promise.resolve(undefined) : withCodexDefaults(readWorkflowFile(...asked, workflowEditor?.configRoot, workflowEditor?.config)));
+  }
+
   // Send an own workflow file as it is stored. Its ID follows the pattern of a workflow ID, so it can
   // stand in the header.
   async function workflowExport(res: ServerResponse, query: URLSearchParams): Promise<void> {
-    const [workspace, id] = [query.get('workspace'), query.get('id')];
-    if ([...query.keys()].length !== 2 || workspace === null || id === null) {
+    const asked = workflowQuery(query);
+    if (asked === undefined) {
       empty(res, 404);
       return;
     }
+    const [workspace, id] = asked;
     let bytes: Buffer | undefined;
     try {
       bytes = await exportedWorkflow(workspace, id, workflowEditor?.configRoot);

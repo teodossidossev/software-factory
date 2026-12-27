@@ -954,26 +954,31 @@ pre.raw.doc .heading { font-weight: 700; }
 #digest .jhead .tools.dg-tools { flex-wrap: wrap; }
 /* The head of Digest, Worklog and Workflow settings. From 768 px up the title's line is under the
    title and the tools are on the right; below that the tools have the next line and the title's line
-   the one after them, both over the whole width. Workflow settings has its crumbs in a row above, so
-   its other rows stand one further down. Workflows has the same head without tools and crumbs. */
-:is(#digest, #worklog, #workflow, #workflows) .jhead { padding-bottom: 8px; }
-:is(#digest, #worklog, #workflow) .jhead > .t1 { grid-column: 1; grid-row: 1; min-height: var(--control); align-items: center; }
+   the one after them, both over the whole width. Workflow settings and the page of one workflow have
+   their crumbs in a row above, so their other rows stand one further down. Workflows has the same head
+   without tools and crumbs. */
+:is(#digest, #worklog, #workflow, #workflow-file, #workflows) .jhead { padding-bottom: 8px; }
+:is(#digest, #worklog, #workflow, #workflow-file) .jhead > .t1 { grid-column: 1; grid-row: 1; min-height: var(--control); align-items: center; }
 :is(#digest, #worklog) .jhead .tools > .linkish { font-size: 13px; white-space: nowrap; }
 @media (max-width: 767px) {
-  :is(#digest, #worklog, #workflow) .jhead > .tools { grid-column: 1 / -1; grid-row: 2; }
-  :is(#digest, #worklog, #workflow) .jhead > .t2 { grid-column: 1 / -1; grid-row: 3; }
-  #workflow .jhead > .tools { grid-row: 3; }
-  #workflow .jhead > .t2 { grid-row: 4; }
+  :is(#digest, #worklog, #workflow, #workflow-file) .jhead > .tools { grid-column: 1 / -1; grid-row: 2; }
+  :is(#digest, #worklog, #workflow, #workflow-file) .jhead > .t2 { grid-column: 1 / -1; grid-row: 3; }
+  :is(#workflow, #workflow-file) .jhead > .tools { grid-row: 3; }
+  :is(#workflow, #workflow-file) .jhead > .t2 { grid-row: 4; }
 }
 @media (min-width: 768px) {
   #digest .jhead .tools.dg-tools { justify-content: flex-end; }
-  :is(#digest, #worklog, #workflow) .jhead > .tools { grid-column: 2; grid-row: 1 / span 2; }
-  :is(#digest, #worklog, #workflow) .jhead > .t2 { grid-column: 1; grid-row: 2; }
-  #workflow .jhead > .tools { grid-row: 2 / span 2; }
-  #workflow .jhead > .t2 { grid-row: 3; }
+  :is(#digest, #worklog, #workflow, #workflow-file) .jhead > .tools { grid-column: 2; grid-row: 1 / span 2; }
+  :is(#digest, #worklog, #workflow, #workflow-file) .jhead > .t2 { grid-column: 1; grid-row: 2; }
+  :is(#workflow, #workflow-file) .jhead > .tools { grid-row: 2 / span 2; }
+  :is(#workflow, #workflow-file) .jhead > .t2 { grid-row: 3; }
 }
-#workflow .jhead > .crumbs { grid-row: 1; }
-#workflow .jhead > .t1 { grid-row: 2; }
+:is(#workflow, #workflow-file) .jhead > .crumbs { grid-row: 1; }
+:is(#workflow, #workflow-file) .jhead > .t1 { grid-row: 2; }
+/* A workflow's name, its ID with spaces, and its description can be one long word. */
+#workflow-file .jhead :is(.crumbs, .t2) > span { min-width: 0; overflow-wrap: anywhere; }
+/* Steps is off for a file that cannot be used. */
+#workflow-file .seg2 button:disabled { opacity: .5; cursor: not-allowed; }
 #workflows .jhead > .t2 { grid-column: 1 / -1; }
 .dg-waits .dg-waits-title, .dg-card .dg-card-head h3, .dg-colleagues h3 { text-transform: none; letter-spacing: 0; color: var(--fg); }
 :is(.dg-lang, .sk-used).seg2 button { line-height: 28px; padding: 0 10px; font-size: 13px; color: var(--muted); }
@@ -1036,11 +1041,11 @@ pre.raw.doc .heading { font-weight: 700; }
   .dg-body { gap: 10px; }
 }
 
-/* Stats, Workflows, Workflow settings and Settings: full pages like the digest's; tiles in a grid, the charts two
+/* Stats, Workflows with the pages that belong to it, and Settings: full pages like the digest's; tiles in a grid, the charts two
    per row from 900 px and one below, tables that scroll in their own box. The charts are inline SVG
    whose colours are classes over the theme tokens (no style attribute: the CSP has no unsafe-inline). */
-#stats, #workflows, #workflow, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
-:is(#workflows, #workflow) .jhead .t1 .title { margin: 0; font-size: 16px; font-weight: 600; }
+#stats, #workflows, #workflow, #workflow-file, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+:is(#workflows, #workflow, #workflow-file) .jhead .t1 .title { margin: 0; font-size: 16px; font-weight: 600; }
 #workflow .jhead .tools { flex-wrap: wrap; }
 /* Workflows: a card for the shared settings and for each workspace, with a row for each workflow, its
    actions on the right. On a phone the actions stand under what the row says. */
@@ -1131,7 +1136,7 @@ pre.raw.doc .heading { font-weight: 700; }
 @media (max-width: 980px) { .wf-main { grid-template-columns: minmax(0, 1fr); } }
 /* The sticky panel is never higher than what scrolls beside it, also while the bar takes a part of
    the page (cqh leaves out that part's padding of 40px). */
-#workflow .form2 { container-type: size; }
+:is(#workflow, #workflow-file) .form2 { container-type: size; }
 .wf-inspector { position: sticky; top: 12px; max-height: calc(100cqh + 16px); overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; min-width: 0; font-size: 13.5px; }
 @media (max-width: 980px) { .wf-inspector { position: static; max-height: none; } }
 .wf-inspector h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
@@ -1628,7 +1633,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 /* A phone: one list, the top bar scrolls away, the header's whole title and full-width switch, the
    Stream's time and actor above the text, the composer's full-width box, Changes stacked. */
 @media (max-width: 767px) {
-  #job, #ticket, #digest, #workflows, #workflow, #settings, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  #job, #ticket, #digest, #workflows, #workflow, #workflow-file, #settings, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
   .kbd { display: none; }
   /* One list that does not wrap: each column is as high as what stands in it. */
   .cols { flex-flow: column nowrap; align-items: stretch; }

@@ -472,8 +472,9 @@ export async function validateWorkflowLayers(
 ): Promise<{ loaded: BuiltWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
   const task = source?.task ?? taskWorkflow(content, taskLabel(content));
   const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps, source?.members);
-  // A workspace's own workflow has no review, so there is no reviewer to check.
-  if (config.review && loaded.own !== true) {
+  // A complete definition has no review, so there is no reviewer to check. An own file of differences
+  // has those of its template.
+  if (config.review && loaded.complete !== true) {
     checkReviewers(loaded, task, config, review);
   }
   const settled = settle(loaded.layers, workspace, config, review);
@@ -506,10 +507,10 @@ export async function validateWorkflowLayers(
 
 // Retry layer validation without last-review overrides so unrelated layer errors surface first.
 // Routing checks still use the original Task. If the retry succeeds, keep the first refusal.
-async function validateClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim: SnapshotClaim, supplied?: SuppliedSources): ReturnType<typeof validateWorkflowLayers> {
+async function validateClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim: SnapshotClaim, supplied?: SuppliedSources, caps?: CapCheck): ReturnType<typeof validateWorkflowLayers> {
   const task = taskWorkflow(content, taskLabel(content));
   const judged = async (overrides: TaskWorkflow['overrides']): ReturnType<typeof validateWorkflowLayers> => {
-    const found = await validateWorkflowLayers(workspace, config, content, review, { configRoot, overlay: supplied, members: claim.members, task: { ...task, overrides } });
+    const found = await validateWorkflowLayers(workspace, config, content, review, { configRoot, overlay: supplied, ...(caps === undefined ? {} : { caps }), members: claim.members, task: { ...task, overrides } });
     const files = found.loaded.layers().findLast(({ layer }) => layer !== 'task')!.workflow;
     checkTaskOverrides(task, files);
     return found;
@@ -525,11 +526,12 @@ async function validateClaim(workspace: Workspace, config: Config, content: stri
 
 // The workflow that a Task would get, and the snapshot that its claim would freeze. The caller asks
 // verifyClaimHooks or claimHookProblem about the hooks of that snapshot. A claim also freezes
-// resolved limits and checks routing overrides and skill membership.
-export async function prepareClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim?: SnapshotClaim, supplied?: SuppliedSources): Promise<{ loaded: BuiltWorkflow; snapshot: Buffer }> {
+// resolved limits and checks routing overrides and skill membership. No claim of a job passes caps:
+// they are for the check of a file.
+export async function prepareClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim?: SnapshotClaim, supplied?: SuppliedSources, caps?: CapCheck): Promise<{ loaded: BuiltWorkflow; snapshot: Buffer }> {
   const { loaded, settled, floorGaps } = claim === undefined
-    ? await validateWorkflowLayers(workspace, config, content, review, { configRoot, overlay: supplied })
-    : await validateClaim(workspace, config, content, review, configRoot, claim, supplied);
+    ? await validateWorkflowLayers(workspace, config, content, review, { configRoot, overlay: supplied, ...(caps === undefined ? {} : { caps }) })
+    : await validateClaim(workspace, config, content, review, configRoot, claim, supplied, caps);
   const workflow = settled.layers.at(-1)!.workflow;
   const report = settled.reports.at(-1)!;
   return { loaded, snapshot: workflowSnapshotBytes(workflow, report, floorGaps, workspace, claim === undefined ? undefined : claimLimits(loaded, workflow.limits, config)) };

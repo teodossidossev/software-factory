@@ -5349,3 +5349,34 @@ test('workflow step: while the reviews are off, "Enabled" goes by the workflow t
     }
   }, { env: { SF_REVIEW: 'off' } });
 });
+
+test('workflow step: while the reviews are off, "Enabled" says of a step after Implement that it does not run also where the settings extend the workspace\'s own file of differences, before and after a draft and its Save; it says nothing of a step that reads a plan', async () => {
+  const added = readsBy('enabled: true').join('\n').replace('[human-review]', '[tdd]');
+  const own = `${STARTER}${added}\n`;
+  // The settings on top of that file add the step that reads a plan.
+  const settings = 'schema_version: 1\nextends: careful\ninsert_after:\n  - after: task_check\n    step: {id: plan-reader, executor: claude, action: skill, skills: [tdd], optional: true, enabled: true}\n';
+  await withWorld({ app: settings, 'app/careful': own }, async (world) => {
+    const page = await openCompare(world, '#workflow?ws=app');
+    const says = async (when: string): Promise<void> => {
+      await pickView(page, 'steps');
+      for (const [id, off] of [['human-review', true], ['plan-reader', false]] as const) {
+        stepButton(page, id).click();
+        await world.settle(page);
+        const { Enabled: words } = settingRows(page);
+        assert.ok(words!.startsWith('on'), `${when}, ${id}: ${words}`);
+        assert.equal(words!.includes('It does not run while the reviews are off (SF_REVIEW=off).'), off, `${when}, ${id}`);
+      }
+    };
+    await says('saved');
+    const draft = `${settings}steps: {implement: {effort: high}}\n`;
+    await pickView(page, 'yaml');
+    await world.settle(page);
+    await typeInto(page, draft);
+    page.tick(300);
+    await world.settle(page);
+    await says('Preview');
+    await clicked(world, page, 'save');
+    assert.equal(await world.text('app'), draft);
+    await says('Save');
+  }, { env: { SF_REVIEW: 'off' } });
+});

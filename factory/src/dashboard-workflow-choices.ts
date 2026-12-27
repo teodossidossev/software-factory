@@ -11,19 +11,21 @@ import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHE
 import type { WorkflowValue } from './workflow-edit.js';
 import { isCodex, type Path, place } from './workflow-graph.js';
 import { OWN_STEP_FINDINGS, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
-import { parseSource, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
+import { differencesExtend, isCompleteDefinition, parseSource, readOverlay, readOwnWorkflow, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 export type WorkflowViewAgent = 'claude' | 'codex';
 // The value without the edited file. With workspaces.json as the source, null leaves the choice
 // to each workspace. Null can also mean the agent or policy default applies, or no rounds are set.
 export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json' | 'task_check'; setting: string | null };
-// own is true for explicit nulls too. A null step value falls back to the value below that file.
+// own is true for explicit nulls too. A null step value falls back to the value below that file, which
+// counts the differences of the workspace's own file.
 // Marks identify model names the page cannot show.
 export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowValue[]; own: boolean; below: WorkflowViewBelow; mark?: string; below_mark?: string };
-// reads is null when inheritance is unknown. own lists fields set in the overlay, including nulls.
+// reads is null when inheritance is unknown. own lists fields set in the overlay or in the own file
+// that it extends, including nulls.
 export type WorkflowViewReach = { workspace: string; reads: boolean | null; own: string[] };
-// own_step reflects the review switch alone: the steps of a workspace's own workflow, which the
-// selection names in own_file, run with the reviews off too. own_step_places lists candidate insertion points.
+// own_step reflects the review switch alone: the steps of a workflow without an Implementer run with
+// the reviews off too. own_step_places lists candidate insertion points.
 // reach is present only for the shared settings view.
 export type WorkflowViewForm = {
   models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]>;
@@ -87,10 +89,11 @@ function revisionBelow({ value, source }: WorkflowViewRevisionPolicy['model'], s
   return source === 'shared' ? { value, from: 'shared', setting: null } : { value, from: source === setting ? 'setting' : 'default', setting };
 }
 
+// The step below has the value of the workspace's own file, which has no name among the sources.
 function switchBelow({ enabled_setting: setting }: WorkflowViewStep, under: WorkflowViewStep | undefined): WorkflowViewBelow {
   const file = under?.enabled_in ?? null;
   return file !== null || setting === null ? { value: under?.enabled ?? true, from: file ?? 'default', setting: null }
-    : { value: setting.value === 'on', from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name };
+    : { value: under?.enabled ?? setting.value === 'on',from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name };
 }
 
 const findingsBelow = (under: WorkflowViewStep | undefined): WorkflowViewBelow => ({ value: under?.findings ?? OWN_STEP_FINDINGS[0], from: under?.findings_in ?? 'default', setting: null });
@@ -184,20 +187,30 @@ export function choicesOf(
 
 const mapping = (value: unknown): Json => (typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Json : {});
 
-// A missing overlay or extends: shared reads shared settings. Any other nonempty extends
-// string counts as independent, even when the workflow would reject it.
-// Read or YAML errors and missing, empty or non-string extends give unknown inheritance.
-type SettingsFile = { root: Json; reads: boolean | null };
+const readsBy = (base: unknown): boolean | null => (base === SHARED_BASE ? true : typeof base === 'string' && base !== '' ? false : null);
+
+// A missing overlay or extends: shared reads shared settings. So does an overlay that extends an own
+// file of differences with extends: shared. own is that file, which stands under the overlay. Any
+// other nonempty extends string counts as independent, even when the workflow would reject it.
+// Read or YAML errors in either file and missing, empty or non-string extends give unknown inheritance.
+// A fault of the own file takes nothing from what the overlay says.
+type SettingsFile = { root: Json; own?: Json; reads: boolean | null };
 async function settingsFile(configRoot: string, file: string): Promise<SettingsFile> {
+  let root: Json = {};
   try {
     const text = await readOverlay(configRoot, file);
     if (text === undefined) {
-      return { root: {}, reads: true };
+      return { root, reads: true };
     }
-    const root = mapping(parseSource(settingsLabel(file), text).value);
-    return { root, reads: root.extends === SHARED_BASE ? true : typeof root.extends === 'string' && root.extends !== '' ? false : null };
+    root = mapping(parseSource(settingsLabel(file), text).value);
+    const base = readsBy(root.extends);
+    const named = base === false && file !== SHARED_FILE ? await readOwnWorkflow(configRoot, file, String(root.extends)) : undefined;
+    if (named === undefined || isCompleteDefinition(named.value)) {
+      return { root, reads: base };
+    }
+    return { root, own: mapping(named.value), reads: readsBy(differencesExtend(named.value)) };
   } catch { // Unreadable or invalid YAML. Report unknown inheritance.
-    return { root: {}, reads: null };
+    return { root, reads: null };
   }
 }
 
@@ -214,14 +227,15 @@ function statesValue(root: Json, at: string): boolean {
     || (keys[0] === 'steps' && insertedIn(root).some((step) => step.id === keys[1] && Object.hasOwn(step, field)));
 }
 
+// A field counts as the workspace's own when its overlay or the own file under it sets the field.
 // When supplying files, keep them in the same order as workspaces.
 // Shared draft choices are checked against the saved workspace overlays.
 export async function reachOf(
   { choices = {} }: { choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string, files?: readonly SettingsFile[],
 ): Promise<WorkflowViewReach[]> {
   return Promise.all(workspaces.map(async (name, index) => {
-    const { root, reads } = files?.[index] ?? await settingsFile(configRoot, name);
-    return { workspace: name, reads, own: Object.keys(choices).filter((at) => statesValue(root, at)) };
+    const { root, own = {}, reads } = files?.[index] ?? await settingsFile(configRoot, name);
+    return { workspace: name, reads, own: Object.keys(choices).filter((at) => statesValue(root, at) || statesValue(own, at)) };
   }));
 }
 

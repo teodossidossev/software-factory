@@ -692,7 +692,33 @@ test('a pattern that may be a path of the machine is not shown, of a file and of
   assert.ok(!JSON.stringify(preview.projection).includes('SENTINEL'));
 });
 
-test('a shared draft that breaks a workspace is refused by its name: the first one in the list\'s order, with the draft\'s place where the fault is there, else with the workspace\'s file and line in the sentence', async () => {
+test('a shared draft that breaks a workspace whose default reads the shared settings through its own file is refused with that file, in Preview and in Save, and the saved bytes stay; another own file over them is not asked', async () => {
+  const inserting = `${STARTER}insert_after:\n  - {after: clean, step: {id: polish, executor: claude, action: simplify}}\n`;
+  const site = await sharing('ov-shared-through-own', { app: {}, web: {} }, { _shared: inserting, app: 'schema_version: 1\nextends: careful\n' });
+  const put = async (workspace: string, id: string, text: string): Promise<void> => {
+    await mkdir(join(site.root, 'workflows', workspace), { recursive: true });
+    await writeFile(join(site.root, 'workflows', workspace, `${id}.yaml`), text);
+  };
+  const patch = `${EXTENDS_SHARED}steps:\n  polish: {effort: low}\n`;
+  await put('app', 'careful', patch);
+  // No workspace has this one as its default, so only its own check and the start of its Task tell a fault.
+  await put('web', 'careful', patch);
+  await refusedBoth(site, STARTER, 'app would not pass its checks (workflows/app/careful.yaml, line 4): Unknown template step.');
+  await put('app', 'careful', `${EXTENDS_SHARED}${CLAUDE_OFF}`);
+  await refusedBoth(site, `${inserting}${GATE_OFF}`, `app would not pass its checks (workflows/app/careful.yaml): ${NO_REVIEW}`);
+
+  // What passes with that file is saved; a complete definition, and differences from a template, do not read it.
+  const effort = `${inserting}steps:\n  implement: {effort: high}\n`;
+  const preview = await previewWorkflowOverlay('_shared', effort, site.service);
+  const saved = await saveWorkflowOverlay('_shared', effort, await digestOf(site.root, '_shared'), site.service);
+  assert.deepEqual([preview.valid && preview.projection, await textOf(site.root, '_shared')], [saved.projection, effort]);
+  for (const alone of [`${STARTER}${CLAUDE_OFF}`, 'schema_version: 1\nid: careful\nflow:\n  id: job\n  kind: sequential\n  children:\n    - {id: first, action: skill, skills: [tdd]}\n']) {
+    await put('app', 'careful', alone);
+    assert.equal((await previewWorkflowOverlay('_shared', `${STARTER}${GATE_OFF}`, site.service)).valid, true, alone);
+  }
+});
+
+test('a shared draft that breaks a workspace is refused by its name:the first one in the list\'s order, with the draft\'s place where the fault is there, else with the workspace\'s file and line in the sentence', async () => {
   const inserting = `${STARTER}insert_after:\n  - {after: clean, step: {id: polish, executor: claude, action: simplify}}\n`;
   // web is registered first; the list is sorted.
   const site = await sharing('ov-shared-names', { web: {}, app: { plan_revision: { rounds: 2 } } }, { _shared: inserting });

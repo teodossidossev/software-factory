@@ -22,10 +22,13 @@
 // And the workflows that a workspace writes itself (workflows/<workspace>/<id>.yaml): what the short
 // file leaves out, each refusal at its line, unsafe files, sf workflow validate and the page's data.
 // And what a workflow says of itself (description): its limits, where it shows, its absence from the snapshot.
+// Last, the own files that hold only differences from a template or the shared settings: which layer
+// has the last word, what each refusal names, their claim and the documents and warnings of the command.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
-import { appendFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import fs, { appendFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -4381,9 +4384,9 @@ test('the Workflow page of settings that extend an own file: its label, the limi
     assert.deepEqual([shown.own_file, shown.template_id, shown.job_limits.review_max_turns.value, shown.job_limits.review_max_turns.from, shown.job_limits.stalled_gate_rounds.from], [LOOK_FILE, 'quick-look', 12, 'overlay', 'default']);
     assert.ok(shown.planning!.stages.some(({ id }) => id === 'task_check') && shown.landing!.stages.length > 0);
     assert.deepEqual(shown.nodes.map((node) => [node.id, node.type === 'step' ? node.origin : null]), [['readers', null], ['first', 'template'], ['second', 'template']]);
-    // The form says only that the reviews are off; by the label the page knows that these steps run.
+    // The form says only that the reviews are off; without an Implementer the page knows that these steps run.
     assert.equal(form!.own_step, 'reviews_off');
-    // A template has no such label, so there the reviews decide.
+    // The template has an Implementer and no label, so there the reviews decide.
     await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: classic\n');
     const classic = (await readWorkflowView('demo', root, true, { ...VIEW_CONFIG, review: false }))!;
     assert.deepEqual([Object.hasOwn(classic.selection!, 'own_file'), classic.form!.own_step], [false, 'reviews_off']);
@@ -4456,4 +4459,273 @@ insert_after:
   await appendFile(overlay, 'steps: {launch: {files: [different.txt]}}\n');
   const lines = await failure(() => loadLook(root));
   assert.ok(lines.some((line) => line.startsWith('workflows/demo.yaml:7:') && line.endsWith('steps.launch.files: Unknown field.')), lines.join('\n'));
+});
+
+// ---------- An own file of differences (workflows/<workspace>/<id>.yaml with extends) ----------
+
+const SHARED_FILE = 'workflows/_shared.yaml';
+const DEMO_FILE = 'workflows/demo.yaml';
+const CAREFUL_FILE = 'workflows/demo/careful.yaml';
+const differences = (base: string, ...lines: string[]): string => ['schema_version: 1', `extends: ${base}`, ...lines, ''].join('\n');
+const insertOf = (after: string, step: string): string[] => ['insert_after:', `  - after: ${after}`, `    step: {${step}}`];
+const chosenBy = (...lines: string[]) => taskWorkflow(taskText(...lines), TASK);
+const CAREFUL = chosenBy('workflow: careful');
+const loadChosen = (root: string, task = CAREFUL) => loadWorkflow('demo', root, task, undefined, undefined, lookMembers);
+const claimText = (root: string, config: Config, ...lines: string[]) => prepareWorkflowSnapshot(WORKSPACE, config, taskText(...lines), undefined, root, { members: lookMembers });
+
+// A settings folder with these files, each under its name in workflows/.
+async function worldOf(files: Record<string, string>): Promise<string> {
+  const root = await settings();
+  for (const [name, text] of Object.entries(files)) {
+    const path = join(root, 'workflows', name);
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(path, text);
+  }
+  return root;
+}
+
+// A second template in this process alone: other tests read the factory's folder at the same time.
+async function secondTemplate(id: string): Promise<() => void> {
+  const path = (name: string): string => join(PACKAGE, 'workflows', `${name}.yaml`);
+  const text = (await readFile(path('classic'), 'utf8')).replace('\nid: classic\n', `\nid: ${id}\n`);
+  const read = fs.readFile;
+  fs.readFile = (async (...args: Parameters<typeof read>) => (String(args[0]) === path(id) ? text : read(...args))) as typeof read;
+  syncBuiltinESMExports();
+  return () => {
+    fs.readFile = read;
+    syncBuiltinESMExports();
+  };
+}
+
+test('an own file of differences: the template, the shared settings, the file, the settings that extend it and the Task, each over the one before, with the file of each value; its sibling over the template has none of them', async () => {
+  const root = await worldOf({
+    '_shared.yaml': differences('classic', 'limits: {review_max_turns: 20, stalled_gate_rounds: 4}', 'steps:', '  implement: {model: shared-model, effort: low}', '  fix: {model: shared-fix, effort: low}', '  last_review: {model: shared-last}'),
+    'demo/careful.yaml': differences('shared', 'limits: {review_max_turns: 30}', 'reviews: {claude_review: always}', 'steps:', '  implement: {model: own-model}', '  fix: {model: own-fix}', '  last_review: {model: null}'),
+    'demo/quick.yaml': differences('classic', 'steps: {implement: {effort: high}}'),
+    'demo.yaml': differences('careful', 'planning: {approval: {mode: required}}', 'steps: {fix: {model: settings-fix}}'),
+  });
+  const plain = await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers);
+  const named = await loadChosen(root, chosenBy('workflow: careful', 'overrides: fix:effort=high'));
+  for (const loaded of [plain, named]) {
+    const { workflow } = loaded;
+    assert.deepEqual([loaded.id, workflow.id, loaded.template, loaded.own, loaded.complete, loaded.shared, loaded.overlay], ['careful', 'classic', CAREFUL_FILE, true, undefined, SHARED_FILE, DEMO_FILE]);
+    assert.deepEqual([workflow.description, workflow.reviews, approvalMode(workflow)], [CLASSIC_LINE, { claude_review: 'always' }, 'required']);
+    const of = (id: string, field: 'model' | 'effort'): unknown[] => {
+      const index = workflow.flow.children.findIndex((child) => child.id === id);
+      return [(workflow.flow.children[index] as Step)[field], loaded.setIn(['flow', 'children', index, field])];
+    };
+    assert.deepEqual([of('implement', 'model'), of('implement', 'effort'), of('fix', 'model')], [['own-model', CAREFUL_FILE], ['low', SHARED_FILE], ['settings-fix', DEMO_FILE]]);
+    assert.deepEqual(of('fix', 'effort'), loaded === named ? ['high', TASK] : ['low', SHARED_FILE]);
+    assert.equal(stepOf(workflow, 'last_review').model, null);
+    assert.deepEqual([workflow.limits.review_max_turns, workflow.limits.stalled_gate_rounds, loaded.overlayLimits], [30, 4, ['review_max_turns']]);
+    assert.deepEqual([loaded.setIn(['limits', 'review_max_turns']), loaded.setIn(['limits', 'stalled_gate_rounds'])], [CAREFUL_FILE, SHARED_FILE]);
+  }
+  assert.deepEqual(named.layers().map(({ layer, label, workflow }) => [layer, label, stepOf(workflow, 'fix').model]), [
+    ['template', 'classic.yaml', null], ['shared', SHARED_FILE, 'shared-fix'], ['own', CAREFUL_FILE, 'own-fix'], ['overlay', DEMO_FILE, 'settings-fix'], ['task', TASK, 'settings-fix'],
+  ]);
+  // The other file changes the template and nothing else, so it has no planning and no landing to run.
+  const sibling = await loadChosen(root, chosenBy('workflow: quick'));
+  const { planning: _planning, landing: _landing, ...job } = (await loadWorkflow('demo', await settings())).workflow;
+  const { flow, ...rest } = structuredClone(sibling.workflow);
+  assert.deepEqual([sibling.id, sibling.template, sibling.own, sibling.shared, sibling.overlay, stepOf(sibling.workflow, 'implement').effort], ['quick', 'workflows/demo/quick.yaml', true, undefined, undefined, 'high']);
+  delete (flow.children[0] as Step).effort;
+  assert.deepEqual({ ...rest, flow }, job);
+  assert.ok(sibling.layers().every(({ workflow }) => !Object.hasOwn(workflow, 'planning') && !Object.hasOwn(workflow, 'landing')));
+});
+
+test('an own file of differences: its limits and those of the shared settings hold over the environment\'s, the environment\'s over the template\'s; a claim keeps the template\'s ID and the review settings of the file', async () => {
+  const root = await worldOf({
+    '_shared.yaml': differences('classic', 'limits: {review_max_turns: 20, stalled_gate_rounds: 4}'),
+    'demo/careful.yaml': differences('shared', 'limits: {review_max_turns: 30, quick_fix_max_files: 4}', 'reviews: {claude_review: always}'),
+  });
+  const config = await limitConfig({ SF_REVIEW_MAX_TURNS: '50', SF_GATE_MAX_ROUNDS: '7', SF_QUICK_FIX_MAX_FILES: '9', SF_MAX_TURNS: '40' });
+  const { payload } = parseSnapshot(await claimText(root, config, 'workflow: careful'), 'workflow');
+  const { limits, reviews } = payload.workflow;
+  assert.deepEqual([payload.template_id, payload.workflow.id, reviews], ['classic', 'classic', { claude_review: 'always' }]);
+  assert.deepEqual([limits.review_max_turns, limits.stalled_gate_rounds, limits.quick_fix_max_files, limits.implementer_max_turns], [30, 4, 4, 40]);
+  const loaded = await loadChosen(root);
+  const sources = Object.fromEntries(claimLimits(loaded, loaded.workflow.limits, config).map(({ field, source }) => [field, source]));
+  assert.deepEqual([sources.review_max_turns, sources.quick_fix_max_files, sources.stalled_gate_rounds, sources.implementer_max_turns, sources.stalled_review_rounds], ['overlay', 'overlay', 'shared', 'environment', 'template']);
+});
+
+test('an own file of differences: a skill step after implement leads to a Fix and the settings change it; a Task turns the file\'s optional steps on and off; a skill that is not installed is told at its layer', async () => {
+  const careful = differences('classic', 'steps: {simplify: {enabled: false}}', ...insertOf('implement', 'id: reader, executor: claude, action: skill, skills: [code-review], optional: true'));
+  const root = await worldOf({ 'demo/careful.yaml': careful });
+  const edge = { id: 'reader-fix', from: { node: 'reader', status: 'findings' }, to: 'fix' };
+  const loaded = await loadChosen(root);
+  assert.deepEqual([loaded.workflow.flow.children.slice(0, 3).map(({ id }) => id), loaded.workflow.transitions!.at(-1)], [['implement', 'reader', 'fix'], edge]);
+  assert.equal(loaded.setIn(['flow', 'children', 1, 'skills']), CAREFUL_FILE);
+  // The step after it keeps the transition while it is off: a Task can turn both of them.
+  const turned = await loadChosen(root, chosenBy('workflow: careful', 'overrides: simplify:enabled=true, reader:enabled=false'));
+  assert.deepEqual([stepOf(loaded.workflow, 'simplify').enabled, stepOf(turned.workflow, 'simplify').enabled, stepOf(turned.workflow, 'reader').enabled], [false, true, false]);
+  assert.deepEqual(await failure(() => loadChosen(root, chosenBy('workflow: careful', 'overrides: tests:enabled=false'))), [`${TASK}: overrides entry 1: Only an optional step can be turned on or off.`]);
+
+  const settingsText = differences('careful', 'steps: {reader: {skills: [tdd], findings: comments, model: sonnet}}');
+  await writeFile(join(root, DEMO_FILE), settingsText);
+  const patched = (await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers)).workflow;
+  assert.deepEqual([stepOf(patched, 'reader').skills, stepOf(patched, 'reader').model, patched.transitions!.some(({ id }) => id === edge.id)], [['tdd'], 'sonnet', false]);
+
+  const absent = 'Skill 1 is not installed (sf skills lists the installed ones).';
+  const wrongSettings = settingsText.replace('tdd', 'absent');
+  await writeFile(join(root, DEMO_FILE), wrongSettings);
+  assert.deepEqual(await failure(() => loadChosen(root)), [`${DEMO_FILE}:${at(wrongSettings, 'skills')}: steps.reader.skills: ${absent}`]);
+  // The settings name an installed one over it, and the file is refused all the same.
+  await writeFile(join(root, DEMO_FILE), settingsText);
+  const wrong = careful.replace('code-review', 'absent');
+  await writeFile(join(root, CAREFUL_FILE), wrong);
+  for (const task of [CAREFUL, undefined]) {
+    assert.deepEqual(await failure(() => loadWorkflow('demo', root, task, undefined, undefined, lookMembers)), [`${CAREFUL_FILE}:${at(wrong, 'skills')}: insert_after.0.step.skills: ${absent}`]);
+  }
+});
+
+test('an own file of differences extends an installed template or the shared settings: its own name, another own file, also one with a template\'s name, an unknown name and shared settings that are not there are refused at extends', async (t) => {
+  t.after(await secondTemplate('second'));
+  const ONLY = 'Extend an installed template or the shared settings.';
+  const refusedAs = async (files: Record<string, string>, message: string, task = CAREFUL): Promise<void> => {
+    const root = await worldOf(files);
+    assert.deepEqual(await failure(() => loadChosen(root, task)), [`workflows/demo/${task.workflow}.yaml:2:1: extends: ${message}`]);
+  };
+  await refusedAs({ 'demo/careful.yaml': differences('careful') }, ONLY);
+  await refusedAs({ 'demo/careful.yaml': differences('quick-look'), 'demo/quick-look.yaml': LOOK }, ONLY);
+  // The other file is not read, so its own faults change nothing.
+  await refusedAs({ 'demo/careful.yaml': differences('quick'), 'demo/quick.yaml': '{' }, ONLY);
+  await refusedAs({ 'demo/careful.yaml': differences('nowhere') }, 'Unknown template.');
+  await refusedAs({ 'demo/careful.yaml': differences('shared') }, `The shared settings file ${SHARED_FILE} does not exist.`);
+  // The settings that extend the file do not hide it, and a file with the name of a template is one of the workspace.
+  await refusedAs({ 'demo/careful.yaml': differences('careful'), 'demo.yaml': differences('careful') }, ONLY);
+  await refusedAs({ 'demo/careful.yaml': differences('second'), 'demo/second.yaml': LOOK.replace('quick-look', 'second') }, ONLY);
+  await refusedAs({ 'demo/second.yaml': differences('second') }, ONLY, chosenBy('workflow: second'));
+
+  // Without such a file the name means the template, and the file over it keeps the template's ID.
+  const root = await worldOf({ 'demo/careful.yaml': differences('second', 'steps: {implement: {model: own-model}}') });
+  const loaded = await loadChosen(root);
+  assert.deepEqual([loaded.id, loaded.workflow.id, stepOf(loaded.workflow, 'implement').model, loaded.layers()[0]!.label], ['careful', 'second', 'own-model', 'second.yaml']);
+  // A file of the workspace with the template's name wins at a selection and changes the classic template.
+  await writeFile(join(root, 'workflows', 'demo', 'second.yaml'), differences('classic'));
+  await rm(join(root, CAREFUL_FILE));
+  assert.deepEqual([(await loadChosen(root, chosenBy('workflow: second'))).template, (await loadChosen(root, chosenBy('workflow: second'))).workflow.id], ['workflows/demo/second.yaml', 'classic']);
+
+  // Another own file that is not there may be looked for only: a link in its place counts, and nothing follows it.
+  const linked = await worldOf({ 'demo/careful.yaml': differences('second') });
+  await symlink(join(linked, 'nowhere'), join(linked, 'workflows', 'demo', 'second.yaml'));
+  assert.deepEqual(await failure(() => loadChosen(linked)), [`${CAREFUL_FILE}:2:1: extends: ${ONLY}`]);
+});
+
+test('an own file of differences changes the job alone: planning and landing, their stages and a step beside the plan check are refused where the file names them; a file with id or flow is a complete definition and takes no extends', async () => {
+  const [PLANNED, LANDED] = ['Set planning in the workspace settings file.', 'Set landing in the workspace settings file.'];
+  const shared = differences('classic', ...insertOf('task_check', 'id: plan_words, executor: claude, action: skill, skills: [tdd]'));
+  const step = (id: string): string => `step: {id: ${id}, executor: claude, action: skill, skills: [tdd]}`;
+  const cases: ReadonlyArray<readonly [text: string, ...told: string[]]> = [
+    [differences('shared', 'planning: {approval: {mode: required}}', 'landing: {stages: []}'), `3:1: planning: ${PLANNED}`, `4:1: landing: ${LANDED}`],
+    [differences('shared', 'insert_after:', ...['task_check', 'approval', 'plan_words', 'merge', 'archive', 'nowhere'].flatMap((after, index) => [`  - after: ${after}`, `    ${step(`s${index}`)}`])),
+      ...['task_check', 'approval', 'plan_words'].map((_after, index) => `${4 + 2 * index}:5: insert_after.${index}.after: ${PLANNED}`), ...['merge', 'archive'].map((_after, index) => `${10 + 2 * index}:5: insert_after.${index + 3}.after: ${LANDED}`), '14:5: insert_after.5.after: Unknown step.'],
+    [differences('shared', 'steps: {plan_words: {model: m}, nowhere: {model: m}}'), `3:9: steps.plan_words: ${PLANNED}`, '3:33: steps.nowhere: Unknown template step.'],
+    [differences('shared', 'description: Mine', 'transitions: []', 'steps: {implement: {effort: 7}}'), '3:1: description: Unknown field.', '4:1: transitions: Unknown field.', '5:21: steps.implement.effort: Expected string.'],
+    ['schema_version: 1\nsteps: {}\n', '1:1: extends: Required field is missing.'],
+    [`${LOOK.replace('quick-look', 'careful')}extends: classic\n`, '9:1: extends: Remove extends. This file defines the whole workflow.'],
+    [differences('shared', 'id: careful'), '1:1: flow: Required field is missing.', '2:1: extends: Remove extends. This file defines the whole workflow.'],
+  ];
+  for (const [text, ...told] of cases) {
+    const root = await worldOf({ '_shared.yaml': shared, 'demo/careful.yaml': text });
+    assert.deepEqual(await failure(() => loadChosen(root)), told.map((line) => `${CAREFUL_FILE}:${line}`), text);
+  }
+  // The settings over the file may change all of it, and only they reach the plan's step.
+  const root = await worldOf({ '_shared.yaml': shared, 'demo/careful.yaml': differences('shared'), 'demo.yaml': differences('careful', 'steps: {plan_words: {model: sonnet}}', ...insertOf('task_check', 'id: plan_more, executor: claude, action: skill, skills: [tdd]')) });
+  const { workflow } = await loadWorkflow('demo', root);
+  assert.deepEqual(workflow.planning!.steps!.map(({ id, model }) => [id, model]), [['plan_words', 'sonnet'], ['plan_more', undefined]]);
+});
+
+test('an own file of differences: a fault of a lower file is refused there, also where a later one repairs it; the quality floor and the reviewers name the file; the order is asked of the finished workflow alone', async () => {
+  const offReviews = ['steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}'];
+  const REVIEW = '(root): Every route to a delivery step must run a review; one does not.';
+  const claimed = async (files: Record<string, string>, ...lines: string[]): Promise<string[]> => {
+    const root = await worldOf(files);
+    return failure(() => claimText(root, BOTH, ...lines));
+  };
+  const effort = differences('classic', 'steps: {implement: {effort: turbo}}');
+  assert.deepEqual(await claimed({ 'demo/careful.yaml': effort, 'demo.yaml': differences('careful', 'steps: {implement: {effort: high}}') }), await claimed({ 'demo/careful.yaml': effort }, 'workflow: careful'));
+  assert.match((await claimed({ 'demo/careful.yaml': effort }, 'workflow: careful'))[0]!, new RegExp(`^${CAREFUL_FILE}:${at(effort, 'effort')}: steps\\.implement\\.effort: `));
+  const back = 'steps: {codex_gate: {enabled: true}}';
+  assert.deepEqual(await claimed({ '_shared.yaml': differences('classic', ...offReviews), 'demo/careful.yaml': differences('shared', back) }, 'workflow: careful'), [`${SHARED_FILE}: ${REVIEW}`]);
+  assert.deepEqual(await claimed({ 'demo/careful.yaml': differences('classic', ...offReviews), 'demo.yaml': differences('careful', back) }), [`${CAREFUL_FILE}: ${REVIEW}`]);
+  assert.deepEqual(await claimed({ 'demo/careful.yaml': differences('classic', ...offReviews) }, 'workflow: careful'), [
+    `${CAREFUL_FILE}: steps.claude_review.enabled: No review is left: the Claude review is off here, and the Codex gate is off too (${CAREFUL_FILE}: steps.codex_gate.enabled). The last review does not replace them.`,
+  ]);
+  const ownCheck = differences('classic', 'bindings: {commands: {own: {shell: make check}}}', 'steps: {tests: {command: own}}');
+  assert.deepEqual(await claimed({ 'demo/careful.yaml': ownCheck }, 'workflow: careful'), [`${CAREFUL_FILE}: (root): ${NO_CHECK}`]);
+  // A later file that breaks what a lower one wrote is the one that is named.
+  const reader = differences('classic', ...insertOf('implement', 'id: reader, executor: claude, action: skill, skills: [tdd]'));
+  const none = differences('careful', 'bindings: {actions: {skill: {executor: claude, handler: tests}}}');
+  for (const line of await claimed({ 'demo/careful.yaml': reader, 'demo.yaml': none })) {
+    assert.ok(line.startsWith(`${DEMO_FILE}:3:`), line);
+  }
+
+  const reading = differences('classic', ...insertOf('clean', 'id: proofread, executor: claude, action: claude_review'));
+  assert.deepEqual(await claimed({ 'demo/careful.yaml': reading }, 'workflow: careful'), [`${CAREFUL_FILE}:${at(reading, 'action')}: ${NO_READING}`]);
+  const repaired = await worldOf({ 'demo/careful.yaml': reading, 'demo.yaml': differences('careful', 'steps: {proofread: {action: simplify}}') });
+  assert.equal(parseSnapshot(await claimText(repaired, BOTH), 'workflow').payload.template_id, 'classic');
+});
+
+test('sf workflow validate of own files of differences: the settings first and the default once, each file alone without planning and landing; only the steps of the file and of the settings over it are warned of', async () => {
+  const { root, validate } = await ownWorld(undefined, { test_command: 'npm test' });
+  const skill = (id: string, more = ''): string => `id: ${id}, executor: claude, action: skill, skills: [tdd]${more}`;
+  const careful = differences('classic', ...insertOf('implement', skill('reader')));
+  await putOwn(root, careful, 'careful');
+  await putOwn(root, LOOK);
+  const warning = (where: string): string => `warning: ${where}: ${PAUSE_WORDS}`;
+  const ofCareful = warning(`${CAREFUL_FILE}:5:5: insert_after.0.step`);
+  const ofLook = ['7:7: flow.children.0', '8:7: flow.children.1'].map((where) => warning(`${LOOK_FILE}:${where}`));
+  const all = validate();
+  // A file over the template prints the template's ID, because that is what the engine knows it by.
+  assert.deepEqual([all.status, all.ids, all.lines], [0, ['classic', 'classic', 'quick-look'], [ofCareful, ...ofLook]]);
+  const one = validate('careful');
+  assert.deepEqual([one.status, one.lines, one.stdout], [0, [ofCareful], all.stdout.split('---\n')[1]]);
+  assert.deepEqual(parseYaml(one.stdout), parseYaml(workflowYaml((await loadChosen(root)).workflow)));
+  assert.ok(!/^(?:planning|landing):/m.test(one.stdout));
+
+  // The default over the shared settings: a step that those insert is none of the file's, and one that is off gives none.
+  const settingsText = differences('careful', 'steps: {reader: {enabled: false}}', 'bindings: {commands: {go: {shell: ./go.sh}}}');
+  await writeFile(join(root, SHARED_FILE), differences('classic', ...insertOf('implement', skill('shared_reader'))));
+  await putOwn(root, differences('shared', 'steps: {shared_reader: {model: sonnet}}'), 'careful');
+  await writeFile(join(root, DEMO_FILE), differences('careful'));
+  const inherited = validate();
+  assert.deepEqual([inherited.status, inherited.ids, inherited.lines], [0, ['classic', 'quick-look'], ofLook]);
+  await rm(join(root, SHARED_FILE));
+  await putOwn(root, careful.replace('skills: [tdd]', 'skills: [tdd], optional: true'), 'careful');
+  await writeFile(join(root, DEMO_FILE), settingsText);
+  assert.deepEqual([validate('careful').status, validate('careful').lines], [0, []]);
+
+  // One that the settings insert over the file is named in the settings.
+  await putOwn(root, differences('classic'), 'careful');
+  await writeFile(join(root, DEMO_FILE), differences('careful', 'planning: {approval: {mode: required}}', ...insertOf('implement', skill('late'))));
+  const late = validate();
+  assert.deepEqual([late.status, late.ids, late.lines], [0, ['classic', 'quick-look'], [warning(`${DEMO_FILE}:6:5: insert_after.0.step`), ...ofLook]]);
+  const [document] = late.stdout.split('---\n').map((text) => parseYaml(text) as Record<string, unknown>);
+  const { planning, landing, ...job } = document!;
+  assert.ok(planning !== undefined && landing !== undefined);
+  assert.deepEqual(parseYaml(validate('careful').stdout), job);
+
+  // An own complete definition keeps its warnings when settings that a claim refuses extend a file of differences.
+  await putOwn(root, careful, 'careful');
+  await writeFile(join(root, DEMO_FILE), differences('careful', 'steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}'));
+  const refused = validate();
+  assert.deepEqual([refused.status, refused.stdout, refused.lines.slice(1)], [1, '', [ofCareful, ...ofLook]]);
+  assert.match(refused.lines[0]!, /^workflows\/demo\.yaml: steps\.claude_review\.enabled: No review is left/);
+});
+
+test('sf workflow validate of own files of differences asks for the rounds of the settings\' plan revision, for the default and for another file, and once for all; a complete definition and a claim do not', async () => {
+  const revision = 'planning: {plan_revision: {enabled: true}}';
+  const { root, validate } = await ownWorld(differences('careful', revision));
+  const missing = `${DEMO_FILE}:3:12: planning.plan_revision.rounds: Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.`;
+  await putOwn(root, differences('classic'), 'careful');
+  await putOwn(root, differences('classic', 'steps: {implement: {model: sonnet}}'), 'other');
+  await putOwn(root, LOOK);
+  for (const id of ['careful', 'other', undefined]) {
+    const { status, stdout, lines } = validate(id);
+    assert.deepEqual([status, stdout, lines.filter((line) => !line.startsWith('warning: '))], [1, '', [missing]], id);
+  }
+  assert.equal(validate('quick-look').status, 0);
+  await claimText(root, BOTH, 'workflow: careful');
+  await writeFile(join(root, 'workspaces.json'), JSON.stringify({ workspaces: { demo: { read_checkout: '/nonexistent', plan_revision: { rounds: 2 } } } }));
+  assert.deepEqual([validate('careful').status, validate('other').status, validate().status], [0, 0, 0]);
 });

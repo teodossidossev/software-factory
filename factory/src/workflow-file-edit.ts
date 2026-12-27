@@ -64,12 +64,13 @@ const claiming = (name: string, entry: WorkspaceEntry): Workspace => ({
 
 // Check the text as the claim of a Task that names it, and give what the page would show of it. The
 // workspace's default is first checked alone, so that its settings cannot hide a fault of the file.
+// For a file of differences the cap of the settings' plan revision is asked too, which no claim asks.
 async function checked(workspace: string, { id, content }: WorkflowFileDraft, { config, configRoot }: OverlayService): Promise<WorkflowViewProjection> {
   const entry = await registered(workspace, configRoot);
   const claim = async (alone: boolean): Promise<BuiltWorkflow> => {
-    const { loaded, snapshot } = await prepareClaim(claiming(workspace, entry), config, `---\nworkflow: ${id}\n---\n`, undefined, configRoot, { members: () => skillMembers() }, { own: { id, text: content, alone } });
-    // The rules of own steps refuse every hook before this look. It stays a part of the check
-    // because Start asks it of each claim, whatever steps the claim has.
+    const { loaded, snapshot } = await prepareClaim(claiming(workspace, entry), config, `---\nworkflow: ${id}\n---\n`, undefined, configRoot, { members: () => skillMembers() }, { own: { id, text: content, alone } }, { rounds: entry.plan_revision?.rounds });
+    // Start asks this of each claim. A file of differences can give a step of the template a hook;
+    // in a complete definition the rules of own steps refuse every hook before this look.
     const hook = await claimHookProblem(snapshot, configRoot);
     if (hook !== undefined) {
       throw new WorkflowError([loaded.layers().at(-1)!.cite(['bindings', 'hooks', hook.id], hook.message)]);

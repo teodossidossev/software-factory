@@ -2183,7 +2183,101 @@ test('dashboard: a workspace that adds a step of the same name as the shared set
   }
 });
 
-test('dashboard: the editor\'s three routes take _shared on both listeners, a change of one value included, with a workspace\'s bodies, answers and codes', async () => {
+test('dashboard: settings that extend an own file of differences: api/workflows gives the merged steps, the file at own_file and New ticket\'s choices; the form\'s inherited values are the file\'s, also a switch, and an override taken out brings them back', async () => {
+  const { configRoot, dashboard } = await editorDashboard('dash-own-differences');
+  try {
+    const put = (name: string, text: string): Promise<void> => writeFile(join(configRoot, 'workflows', `${name}.yaml`), text);
+    await mkdir(join(configRoot, 'workflows', 'app'));
+    await put('_shared', `${STARTER}steps:\n  implement: {effort: medium}\n`);
+    await put('app/careful', 'schema_version: 1\nextends: shared\nsteps:\n  implement: {model: own-model}\n  simplify: {enabled: true}\ninsert_after:\n  - after: clean\n    step: {id: polish, executor: claude, action: simplify, effort: low}\n');
+    await put('app/quick', `${STARTER}steps:\n  implement: {effort: low}\n`);
+    await put('app/wrong', 'schema_version: 1\nextends: careful\n');
+    const over = 'schema_version: 1\nextends: careful\nsteps:\n  implement:\n    model: settings-model\n    effort: high\n  simplify:\n    enabled: false\n';
+    await put('app', over);
+    const view = async () => JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', dashboard.url))).body);
+    type Shown = { nodes: Array<Record<string, unknown> & { id: string }>; choices: Record<string, { own: boolean; below: unknown }> };
+    const step = (of: Shown, id: string) => of.nodes.find((node) => node.id === id)!;
+    const { selection, ticket_workflows: choices } = await view();
+    assert.deepEqual([selection.state, selection.template_id, selection.own_file, selection.shared, selection.overlay, selection.planning !== null], ['ok', 'classic', 'workflows/app/careful.yaml', true, true, true]);
+    assert.deepEqual([step(selection, 'implement').model, step(selection, 'implement').effort, step(selection, 'simplify').enabled], ['settings-model', 'high', false]);
+    assert.deepEqual([step(selection, 'polish').origin, step(selection, 'polish').effort], ['inserted', 'low']);
+    const chosen = (at: string): unknown => [selection.choices[at].own, selection.choices[at].below];
+    assert.deepEqual([chosen('steps.implement.model'), chosen('steps.implement.effort'), chosen('steps.simplify.enabled'), chosen('steps.polish.effort')], [
+      [true, { value: 'own-model', from: 'default', setting: null }], [true, { value: 'medium', from: 'shared', setting: null }],
+      [true, { value: true, from: 'default', setting: 'SF_SIMPLIFY' }], [false, { value: 'low', from: 'default', setting: null }],
+    ]);
+    const { description } = (await loadWorkflow(undefined, configRoot)).workflow;
+    assert.ok(description !== undefined);
+    assert.deepEqual(choices, [
+      ...['careful', 'classic', 'quick'].map((id) => ({ id, description, code: true, default: id === 'careful', problem: null })),
+      { id: 'wrong', description: '', code: false, default: false, problem: 'This workflow could not be loaded. Run sf workflow validate for details.' },
+    ]);
+    // The page Workflows lists the default as the own file that it is, and its download has that file.
+    const { workspaces } = JSON.parse((await fetchRaw(new URL('api/workflow-list', dashboard.url))).body) as WorkflowListPayload;
+    assert.deepEqual(workspaces.find(({ workspace }) => workspace === 'app')!.rows!.map(({ id, default: usual, source, exportable }) => [id, usual, source, exportable]), [
+      ['careful', true, 'own', true], ['classic', false, 'template', false], ['quick', false, 'own', true], ['wrong', false, 'own', true],
+    ]);
+    const exported = await fetchRaw(new URL('api/workflow-export?workspace=app&id=careful', dashboard.url));
+    assert.deepEqual([exported.status, exported.body], [200, await readFile(join(configRoot, 'workflows', 'app', 'careful.yaml'), 'utf8')]);
+
+    // Each override taken out, and the text without both saved.
+    const path = 'api/workspaces/app/workflow-overlay';
+    let content = over;
+    for (const [at, id, field, value] of [['steps.implement.model', 'implement', 'model', 'own-model'], ['steps.simplify.enabled', 'simplify', 'enabled', true]] as const) {
+      const { result } = JSON.parse((await act(dashboard.url, `${path}/validate`, { content, change: { at, value: null } })).body);
+      assert.deepEqual([result.valid, step(result.projection, id)[field], result.projection.choices[at].own], [true, value, false], at);
+      content = result.content;
+    }
+    const saved = await act(dashboard.url, path, { content, sha256: createHash('sha256').update(over, 'utf8').digest('hex') });
+    assert.equal(saved.status, 200, saved.body);
+    const after = (await view()).selection;
+    assert.deepEqual(JSON.parse(saved.body).result.projection, after);
+    assert.deepEqual([step(after, 'implement').model, step(after, 'implement').effort, step(after, 'simplify').enabled], ['own-model', 'high', true]);
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test('dashboard: a workspace that reads the shared settings through its own file stands so on their page and in a draft\'s reach; what that file or the settings over it set, a null too, is the workspace\'s own, and what both leave comes from the shared file', async () => {
+  const { configRoot, dashboard } = await editorDashboard('dash-shared-through-own');
+  try {
+    const put = (name: string, text: string): Promise<void> => writeFile(join(configRoot, 'workflows', `${name}.yaml`), text);
+    await mkdir(join(configRoot, 'workflows', 'app'));
+    await mkdir(join(configRoot, 'workflows', 'web'));
+    const shared = (effort: string): string => `${STARTER}steps:\n  implement: {model: shared-model, effort: ${effort}}\n  fix: {model: shared-model, effort: ${effort}}\n`;
+    const careful = 'schema_version: 1\nextends: shared\nsteps:\n  implement: {effort: low}\n  fix: {model: null}\n';
+    await put('_shared', shared('medium'));
+    await put('app/careful', careful);
+    await put('app', 'schema_version: 1\nextends: careful\nsteps:\n  claude_review: {effort: max}\n');
+    await put('web/look', 'schema_version: 1\nid: look\nflow: {id: job, kind: sequential, children: [{id: first, action: skill, skills: [tdd]}]}\n');
+    await put('web', 'schema_version: 1\nextends: look\n');
+    const view = async (name: string) => JSON.parse((await fetchRaw(new URL(`api/workflows?workspace=${name}`, dashboard.url))).body);
+    const own = ['steps.implement.effort', 'steps.fix.model', 'steps.claude_review.effort'];
+    const reach = (reads: boolean | null, stated: string[]) => [{ workspace: 'app', reads, own: stated }, { workspace: 'bad', reads: false, own: [] }, { workspace: 'web', reads: false, own: [] }];
+    assert.deepEqual((await view('_shared')).form.reach, reach(true, own));
+    // The page says of each field what the workspace then runs with.
+    const { nodes } = (await view('app')).selection;
+    const shown = (id: string) => nodes.filter((node: { id: string }) => node.id === id).map((node: { model: string; effort: string }) => [node.model, node.effort])[0];
+    assert.deepEqual([shown('implement'), shown('fix')], [['shared-model', 'low'], [null, 'medium']]);
+    const preview = async () => JSON.parse((await act(dashboard.url, 'api/workspaces/_shared/workflow-overlay/validate', { content: shared('high') })).body).result;
+    const checked = await preview();
+    assert.deepEqual([checked.valid, checked.projection.reach], [true, reach(true, own)]);
+
+    // The own file over the template, one that is a complete definition or not there, and one that nobody can read.
+    await put('app/careful', careful.replace('shared', 'classic'));
+    assert.deepEqual((await view('_shared')).form.reach, reach(false, own));
+    await put('app/careful', 'schema_version: 1\nid: careful\n');
+    assert.deepEqual((await view('_shared')).form.reach, reach(false, own.slice(2)));
+    await rm(join(configRoot, 'workflows', 'app', 'careful.yaml'));
+    assert.deepEqual((await view('_shared')).form.reach, reach(false, own.slice(2)));
+    await put('app/careful', 'steps: [');
+    assert.deepEqual((await preview()).projection.reach, reach(null, own.slice(2)));
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test('dashboard: the editor\'s three routes take _shared on both listeners,a change of one value included, with a workspace\'s bodies, answers and codes', async () => {
   const { configRoot, dashboard, remote } = await editorDashboard('dash-editor-shared');
   try {
     const path = 'api/workspaces/_shared/workflow-overlay';

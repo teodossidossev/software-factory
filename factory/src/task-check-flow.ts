@@ -13,7 +13,7 @@ import { questionLine } from './workflow-own.js';
 import { valueAt } from './workflow-places.js';
 import { ID_PATTERN, isGroup, OWN_QUESTION_HANDLER, plainShell, type Step, type Template } from './workflow-schema.js';
 import { taskLabel } from './workflow-snapshot.js';
-import { hasTemplate, ownFileLabel, parseSource, readOverlayBytes, readOwnWorkflowBytes, settingsLabel, SHARED_BASE } from './workflow-source.js';
+import { differencesExtend, hasTemplate, ownFileLabel, parseSource, readOverlayBytes, readOwnWorkflowBytes, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 const fileLine = (label: string, state: string): string => `workflow file: ${label} ${state}`;
 const digestOf = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
@@ -33,26 +33,45 @@ async function settingsBase(configRoot: string, workspace: string): Promise<{ id
   }
 }
 
+// Whether the file holds differences from the shared settings.
+function extendsShared(label: string, bytes: Buffer): boolean {
+  try {
+    return differencesExtend(parseSource(label, bytes.toString('utf8')).value) === SHARED_BASE;
+  } catch { // no YAML that the loader takes: the file extends nothing, and the check and the start report the fault
+    return false;
+  }
+}
+
 // The digest of the file, or the word for one that cannot be read. Undefined means that the name
 // counts as an installed template's.
-async function ownState(configRoot: string, workspace: string, id: string): Promise<string | undefined> {
+async function ownState(configRoot: string, workspace: string, id: string): Promise<{ state: string; shared: boolean } | undefined> {
   let bytes: Buffer | undefined;
   try {
     bytes = await readOwnWorkflowBytes(configRoot, workspace, id);
   } catch { // a link, no regular file, a second hard link or a failed read: the loader refuses the file too
-    return 'refused';
+    return { state: 'refused', shared: false };
   }
   if (bytes !== undefined) {
-    return digestOf(bytes);
+    return { state: digestOf(bytes), shared: extendsShared(ownFileLabel(workspace, id), bytes) };
   }
   // A look that fails counts as a template: the check and the start report that fault.
-  return (await hasTemplate(id).catch(() => true)) ? undefined : 'missing';
+  return (await hasTemplate(id).catch(() => true)) ? undefined : { state: 'missing', shared: false };
+}
+
+async function sharedState(configRoot: string): Promise<string> {
+  try {
+    const bytes = await readOverlayBytes(configRoot, SHARED_FILE);
+    return bytes === undefined ? 'missing' : digestOf(bytes);
+  } catch { // a link, no regular file, a second hard link or a failed read: the loader refuses the file too
+    return 'refused';
+  }
 }
 
 // What the key of a plan check says of the workflow's files: the workspace's own workflow that the
-// Task runs, then the settings file when it extends that workflow. Empty for a Task on a template or
-// on no workflow that can be told, and for a Workspace without its settings folder. Never throws for a
-// file or a Task that is refused.
+// Task runs, then the settings file when it extends that workflow, then the shared settings when the
+// own workflow holds differences from them. Empty for a Task on a template or on no workflow that can
+// be told, and for a Workspace without its settings folder. Never throws for a file or a Task that is
+// refused.
 export async function workflowFileLines({ name, configRoot }: Pick<Workspace, 'name' | 'configRoot'>, task: string): Promise<string[]> {
   if (configRoot === undefined) {
     return [];
@@ -68,8 +87,10 @@ export async function workflowFileLines({ name, configRoot }: Pick<Workspace, 'n
   if (id === undefined || id === SHARED_BASE) {
     return [];
   }
-  const state = await ownState(configRoot, name, id);
-  return state === undefined ? [] : [fileLine(ownFileLabel(name, id), state), ...(settings?.id === id ? [settings.line] : [])];
+  const own = await ownState(configRoot, name, id);
+  return own === undefined ? [] : [
+    fileLine(ownFileLabel(name, id), own.state), ...(settings?.id === id ? [settings.line] : []), ...(own.shared ? [fileLine(settingsLabel(SHARED_FILE), await sharedState(configRoot))] : []),
+  ];
 }
 
 const MAX_FAULT_CHARS = 1000;

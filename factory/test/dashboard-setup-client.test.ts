@@ -4754,6 +4754,39 @@ for (const mode of ['checks on', 'checks off', 'upload refused'] as const) {
   });
 }
 
+for (const chosen of ['careful', 'read_guide'] as const) {
+  test(`New ticket: beside the usual workflow, ${chosen === 'careful' ? 'Create only of another one with code saves the draft for a planner with its ID, and starts nothing' : 'Create and start of a complete one sends the goal and the outcome, then asks for a place in the queue'}`, async () => {
+    const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9' })], []);
+    page.$('open-new-ticket').click();
+    page.requests.find(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+      ...flowOf('app', { executor: 'claude' }),
+      ticket_workflows: [
+        { id: 'classic', description: 'Changes the code.', code: true, default: true, problem: null }, { id: 'careful', description: 'Changes the code.', code: true, default: false, problem: null },
+        { id: 'read_guide', description: 'Read the guide.', code: false, default: false, problem: null },
+      ],
+    });
+    await page.flush();
+    const code = chosen === 'careful';
+    const row = page.$('ticket-workflows').querySelectorAll('input')[code ? 1 : 2]!;
+    row.checked = true;
+    row.dispatch('change');
+    assert.deepEqual(['ticket-done-field', 'ticket-planner', 'ticket-create'].map((id) => page.$(id).hidden), [code, !code, !code]);
+    page.$('ticket-title').value = 'Fix the guide';
+    page.$('ticket-request').value = 'Fix the guide.';
+    if (!code) {
+      page.$('ticket-done').value = 'A summary.';
+    }
+    page.$(code ? 'ticket-create' : 'ticket-plan').click();
+    await page.flush();
+    const sent = { workspace: 'app', ticket: 'T-9', title: 'Fix the guide', request: 'Fix the guide.', workflow: chosen };
+    assert.equal(posts(page)[0]!.path, 'api/tickets');
+    assert.deepEqual(JSON.parse(posts(page)[0]!.body!), code ? { ...sent, owner: 'chatgpt', planning_source: 'planner' } : { ...sent, outcome: 'A summary.' });
+    posts(page)[0]!.respond(200, created('app', 'T-9'));
+    await page.flush();
+    assert.deepEqual(posts(page).slice(1).map(({ path, body }) => [path, JSON.parse(body!)]), code ? [] : [['api/queue/add', { workspace: 'app', ticket: 'T-9', first: true }]]);
+  });
+}
+
 test('New ticket: a refused workflow has to be chosen again, also while its list cannot be read or offers nothing', async () => {
   const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9' })], []);
   const reads = (): FetchRequest => page.requests.findLast(({ path }) => path === 'api/workflows?workspace=app')!;

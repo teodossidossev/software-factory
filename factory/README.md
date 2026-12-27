@@ -5597,8 +5597,8 @@ last started a queued ticket, written with the entry's removal before each start
   network is not covered.
 - **`lands_after`** (SF-084's Task file key, `<ticket>` or `<workspace>/<ticket>`): an entry starts
   only when every ticket it names is `merged` by SF-084's rule (section Dashboard, Dependencies);
-  `pushed`, `running`, `planned` and `missing` keep it in place and the next entry is tried. That
-  rule reads `origin/<base>` without fetching, so before it decides that an entry still waits (a
+  `pushed`, `running`, `completed`, `planned` and `missing` keep it in place and the next entry is
+  tried. That rule reads `origin/<base>` without fetching, so before it decides that an entry still waits (a
   slot free), the queue fetches the dependency's base (`Execution.fetchBase`: `git fetch
   --no-recurse-submodules origin <base>` in the workspace's checkout under its Git lock, once per
   workspace and base in a pass) and asks again past the 30 s cache (`Setup.dependencyStates(refs,
@@ -5943,7 +5943,8 @@ nothing.
 the tickets it waits for. The Waiting row has a line **Waits for** with a chip per ticket (the first
 two, then "+ N more"; on an expanded queued row all of them, while one is not merged): its key and its state, ✓ merged
 (the success colour), ⧗ pushed, running or planned (the warning colour), ✗ missing (the error
-colour), the state in words as the chip's title. A queued ticket with one not merged is in After
+colour), ✗ completed without a change (the chip's own text colour), the state in words as the
+chip's title. A queued ticket with one not merged is in After
 other Tasks land (the run queue starts it only once all are merged; Start now… still starts it).
 An expanded queued row of a ticket others wait for has **Needed by** with their keys, and a cycle
 (A waits for B, B for A, at any length) as "Dependency cycle: A → B → A" in the error colour.
@@ -5960,7 +5961,10 @@ of `origin/<base>` in the workspace's checkout (`git merge-base --is-ancestor`, 
 answer kept 30 s per ticket; a merge request recorded `open` or `closed` is not merged: run `sf mr
 status` to record a merge done on the host); **pushed** when pushed but not merged by that rule (its Task file active, or none); **running**
 while it has a live job in any other state; **planned** with a Task file (active, or archived with a
-job not merged, a pushed one included) and no live job; **missing** otherwise. `api/tickets` (and the stream's `tickets`
+job not merged, a pushed one included) and no live job; **missing** otherwise. A run that ended in
+`completed` changed nothing, so the rule passes over it and looks at the run before it; when that
+one is not `pushed`, or there is none, the state is **completed**: nothing will be merged until the
+ticket runs again with a workflow that makes a change. `api/tickets` (and the stream's `tickets`
 event) gives each ticket `lands_after: [{workspace, ticket, state}]` and, for the tickets with a
 live job, `job_lands_after: [{workspace, ticket, lands_after}]`.
 
@@ -5968,7 +5972,7 @@ live job, `job_lands_after: [{workspace, ticket, lands_after}]`.
 the same `part_of` and a `slice`, the tickets payload's `chains`) and of its main ticket get one
 line per chain: `<main>: <k>/<M> merged, <ordinal> <phrase>` for the first number with no merged part
 (`ready to submit`, `to be moved onto <base>`, `submitted`, `in progress`, `waits for you`,
-`planned`, or `not written yet` when no Task file has that number), or `<main>: <M>/<M> merged`.
+`completed without a change`, `planned`, or `not written yet` when no Task file has that number), or `<main>: <M>/<M> merged`.
 For example `APP-12: 2/4 merged, 3rd ready to submit`.
 
 **Workspace colours** (SF-084). Each workspace has a colour of the palette blue, teal, green,
@@ -6828,16 +6832,27 @@ runs), the state checked before and after. Every check comes first; a refusal ch
 
 ### Stats
 
-Stats in the top bar's More menu (or `#stats`, or Stats in the page select below 1100 px) opens a full page of the factory's numbers over the
-last 7, 30 or 90 days (30 by default), for every workspace or one; Refresh reads them again (never
-on a timer). Everything is computed by `sf serve` from the state directory (`src/stats.ts`, `GET
-api/stats?days=7|30|90[&workspace=<name>]` under the dashboard token), which it only reads but
-for one file it keeps beside each archived job's event log (see Limits and caches below). The
-payload holds numbers, times, workspace names, tickets, job directory names, states, Task titles
-and the warnings' own sentences: never a review's text, a prompt, a message or a setting.
+Stats in the top bar (or `#stats`; `#goals`, the address of the former page Goals, opens it too)
+opens a page of the factory's numbers over the last 6 or 12 weeks, this one included, for the
+workspace chosen in the top bar or for all of them. A week starts on Monday in the time zone of
+`sf serve`. The page reads two parts, the weekly delivery (`GET api/goals`) and the jobs with the
+warnings (`GET api/stats?weeks=6|12[&workspace=<name>]`, both under the dashboard token), and shows
+each as it arrives; one that fails has its own Retry. Refresh reads both again (never on a timer).
+Everything is computed by `sf serve` from the state directory (`src/goals.ts`, `src/stats.ts`), which
+it only reads but for one file it keeps beside each archived job's event log (see Limits and caches
+below). The payloads hold numbers, times, workspace names, tickets, job directory names, states,
+Task titles and the warnings' own sentences: never a review's text, a prompt, a message or a setting.
 
-A day is the local day (the time zone of `sf serve`) of each record's own time, not of its job's
-start; the period is the chosen number of days ending today. The sections, in order:
+From the top stand four tiles that compare this week so far with the week before (landed Tasks,
+actions per landed Task, dollars per story point, the factory's median from Start to landing); a
+line that counts the open warnings and leads to them; three charts, oldest week first (landed Tasks
+by group, actions per landed Task, median hours from Start to ready and to landed); the Warnings; the
+Jobs; and the closed **Show the numbers as a table** with Jobs in the period, Weekly delivery, By
+engine, the measures, Coverage and Budget calibration (its own 90 days, for one workspace).
+
+`api/stats` also takes `days=7|30|90`, a period of that many local days ending today. A day is the
+local day of each record's own time, not of its job's start. The page shows the Warnings, the Jobs
+and some of the totals; the whole answer has these parts:
 
 - **Warnings**, newest first, the first 10 and then "Show all N" for the rest, with a link to the
   job, the planned ticket or the digest each names (an archived job has none), and the rules under
@@ -6939,9 +6954,9 @@ stand and the next computation reads the log again; this file never counts in a 
 size rules above apply first: an archived log outside them is not read and its saved sums are not
 used.
 
-Goals reads the same jobs for its weeks. What it takes from an archived job is saved in that job's
+The weekly delivery reads the same jobs for its weeks. What it takes from an archived job is saved in that job's
 folder as `goals-facts.json` (`src/goals-facts.ts`, mode 0600) and used while the files it came from
-are the same, so Goals opens at once after a restart too.
+are the same, so Stats opens at once after a restart too.
 
 ### Skills
 
@@ -7169,7 +7184,7 @@ card, Escape from a stop's job too, and a job without a Home card returns the fo
 heading; *Open the hand-over* opens the hand-over panel, Parked holds a paused job and an abort
 older than 7 days; *Open the Board* keeps the filter, and Back and Forward move between the Home and the
 filtered board; with Point removed, Shift+P changes nothing, a card opened from the Board returns
-to it with Escape, Goals opens through More, and no page asks for `/point`, the four former Point
+to it with Escape, the old address `#goals` opens Stats, and no page asks for `/point`, the four former Point
 scripts or `api/pins`). A failing
 test saves a screenshot to `dist/test-results/<file>-<test name>.png` and prints its path. They
 run headless; `SF_BROWSER_HEADED=1 npm run test:browser` shows the window. A check that fails

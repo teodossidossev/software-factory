@@ -108,7 +108,7 @@ rule changes, change it here, through a pull request like any other change.
   - Each question you put to the user: `sf coordinator ask "<the question>"` (it prints the id,
     `q1`, `q2`, ...). When the answer comes, `sf coordinator answered <id>`. A question about one
     ticket names it: `sf coordinator ask --workspace <ws> --ticket <ticket> "<the question>"` (the
-    Task file may come later); its answer time then counts on the Goals page.
+    Task file may come later); its answer time then counts on the page Stats.
   - Which Tasks wait for the user's approval of their exact text: those that change the steps of a
     template (`factory/workflows/*.yaml`). A Task that only adds lines to the generated
     `factory/workflows/workflow-v1.schema.json` starts without it (the user, 2026-12-25).

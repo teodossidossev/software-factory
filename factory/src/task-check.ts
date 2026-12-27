@@ -34,7 +34,6 @@ import { BOTH_REASON, type CodexCheck, codexCheckDue, codexCheckLines, type Code
 import { movedIntoScope, scopeGlobs } from './task-check-recheck.js';
 import { type CheckSettings, POLICY_INVALID, policyProblem, resolveTaskCheckPolicy, type TaskCheckExecutor, type TaskCheckPolicy, withPolicy } from './task-check-settings.js';
 import type { GateTokens } from './jobs.js';
-import type * as z from 'zod/v4';
 import { joinPlanSteps, ownFindings, type PlanStep, type PlanStepLine, planStepLines, type PlanStepRecord, type PlanStepRun, preparePlanSteps, printedSteps, readPlan } from './plan-steps.js';
 import {
   changedLineCount, type CheckFinding, type CheckOutput, checkOutput, CHECK_SCHEMA, checkSchemas, type CheckSummary, checkSummary, checkVerdict, type Estimated, FOLLOW_UP_MAX_CHANGED, type FollowUpOutput, lineCount, type PointsProposal,
@@ -350,14 +349,14 @@ export interface FollowUpPlan {
 // If eligibility cannot be determined, fall back to a full check.
 // Changes to the chain, previously read images or in-scope paths rule out reuse.
 // After two consecutive follow-ups, run a full check.
-export async function followUpPlan(store: CheckStore, workspace: Workspace, ticket: string, task: string, chain: readonly string[], commit: string): Promise<FollowUpPlan | undefined> {
+export async function followUpPlan(store: CheckStore, workspace: Workspace, ticket: string, task: string, chain: readonly string[], commit: string, primary: PrimaryExecutor): Promise<FollowUpPlan | undefined> {
   try {
     const records = await store.records(workspace.name, ticket);
     const of = records.at(-1);
-    if (of === undefined || primaryOf(of) !== 'claude' || of.status !== 'checked' || of.output === null || of.output.verdict !== 'not_ready') {
+    if (of === undefined || primaryOf(of) !== primary || of.status !== 'checked' || of.output === null || of.output.verdict !== 'not_ready') {
       return undefined;
     }
-    // Reuse only the primary check's findings because plan steps run again from scratch.
+    // A follow-up needs a finding that held the primary check itself.
     const findings = ownFindings(of);
     if (of.own_steps !== undefined && checkVerdict(findings) !== 'not_ready') {
       return undefined;
@@ -404,7 +403,6 @@ export async function placeImages(root: string, ticket: string, images: readonly
 
 // An error removing the checkout after a result is built is reported as
 // cleanupFailure. If the check itself throws, preserve its error.
-// Supplemental Codex and plan steps always read the full Task.
 export async function runTaskCheck(workspace: Workspace, ticket: string, task: string, options: CheckOptions): Promise<CheckRun> {
   const run = await checkRecordOf(workspace, ticket, task, options);
   if (options.signal?.aborted !== true) {
@@ -456,7 +454,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
   let stepRuns: Promise<PlanStepRun[]> = Promise.resolve([]);
   const run = async (): Promise<Omit<CheckRun, 'task'>> => {
     const cwd = checkout.root;
-    const plan = options.followUp === true && primary === 'claude' ? await followUpPlan(new CheckStore(options.stateDir), workspace, ticket, task, lines, checkout.commit) : undefined;
+    const plan = options.followUp === true ? await followUpPlan(new CheckStore(options.stateDir), workspace, ticket, task, lines, checkout.commit, primary) : undefined;
     const record = plan === undefined ? fullRecord : { ...fullRecord, mode: 'follow_up' as CheckMode, follow_up_of: plan.of.sha256 };
     const source = proposalSource(task, ticket);
     const refs = await placeImages(checkout.root, ticket, images);
@@ -508,15 +506,14 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     };
     const guard = async () => ({ deny: checkDeniedRules(workspace.workCheckout, options.stateDir, options.configDir), hooks: guardHooks(cwd, await tmpRoots()) });
     const startSteps = (decisions: DecisionDocs | undefined): void => {
-      stepRuns = readPlan(steps, { session, guard, ticket, stateDir: options.stateDir, prompt: (reading, blocks) => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, undefined, reading, flow.steps) });
+      stepRuns = readPlan(steps, { session, guard, ticket, stateDir: options.stateDir, followUp: plan, prompt: (reading, blocks, previous) => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, previous, reading, flow.steps) });
     };
     if (primary === 'codex') {
       const decisions = await workspaceDecisionDocs(workspace.name, cwd, options.configDir);
-      const fullPrompt = checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared, undefined, undefined, flow.steps);
+      const prompt = checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared, plan, undefined, flow.steps);
       startSteps(decisions);
-      const schemas = checkSchemas(false, source === 'claude');
-      const part = await runCodexCheck(source === 'claude' ? `${fullPrompt}${POINTS_INSTRUCTION}` : fullPrompt, options.codex ?? NO_CODEX, {
-        ...codexRun, reason: 'the workspace\'s plan check runs Codex', schema: schemas.schema, output: schemas.output as z.ZodType<CheckOutput>, role: 'primary',
+      const part = await runCodexCheck(source === 'claude' ? `${prompt}${POINTS_INSTRUCTION}` : prompt, options.codex ?? NO_CODEX, {
+        ...codexRun, reason: 'the workspace\'s plan check runs Codex', ...checkSchemas(plan !== undefined, source === 'claude'), role: 'primary',
       });
       const base = {
         ...record, ...(sent.record.length > 0 ? { builds_on: sent.record } : {}), ...skills.names, commit: checkout.commit, executor: primary, model: part.model, effort: part.reasoning_effort ?? null,
@@ -525,15 +522,16 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
       if (part.status !== 'checked' || part.output === null) {
         return { record: { ...base, status: 'failed', output: null, error: part.error ?? 'The Codex check failed.' } };
       }
-      const proposal = proposalOf(source, (part.output as Estimated<CheckOutput>).points_estimate, task, { sha256: record.sha256, ended_at: part.ended_at }, redactor);
-      return { record: { ...base, status: 'checked', output: settleCheck(task, part.output, maxFiles), error: null, ...(proposal === undefined ? {} : { points_proposal: proposal }) } };
+      const previous = 'previous' in part.output ? { previous: part.output.previous } : {};
+      const proposal = proposalOf(source, part.output.points_estimate, task, { sha256: record.sha256, ended_at: part.ended_at }, redactor);
+      return { record: { ...base, ...previous, status: 'checked', output: settleCheck(task, part.output, maxFiles, plan?.findings), error: null, ...(proposal === undefined ? {} : { points_proposal: proposal }) } };
     }
     // Wait for supplemental Codex before removing the checkout it reads.
     let codex: Promise<CodexCheck> | undefined;
     try {
       const decisions = await workspaceDecisionDocs(workspace.name, cwd, options.configDir);
       const promptWith = (blocks: string, previous?: Pick<FollowUpPlan, 'findings' | 'diff'>): string => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, previous, undefined, flow.steps);
-      const chosen = promptWith(skills.text, plan === undefined ? undefined : { findings: plan.findings, diff: plan.diff });
+      const chosen = promptWith(skills.text, plan);
       const prompt = source === 'claude' ? `${chosen}${POINTS_INSTRUCTION}` : chosen;
       startSteps(decisions);
       if (due.due) {

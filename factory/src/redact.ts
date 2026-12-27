@@ -118,7 +118,7 @@ export interface RedactorOptions {
 const OUTPUT_MIN_VALUE = 8;
 // List the text fields to redact. Preserve fields used to match findings and check scope.
 const OUTPUT_LISTS: ReadonlyArray<[string, readonly string[]]> = [
-  ['items', ['problem', 'expected']], ['suggestions', ['what', 'why']], ['findings', ['where', 'problem', 'expected']], ['comments', ['text']],
+  ['items', ['problem', 'expected']], ['suggestions', ['what', 'why']], ['findings', ['where', 'problem', 'expected']], ['comments', ['text']], ['previous', ['note']],
 ];
 
 export class Redactor {

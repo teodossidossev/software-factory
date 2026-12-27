@@ -1,15 +1,17 @@
 // Run a workflow's planning steps beside the plan check in the same checkout.
 // Only steps with findings: fix can change the verdict. The record keeps every step's answer.
+import { isDeepStrictEqual } from 'node:util';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
 import type { ClaudeAttemptUsage } from './claude-usage.js';
 import type { ReviewEffort } from './config.js';
 import { listSkills, missingSkill, type SkillList } from './planning-skills.js';
+import type { FollowUpContext } from './prompts.js';
 import { Redactor, replaceSecret } from './redact.js';
 import { oneLine, type ReviewOptions, runStructuredSession, SEVERITIES, SEVERITY_DEFINITIONS, type StructuredSession } from './review.js';
 import { factoryTokens } from './secrets.js';
-import type { CheckRecord, CheckRun } from './task-check.js';
-import { type CheckFinding, checkFinding, checkVerdict, FINDING_KIND_DEFINITIONS, FINDING_KINDS, jsonSchema, recordVerdict } from './task-check-output.js';
+import type { CheckRecord, CheckRun, FollowUpPlan } from './task-check.js';
+import { type CheckFinding, checkFinding, checkVerdict, FINDING_KIND_DEFINITIONS, FINDING_KINDS, followUpOutput, jsonSchema, openPrevious, type PreviousAnswer, recordVerdict } from './task-check-output.js';
 import { goesToFix } from './workflow-schema.js';
 import type { BuiltWorkflow } from './workflow.js';
 
@@ -35,11 +37,15 @@ const answer = z.strictObject({
 });
 export type PlanStepAnswer = z.output<typeof answer>;
 const ANSWER_SCHEMA = jsonSchema(answer);
+const followUpAnswer = z.strictObject({ ...answer.shape, previous: followUpOutput.shape.previous, findings: followUpOutput.shape.findings });
+type FollowUpStepAnswer = z.output<typeof followUpAnswer>;
+const FOLLOW_UP_ANSWER_SCHEMA = jsonSchema(followUpAnswer);
 
 export interface PlanStepRecord {
   id: string;
   findings: 'fix' | 'comments';
   output: PlanStepAnswer | null;
+  previous?: PreviousAnswer[];
   error: string | null;
   model: string | null;
   effort: string | null;
@@ -109,7 +115,8 @@ export async function preparePlanSteps(steps: readonly PlanStep[]): Promise<Prep
 export interface PlanReading {
   session: Omit<ReviewOptions, 'onMessage'>;
   guard: () => Promise<Pick<StructuredSession<unknown>, 'deny' | 'hooks'>>;
-  prompt: (reading: StepReading, blocks: string) => string;
+  prompt: (reading: StepReading, blocks: string, followUp?: FollowUpContext) => string;
+  followUp?: Pick<FollowUpPlan, 'of' | 'diff'>;
   ticket: string;
   stateDir: string;
 }
@@ -133,11 +140,12 @@ function cut(text: string, max: number): string {
   return `${text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 2 : max - 1)}…`;
 }
 
-// Rank findings by severity for the cut and keep them in answer order.
-function settled({ summary, findings }: PlanStepAnswer): PlanStepAnswer {
-  const all = findings.map((item): CheckFinding => (item.kind === 'contradiction' ? { ...item, severity: 'blocker' } : item));
+// Earlier findings that stay open come after the answer's own. Rank all by severity for the cut and
+// keep them in that order.
+function settled(output: PlanStepAnswer | FollowUpStepAnswer, previous: readonly CheckFinding[] = []): PlanStepAnswer {
+  const all = [...output.findings, ...openPrevious(output, previous)].map(({ kind, severity, where, problem, expected }): CheckFinding => ({ kind, severity: kind === 'contradiction' ? 'blocker' : severity, where, problem, expected }));
   const kept = new Set([...all].sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity)).slice(0, MAX_STEP_FINDINGS));
-  return { summary: cut(summary, MAX_STEP_SUMMARY_CHARS), findings: all.filter((item) => kept.has(item)) };
+  return { summary: cut(output.summary, MAX_STEP_SUMMARY_CHARS), findings: all.filter((item) => kept.has(item)) };
 }
 
 const MIN_TOKEN_START = 8;
@@ -155,12 +163,12 @@ function withoutTokens(text: string, tokens: readonly string[]): string {
 }
 
 // Return session failures in the step record, with sensitive text redacted.
-async function readByStep(prepared: PreparedPlanStep, { session, guard, prompt, ticket, stateDir }: PlanReading): Promise<PlanStepRun> {
+async function readByStep(prepared: PreparedPlanStep, { session, guard, prompt, ticket, stateDir, followUp }: PlanReading): Promise<PlanStepRun> {
   const { step } = prepared;
   const model = step.model ?? session.model;
   const effort = step.effort ?? session.effort;
   const startedAt = new Date().toISOString();
-  const end = (fields: Pick<PlanStepRecord, 'output' | 'error'>, of: { model?: string | null; cost?: number | null } = {}): PlanStepRecord => ({
+  const end = (fields: Pick<PlanStepRecord, 'output' | 'error' | 'previous'>, of: { model?: string | null; cost?: number | null } = {}): PlanStepRecord => ({
     id: step.id, findings: step.findings, ...fields, model: of.model ?? model ?? null, effort: effort ?? null, skills: [...step.skills.names], cost_usd: of.cost === undefined ? 0 : of.cost,
     started_at: startedAt, ended_at: new Date().toISOString(),
   });
@@ -172,17 +180,23 @@ async function readByStep(prepared: PreparedPlanStep, { session, guard, prompt, 
   // Redactor.failure does not know the factory tokens. Strip them before testing the message.
   const failure = (message: string): string => redactor.failure(withoutTokens(message, tokens));
   try {
+    // Other skills look for other things, so the step then reads the whole plan.
+    const prior = followUp?.of.own_steps?.find(({ id, skills }) => id === step.id && isDeepStrictEqual(skills, step.skills.names))?.output;
+    const context = followUp !== undefined && prior != null ? { findings: prior.findings, diff: followUp.diff } : undefined;
+    const form = context === undefined ? { schema: ANSWER_SCHEMA, output: answer } : { schema: FOLLOW_UP_ANSWER_SCHEMA, output: followUpAnswer };
     const guarded = await guard();
     const timeoutMs = step.timeoutMs ?? PLAN_STEP_TIMEOUT_MS;
     const timeout = AbortSignal.timeout(Math.min(timeoutMs, MAX_TIMEOUT_MS));
-    const outcome = await runStructuredSession(prompt(stepReading(ticket, step), prepared.blocks), {
+    const outcome = await runStructuredSession<PlanStepAnswer | FollowUpStepAnswer>(prompt(stepReading(ticket, step), prepared.blocks, context), {
       ...session, model, effort, signal: AbortSignal.any([session.signal, timeout]),
       // Let the redactor track withheld reads so a later failure cannot reveal them.
       onMessage: async (message: SDKMessage) => void redactor.reviewMessage(message),
-    }, { ...guarded, schema: ANSWER_SCHEMA, output: answer, noun: 'step', outputNoun: 'answer' });
+    }, { ...guarded, ...form, noun: 'step', outputNoun: 'answer' });
     const measured = outcome.usage === undefined ? {} : { usage: outcome.usage };
     if (outcome.ok) {
-      return { ...measured, record: end({ output: settled(redactor.output(outcome.output)), error: null }, { model: outcome.model, cost: outcome.costUsd }) };
+      const output = redactor.output(outcome.output);
+      const previous = 'previous' in output ? { previous: output.previous } : {};
+      return { ...measured, record: end({ output: settled(output, context?.findings), ...previous, error: null }, { model: outcome.model, cost: outcome.costUsd }) };
     }
     const error = timeout.aborted && !session.signal.aborted ? `It reached its time limit of ${limitWords(timeoutMs)}.` : failure(outcome.message);
     return { ...measured, record: end({ output: null, error }, { model: outcome.model, cost: outcome.usage === undefined ? 0 : outcome.usage?.costUsd ?? null }) };

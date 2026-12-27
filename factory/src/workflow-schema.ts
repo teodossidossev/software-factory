@@ -469,9 +469,14 @@ export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning.note', 'planni
 const landingSchema = planningOf(stageSchema);
 const effectiveLandingSchema = landingSchema.safeExtend({ steps: z.array(stepSchema).optional() });
 
+// Tells a person what the workflow is for. No job runs it, so the snapshot leaves it out.
+const MAX_DESCRIPTION_CHARS = 160;
+const description = z.string().max(MAX_DESCRIPTION_CHARS).refine((value) => value.trim() !== '' && !/[\r\n]/.test(value), 'Write one line of text.');
+
 export const templateSchema = z.strictObject({
   schema_version: z.literal(1),
   id,
+  description: description.optional(),
   facts: ids.refine(distinct, 'Facts must be distinct.').register(definitions, { uniqueItems: true }).optional(),
   bindings,
   limits,

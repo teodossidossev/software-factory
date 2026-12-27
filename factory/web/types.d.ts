@@ -1518,6 +1518,8 @@ type WorkflowViewSelection =
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
     // Present when the workspace's settings extend a workflow of its own: that file's label.
     own_file?: string;
+    // One line for people, as the workflow's file has it.
+    description?: string;
     planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
     // Nodes are in depth-first order with the root group first.
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;

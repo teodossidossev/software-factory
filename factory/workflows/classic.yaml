@@ -6,6 +6,7 @@
 # of a settings file replaces one whole, and all its names must be installed.
 schema_version: 1
 id: classic
+description: "Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged."
 facts:
   - fix_due
   - claude_review_eligible

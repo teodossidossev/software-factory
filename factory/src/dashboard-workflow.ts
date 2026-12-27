@@ -188,7 +188,7 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 // own_file is the label of the workspace's own workflow when its settings extend one.
 export type WorkflowViewSelection =
   | {
-    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean; own_file?: string;
+    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean; own_file?: string; description?: string;
     planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits; job_limits: WorkflowViewJobLimits;
     job_reviews: WorkflowViewJobReviews; settings: WorkflowViewSetting[];
@@ -528,7 +528,7 @@ export function projectWorkflowView(
   );
   const landing = landingOf(workflow.landing, entry, projected.fileOf);
   return {
-    workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined, ...(loaded.own === true ? { own_file: loaded.template } : {}),
+    workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined, ...(loaded.own === true ? { own_file: loaded.template } : {}), ...(workflow.description === undefined ? {} : { description: workflow.description }),
     ...values, ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config), settings: settingsOf(drawn, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }

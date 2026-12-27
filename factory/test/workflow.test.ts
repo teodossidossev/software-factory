@@ -21,6 +21,7 @@
 // its line, their absence from the snapshot and the warning of a name without an address.
 // And the workflows that a workspace writes itself (workflows/<workspace>/<id>.yaml): what the short
 // file leaves out, each refusal at its line, unsafe files, sf workflow validate and the page's data.
+// And what a workflow says of itself (description): its limits, where it shows, its absence from the snapshot.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
@@ -62,6 +63,9 @@ import { call, newEnv, newRepo, putTask, reviewScript, script, serve, stop, wait
 const NO_CHECK = 'Every route to a delivery step must run the workspace\'s check, and one does not: the step tests must run test_command of workspaces.json, not a command of a workflow file, and no condition may skip it.';
 // The loader's message for a model ID of another form.
 const MODEL_FORM = String.raw`Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*(?:\[[A-Za-z0-9._-]+\])?$.`;
+
+// What the classic template says of itself.
+const CLASSIC_LINE = 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged.';
 
 // The tests run from dist/test: the package is two levels up, the built CLI in dist/src.
 const PACKAGE = fileURLToPath(new URL('../../', import.meta.url));
@@ -1034,7 +1038,7 @@ test('planning: sf workflow validate prints it right before flow, its ten stages
   assert.equal(result.stderr, '');
   assert.equal(result.status, 0);
   const lines = result.stdout.split('\n');
-  assert.deepEqual(lines.filter((line) => /^\S/.test(line)), ['bindings:', 'facts:', 'planning:', 'flow:', 'landing:', 'id: classic', 'limits:', 'schema_version: 1', 'transitions:']);
+  assert.deepEqual(lines.filter((line) => /^\S/.test(line)), ['bindings:', `description: ${JSON.stringify(CLASSIC_LINE)}`, 'facts:', 'planning:', 'flow:', 'landing:', 'id: classic', 'limits:', 'schema_version: 1', 'transitions:']);
   const at = (needle: string): number => lines.indexOf(needle);
   const stages = PLANNING_STAGES.map((id) => at(`      id: ${id}`));
   assert.ok(stages.every((index, position) => index > at('planning:') && (position === 0 || index > stages[position - 1]!)), stages.join(','));
@@ -4170,6 +4174,53 @@ test('sf workflow validate where the settings extend an own file: it is checked 
   assert.match(reviews.lines[0]!, /^workflows\/demo\.yaml: steps\.claude_review\.enabled: No review is left/);
   assert.deepEqual(reviews.lines.slice(1), [warning('alpha', 7), warning('alpha', 8), warning('quick-look', 7), warning('quick-look', 8)]);
   assert.equal(validate('alpha').status, 0);
+});
+
+test('a workflow says in one line what it is for: a template and an own file may hold it, the page and the printed YAML have it, a job\'s snapshot does not; a settings file cannot hold one', async () => {
+  const LINE = 'Reads the change twice: once for its style, once for its tests.';
+  const described = (value: string): string => LOOK.replace('id: quick-look\n', `id: quick-look\ndescription: ${value}\n`);
+  const { root, validate } = await ownWorld('schema_version: 1\nextends: quick-look\n');
+  const config = await limitConfig({});
+  const frozen = (): Promise<Buffer> => prepareWorkflowSnapshot(WORKSPACE, config, lookTask, undefined, root, { members: lookMembers });
+  const view = async () => {
+    const { selection } = (await readWorkflowView('demo', root, true, VIEW_CONFIG))!;
+    return selection?.state === 'ok' ? selection : assert.fail('the workflow does not load');
+  };
+  const topLines = (yaml: string): string[] => yaml.split('\n').filter((line) => /^\S/.test(line));
+  await putOwn(root);
+  const [silent, bytes] = [await view(), await frozen()];
+  assert.equal(Object.hasOwn((await loadLook(root)).workflow, 'description'), false);
+  assert.equal(Object.hasOwn(silent, 'description'), false);
+  assert.deepEqual(topLines(silent.yaml).slice(0, 3), ['schema_version: 1', 'id: quick-look', 'limits:']);
+
+  await putOwn(root, described(JSON.stringify(LINE)));
+  assert.equal((await loadLook(root)).workflow.description, LINE);
+  assert.equal((await frozen()).toString('utf8'), bytes.toString('utf8'));
+  assert.equal((parseYaml(validate('quick-look').stdout) as { description?: string }).description, LINE);
+  const shown = await view();
+  assert.equal(shown.description, LINE);
+  assert.deepEqual(topLines(shown.yaml).slice(0, 4), ['schema_version: 1', 'id: quick-look', `description: ${JSON.stringify(LINE)}`, 'limits:']);
+
+  // A template says it too, settings over it keep its line, and its job has none.
+  assert.equal((await loadWorkflow('demo', await settings('schema_version: 1\nextends: classic\nlimits: {tool_stall_minutes: 7}\n'))).workflow.description, CLASSIC_LINE);
+  assert.equal(Object.hasOwn((await prepare()).payload.workflow, 'description'), false);
+
+  // 160 characters are the most, on one line, in an own file and in a template.
+  const template = (value: string): string => mini([A]).replace('id: mini\n', `id: mini\ndescription: ${value}\n`);
+  await putOwn(root, described('x'.repeat(160)));
+  assert.deepEqual([(await loadLook(root)).workflow.description, buildWorkflow('mini', template('x'.repeat(160))).workflow.description], ['x'.repeat(160), 'x'.repeat(160)]);
+  for (const [value, message] of [
+    ['x'.repeat(161), 'Must be at most 160 characters.'], ['"one\\ntwo"', 'Write one line of text.'], ['"one\\rtwo"', 'Write one line of text.'], ['"one\\n"', 'Write one line of text.'],
+    ['"  "', 'Write one line of text.'], ['""', 'Write one line of text.'], ['7', 'Expected string.'],
+  ] as const) {
+    await putOwn(root, described(value));
+    assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}:3:1: description: ${message}`], value);
+    assert.deepEqual(failureSync(() => buildWorkflow('mini', template(value))), [`mini.yaml:3:1: description: ${message}`], value);
+  }
+  const overlay = 'schema_version: 1\nextends: classic\ndescription: Reads the change twice.\n';
+  for (const name of ['demo', '_shared']) {
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(overlay, name))), [`workflows/${name}.yaml:3:1: description: Unknown field.`]);
+  }
 });
 
 test('the Workflow page of settings that extend an own file: its label, the limits that it writes as the workspace\'s, its steps, and with the reviews off the switch beside the label; a refusal names the file', async () => {

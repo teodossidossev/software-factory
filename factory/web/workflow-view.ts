@@ -489,8 +489,9 @@ function wfSync(scroll = false): void {
   }
 }
 
-function wfKey(event: KeyboardEvent): void {
-  const buttons = [...byId('workflow').querySelectorAll<HTMLElement>('.wp-railcard button[data-wfstep]')];
+// choose selects the step and moves the focus to its button on the rail.
+function wfKey(event: KeyboardEvent, rail: HTMLElement, choose: (key: string) => void): void {
+  const buttons = [...rail.querySelectorAll<HTMLElement>('button[data-wfstep]')];
   const at = buttons.findIndex((node) => node === document.activeElement);
   const to = event.key === 'ArrowDown' ? at + 1 : event.key === 'ArrowUp' ? at - 1 : event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : null;
   if (to === null || at < 0 || event.altKey || event.ctrlKey || event.metaKey) {
@@ -499,7 +500,7 @@ function wfKey(event: KeyboardEvent): void {
   const next = buttons[Math.max(0, Math.min(buttons.length - 1, to))];
   event.preventDefault();
   if (next?.dataset.wfstep !== undefined) {
-    selectWorkflowStep(next.dataset.wfstep, true);
+    choose(next.dataset.wfstep);
   }
 }
 
@@ -529,18 +530,18 @@ function wfWho(shown: WfShown): HTMLElement {
   return bar;
 }
 
-function wfRetryCard(...lines: HTMLElement[]): HTMLElement {
+function wfRetryCard(lines: readonly HTMLElement[], retry = (): void => void loadWorkflowView()): HTMLElement {
   const card = el('div', 'card2');
-  const retry = button('btn', 'Retry', { wf: 'retry' });
-  retry.addEventListener('click', () => void loadWorkflowView());
-  card.append(...lines, retry);
+  const again = button('btn', 'Retry', { wf: 'retry' });
+  again.addEventListener('click', () => retry());
+  card.append(...lines, again);
   return card;
 }
 
 function wfPanes(shown: WfShown): HTMLElement[] {
   const main = el('div', 'wf-main');
   const rail = wpRail(shown, (key, at) => (at === undefined ? selectWorkflowStep(key) : fmGo(key, at)));
-  rail.addEventListener('keydown', wfKey);
+  rail.addEventListener('keydown', (event) => wfKey(event, rail, (key) => selectWorkflowStep(key, true)));
   const inspector = el('aside', 'wf-inspector');
   inspector.setAttribute('aria-label', 'Where you act');
   main.append(rail, inspector);
@@ -556,7 +557,7 @@ function wfBody(): HTMLElement {
   } else if (wf.loading && selection === null) {
     body.append(el('p', 'muted fs13', 'Loading the workflow…'));
   } else if (wf.error !== null) {
-    body.append(wfRetryCard(el('p', 'err-text fs13', `The workflow could not be read (${wf.error}).`)));
+    body.append(wfRetryCard([el('p', 'err-text fs13', `The workflow could not be read (${wf.error}).`)]));
   } else if (selection === null) {
     const card = el('div', 'card2');
     card.append(el('p', 'fs13', 'No workspace is registered: add one under Workspaces.'));
@@ -629,7 +630,7 @@ function renderWorkflow(): void {
   const crumbs = el('nav', 'crumbs');
   crumbs.setAttribute('aria-label', 'Breadcrumb');
   const list = button('linkish back', 'Workflows', { wf: 'list' });
-  list.addEventListener('click', openWorkflows);
+  list.addEventListener('click', () => openWorkflows());
   crumbs.append(list, el('span', 'muted', '›'), el('span', '', 'Workflow settings'));
   const t1 = el('div', 't1');
   const title = el('h2', 'title', 'Workflow settings');

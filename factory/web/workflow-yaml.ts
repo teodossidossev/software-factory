@@ -117,9 +117,10 @@ function wfShow(view: typeof wf.view, chosen = true): void {
   }
 }
 
-function wfInvalidCard({ message, file, line, column, problems }: WorkflowViewDiagnostic): HTMLElement {
+// Without retry the button reads the settings again.
+function wfInvalidCard({ message, file, line, column, problems }: WorkflowViewDiagnostic, retry?: () => void): HTMLElement {
   const at = file === null ? '' : `${file}${line === null ? '' : `:${line}${column === null ? '' : `:${column}`}`}`;
-  const card = wfRetryCard(el('p', 'err-text fs13', message), el('p', 'muted fs12', `${at === '' ? '' : `First problem at ${at}. `}${problems} problem${problems === 1 ? '' : 's'}.`));
+  const card = wfRetryCard([el('p', 'err-text fs13', message), el('p', 'muted fs12', `${at === '' ? '' : `First problem at ${at}. `}${problems} problem${problems === 1 ? '' : 's'}.`)], retry);
   if (wf.canEdit && wf.view === 'steps' && line !== null && file === ED_TARGET.file(wf.workspace ?? '') && fmDraft() === undefined) {
     const go = button('btn', `Go to line ${line}`, { wf: 'saved-line' });
     go.addEventListener('click', () => {
@@ -404,12 +405,13 @@ function wfYamlLine(text: string): HTMLElement {
 
 function yamlList(className: string, text: string): HTMLElement {
   const list = el('ol', className);
-  list.append(...text.split('\n').map((item, index) => {
+  // One append for each line: a saved file can have more lines than one call takes arguments.
+  for (const [index, item] of text.split('\n').entries()) {
     const line = el('li');
     line.dataset.line = String(index + 1);
     line.append(el('span', 'ln', String(index + 1)), wfYamlLine(item));
-    return line;
-  }));
+    list.append(line);
+  }
   return list;
 }
 

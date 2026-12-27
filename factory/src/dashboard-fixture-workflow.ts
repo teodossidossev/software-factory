@@ -2,14 +2,18 @@
 /// <reference path="../web/types.d.ts" />
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { parse, stringify } from 'yaml';
 import { loadConfig } from './config.js';
 import { at } from './dashboard-fixture-streams.js';
-import { projectWorkflowView } from './dashboard-workflow.js';
+import { projectWorkflowFile, projectWorkflowView, refusedWorkflowFile } from './dashboard-workflow.js';
 import { PACKAGE_ROOT } from './package-root.js';
 import { buildWorkflow } from './workflow.js';
 import { EFFORT_LADDERS } from './workflow-agent.js';
 import { workflowPlaces } from './workflow-edit.js';
-import { SHARED_FILE } from './workflow-source.js';
+import type { Path } from './workflow-graph.js';
+import { expandOwn } from './workflow-own.js';
+import type { OwnWorkflow, Template } from './workflow-schema.js';
+import { diagnostic, parseOwnWorkflow, SHARED_FILE, WorkflowError } from './workflow-source.js';
 
 const EFFORT = 'steps.implement.effort';
 const FILE = 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    effort: medium\n';
@@ -68,6 +72,60 @@ export function workflowView(workspace: string, names: [string, string], last: N
       ...(workspace === SHARED_FILE ? { reach: names.map((name, index) => ({ workspace: name, reads: true, own: index === 0 ? [] : [EFFORT] })) } : {}),
     },
   };
+}
+
+// The first workspace's own workflows. The second names a skill that is not installed.
+const OWN_WORKFLOWS: Readonly<Record<string, { text: string; missing?: Path }>> = {
+  symphony: { text: `# A piece in three steps: an idea, your word on it, and the score.
+schema_version: 1
+id: symphony
+flow:
+  id: composing
+  kind: sequential
+  children:
+    # One melody alone, before anything else is written.
+    - id: idea
+      action: skill
+      skills: [invent-melody]
+      effort: high
+    - id: like_it
+      action: ask
+      text: Do you like the melody?
+    - id: score
+      action: skill
+      skills: [write-score, check-voices]
+      timeout_ms: 1200000
+` },
+  'read-guide': { text: `# Somebody new reads the guide and says where it loses them.
+schema_version: 1
+id: read-guide
+flow:
+  id: reading
+  kind: sequential
+  children:
+    - id: read_guide
+      action: skill
+      skills: [new-reader] # not installed on every machine
+`, missing: ['flow', 'children', 0, 'skills', 0] },
+};
+
+// The page of one of those workflows. The loader reads files asynchronously, so its two results are
+// built here: the workflow with what the file leaves out, and the refusal of the missing skill.
+export function workflowFilePage(workspace: string, names: readonly string[], { id, description, problem }: Pick<WorkflowListRow, 'id' | 'description' | 'problem'>): WorkflowFilePayload | undefined {
+  const own = Object.hasOwn(OWN_WORKFLOWS, id) ? OWN_WORKFLOWS[id]! : undefined;
+  if (own === undefined) {
+    return undefined;
+  }
+  const source = parseOwnWorkflow(workspace, id, own.text);
+  const selection = (): WorkflowViewSelection => {
+    if (own.missing !== undefined) {
+      return refusedWorkflowFile(workspace, new WorkflowError([diagnostic({ source, path: own.missing }, 'The skill is not installed.')]), problem ?? '');
+    }
+    const classic = parse(readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8')) as Template;
+    const { workflow } = expandOwn(source.value as OwnWorkflow, classic);
+    return projectWorkflowFile(workspace, { ...buildWorkflow(id, stringify(workflow)), own: true, template: source.label }, { read_checkout: '/fixture' }, loadConfig({}));
+  };
+  return { workspaces: [...names], selection: selection(), can_edit_overlay: false, id, description, file: source.label, saved_text: own.text };
 }
 
 export function workflowFile(workspace: string): WorkflowOverlaySource {

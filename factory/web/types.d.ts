@@ -1645,6 +1645,19 @@ interface WorkflowViewPayload {
   last_messages?: Record<string, MessageHistoryItem[]>;
 }
 
+// One workflow of the list. Its selection has no planning and no landing, and nothing can be edited.
+interface WorkflowFilePayload extends WorkflowViewPayload {
+  id: string;
+  description: string;
+  // The label that a diagnostic of this file has.
+  file: string;
+  // The file as it is saved, null when it cannot be read.
+  saved_text: string | null;
+}
+
+// The workspace's default is shown on its settings page alone.
+type WorkflowFileAnswer = { default: true } | WorkflowFilePayload;
+
 // Without a saved file, content and sha256 are null and starter supplies the draft.
 // A null check means Preview could not run, such as when a checkout is unavailable.
 interface WorkflowOverlaySource {

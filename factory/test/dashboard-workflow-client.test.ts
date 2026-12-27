@@ -22,10 +22,10 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import type { MessageHistoryItem } from '../src/dashboard-messages.js';
-import { projectWorkflowView, readWorkflowView, type WorkflowViewPayload } from '../src/dashboard-workflow.js';
+import { projectWorkflowView, readWorkflowFile, readWorkflowView, type WorkflowFileAnswer, type WorkflowViewPayload } from '../src/dashboard-workflow.js';
 import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
@@ -430,8 +430,11 @@ test('workflow list: Workflows of the menu and of the page select opens #workflo
     [['My Notes.yaml', 'This workflow file has an invalid name.'], []],
   ]);
   assert.deepEqual(rows(web), [[['Classic default', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in web']]]]);
-  // Only the default's name is a link, to the settings of its workspace.
-  assert.deepEqual([app, web].map((section) => section.querySelectorAll('.wfl-about a').map((link) => [link.textContent, link.getAttribute('href')])), [[['My review', '#workflow?ws=app']], [['Classic', '#workflow?ws=web']]]);
+  // The default's name leads to the settings of its workspace, every other one to its page, also one
+  // that cannot be used. An invalid name is no link.
+  assert.deepEqual([app, web].map((section) => section.querySelectorAll('.wfl-about a').map((link) => [link.textContent, link.getAttribute('href')])), [
+    [['Classic', '#workflows?ws=app&id=classic'], ['My review', '#workflow?ws=app'], ['Broken', '#workflows?ws=app&id=broken'], ['Linked', '#workflows?ws=app&id=linked']], [['Classic', '#workflow?ws=web']],
+  ]);
   assert.deepEqual(app.querySelectorAll('[download]').map((link) => link.getAttribute('href')), ['api/workflow-export?workspace=app&id=my_review', 'api/workflow-export?workspace=app&id=broken']);
 
   const narrow = await openPage('#stats');
@@ -605,6 +608,258 @@ test('workflow list: opened before the page knows the registered workspaces, it 
   assert.deepEqual([listStatus(failed), listReads(failed).length], ['Workflows could not be read.', 1]);
   await registered(failed, 'app', 'web');
   assert.deepEqual([listStatus(failed), listReads(failed).length], ['Reading workflows…', 2]);
+});
+
+// The page of one workflow (workflow-file.js).
+const FILE = '#workflows?ws=app&id=broken';
+const SAVED = '# A note.\nschema_version: 1\n\nid: broken   # <b>kept</b>\n';
+const filePage = (page: Page): FakeElement => page.$('workflow-file');
+const fileReads = (page: Page): FetchRequest[] => page.requests.filter(({ path }) => path.startsWith('api/workflow?'));
+const fileAnswer = (selection: unknown = appSelection(), extra: Record<string, unknown> = {}) =>
+  ({ workspaces: ['app', 'web'], selection, can_edit_overlay: false, id: 'broken', description: 'Reads it.', file: 'workflows/app/broken.yaml', saved_text: SAVED, ...extra });
+const fileInvalid = (diagnostic: Record<string, unknown> = {}) =>
+  ({ workspace: 'app', state: 'invalid', diagnostic: { message: 'This workflow names a skill that is not installed.', file: 'workflows/app/broken.yaml', line: 4, column: 5, problems: 1, ...diagnostic } });
+const answerFile = async (page: Page, answered: unknown = fileAnswer(), read = fileReads(page).at(-1)!): Promise<void> => {
+  read.respond(200, answered);
+  await page.flush();
+};
+const fileControl = (page: Page, name: string): FakeElement => filePage(page).querySelectorAll('button').find((node) => node.dataset.wff === name)!;
+const fileView = (page: Page): string | undefined => ['steps', 'yaml'].find((view) => fileControl(page, view)?.getAttribute('aria-pressed') === 'true');
+const fileKeys = (page: Page): string[] => filePage(page).querySelectorAll('button[data-wfstep]').map((node) => node.dataset.wfstep!);
+const fileStep = (page: Page, key: string): FakeElement => filePage(page).querySelectorAll('button[data-wfstep]').find((node) => node.dataset.wfstep === key)!;
+const chosenStep = (page: Page): string[] => filePage(page).querySelectorAll('button[data-wfstep]').filter((node) => node.getAttribute('aria-pressed') === 'true').map((node) => node.dataset.wfstep!);
+const fileDetails = (page: Page): FakeElement => filePage(page).querySelector('.wf-inspector')!;
+const fileBody = (page: Page): string => filePage(page).querySelector('.st-body')!.textContent;
+const fileText = (page: Page): string[] => filePage(page).querySelectorAll('.wf-yaml li code').map((line) => line.textContent);
+const focusAt = (page: Page): string | undefined => page.document.activeElement?.dataset.wff;
+const goTo = async (page: Page, hash: string): Promise<void> => {
+  page.location.hash = hash;
+  page.window.dispatch('hashchange');
+  await page.flush();
+};
+async function openFile(hash = FILE, answered: unknown = fileAnswer()): Promise<Page> {
+  const page = await openPage(hash);
+  await answerFile(page, answered);
+  return page;
+}
+
+test('workflow page: a name of the list opens it with the focus on the crumb; it names the workflow in its title, its crumbs, its label, the select of the narrow bar and the tab, hides the choice of a workspace and shows the steps with the details of the first; the crumb and Back lead to the list', async () => {
+  const { page, entries, go, follow } = await openWithHistory('#workflows');
+  await registered(page, 'app', 'web');
+  await answerList(page);
+  const link = (): FakeElement => list(page).querySelectorAll('a').find((node) => node.dataset.wfl === 'open app broken')!;
+  await follow(link());
+  assert.deepEqual([page.location.hash, filePage(page).hidden, list(page).hidden, root(page).hidden, focusAt(page)], [FILE, false, true, true, 'list']);
+  assert.deepEqual(fileReads(page).map(({ method, path }) => [method, path]), [['GET', 'api/workflow?workspace=app&id=broken']]);
+  const named = (): unknown[] => [filePage(page).querySelector('.title')!.textContent, filePage(page).querySelector('.crumbs')!.textContent, filePage(page).getAttribute('aria-label'), page.$('page-none').textContent, page.$('page-none').hidden, page.$('page-select').value, page.document.title];
+  const names = ['Broken', 'Workflows›Broken', 'Broken', 'Workflows › Broken', false, '', 'Broken · Software Factory'];
+  assert.deepEqual([named(), fileBody(page), filePage(page).querySelector('.t2')!.textContent, fileView(page)], [names, 'Reading the workflow…', 'app', undefined]);
+  await answerFile(page);
+  assert.deepEqual([named(), focusAt(page), fileView(page)], [names, 'list', 'steps']);
+  assert.deepEqual(filePage(page).querySelector('.t2')!.children.map((part) => part.textContent), ['app', 'Reads it.']);
+  assert.deepEqual([page.$('workspace-filter').hidden, page.$('open-settings').getAttribute('aria-current')], [true, 'page']);
+  assert.deepEqual(page.$('settings-menu').querySelectorAll('[aria-current]').map((node) => node.dataset.page), ['workflows']);
+
+  // The rail with the details of its first step, which are for reading only.
+  assert.deepEqual([fileKeys(page), chosenStep(page)], [['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit'], ['implement']]);
+  assert.deepEqual([fileDetails(page).querySelector('h3')!.textContent, fileDetails(page).querySelector('.wf-stepid')!.textContent], ['Implement', 'Step ID implement']);
+  assert.ok(filePage(page).querySelectorAll('.wp-id').every((node) => node.hidden), 'no ID on the rail');
+  for (const key of fileKeys(page)) {
+    fileStep(page, key).click();
+    assert.deepEqual([chosenStep(page), fileDetails(page).querySelector('.wf-stepid')!.textContent], [[key], `Step ID ${key}`]);
+    assert.deepEqual(filePage(page).querySelectorAll('select, input, textarea, .ws-add, .wp-value').length, 0, key);
+    assert.deepEqual(filePage(page).querySelectorAll('button').filter((node) => node.dataset.wff === undefined && node.dataset.wfstep === undefined), [], key);
+  }
+
+  await go(-1);
+  assert.deepEqual([page.location.hash, list(page).hidden, filePage(page).hidden, listReads(page).length], ['#workflows', false, true, 2]);
+  await answerList(page);
+  await follow(link());
+  fileControl(page, 'list').click();
+  await page.flush();
+  assert.deepEqual([entries(), list(page).hidden, page.document.activeElement?.textContent], [['#workflows', FILE, '> #workflows'], false, 'Workflows']);
+});
+
+test('workflow page: an address without a workspace or an ID, or with an empty one, opens the list; the first of a repeated key counts, others and unknown views are passed over; the address is written in its own form into the same entry, so one Back leaves it', async () => {
+  for (const [hash, written] of [
+    ['#workflows', '#workflows'], ['#workflows?', '#workflows'], ['#workflows?ws=app', '#workflows'], ['#workflows?id=broken', '#workflows'], ['#workflows?ws=&id=broken', '#workflows'], ['#workflows?ws=app&id=', '#workflows'],
+    ['#workflows?ws=&ws=app&id=broken', '#workflows'], ['#workflows?view=yaml', '#workflows'], ['#workflows?x=1', '#workflows'],
+    [FILE, FILE], ['#workflows?id=broken&ws=app', FILE], ['#workflows?ws=app&ws=web&id=broken&id=other', FILE], ['#workflows?ws=app&x=1&id=broken&step=lint', FILE], [`${FILE}&view=steps`, FILE], [`${FILE}&view=compare`, FILE], [`${FILE}&view=`, FILE],
+    [`${FILE}&view=yaml`, `${FILE}&view=yaml`], ['#workflows?view=yaml&view=steps&id=broken&ws=app', `${FILE}&view=yaml`], ['#workflows?ws=a%26b&id=x%3Dy', '#workflows?ws=a%26b&id=x%3Dy'],
+  ] as const) {
+    // From the Board, so that an entry stands before it.
+    const { page, entries, go, follow } = await openWithHistory('#board');
+    const link = page.document.createElement('a');
+    link.setAttribute('href', hash);
+    await follow(link);
+    assert.deepEqual([entries(), page.location.hash], [['#board', `> ${written}`], written], hash);
+    const isFile = written.includes('?');
+    assert.deepEqual([filePage(page).hidden, list(page).hidden, fileReads(page).length, listReads(page).length], [!isFile, isFile, isFile ? 1 : 0, isFile ? 0 : 1], hash);
+    await go(-1);
+    assert.deepEqual([page.$('board').hidden, filePage(page).hidden, list(page).hidden], [false, true, true], hash);
+  }
+});
+
+test('workflow page: Steps and YAML are entries of the history, which Back and Forward go through without a read and with the selected step kept; the button keeps the focus; YAML shows the saved text as text', async () => {
+  const { page, entries, go } = await openWithHistory(FILE);
+  await answerFile(page);
+  fileStep(page, 'tests').click();
+  const turn = async (view: string): Promise<void> => {
+    fileControl(page, view).focus();
+    fileControl(page, view).click();
+    await page.flush();
+  };
+  await turn('steps');
+  assert.deepEqual(entries(), [`> ${FILE}`], 'the view that shows is no choice');
+  await turn('yaml');
+  assert.deepEqual([entries(), fileView(page), focusAt(page)], [[FILE, `> ${FILE}&view=yaml`], 'yaml', 'yaml']);
+  assert.deepEqual([fileText(page), filePage(page).querySelector('.wf-def p')!.textContent, filePage(page).querySelectorAll('li.hl').length], [['# A note.', 'schema_version: 1', '', 'id: broken   # <b>kept</b>', ''], 'The saved workflow file.', 0]);
+  assert.deepEqual([filePage(page).querySelector('.wf-inspector'), fileKeys(page)], [null, []]);
+  await turn('steps');
+  assert.deepEqual([entries(), fileView(page), focusAt(page), chosenStep(page), fileDetails(page).querySelector('h3')!.textContent], [[FILE, `${FILE}&view=yaml`, `> ${FILE}`], 'steps', 'steps', ['tests'], 'Tests']);
+  await go(-1);
+  assert.deepEqual([fileView(page), page.location.hash], ['yaml', `${FILE}&view=yaml`]);
+  await go(-1);
+  assert.deepEqual([fileView(page), chosenStep(page), page.location.hash], ['steps', ['tests'], FILE]);
+  await go(1);
+  assert.deepEqual([fileView(page), fileReads(page).length, entries()], ['yaml', 1, [FILE, `> ${FILE}&view=yaml`, FILE]]);
+  // Another workflow is read, and its first step is selected.
+  await goTo(page, '#workflows?ws=web&id=broken');
+  assert.deepEqual([fileReads(page).length, fileBody(page)], [2, 'Reading the workflow…']);
+  await answerFile(page, fileAnswer(webSelection()));
+  assert.deepEqual([fileView(page), chosenStep(page), filePage(page).querySelector('.t2')!.children[0]!.textContent], ['steps', ['build'], 'web']);
+  // An address with YAML opens it, and its first Steps has the first step.
+  const yaml = await openFile(`${FILE}&view=yaml`);
+  assert.deepEqual([fileView(yaml), fileText(yaml).join('\n'), focusAt(yaml)], ['yaml', SAVED, 'list']);
+  fileControl(yaml, 'steps').click();
+  assert.deepEqual([fileView(yaml), chosenStep(yaml), yaml.location.hash], ['steps', ['implement'], FILE]);
+});
+
+test('workflow page: the first step is the first of the rail, also inside a group; Up, Down, Home and End move from step to step with the focus and stop at the ends; Skip leads to the crumb, and Escape to the Board', async () => {
+  const nodes = [groupNode('job', 'sequential', null), groupNode('both', 'parallel', 'job'), stepNode('left', 'both'), stepNode('right', 'both'), stepNode('last', 'job')];
+  const page = await openFile(FILE, fileAnswer({ ...webSelection(), workspace: 'app', nodes, ...yamlOf(['left', 'right', 'last']) }));
+  assert.deepEqual([fileKeys(page), chosenStep(page), fileDetails(page).querySelector('h3')!.textContent], [['left', 'right', 'last'], ['left'], 'Left']);
+  fileStep(page, 'left').focus();
+  for (const [key, step] of [['ArrowUp', 'left'], ['ArrowDown', 'right'], ['ArrowDown', 'last'], ['ArrowDown', 'last'], ['ArrowUp', 'right'], ['End', 'last'], ['Home', 'left']] as const) {
+    const event = page.document.activeElement!.dispatch('keydown', { key, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false });
+    assert.deepEqual([event.defaultPrevented, page.document.activeElement?.dataset.wfstep, chosenStep(page), fileDetails(page).querySelector('.wf-stepid')!.textContent], [true, step, [step], `Step ID ${step}`], key);
+  }
+  page.$('skip').dispatch('click', { button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false });
+  assert.equal(focusAt(page), 'list');
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('board').hidden, filePage(page).hidden], ['#board', false, true]);
+});
+
+test('workflow page: a file that cannot be used opens at YAML in the same entry, with Steps off and the reason and its place over the text; the line is marked only where the diagnostic names this file; a text that is missing says so; Retry reads again', async () => {
+  const { page, entries } = await openWithHistory(FILE);
+  await answerFile(page, fileAnswer(fileInvalid()));
+  const shown = (): unknown[] => [fileView(page), fileControl(page, 'steps').disabled, filePage(page).querySelectorAll('.card2 p').map((line) => line.textContent)];
+  const reason = 'This workflow names a skill that is not installed.';
+  assert.deepEqual([entries(), shown()], [[`> ${FILE}&view=yaml`], ['yaml', true, [reason, 'First problem at workflows/app/broken.yaml:4:5. 1 problem.']]]);
+  assert.deepEqual([filePage(page).querySelectorAll('li.hl').map((line) => line.querySelector('code')!.textContent), fileText(page).join('\n')], [['id: broken   # <b>kept</b>'], SAVED]);
+  assert.deepEqual(filePage(page).querySelectorAll('.card2 button').map((node) => node.textContent), ['Retry'], 'no way into an editor');
+  // The address of Steps stays with YAML in its own entry.
+  await goTo(page, FILE);
+  assert.deepEqual([page.location.hash, fileView(page), fileReads(page).length], [`${FILE}&view=yaml`, 'yaml', 1]);
+
+  const again = async (selection: unknown, extra: Record<string, unknown> = {}): Promise<void> => {
+    const count = fileReads(page).length;
+    const retry = filePage(page).querySelector('.card2 button')!;
+    retry.focus();
+    retry.click();
+    await page.flush();
+    assert.deepEqual([fileReads(page).length, fileBody(page), focusAt(page), reads(page)], [count + 1, 'Reading the workflow…', 'list', []]);
+    await answerFile(page, fileAnswer(selection, extra));
+  };
+  // The settings are at fault: their line 4 is no line of this file. A diagnostic without a column or a place.
+  await again(fileInvalid({ message: 'This workflow could not be loaded.', file: 'workflows/app.yaml', column: null, problems: 2 }));
+  assert.deepEqual([shown()[2], filePage(page).querySelectorAll('li.hl'), fileText(page).join('\n')], [['This workflow could not be loaded.', 'First problem at workflows/app.yaml:4. 2 problems.'], [], SAVED]);
+  await again(fileInvalid({ line: null, column: null }), { saved_text: null });
+  assert.deepEqual([shown()[2], filePage(page).querySelector('.wf-yaml'), fileBody(page).endsWith('The workflow file could not be read.')], [[reason, 'First problem at workflows/app/broken.yaml. 1 problem.'], null, true]);
+  assert.equal(filePage(page).querySelector('.crumbs')!.textContent, 'Workflows›Broken');
+  // An empty file is a text too.
+  await again(fileInvalid({ file: null, line: null, column: null }), { saved_text: '' });
+  assert.deepEqual([shown()[2], filePage(page).querySelector('.wf-yaml') !== null], [[reason, '1 problem.'], true]);
+  // It can be used again: YAML stays, and Steps is there.
+  await again(appSelection());
+  assert.deepEqual([fileView(page), fileControl(page, 'steps').disabled, filePage(page).querySelector('.card2')], ['yaml', false, null]);
+  fileControl(page, 'steps').click();
+  assert.deepEqual(chosenStep(page), ['implement']);
+});
+
+test('workflow page: a saved file with more lines than one call takes arguments shows every line, the reason over it and the marked line', async () => {
+  const count = 200_000;
+  const lines = Array.from({ length: count }, (_, index) => (index % 2 === 0 ? '' : `# ${index + 1}`));
+  assert.throws(() => ((...all: string[]) => all.length)(...lines), RangeError);
+  const page = await openFile(FILE, fileAnswer(fileInvalid({ line: count }), { saved_text: lines.join('\n') }));
+  const items = filePage(page).querySelector('.wf-yaml')!.children as FakeElement[];
+  assert.equal(items.length, count);
+  assert.ok(items.every((item, index) => item.dataset.line === String(index + 1) && item.textContent === `${index + 1}${lines[index]}`));
+  assert.deepEqual(items.filter((item) => item.classList.contains('hl')).map((item) => item.dataset.line), [String(count)]);
+  assert.match(fileBody(page), /^This workflow names a skill that is not installed\./);
+});
+
+test('workflow page: a read that fails says so and offers Retry, also for an answer of another workflow or shape; a workflow that is gone could not be found; the crumbs stay', async () => {
+  const page = await openPage(FILE);
+  const crumbs = 'Workflows›Broken';
+  for (const fail of [
+    (read: FetchRequest) => read.fail(), (read: FetchRequest) => read.respond(500, { ok: false, error: { code: 'workflow_changed', message: 'x' } }), (read: FetchRequest) => read.respond(200, null), (read: FetchRequest) => read.respond(200, { default: false }),
+    (read: FetchRequest) => read.respond(200, fileAnswer(webSelection())), (read: FetchRequest) => read.respond(200, fileAnswer(appSelection(), { id: 'other' })), (read: FetchRequest) => read.respond(200, fileAnswer(null)), (read: FetchRequest) => read.respond(200, fileAnswer(appSelection(), { saved_text: 1 })),
+  ]) {
+    fail(fileReads(page).at(-1)!);
+    await page.flush();
+    assert.deepEqual([fileBody(page), filePage(page).querySelector('.crumbs')!.textContent, fileView(page)], ['The workflow could not be read.Retry', crumbs, undefined]);
+    filePage(page).querySelector('.card2 button')!.click();
+    await page.flush();
+  }
+  assert.deepEqual([fileReads(page).length, reads(page).length], [9, 0]);
+  fileReads(page).at(-1)!.respond(404, '');
+  await page.flush();
+  assert.deepEqual([fileBody(page), filePage(page).querySelector('.crumbs')!.textContent, page.document.title], ['This workflow could not be found.', crumbs, 'Broken · Software Factory']);
+});
+
+test('workflow page: the address of the default opens the settings of its workspace in the same entry, also from YAML', async () => {
+  for (const hash of [FILE, `${FILE}&view=yaml`]) {
+    const { page, entries, go, follow } = await openWithHistory('#stats');
+    const link = page.document.createElement('a');
+    link.setAttribute('href', hash);
+    await follow(link);
+    await answerFile(page, { default: true });
+    assert.deepEqual([entries(), filePage(page).hidden, root(page).hidden, reads(page).at(-1)!.path, page.document.activeElement?.dataset.wf], [['#stats', '> #workflow?ws=app'], true, false, 'api/workflows?workspace=app', 'list']);
+    await answerEntry(page);
+    assert.deepEqual([viewShown(page), page.document.title], ['steps', 'Workflow settings · Software Factory']);
+    await go(-1);
+    assert.equal(page.$('stats').hidden, false);
+  }
+});
+
+test('workflow page: a reply for a workflow that was left, for a page that was left, or older than another read changes nothing', async () => {
+  const page = await openPage(FILE);
+  await goTo(page, '#workflows?ws=app&id=other');
+  const [older, newer] = fileReads(page) as [FetchRequest, FetchRequest];
+  await answerFile(page, { default: true }, older);
+  assert.deepEqual([fileBody(page), page.location.hash], ['Reading the workflow…', '#workflows?ws=app&id=other']);
+  await answerFile(page, fileAnswer(appSelection(), { id: 'other', description: 'The other.' }), newer);
+  assert.equal(filePage(page).querySelector('.t2')!.textContent, 'appThe other.');
+  // There and back: the first read of the same workflow is an older one.
+  await goTo(page, FILE);
+  const first = fileReads(page).at(-1)!;
+  await goTo(page, '#workflows?ws=app&id=other');
+  await goTo(page, FILE);
+  await answerFile(page, fileAnswer(appSelection(), { description: 'Old.' }), first);
+  assert.equal(fileBody(page), 'Reading the workflow…');
+  // The page is left for the Board, the list and the settings, which keep their place.
+  for (const [hash, id] of [['#board', 'board'], ['#workflows', 'workflows'], ['#workflow', 'workflow'], ['#stats', 'stats']] as const) {
+    for (const reply of [{ default: true }, fileAnswer(fileInvalid())]) {
+      await goTo(page, FILE);
+      const left = fileReads(page).at(-1)!;
+      await goTo(page, hash);
+      const [focus, count] = [page.document.activeElement, page.requests.length];
+      await answerFile(page, reply, left);
+      assert.deepEqual([page.location.hash, page.$(id).hidden, filePage(page).hidden, page.requests.length, page.document.activeElement === focus], [hash, false, true, count, true], hash);
+    }
+  }
 });
 
 test('workflow client (SF-435): an older projection without action_settings draws the rail, Implement with its executor\'s default model, and opens each step\'s details on that fallback', async () => {
@@ -4047,7 +4302,9 @@ interface World {
   text(name: string): Promise<string | null>;
   // What the page's read of that entry answers now.
   view(name: string): Promise<WorkflowViewPayload>;
-  // The requests not answered yet, as "GET web", "check web", "file web", "save web".
+  // What the read of one workflow of the list answers now, which the test answers itself.
+  file(workspace: string, id: string): Promise<WorkflowFileAnswer>;
+  // The requests of the settings not answered yet, as "GET web", "check web", "file web", "save web".
   waiting(page: Page): string[];
   // The oldest one that waits, taken for the test to answer; the same answered, and all until none is left.
   take(page: Page): FetchRequest;
@@ -4088,6 +4345,7 @@ async function withWorld(files: Record<string, string>, work: (world: World) => 
   const world: World = {
     jobs, put, text: (name) => readFile(pathOf(name), 'utf8').catch(() => null),
     view: async (name) => (await readWorkflowView(name, configRoot, edits, service.config, jobs))!,
+    file: async (workspace, id) => (await readWorkflowFile(workspace, id, configRoot, service.config))!,
     waiting: (page) => open(page).map((request) => Object.values(partsOf(request)).join(' ').trim()),
     take: (page) => {
       const request = open(page)[0];
@@ -5379,4 +5637,143 @@ test('workflow step: while the reviews are off, "Enabled" says of a step after I
     assert.equal(await world.text('app'), draft);
     await says('Save');
   }, { env: { SF_REVIEW: 'off' } });
+});
+
+// ---------- The page of one workflow beside the settings (workflow-file.js) ----------
+
+// An own workflow that says most of what a step can say.
+const PIECE = `# The whole piece.
+schema_version: 1
+id: full
+flow:
+  id: piece
+  kind: sequential
+  children:
+    - {id: idea, action: skill, skills: [tdd], model: claude-opus-5-5, effort: high, timeout_ms: 120000}
+    - {id: look, action: skill, skills: [tdd], optional: true, findings: comments}
+    - {id: like_it, action: ask, text: "Do you like it?"}
+    - {id: play, action: run, shell: "./play.sh"}
+`;
+// The words of a value's source, and of what the settings may change.
+const SOURCES = /the factory's own|set for (this|all|the whole)|set in |shared settings|workspaces\.json|environment|, default\)|\(this step\)|may change|may turn|Template step|Inserted step|as the plan check/;
+// The skill of these files, which their read looks for among the installed ones.
+async function installTdd(t: TestContext): Promise<void> {
+  const [folder, before] = [await mkdtemp(join(tmpdir(), 'sf-workflow-page-')), process.env.SF_SKILLS_DIR];
+  await mkdir(join(folder, 'skills', 'tdd'), { recursive: true });
+  await writeFile(join(folder, 'skills', 'tdd', 'SKILL.md'), '---\nname: tdd\ndescription: Test first.\n---\n');
+  await writeFile(join(folder, '.skill-lock.json'), JSON.stringify({ skills: { tdd: {} } }));
+  process.env.SF_SKILLS_DIR = join(folder, 'skills');
+  t.after(() => {
+    if (before === undefined) {
+      delete process.env.SF_SKILLS_DIR;
+    } else {
+      process.env.SF_SKILLS_DIR = before;
+    }
+    return rm(folder, { recursive: true, force: true });
+  });
+}
+const openFileOf = async (world: World, id: string): Promise<Page> => openFile(`#workflows?ws=app&id=${id}`, { ...await world.file('app', id), codex_defaults: codexOf('gpt-6.3-astra', 'high', 'work') });
+
+test('workflow page: the details of a complete file, of a file of differences and of a template have no words for where a value comes from and nothing about the settings; a Codex step without a model says the same as in the settings', async (t) => {
+  await installTdd(t);
+  const careful = `${STARTER}steps:\n  implement: {effort: low, model: claude-opus-5-5}\n  simplify: {enabled: true}\ninsert_after:\n  - after: implement\n    step: {id: polish, executor: claude, action: skill, skills: [tdd], optional: true}\n`;
+  await withWorld({ app: 'schema_version: 1\nextends: usual\n', 'app/usual': PIECE.replace('id: full', 'id: usual'), 'app/full': PIECE, 'app/careful': careful, _shared: `${STARTER}steps:\n  codex_gate: {timeout_ms: 600000}\n` }, async (world) => {
+    const seen: Record<string, Record<string, Record<string, string>>> = {};
+    for (const id of ['full', 'careful', 'classic']) {
+      const page = await openFileOf(world, id);
+      const steps: Record<string, Record<string, string>> = {};
+      for (const key of fileKeys(page)) {
+        fileStep(page, key).click();
+        const details = fileDetails(page);
+        assert.doesNotMatch(details.textContent.replaceAll(/ \(Codex's config\.toml[^)]*\)/g, ''), SOURCES, `${id}, ${key}`);
+        assert.deepEqual([details.querySelector('.wf-origin'), details.querySelector('.wf-paths'), details.querySelectorAll('button, select, input, textarea').length], [null, null, 0], `${id}, ${key}`);
+        const cells = details.querySelectorAll('.wf-dl dt, .wf-dl dd').map((cell) => cell.textContent);
+        steps[key] = Object.fromEntries(cells.flatMap((name, index) => (index % 2 === 0 ? [[name, cells[index + 1]!]] : [])));
+      }
+      // The steps of this workflow alone: neither the planning nor what follows the merge.
+      assert.deepEqual(filePage(page).querySelectorAll('.wp-band').map((band) => band.getAttribute('aria-label')), ['The job'], id);
+      seen[id] = steps;
+    }
+    const { full, careful: differs, classic: template } = seen as Record<'full' | 'careful' | 'classic', Record<string, Record<string, string>>>;
+    assert.deepEqual([Object.keys(full), full.idea!.Model, full.idea!.Effort, full.idea!['Time limit'], full.play!['Time limit'], full.look!.Optional], [['idea', 'look', 'like_it', 'play'], 'Opus 5.5', 'high', '2 min', '10 min', 'yes']);
+    assert.deepEqual([differs.implement!.Model, differs.implement!.Effort, differs.simplify!.Enabled, differs.polish!.Optional, template.implement!.Model], ['Opus 5.5', 'low', 'on', 'yes', 'Claude Code default']);
+    // web has the template as its default, so its settings show the same step.
+    const settings = await openPage('#workflow?ws=web');
+    reads(settings).at(-1)!.respond(200, { ...await world.view('web'), codex_defaults: codexOf('gpt-6.3-astra', 'high', 'work') });
+    await settings.flush();
+    stepButton(settings, 'codex_gate').click();
+    assert.match(settingRows(settings).Model!, /^gpt-6\.3-astra \(Codex's config\.toml, profile work/);
+    assert.deepEqual([template.codex_gate!.Model, differs.codex_gate!.Model], [settingRows(settings).Model, settingRows(settings).Model]);
+    // Without edit rights the settings show the values as text, as the page of the workflow does.
+  }, { edits: false });
+});
+
+test('workflow page: a Save of the settings of a workspace, or of all, that ends while a workflow is open changes nothing on the page and is saved; an unsaved draft of another workspace, Show step IDs and the words of the settings are there on the way back', async (t) => {
+  await installTdd(t);
+  const kept = `${STARTER}steps:\n  implement: {effort: max}\n`;
+  for (const [name, answered] of [['app', true], ['_shared', true], ['app', false]] as const) {
+    await withWorld({ app: `${READS_SHARED}# low\n`, _shared: `${STARTER}# low\n`, web: `${STARTER}# low\n`, 'app/full': PIECE }, async (world) => {
+      const page = await openCompare(world, '#workflow?ws=web');
+      const ids = control(page, 'ids')!;
+      ids.checked = true;
+      ids.dispatch('change');
+      const type = async (entry: string, text: string): Promise<void> => {
+        await pickEntry(page, entry);
+        await world.settle(page);
+        await typeInto(page, text);
+        page.tick(300);
+        await world.settle(page);
+      };
+      await pickView(page, 'yaml');
+      await world.settle(page);
+      await type('web', kept);
+      const sent = `${name === 'app' ? READS_SHARED : STARTER}# high\n`;
+      await type(name, sent);
+      await press(page, 'save');
+      assert.deepEqual(world.waiting(page), [`save ${name}`]);
+
+      await goTo(page, '#workflows?ws=app&id=full');
+      await answerFile(page, await world.file('app', 'full'));
+      assert.deepEqual([fileKeys(page), chosenStep(page)], [['idea', 'look', 'like_it', 'play'], ['idea']]);
+      fileStep(page, 'like_it').click();
+      fileStep(page, 'like_it').focus();
+      const shown = (): unknown[] => [filePage(page).textContent, filePage(page).hidden, root(page).hidden, page.document.activeElement?.dataset.wfstep, page.location.hash, page.document.title, page.requests.length, filePage(page).querySelectorAll('.wp-id').filter((node) => !node.hidden).length];
+      const before = shown();
+      assert.deepEqual(before.slice(1), [false, true, 'like_it', '#workflows?ws=app&id=full', 'Full · Software Factory', before[6], 0]);
+      if (answered) {
+        await world.next(page);
+        assert.equal(await world.text(name), sent);
+      } else {
+        world.take(page).fail();
+        await page.flush();
+      }
+      assert.deepEqual([shown(), world.waiting(page)], [before, []]);
+
+      // The draft of web is there, and the picker marks the other entries with unsaved changes.
+      await goTo(page, '#workflow?ws=web&view=yaml');
+      await world.settle(page);
+      const unsaved = root(page).querySelectorAll('.dg-pick option').map((option) => option.textContent).filter((text) => text.endsWith('not saved'));
+      assert.deepEqual([source(page).value, control(page, 'save')!.disabled, unsaved], [kept, false, answered ? [] : ['app · not saved']]);
+      await pickView(page, 'steps');
+      await world.settle(page);
+      assert.deepEqual([control(page, 'ids')!.checked, root(page).querySelectorAll('.wp-railcard .wp-id').some((node) => !node.hidden)], [true, true]);
+      stepButton(page, 'tests').click();
+      await world.settle(page);
+      assert.deepEqual([inspector(page).querySelector('.wf-origin')!.textContent, inspector(page).querySelector('.wf-stepid')!.textContent], ['Template step', 'Step ID tests']);
+      stepButton(page, 'implement').click();
+      await world.settle(page);
+      assert.match(inspector(page).textContent, SOURCES);
+      // The steps of the settings are chosen from the draft's own, and the page of the workflow leaves no mark.
+      control(page, 'ids')!.checked = false;
+      control(page, 'ids')!.dispatch('change');
+      await goTo(page, '#workflows?ws=app&id=full');
+      await answerFile(page, await world.file('app', 'full'));
+      assert.equal(fileDetails(page).querySelector('.wf-stepid')!.textContent, 'Step ID idea');
+      await goTo(page, '#workflow?ws=web');
+      await world.settle(page);
+      stepButton(page, 'tests').click();
+      await world.settle(page);
+      assert.deepEqual([control(page, 'ids')!.checked, inspector(page).querySelector('.wf-stepid')], [false, null]);
+    });
+  }
 });

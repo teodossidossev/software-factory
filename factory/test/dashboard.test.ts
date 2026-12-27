@@ -34,7 +34,7 @@ import { attachCommandResult, recordCommandRun } from '../src/execution/test-res
 import { commandProved } from '../src/execution/auto-land-evidence.js';
 import type { Workspace } from '../src/registry.js';
 import { OutputTail } from '../src/result-evidence.js';
-import { NOT_SHOWN, projectWorkflowView, readWorkflowView } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, projectWorkflowView, readWorkflowView, type WorkflowFilePayload } from '../src/dashboard-workflow.js';
 import type { WorkflowListPayload } from '../src/dashboard-workflow-catalog.js';
 import { formOf } from '../src/dashboard-workflow-choices.js';
 import { markerPath } from '../src/update.js';
@@ -177,7 +177,7 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // job-own-steps.js, right after job-rounds.js; SF-654: the page of Stats, stats-page.js,
     // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows; what the page
     // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-file.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -998,6 +998,207 @@ test('dashboard: GET api/workflow-export sends the exact bytes of an own workflo
   });
 });
 
+// The own files that the page of a workflow adds to those of workflowFolders: a complete one with
+// comments, one of differences, and one that names a missing skill on its line 9.
+const QUIET_FILE = NOTES_FILE.toString('utf8').replace('id: notes', 'id: quiet');
+const CAREFUL_FILE = '# Only what differs.\nschema_version: 1\nextends: classic\nsteps:\n  codex_gate: {effort: low}\n\n';
+const SKILLED_FILE = 'schema_version: 1\nid: skilled\ndescription: Needs a skill.\nflow:\n  id: read\n  kind: sequential\n  children:\n    - {id: first, action: ask, text: "Go on?"}\n    - {id: second, action: skill, skills: [nobody-has-this-skill]} # missing\n';
+const UNLOADED = 'This workflow could not be loaded. Run sf workflow validate for details.';
+const NO_SKILL = 'This workflow names a skill that is not installed.';
+
+async function pageFolders(config: string): Promise<void> {
+  await workflowFolders(config);
+  for (const [name, text] of [['quiet', QUIET_FILE], ['careful', CAREFUL_FILE], ['skilled', SKILLED_FILE]] as const) {
+    await writeFile(join(config, 'workflows', 'app', `${name}.yaml`), text);
+  }
+}
+
+test('dashboard: GET api/workflow: a workflow of the list with its steps, its description, its file and the saved text whole, also of a template; without the planning and what follows the merge; the default is named and nothing more', async () => {
+  await withConfigDir('dash-workflow-file', async (config) => {
+    await pageFolders(config);
+    await withDashboard('dash-workflow-file-state', fakeActions(), async (dashboard) => {
+      const get = (query: string) => fetchRaw(new URL(`api/workflow?${query}`, dashboard.url));
+      const read = async (workspace: string, id: string): Promise<WorkflowFilePayload> => {
+        const reply = await get(`workspace=${workspace}&id=${id}`);
+        assert.deepEqual([reply.status, reply.headers['content-type']], [200, 'application/json; charset=utf-8'], reply.body);
+        return JSON.parse(reply.body);
+      };
+      const { workspaces } = JSON.parse((await fetchRaw(new URL('api/workflow-list', dashboard.url))).body) as WorkflowListPayload;
+      const listed = (id: string) => workspaces.find(({ workspace }) => workspace === 'app')!.rows!.find((row) => row.id === id)!;
+      const classic = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
+      for (const [id, file, text, first] of [
+        ['quiet', 'workflows/app/quiet.yaml', QUIET_FILE, 'like_it'], ['careful', 'workflows/app/careful.yaml', CAREFUL_FILE, 'implement'], ['classic', 'classic.yaml', classic, 'implement'],
+      ] as const) {
+        const answer = await read('app', id);
+        assert.deepEqual(Object.keys(answer).sort(), ['can_edit_overlay', 'codex_defaults', 'description', 'file', 'id', 'saved_text', 'selection', 'workspaces'], id);
+        assert.deepEqual([answer.workspaces, answer.can_edit_overlay, answer.id, answer.file, answer.description], [['app', 'bare', 'shut', 'web'], false, id, file, listed(id).description], id);
+        assert.equal(answer.saved_text, text, id);
+        const { selection } = answer;
+        assert.ok(selection?.state === 'ok', id);
+        assert.deepEqual([selection.workspace, selection.nodes.find((node) => node.type === 'step')!.id, selection.planning, Object.hasOwn(selection, 'landing')], ['app', first, null, false], id);
+      }
+      // The same bytes as Export gives.
+      assert.equal((await fetchRaw(new URL('api/workflow-export?workspace=app&id=quiet', dashboard.url))).body, QUIET_FILE);
+      // The settings that have this template show both.
+      const settings = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=bare', dashboard.url))).body).selection;
+      assert.ok(settings.planning.stages.length > 0 && settings.landing.stages.length > 0);
+
+      // Either order of the two keys. The default: an own file, a template, and one whose folder cannot be listed.
+      assert.equal(JSON.parse((await get('id=quiet&workspace=app')).body).id, 'quiet');
+      for (const [workspace, id] of [['app', 'notes'], ['bare', 'classic'], ['shut', 'classic']] as const) {
+        assert.deepEqual(await read(workspace, id), { default: true }, workspace);
+      }
+    });
+  });
+});
+
+test('dashboard: GET api/workflow of a workflow that cannot be used: the reason of the list with the place in the file, and the text also when it does not load; no text for a file that is not read; settings that do not load are named beside the own file', async () => {
+  await withConfigDir('dash-workflow-refused', async (config) => {
+    await pageFolders(config);
+    await withDashboard('dash-workflow-refused-state', fakeActions(), async (dashboard) => {
+      const classic = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
+      const web = await readFile(join(config, 'workflows', 'web', 'notes.yaml'), 'utf8');
+      const { workspaces } = JSON.parse((await fetchRaw(new URL('api/workflow-list', dashboard.url))).body) as WorkflowListPayload;
+      for (const [workspace, id, message, file, at, saved] of [
+        ['app', 'skilled', NO_SKILL, 'workflows/app/skilled.yaml', 9, SKILLED_FILE], ['app', 'broken', UNLOADED, 'workflows/app/broken.yaml', 2, BROKEN_FILE.toString('utf8')],
+        ...['dir', 'hard', 'link', 'pipe'].map((name) => ['app', name, UNLOADED, `workflows/app/${name}.yaml`, null, null] as const),
+        ['web', 'notes', UNLOADED, 'workflows/web.yaml', 3, web], ['web', 'classic', UNLOADED, 'workflows/web.yaml', 3, classic],
+      ] as const) {
+        const reply = await fetchRaw(new URL(`api/workflow?workspace=${workspace}&id=${id}`, dashboard.url));
+        assert.equal(reply.status, 200, id);
+        const answer = JSON.parse(reply.body) as WorkflowFilePayload;
+        assert.ok(answer.selection?.state === 'invalid', id);
+        const { diagnostic } = answer.selection;
+        assert.deepEqual([diagnostic.message, diagnostic.file, diagnostic.line, answer.saved_text], [message, file, at, saved], `${workspace} ${id}`);
+        assert.equal(diagnostic.message, workspaces.find((each) => each.workspace === workspace)!.rows!.find((row) => row.id === id)!.problem, id);
+        assert.deepEqual([answer.id, answer.file, Object.hasOwn(answer, 'codex_defaults')], [id, id === 'classic' ? 'classic.yaml' : `workflows/${workspace}/${id}.yaml`, false], id);
+        assert.ok(!reply.body.includes(temp) && !reply.body.includes('outside'), id);
+      }
+    });
+  });
+});
+
+test('dashboard: GET api/workflow is an empty 404 for a query that is not both keys once, a workspace that is not registered, _shared and an ID that the list does not have or no workflow can have; a folder that cannot be listed fails', async () => {
+  await withConfigDir('dash-workflow-unknown', async (config) => {
+    await pageFolders(config);
+    await withDashboard('dash-workflow-unknown-state', fakeActions(), async (dashboard) => {
+      for (const query of [
+        '', 'workspace=app', 'id=quiet', 'workspace=&id=quiet', 'workspace=app&id=', 'workspace=app&id=quiet&x=1', 'workspace=app&x=quiet', 'workspace=app&workspace=app&id=quiet', 'workspace=app&id=quiet&id=quiet', 'workspace=app&workspace=app',
+        'workspace=nope&id=quiet', 'workspace=nope&id=classic', 'workspace=elsewhere&id=notes', 'workspace=constructor&id=notes', 'workspace=_shared&id=classic', 'workspace=_shared&id=notes', 'workspace=../workflows/app&id=quiet',
+        'workspace=app&id=nope', 'workspace=app&id=shared', 'workspace=app&id=_shared', 'workspace=app&id=../web/notes', 'workspace=app&id=quiet.yaml', 'workspace=app&id=Bad+Name', 'workspace=app&id=Bad+Name.yaml', 'workspace=app&id=classic.yaml',
+        'workspace=bare&id=notes',
+      ]) {
+        const reply = await fetchRaw(new URL(`api/workflow?${query}`, dashboard.url));
+        assert.deepEqual([reply.status, reply.body], [404, ''], query);
+      }
+      assert.equal((await fetchRaw(new URL('api/workflow/app/quiet', dashboard.url))).status, 404);
+      // Whether that workflow is there cannot be said.
+      const shut = await fetchRaw(new URL('api/workflow?workspace=shut&id=notes', dashboard.url));
+      assert.equal(shut.status, 500);
+      assert.ok(!shut.body.includes(temp));
+    });
+  });
+});
+
+test('dashboard: GET api/workflow of a file that stops loading, starts to, goes or cannot be read after the list was read fails, and the next read shows the new state; one that the list refuses and that cannot be read then has no text', async () => {
+  await withConfigDir('dash-workflow-changed', async (config) => {
+    await pageFolders(config);
+    const path = join(config, 'workflows', 'app', 'quiet.yaml');
+    // Counts the opens of the file and changes it right before the one numbered at.
+    let opens = 0;
+    let at = 0;
+    let change = async (): Promise<void> => undefined;
+    const open = fs.promises.open;
+    const mocked = mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
+      if (String(args[0]).endsWith('/quiet.yaml')) {
+        opens += 1;
+        if (opens === at) {
+          await change();
+        }
+      }
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await withDashboard('dash-workflow-changed-state', fakeActions(), async (dashboard) => {
+        const read = async () => {
+          opens = 0;
+          const reply = await fetchRaw(new URL('api/workflow?workspace=app&id=quiet', dashboard.url));
+          return { status: reply.status, answer: reply.body === '' ? null : JSON.parse(reply.body) };
+        };
+        const missing = QUIET_FILE.replace('action: run, shell: "./ask.sh"', 'action: skill, skills: [nobody-has-this-skill]');
+        for (const [before, after, state] of [[QUIET_FILE, 'flow: [', 'invalid'], [QUIET_FILE, missing, 'invalid'], ['flow: [', QUIET_FILE, 'ok'], [missing, QUIET_FILE, 'ok'], [QUIET_FILE, null, undefined]] as const) {
+          await writeFile(path, before);
+          at = 0;
+          assert.equal((await read()).answer.saved_text, before);
+          // The last open is the read after the list.
+          at = opens;
+          change = () => (after === null ? rm(path) : writeFile(path, after));
+          const failed = await read();
+          assert.deepEqual([failed.status, failed.answer], [500, { ok: false, error: { code: 'workflow_changed', message: 'The workflow changed while it was read. Try again.' } }]);
+          at = 0;
+          const again = await read();
+          assert.deepEqual([again.status, again.answer?.selection.state, again.answer?.saved_text], state === undefined ? [404, undefined, undefined] : [200, state, after]);
+        }
+        // A file that changes and stays usable: the steps and the text are of one state.
+        await writeFile(path, QUIET_FILE);
+        await read();
+        at = opens;
+        change = () => writeFile(path, QUIET_FILE.replaceAll('like_it', 'other'));
+        const { status, answer } = await read();
+        assert.deepEqual([status, answer.selection.nodes.at(-1).id, answer.saved_text], [200, 'other', QUIET_FILE.replaceAll('like_it', 'other')]);
+        // Only the read after the list fails: the file is not opened again, so no steps stand without their text.
+        for (const text of [QUIET_FILE, missing]) {
+          await writeFile(path, text);
+          at = 0;
+          await read();
+          at = opens;
+          change = () => Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' }));
+          const unread = await read();
+          assert.equal(opens, at, 'the failed read is the last one');
+          if (text === QUIET_FILE) {
+            assert.deepEqual([unread.status, unread.answer.error.code], [500, 'workflow_changed']);
+          } else {
+            assert.deepEqual([unread.status, unread.answer.selection.state, unread.answer.selection.diagnostic, unread.answer.saved_text],
+              [200, 'invalid', { message: NO_SKILL, file: 'workflows/app/quiet.yaml', line: null, column: null, problems: 1 }, null]);
+          }
+          at = 0;
+          assert.equal((await read()).answer.saved_text, text);
+        }
+      });
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+});
+
+test('dashboard: GET api/workflow has the folder and the config of the settings\' editor, and the Codex defaults that the settings have', async () => {
+  const { configRoot, dashboard } = await editorDashboard('dash-workflow-file-editor');
+  const home = join(temp, 'dash-workflow-file-codex-home');
+  await mkdir(home);
+  process.env.CODEX_HOME = home;
+  try {
+    await writeFile(join(home, 'config.toml'), 'profile = "work"\nmodel = "gpt-6.3-astra"\n[profiles.work]\nmodel_reasoning_effort = "low"\n');
+    await mkdir(join(configRoot, 'workflows', 'app'));
+    await writeFile(join(configRoot, 'workflows', 'app', 'careful.yaml'), CAREFUL_FILE);
+    const get = async (path: string) => JSON.parse((await fetchRaw(new URL(path, dashboard.url))).body);
+    const file = await get('api/workflow?workspace=app&id=careful');
+    const settings = await get('api/workflows?workspace=app');
+    assert.deepEqual(file.codex_defaults, { model: { value: 'gpt-6.3-astra', profile: null }, effort: { value: 'low', profile: 'work' } });
+    assert.deepEqual(file.codex_defaults, settings.codex_defaults);
+    assert.deepEqual([file.can_edit_overlay, settings.can_edit_overlay], [false, true]);
+    // The editor's config knows no source of its settings, as the one of the environment does.
+    const row = (of: typeof file) => of.selection.settings.find(({ name }: { name: string }) => name === 'SF_MAX_ITERATIONS');
+    assert.deepEqual(row(file), { name: 'SF_MAX_ITERATIONS', value: EDITOR_CONFIG.maxIterations, source: null });
+    assert.deepEqual(row(file), row(settings));
+    assert.deepEqual(await get('api/workflow?workspace=app&id=classic'), { default: true });
+  } finally {
+    process.env.CODEX_HOME = EMPTY_CODEX_HOME;
+    await dashboard.close();
+  }
+});
+
 test('dashboard: with a template and own files of one ID, the list and the download follow the file that the loader took: the template where shared settings extend that ID, also beside a readable own file, else the own one, also a broken one', async () => {
   const classic = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
   const template = classic.replace(/^id: classic\ndescription: .*$/m, 'id: notes\ndescription: Of the template.');
@@ -1043,14 +1244,14 @@ test('dashboard: with a template and own files of one ID, the list and the downl
   }
 });
 
-test('dashboard: api/workflow-list and api/workflow-export answer the token or the cookie of a visit with it only, take GET only, and read the folder that the settings\' editor has', async () => {
+test('dashboard: api/workflow-list, api/workflow-export and api/workflow answer the token or the cookie of a visit with it only, take GET only, and read the folder that the settings\' editor has', async () => {
   const { configRoot, dashboard, token } = await editorDashboard('dash-workflow-list-editor');
   try {
     const base = dashboard.url;
     await mkdir(join(configRoot, 'workflows', 'app'));
     await writeFile(join(configRoot, 'workflows', 'app', 'notes.yaml'), NOTES_FILE);
     const cookie = (side: 'local' | 'remote') => ({ headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, side)}` } });
-    for (const path of ['api/workflow-list', 'api/workflow-export?workspace=app&id=notes']) {
+    for (const path of ['api/workflow-list', 'api/workflow-export?workspace=app&id=notes', 'api/workflow?workspace=app&id=notes']) {
       assert.equal((await fetchRaw(new URL(path, base))).status, 200, path);
       for (const options of [{}, cookie('remote')]) {
         const refused = await fetchRaw(new URL(`/${path}`, base), options);

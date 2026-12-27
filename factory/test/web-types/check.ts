@@ -157,6 +157,7 @@ type ServerGoals = Awaited<ReturnType<Goals.Goals['compute']>>;
 type ServerGoalsTicket = ServerGoals['weeks'][number]['tickets'][number];
 type ServerWorkflowList = Awaited<ReturnType<typeof DashboardWorkflowCatalog.workflowList>>;
 type ServerWorkflowView = NonNullable<Awaited<ReturnType<typeof DashboardWorkflow.readWorkflowView>>>;
+type ServerWorkflowFile = NonNullable<Awaited<ReturnType<typeof DashboardWorkflow.readWorkflowFile>>>;
 type ServerWorkflowSelection = NonNullable<ServerWorkflowView['selection']>;
 type ServerWorkflowOk = Extract<ServerWorkflowSelection, { state: 'ok' }>;
 
@@ -349,6 +350,8 @@ export interface Checks {
   WorkflowListRow: Copy<WorkflowListRow, NonNullable<ServerWorkflowList['workspaces'][number]['rows']>[number]>;
   WorkflowListPayload: Copy<WorkflowListPayload, ServerWorkflowList>;
   WorkflowViewPayload: Copy<WorkflowViewPayload, ServerWorkflowView>;
+  WorkflowFilePayload: Copy<WorkflowFilePayload, Exclude<ServerWorkflowFile, { default: true }>>;
+  WorkflowFileAnswer: Copy<WorkflowFileAnswer, ServerWorkflowFile>;
   WorkflowOverlaySource: Copy<WorkflowOverlaySource, Awaited<ReturnType<typeof WorkflowOverlay.openWorkflowOverlay>>>;
   WorkflowOverlayDiagnostic: Copy<WorkflowOverlayDiagnostic, WorkflowOverlay.OverlayDiagnostic>;
   WorkflowOverlayPreview: Copy<WorkflowOverlayPreview, Awaited<ReturnType<typeof WorkflowOverlay.previewWorkflowOverlay>>>;

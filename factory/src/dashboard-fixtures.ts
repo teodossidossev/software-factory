@@ -5,7 +5,7 @@
 /// <reference path="../web/types.d.ts" />
 import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
 import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer } from './dashboard-fixture-stats.js';
-import { lastMessages, messageRuns, sentMessage, workflowFile, workflowView } from './dashboard-fixture-workflow.js';
+import { lastMessages, messageRuns, sentMessage, workflowFile, workflowFilePage, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS } from './rules.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
@@ -33,6 +33,9 @@ const COMPLETED_PAGE = `#${WS}/SF-18`;
 const COMMAND_STOP_PAGES = [`#${WS}/SF-19`, `#${WS}/SF-20`];
 const QUESTION_PAGE = `#${WS}/SF-23`;
 const QUEUED_TICKET = 'SF-24';
+// The pages of two workflows of the list: one that can be used, and one that names a missing skill.
+const SYMPHONY_PAGE = `#workflows?ws=${WS}&id=symphony`;
+const READ_GUIDE_PAGE = `#workflows?ws=${WS}&id=read-guide`;
 const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE, `${COMPLETED_PAGE}/changes`, `${COMPLETED_PAGE}/mr`];
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
@@ -57,6 +60,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow/tell_team', { selector: '#workflow:has([data-wfrow="tell_boss"]):has([data-wfrow="tell_team"]) .wf-inspector:has(.wl-text ~ .wl-text) p:has(> a[href^="#archive/"])', text: 'sent', min: 2 }],
   ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '50' }],
   ['#workflow?view=compare', { selector: `.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:${WS}:"]) [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'max' }],
+  [SYMPHONY_PAGE, { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' }],
+  [READ_GUIDE_PAGE, { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' }],
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
   // The two reads come apart, so one selector asks for the charts of the first beside both parts of the second.
   ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr', min: 2 }],
@@ -105,9 +110,9 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board', '#board?q=garden'], 'board-cards.ts': ['#board', '#board?q=garden'], 'coordinator.ts': ['#board', '#board?q=garden'],
   // A change that deletes the script still asks for its pages.
   'home.ts': ['#board'],
-  'workflows.ts': ['#workflows', '#new-ticket'],
-  'workflow-view.ts': ['#workflow', '#workflow?view=compare'], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml'], 'workflow-step.ts': ['#workflow'],
-  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare'], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare'],
+  'workflows.ts': ['#workflows', '#new-ticket'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE],
+  'workflow-view.ts': ['#workflow', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', SYMPHONY_PAGE, `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml', READ_GUIDE_PAGE], 'workflow-step.ts': ['#workflow'],
+  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare', SYMPHONY_PAGE],
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings/digest'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings/workspaces', '#settings/digest'], 'planning-source.ts': ['#new-ticket', `#${WS}/SF-4/ticket`],
@@ -615,6 +620,11 @@ const WORKFLOW_ROWS: Readonly<Record<string, WorkflowListRow[]>> = {
   [FACTORY_WORKSPACE]: [CLASSIC_ROW],
 };
 
+function workflowRead(workspace: string, id: string): WorkflowFileAnswer | undefined {
+  const row = Object.hasOwn(WORKFLOW_ROWS, workspace) ? WORKFLOW_ROWS[workspace]!.find((each) => each.id === id) : undefined;
+  return row === undefined ? undefined : row.default ? { default: true } : workflowFilePage(workspace, Object.keys(WORKFLOW_ROWS), row);
+}
+
 export interface FixtureEvent {
   event: string;
   data: unknown;
@@ -678,6 +688,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       ...workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE], lastMessages(MESSAGE_RUNS)),
       ticket_workflows: WORKFLOW_ROWS[query.get('workspace') ?? WS]?.map(({ source: _source, changed_at: _changed, exportable: _exportable, ...choice }) => choice),
     }),
+    '/api/workflow': () => workflowRead(query.get('workspace') ?? '', query.get('id') ?? ''),
     '/api/workflow-list': () => ({ workspaces: Object.entries(WORKFLOW_ROWS).map(([workspace, rows]) => ({ workspace, rows })) } satisfies WorkflowListPayload),
     '/api/digests': () => DIGESTS,
     [`/api/digests/${DIGEST.id}`]: () => DIGEST,

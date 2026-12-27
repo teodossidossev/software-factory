@@ -122,6 +122,11 @@ function placeShown(): PlaceShown {
   if (screen === 'workflow') {
     return { entry: 'settings', value: '', menu: 'workflows', line: `${PAGE_NAMES.workflows} › ${name}`, name };
   }
+  // So does the page of one workflow, which has its name.
+  if (screen === 'workflow-file') {
+    const file = workflowFileName();
+    return { entry: 'settings', value: '', menu: 'workflows', line: `${PAGE_NAMES.workflows} › ${file}`, name: file };
+  }
   // The Worklog page can be open while its entry is not there.
   if (screen === 'new-ticket' || (screen === 'worklog' && !wlOn())) {
     return { entry: screen === 'new-ticket' ? screen : null, value: '', line: name, name };
@@ -291,7 +296,7 @@ function skipToContent(event: MouseEvent): void {
 // Where a page of one heading has the focus when it opens: its first crumb where it has crumbs, else
 // that heading. An address that is typed or opened names the page's own element, and the browser goes
 // there with the next frame, which takes the focus away: it comes back then.
-function focusHeading(page: 'digest' | 'worklog' | 'stats' | 'workflows' | 'workflow' | `set-${SettingsPage}`): void {
+function focusHeading(page: 'digest' | 'worklog' | 'stats' | 'workflows' | 'workflow' | 'workflow-file' | `set-${SettingsPage}`): void {
   const heading = (): HTMLElement | null => byId(page).querySelector<HTMLElement>('.crumbs .back') ?? byId(page).querySelector<HTMLElement>('h2');
   heading()?.focus();
   requestAnimationFrame(() => {

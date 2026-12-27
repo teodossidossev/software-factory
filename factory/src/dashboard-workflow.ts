@@ -1,5 +1,7 @@
-// Builds the Workflow page's view for reads and edits.
+// Builds the Workflow page's view for reads and edits, and the read of one workflow of the list.
 // Copy fields by name to keep shell bodies, credential mappings and raw diagnostics off the page.
+// readWorkflowFile alone sends the saved text whole: the bytes that Export gives for an own file, and
+// the text of a template.
 // Omit diagnostic field paths because an unknown field's key comes from the workflow input.
 // Show allowlisted path settings by presence only. Filter model and effort strings by shape.
 // The flat node list keeps the page's type check finite.
@@ -11,6 +13,7 @@ import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type Wo
 import { landingOf, planningOf } from './dashboard-workflow-planning.js';
 import { jobReviewsOf, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
 import { definition, stepLines } from './dashboard-workflow-yaml.js';
+import { FactoryError } from './errors.js';
 import type { JobStore } from './jobs.js';
 import { messageAddress } from './landing-message-parts.js';
 import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
@@ -23,9 +26,9 @@ import {
   type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
-import { type TicketWorkflowChoice, ticketWorkflows } from './ticket-workflows.js';
+import { classifiedWorkflows, type TicketWorkflowChoice, ticketWorkflows } from './ticket-workflows.js';
 import { questionLine } from './workflow-own.js';
-import { isOwnFile, settingsLabel, SHARED_FILE } from './workflow-source.js';
+import { CLASSIC, isOwnFile, isOwnId, ownFileLabel, readOwnFile, readTemplate, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply } from './workspace-engine.js';
 
 export type WorkflowViewGroup = { type: 'group'; id: string; kind: 'sequential' | 'parallel'; join: 'all_pass' | null; parent: string | null };
@@ -604,4 +607,66 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
     all ? undefined : ticketWorkflows(chosen, configRoot).catch(() => null), // Its folder could not be listed.
   ]);
   return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...(offered === undefined ? {} : { ticket_workflows: offered }), ...(view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, settings) } : {}), ...await messageFacts(view, jobs) };
+}
+
+// file: the label that a diagnostic of this file has. saved_text: null when the file cannot be read.
+export type WorkflowFilePayload = WorkflowViewPayload & { id: string; description: string; file: string; saved_text: string | null };
+// The settings page shows the workspace's default.
+export type WorkflowFileAnswer = { default: true } | WorkflowFilePayload;
+
+const fileChanged = (): FactoryError => new FactoryError('workflow_changed', 'The workflow changed while it was read. Try again.');
+
+// The workflow alone: the planning and the messages after the merge belong to the workspace's settings.
+export function projectWorkflowFile(workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig): WorkflowViewSelection {
+  const { landing: _landing, ...view } = projectWorkflowView(workspace, loaded, entry, config);
+  return { ...view, planning: null };
+}
+
+// problem: the reason that the list gives.
+export const refusedWorkflowFile = (workspace: string, error: unknown, problem: string): WorkflowViewSelection =>
+  ({ workspace, state: 'invalid', diagnostic: { ...diagnosticOf(error, workspace), message: problem } });
+
+// One workflow of the workspace's list. Undefined means that the list has none with this ID. It
+// rejects when the folder of the workspace's own workflows cannot be listed, unless the ID is that of
+// the default, and when the file changed between the list and this load or, usable in the list, cannot
+// be read after it. The read takes no lock.
+export async function readWorkflowFile(workspace: string, id: string, configRoot: string = configDir(), config?: WorkflowViewConfig): Promise<WorkflowFileAnswer | undefined> {
+  if (id !== CLASSIC && !isOwnId(id)) {
+    return undefined;
+  }
+  const { workspaces } = await loadRegistry(configRoot);
+  const names = workspaceNames(workspaces);
+  if (!names.includes(workspace)) {
+    return undefined;
+  }
+  const installed = (): ReturnType<typeof skillMembers> => skillMembers();
+  const home = await loadWorkflow(workspace, configRoot, undefined, undefined, undefined, installed).catch(() => undefined); // Settings that do not load have no default, as in the list.
+  if (home?.id === id) {
+    return { default: true };
+  }
+  const row = (await classifiedWorkflows(workspace, configRoot)).find(({ choice, source }) => choice.id === id && source !== 'invalid-name');
+  if (row === undefined) {
+    return undefined;
+  }
+  const { choice, source } = row;
+  if (choice.default) {
+    return { default: true };
+  }
+  const own = source === 'own';
+  const failed = (error: unknown): { error: unknown } => ({ error });
+  const saved = await (own ? readOwnFile(configRoot, workspace, id).then((file) => file?.bytes.toString('utf8')) : readTemplate(id)).then((text) => ({ text }), failed);
+  if (own && 'text' in saved && saved.text === undefined) {
+    throw fileChanged();
+  }
+  const text = 'text' in saved ? saved.text ?? null : null;
+  // A file that could not be read is not loaded: the loader would open it again, and its steps could
+  // then stand without their text.
+  const loaded = 'error' in saved ? saved
+    : await loadWorkflow(workspace, configRoot, { label: 'Workflows', workflow: id, overrides: [] }, own && text !== null ? { own: { id, text } } : undefined, undefined, installed).catch(failed);
+  // A load that says otherwise than the row read another state of the files.
+  if ('error' in loaded ? choice.problem === null : choice.problem !== null || (loaded.own === true) !== own) {
+    throw fileChanged();
+  }
+  const view = 'error' in loaded ? refusedWorkflowFile(workspace, loaded.error, choice.problem!) : projectWorkflowFile(workspace, loaded, workspaces[workspace]!, config ?? loadConfig());
+  return { workspaces: names, selection: view, can_edit_overlay: false, id, description: choice.description, file: own ? ownFileLabel(workspace, id) : `${id}.yaml`, saved_text: text };
 }

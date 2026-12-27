@@ -29,12 +29,14 @@ export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
 // Use this mapping when a fixture exports neither WEB_PAGES nor SHARED or a result has no labels.
 // A script left out here shows the shared pages. There Goals is a page of its own, between the pages of
 // Workflow and Digest, on which the order of the labels depends. Home was a page right after the Board,
-// with cards of its own, the Board had no picture of a search, and there was no list of workflows.
+// with cards of its own, the Board had no picture of a search, and there was no list of workflows and no
+// page of one of them.
 const LEGACY_SHARED: readonly string[] = SHARED.flatMap((hash) => (hash === '#stats' ? ['#goals', hash] : [hash]));
 const LEGACY_HOME: readonly string[] = ['board-cards.ts', 'home.ts', 'stop-words.ts', 'job-own-steps.ts'];
+const isWorkflowPage = (hash: string): boolean => hash.startsWith('#workflows?');
 const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts', 'workflows.ts'].includes(name))
-    .map(([name, hashes]) => [name, [...hashes.filter((hash) => hash !== '#board?q=garden'), ...(LEGACY_HOME.includes(name) ? ['#home'] : [])]])),
+  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts', 'workflows.ts', 'workflow-file.ts'].includes(name))
+    .map(([name, hashes]) => [name, [...hashes.filter((hash) => hash !== '#board?q=garden' && !isWorkflowPage(hash)), ...(LEGACY_HOME.includes(name) ? ['#home'] : [])]])),
   'setup.ts': ['#new-ticket'], 'skills.ts': ['#skills'], 'worklog.ts': ['#worklog'], 'digest-brief.ts': ['#digest'],
   'goals.ts': ['#goals'], 'routing.ts': LEGACY_SHARED,
 };
@@ -45,7 +47,7 @@ const LEGACY_READY: Readonly<Record<string, PageReadiness>> = {
   '#stats': { selector: '#stats .st-tiles .st-tile-value' },
 };
 const legacyHashes = (hash: string): string[] => (hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', hash]
-  : hash === '#board' ? [hash, '#home'] : ['#board?q=garden', '#workflows'].includes(hash) ? [] : [hash]);
+  : hash === '#board' ? [hash, '#home'] : ['#board?q=garden', '#workflows'].includes(hash) || isWorkflowPage(hash) ? [] : [hash]);
 export const LEGACY_MAPPING: FixtureMapping = {
   WEB_PAGES: LEGACY_WEB_PAGES, SHARED: LEGACY_SHARED,
   PAGES: new Map([...PAGES].flatMap(([page, ready]) => legacyHashes(page).map((hash): [string, PageReadiness] => [hash, LEGACY_READY[hash] ?? ready]))),

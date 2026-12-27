@@ -49,6 +49,8 @@ function leavePages(): void {
   leaveStats();
   byId('workflows').hidden = true;
   leaveWorkflows();
+  byId('workflow-file').hidden = true;
+  leaveWorkflowFile();
   byId('workflow').hidden = true;
   leaveWorkflow();
   leaveSettings();
@@ -121,6 +123,8 @@ function setHash(replace = false): void {
     h = `board${boardQuery()}`;
   } else if (ui.screen === 'workflow') {
     h = `workflow${workflowQuery()}`;
+  } else if (ui.screen === 'workflow-file') {
+    h = workflowFileHash();
   } else {
     const page = ['stats', 'worklog', 'workflows', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
@@ -270,9 +274,11 @@ function route(): void {
     }
     return;
   }
-  // Parse the workflow query before decoding so escaped delimiters stay inside values.
+  // Parse the workflow queries before decoding so escaped delimiters stay inside values.
   const workflowHash = /^workflow(?:\?(.*))?$/.exec(raw);
   if (workflowHash !== null) return readWorkflowQuery(workflowHash[1] ?? '');
+  const workflowsHash = /^workflows(?:\?(.*))?$/.exec(raw);
+  if (workflowsHash !== null) return readWorkflowsQuery(workflowsHash[1] ?? '');
   // A second address of Workflow settings, which bookmarks can hold.
   if (raw === 'settings/workflow') return readWorkflowQuery('');
   // Split archived merge request paths before decoding so escaped slashes stay inside their parts.

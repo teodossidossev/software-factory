@@ -31,7 +31,7 @@ in the log of `sf serve`; with none left it is the Quick start alone. A list in 
 | `read_file(workspace, path, …)` | Reads a file of the workspace's checkout (paged; credential-like paths refused). |
 | `search(workspace, query, mode, …)` | Finds files by path (`mode: "path"`) or lines by content (`mode: "content"`). |
 | `write_task(workspace, ticket, content)` | Creates or replaces the Task file. Refused while a job of the ticket runs (a paused one aside). Schedules the automatic Task check. |
-| `task_check(workspace, ticket)` | Reads the last Task check of the current Task file. |
+| `task_check(workspace, ticket)` | Reads the Task check that still counts. |
 | `read_attachment(workspace, ticket, name)` | Returns one image of the ticket. |
 | `queue_list()` | Reads the run queue. |
 | `queue_add(workspace, ticket, at?)` | Adds a written ticket to the queue. |
@@ -932,12 +932,15 @@ A workspace whose globs match no file gets none of this: its prompts are as they
 | `ready` | no blocker or major finding |
 | `not_ready` | at least one blocker or major finding ("not ready: N blocker, M major") |
 | `failed` | the check could not run or gave no valid answer; never counts as ready |
-| `none` (MCP) / "not checked" | the current version of the Task file has no check |
-| "check not needed" | the current version has no check, and the Task needs none (below) |
+| `none` (MCP) / "not checked" | no check counts for the current inputs |
+| "check not needed" | no check counts, and the Task needs none (below) |
 
-A check belongs to one version of the Task file (with its images and the Task files it builds
-on) and to the prepared commit it read, if any: once the file changes, or the ticket it builds on
-gets a prepared commit, another one or none, the old check is **stale** ("· stale" on the card).
+A check belongs to the Task file, its images, the Task files it builds on and any prepared commit
+it reads. A change to any of these makes the check **stale** ("· stale" on the card). So does a new
+prepared commit to build on. If the Task runs a workspace's own workflow, the check also belongs to
+that workflow file and to the workspace settings file if it extends that workflow. Any edit to
+either file makes the check stale, even a comment. So does a missing or unreadable file. After a
+workflow change, an automatic check reads the whole plan. Approval belongs to the saved Task text.
 
 **Where it pays.** A small, well-scoped Task starts without a check. A Task needs one when its
 front matter says `check: required` (any value but `skip` counts as required), when it has no
@@ -953,8 +956,10 @@ them per job (the Plan column) and the rounds per ticket of the plan check.
 **When it runs.** `sf serve` runs it by itself 60 seconds after the last change of a Task file
 (written by `write_task`, saved on the page, or changed on disk), and when a ticket without a check
 is added to the queue or, already queued, has nothing else left to wait for, unless
-`SF_TASK_CHECK_AUTO=off`. It does not run for a draft, for a Task that needs no check (above), for a
-version that has a check already, or while a job of the ticket runs. Two exceptions, for a ticket in
+`SF_TASK_CHECK_AUTO=off`. A workflow edit alone sends no notice to an open page and schedules no
+check. The next read sees whether the check counts. The next eligible queue pass asks for a check
+with the usual delay. The check does not run for a draft, for a Task that needs no check (above),
+for a Task whose check still counts, or while a job of the ticket runs. Two exceptions, for a ticket in
 the queue (not forced): a failed check is tried again by itself every 15 minutes, up to 3 times, and
 notified only after the last; a `not_ready` check is checked again when a commit on the base
 changes a path in its `scope` or `may_touch` (any path
@@ -972,9 +977,9 @@ or press *Check* in the card's ⋯ menu or *Check again* on the page. A check th
 says "About $0.50".
 `sf check-task` exits 0 when the check ran (ready or not) and 1 when it failed.
 
-**How it gates the queue.** The queue starts a queued ticket only when the Task check of its
-current Task file is `ready`, or when the Task needs no check and its current version has none (a
-check you ran by hand counts, a `not_ready` one holds it). Otherwise the card says why ("plan not ready: 1 blocker, 2 major",
+**How it gates the queue.** The queue starts a queued ticket only when a check that counts is
+`ready`, or when the Task needs no check and no check counts. A manual check that still counts can
+hold the queue too. Otherwise the card says why ("plan not ready: 1 blocker, 2 major",
 "plan check failed", "plan being checked", "plan not checked") and the queue tries the next entry.
 To start it anyway:
 

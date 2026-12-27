@@ -70,15 +70,15 @@ Label example:
   Escape closes it and gives the focus back, Tab and a click outside close it. It opens on its first
   entry, with Up on its last, and goes round at both ends. An entry that was chosen closes it, and the
   focus goes to the menu's button, unless the page that opens puts it elsewhere.
-- The bar stays in sight: a panel of a page and a short message begin under it, and the bar's own
-  menus lie over the page. Only what lies over the whole window, a file, a picture or a question, lies
-  over the bar too. On a phone the bar scrolls away with Home and the Board, which scroll with the
+- The bar stays in sight: a panel of a page, the picture of a plan and a short message begin under it,
+  and the bar's own menus lie over the page. Only what lies over the whole window, a file or a
+  question, lies over the bar too. On a phone the bar scrolls away with Home and the Board, which scroll with the
   window; a page with its own scrolling keeps it in sight there too.
 - While a question stands that wants its answer first, before a form is left or before a ticket's
   action, the bar and "Skip to the content" take no click and no key.
 - A panel of a page closes when that page, or the part of Settings that has it, is left, also by Back.
   Only the Workflow page keeps the step that is open in it, with what was typed there.
-  The picture of a plan does not hold the focus yet: the plan's controls and the bar behind it work,
+  The picture of a plan does not hold the focus yet: the plan's controls and the bar work beside it,
   and a plan that is opened again shows the picture that was open.
 - A page has one link in the bar and one name. The name in the bar is the page's title. The
   browser's tab shows the count of what waits for the user, when something does, and then that name:

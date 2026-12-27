@@ -4,6 +4,7 @@
 // hold. That template exists for the loader alone: other tests list the folder workflows/ at the same
 // time, so nothing is written there.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync } from 'node:fs';
 import fs, { appendFile, chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -23,7 +24,7 @@ import type { Job } from '../src/jobs.js';
 import { liveOwner } from '../src/pid-lock.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
 import { resolveWorkspace } from '../src/registry.js';
-import { parseResult } from '../src/review-results.js';
+import { type OwnResultDetails, parseResult } from '../src/review-results.js';
 import { lockPath, runnerLauncher, type RunnerRequest, Runners } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
 import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
@@ -50,16 +51,18 @@ const NO_SPACE = 'The workflow step could not finish: no space left';
 const NOT_FAILED = /Retry needs a workflow step that failed/;
 
 // Where a runner is held until the test kills it or lets it go on, or where one of its writes, or its
-// read of a saved result, fails: the write, the side of it, and what it brings. A result gets its name with a link, and then the file
-// beside it goes. The scratch folder of a command goes after its end. The functions run in the runner,
-// so they use nothing from here.
+// read of a saved result, fails: the write, the side of it, and what it brings. A result gets its name
+// with a link, and then the file beside it goes. The files of a command get the name of their folder
+// before that. The scratch folder of a command goes after its end. The functions run in the runner, so
+// they use nothing from here.
 type Write = WorkflowCheckpointV1 & Job & { own?: { answer?: string } };
-type Point = readonly [kind: 'checkpoint' | 'job' | 'event' | 'result' | 'beside' | 'scratch' | 'read', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
+type Point = readonly [kind: 'checkpoint' | 'job' | 'event' | 'result' | 'beside' | 'scratch' | 'read' | 'files', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
 const POINTS = {
   entry: ['checkpoint', 'before', (_next, old) => old === undefined],
   opened: ['checkpoint', 'after', (_next, old) => old === undefined],
   staged: ['checkpoint', 'after', (next) => next.decisions.last === null && next.decisions.pending !== null],
   entered: ['checkpoint', 'after', (next) => next.decisions.last?.id === 'entry:start' && next.position.attempt === null],
+  filesKept: ['files', 'after', () => true],
   saved: ['event', 'before', () => true],
   told: ['event', 'after', () => true],
   bound: ['checkpoint', 'after', (next) => next.attempts[next.position.attempt ?? '']?.resultRef !== undefined],
@@ -207,6 +210,7 @@ fs.open = async (path, ...rest) => {
   return handle;
 };
 fs.rename = async (from, to) => {
+  if (basename(String(to)).startsWith('own-files-')) return through('files', {}, undefined, () => rename(from, to));
   const kind = { [${JSON.stringify(CHECKPOINT_FILE)}]: 'checkpoint', 'job.json': 'job' }[basename(String(to))];
   return kind === undefined ? rename(from, to) : through(kind, await parsed(from), await parsed(to), () => rename(from, to));
 };
@@ -1995,7 +1999,7 @@ readers('nothing shows of a line or of a private key that began before the kept 
 
 // In the real sandbox
 const PROBES = [
-  '(echo made > made.txt) 2>/dev/null && echo wrote', '(cat "$HOME/.ssh/key") 2>/dev/null && echo read', 'env | grep -v "^SF_STEP_RESULTS=" | grep -c "^SF_\\|FAKE_SECRET" || true',
+  '(echo made > made.txt) 2>/dev/null && echo wrote', '(cat "$HOME/.ssh/key") 2>/dev/null && echo read', 'env | grep -vE "^SF_(STEP_RESULTS|FILES)=" | grep -c "^SF_\\|FAKE_SECRET" || true',
   // Outside the sandbox there is more than the loopback.
   'grep -c : /proc/net/dev', `echo ${SECRET}`,
 ].join('; ');
@@ -2047,7 +2051,7 @@ readers('a temporary folder outside /tmp is hidden from a command, with what is 
   // Nothing is mounted inside the hidden folder: the sandbox could not start then.
   assert.deepEqual([...new Set(argv.filter((word) => word.startsWith(run.outer!)))], [run.outer]);
   assert.ok(hidden.includes(run.outer!), hidden.join(' '));
-  assert.ok(argv.some((word, at) => argv[at - 1] === '--bind' && /^\/tmp\/sf-command-[^/]+$/.test(word)), argv.join(' '));
+  assert.ok(argv.some((word, at) => argv[at - 1] === '--ro-bind' && /^\/tmp\/sf-command-[^/]+$/.test(word)), argv.join(' '));
 });
 
 readers('in the real sandbox a command starts beside a temporary folder outside /tmp, finds nothing in it and writes in its own', [], {
@@ -2313,6 +2317,247 @@ readers('a first command has no earlier results, and a step whose result is gone
   await completed(run, ['route', 'go', 'launch']);
   assert.deepEqual(await leftOf(run, 'route'), [[]]);
   assert.deepEqual(await leftOf(run, 'launch'), [[{ step: 'route', status: 'pass', summary: null, comments: [] }, { step: 'go', status: 'pass', answer: 'yes', summary: '', comments: [] }]]);
+});
+
+// ---------- Files that commands left ----------
+
+const OUTPUTS = ', files: [route.txt, art/cover.png]';
+const WRITE_OUTPUTS = 'printf moon > "$SF_OUT/route.txt" && printf sky > "$SF_OUT/art/cover.png" && touch "$SF_OUT/extra"';
+const OUTPUT_NAMES = [{ path: 'route.txt', bytes: 4 }, { path: 'art/cover.png', bytes: 3 }];
+
+// The folders of files in the iteration, with one that never got its name.
+const keptFolders = async (run: World): Promise<string[]> => (await readdir(join(run.dir, 'iterations', '000'))).filter((name) => name.includes('own-files-'));
+
+async function keptFiles(run: World): Promise<string> {
+  const names = await keptFolders(run);
+  assert.equal(names.length, 1);
+  return join(run.dir, 'iterations', '000', names[0]!);
+}
+
+for (const real of [false, true]) {
+  // Beside /tmp only SF_OUT can be written, also not the folder around it.
+  const refused = (path: string): string => (real ? `(printf wrong > "${path}") 2>/dev/null && exit 4; ` : '');
+  const mountCheck = `test -z "\${SF_OUT+set}" || exit 5; ${refused('$SF_FILES/route/route.txt')}${refused('$SF_FILES/new')}${refused('$SF_FILES/../new')}`;
+  readers(`a detached runner hands off two declared files (${real ? 'bubblewrap' : 'test launcher'})`, [ANSWER], {
+    ...(real ? { real } : {}),
+    steps: [
+      command('route', `${refused('$SF_OUT/../new')}test -d "$SF_FILES" && test -z "$(ls -A "$SF_FILES")" && ${WRITE_OUTPUTS}`, OUTPUTS),
+      command('read', `${mountCheck}test ! -e "$SF_FILES/route/extra" && test "$(cat "$SF_FILES/route/route.txt" "$SF_FILES/route/art/cover.png")" = moonsky && ${LEFT}`),
+      '{id: tell, action: skill, skills: [tdd]}',
+    ],
+  }, async (run) => {
+    await completed(run, ['route', 'read', 'tell']);
+    const [route] = await run.events('own_step');
+    assert.deepEqual(route!.files, OUTPUT_NAMES);
+    assert.deepEqual((await leftOf(run, 'read'))[0]?.[0]?.files, OUTPUT_NAMES);
+    // A skill gets the names and the sizes, without a hash and without what is in the files.
+    const [prompt] = await run.prompts();
+    const block = /<earlier_steps>\n(.*)\n<\/earlier_steps>/.exec(prompt!)![1]!;
+    const told = JSON.parse(block) as unknown[];
+    assert.deepEqual(told[0], { step: 'route', status: 'pass', exit_code: 0, summary: '', files: OUTPUT_NAMES, comments: [] });
+    assert.doesNotMatch(block, /moonsky|sha256/);
+    const result = parseResult((await savedEnds(run)).find(({ result }) => result.step_id === 'route')?.result);
+    const folder = await keptFiles(run);
+    assert.equal(folder.endsWith(`/own-files-${result?.attempt}`), true);
+    assert.deepEqual((await readdir(folder)).sort(), ['art', 'route.txt']);
+    const manifest = [];
+    for (const entry of OUTPUT_NAMES) {
+      const file = await readFile(join(folder, entry.path));
+      manifest.push({ ...entry, sha256: createHash('sha256').update(file).digest('hex') });
+    }
+    assert.deepEqual(result?.own?.files, manifest);
+  });
+}
+
+for (const routed of [false, true]) {
+  const edge = routed ? failEdge('recover', 'route', 'read') : undefined;
+  readers(`a missing declared file ${routed ? 'follows a failure edge' : 'stops without a failure edge'}`, [], {
+    steps: [command('route', 'true', OUTPUTS), command('read', LEFT)], edge,
+  }, async (run) => {
+    if (routed) await completed(run, ['route', 'read']);
+    else await heldCommand(run, /The step route failed\. It did not write route\.txt\./);
+    const [route] = await run.events('own_step');
+    assert.deepEqual([route!.exit_code, route!.error, route!.files], [0, 'It did not write route.txt.', undefined]);
+    assert.deepEqual(await keptFolders(run), []);
+    if (routed) assert.equal((await leftOf(run, 'read'))[0]?.[0]?.status, 'fail');
+  });
+}
+
+readers('the sentence of a missing file shows no credential of its name', [], { steps: [command('route', 'true', ', files: ["API_TOKEN=abc123"]')] }, async (run) => {
+  await heldCommand(run, /The step route failed\. It did not write API_TOKEN=\[redacted\]/);
+  assert.doesNotMatch(JSON.stringify([await run.checkpoint(), await saidOf(run), await run.stop()]), /abc123/);
+});
+
+readers('a command that leaves a folder without permissions beside its file passes, and its own folder is removed', [], {
+  steps: [command('route', 'echo "$SF_OUT" > "$HOME/out"; printf moon > "$SF_OUT/route.txt"; mkdir "$SF_OUT/shut" && touch "$SF_OUT/shut/in" && chmod 000 "$SF_OUT/shut"', ', files: [route.txt]')],
+}, async (run) => {
+  await completed(run, ['route']);
+  assert.deepEqual((await run.events('own_step'))[0]!.files, [{ path: 'route.txt', bytes: 4 }]);
+  const out = (await readFile(join(run.env.home, 'out'), 'utf8')).trim();
+  assert.match(out, /\/sf-command-[^/]+\/out$/);
+  assert.equal(existsSync(dirname(out)), false, out);
+});
+
+readers('a failed revisit hides the files of the earlier pass', [], {
+  steps: [
+    command('route', `${COUNTED}; [ "$(wc -l < "$HOME/runs")" -eq 1 ] || exit 3; ${WRITE_OUTPUTS}`, OUTPUTS),
+    command('again', 'test -f "$SF_FILES/route/route.txt" && exit 3; exit 4'),
+    command('read', `test ! -e "$SF_FILES/route" && ${LEFT}`),
+  ],
+  edge: `${failEdge('back', 'again', 'route', ', cap: 1')}, ${failEdge('forward', 'route', 'read')}`,
+}, async (run) => {
+  await completed(run, ['route', 'again', 'route', 'read']);
+  const [first, again, failed] = await run.events('own_step');
+  assert.deepEqual(first!.files, OUTPUT_NAMES);
+  assert.deepEqual([again!.exit_code, failed!.exit_code, failed!.files], [3, 3, undefined]);
+  const [earlier] = await leftOf(run, 'read');
+  assert.deepEqual(earlier!.filter(({ step }) => step === 'route').map(({ status, files }) => [status, files]), [['fail', undefined]]);
+  assert.ok(await keptFiles(run));
+});
+
+readers('a runner killed after a missing declared file was saved as a failure follows its edge once', [], {
+  cut: 'saved', steps: [command('route', COUNTED, OUTPUTS), command('read', 'true')],
+  edge: failEdge('recover', 'route', 'read'),
+}, async (run) => {
+  await run.cut();
+  await run.kill();
+  await run.pickUp();
+  await completed(run, ['route', 'read']);
+  const own = (await savedEnds(run)).find(({ result }) => result.step_id === 'route')?.result.own;
+  assert.deepEqual((await saidOf(run)).map((entry) => (entry as unknown[])[0]), ['route', 'read']);
+  assert.deepEqual([own?.exit_code, own?.error, own?.files, await runsOf(run)], [0, 'It did not write route.txt.', undefined, 1]);
+});
+
+// A saved result counts only when it has exactly the files that the workflow names for its step.
+for (const [name, files, spoil] of [
+  ['with one file less', OUTPUTS, (own) => ({ ...own, files: own.files!.slice(1) })],
+  ['with its files in another order', OUTPUTS, (own) => ({ ...own, files: own.files!.toReversed() })],
+  ['with a file of another name', OUTPUTS, (own) => ({ ...own, files: own.files!.map((file, index) => (index === 0 ? { ...file, path: 'other.txt' } : file)) })],
+  ['without files', OUTPUTS, ({ files: _, ...own }) => own],
+  ['with files at a step that names none', '', (own) => ({ ...own, files: [{ path: 'route.txt', bytes: 0, sha256: createHash('sha256').digest('hex') }] })],
+  ['with an error after exit code 0 at a step that names none', '', (own) => ({ ...own, error: 'It did not write route.txt.' })],
+] as Array<[string, string, (own: OwnResultDetails) => object]>) {
+  readers(`a saved result ${name} is no result: nothing follows it and the command waits for a person`, [], {
+    cut: 'saved',
+    steps: [command('route', files === '' ? COUNTED : `${COUNTED}; ${WRITE_OUTPUTS}`, files), command('read', 'true')],
+    edge: failEdge('recover', 'route', 'read'),
+  }, async (run) => {
+    await run.cut();
+    await run.kill();
+    const [saved] = await savedEnds(run);
+    const original = parseResult(saved?.result)?.own;
+    assert.ok(original);
+    const own = spoil(original) as { error: string | null };
+    await writeFile(saved!.path, JSON.stringify({ ...saved!.result, status: own.error === null ? 'pass' : 'fail', own }));
+    await run.pickUp();
+    await heldCommand(run, /The step route has no result\./);
+    assert.deepEqual([await saidOf(run), await runsOf(run)], [[], 1]);
+  });
+}
+
+readers('a runner killed after keeping the files leaves them unreachable without a result', [], {
+  cut: 'filesKept', steps: [command('route', `${COUNTED}; ${WRITE_OUTPUTS}`, OUTPUTS), command('read', COUNTED)],
+}, async (run) => {
+  await run.cut();
+  const kept = await keptFiles(run);
+  assert.equal(await readFile(join(kept, 'route.txt'), 'utf8'), 'moon');
+  assert.deepEqual(await savedEnds(run), []);
+  await run.kill();
+  await run.pickUp();
+  await heldCommand(run, /The step route has no result\./);
+  assert.deepEqual([await saidOf(run), await runsOf(run)], [[], 1]);
+});
+
+for (const [what, fails, folders] of [['whose files cannot be kept', 'filesKept', 0], ['whose result cannot be written beside its kept files', 'writing', 1]] as const) {
+  readers(`a command ${what} has no result: no edge is followed, nothing runs it again by itself, and a person can answer`, [], {
+    fails, steps: [command('launch', `${COUNTED}; ${WRITE_OUTPUTS}`, OUTPUTS), command('read', `test ! -e "$SF_FILES/launch" && ${LEFT}`)], edge: failEdge('recover', 'launch', 'read'),
+  }, async (run) => {
+    const held = async (): Promise<void> => {
+      await heldCommand(run, /^The step launch has no result\. Its result could not be saved\. What its command did is not known\./);
+      assert.deepEqual([await runsOf(run), await savedEnds(run), (await keptFolders(run)).length], [1, [], folders]);
+    };
+    await held();
+    await run.pickUp();
+    await held();
+    await answered(run, 'yes', 'I saw them.');
+    await completed(run, ['launch', 'read']);
+    assert.deepEqual([await leftOf(run, 'read'), await runsOf(run)], [[[{ step: 'launch', status: 'pass', answer: 'yes', summary: 'I saw them.', comments: [] }]], 1]);
+  });
+}
+
+// The step read has not started: its mark is gone, and nobody can answer for it.
+async function heldUnstarted(run: World, why: string): Promise<void> {
+  await heldCommand(run, /^The step read did not start\. /);
+  assert.equal((await run.stop()).message, `The step read did not start. ${why} Run sf retry to look again, or sf restart to begin with the first step.`);
+  assert.deepEqual([await markOf(run), await runsOf(run)], [undefined, 0]);
+  await assert.rejects(answered(run, 'yes'), { code: 'invalid_state' });
+}
+const fileFault = (path: string, step: string): string => `The file ${path} that the step ${step} left is missing or was changed.`;
+const resultFault = (step: string): string => `The result of the step ${step}, which lists its files, is missing or was changed.`;
+
+// What spoils the files between the two commands: an edit of the same size, a deletion, a link to a file
+// with the same bytes, or the loss of the result that lists them.
+for (const spoiled of ['edited', 'deleted', 'linked', 'unlisted'] as const) {
+  readers(`a command does not start while a file for it is ${spoiled}: nobody can answer for it, and Retry starts it once the file is back`, [], {
+    steps: [command('route', WRITE_OUTPUTS, OUTPUTS), ask('go'), command('read', `${COUNTED}; cat "$SF_FILES/route/route.txt"`)],
+  }, async (run) => {
+    await heldQuestion(run);
+    const { resultRef } = Object.values((await run.checkpoint()).attempts)[0]!;
+    const path = spoiled === 'unlisted' ? join(run.dir, resultRef!.path) : join(await keptFiles(run), 'route.txt');
+    const bytes = await readFile(path);
+    if (spoiled === 'linked') {
+      await writeFile(join(run.dir, 'same'), bytes);
+      await unlink(path);
+      await symlink(join(run.dir, 'same'), path);
+    } else {
+      await (spoiled === 'deleted' ? unlink(path) : writeFile(path, spoiled === 'edited' ? 'mars' : '{}'));
+    }
+    await answered(run, 'yes');
+    const why = spoiled === 'unlisted' ? resultFault('route') : fileFault('route.txt', 'route');
+    await heldUnstarted(run, why);
+    await run.retry();
+    await heldUnstarted(run, why);
+    assert.deepEqual((await run.events('own_step')).map(({ step }) => step), ['route', 'go']);
+    await rm(path, { force: true });
+    await writeFile(path, bytes);
+    await run.retry();
+    await completed(run, ['route', 'go', 'read']);
+    assert.deepEqual([(await run.events('own_step')).at(-1)?.summary, await runsOf(run)], ['moon', 1]);
+  });
+}
+
+readers('of several faults the first is told: a lost result before the files, and the files in the order of their step', [], {
+  steps: [command('route', WRITE_OUTPUTS, OUTPUTS), command('chart', 'printf sea > "$SF_OUT/chart.txt"', ', files: [chart.txt]'), ask('go'), command('read', COUNTED)],
+}, async (run) => {
+  await heldQuestion(run);
+  const [route, chart] = Object.values((await run.checkpoint()).attempts);
+  const files = join(run.dir, 'iterations', '000', `own-files-${route!.adapterAttempt}`);
+  const paths = [join(run.dir, chart!.resultRef!.path), join(files, 'route.txt'), join(files, 'art', 'cover.png')];
+  const kept = await Promise.all(paths.map((path) => readFile(path)));
+  for (const path of paths) await unlink(path);
+  await answered(run, 'yes');
+  for (const [index, why] of [resultFault('chart'), fileFault('route.txt', 'route'), fileFault('art/cover.png', 'route')].entries()) {
+    await heldUnstarted(run, why);
+    await writeFile(paths[index]!, kept[index]!);
+    await run.retry();
+  }
+  await completed(run, ['route', 'chart', 'go', 'read']);
+  assert.equal(await runsOf(run), 1);
+});
+
+// No folder can have the ID of the first step as its name.
+const LONG_ID = `route-${'x'.repeat(250)}`;
+readers('files that cannot be prepared for a command refuse its launch: nobody can answer for it, and Retry stops the same way', [], {
+  steps: [command(LONG_ID, WRITE_OUTPUTS, OUTPUTS), command('read', COUNTED)],
+}, async (run) => {
+  const held = async (): Promise<void> => {
+    assert.deepEqual(await run.stop(), { code: 'sandbox_unavailable', message: sandboxStopMessage('scratch_unsafe') });
+    assert.deepEqual([await markOf(run), await runsOf(run), await run.events('own_step').then((events) => events.length)], [undefined, 0, 1]);
+    await assert.rejects(answered(run, 'yes'), { code: 'invalid_state' });
+  };
+  await held();
+  await run.retry();
+  await held();
 });
 
 // Written as such a template has it.

@@ -7,12 +7,13 @@ import { join } from 'node:path';
 import { Document, isMap, isScalar } from 'yaml';
 import type { z } from 'zod';
 import { FactoryError } from './errors.js';
+import { ONLY_RUN_FILES, OWN_FILE_PATH, OWN_FILES_LIST } from './own-files.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblems, skillProblems } from './workflow-graph.js';
 import { expandOwn, ownFlowProblems, ownInputProblems, ownRouteProblems } from './workflow-own.js';
-import { type Container, insertPlace, isContainer, type Json, messageProblems, OTHER_PLAN_FIELD, ownWorded, planStepProblems, sharedInsertProblems, valueAt } from './workflow-places.js';
+import { type Container, insertPlace, isContainer, type Json, messageFieldProblem, messageProblems, OTHER_PLAN_FIELD, ownWorded, planStepProblems, sharedInsertProblems, valueAt } from './workflow-places.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, ownWorkflowSchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
@@ -90,6 +91,10 @@ function issueProblems(issues: readonly Issue[], root: unknown, prefix: Path): P
   const problems: Problem[] = [];
   for (const issue of issues) {
     const path: Path = [...prefix, ...(issue.path as (string | number)[])];
+    if (issue.message === OWN_FILES_LIST || issue.message === OWN_FILE_PATH) {
+      problems.push({ path, message: issue.message });
+      continue;
+    }
     switch (issue.code) {
       case 'unrecognized_keys':
         problems.push(...issue.keys.map((key) => ({ path: [...path, key], message: 'Unknown field.' })));
@@ -362,6 +367,12 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       const message = steps.has(insert.after) ? 'Inserts go after a step of a sequential group.' : groups.has(insert.after) ? 'Inserts go after a step, not a group.' : 'Unknown step.';
       const refused = typeof place === 'object' ? place : { path: ['after'], message };
       problems.push(diagnostic({ source: overlay, path: ['insert_after', index, ...refused.path] }, refused.message));
+      return;
+    }
+    if (place !== 'job' && insert.step.files !== undefined) {
+      const path: Path = ['insert_after', index, 'step', 'files'];
+      const message = place === 'planning' ? OTHER_PLAN_FIELD : messageFieldProblem({ path, message: ONLY_RUN_FILES }, path).message;
+      problems.push(diagnostic({ source: overlay, path }, message));
       return;
     }
     const step = adopt(insert.step, { source: overlay, path: ['insert_after', index, 'step'] }, provenance) as unknown as Step;

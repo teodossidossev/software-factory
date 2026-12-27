@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { FactoryError } from './errors.js';
 import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import { localTime } from './local-time.js';
+import { ownFilesLine, readOwnFileNames } from './own-files.js';
 import { sandboxRestartLine } from './sandbox-restart.js';
 import { durationText, failureText } from './test-command.js';
 import { TEST_LANE_NAMES } from './test-lane.js';
@@ -341,7 +342,8 @@ function recordLines(record: Record<string, unknown>): string[] {
     if (typeof record.error === 'string') {
       return [`${step} failed: ${oneLine(record.error)}${ignored}`];
     }
-    return [`${step}: ${typeof record.exit_code === 'number' ? `exit code ${record.exit_code}` : ownStepCounts(record)}${ignored}`];
+    const files = typeof record.attempt === 'string' && record.exit_code === 0 ? readOwnFileNames(record.files) : [];
+    return [`${step}: ${typeof record.exit_code === 'number' ? `exit code ${record.exit_code}` : ownStepCounts(record)}${ignored}`, ...(files.length === 0 ? [] : [`  ${ownFilesLine(files)}`])];
   }
   if (record.type === 'visual_capture') {
     const cases = typeof record.cases === 'number' ? record.cases : 0;

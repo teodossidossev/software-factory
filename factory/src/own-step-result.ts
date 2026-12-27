@@ -1,6 +1,7 @@
 // An own step uses the last review's answer format for its result and Stream event.
 import type { EventRecord } from './job-events.js';
 import { type LastReviewOutput, lastReviewComments } from './last-review.js';
+import { type OwnFileName, readOwnFileNames } from './own-files.js';
 import type { StructuredOutcome } from './review.js';
 import type { ResultAttemptRef } from './review-result-store.js';
 import { commentFindings, type ResultFinding, type ResultMetrics, type ReviewFailureReason, type ReviewResult, safeText, type Scrub, skillResult } from './review-results.js';
@@ -50,6 +51,8 @@ export interface OwnStepShown {
   to_fix: number;
   // Only on a command. Null when it ended without an exit code.
   exit_code?: number | null;
+  // Only on a command that left files, in the order in which its step names them.
+  files?: OwnFileName[];
   // Only where a person answered.
   answer?: 'yes' | 'no';
   error: string | null;
@@ -63,8 +66,9 @@ export async function ownStepShown(record: Record<string, unknown>, iteration: n
   const error = typeof record.error === 'string' ? record.error : null;
   const named = typeof record.attempt === 'string' && error === null
     ? (await results()).find((result) => result.step === 'skill' && result.step_id === record.step && result.iteration === iteration && result.attempt === record.attempt) : undefined;
+  const files = typeof record.attempt === 'string' && error === null && record.exit_code === 0 ? readOwnFileNames(record.files) : [];
   return {
-    step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix),
+    step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files }),
     ...(record.exit_code === undefined ? {} : { exit_code: typeof record.exit_code === 'number' ? record.exit_code : null }),
     ...(record.answer === 'yes' || record.answer === 'no' ? { answer: record.answer } : {}), error, findings: named?.findings ?? [],
   };

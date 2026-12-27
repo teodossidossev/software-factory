@@ -1,6 +1,7 @@
 // Check workflow bindings and graph constraints after schema validation.
 // Every cycle needs a capped edge or a user's command. Only command edges may say cap: null.
 import { mrFormProblems } from './mr-form.js';
+import { ONLY_RUN_FILES } from './own-files.js';
 import { type ExecutorBinding, planningExecutor, takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
@@ -606,6 +607,9 @@ export function ownStepProblems(workflow: Template): Problem[] {
     const byAction: Path[] = [at('action'), ['bindings', 'actions', step.action, 'handler']];
     const handler = handlerOf(workflow, step);
     const problems: Problem[] = mrFormProblems(step, handler === 'mr_text').map(({ field, message }) => ({ path: at(field), message, alternatives: byAction }));
+    if (step.files !== undefined && handler !== OWN_COMMAND_HANDLER) {
+      problems.push({ path: at('files'), message: ONLY_RUN_FILES, alternatives: byAction });
+    }
     if (sequence && AGENT_STEPS.has(step.id)) {
       problems.push({ path: at('id'), message: `The factory has a step of its own with the ID ${step.id}. Give this step another ID.` });
     }
@@ -617,7 +621,8 @@ export function ownStepProblems(workflow: Template): Problem[] {
     if (handler === OWN_QUESTION_HANDLER) {
       problems.push(...(sequence ? [] : [{ path: at('action'), message: 'A step with the action ask stands only in a workflow that has the workspace\'s own steps alone (workflows/<workspace>/<id>.yaml).' }]),
         ...questionProblems(workflow.bindings, step, placed.path),
-        ...Object.keys(step).filter((field) => !QUESTION_FIELDS.has(field)).map((field) => ({ path: at(field), message: `A step with the action ask takes no ${field}.`, alternatives: byAction })));
+        // files has its own sentence above.
+        ...Object.keys(step).filter((field) => field !== 'files' && !QUESTION_FIELDS.has(field)).map((field) => ({ path: at(field), message: `A step with the action ask takes no ${field}.`, alternatives: byAction })));
     }
     if (handler !== OWN_STEP_HANDLER) {
       const resumes = standing !== undefined && typeof step.session === 'object' && step.session.resume === standing.id;

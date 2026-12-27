@@ -7,11 +7,13 @@
 // a publication that fails taking its folder back.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, link, mkdir, mkdtemp, open, readdir, readFile, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
+import { collectOwnFiles, MAX_OWN_FILE_BYTES, ownFilesLine, publishOwnFiles, reopenFolders, stageOwnFiles } from '../src/own-files.js';
 import { Redactor } from '../src/redact.js';
 import { recordVisualResult } from '../src/result-evidence.js';
 import { commandClassic, resultPath } from '../src/review-result-store.js';
@@ -258,7 +260,7 @@ test('a capture is published under its attempt and reads back as a visual result
     [['base-1.png', 'base', 'visual'], ['change-1.png', 'change', 'visual'], ['base-2.png', 'base', 'visual'], ['change-2.png', 'change', 'visual'], ['diff-2.png', 'diff', 'visual'], ['failure-3.png', 'failure', 'visual']]);
   const file = resultPath(commandClassic(jobs.dir('ws', 'T-1'), 'visual', 1), ATTEMPT);
   const bytes = await readFile(file);
-  assert.equal(sha256, (await import('node:crypto')).createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(sha256, createHash('sha256').update(bytes).digest('hex'));
   assert.deepEqual(parseResult(JSON.parse(bytes.toString('utf8'))), result);
   assert.deepEqual((await readdir(join(jobs.dir('ws', 'T-1'), 'evidence', 'visual', ATTEMPT))).sort(), ['base-1.png', 'base-2.png', 'change-1.png', 'change-2.png', 'diff-2.png', 'failure-3.png']);
   const complete = await folder();
@@ -333,4 +335,178 @@ test('a publication that fails takes back what it wrote, never what it does not 
   await symlink(join(root, 'elsewhere'), join(linked.jobs.dir('ws', 'T-1'), 'evidence'));
   await assert.rejects(recordVisualResult(linked.jobs, linked.job, ATTEMPT, STARTED, COMPARED, collection));
   assert.deepEqual(await readdir(join(root, 'elsewhere')), []);
+});
+
+// ---------- The files that a workflow's command leaves (src/own-files.ts) ----------
+
+test('declared files reject missing paths, links, directories and sizes over either limit', async () => {
+  const dir = await folder();
+  const out = join(dir, 'out');
+  await mkdir(join(out, 'art'), { recursive: true });
+  const collectOne = (path: string) => collectOwnFiles(dir, [path]);
+  assert.deepEqual(await collectOne('art/missing'), { error: 'It did not write art/missing.' });
+  assert.deepEqual(await collectOne('lost/missing'), { error: 'It did not write lost/missing.' });
+
+  await writeFile(join(out, 'art', 'one'), 'a');
+  await writeFile(join(out, 'blocked'), 'a');
+  await symlink('art', join(out, 'alias'));
+  await symlink('art/one', join(out, 'sym'));
+  await link(join(out, 'art', 'one'), join(out, 'hard'));
+  for (const path of ['art', 'alias/one', 'blocked/one', 'sym', 'hard', 'art/one']) {
+    assert.deepEqual(await collectOne(path), { error: `${path} is no plain file.` });
+  }
+  await writeFile(join(out, 'closed'), 'a', { mode: 0o000 });
+  assert.deepEqual(await collectOne('closed'), { error: 'closed is no plain file.' });
+
+  const paths = Array.from({ length: 6 }, (_, index) => String(index));
+  for (const path of paths) {
+    await writeFile(join(out, path), '');
+    await truncate(join(out, path), MAX_OWN_FILE_BYTES);
+  }
+  const exactly = await collectOwnFiles(dir, paths.slice(0, 5));
+  assert.ok('files' in exactly && exactly.files.every(({ bytes }) => bytes === MAX_OWN_FILE_BYTES));
+  assert.deepEqual(await collectOwnFiles(dir, paths), { error: 'Its files are larger than 50 MB together.' });
+  // The limit of one file comes before the limit of all, and the first file with a fault is told.
+  await truncate(join(out, '5'), MAX_OWN_FILE_BYTES + 1);
+  assert.deepEqual(await collectOwnFiles(dir, paths), { error: '5 is larger than 10 MB.' });
+  assert.deepEqual(await collectOwnFiles(dir, ['lost', '5', 'sym']), { error: 'It did not write lost.' });
+  assert.deepEqual(await collectOwnFiles(dir, ['sym', '5', 'lost']), { error: 'sym is no plain file.' });
+});
+
+test('a declared pipe is refused without opening it', async (t) => {
+  const dir = await folder();
+  const out = join(dir, 'out');
+  await mkdir(out);
+  try {
+    execFileSync('mkfifo', [join(out, 'pipe')]);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    t.skip('The sandbox forbids mkfifo.');
+    return;
+  }
+  assert.deepEqual(await collectOwnFiles(dir, ['pipe']), { error: 'pipe is no plain file.' });
+});
+
+test('a declared file that changes during its read is no plain file, and one that grows past the limit is too large', async () => {
+  const dir = await folder();
+  await mkdir(join(dir, 'out'));
+  const path = join(dir, 'out', 'growing');
+  await writeFile(path, 'x');
+  const handle = await open(path);
+  const prototype = Object.getPrototypeOf(handle) as { read: typeof handle.read; stat: (...args: unknown[]) => Promise<object> };
+  const read = prototype.read;
+  await handle.close();
+  const during = async (size: number) => {
+    let changed = false;
+    prototype.read = async function (this: typeof handle, ...args: Parameters<typeof read>) {
+      if (!changed) {
+        changed = true;
+        await truncate(path, size);
+      }
+      return Reflect.apply(read, this, args);
+    } as typeof read;
+    try {
+      const got = await collectOwnFiles(dir, ['growing']);
+      assert.equal(changed, true);
+      return got;
+    } finally {
+      prototype.read = read;
+    }
+  };
+  assert.deepEqual(await during(2), { error: 'growing is no plain file.' });
+  assert.deepEqual(await during(MAX_OWN_FILE_BYTES + 1), { error: 'growing is larger than 10 MB.' });
+
+  // A file system with coarse times reports the same ones before and after: the sizes still differ.
+  const stat = prototype.stat;
+  const times = ['mtimeMs', 'ctimeMs', 'mtimeNs', 'ctimeNs'] as const;
+  const sameTimes = async (before: number, after: number) => {
+    await truncate(path, before);
+    let first: object | undefined;
+    prototype.stat = async function (this: typeof handle, ...args: unknown[]) {
+      const found = await Reflect.apply(stat, this, args);
+      const told = first ??= found;
+      return Object.assign(found, Object.fromEntries(times.map((name) => [name, Reflect.get(told, name) as unknown])));
+    };
+    try {
+      return await during(after);
+    } finally {
+      prototype.stat = stat;
+    }
+  };
+  assert.deepEqual(await sameTimes(1, 2), { error: 'growing is no plain file.' });
+  assert.deepEqual(await sameTimes(2, 1), { error: 'growing is no plain file.' });
+  assert.deepEqual(await sameTimes(1, MAX_OWN_FILE_BYTES + 1), { error: 'growing is larger than 10 MB.' });
+  const unchanged = await sameTimes(3, 3);
+  assert.ok('files' in unchanged && unchanged.files[0]!.bytes === 3);
+});
+
+test('a file in a folder that can be entered but not listed is read, when it is collected and when it is handed on', async () => {
+  const [dir, job] = [await folder(), await folder()];
+  const art = join(dir, 'out', 'art');
+  await mkdir(art, { recursive: true });
+  await writeFile(join(art, 'cover.png'), 'sky');
+  await chmod(art, 0o100);
+  const got = await collectOwnFiles(dir, ['art/cover.png']);
+  assert.ok('files' in got, JSON.stringify(got));
+  assert.equal(got.files[0]!.data.toString('utf8'), 'sky');
+  assert.deepEqual(await collectOwnFiles(dir, ['art/lost.png']), { error: 'It did not write art/lost.png.' });
+
+  const [saved] = await publishOwnFiles(job, 'one', got.files);
+  await chmod(join(job, 'own-files-one', 'art'), 0o100);
+  const { extraEnv } = await stageOwnFiles(await folder(), job, [{ step: 'route', folder: '.', session: 'one', files: [saved!] }], []);
+  assert.equal(await readFile(join(extraEnv.SF_FILES!, 'route', 'art', 'cover.png'), 'utf8'), 'sky');
+  // The folders of the tests are removed at the end, which needs their listing.
+  await chmod(art, 0o700);
+  await chmod(join(job, 'own-files-one', 'art'), 0o700);
+});
+
+test('a later command reads a copy of its own, which no change of the saved file reaches; the line of the files gives their sizes in B, KB and MB', async () => {
+  const job = await folder();
+  const kept = join(job, 'iterations', '000', 'own-files-one', 'art');
+  await mkdir(kept, { recursive: true });
+  await writeFile(join(kept, 'cover.png'), 'sky');
+  const source = { step: 'route', folder: 'iterations/000', session: 'one', files: [{ path: 'art/cover.png', bytes: 3, sha256: createHash('sha256').update('sky').digest('hex') }] };
+  const { extraEnv } = await stageOwnFiles(await folder(), job, [source], ['new/route.txt']);
+  await writeFile(join(kept, 'cover.png'), 'sea');
+  assert.equal(await readFile(join(extraEnv.SF_FILES!, 'route', 'art', 'cover.png'), 'utf8'), 'sky');
+  assert.deepEqual(await readdir(extraEnv.SF_OUT!), ['new']);
+  await assert.rejects(stageOwnFiles(await folder(), job, [source], []), { message: 'The file art/cover.png that the step route left is missing or was changed.' });
+
+  const sizes = [0, 1023, 1024, 1536, 1024 * 1024, 1_468_006];
+  assert.equal(ownFilesLine(sizes.map((bytes, index) => ({ path: `${index}`, bytes }))), 'Files: 0 (0 B), 1 (1023 B), 2 (1 KB), 3 (2 KB), 4 (1.0 MB), 5 (1.4 MB)');
+});
+
+test('closed folders are given back to their owner, and a link among them is neither followed nor changed', async () => {
+  const [dir, outside] = [await folder(), await folder()];
+  await mkdir(join(dir, 'a', 'b'), { recursive: true });
+  await writeFile(join(dir, 'a', 'b', 'file'), 'x', { mode: 0o400 });
+  await symlink(outside, join(dir, 'a', 'link'));
+  await chmod(outside, 0o500);
+  await chmod(join(dir, 'a', 'b'), 0o000);
+  await chmod(join(dir, 'a'), 0o000);
+  await assert.rejects(rm(dir, { recursive: true, force: true }), { code: 'EACCES' });
+  await reopenFolders(dir);
+  const mode = async (path: string): Promise<number> => (await stat(path)).mode & 0o777;
+  assert.deepEqual([await mode(join(dir, 'a', 'b')), await mode(join(dir, 'a', 'b', 'file')), await mode(outside)], [0o700, 0o400, 0o500]);
+  await rm(dir, { recursive: true, force: true });
+  await assert.rejects(reopenFolders(join(dir, 'gone')), { code: 'ENOENT' });
+});
+
+test('a closed folder whose name is no UTF-8 is given back too, and so are the closed folders beside it', async () => {
+  const dir = await folder();
+  const inside = (...bytes: number[]): Buffer => Buffer.concat([Buffer.from(`${dir}/`), Buffer.from(bytes)]);
+  // The two names that are no UTF-8 decode to the same text.
+  const closed = [inside(0x61), inside(0x66, 0xff), inside(0x66, 0xfe), inside(0x7a)];
+  for (const path of closed) {
+    await mkdir(path);
+    await writeFile(Buffer.concat([path, Buffer.from('/file')]), 'x');
+    await chmod(path, 0o000);
+  }
+  await assert.rejects(rm(dir, { recursive: true, force: true }), { code: 'EACCES' });
+  await reopenFolders(dir);
+  for (const path of closed) {
+    assert.equal((await stat(path)).mode & 0o777, 0o700, path.toString('latin1'));
+  }
+  await rm(dir, { recursive: true, force: true });
+  await assert.rejects(stat(dir), { code: 'ENOENT' });
 });

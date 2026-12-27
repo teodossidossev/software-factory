@@ -33,7 +33,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 38);
+    assert.equal(STATE_VERSION, 39);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -982,9 +982,25 @@ test('the migration 37 → 38 changes only the version, and a runner that cannot
   try {
     const path = join(dir, STATE_VERSION_FILE);
     await writeFile(path, '37\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 37, version: 38, migrated: [37] });
+    assert.deepEqual(await checkStateVersion(dir, { current: 38 }), { found: 37, version: 38, migrated: [37] });
     await assert.rejects(checkStateVersion(dir, { current: 37 }), { code: 'state_too_new' });
     assert.equal(await versionIn(dir), '38');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 38 → 39 changes only the version, and a runner that cannot hand off command files refuses the new state', async () => {
+  const dir = await stateDir();
+  try {
+    const snapshot = join(dir, 'workflow.snapshot.json');
+    const old = '{"files":["route.txt"]}\n';
+    await writeFile(snapshot, old);
+    await writeFile(join(dir, STATE_VERSION_FILE), '38\n');
+    assert.deepEqual(await checkStateVersion(dir), { found: 38, version: 39, migrated: [38] });
+    assert.equal(await readFile(snapshot, 'utf8'), old);
+    await assert.rejects(checkStateVersion(dir, { current: 38 }), { code: 'state_too_new' });
+    assert.equal(await versionIn(dir), '39');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

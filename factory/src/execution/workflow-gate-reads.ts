@@ -4,13 +4,14 @@ import { join } from 'node:path';
 import { dashboardEligiblePaths } from '../dashboard-screenshots.js';
 import { readResultBytes } from '../decision-settings.js';
 import { claudeReviews, type Job } from '../jobs.js';
+import { matchesOwnFiles } from '../own-files.js';
 import type { Workspace } from '../registry.js';
 import { canonicalResultPath, readBoundResult } from '../review-result-store.js';
-import type { OwnResultDetails, ReviewResult } from '../review-results.js';
+import { bySignal, type OwnResultDetails, type ReviewResult } from '../review-results.js';
 import { lastReviewSkills } from '../skills.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { AttemptRecord, BoundResultRef, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import { isOwnHandler } from '../workflow-schema.js';
+import { isOwnHandler, OWN_COMMAND_HANDLER } from '../workflow-schema.js';
 import { discoverResult } from './workflow-dispatch-hooks.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { ClassicPair, ClassicStop } from './workflow-dispatch.js';
@@ -19,6 +20,7 @@ import { FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks } from './work
 import { guardedEvidence } from './workflow-builtin-guards.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { designFacts, reviewAtCursor } from './workflow-design-proof.js';
+import { stepOf } from './workflow-hooks.js';
 import { lastReviewTriageDue, triageStep, type VerifiedReview } from './workflow-last-review-triage.js';
 import type { StepOutcome, Boundary } from './workflow-dispatch-steps.js';
 
@@ -47,7 +49,8 @@ export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOut
 // False means the expected result could not be verified and routing must stop.
 export async function bindStep(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string): Promise<boolean> {
   const workflow = (await store.snapshot())!.payload.workflow;
-  const found = isOwnHandler(stepHandler(workflow, stepId)) ? await sessionResult(job, store.jobDir, checkpoint.attempts[attempt], attempt, stepId, published)
+  const handler = stepHandler(workflow, stepId);
+  const found = isOwnHandler(handler) ? await sessionResult(job, store.jobDir, checkpoint.attempts[attempt], attempt, stepId, published, handler === OWN_COMMAND_HANDLER, stepOf(workflow, stepId)?.files)
     : await discoverResult(ports.store.jobs, job, store.jobDir, workflow, checkpoint, attempt, stepId, published);
   if (found === null) return true;
   if (found === undefined) {
@@ -59,6 +62,15 @@ export async function bindStep(ports: WorkflowPorts, job: Job, store: WorkflowCh
 }
 
 export interface MarkedAnswer { resultRef: BoundResultRef; result: ReviewResult; own: OwnResultDetails }
+
+// Only an ordinary exit code or a person's answer can tell the workflow what to do next.
+// The files must also agree with what the step declared.
+export function commandEndFits(declared: readonly string[] | undefined, { exit_code: code, answer, error, files }: OwnResultDetails): boolean {
+  if (answer !== undefined) return files === undefined;
+  if (typeof code !== 'number' || bySignal(code)) return false;
+  if (code === 0 && error === null) return matchesOwnFiles(declared ?? [], files);
+  return files === undefined && (code !== 0 || declared !== undefined);
+}
 
 async function skillResultAt(jobDir: string, iteration: number, session: string, stepId: string): Promise<{ resultRef: BoundResultRef; result: ReviewResult } | undefined> {
   const path = canonicalResultPath('skill', iteration, session)!;
@@ -109,11 +121,13 @@ export async function markedAnswer(jobDir: string, record: Pick<AttemptRecord, '
 
 // An own step can have several sessions. Bind the exact publication being routed.
 // Null means that result is bound already. Undefined means the binding cannot be verified.
-async function sessionResult(job: Job, jobDir: string, record: AttemptRecord | undefined, visit: string, stepId: string, published: string | undefined): Promise<{ adapterAttempt: string; resultRef: BoundResultRef } | null | undefined> {
+async function sessionResult(job: Job, jobDir: string, record: AttemptRecord | undefined, visit: string, stepId: string, published: string | undefined, command: boolean, declared: readonly string[] | undefined): Promise<{ adapterAttempt: string; resultRef: BoundResultRef } | null | undefined> {
   if (published === undefined || record === undefined) return undefined;
   if (record.adapterAttempt !== undefined) return record.adapterAttempt === published ? null : undefined;
   const found = await skillResultAt(jobDir, record.own_launch?.iteration ?? job.iteration, published, stepId);
-  return found !== undefined && answersVisit(found.result, record, visit) ? { adapterAttempt: published, resultRef: found.resultRef } : undefined;
+  const own = found?.result.own;
+  const fits = command ? own !== undefined && commandEndFits(declared, own) : own?.files === undefined;
+  return found !== undefined && answersVisit(found.result, record, visit) && fits ? { adapterAttempt: published, resultRef: found.resultRef } : undefined;
 }
 
 // Undefined leaves the step for ordinary dispatch. A wait outcome lets the boundary launch it.

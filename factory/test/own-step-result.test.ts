@@ -11,7 +11,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } fro
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { MAX_STEP_RESULTS_BYTES, type StepLeft, stepResultsText } from '../src/execution/earlier-results.js';
+import { earlierFileSources, MAX_STEP_RESULTS_BYTES, type StepLeft, stepResultsText } from '../src/execution/earlier-results.js';
+import { cutOff } from '../src/execution/own-command.js';
 import { type ClaudeSettings, type OwnStepLaunch, recordOwnStep } from '../src/execution/review-result-hooks.js';
 import { markedAnswer } from '../src/execution/workflow-gate-reads.js';
 import { attemptSessions, unsettled } from '../src/execution/workflow-sessions.js';
@@ -325,6 +326,38 @@ test('recordOwnStep: the end of a command or an answer that contradicts itself i
   }
 });
 
+test('a command\'s files: kept beside the result that names them; none after a cancelled launch or a result that nothing follows; a copy or a result that cannot be written is a gap', async (t) => {
+  const data = Buffer.from('north');
+  const kept = { path: 'art/route.txt', bytes: 5, sha256: createHash('sha256').update(data).digest('hex') };
+  const outcome: OwnStepOutcome = { ...ended, ok: true, output: { summary: 'Done.', comments: [] }, costUsd: 0, command: { exitCode: 0, lines: 'Done.' } };
+  const lines: unknown[] = [];
+  t.mock.method(console, 'error', (line: unknown) => lines.push(line));
+  const record = async (routable: boolean, cancelled: boolean, before?: (dir: string) => Promise<unknown>) => {
+    let seen: unknown[] = [];
+    await withJobs(async (jobs, saved) => {
+      const job = initial(saved);
+      const dir = jobs.iterationDir('app', 'T-1', 0);
+      await mkdir(dir, { recursive: true });
+      await before?.(dir);
+      const ref = await recordOwnStep(jobs, job, 0, 'plan', routable ? outcome : cutOff(outcome), false, SETTINGS, cancelled, {
+        ...LAUNCH, routable, declared: [kept.path], collected: [{ ...kept, data }],
+      });
+      const [result] = await jobReviewResults(jobs, job);
+      const text = await readFile(join(dir, `own-files-${ATTEMPT}`, kept.path), 'utf8').catch(() => undefined);
+      seen = [ref !== undefined, result?.own?.files, text, (await readdir(dir)).filter((name) => name.startsWith('.own-files-'))];
+    });
+    return seen;
+  };
+  assert.deepEqual(await record(true, false), [true, [kept], 'north', []]);
+  assert.deepEqual(await record(false, true), [true, undefined, undefined, []]);
+  assert.deepEqual(await record(false, false), [true, undefined, undefined, []]);
+  assert.deepEqual(lines, []);
+  assert.deepEqual(await record(true, false, (dir) => writeFile(join(dir, `own-files-${ATTEMPT}`), '')), [false, undefined, undefined, []]);
+  // The folder stays without a result that names it.
+  assert.deepEqual(await record(true, false, (dir) => mkdir(join(dir, `skill.result-${ATTEMPT}.json`))), [false, undefined, 'north', []]);
+  assert.equal(lines.length, 2);
+});
+
 test('a second write under a session\'s ID is a gap and leaves the first file as it was', async (t) => {
   await withJobs(async (jobs, saved) => {
     const job = initial(saved);
@@ -476,10 +509,11 @@ test('parseResult: own is whole or the file is no result, and only on a skill re
     assert.equal(read({ ...skill, own: { ...own, [key]: value } }), undefined, `${key}: ${JSON.stringify(value)}`);
   }
   // Only a command has an exit code, null when it ended without one. Only a person's answer has yes
-  // or no. Nothing has both, and each agrees with the error beside it.
+  // or no. Nothing has both, and each agrees with the error beside it, but a command can end with 0
+  // and leave its files out.
   const failed = { ...own, error: 'It failed.' };
   const unknown = { ...failed, exit_code: null, routable: false };
-  for (const end of [{ ...own, exit_code: 0 }, { ...failed, exit_code: 128 }, { ...failed, exit_code: 193 }, unknown, { ...own, answer: 'yes' }, { ...failed, answer: 'no' }]) {
+  for (const end of [{ ...own, exit_code: 0 }, { ...failed, exit_code: 0 }, { ...failed, exit_code: 128 }, { ...failed, exit_code: 193 }, unknown, { ...own, answer: 'yes' }, { ...failed, answer: 'no' }]) {
     const ending = { ...skill, status: end.error === null ? 'pass' : 'fail', own: end };
     assert.deepEqual(read(ending)?.own, end);
     // The status says the same. Only a command without a code can have been cut off.
@@ -490,7 +524,7 @@ test('parseResult: own is whole or the file is no result, and only on a skill re
     assert.equal(read({ ...ending, status: 'fail', reason: 'commit failed' }), undefined);
   }
   for (const end of [
-    { ...failed, exit_code: 0 }, { ...own, exit_code: 3 }, { ...unknown, error: null }, { ...unknown, routable: true },
+    { ...own, exit_code: 3 }, { ...unknown, error: null }, { ...unknown, routable: true },
     // A signal is no exit code, and a code always leads on.
     { ...failed, exit_code: 129 }, { ...failed, exit_code: 192 }, { ...failed, exit_code: 3, routable: false }, { ...own, exit_code: 0, routable: false },
     { ...failed, answer: 'yes' }, { ...own, answer: 'no' }, { ...own, answer: 'yes', exit_code: 0 }, { ...failed, answer: 'no', exit_code: 3 },
@@ -584,6 +618,31 @@ test('stepResultsText: the latest result of each step, oldest first, with its ex
   // A result that an older factory saved has no summary of its own, and keeps its comments.
   const { own: _own, ...older } = route.saved!;
   assert.deepEqual(read([{ step: 'route', status: 'pass', saved: older }]), [{ step: 'route', status: 'pass', summary: null, comments: route.saved!.findings.map(({ path, line, text }) => ({ path, line, text })) }]);
+  const files = [{ path: 'art/cover.png', bytes: 42, sha256: 'a'.repeat(64) }];
+  const output = left('launch', 6, { exit_code: 0, files });
+  assert.deepEqual(read([output])[0]?.files, [{ path: 'art/cover.png', bytes: 42 }]);
+  assert.deepEqual(parseResult(output.saved)?.own?.files, files);
+  for (const bad of [[{ ...files[0], path: 'art/../cover.png' }], [{ ...files[0], sha256: 'wrong' }], [...files, ...files], []]) {
+    assert.equal(parseResult({ ...output.saved, own: { ...output.saved?.own, files: bad } }), undefined);
+  }
+  // Only a pass with an exit code has files.
+  for (const [status, end] of [['fail', { error: 'It did not write art/cover.png.' }], ['fail', { exit_code: 3, error: 'It ended with exit code 3.' }], ['pass', { exit_code: undefined, answer: 'yes' }]] as const) {
+    assert.equal(parseResult({ ...output.saved, status, own: { ...output.saved?.own, ...end } }), undefined, JSON.stringify(end));
+  }
+  const failed = left('launch', 7, { exit_code: 0, error: 'It did not write art/cover.png.' });
+  assert.equal(parseResult({ ...failed.saved, status: 'fail' })?.own?.exit_code, 0);
+  assert.equal(read([failed])[0]?.files, undefined);
+  // The list may leave a step out; a command still gets the files of every one. A pass that lost its
+  // result may have left files, a failure left none.
+  const named = Array.from({ length: 20 }, (_, index) => ({ path: String(index).padStart(200, 'a'), bytes: 1, sha256: 'a'.repeat(64) }));
+  const writers = Array.from({ length: 20 }, (_, index) => ({ ...left(`s${index}`, index, { exit_code: 0, files: named }), resultPath: 'iterations/000/result.json', writes: true }));
+  assert.ok(read(writers).length < 20);
+  assert.deepEqual(earlierFileSources(writers).map(({ step, folder }) => [step, folder]), writers.map(({ step }) => [step, 'iterations/000']));
+  const lost = (status: 'pass' | 'fail', writes: boolean): StepLeft => ({ step: 'route', status, saved: undefined, writes });
+  assert.throws(() => earlierFileSources([lost('pass', true)]), { message: 'The result of the step route, which lists its files, is missing or was changed.' });
+  assert.deepEqual(earlierFileSources([lost('fail', true), lost('pass', false)]), []);
+  // A person's answer brings no files, and the later commands start.
+  assert.deepEqual(earlierFileSources([{ ...left('launch', 8, { answer: 'yes' }), resultPath: 'iterations/000/result.json', writes: true }]), []);
   // Too much text: the newest keep theirs first, what is left out is counted, and each step stays named.
   const long: LastReviewOutput = { summary: 'я'.repeat(MAX_SUMMARY_CHARS), comments: Array.from({ length: MAX_COMMENTS }, (_, index) => ({ kind: 'question', path: 'a.ts', line: 1, text: index === MAX_COMMENTS - 1 ? 'Short.' : '€'.repeat(MAX_COMMENT_CHARS - 20) }) as const) };
   const text = stepResultsText(Array.from({ length: 30 }, (_, index) => left(`s${index}`, index, {}, long)));

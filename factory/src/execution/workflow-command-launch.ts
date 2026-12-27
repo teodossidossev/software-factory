@@ -12,6 +12,7 @@ import { spawnCommandSandbox } from '../command-sandbox.js';
 import { FactoryError } from '../errors.js';
 import { findBwrap } from '../gate.js';
 import type { Job } from '../jobs.js';
+import { OwnFileInputError, reopenFolders } from '../own-files.js';
 import { GuardRefusal, type ProtectedPathPolicy, protectedPaths } from '../protected-paths.js';
 import { configDir } from '../registry.js';
 import { hiding, mountPoint } from '../sandbox-denials.js';
@@ -172,12 +173,19 @@ export function commandRefusal(launch: WorkflowCommandLaunch, reason: CommandRef
   return { reason, launch_id: randomBytes(16).toString('hex'), refused_at: new Date().toISOString(), context: launch.context };
 }
 
+// What an own command finds in its scratch folder before the launch, and what is read there after exit
+// code 0, before the folder goes.
+interface GuardedScratch {
+  stage(folder: string): Promise<{ mounts: string[]; extraEnv: Record<string, string> }>;
+  succeeded(folder: string): Promise<void>;
+}
+
 export class GuardedCommand implements CommandGuard {
   refusal: CommandRefusal | undefined;
   constructor(readonly launch: WorkflowCommandLaunch) {}
 
-  run(run: TestRun, own = false): Promise<TestsResult> {
-    return runGuardedCommand(this.launch, run, (refusal) => (this.refusal = refusal), own, own);
+  run(run: TestRun, own = false, scratch?: GuardedScratch): Promise<TestsResult> {
+    return runGuardedCommand(this.launch, run, (refusal) => (this.refusal = refusal), own, own, scratch);
   }
 
   // Keep any launch refusal and omit preparation diagnostics from the record.
@@ -252,11 +260,12 @@ function exists(path: string): boolean {
 // bwrapArgs mounts private /tmp first so worktrees and e2e folders under it can be bound back.
 // Bind protected parents before children, then hide denied paths inside the worktree again.
 // A protected directory bind can otherwise expose a nested secret.
-// own leaves out the roots inside a folder that is hidden already: bwrap could not make their
-// mount points in it.
+// own makes the scratch folder read-only: the folder for the command's files is mounted into it
+// later. It also leaves out the roots inside a folder that is hidden already: bwrap could not make
+// their mount points in it.
 export function guardMounts(prepared: Pick<Prepared, 'cwd' | 'hidden' | 'policy' | 'scratch'>, writable: boolean, own = false): string[] {
   const { cwd, policy, scratch } = prepared;
-  const args = ['--bind', scratch, scratch];
+  const args = [own ? '--ro-bind' : '--bind', scratch, scratch];
   const keep = [cwd, scratch];
   const covered = (path: string): boolean => own && prepared.hidden.some((each) => each.directory && within(path, each.path));
   const roots = [...new Set(policy.hidden.map(mountPoint))].filter((path) => path !== '/' && exists(path) && !within(path, '/tmp') && !keep.some((each) => within(each, path)) && !covered(path));
@@ -300,9 +309,21 @@ const stopEnding = (stop: 'sandbox_unavailable' | 'sandbox_integrity_changed', e
 
 const HOOK_ENDING: Ending = { exit_code: null, timed_out: false, outcome: 'unavailable', reason: 'hook_failed', stop_code: 'hook_failed' };
 
-// Report a refusal before creating its record. Hook errors can propagate.
-// Only a workspace's own step with the handler run passes own. See prepare and guardMounts.
-export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: TestRun, onRefusal: (refusal: CommandRefusal) => void, readOnly = false, own = false): Promise<TestsResult> {
+// An own command can take the permissions of a folder that it made. Then the folders are given back to
+// their owner, and the removal is tried once more.
+async function removeOwnScratch(scratch: string): Promise<void> {
+  try {
+    await rm(scratch, { recursive: true, force: true });
+  } catch { // a folder in it is closed: open them all, and what stays closed fails the removal below
+    await reopenFolders(scratch).catch(() => undefined);
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+// Report a refusal before creating its record. Hook errors can propagate, and so does what the
+// scratch's stage says of an earlier step's files.
+// Only a workspace's own step with the handler run passes own and scratch. See prepare and guardMounts.
+export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: TestRun, onRefusal: (refusal: CommandRefusal) => void, readOnly = false, own = false, scratch?: GuardedScratch): Promise<TestsResult> {
   const clock = run.now ?? Date.now;
   const startedAt = new Date(run.since ?? clock());
   const deadline = startedAt.getTime() + run.timeoutMs;
@@ -361,6 +382,16 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
     return refuse(prepared);
   }
   try {
+    let staged;
+    try {
+      staged = await scratch?.stage(prepared.scratch);
+    } catch (error) {
+      if (error instanceof OwnFileInputError) {
+        throw error;
+      }
+      console.error(`A command's scratch folder could not be prepared (${(error as NodeJS.ErrnoException).code ?? 'error'}).`);
+      return refuse('scratch_unsafe');
+    }
     if (clock() >= deadline) {
       return refuse('deadline_before_start');
     }
@@ -370,8 +401,8 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
     const hooked = new AbortController();
     const unhook = hooks?.onCancel(() => hooked.abort());
     const end = await spawnCommandSandbox({
-      bwrap: launch.bwrapPath, args: bwrapArgs({ command: run.command, cwd: prepared.cwd, hidden: prepared.hidden, mounts: [...guardMounts(prepared, !readOnly, own), ...(run.mounts ?? [])], wrapper: run.wrapper, readOnly }),
-      cwd: prepared.cwd, env: runEnvironment(run, heapMb), deadline, clock, signal: AbortSignal.any([run.signal, hooked.signal]), onOutput: gate.reader,
+      bwrap: launch.bwrapPath, args: bwrapArgs({ command: run.command, cwd: prepared.cwd, hidden: prepared.hidden, mounts: [...guardMounts(prepared, !readOnly, own), ...(run.mounts ?? []), ...(staged?.mounts ?? [])], wrapper: run.wrapper, readOnly }),
+      cwd: prepared.cwd, env: runEnvironment({ ...run, extraEnv: { ...run.extraEnv, ...staged?.extraEnv } }, heapMb), deadline, clock, signal: AbortSignal.any([run.signal, hooked.signal]), onOutput: gate.reader,
       ...(run.onFd3 !== undefined ? { onFd3: run.onFd3 } : {}),
       onStarted: () => {
         gate.started();
@@ -400,10 +431,13 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
     if (end.timedOut) {
       return finish({ exit_code: null, timed_out: true, outcome: 'failed', ...output.tail() });
     }
+    if (end.code === 0 && !run.signal.aborted) {
+      await scratch?.succeeded(prepared.scratch);
+    }
     const ending = startedEnding(end.code, output.heapFailed());
     return finish({ ...ending, ...(ending.outcome === 'unavailable' ? { stop_code: 'command_unavailable' } : {}), ...output.tail() });
   } finally {
-    await rm(prepared.scratch, { recursive: true, force: true }).catch((error: unknown) => console.error(`A command's scratch folder could not be removed (${(error as NodeJS.ErrnoException).code ?? 'error'}).`));
+    await (own ? removeOwnScratch(prepared.scratch) : rm(prepared.scratch, { recursive: true, force: true })).catch((error: unknown) => console.error(`A command's scratch folder could not be removed (${(error as NodeJS.ErrnoException).code ?? 'error'}).`));
   }
 }
 

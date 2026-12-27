@@ -158,13 +158,14 @@ async function makeIterationDir(jobs: JobStore, job: Pick<Job, 'workspace' | 'ti
   return dir;
 }
 
-// Publish a skill session's result under the ID chosen before its launch. A file that already has
-// that ID stays, and the session has no result. Returns undefined on failure. The logger must not throw.
-export async function recordLaunchedResult(jobs: JobStore, job: Job, iteration: number, session: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
+// Publish a skill session's result under the ID chosen before its launch. make may first write beside
+// it, in the iteration's folder dir. A file that already has that ID stays, and the session has no
+// result. Returns undefined on failure. The logger must not throw.
+export async function recordLaunchedResult(jobs: JobStore, job: Job, iteration: number, session: string, make: (scrub: Scrub, attempt: string, dir: string) => ReviewResult | Promise<ReviewResult>, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
   try {
     const dir = await makeIterationDir(jobs, job, iteration);
     const redactor = new Redactor({ cwd: job.worktree ?? '', secrets: await factoryTokens({ stateDir: dirname(jobs.root) }) });
-    await writeResultAt(join(dir, 'skill.json'), make(redactor, session));
+    await writeResultAt(join(dir, 'skill.json'), await make(redactor, session, dir));
     return { id: session, path: canonicalResultPath('skill', iteration, session)! };
   } catch { // redaction or publication failed, so log a gap
     log(resultGapLine(job, 'skill'));

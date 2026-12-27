@@ -3,6 +3,7 @@
 // Keep raw output and prompts out of the result. Command output belongs in evidence files.
 import { createHash, randomBytes } from 'node:crypto';
 import { type CommentKind, lastReviewComments, type LastReviewOutput } from './last-review.js';
+import { type OwnFile, readOwnManifest } from './own-files.js';
 import { location, outside, PATH_LINE, safeLine, safePath, safeReason, safeText, type Scrub } from './result-text.js';
 import type { ReviewItem } from './review.js';
 import type { Suggestion } from './simplify.js';
@@ -96,13 +97,15 @@ export interface OwnResultDetails {
   started_at: string;
   ended_at: string;
   // Both texts are redacted. A null error means the session answered, the command
-  // ended with code 0 or the person said Yes.
+  // ended with code 0 and left the files that its step names, or the person said Yes.
   summary: string;
   error: string | null;
   // Comments past the limit that the result does not hold.
   left_out: number;
   // Only on a command. Null when it ended without an exit code.
   exit_code?: number | null;
+  // Only on a command that passed and whose step names files, in the order of the step.
+  files?: OwnFile[];
   // Only where a person answered.
   answer?: 'yes' | 'no';
   // False when the session was cancelled, superseded or held, so its answer is not to be followed,
@@ -504,20 +507,23 @@ function readOmission(value: unknown): ResultOmission | undefined {
 // A shell and the sandbox report a signal, 1 to 64, as 128 and its number.
 export const bySignal = (code: number | null): boolean => code !== null && code > 128 && code <= 192;
 
-// A command's exit code and a person's answer agree with the error beside them, and nothing follows
-// an end without a code. A code that reports a signal proves nothing, so its writer saves none.
+// A command's exit code and a person's answer agree with the error beside them, but a command can end
+// with 0 and still fail over the files that its step names. Only a pass has files. Nothing follows an
+// end without a code. A code that reports a signal proves nothing, so its writer saves none.
 function readOwnDetails(value: unknown): OwnResultDetails | undefined {
   if (!isObject(value)) {
     return undefined;
   }
   const { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, exit_code: exitCode, answer } = value;
+  const files = readOwnManifest(value.files);
   if (typeof visit !== 'string' || !ATTEMPT_ID.test(visit) || !isIsoUtc(startedAt) || !isIsoUtc(endedAt) || !utcInOrder(startedAt, endedAt)
     || typeof summary !== 'string' || !nullableString(error) || !count(leftOut) || typeof routable !== 'boolean' || !(exitCode === undefined || exitCode === null || count(exitCode)) || !(answer === undefined || answer === 'yes' || answer === 'no')
-    || (exitCode !== undefined && (answer !== undefined || (exitCode === 0) !== (error === null) || (exitCode === null) === routable || bySignal(exitCode)))
+    || (exitCode !== undefined && (answer !== undefined || (exitCode !== 0 && error === null) || (exitCode === null) === routable || bySignal(exitCode)))
+    || (value.files !== undefined && (files === undefined || exitCode !== 0 || error !== null || !routable))
     || (answer !== undefined && (answer === 'yes') !== (error === null))) {
     return undefined;
   }
-  return { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, ...(exitCode === undefined ? {} : { exit_code: exitCode }), ...(answer === undefined ? {} : { answer }) };
+  return { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, ...(files === undefined ? {} : { files }), ...(exitCode === undefined ? {} : { exit_code: exitCode }), ...(answer === undefined ? {} : { answer }) };
 }
 
 // Default absent reason fields and reused_from to null, and omissions to an empty list.

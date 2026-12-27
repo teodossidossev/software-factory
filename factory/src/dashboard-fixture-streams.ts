@@ -19,7 +19,7 @@ export const RUNNING_STEP_STREAM: StreamEntry[] = [
 export const COMPLETED_STREAM: StreamEntry[] = [
   { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
   { k: '1', ts: at('10:48'), it: 0, who: 'claude', t: 'own_step', step: 'read_greetings', summary: 'The three greetings are a formal one, a casual one and one with the reader’s name.', comments: 0, to_fix: 0, error: null, findings: [] },
-  { k: '2', ts: at('10:49'), it: 0, who: 'factory', t: 'own_step', step: 'count_letters', summary: 'formal 24\ncasual 5\nwith a name 11', comments: 0, to_fix: 0, exit_code: 0, error: null, findings: [] },
+  { k: '2', ts: at('10:49'), it: 0, who: 'factory', t: 'own_step', step: 'count_letters', summary: 'formal 24\ncasual 5\nwith a name 11', comments: 0, to_fix: 0, files: [{ path: 'letters.csv', bytes: 96 }, { path: 'charts/letters.png', bytes: 48_213 }], exit_code: 0, error: null, findings: [] },
   { k: '3', ts: at('10:52'), it: 0, who: 'you', t: 'own_step', step: 'go_on', summary: 'Look at the shortest one first.', comments: 0, to_fix: 0, answer: 'yes', error: null, findings: [] },
   { k: '4', ts: at('10:59'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 0, to_fix: 0, error: null, findings: [] },
   { k: '5', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'completed', code: null, msg: null },
@@ -85,6 +85,7 @@ export function ownResults(stream: readonly StreamEntry[]): NonNullable<JobDetai
       own: {
         workflow_attempt: id('1'), started_at: started, ended_at: ended, summary: entry.summary, error: entry.error, left_out: 0, routable: entry.exit_code !== null,
         ...(entry.exit_code === undefined ? {} : { exit_code: entry.exit_code }), ...(entry.answer === undefined ? {} : { answer: entry.answer }),
+        ...(entry.files === undefined ? {} : { files: entry.files.map((file) => ({ ...file, sha256: 'a'.repeat(64) })) }),
       },
       metrics: {
         seconds: (Date.parse(ended) - Date.parse(started)) / 1000, cost_usd: session ? SESSION_COST : 0, tokens: null, model: session ? 'claude-opus-5-5' : null, model_version: null,

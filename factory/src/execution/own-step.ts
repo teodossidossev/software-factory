@@ -12,6 +12,7 @@ import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
 import { claudeReviews, type Job, type JobStore, now } from '../jobs.js';
 import { LAST_REVIEW_TIMEOUT_MS, type LastReviewInput, type LastReviewOutput, lastReviewComments, MAX_COMMENTS, MAX_SUMMARY_CHARS, ownStepPrompt, runLastReview, skillsMethod } from '../last-review.js';
+import { fileNames } from '../own-files.js';
 import { ownStepEvent, ownStepFailed, type OwnStepOutcome } from '../own-step-result.js';
 import { Redactor } from '../redact.js';
 import { oneLine, REVIEWER } from '../review.js';
@@ -30,7 +31,7 @@ import { goesToFix, isOwnHandler, OWN_COMMAND_HANDLER, OWN_HANDLERS, OWN_QUESTIO
 import type { EffectiveWorkflow } from '../workflow.js';
 import { publishHold } from './agent-holds.js';
 import { journaledLaunch } from './continuation-journal.js';
-import { boundResult, type StepLeft, stepResultsText } from './earlier-results.js';
+import { boundResult, earlierSteps, type StepLeft, stepResultsText } from './earlier-results.js';
 import { commandFailed, commandUnknown, cutOff, minutes, nameEntry, type OwnStepEnd, runOwnCommand } from './own-command.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 import { messagesUpTo } from './review-attempt-input.js';
@@ -45,7 +46,7 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { StepOutcome, WorkflowSteps } from './workflow-dispatch-steps.js';
 import { ownStepFixOf } from './workflow-escalation-settlement.js';
-import { answersVisit, bindStep, gateFacts, type MarkedAnswer, markedAnswer, markedResult } from './workflow-gate-reads.js';
+import { answersVisit, bindStep, commandEndFits, gateFacts, type MarkedAnswer, markedAnswer, markedResult } from './workflow-gate-reads.js';
 import { stepOf } from './workflow-hooks.js';
 import { settleActive } from './workflow-sessions.js';
 import { ANSWER_UNSAVED, answerOutcome, NO_TRANSITION_FOR_NO, questionAsked, type StepAnswer } from './workflow-step-control.js';
@@ -169,8 +170,8 @@ function ownAt(job: Job, workflow: EffectiveWorkflow, stepId: string): OwnAt | u
 
 // Only a person's answer answers a question. A command's saved end answers with an exit code or with
 // a person's answer. One without either says nothing of what it did.
-const answersStep = ({ shell, question }: OwnAt, { exit_code: code, answer }: OwnResultDetails): boolean =>
-  answer !== undefined || (question === undefined && (shell === undefined || typeof code === 'number'));
+const answersStep = ({ step, shell, question }: OwnAt, own: OwnResultDetails): boolean =>
+  shell !== undefined ? commandEndFits(step.files, own) : own.files === undefined && (own.answer !== undefined || question === undefined);
 
 // What is saved under the mark of a visit: the end of a command, or a person's answer. The mark does
 // not say which. Only a file that is missing, or one that reads and answers nothing, means that
@@ -449,7 +450,7 @@ export class OwnStep {
   async #bound(job: Job, own: OwnAt, visit: string, attempt: AttemptRecord): Promise<void> {
     const { jobs } = this.#ports.store;
     const result = await boundResult(jobs, job, visit, attempt);
-    if (result === undefined || (own.question !== undefined && result.own?.answer === undefined)) {
+    if (result === undefined || (result.own === undefined ? own.question !== undefined || own.shell !== undefined : !answersStep(own, result.own))) {
       return stopInvalidRecovery(this.#ports, job);
     }
     await this.#tell(job, attempt, result);
@@ -468,6 +469,7 @@ export class OwnStep {
     await jobs.appendEvent(job.workspace, job.ticket, {
       ts: now(), iteration: job.iteration, type: 'own_step', step: attempt.stepId, attempt: answered, summary: own.summary, comments: findings.length, to_fix: 0,
       ...(own.exit_code === undefined ? {} : { exit_code: own.exit_code }), ...(own.answer === undefined ? {} : { answer: own.answer }),
+      ...(own.files === undefined ? {} : { files: fileNames(own.files) }),
       ...(own.error !== null ? { error: own.error } : {}), ...(own.left_out > 0 ? { left_out: own.left_out } : {}),
     });
   }
@@ -500,29 +502,21 @@ export class OwnStep {
   }
 
   async #run(job: Job, running: RunningReview, { step, shell }: OwnAt, visit: string): Promise<void> {
-    const earlier = job.state === 'running_step' ? await this.#earlier(job) : undefined;
+    const left = job.state === 'running_step' ? await this.#earlier(job) : undefined;
     const session = attemptId(now());
     if (!(await admittedLaunch(this.#ports, job, OWN_HANDLERS, { visit, session, iteration: job.iteration }))) {
       await this.#ports.locks.locked(async () => void this.#release(job, running));
       return;
     }
-    const ended = await (shell === undefined ? this.#session(job, running, step, earlier) : runOwnCommand(this.#ports, job, step, shell, running.controller.signal, earlier));
+    const ended = await (shell === undefined ? this.#session(job, running, step, left && stepResultsText(left)) : runOwnCommand(this.#ports, job, step, shell, running.controller.signal, left));
     await this.#ports.sessions.afterSession(job).catch((error: unknown) => console.error(error));
     await this.#ports.locks.locked(() => this.#ended(job, running, step, ended, { visit, session }));
   }
 
-  // What the steps before this one left, in the order of their visits. Retry takes away the result of
-  // the step that runs again.
-  async #earlier(job: Job): Promise<string> {
-    const { attempts = {}, results = {} } = (await recoveryOf(this.#ports, job))?.checkpoint ?? {};
-    const left: StepLeft[] = [];
-    for (const [visit, attempt] of Object.entries(attempts)) {
-      const result = results[attempt.stepId];
-      if (result?.attempt === visit && result.status !== 'skipped') {
-        left.push({ step: attempt.stepId, status: result.status, saved: await boundResult(this.#ports.store.jobs, job, visit, attempt) });
-      }
-    }
-    return stepResultsText(left);
+  // What the steps before this one left, in the order of their visits.
+  async #earlier(job: Job): Promise<StepLeft[]> {
+    const recovery = await recoveryOf(this.#ports, job);
+    return recovery?.checkpoint === undefined ? [] : earlierSteps(this.#ports.store.jobs, job, recovery.snapshot.payload.workflow, recovery.checkpoint);
   }
 
   #release(job: Job, running: RunningReview): boolean {
@@ -613,7 +607,7 @@ export class OwnStep {
     return { ...settled, outcome: { ...outcome, message }, limit };
   }
 
-  async #ended(started: Job, running: RunningReview, step: Step, { outcome: ended, ran, refused, changed, limit, settings, redactor }: OwnStepEnd, launch: Omit<OwnStepLaunch, 'routable'>): Promise<void> {
+  async #ended(started: Job, running: RunningReview, step: Step, { outcome: ended, ran, refused, changed, limit, settings, redactor, collected }: OwnStepEnd, launch: Omit<OwnStepLaunch, 'routable'>): Promise<void> {
     const { jobs } = this.#ports.store;
     const counts = this.#release(started, running);
     const job = await jobs.read(started.workspace, started.ticket);
@@ -634,8 +628,11 @@ export class OwnStep {
     // started is not known. Among holds, only provider sign-in comes from a session.
     const cameBack = ran && (hold === undefined || hold.code === WORKFLOW_AUTH_REFRESH_REQUIRED);
     const unknown = outcome.command?.exitCode === null;
+    const routable = used && limit === undefined && !unknown;
     // Recovery follows this result if the gate is interrupted.
-    const ref = cameBack ? await recordOwnStep(jobs, job, started.iteration, step.id, outcome, fix, settings, cancelled, { ...launch, routable: used && limit === undefined && !unknown }) : undefined;
+    const ref = cameBack ? await recordOwnStep(jobs, job, started.iteration, step.id, outcome, fix, settings, cancelled, { ...launch, routable, declared: step.files, collected }) : undefined;
+    // Only a result that the job follows keeps the files of its command.
+    const files = outcome.ok && routable && ref !== undefined ? collected : undefined;
     const dropped = outcome.ok ? lastReviewComments(outcome.output).dropped : 0;
     // The saved end of a command waits for its event: the job stops, and Retry writes the event before
     // it follows that end. One that could not be saved leaves nothing to write the event from.
@@ -643,7 +640,7 @@ export class OwnStep {
     // Only usage shows that a cancelled session said anything for the Stream.
     if (cameBack && (!cancelled || outcome.usage !== undefined)) {
       await jobs.appendEvent(job.workspace, job.ticket, {
-        ts: now(), iteration: started.iteration, ...ownStepEvent(step.id, outcome, fix, ref, redactor), ...(dropped > 0 ? { left_out: dropped } : {}), ...(used ? {} : { ignored: true as const }),
+        ts: now(), iteration: started.iteration, ...ownStepEvent(step.id, outcome, fix, ref, redactor), ...(files === undefined ? {} : { files: fileNames(files) }), ...(dropped > 0 ? { left_out: dropped } : {}), ...(used ? {} : { ignored: true as const }),
       }).catch((error: unknown) => {
         console.error(error);
         untold = outcome.command !== undefined && ref !== undefined ? error : undefined;

@@ -782,8 +782,8 @@ ask you a question between Start and your own review, so leave no decision open.
 - **`## Review brief`**: what the reviewers must check and why the plan's decisions were made.
   You are not there when they review; the brief is your voice. The Implementer reads it too, so
   write checks and reasons, not instructions.
-- **`lands_after:`**: the tickets this one needs merged first (`APP-11`, or `my-api/API-7` in
-  another workspace). The queue waits for them; when the ticket needs their code, give it
+- **`lands_after:`**: the tickets this one needs done first (`APP-11`, or `my-api/API-7` in
+  another workspace): merged, or completed by a workflow that changes nothing. The queue waits for them; when the ticket needs their code, give it
   `builds_on:` (a ticket of the same workspace) or wait for the merge.
 - **Size**: cut a solution into slices by kind of change: mechanical, preparation, change (the
   thinnest working path, then one axis of widening per slice), the switch, cleanup. A change or

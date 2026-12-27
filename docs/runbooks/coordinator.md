@@ -152,7 +152,8 @@ rule changes, change it here, through a pull request like any other change.
   holiday offer runs (until 2027-01-04).
 - The run queue starts tickets by itself (`sf queue add <ws> <ticket>`, `sf queue list`,
   `sf queue limit N`); it starts a ticket only when its plan check says ready or is not needed
-  (`sf queue force` to override) and its `lands_after` tickets are merged.
+  (`sf queue force` to override) and its `lands_after` tickets are merged, or completed
+  without a change.
 - A ready job of `software-factory` lands by itself (`auto_land`): its checks on the merge with main,
   the merge, the branch's deletion and the archive of its job and Task file. While a landing's check
   runs, merge nothing else: the check would have to run again. By hand, when a landing stopped:

@@ -22,8 +22,8 @@ ticket by itself when:
   at once", `sf queue limit N`, default `SF_MAX_JOBS` = 3),
 - its Task check is `ready`, or the Task needs none and has none
   ([Planning](planning.md#the-task-check)), or you pressed *Start anyway* (`sf queue force`),
-- every ticket of its `lands_after` is merged, and the ticket of its `builds_on` has a prepared
-  commit or is merged,
+- every ticket of its `lands_after` is merged, or completed without a change, and the ticket of its
+  `builds_on` has a prepared commit or is merged,
 - the queue is not held (by you, or by a job parked on a usage limit).
 
 It never starts a ticket twice. A start the queue could not make leaves the ticket out of the queue

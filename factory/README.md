@@ -5592,7 +5592,7 @@ last started a queued ticket, written with the entry's removal before each start
   time. A pass, unless the queue is held: the entries whose Task file is gone (deleted or archived)
   or whose ticket has a live job (started by hand) leave the queue without an error; then, while
   fewer than `max_running` jobs run, the first entry whose plan is ready (below) and whose
-  `lands_after` tickets are all **merged** leaves `queue.json` (written before the start) and starts (`Execution.start` with `queued`,
+  `lands_after` tickets are all **merged** or **completed** leaves `queue.json` (written before the start) and starts (`Execution.start` with `queued`,
   which checks the count again under the Execution's lock: `job_limit`, "N jobs run (SF-1 working,
   …); the limit is M."). The ticket leaves the queue before its start and a second job of a ticket
   is refused (`job_exists`), so the queue never starts a ticket twice, across concurrent events and
@@ -5618,9 +5618,9 @@ last started a queued ticket, written with the entry's removal before each start
   another error (`base_not_found`, …) fails as above. A job that stops half-way because of the
   network is not covered.
 - **`lands_after`** (SF-084's Task file key, `<ticket>` or `<workspace>/<ticket>`): an entry starts
-  only when every ticket it names is `merged` by SF-084's rule (section Dashboard, Dependencies);
-  `pushed`, `running`, `completed`, `planned` and `missing` keep it in place and the next entry is
-  tried. That rule reads `origin/<base>` without fetching, so before it decides that an entry still waits (a
+  only when every ticket it names is `merged` or `completed` by SF-084's rule (section Dashboard,
+  Dependencies); `pushed`, `running`, `planned` and `missing` keep it in place and the next entry is
+  tried. A ticket that runs again is awaited again. That rule reads `origin/<base>` without fetching, so before it decides that an entry still waits (a
   slot free), the queue fetches the dependency's base (`Execution.fetchBase`: `git fetch
   --no-recurse-submodules origin <base>` in the workspace's checkout under its Git lock, once per
   workspace and base in a pass) and asks again past the 30 s cache (`Setup.dependencyStates(refs,
@@ -5694,7 +5694,7 @@ last started a queued ticket, written with the entry's removal before each start
   notified. Without `auto_queue` nothing joins by itself.
 - **MCP tools** for the Context owner: `queue_list({})` returns `{max_running, running, held,
   entries: [{workspace, ticket, position, queued_at, waits_for}]}` (`waits_for`: the `lands_after`
-  tickets not merged yet, and the `builds_on` ticket until the entry can build on it,
+  tickets neither merged nor completed yet, and the `builds_on` ticket until the entry can build on it,
   `[{workspace, ticket, state}]`); `queue_add({workspace, ticket, at?})`
   returns `{position}`, with the refusals of `sf queue add`.
 
@@ -5965,11 +5965,10 @@ nothing.
 
 **Dependencies** (SF-084). A Task file's `lands_after: [<ticket>, <workspace>/<ticket>]` names
 the tickets it waits for. The Waiting row has a line **Waits for** with a chip per ticket (the first
-two, then "+ N more"; on an expanded queued row all of them, while one is not merged): its key and its state, ✓ merged
-(the success colour), ⧗ pushed, running or planned (the warning colour), ✗ missing (the error
-colour), ✗ completed without a change (the chip's own text colour), the state in words as the
-chip's title. A queued ticket with one not merged is in After
-other Tasks land (the run queue starts it only once all are merged; Start now… still starts it).
+two, then "+ N more"; on an expanded queued row all of them, while one is open): its key and its state, ✓ merged
+or completed without a change (the success colour), ⧗ pushed, running or planned (the warning colour),
+✗ missing (the error colour), the state in words as the chip's title. A queued ticket with an open one is in After
+other Tasks land (the run queue starts it only once none is open; Start now… still starts it).
 An expanded queued row of a ticket others wait for has **Needed by** with their keys, and a cycle
 (A waits for B, B for A, at any length) as "Dependency cycle: A → B → A" in the error colour.
 Hovering or focusing a card outlines its dependencies and dependents in the accent colour and dims
@@ -5987,8 +5986,8 @@ status` to record a merge done on the host); **pushed** when pushed but not merg
 while it has a live job in any other state; **planned** with a Task file (active, or archived with a
 job not merged, a pushed one included) and no live job; **missing** otherwise. A run that ended in
 `completed` changed nothing, so the rule passes over it and looks at the run before it; when that
-one is not `pushed`, or there is none, the state is **completed**: nothing will be merged until the
-ticket runs again with a workflow that makes a change. `api/tickets` (and the stream's `tickets`
+one is not `pushed`, or there is none, the state is **completed**: that fulfils `lands_after`, but
+there is nothing to build on until the ticket runs again with a workflow that makes a change. `api/tickets` (and the stream's `tickets`
 event) gives each ticket `lands_after: [{workspace, ticket, state}]` and, for the tickets with a
 live job, `job_lands_after: [{workspace, ticket, lands_after}]`.
 

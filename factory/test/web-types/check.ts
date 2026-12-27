@@ -214,6 +214,9 @@ export interface Checks {
   StopFindings: Copy<StopFindings, NonNullable<ServerDetail['stop_findings']>>;
   ExplanationRecord: Copy<ExplanationRecord, NonNullable<ServerDetail['explanation']>>;
   JobDetail: Copy<JobDetail, ServerDetail>;
+  OwnStepsView: Copy<OwnStepsView, NonNullable<ServerDetail['own_steps']>>;
+  OwnStepView: Copy<OwnStepView, NonNullable<ServerDetail['own_steps']>['steps'][number]>;
+  OwnStepSummary: Copy<OwnStepSummary, NonNullable<ServerJobRow['own_step']>>;
   LastReviewView: Copy<LastReviewView, NonNullable<ServerDetail['last_review']>>;
   LastReviewComment: Copy<LastReviewComment, NonNullable<ServerDetail['last_review']>['comments'][number]>;
   ReviewResultStep: Same<ReviewResultStep, NonNullable<ServerDetail['review_results']>[number]['step']>;

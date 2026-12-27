@@ -64,7 +64,7 @@ function groupRounds(list: readonly ShownEntry[]): Round[] {
     }
   }
   // Entries from before the first round join it, unless workflow steps ran there.
-  if (prefix.some((entry) => entry.t === 'state' && entry.to === 'running_step')) {
+  if (prefix.length > 0 && (shownDetail()?.own_steps !== undefined || prefix.some((entry) => entry.t === 'state' && entry.to === 'running_step'))) {
     return [{ id: 'steps', n: 0, it: null, entries: prefix }, ...rounds];
   }
   if (prefix.length > 0) {
@@ -149,8 +149,13 @@ function messageLine(text: unknown): string {
   return plainText(lines.find((line) => !HEADING.test(line)) ?? lines[0] ?? '');
 }
 
-// Prefer the Report's Done section over the latest Implementer or MR writer message.
+// The workflow steps say how many are done. A round prefers the Report's Done section over the latest
+// Implementer or MR writer message.
 function roundSummary(round: Round): string {
+  const ownSteps = round.n === 0 ? shownDetail()?.own_steps : undefined;
+  if (ownSteps !== undefined) {
+    return ownStepsDone(ownSteps);
+  }
   const done = round.it === null ? [] : doneItems(state.cache.get(`${round.it}/report`));
   if (done.length > 0) {
     return doneLine(done);
@@ -262,12 +267,18 @@ function readVerdict(entry: Extract<ShownEntry, { t: 'verdict' }>): HTMLElement 
 function roundEntries(round: Round, everything: boolean): HTMLElement[] {
   const nodes: HTMLElement[] = [];
   let prev: string | null = null;
+  const jumps = round.n === 0 && shownDetail()?.own_steps !== undefined;
   for (const entry of round.entries) {
     const body = everything ? 'same' : readBody(entry);
     if (body === null) {
       continue;
     }
     const { node, label } = entryHtml(entry, prev, round.n === 0);
+    // The name of a step in the row above the Stream leads here.
+    if (jumps && ownEntryStep(entry) !== undefined) {
+      node.id = ownEntryId(entry.k);
+      node.tabIndex = -1;
+    }
     prev = label;
     if (body !== 'same') {
       node.querySelector('.body')?.replaceChildren(...body);
@@ -310,7 +321,8 @@ function roundsBar(rounds: readonly Round[]): HTMLElement[] {
   // Workflow steps alone have no rounds and take no messages, so only their stops count.
   const counts = el('span', 'rcount', stepsAlone ? counted(stops, 'stop') : `${counted(numbered, 'round')}${state.streamEnd ? '' : ' loaded'} · ${counted(stops, 'stop')} · ${counted(messages, 'message')} to the job`);
   const allOpen = rounds.length > 0 && rounds.every((round, index) => roundOpen(round, index === rounds.length - 1));
-  const openAll = button('linkish', allOpen ? 'Close all rounds' : 'Open all rounds', { rounds: allOpen ? 'close' : 'open' });
+  const groups = stepsAlone && shownDetail()?.own_steps !== undefined ? 'workflow steps' : 'all rounds';
+  const openAll = button('linkish', `${allOpen ? 'Close' : 'Open'} ${groups}`, { rounds: allOpen ? 'close' : 'open' });
   openAll.disabled = rounds.length === 0;
   const everything = button('switchbtn', '', { everything: '' });
   everything.setAttribute('role', 'switch');
@@ -364,6 +376,11 @@ function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   work();
   const again = holder.id === 'rounds-bar' ? $('rounds-bar')
     : [...wrap.querySelectorAll<HTMLElement>(k !== undefined ? 'li.e[data-k]' : 'li.round[data-id]')].find((node) => (k !== undefined ? node.dataset.k === k : node.dataset.id === id)) ?? null;
+  // An entry that a step's name led to has the focus itself.
+  if (active === holder) {
+    again?.focus({ preventScroll: true });
+    return;
+  }
   const controls = [...(again?.querySelectorAll<HTMLElement>(STREAM_CONTROLS) ?? [])];
   // Match a link by href first because a test result can insert a button before it.
   const control = (href === null ? undefined : controls.find((node) => node.getAttribute('href') === href)) ?? controls[place];

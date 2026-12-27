@@ -15,6 +15,7 @@ import { internalError } from './http.js';
 import { providerMessage, readAttemptResult } from './implementer-results.js';
 import type { Job, JobState, JobStore } from './jobs.js';
 import type { Decision } from './ledger.js';
+import { readOwnSteps } from './own-steps-view.js';
 import { isAlive, liveOwner, staleOwner, tryLock } from './pid-lock.js';
 import { PreparationLogs } from './preparation-log.js';
 import { CHECKPOINT_FILE } from './workflow-checkpoint-schema.js';
@@ -557,7 +558,8 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
 export interface FollowOptions {
   // While a job is preparing its MR, report new events for its current iteration once per scan.
   onPreparationEvent?: (workspace: string, ticket: string) => void;
-  // Reports confirmation changes when there is no state listener call for the job.
+  // Reports a change of the confirmation view, or of the steps of a job in running_step, when there
+  // is no state listener call for the job.
   onCheckpoint?: (workspace: string, ticket: string) => void;
   watch?: boolean;
 }
@@ -567,7 +569,7 @@ export interface FollowOptions {
 // A state write appends an event after job.json, so watching both catches the completed write.
 export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState | null) => void, intervalMs = 1_000, options: FollowOptions = {}): { close(): void } {
   const seen = new Map<string, { text: string; state: JobState }>();
-  const views = new Map<string, { stamp: string; view: string; inputs: string[] }>();
+  const views = new Map<string, { stamp: string; view: string; inputs: string[]; steps: string | undefined }>();
   const logs = new PreparationLogs();
   let first = true;
   let busy = false;
@@ -591,15 +593,16 @@ export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState |
       const fresh = kept?.stamp === stamp && before?.text === text;
       const read = stamp === undefined || fresh ? undefined
         : await readConfirmation(jobs, job).then(({ view, inputs }) => ({ view: JSON.stringify(view), inputs }), () => undefined);
-      const viewChanged = read !== undefined && kept !== undefined && kept.view !== read.view;
+      const steps = fresh ? kept?.steps : stamp !== undefined && job.state === 'running_step' ? JSON.stringify(await readOwnSteps(jobs, job)) : undefined;
+      const viewChanged = kept !== undefined && (kept.steps !== steps || (read !== undefined && kept.view !== read.view));
       if (read !== undefined) {
         // Stamp evidence files before reading so the next scan can detect a change during the read.
         // Read again on the next scan if we discovered evidence files that were not stamped.
         const same = JSON.stringify(read.inputs) === JSON.stringify(kept?.inputs ?? []);
-        views.set(key, { stamp: same ? stamp! : '', view: read.view, inputs: read.inputs });
+        views.set(key, { stamp: same ? stamp! : '', view: read.view, inputs: read.inputs, steps });
       } else if (stamp !== undefined && !fresh) {
         // Retry failed reads and keep the last view as the baseline. Use null if no view was read.
-        views.set(key, { ...(kept ?? { view: JSON.stringify(null), inputs: [] }), stamp: '' });
+        views.set(key, { ...(kept ?? { view: JSON.stringify(null), inputs: [] }), steps, stamp: '' });
       }
       if (before?.text === text) {
         if (viewChanged && !first) {

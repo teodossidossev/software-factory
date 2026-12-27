@@ -1,7 +1,13 @@
 // The job page in a real browser (SF-091): the Stream, the Changes screen with its tree's keys, the
 // Merge request screen, and the page's own keys.
 import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { resultConversation } from '../../src/conversation.js';
+import type { Job } from '../../src/jobs.js';
+import { CHECKPOINT_FILE,type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
+import type { Predicate, Step, Template } from '../../src/workflow-schema.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../../src/workflow-snapshot.js';
 import { browserTest, eventually, type Fixture, FILES, JOBS, MR_BODY, MR_TEXT, MR_TITLE, WS } from './support.js';
 
 // The Stream as the user reads it: each line of its open rounds, its kind and its text, without the time.
@@ -240,5 +246,199 @@ browserTest('job page (SF-308-3): Claude Code plans the ticket: Discuss the resu
   await eventually(() => fx.page.locator('#planner [role="status"]').filter({ hasText: 'Planner session' }).innerText().catch(() => ''), `Planner session "sf-plan-${WS}-${JOBS.gate}" runs; its link shows here once it first waits for you, or find it under that name in the Claude app or on claude.ai/code.`);
   assert.deepEqual(fx.planner.starts, [[WS, JOBS.gate, { iteration }]]);
   assert.equal(await fx.page.locator('#planner [data-act="planner-copy"]').count(), 0);
+  assert.deepEqual(fx.problems, []);
+});
+
+// A job of a workflow of the workspace's own steps: each has run once, the last one failed and sent it
+// back to the step `here`, which is in place. Each visit has its entry in the Stream.
+const OWN_TICKET = 'SF-O1';
+const OWN_IDS = Array.from({ length: 20 }, (_, index) => (index === 19 ? 'compare_translations_of_greeting' : `read_part_${index + 1}`));
+interface OwnSteps { ids: readonly string[]; here: string; when: Readonly<Record<string, Predicate>>; transitions: NonNullable<Template['transitions']> }
+const TWENTY_STEPS: OwnSteps = {
+  ids: OWN_IDS, here: OWN_IDS[2]!, when: { [OWN_IDS[3]!]: { result: OWN_IDS[1]!, status: 'pass' } },
+  transitions: [{ id: 'again', from: { node: OWN_IDS[19]!, status: 'fail' }, to: OWN_IDS[2]!, cap: 3 }],
+};
+// Names of one unbroken word each. Every step but the first has a condition, and every step leads to
+// the two after it on a pass and on a fail.
+const longName = (index: number): string => `compare${'translations'.repeat(5)}${String.fromCharCode(97 + index)}`;
+function longSteps(count: number): OwnSteps {
+  const ids = Array.from({ length: count }, (_, index) => longName(index));
+  const here = ids[Math.min(2, count - 2)]!;
+  return {
+    ids, here, when:Object.fromEntries(ids.slice(1).map((id): [string, Predicate] => [id, { result: ids[0]!, status: 'pass' }])),
+    transitions: [
+      ...ids.flatMap((node, index) => ids.slice(index + 1, index + 3).flatMap((to, step) => (['pass', 'fail'] as const).map((status) => ({ id: `edge_${index}_${step}_${status}`, from: { node, status }, to })))),
+      { id: 'again', from: { node: ids[count - 1]!, status: 'fail' as const }, to: here, cap: 3 },
+    ],
+  };
+}
+async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions }: OwnSteps = TWENTY_STEPS): Promise<void> {
+  const lastId = ids.at(-1)!;
+  const at = (minutes: number): string => new Date(Date.parse('2026-11-01T10:00:00.000Z') + minutes * 60_000).toISOString();
+  const start = at(0);
+  await fx.jobs.write({
+    workspace: WS, ticket: OWN_TICKET, branch: `${OWN_TICKET}-work`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null,
+    prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'running_step', engine: 'workflow', iteration: 0, session_id: null, mr: null, created_at: start, updated_at: start,
+  });
+  const steps = ids.map((id): Step => ({ id, executor: 'claude', action: 'skill', skills: ['read'], findings: 'comments', ...(when[id] === undefined ? {} : { when: when[id] }) }));
+  const payload: WorkflowSnapshotV1 = {
+    schema_version: 1, template_id: 'greetings', required_check_ids: [], floor_gaps: [], command_fingerprints: {},
+    workflow: {
+      schema_version: 1, id: 'greetings', limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: false },
+      bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { skill: { executor: 'claude', handler: 'skill' } } },
+      flow: { id: 'root', kind: 'sequential', children: steps }, transitions,
+    },
+  };
+  const digest = workflowSnapshotDigest(payload);
+  const dir = fx.jobs.dir(WS, OWN_TICKET);
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
+  const attempt = (n: number): string => `20261101T100000000Z-${String(n).padStart(8, '0')}`;
+  const status = (id: string): 'pass' | 'fail' => (id === lastId ? 'fail' : 'pass');
+  const checkpoint: WorkflowCheckpointV1 = {
+    schema_version: 1, workspace: WS, ticket: OWN_TICKET, created_at: start, snapshot_digest: digest, position: { stepId: here, attempt: attempt(ids.length + 1) },
+    attempts: Object.fromEntries([...ids, here].map((stepId, index) => [attempt(index + 1), { stepId, startedAt: start, usageKeys: [], disposition: index === ids.length ? 'active' as const : 'completed' as const, artifacts: [] }])),
+    results: Object.fromEntries(ids.map((stepId, index) => [stepId, { stepId, attempt: attempt(index + 1), status: status(stepId), findings: [] }])),
+    counters: { iterations: 0, edgeUses: {} }, context: { facts: {}, edgeCapSettings: {} }, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } },
+    decisions: { pending: null, last: null, applied: [] }, effects: {}, sessions: {},
+  };
+  await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(checkpoint));
+  await fx.jobs.appendEvent(WS, OWN_TICKET, { ts: start, iteration: 0, state: { from: 'starting', to: 'running_step' } });
+  for (const [index, step] of ids.entries()) {
+    await fx.jobs.appendEvent(WS, OWN_TICKET, {
+      ts: at(index + 1), iteration: 0, type: 'own_step', step, attempt: null, summary: `What ${step} read.`, comments: 0, to_fix: 0, ...(status(step) === 'fail' ? { error: 'The translations differ.' } : {}),
+    });
+  }
+}
+
+browserTest('job page: the steps of a workflow without an Implementer stand in one row above the Stream at 1280, 1000 and 390 px, open to all 20 with the tabs and the Stream in reach, and lead to their entries', async (fx) => {
+  await writeOwnSteps(fx);
+  const { page } = fx;
+  const list = page.getByRole('list', { name: 'Workflow progress' });
+  const cells = list.locator(':scope > li');
+  const height = 900;
+  const box = async (selector: string) => (await page.locator(selector).boundingBox())!;
+  const fits = (): Promise<boolean[]> => page.evaluate(() => ['job-own-steps', 'jhead', 'job'].map((id) => document.getElementById(id)!).concat(document.documentElement).map((node) => node.scrollWidth <= node.clientWidth));
+  for (const [width, room, words] of [[1280, 7, ['1 earlier', '14 more']], [1000, 5, ['1 earlier', '16 more']], [390, 3, ['2 earlier', '17 more']]] as const) {
+    await page.setViewportSize({ width, height });
+    await fx.open(`${WS}/${OWN_TICKET}`);
+    await list.getByRole('link', { name: 'Read part 3', exact: true }).waitFor();
+    assert.equal(await page.locator('#jhead .sentence').innerText(), 'Read part 3 is running, 2nd time');
+    // One row: every cell begins at the same height, in the room of the width.
+    assert.deepEqual([await cells.count(), await cells.first().innerText(), await cells.last().innerText()], [room, ...words]);
+    assert.equal(new Set(await cells.evaluateAll((items) => items.map((item) => Math.round(item.getBoundingClientRect().top)))).size, 1);
+    assert.match(await list.locator('[aria-current="step"]').innerText(), /^Read part 3\s+running, 2nd time$/);
+    assert.deepEqual(await fits(), [true, true, true, true], `folded at ${width}`);
+    const row = await box('#job-own-steps');
+    assert.ok(row.y + row.height <= (await box('#streamwrap')).y, `the row stands above the Stream at ${width}`);
+
+    await page.getByRole('button', { name: 'Show all 20 steps' }).click();
+    assert.equal(await cells.count(), 20);
+    assert.deepEqual(await fits(), [true, true, true, true], `open at ${width}`);
+    assert.ok((await box('#job-own-steps')).height <= height * 0.36 + 1, `the open list keeps its frame at ${width}`);
+    // The switch of the screens and a part of the Stream stay in the window.
+    const [tabs, stream] = [await box('#jhead .switch'), await box('#streamwrap')];
+    assert.ok(tabs.y + tabs.height <= height && stream.y + 100 <= height && stream.height >= 100, `tabs ${JSON.stringify(tabs)}, Stream ${JSON.stringify(stream)} at ${width}`);
+    await list.getByRole('link', { name: 'Compare translations of greeting' }).click();
+    await eventually(() => page.evaluate(() => document.activeElement?.querySelector('[data-own-step]')?.getAttribute('data-own-step') ?? ''), OWN_IDS[19]!);
+    const entry = (await page.locator('#stream li.e:focus').boundingBox())!;
+    assert.ok(entry.y >= stream.y - 1 && entry.y < height, `the entry is in sight at ${width}`);
+    await page.getByRole('button', { name: 'Show fewer steps' }).click();
+    assert.equal(await cells.count(), room);
+  }
+  // The row takes its room anew when the window changes.
+  await page.setViewportSize({ width: 1280, height });
+  await eventually(() => cells.count(), 7);
+  // The next step begins with a write of the checkpoint alone, and the page follows the server's news.
+  const path = join(fx.jobs.dir(WS, OWN_TICKET), CHECKPOINT_FILE);
+  const next = '20261101T100000000Z-00000022';
+  const saved = JSON.parse(await readFile(path, 'utf8')) as WorkflowCheckpointV1;
+  const third = saved.position.attempt!;
+  await writeFile(path, JSON.stringify({
+    ...saved, position: { stepId: OWN_IDS[3], attempt: next }, results: { ...saved.results, [OWN_IDS[2]!]: { stepId: OWN_IDS[2], attempt: third, status: 'pass', findings: [] } },
+    attempts: { ...saved.attempts, [third]: { ...saved.attempts[third], disposition: 'completed' }, [next]: { stepId: OWN_IDS[3], startedAt: saved.created_at, usageKeys: [], disposition: 'active', artifacts: [] } },
+  }));
+  fx.dashboard.refreshJob(WS, OWN_TICKET);
+  await eventually(() => page.locator('#jhead .sentence').innerText(), 'Read part 4 is running, 2nd time');
+  assert.match(await list.locator('[aria-current="step"]').innerText(), /^Read part 4\s+running, 2nd time\s+Only when Read part 2 passes$/);
+  assert.deepEqual(fx.problems, []);
+});
+
+// What reaches out of its box at the side, in the element and in all that stands in it.
+const tooWide = (fx: Fixture, selector: string): Promise<string[]> => fx.page.locator(selector).evaluateAll((nodes) => nodes.flatMap((node) => [node, ...node.querySelectorAll('*')])
+  .filter((node) => node.clientWidth > 0 && node.scrollWidth > node.clientWidth).map((node) => `${node.className}: ${node.scrollWidth} in ${node.clientWidth}`));
+
+for (const count of [3, 20]) {
+  browserTest(`job page: ${count} steps with long names, conditions and edges scroll in the frame of their row, with the tabs and the Stream in reach`, async (fx) => {
+    await writeOwnSteps(fx, longSteps(count));
+    const { page } = fx;
+    const row = page.locator('#job-own-steps');
+    for (const [width, height] of [[1280, 900], [1280, 720], [1000, 900], [390, 900], [390, 800]] as const) {
+      await page.setViewportSize({ width, height });
+      await fx.open(`${WS}/${OWN_TICKET}`);
+      // The row has its room, and the links of its steps, once the entries are there.
+      const room = width >= 1160 ? 7 : width >= 768 ? 5 : 3;
+      await eventually(() => row.evaluate((node) => [node.children.length, node.querySelectorAll('li:not(.hidden-steps)').length - node.querySelectorAll('a').length]), [Math.min(count, room), 0]);
+      assert.deepEqual(await tooWide(fx, '#jhead .job-own-strip, #jhead .sentence, #composer-sentence'), [], `at ${width}`);
+      // Scrolled to its end, the row shows its last line. It is measured in one go, as news draws it again.
+      const at = await row.evaluate((node) => {
+        node.scrollTop = node.scrollHeight;
+        const edges = (part: Element): { top: number; bottom: number } => (({ top, bottom }) => ({ top, bottom }))(part.getBoundingClientRect());
+        return {
+          whole: node.scrollHeight, frame: edges(node), end: Math.max(...[...node.querySelectorAll('li > :last-child')].map((line) => edges(line).bottom)),
+          tabs: edges(document.querySelector('#jhead .switch')!), stream: edges(document.getElementById('streamwrap')!),
+        };
+      });
+      const { whole, frame, end, tabs, stream } = at;
+      const where = `${JSON.stringify(at)} at ${width} x ${height}`;
+      assert.ok(whole > frame.bottom - frame.top && frame.bottom - frame.top <= height * 0.36 + 1, `the row scrolls in its frame: ${where}`);
+      assert.ok(end <= frame.bottom, `its last line: ${where}`);
+      assert.ok(tabs.top >= frame.bottom && tabs.bottom <= stream.top + 1, `the tabs: ${where}`);
+      assert.ok(stream.bottom <= height && stream.bottom - stream.top >= 100, `the Stream: ${where}`);
+      // Both take a click: the other screen, and from there the entry of a step.
+      await page.locator('#jhead .switch [data-goto="changes"]').click();
+      await eventually(() => page.locator('#scrChanges').isVisible(), true);
+      await row.getByRole('link').first().click();
+      await eventually(() => page.evaluate(() => document.activeElement?.id.startsWith('workflow-entry-') ?? false), true);
+      const entry = (await page.locator('#stream li.e:focus').boundingBox())!;
+      assert.ok(entry.y < stream.bottom && entry.y + entry.height > stream.top, `the entry is in sight: ${where}`);
+    }
+    assert.deepEqual(fx.problems, []);
+  });
+}
+
+browserTest('job page: a long unbroken name of a step wraps on its cards on the Board and on Home and in the sentence beside the message box, at 1280 and 390 px', async (fx) => {
+  await writeOwnSteps(fx, longSteps(3));
+  const name = `C${longName(1).slice(1)}`;
+  const card = (page: string): string => `#${page} .card[data-key="${WS}/${OWN_TICKET}"]`;
+  const running = (await fx.jobs.read(WS, OWN_TICKET))!;
+  const parked = { paused: { from: 'running_step', step: 'workflow_step', at: running.created_at } } as const;
+  const states: Array<[Partial<Job>, string, string]> = [
+    [{}, `${name} is running, 2nd time`, `${name} is running, 2nd time · step 2 of 3`],
+    [{ state: 'paused', ...parked }, `Paused by you during ${name}`, `Paused by you during ${name}`],
+    [{ state: 'waiting_limit', ...parked, limit: { provider: 'claude', resets_at: '2036-11-05T01:00:00.000Z' } }, `(${name})`, `Waiting for limits at ${name}, 2nd time · step 2 of 3`],
+  ];
+  for (const [change, sentence, words] of states) {
+    await fx.jobs.write({ ...running, ...change });
+    fx.dashboard.refreshJob(WS, OWN_TICKET);
+    for (const width of [1280, 390]) {
+      const place = `${change.state ?? 'running'} at ${width}`;
+      await fx.page.setViewportSize({ width, height: 900 });
+      await fx.open('board');
+      if (change.state === 'paused') {
+        // Folded at first, and again after Home, which loads the page anew.
+        await fx.page.locator('#board').getByRole('button', { name: 'Paused' }).click();
+      }
+      await eventually(async () => (await fx.page.locator(card('cols')).innerText()).includes(words), true);
+      assert.deepEqual(await tooWide(fx, card('cols')), [], `the Board, ${place}`);
+      await fx.open(`${WS}/${OWN_TICKET}`);
+      await eventually(async () => (await fx.page.locator('#composer-sentence').innerText()).includes(sentence), true);
+      assert.deepEqual(await tooWide(fx, '#composer-sentence, #jhead .sentence'), [], `the job page, ${place}`);
+      if (change.state === 'paused') {
+        await fx.open('');
+        await eventually(async () => (await fx.page.locator(card('home')).innerText()).includes(`Paused at ${name}, 2nd time`), true);
+        assert.deepEqual(await tooWide(fx, card('home')), [], `Home, ${place}`);
+      }
+    }
+  }
   assert.deepEqual(fx.problems, []);
 });

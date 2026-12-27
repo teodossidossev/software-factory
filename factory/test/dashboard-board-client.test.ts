@@ -2570,3 +2570,43 @@ test('page start: Zen\'s lamps and its count wait for the first landings, then s
   await other.page.flush();
   assert.deepEqual([zenLit(other.page), zenWords(other.page)[1], other.page.$('count-landed').textContent], [[8], 'Zen: 2 landed today', '2']);
 });
+
+test('board client: the cards on the Board and on Home say the step of a workflow without an Implementer, which visit it is and which of how many', async () => {
+  const at = (ticket: string, state: string, own: [id: string, kind: string, state: string, visits?: number], extra: Record<string, unknown> = {}) => job(ticket, state, {
+    early_step: true, iteration: 0, own_step: { id: own[0], kind: own[1], state: own[2], visits: own[3] ?? 1, number: 3, total: 7 }, cost_usd: 0.5, ...extra,
+  });
+  const cut = { paused: { from: 'running_step', step: 'workflow_step', at: minutesAgo(5) } };
+  const rows = [
+    at('W-1', 'running_step', ['score', 'skill', 'running', 2]),
+    at('L-1', 'waiting_limit', ['score', 'skill', 'running'], { ...cut, limit: { provider: 'claude', resets_at: new Date(2026, 10, 5, 3, 0).toISOString() } }),
+    at('P-1', 'paused', ['score', 'skill', 'running', 2], cut),
+    at('Q-1', 'needs_human', ['like_it', 'question', 'asks', 2], { error: { code: 'workflow_question', message: 'Do you like it?' } }),
+    at('U-1', 'needs_human', ['launch', 'command', 'asks'], { error: { code: 'own_command_unknown', message: 'The step launch has no result.' } }),
+    at('F-1', 'needs_human', ['record', 'command', 'failed'], { error: { code: 'own_command_failed', message: 'The step record failed.' } }),
+    at('S-1', 'needs_human', ['record', 'skill', 'running'], { error: { code: 'workflow_auth_refresh_required', message: 'Sign in.' } }),
+    at('A-1', 'aborted', ['score', 'skill', 'running'], { early_step: undefined }),
+  ];
+  const page = await openBoard(rows, []);
+  // The factory always works in such a workflow, so no line says who.
+  const running = card(page, 'app/W-1');
+  assert.deepEqual([part(running, 'step')!.textContent, part(running, 'now'), part(running, 'factory')], ['Score is running, 2nd time · step 3 of 7', undefined, undefined]);
+  const waiting = card(page, 'app/L-1');
+  assert.deepEqual([part(waiting, 'step')!.textContent, /resets at .*03:00/.test(part(waiting, 'parked')!.textContent)], ['Waiting for limits at Score · step 3 of 7', true]);
+  groupHead(page, 'working:paused').click();
+  const paused = card(page, 'app/P-1');
+  assert.deepEqual([part(paused, 'step')!.textContent, part(paused, 'meta')!.textContent], ['Paused at Score, 2nd time · step 3 of 7', 'Paused by you during Score']);
+  groupHead(page, 'you:stopped').click();
+  const aborted = card(page, 'app/A-1');
+  assert.deepEqual([part(aborted, 'say')!.textContent, part(aborted, 'meta')!.textContent], ['Aborted at Score', 'step 3 of 7']);
+  const said: Array<[key: string, words: string]> = [['app/Q-1', 'Like it waits for your answer, 2nd time'], ['app/U-1', 'Launch has no result'], ['app/F-1', 'Record failed'], ['app/S-1', 'Stopped at Record']];
+  for (const [key, words] of said) {
+    const shown = card(page, key);
+    assert.deepEqual([part(shown, 'say')!.textContent, part(shown, 'meta')!.textContent], [words, 'step 3 of 7'], key);
+  }
+  // Home has its place before the cost, where a job with code has its rounds.
+  const home = await openBoard(rows, [], { hash: '' });
+  for (const [key, words] of [['app/P-1', 'Paused at Score, 2nd time'], ...said] as const) {
+    const shown = homeCard(home, key);
+    assert.deepEqual([part(shown, 'say')!.textContent, part(shown, 'meta')!.textContent], [words, 'step 3 of 7 · $0.50'], key);
+  }
+});

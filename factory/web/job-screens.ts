@@ -79,7 +79,7 @@ const TASK_CHANGED = (job: JobRow): string => `Task file changed since the job s
 
 // A job at a workflow step before the first change, or one whose workflow ended without a delivery,
 // has none of the factory's stages and stands in no round.
-const outsideRounds = (job: JobRow): boolean => job.early_step === true || job.state === 'completed';
+const outsideRounds = (job: JobRow): boolean => job.early_step === true || job.own_step !== undefined || job.state === 'completed';
 
 function pausedNext(job: JobRow): string {
   const step = job.paused?.step;
@@ -2001,6 +2001,10 @@ function showEntries(list: unknown): void {
     return;
   }
   renderRounds();
+  // The entries come after the detail, and the first one of a step makes its name a link.
+  if (shownDetail()?.own_steps !== undefined && added.some((entry) => ownEntryStep(entry) !== undefined)) {
+    renderHead();
+  }
   // A newly loaded stop can take over the composer's message field and actions.
   syncCardOwner();
   // Retry focus after the stop block has rendered.

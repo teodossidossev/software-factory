@@ -35,7 +35,8 @@ function shownIteration(job: JobRow): number {
   return Math.max(1, underWay ? job.iteration + 1 : job.iteration);
 }
 
-const pausedWords = (job: JobRow): string => `Paused by you during ${job.early_step === true ? 'a workflow step' : `iteration ${shownIteration(job)}`}`;
+const ownStepName = (job: JobRow): string | undefined => (job.own_step === undefined ? undefined : wpHuman(job.own_step.id));
+const pausedWords = (job: JobRow): string => `Paused by you during ${ownStepName(job) ?? (job.early_step === true ? 'a workflow step' : `iteration ${shownIteration(job)}`)}`;
 
 function reviewSentence(it: number, { review, gate }: ReviewersNow): string {
   if (review === null || gate === null || (!review && !gate)) {
@@ -53,18 +54,19 @@ function sentence(job: JobRow, reviewers?: ReviewersNow): string {
     case 'working':
       return `The Implementer is working on iteration ${it}`;
     case 'running_step':
-      return 'Running a workflow step';
+      return ownStepSentence(job) ?? 'Running a workflow step';
     case 'paused':
       return pausedWords(job);
     case 'waiting_limit': {
+      const name = ownStepName(job);
       const early = job.early_step === true;
-      const place = early ? 'workflow step' : `iteration ${it}`;
+      const place = name ?? (early ? 'workflow step' : `iteration ${it}`);
       if (job.limit?.kind === 'login') {
         return job.limit.reset_seen === true ? `The Claude login retry is due (${place})` : `Waiting for the Claude login to renew (retry at ${limitClock(job) ?? 'its time'}, ${place})`;
       }
       const who = LIMIT_PROVIDERS[job.limit?.provider ?? ''] ?? 'The';
       if (job.limit?.reset_seen === true) {
-        return `The ${who} usage limit reset during ${early ? 'a ' : ''}${place}; the job waits for you`;
+        return `The ${who} usage limit reset during ${early && name === undefined ? 'a ' : ''}${place}; the job waits for you`;
       }
       return `Waiting for limits: the ${who} usage limit resets at ${limitClock(job) ?? 'its reset'} (${place})`;
     }

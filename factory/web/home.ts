@@ -203,7 +203,7 @@ function homeStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
   if (why !== '') {
     resume.setAttribute('title', why);
   }
-  return { say: `${pausedWords(job)}.`, sayClass: '', action: resume };
+  return { say: ownStepSentence(job) ?? `${pausedWords(job)}.`, sayClass: '', action: resume };
 }
 
 function homeCard(job: JobRow, group: HomeGroup): HTMLLIElement {
@@ -218,7 +218,8 @@ function homeCard(job: JobRow, group: HomeGroup): HTMLLIElement {
   }
   item.append(head, el('div', 'title', titleOf(job)), el('div', `say ${step.sayClass}`.trim(), step.say));
   // Show a measured zero cost. A workflow step before the first change stands in no round.
-  const facts = [...(job.early_step === true ? [] : [counted(job.iteration, 'round')]), ...(typeof job.cost_usd === 'number' ? [costWords(job, false)] : [])];
+  const position = ownStepPosition(job);
+  const facts = [...(position !== undefined ? [position] : job.early_step === true ? [] : [counted(job.iteration, 'round')]), ...(typeof job.cost_usd === 'number' ? [costWords(job, false)] : [])];
   if (facts.length > 0) {
     item.append(el('div', 'meta', facts.join(' · ')));
   }

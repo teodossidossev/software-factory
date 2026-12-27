@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, ownResults, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
+import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, OWN_STEPS, ownResults, ownStepOf, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS } from './rules.js';
@@ -70,7 +70,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
-  [RUNNING_STEP_PAGE, { selector: '#stream:has([data-own-step="read_feedback"]) li.e', text: 'Grouping the feedback by theme.' }],
+  [RUNNING_STEP_PAGE, { selector: '#job:has(#stream [data-own-step="read_feedback"]) #job-own-steps [aria-current="step"]', text: 'Group by theme' }],
   [COMPLETED_PAGE, { selector: '#stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed' }],
   [`${COMPLETED_PAGE}/changes`, { selector: '#scrChanges .dempty', text: 'There are no published changes. Workflow step results appear in the Stream.' }],
   [`${COMPLETED_PAGE}/mr`, { selector: '#scrMr .mr-none', text: 'This workflow ended without one. Its results are in the Stream.' }],
@@ -102,6 +102,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', '#home', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES],
   'review-results.ts': [J, `${J}/mr`, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
+  'job-own-steps.ts': ['#board', '#home', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
@@ -176,7 +177,7 @@ const HOOK_HOLD = jobRow('SF-16', 'Check the greeting', 'needs_human', {
   actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { restart: '', abort: '' },
 });
 const RUNNING_STEP = jobRow('SF-17', 'Collect what the readers said about the greeting', 'running_step', {
-  iteration: 0, files: 0, review: null, cost_usd: SESSION_COST, early_step: true, worktree: '/fixture/SF-17',
+  iteration: 0, files: 0, review: null, cost_usd: 2 * SESSION_COST, early_step: true, ...ownStepOf('SF-17'), worktree: '/fixture/SF-17',
   actions: [{ action: 'pause', label: 'Pause', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
   availability: { pause: '', abort: '', say: 'the workflow step is running.', goon: 'the workflow step is running.' },
 });
@@ -186,7 +187,7 @@ const COMPLETED = jobRow('SF-18', 'Compare three ways to greet', 'completed', {
   actions: [{ action: 'archive', label: 'Archive', primary: false, danger: false }], availability: { archive: '' },
 });
 const commandStop = (ticket: string, title: string, { code, ended, message }: CommandStop): JobRow => jobRow(ticket, title, 'needs_human', {
-  iteration: 0, files: 0, review: null, cost_usd: 0, early_step: true, worktree: `/fixture/${ticket}`, updated_at: ended, error: { code, message }, stop_code: code, stop_kind: 'error',
+  iteration: 0, files: 0, review: null, cost_usd: 0, early_step: true, ...ownStepOf(ticket), worktree: `/fixture/${ticket}`, updated_at: ended, error: { code, message }, stop_code: code, stop_kind: 'error',
   actions: [{ action: 'retry', label: 'Retry', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { retry: '', abort: '' },
 });
 const COMMAND_FAILED = commandStop('SF-19', 'Count the letters of each greeting', COMMAND_FAILED_STOP);
@@ -387,7 +388,7 @@ function detail(row: JobRow): JobDetail {
     job: row, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
     mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
-    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps) }), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
+    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps), own_steps: OWN_STEPS[row.ticket]! }), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
     ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}), workflow_confirmation: stopped ? STOP_CONFIRMATION : null,
   };
 }

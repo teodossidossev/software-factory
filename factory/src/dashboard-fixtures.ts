@@ -61,7 +61,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#settings/digest', { selector: '#set-digest #digest-at', value: true }],
   ['#settings/worklog', { selector: '#set-worklog #worklog-hours', value: true }],
   ['#worklog', { selector: '.wl-dayitem' }],
-  [`#${WS}/SF-4/ticket`, { selector: '#tk-check p.muted', text: 'Opus 5.5 · $0.31 · 2 min' }],
+  [`#${WS}/SF-4/ticket`, { selector: '#tk-check p.muted', text: 'gpt-5.6-codex · 2 min' }],
   ['#new-ticket', { selector: '#new-ticket form:has(#ticket-workflows .nt-err) #new-ticket-checker', text: 'Claude' }],
   // Wait for both comment groups and the design rationales in the opened Review results.
   // Pending screenshot confirmation opens Review results automatically.
@@ -452,7 +452,7 @@ const TICKET_PAGE: TicketPage = {
   plan: { starts_from: 'main', files: [{ path: 'src/greeting.ts', sensitive: false }], scoped: true, waits_for: [], size: 'small', kind: 'change', points: 2 },
   check: { check: { status: 'checked', output: { paraphrase: 'The planned ticket of the fixture.', findings: [], files: [{ path: 'src/greeting.ts', action: 'modify' }], verdict: 'ready' }, error: null, model: null, cost_usd: 0.4, ended_at: at('08:30'),
     own_steps: [{ id: 'plan_security', findings: 'fix', output: { summary: 'Read the plan and the greeting it changes.', findings: [] } }] }, stale: false, running: false, check_reason: null,
-    step_lines: [{ text: 'Plan security read this plan and found nothing. Read the plan and the greeting it changes.', failed: false, run: { model: 'claude-opus-5-5', cost_usd: 0.31, ms: 125_000 } }] },
+    step_lines: [{ text: 'Plan security (Codex) read this plan and found nothing. Read the plan and the greeting it changes. 48200 tokens.', failed: false, run: { model: 'gpt-5.6-codex', cost_usd: null, ms: 125_000 } }] },
   check_rounds: 1, check_usd: 0.4, check_usd_complete: true, check_round_list: [{ ended_at: at('08:30'), mode: 'full', verdict: 'ready', cost_usd: 0.4 }],
   history: [{ ts: at('08:30'), kind: 'checked', by: 'factory', text: 'Checked: ready' }, { ts: at('08:00'), kind: 'created', by: 'context_owner', text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
 };

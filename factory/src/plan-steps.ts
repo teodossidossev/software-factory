@@ -1,17 +1,24 @@
 // Run a workflow's planning steps beside the plan check in the same checkout.
 // Only steps with findings: fix can change the verdict. The record keeps every step's answer.
+import { mkdtemp } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
 import type { ClaudeAttemptUsage } from './claude-usage.js';
-import type { ReviewEffort } from './config.js';
+import { codexReaderPrompt, codexToolsSentence, type ReadOnlyWrapperRun, readOnlyCodexWrapper, runCodexReader } from './codex-reader.js';
+import type { CodexEffort, ReviewEffort } from './config.js';
+import { codexRunSettings, findBwrap } from './gate.js';
+import type { GateTokens } from './jobs.js';
 import { listSkills, missingSkill, type SkillList } from './planning-skills.js';
 import type { FollowUpContext } from './prompts.js';
 import { Redactor, replaceSecret } from './redact.js';
-import { oneLine, type ReviewOptions, runStructuredSession, SEVERITIES, SEVERITY_DEFINITIONS, type StructuredSession } from './review.js';
+import { issues, oneLine, type ReviewOptions, runStructuredSession, SEVERITIES, SEVERITY_DEFINITIONS, type StructuredOutcome, type StructuredSession } from './review.js';
 import { factoryTokens } from './secrets.js';
+import type { CodexCheckSettings } from './task-check-codex.js';
 import type { CheckRecord, CheckRun, FollowUpPlan } from './task-check.js';
 import { type CheckFinding, checkFinding, checkVerdict, FINDING_KIND_DEFINITIONS, FINDING_KINDS, followUpOutput, jsonSchema, openPrevious, type PreviousAnswer, recordVerdict } from './task-check-output.js';
+import { planningExecutor } from './workflow-agent.js';
 import { goesToFix } from './workflow-schema.js';
 import type { BuiltWorkflow } from './workflow.js';
 
@@ -21,8 +28,10 @@ export const MAX_STEP_SUMMARY_CHARS = 400;
 // Node runs timers above this limit almost immediately.
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
-// Unset model and effort use the plan check's settings.
+// A missing executor means Claude. Unset model and effort use the plan check's Claude settings, and
+// the factory's Codex settings for a Codex step.
 export interface PlanStep {
+  executor?: 'codex';
   id: string;
   findings: 'fix' | 'comments';
   model?: string;
@@ -42,6 +51,7 @@ type FollowUpStepAnswer = z.output<typeof followUpAnswer>;
 const FOLLOW_UP_ANSWER_SCHEMA = jsonSchema(followUpAnswer);
 
 export interface PlanStepRecord {
+  executor?: 'codex'; // Absent for Claude.
   id: string;
   findings: 'fix' | 'comments';
   output: PlanStepAnswer | null;
@@ -50,7 +60,8 @@ export interface PlanStepRecord {
   model: string | null;
   effort: string | null;
   skills: string[];
-  cost_usd: number | null; // Zero if unlaunched, null if unknown.
+  tokens?: GateTokens | null; // For Codex alone, null if it told none.
+  cost_usd: number | null; // Zero for Codex and if unlaunched, null if unknown.
   started_at: string;
   ended_at: string;
 }
@@ -62,6 +73,7 @@ export function stepName(id: string): string {
 
 export function planStepsOf({ workflow, setIn }: Pick<BuiltWorkflow, 'workflow' | 'setIn'>): PlanStep[] {
   return (workflow.planning?.steps ?? []).flatMap((step, index) => (step.enabled === false ? [] : [{
+    ...(planningExecutor(workflow.bindings, step)?.handler === 'codex' ? { executor: 'codex' as const } : {}),
     id: step.id, findings: goesToFix(step) ? 'fix' as const : 'comments' as const,
     ...(step.model == null ? {} : { model: step.model }), ...(step.effort == null ? {} : { effort: step.effort as ReviewEffort }), ...(step.timeout_ms == null ? {} : { timeoutMs: step.timeout_ms }),
     skills: { names: step.skills ?? [], file: setIn(['planning', 'steps', index, 'skills']) ?? null, field: `the step ${step.id}` },
@@ -114,6 +126,7 @@ export async function preparePlanSteps(steps: readonly PlanStep[]): Promise<Prep
 
 export interface PlanReading {
   session: Omit<ReviewOptions, 'onMessage'>;
+  codex: { settings: CodexCheckSettings; run: Omit<ReadOnlyWrapperRun, 'dir' | 'codexPath'> & { sandbox: boolean; onSpawn: () => void } };
   guard: () => Promise<Pick<StructuredSession<unknown>, 'deny' | 'hooks'>>;
   prompt: (reading: StepReading, blocks: string, followUp?: FollowUpContext) => string;
   followUp?: Pick<FollowUpPlan, 'of' | 'diff'>;
@@ -148,6 +161,47 @@ function settled(output: PlanStepAnswer | FollowUpStepAnswer, previous: readonly
   return { summary: cut(output.summary, MAX_STEP_SUMMARY_CHARS), findings: all.filter((item) => kept.has(item)) };
 }
 
+type StepAnswer = PlanStepAnswer | FollowUpStepAnswer;
+type StepForm = { schema: Record<string, unknown>; output: z.ZodType<StepAnswer> };
+// The tokens and the effort that ran come from Codex alone.
+type StepOutcome = StructuredOutcome<StepAnswer> & { tokens?: GateTokens | null; effort?: string | null };
+type CodexRun = { model: string | undefined; effort: CodexEffort | undefined; signal: AbortSignal };
+
+// The outcome carries no usage: usage holds Claude's tokens and dollars alone.
+// The signal ends the run at the step's time limit, so the run's own timer gets the longest delay.
+async function readCodexStep(prompt: string, form: StepForm, { model, effort, signal }: CodexRun, { settings: { gate, maxTokens }, run }: PlanReading['codex']): Promise<StepOutcome> {
+  const now = new Date().toISOString();
+  const unstarted = (message: string): StepOutcome => ({ ok: false, message, model: model ?? null, startedAt: now, endedAt: now });
+  if (!gate.on) {
+    return unstarted(`Codex is not available (${gate.reason}).`);
+  }
+  if (!run.sandbox) {
+    return unstarted('Codex reads a plan only in its read-only sandbox, and SF_SANDBOX is off.');
+  }
+  const ran = await codexRunSettings({ model, effort });
+  const dir = await mkdtemp(join(dirname(run.root), 'skill-'));
+  const wrapper = await readOnlyCodexWrapper({ ...run, dir, codexPath: gate.codexPath });
+  const tools = codexToolsSentence(form.schema === FOLLOW_UP_ANSWER_SCHEMA ? 'summary, findings and previous' : 'summary and findings');
+  const outcome = await runCodexReader<StepAnswer>(codexReaderPrompt(prompt, tools), {
+    codexPath: gate.codexPath, cwd: run.root, dir, model, effort, timeoutMs: MAX_TIMEOUT_MS, signal, images: run.images, wrapper, bwrapPath: findBwrap(), privateOutput: true, onSpawn: run.onSpawn,
+  }, {
+    noun: 'skill step', schema: form.schema, schemaFile: 'skill-schema.json', outputFile: 'skill-output.json',
+    parse: (json) => {
+      const parsed = form.output.safeParse(json);
+      return parsed.success ? { ok: true, output: parsed.data } : { ok: false, message: `Codex returned an invalid answer: ${issues(parsed.error)}` };
+    },
+  });
+  const { tokens, startedAt, endedAt } = outcome;
+  const used = tokens.input + tokens.output;
+  const receipt = { model: ran.model, effort: ran.reasoning_effort, tokens: used > 0 ? tokens : null, startedAt, endedAt };
+  if (!outcome.ok) {
+    return { ...receipt, ok: false, message: outcome.message };
+  }
+  return used > maxTokens
+    ? { ...receipt, ok: false, message: `Codex used ${used} tokens, over SF_GATE_MAX_TOKENS (${maxTokens}).` }
+    : { ...receipt, ok: true, output: outcome.output, costUsd: 0 };
+}
+
 const MIN_TOKEN_START = 8;
 
 // Redact factory tokens, including prefixes of at least eight characters left by truncation.
@@ -163,13 +217,16 @@ function withoutTokens(text: string, tokens: readonly string[]): string {
 }
 
 // Return session failures in the step record, with sensitive text redacted.
-async function readByStep(prepared: PreparedPlanStep, { session, guard, prompt, ticket, stateDir, followUp }: PlanReading): Promise<PlanStepRun> {
+async function readByStep(prepared: PreparedPlanStep, { session, codex, guard, prompt, ticket, stateDir, followUp }: PlanReading): Promise<PlanStepRun> {
   const { step } = prepared;
-  const model = step.model ?? session.model;
-  const effort = step.effort ?? session.effort;
+  const byCodex = step.executor === 'codex';
+  const reader = byCodex ? codex.settings : session;
+  const model = step.model ?? reader.model;
+  const effort = step.effort ?? reader.effort;
   const startedAt = new Date().toISOString();
-  const end = (fields: Pick<PlanStepRecord, 'output' | 'error' | 'previous'>, of: { model?: string | null; cost?: number | null } = {}): PlanStepRecord => ({
-    id: step.id, findings: step.findings, ...fields, model: of.model ?? model ?? null, effort: effort ?? null, skills: [...step.skills.names], cost_usd: of.cost === undefined ? 0 : of.cost,
+  const end = (fields: Pick<PlanStepRecord, 'output' | 'error' | 'previous'>, of: { cost?: number | null } & Partial<Pick<StepOutcome, 'model' | 'effort' | 'tokens'>> = {}): PlanStepRecord => ({
+    ...(byCodex ? { executor: 'codex' as const, tokens: of.tokens ?? null } : {}),
+    id: step.id, findings: step.findings, ...fields, model: of.model ?? model ?? null, effort: of.effort ?? effort ?? null, skills: [...step.skills.names], cost_usd: of.cost === undefined ? 0 : of.cost,
     started_at: startedAt, ended_at: new Date().toISOString(),
   });
   if (prepared.error !== undefined) {
@@ -183,23 +240,27 @@ async function readByStep(prepared: PreparedPlanStep, { session, guard, prompt, 
     // Other skills look for other things, so the step then reads the whole plan.
     const prior = followUp?.of.own_steps?.find(({ id, skills }) => id === step.id && isDeepStrictEqual(skills, step.skills.names))?.output;
     const context = followUp !== undefined && prior != null ? { findings: prior.findings, diff: followUp.diff } : undefined;
-    const form = context === undefined ? { schema: ANSWER_SCHEMA, output: answer } : { schema: FOLLOW_UP_ANSWER_SCHEMA, output: followUpAnswer };
-    const guarded = await guard();
+    const form: StepForm = context === undefined ? { schema: ANSWER_SCHEMA, output: answer } : { schema: FOLLOW_UP_ANSWER_SCHEMA, output: followUpAnswer };
+    const guarded = byCodex ? {} : await guard();
     const timeoutMs = step.timeoutMs ?? PLAN_STEP_TIMEOUT_MS;
     const timeout = AbortSignal.timeout(Math.min(timeoutMs, MAX_TIMEOUT_MS));
-    const outcome = await runStructuredSession<PlanStepAnswer | FollowUpStepAnswer>(prompt(stepReading(ticket, step), prepared.blocks, context), {
-      ...session, model, effort, signal: AbortSignal.any([session.signal, timeout]),
-      // Let the redactor track withheld reads so a later failure cannot reveal them.
-      onMessage: async (message: SDKMessage) => void redactor.reviewMessage(message),
-    }, { ...guarded, ...form, noun: 'step', outputNoun: 'answer' });
+    const signal = AbortSignal.any([session.signal, timeout]);
+    const text = prompt(stepReading(ticket, step), prepared.blocks, context);
+    const outcome: StepOutcome = byCodex
+      ? await readCodexStep(text, form, { model, effort: effort as CodexEffort | undefined, signal }, codex)
+      : await runStructuredSession<StepAnswer>(text, {
+        ...session, model, effort, signal,
+        // Let the redactor track withheld reads so a later failure cannot reveal them.
+        onMessage: async (message: SDKMessage) => void redactor.reviewMessage(message),
+      }, { ...guarded, ...form, noun: 'step', outputNoun: 'answer' });
     const measured = outcome.usage === undefined ? {} : { usage: outcome.usage };
     if (outcome.ok) {
       const output = redactor.output(outcome.output);
       const previous = 'previous' in output ? { previous: output.previous } : {};
-      return { ...measured, record: end({ output: settled(output, context?.findings), ...previous, error: null }, { model: outcome.model, cost: outcome.costUsd }) };
+      return { ...measured, record: end({ output: settled(output, context?.findings), ...previous, error: null }, { ...outcome, cost: outcome.costUsd }) };
     }
     const error = timeout.aborted && !session.signal.aborted ? `It reached its time limit of ${limitWords(timeoutMs)}.` : failure(outcome.message);
-    return { ...measured, record: end({ output: null, error }, { model: outcome.model, cost: outcome.usage === undefined ? 0 : outcome.usage?.costUsd ?? null }) };
+    return { ...measured, record: end({ output: null, error }, { ...outcome, cost: outcome.usage === undefined ? 0 : outcome.usage?.costUsd ?? null }) };
   } catch (error) {
     return { record: end({ output: null, error: failure(`The step could not build its path denials: ${error instanceof Error ? error.message : String(error)}`).slice(0, 1000) }) };
   }
@@ -265,34 +326,38 @@ export interface PlanStepLine {
   run?: { model: string | null; cost_usd: number | null; ms: number | null };
 }
 
-// The view omits run details when recorded cost is zero.
-function runOf({ model, cost_usd, started_at, ended_at }: PlanStepRecord): Pick<PlanStepLine, 'run'> {
-  if (cost_usd === 0) {
+// The view omits run details when Claude's recorded cost is zero, and when Codex told no tokens: it
+// may never have started. Codex has no cost in dollars to show.
+function runOf({ executor, tokens, model, cost_usd, started_at, ended_at }: PlanStepRecord): Pick<PlanStepLine, 'run'> {
+  if (executor === 'codex' ? tokens == null : cost_usd === 0) {
     return {};
   }
   const ms = Date.parse(ended_at) - Date.parse(started_at);
-  return { run: { model, cost_usd, ms: ms >= 0 ? ms : null } };
+  return { run: { model, cost_usd: executor === 'codex' ? null : cost_usd, ms: ms >= 0 ? ms : null } };
 }
 
+const readerName = ({ id, executor }: Pick<PlanStep, 'id' | 'executor'>): string => (executor === 'codex' ? `${stepName(id)} (Codex)` : stepName(id));
+const withTokensUsed = (text: string, tokens: GateTokens | null | undefined): string => (tokens == null ? text : `${sentence(text)} ${tokens.input + tokens.output} tokens.`);
+
 function lineOf(step: PlanStepRecord): PlanStepLine {
-  const name = stepName(step.id);
+  const name = readerName(step);
   if (step.output === null) {
-    return { text: `${name} did not finish reading this plan: ${oneLine(step.error ?? 'unknown error')}`, failed: true, ...runOf(step) };
+    return { text: withTokensUsed(`${name} did not finish reading this plan: ${oneLine(step.error ?? 'unknown error')}`, step.tokens), failed: true, ...runOf(step) };
   }
   const { summary, findings } = step.output;
   const counted = (count: number, one: string, many = `${one}s`): string[] => (count === 0 ? [] : [`${count} ${count === 1 ? one : many}`]);
   const nits = findings.filter((item) => item.severity === 'nit').length;
   const counts = step.findings === 'comments' ? counted(findings.length, 'comment') : [...counted(findings.length - nits, 'to fix', 'to fix'), ...counted(nits, 'note')];
   const read = counts.length === 0 ? `${name} read this plan and found nothing.` : `${name} read this plan: ${counts.join(', ')}.`;
-  return { text: `${read} ${oneLine(summary)}`.trimEnd(), failed: false, ...runOf(step) };
+  return { text: withTokensUsed(`${read} ${oneLine(summary)}`.trimEnd(), step.tokens), failed: false, ...runOf(step) };
 }
 
-export function planStepLines(record: Pick<CheckRecord, 'own_steps'> | undefined, steps: ReadonlyArray<Pick<PlanStep, 'id'>> = []): PlanStepLine[] {
+export function planStepLines(record: Pick<CheckRecord, 'own_steps'> | undefined, steps: ReadonlyArray<Pick<PlanStep, 'id' | 'executor'>> = []): PlanStepLine[] {
   const ran = record?.own_steps ?? [];
   return [
     ...ran.map(lineOf),
     ...steps.filter((step) => !ran.some(({ id }) => id === step.id))
-      .map((step) => ({ text: `${stepName(step.id)} has not read this plan. It reads only with the plan check: Check again runs both.`, failed: false })),
+      .map((step) => ({ text: `${readerName(step)} has not read this plan. It reads only with the plan check: Check again runs both.`, failed: false })),
   ];
 }
 

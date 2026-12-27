@@ -721,12 +721,12 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans.', false)]), false);
   // The planned ticket: drawn once the plan check's card says what Plan security took.
   const planned = PAGES.get('#fixture/SF-4/ticket')!;
-  assert.deepEqual(planned, { selector: '#tk-check p.muted', text: 'Opus 5.5 · $0.31 · 2 min' });
-  const small: Modelled = { selectors: ['#tk-check p.muted'], text: 'Opus 5.5 · $0.31 · 2 min' };
+  assert.deepEqual(planned, { selector: '#tk-check p.muted', text: 'gpt-5.6-codex · 2 min' });
+  const small: Modelled = { selectors: ['#tk-check p.muted'], text: 'gpt-5.6-codex · 2 min' };
   const body: Modelled = { selectors: ['#ticket'], text: 'Fixture task body: the planned ticket the capture opens.' };
   assert.equal(holds(planned, [body, small]), true);
   assert.equal(holds(planned, [body]), false);
-  assert.equal(holds(planned, [body, { ...small, text: '$0.31 · 2 min' }]), false);
+  assert.equal(holds(planned, [body, { ...small, text: '2 min' }]), false);
   assert.equal(holds(planned, [body, { ...small, drawn: false }]), false);
   // A page of one check: the board, whose one selector asks for the card of the running workflow step
   // and for the Cypress progress. With either card missing it matches nothing.
@@ -1152,7 +1152,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.ok(completed.every(({ at }) => at > digest.daily_days!.today.from && at <= digest.daily_days!.today.to));
   // The planned ticket's check: the step that read the plan beside it, with what its session took.
   assert.deepEqual((jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage).check?.step_lines, [
-    { text: 'Plan security read this plan and found nothing. Read the plan and the greeting it changes.', failed: false, run: { model: 'claude-opus-5-5', cost_usd: 0.31, ms: 125_000 } },
+    { text: 'Plan security (Codex) read this plan and found nothing. Read the plan and the greeting it changes. 48200 tokens.', failed: false, run: { model: 'gpt-5.6-codex', cost_usd: null, ms: 125_000 } },
   ]);
   // Settings: the fixture workspace's row and the software-factory one.
   assert.deepEqual((jsonOf('/api/workspaces') as WorkspacesPayload).workspaces.map((row) => row.name), ['fixture', 'software-factory']);

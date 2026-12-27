@@ -166,7 +166,7 @@ function wpOwnDoes(step: WorkflowViewStep): string | null {
   const plan = wpReadsPlan(step);
   const then = findings === 'fix' ? (plan ? ' A blocker or a major that it finds holds the start.' : ' What it asks to change goes to a fix before the reviews.')
     : findings === 'comments' ? ` Its comments stay on the ${plan ? 'ticket' : 'job'}'s page.` : '';
-  return `Claude reads the ${plan ? 'plan' : 'change'} by the skill${skills.length === 1 ? '' : 's'} ${wpNames(skills)}.${then}`;
+  return `${step.executor_handler === 'codex' ? 'Codex' : 'Claude'} reads the ${plan ? 'plan' : 'change'} by the skill${skills.length === 1 ? '' : 's'} ${wpNames(skills)}.${then}`;
 }
 
 interface WpCard {

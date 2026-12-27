@@ -331,8 +331,8 @@ function wpMeaning(shown: WfShown, found: WfFound, at: string): string | null {
     }
     const checking = wpPolicyAgents(policy);
     const agent = at.split('.')[2]!;
-    // Enabled steps that read the plan can use Claude’s settings even when only Codex checks.
-    const inherited = agent === 'claude' && (shown.planning?.steps ?? []).some((step) => step.enabled
+    // Enabled Claude steps that read the plan can use Claude’s settings even when only Codex checks.
+    const inherited = agent === 'claude' && (shown.planning?.steps ?? []).some((step) => step.enabled && step.executor_handler === 'claude'
       && (field === 'max_turns' || ((field === 'model' || field === 'effort') && step[`${field}_from`] === 'task_check')));
     return field === 'executor' || inherited || checking.includes(agent) ? null : `Not used: only ${WP_AGENTS[checking[0]!]!.name} checks.`;
   }

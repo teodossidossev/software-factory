@@ -5,10 +5,12 @@
 // Sessions that begin together take the fake's entries in any order, so each step has a model of its own
 // and its entry names it.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { parse as parseYaml } from 'yaml';
+import { addAttachment } from '../src/attachments.js';
 import { loadConfig } from '../src/config.js';
 import { JobStore } from '../src/jobs.js';
 import { MAX_STEP_FINDINGS, MAX_STEP_SUMMARY_CHARS, PLAN_STEP_TIMEOUT_MS, type PlanStepLine, planStepLines, type PlanStepRecord, stepName, stepReading } from '../src/plan-steps.js';
@@ -17,15 +19,17 @@ import { WITHHELD } from '../src/redact.js';
 import { REVIEW_DENIED_TOOLS, SEVERITY_DEFINITIONS } from '../src/review.js';
 import { DASHBOARD_TOKEN_FILE, MCP_TOKEN_FILE } from '../src/secrets.js';
 import { skillMembers } from '../src/skills.js';
+import { codexCheckPrompt } from '../src/task-check-codex.js';
 import { type CheckFinding, type CheckOutput, type CheckRecord, type CheckRun, CheckStore, checkLines, checkSettings, checkSummary, runTaskCheck, TaskChecks, taskSha256 } from '../src/task-check.js';
 import { FINDING_KIND_DEFINITIONS, POINTS_INSTRUCTION, proposalId } from '../src/task-check-output.js';
 import { manualCheckSettings } from '../src/task-check-settings.js';
 import { DRAFT_MARKER, writeTask } from '../src/task-file.js';
 import { taskWorkflow } from '../src/task-workflow.js';
+import { planningExecutor } from '../src/workflow-agent.js';
 import { prepareWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { formatDiagnostic, loadWorkflow, WorkflowError } from '../src/workflow.js';
 import type { Template } from '../src/workflow-schema.js';
-import { assertPathDenials, codexLog, codexScript, type Env, fakeCodex, newEnv, newRepo, processEnv, reviewLog, reviewScript, runCli, skillsSourceDir, temp } from './support/harness.js';
+import { assertPathDenials, bwrapLog, codexLog, codexScript, type Env, fakeCodex, git, newEnv, newRepo, processEnv, reviewLog, reviewScript, runCli, skillsSourceDir, temp } from './support/harness.js';
 
 let counter = 0;
 
@@ -113,6 +117,7 @@ test('a job never sees the step: its snapshot has the same bytes with and withou
   const task = '---\nticket: T-1\ntitle: Task\nbase: main\n---\n\n# T-1: Task\n';
   const bytes = async (own?: string): Promise<Buffer> => prepareWorkflowSnapshot(workspace, config, task, undefined, await folder(own));
   assert.deepEqual(await bytes(planStep()), await bytes());
+  assert.deepEqual(await bytes(planStep({ executor: 'codex' })), await bytes());
   for (const override of ['plan_security:model=opus', 'plan_security:enabled=false']) {
     const read = taskWorkflow(task.replace('base: main\n', `base: main\noverrides: ${override}\n`), 'T-1.md');
     assert.deepEqual(await failure(async () => loadWorkflow('demo', await folder(planStep({ optional: 'true' })), read)), ['T-1.md: overrides entry 1: Unknown step.']);
@@ -120,9 +125,22 @@ test('a job never sees the step: its snapshot has the same bytes with and withou
 });
 
 const BEFORE_START = 'Before the start a step of your own stands only with the plan check: write after: task_check.';
-const ONLY_SKILL = 'With the plan check only a step with the action skill can stand: write executor: claude and action: skill.';
+const ONLY_SKILL = 'With the plan check only a step with the action skill can stand: write action: skill.';
 const OTHER_FIELD = 'With the plan check a step takes only id, executor, action, skills, model, effort, timeout_ms, findings, optional and enabled: remove it here.';
 const NO_SKILL = 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].';
+
+test('who reads is the handler of the executor that the workflow binds, and Codex by its name alone where none is bound', async () => {
+  const readerOf = async (text: string): Promise<string | undefined> => {
+    const { bindings, planning } = await effective(text);
+    return planningExecutor(bindings, planning!.steps![0]!)?.handler;
+  };
+  assert.equal(await readerOf(planStep()), 'claude');
+  assert.equal(await readerOf(planStep({ executor: 'reader' }, ['bindings: {executors: {reader: {kind: agent, handler: codex}}}'])), 'codex');
+  assert.equal(planningExecutor({ executors: { claude: { kind: 'agent', handler: 'claude' } } }, { executor: 'codex' })?.handler, 'codex');
+  assert.equal(planningExecutor({}, { executor: 'reader' }), undefined);
+  const swapped = 'bindings: {executors: {codex: {kind: agent, handler: claude}}, actions: {skill: {executor: codex, handler: skill}}}';
+  assert.equal(await readerOf(planStep({ executor: 'codex' }, [swapped])), 'claude');
+});
 
 test('each mistake is refused at its line and without a value of the file: another stage, a step after an added one, another action, a field it does not take, no skill, another executor, a switch, an effort, an ID that is taken, a skill that is not installed', async () => {
   const of = 'insert_after.0.step';
@@ -143,16 +161,14 @@ test('each mistake is refused at its line and without a value of the file: anoth
     [planStep({ skills: undefined }), 'step:', `${of}.skills`, NO_SKILL],
     [planStep({ enabled: 'false' }), 'enabled', `${of}.enabled`, 'Only an optional step can be disabled.'],
     [planStep({ effort: 'minimal' }), 'effort', `${of}.effort`, 'Effort must be one of low, medium, high, xhigh, max.'],
-    [planStep({ executor: 'codex' }, ['bindings: {actions: {skill: {executor: codex, handler: skill}}}']), 'executor', `${of}.executor`, 'Only Claude runs a step with the action skill: write executor: claude and action: skill.'],
+    [planStep({ executor: 'codex', effort: 'max' }), 'effort', `${of}.effort`, 'Effort must be one of low, medium, high, xhigh.'],
+    [planStep({ executor: 'command' }), 'executor', `${of}.executor`, 'Write executor: claude or executor: codex for a skill step beside the plan check.'],
     ...['implement', 'delivery', 'approval', 'task_check', 'merge'].map((id): [string, string, string, string] => [planStep({ id }), 'id: ', `${of}.id`, 'Duplicate node ID.']),
     [second({ skills: '[tdd]' }, 'task_check'), 'id: plan_security\n      executor: claude\n      action: skill\n      skills: [tdd]', 'insert_after.1.step.id', 'Duplicate node ID.'],
   ];
   for (const [text, needle, field, message] of refusals) {
     assert.deepEqual(await failure(() => effective(text)), [`workflows/demo.yaml:${at(text, needle)}: ${field}: ${message}`], text);
   }
-  // Codex as the runner of today's action: the action is bound to another one, and only Claude runs it.
-  const codex = await failure(() => effective(planStep({ executor: 'codex' })));
-  assert.ok(codex.some((line) => line.endsWith('The action is bound to another executor.')) && codex.every((line) => !line.includes('grilling')), codex.join('\n'));
   // The same in the shared file, and in the workspace's change of a shared step: cited where the mistake stands.
   const field = planStep({ session: 'fresh' });
   assert.deepEqual(await failure(() => effective(undefined, field)), [`workflows/_shared.yaml:${at(field, 'session')}: ${of}.session: ${OTHER_FIELD}`]);
@@ -371,18 +387,180 @@ test('it runs beside Claude, beside Codex alone and beside both; with Codex alon
     assert.deepEqual(verdictOf(record), ['checked', 'not_ready', [{ ...OWN, problem: `Plan security: ${OWN.problem}` }]], executor);
     assert.deepEqual([(await reviewLog(env)).length, runs === 0 ? 0 : (await codexLog(env)).length], [sessions, runs], executor);
     assert.deepEqual([record.own_steps!.length, record.codex?.status], [1, executor === 'both' ? 'checked' : undefined], executor);
+    if (runs > 0) {
+      assert.equal((await codexLog(env))[0]!.prompt, codexCheckPrompt(checkPrompt('C-1', taskText())), executor);
+    }
+    // A step of Claude says nothing of an executor or of tokens.
+    assert.deepEqual(['executor', 'tokens'].map((field) => Object.hasOwn(record.own_steps![0]!, field)), [false, false], executor);
   }
 });
 
+// ---------- A step that Codex reads ----------
+
+const WITH_CLAUDE = 'planning: {task_check: {executor: claude}}';
+const argAfter = (argv: string[], name: string): string => argv[argv.indexOf(name) + 1]!;
+
+test('a Codex step reads in the check\'s checkout and in the sandbox of the Codex check, with the plan, its skills and a folder of its own; its tokens stand beside the check\'s dollars', async (t) => {
+  const file = planStep({ executor: 'codex', model: 'gpt-5.4', effort: 'xhigh' }, [WITH_CLAUDE]);
+  const { env, workspace, check, lines: linesNow } = await bench(t, file, { ...codex(), SF_CODEX_MODEL: 'gpt-5.3-codex', SF_CODEX_EFFORT: 'low' });
+  await codexScript(env, [{ output: { summary: SUMMARY, findings: [finding('nit')] } }]);
+  const ready = await check([checked()]);
+  assert.deepEqual(verdictOf(ready), ['checked', 'ready', [{ ...finding('nit'), problem: 'Plan security: A nit problem.' }]]);
+  const [step] = ready.own_steps!;
+  assert.deepEqual([step!.executor, step!.model, step!.effort, step!.tokens, step!.cost_usd, ready.cost_usd, ready.codex_tokens, ready.codex], [
+    'codex', 'gpt-5.4', 'xhigh', { input: 1000, cached_input: 200, output: 100 }, 0, 0.0456, undefined, undefined,
+  ]);
+  const ms = Date.parse(step!.ended_at) - Date.parse(step!.started_at);
+  assert.deepEqual(await linesNow(), [{ text: `Plan security (Codex) read this plan: 1 note. ${SUMMARY} 1100 tokens.`, failed: false, run: { model: 'gpt-5.4', cost_usd: null, ms } }]);
+
+  const [[own], [main]] = [await codexLog(env), await reviewLog(env)];
+  assert.equal(own!.cwd, main!.cwd);
+  assert.equal(main!.prompt, checkPrompt('C-1', taskText()));
+  // The prompt of a Claude step but for the line about its tools.
+  const reading = stepReading('C-1', { id: 'plan_security', findings: 'fix' });
+  const skill = /<skill name="grilling">\n[^]*?<\/skill>/.exec(own!.prompt)![0];
+  const claudes = checkPrompt('C-1', taskText(), undefined, skill, undefined, undefined, undefined, undefined, reading).split('\n');
+  const codexs = own!.prompt.split('\n');
+  assert.deepEqual(codexs.filter((_, index) => index !== 1), claudes.filter((_, index) => index !== 1));
+  assert.match(codexs[1]!, /read-only commands inside this directory.*do not read credentials.*output schema: summary and findings\./);
+  assert.doesNotMatch(own!.prompt, /paraphrase|Read, Grep and Glob/);
+  assert.equal(argAfter(own!.argv, '--model'), 'gpt-5.4');
+  assert.ok(own!.argv.includes('model_reasoning_effort=xhigh'));
+
+  // The sandbox: the checkout read-only, one folder to write in, and the work checkout's Task folder hidden.
+  const wrapped = (await bwrapLog(env)).find(({ argv }) => argv.includes(fakeCodex))!.argv;
+  const checkout = wrapped.indexOf(own!.cwd);
+  assert.deepEqual(wrapped.slice(checkout - 1, checkout + 2), ['--ro-bind', own!.cwd, own!.cwd]);
+  const hidden = wrapped.flatMap((arg, index) => (arg === '--tmpfs' ? [wrapped[index + 1]!] : []));
+  const taskDir = join(workspace.workCheckout, '.software-factory');
+  assert.ok(hidden.some((path) => taskDir === path || taskDir.startsWith(`${path}/`)), hidden.join());
+  assert.ok(!wrapped.includes(workspace.workCheckout));
+  const folder = wrapped[wrapped.lastIndexOf('--bind') + 1]!;
+  assert.match(folder, /\/skill-[^/]+$/);
+  assert.deepEqual([dirname(folder), dirname(argAfter(own!.argv, '--output-schema')), dirname(argAfter(own!.argv, '--output-last-message'))], [dirname(own!.cwd), folder, folder]);
+});
+
+test('a Codex step gets the check\'s pictures, and of a repository that keeps its Task files the checkout\'s Task folder is hidden too, after the checkout is mounted', async (t) => {
+  const { env, workspace, check, put } = await bench(t, planStep({ executor: 'codex' }, [WITH_CLAUDE]), codex());
+  await writeFile(join(workspace.workCheckout, '.software-factory', 'OTHER.md'), 'Another plan.\n');
+  git(workspace.workCheckout, 'add', '-f', '.software-factory/OTHER.md');
+  git(workspace.workCheckout, 'commit', '-q', '-m', 'another plan');
+  const picture = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('png-body')]);
+  await addAttachment(workspace, 'C-1', picture, new JobStore(env.state));
+  await put(`${taskText()}\n![the mockup](C-1/1.png)\n`);
+  await codexScript(env, [{ output: { summary: SUMMARY, findings: [] } }]);
+  assert.equal((await check([checked()])).status, 'checked');
+  const [own] = await codexLog(env);
+  assert.deepEqual(own!.images.map(({ sha256 }) => sha256), [createHash('sha256').update(picture).digest('hex')]);
+  const wrapped = (await bwrapLog(env)).find(({ argv }) => argv.includes(fakeCodex))!.argv;
+  const hidden = wrapped.indexOf(join(own!.cwd, '.software-factory'));
+  assert.deepEqual([wrapped[hidden - 1], hidden > wrapped.indexOf(own!.cwd)], ['--tmpfs', true], wrapped.join(' '));
+});
+
+test('a blocker and a major of a Codex step hold the start; a follow-up gives it its own earlier findings and the diff', async (t) => {
+  const { env, check, put } = await bench(t, planStep({ executor: 'codex' }, [WITH_CLAUDE]), codex());
+  const [blocker, major] = [finding('blocker', 'The token goes to the log.'), finding('major', 'It names no owner.')];
+  await codexScript(env, [{ output: { summary: SUMMARY, findings: [blocker] } }]);
+  assert.deepEqual(verdictOf(await check([checked()])), ['checked', 'not_ready', [{ ...blocker, problem: `Plan security: ${blocker.problem}` }]]);
+  await put(taskText([1]));
+  await codexScript(env, [{ output: { summary: SUMMARY, findings: [blocker, major] } }]);
+  await check([checked({ findings: [OWN], verdict: 'not_ready' })]);
+  await put(taskText([1, 2]));
+  const previous = [{ id: 'F1', status: 'resolved', note: 'The revision answers it.' }, { id: 'F2', status: 'open', note: 'Still none.' }];
+  await codexScript(env, [{ output: { summary: SUMMARY, findings: [], previous } }]);
+  const followed = await check([{ output: { ...READY, previous: [{ id: 'F1', status: 'resolved', note: 'Fixed.' }] } }]);
+  assert.deepEqual([followed.mode, followed.own_steps![0]!.previous, ...verdictOf(followed)], ['follow_up', previous, 'checked', 'not_ready', [{ ...major, problem: `Plan security: ${major.problem}` }]]);
+  const { prompt } = (await codexLog(env)).at(-1)!;
+  assert.deepEqual([...prompt.matchAll(/^  problem: (.*)$/gm)].map((match) => match[1]), [blocker.problem, major.problem]);
+  assert.match(prompt.split('\n')[1]!, /output schema: summary, findings and previous\. /);
+  assert.match(prompt, /<task_file_diff>\n[^]*-line 2\n\+changed 2/);
+});
+
+test('a Codex step that failed after it started: an exit code, no answer, one that does not fit, too many tokens and the time limit, each with its line; a limit that no timer can hold does not end it', async (t) => {
+  const file = (timeout_ms?: string): string => planStep({ executor: 'codex', timeout_ms }, [WITH_CLAUDE]);
+  const { env, check, put, lines: linesNow } = await bench(t, file(), { ...codex(), SF_GATE_MAX_TOKENS: '1200', SF_CODEX_MODEL: 'gpt-5.3-codex', SF_CODEX_EFFORT: 'medium' });
+  const cases: Array<[run: Record<string, unknown>, error: RegExp, tokens: number | null, timeout?: string]> = [
+    [{ exitCode: 7 }, /^Codex exited with code 7: fake codex: something went wrong$/, 1100],
+    [{ noOutput: true }, /^Codex wrote no output\.$/, 1100],
+    [{ output: { summary: SUMMARY, findings: [{ severity: 'major' }] } }, /^Codex returned an invalid answer: findings\..+/, 1100],
+    [{ output: { summary: SUMMARY, findings: [] }, usage: { input_tokens: 1200, cached_input_tokens: 50, output_tokens: 100 } }, /^Codex used 1300 tokens, over SF_GATE_MAX_TOKENS \(1200\)\.$/, 1300],
+    [{ exitCode: 7, usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } }, /^Codex exited with code 7/, null],
+    [{ waitFile: 'never' }, /^It reached its time limit of 1 second\.$/, null, '1000'],
+  ];
+  for (const [index, [run, error, tokens, timeout]] of cases.entries()) {
+    await putFile(env, file(timeout));
+    await put(taskText([index]));
+    await codexScript(env, [run]);
+    const record = await check([checked()]);
+    const [step] = record.own_steps!;
+    assert.match(step!.error!, error);
+    assert.deepEqual([record.status, record.error!.startsWith(`Plan security failed: ${step!.error!}`)], ['failed', true], record.error!);
+    assert.deepEqual([step!.output, step!.model, step!.effort, step!.cost_usd, record.cost_usd], [null, 'gpt-5.3-codex', 'medium', 0, 0.0456]);
+    assert.equal(step!.tokens === null ? null : step!.tokens!.input + step!.tokens!.output, tokens);
+    // Only where Codex told its tokens does the line have them, and the model and the time below it.
+    const said = `Plan security (Codex) did not finish reading this plan: ${step!.error!}`;
+    const ms = Date.parse(step!.ended_at) - Date.parse(step!.started_at);
+    assert.deepEqual(await linesNow(), [tokens === null ? { text: said, failed: true } : { text: `${said.endsWith('.') ? said : `${said}.`} ${tokens} tokens.`, failed: true, run: { model: 'gpt-5.3-codex', cost_usd: null, ms } }]);
+    // No session of Claude took its place.
+    assert.equal((await reviewLog(env)).length, index + 1);
+  }
+  await putFile(env, file('3000000000'));
+  await put(taskText([40]));
+  await codexScript(env, [{ output: { summary: SUMMARY, findings: [] }, delayMs: 300 }]);
+  assert.deepEqual(verdictOf(await check([checked()])), ['checked', 'ready', []]);
+});
+
+test('a Codex step that never started, with Codex switched off or without its sandbox, has failed without tokens and without another reader; one of comments holds nothing', async (t) => {
+  for (const [extra, error] of [[{ SF_GATE: 'off' }, /^Codex is not available \(/], [{ ...codex(), SF_SANDBOX: 'off' }, /^Codex reads a plan only in its read-only sandbox, and SF_SANDBOX is off\.$/]] as const) {
+    const { env, check, put, lines: linesNow } = await bench(t, planStep({ executor: 'codex' }, [WITH_CLAUDE]), extra);
+    const record = await check([checked()]);
+    const [step] = record.own_steps!;
+    assert.match(step!.error!, error);
+    assert.deepEqual([record.status, record.error], ['failed', `Plan security failed: ${step!.error!} The plan check itself found the plan ready.`]);
+    assert.deepEqual([step!.executor, step!.tokens, step!.cost_usd, record.cost_usd], ['codex', null, 0, 0.0456]);
+    assert.deepEqual(await linesNow(), [{ text: `Plan security (Codex) did not finish reading this plan: ${step!.error!}`, failed: true }]);
+    await putFile(env, planStep({ executor: 'codex', findings: 'comments' }, [WITH_CLAUDE]));
+    await put(taskText([1]));
+    assert.deepEqual([...verdictOf(await check([checked()])), (await reviewLog(env)).length], ['checked', 'ready', [], 2]);
+    await assert.rejects(codexLog(env), { code: 'ENOENT' });
+  }
+});
+
+test('two Codex steps beside a Codex check: each of the three has its own folder, answer, tokens, model, effort and skills, and the steps never take the check\'s', async (t) => {
+  const second = insert({ ...EXAMPLE, id: 'plan_words', executor: 'codex', model: 'gpt-5.2-codex', effort: 'high' });
+  const file = planStep({ executor: 'codex' }, [...second, 'planning: {task_check: {executor: codex, codex: {model: gpt-5.4, effort: high, skills: [tdd]}}}']);
+  const { env, check } = await bench(t, file, { ...codex(), SF_CODEX_MODEL: 'gpt-5.3-codex', SF_CODEX_EFFORT: 'low' });
+  const usage = (input_tokens: number): Record<string, number> => ({ input_tokens, cached_input_tokens: 0, output_tokens: 1 });
+  await codexScript(env, [
+    { model: 'gpt-5.4', output: READY, usage: usage(10) },
+    { model: 'gpt-5.3-codex', output: { summary: 'Security read.', findings: [] }, usage: usage(20) },
+    { model: 'gpt-5.2-codex', output: { summary: 'Words read.', findings: [finding('nit')] }, usage: usage(30) },
+  ]);
+  const record = await check([]);
+  assert.deepEqual(verdictOf(record), ['checked', 'ready', [{ ...finding('nit'), problem: 'Plan words: A nit problem.' }]]);
+  assert.deepEqual([record.codex_tokens?.input, record.cost_usd], [10, 0]);
+  assert.deepEqual(record.own_steps!.map(({ id, model, effort, output, tokens }) => [id, model, effort, output?.summary, tokens?.input]), [
+    ['plan_security', 'gpt-5.3-codex', 'low', 'Security read.', 20], ['plan_words', 'gpt-5.2-codex', 'high', 'Words read.', 30],
+  ]);
+  const runs = await codexLog(env);
+  assert.deepEqual(runs.map(({ argv, prompt }) => [argAfter(argv, '--model'), argv.find((arg) => arg.startsWith('model_reasoning_effort=')), prompt.includes('<skill name="grilling">'), prompt.includes('<skill name="tdd">')]).sort(), [
+    ['gpt-5.2-codex', 'model_reasoning_effort=high', true, false], ['gpt-5.3-codex', 'model_reasoning_effort=low', true, false], ['gpt-5.4', 'model_reasoning_effort=high', false, true],
+  ]);
+  const folders = runs.map(({ argv }) => ['--output-schema', '--output-last-message'].map((name) => dirname(argAfter(argv, name))));
+  assert.ok(folders.every(([schema, answer]) => schema === answer));
+  assert.equal(new Set(folders.flat()).size, 3);
+});
+
 test('a cancel ends the check\'s session and the steps\' and stores nothing; the checkout is gone', async (t) => {
-  const { env, checks, start } = await bench(t, TWO('fix', 'comments'));
+  const { env, checks, start } = await bench(t, `${TWO('fix', 'comments')}${insert({ ...EXAMPLE, id: 'plan_words', executor: 'codex' }).join('\n')}\n`, codex());
   const waits = (name: string): Record<string, unknown> => ({ startFile: `${name}.pid`, waitFile: 'never' });
+  await codexScript(env, [waits('codex')]);
   await reviewScript(env, [says([], waits('one')), says([], waits('two'), WORDING), checked({}, waits('check'))]);
   const controller = new AbortController();
   const ended = start(controller.signal);
   const pids: number[] = [];
   const deadline = Date.now() + 60_000;
-  for (const name of ['one', 'two', 'check']) {
+  for (const name of ['one', 'two', 'codex', 'check']) {
     for (;;) {
       const pid = Number(await readFile(join(env.home, `${name}.pid`), 'utf8').catch(() => '')); // not written yet: its session has not begun
       if (pid > 0) {

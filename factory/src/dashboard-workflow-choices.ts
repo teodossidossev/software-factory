@@ -7,9 +7,9 @@ import {
   type WorkflowViewStep,
 } from './dashboard-workflow.js';
 import { MAX_REVISION_ROUNDS, WORKSPACE_NAME_PATTERN } from './registry.js';
-import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, resolveWorkflowModel, takesModel } from './workflow-agent.js';
+import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, planningExecutor, resolveWorkflowModel, takesModel } from './workflow-agent.js';
 import type { WorkflowValue } from './workflow-edit.js';
-import { type Path, place } from './workflow-graph.js';
+import { isCodex, type Path, place } from './workflow-graph.js';
 import { OWN_STEP_FINDINGS, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 import { parseSource, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
@@ -41,10 +41,11 @@ const agentOf = (handler: unknown): WorkflowViewAgent | undefined => (handler ==
 const stepsIn = (nodes: readonly WorkflowViewNode[]): WorkflowViewStep[] => nodes.filter((node) => node.type === 'step');
 const allSteps = ({ planning, nodes }: Pick<Values, 'nodes'> & Partial<Values>): WorkflowViewStep[] => [...planning?.steps ?? [], ...stepsIn(nodes)];
 
-export function launchOf({ bindings }: Template, step: { executor: string; action: string }): { executor: ExecutorBinding | undefined; action: ActionBinding | undefined; modelled: boolean } {
-  const executor = Object.hasOwn(bindings.executors ?? {}, step.executor) ? bindings.executors![step.executor] : undefined;
+// With planning on, the step stands beside the plan check, where Codex too runs an action skill.
+export function launchOf({ bindings }: Template, step: { executor: string; action: string }, planning = false): { executor: ExecutorBinding | undefined; action: ActionBinding | undefined; modelled: boolean } {
+  const executor = planning ? planningExecutor(bindings, step) : Object.hasOwn(bindings.executors ?? {}, step.executor) ? bindings.executors![step.executor] : undefined;
   const action = Object.hasOwn(bindings.actions ?? {}, step.action) ? bindings.actions![step.action] : undefined;
-  return { executor, action, modelled: takesModel(executor, action) };
+  return { executor, action, modelled: (planning && isCodex(executor)) || takesModel(executor, action) };
 }
 
 // Null means there is no factory setting for the field.
@@ -63,14 +64,15 @@ export function launchSettingsOf(action: ActionBinding): WorkflowViewLaunchSetti
   return Object.hasOwn(MODEL_LAUNCHES, action.handler) ? { ...settings, model: resolveWorkflowModel({ model: null }, action, MODEL_NAMES) ?? null } : settings;
 }
 
-// A plan-reading step falls back to the shown plan check's Claude settings.
+// A Claude step beside the plan check falls back to the shown check's Claude settings, a Codex step to
+// the factory's Codex settings.
 function stepBelow(
   step: WorkflowViewStep, under: WorkflowViewStep | undefined, field: (typeof FIELDS)[number], setting: (name: string) => WorkflowViewSetting | undefined, check: WorkflowViewCheckPolicy['claude'] | undefined,
 ): WorkflowViewBelow {
   if (under?.[`${field}_from`] === 'step') {
     return { value: under[field], from: under[`${field}_in`] ?? 'default', setting: null };
   }
-  if (step.parent === TASK_CHECK_STAGE) {
+  if (step.parent === TASK_CHECK_STAGE && step.executor_handler === 'claude') {
     return { value: check?.[field].value ?? null, from: 'task_check', setting: null };
   }
   const name = step.launch_settings?.[field] ?? null;
@@ -139,9 +141,11 @@ export function choicesOf(
   for (const step of allSteps(shown)) {
     const agent = step.executor_kind === 'agent' ? agentOf(step.executor_handler) : undefined;
     if (agent !== undefined) {
-      const { action, modelled } = launchOf(shown.workflow, step);
+      const planning = step.parent === TASK_CHECK_STAGE;
+      const { action, modelled } = launchOf(shown.workflow, step, planning);
+      const launched = !planning ? action : agent === 'codex' ? PLANNING_ACTIONS.codex : undefined;
       rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({
-        at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting, check), action: step.parent === TASK_CHECK_STAGE ? undefined : action,
+        at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting, check), action: launched,
       })));
     }
     if (step.optional) {
@@ -172,7 +176,7 @@ export function choicesOf(
   }
   return Object.fromEntries(rows.map(({ at, of, below, action }): [string, WorkflowViewChoice] => {
     const path = pathIn(shown.workflow, at);
-    const inherited = path?.[1] === 'steps' ? modelIn(shown.workflow, `planning.${TASK_CHECK_STAGE}.claude.model`, PLANNING_ACTIONS.claude, config) : undefined;
+    const inherited = path?.[1] === 'steps' && of.agent === 'claude' ? modelIn(shown.workflow, `planning.${TASK_CHECK_STAGE}.claude.model`, PLANNING_ACTIONS.claude, config) : undefined;
     const [mark, belowMark] = at.endsWith('.model') ? [shown, under].map(({ workflow }) => markOf(modelIn(workflow, at, action, config) ?? inherited)) : [];
     return [at, { ...of, own: path !== undefined && own(path), below, ...(mark === undefined ? {} : { mark }), ...(belowMark === undefined ? {} : { below_mark: belowMark }) }];
   }));

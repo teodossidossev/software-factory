@@ -3443,6 +3443,24 @@ test('workflow plan step: under Plan check on the rail with who reads, when, wha
   assert.match(inspector(bare).querySelector('dd')!.textContent, /^Claude Code default · as the plan check/);
 });
 
+test('workflow plan step: one that Codex reads names Codex on the rail and in its details, with the values, the efforts and the settings of Codex', async () => {
+  const page = await openSteps(await withFile([
+    ...PLANNED.slice(0, 6), '  - after: task_check', '    step: {id: plan_security, executor: codex, action: skill, skills: [security-audit]}',
+    '  - after: task_check', '    step: {id: plan_words, executor: codex, action: skill, skills: [look], model: gpt-5.6-terra, effort: low, findings: comments}',
+  ]));
+  assert.deepEqual([titleOf(subOf(page, 'plan_security')), own(subOf(page, 'plan_security'), 'wp-does')[0]!.textContent, subOf(page, 'plan_security').dataset.actors], [
+    ['Codex', 'beside the plan check'], 'Codex reads the plan by the skill security-audit. A blocker or a major that it finds holds the start.', 'codex',
+  ]);
+  stepButton(page, 'plan_security').click();
+  assert.equal(partOf(page, 'Cost')!.querySelector('p')!.textContent, 'One more Codex session at every check of a plan. What it took stands on the ticket\'s page.');
+  assert.match(partOf(page, 'Settings')!.textContent, /SF_CODEX_MODEL.*SF_CODEX_EFFORT/);
+  assert.doesNotMatch(partOf(page, 'Settings')!.textContent, /as the plan check|Sonnet/);
+  assert.deepEqual(offered(page, 'steps.plan_security.effort').map((choice) => choice.replace('*', '')), FORM.efforts.codex);
+  stepButton(page, 'plan_words').click();
+  const rows = settingRows(page);
+  assert.deepEqual([rows.Model, rows.Effort].map((value) => value!.split(' · ')[0]), ['gpt-5.6-terra', 'low']);
+});
+
 test('workflow plan step: with Codex alone checking, Plan check\'s details call a value of Claude\'s not used only where no step that is on takes it', async () => {
   const UNUSED = 'Not used: only Codex checks.';
   const step = (more: string): string[] => ['insert_after:', '  - after: task_check', `    step: {id: plan_security, executor: claude, action: skill, skills: [security-audit]${more}}`];
@@ -3453,6 +3471,7 @@ test('workflow plan step: with Codex alone checking, Plan check\'s details call 
     // Its own model and effort take the place of the plan check's; the turns are always the plan check's.
     [step(', model: claude-opus-5-6'), ['Claude model']],
     [step(', model: claude-opus-5-6, effort: low'), ['Claude model', 'Claude effort']],
+    [step('').map((line) => line.replace('executor: claude', 'executor: codex')), ['Claude model', 'Claude effort', 'Claude turn limit']],
   ] as const) {
     const page = await openSteps(await withFile(['planning:', '  task_check: {executor: codex, claude: {skills: [look]}}', ...added]), {}, '#workflow/plan:task_check');
     const said = Object.entries(settingRows(page)).filter(([, value]) => value.includes(UNUSED)).map(([name]) => name);

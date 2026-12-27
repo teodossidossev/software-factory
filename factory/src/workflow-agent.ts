@@ -38,6 +38,12 @@ export const takesModel = (executor: ExecutorBinding | undefined, action: Action
   executor?.kind === 'agent' && action !== undefined && Object.hasOwn(MODEL_LAUNCHES, action.handler) && MODEL_LAUNCHES[action.handler as ModelLaunch] === executor.handler
 );
 
+// Who reads the plan in a step beside the plan check. The name codex needs no binding there; a
+// binding of that name decides like any other.
+export function planningExecutor({ executors = {} }: Bindings, { executor }: Pick<Step, 'executor'>): ExecutorBinding | undefined {
+  return Object.hasOwn(executors, executor) ? executors[executor] : executor === 'codex' ? { kind: 'agent', handler: 'codex' } : undefined;
+}
+
 // Undefined leaves model selection to the provider.
 export function resolveWorkflowModel(step: Pick<Step, 'model'>, action: ActionBinding | undefined, settings: ModelSettings): string | undefined {
   if (step.model !== undefined && step.model !== null) {

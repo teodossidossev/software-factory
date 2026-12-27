@@ -283,7 +283,7 @@ export interface CheckOptions {
   configDir: string;
   worktreeRoot: string;
   codex?: CodexCheckSettings;
-  // Available even when automatic Codex checks are off.
+  // The factory's Codex settings, also when automatic Codex checks are off. A Codex plan step reads by them.
   codexDefaults?: CodexCheckSettings;
   // Omitted executor uses Claude and may add Codex if due.
   executor?: TaskCheckExecutor;
@@ -506,7 +506,8 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     };
     const guard = async () => ({ deny: checkDeniedRules(workspace.workCheckout, options.stateDir, options.configDir), hooks: guardHooks(cwd, await tmpRoots()) });
     const startSteps = (decisions: DecisionDocs | undefined): void => {
-      stepRuns = readPlan(steps, { session, guard, ticket, stateDir: options.stateDir, followUp: plan, prompt: (reading, blocks, previous) => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, previous, reading, flow.steps) });
+      stepRuns = readPlan(steps, { session, guard, ticket, stateDir: options.stateDir, codex: { settings: options.codexDefaults ?? NO_CODEX, run: codexRun }, followUp: plan,
+        prompt: (reading, blocks, previous) => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, previous, reading, flow.steps) });
     };
     if (primary === 'codex') {
       const decisions = await workspaceDecisionDocs(workspace.name, cwd, options.configDir);

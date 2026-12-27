@@ -1,21 +1,20 @@
 // Codex reads the Task as a primary or supplemental checker and can revise it.
 // Checks use the read-only wrapper when enabled. Revisions require it.
 import { mkdir, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import * as z from 'zod/v4';
+import { codexReaderPrompt, codexToolsSentence, readOnlyCodexWrapper, runCodexReader } from './codex-reader.js';
 import type { CodexEffort, Gate } from './config.js';
 import { ownerOf } from './conversation.js';
 import { answerQuestion, askQuestion, type CoordinatorState, MAX_QUESTION_CHARS, readCoordinator } from './coordinator.js';
 import { FactoryError } from './errors.js';
 import { plural } from './queue-plan.js';
-import { codexHome, type CodexRunSettings, codexRunSettings, type CodexTask, findBwrap, GATE_SANDBOX_UNAVAILABLE, noTokens, redactedGateOutcome, runCodex, strictSchema } from './gate.js';
+import { type CodexRunSettings, codexRunSettings, type CodexTask, findBwrap, GATE_SANDBOX_UNAVAILABLE, noTokens, redactedGateOutcome, runCodex } from './gate.js';
 import type { GateTokens } from './jobs.js';
 import { listSkills, type SkillBlocks, type SkillList } from './planning-skills.js';
 import { Redactor } from './redact.js';
 import type { Workspace } from './registry.js';
 import { issues, SEVERITIES, type Severity } from './review.js';
-import { gateWrapper, type PathDenials, pathDenials } from './sandbox-denials.js';
 import { factoryTokens } from './secrets.js';
 import { requestFile } from './setup.js';
 import { guardJiraWrite } from './jira-plan.js';
@@ -23,6 +22,8 @@ import { SKILL_BLOCKS_LINE, type SkillNames } from './skills.js';
 import { checkTaskContent, TASK_DIR, taskSha256, type TicketRef, withFrontMatterOf } from './task-file.js';
 import type { CheckFinding, CheckOutput, CheckRecord } from './task-check.js';
 import { type RecordedKind, TicketHistory } from './ticket-history.js';
+
+export { CHECK_TOOLS_SENTENCE, codexCheckSchema, withTaskFolderHidden } from './codex-reader.js';
 
 // A missing executor means Codex here. A null model means unknown.
 // Skill names, when present, belong to this check's own list.
@@ -75,33 +76,9 @@ export const BOTH_REASON = 'the workspace\'s plan check runs both Claude and Cod
 // Stored in the codex directory beside the check worktree.
 export const CODEX_CHECK_SCHEMA_FILE = 'codex-check-schema.json';
 export const CODEX_CHECK_OUTPUT_FILE = 'codex-check-output.json';
-// Keep this sentence in sync with the second line of checkPrompt.
-export const CHECK_TOOLS_SENTENCE = 'Your tools are Read, Grep and Glob, inside this directory only; nothing else is available.';
-export const CODEX_TOOLS_SENTENCE = 'You work read-only: you may run read-only commands inside this directory (`rg`, `git log`, `git show`, reading files); do not leave it, and do not read credentials (`.env*` files, keys, `~/.ssh`, `~/.config`). Answer with JSON matching the output schema: paraphrase, findings, files and verdict.';
+export const CODEX_TOOLS_SENTENCE = codexToolsSentence('paraphrase, findings, files and verdict');
 
-function withoutMinLength(schema: unknown): unknown {
-  if (Array.isArray(schema)) {
-    return schema.map(withoutMinLength);
-  }
-  if (schema === null || typeof schema !== 'object') {
-    return schema;
-  }
-  return Object.fromEntries(Object.entries(schema).filter(([key]) => key !== 'minLength').map(([key, value]) => [key, withoutMinLength(value)]));
-}
-
-// Omit minLength from the schema sent to Codex. The local parser rejects an empty paraphrase.
-export function codexCheckSchema(schema: Record<string, unknown>): Record<string, unknown> {
-  return withoutMinLength(strictSchema(schema)) as Record<string, unknown>;
-}
-
-// Replace only the tools line so quoted text elsewhere stays intact.
-export function codexCheckPrompt(prompt: string): string {
-  const lines = prompt.split('\n');
-  if (lines.length > 1) {
-    lines[1] = lines[1]!.replace(CHECK_TOOLS_SENTENCE, CODEX_TOOLS_SENTENCE);
-  }
-  return lines.join('\n');
-}
+export const codexCheckPrompt = (prompt: string): string => codexReaderPrompt(prompt, CODEX_TOOLS_SENTENCE);
 
 const PAGE_REASON = 'you wrote it on the ticket\'s page';
 export const REVISED_REASON = 'the factory revised the plan';
@@ -131,33 +108,6 @@ export async function codexCheckDue(stateDir: string, workspace: string, ticket:
   }
   const reason = WRITTEN_BY[last.kind];
   return typeof reason === 'string' ? { due: true, reason } : { due: false };
-}
-
-export function withTaskFolderHidden(denials: PathDenials, ...checkouts: string[]): PathDenials {
-  return { ...denials, sandbox: { ...denials.sandbox, denyRead: [...denials.sandbox.denyRead, ...checkouts.map((checkout) => join(checkout, TASK_DIR))] } };
-}
-
-export interface ReadOnlyWrapperRun {
-  workspace: Workspace;
-  root: string;
-  dir: string;
-  images: readonly string[];
-  codexPath: string;
-  stateDir: string;
-  worktreeRoot: string;
-  configDir: string;
-}
-
-// Hide both checkouts' Task folders so Codex cannot read unrelated plans.
-// Mount the supplied image copies read-only. Errors building the path denials propagate.
-export async function readOnlyCodexWrapper(run: ReadOnlyWrapperRun): Promise<string[]> {
-  const denials = await pathDenials({
-    session: 'job', workspace: run.workspace.name, checkout: run.workspace.workCheckout, worktree: run.root,
-    stateDir: run.stateDir, worktreeRoot: run.worktreeRoot, configDir: run.configDir,
-  });
-  return gateWrapper(withTaskFolderHidden(denials, run.workspace.workCheckout, run.root), {
-    worktree: run.root, codexPath: run.codexPath, codexHome: codexHome(), iterationDir: run.dir, images: run.images, tmp: tmpdir(),
-  });
 }
 
 // The caller settles the redacted output. A failed supplemental check leaves
@@ -192,7 +142,7 @@ export async function runCodexCheck<T extends CheckOutput>(prompt: string, setti
   }
   const task: CodexTask<T> = {
     noun: 'Codex check',
-    schema: codexCheckSchema(run.schema),
+    schema: run.schema,
     schemaFile: CODEX_CHECK_SCHEMA_FILE,
     outputFile: CODEX_CHECK_OUTPUT_FILE,
     parse: (json) => {
@@ -201,7 +151,7 @@ export async function runCodexCheck<T extends CheckOutput>(prompt: string, setti
     },
   };
   try {
-    const raw = await runCodex(codexCheckPrompt(prompt), {
+    const raw = await runCodexReader(codexCheckPrompt(prompt), {
       codexPath: gate.codexPath, cwd: run.root, dir, model: settings.model, effort: settings.effort, timeoutMs: settings.timeoutMs, signal: run.signal, images: run.images, wrapper, bwrapPath: findBwrap(),
       ...(run.onSpawn !== undefined ? { onSpawn: run.onSpawn } : {}),
     }, task);

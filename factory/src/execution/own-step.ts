@@ -29,7 +29,7 @@ import { goesToFix, isOwnHandler, OWN_COMMAND_HANDLER, OWN_HANDLERS, OWN_QUESTIO
 import type { EffectiveWorkflow } from '../workflow.js';
 import { publishHold } from './agent-holds.js';
 import { journaledLaunch } from './continuation-journal.js';
-import { boundResult } from './earlier-results.js';
+import { boundResult, type StepLeft, stepResultsText } from './earlier-results.js';
 import { commandFailed, commandUnknown, cutOff, minutes, nameEntry, type OwnStepEnd, runOwnCommand } from './own-command.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 import { messagesUpTo } from './review-attempt-input.js';
@@ -499,14 +499,29 @@ export class OwnStep {
   }
 
   async #run(job: Job, running: RunningReview, { step, shell }: OwnAt, visit: string): Promise<void> {
+    const earlier = job.state === 'running_step' ? await this.#earlier(job) : undefined;
     const session = attemptId(now());
     if (!(await admittedLaunch(this.#ports, job, OWN_HANDLERS, { visit, session, iteration: job.iteration }))) {
       await this.#ports.locks.locked(async () => void this.#release(job, running));
       return;
     }
-    const ended = await (shell === undefined ? this.#session(job, running, step) : runOwnCommand(this.#ports, job, step, shell, running.controller.signal));
+    const ended = await (shell === undefined ? this.#session(job, running, step, earlier) : runOwnCommand(this.#ports, job, step, shell, running.controller.signal, earlier));
     await this.#ports.sessions.afterSession(job).catch((error: unknown) => console.error(error));
     await this.#ports.locks.locked(() => this.#ended(job, running, step, ended, { visit, session }));
+  }
+
+  // What the steps before this one left, in the order of their visits. Retry takes away the result of
+  // the step that runs again.
+  async #earlier(job: Job): Promise<string> {
+    const { attempts = {}, results = {} } = (await recoveryOf(this.#ports, job))?.checkpoint ?? {};
+    const left: StepLeft[] = [];
+    for (const [visit, attempt] of Object.entries(attempts)) {
+      const result = results[attempt.stepId];
+      if (result?.attempt === visit && result.status !== 'skipped') {
+        left.push({ step: attempt.stepId, status: result.status, saved: await boundResult(this.#ports.store.jobs, job, visit, attempt) });
+      }
+    }
+    return stepResultsText(left);
   }
 
   #release(job: Job, running: RunningReview): boolean {
@@ -542,7 +557,7 @@ export class OwnStep {
     return job.created_at === started.created_at && job.state === started.state && job.iteration === started.iteration;
   }
 
-  async #session(job: Job, running: RunningReview, step: Step): Promise<OwnStepEnd> {
+  async #session(job: Job, running: RunningReview, step: Step, earlier: string | undefined): Promise<OwnStepEnd> {
     const { store, settings } = this.#ports;
     const { config } = settings;
     const { workspace, ticket, iteration } = job;
@@ -570,7 +585,7 @@ export class OwnStep {
       const read = early(job) ? { patch: Buffer.alloc(0), patchTruncated: false } : await change();
       const method = await skillsMethod(skills.folder, (Object.hasOwn(skills.steps, step.id) ? skills.steps[step.id] : step.skills) ?? []);
       const fix = !early(job) && goesToFix(step);
-      outcome = await runLastReview(ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix }), {
+      outcome = await runLastReview(ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix, earlier }), {
         cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns, signal: running.controller.signal,
         pathDenials: (sessionTmp) => sessionDenials(settings, job, worktree, sessionTmp), ...launch,
       }, { timeoutMs, noun: 'own step' });

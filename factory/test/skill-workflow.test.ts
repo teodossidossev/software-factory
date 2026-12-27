@@ -444,8 +444,10 @@ readers('two skills run one after the other and complete the job', [ANSWER, ANSW
   assert.deepEqual(prompts.map((prompt) => /Step (first|second) of ticket/.exec(prompt)?.[1]), ['first', 'second']);
   assert.deepEqual(prompts.map((prompt) => [`# S-1: ${FIRST_TITLE}`, '<skill name="code-review">', '<skill name="tdd">'].map((text) => prompt.includes(text))), [[true, true, false], [true, false, true]]);
   for (const prompt of prompts) {
-    assert.doesNotMatch(prompt, /<patch>|<user_messages>|the Implementer|The files are consistent|Clarify the introduction/);
+    assert.doesNotMatch(prompt, /<patch>|<user_messages>|the Implementer/);
   }
+  // Only the second step has one before it.
+  assert.deepEqual(prompts.map((prompt) => /<earlier_steps>.*The files are consistent.*Clarify the introduction/s.test(prompt)), [false, true]);
   const said: string[] = [];
   assert.equal(await waitCommand(['completed', `${APP}/${TICKET}`], { stateDir: run.env.state, configDir: run.env.config, out: (line) => said.push(line) }), 0);
   assert.match(said.join(''), /\tapp\/S-1\tcompleted\t/);
@@ -1985,7 +1987,7 @@ readers('nothing shows of a line or of a private key that began before the kept 
 
 // In the real sandbox
 const PROBES = [
-  '(echo made > made.txt) 2>/dev/null && echo wrote', '(cat "$HOME/.ssh/key") 2>/dev/null && echo read', 'env | grep -c "^SF_\\|FAKE_SECRET" || true',
+  '(echo made > made.txt) 2>/dev/null && echo wrote', '(cat "$HOME/.ssh/key") 2>/dev/null && echo read', 'env | grep -v "^SF_STEP_RESULTS=" | grep -c "^SF_\\|FAKE_SECRET" || true',
   // Outside the sandbox there is more than the loopback.
   'grep -c : /proc/net/dev', `echo ${SECRET}`,
 ].join('; ');
@@ -2239,6 +2241,68 @@ test('a command stands among own steps alone, whichever file they come from: in 
     assert.throws(() => built(children, go), why, `template: ${why.source}`);
     assert.throws(() => frozen(children, go), why, `frozen: ${why.source}`);
   }
+});
+
+// ---------- What the earlier steps left ----------
+
+const LEFT = 'printf %s "$SF_STEP_RESULTS"';
+// What each visit of a command that prints it got.
+const leftOf = async (run: World, id: string): Promise<Array<Array<Record<string, unknown>>>> => (await run.events('own_step')).filter(({ step }) => step === id).map(({ summary }) => JSON.parse(String(summary)));
+const shortly = (steps: Array<Record<string, unknown>>): unknown[] => steps.map(({ step, status, exit_code: code }) => [step, status, code]);
+
+readers('each step reads what the steps before it left, a skill in its prompt and a command in SF_STEP_RESULTS', [{ output: { summary: 'By the Moon.', comments: [] }, costTotal: 0.02 }, ANSWER], {
+  steps: ['{id: route, action: skill, skills: [tdd]}', ask('go'), command('launch', LEFT), '{id: tell, action: skill, skills: [tdd]}'],
+}, async (run) => {
+  await heldQuestion(run);
+  await answered(run, 'yes', 'Clear skies.');
+  await completed(run, ['route', 'go', 'launch', 'tell']);
+  const left = [{ step: 'route', status: 'pass', summary: 'By the Moon.', comments: [] }, { step: 'go', status: 'pass', answer: 'yes', summary: 'Clear skies.', comments: [] }];
+  assert.deepEqual(await leftOf(run, 'launch'), [left]);
+  const [first, last] = await run.prompts();
+  assert.ok(!first!.includes('earlier_steps'), first);
+  const block = /<earlier_steps>\n(.*)\n<\/earlier_steps>/.exec(last!)![1]!;
+  assert.deepEqual(JSON.parse(block), [...left, { step: 'launch', status: 'pass', exit_code: 0, summary: JSON.stringify(left), comments: [] }]);
+});
+
+readers('a step that ran twice stands once for the later ones, with its latest result and at its latest place', [], {
+  steps: [command('look', `${COUNTED}; wc -l < "$HOME/runs"`), command('launch', `${LEFT}; [ "$(wc -l < "$HOME/runs")" -gt 1 ] || exit 3`), command('land', LEFT)], edge: failEdge('again', 'launch', 'look', ', cap: 1'),
+}, async (run) => {
+  await completed(run, ['look', 'launch', 'look', 'launch', 'land']);
+  const [first, second] = await leftOf(run, 'launch');
+  assert.deepEqual(shortly(first!), [['look', 'pass', 0]]);
+  // The step's own failure is an earlier result too.
+  assert.deepEqual(shortly(second!), [['launch', 'fail', 3], ['look', 'pass', 0]]);
+  assert.deepEqual([first![0]!.summary, second![1]!.summary].map((text) => String(text).trim()), ['1', '2']);
+  assert.deepEqual(shortly((await leftOf(run, 'land'))[0]!), [['look', 'pass', 0], ['launch', 'pass', 0]]);
+});
+
+readers('a step that its condition left out and a failure that Retry took back are no earlier results', [], {
+  steps: [command('look', `${COUNTED}; [ "$(wc -l < "$HOME/runs")" -gt 1 ]`), command('mend', 'true', ', when: {result: look, status: fail}'), command('land', LEFT)],
+}, async (run) => {
+  await heldCommand(run, /^The step look failed\./);
+  await run.retry();
+  await completed(run, ['look', 'look', 'land']);
+  assert.deepEqual(await leftOf(run, 'land'), [[{ step: 'look', status: 'pass', exit_code: 0, summary: '', comments: [] }]]);
+});
+
+readers('a step that is left out on a later pass keeps the result of the pass on which it ran', [], {
+  steps: [command('look', `${COUNTED}; [ "$(wc -l < "$HOME/runs")" -gt 1 ]`), command('mend', 'echo mended; exit 1', ', when: {result: look, status: fail}'), command('land', LEFT)],
+  edge: `${failEdge('broken', 'look', 'mend')}, {id: again, from: {node: mend, status: fail}, to: look, cap: 1}`,
+}, async (run) => {
+  await completed(run, ['look', 'mend', 'look', 'land']);
+  const [left] = await leftOf(run, 'land');
+  assert.deepEqual(shortly(left!), [['mend', 'fail', 1], ['look', 'pass', 0]]);
+  assert.equal(String(left![0]!.summary).trim(), 'mended');
+});
+
+readers('a first command has no earlier results, and a step whose result is gone keeps its name and its status', [], { steps: [command('route', LEFT), ask('go'), command('launch', LEFT)] }, async (run) => {
+  await heldQuestion(run);
+  const { resultRef } = Object.values((await run.checkpoint()).attempts)[0]!;
+  await rm(join(run.dir, resultRef!.path));
+  await answered(run, 'yes');
+  await completed(run, ['route', 'go', 'launch']);
+  assert.deepEqual(await leftOf(run, 'route'), [[]]);
+  assert.deepEqual(await leftOf(run, 'launch'), [[{ step: 'route', status: 'pass', summary: null, comments: [] }, { step: 'go', status: 'pass', answer: 'yes', summary: '', comments: [] }]]);
 });
 
 // Written as such a template has it.

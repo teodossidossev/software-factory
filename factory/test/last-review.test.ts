@@ -215,6 +215,32 @@ test('skillsMethod: a skill the job has no copy of is refused by its name', asyn
   }
 });
 
+test('ownStepPrompt: before the first change a step reads what the earlier ones left, and nothing about it when there is nothing', () => {
+  const input = { ticket: 'F-1', iteration: 0, task: '# Task', patch: Buffer.alloc(0), patchTruncated: false, method: { text: 'Method.', omitted: [] }, step: 'land', fix: false };
+  const none = ownStepPrompt(input);
+  assert.equal(none, [
+    'Step land of ticket F-1. No change has been made for this ticket. You read; you change nothing.',
+    "The current directory is the job's worktree. Your tools are Read, Grep and Glob; nothing else is available.",
+    'Do for the Task below what the method below says: each <skill> block is one skill of this step.',
+    "Every comment, of each kind, stays on the job's page for the user.",
+    `At most ${MAX_COMMENTS} comments are kept: write the most important first.`,
+    '- Do not spawn sub-agents and ask nothing. Where the method says to run a command or to read a diff, read the files instead.',
+    '- Each comment: the path, the line of the file (1 for the whole file), the text, and its kind: change (something to change), question, follow_up (worth a later ticket).',
+    '- summary: the result of this step. The steps after this one read it. No comment is a good answer when nothing stands out.',
+    '- Answer only with the output schema.',
+    '', '<review_method>', 'Method.', '</review_method>', '', '<task_file path=".software-factory/F-1.md">', '# Task', '</task_file>',
+  ].join('\n'));
+  assert.equal(ownStepPrompt({ ...input, earlier: '[]' }), none);
+  assert.ok(!none.includes('earlier_steps'), none);
+  const lines = ownStepPrompt({ ...input, earlier: '[{"step":"route"}]' }).split('\n');
+  const at = lines.indexOf('<earlier_steps>');
+  assert.deepEqual(lines.splice(at, 4), ['<earlier_steps>', '[{"step":"route"}]', '</earlier_steps>', '']);
+  const said = lines.findIndex((line) => line.includes('in <earlier_steps> as JSON'));
+  lines.splice(said, 1);
+  // Nothing else differs.
+  assert.deepEqual(lines, none.split('\n'));
+});
+
 test('ownStepPrompt: names the step, says that no reviewer has read the version and what becomes of a comment of each kind; the rest is the last review\'s', () => {
   const input = { ticket: 'T-1', iteration: 1, task: '# T-1: Greet\n', patch: Buffer.from('diff --git a/a b/a\n+x\n'), patchTruncated: false, method: { text: '<skill name="tdd">\nTest first.\n</skill>', omitted: ['tdd/bin.dat'] }, step: 'human_review' };
   const fix = ownStepPrompt({ ...input, fix: true }).split('\n');

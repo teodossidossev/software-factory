@@ -5,9 +5,10 @@ import { claudeReviews, type Job, type JobStore, oldRun } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import { iterationResults } from '../review-result-store.js';
 import type { ReviewResult } from '../review-results.js';
+import { openLandsAfter } from '../queue-dependencies.js';
 import type { DependencyRow } from '../setup.js';
 import { ticketMerged } from '../setup-dependencies.js';
-import { landsAfter, parseFrontMatter, readTask, type TicketRef } from '../task-file.js';
+import { readTask, type TicketRef } from '../task-file.js';
 import { changeProof, commandProof } from './auto-land-evidence.js';
 import { CONTINUES_REFUSAL, FULL_OID, landingId, readLanding } from './auto-land.js';
 import { screenshotsUnconfirmed } from './visual-confirm.js';
@@ -31,7 +32,7 @@ export const EXCLUSIONS = {
   sha: 'The job has no valid prepared commit.',
   state: 'The current iteration has no matching readiness or push record.',
   handedOver: 'This branch was pushed from your IDE checkout.',
-  landsAfter: 'A required earlier ticket has yet to merge.',
+  landsAfter: 'A required earlier ticket has neither merged nor completed without a change.',
   buildsOn: 'The earlier part must merge and this branch must move onto the target.',
   oldRun: 'This run was made on the classic engine, which is gone.',
   screenshots: 'The screenshots differ: confirm them on the job page.',
@@ -91,8 +92,7 @@ export async function landingEligibility(ports: EligibilityPorts, job: Job, work
     return { kind: 'refused', id, reason: CONTINUES_REFUSAL };
   }
   // Use fresh dependency states so a cached answer cannot decide whether to land.
-  const refs = landsAfter(parseFrontMatter(await readTask(workspace, job.ticket)) ?? new Map<string, string>(), job.workspace);
-  if (refs.length > 0 && (await ports.dependencyStates(refs, { fresh: true })).some((row) => row.state !== 'merged')) {
+  if ((await openLandsAfter(ports, await readTask(workspace, job.ticket), job.workspace)).length > 0) {
     return excluded(EXCLUSIONS.landsAfter);
   }
   if (job.builds_on !== null && (sitsOnPart(job) || !(await ticketMerged(jobs, { workspace: job.workspace, ticket: job.builds_on }, workspace.workCheckout)))) {

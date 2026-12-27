@@ -4,7 +4,7 @@
 // with the fake Claude Code: the CLI, the limit that gates only the queue's own starts, a runner's
 // transition that frees the slot, and a restart.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -21,7 +21,7 @@ import { LIMIT_RESET_HOLD_REASON, passWanted, type PlanCheck, QueueStore, RunQue
 import { QUEUE_REMOVED_FILE, RemovedStore } from '../src/queue-by-itself.js';
 import { QueueReads } from '../src/queue-reads.js';
 import { loadRegistry, resolveWorkspace, saveRegistry, setWorkspaceNotify, type Workspace, workspaceNotifyMode } from '../src/registry.js';
-import { followJobs } from '../src/runner.js';
+import { followJobs, type Launch } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
 import { TaskChecks, taskSha256 } from '../src/task-check.js';
 import { planCheck } from '../src/task-check-auto.js';
@@ -681,40 +681,180 @@ test('lands_after: once the recorded merge request of the ticket it lands after 
   assert.deepEqual((await w.queue.view()).entries, []);
 });
 
-test('a ticket that completed without a change keeps what waits for it in the queue, without a fetch for it, and the next entry starts; sf queue list says so in words; a later run that landed starts what waited', TIMEOUT, async () => {
+test('lands_after: a ticket that completes without a change starts what waits for it at the next pass, without a fetch; beside an open one the entry waits for that one alone; builds_on, also of the same ticket, waits until it has a change; sf queue list names only what is open', TIMEOUT, async () => {
   // An hour: no timer's pass can run during the test.
   const w = await world('queue-completed', { recheckMs: 3_600_000 });
   await plan(w, 'D-1');
-  await w.jobs.write(jobRecord('app', 'D-1', 'completed'));
+  await w.jobs.write(jobRecord('app', 'D-1', 'running_step'));
   await w.jobs.write(jobRecord('app', 'D-2', 'running_step'));
   await plan(w, 'Q-1', { landsAfter: '[D-1, D-2]' });
   await plan(w, 'Q-2', { buildsOn: 'D-1' });
-  await plan(w, 'Q-3');
+  await plan(w, 'Q-3', { landsAfter: 'D-1' });
+  await plan(w, 'Q-4', { landsAfter: 'D-1', buildsOn: 'D-1' });
   await w.queue.limit(5);
   await w.queue.hold();
-  for (const ticket of ['Q-1', 'Q-2', 'Q-3']) {
+  for (const ticket of ['Q-1', 'Q-2', 'Q-3', 'Q-4']) {
     await w.queue.add('app', ticket);
   }
   await w.queue.release();
   await w.queue.idle();
-  assert.deepEqual([w.execution.starts, w.execution.fetches, await queued(w)], [['app/Q-3'], [], ['app/Q-1', 'app/Q-2']]);
+  const [completed, running] = (['completed', 'running'] as const).map((state) => ({ workspace: 'app', ticket: 'D-1', state }));
+  const other = { workspace: 'app', ticket: 'D-2', state: 'running' };
+  assert.deepEqual([w.execution.starts, (await w.queue.view()).entries.map((entry) => entry.waits_for)], [[], [[running, other], [running], [running], [running]]]);
+
+  // D-1 completes: Q-3 is next and starts; the two that build on D-1 stay, and nothing is fetched.
+  await setState(w, 'app', 'D-1', 'completed');
+  assert.deepEqual((await w.queue.view()).next, { workspace: 'app', ticket: 'Q-3' });
+  await settle(w.queue);
+  assert.deepEqual([w.execution.starts, w.execution.fetches, await queued(w)], [['app/Q-3'], [], ['app/Q-1', 'app/Q-2', 'app/Q-4']]);
   const view = await w.queue.view();
-  const completed = { workspace: 'app', ticket: 'D-1', state: 'completed' };
-  assert.deepEqual(view.entries.map((entry) => entry.waits_for), [[completed, { workspace: 'app', ticket: 'D-2', state: 'running' }], [completed]]);
+  assert.deepEqual([view.next, view.entries.map((entry) => entry.waits_for)], [null, [[other], [completed], [completed]]]);
   assert.deepEqual(answerLines(COMMANDS.queueList, view as unknown as Record<string, unknown>, {}).lines.filter((line) => /^ {2}\d/.test(line)), [
-    '  1. app/Q-1  waits for app/D-1 (completed without a change), app/D-2 (running)', '  2. app/Q-2  waits for app/D-1 (completed without a change)',
+    '  1. app/Q-1  waits for app/D-2 (running)', '  2. app/Q-2  waits for app/D-1 (completed without a change)', '  3. app/Q-4  waits for app/D-1 (completed without a change)',
   ]);
 
-  // D-1 runs again: the words are those of a running ticket. Its run lands: what waited for it starts.
+  // D-1 runs again: each that names it waits for a running ticket. Its run lands: what waited for it starts.
   await w.jobs.archive('app', 'D-1');
   await w.jobs.write(jobRecord('app', 'D-1', 'working'));
-  assert.deepEqual((await w.queue.view()).entries[1]!.waits_for, [{ ...completed, state: 'running' }]);
+  assert.deepEqual((await w.queue.view()).entries.map((entry) => entry.waits_for), [[running, other], [running], [running]]);
   const mr = (number: number) => ({ mr: { host: 'github' as const, number, url: `https://example.test/pr/${number}`, state: 'merged' as const } });
   await w.jobs.write(jobRecord('app', 'D-1', 'pushed', mr(1)));
   await w.jobs.write(jobRecord('app', 'D-2', 'pushed', mr(2)));
   await settle(w.queue);
   w.queue.close();
-  assert.deepEqual([w.execution.starts, w.execution.fetches, await queued(w)], [['app/Q-3', 'app/Q-1', 'app/Q-2'], [], []]);
+  assert.deepEqual([w.execution.starts, w.execution.fetches, await queued(w)], [['app/Q-3', 'app/Q-1', 'app/Q-2', 'app/Q-4'], [], []]);
+});
+
+test('lands_after: beside a completed ticket a pushed one is still fetched for, and its merge on the host starts the entry', TIMEOUT, async () => {
+  const w = await world('queue-completed-pushed', { recheckMs: 3_600_000 });
+  git(w.repo, 'switch', '-q', '-c', 'D-2-branch');
+  git(w.repo, 'commit', '-q', '--allow-empty', '-m', 'D-2');
+  const tip = git(w.repo, 'rev-parse', 'HEAD').trim();
+  git(w.repo, 'push', '-q', 'origin', 'D-2-branch');
+  git(w.repo, 'switch', '-q', 'main');
+  await w.jobs.write(jobRecord('app', 'D-1', 'completed', { base: 'never-fetched' }));
+  await w.jobs.write(jobRecord('app', 'D-2', 'pushed', { prepared_commit: tip }));
+  await plan(w, 'Q-1', { landsAfter: '[D-1, D-2]' });
+  await w.queue.add('app', 'Q-1');
+  await w.queue.idle();
+  assert.deepEqual([w.execution.starts, w.execution.fetches], [[], ['app main']]);
+  git(w.origin, 'update-ref', 'refs/heads/main', tip);
+  await settle(w.queue);
+  w.queue.close();
+  assert.deepEqual([w.execution.starts, w.execution.fetches], [['app/Q-1'], ['app main', 'app main']]);
+});
+
+test('lands_after: a run after the completed one decides: active, paused, failed or aborted, the entry waits for the ticket again, and starts once a run completes', TIMEOUT, async () => {
+  const w = await world('queue-completed-again', { recheckMs: 3_600_000 });
+  const again = [['working', 'running'], ['running_step', 'running'], ['paused', 'running'], ['failed', 'planned'], ['aborted', 'planned']] as const;
+  await w.queue.limit(20);
+  for (const [index, [state]] of again.entries()) {
+    await plan(w, `D-${index}`);
+    await w.jobs.write(jobRecord('app', `D-${index}`, 'completed'));
+    await w.jobs.archive('app', `D-${index}`);
+    await w.jobs.write(jobRecord('app', `D-${index}`, state));
+    await plan(w, `Q-${index}`, { landsAfter: `D-${index}` });
+    await w.queue.add('app', `Q-${index}`);
+  }
+  await w.queue.idle();
+  assert.deepEqual(w.execution.starts, []);
+  assert.deepEqual((await w.queue.view()).entries.map((entry) => entry.waits_for.map((row) => row.state)), again.map(([, word]) => [word]));
+  for (const index of again.keys()) {
+    await setState(w, 'app', `D-${index}`, 'completed');
+  }
+  await settle(w.queue);
+  w.queue.close();
+  assert.deepEqual([w.execution.starts, await queued(w)], [again.map((_, index) => `app/Q-${index}`), []]);
+});
+
+test('lands_after: a completed ticket that starts again between the queue\'s look and the claim holds the entry in its place, without an error, its last run kept; so does a merged one that the entry also builds on; each starts by itself once that run completes', TIMEOUT, async () => {
+  const w = await world('queue-completed-race');
+  const launch: Launch = () => spawn(process.execPath, ['-e', '']);
+  // The real start, which claims under the operation lock.
+  const execution = new Execution(config(w.env), (workspace) => resolveWorkspace(workspace, w.env.config), undefined, undefined, { launch, maxRunning: async () => 5 });
+  await plan(w, 'D-1');
+  await w.jobs.write(jobRecord('app', 'D-1', 'completed'));
+  await plan(w, 'Q-1', { landsAfter: 'D-1' });
+  await plan(w, 'Q-2', { landsAfter: 'D-1' });
+  await w.jobs.write(jobRecord('app', 'Q-1', 'failed'));
+  await plan(w, 'D-2');
+  await w.jobs.write(jobRecord('app', 'D-2', 'pushed', { mr: { host: 'github', number: 2, url: 'https://example.test/pr/2', state: 'merged' } }));
+  await plan(w, 'Q-3', { landsAfter: 'D-2', buildsOn: 'D-2' });
+  const restarts: Array<Promise<void>> = [];
+  const restart = (ticket: string): void => void restarts.push(execution.exclusive(async () => {
+    await w.jobs.archive('app', ticket);
+    await w.jobs.write(jobRecord('app', ticket, 'running_step'));
+  }));
+  let chosen = 0;
+  const queue = new RunQueue(w.store, execution, w.setup, w.jobs, {
+    resolve: (workspace) => resolveWorkspace(workspace, w.env.config), recheckMs: 100,
+    // An entry is chosen: Q-1 first, then Q-3. The new run of the ticket it waits for takes the
+    // operation lock before the entry's start asks for it.
+    resourceCheck: async () => {
+      chosen += 1;
+      if (chosen <= 2) {
+        restart(chosen === 1 ? 'D-1' : 'D-2');
+      }
+      return { breach: null, unreadable: [] };
+    },
+  });
+  try {
+    await queue.limit(5);
+    await queue.hold();
+    await queue.add('app', 'Q-1');
+    await queue.add('app', 'Q-2');
+    await queue.add('app', 'Q-3');
+    const before = await w.store.read();
+    // The hold lifted in queue.json alone, so the settle below is the first pass that can start.
+    await w.store.write({ ...before, held: false, hold_reason: null });
+    await settle(queue);
+    await Promise.all(restarts);
+    const kept = await w.store.read();
+    // Q-2 was never chosen: D-1 ran again by the time the queue looked at it.
+    assert.deepEqual([chosen, restarts.length], [2, 2]);
+    assert.deepEqual([kept.entries, kept.errors, kept.last_start], [before.entries, [], before.last_start]);
+    assert.deepEqual([(await w.jobs.read('app', 'Q-1'))?.state, await w.jobs.read('app', 'Q-2'), await w.jobs.read('app', 'Q-3')], ['failed', undefined, undefined]);
+    assert.deepEqual((await queue.view()).entries.map((entry) => entry.waits_for), ['D-1', 'D-1', 'D-2'].map((ticket) => [{ workspace: 'app', ticket, state: 'running' }]));
+
+    // Nothing asks for a pass here: the queue's own timer finds both completed. D-2's merge still counts for builds_on.
+    await setState(w, 'app', 'D-1', 'completed');
+    await setState(w, 'app', 'D-2', 'completed');
+    const deadline = Date.now() + 20_000;
+    while ((await queued(w)).length > 0) {
+      assert.ok(Date.now() < deadline, 'the queue did not look again by itself');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    await queue.idle();
+    assert.deepEqual((await w.store.read()).errors, []);
+    assert.deepEqual(await Promise.all(['Q-1', 'Q-2', 'Q-3'].map(async (ticket) => (await w.jobs.read('app', ticket))?.state)), ['working', 'working', 'working']);
+  } finally {
+    queue.close();
+  }
+});
+
+test('lands_after: once the ticket has completed without a change the missing check of the waiting plan is asked for, never before; the entry waits for that check and starts when it is ready', TIMEOUT, async () => {
+  const plans = new Map<string, PlanCheck>();
+  const asked: string[] = [];
+  const w = await world('queue-completed-unchecked', {
+    recheckMs: 3_600_000, planCheck: async (workspace, ticket) => plans.get(`${workspace}/${ticket}`) ?? { state: 'none', blockers: 0, majors: 0 },
+    onUnchecked: (workspace, ticket) => asked.push(`${workspace}/${ticket}`),
+  });
+  await w.jobs.write(jobRecord('app', 'D-1', 'running_step'));
+  await plan(w, 'Q-1', { landsAfter: 'D-1' });
+  await plan(w, 'Q-2', { buildsOn: 'D-1' });
+  await w.queue.limit(5);
+  await w.queue.add('app', 'Q-1');
+  await w.queue.add('app', 'Q-2');
+  await w.queue.idle();
+  assert.deepEqual(asked, []);
+  await setState(w, 'app', 'D-1', 'completed');
+  await settle(w.queue);
+  assert.deepEqual([asked, w.execution.starts], [['app/Q-1'], []]);
+  assert.deepEqual((await w.queue.view()).entries.map((entry) => [entry.plan_reason, entry.waits_for.length]), [['plan not checked', 0], ['plan not checked', 1]]);
+  plans.set('app/Q-1', { state: 'ready', blockers: 0, majors: 0 });
+  await settle(w.queue);
+  w.queue.close();
+  assert.deepEqual([asked, w.execution.starts, w.execution.fetches], [['app/Q-1'], ['app/Q-1'], []]);
 });
 
 test('a failed start leaves the ticket out of the queue with its error and the pass goes on; adding it again clears the error; job_limit keeps the entry in place; job_exists drops it without an error', TIMEOUT, async () => {
@@ -1465,6 +1605,9 @@ test('sf serve: queue two tickets with limit 1, the second starts by itself once
     assert.equal((await refused(served, 'queue_add', { workspace: 'app', ticket: 'Q-1' })).code, 'job_exists');
     assert.equal((await refused(served, 'queue_add', { workspace: 'app', ticket: 'S-1' })).code, 'task_draft');
     assert.equal((await refused(served, 'queue_add', { workspace: 'app', ticket: 'Q-9' })).code, 'task_not_found');
+    const described = new Map((await served.client.listTools()).tools.map((tool) => [tool.name, tool.description ?? '']));
+    assert.match(described.get('queue_list')!, /waits_for: what is still open, with each state: the tickets of its lands_after that have neither merged nor completed without a change, and the ticket of its builds_on while it has neither a merge nor a commit to build on/);
+    assert.match(described.get('queue_add')!, /every ticket of its lands_after is merged, or completed without a change\./);
     const listed = await call(served, 'queue_list', {});
     assert.deepEqual({ ...listed, entries: listed.entries.map(({ queued_at: _at, ...entry }: Record<string, unknown>) => entry) }, {
       max_running: 1, running: 1, held: false, entries: [{ workspace: 'app', ticket: 'Q-2', position: 1, waits_for: [] }],

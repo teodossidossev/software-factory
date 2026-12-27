@@ -628,7 +628,7 @@ function renderNtNext(): void {
       : { title: `You and ${planner} talk it through`, text: `${planner} asks you questions${planner === 'Claude' ? ', may build a prototype,' : ''} then writes the plan.`, tokens: ['you', planner === 'Claude' ? 'claude' : 'chatgpt'], you: true },
     policy === null ? { title: 'The plan is checked', text: reading ? 'Reading the workspace\'s workflow…' : 'Who checks it is not known here: see Workflows.', tokens: ['factory'], you: false }
       : { title: `${policy.checker} checks the plan`, text: policy.automatic ? policy.revision : `Automatic checks are off. You can check manually. ${policy.revision}`, tokens: policy.tokens, you: false },
-    { title: 'It waits in the queue', text: `${approval} It starts on its own when a slot is free and the Tasks it needs have landed.`, tokens: ['factory'], you: false },
+    { title: 'It waits in the queue', text: `${approval} It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.`, tokens: ['factory'], you: false },
     { title: 'The factory builds it', text: 'The Implementer writes the change, Claude and Codex review it, and the factory writes the MR text.', tokens: ['impl', 'claude', 'codex'], you: false },
     row?.auto_land === true ? { title: 'It lands on main', text: 'The factory lands it after the checks pass.', tokens: ['factory'], you: false }
       : { title: 'You review and push', text: 'The branch comes back to you to approve and push.', tokens: ['you'], you: true },

@@ -763,7 +763,7 @@ button.tag:hover { border-color: var(--accent); }
 .dchip { font: 11px var(--mono); color: var(--fg); border: 1px solid var(--border-strong); border-radius: 999px; padding: 0 7px; background: var(--panel-2); cursor: pointer; white-space: nowrap; }
 .dchip:hover { border-color: var(--accent); }
 .dchip .mk { font-weight: 700; }
-.dchip.dep-merged .mk { color: var(--add); }
+.dchip.dep-merged .mk, .dchip.dep-completed .mk { color: var(--add); }
 .dchip.dep-pushed .mk, .dchip.dep-running .mk, .dchip.dep-planned .mk { color: var(--warn); }
 .dchip.dep-missing .mk { color: var(--del); }
 .deps.cycle { color: var(--del); font-weight: 600; overflow-wrap: anywhere; }

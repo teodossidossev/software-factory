@@ -28,7 +28,7 @@ import type { RemoteBranch } from './execution/mr-landing.js';
 import type { JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './execution/ports.js';
 import { ReviewsPart } from './execution/reviews.js';
 import type { ExecutionOptions } from './execution/shared.js';
-import { StartPart } from './execution/start.js';
+import { type StartOptions, StartPart } from './execution/start.js';
 import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
 import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbiter.js';
@@ -240,8 +240,8 @@ export class Execution implements RunnerWork {
     return this.#parts.start.ensureResumable();
   }
 
-  start(workspaceName: string, ticket: string, { queued = false }: { queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
-    return this.#parts.start.start(workspaceName, ticket, { queued });
+  start(workspaceName: string, ticket: string, options: StartOptions = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
+    return this.#parts.start.start(workspaceName, ticket, options);
   }
 
   fetchBase(workspaceName: string, base: string): Promise<void> {

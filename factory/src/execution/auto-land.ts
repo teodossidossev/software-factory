@@ -1,8 +1,9 @@
 // Land opted-in software-factory jobs under the standing delegation in ADR 0006,
 // Decision modes, batches and the arbiter. Claim a revision before changing it.
-// An unfinished record owns the landing slot and its ticket through recovery or archive.
+// An unfinished record owns the landing slot and its ticket through recovery or archive. Before the
+// merge the claim is given back when a lands_after ticket is open again.
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { availableParallelism, loadavg } from 'node:os';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
@@ -16,9 +17,10 @@ import { type Job, type JobMr, type JobStore, now } from '../jobs.js';
 import { Redactor, scrubCredentials } from '../redact.js';
 import type { Workspace } from '../registry.js';
 import type { MergeCheckObservation } from '../merge-check.js';
+import { checkLandsAfter, LANDS_AFTER_OPEN, openLandsAfter } from '../queue-dependencies.js';
 import type { DependencyRow } from '../setup.js';
 import { publishOnce } from '../review-result-store.js';
-import type { TicketRef } from '../task-file.js';
+import { readTask, type TicketRef } from '../task-file.js';
 import { openAttempt, type DeliveryAttempt } from './delivery-effects.js';
 import type { MrOutcome, Retired } from './dto.js';
 import type { JobStorePort, LockPort } from './ports.js';
@@ -181,7 +183,7 @@ async function hasLandingEvent(jobs: JobStore, workspace: string, name: string, 
 export interface AutoLandPorts {
   stateDir: string; jobs: JobStore; locks: Pick<LockPort, 'locked' | 'gitLocked'>; resolve(name: string): Promise<Workspace>;
   createMergeRequest(workspace: string, ticket: string, landing: { id: string; job: Job; attempt: DeliveryAttempt; approval: { run: string; oid: string } }): Promise<MrOutcome>;
-  mergeMergeRequest(workspace: string, ticket: string, landing: { id: string; sha: string; onOutcome: (observed: MergeCheckObservation) => void }): Promise<{ mr: JobMr }>;
+  mergeMergeRequest(workspace: string, ticket: string, landing: { id: string; sha: string; onOutcome: (observed: MergeCheckObservation) => void; beforeMerge: () => Promise<void> }): Promise<{ mr: JobMr }>;
   markLanded(job: Job, id: string, commit: string | null): Promise<Job | undefined>; archive(workspace: string, ticket: string, id: string): Promise<Retired>;
   archiveTask(workspace: string, ticket: string, id: string): Promise<void>; recover(workspace: string, ticket: string, request: { landing_id: string; fix: string }): Promise<unknown>;
   dependencyStates(refs: TicketRef[], options: { fresh: boolean }): Promise<DependencyRow[]>; updating(): boolean | Promise<boolean>; queueHeld(): Promise<boolean>;
@@ -192,7 +194,7 @@ export interface AutoLandPorts {
   clock?: () => number; load?: () => number; parallelism?: () => number; log?: (line: string) => void;
 }
 
-type Landed = { kind: 'archive' } | { kind: 'retry'; observed: MergeCheckObservation } | { kind: 'recover'; observed: MergeCheckObservation } | { kind: 'release'; code: string; reason: string };
+type Landed = { kind: 'archive' } | { kind: 'wait' } | { kind: 'retry'; observed: MergeCheckObservation } | { kind: 'recover'; observed: MergeCheckObservation } | { kind: 'release'; code: string; reason: string };
 interface Candidate { job: Job; workspace: Workspace; readyAt: string; sha: string }
 
 export class AutoLand {
@@ -352,7 +354,8 @@ export class AutoLand {
         return undefined;
       }
       const record: LandingRecord = {
-        key, status: 'pending', ready_at: new Date(Date.parse(candidate.readyAt)).toISOString(), retries: 0, check_deadline: null, update_deadline: null,
+        key, status: 'pending', ready_at: new Date(Date.parse(candidate.readyAt)).toISOString(),
+        retries: (await hasLandingEvent(jobs, job.workspace, job.ticket, id, 'retry')) ? 1 : 0, check_deadline: null, update_deadline: null,
         update_started_at: null, request_id: null, merge_commit: null, archive_dir: null,
         updater: null, ...claimFields(current, listed.records), result: null,
       };
@@ -430,6 +433,9 @@ export class AutoLand {
     record = (await readLanding(this.#ports.stateDir, id)) ?? record;
     switch (outcome.kind) {
       case 'archive': return this.#archive(id, await this.#write(id, { ...record, status: 'archiving' }));
+      // Give the claim back: the ticket that runs again can need the slot to land. The pass claims
+      // this revision anew once lands_after is fulfilled. Its retry event counts a retry already given.
+      case 'wait': return rm(landingPath(this.#ports.stateDir, id));
       case 'retry':
         record = await this.#write(id, { ...record, status: 'retry_wait', check_deadline: this.#iso(CHECK_RETRY_CAP_MS) });
         await this.#event(record, id, 'retry', `The merge check ${outcome.observed.outcome === 'timed_out' ? 'timed out' : 'failed'}; it runs once more on a calm machine, at the latest at ${record.check_deadline}.`);
@@ -448,6 +454,11 @@ export class AutoLand {
     let job = await this.#keyJob(record);
     // Validate the recovered revision against its original merge request before proceeding.
     const recovered = record.steps[RECOVERED_REVISION] === 1;
+    if (job !== undefined && (job.state === 'ready_for_human_review' || (job.state === 'pushed' && job.mr?.state !== 'merged')) && (await this.#waits(job))) {
+      // A stop between the host's merge and its mark leaves a merge that only has to be marked.
+      const merged = job.state === 'pushed' && (await this.#baseContains(await this.#ports.resolve(workspaceName), job.base, sha));
+      return !merged ? { kind: 'wait' } : recovered ? this.#recoveredMerge(id, record, job) : this.#mark(job, id, null);
+    }
     const host = job !== undefined && recovered ? await this.#request(id, record, job) : undefined;
     if (host !== undefined) job = await this.#keyJob(record);
     if (job === undefined || (job.state !== 'ready_for_human_review' && job.state !== 'pushed')) {
@@ -476,13 +487,15 @@ export class AutoLand {
       return { kind: 'release', code: 'remote_moved', reason: `origin's ${branch} is ${remoteTip === '' ? 'not readable' : remoteTip}, not the attempted ${sha}.` };
     }
     let observed: MergeCheckObservation | undefined;
+    const beforeMerge = async (): Promise<void> => checkLandsAfter(this.#ports, await this.#task(workspace, ticket), workspaceName);
     try {
-      const merged = await this.#ports.mergeMergeRequest(workspaceName, ticket, { id, sha, onOutcome: (seen) => void (observed = seen) });
+      const merged = await this.#ports.mergeMergeRequest(workspaceName, ticket, { id, sha, onOutcome: (seen) => void (observed = seen), beforeMerge });
       if (recovered) return await this.#recoveredMerge(id, record, job);
       const marked = await this.#mark((await this.#keyJob(record)) ?? job, id, merged.mr.merge_commit ?? null);
       await this.#write(id, { ...((await readLanding(stateDir, id)) ?? record), merge_commit: merged.mr.merge_commit ?? null });
       return marked;
     } catch (error) {
+      if (error instanceof FactoryError && error.code === LANDS_AFTER_OPEN) return { kind: 'wait' };
       const seen = observed as MergeCheckObservation | undefined;
       if (seen?.outcome === 'aborted' || (error instanceof FactoryError && error.code === 'runner_stopping')) {
         return { kind: 'release', code: 'cancelled', reason: 'The merge check was cancelled; the job stays pushed.' };
@@ -499,6 +512,18 @@ export class AutoLand {
       throw error;
     }
   }
+
+  // A ticket of lands_after that was done at the claim can run again before the merge.
+  #waits = async (job: Job): Promise<boolean> =>
+    (await openLandsAfter(this.#ports, await this.#task(await this.#ports.resolve(job.workspace), job.ticket), job.workspace)).length > 0;
+
+  // The Task text of a claimed landing. When the Task file is gone, the job's own copy still names the
+  // tickets to wait for. Without a copy, or on any other failure, the landing stops.
+  #task = (workspace: Workspace, ticket: string): Promise<string> => readTask(workspace, ticket).catch(async (error: unknown) => {
+    const copy = error instanceof FactoryError && error.code === 'task_not_found' ? await this.#ports.jobs.readReviewTask(workspace.name, ticket) : undefined;
+    if (copy === undefined) throw error;
+    return copy;
+  });
 
   async #request(id: string, { key }: LandingRecord, job: Job): Promise<JobMr | undefined> {
     const { error, mr } = await this.#ports.createMergeRequest(key.workspace, key.ticket, { id, job, attempt: openAttempt(), approval: { run: key.created_at, oid: key.sha } });

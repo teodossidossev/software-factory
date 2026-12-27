@@ -144,9 +144,11 @@ function wsChip(name: string): HTMLElement {
 }
 
 // The title spells out the state because some dependency marks are shared.
-const DEP_MARK: Readonly<Record<DependencyState, string>> = { merged: '✓', pushed: '⧗', running: '⧗', completed: '✗', planned: '⧗', missing: '✗' };
+const DEP_MARK: Readonly<Record<DependencyState, string>> = { merged: '✓', pushed: '⧗', running: '⧗', completed: '✓', planned: '⧗', missing: '✗' };
 const DEP_WORD: Readonly<Record<DependencyState, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', completed: 'completed without a change', planned: 'planned, not started', missing: 'no Task file and no job' };
 const depState = (dep: DependencyRow): DependencyState => (Object.hasOwn(DEP_MARK, dep.state) ? dep.state : 'missing');
+// Match fulfilsLandsAfter in src/setup-dependencies.ts.
+const depOpen = (dep: DependencyRow): boolean => !['merged', 'completed'].includes(depState(dep));
 const depLabel = (key: string, workspace: string): string => (key.startsWith(`${workspace}/`) ? key.slice(workspace.length + 1) : key);
 
 const jobLandsAfter = (): JobDependencies[] => state.jobLandsAfter as JobDependencies[];
@@ -207,11 +209,11 @@ function depChip(key: string, workspace: string, stateName?: DependencyState): H
   return chip;
 }
 
-// Show merged dependencies too while at least one dependency is open.
+// Show the fulfilled dependencies too while at least one is open.
 function dependencyLines(key: string, graph: DependencyGraph, className: 'div' | 'span'): { waits: HTMLElement | null; needed: HTMLElement | null; cycle: HTMLElement | null; lines: HTMLElement[]; open: string[] } {
   const workspace = key.slice(0, key.indexOf('/'));
   const deps = graph.deps.get(key) ?? [];
-  const open = deps.filter((dep) => depState(dep) !== 'merged').map(keyOf);
+  const open = deps.filter(depOpen).map(keyOf);
   let waits = null;
   if (open.length > 0) {
     waits = el(className, 'deps waits');
@@ -332,7 +334,7 @@ const landingOf = (job: JobRow): string | null => (typeof job.landing === 'strin
 const isMerged = (job: JobRow): boolean => job.state === 'pushed' && job.merged === true;
 
 const landsAfter = (row: TicketRow): DependencyRow[] => (Array.isArray(row.lands_after) ? row.lands_after : []);
-const waitsForOthers = (row: TicketRow): boolean => landsAfter(row).some((dep) => depState(dep) !== 'merged');
+const waitsForOthers = (row: TicketRow): boolean => landsAfter(row).some(depOpen);
 
 const planWaits = (row: TicketRow): boolean => typeof row.planner_waiting_since === 'string' && row.planner_waiting_since !== '';
 
@@ -609,7 +611,7 @@ function waitingRow(row: TicketRow): HTMLLIElement {
     if (state.queue !== null) {
       const add = button('btn small', 'Add to queue', { qtoggle: key });
       add.disabled = state.setupPending.has(`queue:${key}`);
-      add.title = 'The factory starts it by itself when a slot is free, what it waits for is merged and its plan check is ready';
+      add.title = 'The factory starts it by itself when a slot is free, what it waits for is merged or completed without a change and its plan check is ready';
       act.append(add);
     }
   }

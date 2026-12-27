@@ -595,12 +595,12 @@ test('mr screen: Before you push lists the skipped hand-over, the one reason, mi
   // The Accept over the gate repeats R1 (other spacing) and adds one.
   const iterations = [ITERATIONS[0], { ...ITERATIONS[1], gate: { reviewer: 'codex', verdict: 'fix', items: [] }, gate_override: { code: 'gate_rounds', unapplied: [{ path: ' a.ts ', problem: 'Problem of R1. ', expected: 'x' }, { path: 'd.ts', problem: 'Gate item.', expected: 'y' }] } }];
   const { page } = await openMr(job('T-1', 'ready_for_human_review', { handoff_skipped: { code: 'handoff_checkout_dirty', message: 'Your checkout has uncommitted changes.' } }), mrView({ notes }), {
-    extra: { ledger, iterations, delivery: delivery({ auto_land: true, reason: 'A required earlier ticket has yet to merge.', evidence: { tests: 'accepted_failure', e2e: 'missing' }, test_passed_at: null }) },
+    extra: { ledger, iterations, delivery: delivery({ auto_land: true, reason: 'A required earlier ticket has neither merged nor completed without a change.', evidence: { tests: 'accepted_failure', e2e: 'missing' }, test_passed_at: null }) },
   });
   const items = page.$('mrAttention').querySelector('ul.attention')!.children as FakeElement[];
   assert.deepEqual(items.slice(0, 4).map((item) => item.textContent), [
     'Not handed over to your IDE: Your checkout has uncommitted changes.',
-    'The factory leaves this one to you: A required earlier ticket has yet to merge.',
+    'The factory leaves this one to you: A required earlier ticket has neither merged nor completed without a change.',
     'Tests failed; you accepted the failure.',
     'No passing e2e run proves the change as it is now.',
   ]);

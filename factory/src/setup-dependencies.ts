@@ -95,6 +95,10 @@ export async function completedWithoutChange(jobs: DependencyJobs, ref: TicketRe
   return passedCompleted &&run?.state !== 'pushed';
 }
 
+// lands_after names what comes first, so the end of a workflow without a change fulfils it as a
+// merge does. builds_on needs the change itself: a merge or a prepared commit.
+export const fulfilsLandsAfter = (state: DependencyState): boolean => state === 'merged' || state === 'completed';
+
 // The state as the queue's list and sf health print it.
 export const dependencyWord = (state: DependencyState): string => (state === 'completed' ? 'completed without a change' : state);
 

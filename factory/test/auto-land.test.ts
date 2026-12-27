@@ -26,7 +26,7 @@ import { parseRegistry, resolveWorkspace, saveRegistry, type Workspace } from '.
 import type { IdleOutcome, ImplementerSession } from '../src/session.js';
 import { describeEvent, followLines } from '../src/watch.js';
 import {
-  AutoLand, type AutoLandPorts, checkLandingFence, claimLanding, CONTINUES_REFUSAL, landingId, type LandingRecord, listLandings, readLanding,
+  AutoLand, type AutoLandPorts, checkLandingFence, claimLanding, CONTINUES_REFUSAL, identity, landingId, type LandingRecord, listLandings, readLanding,
   writeLanding, CHECK_RETRY_CAP_MS,
 } from '../src/execution/auto-land.js';
 import { EXCLUSIONS, landingEligibility, proofExclusion } from '../src/execution/auto-land-eligibility.js';
@@ -435,7 +435,7 @@ test('landingEligibility: each exclusion in the user\'s words (the landing id wh
   assert.deepEqual(await answer(jobOf({ state: 'pushed', mr: MR }), [['handed_over', 'pushed', 1, T0]]), { kind: 'excluded', id, reason: 'This branch was pushed from your IDE checkout.' });
   assert.deepEqual(await answer(jobOf({ continues: 'release' })), { kind: 'refused', id, reason: CONTINUES_REFUSAL });
   assert.deepEqual(await answer(jobOf(), READY, 'lands_after: [SF-9]\n', { dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'pushed' as const })) }),
-    { kind: 'excluded', id, reason: 'A required earlier ticket has yet to merge.' });
+    { kind: 'excluded', id, reason: 'A required earlier ticket has neither merged nor completed without a change.' });
   assert.deepEqual(await answer(jobOf({ builds_on: 'SF-0' })), { kind: 'excluded', id, reason: 'The earlier part must merge and this branch must move onto the target.' });
   // The evaluator's own reason after the user's words (the real evidence: no recorded tree).
   assert.deepEqual(await answer(jobOf(), READY, '', { evidence: undefined }), {
@@ -548,7 +548,7 @@ test('exclusions: recorded once per run, iteration, landing id and reason (scrub
   const waiting = new AutoLand(r.ports({ dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'running' as const })) }));
   await waiting.pass();
   await waiting.pass();
-  assert.deepEqual(await exclusions(), [[1, T0, id, proof], [1, T0, id, 'A required earlier ticket has yet to merge.']]);
+  assert.deepEqual(await exclusions(), [[1, T0, id, proof], [1, T0, id, 'A required earlier ticket has neither merged nor completed without a change.']]);
   // The job changed between the eligibility and the lock: nothing recorded.
   await putTask(r.state, 'SF-1');
   const job = (await r.jobs.read(WS, 'SF-1'))!;
@@ -636,6 +636,211 @@ test('a ready job lands: push and merge request, origin\'s branch checked, merge
   assert.deepEqual([(await readLanding(r.state, second))!.status, (await readLanding(r.state, second))!.result?.code], ['finished', 'landed']);
   assert.equal(r.calls.filter((call) => call.startsWith('create')).length, 2);
   assert.deepEqual(r.notes.map(([action]) => action), ['archived', 'archived']);
+});
+
+// The job of a workflow of its own steps only, and a new run of its ticket once that has completed.
+const own = (jobs: JobStore, ticket: string, state: JobState): Promise<void> => jobs.write(jobOf({ ticket, branch: `${ticket}-x`, state, prepared_commit: null, iteration: 0 }));
+async function runAgain(jobs: JobStore, ticket: string): Promise<void> {
+  await jobs.archive(WS, ticket);
+  await own(jobs, ticket, 'running_step');
+}
+
+const exclusionsOf = async (jobs: JobStore, ticket: string): Promise<unknown[]> => (await events(jobs, ticket)).filter((event) => event.type === 'landing_exclusion').map((event) => event.detail);
+
+// The rig with the dependency states of a real Setup; ready writes a ready job with its Task file and answers its landing's id.
+async function setupRig(): Promise<{ r: Rig; states: AutoLandPorts['dependencyStates']; ready: (ticket: string, task: string, extra?: Partial<Job>) => Promise<string> }> {
+  const checkout = await fresh('setup-checkout');
+  git(checkout, 'init', '-q', '-b', 'main');
+  const config = await fresh('setup-config');
+  await saveRegistry({ workspaces: { [WS]: { read_checkout: checkout, auto_land: true } } }, config);
+  const r = await rig(checkout);
+  const setup = new Setup({ configDir: config, jobs: r.jobs, exclusive: async () => assert.fail('nothing is changed') });
+  const ready = async (ticket: string, task: string, extra: Partial<Job> = {}): Promise<string> => {
+    await putTask(checkout, ticket, task);
+    await putJob(r.jobs, jobOf({ ticket, branch: `${ticket}-x`, ...extra }), extra.state === 'pushed' ? [...READY, ['ready_for_human_review', 'pushed', 1, '2026-12-13T09:40:00.000Z']] : READY);
+    // The job's own copies, as its start and each Fix write them.
+    const text = await readFile(join(checkout, '.software-factory', `${ticket}.md`));
+    await r.jobs.writeTaskCopy(WS, ticket, text);
+    await r.jobs.writeReviewTask(WS, ticket, text);
+    return landingId({ workspace: WS, ticket, created_at: T0, iteration: 1, sha: SHA });
+  };
+  return { r, ready, states: (refs, how) => setup.dependencyStates(refs, how) };
+}
+
+test('a ready job lands after a lands_after ticket that completed without a change; an open one beside it, or a new run of the completed one, still holds it; for builds_on a completed run is no merge', async () => {
+  const { r, states, ready } = await setupRig();
+  await own(r.jobs, 'SF-9', 'completed');
+  await own(r.jobs, 'SF-8', 'running_step');
+  // SF-7 completed, and runs again.
+  await own(r.jobs, 'SF-7', 'completed');
+  await runAgain(r.jobs, 'SF-7');
+  const first = await ready('SF-1', 'lands_after: [SF-9]\n');
+  await ready('SF-2', 'lands_after: [SF-9, SF-8]\n');
+  const again = await ready('SF-3', 'lands_after: [SF-7]\n');
+  await ready('SF-4', 'builds_on: SF-9\n', { builds_on: 'SF-9' });
+  const land = new Evidenced(r.ports({ dependencyStates: states }));
+  const created = (): string[] => r.calls.filter((call) => call.startsWith('create'));
+  await land.pass();
+  await land.pass();
+  assert.deepEqual([created(), (await readLanding(r.state, first))?.result?.code], [[`create ${first.slice(0, 8)}`], 'landed']);
+  const waits = 'A required earlier ticket has neither merged nor completed without a change.';
+  assert.deepEqual(await Promise.all(['SF-2', 'SF-3', 'SF-4'].map((ticket) => exclusionsOf(r.jobs, ticket))), [[waits], [waits], [EXCLUSIONS.buildsOn]]);
+
+  // The new run completes too: SF-3 lands at the next pass, the others still wait.
+  await own(r.jobs, 'SF-7', 'completed');
+  await land.pass();
+  await land.pass();
+  assert.deepEqual([created(), (await readLanding(r.state, again))?.result?.code], [[`create ${first.slice(0, 8)}`, `create ${again.slice(0, 8)}`], 'landed']);
+});
+
+test('a completed lands_after ticket that runs again while the landing waits for its retry: the retry merges nothing and gives the claim back, so that another job lands meanwhile; the landing goes on once that run completes, and merges once', async () => {
+  const { r, states, ready } = await setupRig();
+  await own(r.jobs, 'SF-9', 'completed');
+  const id = await ready('SF-1', 'lands_after: [SF-9]\n', { state: 'pushed', mr: MR });
+  r.load.value = 99;
+  const base = r.ports({ dependencyStates: states });
+  const merges: string[] = [];
+  const land = new Evidenced({
+    ...base,
+    mergeMergeRequest: async (w, t, landing) => {
+      merges.push(t);
+      if (merges.length > 1) {
+        return base.mergeMergeRequest(w, t, landing);
+      }
+      landing.onOutcome({ outcome: 'failed', diagnostic: 'npm test failed (exit 1)', outputTail: [] });
+      throw new FactoryError('mr_check_failed', 'The merge check failed.');
+    },
+  });
+  await land.pass();
+  assert.deepEqual([(await readLanding(r.state, id))?.status, merges], ['retry_wait', ['SF-1']]);
+
+  await runAgain(r.jobs, 'SF-9');
+  const other = await ready('SF-2', '');
+  r.clock.now += CHECK_RETRY_CAP_MS;
+  await land.pass();
+  await land.pass();
+  assert.deepEqual([merges, (await readLanding(r.state, other))?.result?.code], [['SF-1', 'SF-2'], 'landed']);
+  assert.deepEqual([await readLanding(r.state, id), (await r.jobs.read(WS, 'SF-1'))?.state, await exclusionsOf(r.jobs, 'SF-1'), r.recovered], [undefined, 'pushed', [EXCLUSIONS.landsAfter], []]);
+  await checkLandingFence(r.state, WS, 'SF-1');
+
+  await own(r.jobs, 'SF-9', 'completed');
+  // A new AutoLand, as after a restart of sf serve: all it needs is on disk.
+  const again = new Evidenced(r.ports({ dependencyStates: states }));
+  await again.pass();
+  await again.pass();
+  assert.deepEqual([r.calls.filter((call) => call.startsWith('merge')).length, (await readLanding(r.state, id))?.result?.code, r.notes.map(([action]) => action)], [2, 'landed', ['retry', 'archived', 'archived']]);
+});
+
+test('a landing whose claim was given back during its retry\'s wait keeps count of that retry: the next failed check sends the recovery, with one retry event in all', async () => {
+  const { r, states, ready } = await setupRig();
+  await own(r.jobs, 'SF-9', 'completed');
+  const id = await ready('SF-1', 'lands_after: [SF-9]\n', { state: 'pushed', mr: MR });
+  r.load.value = 99;
+  let checks = 0;
+  const land = new Evidenced(r.ports({
+    dependencyStates: states,
+    mergeMergeRequest: async (_w, _t, landing) => {
+      checks += 1;
+      landing.onOutcome({ outcome: 'failed', diagnostic: 'npm test failed (exit 1)', outputTail: [] });
+      throw new FactoryError('mr_check_failed', 'The merge check failed.');
+    },
+  }));
+  await land.pass();
+  assert.deepEqual([(await readLanding(r.state, id))?.status, checks], ['retry_wait', 1]);
+
+  await runAgain(r.jobs, 'SF-9');
+  r.clock.now += CHECK_RETRY_CAP_MS;
+  await land.pass();
+  assert.deepEqual([await readLanding(r.state, id), checks], [undefined, 1]);
+
+  await own(r.jobs, 'SF-9', 'completed');
+  await land.pass();
+  const record = await readLanding(r.state, id);
+  assert.deepEqual([checks, record?.retries, record?.status, record?.result?.code], [2, 1, 'finished', 'recovery']);
+  assert.deepEqual(r.recovered.map((request) => request.landing_id), [id]);
+  assert.deepEqual((await autoLandEvents(r.jobs)).map(([action]) => action), ['retry', 'recovery']);
+});
+
+// The Task file changes while a landing waits for its retry. again: when the completed SF-9 runs
+// again, if it does. expected: the landing's result (undefined: its claim is given back), the merge
+// checks, and the merges.
+interface TaskGone { name: string; change?: (path: string, jobs: JobStore) => Promise<void>; again?: 'before the retry' | 'during its merge check'; expected: [string | undefined, number, number] }
+const TASK_GONE: TaskGone[] = [
+  { name: 'is gone, its lands_after ticket running again: the job\'s copy still names that ticket, so the retry merges nothing and gives the claim back', again: 'before the retry', expected: [undefined, 1, 0] },
+  { name: 'is gone, its lands_after ticket running again only during the merge check: the look right before the merge finds it by the job\'s copy, and nothing is merged', again: 'during its merge check', expected: [undefined, 2, 0] },
+  { name: 'is gone, its lands_after ticket still completed: the retry merges and the landing ends', expected: ['landed', 2, 1] },
+  {
+    name: 'is gone, and with it both copies of the job: what it waits for is not known, so the landing is released with task_not_found and merges nothing', again: 'before the retry', expected: ['task_not_found', 1, 0],
+    change: async (path, jobs) => {
+      await rm(path);
+      await Promise.all(['task.md', 'review-task.md'].map((file) => rm(join(jobs.dir(WS, 'SF-1'), file))));
+    },
+  },
+  {
+    name: 'is a symbolic link by now: neither it nor the job\'s copy is taken, so the landing is released with forbidden_path and merges nothing', expected: ['forbidden_path', 1, 0],
+    change: async (path) => {
+      await rm(path);
+      await symlink('elsewhere.md', path);
+    },
+  },
+];
+for (const { name, change = (path: string) => rm(path), again, expected } of TASK_GONE) test(`a claimed landing whose Task file ${name}`, async () => {
+  const { r, states, ready } = await setupRig();
+  await own(r.jobs, 'SF-9', 'completed');
+  const id = await ready('SF-1', 'lands_after: [SF-9]\n', { state: 'pushed', mr: MR });
+  r.load.value = 99;
+  const base = r.ports({ dependencyStates: states });
+  let checks = 0;
+  const land = new Evidenced({
+    ...base,
+    mergeMergeRequest: async (w, t, landing) => {
+      checks += 1;
+      if (checks === 1) {
+        landing.onOutcome({ outcome: 'failed', diagnostic: 'npm test failed (exit 1)', outputTail: [] });
+        throw new FactoryError('mr_check_failed', 'The merge check failed.');
+      }
+      await (again === 'during its merge check' ? runAgain(r.jobs, 'SF-9') : undefined);
+      await landing.beforeMerge();
+      return base.mergeMergeRequest(w, t, landing);
+    },
+  });
+  await land.pass();
+  assert.equal((await readLanding(r.state, id))?.status, 'retry_wait');
+
+  await (again === 'before the retry' ? runAgain(r.jobs, 'SF-9') : undefined);
+  const { workCheckout } = await base.resolve(WS);
+  await change(join(workCheckout, '.software-factory', 'SF-1.md'), r.jobs);
+  r.clock.now += CHECK_RETRY_CAP_MS;
+  await land.pass();
+  await land.pass(); // The archive of a landing that merged.
+  const merged = (): number => r.calls.filter((call) => call.startsWith('merge')).length;
+  const record = await readLanding(r.state, id);
+  assert.deepEqual([record?.status, record?.result?.code, checks, merged()], [expected[0] === undefined ? undefined : 'finished', ...expected]);
+  if (expected[0] !== undefined) return;
+
+  // A claim given back: once SF-9 has completed and the Task file is there again, the job lands.
+  assert.equal((await r.jobs.read(WS, 'SF-1'))?.state, 'pushed');
+  await own(r.jobs, 'SF-9', 'completed');
+  await putTask(workCheckout, 'SF-1', 'lands_after: [SF-9]\n');
+  const later = new Evidenced(r.ports({ dependencyStates: states }));
+  await later.pass();
+  await later.pass();
+  assert.deepEqual([(await readLanding(r.state, id))?.result?.code, merged()], ['landed', 1]);
+});
+
+test('a landing cut off between the host\'s merge and its mark, and a lands_after ticket that runs again: the merge is marked and archived once, its claim not given back', async () => {
+  const { r, states, ready } = await setupRig();
+  await own(r.jobs, 'SF-9', 'running_step');
+  const id = await ready('SF-1', 'lands_after: [SF-9]\n', { state: 'pushed', mr: MR });
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  await writeLanding(r.state, id, {
+    key, status: 'pending', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+    merge_commit: null, archive_dir: null, mr: identity(MR), updater: null, steps: {}, result: null,
+  });
+  const land = new Evidenced(r.ports({ dependencyStates: states, baseContains: async (_workspace, base, sha) => base === 'main' && sha === SHA }));
+  await land.pass();
+  await land.pass();
+  assert.deepEqual([r.calls, (await readLanding(r.state, id))?.result?.code], [['mark', 'archive'], 'landed']);
 });
 
 test('passes are serialized: a pass asked during a landing runs once more after it, never beside it', async () => {
@@ -2253,6 +2458,40 @@ test('production wiring on the fake forge: a ready job is pushed, its pull reque
     assert.equal(logged.filter((event) => event.type === 'merged_on_target').length, 1);
     assert.deepEqual(logged.filter((event) => event.state !== undefined).map((event) => (event.state as { to: string }).to).slice(-1), ['pushed']);
     assert.deepEqual(x.notes.map(([action]) => action), ['archived']);
+  } finally {
+    await x.fake.close();
+  }
+});
+
+test('production wiring: a completed lands_after ticket that runs again after the landing has begun is seen under the operation lock right before the merge: nothing is merged, and the pull request it opened is merged once that run completes', async () => {
+  let setup: Setup | undefined;
+  let jobs: JobStore | undefined;
+  let tip = '';
+  let looks = 0;
+  const x = await wired({
+    dependencyStates: (refs, how) => setup!.dependencyStates(refs, how),
+    // Asked after the landing's own look, before the merge.
+    remoteTip: async () => {
+      looks += 1;
+      await (looks === 1 ? runAgain(jobs!, 'SF-9') : undefined);
+      return tip;
+    },
+  });
+  try {
+    [setup, jobs] = [x.setup, x.execution.jobs];
+    await own(jobs, 'SF-9', 'completed');
+    const id = await readyBranch(x, 'SF-2');
+    await putTask(x.w.repo, 'SF-2', 'lands_after: [SF-9]\n');
+    tip = (await jobs.read(WS, 'SF-2'))!.prepared_commit!;
+    const merged = (): number => x.fake.requests.filter((request) => request.method === 'PUT').length;
+    await x.land.pass();
+    await x.land.pass();
+    assert.deepEqual([looks, merged(), x.fake.mrs.map((mr) => mr.state)], [1, 0, ['open']]);
+    assert.deepEqual([await readLanding(x.state, id), (await jobs.read(WS, 'SF-2'))?.state, await exclusionsOf(jobs, 'SF-2'), x.notes], [undefined, 'pushed', [EXCLUSIONS.landsAfter], []]);
+
+    await own(jobs, 'SF-9', 'completed');
+    await x.land.pass();
+    assert.deepEqual([looks, merged(), x.fake.mrs.map((mr) => mr.state), (await readLanding(x.state, id))?.result?.code], [2, 1, ['merged'], 'landed'], JSON.stringify(x.notes));
   } finally {
     await x.fake.close();
   }

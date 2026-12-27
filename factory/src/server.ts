@@ -638,8 +638,9 @@ function createMcpServer(
       title: 'Read the run queue',
       description:
         `Returns the run queue of every workspace: max_running (how many jobs run at once at most; the queue starts the next ticket by itself when a slot is free), running (the jobs running now, ` +
-        `started by hand too), held (the queue starts nothing while true), and the queued tickets in order, each with its 1-based position, when it was queued, and waits_for: the tickets of its ` +
-        `lands_after that are not merged yet, with their states (the queue starts a ticket only once all are merged). Starts nothing.`,
+        `started by hand too), held (the queue starts nothing while true), and the queued tickets in order, each with its 1-based position, when it was queued, and waits_for: what is still open, with ` +
+        `each state: the tickets of its lands_after that have neither merged nor completed without a change, and the ticket of its builds_on while it has neither a merge nor a commit to build on ` +
+        `(the queue starts a ticket only once none is open). Starts nothing.`,
       inputSchema: z.strictObject({}),
       outputSchema: z.object({
         max_running: z.number().int(),
@@ -668,7 +669,7 @@ function createMcpServer(
       title: 'Add a ticket to the run queue',
       description:
         'Adds a planned ticket to the run queue at position at (1-based; default and beyond the end: the end); the factory ' +
-        'starts it by itself when a slot is free and every ticket of its lands_after is merged. Returns its position. ' +
+        'starts it by itself when a slot is free and every ticket of its lands_after is merged, or completed without a change. Returns its position. ' +
         'Refused: no Task file (task_not_found), a skeleton (task_draft), a ticket with a live job (job_exists), a ticket ' +
         'already queued (already_queued). The user removes and reorders on the dashboard.',
       inputSchema: z.strictObject({

@@ -10,7 +10,7 @@ import { type Job, type JobState, type JobStore, now, runningJobs, TERMINAL_STAT
 import { type QueueResourceCheck, QueueResourceGate } from './machine-resources.js';
 import { limitResetNotification, type Notification, type NotifyModeOf } from './notify.js';
 import { type ByItself, type ByItselfDeps, lookByItself, RemovedStore, sameTicket } from './queue-by-itself.js';
-import { dependenciesMerged, type DependencyLookup } from './queue-dependencies.js';
+import { checkLandsAfter, dependenciesMerged, type DependencyLookup, LANDS_AFTER_OPEN, landsAfterFulfilled } from './queue-dependencies.js';
 import { PLAN_APPROVAL_REQUIRED } from './plan-approval.js';
 import { type PlanApprovalCheck, type PlanCheckOf, PLAN_NOT_CHECKED, planHold, startHold } from './queue-plan.js';
 import { jobOf, lookTask, lookWorkspace, QueueReads } from './queue-reads.js';
@@ -20,6 +20,7 @@ import {
 } from './queue-store.js';
 import { resolveWorkspace, type Workspace, workspaceNotifyMode } from './registry.js';
 import type { DependencyRow, Setup } from './setup.js';
+import { fulfilsLandsAfter } from './setup-dependencies.js';
 import { jobDirTicket } from './setup-ticket-keys.js';
 import { taskSha256 } from './task-check.js';
 import { isDraft, landsAfter, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TicketRef } from './task-file.js';
@@ -422,8 +423,9 @@ export class RunQueue {
       .catch((error: unknown): TaskInfo => (error instanceof FactoryError && ['task_not_found', 'workspace_not_found'].includes(error.code) ? 'gone' : { refs: [], buildsOn: null, base: '' }));
   }
 
+  // What is still open. A completed ticket can stand here for builds_on alone.
   async #waits(info: Exclude<TaskInfo, 'gone'>, reads?: QueueReads): Promise<DependencyRow[]> {
-    const waits = (await this.#setup.dependencyStates(info.refs, { fresh: false }, reads)).filter((row) => row.state !== 'merged');
+    const waits = (await this.#setup.dependencyStates(info.refs, { fresh: false }, reads)).filter((row) => !fulfilsLandsAfter(row.state));
     const ref = info.buildsOn;
     if (ref === null || (await this.#canBuildOn(ref, reads)) || waits.some((row) => sameTicket(row, ref))) {
       return waits;
@@ -437,7 +439,7 @@ export class RunQueue {
 
   async #dependenciesDone(info: Exclude<TaskInfo, 'gone'>, fetched: Map<string, boolean>): Promise<boolean> {
     const lookup = this.dependencyLookup;
-    return (await dependenciesMerged(lookup, info.refs, fetched)) && (info.buildsOn === null || (await this.#canBuildOn(info.buildsOn)) || (await dependenciesMerged(lookup, [info.buildsOn], fetched)));
+    return (await landsAfterFulfilled(lookup, info.refs, fetched)) && (info.buildsOn === null || (await this.#canBuildOn(info.buildsOn)) || (await dependenciesMerged(lookup, [info.buildsOn], fetched)));
   }
 
   async #pass(): Promise<boolean> {
@@ -486,6 +488,7 @@ export class RunQueue {
     // Reuse each fetch result for the whole pass.
     const fetched = new Map<string, boolean>();
     let waiting = false;
+    let reopened = false; // An entry that the look found free was refused for an open lands_after.
     const heldNow = new Set<QueueEntry>();
     let retried = false;
     let blocked = false;
@@ -529,7 +532,7 @@ export class RunQueue {
         await this.#store.write(queue);
         changed = true;
         try {
-          await this.#execution.start(entry.workspace, entry.ticket, { queued: true });
+          await this.#execution.start(entry.workspace, entry.ticket, { queued: true, admit: (task) => checkLandsAfter(this.#setup, task, entry.workspace) });
         } catch (error) {
           if (error instanceof FactoryError && error.code === 'job_limit') {
             // A manual start may have filled the slot after the running count was read.
@@ -541,8 +544,10 @@ export class RunQueue {
             // A manual start can claim the ticket after the pass reads the job list.
             return 'next';
           }
-          if (error instanceof FactoryError && error.code === PLAN_APPROVAL_REQUIRED) {
-            // An outside edit or an unapproved waiver can fail the claim. Restore last_start too.
+          if (error instanceof FactoryError && (error.code === PLAN_APPROVAL_REQUIRED || error.code === LANDS_AFTER_OPEN)) {
+            // An outside edit, an unapproved waiver or a lands_after ticket that runs again can
+            // fail the claim. Restore last_start too.
+            reopened ||= error.code === LANDS_AFTER_OPEN;
             queue.entries.splice(index, 0, entry);
             if (lastStart === undefined) {
               delete queue.last_start;
@@ -597,7 +602,7 @@ export class RunQueue {
         }
       }
     }
-    if (waiting && running < queue.max_running && !this.#closed) {
+    if ((waiting || reopened) && running < queue.max_running && !this.#closed) {
       this.#timer = setTimeout(() => void this.schedule(), this.#recheckMs);
       this.#timer.unref();
     }

@@ -728,13 +728,16 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   assert.equal(holds(planned, [body]), false);
   assert.equal(holds(planned, [body, { ...small, text: '2 min' }]), false);
   assert.equal(holds(planned, [body, { ...small, drawn: false }]), false);
-  // A page of one check: the board, whose one selector asks for the card of the running workflow step
-  // and for the Cypress progress. With either card missing it matches nothing.
+  // A page of one check: the board, whose one selector asks for the card of the running workflow step,
+  // for the queued Task under Next with the chip of the completed workflow, and for the Cypress
+  // progress. With any of them missing it matches nothing.
   const board = PAGES.get('#board')!;
   const progress = '.card[data-open="fixture/SF-6"] .meta.progress';
-  const card: Modelled = { selectors: [`#cols:has(.card[data-open="fixture/SF-17"]) ${progress}`], text: 'Cypress: 34 of 81 specs, about 34 min left' };
+  const [step17, queued24] = [':has(.card[data-open="fixture/SF-17"])', ':has(.grp-next .card[data-ticket="fixture/SF-24"] .dchip.dep-completed)'];
+  const card: Modelled = { selectors: [`#cols${step17}${queued24} ${progress}`], text: 'Cypress: 34 of 81 specs, about 34 min left' };
   assert.equal(holds(board, [card]), true);
-  assert.equal(holds(board, [{ ...card, selectors: [`#cols ${progress}`] }]), false, 'no card of the running step');
+  assert.equal(holds(board, [{ ...card, selectors: [`#cols${queued24} ${progress}`] }]), false, 'no card of the running step');
+  assert.equal(holds(board, [{ ...card, selectors: [`#cols${step17} ${progress}`] }]), false, 'no chip of the completed workflow');
   assert.equal(holds(board, [{ ...card, selectors: ['#cols .card[data-open="fixture/SF-17"]'] }]), false, 'no Cypress progress');
   assert.equal(holds(board, [{ ...card, drawn: false }]), false);
   assert.equal(holds(board, [{ ...card, text: 'Cypress: 3 of 81 specs' }]), false);
@@ -1150,6 +1153,10 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const end = entries.find((entry) => entry.t === 'state' && entry.to === 'completed')!.ts;
   assert.deepEqual(completed.map(({ workspace, ticket, title, at }) => [workspace, ticket, title, at]), [['fixture', 'SF-18', 'Compare three ways to greet', end]]);
   assert.ok(completed.every(({ at }) => at > digest.daily_days!.today.from && at <= digest.daily_days!.today.to));
+  // The board's queued Task lands after the completed workflow, and is the next one to start.
+  const tickets = streamEvents(null).find(({ event }) => event === 'tickets')!.data as TicketsPayload;
+  assert.deepEqual(tickets.tickets.filter((row) => row.queue_position !== null).map((row) => [row.ticket, row.queue_position, row.lands_after]), [['SF-24', 1, [{ workspace: 'fixture', ticket: 'SF-18', state: 'completed' }]]]);
+  assert.deepEqual([tickets.queue?.queued_total, tickets.queue?.next], [1, { workspace: 'fixture', ticket: 'SF-24' }]);
   // The planned ticket's check: the step that read the plan beside it, with what its session took.
   assert.deepEqual((jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage).check?.step_lines, [
     { text: 'Plan security (Codex) read this plan and found nothing. Read the plan and the greeting it changes. 48200 tokens.', failed: false, run: { model: 'gpt-5.6-codex', cost_usd: null, ms: 125_000 } },

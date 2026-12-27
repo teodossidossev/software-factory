@@ -1,10 +1,11 @@
-// A workflow of read-only steps that the workspace has written by hand in one file, from Start to
-// its end, with the real detached runner and a fake Claude. The Task names it. One run takes a
-// template, for what such a file may not hold. That template exists for the loader alone: other
-// tests list the folder workflows/ at the same time, so nothing is written there.
+// A workflow of read-only steps and of commands that the workspace has written by hand in one file,
+// from Start to its end, with the real detached runner, a fake Claude and a fake or the real
+// bubblewrap. The Task names it. Two runs take a template, one of them for what such a file may not
+// hold. That template exists for the loader alone: other tests list the folder workflows/ at the same
+// time, so nothing is written there.
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import fs, { appendFile, chmod, link, mkdir, readdir, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { accessSync, constants, existsSync } from 'node:fs';
+import fs, { appendFile, chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { delimiter, dirname, join } from 'node:path';
 import { mock, test } from 'node:test';
@@ -12,6 +13,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scratchKey, scratchRoot } from '../src/agent-scratch.js';
 import { loadConfig } from '../src/config.js';
 import { Execution } from '../src/execution.js';
+import { sandboxStopMessage } from '../src/execution/agent-holds.js';
+import { commandLimit } from '../src/execution/own-command.js';
 import { STEP_AUTH_INSTRUCTION } from '../src/execution/workflow-agent-launch.js';
 import { workflowStop } from '../src/execution/workflow-dispatch.js';
 import { STEP_CONTROLS } from '../src/execution/workflow-step-control.js';
@@ -19,15 +22,18 @@ import type { Job } from '../src/jobs.js';
 import { liveOwner } from '../src/pid-lock.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
 import { resolveWorkspace } from '../src/registry.js';
+import { parseResult } from '../src/review-results.js';
 import { lockPath, runnerLauncher, type RunnerRequest, Runners } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
+import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { jobActions, NO_FACTS } from '../src/stops.js';
+import { retryCommand, technicalRetryLook } from '../src/technical-retry.js';
 import { waitCommand } from '../src/wait-command.js';
-import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
+import { buildWorkflow, loadWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
 import { CHECKPOINT_FILE, parseCheckpoint, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE } from '../src/workflow-snapshot.js';
 import { cleanCompletedWorktree } from '../src/worktree.js';
-import { type Env, FAKE, git, newEnv, newRepo, processEnv, putTask, reviewLog, reviewScript } from './support/harness.js';
+import { bubblewrapStarts, BWRAP_CANNOT_START, bwrapLog, type Env, FAKE, git, newEnv, newRepo, processEnv, putTask, reviewLog, reviewScript } from './support/harness.js';
 
 const APP = 'app';
 const TICKET = 'S-1';
@@ -42,10 +48,12 @@ const waiting = (answer: object): object => ({ ...answer, startFile: 'reading', 
 const NO_SPACE = 'The workflow step could not finish: no space left';
 const NOT_FAILED = /Retry needs a workflow step that failed/;
 
-// Where a runner is held until the test kills it, or where one of its writes fails: the write, the
-// side of it, and what it brings. The functions run in the runner, so they use nothing from here.
+// Where a runner is held until the test kills it or lets it go on, or where one of its writes fails:
+// the write, the side of it, and what it brings. A result gets its name with a link, and then the file
+// beside it goes. The scratch folder of a command goes after its end. The functions run in the runner,
+// so they use nothing from here.
 type Write = WorkflowCheckpointV1 & Job;
-type Point = readonly [kind: 'checkpoint' | 'job' | 'event', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
+type Point = readonly [kind: 'checkpoint' | 'job' | 'event' | 'result' | 'beside' | 'scratch', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
 const POINTS = {
   entry: ['checkpoint', 'before', (_next, old) => old === undefined],
   opened: ['checkpoint', 'after', (_next, old) => old === undefined],
@@ -63,6 +71,13 @@ const POINTS = {
   retried: ['job', 'after', (next, old) => old?.state === 'needs_human' && next.state === 'running_step'],
   write: ['checkpoint', 'before', () => true],
   binding: ['checkpoint', 'before', (next) => next.attempts[next.position.attempt ?? '']?.resultRef !== undefined],
+  launched: ['checkpoint', 'after', (next) => next.attempts[next.position.attempt ?? '']?.own_launch !== undefined],
+  unmarked: ['checkpoint', 'after', (next, old) => next.position.attempt !== null && next.attempts[next.position.attempt]?.own_launch === undefined && old?.attempts[next.position.attempt]?.own_launch !== undefined],
+  named: ['job', 'after', (next, old) => next.state === 'running_step' && next.workflow_decision !== undefined && old?.workflow_decision === undefined],
+  unstopped: ['job', 'before', (next) => next.state === 'needs_human'],
+  ended: ['scratch', 'before', () => true],
+  writing: ['result', 'before', () => true],
+  linked: ['beside', 'before', () => true],
 } satisfies Record<string, Point>;
 type Cut = keyof typeof POINTS;
 
@@ -76,12 +91,35 @@ interface Options {
   template?: true; // The Task names a template of the factory. The workspace runs classic.
   review?: 'claude' | 'codex';
   signIn?: true;
+  steps?: string[]; // These in the place of the two skills. edge is their transitions then.
+  whole?: string; // With template: true, its bindings and its flow.
+  refusing?: string; // The sandbox does not start while the file "refuse" stands in the home, after these shell commands.
+  real?: true; // The commands run in the real bubblewrap, with a secret in the runner's environment.
+  outer?: 'tmp' | 'state'; // The runner's temporary folder, or the state folder, lies outside /tmp.
 }
+
+// Where a test may write outside /tmp. A sandbox that runs the tests leaves only this checkout.
+const OUTER = ['/var/tmp', fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '')].find((path) => {
+  try {
+    accessSync(path, constants.W_OK);
+    return !path.startsWith('/tmp/');
+  } catch { // Not there, or not writable here.
+    return false;
+  }
+});
+const OUTER_NAME = 'sf-skill-workflow-';
+const SECRET = 'fake-secret-value-0123456789';
 
 const backEdge = (id: string, on: 'fail' | 'pass', cap: number): string => `{id: ${id}, from: {node: second, status: ${on}}, to: first, cap: ${cap}}`;
 
 // The file of the workspace, and with template: true the whole form that the factory's own have.
-function template(id: string, { condition = 'pass', none, edge, cost, loops, template: whole }: Options): string {
+function template(id: string, { condition = 'pass', none, edge, cost, loops, template: whole, steps, whole: written }: Options): string {
+  if (written !== undefined) {
+    return `schema_version: 1\nid: ${id}\nfacts: []\nlimits: {iterations: null, cost_usd: null, codex_tokens: null}\n${written}\n`;
+  }
+  if (steps !== undefined) {
+    return `schema_version: 1\nid: ${id}\nlimits: {cost_usd: ${cost ?? null}}\nflow: {id: mission, kind: sequential, children: [${steps.join(', ')}]}\n${edge === undefined ? '' : `transitions: [${edge}]\n`}`;
+  }
   const never = none === undefined ? undefined : none === 'off' ? ', optional: true, enabled: false' : ', when: {any: []}';
   return `schema_version: 1
 id: ${id}
@@ -115,15 +153,22 @@ function plantTemplate(id: string, text: string): () => void {
 }
 
 // The runner loads this module first. "armed" names the point. Reaching it takes the file away.
-async function armRunner(env: Env, settings: NodeJS.ProcessEnv): Promise<{ arm(at: Cut, how: 'hold' | 'fail'): Promise<void>; reached(): boolean }> {
+async function armRunner(env: Env, settings: NodeJS.ProcessEnv): Promise<{ arm(at: Cut, how: 'hold' | 'fail'): Promise<void>; reached(): boolean; asked(): boolean; letGo(): Promise<void> }> {
   const armed = join(env.home, 'armed.json');
   const reached = join(env.home, 'reached');
+  const asked = join(env.home, 'asked');
+  const letGo = join(env.home, 'let-go');
   const module = join(env.home, 'points.mjs');
   await writeFile(module, `
+import { existsSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename } from 'node:path';
-const { appendFile, readFile, rename, unlink, writeFile } = fs;
+const { appendFile, link, readFile, rename, rm, unlink, writeFile } = fs;
+process.once('SIGTERM', () => {
+  writeFileSync(${JSON.stringify(asked)}, '');
+  if (process.listenerCount('SIGTERM') === 0) process.kill(process.pid, 'SIGTERM');
+});
 const points = {${Object.entries(POINTS).map(([name, [kind, side, matches]]) => `${name}: [${JSON.stringify(kind)}, ${JSON.stringify(side)}, ${matches.toString()}]`).join(',\n')}};
 const parsed = (path) => readFile(path, 'utf8').then(JSON.parse, () => undefined);
 async function through(kind, next, old, write) {
@@ -135,9 +180,15 @@ async function through(kind, next, old, write) {
   if (!hit || side === 'after') await write();
   if (hit) {
     await writeFile(${JSON.stringify(reached)}, String(process.pid));
-    await new Promise((resolve) => setTimeout(resolve, 120_000));
+    for (let tries = 0; tries < 6_000 && !existsSync(${JSON.stringify(letGo)}); tries += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    if (side === 'before') await write();
   }
 }
+fs.link = (from, to) => (String(to).includes('/iterations/') ? through('result', {}, undefined, () => link(from, to)) : link(from, to));
+fs.rm = (path, ...rest) => {
+  const kind = String(path).includes('/iterations/') ? 'beside' : basename(String(path)).startsWith('sf-command-') ? 'scratch' : undefined;
+  return kind === undefined ? rm(path, ...rest) : through(kind, {}, undefined, () => rm(path, ...rest));
+};
 fs.appendFile = (path, data, ...rest) => String(data).includes('"type":"own_step"')
   ? through('event', {}, undefined, () => appendFile(path, data, ...rest)) : appendFile(path, data, ...rest);
 fs.rename = async (from, to) => {
@@ -150,7 +201,17 @@ syncBuiltinESMExports();
   return {
     arm: async (at, how) => { await rm(reached, { force: true }); await writeFile(armed, JSON.stringify({ at, how })); },
     reached: () => existsSync(reached),
+    asked: () => existsSync(asked),
+    letGo: () => writeFile(letGo, ''),
   };
+}
+
+async function refusingSandbox(env: Env, path: string, first: string): Promise<string> {
+  const dir = join(env.home, 'refusing');
+  await mkdir(dir);
+  await writeFile(join(dir, 'bwrap'), `#!/bin/sh\nif [ -e "$HOME/refuse" ]; then ${first}exit 1; fi\nPATH=${JSON.stringify(path)} exec bwrap "$@"\n`, { mode: 0o755 });
+  await writeFile(join(env.home, 'refuse'), '');
+  return `${dir}${delimiter}${path}`;
 }
 
 // Claude reports an expired sign-in as an assistant message with an error of its own.
@@ -203,7 +264,11 @@ let count = 0;
 async function world(answers: unknown[], options: Options) {
   count += 1;
   const name = `skill-workflow-${count}`;
-  const env = await newEnv(name);
+  const env = await newEnv(name, {}, { realBwrap: options.real === true });
+  const outer = options.outer === undefined ? undefined : await realpath(await mkdtemp(join(OUTER!, OUTER_NAME)));
+  if (options.outer === 'state') {
+    env.state = join(outer!, 'state');
+  }
   const repo = await newRepo(env, name, false);
   const id = options.template === undefined ? 'readers' : `${name}-${process.pid}`;
   const named = options.settings === undefined ? id : undefined;
@@ -218,6 +283,21 @@ async function world(answers: unknown[], options: Options) {
   const settings = processEnv(env);
   if (options.signIn === true) {
     settings.SF_CLAUDE = await expiredSignIn(env);
+  }
+  if (options.refusing !== undefined) {
+    settings.PATH = await refusingSandbox(env, settings.PATH!, options.refusing);
+  }
+  if (options.outer === 'tmp') {
+    settings.TMPDIR = outer;
+    await writeFile(join(outer!, 'left.txt'), 'left');
+    // A folder that is hidden for itself too, inside the hidden one.
+    settings.CLAUDE_CONFIG_DIR = join(outer!, 'claude');
+    await mkdir(settings.CLAUDE_CONFIG_DIR);
+  }
+  if (options.real === true) {
+    settings.ANTHROPIC_FAKE_SECRET = SECRET;
+    await mkdir(join(env.home, '.ssh'), { recursive: true });
+    await writeFile(join(env.home, '.ssh', 'key'), 'key');
   }
   const points = await armRunner(env, settings);
   const at = options.cut ?? options.fails;
@@ -234,7 +314,7 @@ async function world(answers: unknown[], options: Options) {
     await eventually(owner, (found) => found !== pid);
   };
   const run = {
-    env, repo, dir, jobs, points, owner, file,
+    env, repo, dir, jobs, points, owner, file, outer,
     get execution() { return execution; },
     start: () => execution.start(APP, TICKET),
     job: async (): Promise<Job> => (await jobs.read(APP, TICKET))!,
@@ -273,6 +353,14 @@ async function world(answers: unknown[], options: Options) {
       execution = serve();
       await execution.recover();
     },
+    // Pause while the runner is held. It goes on when it was told to end and has cut its work.
+    async pauseHeld(): Promise<Job['state']> {
+      const paused = run.pause();
+      await eventually(points.asked, Boolean);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await points.letGo();
+      return (await paused).state;
+    },
     // Change something while the first session of the script that waits is reading.
     async whileReading(change: () => unknown): Promise<void> {
       await eventually(() => existsSync(join(env.home, 'reading')), Boolean);
@@ -288,6 +376,7 @@ async function world(answers: unknown[], options: Options) {
         process.env.SF_CONFIG_DIR = before;
       }
       uproot?.();
+      await (outer === undefined ? undefined : rm(outer, { recursive: true, force: true }));
     },
   };
   return run;
@@ -297,7 +386,8 @@ type World = Awaited<ReturnType<typeof world>>;
 type Started = Awaited<ReturnType<World['start']>>;
 
 function readers(name: string, answers: unknown[], options: Options, check: (run: World, started: Started) => Promise<void>): void {
-  test(name, TIMEOUT, async () => {
+  const skip = options.real === true && !bubblewrapStarts() ? BWRAP_CANNOT_START : options.outer !== undefined && OUTER === undefined ? 'no writable folder outside /tmp' : false;
+  test(name, { ...TIMEOUT, skip }, async () => {
     const run = await world(answers, options);
     try {
       await check(run, await run.start());
@@ -900,6 +990,619 @@ readers('a kept file that the new base has otherwise stays aside, and the end is
   assert.equal(await readFile(join(run.env.state, 'tmp', aside[0]!), 'utf8'), 'Mine.');
 });
 
+// Commands: the action run
+
+const command = (id: string, shell: string, more = ''): string => `{id: ${id}, action: run, shell: ${JSON.stringify(shell)}${more}}`;
+const TELL = command('tell', 'true');
+const COUNTED = 'echo run >> "$HOME/runs"';
+// Runs until the test writes "release".
+const HELD = `${COUNTED}; until [ -e "$HOME/release" ]; do sleep 0.05; done`;
+const release = (run: World): Promise<void> => writeFile(join(run.env.home, 'release'), '');
+const runsOf = async (run: World): Promise<number> => (await readFile(join(run.env.home, 'runs'), 'utf8').catch(() => '')).split('\n').length - 1;
+const runs = (run: World): Promise<number> => eventually(() => runsOf(run), (found) => found === 1);
+const codesOf = async (run: World): Promise<unknown[]> => (await run.events('own_step')).map(({ step, exit_code: code }) => [step, code]);
+const CUT_OFF = /^The step launch has no result\. Its command was cut off while it ran\. What its command did is not known\. Check that first, because sf retry runs it again\.$/;
+const failEdge = (id: string, from: string, to: string, more = ''): string => `{id: ${id}, from: {node: ${from}, status: fail}, to: ${to}${more}}`;
+
+// The step file that stands in the folder of the job's results.
+async function savedEnds(run: World): Promise<Array<{ path: string; result: Record<string, unknown> & { own: Record<string, unknown> } }>> {
+  const folder = join(run.dir, 'iterations', '000');
+  const names = (await readdir(folder).catch(() => [])).filter((name) => name.startsWith('skill.result-')).toSorted();
+  return Promise.all(names.map(async (name) => ({ path: join(folder, name), result: JSON.parse(await readFile(join(folder, name), 'utf8')) })));
+}
+
+// A stop of a command. The factory never runs one again by itself, and a person does with Retry.
+async function heldCommand(run: World, message: RegExp): Promise<void> {
+  const held = await run.state('needs_human');
+  assert.match(held.error!.message, message);
+  assert.equal(held.error!.code, held.error!.message.includes(' has no result. ') ? 'own_command_unknown' : 'own_command_failed');
+  assert.equal(retryCommand(held, new Date()), undefined);
+  assert.deepEqual(jobActions(held, { ...NO_FACTS, earlyStep: true }, new Date()).actions.map(({ action }) => action), ['retry', 'abort']);
+}
+
+// The stop of a session whose sandbox does not start. The command never ran, and nothing of it stays.
+async function heldSandbox(run: World): Promise<void> {
+  const held = await run.state('needs_human');
+  assert.deepEqual(held.error, { code: 'sandbox_unavailable', message: sandboxStopMessage('startup_failed') });
+  assert.deepEqual(jobActions(held, { ...NO_FACTS, earlyStep: true }, new Date()).actions.map(({ action }) => action), ['retry', 'abort']);
+  const { attempts, position } = await run.checkpoint();
+  assert.deepEqual([await runsOf(run), attempts[position.attempt!]?.own_launch, await savedEnds(run), await run.events('own_step')], [0, undefined, [], []]);
+  assert.equal(existsSync(join(run.dir, 'guarded-refusals')), false);
+}
+
+readers('a command that ends with exit code 0 passes, and the next step runs', [ANSWER], { steps: [command('launch', `${COUNTED}; echo "pad A"; echo clear >&2`), '{id: tell, action: skill, skills: [tdd]}'] }, async (run) => {
+  await completed(run, ['launch', 'tell']);
+  const [launched, told] = await run.events('own_step');
+  assert.deepEqual([launched!.step, launched!.exit_code, launched!.summary, launched!.comments, 'error' in launched!, 'exit_code' in told!], ['launch', 0, 'pad A\nclear', 0, false, false]);
+  const { resultRef, usageKeys } = Object.values((await run.checkpoint()).attempts)[0]!;
+  const result = parseResult(JSON.parse(await readFile(join(run.dir, resultRef!.path), 'utf8')));
+  assert.deepEqual([result?.status, result?.own?.exit_code, result?.own?.summary, result?.metrics.model, result?.metrics.cost_usd, usageKeys], ['pass', 0, 'pad A\nclear', null, 0, []]);
+  assert.equal(await runsOf(run), 1);
+});
+
+readers('a workflow of commands alone starts at its first step, without an Implementer', [], { steps: [command('launch', COUNTED), TELL] }, async (run, started) => {
+  assert.equal(started.state, 'running_step');
+  await completed(run, ['launch', 'tell']);
+  nothingLeft(run, started);
+  assert.deepEqual([await run.prompts(), await runsOf(run)], [[], 1]);
+});
+
+// Of an end with an exit code
+
+readers('a failed command follows its edge', [], {
+  steps: [command('clear', 'true'), command('launch', `${COUNTED}; [ "$(wc -l < "$HOME/runs")" -gt 1 ] || exit 3`)], edge: failEdge('again', 'launch', 'clear', ', cap: 1'),
+}, async (run) => {
+  await completed(run, ['clear', 'launch', 'clear', 'launch']);
+  assert.deepEqual((await run.events('own_step')).map(({ step, exit_code: code, error }) => [step, code, error]),
+    [['clear', 0, undefined], ['launch', 3, 'It ended with exit code 3.'], ['clear', 0, undefined], ['launch', 0, undefined]]);
+});
+
+readers('a command that fails each time stops at the cap of its edge', [], { steps: [command('launch', `${COUNTED}; exit 3`)], edge: failEdge('again', 'launch', 'launch', ', cap: 1') }, async (run) => {
+  assert.deepEqual(await run.stop(), { code: 'workflow_edge_cap', message: 'Workflow edge again reached limit 1.' });
+  assert.deepEqual([await runsOf(run), Object.values((await run.checkpoint()).attempts).length], [2, 2]);
+});
+
+// A test command with 126 or 127 is called unavailable, and 255 is above what a signal gives.
+readers('the exit codes 126, 127 and 255 are failures like any other', [], {
+  steps: [command('launch', 'exit 126'), command('mend', 'exit 127'), command('steer', 'exit 255'), command('land', 'true')],
+  edge: [failEdge('one', 'launch', 'mend'), failEdge('two', 'mend', 'steer'), failEdge('three', 'steer', 'land')].join(', '),
+}, async (run) => {
+  await completed(run, ['launch', 'mend', 'steer', 'land']);
+  assert.deepEqual(await codesOf(run), [['launch', 126], ['mend', 127], ['steer', 255], ['land', 0]]);
+});
+
+readers('a failed command without an edge stops, and Retry runs it again in a new visit', [], { steps: [command('launch', `${COUNTED}; [ -e "$HOME/release" ] || { echo "pad A"; echo "is not clear"; exit 3; }`)] }, async (run) => {
+  await heldCommand(run, /^The step launch failed\. It ended with exit code 3\. Its last lines: “pad A is not clear”\. Run sf retry to run its command again\.$/);
+  await release(run);
+  await run.retry();
+  await completed(run, ['launch', 'launch']);
+  assert.deepEqual([await runsOf(run), (await savedEnds(run)).length], [2, 2], 'the earlier result stays');
+});
+
+readers('a used-up budget starts no command', [ANSWER], { cost: 0.01, steps: ['{id: look, action: skill, skills: [tdd]}', command('launch', COUNTED)] }, async (run) => {
+  assert.equal((await run.stop()).code, 'workflow_cost_cap');
+  assert.equal(await runsOf(run), 0);
+});
+
+// Of an end without one. No edge is followed.
+
+readers('a command that a signal ended has no result, whatever edge it has', [], { steps: [command('launch', `${COUNTED}; exit 143`), command('mend', 'true')], edge: failEdge('one', 'launch', 'mend') }, async (run) => {
+  await heldCommand(run, /^The step launch has no result\. It ended with exit code 143, as a killed command does\. What its command did is not known\. Check that first, because sf retry runs it again\.$/);
+  assert.deepEqual([await codesOf(run), await runsOf(run)], [[['launch', null]], 1]);
+});
+
+readers('a command that reaches its time limit has no result, and Retry runs it again in the same visit', [], { steps: [command('launch', `echo "pad A"; ${HELD}`, ', timeout_ms: 4000'), TELL], edge: failEdge('one', 'launch', 'tell') }, async (run) => {
+  await heldCommand(run, /^The step launch has no result\. It reached its time limit of 4 seconds\. What its command did is not known\./);
+  await release(run);
+  await run.retry();
+  await completed(run, ['launch', 'tell']);
+  assert.deepEqual((await savedEnds(run)).map(({ result: { step_id: step, own } }) => [step, own.exit_code, own.summary, own.routable]).toSorted(), [['launch', null, 'pad A', false], ['launch', 0, 'pad A', true], ['tell', 0, '', true]]);
+});
+
+test('a command without a time limit, or with the limit null, has ten minutes', () => {
+  assert.deepEqual([undefined, null, 4000].map((limit) => commandLimit({ timeout_ms: limit })), [600_000, 600_000, 4000]);
+});
+
+// The fake sandbox lets the command change the file.
+readers('a command while which a protected file changed has no result, whatever its exit code and its edges', [], {
+  steps: [command('launch', `${COUNTED}; echo "pad A"; echo {} > .mcp.json`), command('mend', 'true')], edge: failEdge('again', 'launch', 'launch', ', cap: 1'),
+}, async (run) => {
+  await heldCommand(run, /^The step launch has no result\. A file that the sandbox protects changed while its command ran\. What its command did is not known\./);
+  assert.deepEqual((await run.events('own_step')).map(({ exit_code: code, summary }) => [code, summary]), [[null, 'pad A']]);
+  assert.equal(await runsOf(run), 1);
+});
+
+// No result is written through a folder that is a link. What comes back undoes that.
+async function unsavable(run: World): Promise<() => Promise<void>> {
+  const folder = join(run.dir, 'iterations', '000');
+  await mkdir(`${folder}.real`, { recursive: true });
+  await rm(folder, { recursive: true, force: true });
+  await symlink(`${folder}.real`, folder);
+  return () => unlink(folder);
+}
+
+for (const [end, code] of [['0', 0], ['3', 3]] as const) {
+  readers(`a command with exit code ${end} whose result cannot be saved has no result, whatever its edges`, [], { steps: [command('launch', `${HELD}; exit ${end}`), command('mend', 'true')], edge: failEdge('again', 'launch', 'mend') }, async (run) => {
+    await runs(run);
+    const undo = await unsavable(run);
+    await release(run);
+    await heldCommand(run, /^The step launch has no result\. Its result could not be saved\. What its command did is not known\./);
+    await undo();
+    assert.deepEqual((await run.events('own_step')).map(({ exit_code: said, attempt }) => [said, attempt]), [[code, null]]);
+    await run.retry();
+    await completed(run, ['launch', 'mend']);
+    assert.equal(await runsOf(run), 2);
+  });
+}
+
+readers('a runner killed after the event of a result that could not be saved: that event stays alone, and the stop says that the command was cut off', [], { cut: 'told', steps: [command('launch', HELD)] }, async (run) => {
+  await runs(run);
+  const undo = await unsavable(run);
+  await release(run);
+  await run.cut();
+  await undo();
+  await run.kill();
+  await run.pickUp();
+  await heldCommand(run, CUT_OFF);
+  assert.deepEqual([await runsOf(run), await codesOf(run)], [1, [['launch', 0]]]);
+});
+
+readers('a result under its name is saved, also when the file beside it cannot be removed', [], { fails: 'linked', steps: [command('launch', COUNTED)] }, async (run) => {
+  await completed(run, ['launch']);
+  assert.deepEqual([await codesOf(run), await runsOf(run)], [[['launch', 0]], 1]);
+  assert.equal((await readdir(join(run.dir, 'iterations', '000'))).length, 2, 'the other file is left');
+});
+
+// The sandbox does not start
+
+readers('a command whose sandbox does not start never ran, and Retry runs it for the first time', [], { refusing: '', steps: [command('launch', COUNTED), TELL], edge: failEdge('one', 'launch', 'tell') }, async (run) => {
+  await heldSandbox(run);
+  await unlink(join(run.env.home, 'refuse'));
+  await run.retry();
+  await completed(run, ['launch', 'tell']);
+  assert.equal(await runsOf(run), 1);
+});
+
+readers('a sandbox that has not started when the time limit of the command is reached started nothing', [], { refusing: 'sleep 5; ', steps: [command('launch', COUNTED, ', timeout_ms: 1000')] }, heldSandbox);
+
+const markOf = async (run: World): Promise<unknown> => {
+  const saved = await run.checkpoint().catch(() => undefined); // The runner writes its first one after the start.
+  return saved?.attempts[saved.position.attempt ?? '']?.own_launch;
+};
+
+readers('Pause before the sandbox of a command has started leaves nothing, and Resume runs the command for the first time', [], { refusing: 'echo > "$HOME/starting"; sleep 5; ', steps: [command('launch', COUNTED)] }, async (run) => {
+  await eventually(() => existsSync(join(run.env.home, 'starting')), Boolean);
+  assert.notEqual(await markOf(run), undefined);
+  assert.equal((await run.pause()).state, 'paused');
+  assert.deepEqual([await markOf(run), await runsOf(run), await savedEnds(run), await run.events('own_step')], [undefined, 0, [], []]);
+  await unlink(join(run.env.home, 'refuse'));
+  await run.resume();
+  await completed(run, ['launch']);
+  assert.equal(await runsOf(run), 1);
+});
+
+const CHANGE = 'echo {} > .mcp.json; ';
+
+// Alone, and with a time limit that is reached beside it.
+for (const [beside, more, limit] of [['', '', ''], [' and its time limit', 'sleep 5; ', ', timeout_ms: 1000']] as const) {
+  readers(`a protected file that changed before the sandbox started${beside}: a person looks first, and Retry runs the command for the first time`, [], { refusing: `${CHANGE}${more}`, steps: [command('launch', COUNTED, limit)] }, async (run) => {
+    await heldCommand(run, /^The step launch has no result\. A file that the sandbox protects changed before its command started\. Check that first, because sf retry runs its command\.$/);
+    assert.notEqual(await markOf(run), undefined);
+    assert.deepEqual([await runsOf(run), await savedEnds(run), await run.events('own_step')], [0, [], []]);
+    await unlink(join(run.env.home, 'refuse'));
+    await run.retry();
+    await completed(run, ['launch']);
+    assert.equal(await runsOf(run), 1);
+  });
+}
+
+readers('Pause beside a protected file that changed before the sandbox started: Resume asks a person first', [], { refusing: `${CHANGE}sleep 5; `, steps: [command('launch', COUNTED)] }, async (run, started) => {
+  await eventually(() => existsSync(join(started.worktree, '.mcp.json')), Boolean);
+  assert.equal((await run.pause()).state, 'paused');
+  await unlink(join(run.env.home, 'refuse'));
+  await run.resume();
+  await heldCommand(run, CUT_OFF);
+  assert.deepEqual([await runsOf(run), await savedEnds(run), await run.events('own_step')], [0, [], []]);
+  await run.retry();
+  await completed(run, ['launch']);
+  assert.equal(await runsOf(run), 1);
+});
+
+// A dead runner, and Pause
+
+readers('a runner killed between the mark of a command and its start: nothing ran, and Retry runs it for the first time', [], { cut: 'launched', steps: [command('launch', COUNTED)] }, async (run) => {
+  await run.cut();
+  await run.kill();
+  await run.pickUp();
+  await heldCommand(run, CUT_OFF);
+  assert.deepEqual([await runsOf(run), await run.events('own_step')], [0, []]);
+  await run.retry();
+  await completed(run, ['launch']);
+  assert.equal(await runsOf(run), 1);
+});
+
+for (const end of ['killed', 'paused'] as const) {
+  readers(`a command whose runner was ${end} while it ran has no result and does not run again by itself`, [], { steps: [command('launch', `echo "pad A"; ${HELD}`), TELL], edge: failEdge('one', 'launch', 'tell') }, async (run) => {
+    await runs(run);
+    if (end === 'killed') {
+      await run.kill();
+      await run.pickUp();
+    } else {
+      assert.equal((await run.pause()).state, 'paused');
+      await run.resume();
+    }
+    await heldCommand(run, CUT_OFF);
+    // The last lines of the command that Pause cut off stay in its result.
+    assert.deepEqual((await savedEnds(run)).map(({ result: { reason, own } }) => [reason, own.exit_code, own.summary, own.routable]), end === 'killed' ? [] : [['cancelled', null, 'pad A', false]]);
+    assert.deepEqual([await runsOf(run), await run.events('own_step')], [1, []]);
+    // The stop is saved, so a later pickup asks nothing again.
+    await run.pickUp();
+    await heldCommand(run, CUT_OFF);
+    await release(run);
+    await run.retry();
+    await completed(run, ['launch', 'tell']);
+    assert.equal(await runsOf(run), 2);
+  });
+}
+
+readers('Pause just after a command ended, before the runner took its end, leaves no code', [], { cut: 'ended', steps: [command('launch', `${COUNTED}; echo "pad A"`), TELL] }, async (run) => {
+  await run.cut();
+  assert.equal(await run.pauseHeld(), 'paused');
+  assert.deepEqual((await savedEnds(run)).map(({ result: { status, reason, own } }) => [status, reason, own.exit_code, own.summary]), [['fail', 'cancelled', null, 'pad A']]);
+  await run.resume();
+  await heldCommand(run, CUT_OFF);
+  assert.deepEqual([await runsOf(run), await run.events('own_step')], [1, []]);
+});
+
+readers('Pause while the result of a command is being written keeps its code, and Resume follows it', [], { cut: 'writing', steps: [command('launch', COUNTED), TELL] }, async (run) => {
+  await run.cut();
+  assert.deepEqual([await savedEnds(run), await run.events('own_step')], [[], []]);
+  assert.equal(await run.pauseHeld(), 'paused');
+  await run.resume();
+  await completed(run, ['launch', 'tell']);
+  assert.deepEqual([await codesOf(run), await runsOf(run)], [[['launch', 0], ['tell', 0]], 1]);
+});
+
+for (const paused of [false, true]) {
+  readers(`a runner killed between the saved code of a command and its event${paused ? ', then Pause and Resume' : ''}: the event comes once, and the command does not run again`, [], { cut: 'saved', steps: [command('launch', `${COUNTED}; echo "pad A"`), TELL] }, async (run) => {
+    await run.cut();
+    assert.deepEqual(await run.events('own_step'), []);
+    await run.kill();
+    if (paused) {
+      await run.pause();
+      await run.resume();
+    } else {
+      await run.pickUp();
+    }
+    await completed(run, ['launch', 'tell']);
+    assert.deepEqual((await run.events('own_step')).map(({ step, exit_code: code, summary }) => [step, code, summary]), [['launch', 0, 'pad A'], ['tell', 0, '']]);
+    assert.equal(await runsOf(run), 1);
+  });
+}
+
+readers('a runner killed after an end without a code was saved: its event and its reason come once', [], { cut: 'saved', steps: [command('launch', HELD, ', timeout_ms: 2000')] }, async (run) => {
+  await run.cut();
+  assert.deepEqual(await run.events('own_step'), []);
+  await run.kill();
+  await run.pickUp();
+  await heldCommand(run, /^The step launch has no result\. It reached its time limit of 2 seconds\. What its command did/);
+  assert.deepEqual((await run.events('own_step')).map(({ exit_code: code, error }) => [code, error]), [[null, 'It reached its time limit of 2 seconds.']]);
+  assert.equal(await runsOf(run), 1);
+});
+
+// The clock was set back between the start of the run and its event.
+for (const [name, shell, more] of [['a code', COUNTED, ''], ['no code', HELD, ', timeout_ms: 2000']] as const) {
+  readers(`an event with ${name} that stands already is not written again, whatever its time`, [], { cut: 'told', steps: [command('launch', shell, more)] }, async (run) => {
+    await run.cut();
+    await run.kill();
+    const log = join(run.dir, 'events.jsonl');
+    await writeFile(log, (await readFile(log, 'utf8')).replace(/^(\{"ts":")[^"]*("[^\n]*"type":"own_step")/m, '$12026-01-01T00:00:00.000Z$2'));
+    await run.pickUp();
+    await (more === '' ? completed(run, ['launch']) : heldCommand(run, /^The step launch has no result\. It reached its time limit of 2 seconds\./));
+    assert.deepEqual((await run.events('own_step')).map(({ ts, step }) => [ts, step]), [['2026-01-01T00:00:00.000Z', 'launch']]);
+    assert.equal(await runsOf(run), 1);
+  });
+}
+
+// What a pickup finds beside the mark of a launch and cannot follow.
+for (const [name, whole, change] of [
+  ['that contradicts itself', {}, { exit_code: null }],
+  ['whose status does not fit its code', { status: 'fail' }, {}],
+  ['with the code of a signal', { status: 'fail' }, { exit_code: 143, error: 'It ended with exit code 143.' }],
+  ['with a code that nothing may follow', {}, { routable: false }],
+  ['without a code', {}, { exit_code: undefined }],
+  ['that Pause cut off', { status: 'fail', reason: 'cancelled' }, { exit_code: null, error: 'It ended without an exit code.', routable: false }],
+] as const) {
+  readers(`a saved end ${name} leads nowhere`, [], { cut: 'saved', steps: [command('launch', COUNTED), TELL] }, async (run) => {
+    await run.cut();
+    await run.kill();
+    const [saved] = await savedEnds(run);
+    await writeFile(saved!.path, JSON.stringify({ ...saved!.result, ...whole, own: { ...saved!.result.own, ...change } }));
+    await run.pickUp();
+    await heldCommand(run, CUT_OFF);
+    assert.deepEqual([await runsOf(run), await run.events('own_step')], [1, []]);
+  });
+}
+
+readers('a runner killed before the stop of a failed command was saved', [], { cut: 'stopping', steps: [command('launch', `${COUNTED}; echo "pad A"; exit 3`)] }, async (run) => {
+  await run.cut();
+  assert.equal((await run.job()).state, 'running_step');
+  await run.kill();
+  await run.pickUp();
+  await heldCommand(run, /^The step launch failed\. It ended with exit code 3\. Its last lines: “pad A”\. Run sf retry to run its command again\.$/);
+  assert.equal(await runsOf(run), 1);
+});
+
+// The factory gives this Retry by itself. It brings the stop and runs nothing.
+for (const [code, stop] of [[3, /^The step launch failed\. It ended with exit code 3\. Run sf retry to run its command again\.$/], [143, /^The step launch has no result\. It ended with exit code 143, as a killed command does\./]] as const) {
+  readers(`the stop of a command with exit code ${code} that could not be saved comes with the next Retry`, [], { fails: 'unstopped', steps: [command('launch', `${COUNTED}; exit ${code}`)] }, async (run) => {
+    const held = await run.state('needs_human');
+    assert.deepEqual([held.error, retryCommand(held, new Date())], [{ code: 'own_step_failed', message: NO_SPACE }, 'retry']);
+    await run.retry();
+    await eventually(run.job, ({ error }) => error !== undefined && error.code !== 'own_step_failed');
+    await heldCommand(run, stop);
+    assert.deepEqual([await runsOf(run), (await codesOf(run)).length], [1, 1]);
+  });
+}
+
+// The factory's own Retry and a person's can both wait for the runner. The first brings a stop that
+// nobody has seen, so the second must not run the command.
+for (const code of [3, 143]) {
+  readers(`two Retries at a stop that could not be saved, after exit code ${code}: only one asked for at the new stop runs the command again`, [], { fails: 'unstopped', steps: [command('launch', `${COUNTED}; exit ${code}`)] }, async (run) => {
+    await run.state('needs_human');
+    // Either of the two can be the first in the queue.
+    const refused = (await Promise.allSettled([run.retry(), run.retry()])).flatMap((answer) => (answer.status === 'rejected' ? [String(answer.reason)] : []));
+    assert.equal(refused.length, 1);
+    assert.match(refused[0]!, /The job has stopped anew since this Retry was asked for/);
+    assert.deepEqual([(await run.job()).error?.code, await runsOf(run)], [code === 3 ? 'own_command_failed' : 'own_command_unknown', 1]);
+    await run.retry();
+    await eventually(() => runsOf(run), (found) => found === 2);
+    await run.state('needs_human');
+    assert.equal(await runsOf(run), 2);
+  });
+}
+
+// The factory looked at the stop for the last time and wrote that it tries again. Before its request
+// comes in, a person's Retry brings the stop of the command.
+for (const [code, stop] of [[3, 'own_command_failed'], [143, 'own_command_unknown']] as const) {
+  readers(`the factory's own Retry that comes in after a person's brought the stop of exit code ${code} is refused`, [], { fails: 'unstopped', steps: [command('launch', `${COUNTED}; exit ${code}`)] }, async (run) => {
+    assert.equal((await run.stop()).code, 'own_step_failed');
+    const outcomes = async (): Promise<unknown[]> => (await run.events('technical_retry')).map(({ outcome }) => outcome);
+    await eventually(outcomes, (found) => found.length === 1); // The runner plans the attempt.
+    const refused: unknown[] = [];
+    const told: unknown[] = [];
+    const never = (): never => assert.fail('the factory gives another command');
+    const { look } = technicalRetryLook({
+      jobs: run.jobs, config: loadConfig(processEnv(run.env)), refresh: () => undefined, clock: () => new Date(Date.now() + 10 * 60_000),
+      notify: async (job) => void told.push(job.error?.code),
+      execution: {
+        say: never, retryReview: never,
+        retryMr: async (...asked) => {
+          assert.deepEqual(await outcomes(), ['planned', 'started']);
+          await run.retry();
+          await eventually(run.job, ({ error }) => error?.code === stop);
+          return run.execution.retryMr(...asked).catch((error: unknown) => {
+            refused.push(error);
+            throw error;
+          });
+        },
+      },
+    });
+    await look();
+    assert.deepEqual(refused.map((error) => (error as { code?: string }).code), ['invalid_state']);
+    assert.match(String(refused[0]), /The factory does not run a command again by itself/);
+    assert.deepEqual([(await run.job()).error?.code, await runsOf(run), told, await outcomes()], [stop, 1, [], ['planned', 'started']]);
+    await run.retry();
+    await eventually(() => runsOf(run), (found) => found === 2);
+    await run.state('needs_human');
+    assert.equal(await runsOf(run), 2);
+  });
+}
+
+// The event of a saved end cannot be written. Nothing follows that end before its event stands.
+for (const [code, said] of [[0, 0], [143, null]] as const) {
+  readers(`a command with exit code ${code} whose event cannot be written stops, and Retry writes the event once and runs nothing again`, [], { fails: 'saved', steps: [command('launch', `${COUNTED}; exit ${code}`), TELL] }, async (run) => {
+    const held = await run.state('needs_human');
+    assert.deepEqual([held.error, retryCommand(held, new Date())], [{ code: 'own_step_failed', message: NO_SPACE }, 'retry']);
+    assert.deepEqual([(await savedEnds(run)).map(({ result }) => result.own.exit_code), await run.events('own_step')], [[said], []]);
+    assert.notEqual(await markOf(run), undefined);
+    await run.retry();
+    if (said === null) {
+      await eventually(run.job, ({ error }) => error?.code === 'own_command_unknown');
+      await heldCommand(run, /^The step launch has no result\. It ended with exit code 143, as a killed command does\./);
+    } else {
+      await completed(run, ['launch', 'tell']);
+    }
+    assert.deepEqual([await codesOf(run), await runsOf(run)], [said === null ? [['launch', null]] : [['launch', 0], ['tell', 0]], 1]);
+  });
+}
+
+// A lost checkpoint. Before the first command the workflow is entered as ever, and after it nobody
+// can tell which commands ran.
+for (const cut of ['entry', 'named'] as const) {
+  readers(`a runner killed at the point ${cut}, before the first command started, runs it once`, [], { cut, steps: [command('launch', COUNTED), TELL] }, async (run) => {
+    await run.cut();
+    assert.equal(await runsOf(run), 0);
+    await run.kill();
+    await run.pickUp();
+    await completed(run, ['launch', 'tell']);
+    assert.equal(await runsOf(run), 1);
+  });
+}
+
+for (const end of ['killed', 'paused'] as const) {
+  readers(`a checkpoint lost after a command has passed, with the runner ${end}: the workflow does not start again`, [waiting(ANSWER), ANSWER], { steps: [command('launch', COUNTED), '{id: tell, action: skill, skills: [tdd]}'] }, async (run) => {
+    await eventually(() => existsSync(join(run.env.home, 'reading')), Boolean);
+    const path = join(run.dir, CHECKPOINT_FILE);
+    if (end === 'killed') {
+      await unlink(path);
+      await run.kill();
+      await run.pickUp();
+    } else {
+      assert.equal((await run.pause()).state, 'paused');
+      await unlink(path);
+      await assert.rejects(run.resume(), { code: 'workflow_recovery_invalid' });
+    }
+    assert.equal((await run.stop()).code, 'workflow_recovery_invalid');
+    await assert.rejects(run.retry(), NOT_FAILED);
+    assert.equal(await runsOf(run), 1);
+    await run.execution.restart(APP, TICKET);
+    await completed(run, ['launch', 'tell']);
+    assert.equal(await runsOf(run), 2);
+  });
+}
+
+readers('a checkpoint lost at the stop of a command: Retry is refused and runs nothing', [], { steps: [command('launch', COUNTED), command('mend', 'exit 143')] }, async (run) => {
+  assert.equal((await run.stop()).code, 'own_command_unknown');
+  await unlink(join(run.dir, CHECKPOINT_FILE));
+  await assert.rejects(run.retry(), { code: 'workflow_recovery_invalid' });
+  assert.deepEqual([(await run.job()).error?.code, await runsOf(run)], ['own_command_unknown', 1]);
+});
+
+readers('a second Retry of a command that waited while the first one ran it does not run it once more', [], { steps: [command('launch', `${COUNTED}; exit 143`)] }, async (run) => {
+  await run.state('needs_human');
+  await run.points.arm('retried', 'hold');
+  const asked = [run.retry(), run.retry()];
+  await run.cut();
+  await run.points.letGo();
+  const answers = await Promise.allSettled(asked);
+  assert.deepEqual(answers.map(({ status }) => status).toSorted(), ['fulfilled', 'rejected']);
+  await eventually(() => runsOf(run), (found) => found === 2);
+  await run.state('needs_human');
+  assert.equal(await runsOf(run), 2);
+});
+
+readers('a pickup whose stop at the mark of a command cannot be saved runs nothing, and neither does the next Retry', [], { cut: 'launched', steps: [command('launch', COUNTED)] }, async (run) => {
+  await run.cut();
+  await run.kill();
+  await run.points.arm('unstopped', 'fail');
+  await run.pickUp();
+  assert.deepEqual(await run.stop(), { code: 'own_step_failed', message: NO_SPACE });
+  await run.retry();
+  await eventually(run.job, ({ error }) => error?.code === 'own_command_unknown');
+  await heldCommand(run, CUT_OFF);
+  assert.equal(await runsOf(run), 0);
+});
+
+// Retry takes the mark of the launch out of the checkpoint, then changes the job's state, and then the command runs.
+for (const cut of ['unmarked', 'retried'] as const) {
+  readers(`a runner killed during Retry of a command without a result when it had ${cut}`, [], { steps: [command('launch', `${COUNTED}; [ "$(wc -l < "$HOME/runs")" -gt 1 ] || exit 143`)] }, async (run) => {
+    const unknown = /^The step launch has no result\. It ended with exit code 143, as a killed command does\./;
+    await heldCommand(run, unknown);
+    await run.points.arm(cut, 'hold');
+    const asked = run.retry().catch(() => undefined);
+    await run.cut();
+    assert.deepEqual([(await run.job()).state, await runsOf(run)], [cut === 'unmarked' ? 'needs_human' : 'running_step', 1]);
+    await run.kill();
+    // Without its runner the request is served by the next one, where it is still in the queue.
+    await run.pickUp();
+    await asked;
+    if ((await run.job()).state === 'needs_human') {
+      await heldCommand(run, unknown);
+      assert.equal(await runsOf(run), 1);
+      await run.retry();
+    }
+    await completed(run, ['launch']);
+    assert.equal(await runsOf(run), 2);
+  });
+}
+
+// What stays of the output
+
+// A key that begins before the kept end of an output, with a line in it that no key has.
+const longKey = (end = ''): string => `echo '-----BEGIN PRIVATE'' KEY-----'; seq 100000 145000; echo a warning; seq 145001 146000${end}`;
+
+readers('nothing shows of a line or of a private key that began before the kept end of the output', [], {
+  steps: [
+    command('closed', longKey("; echo '-----END PRIVATE'' KEY-----'; echo last")), command('open', longKey()),
+    command('line', "printf 'API_TOKEN='; head -c 300000 /dev/zero | tr '\\0' q; echo; echo last"), command('launch', longKey('; exit 3')),
+  ],
+}, async (run) => {
+  await heldCommand(run, /^The step launch failed\. It ended with exit code 3\. Its last lines: “\[redacted\]”\. Run sf retry to run its command again\.$/);
+  assert.deepEqual((await run.events('own_step')).map(({ step, summary }) => [step, summary]), [['closed', '[redacted]\nlast'], ['open', '[redacted]'], ['line', 'last'], ['launch', '[redacted]']]);
+  const saved = JSON.stringify([await savedEnds(run), await run.events('own_step')]);
+  assert.doesNotMatch(saved, /145999|a warning|qqq/);
+});
+
+// In the real sandbox
+const PROBES = [
+  '(echo made > made.txt) 2>/dev/null && echo wrote', '(cat "$HOME/.ssh/key") 2>/dev/null && echo read', 'env | grep -c "^SF_\\|FAKE_SECRET" || true',
+  // Outside the sandbox there is more than the loopback.
+  'grep -c : /proc/net/dev', `echo ${SECRET}`,
+].join('; ');
+
+readers('a command changes nothing, reaches nothing that is hidden, and leaves its last 40 lines without a secret', [], {
+  real: true, steps: [
+    command('probe', PROBES), command('count', 'seq 1 60'),
+    // The secret stands where the end of the line is cut.
+    command('wide', `printf 'x%.0s' $(seq 1 3000); printf ' %s ' ${SECRET}; printf 'y%.0s' $(seq 1 1992)`),
+    // 3,000 bytes in one line. Of the 1,999 that are kept, the first is half a character.
+    command('split', "printf 'я%.0s' $(seq 1 1500)"), command('launch', `echo pad ${SECRET}; exit 3`),
+  ],
+}, async (run) => {
+  await heldCommand(run, /^The step launch failed\. It ended with exit code 3\. Its last lines: “pad \[redacted\]”\./);
+  assert.deepEqual((await run.events('own_step')).map(({ step, summary }) => [step, summary]), [
+    ['probe', '0\n1\n[redacted]'], ['count', Array.from({ length: 40 }, (_, index) => String(index + 21)).join('\n')],
+    // The secret is masked before the cut, so none of it is left.
+    ['wide', `acted] ${'y'.repeat(1992)}`], ['split', 'я'.repeat(999)], ['launch', 'pad [redacted]'],
+  ]);
+  const saved = await savedEnds(run);
+  assert.equal(saved.length, 5);
+  assert.ok(!JSON.stringify([saved, await run.events('own_step'), (await run.job()).error]).includes(SECRET.slice(0, 12)));
+});
+
+readers('a command that kills its own shell in the real sandbox has no result', [], { real: true, steps: [command('launch', 'kill -KILL $$')] }, async (run) => {
+  await heldCommand(run, /^The step launch has no result\. It ended with exit code 137, as a killed command does\./);
+});
+
+// The mounts of a command that the fake sandbox logged: which folders are hidden, and where the worktree is mounted back.
+async function mountsOf(run: World, shell: string): Promise<{ argv: string[]; hidden: string[] }> {
+  const { argv } = (await bwrapLog(run.env)).find((each) => each.argv.at(-1) === shell)!;
+  return { argv, hidden: argv.flatMap((word, at) => (word === '--tmpfs' ? [argv[at + 1]!] : [])) };
+}
+
+readers('a command has a read-only worktree, and the state folder around it is hidden', [], { steps: [command('launch', 'true')] }, async (run, started) => {
+  await completed(run, ['launch']);
+  const { argv, hidden } = await mountsOf(run, 'true');
+  const state = argv.indexOf(run.env.state);
+  assert.ok(hidden.includes(run.env.state), hidden.join(' '));
+  // Mounted back after the folder was hidden, and never to write in.
+  const back = argv.flatMap((word, at) => (word === started.worktree && argv[at - 1] === started.worktree ? [[argv[at - 2], at > state]] : []));
+  assert.ok(back.length > 0);
+  assert.deepEqual(back.filter(([how, after]) => how !== '--ro-bind' || after !== true), []);
+});
+
+readers('a temporary folder outside /tmp is hidden from a command, with what is in it, and its own one stands in /tmp', [], { outer: 'tmp', steps: [command('launch', 'true')] }, async (run) => {
+  await completed(run, ['launch']);
+  const { argv, hidden } = await mountsOf(run, 'true');
+  // Nothing is mounted inside the hidden folder: the sandbox could not start then.
+  assert.deepEqual([...new Set(argv.filter((word) => word.startsWith(run.outer!)))], [run.outer]);
+  assert.ok(hidden.includes(run.outer!), hidden.join(' '));
+  assert.ok(argv.some((word, at) => argv[at - 1] === '--bind' && /^\/tmp\/sf-command-[^/]+$/.test(word)), argv.join(' '));
+});
+
+readers('in the real sandbox a command starts beside a temporary folder outside /tmp, finds nothing in it and writes in its own', [], {
+  real: true, outer: 'tmp', steps: [command('launch', `cat ${OUTER}/${OUTER_NAME}*/left.txt 2>/dev/null; echo own > "$TMPDIR/own.txt" && cat "$TMPDIR/own.txt"`)],
+}, async (run) => {
+  await completed(run, ['launch']);
+  assert.equal((await run.events('own_step'))[0]!.summary, 'own');
+});
+
+readers('in the real sandbox a command finds nothing in a state folder outside /tmp but its own worktree', [], { real: true, outer: 'state', steps: [command('launch', 'ls -A ../../..; ls -A ../..; ls; (echo made > ../../../made.txt) 2>/dev/null || echo closed')] }, async (run) => {
+  await completed(run, ['launch']);
+  assert.equal((await run.events('own_step'))[0]!.summary, `worktrees\n${APP}\nREADME.md\nclosed`);
+});
+
+readers('a job of the state format before this one: the saved answer of its session is followed once', [ANSWER, ANSWER], { cut: 'saved' }, async (run) => {
+  await run.cut();
+  await run.kill();
+  await writeFile(join(run.env.state, STATE_VERSION_FILE), `${STATE_VERSION - 1}\n`);
+  await run.pickUp();
+  await completed(run);
+  assert.deepEqual([(await run.prompts()).length, await toldOf(run)], [2, ['first', 'second']]);
+  assert.equal((await readFile(join(run.env.state, STATE_VERSION_FILE), 'utf8')).trim(), String(STATE_VERSION));
+});
+
 test('the end removes a worktree and its branch only when nothing of the user can be in them', TIMEOUT, async () => {
   const env = await newEnv('clean-end');
   const repo = await newRepo(env, 'clean-end', false);
@@ -1043,4 +1746,48 @@ test('the loader takes a sequence of own steps alone, and each step keeps its ru
   for (const [children, why] of refused) {
     assert.throws(() => built(children), why);
   }
+});
+
+test('a command stands among own steps alone, whichever file they come from: in a template, and in a frozen workflow, which no longer names its file', () => {
+  const launch = { id: 'launch', executor: 'sh', action: 'run', command: 'go', lock: null, ports: [] };
+  const work = { id: 'work', executor: 'claude', action: 'implement' };
+  const sealed = { shell: 'true', credentials: { TOKEN: { env: 'SF_TOKEN' } } };
+  const built = (children: unknown[], go: unknown = { shell: 'true' }) => buildWorkflow('own', JSON.stringify({
+    schema_version: 1, id: 'own', facts: [], limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: {
+      executors: { claude: { kind: 'agent', handler: 'claude' }, sh: { kind: 'command', handler: 'command' } },
+      actions: { skill: { executor: 'claude', handler: 'skill' }, implement: { executor: 'claude', handler: 'implement' }, run: { executor: 'sh', handler: 'run' } },
+      commands: { go },
+    },
+    flow: { id: 'all', kind: 'sequential', children },
+  })).workflow;
+  const alone = built([launch, { id: 'read', executor: 'claude', action: 'skill', skills: ['tdd'] }]);
+  const frozen = (children: unknown[], go: unknown = { shell: 'true' }) => validateEffectiveWorkflow({ ...alone, bindings: { ...alone.bindings, commands: { go } }, flow: { ...alone.flow, children } });
+  assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(alone))), alone);
+  const without = (field: string, more: Record<string, unknown> = {}): Record<string, unknown> => ({ ...Object.fromEntries(Object.entries(launch).filter(([name]) => name !== field)), ...more });
+  const refused: Array<[children: unknown[], why: RegExp, go?: unknown]> = [
+    [[launch, work], /A step with the action run stands only in a workflow that has the workspace's own steps alone/],
+    [[{ ...launch, lock: 'e2e' }], /Remove lock\. A step with the action run takes none\./],
+    [[{ ...launch, ports: [4200] }], /Remove ports\. A step with the action run takes none\./],
+    [[launch], /A step with the action run takes a shell command without credentials\./, sealed],
+    // Only a workspace's own file may leave these out, or write the command in its step.
+    [[without('executor')], /executor: Required field is missing/],
+    [[without('lock')], /lock: A command step requires lock/],
+    [[without('ports')], /ports: A command step requires ports/],
+    [[without('command', { shell: 'true' })], /shell: Unknown field/],
+  ];
+  for (const [children, why, go] of refused) {
+    assert.throws(() => built(children, go), why, `template: ${why.source}`);
+    assert.throws(() => frozen(children, go), why, `frozen: ${why.source}`);
+  }
+});
+
+// Written as such a template has it.
+readers('a Task runs a template of commands that it names', [], { template: true, whole: `bindings:
+  executors: {sh: {kind: command, handler: command}}
+  actions: {run: {executor: sh, handler: run}}
+  commands: {go: {shell: ${JSON.stringify(COUNTED)}}}
+flow: {id: mission, kind: sequential, children: [{id: launch, executor: sh, action: run, command: go, lock: null, ports: []}]}` }, async (run) => {
+  await completed(run, ['launch']);
+  assert.deepEqual([await codesOf(run), await runsOf(run)], [[['launch', 0]], 1]);
 });

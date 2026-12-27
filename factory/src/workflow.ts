@@ -629,7 +629,11 @@ async function findBase(id: string, workspace: string | undefined, configRoot: s
   }
   const written = checkInput(source, ownWorkflowSchema, undefined, ownInputProblems(source, id));
   const classic = (await classicTemplate()).value as Template;
-  return { ...source, value: expandOwn(written, classic), own: { written: source.value, classic } };
+  const { workflow, problems } = expandOwn(written, classic);
+  if (problems.length > 0) {
+    throw new WorkflowError(problems.map(({ path, message }) => diagnostic({ source, path }, message)));
+  }
+  return { ...source, value: workflow, own: { written: source.value, classic } };
 }
 
 // An own workflow has no planning and landing. Where the settings extend one, theirs change those

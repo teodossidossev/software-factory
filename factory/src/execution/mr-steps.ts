@@ -338,13 +338,13 @@ export class MrPart {
     return retry;
   }
 
-  async retryMr(workspaceName: string, ticket: string): Promise<MrOutcome | { state: JobState; iteration: number; branch: string }> {
+  async retryMr(workspaceName: string, ticket: string, byFactory = false): Promise<MrOutcome | { state: JobState; iteration: number; branch: string }> {
     const job = await this.#store.job(workspaceName, ticket);
     refuseOldRun(job);
     if (job.state === 'needs_human' && job.error?.code === 'mr_push_failed') {
       throw new FactoryError('push_approval_required', `The failed push of ${workspaceName}/${ticket} goes again only with your approval of its commit: use Push again on the Merge request screen, or sf approve --commit ${job.prepared_commit ?? '<full OID of the prepared commit>'}.`);
     }
-    return this.#peers.control.request(workspaceName, ticket, { kind: 'retry' }) as Promise<{ state: JobState; iteration: number; branch: string }>;
+    return this.#peers.control.request(workspaceName, ticket, { kind: 'retry' }, byFactory) as Promise<{ state: JobState; iteration: number; branch: string }>;
   }
 
   // A new iteration published without review must be reviewed before Retry can prepare it.

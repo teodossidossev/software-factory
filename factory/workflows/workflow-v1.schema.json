@@ -3083,6 +3083,10 @@
             },
             "text": {
               "type": "string"
+            },
+            "shell": {
+              "type": "string",
+              "minLength": 1
             }
           },
           "required": [

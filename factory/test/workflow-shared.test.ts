@@ -880,7 +880,7 @@ test('settings that do not load refuse a Task that names a sound workflow; so do
   await putReaders(root, 'look', broken);
   await writeFile(join(root, OWN), file('look'));
   for (const lines of [[], ['workflow: readers']]) {
-    assert.deepEqual(await failure(() => loadWorkflow('app', root, taskOf(...lines))), [`${at('workflows/app/look.yaml', broken, 'action: tests')}: flow.children.1.action: Use the read-only skill action.`]);
+    assert.deepEqual(await failure(() => loadWorkflow('app', root, taskOf(...lines))), [`${at('workflows/app/look.yaml', broken, 'action: tests')}: flow.children.1.action: Use the action skill, which reads, or run, which runs a command.`]);
   }
   await rm(join(root, OWN));
   assert.equal((await loadWorkflow('app', root, taskOf('workflow: readers'))).template, READERS);
@@ -891,7 +891,7 @@ test('the rules of an own file hold for what the settings make of it: a fault th
   const root = await settings();
   await putReaders(root);
   const FIX = 'Use findings: comments. This workflow has no Fix step.';
-  const ACTION = 'Use the read-only skill action.';
+  const ACTION = 'Use the action skill, which reads, or run, which runs a command.';
   const HANDLER = 'bindings: {actions: {skill: {executor: claude, handler: tests}}}';
   const cases: ReadonlyArray<readonly [own: string, ...told: Array<readonly [needle: string, rest: string]>]> = [
     [file('readers', 'steps: {first: {findings: fix}}'), ['findings: fix', `steps.first.findings: ${FIX}`]],

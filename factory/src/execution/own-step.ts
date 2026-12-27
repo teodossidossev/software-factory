@@ -1,7 +1,7 @@
-// A workspace's read-only skill step, at the workflow's cursor. See ADR 0006.
-// After Implement, its Fix bypasses the iteration cap and the ledger. Before the first change there
-// is no Fix, and its answer leads to the next step or to the end of the job.
-// Publish the session result and event before the workflow gate. Recovery can reuse a saved
+// A workspace's own step at the workflow's cursor: a read-only skill, or a command. See ADR 0006.
+// After Implement, the Fix of a skill bypasses the iteration cap and the ledger. Before the first
+// change there is no Fix, and the end of a step leads to the next step or to the end of the job.
+// Publish the result and event before the workflow gate. Recovery can reuse a saved
 // answer and finish an interrupted Fix, review or stop.
 import { readFile } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
@@ -16,18 +16,20 @@ import { attemptId, commentFindings, type OwnResultDetails, type ResultFinding, 
 import { USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { jobSkills } from '../skills.js';
 import { TASK_DIR } from '../task-file.js';
-import { type UsageLimit, usageLimit } from '../usage-limit.js';
+import { usageLimit } from '../usage-limit.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import type { AttemptRecord } from '../workflow-checkpoint-schema.js';
 import type { WorkflowDecision } from '../workflow-evaluator.js';
 import { recoverWorkflow } from '../workflow-recovery.js';
-import { goesToFix, OWN_STEP_HANDLER, type Step } from '../workflow-schema.js';
+import { goesToFix, isOwnHandler, OWN_COMMAND_HANDLER, OWN_HANDLERS, OWN_STEP_HANDLER, plainShell, type Step } from '../workflow-schema.js';
+import type { EffectiveWorkflow } from '../workflow.js';
 import { publishHold } from './agent-holds.js';
 import { journaledLaunch } from './continuation-journal.js';
+import { commandFailed, commandUnknown, cutOff, minutes, nameEntry, type OwnStepEnd, runOwnCommand } from './own-command.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 import { messagesUpTo } from './review-attempt-input.js';
 import { reviewRedactor, sessionDenials } from './review-denials.js';
-import { type ClaudeSettings, type OwnStepLaunch, recordOwnStep } from './review-result-hooks.js';
+import { type OwnStepLaunch, recordOwnStep } from './review-result-hooks.js';
 import type { ReviewsControl, ReviewsTurns } from './reviews.js';
 import type { RunningReview } from './shared.js';
 import { agentLaunchFor, SANDBOX_UNAVAILABLE, WORKFLOW_AUTH_REFRESH_REQUIRED } from './workflow-agent-launch.js';
@@ -37,7 +39,7 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { StepOutcome, WorkflowSteps } from './workflow-dispatch-steps.js';
 import { ownStepFixOf } from './workflow-escalation-settlement.js';
-import { answersVisit, bindStep, gateFacts, markedAnswer } from './workflow-gate-reads.js';
+import { answersVisit, bindStep, gateFacts, markedAnswer, markedResult } from './workflow-gate-reads.js';
 import { stepOf } from './workflow-hooks.js';
 import { settleActive } from './workflow-sessions.js';
 import { launchModel } from './workflow-step-model.js';
@@ -58,7 +60,8 @@ export interface OwnStepPeers {
   applying(job: Job, work: () => Promise<void>): Promise<void>;
 }
 
-interface OwnStepEnd { outcome: OwnStepOutcome; limit: UsageLimit | undefined; settings: ClaudeSettings; redactor: Redactor }
+// An own step with its shell command, which only the handler run has.
+interface OwnAt { step: Step; shell: string | undefined }
 
 type OwnStepAnswer =
   | { ref: ResultAttemptRef | undefined; failed: { code: string; message: string } }
@@ -80,8 +83,6 @@ function ownStepFix(stepId: string, iteration: number, findings: readonly Pick<R
 
 const leftOut = (dropped: number): string => (dropped === 0 ? '' : ` (${dropped} more comment${dropped === 1 ? ' was' : 's were'} left out: at most ${MAX_COMMENTS} are kept)`);
 
-const minutes = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} minutes` : `${ms / 1000} seconds`);
-
 async function recoveryOf(ports: WorkflowPorts, job: Job): Promise<Recovery | undefined> {
   return validateRecovery(ports, job).catch((error: unknown) => {
     if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
@@ -91,9 +92,9 @@ async function recoveryOf(ports: WorkflowPorts, job: Job): Promise<Recovery | un
   });
 }
 
-interface SavedEnd { error: string | undefined; dropped: number }
+interface SavedEnd { error: string | undefined; dropped: number; lines: string }
 
-const savedEnd = (own: OwnResultDetails): SavedEnd => ({ error: own.error ?? undefined, dropped: own.left_out });
+const savedEnd = (own: OwnResultDetails): SavedEnd => ({ error: own.error ?? undefined, dropped: own.left_out, lines: own.summary });
 
 // The failure and the dropped-comment count stand in the bound result, or else in the event.
 // Without either, both are unknown.
@@ -105,7 +106,7 @@ async function endOf(jobs: JobStore, job: Job, visit: string, attempt: AttemptRe
   const ends = await endsOf(jobs, job, attempt).catch((error: unknown) => (console.error(error), []));
   // A null event attempt means no result was published for that session.
   const found = ends.findLast((event) => event.attempt === (attempt.adapterAttempt ?? null));
-  return found === undefined ? undefined : { error: typeof found.error === 'string' ? found.error : undefined, dropped: typeof found.left_out === 'number' ? found.left_out : 0 };
+  return found === undefined ? undefined : { error: typeof found.error === 'string' ? found.error : undefined, dropped: typeof found.left_out === 'number' ? found.left_out : 0, lines: typeof found.summary === 'string' ? found.summary : '' };
 }
 
 async function endsOf(jobs: JobStore, job: Job, { stepId, startedAt }: AttemptRecord): Promise<Array<Record<string, unknown>>> {
@@ -142,11 +143,22 @@ function failedStop(job: Job, stepId: string, why: string): { code: string; mess
   return { code: 'own_step_failed', message: `The step ${stepId} failed. ${reason}${/[.!?]$/u.test(reason) ? '' : '.'} Run sf retry to run it again.` };
 }
 const NOT_RECORDED = 'Its result could not be recorded.';
-const failedAt = (job: Job, stepId: string, end: { error: string | undefined } | undefined): { code: string; message: string } =>
-  failedStop(job, stepId, end === undefined ? 'The runner ended before it saved the reason.' : end.error ?? NOT_RECORDED);
+function failedAt(job: Job, stepId: string, end: SavedEnd | undefined, command = false): { code: string; message: string } {
+  const why = end === undefined ? 'The runner ended before it saved the reason.' : end.error ?? NOT_RECORDED;
+  return command ? commandFailed(stepId, why, end?.lines ?? '') : failedStop(job, stepId, why);
+}
 
-const savedAnswer = (job: Job, stepId: string, result: ReviewResult, ref: ResultAttemptRef, end: SavedEnd | undefined): OwnStepAnswer =>
-  (result.status === 'fail' ? { ref, failed: failedAt(job, stepId, end) } : { ref, findings: changesIn(result), left: leftOutAt(end) });
+const savedAnswer = (job: Job, { step, shell }: OwnAt, result: ReviewResult, ref: ResultAttemptRef, end: SavedEnd | undefined): OwnStepAnswer =>
+  (result.status === 'fail' ? { ref, failed: failedAt(job, step.id, end, shell !== undefined) } : { ref, findings: changesIn(result), left: leftOutAt(end) });
+
+function ownAt(workflow: EffectiveWorkflow, stepId: string): OwnAt | undefined {
+  const handler = stepHandler(workflow, stepId);
+  const step = isOwnHandler(handler) ? stepOf(workflow, stepId) : undefined;
+  return step === undefined ? undefined : { step, shell: handler === OWN_COMMAND_HANDLER && step.command !== undefined ? plainShell(workflow.bindings, step.command) : undefined };
+}
+
+// A command's saved end answers only with an exit code. One without it says nothing of what it did.
+const answersStep = ({ shell }: OwnAt, { exit_code: code }: OwnResultDetails): boolean => shell === undefined || typeof code === 'number';
 
 // Use review_failed so Retry review or a message can recover the saved answer.
 const waitingStop = (error: unknown, next: string): { code: string; message: string } =>
@@ -163,10 +175,11 @@ export async function recoveredOwnStepStop(ports: WorkflowPorts, job: Job, { rea
   const { snapshot, checkpoint } = (await recoveryOf(ports, job)) ?? {};
   const attempt = checkpoint?.attempts[source.attempt];
   const result = checkpoint?.results[source.stepId];
-  if (attempt === undefined || stepHandler(snapshot!.payload.workflow, attempt.stepId) !== OWN_STEP_HANDLER || result?.attempt !== source.attempt || result.status !== 'fail') {
+  const handler = attempt === undefined ? undefined : stepHandler(snapshot!.payload.workflow, attempt.stepId);
+  if (attempt === undefined || !isOwnHandler(handler) || result?.attempt !== source.attempt || result.status !== 'fail') {
     return undefined;
   }
-  return failedAt(job, attempt.stepId, await endOf(ports.store.jobs, job, source.attempt, attempt));
+  return failedAt(job, attempt.stepId, await endOf(ports.store.jobs, job, source.attempt, attempt), handler === OWN_COMMAND_HANDLER);
 }
 
 async function unsaved(ports: WorkflowPorts, job: Job, { snapshot, checkpoint }: Recovery): Promise<{ stepId: string; again: boolean; findings: ResultFinding[]; left: string } | undefined> {
@@ -304,27 +317,40 @@ export class OwnStep {
       return false;
     }
     const { workflow } = recovery.snapshot.payload;
-    const step = stepHandler(workflow, checkpoint.position.stepId) === OWN_STEP_HANDLER ? stepOf(workflow, checkpoint.position.stepId) : undefined;
-    if (step === undefined) {
+    const own = ownAt(workflow, checkpoint.position.stepId);
+    if (own === undefined) {
       return this.#fixLeft(job, recovery);
     }
     const visit = checkpoint.position.attempt!;
     if (attempt.adapterAttempt !== undefined) {
-      await this.#peers.applying(job, () => this.#bound(job, step, visit, attempt));
+      await this.#peers.applying(job, () => this.#bound(job, own, visit, attempt));
       return true;
     }
     const saved = await markedAnswer(recovery.store.jobDir, attempt, visit);
-    if (saved !== undefined) {
-      const { result, resultRef, own } = saved;
+    if (saved !== undefined && answersStep(own, saved.own)) {
+      const { result, resultRef } = saved;
       await this.#peers.applying(job, async () => {
         await this.#tell(job, attempt, result);
-        await this.#follow(job, step.id, savedAnswer(job, step.id, result, { id: resultRef.attempt, path: resultRef.path }, savedEnd(own)));
+        await this.#follow(job, own.step.id, savedAnswer(job, own, result, { id: resultRef.attempt, path: resultRef.path }, savedEnd(saved.own)));
+      });
+      return true;
+    }
+    if (own.shell !== undefined && attempt.own_launch !== undefined) {
+      const left = await markedResult(recovery.store.jobDir, attempt, visit);
+      // A command that Pause cut off left no entry in the Stream, and gets none here.
+      const told = left?.result.reason === null && left.own.exit_code === null ? left : undefined;
+      await this.#peers.applying(job, async () => {
+        if (told !== undefined) {
+          await this.#tell(job, attempt, told.result);
+        }
+        await this.#unknown(job, own.step.id, told?.own.error ?? undefined);
       });
       return true;
     }
     if (early(job) && this.#peers.stopping()) {
       return true; // The next pickup starts the session.
     }
+    await (own.shell === undefined ? undefined : nameEntry(this.#ports, job, checkpoint));
     const { reviews } = this.#ports.sessions;
     reviews.get(keyOf(job))?.controller.abort();
     // Show the own step as a running review in the dashboard. Claude reads it. Before the first
@@ -332,7 +358,7 @@ export class OwnStep {
     const running: RunningReview = { reviewer: early(job) || claudeReviews(job) ? REVIEWER : GATE_REVIEWER, iteration: job.iteration, controller: new AbortController() };
     reviews.set(keyOf(job), running);
     await journaledLaunch(job, 'review', job.iteration, null, () => {
-      const pending: Promise<void> = this.#run(job, running, step, visit)
+      const pending: Promise<void> = this.#run(job, running, own, visit)
         .catch((error: unknown) => this.#lost(job, running, error))
         .catch((error: unknown) => console.error(error))
         .finally(() => this.#pending.delete(pending));
@@ -365,7 +391,7 @@ export class OwnStep {
   }
 
   // Resume with the bound result. A new session would give an answer the attempt cannot use.
-  async #bound(job: Job, step: Step, visit: string, attempt: AttemptRecord): Promise<void> {
+  async #bound(job: Job, own: OwnAt, visit: string, attempt: AttemptRecord): Promise<void> {
     const { jobs } = this.#ports.store;
     const result = await boundResult(jobs, job, visit, attempt);
     if (result === undefined) {
@@ -373,29 +399,30 @@ export class OwnStep {
     }
     await this.#tell(job, attempt, result);
     const ref = { id: result.attempt, path: attempt.resultRef!.path };
-    await this.#follow(job, step.id, savedAnswer(job, step.id, result, ref, await endOf(jobs, job, visit, attempt)));
+    await this.#follow(job, own.step.id, savedAnswer(job, own, result, ref, await endOf(jobs, job, visit, attempt)));
   }
 
   // The Stream shows an answer by its event. Before the first change, write the event that a dead
   // runner left out, once. A failure here stops the job before the answer is followed.
   async #tell(job: Job, attempt: AttemptRecord, { attempt: answered, findings, own }: ReviewResult): Promise<void> {
     const { jobs } = this.#ports.store;
-    if (!early(job) || own === undefined || (await endsOf(jobs, job, attempt)).some((event) => event.attempt === answered)) {
+    // The launch that an event names decides here, not its time: the clock may have been set back.
+    if (!early(job) || own === undefined || (await endsOf(jobs, job, { ...attempt, startedAt: '' })).some((event) => event.attempt === answered)) {
       return;
     }
     await jobs.appendEvent(job.workspace, job.ticket, {
       ts: now(), iteration: job.iteration, type: 'own_step', step: attempt.stepId, attempt: answered, summary: own.summary, comments: findings.length, to_fix: 0,
-      ...(own.error !== null ? { error: own.error } : {}), ...(own.left_out > 0 ? { left_out: own.left_out } : {}),
+      ...(own.exit_code === undefined ? {} : { exit_code: own.exit_code }), ...(own.error !== null ? { error: own.error } : {}), ...(own.left_out > 0 ? { left_out: own.left_out } : {}),
     });
   }
 
-  async #run(job: Job, running: RunningReview, step: Step, visit: string): Promise<void> {
+  async #run(job: Job, running: RunningReview, { step, shell }: OwnAt, visit: string): Promise<void> {
     const session = attemptId(now());
-    if (!(await admittedLaunch(this.#ports, job, OWN_STEP_HANDLER, { visit, session, iteration: job.iteration }))) {
+    if (!(await admittedLaunch(this.#ports, job, OWN_HANDLERS, { visit, session, iteration: job.iteration }))) {
       await this.#ports.locks.locked(async () => void this.#release(job, running));
       return;
     }
-    const ended = await this.#session(job, running, step);
+    const ended = await (shell === undefined ? this.#session(job, running, step) : runOwnCommand(this.#ports, job, step, shell, running.controller.signal));
     await this.#ports.sessions.afterSession(job).catch((error: unknown) => console.error(error));
     await this.#ports.locks.locked(() => this.#ended(job, running, step, ended, { visit, session }));
   }
@@ -473,7 +500,7 @@ export class OwnStep {
       refused = error instanceof FactoryError && error.code === USER_SETTINGS_WEAKEN_SANDBOX;
       outcome = { ok: false, message: `The session could not start: ${error instanceof Error ? error.message : String(error)}`.slice(0, 1000), model: null, startedAt: at, endedAt: at };
     }
-    const settled = { settings: { reviewModel: model, reviewEffort: effort }, redactor };
+    const settled = { settings: { reviewModel: model, reviewEffort: effort }, redactor, ran: outcome.ok || outcome.hold?.code !== SANDBOX_UNAVAILABLE };
     if (outcome.ok) {
       return { ...settled, outcome: { ...outcome, output: redactor.output(outcome.output) }, limit: undefined };
     }
@@ -487,7 +514,7 @@ export class OwnStep {
     return { ...settled, outcome: { ...outcome, message }, limit };
   }
 
-  async #ended(started: Job, running: RunningReview, step: Step, { outcome, limit, settings, redactor }: OwnStepEnd, launch: Omit<OwnStepLaunch, 'routable'>): Promise<void> {
+  async #ended(started: Job, running: RunningReview, step: Step, { outcome: ended, ran, refused, changed, limit, settings, redactor }: OwnStepEnd, launch: Omit<OwnStepLaunch, 'routable'>): Promise<void> {
     const { jobs } = this.#ports.store;
     const counts = this.#release(started, running);
     const job = await jobs.read(started.workspace, started.ticket);
@@ -495,23 +522,33 @@ export class OwnStep {
       return;
     }
     const fix = !early(started) && goesToFix(step);
-    const hold = outcome.ok ? undefined : outcome.hold;
+    const hold = ended.ok ? undefined : ended.hold;
     const used = counts && hold === undefined && this.#current(started, job);
-    const cancelled = !counts || hold !== undefined;
-    if (hold?.code === SANDBOX_UNAVAILABLE) {
+    // The code of a command stands only when the job is still at this launch.
+    const cancelled = !counts || hold !== undefined || (ended.command !== undefined && !used);
+    const outcome = cancelled ? cutOff(ended) : ended;
+    // The mark stays while a person has to look at a protected file, also after a Pause.
+    if (!ran && changed !== true) {
       await this.#unmark(job, launch).catch((error: unknown) => console.error(error));
     }
     // Every session that came back leaves a result, a cancelled one too: whether its provider had
     // started is not known. Among holds, only provider sign-in comes from a session.
-    const cameBack = hold === undefined || hold.code === WORKFLOW_AUTH_REFRESH_REQUIRED;
+    const cameBack = ran && (hold === undefined || hold.code === WORKFLOW_AUTH_REFRESH_REQUIRED);
+    const unknown = outcome.command?.exitCode === null;
     // Recovery follows this result if the gate is interrupted.
-    const ref = cameBack ? await recordOwnStep(jobs, job, started.iteration, step.id, outcome, fix, settings, cancelled, { ...launch, routable: used && limit === undefined }) : undefined;
+    const ref = cameBack ? await recordOwnStep(jobs, job, started.iteration, step.id, outcome, fix, settings, cancelled, { ...launch, routable: used && limit === undefined && !unknown }) : undefined;
     const dropped = outcome.ok ? lastReviewComments(outcome.output).dropped : 0;
+    // The saved end of a command waits for its event: the job stops, and Retry writes the event before
+    // it follows that end. One that could not be saved leaves nothing to write the event from.
+    let untold: unknown;
     // Only usage shows that a cancelled session said anything for the Stream.
     if (cameBack && (!cancelled || outcome.usage !== undefined)) {
       await jobs.appendEvent(job.workspace, job.ticket, {
         ts: now(), iteration: started.iteration, ...ownStepEvent(step.id, outcome, fix, ref, redactor), ...(dropped > 0 ? { left_out: dropped } : {}), ...(used ? {} : { ignored: true as const }),
-      }).catch((error: unknown) => console.error(error));
+      }).catch((error: unknown) => {
+        console.error(error);
+        untold = outcome.command !== undefined && ref !== undefined ? error : undefined;
+      });
     }
     if (cameBack) {
       // Charge usage before a gate write can fail and leave the attempt open.
@@ -521,19 +558,33 @@ export class OwnStep {
       return;
     }
     await this.#peers.applying(job, async () => {
+      if (untold !== undefined) {
+        throw untold;
+      }
       if (hold !== undefined) {
         await publishHold(this.#ports, job, outcome, { action: early(job) ? 'stop_step' : 'verdict' });
+      } else if (refused !== undefined) {
+        await this.#ports.store.transition(job, 'needs_human', 'stop_step', refused);
+      } else if (unknown || (outcome.command !== undefined && ref === undefined)) {
+        await this.#unknown(job, step.id, unknown && !outcome.ok ? outcome.message : 'Its result could not be saved.', ran);
       } else if (limit !== undefined) {
         await this.#peers.control().park(job, early(job) ? 'workflow_step' : claudeReviews(job) ? 'review' : 'gate', limit);
       } else {
         // The workflow needs a published result to route a successful answer.
-        await this.#follow(job, step.id, !outcome.ok || ref === undefined ? { ref, failed: failedStop(job, step.id, outcome.ok ? NOT_RECORDED : outcome.message) }
+        const end = { error: outcome.ok ? undefined : outcome.message, dropped, lines: outcome.command?.lines ?? '' };
+        await this.#follow(job, step.id, !outcome.ok || ref === undefined ? { ref, failed: failedAt(job, step.id, end, outcome.command !== undefined) }
           : { ref, findings: fix ? changesOf(step.id, outcome.output, redactor) : [], left: leftOut(dropped) });
       }
     });
   }
 
-  // The sandbox refused the session, so nothing ran and nothing is charged. A newer mark stays.
+  // A launched command without an exit code may have done its work. Its visit stays open and no
+  // transition of the workflow is followed.
+  async #unknown(job: Job, stepId: string, why?: string, ran?: boolean): Promise<void> {
+    await this.#ports.store.transition(job, 'needs_human', 'stop_step', commandUnknown(stepId, why, ran));
+  }
+
+  // The sandbox did not start, so nothing ran and nothing is charged. A newer mark stays.
   async #unmark(job: Job, { visit, session }: Omit<OwnStepLaunch, 'routable'>): Promise<void> {
     const recovery = await recoveryOf(this.#ports, job);
     if (recovery?.checkpoint === undefined) {
@@ -566,7 +617,7 @@ export class OwnStep {
     const { ref, failed } = answer;
     const note = ref === undefined ? {} : { results: [ref.path] };
     if (failed !== undefined) {
-      const gated = await this.#gate(job, stepId, { status: 'fail', ...(ref === undefined ? { unpublished: true as const } : { attempt: ref.id }) }, { classic: failed, note, ...(early(job) ? { expect: [OWN_STEP_HANDLER] } : {}) });
+      const gated = await this.#gate(job, stepId, { status: 'fail', ...(ref === undefined ? { unpublished: true as const } : { attempt: ref.id }) }, { classic: failed, note, ...(early(job) ? { expect: OWN_HANDLERS } : {}) });
       if (gated.go && early(job)) {
         await this.#peers.startReview(gated.job); // An edge leads on to another of the workspace's own steps.
         return;
@@ -579,7 +630,7 @@ export class OwnStep {
       await this.#toFix(job, stepId, findings, left, { attempt }, note);
       return;
     }
-    const gated = await this.#gate(job, stepId, { status: 'pass', attempt }, { note, expect: early(job) ? [OWN_STEP_HANDLER] : ['claude_review', 'codex_gate'] });
+    const gated = await this.#gate(job, stepId, { status: 'pass', attempt }, { note, expect: early(job) ? OWN_HANDLERS : ['claude_review', 'codex_gate'] });
     if (gated.go) {
       await this.#peers.startReview(gated.job);
     }

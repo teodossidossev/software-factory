@@ -1,12 +1,12 @@
 // Maps workflow dispatch boundaries to the steps they can complete.
 import { place } from '../workflow-graph.js';
-import { isGroup } from '../workflow-schema.js';
+import { isGroup, OWN_HANDLERS } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import type { Boundary } from './workflow-dispatch-steps.js';
 
 export const ENDS: Readonly<Record<Boundary, readonly string[]>> = {
-  turn: ['implement', 'fix'], skill: ['skill'], review: ['claude_review', 'codex_gate'], prepare: ['clean', 'simplify'],
+  turn: ['implement', 'fix'], skill: OWN_HANDLERS, review: ['claude_review', 'codex_gate'], prepare: ['clean', 'simplify'],
   // Include last review triage at the MR text boundary so Dismiss can resume Commit.
   tests: ['tests', 'e2e', 'mr_text'], e2e: ['tests', 'e2e', 'mr_text'], dashboard_screenshots: ['dashboard_screenshots'], mr_text: ['tests', 'e2e', 'mr_text', 'last_review_triage'], commit: ['commit'], handover: ['handover'],
   visual: ['visual'],

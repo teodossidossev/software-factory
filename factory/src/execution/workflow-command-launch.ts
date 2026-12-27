@@ -1,4 +1,5 @@
-// Guard tests, e2e, visual commands and hooks in bubblewrap, even with SF_SANDBOX=off.
+// Guard tests, e2e, visual commands, hooks and the commands of a workspace's own steps in
+// bubblewrap, even with SF_SANDBOX=off.
 // Build protections for the actual working directory, including detached merge worktrees.
 // A guarded stop earns no floor credit and offers neither Fix nor Accept.
 // See ADR 0006, "Guards and protected paths".
@@ -22,7 +23,7 @@ import {
 } from '../test-command.js';
 import { place } from '../workflow-graph.js';
 import { COMMAND_REFUSAL_REASONS } from '../workflow-decision-records.js';
-import { isGroup } from '../workflow-schema.js';
+import { isGroup, type OWN_COMMAND_HANDLER } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
@@ -77,7 +78,7 @@ export interface WorkflowCommandLaunch {
 }
 
 // If launch construction throws, return a guard that refuses instead of allowing an unguarded run.
-export async function commandGuardFor(ports: WorkflowPorts, job: Job, handler: CommandHandler, resolvedPorts: readonly number[] = []): Promise<GuardedCommand | undefined> {
+export async function commandGuardFor(ports: WorkflowPorts, job: Job, handler: CommandHandler | typeof OWN_COMMAND_HANDLER, resolvedPorts: readonly number[] = []): Promise<GuardedCommand | undefined> {
   try {
     const launch = await commandLaunchFor(ports, job, handler, resolvedPorts);
     return launch === undefined ? undefined : new GuardedCommand(launch);
@@ -109,7 +110,7 @@ export function commandPosition(checkpoint: WorkflowCheckpointV1 | undefined, wo
   return child === undefined ? { stepId: step.id, attempt: null } : { stepId: child[0], attempt: child[1] };
 }
 
-export async function commandLaunchFor(ports: WorkflowPorts, job: Job, handler: CommandHandler | 'visual', resolvedPorts: readonly number[] = []): Promise<WorkflowCommandLaunch | undefined> {
+export async function commandLaunchFor(ports: WorkflowPorts, job: Job, handler: CommandHandler | 'visual' | typeof OWN_COMMAND_HANDLER, resolvedPorts: readonly number[] = []): Promise<WorkflowCommandLaunch | undefined> {
   if (job.worktree === null) {
     return undefined;
   }
@@ -175,8 +176,8 @@ export class GuardedCommand implements CommandGuard {
   refusal: CommandRefusal | undefined;
   constructor(readonly launch: WorkflowCommandLaunch) {}
 
-  run(run: TestRun): Promise<TestsResult> {
-    return runGuardedCommand(this.launch, run, (refusal) => (this.refusal = refusal));
+  run(run: TestRun, own = false): Promise<TestsResult> {
+    return runGuardedCommand(this.launch, run, (refusal) => (this.refusal = refusal), own, own);
   }
 
   // Keep any launch refusal and omit preparation diagnostics from the record.
@@ -195,7 +196,9 @@ interface Prepared {
 }
 
 // Once preparation succeeds, the caller must remove the scratch directory.
-async function prepare(launch: WorkflowCommandLaunch, folder: string, classicHidden: readonly string[], writable: boolean): Promise<Prepared | CommandRefusalReason> {
+// own hides more: a temporary root of the host outside /tmp, where the folders of other sessions
+// lie, and every protected root that holds the run folder, which is mounted back into it.
+async function prepare(launch: WorkflowCommandLaunch, folder: string, classicHidden: readonly string[], writable: boolean, own = false): Promise<Prepared | CommandRefusalReason> {
   let cwd: string;
   let hidden: HiddenMount[];
   try {
@@ -210,9 +213,12 @@ async function prepare(launch: WorkflowCommandLaunch, folder: string, classicHid
       return 'watched_path_unsafe';
     }
   }
+  const hostTmp = launch.tmpRoot ?? tmpdir();
+  const hiddenTmp = own && !within(mountPoint(hostTmp), '/tmp') ? [hostTmp] : [];
   let scratch: string;
   try {
-    scratch = await mkdtemp(join(launch.tmpRoot ?? tmpdir(), 'sf-command-'));
+    // The scratch cannot stand in a root that is hidden.
+    scratch = await mkdtemp(join(hiddenTmp.length > 0 ? '/tmp' : hostTmp, 'sf-command-'));
   } catch { // Cannot make private scratch. Refuse startup.
     return 'scratch_unsafe';
   }
@@ -222,6 +228,10 @@ async function prepare(launch: WorkflowCommandLaunch, folder: string, classicHid
       workspace: launch.context.workspace, worktree: cwd, jobDir: launch.jobDir, stateDir: launch.stateDir, configDir: launch.configDir, home, env: launch.env,
       role: writable ? 'implementer' : 'review', restore: [], skillSources: launch.skillSources, scratch, denyWrite: [],
     });
+    if (own) {
+      const holding = policy.hidden.map(mountPoint).filter((path) => path !== '/' && within(cwd, path));
+      hidden = await hiddenMounts([...RUNTIME_DIRS, ...classicHidden, ...hiddenTmp, ...holding], cwd);
+    }
     const names = [...new Set([...WATCHED_PATHS, ...policy.protectedInWorktree.map((path) => relative(cwd, path))])].filter((name) => name !== '' && !name.startsWith('..'));
     return { cwd, hidden, policy, scratch, names, before: await pathsFingerprint(cwd, names) };
   } catch (error) {
@@ -242,11 +252,14 @@ function exists(path: string): boolean {
 // bwrapArgs mounts private /tmp first so worktrees and e2e folders under it can be bound back.
 // Bind protected parents before children, then hide denied paths inside the worktree again.
 // A protected directory bind can otherwise expose a nested secret.
-export function guardMounts(prepared: Pick<Prepared, 'cwd' | 'hidden' | 'policy' | 'scratch'>, writable: boolean): string[] {
+// own leaves out the roots inside a folder that is hidden already: bwrap could not make their
+// mount points in it.
+export function guardMounts(prepared: Pick<Prepared, 'cwd' | 'hidden' | 'policy' | 'scratch'>, writable: boolean, own = false): string[] {
   const { cwd, policy, scratch } = prepared;
   const args = ['--bind', scratch, scratch];
   const keep = [cwd, scratch];
-  const roots = [...new Set(policy.hidden.map(mountPoint))].filter((path) => path !== '/' && exists(path) && !within(path, '/tmp') && !keep.some((each) => within(each, path)));
+  const covered = (path: string): boolean => own && prepared.hidden.some((each) => each.directory && within(path, each.path));
+  const roots = [...new Set(policy.hidden.map(mountPoint))].filter((path) => path !== '/' && exists(path) && !within(path, '/tmp') && !keep.some((each) => within(each, path)) && !covered(path));
   for (const root of roots) {
     const mount = hiding(root);
     args.push(...mount, ...(mount[0] === '--tmpfs' ? ['--remount-ro', root] : []));
@@ -288,7 +301,8 @@ const stopEnding = (stop: 'sandbox_unavailable' | 'sandbox_integrity_changed', e
 const HOOK_ENDING: Ending = { exit_code: null, timed_out: false, outcome: 'unavailable', reason: 'hook_failed', stop_code: 'hook_failed' };
 
 // Report a refusal before creating its record. Hook errors can propagate.
-export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: TestRun, onRefusal: (refusal: CommandRefusal) => void, readOnly = false): Promise<TestsResult> {
+// Only a workspace's own step with the handler run passes own. See prepare and guardMounts.
+export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: TestRun, onRefusal: (refusal: CommandRefusal) => void, readOnly = false, own = false): Promise<TestsResult> {
   const clock = run.now ?? Date.now;
   const startedAt = new Date(run.since ?? clock());
   const deadline = startedAt.getTime() + run.timeoutMs;
@@ -342,7 +356,7 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
   } catch { // Invalid heap setting. Refuse startup.
     return refuse('preparation_failed');
   }
-  const prepared = await prepare(launch, run.cwd, run.hidden, !readOnly);
+  const prepared = await prepare(launch, run.cwd, run.hidden, !readOnly, own);
   if (typeof prepared === 'string') {
     return refuse(prepared);
   }
@@ -356,7 +370,7 @@ export async function runGuardedCommand(launch: WorkflowCommandLaunch, run: Test
     const hooked = new AbortController();
     const unhook = hooks?.onCancel(() => hooked.abort());
     const end = await spawnCommandSandbox({
-      bwrap: launch.bwrapPath, args: bwrapArgs({ command: run.command, cwd: prepared.cwd, hidden: prepared.hidden, mounts: [...guardMounts(prepared, !readOnly), ...(run.mounts ?? [])], wrapper: run.wrapper, readOnly }),
+      bwrap: launch.bwrapPath, args: bwrapArgs({ command: run.command, cwd: prepared.cwd, hidden: prepared.hidden, mounts: [...guardMounts(prepared, !readOnly, own), ...(run.mounts ?? [])], wrapper: run.wrapper, readOnly }),
       cwd: prepared.cwd, env: runEnvironment(run, heapMb), deadline, clock, signal: AbortSignal.any([run.signal, hooked.signal]), onOutput: gate.reader,
       ...(run.onFd3 !== undefined ? { onFd3: run.onFd3 } : {}),
       onStarted: () => {

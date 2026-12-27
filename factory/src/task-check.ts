@@ -493,7 +493,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     const signal = options.signal ?? new AbortController().signal;
     const maxFiles = (await norms(workspace.name, options.configDir)).norms.slice.change_max_files;
     // Last before the sessions, so the faults of the check's own settings and skills come first.
-    const flow = await stepsWithoutImplementer(workspace.name, task, options.configDir);
+    const flow = await stepsWithoutImplementer(workspace.name, task, options.configDir, redactor);
     if ('error' in flow) {
       return failed(flow.error);
     }

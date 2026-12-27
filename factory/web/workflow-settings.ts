@@ -475,7 +475,7 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
   };
   const findings = wpStepFindings(step);
   const extra: Array<WfSettingRow | [name: string, text: null, at?: string]> = [
-    ['Time limit', step.timeout_ms === null ? null : `${wfDuration(step.timeout_ms)} (this step)`, at('timeout_ms')],
+    ['Time limit', step.timeout_ms !== null ? `${wfDuration(step.timeout_ms)} (this step)` : step.action_handler === 'run' ? `10 min · ${WF_FACTORY_OWN}` : null, at('timeout_ms')],
     ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`, at('session')],
     ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate', at('escalate')],
     ['Skills', wfSkillsText(step), at('skills')],

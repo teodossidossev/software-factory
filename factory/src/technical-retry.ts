@@ -297,8 +297,9 @@ export function technicalRetryLook({ jobs, config, execution, notify, refresh, c
     }
   };
 
+  // The job can stop anew before the command arrives, so a Retry says that the factory gives it.
   const give = ({ workspace, ticket }: Job, command: RetryCommand): Promise<unknown> => (
-    command === 'go_on' ? execution.say(workspace, ticket, GO_ON_MESSAGE) : command === 'retry' ? execution.retryMr(workspace, ticket) : execution.retryReview(workspace, ticket)
+    command === 'go_on' ? execution.say(workspace, ticket, GO_ON_MESSAGE) : command === 'retry' ? execution.retryMr(workspace, ticket, true) : execution.retryReview(workspace, ticket)
   );
 
   // Undefined leaves the attempt unsettled for the next serve.

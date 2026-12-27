@@ -12,7 +12,7 @@ import { resolveWorkspace } from './registry.js';
 import { BridgeMux, probe, type PreviewRelay, reserveRelay } from './preview-relay.js';
 import type { Job, JobStore } from './jobs.js';
 import { GuardRefusal } from './protected-paths.js';
-import { type PreviewPolicy, isBuiltinHandover, isGroup, type Node, previewCommand, type Step } from './workflow-schema.js';
+import { type PreviewPolicy, isBuiltinHandover, isGroup, type Node, plainShell, type Step } from './workflow-schema.js';
 import { readWorkflowSnapshot } from './workflow-snapshot.js';
 
 export const RECONCILE_MS = 1000;
@@ -73,12 +73,12 @@ export function servePreview(options: { jobs: JobStore; stateDir: string; worktr
   });
 }
 
-export function previewOf(workflow: { bindings: Parameters<typeof previewCommand>[0]; flow: Node }): { policy: PreviewPolicy; command: string } | undefined {
+export function previewOf(workflow: { bindings: Parameters<typeof plainShell>[0]; flow: Node }): { policy: PreviewPolicy; command: string } | undefined {
   const steps: Step[] = [];
   const visit = (node: Node): void => (isGroup(node) ? node.children.forEach(visit) : void steps.push(node));
   visit(workflow.flow);
   const step = steps.find((each) => each.preview !== undefined && isBuiltinHandover(workflow.bindings, each));
-  const command = step === undefined ? undefined : previewCommand(workflow.bindings, step.preview!.command);
+  const command = step === undefined ? undefined : plainShell(workflow.bindings, step.preview!.command);
   return step === undefined || command === undefined ? undefined : { policy: step.preview!, command };
 }
 

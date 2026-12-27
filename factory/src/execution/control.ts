@@ -28,6 +28,7 @@ import { readCheckNotes } from './check-notes.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
+import { atCommandStop, commandStop, factoryRetryRefused, mayRunAgain, OWN_COMMAND_UNKNOWN } from './own-command.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { classicRunGone, refuseOldRun } from './workflow-dispatch.js';
 import { validateRecovery, workflowReplay } from './workflow-dispatch-recovery.js';
@@ -60,6 +61,9 @@ export interface ControlMr {
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
   settled(workspaceName: string, ticket: string): Promise<void>;
 }
+
+// The stop of a command at which a Retry was asked for, in the queued request.
+interface AskedAt { asked_at?: string | undefined }
 
 const REVIEWERS: Partial<Record<PauseStep, string>> = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER };
 
@@ -540,25 +544,44 @@ export class ControlPart {
       ...(completed ? { completed, ...(job.completion_note !== undefined ? { completion_note: job.completion_note } : {}) } : {}) };
   }
 
-  request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
+  // byFactory marks the Retry that the factory gives by itself at a technical failure.
+  request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>, byFactory = false): Promise<unknown> {
+    const queued: typeof request & AskedAt = { ...request };
     const check = async (job: Job): Promise<void> => {
-      if (!(await checkStepRequest(this.#store.jobs, job, request))) this.#check(job, request);
+      if (!(await checkStepRequest(this.#store.jobs, job, request))) {
+        this.#check(job, request);
+      } else if (atCommandStop(job)) {
+        if (byFactory) throw factoryRetryRefused();
+        const { checkpoint } = await this.#recovery(job);
+        queued.asked_at = checkpoint === undefined ? undefined : commandStop(job, checkpoint);
+      }
     };
-    return queueRequest({ locks: this.#locks, store: this.#store, runner: this.#runner, check }, { workspace: workspaceName, ticket }, request);
+    return queueRequest({ locks: this.#locks, store: this.#store, runner: this.#runner, check }, { workspace: workspaceName, ticket }, queued);
+  }
+
+  #recovery(job: Job): ReturnType<typeof validateRecovery> {
+    return validateRecovery({ store: this.#store, locks: this.#locks, settings: this.#settings }, job);
   }
 
   // Retry before the first change. A result whose decision led nowhere gets a new visit of its
   // step, which the checkpoint has before the job leaves its stop. Any other saved result is
-  // followed, and a step without one runs again. An edge of the template for a command is not asked.
-  #retryStep(workspace: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
+  // followed, and a session without one runs again. A shell command runs again only where its own
+  // two stops asked for it. An edge of the template for a command of the user is not asked.
+  #retryStep(workspace: string, ticket: string, askedAt: string | undefined): Promise<{ state: JobState; iteration: number; branch: string }> {
     return lockedJob(this.#locks, { workspace, ticket }, async () => {
       const job = await this.#store.job(workspace, ticket);
       if (!(await checkStepRequest(this.#store.jobs, job, { kind: 'retry' }))) {
         throw new FactoryError('invalid_state', `The job is not at a step before its first change; it is ${job.state}.`);
       }
-      const { store, checkpoint } = await validateRecovery({ store: this.#store, locks: this.#locks, settings: this.#settings }, job);
-      await (checkpoint === undefined ? undefined : store.amend((next) => {
+      const { store, snapshot, checkpoint } = await this.#recovery(job);
+      await (checkpoint === undefined || !mayRunAgain(job, snapshot.payload.workflow, checkpoint, askedAt) ? undefined : store.amend((next) => {
         const { position, decisions: { last } } = next;
+        if (position.attempt !== null && job.error?.code === OWN_COMMAND_UNKNOWN) {
+          // Without the mark of its launch the command runs again in the same visit.
+          delete next.attempts[position.attempt]?.own_launch;
+          delete next.attempts[position.attempt]?.admitted_at;
+          return true;
+        }
         if (position.attempt === null || last?.decision.kind !== 'needs_human' || last.decision.reason.code !== 'unhandled_result' || last.decision.source.attempt !== position.attempt) return false;
         position.attempt = null;
         delete next.results[position.stepId];
@@ -625,7 +648,7 @@ export class ControlPart {
   async apply(request: RunnerRequest): Promise<unknown> {
     const { workspace, ticket } = this.#runner.runnerJob();
     if (request.kind === 'retry' && (await atEarlyOwnStep(this.#store.jobs, await this.#store.job(workspace, ticket)))) {
-      return this.#retryStep(workspace, ticket);
+      return this.#retryStep(workspace, ticket, (request as AskedAt).asked_at);
     }
     switch (request.kind) {
       case 'turn':

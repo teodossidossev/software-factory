@@ -25,7 +25,7 @@ import type { CodexEffort, ReviewEffort } from '../config.js';
 import { type ResultStatus, SKIPPED } from '../workflow-conditions.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { recoverWorkflow } from '../workflow-recovery.js';
-import { OWN_STEP_HANDLER } from '../workflow-schema.js';
+import { isOwnHandler } from '../workflow-schema.js';
 import { cleanCompletedWorktree, completedStays } from '../worktree.js';
 import { type DeliveryAttempt } from './delivery-effects.js';
 import { type ClassicStop, workflowStop } from './workflow-dispatch.js';
@@ -516,10 +516,10 @@ export class WorkflowSteps {
       const { decision } = outcome;
       const classic = await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision);
       await this.#stop(await this.#named(job, last, decision), decision, 'skill', classic === undefined ? {} : { classic });
-    } else if (outcome.kind === 'dispatch' && handlerOf(workflow, outcome.stepId) === OWN_STEP_HANDLER) {
+    } else if (outcome.kind === 'dispatch' && isOwnHandler(handlerOf(workflow, outcome.stepId))) {
       const begun = await beginAdmitted(checkpoint, last, outcome.stepId, (from, to) => store.beginAttempt(positionOf(from), new Date(now).toISOString(), usageKeys(workflow, to)));
       await ('checkpoint' in begun ? run(begun.checkpoint) : this.#follow(job, workflow, store, checkpoint, begun.id, begun.decision, 'skill', {}, checkpoint.context.facts));
-    } else if (outcome.kind === 'running' && handlerOf(workflow, outcome.stepId) === OWN_STEP_HANDLER) {
+    } else if (outcome.kind === 'running' && isOwnHandler(handlerOf(workflow, outcome.stepId))) {
       await run(checkpoint);
     } else {
       await stopInvalidRecovery(this.#ports, job);
@@ -663,7 +663,8 @@ export class WorkflowSteps {
 
   // Before the first change the job names only a decision that ends or stops the walk. Another one is
   // published by no state change, so a later Pause or stop would name it. A stop for the budget
-  // decides nothing about a step and stays unnamed.
+  // decides nothing about a step and stays unnamed. nameEntry alone names one that leads on, before
+  // the first command starts.
   async #named(job: Job, id: string, decision: WorkflowDecision): Promise<Job> {
     const names = decision.kind === 'needs_human' ? !['cost_cap', 'usage_incomplete'].includes(decision.reason.code) : decision.kind === 'advance' && decision.to === null;
     return job.state !== 'running_step' || names ? this.#mark(job, id) : (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job;

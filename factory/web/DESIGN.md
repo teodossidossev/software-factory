@@ -102,7 +102,9 @@ Label example:
 - Stats shows first how the weeks went, in four tiles and three charts, then the warnings and the jobs.
   Every other number stands in its table, which is closed at first. The weeks and the jobs are read
   apart: each part shows when it comes, says the day through which it was read and has a Retry of its
-  own. The two days can differ around midnight, and nothing warns of that.
+  own. A part that could not be read again keeps what it showed, with the time of that read, and can
+  still be used. The two days can differ around midnight, and nothing warns of that; when they fall in
+  different weeks, the older part is read again by itself.
 - A page asks before it is left when unsaved changes would be lost. The texts of a merge request and
   of a workflow stay until the browser's tab is closed or loaded again, and only that asks. A form of
   Settings has unsaved changes when its Save would send something, or would refuse what stands in it;

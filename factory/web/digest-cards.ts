@@ -293,10 +293,8 @@ function dgBriefTab(record: DigestRecord): HTMLElement[] {
   }
   if (cards === null && colleagues === null) {
     const empty = el('div', 'card2 dg-empty');
-    const link = el('a', 'linkish', 'Settings → Morning digest');
-    link.href = '#settings/digest';
     const words = el('p', 'fs13');
-    words.append('No daily in this digest: no workspace has My daily on (', link, '), or you have no commits, jobs or open branches there in the two days.');
+    words.append('No daily in this digest: no workspace has My daily on (', dgSettingsLink(), '), or you have no commits, jobs or open branches there in the two days.');
     empty.append(words);
     brief.append(empty);
   }

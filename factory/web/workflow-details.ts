@@ -94,7 +94,7 @@ function wfLinks(links: ReadonlyArray<{ key: string; name: string; when: string 
   return list;
 }
 
-// In Steps, focus Back if there is no button for the linked step.
+// In Steps, focus the page's heading if there is no button for the linked step.
 function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElement[] {
   const links = (shown.planning?.steps ?? []).filter((step) => step.parent === stage.id && step.enabled).map((step) => ({ key: step.id, name: wpStepWords(step).name, when: '' }));
   return links.length === 0 ? [] : [wfPart('Also reads this plan', wfLinks(links, (key) => {
@@ -109,7 +109,7 @@ function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage): HTMLElem
       fmDraw();
       yamlFocus();
     } else if (wfStepButton(key) === undefined) {
-      byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
+      wfHeading()?.focus();
     }
   }))];
 }

@@ -16,9 +16,10 @@ const wl: {
   load: number;
   selected: string | null;
   historyOpen: boolean;
-  settingsDirty: boolean;
+  settingsShown: string | null; // What the settings form shows with nothing unsaved. Null: the next redraw fills it.
+  settingsDiscards: number; // A save whose draft was discarded says nothing beside the next draft.
   portKnown: boolean; // Wait for the first jobs payload before allowing approval or command edits.
-} = { list: null, error: null, load: 0, selected: null, historyOpen: false, settingsDirty: false, portKnown: false };
+} = { list: null, error: null, load: 0, selected: null, historyOpen: false, settingsShown: null, settingsDiscards: 0, portKnown: false };
 
 function wlTime(minutes: number): string {
   const hours = Math.floor(minutes / 60);
@@ -433,6 +434,12 @@ function renderWorklog(): void {
   title.dataset.wl = 'title';
   t1.append(title);
   const tools = el('div', 'tools');
+  const settingsLink = (key: string): HTMLElement => {
+    const link = el('a', 'linkish', 'Worklog settings');
+    link.href = '#settings/worklog';
+    link.dataset.wl = key;
+    return link;
+  };
   const head = el('header', 'jhead');
   head.append(t1, tools);
   const body = el('div', 'wl-body');
@@ -443,17 +450,15 @@ function renderWorklog(): void {
     body.append(el('p', 'muted fs13 wl-wide', wl.error === null ? 'Loading the worklog…' : ''));
   } else if (!list.settings.on) {
     const card = el('div', 'card2 wl-wide');
-    const settings = el('a', 'linkish', 'Turn it on in Settings → Worklog');
-    settings.href = '#settings/worklog';
-    settings.dataset.wl = 'settings';
     const words = el('p', 'fs13');
-    words.append(settings, ': the factory then proposes each working day\'s worklog for you to correct and approve here.');
+    words.append('Turn it on in ', settingsLink('settings-off'), ': the factory then proposes each working day\'s worklog for you to correct and approve here.');
     card.append(el('h3', '', 'The worklog is off'), words);
     body.append(card);
   } else {
     tools.append(wlGenerateButton());
     body.append(wlSide(list), wdPane());
   }
+  tools.append(settingsLink('settings'));
   const wrap = el('div', 'form2');
   wrap.append(body);
   keepWorklogFocus(page, () => page.replaceChildren(head, wrap));
@@ -488,46 +493,86 @@ function worklogPortKnown(): void {
   renderSettings();
 }
 
-// The API rejects command changes from the remote port.
+const worklogTyped = (): string => JSON.stringify([byIdAs('worklog-on', 'input').checked === true, byIdAs('worklog-command', 'input').value, byIdAs('worklog-hours', 'input').value]);
+// The same for a form that these settings fill.
+const worklogFilled = (settings: WorklogSettingsView): string => JSON.stringify([settings.on, settings.command, wlTime(settings.day_minutes)]);
+
+// The API rejects command changes from the remote port. Newer saved values fill the form while it
+// shows what it was filled with; during a save that can be old values typed back, so its answer decides.
+// The fields take typing during a save, which survives the answer.
 function renderWorklogSettings(): void {
   const settings = wl.list?.settings ?? null;
   const on = byIdAs('worklog-on', 'input');
   const command = byIdAs('worklog-command', 'input');
   const hours = byIdAs('worklog-hours', 'input');
-  if (settings !== null && !wl.settingsDirty) {
+  const busy = state.setupPending.has('worklog');
+  if (settings !== null && (wl.settingsShown === null || (!busy && worklogTyped() === wl.settingsShown))) {
     on.checked = settings.on;
     command.value = settings.command;
     hours.value = wlTime(settings.day_minutes);
+    wl.settingsShown = worklogTyped();
   }
-  const busy = state.setupPending.has('worklog');
-  on.disabled = settings === null || busy;
-  hours.disabled = settings === null || busy;
-  command.disabled = settings === null || busy || !wl.portKnown || state.remote;
+  on.disabled = settings === null;
+  hours.disabled = settings === null;
+  command.disabled = settings === null || !wl.portKnown || state.remote;
   byId('worklog-command-remote').hidden = !state.remote;
   byIdAs('worklog-save', 'button').disabled = settings === null || busy;
   const problem = byId('worklog-problem');
-  problem.textContent = settings === null ? (wl.error ?? '') : settings.command_ok ? '' : `${settings.command_problem ?? 'The command cannot run.'} The worklog can be turned on once it is an executable file.`;
+  problem.textContent = settings === null || settings.command_ok ? '' : `${settings.command_problem ?? 'The command cannot run.'} The worklog can be turned on once it is an executable file.`;
   problem.hidden = problem.textContent === '';
-  renderSettingsIndex();
+  const read = byId('worklog-read');
+  read.textContent = wl.error !== null ? `${wl.error} ${settings === null ? 'Its settings come with it.' : 'The form keeps the last settings that were read.'} Reload the page to read them again.`
+    : settings === null ? 'Loading worklog settings…' : settings.on ? '' : 'The worklog is off. To turn it on, check On and press Save.';
+  read.hidden = read.textContent === '';
+  read.className = wl.error !== null ? 'hint err-text' : 'hint';
+  renderSettingsMenu();
 }
 
-async function submitWorklogSettings(): Promise<void> {
-  const settings = wl.list?.settings;
-  if (settings === undefined) {
-    return;
-  }
+// The changed fields for Save, or the reason why Save refuses what the form holds.
+function worklogBodyOf(settings: WorklogSettingsView): Record<string, unknown> | string {
   const minutes = wlParseTime(byIdAs('worklog-hours', 'input').value);
   if (minutes === null || minutes < WL_DAY_MINUTES.min || minutes > WL_DAY_MINUTES.max) {
-    setSetupStatus('worklog-status', { level: 'error', text: `Hours a day: a time like 8h or 7h 30m, from ${wlTime(WL_DAY_MINUTES.min)} to ${wlTime(WL_DAY_MINUTES.max)}.` });
-    return;
+    return `Hours a day: a time like 8h or 7h 30m, from ${wlTime(WL_DAY_MINUTES.min)} to ${wlTime(WL_DAY_MINUTES.max)}.`;
   }
   // Omit an unchanged on flag so hours can be saved even if the command is missing.
   const on = byIdAs('worklog-on', 'input').checked === true;
   const command = byIdAs('worklog-command', 'input').value.trim();
-  const body = {
+  return {
     ...(on !== settings.on ? { on } : {}), ...(minutes !== settings.day_minutes ? { day_minutes: minutes } : {}),
     ...(wl.portKnown && !state.remote && command !== '' && command !== settings.command ? { command } : {}),
   };
+}
+
+function worklogUnsaved(): boolean {
+  const settings = wl.list?.settings;
+  if (settings === undefined || worklogTyped() === wl.settingsShown) {
+    return false;
+  }
+  const body = worklogBodyOf(settings);
+  return typeof body === 'string' || Object.keys(body).length > 0;
+}
+
+function discardWorklogSettings(): void {
+  wl.settingsDiscards += 1;
+  wl.settingsShown = null;
+  setSetupStatus('worklog-status', null);
+  renderWorklogSettings();
+}
+
+// The answer fills the form only while it still shows what was sent, or after Discard what Discard
+// brought back. What was typed since stays, and compares with the saved values from then on.
+async function submitWorklogSettings(): Promise<void> {
+  const settings = wl.list?.settings;
+  if (settings === undefined || state.setupPending.has('worklog')) {
+    return;
+  }
+  const body = worklogBodyOf(settings);
+  if (typeof body === 'string') {
+    setSetupStatus('worklog-status', { level: 'error', text: body });
+    return;
+  }
+  const discards = wl.settingsDiscards;
+  const sent = worklogTyped();
   if (Object.keys(body).length === 0) {
     setSetupStatus('worklog-status', { level: 'info', text: 'Nothing changed.' });
     return;
@@ -536,10 +581,16 @@ async function submitWorklogSettings(): Promise<void> {
     const saved = data as WorklogSettingsView;
     return { level: 'ok', text: `Saved: the worklog is ${saved.on ? 'on' : 'off'}, ${wlTime(saved.day_minutes)} a day.` };
   });
+  const discarded = discards !== wl.settingsDiscards;
+  if (discarded) {
+    setSetupStatus('worklog-status', null);
+  }
   if (result !== undefined) {
-    wl.settingsDirty = false;
+    const saved = result as WorklogSettingsView;
+    const untouched = worklogTyped() === (discarded ? wl.settingsShown : sent);
+    wl.settingsShown = untouched ? null : worklogFilled(saved);
     if (wl.list !== null) {
-      wl.list = { ...wl.list, settings: result as WorklogSettingsView };
+      wl.list = { ...wl.list, settings: saved };
     }
     renderWorklogAll();
     void refreshWorklog();

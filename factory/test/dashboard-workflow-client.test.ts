@@ -1,6 +1,6 @@
 // The Workflow page in workflow-planning.js and workflow-view.js, run under node:vm against the fake
-// page of test/support/fake-dom.ts: #workflow and Settings' Open the Workflow (SF-429) open
-// it and read api/workflows; Back and Escape; a workspace change reads again,
+// page of test/support/fake-dom.ts: #workflow, Workflows of the menu Settings and the old address
+// #settings/workflow open it and read api/workflows; the bar and Escape; a workspace change reads again,
 // clearing the rail and the details, and an older answer or one to a page left is dropped; an
 // explicit choice is remembered (sf-workflow-workspace), a remembered one the server no longer knows
 // is removed and the default read silently; the loading, empty, error and invalid states with Retry.
@@ -204,11 +204,12 @@ async function openWithHistory(hash: string, globals: Record<string, unknown> = 
 
 const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/workflows'));
 const root = (page: Page): FakeElement => page.$('workflow');
-// Settings opened from the top bar, then its Workflow section's Open the Workflow.
+// Settings opened from the top bar, then Workflows from its menu.
 async function openFromSettings(page: Page): Promise<void> {
   await openSettings(page);
   assert.equal(page.$('settings').hidden, false);
-  page.$('settings-open-workflow').click();
+  page.$('open-settings').click();
+  page.$('menu-workflow').closest('a')!.click();
   await page.flush();
 }
 async function openSettings(page: Page): Promise<void> {
@@ -310,13 +311,14 @@ async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: 
   }
 }
 
-test('workflow client: #workflow, Workflows of the menu Settings and of the page select, and Settings\' Open the Workflow open the page and read api/workflows; Back and Escape go to the board', async () => {
+test('workflow client: #workflow, and Workflows of the menu Settings and of the page select, open the page with the focus on its title and read api/workflows; the bar\'s Board and Escape go to the board', async () => {
   const page = await openPage('#workflow');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('stats').hidden], [false, true, true]);
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
   assert.match(body(page).textContent, /Loading the workflow…/);
-  assert.equal(root(page).querySelector('.jhead .title')!.textContent, 'How a ticket reaches main');
-  assert.equal(root(page).getAttribute('aria-label'), 'How a ticket reaches main');
+  assert.deepEqual([root(page).querySelector('.jhead .title')!.tagName, root(page).querySelector('.jhead .title')!.textContent], ['H2', 'Workflows']);
+  assert.equal(root(page).getAttribute('aria-label'), 'Workflows');
+  assert.deepEqual([root(page).querySelector('[data-back]'), page.document.activeElement?.dataset.wf], [null, 'title'], 'the bar leads to the Board, and the focus is on the title');
 
   // The entries of the bar are links, Settings a button with its menu, which has the page.
   assert.deepEqual(page.document.querySelectorAll('.topbar .tabs > a').map((link) => link.getAttribute('href')), ['#home', '#board', '#stats', '#digest', '#worklog']);
@@ -332,18 +334,16 @@ test('workflow client: #workflow, Workflows of the menu Settings and of the page
     const other = await openPage('');
     choose(other);
     await other.flush();
-    assert.deepEqual([root(other).hidden, other.location.hash, reads(other).length, root(other).contains(other.document.activeElement)], [false, '#workflow', 1, true], 'the page takes the focus');
+    assert.deepEqual([root(other).hidden, other.location.hash, reads(other).length, other.document.activeElement?.dataset.wf], [false, '#workflow', 1, 'title'], 'the title takes the focus');
   }
-  // Settings' last section, Workflow, links to it: Settings hides and the page opens.
+  // From a page of Settings, which hides.
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
-  assert.ok(board.$('settings-open-workflow').closest('#set-workflow') !== null);
-  assert.equal(board.$('settings-open-workflow').textContent, 'Open the Workflow');
   await openFromSettings(board);
   assert.deepEqual([root(board).hidden, board.$('settings').hidden, board.location.hash, reads(board).map((request) => request.path)], [false, true, '#workflow', ['api/workflows']]);
 
-  // Back goes to the board; so does Escape on the page (the select only blurs).
-  root(board).querySelector('[data-back]')!.click();
+  // The bar's Board goes to the board; so does Escape on the page (the select only blurs).
+  board.$('open-board').click();
   await board.flush();
   assert.deepEqual([root(board).hidden, board.$('board').hidden], [true, false]);
   reads(page)[0]!.respond(200, answer(appSelection()));
@@ -352,7 +352,7 @@ test('workflow client: #workflow, Workflows of the menu Settings and of the page
   pick.focus();
   page.key('Escape');
   assert.equal(root(page).hidden, false);
-  root(page).querySelector('[data-back]')!.focus();
+  root(page).querySelector('[data-wf="title"]')!.focus();
   page.key('Escape');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
   // The other pages hide it. The old address of Goals opens Stats.
@@ -1104,7 +1104,7 @@ test('workflow client: #workflow/_shared and #workflow?ws=_shared open the page 
     await page.flush();
     assert.deepEqual([detailsTitle(page), root(page).querySelector('select')!.value, stored.get('sf-workflow-workspace')], [title, '_shared', 'web'], hash);
     // Retry and another step's address stay with what each names; the page opened again goes back.
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await openFromSettings(page);
     assert.deepEqual([reads(page).at(-1)!.path, stored.get('sf-workflow-workspace'), page.location.hash], ['api/workflows?workspace=web', 'web', '#workflow?ws=web'], hash);
     reads(page).at(-1)!.respond(200, answer(webSelection()));
@@ -1179,6 +1179,20 @@ test('workflow client: #workflow/<workspace>:<step> opens Steps with that step\'
   }
 });
 
+test('workflow client: #settings/workflow, the old address, opens Workflows with the remembered workspace, else the default one, in the same history entry; it opens it from another page too', async () => {
+  for (const [remembered, path, entry] of [['web', 'api/workflows?workspace=web', '#workflow?ws=web'], [null, 'api/workflows', '#workflow']] as const) {
+    const { page, entries } = await openWithHistory('#settings/workflow', { localStorage: storageOf(new Map(remembered === null ? [] : [['sf-workflow-workspace', remembered]])) });
+    assert.equal(await answerEntry(page), path);
+    assert.deepEqual([root(page).hidden, page.$('settings').hidden, entries(), viewShown(page), page.document.activeElement?.dataset.wf, page.document.title], [false, true, [`> ${entry}`], 'steps', 'title', 'Workflows · Software Factory']);
+  }
+  // In a page that shows already, as the address bar opens it.
+  const page = await openPage('#stats');
+  page.location.hash = '#settings/workflow';
+  page.window.dispatch('hashchange');
+  await answerEntry(page);
+  assert.deepEqual([root(page).hidden, page.$('stats').hidden, page.location.hash], [false, true, '#workflow']);
+});
+
 // What the server answers for the entry a read of api/workflows names, the default app's without one.
 async function answerEntry(page: Page): Promise<string> {
   const { path } = reads(page).at(-1)!;
@@ -1235,7 +1249,7 @@ test('workflow client: the address names the workspace and the YAML view; the en
   await go(-2);
   await answerEntry(page);
   assert.equal(viewShown(page), 'yaml');
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   await openFromSettings(page);
   assert.deepEqual([await answerEntry(page), viewShown(page), page.location.hash], ['api/workflows?workspace=_shared', 'steps', '#workflow?ws=_shared']);
@@ -1374,11 +1388,11 @@ test('workflow client: a workspace change reads again and clears the rail and th
   await pickView(page, 'steps');
 
   // The page left and opened again reads the workspace chosen and keeps the step.
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   await openFromSettings(page);
   assert.equal(reads(page).at(-1)!.path, 'api/workflows?workspace=web');
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   reads(page).at(-1)!.respond(200, answer(appSelection()));
   await page.flush();
@@ -1403,7 +1417,7 @@ test('workflow client: loading, empty, failed and invalid states, the same in bo
   assert.match(body(page).textContent, /^No workspace is registered: add one under Workspaces\.$/);
   assert.equal(root(page).querySelector('select')!.disabled, true);
 
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   await openFromSettings(page);
   reads(page).at(-1)!.respond(200, answer({
@@ -2407,8 +2421,8 @@ test('workflow text: with can_edit_overlay YAML shows the workspace\'s file, rea
   assert.equal(body(page).textContent, 'The workflow file could not be read (api/workspaces/app/workflow-overlay: HTTP 500).Retry');
   await press(page, 'retry');
   assert.deepEqual([overlayReads(page).length, body(page).textContent], [2, 'Reading the workflow file…']);
-  // The focus waits on Back while the file is read, then goes to the text.
-  assert.equal(page.document.activeElement?.dataset.wf, 'back');
+  // The focus waits on the page's title while the file is read, then goes to the text.
+  assert.equal(page.document.activeElement?.dataset.wf, 'title');
   overlayReads(page)[1]!.respond(200, fileOf(null));
   await page.flush();
   assert.equal(page.document.activeElement, source(page));
@@ -2569,7 +2583,7 @@ test('workflow text: a text is checked 300 ms after the last edit, the panel as 
   page.tick(300);
   await page.flush();
   const oldCheck = checksOf(page, 'web')[0]!;
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   await openFromSettings(page);
   reads(page).at(-1)!.respond(200, editable(webSelection()));
@@ -2603,7 +2617,7 @@ test('workflow text: each workspace keeps its draft in memory, marked in the lis
   assert.deepEqual([overlayReads(page, 'app').length, source(page).value, JSON.parse(checksOf(page).at(-1)!.body!).content], [1, `${STARTER}# app draft\n`, `${STARTER}# app draft\n`]);
   assert.equal(root(page).querySelector('.fm-title')!.textContent, 'Unsaved changes in workflows/app.yaml');
   // The page left and opened again: Steps, the draft kept and checked again.
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   await openFromSettings(page);
   reads(page).at(-1)!.respond(200, editable());
@@ -2697,7 +2711,7 @@ test('workflow text: a refused Save is said until the text changes or a later ch
     savesOf(page)[0]!.respond(400, { ok: false, error: { code: 'overlay_unwritable', message: 'The disk is full.' } });
     await page.flush();
     assert.equal(status(page), 'Not saved: The disk is full.');
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await page.flush();
     await openFromSettings(page);
     reads(page).at(-1)!.respond(200, editable());
@@ -2843,7 +2857,7 @@ test('workflow keys: Ctrl+S saves from the text, a field of the panel, a step of
   assert.deepEqual([control(page, 'save')!.disabled, await ctrlS(page), savesOf(page).length], [true, true, places.length + 1]);
   // With Alt, or the letter alone: not this key; nor on another page.
   assert.deepEqual([await ctrlS(page, { ctrlKey: true, altKey: true }), await ctrlS(page, {})], [false, false]);
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   assert.deepEqual([await ctrlS(page), savesOf(page).length], [false, places.length + 1]);
 });
@@ -2927,7 +2941,7 @@ test('workflow text: the browser asks before the page is closed while any worksp
   await page.flush();
   assert.equal(asks(), true, 'for a workspace that does not show');
   // The dashboard itself asks nothing on the way to another page, where the browser still does.
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   assert.deepEqual([root(page).hidden, asks()], [true, true]);
   await openFromSettings(page);
@@ -2957,7 +2971,7 @@ test('workflow text: a text whose Save is under way is an unsaved change until t
   await page.flush();
   overlayReads(page, 'web')[0]!.respond(200, fileOf(STARTER, webSelection()));
   await page.flush();
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   assert.deepEqual([root(page).hidden, asksToLeave(page)], [true, true]);
   savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: 'b'.repeat(64), projection: appSelection() } });
@@ -2991,7 +3005,7 @@ test('workflow text: after a Save without an answer the text from before it, typ
   assert.equal(asksToLeave(page), true);
   reads(page).at(-1)!.respond(200, editable(webSelection()));
   await page.flush();
-  root(page).querySelector('[data-back]')!.click();
+  page.$('open-board').click();
   await page.flush();
   assert.equal(asksToLeave(page), true);
   await openFromSettings(page);
@@ -3469,7 +3483,7 @@ test('workflow plan step: Plan check\'s details name each one that is on as a li
   const seen = await openSteps(selection, { can_edit_overlay: false }, '#workflow/plan:task_check');
   await pickView(seen, 'yaml');
   links(seen)[0]!.click();
-  assert.deepEqual([detailsTitle(seen), focusOn(seen)], ['Plan security', 'back']);
+  assert.deepEqual([detailsTitle(seen), focusOn(seen)], ['Plan security', 'title']);
 });
 
 test('workflow step: an added step\'s details name the file that adds it, a job\'s step and one that reads the plan alike, in the workspace\'s view and in the one of all workspaces', async () => {
@@ -4113,7 +4127,7 @@ test('workflow comparison: the view reads the workspaces that the page does not 
     // The whole page left: nothing more is asked for, and nothing of it shows.
     await pickView(page, 'steps');
     await pickView(page, 'compare');
-    root(page).querySelector('[data-back]')!.click();
+    page.$('open-board').click();
     await world.next(page);
     assert.deepEqual([root(page).hidden, world.waiting(page)], [true, []]);
   });

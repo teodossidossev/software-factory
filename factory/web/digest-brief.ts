@@ -1,4 +1,4 @@
-// digest-brief.js, the Digest's language switch, shared Brief text and clipboard copy, and Morning digest settings.
+// digest-brief.js, the Digest's language switch, shared Brief text and clipboard copy, and the page Digest settings.
 'use strict';
 
 type DgLang = 'local' | 'en' | 'both';
@@ -234,28 +234,67 @@ async function copyDaily(app: string, text: string): Promise<void> {
 
 const digestTimesOf = (text: string): string[] => text.split(',').map((part) => part.trim()).filter((part) => part !== '');
 
-// Keep each workspace draft across redraws until its changes are saved.
-type FollowDraft = { app?: string; track?: boolean; my_work?: boolean };
-const dgFollows = new Map<string, FollowDraft>();
+// Keep each workspace draft across redraws until its changes are saved. start: what each field of the
+// draft showed before it was changed, or what was saved last.
+type Follow = { app: string; track: boolean; my_work: boolean };
+const dgFollows = new Map<string, { draft: Partial<Follow>; start: Follow }>();
 
-// Keep the draft visible during a save and while it has unsaved edits.
+// known: the schedule that was last read or saved, which the form compares with while a later one
+// cannot be read. shown: the fields without a change, as they were last filled or saved. discards: a
+// Save whose draft was discarded sends nothing more and leaves the next draft alone.
+const dgForm: { known: DigestSettings | null; shown: string; discards: number } = { known: null, shown: JSON.stringify(['', false, '']), discards: 0 };
+
+// The event that brings the workspaces brings the schedule too, or null when it is unreadable.
+const digestUnread = (): boolean => state.wsSettings.digest === null && (state.loadFailed.has('workspaces') || homeWorkspaces.seen > 0);
+
+// Keep the draft visible during a save and while a person has typed in it.
 function renderDigestSettings(): void {
   const settings = state.wsSettings.digest;
-  if (settings === null || state.digestDirty || state.setupPending.has('digest')) {
-    return;
+  dgForm.known = settings ?? dgForm.known;
+  if (settings !== null && !state.digestDirty && !state.setupPending.has('digest')) {
+    fillDigestSettings();
   }
-  byIdAs('digest-at', 'input').value = Array.isArray(settings.times) ? settings.times.join(', ') : '';
-  byIdAs('digest-weekdays', 'input').checked = settings.weekdays_only === true;
-  byIdAs('digest-language', 'input').value = settings.language;
+  byIdAs('digest-save', 'button').disabled = settings === null;
+  const problem = byId('digest-problem');
+  const unread = digestUnread();
+  problem.textContent = settings !== null ? '' : !unread ? 'Loading digest settings…'
+    : `The digest's schedule could not be read.${dgForm.known === null ? '' : ' The form keeps what it shows.'} Save is off until the schedule can be read; the page reads it again by itself.`;
+  problem.hidden = settings !== null;
+  problem.className = unread ? 'hint err-text' : 'hint';
+}
+
+// What the three fields show of the known schedule, in the order of digestTyped.
+const digestKnownFields = (): [times: string, weekdays: boolean, language: string] =>
+  [Array.isArray(dgForm.known?.times) ? dgForm.known.times.join(', ') : '', dgForm.known?.weekdays_only === true, dgForm.known?.language ?? ''];
+
+function fillDigestSettings(): void {
+  const [times, weekdays, language] = digestKnownFields();
+  byIdAs('digest-at', 'input').value = times;
+  byIdAs('digest-weekdays', 'input').checked = weekdays;
+  byIdAs('digest-language', 'input').value = language;
+  dgForm.shown = digestTyped();
 }
 
 // An empty App field means the workspace is its own app.
-const storedFollow = (row: WorkspaceRow): { app: string; track: boolean; my_work: boolean } =>
+const storedFollow = (row: WorkspaceRow): Follow =>
   ({ app: row.app === row.name ? '' : (row.app ?? ''), track: row.digest?.track === true, my_work: row.digest?.my_work === true });
 
-const followOf = (row: WorkspaceRow): { app: string; track: boolean; my_work: boolean } => ({ ...storedFollow(row), ...dgFollows.get(row.name) });
+const followOf = (row: WorkspaceRow): Follow => ({ ...storedFollow(row), ...dgFollows.get(row.name)?.draft });
+
+// How the read of the workspaces stands. The rows of the last one stay under a failed one.
+function renderFollowsRead(): void {
+  const rows = state.workspaces ?? [];
+  const failed = state.loadFailed.has('workspaces');
+  const note = byId('digest-follows-note');
+  note.textContent = failed ? workspacesUnreadText() : state.workspaces === null ? 'Loading the workspaces…'
+    : rows.length === 0 ? 'There are no workspaces to follow. Add one on Workspaces.' : '';
+  note.hidden = note.textContent === '';
+  note.className = failed ? 'hint err-text' : 'muted fs13';
+  byId('digest-follows-table').hidden = rows.length === 0;
+}
 
 function renderFollows(): void {
+  renderFollowsRead();
   const rows = state.workspaces ?? [];
   const list = byId('digest-follows');
   const active = document.activeElement;
@@ -303,8 +342,28 @@ function renderFollows(): void {
   }
 }
 
-function setFollow(name: string, value: FollowDraft): void {
-  dgFollows.set(name, { ...dgFollows.get(name), ...value });
+function setFollow(name: string, value: Partial<Follow>): void {
+  const row = currentRow(name);
+  if (row === undefined) {
+    return;
+  }
+  const before = followOf(row);
+  const { draft, start } = dgFollows.get(name) ?? { draft: {}, start: before };
+  dgFollows.set(name, {
+    draft: { ...draft, ...value },
+    start: {
+      app: draft.app === undefined ? before.app : start.app,
+      track: draft.track === undefined ? before.track : start.track,
+      my_work: draft.my_work === undefined ? before.my_work : start.my_work,
+    },
+  });
+}
+
+// Whether a row shows something else than at its start. Another session can change a workspace while
+// its draft stands; a field that was put back is no change then, though Save compares with the stored one.
+function followChanged(name: string): boolean {
+  const follow = dgFollows.get(name);
+  return follow !== undefined && !sameFollow({ ...follow.start, ...follow.draft }, follow.start);
 }
 
 // The browser checks the shape of the times. The server checks their ranges.
@@ -316,30 +375,27 @@ function digestTimes(text: string): string[] | null {
 // Snapshot the inputs so edits made during Save survive it.
 const digestTyped = (): string => JSON.stringify([byIdAs('digest-at', 'input').value, byIdAs('digest-weekdays', 'input').checked === true, byIdAs('digest-language', 'input').value]);
 
-const sameFollow = (left: { app: string; track: boolean; my_work: boolean }, right: { app: string; track: boolean; my_work: boolean }): boolean =>
+const sameFollow = (left: Follow, right: Follow): boolean =>
   left.app.trim() === right.app.trim() && left.track === right.track && left.my_work === right.my_work;
 
-// Send only changed fields so concurrent edits to other workspace fields survive.
-// Keep failed saves and edits made during Save in the draft.
-async function submitDigestSettings(): Promise<void> {
-  const settings = state.wsSettings.digest;
-  if (settings === null || state.setupPending.has('digest')) {
-    return;
-  }
-  const typed = digestTyped();
+// The schedule's changed fields for Save, or the reason why Save refuses what the form holds.
+function digestBodyOf(settings: DigestSettings): Partial<Pick<DigestSettings, 'times' | 'weekdays_only' | 'language'>> | string {
   const times = digestTimes(byIdAs('digest-at', 'input').value);
   const language = byIdAs('digest-language', 'input').value.trim();
   if (times === null || language === '') {
-    setSetupStatus('digest-status', { level: 'error', text: times === null ? 'Times: 1 to 4 different times as HH:MM, separated by commas.' : 'The language is needed.' });
-    return;
+    return times === null ? 'Times: 1 to 4 different times as HH:MM, separated by commas.' : 'The language is needed.';
   }
   const weekdays = byIdAs('digest-weekdays', 'input').checked === true;
-  const digestBody = {
+  return {
     ...(times.join(',') !== (settings.times ?? []).join(',') ? { times } : {}),
     ...(weekdays !== (settings.weekdays_only === true) ? { weekdays_only: weekdays } : {}),
     ...(language !== settings.language ? { language } : {}),
   };
-  const edits = (state.workspaces ?? []).flatMap((row) => {
+}
+
+// Send only changed fields so concurrent edits to other workspace fields survive.
+function followEdits(): Array<{ row: WorkspaceRow; body: Record<string, unknown> }> {
+  return (state.workspaces ?? []).flatMap((row) => {
     const values = { ...followOf(row), app: followOf(row).app.trim() };
     const stored = storedFollow(row);
     const body = {
@@ -348,6 +404,43 @@ async function submitDigestSettings(): Promise<void> {
     };
     return Object.keys(body).length > 0 ? [{ row, body }] : [];
   });
+}
+
+function digestUnsaved(): boolean {
+  if (followEdits().some(({ row }) => followChanged(row.name))) {
+    return true;
+  }
+  if (digestTyped() === dgForm.shown) {
+    return false;
+  }
+  const body = dgForm.known === null ? '' : digestBodyOf(dgForm.known);
+  return typeof body === 'string' || Object.keys(body).length > 0;
+}
+
+function discardDigestSettings(): void {
+  dgForm.discards += 1;
+  state.digestDirty = false;
+  dgFollows.clear();
+  fillDigestSettings();
+  renderFollows();
+  setSetupStatus('digest-status', null);
+}
+
+// Keep failed saves and edits made during Save in the draft. After Discard the workspaces that wait
+// for their turn are not sent. The draft that stands then is a new one: it stays, and compares with
+// what the request that was already sent saved.
+async function submitDigestSettings(): Promise<void> {
+  const settings = state.wsSettings.digest;
+  if (settings === null || state.setupPending.has('digest')) {
+    return;
+  }
+  const typed = digestTyped();
+  const digestBody = digestBodyOf(settings);
+  if (typeof digestBody === 'string') {
+    setSetupStatus('digest-status', { level: 'error', text: digestBody });
+    return;
+  }
+  const edits = followEdits();
   if (Object.keys(digestBody).length === 0 && edits.length === 0) {
     state.digestDirty = false;
     dgFollows.clear();
@@ -355,6 +448,7 @@ async function submitDigestSettings(): Promise<void> {
     renderSetup();
     return;
   }
+  const { discards } = dgForm;
   state.setupPending.add('digest');
   setSetupStatus('digest-status', { level: 'pending', text: 'Saving…' });
   const failures: string[] = [];
@@ -365,28 +459,41 @@ async function submitDigestSettings(): Promise<void> {
       const answer = await post('api/digest-settings', digestBody);
       if (isRecord(answer)) {
         state.wsSettings.digest = { ...settings, ...(answer as Partial<DigestSettings>) };
+        dgForm.known = state.wsSettings.digest;
       }
     } catch (error) {
       digestSaved = false;
       failures.push(failed('Times, weekdays and language', error));
     }
   }
+  if (digestSaved) {
+    // A draft begun after Discard compares with what was saved.
+    dgForm.shown = discards === dgForm.discards ? typed : JSON.stringify(digestKnownFields());
+  }
   for (const { row, body } of edits) {
+    if (discards !== dgForm.discards) {
+      break;
+    }
     try {
       replaceRow(await post(`api/workspaces/${encodeURIComponent(row.name)}/edit`, body));
       // Clear the draft if the row is missing or its current draft matches the saved row.
       const saved = currentRow(row.name);
+      const follow = dgFollows.get(row.name);
       if (saved === undefined || sameFollow(followOf(saved), storedFollow(saved))) {
         dgFollows.delete(row.name);
+      } else if (follow !== undefined) {
+        dgFollows.set(row.name, { ...follow, start: storedFollow(saved) });
       }
     } catch (error) {
       failures.push(failed(row.name, error));
     }
   }
-  if (digestSaved && digestTyped() === typed) {
-    state.digestDirty = false;
-  }
   state.setupPending.delete('digest');
-  setSetupStatus('digest-status', failures.length === 0 ? { level: 'ok', text: `Saved ${clockNow()}` } : { level: 'error', text: `Not saved: ${failures.join(' · ')}` });
+  if (discards === dgForm.discards) {
+    if (digestSaved && digestTyped() === typed) {
+      state.digestDirty = false;
+    }
+    setSetupStatus('digest-status', failures.length === 0 ? { level: 'ok', text: `Saved ${clockNow()}` } : { level: 'error', text: `Not saved: ${failures.join(' · ')}` });
+  }
   renderSetup();
 }

@@ -244,7 +244,7 @@
   <section id="ticket" hidden aria-label="Planned ticket"></section>
 
   <!-- The morning digest: the stored digests, Repositories and My daily. -->
-  <section id="digest" hidden aria-label="Morning digest"></section>
+  <section id="digest" hidden aria-label="Digest"></section>
 
   <!-- The daily worklog: the open days, History and the selected day (worklog.js, worklog-day.js). -->
   <section id="worklog" hidden aria-label="Worklog"></section>
@@ -254,42 +254,37 @@
        warnings and the jobs (reports.js). -->
   <section id="stats" hidden aria-label="Stats"><div id="stats-view" class="st-view"></div></section>
 
-  <!-- The Workflow page (workflow-view.js) in three views: Steps, how a ticket reaches main, one rail
+  <!-- The page Workflows (workflow-view.js) in three views: Steps, how a ticket reaches main, one rail
        from the planning through the Start rule and the job (workflow-planning.js) to the part after
        it, the merge and the workspace's messages (workflow-landing.js); Compare workspaces, a table
        with a column for each (workflow-compare.js); and YAML, the workspace's file as text
        (workflow-yaml.js). Beside each the selected step's details (workflow-settings.js) with the
        controls that choose a value (workflow-form.js). All change one draft of the file
        (workflow-editor.js), which one bar saves or undoes. -->
-  <section id="workflow" hidden aria-label="How a ticket reaches main"></section>
+  <section id="workflow" hidden aria-label="Workflows"></section>
 
-  <!-- Settings (#settings, #settings/<section>; settings.js): the title, a sticky index of the five
-       sections and the sections themselves: Workspaces (the rows, Add and Edit), Morning digest,
-       Worklog (worklog.js), Skills (skills.js) and Workflow. -->
-  <section id="settings" hidden aria-labelledby="settings-title">
+  <!-- The pages of the menu Settings that settings.js shows, one at a time, each from its own heading:
+       Workspaces (the rows, Add and Edit), Skills (skills.js), Digest settings (digest-brief.js) and
+       Worklog settings (worklog.js), at #settings/<page>. Workflows, the menu's other page, is
+       #workflow above. -->
+  <section id="settings" hidden>
     <div id="settings-scroll" class="form2 set-scroll">
       <div class="set-wrap">
-        <div class="set-head">
-          <h2 id="settings-title" tabindex="-1">Settings</h2>
-          <p class="set-lede">Manage workspaces, the morning digest, worklog, skills and workflow.</p>
-        </div>
-        <nav id="settings-index" class="set-index" aria-label="Settings sections">
-          <a href="#settings/workspaces" data-set-index="workspaces"><span>Workspaces</span><span class="set-n" id="set-n-workspaces"></span></a>
-          <a href="#settings/digest" data-set-index="digest"><span>Morning digest</span><span class="set-n" id="set-n-digest"></span></a>
-          <a href="#settings/worklog" data-set-index="worklog"><span>Worklog</span><span class="set-n" id="set-n-worklog"></span></a>
-          <a href="#settings/skills" data-set-index="skills"><span>Skills</span><span class="set-n" id="set-n-skills"></span></a>
-          <a href="#settings/workflow" data-set-index="workflow"><span>Workflow</span><span class="set-n" id="set-n-workflow"></span></a>
-        </nav>
-        <div class="set-main">
-          <section id="set-workspaces" class="set-sec" aria-labelledby="set-workspaces-title">
-            <div class="set-sec-head">
-              <h3 id="set-workspaces-title">Workspaces</h3>
-              <button id="workspace-add-open" type="button" class="btn" aria-expanded="false" aria-controls="workspace-form">Add a workspace</button>
+        <!-- The apps in use, suggested by Add a workspace and by What the digest follows. -->
+        <datalist id="workspace-apps"></datalist>
+        <section id="set-workspaces" class="set-page" aria-labelledby="set-workspaces-title" hidden>
+          <div class="set-head">
+            <div class="set-name">
+              <h2 id="set-workspaces-title" tabindex="-1">Workspaces</h2>
+              <p class="set-lede">The repositories the factory works in, each job in a worktree of its own.</p>
             </div>
-            <p class="set-sec-lede">The repositories the factory works in. Each job works in its own worktree, created from the checkout named here.</p>
+            <button id="workspace-add-open" type="button" class="btn" aria-expanded="false" aria-controls="workspace-form">Add a workspace</button>
+          </div>
+          <div class="set-sec">
+            <p id="workspaces-problem" class="hint err-text" role="status" hidden></p>
             <div id="workspace-status" class="status" role="status" aria-live="polite"></div>
             <form id="workspace-form" class="form set-form" hidden>
-              <h4 class="set-form-title">Add a workspace</h4>
+              <h3 class="set-form-title">Add a workspace</h3>
               <div class="set-grid">
                 <div class="field">
                   <label for="workspace-name">Name</label>
@@ -332,7 +327,6 @@
                 <div class="field">
                   <label for="workspace-app">App</label>
                   <input id="workspace-app" type="text" autocomplete="off" spellcheck="false" list="workspace-apps" placeholder="Its own">
-                  <datalist id="workspace-apps"></datalist>
                   <p class="hint">Workspaces with the same app share one daily, such as a backend and its frontend.</p>
                 </div>
                 <div class="field">
@@ -349,22 +343,28 @@
               </div>
             </form>
             <p id="no-workspaces" class="hint" hidden>No workspace yet. Add the local checkout of the repository to work in.</p>
-            <div class="set-ws" role="table" aria-label="Workspaces">
+            <p id="workspaces-loading" class="muted fs13">Loading the workspaces…</p>
+            <div id="workspace-table" class="set-ws" role="table" aria-label="Workspaces" hidden>
               <div class="set-ws-row set-ws-head" role="row">
                 <span role="columnheader">Workspace</span><span role="columnheader">Checkout</span><span role="columnheader">When a job is ready</span><span role="columnheader">Live jobs</span><span role="columnheader"><span class="sr-only">Actions</span></span>
               </div>
               <div id="workspace-list" role="rowgroup"></div>
             </div>
-          </section>
+          </div>
+        </section>
 
-          <!-- The morning digest's schedule, language and what it follows; its model only in workspaces.json. -->
-          <section id="set-digest" class="set-sec" aria-labelledby="set-digest-title">
-            <div class="set-sec-head">
-              <h3 id="set-digest-title">Morning digest</h3>
-              <a id="settings-open-digest" class="linkish" href="#digest">Open the Digest</a>
+        <!-- The digest's schedule, language and what it follows; its model only in workspaces.json. -->
+        <section id="set-digest" class="set-page" aria-labelledby="set-digest-title" hidden>
+          <div class="set-head">
+            <div class="set-name">
+              <h2 id="set-digest-title" tabindex="-1">Digest settings</h2>
+              <p class="set-lede">When the digest is made, in which language, and what it follows.</p>
             </div>
-            <p class="set-sec-lede">Yesterday, now and today, for the daily. It is made after each time below, for the workspaces it follows and those with My daily on.</p>
-            <form id="digest-form" class="form set-form">
+            <a id="settings-open-digest" class="linkish" href="#digest">Open the Digest</a>
+          </div>
+          <div class="set-sec">
+            <p id="digest-problem" class="hint" role="status" hidden></p>
+            <form id="digest-form" class="form set-form" autocomplete="off">
               <div class="set-grid">
                 <div class="field">
                   <label for="digest-at">Times</label>
@@ -381,8 +381,10 @@
                 <label class="choice"><input id="digest-weekdays" type="checkbox"> Weekdays only</label>
                 <p class="hint">No digest on Saturday and Sunday; Monday's covers the weekend.</p>
               </div>
-              <h4 class="set-form-title">What it follows</h4>
-              <div class="set-follows" role="table" aria-label="What the digest follows">
+              <h3 class="set-form-title">What it follows</h3>
+              <p class="hint">A digest covers the workspaces it follows here and those with My daily on.</p>
+              <p id="digest-follows-note" class="muted fs13" role="status">Loading the workspaces…</p>
+              <div id="digest-follows-table" class="set-follows" role="table" aria-label="What the digest follows" hidden>
                 <div class="set-follow-row set-follow-head" role="row">
                   <span role="columnheader">Workspace</span>
                   <span role="columnheader">App<span class="set-col-note">Workspaces with the same app share one daily, such as a backend and its frontend.</span></span>
@@ -392,20 +394,26 @@
                 <div id="digest-follows" role="rowgroup"></div>
               </div>
               <div class="row">
-                <button id="digest-save" type="submit" class="btn btn-primary">Save</button>
+                <button id="digest-save" type="submit" class="btn btn-primary" disabled>Save</button>
               </div>
               <div id="digest-status" class="status" role="status" aria-live="polite"></div>
             </form>
-          </section>
+          </div>
+        </section>
 
-          <!-- The daily worklog's settings (worklog.js), shown on or off. -->
-          <section id="set-worklog" class="set-sec" aria-labelledby="set-worklog-title">
-            <div class="set-sec-head">
-              <h3 id="set-worklog-title">Worklog</h3>
-              <a id="settings-open-worklog" class="linkish" href="#worklog">Open the Worklog</a>
+        <!-- The daily worklog's settings (worklog.js), shown on or off. -->
+        <section id="set-worklog" class="set-page" aria-labelledby="set-worklog-title" hidden>
+          <div class="set-head">
+            <div class="set-name">
+              <h2 id="set-worklog-title" tabindex="-1">Worklog settings</h2>
+              <p class="set-lede">Whether each working day's worklog is proposed, and how long a day is.</p>
             </div>
-            <p class="set-sec-lede">Optional. The factory proposes each working day's Jira worklog from your day's work and calendar; you correct and approve it on the Worklog page. How it works: <a id="worklog-guide" href="docs/guide/worklog.md" target="_blank" rel="noopener">the worklog guide</a>.</p>
-            <form id="worklog-form" class="form set-form">
+            <a id="settings-open-worklog" class="linkish" href="#worklog">Open the Worklog</a>
+          </div>
+          <div class="set-sec">
+            <p class="set-note">Optional. The factory proposes each working day's Jira worklog from your day's work and calendar; you correct and approve it on the Worklog page. How it works: <a id="worklog-guide" href="docs/guide/worklog.md" target="_blank" rel="noopener">the worklog guide</a>.</p>
+            <p id="worklog-read" class="hint" role="status">Loading worklog settings…</p>
+            <form id="worklog-form" class="form set-form" autocomplete="off">
               <div class="field">
                 <label class="choice"><input id="worklog-on" type="checkbox" disabled> On: propose a worklog for each working day</label>
                 <p id="worklog-problem" class="hint err-text" role="status" hidden></p>
@@ -428,28 +436,23 @@
               </div>
               <div id="worklog-status" class="status" role="status" aria-live="polite"></div>
             </form>
-          </section>
+          </div>
+        </section>
 
-          <!-- The installed skills, with the steps that use each (skills.js). -->
-          <section id="set-skills" class="set-sec" aria-labelledby="set-skills-title">
-            <div class="set-sec-head">
-              <h3 id="set-skills-title">Skills</h3>
-              <button id="skills-refresh" type="button" class="btn">Refresh</button>
+        <!-- The installed skills, with the steps that use each (skills.js). -->
+        <section id="set-skills" class="set-page" aria-labelledby="set-skills-title" hidden>
+          <div class="set-head">
+            <div class="set-name">
+              <h2 id="set-skills-title" tabindex="-1">Skills</h2>
+              <p class="set-lede">The skills the factory's agents read, and where each of them is used.</p>
             </div>
-            <p class="set-sec-lede">The skills installed on this machine. A step's skills are chosen in the workflow's YAML and shown on the <a class="linkish" href="#workflow">Workflow page</a>.</p>
+            <button id="skills-refresh" type="button" class="btn">Refresh</button>
+          </div>
+          <div class="set-sec">
+            <p class="set-note">A step's skills are chosen in its workflow's YAML and shown on <a class="linkish" href="#workflow">Workflows</a>.</p>
             <div id="set-skills-body"></div>
-          </section>
-
-          <section id="set-workflow" class="set-sec" aria-labelledby="set-workflow-title">
-            <div class="set-sec-head">
-              <h3 id="set-workflow-title">Workflow</h3>
-            </div>
-            <p class="set-sec-lede">A workflow describes the steps a job goes through.</p>
-            <div class="row">
-              <button id="settings-open-workflow" type="button" class="btn">Open the Workflow</button>
-            </div>
-          </section>
-        </div>
+          </div>
+        </section>
       </div>
     </div>
   </section>
@@ -532,7 +535,7 @@
           <h3 id="nt-next-title">What happens next</h3>
           <p id="nt-next-for" class="hint"></p>
           <ol id="nt-rail" class="nt-rail"></ol>
-          <p class="nt-links">The workspace's settings decide the check and the approval: <button id="nt-open-workspaces" type="button" class="linkbtn">Workspaces</button>. The whole path: <button id="nt-open-workflow" type="button" class="linkbtn">How a ticket reaches main</button>.</p>
+          <p class="nt-links">The workspace's settings decide the check and the approval: <button id="nt-open-workspaces" type="button" class="linkbtn">Workspaces</button>. The whole path: <button id="nt-open-workflow" type="button" class="linkbtn">Workflows</button>.</p>
         </aside>
       </div>
     </div>
@@ -548,7 +551,8 @@
     </div>
   </div>
 
-  <!-- New ticket's question before a navigation drops its draft (planning-source.js ntAsk). -->
+  <!-- The question before a navigation drops New ticket's draft or a settings page's changes
+       (planning-source.js ntAsk, which writes the words for each). -->
   <div id="nt-discard" class="confirm modal" role="dialog" aria-modal="true" aria-labelledby="nt-discard-title" aria-describedby="nt-discard-text" hidden>
     <h4 id="nt-discard-title">Discard this ticket?</h4>
     <p id="nt-discard-text">What you typed and the screenshots are not saved anywhere yet.</p>

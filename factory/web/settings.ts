@@ -1,11 +1,11 @@
-// settings.js, renders Settings and edits workspace registrations.
-// Index clicks update history. Scrolling only moves the highlight.
+// settings.js, the pages of the menu Settings at #settings/<page>, what they have unsaved, and the
+// workspace registrations. One page shows at a time.
 'use strict';
 
-type SettingsSection = 'workspaces' | 'digest' | 'worklog' | 'skills' | 'workflow';
-const SETTINGS_SECTIONS: readonly SettingsSection[] = ['workspaces', 'digest', 'worklog', 'skills', 'workflow'];
-const isSettingsSection = (value: string | undefined): value is SettingsSection => SETTINGS_SECTIONS.some((section) => section === value);
-const sectionNode = (section: SettingsSection): HTMLElement => byId(`set-${section}`);
+type SettingsPage = 'workspaces' | 'skills' | 'digest' | 'worklog';
+const SETTINGS_PAGES: readonly SettingsPage[] = ['workspaces', 'skills', 'digest', 'worklog'];
+// The menu's entries: the pages here and Workflows (workflow-view.js).
+type SettingsEntry = SettingsPage | 'workflow';
 
 type Delivery = 'checkout' | 'off' | 'land';
 const DELIVERY_ROW: Readonly<Record<Delivery, string>> = { checkout: 'Handed over to you', off: 'Waits in Needs you', land: 'Lands on its own' };
@@ -28,16 +28,15 @@ interface WorkspaceForm {
   removing: boolean;
 }
 const stg: {
+  page: SettingsPage;
   adding: boolean;
   addOpened: number;
+  addHandoff: string; // The hand-over that Add showed before a person chose one.
   edit: WorkspaceForm | null;
-  section: SettingsSection | null;
-  shown: SettingsSection;
-  anchor: SettingsSection | null;
-} = { adding: false, addOpened: 0, edit: null, section: null, shown: 'workspaces', anchor: null };
+} = { page: 'workspaces', adding: false, addOpened: 0, addHandoff: '', edit: null };
 
-// Null opens the top of Settings. The default opens Workspaces.
-function openSettings(section: SettingsSection | null = 'workspaces'): void {
+function openSettings(page: SettingsPage = 'workspaces'): void {
+  const opens = ui.screen !== 'settings' || stg.page !== page;
   if (ui.screen !== 'settings') {
     if (ui.job !== null) {
       leaveJob();
@@ -54,23 +53,32 @@ function openSettings(section: SettingsSection | null = 'workspaces'): void {
     byId('ticket').hidden = true;
     leavePages();
     byId('settings').hidden = false;
-    void loadSkills();
+  } else if (opens) {
+    closeNtAsk();
   }
   dropSkillPanel();
-  stg.section = section;
+  stg.page = page;
+  for (const each of SETTINGS_PAGES) {
+    byId(`set-${each}`).hidden = each !== page;
+  }
   renderSettings();
+  byId('settings-scroll').scrollTop = 0;
   setHash();
-  scrollToSection(section);
+  if (opens && page === 'skills') {
+    void loadSkills();
+  }
+  focusHeading(`set-${page}`);
 }
 
 function leaveSettings(): void {
-  byId('settings').hidden = true;
-  stg.anchor = null;
+  if (!byId('settings').hidden) {
+    byId('settings').hidden = true;
+    closeNtAsk();
+  }
   dropSkillPanel();
 }
 
-// Every way to another part of Settings closes the panel of Skills, and so does leaving the page. A
-// SKILL.md response on its way is dropped.
+// Every way to another page closes the panel of Skills. A SKILL.md response on its way is dropped.
 function dropSkillPanel(): void {
   if (sk.panelSkill === null) {
     return;
@@ -79,120 +87,79 @@ function dropSkillPanel(): void {
   sk.text = null;
   sk.textError = null;
   sk.textLoad += 1;
-  if (ui.screen === 'settings') {
-    renderSkills();
-  }
+  renderSkills();
 }
 
-const settingsHash = (): string => (stg.section === null ? 'settings' : `settings/${stg.section}`);
+const settingsShows = (page: SettingsPage): boolean => ui.screen === 'settings' && stg.page === page;
+const settingsHash = (): string => `settings/${stg.page}`;
 
-// Keep #skills bookmarks working by replacing the entry with #settings/skills.
+// #settings and #skills are second addresses of two pages, which bookmarks can hold.
+const settingsAddress = (hash: string): string => (hash === 'settings' ? 'settings/workspaces' : hash === 'skills' ? 'settings/skills' : hash);
+
 function routeSettings(hash: string): boolean {
-  if (hash === 'skills') {
-    history.replaceState(history.state, '', '#settings/skills');
-  }
-  const match = /^settings(?:\/(.+))?$/.exec(hash === 'skills' ? 'settings/skills' : hash);
-  const section = match?.[1];
-  if (match === null || (section !== undefined && !isSettingsSection(section))) {
+  const address = settingsAddress(hash);
+  const page = SETTINGS_PAGES.find((each) => address === `settings/${each}`);
+  if (page === undefined) {
     return false;
   }
-  if (ui.screen !== 'settings') {
-    openSettings(section ?? null);
-  } else {
-    dropSkillPanel();
-    stg.section = section ?? null;
-    scrollToSection(stg.section);
-    renderPlace();
+  if (location.hash !== `#${address}`) {
+    history.replaceState(history.state, '', `#${address}`);
+  }
+  if (!settingsShows(page)) {
+    openSettings(page);
   }
   return true;
 }
 
-// Keep the requested section in view as content loads. User input releases the anchor.
-function scrollToSection(section: SettingsSection | null): void {
-  stg.anchor = section;
-  stg.shown = section ?? 'workspaces';
-  applyAnchor();
-  renderSettingsIndex();
-}
-
-function applyAnchor(): void {
+// What the page has unsaved. A form has nothing unsaved while it shows what it was opened with, filled
+// with or saved last; else it has when its Save would send something or refuse what stands in it.
+function settingsUnsaved(): boolean {
   if (ui.screen !== 'settings') {
-    return;
+    return false;
   }
-  if (stg.anchor === null) {
-    byId('settings-scroll').scrollTop = 0;
-  } else {
-    sectionNode(stg.anchor).scrollIntoView({ block: 'start' });
+  const { edit } = stg;
+  return stg.page === 'workspaces' ? addChanged() || (edit !== null && currentRow(edit.name) !== undefined && editChanged(edit).length > 0)
+    : stg.page === 'digest' ? digestUnsaved() : stg.page === 'worklog' && worklogUnsaved();
+}
+
+function discardSettings(): void {
+  if (stg.page === 'workspaces') {
+    stg.adding = false;
+    stg.edit = null;
+    renderAddForm();
+    renderWorkspaceRows();
+  } else if (stg.page === 'digest') {
+    discardDigestSettings();
+  } else if (stg.page === 'worklog') {
+    discardWorklogSettings();
   }
 }
 
-// At the bottom, prefer the URL's section if its heading cannot scroll up to the threshold.
-function onSettingsScroll(): void {
-  const scroller = byId('settings-scroll');
-  const top = scroller.getBoundingClientRect().top + 24;
-  let shown: SettingsSection = 'workspaces';
-  for (const section of SETTINGS_SECTIONS) {
-    if (sectionNode(section).getBoundingClientRect().top <= top) {
-      shown = section;
-    }
-  }
-  if (scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) {
-    const last = SETTINGS_SECTIONS.indexOf(shown);
-    shown = stg.section !== null && SETTINGS_SECTIONS.indexOf(stg.section) > last ? stg.section : shown;
-  }
-  if (shown !== stg.shown) {
-    stg.shown = shown;
-    renderSettingsIndex();
-  }
+// Where Keep editing puts the focus when what had it is gone.
+function settingsFirstField(): HTMLElement {
+  const field = stg.page === 'workspaces' ? (stg.adding ? byId('workspace-name') : stg.edit?.node.querySelector<HTMLElement>('[data-wsf="path"]') ?? null)
+    : stg.page === 'digest' ? byId('digest-at') : stg.page === 'worklog' ? byId('worklog-on') : null;
+  return field === null || isDisabled(field) ? byId(`set-${stg.page}-title`) : field;
 }
 
-function onSettingsIndex(event: MouseEvent): void {
-  const link = closestOf(event.target, '[data-set-index]');
-  const section = link?.dataset.setIndex;
-  if (link === null || !isSettingsSection(section) || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) {
-    return;
-  }
-  event.preventDefault();
-  dropSkillPanel();
-  stg.section = section;
-  setHash();
-  scrollToSection(section);
+// A redraw replaces the rows' controls, so the control that had the focus is found again by its name.
+function settingsControl(node: HTMLElement): HTMLElement {
+  const name = (['wsEdit', 'follow'] as const).find((key) => node.dataset[key] !== undefined);
+  const again = name === undefined ? undefined
+    : [...byId('settings').querySelectorAll<HTMLElement>(name === 'wsEdit' ? '[data-ws-edit]' : '[data-follow]')].find((each) => each.dataset[name] === node.dataset[name]);
+  return again ?? node;
 }
 
-function renderSettingsIndex(): void {
-  const rows = state.workspaces;
-  const digest = state.wsSettings.digest;
-  const worklog = wl.list?.settings ?? null;
-  const counts: Readonly<Record<SettingsSection, string>> = {
-    workspaces: rows === null ? '' : String(rows.length),
-    digest: digest === null ? '' : (digest.times ?? []).join(', '),
-    worklog: worklog === null ? '' : worklog.on ? 'On' : 'Off',
-    skills: sk.data === null ? '' : `${sk.data.skills.filter(skillInUse).length} in use`,
-    workflow: '',
-  };
-  for (const section of SETTINGS_SECTIONS) {
-    byId(`set-n-${section}`).textContent = counts[section];
-  }
-  for (const link of document.querySelectorAll<HTMLElement>('#settings-index [data-set-index]')) {
-    if (link.dataset.setIndex === stg.shown) {
-      link.setAttribute('aria-current', 'true');
-    } else {
-      link.removeAttribute('aria-current');
-    }
-  }
-  renderSettingsMenu();
-}
-
-// How each part of the menu Settings stood when it was last read. A line that cannot be read again
+// How each entry of the menu Settings stood when it was last read. A line that cannot be read again
 // keeps its words; the page behind it says when a read failed.
-const menuLines = new Map<SettingsSection, string>();
+const menuLines = new Map<SettingsEntry, string>();
 
 function renderSettingsMenu(): void {
   const rows = state.workspaces;
   const digest = state.wsSettings.digest;
   const worklog = wl.list?.settings ?? null;
   const count = rows === null ? null : counted(rows.length, 'workspace');
-  const read: Readonly<Record<SettingsSection, string | null>> = {
+  const read: Readonly<Record<SettingsEntry, string | null>> = {
     workspaces: rows?.length === 0 ? 'None yet' : count,
     workflow: rows?.length === 0 ? 'None yet' : count === null ? null : `In ${count}`,
     skills: sk.data === null ? null : `${sk.data.skills.filter(skillInUse).length} in use`,
@@ -200,24 +167,23 @@ function renderSettingsMenu(): void {
     worklog: worklog === null ? null : worklog.on ? `On, ${wlTime(worklog.day_minutes)} a day` : 'Off',
   };
   const workspacesFailed = state.loadFailed.has('workspaces');
-  const failed: Readonly<Record<SettingsSection, boolean>> = {
+  const failed: Readonly<Record<SettingsEntry, boolean>> = {
     workspaces: workspacesFailed,
     workflow: workspacesFailed,
     skills: sk.error !== null,
-    // The event that brings the workspaces brings the schedule too, or null when it is unreadable.
-    digest: workspacesFailed || homeWorkspaces.seen > 0,
+    digest: digestUnread(),
     worklog: wl.error !== null,
   };
-  for (const section of SETTINGS_SECTIONS) {
-    const line = read[section];
+  for (const entry of [...SETTINGS_PAGES, 'workflow'] as const) {
+    const line = read[entry];
     if (line !== null) {
-      menuLines.set(section, line);
+      menuLines.set(entry, line);
     }
-    setText(byId(`menu-${section}`), menuLines.get(section) ?? (failed[section] ? 'Could not be read' : 'Loading…'));
+    setText(byId(`menu-${entry}`), menuLines.get(entry) ?? (failed[entry] ? 'Could not be read' : 'Loading…'));
   }
 }
 
-// The menu's own read of the skills, while it runs. Settings reads them at every opening besides.
+// The menu's own read of the skills, while it runs. The page Skills reads them each time it opens.
 let menuSkillsRead = false;
 function readMenuSkills(): void {
   if (sk.data !== null || menuSkillsRead) {
@@ -230,16 +196,13 @@ function readMenuSkills(): void {
 }
 
 function renderSettings(): void {
-  renderSettingsIndex();
+  renderSettingsMenu();
   if (ui.screen !== 'settings') {
     return;
   }
   renderWorkspaceRows();
   renderFollows();
   renderSkills();
-  if (stg.anchor !== null) {
-    applyAnchor();
-  }
 }
 
 function renderWorkspaces(): void {
@@ -269,11 +232,33 @@ function clockNow(): string {
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
 
+// The pages say what could not be read. The rows stay as they are, so an open form keeps its focus.
+function renderReadFailed(): void {
+  renderDigestSettings();
+  renderSettingsMenu();
+  renderWorkspacesRead();
+  renderFollowsRead();
+}
+
+const workspacesUnreadText =(): string =>
+  `The workspaces could not be read.${state.workspaces === null ? '' : ' These are the last ones that were.'} The page reads them again by itself.`;
+
+// How the read of the workspaces stands.
+function renderWorkspacesRead(): void {
+  const failed = state.loadFailed.has('workspaces');
+  const problem = byId('workspaces-problem');
+  problem.textContent = failed ? workspacesUnreadText() : '';
+  problem.hidden = !failed;
+  byId('workspaces-loading').hidden = state.workspaces !== null || failed;
+  byId('no-workspaces').hidden = state.workspaces?.length !== 0;
+  byId('workspace-table').hidden = (state.workspaces ?? []).length === 0;
+}
+
 function renderWorkspaceRows(): void {
+  renderWorkspacesRead();
   const rows = state.workspaces ?? [];
-  byId('no-workspaces').hidden = state.workspaces === null || rows.length > 0;
   const busy = state.setupPending.has('workspace');
-  byId('workspace-list').replaceChildren(...(state.workspaces === null ? [el('p', 'muted fs13', 'Loading the workspaces…')] : rows.map((row) => {
+  byId('workspace-list').replaceChildren(...rows.map((row) => {
     const item = el('div', 'set-ws-item');
     item.dataset.workspace = row.name;
     item.setAttribute('role', 'row');
@@ -306,7 +291,7 @@ function renderWorkspaceRows(): void {
     toggle.setAttribute('aria-expanded', String(open));
     toggle.setAttribute('aria-label', `${open ? 'Close' : 'Edit'} ${row.name}`);
     toggle.disabled = busy && !open;
-    toggle.addEventListener('click', () => (open ? closeWorkspaceForm() : openWorkspaceEdit(row.name)));
+    toggle.addEventListener('click', () => (open ? closeWorkspaceForm() : ntGuard(() => openWorkspaceEdit(row.name), toggle)));
     actions.append(toggle);
     line.append(name, path, delivery, live, actions);
     item.append(line);
@@ -316,7 +301,7 @@ function renderWorkspaceRows(): void {
       item.classList.add('open');
     }
     return item;
-  })));
+  }));
 }
 
 function renderAddForm(): void {
@@ -328,21 +313,20 @@ function renderAddForm(): void {
   const select = byIdAs('workspace-handoff', 'select');
   if (select.dataset.inherited === '1') {
     select.value = defaultHandoff();
+    stg.addHandoff = select.value;
   }
   const choice: Delivery = select.value === 'off' ? 'off' : 'checkout';
   byId('workspace-handoff-hint').textContent = DELIVERY_HINT[choice] + (select.dataset.inherited === '1' ? DELIVERY_INHERITED : '');
   byIdAs('workspace-add', 'button').disabled = state.setupPending.has('workspace');
 }
 
+const ADD_TEXTS = ['workspace-name', 'workspace-path', 'workspace-color', 'workspace-description', 'workspace-app'] as const;
+
 function openWorkspaceAdd(): void {
-  if (stg.adding) {
-    closeWorkspaceForm();
-    return;
-  }
   stg.edit = null;
   stg.adding = true;
   stg.addOpened += 1;
-  for (const id of ['workspace-name', 'workspace-path', 'workspace-description', 'workspace-app', 'workspace-color'] as const) {
+  for (const id of ADD_TEXTS) {
     (byId(id) as Field).value = '';
   }
   byIdAs('workspace-track', 'input').checked = false;
@@ -365,8 +349,15 @@ function closeWorkspaceForm(): void {
 
 function addDraft(): string {
   const select = byIdAs('workspace-handoff', 'select');
-  const fields = (['workspace-name', 'workspace-path', 'workspace-color', 'workspace-description', 'workspace-app'] as const).map((id) => (byId(id) as Field).value);
+  const fields = ADD_TEXTS.map((id) => (byId(id) as Field).value);
   return JSON.stringify([...fields, select.value, select.dataset.inherited === '1', byIdAs('workspace-track', 'input').checked, byIdAs('workspace-mywork', 'input').checked]);
+}
+
+// The hand-over follows the factory's default until a person chooses another one.
+function addChanged(): boolean {
+  const select = byIdAs('workspace-handoff', 'select');
+  return stg.adding && (ADD_TEXTS.some((id) => (byId(id) as Field).value !== '') || byIdAs('workspace-track', 'input').checked || byIdAs('workspace-mywork', 'input').checked
+    || (select.dataset.inherited !== '1' && select.value !== stg.addHandoff));
 }
 
 async function submitWorkspace(): Promise<void> {
@@ -529,7 +520,8 @@ function openWorkspaceEdit(name: string): void {
     void submitWorkspaceEdit(edit);
   });
   form.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && event.defaultPrevented !== true) {
+    // While the question about leaving stands, Escape answers it (ntKey) and keeps the form.
+    if (event.key === 'Escape' && event.defaultPrevented !== true && nt.ask === null) {
       event.preventDefault();
       closeWorkspaceForm();
     }
@@ -659,23 +651,14 @@ function replaceRow(saved: unknown): void {
 }
 
 function initSettings(): void {
-  byId('settings-index').addEventListener('click', onSettingsIndex);
-  const scroller = byId('settings-scroll');
-  scroller.addEventListener('scroll', onSettingsScroll);
-  // Release the anchor on user interaction so redraws cannot pull the section back.
-  for (const name of ['wheel', 'touchstart', 'keydown', 'mousedown']) {
-    scroller.addEventListener(name, () => {
-      stg.anchor = null;
-    });
-  }
-  byId('workspace-add-open').addEventListener('click', openWorkspaceAdd);
+  byId('workspace-add-open').addEventListener('click', () => (stg.adding ? closeWorkspaceForm() : ntGuard(openWorkspaceAdd, byId('workspace-add-open'))));
   byId('workspace-add-cancel').addEventListener('click', closeWorkspaceForm);
   byId('workspace-form').addEventListener('submit', (event) => {
     event.preventDefault();
     void submitWorkspace();
   });
   byId('workspace-form').addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && nt.ask === null) {
       event.preventDefault();
       closeWorkspaceForm();
     }
@@ -684,7 +667,7 @@ function initSettings(): void {
     delete byIdAs('workspace-handoff', 'select').dataset.inherited;
     renderAddForm();
   });
-  // Mark schedule edits dirty so incoming settings cannot overwrite them.
+  // Mark the schedule as typed in so incoming settings cannot overwrite it.
   byId('digest-form').addEventListener('submit', (event) => {
     event.preventDefault();
     void submitDigestSettings();
@@ -694,5 +677,4 @@ function initSettings(): void {
     byId(id).addEventListener('change', () => (state.digestDirty = true));
   }
   byId('skills-refresh').addEventListener('click', () => void loadSkills());
-  byId('settings-open-workflow').addEventListener('click', () => openWorkflow());
 }

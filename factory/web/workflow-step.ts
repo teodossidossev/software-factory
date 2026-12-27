@@ -61,7 +61,7 @@ function wsCancel(): boolean {
   wsClose();
   fmDraw();
   void edFollow();
-  (wsControl(`step:add:${place}`) ?? byId('workflow').querySelector<HTMLElement>('[data-back]'))?.focus();
+  (wsControl(`step:add:${place}`) ?? wfHeading())?.focus();
   return true;
 }
 
@@ -228,7 +228,7 @@ async function wsAdd(skill: string): Promise<void> {
   }
   const row = fmRow(`steps.${id}.findings`);
   if (typeof changed === 'string' || row === undefined) {
-    wsControl(typeof changed === 'string' ? used : 'back')?.focus({ preventScroll: true });
+    (typeof changed === 'string' ? wsControl(used) : wfHeading())?.focus({ preventScroll: true });
     return;
   }
   row.scrollIntoView({ block: 'nearest' });
@@ -346,6 +346,6 @@ async function wsBringBack(): Promise<void> {
   if (bar === null && edOpen()) {
     yamlFocus();
   } else {
-    (bar ?? wfStepButton(gone.id) ?? byId('workflow').querySelector<HTMLElement>('[data-back]'))?.focus({ preventScroll: true });
+    (bar ?? wfStepButton(gone.id) ?? wfHeading())?.focus({ preventScroll: true });
   }
 }

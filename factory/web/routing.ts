@@ -70,7 +70,7 @@ function boardQuery(): string {
   return text === '' ? '' : `?${text}`;
 }
 
-// Replacing a hash keeps its history mark for the New ticket discard guard.
+// Replacing a hash keeps its history mark for the question about unsaved work.
 // Record the displayed hash even when Home leaves the URL empty.
 // Leaving an archived merge request also stops its poll.
 // Every page that opens comes through here, so the bar and the browser's tab follow it.
@@ -232,6 +232,8 @@ function route(): void {
   // Parse the workflow query before decoding so escaped delimiters stay inside values.
   const workflowHash = /^workflow(?:\?(.*))?$/.exec(raw);
   if (workflowHash !== null) return readWorkflowQuery(workflowHash[1] ?? '');
+  // A second address of Workflows, which bookmarks can hold.
+  if (raw === 'settings/workflow') return readWorkflowQuery('');
   // Split archived merge request paths before decoding so escaped slashes stay inside their parts.
   if (archiveRoute(raw)) {
     return;
@@ -327,6 +329,10 @@ function onClick(event: MouseEvent): void {
     && (clicked.closest('.ho-menu') === null || clicked.closest('[role="menuitem"]') !== null)) {
     setMoreMenu(false);
   }
+  const link = clicked?.closest('a') ?? null;
+  if (link !== null && ntLink(event, link)) {
+    return;
+  }
   if (target?.dataset.homenu !== undefined) {
     setMoreMenu(!state.moreMenu);
     return;
@@ -340,7 +346,7 @@ function onClick(event: MouseEvent): void {
     return;
   }
   // Let links navigate without also activating the containing card.
-  if (target === null || isDisabled(target) || (clicked !== null && clicked.closest('a') !== null)) {
+  if (target === null || isDisabled(target) || link !== null) {
     return;
   }
   if (target.dataset.tk !== undefined) {
@@ -379,7 +385,9 @@ function onClick(event: MouseEvent): void {
   if (target.id === 'toast-close') {
     toast(null);
   } else if (target.id === 'open-new-ticket') {
-    openNewTicket();
+    if (ui.screen !== 'new-ticket') {
+      ntGuard(openNewTicket, target);
+    }
   } else if (target.dataset.qact !== undefined) {
     queueAction(target.dataset.qact, target.dataset.key ?? '');
   } else if (target.dataset.qtoggle !== undefined) {
@@ -667,7 +675,7 @@ function onKey(event: KeyboardEvent): void {
         go(ui.job, 'stream');
       }
     } else {
-      back();
+      ntGuard(back);
     }
     return;
   }

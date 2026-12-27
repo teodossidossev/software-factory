@@ -10,8 +10,8 @@
 // the page; the plan line; Approve
 // disabled with an invalid row or an unsaved edit; Approve on the remote port with the date typed,
 // Dismiss with its reason, Generate now; a failed day read only; a workspaces event reads the
-// list and the day again unless a save is pending; the settings section. Script checks, not
-// browser acceptance.
+// list and the day again unless a save is pending; the page Worklog settings with its
+// question before unsaved changes are left. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type FakeElement, type FetchRequest, loadPage, type Page, readScripts } from './support/fake-dom.js';
@@ -192,7 +192,7 @@ test('worklog client: the tab, the page select and the Digest\'s Worklog row sho
   const absent = await openPage('#digest', { list: undefined as unknown as Record<string, unknown>, days: new Map() });
   assert.equal(digestRow(absent), null);
 
-  // Off: no tab, no page select entry, no Worklog row; the settings section still shows.
+  // Off: no tab, no page select entry, no Worklog row; Worklog settings still has its form.
   const off = await openPage('#digest', { list: list({ settings: { ...SETTINGS, on: false } }), days: new Map() });
   assert.deepEqual([off.$('open-worklog').hidden, off.$('page-worklog').hidden, digestRow(off), off.$('worklog-form').hidden], [true, true, null, false]);
   assert.deepEqual([off.$('worklog-on').checked, off.$('worklog-command').value, off.$('worklog-hours').value], [false, '/opt/worklog/propose.sh', '8h']);
@@ -202,13 +202,16 @@ test('worklog client: the tab, the page select and the Digest\'s Worklog row sho
   await off.flush();
   assert.match(root(off).textContent, /The worklog is off/);
   assert.equal(root(off).querySelector('.wl-table'), null);
-  // Its card links to Settings → Worklog; the index says Off; Open the Worklog opens the page while off.
-  const toSettings = root(off).querySelector('[data-wl="settings"]')!;
-  assert.deepEqual([toSettings.textContent, toSettings.href], ['Turn it on in Settings → Worklog', '#settings/worklog']);
+  // Its card and its head link to Worklog settings; the menu says Off; Open the Worklog opens the page while off.
+  assert.match(root(off).textContent, /Turn it on in Worklog settings: the factory then proposes each working day's worklog/);
+  for (const key of ['settings', 'settings-off']) {
+    assert.deepEqual([wl(off, key)!.textContent, wl(off, key)!.href], ['Worklog settings', '#settings/worklog'], key);
+  }
   off.location.hash = '#settings/worklog';
   off.window.dispatch('hashchange');
   await off.flush();
-  assert.deepEqual([off.$('settings').hidden, off.$('set-worklog').scrolledIntoView > 0, off.$('set-n-worklog').textContent, off.$('settings-open-worklog').getAttribute('href')], [false, true, 'Off', '#worklog']);
+  assert.deepEqual([off.$('settings').hidden, off.$('set-worklog').hidden, off.$('menu-worklog').textContent, off.$('settings-open-worklog').getAttribute('href')], [false, false, 'Off', '#worklog']);
+  assert.deepEqual([off.$('worklog-read').hidden, off.$('worklog-read').textContent, off.$('worklog-save').disabled], [false, 'The worklog is off. To turn it on, check On and press Save.', false]);
   off.location.hash = '#worklog';
   off.window.dispatch('hashchange');
   await off.flush();
@@ -745,7 +748,7 @@ test('worklog client: a workspaces event reads the list and the day again, unles
   assert.equal(JSON.parse(posts(page, 'api/worklog/2026-11-24/rows')[0]!.body!).rows[0].comment, 'Mine');
 });
 
-test('worklog client: the settings section shows the list\'s values; Save posts on, the hours a day and a changed command; the command is read only on the remote port and until api/jobs says which port it is; the command\'s problem shows under the switch', async () => {
+test('worklog client: the page Worklog settings shows the list\'s values; Save posts on, the hours a day and a changed command; the command is read only on the remote port and until api/jobs says which port it is; the command\'s problem shows under the switch', async () => {
   const page = await openPage('');
   // The link to the guide the dashboard serves (src/dashboard.ts WORKLOG_GUIDE).
   assert.deepEqual([page.$('worklog-guide').getAttribute('href'), page.$('worklog-guide').getAttribute('target')], ['docs/guide/worklog.md', '_blank']);
@@ -813,3 +816,174 @@ test('worklog client: the settings section shows the list\'s values; Save posts 
     assert.deepEqual([early.$('worklog-command').disabled, early.$('worklog-command-remote').hidden], [port, !port], `remote: ${port}`);
   }
 });
+
+test('worklog client: Worklog settings says that it loads, what could not be read and that the worklog is off; without settings the controls are off, and a later failed read leaves the last ones', async () => {
+  const page = await openPage('#settings/worklog', { list: undefined as unknown as Record<string, unknown>, days: new Map() });
+  const shown = (): unknown[] => [page.$('worklog-read').hidden ? '' : page.$('worklog-read').textContent, page.$('worklog-hours').value, ...['worklog-on', 'worklog-hours', 'worklog-save'].map((id) => page.$(id).disabled)];
+  const reads = (): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === 'api/worklog');
+  assert.deepEqual(shown(), ['Loading worklog settings…', '', true, true, true]);
+  reads().at(-1)!.respond(500, '');
+  await page.flush();
+  assert.deepEqual(shown(), ['The worklog could not be read (api/worklog: HTTP 500). Its settings come with it. Reload the page to read them again.', '', true, true, true]);
+  // Each event of the workspaces reads the worklog again.
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  reads().at(-1)!.respond(200, list({ settings: { ...SETTINGS, on: false } }));
+  await page.flush();
+  assert.deepEqual(shown(), ['The worklog is off. To turn it on, check On and press Save.', '8h', false, false, false]);
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  reads().at(-1)!.fail('cut');
+  await page.flush();
+  assert.deepEqual(shown(), ['The worklog could not be read (cut). The form keeps the last settings that were read. Reload the page to read them again.', '8h', false, false, false]);
+});
+
+test('worklog client: Worklog settings ask before they are left while Save would send something or refuse; the same hours written another way, a value typed back and saved ones ask nothing; Keep editing keeps the draft and its place, Discard brings the saved values', async () => {
+  const page = await openPage('#settings/worklog');
+  const fill = (id: string, value: string): void => {
+    page.$(id).focus();
+    page.$(id).value = value;
+    page.$(id).dispatch('input');
+  };
+  const check = (on: boolean): void => {
+    page.$('worklog-on').checked = on;
+    page.$('worklog-on').dispatch('change');
+  };
+  // Whether leaving asks; what asks is kept.
+  const asks = async (): Promise<boolean> => {
+    const reload = page.window.dispatch('beforeunload', {}).returnValue;
+    page.$('open-stats').click();
+    const stands = !page.$('nt-discard').hidden;
+    assert.equal(reload, stands ? '' : undefined, 'a reload asks the same');
+    if (stands) {
+      assert.equal(page.$('nt-discard-title').textContent, 'Discard unsaved settings?');
+      page.$('nt-keep').click();
+      assert.deepEqual([page.location.hash, page.$('set-worklog').hidden, page.document.activeElement], ['#settings/worklog', false, page.$('open-stats')]);
+    } else {
+      assert.equal(page.location.hash, '#stats');
+      page.location.hash = '#settings/worklog';
+      page.window.dispatch('hashchange');
+      await page.flush();
+    }
+    return stands;
+  };
+  assert.equal(await asks(), false, 'untouched');
+  for (const same of ['480m', ' 8h ', '7h 60m']) {
+    fill('worklog-hours', same);
+    assert.equal(await asks(), false, same);
+  }
+  for (const other of ['7h', '30m', 'a day', '']) {
+    fill('worklog-hours', other);
+    assert.deepEqual([await asks(), page.$('worklog-hours').value], [true, other], other);
+  }
+  fill('worklog-hours', '8h');
+  assert.equal(await asks(), false, 'typed back');
+  check(false);
+  assert.equal(await asks(), true);
+  check(true);
+  assert.equal(await asks(), false, 'switched back');
+  fill('worklog-command', '/opt/worklog/other.sh');
+  assert.equal(await asks(), true);
+  // The list read again under a draft leaves it; under an untouched form it fills it.
+  await relist(page, []);
+  assert.equal(page.$('worklog-command').value, '/opt/worklog/other.sh');
+  // Discard: the saved values, and the page asked for.
+  page.$('open-stats').click();
+  page.$('nt-discard-ok').click();
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('worklog-command').value], ['#stats', '/opt/worklog/propose.sh']);
+  page.location.hash = '#settings/worklog';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.equal(await asks(), false, 'discarded');
+  page.server.list = list({ settings: { ...SETTINGS, day_minutes: 420 } });
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.deepEqual([page.$('worklog-hours').value, await asks()], ['7h', false]);
+  // A refused Save keeps the draft; a Save that answers after Discard changes what is saved alone.
+  fill('worklog-hours', '6h');
+  page.$('worklog-form').dispatch('submit');
+  await page.flush();
+  posts(page, 'api/worklog/settings')[0]!.respond(409, { ok: false, error: { code: 'refused', message: 'No.' } });
+  await page.flush();
+  assert.deepEqual([page.$('worklog-hours').value, page.$('worklog-status').textContent, await asks()], ['6h', 'refused: No.', true]);
+  page.$('worklog-form').dispatch('submit');
+  await page.flush();
+  page.$('open-stats').click();
+  page.$('nt-discard-ok').click();
+  await page.flush();
+  assert.equal(page.$('worklog-hours').value, '7h');
+  page.server.list = list({ settings: { ...SETTINGS, day_minutes: 360 } });
+  posts(page, 'api/worklog/settings')[1]!.respond(200, ok({ ...SETTINGS, day_minutes: 360 }));
+  await page.flush();
+  page.location.hash = '#settings/worklog';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([page.$('worklog-hours').value, page.$('worklog-status').textContent, await asks()], ['6h', '', false]);
+});
+
+// The answer comes at once, or after the list was read again with the values from before or after the save.
+for (const { name, during } of [{ name: 'the answer alone', during: null }, { name: 'a list with the old values before the answer', during: 480 }, { name: 'a list with the saved values before the answer', during: 420 }]) {
+  test(`worklog client: Worklog settings, ${name}: what is typed while a Save is out stays, a value typed back and a draft begun after Discard included; it compares with what was saved, which Discard brings`, async () => {
+    for (const { later, discard } of [{ later: '6h', discard: false }, { later: '8h', discard: false }, { later: '6h', discard: true }]) {
+      const page = await openPage('#settings/worklog');
+      const hours = page.$('worklog-hours');
+      const fill = (value: string): void => {
+        hours.focus();
+        hours.value = value;
+        hours.dispatch('input');
+      };
+      const leave = (): boolean => {
+        page.$('open-stats').click();
+        return !page.$('nt-discard').hidden;
+      };
+      const reopen = async (): Promise<void> => {
+        page.location.hash = '#settings/worklog';
+        page.window.dispatch('hashchange');
+        await page.flush();
+      };
+      const saves = (): unknown[] => posts(page, 'api/worklog/settings').map((request) => JSON.parse(request.body!));
+      const at = `${later}, discard: ${discard}`;
+      fill('7h');
+      page.$('worklog-form').dispatch('submit');
+      if (discard) {
+        assert.equal(leave(), true, at);
+        page.$('nt-discard-ok').click();
+        await reopen();
+        assert.equal(hours.value, '8h', at);
+      }
+      // Typed before anything else reaches the page.
+      assert.equal(hours.disabled, false, at);
+      fill(later);
+      if (during !== null) {
+        page.server.list = list({ settings: { ...SETTINGS, day_minutes: during } });
+        page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+        await page.flush();
+        assert.deepEqual([hours.value, hours.disabled, page.document.activeElement === hours], [later, false, true], at);
+      }
+      // A second Save waits for the first one's answer.
+      page.$('worklog-form').dispatch('submit');
+      await page.flush();
+      assert.deepEqual(saves(), [{ day_minutes: 420 }], at);
+      const saved = { ...SETTINGS, day_minutes: 420 };
+      page.server.list = list({ settings: saved });
+      posts(page, 'api/worklog/settings')[0]!.respond(200, ok(saved));
+      await page.flush();
+      assert.deepEqual([hours.value, page.$('worklog-status').textContent, page.$('menu-worklog').textContent, page.$('worklog-save').disabled], [later, discard ? '' : 'Saved: the worklog is on, 7h a day.', 'On, 7h a day', false], at);
+      // It is a change against the saved value: leaving asks, and what was saved is clean.
+      assert.equal(leave(), true, at);
+      page.$('nt-keep').click();
+      fill('420m');
+      assert.equal(leave(), false, at);
+      await reopen();
+      fill(later);
+      page.$('worklog-form').dispatch('submit');
+      await page.flush();
+      assert.deepEqual(saves()[1], { day_minutes: later === '6h' ? 360 : 480 }, at);
+      posts(page, 'api/worklog/settings')[1]!.respond(409, { ok: false, error: { code: 'refused', message: 'No.' } });
+      await page.flush();
+      assert.equal(leave(), true, at);
+      page.$('nt-discard-ok').click();
+      await reopen();
+      assert.equal(hours.value, '7h', at);
+    }
+  });
+}

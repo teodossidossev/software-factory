@@ -4,10 +4,13 @@
 
 type SkUsed = 'all' | 'used' | 'unused';
 
-// Read the list on demand and keep the last result in page memory.
+// Read the list on demand and keep the last result in page memory. waiting: the last read has no answer
+// yet. The error of the one before it stays meanwhile: the menu's line needs it, and the page says
+// “Loading the skills…” in its place.
 const sk: {
   data: SkillsPayload | null;
   error: string | null;
+  waiting: boolean;
   load: number;
   filter: string;
   used: SkUsed;
@@ -15,14 +18,16 @@ const sk: {
   text: SkillText | null;
   textError: string | null;
   textLoad: number;
-} = { data: null, error: null, load: 0, filter: '', used: 'all', panelSkill: null, text: null, textError: null, textLoad: 0 };
+} = { data: null, error: null, waiting: false, load: 0, filter: '', used: 'all', panelSkill: null, text: null, textError: null, textLoad: 0 };
 
 type SkSkill = SkillsPayload['skills'][number];
 
-// Refresh the index count even if the user left Settings during the read.
+// Refresh the menu's count even if the user left the page during the read.
 async function loadSkills(): Promise<void> {
   sk.load += 1;
   const load = sk.load;
+  sk.waiting = true;
+  renderSkills();
   try {
     const data = payload<SkillsPayload>(await getText('api/skills'));
     if (load !== sk.load) {
@@ -36,8 +41,20 @@ async function loadSkills(): Promise<void> {
     }
     sk.error = errorMessage(error);
   }
-  renderSettingsIndex();
+  sk.waiting = false;
+  renderSettingsMenu();
   renderSkills();
+}
+
+// Retry goes while its read runs, and the heading has its focus. After another failure the new button
+// gets it back, unless the user moved it or a later read took over.
+async function retrySkills(): Promise<void> {
+  const read = loadSkills();
+  const load = sk.load;
+  await read;
+  if (load === sk.load && document.activeElement === byId('set-skills-title')) {
+    byId('set-skills-body').querySelector<HTMLElement>('[data-sk="retry"]')?.focus();
+  }
 }
 
 async function openSkillText(name: string): Promise<void> {
@@ -63,7 +80,7 @@ async function openSkillText(name: string): Promise<void> {
   }
 }
 
-const skillTextShown = (): boolean => ui.screen === 'settings' && sk.panelSkill !== null;
+const skillTextShown = (): boolean => settingsShows('skills') && sk.panelSkill !== null;
 
 function closeSkillText(): void {
   const name = sk.panelSkill;
@@ -207,7 +224,7 @@ function skillsTable(data: SkillsPayload): HTMLElement {
 function skUnread(names: readonly string[]): HTMLElement {
   const line = el('p', 'fs13 sk-unread', 'Not counted here: ');
   names.forEach((name, index) => line.append(index === 0 ? '' : ', ', skStepLink(name, skPlaceName({ step: 'implement', label: null, agent: null }), 'implement', name, `unread:${name}`)));
-  line.append(names.length === 1 ? '. Its workflow has a problem, which the Workflow page shows.' : '. Their workflows have a problem, which the Workflow page shows.');
+  line.append(names.length === 1 ? '. Its workflow has a problem, which Workflows shows.' : '. Their workflows have a problem, which Workflows shows.');
   return line;
 }
 
@@ -265,28 +282,30 @@ function skillsList(data: SkillsPayload, body: HTMLElement): void {
 }
 
 function renderSkills(): void {
-  if (ui.screen !== 'settings') {
+  if (!settingsShows('skills')) {
     return;
   }
   const page = byId('set-skills-body');
   const body = el('div', 'sk-body');
-  if (sk.error !== null) {
+  if (sk.error !== null && !sk.waiting) {
     const card = el('div', 'card2');
     const retry = button('btn', 'Retry', { sk: 'retry' });
-    retry.addEventListener('click', () => void loadSkills());
+    retry.addEventListener('click', () => void retrySkills());
     card.append(el('p', 'err-text fs13', `The skills could not be read (${sk.error}).`), retry);
     body.append(card);
+  } else if (sk.error !== null || sk.data === null) {
+    body.append(el('p', 'muted fs13', 'Loading the skills…'));
   }
   if (sk.data !== null) {
     skillsList(sk.data, body);
-  } else if (sk.error === null) {
-    body.append(el('p', 'muted fs13', 'Loading the skills…'));
   }
-  // Restore focus by data-sk because the redraw replaces the controls.
+  // Restore focus by data-sk because the redraw replaces the controls. The heading takes it from a Retry
+  // that is gone; closing the panel leaves the heading alone, which would scroll the list to its top.
   const active = document.activeElement;
   const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.sk : undefined;
   page.replaceChildren(body, ...(sk.panelSkill === null ? [] : [skillPanel(sk.panelSkill)]));
   if (focused !== undefined) {
-    [...page.querySelectorAll<HTMLElement>('[data-sk]')].find((node) => node.dataset.sk === focused)?.focus();
+    const again = [...page.querySelectorAll<HTMLElement>('[data-sk]')].find((node) => node.dataset.sk === focused);
+    (again ?? (focused === 'retry' ? byId('set-skills-title') : null))?.focus();
   }
 }

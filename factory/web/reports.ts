@@ -157,6 +157,13 @@ function dgPeriodNodes(record: DigestRecord): HTMLElement[] {
   return nodes;
 }
 
+function dgSettingsLink(): HTMLElement {
+  const link = el('a', 'linkish', 'Digest settings');
+  link.href = '#settings/digest';
+  link.dataset.dg = 'settings';
+  return link;
+}
+
 function renderDigest(): void {
   if (ui.screen !== 'digest') {
     return;
@@ -166,7 +173,7 @@ function renderDigest(): void {
   const record = list !== null && list.digests.length > 0 ? dg.record : null;
   const running = list?.running === true || dg.starting;
   const t1 = el('div', 't1');
-  const title = el('h2', 'title', 'Morning digest');
+  const title = el('h2', 'title', 'Digest');
   title.setAttribute('tabindex', '-1');
   t1.append(title);
   const tools = el('div', 'tools dg-tools');
@@ -191,7 +198,7 @@ function renderDigest(): void {
   generate.disabled = running;
   generate.setAttribute('title', 'Make a digest now from the latest Git data; it does not replace the day\'s scheduled one');
   generate.addEventListener('click', () => void generateNow());
-  tools.append(generate);
+  tools.append(generate, dgSettingsLink());
   const t2 = el('div', 't2');
   if (record !== null) {
     t2.append(...dgPeriodNodes(record));
@@ -210,11 +217,8 @@ function renderDigest(): void {
     body.append(...dgWorklogBar(null), ...messages, el('p', 'muted fs13', dg.error === null ? 'Loading the digests…' : ''));
   } else if (list.digests.length === 0) {
     const empty = el('div', 'card2 dg-empty');
-    const times = el('a', 'linkish', 'Settings → Morning digest');
-    times.href = '#settings/digest';
-    times.dataset.dg = 'settings';
     const words = el('p', 'fs13');
-    words.append('Generate now makes one from the followed workspaces. sf serve makes one at each time set in ', times, ', when a workspace is followed or has My daily on.');
+    words.append('Generate now makes one from the followed workspaces. sf serve makes one at each time set in ', dgSettingsLink(), ', when a workspace is followed or has My daily on.');
     empty.append(el('h3', '', 'No digest yet'), words);
     body.append(...dgWorklogBar(null), ...messages, empty);
   } else if (record === null) {
@@ -283,7 +287,9 @@ function dgRepos(record: DigestRecord, lang: DgLang): HTMLElement[] {
   const followed = record.workspaces.filter((workspace) => workspace.track);
   if (followed.length === 0) {
     const empty = el('div', 'card2 dg-empty');
-    empty.append(el('p', 'fs13', 'No workspace is followed in this digest. Workspaces → Edit → "Morning digest: follow this repository".'));
+    const words = el('p', 'fs13');
+    words.append('No workspace is followed in this digest. Follow one in ', dgSettingsLink(), '.');
+    empty.append(words);
     nodes.push(empty);
   }
   for (const workspace of followed) {

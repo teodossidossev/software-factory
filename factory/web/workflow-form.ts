@@ -495,7 +495,7 @@ async function fmChoose(at: string, value: WpItem['value'], used: string, typed 
   }
   const row = fmRow(at);
   if (row === undefined) {
-    byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus({ preventScroll: true });
+    wfHeading()?.focus({ preventScroll: true });
     return;
   }
   // The reset button can disappear with the override, so find a usable control on the row.
@@ -536,20 +536,21 @@ function fmSave(): void {
   void edSave();
 }
 
+// A read replaces what had the focus: the page's heading keeps it until fmReturn.
 function fmWaitOnBack(): void {
   fm.returning = true;
-  byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
+  wfHeading()?.focus();
 }
 
 // Wait for the draft check when it determines whether the wanted step exists.
-// Return focus only while it is parked on Back.
+// Return focus only while it is parked on the heading.
 function fmReturn(): void {
   const draft = edDraft();
   if (edOpen() ? ed.loading || (draft !== undefined && draft.check === null && draft.checkError === null) : wf.step === null && wf.wanted !== null) {
     return;
   }
   const active = document.activeElement;
-  if (fm.returning && active !== null && hasDataset(active) && active.dataset?.wf === 'back') {
+  if (fm.returning && active !== null && active === wfHeading()) {
     if (edOpen()) {
       yamlFocus();
     } else if (cwShows()) {

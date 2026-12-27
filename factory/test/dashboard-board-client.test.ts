@@ -1930,14 +1930,19 @@ test('board client: every page is named in the top bar, the page select and the 
   for (const [hash, entry, shown, name, filter] of [
     ['#home', 'open-home', ['home', null], 'Home', true], ['#board', 'open-board', ['board', null], 'Board', true],
     ['#stats', 'open-stats', ['stats', null], 'Stats', true], ['#digest', 'open-digest', ['digest', null], 'Digest', false], ['#worklog', 'open-worklog', ['worklog', null], 'Worklog', false],
-    ['#workflow', 'open-settings', ['workflow', null], 'Workflows', false], ['#settings', 'open-settings', ['', 'Settings'], 'Settings', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Settings', false],
-    ['#settings/workflow', 'open-settings', ['', 'Settings'], 'Settings', false], ['#new-ticket', 'open-new-ticket', ['', 'New ticket'], 'New ticket', false],
+    ['#settings/workspaces', 'open-settings', ['settings/workspaces', null], 'Workspaces', false], ['#workflow', 'open-settings', ['workflow', null], 'Workflows', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Skills', false],
+    ['#settings/digest', 'open-settings', ['settings/digest', null], 'Digest settings', false], ['#settings/worklog', 'open-settings', ['settings/worklog', null], 'Worklog settings', false], ['#new-ticket', 'open-new-ticket', ['', 'New ticket'], 'New ticket', false],
     ['#app/T-1', 'open-board', ['', 'Board › T-1'], 'T-1', false], ['#app/T-1/changes', 'open-board', ['', 'Board › T-1'], 'T-1', false], ['#app/T-1/mr', 'open-board', ['', 'Board › T-1'], 'T-1', false],
     ['#app/T-2/ticket', 'open-board', ['', 'Board › T-2'], 'T-2', false], [archived, 'open-board', ['', 'Board › T-9'], 'T-9', false],
   ] as const) {
     await visit(page, hash);
     assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden], [hash, [entry], shown, `(1) ${name} · Software Factory`, !filter], hash);
     assert.equal(bar.parentElement, page.document.body, hash);
+  }
+  // An address that worked before gives way to its page's.
+  for (const [old, hash, value, name] of [['#settings', '#settings/workspaces', 'settings/workspaces', 'Workspaces'], ['#skills', '#settings/skills', 'settings/skills', 'Skills'], ['#settings/workflow', '#workflow', 'workflow', 'Workflows']] as const) {
+    await visit(page, old);
+    assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title], [hash, ['open-settings'], [value, null], `(1) ${name} · Software Factory`], old);
   }
   // The old address of Goals is Stats in all of them.
   await visit(page, '#goals');

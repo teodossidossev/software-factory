@@ -391,6 +391,19 @@ test('job client: a job at a workflow step before the first change and a complet
   assert.deepEqual(view(), ['This workflow made no merge request', ['No merge request', 'This workflow ended without one. Its results are in the Stream.']]);
 });
 
+test('job client: the card of a running step names the step that runs and, on a line of its own, the judgement before it; without one it has no such line', async () => {
+  const at = (now: Record<string, unknown> | null): Job => job('running_step', { ...EARLY, own_step: { id: 'read_feedback', kind: 'skill', state: 'running', visits: 2, number: 1, total: 2 }, now });
+  const page = await openJob(detail(at({ who: 'check_tone', what: 'asks for 2 changes', ts: '2026-11-01T10:05:00.000Z' })));
+  await goTo(page, '#board');
+  const card = (): FakeElement => page.document.querySelector('.card[data-open="app/T-1"]')!;
+  const words = (): [string | undefined, string | undefined] => [card().querySelector('.step')?.textContent, card().querySelector('.judgement')?.textContent];
+  assert.deepEqual(words(), ['Read feedback is running, 2nd time · step 1 of 2', 'Check tone asks for 2 changes']);
+  assert.equal(card().querySelector('.now'), null);
+  page.streams.at(-1)!.emit('jobs', { jobs: [at(null)] });
+  await page.flush();
+  assert.deepEqual(words(), ['Read feedback is running, 2nd time · step 1 of 2', undefined]);
+});
+
 test('job client: Retry, Pause and Resume of a workflow step say what they do to it, while the request is out, after it and in the question from another device; Restart and Abort name no Implementer there', async () => {
   const failed = earlyStop('own_step_failed', 'The step read failed.');
   const page = await openJob(detail(failed));

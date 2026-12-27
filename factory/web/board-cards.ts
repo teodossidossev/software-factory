@@ -106,6 +106,9 @@ function workingCard(job: JobRow): HTMLLIElement {
       act.append(resume);
       item.append(act);
     }
+  } else if (job.state === 'running_step' && job.now !== undefined && job.now !== null) {
+    // The step that ended last judged the work. Here `who` is that step's ID, shown as its name.
+    item.append(el('div', 'meta judgement', `${wpHuman(job.now.who)} ${job.now.what}`));
   } else if (position === undefined) {
     // In a workflow without an Implementer it is always the factory that works, so its card has no such line.
     const now = nowLine(job);

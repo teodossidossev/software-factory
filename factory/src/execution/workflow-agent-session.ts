@@ -11,10 +11,14 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 
 const IMPLEMENTER_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'];
 
-// Count completed attempts only while the latest result is a failure or findings.
-export function failedAttempts(checkpoint: Pick<WorkflowCheckpointV1, 'attempts' | 'results'>, stepId: string): number {
-  return ['fail', 'findings'].includes(checkpoint.results[stepId]?.status ?? '')
-    ? Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === stepId && attempt.disposition === 'completed').length : 0;
+// Count completed attempts only while the latest result is a failure or findings. A visit that ended
+// in a judgement did its work, so it neither counts nor raises the effort of the next one.
+export function failedAttempts({ attempts, results }: Pick<WorkflowCheckpointV1, 'attempts' | 'results'>, stepId: string): number {
+  const latest = results[stepId];
+  if (latest === undefined || !['fail', 'findings'].includes(latest.status) || attempts[latest.attempt]?.judged === true) {
+    return 0;
+  }
+  return Object.values(attempts).filter((attempt) => attempt.stepId === stepId && attempt.disposition === 'completed' && attempt.judged !== true).length;
 }
 
 // Omit owned to skip checking session ownership. Null means scratch owns no session.

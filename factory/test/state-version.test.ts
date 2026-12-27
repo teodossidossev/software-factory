@@ -33,7 +33,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 39);
+    assert.equal(STATE_VERSION, 40);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -914,7 +914,7 @@ test('the migration 34 → 35 keeps an unmarked own attempt and its binding', as
   }
 });
 
-test('the migration 35 → 36 rewrites nothing: the saved answer of a workflow step\'s session has no exit code, and a pickup still follows it', async () => {
+test('the migrations 35 → 40 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
   const dir = await stateDir();
   try {
     const at = '2026-12-26T10:00:00.000Z';
@@ -933,9 +933,13 @@ test('the migration 35 → 36 rewrites nothing: the saved answer of a workflow s
     assert.deepEqual(await checkStateVersion(dir), { found: 35, version: STATE_VERSION, migrated: since(35) });
     assert.equal(await readFile(path, 'utf8'), old);
     const answer = await markedAnswer(job, { stepId: 'read', own_launch: { session, iteration: 0 } }, visit);
-    assert.deepEqual([answer?.result.status, answer?.own.summary, answer?.own.exit_code], ['pass', 'Clear.', undefined]);
-    // An older runner (format 35) refuses the state: its check of a workflow knows no action run.
-    await assert.rejects(checkStateVersion(dir, { current: 35 }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new');
+    assert.deepEqual([answer?.result.status, answer?.own.summary, answer?.own.exit_code, answer?.own.answer, answer?.own.changes_requested], ['pass', 'Clear.', undefined, undefined, undefined]);
+    // Older runners refuse the state: they cannot load a command (35), take an answer (36), load a
+    // question (37), hand off a command's files (38) or follow a judgement (39).
+    for (const current of [35, 36, 37, 38, 39]) {
+      await assert.rejects(checkStateVersion(dir, { current }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new', String(current));
+    }
+    assert.equal(await versionIn(dir), '40');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -997,7 +1001,7 @@ test('the migration 38 → 39 changes only the version, and a runner that cannot
     const old = '{"files":["route.txt"]}\n';
     await writeFile(snapshot, old);
     await writeFile(join(dir, STATE_VERSION_FILE), '38\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 38, version: 39, migrated: [38] });
+    assert.deepEqual(await checkStateVersion(dir, { current: 39 }), { found: 38, version: 39, migrated: [38] });
     assert.equal(await readFile(snapshot, 'utf8'), old);
     await assert.rejects(checkStateVersion(dir, { current: 38 }), { code: 'state_too_new' });
     assert.equal(await versionIn(dir), '39');

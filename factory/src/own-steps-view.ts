@@ -78,7 +78,7 @@ function endOf(kind: OwnStepView['kind'], result: WorkflowCheckpointV1['results'
   const failed = effectiveStatus(result) !== 'pass';
   return {
     state: failed ? 'failed' : 'passed', ...(answer === undefined ? {} : { answer }), ...(typeof code === 'number' ? { exit_code: code } : {}),
-    ...(kind === 'skill' && failed && effectiveStatus(saved ?? result) === 'findings' ? { changes: true as const } : {}),
+    ...(kind === 'skill' && failed && (saved?.own?.changes_requested !== undefined || effectiveStatus(saved ?? result) === 'findings') ? { changes: true as const } : {}),
   };
 }
 

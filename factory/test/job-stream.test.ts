@@ -474,6 +474,21 @@ test('lineEntries (SF-528): a workspace\'s own step is one entry with its summar
   const entry = { t: 'own_step', who: 'claude', step: 'human_review', summary: 'Two things.', comments: 2, to_fix: 1, error: null, findings: stored.findings, k: '7', ts: TS, it: 2 };
   assert.equal(stored.findings.length, 2);
   assert.deepEqual(await one(record, { results: { 2: [ownStepResult(2, 'copy_check', output, true, metrics, scrub, other), stored] } }), entry);
+  // A judgement: its comments come only from the result that asks for the same number of changes, and
+  // the saved error does not hide them.
+  const own = { workflow_attempt: other, started_at: TS, ended_at: TS, summary: '', error: 'Revise.', left_out: 0, routable: true, changes_requested: 1 };
+  const judged: ReviewResult = { ...ownStepResult(2, 'human_review', output, false, metrics, scrub, mine), status: 'fail', own };
+  const asked = { ...record, summary: '', to_fix: 0, changes_requested: 1 };
+  const shown = { ...entry, summary: '', to_fix: 0, changes_requested: 1, findings: judged.findings };
+  assert.deepEqual(await one(asked, { results: { 2: [judged] } }), shown);
+  assert.deepEqual(await one({ ...asked, error: own.error }, { results: { 2: [judged] } }), { ...shown, error: own.error });
+  assert.deepEqual(await one({ ...asked, changes_requested: 2 }, { results: { 2: [judged] } }), { ...shown, changes_requested: 2, findings: [] });
+  assert.deepEqual(await one(asked, { results: { 2: [stored] } }), { ...shown, findings: [] });
+  // An event without a valid count is no judgement, and takes no comments of one.
+  const { changes_requested: _count, ...uncounted } = shown;
+  for (const count of [undefined, 0, -1, 1.5, '1', null]) {
+    assert.deepEqual(await one({ ...asked, changes_requested: count }, { results: { 2: [judged] } }), { ...uncounted, findings: [] }, String(count));
+  }
   // Who did it: the factory runs a command, and a person answers.
   const plain = { ...entry, comments: 0, to_fix: 0, findings: [] };
   const bare = { ...record, comments: 0, to_fix: 0 };

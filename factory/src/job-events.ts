@@ -66,7 +66,8 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   | { type: 'base_preparation'; method: 'rebase' | 'merge'; state: 'current' | 'done' | 'failed'; landing_id: string | null; conflict_files: string[] }
   | { type: 'last_review'; comments: number; error?: string; timed_out?: true; ignored?: true }
   // A null attempt means the result was not recorded. An absent `left_out` means zero.
-  | { type: 'own_step'; step: string; attempt: string | null; summary: string; comments: number; to_fix: number; files?: OwnFileName[]; left_out?: number; exit_code?: number | null; answer?: 'yes' | 'no'; error?: string; timed_out?: true; ignored?: true }
+  // `changes_requested` is there only for a judgement and counts the changes it asks for.
+  | { type: 'own_step'; step: string; attempt: string | null; summary: string; comments: number; to_fix: number; files?: OwnFileName[]; left_out?: number; exit_code?: number | null; answer?: 'yes' | 'no'; changes_requested?: number; error?: string; timed_out?: true; ignored?: true }
   // A step cut off by Pause or a usage limit left no verdict. On Resume it runs again, but a
   // workflow step's command waits for a person first.
   | { type: 'interrupted'; step: PauseStep; reviewer?: string }

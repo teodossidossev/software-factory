@@ -1,12 +1,10 @@
 // Reads facts and binds results at workflow boundaries.
 // The evidence check may stage a decision request for a guarded refusal before the gate routes.
-import { join } from 'node:path';
 import { dashboardEligiblePaths } from '../dashboard-screenshots.js';
-import { readResultBytes } from '../decision-settings.js';
 import { claudeReviews, type Job } from '../jobs.js';
 import { matchesOwnFiles } from '../own-files.js';
 import type { Workspace } from '../registry.js';
-import { canonicalResultPath, readBoundResult } from '../review-result-store.js';
+import { canonicalResultPath, readOwnStepResult } from '../review-result-store.js';
 import { bySignal, type OwnResultDetails, type ReviewResult } from '../review-results.js';
 import { lastReviewSkills } from '../skills.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
@@ -47,7 +45,7 @@ export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOut
 
 // True allows routing, including for steps that publish no sidecar.
 // False means the expected result could not be verified and routing must stop.
-export async function bindStep(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string): Promise<boolean> {
+export async function bindStep(ports: { store: Pick<WorkflowPorts['store'], 'jobs'> }, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string): Promise<boolean> {
   const workflow = (await store.snapshot())!.payload.workflow;
   const handler = stepHandler(workflow, stepId);
   const found = isOwnHandler(handler) ? await sessionResult(job, store.jobDir, checkpoint.attempts[attempt], attempt, stepId, published, handler === OWN_COMMAND_HANDLER, stepOf(workflow, stepId)?.files)
@@ -73,22 +71,19 @@ export function commandEndFits(declared: readonly string[] | undefined, { exit_c
 }
 
 async function skillResultAt(jobDir: string, iteration: number, session: string, stepId: string): Promise<{ resultRef: BoundResultRef; result: ReviewResult } | undefined> {
-  const path = canonicalResultPath('skill', iteration, session)!;
-  const sha256 = (await readResultBytes(join(jobDir, path), false).catch(() => undefined))?.sha256;
-  if (sha256 === undefined) return undefined;
-  const resultRef: BoundResultRef = { attempt: session, path, step: 'skill', iteration, sha256 };
-  const result = await readBoundResult(jobDir, resultRef);
-  return result?.step === 'skill' && result.step_id === stepId ? { resultRef, result } : undefined;
+  const found = await readOwnStepResult(jobDir, stepId, iteration, session);
+  return found === undefined ? undefined : { resultRef: { attempt: session, path: canonicalResultPath('skill', iteration, session)!, step: 'skill', iteration, sha256: found.sha256 }, result: found.result };
 }
 
-// A result agrees with itself when its status fits its error and findings. A reason of its own is
-// that of a session that was cut, which has no answer.
-function followable({ status, reason, findings }: ReviewResult, { error, routable }: OwnResultDetails): boolean {
+// A result agrees with itself when its status fits its error and findings. Of the failures only a
+// judgement keeps comments, and all of them are advice. A reason of its own is that of a session that
+// was cut, which has no answer.
+function followable({ status, reason, findings }: ReviewResult, { error, routable, changes_requested: changes }: OwnResultDetails): boolean {
   if (!routable || reason !== null) {
     return false;
   }
   if (status === 'fail') {
-    return error !== null && findings.length === 0;
+    return error !== null && (changes === undefined ? findings.length === 0 : findings.every(({ severity }) => severity === 'advice'));
   }
   return error === null && status === (findings.some(({ severity }) => severity === 'major') ? 'findings' : 'pass');
 }
@@ -119,15 +114,17 @@ export async function markedAnswer(jobDir: string, record: Pick<AttemptRecord, '
   return found !== undefined && answersVisit(found.result, record, visit) ? found : undefined;
 }
 
-// An own step can have several sessions. Bind the exact publication being routed.
+// An own step can have several sessions. Bind the exact publication being routed, marked as judged when
+// it asks for changes.
 // Null means that result is bound already. Undefined means the binding cannot be verified.
-async function sessionResult(job: Job, jobDir: string, record: AttemptRecord | undefined, visit: string, stepId: string, published: string | undefined, command: boolean, declared: readonly string[] | undefined): Promise<{ adapterAttempt: string; resultRef: BoundResultRef } | null | undefined> {
+async function sessionResult(job: Job, jobDir: string, record: AttemptRecord | undefined, visit: string, stepId: string, published: string | undefined, command: boolean, declared: readonly string[] | undefined): Promise<{ adapterAttempt: string; resultRef: BoundResultRef; judged?: true } | null | undefined> {
   if (published === undefined || record === undefined) return undefined;
   if (record.adapterAttempt !== undefined) return record.adapterAttempt === published ? null : undefined;
   const found = await skillResultAt(jobDir, record.own_launch?.iteration ?? job.iteration, published, stepId);
   const own = found?.result.own;
   const fits = command ? own !== undefined && commandEndFits(declared, own) : own?.files === undefined;
-  return found !== undefined && answersVisit(found.result, record, visit) && fits ? { adapterAttempt: published, resultRef: found.resultRef } : undefined;
+  return found !== undefined && answersVisit(found.result, record, visit) && fits
+    ? { adapterAttempt: published, resultRef: found.resultRef, ...(own?.changes_requested === undefined ? {} : { judged: true as const }) } : undefined;
 }
 
 // Undefined leaves the step for ordinary dispatch. A wait outcome lets the boundary launch it.

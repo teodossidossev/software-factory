@@ -1,5 +1,5 @@
 // Build read-only dashboard payloads. Share reads within a build to keep its rows consistent.
-import { open, readFile } from 'node:fs/promises';
+import { open, readFile, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { conversationUrl, MAX_CONVERSATION_URL, resultConversation, ticketConversation } from './conversation.js';
 import type { DashboardActions, DashboardChecks, DashboardPlanner, DashboardQueue, DashboardSetup } from './dashboard.js';
@@ -14,12 +14,14 @@ import { claudeReviews, type Job, type JobStore } from './jobs.js';
 import { mergedOnTarget } from './digest-jobs.js';
 import { lastReviewCount, pendingReviewComments, shownLastReview } from './last-review-choices.js';
 import { jobLead } from './lead-time.js';
+import { judgementWords } from './own-step-result.js';
 import { waits } from './planner.js';
 import { historyOf, type HistoryReads, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
 import { LIMIT_RESET_HOLD_REASON } from './queue.js';
 import { readReadyToTest } from './ready-to-test.js';
 import { configDir } from './registry.js';
 import { jobReviewResults } from './review-result-store.js';
+import { isChangeCount } from './review-results.js';
 import type { TicketRow, WorkspaceRow } from './setup.js';
 import { QueueReads } from './queue-reads.js';
 import { buildStore, SetupReads, shared } from './setup-reads.js';
@@ -39,7 +41,7 @@ import { stepsFacts } from './dashboard-strip.js';
 import { type Preparation, preparationFields, preparationOf, readPreparation } from './dashboard-preparation.js';
 import { visionPages } from './vision.js';
 import type { PreviewReason, PreviewView } from './managed-preview.js';
-import { shortInput } from './watch.js';
+import { followLines, parseEvent, shortInput } from './watch.js';
 import { readWorkflowConfirmation } from './workflow-confirmation.js';
 
 async function fileCounts(jobs: JobStore, job: Job): Promise<{ files: number; undeclared: number; deleted: number }> {
@@ -185,7 +187,7 @@ async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: bo
 
 type Listed = Awaited<ReturnType<typeof listLandings>>;
 
-// Bound the event log tail read for the Now line.
+// The tail of the event log that the Now line reads. Only a judgement can be further back.
 export const NOW_TAIL_BYTES = 256 * 1024;
 const TOOL_CALL_CHUNK_BYTES = 1024 * 1024;
 const TOOL_USE_BYTES = Buffer.from('"tool_use"');
@@ -229,13 +231,54 @@ function lastImplementerStep(lines: string[]): NowLine | null {
   return null;
 }
 
+// The judgement of the newest own step that ended in this iteration. Null says that this end is no
+// judgement, undefined that the line is no such end.
+function stepJudgement(raw: string, iteration: number): NowLine | null | undefined {
+  const record = raw.includes('"own_step"') ? parseEvent(raw) : undefined;
+  if (record?.type !== 'own_step' || record.ignored === true || record.iteration !== iteration) {
+    return undefined;
+  }
+  const { step, changes_requested: changes, ts } = record;
+  return typeof step === 'string' && isChangeCount(changes) ? { who: step, what: judgementWords(changes), ts: typeof ts === 'string' ? ts : null } : null;
+}
+
+async function lastJudgement(jobs: JobStore, job: Job): Promise<NowLine | null> {
+  const path = jobs.eventsPath(job.workspace, job.ticket);
+  try {
+    // The step that runs can log enough to push the last end out of the tail. Then read the whole log.
+    const { size } = await stat(path);
+    for (const raw of (await tailLines(path, NOW_TAIL_BYTES)).reverse()) {
+      const found = stepJudgement(raw, job.iteration);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    let latest: NowLine | null = null;
+    if (size > NOW_TAIL_BYTES) {
+      await followLines(path, false, (raw) => {
+        const found = stepJudgement(raw, job.iteration);
+        latest = found === undefined ? latest : found;
+      });
+    }
+    return latest;
+  } catch (error) {
+    // The job was archived meanwhile, or has no events yet.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error instanceof FactoryError && error.code === 'job_not_found')) {
+      return null;
+    }
+    throw error;
+  }
+}
+
 // In joint review, show Claude until it has a verdict, then show Codex from the verdict time.
-// This is a display rule for the Now line.
-async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_ended_at: string | null }, preparation: Preparation | undefined): Promise<NowLine | null> {
+// This is a display rule for the Now line. Only a row with a step in place names a judgement.
+async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_ended_at: string | null }, preparation: Preparation | undefined, ownStep: OwnStepSummary | undefined): Promise<NowLine | null> {
   switch (job.state) {
     case 'starting':
     case 'working':
       return lastImplementerStep(await tailLines(jobs.eventsPath(job.workspace, job.ticket), NOW_TAIL_BYTES));
+    case 'running_step':
+      return ownStep === undefined ? null : lastJudgement(jobs, job);
     case 'awaiting_review':
       if (!claudeReviews(job)) {
         return { who: 'Codex gate', what: `reviewing iteration ${job.iteration}`, ts: job.updated_at };
@@ -382,12 +425,13 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
     const facts = await boardFacts(jobs, store, job);
     const preparation = job.state === 'preparing_mr' ? await readPreparation(jobs.eventsPath(job.workspace, job.ticket), job, Date.now()) : undefined;
     const own = await readOwnSteps(jobs, job);
+    const ownStep = ownStepSummary(own?.view);
     return {
-      ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current }), await technicalRetryNote(jobs, job), ownStepSummary(own?.view)),
+      ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current }), await technicalRetryNote(jobs, job), ownStep),
       // The Board shows only the result of a workflow that has completed.
       ...(own !== undefined && job.state === 'completed' ? { own_workflow: own.own_workflow } : {}),
       ...preparationFields(preparation, 'board'), title: await setup.taskTitle(job.workspace, job.ticket, reads), ...facts,
-      now: await nowOf(jobs, job, facts, preparation), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(store, job),
+      now: await nowOf(jobs, job, facts, preparation, ownStep), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(store, job),
       planner: await plannerOf(jobs, setup, job, reads),
       last_review: lastReviewCount(await shownLastReview(jobs, job)),
       merged: await jobMerged(jobs, job), pending_review_comments: await pendingReviewComments(jobs, job), landing: landingOf(listed.records, job),

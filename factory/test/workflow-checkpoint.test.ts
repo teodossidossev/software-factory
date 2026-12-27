@@ -637,6 +637,50 @@ test('continuations: absent reads as none; a workflow route is staged with its d
   assert.equal((await store.load())!.continuations![key]!.action, 'accept');
 });
 
+test('the mark of a judgement: only with the bound result of a marked launch, read back, bound again without a change, and neither taken away nor added later', async () => {
+  const session = '20261212T100001000Z-0000000a';
+  const resultRef = { attempt: session, step: 'skill' as const, iteration: 0, path: `iterations/000/skill.result-${session}.json`, sha256: 'a'.repeat(64) };
+  const judged = { adapterAttempt: session, resultRef, judged: true as const };
+  const begun = async (): Promise<{ dir: string; store: WorkflowCheckpointStore; attempt: string }> => {
+    const dir = await jobDir();
+    const store = new WorkflowCheckpointStore(dir, JOB, plain);
+    const attempt = await asRunner(dir, async () => {
+      await store.initialize(at('a'), context());
+      return (await store.beginAttempt(at('a'), STARTED, ['claude'])).position.attempt!;
+    });
+    return { dir, store, attempt };
+  };
+  const mark = (store: WorkflowCheckpointStore, attempt: string) => store.amend((next) => {
+    next.attempts[attempt]!.own_launch = { session, iteration: 0 };
+    return true;
+  });
+  const { dir, store, attempt } = await begun();
+  await asRunner(dir, async () => {
+    await refuses(store.bindResult(attempt, judged), 'checkpoint_malformed', MESSAGES.malformed);
+    await mark(store, attempt);
+    await refuses(store.bindResult(attempt, { adapterAttempt: session, judged: true }), 'checkpoint_malformed', MESSAGES.malformed);
+    assert.equal((await store.load())!.attempts[attempt]!.adapterAttempt, undefined);
+    const bound = await store.bindResult(attempt, judged);
+    assert.deepEqual([bound.attempts[attempt]!.resultRef, bound.attempts[attempt]!.judged], [resultRef, true]);
+    assert.deepEqual(await store.load(), bound);
+    assert.deepEqual(await store.bindResult(attempt, judged), bound);
+    await refuses(store.bindResult(attempt, { adapterAttempt: session, resultRef }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    assert.deepEqual(await store.load(), bound);
+  });
+  // A hand-edited mark without what it is about is malformed.
+  await editCheckpoint(dir, (value) => {
+    delete value.attempts[attempt].own_launch;
+  });
+  await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+  const plainly = await begun();
+  await asRunner(plainly.dir, async () => {
+    await mark(plainly.store, plainly.attempt);
+    const bound = await plainly.store.bindResult(plainly.attempt, { adapterAttempt: session, resultRef });
+    assert.equal(Object.hasOwn(bound.attempts[plainly.attempt]!, 'judged'), false);
+    await refuses(plainly.store.bindResult(plainly.attempt, judged), 'checkpoint_conflict', 'The checkpoint has changed.');
+  });
+});
+
 test('a bound result: only on an active attempt, at its canonical path, once; read back only with its bytes\' SHA-256, through no link', async () => {
   const dir = await jobDir();
   const store = new WorkflowCheckpointStore(dir, JOB, plain);

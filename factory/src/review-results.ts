@@ -108,6 +108,9 @@ export interface OwnResultDetails {
   files?: OwnFile[];
   // Only where a person answered.
   answer?: 'yes' | 'no';
+  // Only on a session that judged the work and asks for this many changes. The step then failed
+  // with an error, and the kept comments are advice.
+  changes_requested?: number;
   // False when the session was cancelled, superseded or held, so its answer is not to be followed,
   // and when a command ended without an exit code.
   routable: boolean;
@@ -275,6 +278,9 @@ export interface Measured {
 }
 
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+// How many changes a judgement asks for, in a saved result and in its event.
+export const isChangeCount = (value: unknown): value is number => count(value) && value > 0;
 
 export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
   const start = Date.parse(measured.startedAt);
@@ -509,21 +515,23 @@ export const bySignal = (code: number | null): boolean => code !== null && code 
 
 // A command's exit code and a person's answer agree with the error beside them, but a command can end
 // with 0 and still fail over the files that its step names. Only a pass has files. Nothing follows an
-// end without a code. A code that reports a signal proves nothing, so its writer saves none.
+// end without a code. A code that reports a signal proves nothing, so its writer saves none. Only a
+// session asks for changes, so their count stands with neither a code, an answer nor files.
 function readOwnDetails(value: unknown): OwnResultDetails | undefined {
   if (!isObject(value)) {
     return undefined;
   }
-  const { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, exit_code: exitCode, answer } = value;
+  const { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, exit_code: exitCode, answer, changes_requested: changes } = value;
   const files = readOwnManifest(value.files);
   if (typeof visit !== 'string' || !ATTEMPT_ID.test(visit) || !isIsoUtc(startedAt) || !isIsoUtc(endedAt) || !utcInOrder(startedAt, endedAt)
     || typeof summary !== 'string' || !nullableString(error) || !count(leftOut) || typeof routable !== 'boolean' || !(exitCode === undefined || exitCode === null || count(exitCode)) || !(answer === undefined || answer === 'yes' || answer === 'no')
     || (exitCode !== undefined && (answer !== undefined || (exitCode !== 0 && error === null) || (exitCode === null) === routable || bySignal(exitCode)))
     || (value.files !== undefined && (files === undefined || exitCode !== 0 || error !== null || !routable))
-    || (answer !== undefined && (answer === 'yes') !== (error === null))) {
+    || (answer !== undefined && (answer === 'yes') !== (error === null))
+    || !(changes === undefined || (isChangeCount(changes) && error !== null && exitCode === undefined && answer === undefined && value.files === undefined))) {
     return undefined;
   }
-  return { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, ...(files === undefined ? {} : { files }), ...(exitCode === undefined ? {} : { exit_code: exitCode }), ...(answer === undefined ? {} : { answer }) };
+  return { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, ...(files === undefined ? {} : { files }), ...(exitCode === undefined ? {} : { exit_code: exitCode }), ...(answer === undefined ? {} : { answer }), ...(changes === undefined ? {} : { changes_requested: changes }) };
 }
 
 // Default absent reason fields and reused_from to null, and omissions to an empty list.
@@ -604,6 +612,9 @@ export function parseResult(value: unknown, delivery?: readonly DeliveryStep[]):
   const { own, reason } = beyond;
   if ((own?.exit_code !== undefined || own?.answer !== undefined)
     && (value.status !== (own.error === null ? 'pass' : 'fail') || !(reason === null || (reason === 'cancelled' && own.exit_code === null)))) {
+    return undefined;
+  }
+  if (own?.changes_requested !== undefined && (value.status !== 'fail' || !(findings as ResultFinding[]).every(({ severity }) => severity === 'advice'))) {
     return undefined;
   }
   return result(value.step as ResultStep, iteration as number | null, value.status as ResultStatus, findings as ResultFinding[], metrics, value.attempt, { ...beyond, visual });

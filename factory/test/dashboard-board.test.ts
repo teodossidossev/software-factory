@@ -600,6 +600,11 @@ test('own steps: the details of a result: an exit code, an answer, and the chang
   checkpoint.results.theme = { ...checkpoint.results.theme!, status: 'findings', findings: [finding] };
   const details = (view: OwnStepsView): unknown[] => view.steps.slice(0, 4).map(({ state, answer, exit_code: code, changes }) => [state, answer, code, changes]);
   assert.deepEqual(details(projectOwnSteps(OWN_WORKFLOW, checkpoint, { state: 'running_step' }, saved)!), [['failed', undefined, undefined, true], ['failed', 'no', undefined, undefined], ['left_out', undefined, undefined, undefined], ['passed', undefined, 0, undefined]]);
+  // A judgement asks for changes too, though its comments are advice and its status is a fail.
+  const judged = new Map([['theme', { status: 'fail', findings: [{ ...finding, severity: 'advice' }], own: { error: 'It asks for 1 change.', changes_requested: 1 } } as unknown as ReviewResult]]);
+  const failed = new Map([['theme', { status: 'fail', findings: [], own: { error: 'It gave no answer.' } } as unknown as ReviewResult]]);
+  const theme = (results: ReadonlyMap<string, ReviewResult>): unknown => details(ownView('draw', [['theme', 'fail'], ['like_it', 'pass'], ['draw', 'active']], 'running_step', undefined, results)!)[0];
+  assert.deepEqual([theme(judged), theme(failed)], [['failed', undefined, undefined, true], ['failed', undefined, undefined, undefined]]);
   // From the checkpoint alone the states are the same.
   assert.deepEqual(details(projectOwnSteps(OWN_WORKFLOW, checkpoint, { state: 'running_step' })!).map((step) => (step as unknown[])[0]), ['failed', 'failed', 'left_out', 'passed']);
 });

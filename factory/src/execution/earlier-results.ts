@@ -10,12 +10,13 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import { answersVisit, commandEndFits } from './workflow-gate-reads.js';
 import { stepOf } from './workflow-hooks.js';
 
-// A binding proves an answer only as far as the same result would answer the visit unbound.
+// A binding proves an answer only as far as the same result would answer the visit unbound. Whether
+// it is a judgement, the binding's mark and the saved count must both say.
 export async function boundResult(jobs: JobStore, job: Job, visit: string, attempt: AttemptRecord): Promise<ReviewResult | undefined> {
   const { stepId, adapterAttempt, resultRef, own_launch: launch } = attempt;
   const result = resultRef === undefined ? undefined : await readBoundResult(jobs.dir(job.workspace, job.ticket), resultRef);
   return result?.step === 'skill' && result.step_id === stepId && result.iteration === (launch?.iteration ?? job.iteration) && result.attempt === adapterAttempt
-    && answersVisit(result, attempt, visit) ? result : undefined;
+    && (result.own?.changes_requested !== undefined) === (attempt.judged === true) && answersVisit(result, attempt, visit) ? result : undefined;
 }
 
 // The latest result of each step, by the step's ID. One that cannot be read is left out.

@@ -64,6 +64,8 @@ export interface AttemptRecord {
   artifacts: string[];
   adapterAttempt?: string;
   resultRef?: BoundResultRef;
+  // The bound result of the marked launch is a judgement, which asks for changes.
+  judged?: true;
   // The original passing run of a reused check.
   sourceRef?: CommandSource;
   accept?: AcceptRecord;
@@ -298,7 +300,7 @@ const designProofSchema = z.strictObject({
 });
 const attemptRecord = z.strictObject({
   stepId: id, startedAt: time, usageKeys: z.array(provider), disposition: z.enum(['active', 'interrupted', 'completed']), artifacts: z.array(z.string()),
-  adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), sourceRef: commandSource.optional(),
+  adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), judged: z.literal(true).optional(), sourceRef: commandSource.optional(),
   accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
   admitted_at: time.optional(), admitted_turn: attemptId.optional(), own_launch: z.strictObject({ session: attemptId, iteration: count }).optional(), settled_sessions: z.array(attemptId).optional(),
   e2eBaseline: z.strictObject({ disposition: z.enum(BASELINE_DISPOSITIONS), target_commit: z.string().regex(COMMIT), path: z.string().min(1).nullable(), sha256: sha256.nullable() }).optional(),
@@ -490,7 +492,10 @@ export function acceptTargets(checkpoint: Pick<WorkflowCheckpointV1, 'attempts' 
 }
 
 function boundCoherently(record: AttemptRecord): boolean {
-  const { adapterAttempt, resultRef, own_launch: launch } = record;
+  const { adapterAttempt, resultRef, own_launch: launch, judged } = record;
+  if (judged === true && (resultRef === undefined || launch === undefined)) {
+    return false;
+  }
   if (resultRef === undefined) {
     return true;
   }

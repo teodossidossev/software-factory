@@ -33,7 +33,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 36);
+    assert.equal(STATE_VERSION, 37);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -936,6 +936,42 @@ test('the migration 35 → 36 rewrites nothing: the saved answer of a workflow s
     assert.deepEqual([answer?.result.status, answer?.own.summary, answer?.own.exit_code], ['pass', 'Clear.', undefined]);
     // An older runner (format 35) refuses the state: its check of a workflow knows no action run.
     await assert.rejects(checkStateVersion(dir, { current: 35 }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 36 → 37 rewrites nothing: a job that stands at a command without a result keeps its stop and the mark of its launch, which is what an answer needs', async () => {
+  const dir = await stateDir();
+  try {
+    const at = '2026-12-27T10:00:00.000Z';
+    const [visit, session] = ['20261227T095900000Z-0000beef', '20261227T095901000Z-0000abcd'];
+    const jobs = new JobStore(dir);
+    const stopped: Job = {
+      workspace: 'app', ticket: 'C-1', branch: 'C-1-launch', base: 'main', continues: null, builds_on: null, builds_on_commit: null,
+      base_commit: 'a'.repeat(40), state: 'needs_human', worktree: '/wt/C-1', prepared_commit: null, iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0,
+      session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, engine: 'workflow', workflow_decision: 'entry:start', created_at: '2026-12-27T09:00:00.000Z', updated_at: at,
+      error: { code: 'own_command_unknown', message: 'The step launch has no result. Its command was cut off while it ran. What its command did is not known. Check that first, because sf retry runs it again.' },
+    };
+    await jobs.write(stopped);
+    const total = { total: 0, complete: true };
+    const files = [join(dir, 'jobs', 'app', 'C-1', 'job.json'), join(dir, 'jobs', 'app', 'C-1', 'workflow.checkpoint.json')] as const;
+    await writeFile(files[1], JSON.stringify({
+      schema_version: 1, workspace: 'app', ticket: 'C-1', created_at: stopped.created_at, snapshot_digest: 'a'.repeat(64),
+      position: { stepId: 'launch', attempt: visit }, counters: { iterations: 0, edgeUses: {} },
+      attempts: { [visit]: { stepId: 'launch', startedAt: '2026-12-27T09:59:00.000Z', usageKeys: [], disposition: 'active', artifacts: [], own_launch: { session, iteration: 0 } } },
+      context: { facts: {}, edgeCapSettings: {} }, usage: { claude_usd: total, codex_tokens: total },
+      results: {}, effects: {}, sessions: {}, decisions: { pending: null, last: null, applied: [] },
+    }));
+    const read = (): Promise<string[]> => Promise.all(files.map((path) => readFile(path, 'utf8')));
+    const old = await read();
+    await writeFile(join(dir, STATE_VERSION_FILE), '36\n');
+    assert.deepEqual(await checkStateVersion(dir), { found: 36, version: STATE_VERSION, migrated: since(36) });
+    assert.deepEqual(await read(), old);
+    assert.deepEqual(await jobs.read('app', 'C-1'), stopped);
+    assert.deepEqual(parseCheckpoint(JSON.parse(old[1]!)).attempts[visit]?.own_launch, { session, iteration: 0 });
+    // An older runner (format 36) refuses the state: it knows no request of the kind answer.
+    await assert.rejects(checkStateVersion(dir, { current: 36 }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

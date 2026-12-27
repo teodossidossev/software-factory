@@ -144,8 +144,10 @@ const preparationKnown = (job: JobRow): boolean => job.state === 'preparing_mr' 
 function availability(action: string, job: JobRow | null): string {
   if (job === null) return 'the job is loading.';
   if (action === 'review-mr') return mrAvailable() ? '' : 'no MR text yet: written at Clean.';
-  if (state.pending.has(pendingId(action, keyOf(job)))) {
-    return pendingReason(action, job.early_step === true);
+  // Yes and No are one request.
+  const sent = action === 'answer-yes' || action === 'answer-no' ? 'answer' : action;
+  if (state.pending.has(pendingId(sent, keyOf(job)))) {
+    return pendingReason(sent, job.early_step === true);
   }
   const unresolved = state.unresolved.get(keyOf(job));
   // Let Abort through the unknown-outcome hold so the user can stop known MR preparation.
@@ -270,6 +272,9 @@ function describeOutcome(action: string, result: unknown, earlyStep: boolean): O
   }
   if (action === 'retry') {
     return { level: 'ok', text: earlyStep ? 'The workflow step runs again.' : `MR preparation runs again (state ${data.state}).` };
+  }
+  if (action === 'answer') {
+    return { level: 'ok', text: data.state === 'needs_human' ? 'Answered. The workflow waits for you again.' : 'Answered. The workflow goes on.' };
   }
   if (action === 'accept') {
     return { level: 'ok', text: `Accepted over the gate: the factory prepares the MR of iteration ${data.iteration} (state ${data.state}).` };
@@ -505,7 +510,8 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
       noteMrRead(key, runAt, actionResult(result));
     }
     // Clear the sent draft only if it matches the message that was sent.
-    if ((MESSAGE_ACTIONS.includes(action) || action === 'resume') && typeof body.message === 'string' && state.drafts.get(key) === body.message) {
+    const words = action === 'answer' ? body.text : MESSAGE_ACTIONS.includes(action) || action === 'resume' ? body.message : undefined;
+    if (typeof words === 'string' && state.drafts.get(key) === words) {
       state.drafts.delete(key);
       if (key === state.key) {
         byIdAs('msg', 'textarea').value = '';
@@ -841,6 +847,12 @@ function act(action: string): void {
     const message = byIdAs('msg', 'textarea').value;
     if (availability('resume', job) === '') {
       void run('resume', key, pausedTurn(job) && message.trim() !== '' ? { message } : {});
+    }
+  } else if (action === 'answer-yes' || action === 'answer-no') {
+    // The time names the stop that these buttons were drawn from.
+    const text = byIdAs('msg', 'textarea').value;
+    if (availability(action, job) === '') {
+      void run('answer', key, { answer: action === 'answer-yes' ? 'yes' : 'no', at: job.updated_at, ...(text.trim() === '' ? {} : { text }) });
     }
   } else if (POSTED_AT_ONCE.includes(action) && availability(action, job) === '') {
     armOrRun(action, key);

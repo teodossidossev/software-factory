@@ -4,15 +4,17 @@
 // Publish the result and event before the workflow gate. Recovery can reuse a saved
 // answer and finish an interrupted Fix, review or stop.
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { readOwnFile } from '../decision-settings.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
 import { claudeReviews, type Job, type JobStore, now } from '../jobs.js';
-import { LAST_REVIEW_TIMEOUT_MS, type LastReviewInput, type LastReviewOutput, lastReviewComments, MAX_COMMENTS, ownStepPrompt, runLastReview, skillsMethod } from '../last-review.js';
+import { LAST_REVIEW_TIMEOUT_MS, type LastReviewInput, type LastReviewOutput, lastReviewComments, MAX_COMMENTS, MAX_SUMMARY_CHARS, ownStepPrompt, runLastReview, skillsMethod } from '../last-review.js';
 import { ownStepEvent, ownStepFailed, type OwnStepOutcome } from '../own-step-result.js';
 import type { Redactor } from '../redact.js';
 import { oneLine, REVIEWER } from '../review.js';
-import type { ResultAttemptRef } from '../review-result-store.js';
-import { attemptId, commentFindings, type OwnResultDetails, type ResultFinding, type ReviewResult } from '../review-results.js';
+import { canonicalResultPath, type ResultAttemptRef } from '../review-result-store.js';
+import { attemptId, commentFindings, type OwnResultDetails, parseResult, type ResultFinding, type ReviewResult, safeText } from '../review-results.js';
 import { USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { jobSkills } from '../skills.js';
 import { TASK_DIR } from '../task-file.js';
@@ -40,9 +42,10 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { StepOutcome, WorkflowSteps } from './workflow-dispatch-steps.js';
 import { ownStepFixOf } from './workflow-escalation-settlement.js';
-import { bindStep, gateFacts, markedAnswer, markedResult } from './workflow-gate-reads.js';
+import { answersVisit, bindStep, gateFacts, type MarkedAnswer, markedAnswer, markedResult } from './workflow-gate-reads.js';
 import { stepOf } from './workflow-hooks.js';
 import { settleActive } from './workflow-sessions.js';
+import { ANSWER_UNSAVED, answerOutcome, type StepAnswer } from './workflow-step-control.js';
 import { launchModel } from './workflow-step-model.js';
 import { admittedLaunch } from './workflow-stock-launch.js';
 
@@ -95,7 +98,8 @@ async function recoveryOf(ports: WorkflowPorts, job: Job): Promise<Recovery | un
 
 interface SavedEnd { error: string | undefined; dropped: number; lines: string }
 
-const savedEnd = (own: OwnResultDetails): SavedEnd => ({ error: own.error ?? undefined, dropped: own.left_out, lines: own.summary });
+// A person's words are not the last lines of a command.
+const savedEnd = (own: OwnResultDetails): SavedEnd => ({ error: own.error ?? undefined, dropped: own.left_out, lines: own.answer === undefined ? own.summary : '' });
 
 // The failure and the dropped-comment count stand in the bound result, or else in the event.
 // Without either, both are unknown.
@@ -107,7 +111,7 @@ async function endOf(jobs: JobStore, job: Job, visit: string, attempt: AttemptRe
   const ends = await endsOf(jobs, job, attempt).catch((error: unknown) => (console.error(error), []));
   // A null event attempt means no result was published for that session.
   const found = ends.findLast((event) => event.attempt === (attempt.adapterAttempt ?? null));
-  return found === undefined ? undefined : { error: typeof found.error === 'string' ? found.error : undefined, dropped: typeof found.left_out === 'number' ? found.left_out : 0, lines: typeof found.summary === 'string' ? found.summary : '' };
+  return found === undefined ? undefined : { error: typeof found.error === 'string' ? found.error : undefined, dropped: typeof found.left_out === 'number' ? found.left_out : 0, lines: found.answer === undefined && typeof found.summary === 'string' ? found.summary : '' };
 }
 
 async function endsOf(jobs: JobStore, job: Job, { stepId, startedAt }: AttemptRecord): Promise<Array<Record<string, unknown>>> {
@@ -150,8 +154,33 @@ function ownAt(workflow: EffectiveWorkflow, stepId: string): OwnAt | undefined {
   return step === undefined ? undefined : { step, shell: handler === OWN_COMMAND_HANDLER && step.command !== undefined ? plainShell(workflow.bindings, step.command) : undefined };
 }
 
-// A command's saved end answers only with an exit code. One without it says nothing of what it did.
-const answersStep = ({ shell }: OwnAt, { exit_code: code }: OwnResultDetails): boolean => shell === undefined || typeof code === 'number';
+// A command's saved end answers only with an exit code or with a person's answer. One without either
+// says nothing of what it did.
+const answersStep = ({ shell }: OwnAt, { exit_code: code, answer }: OwnResultDetails): boolean => shell === undefined || typeof code === 'number' || answer !== undefined;
+
+// What is saved for the visit of a command that was launched: its end, or a person's answer. The mark
+// does not say which. Only a file that is missing, or one that reads and answers nothing, means that
+// nothing is saved. One that cannot be read throws: the job stops with the mark in its place, where no
+// new answer is taken, and Retry reads the file again.
+async function savedForCommand(jobDir: string, record: AttemptRecord, visit: string): Promise<MarkedAnswer | undefined> {
+  const found = await markedAnswer(jobDir, record, visit);
+  const { own_launch: launch, stepId } = record;
+  if (found !== undefined || launch === undefined) {
+    return found;
+  }
+  // markedAnswer says the same of a result that is no answer and of one that it could not read.
+  const text = await readOwnFile(join(jobDir, canonicalResultPath('skill', launch.iteration, launch.session)!));
+  let result: ReviewResult | undefined;
+  try {
+    result = text === undefined ? undefined : parseResult(JSON.parse(text));
+  } catch { // not JSON: the file reads and holds no answer
+    return undefined;
+  }
+  if (result?.step === 'skill' && result.step_id === stepId && answersVisit(result, record, visit)) {
+    throw new Error('its saved result could not be read.');
+  }
+  return undefined;
+}
 
 // Use review_failed so Retry review or a message can recover the saved answer.
 const waitingStop = (error: unknown, next: string): { code: string; message: string } =>
@@ -268,17 +297,17 @@ export class OwnStep {
 
   // Call under the runner lock. True means the own step or its pending Fix took over
   // from the review round. A bound result, or else the marked session's saved answer, is replayed
-  // without launching a session.
-  async start(job: Job): Promise<boolean> {
+  // without launching a session. A person's answer counts only at the step that waits for it.
+  async start(job: Job, answer?: StepAnswer): Promise<boolean> {
     if (early(job)) {
-      await this.#walk(job);
+      await this.#walk(job, answer);
       return true;
     }
     const recovery = await recoveryOf(this.#ports, job);
     return recovery !== undefined && this.#atCursor(job, recovery);
   }
 
-  async #walk(job: Job): Promise<void> {
+  async #walk(job: Job, answer?: StepAnswer): Promise<void> {
     if (this.#ports.sessions.reviews.has(keyOf(job))) {
       return;
     }
@@ -300,10 +329,10 @@ export class OwnStep {
       }
       await this.#tell(job, attempt, result);
     }
-    await this.#ports.settings.steps.walk(job, recovery, async (checkpoint) => void (await this.#atCursor(job, { ...recovery, checkpoint })));
+    await this.#ports.settings.steps.walk(job, recovery, async (checkpoint) => void (await this.#atCursor(job, { ...recovery, checkpoint }, answer)));
   }
 
-  async #atCursor(job: Job, recovery: Recovery): Promise<boolean> {
+  async #atCursor(job: Job, recovery: Recovery, answer?: StepAnswer): Promise<boolean> {
     const { checkpoint } = recovery;
     const attempt = checkpoint?.attempts[checkpoint.position.attempt ?? ''];
     if (checkpoint === undefined || attempt?.disposition !== 'active') {
@@ -319,7 +348,11 @@ export class OwnStep {
       await this.#peers.applying(job, () => this.#bound(job, own, visit, attempt));
       return true;
     }
-    const saved = await markedAnswer(recovery.store.jobDir, attempt, visit);
+    const launched = own.shell !== undefined && attempt.own_launch !== undefined;
+    const given = launched && answer?.stepId === own.step.id ? answer : undefined;
+    // From here an answer goes the way of one that a pickup finds: its event once, then its edge.
+    const saved = given !== undefined ? await this.#saveAnswer(job, recovery.store, visit, given)
+      : await (launched ? savedForCommand : markedAnswer)(recovery.store.jobDir, attempt, visit);
     if (saved !== undefined && answersStep(own, saved.own)) {
       const { result, resultRef } = saved;
       await this.#peers.applying(job, async () => {
@@ -328,7 +361,11 @@ export class OwnStep {
       });
       return true;
     }
-    if (own.shell !== undefined && attempt.own_launch !== undefined) {
+    if (given !== undefined) {
+      await this.#peers.applying(job, () => this.#unknown(job, own.step.id, ANSWER_UNSAVED));
+      return true;
+    }
+    if (launched) {
       const left = await markedResult(recovery.store.jobDir, attempt, visit);
       // A command that Pause cut off left no entry in the Stream, and gets none here.
       const told = left?.result.reason === null && left.own.exit_code === null ? left : undefined;
@@ -405,8 +442,36 @@ export class OwnStep {
     }
     await jobs.appendEvent(job.workspace, job.ticket, {
       ts: now(), iteration: job.iteration, type: 'own_step', step: attempt.stepId, attempt: answered, summary: own.summary, comments: findings.length, to_fix: 0,
-      ...(own.exit_code === undefined ? {} : { exit_code: own.exit_code }), ...(own.error !== null ? { error: own.error } : {}), ...(own.left_out > 0 ? { left_out: own.left_out } : {}),
+      ...(own.exit_code === undefined ? {} : { exit_code: own.exit_code }), ...(own.answer === undefined ? {} : { answer: own.answer }),
+      ...(own.error !== null ? { error: own.error } : {}), ...(own.left_out > 0 ? { left_out: own.left_out } : {}),
     });
+  }
+
+  // A person's answer becomes the result of the visit that waits. The visit gets the answer's mark in
+  // the place of its command's first, so a pickup finds the answer once it is saved, and asks again
+  // before that. Undefined means it does not count: its mark or its result could not be written. Once
+  // its result stands it counts, also where that cannot be read: this throws then.
+  async #saveAnswer(job: Job, store: Recovery['store'], visit: string, answer: StepAnswer): Promise<MarkedAnswer | undefined> {
+    const { jobs } = this.#ports.store;
+    const at = now();
+    const launch = { session: attemptId(at), iteration: job.iteration };
+    let marked: AttemptRecord;
+    try {
+      // Redact before the cut, which could leave part of a secret visible.
+      const text = safeText(answer.text, await reviewRedactor(this.#ports.settings, job)).slice(0, MAX_SUMMARY_CHARS);
+      const { attempts } = await store.amend((next) => {
+        next.attempts[visit]!.own_launch = launch;
+        return true;
+      });
+      marked = attempts[visit]!;
+      answer.saved = (await recordOwnStep(jobs, job, job.iteration, answer.stepId, answerOutcome({ yes: answer.yes, text }, at), false, { reviewModel: undefined }, false, { visit, session: launch.session, routable: true })) !== undefined;
+    } catch (error) {
+      console.error(error);
+      return undefined;
+    }
+    const saved = answer.saved ? await savedForCommand(store.jobDir, marked, visit) : undefined;
+    answer.saved = saved !== undefined;
+    return saved;
   }
 
   async #run(job: Job, running: RunningReview, { step, shell }: OwnAt, visit: string): Promise<void> {

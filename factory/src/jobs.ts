@@ -64,7 +64,7 @@ export { LIMIT_RETRY_MS } from './usage-limit.js';
 export const JOB_ACTIONS = [
   'create', 'launch', 'recover', 'repair_handover', 'publish', 'mr_turn_end', 'review_retry', 'go_on', 'verdict', 'prepare_mr',
   'tests', 'mr_retry', 'ready', 'move', 'hand_over', 'take_back', 'push', 'pushed_by_user', 'marked_done', 'abort', 'pause', 'resume', 'park',
-  'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix', 'recover_landing', 'stop_step', 'retry_step', 'complete',
+  'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix', 'recover_landing', 'stop_step', 'retry_step', 'answer_step', 'complete',
 ] as const;
 export type JobAction = (typeof JOB_ACTIONS)[number];
 
@@ -94,6 +94,7 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   // Before the first change the workspace's own steps run in running_step until the workflow is over.
   ...rows('stop_step', ['running_step'], ['needs_human']),
   ...rows('retry_step', ['needs_human'], ['running_step']),
+  ...rows('answer_step', ['needs_human'], ['running_step']),
   ...rows('complete', ['running_step'], ['completed']),
   ...rows('publish', ['working'], ['awaiting_review', 'needs_human']),
   ...rows('mr_turn_end', ['preparing_mr'], ['awaiting_review', 'needs_human']),
@@ -466,6 +467,13 @@ export const isActive = (job: Job): boolean => ACTIVE_STATES.includes(job.state)
 
 export function now(): string {
   return new Date().toISOString();
+}
+
+// A stop is told from the other stops of its run by its time, so a change of state is later than the
+// one before it, also when the clock stands still or was set back.
+export function laterThan(before: string, at: string): string {
+  const last = Date.parse(before);
+  return Date.parse(at) <= last ? new Date(last + 1).toISOString() : at;
 }
 
 // Items stored without a severity read as major.

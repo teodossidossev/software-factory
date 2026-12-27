@@ -11,7 +11,7 @@ export type StopKind = 'decision' | 'error';
 export type StopGroup = 'gate' | 'ledger' | 'limit' | 'simplify' | 'tests';
 // review-mr opens the Merge request screen on the page and has no job command.
 export const ACTION_IDS = [
-  'approve', 'abort', 'say', 'quickfix', 'goon', 'review', 'retry', 'accept', 'settle', 'simplify', 'archive', 'mr-create', 'mr-merge', 'mr-status',
+  'approve', 'abort', 'say', 'quickfix', 'goon', 'review', 'retry', 'answer-yes', 'answer-no', 'accept', 'settle', 'simplify', 'archive', 'mr-create', 'mr-merge', 'mr-status',
   'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done', 'merged-archive', 'mr-save', 'mr-reset', 'review-mr',
 ] as const;
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -77,7 +77,7 @@ export const STOPS = {
   own_step_failed: row('error', [RETRY, ABORT]),
   // A command that failed, and one that ended without an exit code. The factory never retries either.
   own_command_failed: row('error', [RETRY, ABORT]),
-  own_command_unknown: row('error', [RETRY, ABORT]),
+  own_command_unknown: row('error', [RETRY, action('answer-yes', 'It passed'), action('answer-no', 'It failed'), ABORT]),
   serve_restarted: row('error', [GO_ON, RESTART, ABORT]),
   usage_limit: row('error', [GO_ON, ABORT]),
   session_failed: row('error', [GO_ON, RESTART, ABORT], { aliases: ['turn_failed', 'permission_mode_mismatch'] }),
@@ -251,13 +251,16 @@ function stopRowOf(job: Job, now: Date): HeldStop | null {
 
 // The stops that only a step before the first change has.
 export const OWN_STEP_STOPS: readonly string[] = ['own_step_failed', 'own_command_failed', 'own_command_unknown'] satisfies StopCode[];
+// A person answers these with Yes or No.
+export const ANSWERED_STOPS: readonly string[] = ['own_command_unknown'] satisfies StopCode[];
 
 // Before the first published change no Implementer can be told to go on. These stops run the step
-// again and every other one restarts the job. A pending decision keeps its row.
+// again and every other one restarts the job. A pending decision and a stop that takes an answer keep
+// their row.
 export const EARLY_RETRY_STOPS: readonly string[] = [...OWN_STEP_STOPS, ...(['workflow_auth_refresh_required', 'sandbox_unavailable'] satisfies StopCode[])];
 
 function heldActions({ code, row }: HeldStop, facts: JobFacts): readonly StopAction[] {
-  if (facts.earlyStep === true && code !== DECISION_REQUESTED) {
+  if (facts.earlyStep === true && code !== DECISION_REQUESTED && !ANSWERED_STOPS.includes(code)) {
     return [EARLY_RETRY_STOPS.includes(code) ? RETRY : RESTART, ABORT];
   }
   return engineActions(code, row.actions);
@@ -347,6 +350,9 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
         return 'the reviewers have not reached Clean yet.';
       }
       return `not available while the job is ${job.state}.`;
+    case 'answer-yes':
+    case 'answer-no':
+      return job.state === 'needs_human' && ANSWERED_STOPS.includes(job.error?.code ?? '') ? '' : 'only while the command of a workflow step has no result.';
     case 'abort':
       return terminal ? `the job is already ${job.state}.` : '';
     case 'archive':

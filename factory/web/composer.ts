@@ -44,7 +44,8 @@ function renderComposer(): void {
   const ready = job.state === 'ready_for_human_review';
   // Detail takes precedence. The jobs row supplies stop counts missing from detail.
   const whole = { ...(shownJob() ?? {}), ...job };
-  const cs = [ready ? readyStatus() : el('b', '', `${headSentence(whole, reviewersNow(whole, state.detail))}.`)];
+  const said = headSentence(whole, reviewersNow(whole, state.detail));
+  const cs = [ready ? readyStatus() : el('b', '', /[?!]$/.test(said) ? said : `${said}.`)];
   if (job.state === 'paused' && job.task_changed === true) {
     cs.push(el('span', 'muted', TASK_CHANGED(job)));
   }
@@ -68,17 +69,19 @@ function renderComposer(): void {
     cs.push(el('span', 'muted', 'The message box is hidden on a finished job.'));
   }
   const earlyStep = job.early_step === true;
-  if (earlyStep) {
+  // At a stop that a person answers, the box holds the words that go with the answer.
+  const answers = listedActions(job).some(({ action }) => action === 'answer-yes');
+  if (earlyStep && !answers) {
     cs.push(el('span', 'muted', 'A workflow step takes no messages.'));
   }
   byId('composer-sentence').replaceChildren(...cs);
   renderPlanner(job);
   const card = cardOffer() !== null;
   cardOwned = card;
-  msg.hidden = finished || card || earlyStep;
-  msg.disabled = !(job.availability?.say === '' || pausedTurn(job));
+  msg.hidden = finished || card || (earlyStep && !answers);
+  msg.disabled = !(job.availability?.say === '' || pausedTurn(job) || answers);
   const resumeWord = job.state === 'waiting_limit' ? 'Resume now' : 'Resume';
-  msg.placeholder = job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
+  msg.placeholder = answers ? 'Words with your answer, if you write any' : job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
     : (msg.disabled ? PLACEHOLDER_OFF[job.state] : undefined) ?? PLACEHOLDER[job.state] ?? 'Message';
   const shownHere = listedActions(job).filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action))
     && !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''));

@@ -1,12 +1,15 @@
-// Tells whether a job stands at a workspace's own step before the first published change, and what
-// it takes there. See ADR 0006, Before the first published change there is no Implementer.
+// Tells whether a job stands at a workspace's own step before the first published change, what it
+// takes there, and what a person's answer makes of the step. See ADR 0006, Before the first published
+// change there is no Implementer.
 import { access, constants, readdir } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobStore, oldRun } from '../jobs.js';
+import type { OwnAnswer, OwnStepOutcome } from '../own-step-result.js';
 import type { RunnerRequest } from '../runner.js';
-import { EARLY_RETRY_STOPS, OWN_STEP_STOPS } from '../stops.js';
+import { ANSWERED_STOPS, EARLY_RETRY_STOPS, OWN_STEP_STOPS } from '../stops.js';
 import { checkpointRedactor, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
+import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { ownSequence } from '../workflow-graph.js';
 import { OWN_STEP_HANDLER } from '../workflow-schema.js';
 import { readVerifiedSnapshot } from '../workflow-snapshot.js';
@@ -77,14 +80,26 @@ export async function unfinishedStop(stateDir: string, job: Job, error: unknown)
   return error instanceof FactoryError ? { code: error.code, message: said.slice(0, 1000) } : { code: 'own_step_failed', message: `The workflow step could not finish: ${said}`.slice(0, 1000) };
 }
 
-export const STEP_CONTROLS = 'Use Pause, Resume, Retry or Abort while the workflow is at this step.';
+export const STEP_CONTROLS = 'Use Pause, Resume, Retry, Answer or Abort while the workflow is at this step.';
 
 // These need an Implementer or a change. The kinds not listed here keep their own checks.
 const NEEDS_CHANGE: ReadonlySet<RunnerRequest['kind']> = new Set(['say', 'quick_fix', 'fix', 'clean', 'move', 'review', 'accept', 'settle', 'simplify']);
 
 // Asked before every other check, when a request comes in and again when the runner takes it.
-// True means Retry runs the step at the cursor. False leaves the request to its own checks.
-export async function checkStepRequest(jobs: Pick<JobStore, 'dir'>, job: Job, { kind }: Pick<RunnerRequest, 'kind'>): Promise<boolean> {
+// True means that Retry runs the step at the cursor, or that this step takes the answer. False leaves
+// the request to its own checks. The time of an answer comes first: a job that moved on tells the page
+// so, whatever state it is in.
+export async function checkStepRequest(jobs: Pick<JobStore, 'dir'>, job: Job, request: AnswerRequest | { kind: Exclude<RunnerRequest['kind'], 'answer'> }): Promise<boolean> {
+  if (request.kind === 'answer') {
+    if (request.at !== job.updated_at) {
+      throw new FactoryError('invalid_state', 'The job has moved on since the page showed this stop. Look at it again.');
+    }
+    if (job.state !== 'needs_human' || oldRun(job) || !ANSWERED_STOPS.includes(job.error?.code ?? '')) {
+      throw new FactoryError('invalid_state', `An answer needs a workflow step whose command has no result. The job is ${job.state}.`);
+    }
+    return true;
+  }
+  const { kind } = request;
   if ((kind !== 'retry' && !NEEDS_CHANGE.has(kind)) || !(await atEarlyOwnStep(jobs, job))) {
     return false;
   }
@@ -95,4 +110,29 @@ export async function checkStepRequest(jobs: Pick<JobStore, 'dir'>, job: Job, { 
     throw new FactoryError('invalid_state', `Retry needs a workflow step that failed, or that the sign-in or the sandbox stopped; the job is ${job.state}${job.error !== undefined ? ` (${job.error.code})` : ''}.`);
   }
   return true;
+}
+
+type AnswerRequest = Extract<RunnerRequest, { kind: 'answer' }>;
+
+// An answer on its way to the step that waits for it. The step says when it is saved. One that never
+// got that far, because a read failed first or the runner is about to end, was not saved either.
+export interface StepAnswer extends OwnAnswer { stepId: string; saved: boolean }
+
+// Without the mark of a launch nothing says which run the answer is for, and the step would start its
+// command.
+export function stepAnswer({ answer, text }: AnswerRequest, checkpoint: WorkflowCheckpointV1 | undefined): StepAnswer {
+  const { stepId, attempt } = checkpoint?.position ?? {};
+  if (stepId === undefined || checkpoint?.attempts[attempt ?? '']?.own_launch === undefined) {
+    throw new FactoryError('invalid_state', 'The run that this answer is for is no longer saved. Retry the step, or abort the job.');
+  }
+  return { stepId, yes: answer === 'yes', text, saved: false };
+}
+
+export const ANSWER_UNSAVED = 'The last answer could not be saved.';
+export const answerUnsaved = (): FactoryError => new FactoryError('answer_unsaved', `${ANSWER_UNSAVED} Answer again.`);
+
+// Yes is a pass with the words as the summary, and No is a failure. The text is redacted.
+export function answerOutcome({ yes, text }: OwnAnswer, at: string): OwnStepOutcome {
+  const given = { answer: { yes, text }, model: null, startedAt: at, endedAt: at };
+  return yes ? { ok: true, output: { summary: text, comments: [] }, costUsd: null, ...given } : { ok: false, message: 'A person said that its command failed.', ...given };
 }

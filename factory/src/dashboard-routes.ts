@@ -98,6 +98,11 @@ export const POST_ROUTES = {
     shape: '{"confirm"?: string}', body: z.strictObject(CONFIRM), confirm: true, command: 'retry',
     call: (actions, _queue, [w, t]) => actions.retryMr(w, t),
   }),
+  // The time is the one of the stop that the page showed.
+  answer: job({
+    shape: '{"answer": "yes" | "no", "text"?: string, "at": string}', body: z.strictObject({ answer: z.enum(BATCH_ANSWERS), text: z.string().optional(), at: z.string() }), command: 'answer',
+    call: (actions, _queue, [w, t], body) => actions.answerStep(w, t, body.answer, body.text ?? '', body.at),
+  }),
   accept: job({ ...EMPTY, command: 'accept', call: (actions, _queue, [w, t]) => actions.acceptGate(w, t) }),
   // A batch must match the current stop offer. Fix can also reopen an accepted arbiter risk.
   settle: job({

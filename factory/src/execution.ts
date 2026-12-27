@@ -7,6 +7,7 @@ import type { StopBatch } from './stop-findings.js';
 import type { ForgeKind } from './forge.js';
 import { type OpenRequest, type ReviewThread, workspaceForge } from './forge-comments.js';
 import { type Job, type JobMr, type JobState, type JobStore, type PauseStep, TERMINAL_STATES } from './jobs.js';
+import { MAX_SUMMARY_CHARS } from './last-review.js';
 import type { Workspace } from './registry.js';
 import { lockPath, type RunnerRequest, type RunnerWork } from './runner.js';
 import { tryLock } from './pid-lock.js';
@@ -369,6 +370,21 @@ export class Execution implements RunnerWork {
 
   markClean(workspaceName: string, ticket: string, sensitive: string[] = []): Promise<{ state: JobState; iteration: number; branch: string }> {
     return this.#parts.mr.markClean(workspaceName, ticket, sensitive);
+  }
+
+  // The words are optional. Only the stop that the job had at that time takes the answer: the time that
+  // the page shows, or the present stop's for the CLI, so an answer that waits in line never meets a
+  // later stop.
+  async answerStep(workspaceName: string, ticket: string, answer: string, text: string, at?: string): Promise<unknown> {
+    if (answer !== 'yes' && answer !== 'no') {
+      throw new FactoryError('bad_request', 'Answer with yes or no.');
+    }
+    const words = text.trim();
+    if (words.length > MAX_SUMMARY_CHARS) {
+      throw new FactoryError('bad_request', `Write at most ${MAX_SUMMARY_CHARS} characters with the answer.`);
+    }
+    const stop = at ?? (await this.#core.job(workspaceName, ticket)).updated_at;
+    return this.#parts.control.request(workspaceName, ticket, { kind: 'answer', answer, text: words, at: stop });
   }
 
   // byFactory: the factory asks by itself, which runs no command of a workspace's own step again.

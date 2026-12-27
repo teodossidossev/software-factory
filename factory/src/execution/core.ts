@@ -8,7 +8,7 @@ import { type DecisionNote, DecisionRecorder } from '../decision-records.js';
 import { observeSettings } from '../decision-settings.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
-import { checkTransition, cutEvent, type Job, type JobAction, type JobState, JobStore, now, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
+import { checkTransition, cutEvent, type Job, type JobAction, type JobState, JobStore, laterThan, now, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
 import { releaseAllAgentScratch } from '../agent-scratch.js';
 import type { Workspace } from '../registry.js';
 import { REVIEWER } from '../review.js';
@@ -250,7 +250,7 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   }
 
   // Keep the hand-over record if recovery needs to repair an interrupted step.
-  #nextJob(job: Job, to: JobState, action: JobAction, error: { code: string; message: string } | undefined, at = now()): Job {
+  #nextJob(job: Job, to: JobState, action: JobAction, error: { code: string; message: string } | undefined, at = laterThan(job.updated_at, now())): Job {
     checkTransition(job.state, to, action);
     const { error: _previous, paused, limit, handoff_skipped: skipped, handover, continuation_write: _write, ...rest } = job;
     // Publish the gate's decision in the same write as the state it chose.

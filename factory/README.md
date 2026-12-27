@@ -1531,6 +1531,11 @@ one, and `job.json` the stops `own_command_failed` and `own_command_unknown`. An
 check refuses such a snapshot.
 Its migration from 35 changes nothing: a step without an exit code was a session.
 
+Version 37: a request in a job's `queue/` may be of the kind `answer`, a person's word on how the
+command of a workflow step without a result ended. An older runner does not know this kind. The
+migration from 36 changes nothing: a job that stands at `own_command_unknown` keeps its record, and
+that is all an answer needs.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix
@@ -3734,6 +3739,7 @@ any other is refused with `illegal_transition`.
 | `needs_human` | `working` | `fix` |
 | `needs_human` | `working` | `say` |
 | `needs_human` | `running_step` | `retry_step` |
+| `needs_human` | `running_step` | `answer_step` |
 | `needs_human` | `awaiting_review` | `review_retry` |
 | `needs_human` | `awaiting_review` | `go_on` |
 | `needs_human` | `needs_human` | `repair_handover` |

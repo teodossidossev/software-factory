@@ -496,8 +496,11 @@ the folder `$SF_OUT`, and a later one reads them in `$SF_FILES`, in a folder wit
 - **How many and how large.** Up to 20 files, each at most 10 MB, together at most 50 MB. A name may
   hold folders, as in `art/cover.png`; the factory makes them.
 - **Where they stay.** In the job's own folder, as long as the job stands on the board or in the
-  archive. The job's page names them. When somebody changes one there, the next command does not
-  start: the job waits for you, and Retry looks again.
+  archive. When somebody changes one there, the next command does not start: the job waits for you,
+  and Retry looks again.
+- **How you see them.** While the job stands on the board, its page shows a picture, a player for a
+  sound (WAV, MP3 or Ogg) and the beginning of a text, each under its step, and **Download** beside
+  every file. A click on the picture opens it in a new tab.
 
 For any workflow of your own:
 

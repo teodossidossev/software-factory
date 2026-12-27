@@ -1,12 +1,15 @@
 // Format job events for sf watch and the dashboard stream.
 // Read events.jsonl directly, so sf watch works without a server.
 import { open } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { FactoryError } from './errors.js';
 import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import { localTime } from './local-time.js';
 import { ownFilesLine, readOwnFileNames } from './own-files.js';
+import { judgementComments, judgementWords } from './own-step-result.js';
+import { isChangeCount } from './review-results.js';
 import { sandboxRestartLine } from './sandbox-restart.js';
 import { durationText, failureText } from './test-command.js';
 import { TEST_LANE_NAMES } from './test-lane.js';
@@ -44,14 +47,18 @@ export interface DescribedEvent {
 }
 
 // Return undefined for invalid JSON, null or a primitive.
-export function describeEvent(raw: string): DescribedEvent | undefined {
-  let record: Record<string, unknown>;
+export function parseEvent(raw: string): Record<string, unknown> | undefined {
   try {
-    record = JSON.parse(raw) as Record<string, unknown>;
+    const record = JSON.parse(raw) as Record<string, unknown> | null;
+    return typeof record === 'object' && record !== null ? record : undefined;
   } catch { // Invalid JSON yields no event.
     return undefined;
   }
-  if (typeof record !== 'object' || record === null) {
+}
+
+export function describeEvent(raw: string): DescribedEvent | undefined {
+  const record = parseEvent(raw);
+  if (record === undefined) {
     return undefined;
   }
   const message = record.message as { type?: unknown } | undefined;
@@ -317,7 +324,7 @@ function recordLines(record: Record<string, unknown>): string[] {
     const action = typeof record.action === 'string' && Object.hasOwn(AUTO_LAND_TITLES, record.action) ? AUTO_LAND_TITLES[record.action as AutoLandAction] : 'Automatic landing';
     return [`${prefix} ${action}${typeof record.detail === 'string' && record.detail !== '' ? `: ${oneLine(record.detail)}` : ''}`];
   }
-  // Match LAST_REVIEW_TIMEOUT_MS. Hardcode it to avoid loading the last-review module.
+  // Match LAST_REVIEW_TIMEOUT_MS.
   if (record.type === 'last_review') {
     const ignored = record.ignored === true ? ' (ignored: the job had moved on)' : '';
     if (record.timed_out === true) {
@@ -332,6 +339,9 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (record.type === 'own_step') {
     const ignored = record.ignored === true ? ' (ignored: the job had moved on)' : '';
     const step = `${prefix} own step ${oneLine(String(record.step))}`;
+    if (isChangeCount(record.changes_requested)) {
+      return [`${step} ${judgementWords(record.changes_requested)}${ignored}`];
+    }
     if (record.answer === 'yes' || record.answer === 'no') {
       const said = oneLine(String(record.summary ?? ''));
       return [`${step}: the answer is ${record.answer === 'yes' ? 'Yes' : 'No'}${said === '' ? '' : `: ${said}`}${ignored}`];
@@ -555,8 +565,29 @@ function reviewerLines(record: Record<string, unknown>): string[] {
   return lines.map((line) => `${codex ? 'codex' : 'review'} | ${line}`);
 }
 
+// The comments of a judgement come from its saved result, beside the events in the job's folder. Its
+// read takes a moment, so every event waits for the one before it. After an abort nothing more prints.
 export async function watchEvents(path: string, follow: boolean, print: (line: string) => void, signal?: AbortSignal): Promise<void> {
-  await followLines(path, follow, (raw) => formatEvent(raw).forEach(print), signal);
+  const show = (lines: readonly string[]): void => {
+    if (signal?.aborted !== true) {
+      lines.forEach((line) => print(line));
+    }
+  };
+  let shown = Promise.resolve();
+  await followLines(path, follow, (raw) => {
+    const record = parseEvent(raw);
+    if (record === undefined) {
+      return;
+    }
+    const lines = recordLines(record);
+    shown = shown.then(async () => {
+      show(lines);
+      if (record.type === 'own_step' && isChangeCount(record.changes_requested) && signal?.aborted !== true) {
+        show((await judgementComments(dirname(path), record)).map((comment) => `  ${comment}`));
+      }
+    });
+  }, signal);
+  await shown;
 }
 
 // Report only newline-terminated lines, numbered from zero.

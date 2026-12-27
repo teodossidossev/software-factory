@@ -13,11 +13,11 @@ import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { jobDetail } from '../src/dashboard-payloads.js';
+import { jobDetail, jobsPayload, NOW_TAIL_BYTES, ToolCallCounter } from '../src/dashboard-payloads.js';
 import { freezeApprovedAcceptance } from '../src/ready-to-test.js';
 import { taskSha256 } from '../src/task-file.js';
 import { fixtureReply } from '../src/dashboard-fixtures.js';
-import type { JobStore } from '../src/jobs.js';
+import type { EventRecord, Job, JobStore } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
 import { comparisonText, type E2eBaselineComparison } from '../src/e2e-baseline-report.js';
@@ -25,6 +25,9 @@ import { OutputTail, recordCommandResult, saveDashboardScreenshots } from '../sr
 import { commandClassic, recordCheckResult, writeResult, writeResultAt } from '../src/review-result-store.js';
 import { type CommandOutcome, commandResult, metricsOf, type ResultEvidence, type ReviewResult, verdictResult, visualResult } from '../src/review-results.js';
 import type { VisualCase } from '../src/visual-result.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { type WorkflowSnapshotV1, workflowSnapshotDigest, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { fakeActions, fakeSetup, fetchRaw, openStream, served, servedDetail } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { type FakeElement, loadPage, type Page } from './support/fake-dom.js';
@@ -383,6 +386,100 @@ test('the line of a command\'s files keeps every space of a name, in Review resu
     const line = page.$(id).querySelector('.expected')!;
     assert.deepEqual([line.textContent, line.style.getPropertyValue('white-space'), line.style.getPropertyValue('overflow-wrap')], ['Files: a b.txt (1 B), a  b.txt (2 B)', 'pre-wrap', 'anywhere'], id);
   }
+});
+
+test('a judgement asks for its changes in Review results and in the Stream, in place of a failure and its words, and keeps its comments, also without a summary', async () => {
+  const attempt = '20261211T101600000Z-00000021';
+  const findings = [finding('advice', 'README.md', 1, '[change] Name the audience.', 'check_tone'), finding('advice', null, null, '[change] Say it once.', 'check_tone')];
+  for (const [changes, words] of [[1, 'asks for 1 change'], [2, 'asks for 2 changes']] as const) {
+    const saved = { ...result('skill', attempt, 0, 'fail', findings, { role: 'advisory' }), step_id: 'check_tone', own: { changes_requested: changes, error: 'Revise the copy.' } };
+    const page = await openJob(detail([saved]));
+    page.streams.at(-1)!.emit('entries', { line: 1, entries: [
+      { k: '0', t: 'own_step', step: 'check_tone', it: 0, who: 'claude', ts: START, summary: '', comments: 2, to_fix: 0, changes_requested: changes, error: 'Revise the copy.', findings },
+    ] });
+    await page.flush();
+    const shown = page.$('review-results-body').querySelector('[data-attempt]')!;
+    const entry = page.document.querySelector('[data-own-step="check_tone"]')!;
+    assert.deepEqual([shown.querySelector('.verdict')!.textContent, entry.querySelector('.bh .muted')!.textContent], [words, words]);
+    for (const view of [shown, entry]) {
+      assert.match(view.textContent, /Name the audience\..*Say it once\./s, words);
+      assert.doesNotMatch(view.textContent, /Revise the copy|failed/, words);
+    }
+    // In a workflow without an Implementer the entry names no iteration, and the judgement stays.
+    const head = (): string => page.document.querySelector('[data-own-step="check_tone"] .bh')!.textContent;
+    assert.equal(head(), `Check tone · before the first change ${words}`);
+    const plain = detail([saved]);
+    page.streams.at(-1)!.emit('job', { ...plain, job: { ...plain.job, own_workflow: { result: null } } });
+    await page.flush();
+    assert.equal(head(), `Check tone ${words}`);
+  }
+});
+
+// A job at read_feedback, the first of two steps of its own workflow, after check_tone sent it back.
+async function steppingJob(name: string): Promise<{ jobs: JobStore; job: Job; checkpoint: string }> {
+  const { jobs, job } = await fixture(name);
+  const stepping: Job = { ...job, engine: 'workflow', state: 'running_step', iteration: 0, created_at: START };
+  await jobs.write(stepping);
+  const skill = (id: string) => ({ id, executor: 'claude', action: 'skill', skills: ['feedback'], findings: 'comments' });
+  const { workflow } = buildWorkflow('reading', JSON.stringify({
+    schema_version: 1, id: 'reading', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { skill: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children: [skill('read_feedback'), skill('check_tone')] },
+  }));
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const digest = workflowSnapshotDigest(payload);
+  const dir = jobs.dir(job.workspace, job.ticket);
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
+  const checkpoint = join(dir, CHECKPOINT_FILE);
+  await writeFile(checkpoint, JSON.stringify({
+    schema_version: 1, workspace: job.workspace, ticket: job.ticket, created_at: START, snapshot_digest: digest, position: { stepId: 'read_feedback', attempt: null }, attempts: {}, results: {},
+    counters: { iterations: 0, edgeUses: {} }, context: { facts: {}, edgeCapSettings: {} }, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } },
+    decisions: { pending: null, last: null, applied: [] }, effects: {}, sessions: {},
+  }));
+  return { jobs, job: stepping, checkpoint };
+}
+
+test('the Board payload names a judgement only while a step runs, and only the newest end of a step in this iteration that was not ignored', async () => {
+  const { jobs, job, checkpoint } = await steppingJob('dash-judgement');
+  const now = async () => {
+    const row = (await jobsPayload(jobs, fakeSetup(), fakeActions(), new ToolCallCounter())).jobs.find(({ ticket }) => ticket === job.ticket)!;
+    return row.now;
+  };
+  const ended = (extra: Record<string, unknown> = {}) => ({ type: 'own_step' as const, ts: END, iteration: 0, step: 'check_tone', attempt: '20261211T101600000Z-00000021', summary: '', comments: 1, to_fix: 0, ...extra });
+  const append = (extra?: Record<string, unknown>): Promise<void> => jobs.appendEvent(job.workspace, job.ticket, ended(extra));
+  const judgement = { who: 'check_tone', what: 'asks for 2 changes', ts: END };
+  assert.equal(await now(), null);
+  await append({ changes_requested: 2, error: 'It asks for 2 changes.' });
+  assert.deepEqual(await now(), judgement);
+  // An ignored end, and one of another iteration, take nothing away and add nothing.
+  await append({ changes_requested: 1, ignored: true });
+  await append({ ignored: true });
+  await append({ changes_requested: 3, iteration: 1 });
+  assert.deepEqual(await now(), judgement);
+  // The step that runs logs more than the part of the log that is read first.
+  await jobs.appendEvent(job.workspace, job.ticket, { ts: END, iteration: 0, type: 'review_message', message: { type: 'assistant', text: 'x'.repeat(NOW_TAIL_BYTES) } } as unknown as EventRecord);
+  assert.deepEqual(await now(), judgement);
+  // The job stands still or has ended.
+  for (const state of ['paused', 'waiting_limit', 'needs_human', 'aborted', 'completed'] as const) {
+    await jobs.write({ ...job, state });
+    assert.equal(await now(), null, state);
+  }
+  // The judgement is from an earlier iteration.
+  await jobs.write({ ...job, iteration: 2 });
+  assert.equal(await now(), null);
+  await jobs.write(job);
+  assert.deepEqual(await now(), judgement);
+  // A row whose step in place cannot be read names none.
+  const saved = await readFile(checkpoint, 'utf8');
+  await writeFile(checkpoint, '{');
+  assert.equal(await now(), null);
+  await writeFile(checkpoint, saved);
+  // A later step passed.
+  await append({ step: 'read_feedback' });
+  assert.equal(await now(), null);
+  // A count that is no positive whole number is no judgement.
+  await append({ changes_requested: 0 });
+  assert.equal(await now(), null);
 });
 
 test('a workflow step without a session says how its command ended, why it failed after exit code 0, or the answer, and names no model, no cost and no count of comments', async () => {

@@ -320,7 +320,8 @@ function ownFilesShown(files: ReadonlyArray<{ path: string; bytes: number }> | u
 function rrAttempt(result: ReviewResultRow): HTMLElement {
   const node = el('li', 'finding');
   node.dataset.attempt = result.attempt;
-  const [words, chip] = RR_STATUS[result.status] ?? [String(result.status), 'stop'];
+  const [status, chip] = RR_STATUS[result.status] ?? [String(result.status), 'stop'];
+  const words = ownJudgementWords(result.own?.changes_requested) ?? status;
   node.append(el('span', `verdict ${chip}`, words), el('span', 'fid', result.iteration === null ? 'ticket-level' : rrIteration(result.iteration)));
   if (RR_COMMAND_STEPS.has(result.step)) {
     rrCommandFacts(node, result);
@@ -380,21 +381,27 @@ function ownStepCounts(comments: number, toFix: number): string {
   return toFix === 0 ? lead : `${lead}, ${comments === 1 ? 'it goes' : toFix === 1 ? '1 goes' : `${toFix} go`} to a fix`;
 }
 
-// A workflow without an Implementer makes no change and no fix, so its entries name neither, and an
-// answer there is what the reader said.
+// Keep these words in sync with judgementWords in src/own-step-result.ts.
+const ownJudgementWords = (changes: number | undefined): string | undefined =>
+  (changes === undefined ? undefined : `asks for ${counted(changes, 'change')}`);
+
+// A judgement takes the place of the failure's words and always has its block, for the comments. A
+// workflow without an Implementer makes no change to the code and no fix, so its entries name no
+// iteration and no fix, and an answer there is what the reader said.
 function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElement {
   const name = wpHuman(entry.step);
   const alone = shownDetail()?.job.own_workflow !== undefined;
   const end = ownEnd(entry);
   const said = entry.answer === undefined ? undefined : alone ? `You said ${entry.answer === 'yes' ? 'Yes' : 'No'}` : end;
   const failed = typeof entry.error === 'string' ? `failed: ${firstLine(entry.error)}` : undefined;
-  if (entry.summary === '' && (said ?? failed) !== undefined) {
+  const judgement = ownJudgementWords(entry.changes_requested);
+  if (judgement === undefined && entry.summary === '' && (said ?? failed) !== undefined) {
     return el('div', 'line', said === undefined ? `${name} ${failed}` : `${name}: ${said}`);
   }
   const block = el('div', 'block');
   block.dataset.ownStep = entry.step;
   const head = el('div', 'bh', alone ? `${name} ` : `${name} · ${rrIteration(entry.it)} `);
-  head.append(el('span', 'muted light', said ?? failed ?? end ?? ownStepCounts(entry.comments, alone ? 0 : entry.to_fix)));
+  head.append(el('span', 'muted light', judgement ?? said ?? failed ?? end ?? ownStepCounts(entry.comments, alone ? 0 : entry.to_fix)));
   block.append(head);
   if (entry.exit_code !== undefined && entry.summary !== '') {
     block.append(el('pre', 'raw', entry.summary));

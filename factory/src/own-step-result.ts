@@ -3,8 +3,8 @@ import type { EventRecord } from './job-events.js';
 import { type LastReviewOutput, lastReviewComments } from './last-review.js';
 import { type OwnFileName, readOwnFileNames } from './own-files.js';
 import type { StructuredOutcome } from './review.js';
-import type { ResultAttemptRef } from './review-result-store.js';
-import { commentFindings, type ResultFinding, type ResultMetrics, type ReviewFailureReason, type ReviewResult, safeText, type Scrub, skillResult } from './review-results.js';
+import { readOwnStepResult, type ResultAttemptRef } from './review-result-store.js';
+import { commentFindings, isChangeCount, type ResultFinding, type ResultMetrics, type ReviewFailureReason, type ReviewResult, safeText, type Scrub, skillResult } from './review-results.js';
 
 // What the command of an own step left. A null exit code means it ended without one, so what it
 // did is not known. The lines are the redacted end of its output.
@@ -49,6 +49,8 @@ export interface OwnStepShown {
   summary: string;
   comments: number;
   to_fix: number;
+  // Only on a judgement. The pages show it in place of the error.
+  changes_requested?: number;
   // Only on a command. Null when it ended without an exit code.
   exit_code?: number | null;
   // Only on a command that left files, in the order in which its step names them.
@@ -62,16 +64,41 @@ export interface OwnStepShown {
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 const count = (value: unknown): number => (typeof value === 'number' ? value : 0);
 
+// The comments are those of the result that the event names, and only while both say the same about a
+// judgement: the same count, or none.
 export async function ownStepShown(record: Record<string, unknown>, iteration: number, results: () => Promise<readonly ReviewResult[]>): Promise<OwnStepShown> {
   const error = typeof record.error === 'string' ? record.error : null;
-  const named = typeof record.attempt === 'string' && error === null
-    ? (await results()).find((result) => result.step === 'skill' && result.step_id === record.step && result.iteration === iteration && result.attempt === record.attempt) : undefined;
+  const changes = isChangeCount(record.changes_requested) ? record.changes_requested : undefined;
+  const named = typeof record.attempt === 'string' && (error === null || changes !== undefined)
+    ? (await results()).find((result) => result.step === 'skill' && result.step_id === record.step && result.iteration === iteration
+      && result.attempt === record.attempt && result.own?.changes_requested === changes) : undefined;
   const files = typeof record.attempt === 'string' && error === null && record.exit_code === 0 ? readOwnFileNames(record.files) : [];
   return {
     step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files }),
+    ...(changes === undefined ? {} : { changes_requested: changes }),
     ...(record.exit_code === undefined ? {} : { exit_code: typeof record.exit_code === 'number' ? record.exit_code : null }),
     ...(record.answer === 'yes' || record.answer === 'no' ? { answer: record.answer } : {}), error, findings: named?.findings ?? [],
   };
+}
+
+// Keep these words in sync with ownJudgementWords in web/review-results.ts.
+export const judgementWords = (changes: number): string => `asks for ${changes} ${changes === 1 ? 'change' : 'changes'}`;
+
+// The kept comments of the judgement that an event names, one line each. There are none when its
+// saved result is gone or asks for another number of changes.
+export async function judgementComments(jobDir: string, record: Record<string, unknown>): Promise<string[]> {
+  const { step, iteration, attempt, changes_requested: changes } = record;
+  if (typeof step !== 'string' || typeof iteration !== 'number' || typeof attempt !== 'string' || !isChangeCount(changes)) {
+    return [];
+  }
+  const saved = await readOwnStepResult(jobDir, step, iteration, attempt);
+  if (saved?.result.own?.changes_requested !== changes) {
+    return [];
+  }
+  return saved.result.findings.map(({ path, line, text: said }) => {
+    const comment = said.replace(/\s+/gu, ' ').trim();
+    return path === null ? comment : `${path}${line === null ? '' : `:${line}`}: ${comment}`;
+  });
 }
 
 // Keep the prefix in sync with OWN_STEP_STOP in web/stop-words.ts.

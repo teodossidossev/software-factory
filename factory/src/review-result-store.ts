@@ -453,6 +453,23 @@ export async function readBoundResult(jobDir: string, ref: BoundRef, options?: {
   }
 }
 
+// The publication of one session of a workspace's own step, at its canonical path. The digest is of
+// the bytes parsed.
+// Never throws. A missing, unreadable or invalid publication returns undefined.
+export async function readOwnStepResult(jobDir: string, stepId: string, iteration: number, session: string): Promise<{ result: ReviewResult; sha256: string } | undefined> {
+  try {
+    const path = ATTEMPT_ID.test(session) && Number.isSafeInteger(iteration) && iteration >= 0 ? canonicalResultPath('skill', iteration, session) : undefined;
+    if (path === undefined || !(await throughOwnDirectories(jobDir, path))) {
+      return undefined;
+    }
+    const read = await readResultBytes(join(jobDir, path), false);
+    const result = read === undefined ? undefined : parseResult(JSON.parse(read.bytes.toString('utf8')));
+    return result?.step === 'skill' && result.step_id === stepId && result.iteration === iteration && result.attempt === session ? { result, sha256: read!.sha256 } : undefined;
+  } catch { // missing, unreadable, linked or malformed result, so the session left none to use
+    return undefined;
+  }
+}
+
 async function throughOwnDirectories(jobDir: string, path: string): Promise<boolean> {
   let dir = jobDir;
   for (const part of [undefined, ...path.split('/').slice(0, -1)]) {

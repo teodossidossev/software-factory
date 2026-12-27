@@ -11,20 +11,27 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } fro
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { earlierFileSources, MAX_STEP_RESULTS_BYTES, type StepLeft, stepResultsText } from '../src/execution/earlier-results.js';
+import { boundResult, earlierFileSources, MAX_STEP_RESULTS_BYTES, type StepLeft, stepResultsText } from '../src/execution/earlier-results.js';
 import { cutOff } from '../src/execution/own-command.js';
 import { type ClaudeSettings, type OwnStepLaunch, recordOwnStep } from '../src/execution/review-result-hooks.js';
-import { markedAnswer } from '../src/execution/workflow-gate-reads.js';
+import { failedAttempts } from '../src/execution/workflow-agent-session.js';
+import { bindStep, markedAnswer } from '../src/execution/workflow-gate-reads.js';
 import { attemptSessions, unsettled } from '../src/execution/workflow-sessions.js';
 import { jobCosts, keptJobCosts } from '../src/job-cost.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { type LastReviewOutput, lastReviewComments, MAX_COMMENT_CHARS, MAX_COMMENTS, MAX_SUMMARY_CHARS } from '../src/last-review.js';
 import { ownStepEvent, ownStepFailed, type OwnStepOutcome, ownStepResult } from '../src/own-step-result.js';
+import { tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
-import { canonicalResultPath, iterationResults, jobReviewResults, readBoundResult, resultGapLine } from '../src/review-result-store.js';
+import { canonicalResultPath, iterationResults, jobReviewResults, readBoundResult, recordLaunchedResult, resultGapLine } from '../src/review-result-store.js';
 import { lastReviewResult, metricsOf, parseResult, type ResultMetrics, type ReviewResult, verdictResult } from '../src/review-results.js';
+import { lockPath } from '../src/runner.js';
+import { watchEvents } from '../src/watch.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { type AttemptRecord, parseCheckpoint } from '../src/workflow-checkpoint-schema.js';
+import { type WorkflowSnapshotV1, workflowSnapshotDigest, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 
 const SECRET = 'fake-secret-value-0123456789';
 const scrub = new Redactor({ cwd: '/wt/T-1', env: { ANTHROPIC_FAKE_SECRET: SECRET }, home: '/home/someone' });
@@ -666,4 +673,147 @@ test('stepResultsText: the latest result of each step, oldest first, with its ex
   const marked = stepResultsText([left('route', 0, { left_out: 3 }, { summary: said, comments: [{ kind: 'question', path: 'a.ts', line: 1, text: 'Why?' }] })]);
   assert.ok(!marked.includes('<'), marked);
   assert.deepEqual((JSON.parse(marked) as Array<Record<string, unknown>>).map(({ summary, comments_left_out: out }) => [summary, out]), [[said, 3]]);
+});
+
+// What a judging session saves: a fail with its error, the comments it kept as advice and the count.
+const judgementOf = (visit: string, session: string, changes: number, output = THREE): ReviewResult => ({
+  ...ownStepResult(0, 'read', output, false, metrics, scrub, session), status: 'fail',
+  own: { workflow_attempt: visit, started_at: START, ended_at: END, summary: '', error: `It asks for ${changes} changes.`, left_out: 0, routable: true, changes_requested: changes },
+});
+const failureOf = (visit: string, session: string): ReviewResult => ({
+  ...ownStepResult(0, 'read', undefined, false, metrics, scrub, session),
+  own: { workflow_attempt: visit, started_at: START, ended_at: END, summary: '', error: 'It gave no answer.', left_out: 0, routable: true },
+});
+
+// Publishes what the marked visit of the step read left, binds it with bindStep and completes the
+// visit. The binding is then read back from the saved checkpoint.
+async function boundVisit(jobs: JobStore, job: Job, resultOf: (visit: string) => ReviewResult): Promise<{ dir: string; visit: string; bound: AttemptRecord; result: ReviewResult; path: string }> {
+  const dir = jobs.dir(job.workspace, job.ticket);
+  const { workflow } = buildWorkflow('reading', JSON.stringify({
+    schema_version: 1, id: 'reading', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { skill: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'read', executor: 'claude', action: 'skill', skills: ['feedback'], findings: 'comments' }] },
+  }));
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  const lock = await tryLock(lockPath(dir));
+  assert.ok('held' in lock);
+  try {
+    const store = new WorkflowCheckpointStore(dir, job, scrub);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const started = await store.initialize({ stepId: 'read', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const visit = (await store.beginAttempt(positionOf(started), START, ['claude'])).position.attempt!;
+    const checkpoint = await store.amend((next) => {
+      next.attempts[visit]!.own_launch = { session: ATTEMPT, iteration: 0 };
+      return true;
+    });
+    const result = resultOf(visit);
+    const ref = await recordLaunchedResult(jobs, job, 0, ATTEMPT, () => result);
+    assert.ok(ref);
+    assert.equal(await bindStep({ store: { jobs } }, job, store, checkpoint, visit, 'read', ref.id), true);
+    await store.completeAttempt({ stepId: 'read', attempt: visit, status: 'fail', findings: [] }, { claude: null });
+    const bound = (await store.load())!.attempts[visit]!;
+    assert.equal(bound.resultRef!.sha256, createHash('sha256').update(await readFile(join(dir, ref.path))).digest('hex'));
+    return { dir, visit, bound, result, path: join(dir, ref.path) };
+  } finally {
+    await lock.held.release();
+  }
+}
+
+test('a judgement is bound at its marked visit with the mark and an ordinary failure without it; read back, a binding whose mark and saved count disagree has no result', async () => {
+  for (const [resultOf, judged] of [[(visit: string) => judgementOf(visit, ATTEMPT, 2), true], [(visit: string) => failureOf(visit, ATTEMPT), undefined]] as const) {
+    await withJobs(async (jobs, saved) => {
+      const job = initial({ ...saved, created_at: START });
+      const { visit, bound, result } = await boundVisit(jobs, job, resultOf);
+      assert.equal(bound.judged, judged);
+      assert.deepEqual(await boundResult(jobs, job, visit, bound), result);
+      const { judged: _mark, ...unmarked } = bound;
+      assert.equal(await boundResult(jobs, job, visit, judged === true ? unmarked : { ...unmarked, judged: true }), undefined);
+    });
+  }
+});
+
+test('markedAnswer takes a judgement only at its own visit, when it can be followed, was not cut and kept nothing but advice', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const dir = jobs.dir(job.workspace, job.ticket);
+    const result = judgementOf(VISIT, ATTEMPT, 2);
+    const ref = await recordLaunchedResult(jobs, job, 0, ATTEMPT, () => result);
+    const path = join(dir, ref!.path);
+    assert.deepEqual((await markedAnswer(dir, marked(), VISIT))?.result, result);
+    assert.equal(await markedAnswer(dir, marked(), SECOND), undefined, 'another visit');
+    assert.equal(await markedAnswer(dir, marked(SECOND), VISIT), undefined, 'another session');
+    assert.equal(await markedAnswer(dir, { ...marked(), stepId: 'judge' }, VISIT), undefined, 'another step');
+    // The counted comments may all have been left out.
+    for (const [what, patch, taken] of [
+      ['no comments kept', { findings: [] }, true], ['not to be followed', { own: { ...result.own!, routable: false } }, false], ['cut', { reason: 'cancelled' }, false],
+      ['a finding for a Fix', { findings: [{ ...result.findings[0]!, severity: 'major' }] }, false], ['no error', { own: { ...result.own!, error: null } }, false],
+    ] as const) {
+      await writeFile(path, JSON.stringify({ ...result, ...patch }));
+      assert.equal((await markedAnswer(dir, marked(), VISIT)) !== undefined, taken, what);
+    }
+  });
+});
+
+test('parseResult: the count of a judgement is a positive whole number on a failed skill result with an error, without a command\'s end, a person\'s answer or files', () => {
+  const judged = judgementOf(VISIT, ATTEMPT, 1);
+  const parsed = (patch: Record<string, unknown>, own: Record<string, unknown> = {}): ReviewResult | undefined => parseResult(JSON.parse(JSON.stringify({ ...judged, ...patch, own: { ...judged.own, ...own } })));
+  assert.deepEqual(parsed({}), judged);
+  assert.equal(parsed({}, { changes_requested: Number.MAX_SAFE_INTEGER })?.own?.changes_requested, Number.MAX_SAFE_INTEGER);
+  for (const count of [0, -1, 1.5, '1', null, true, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(parsed({}, { changes_requested: count }), undefined, String(count));
+  }
+  for (const patch of [{ status: 'pass' }, { status: 'findings' }, { status: 'needs_human' }, { findings: [{ ...judged.findings[0], severity: 'major' }] }, { step: 'last_review' }]) {
+    assert.equal(parsed(patch), undefined, JSON.stringify(patch));
+  }
+  for (const own of [{ error: null }, { exit_code: 3 }, { exit_code: null, routable: false }, { answer: 'no' }, { files: [] }]) {
+    assert.equal(parsed({}, own), undefined, JSON.stringify(own));
+  }
+  // A result from before the count reads as it was saved.
+  const failure = failureOf(VISIT, ATTEMPT);
+  assert.deepEqual(parseResult(JSON.parse(JSON.stringify(failure))), failure);
+  assert.equal(Object.hasOwn(failure.own!, 'changes_requested'), false);
+});
+
+test('sf watch prints what a judgement asks for and then the comments of the result it names, before the next event; without that result, or with another count there, the count alone', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const [two, one] = [await recordLaunchedResult(jobs, job, 0, ATTEMPT, () => judgementOf(VISIT, ATTEMPT, 2)), await recordLaunchedResult(jobs, job, 0, SECOND, () => {
+      const single = judgementOf(VISIT, SECOND, 1);
+      return { ...single, findings: [{ ...single.findings[0]!, path: null, line: null, text: '[change] Say\nit once.' }] };
+    })];
+    const event = (attempt: string | null, changes: number, extra: Record<string, unknown> = {}) => ({ ts: END, iteration: 0, type: 'own_step', step: 'read', attempt, summary: '', comments: 3, to_fix: 0, changes_requested: changes, error: 'Revise the copy.', ...extra });
+    const events = jobs.eventsPath('app', 'T-1');
+    const watched = async (records: readonly unknown[], signal?: AbortSignal, onLine: (line: string) => void = () => undefined): Promise<string[]> => {
+      await writeFile(events, records.map((record) => `${JSON.stringify(record)}\n`).join(''));
+      const lines: string[] = [];
+      await watchEvents(events, false, (line) => {
+        lines.push(line.replace(/^.*own step /u, ''));
+        onLine(line);
+      }, signal);
+      return lines;
+    };
+    const comments = ['  src/a.ts:3: [change] Rename it.', '  README.md:1: [question] Why here?', '  src/b.ts:40: [follow_up] Later.'];
+    assert.deepEqual(await watched([event(two!.id, 2), event(one!.id, 1), { ...event(null, 1), changes_requested: undefined, error: undefined, comments: 0 }]), [
+      'read asks for 2 changes', ...comments, 'read asks for 1 change', '  [change] Say it once.', 'read: no comments',
+    ]);
+    // Another count, step or iteration than the result has, no result at all, and no count to speak of.
+    assert.deepEqual(await watched([event(two!.id, 1), event(two!.id, 2, { step: 'judge' }), event(two!.id, 2, { iteration: 1 }), event(null, 2), event(two!.id, 0)]), [
+      'read asks for 1 change', 'judge asks for 2 changes', 'read asks for 2 changes', 'read asks for 2 changes', 'read failed: Revise the copy.',
+    ]);
+    // Nothing prints after an abort.
+    const abort = new AbortController();
+    assert.deepEqual(await watched([event(two!.id, 2), event(one!.id, 1)], abort.signal, () => abort.abort()), ['read asks for 2 changes']);
+    await rm(join(jobs.dir('app', 'T-1'), two!.path));
+    assert.deepEqual(await watched([event(two!.id, 2), event(one!.id, 1)]), ['read asks for 2 changes', 'read asks for 1 change', '  [change] Say it once.']);
+  });
+});
+
+test('failedAttempts: none after a judgement, and no judged visit among those that count after a failed session', () => {
+  const visit = (judged?: true): AttemptRecord => ({ stepId: 'read', startedAt: START, usageKeys: [], artifacts: [], disposition: 'completed', ...(judged === undefined ? {} : { judged }) });
+  const count = (visits: ReadonlyArray<true | undefined>): number => {
+    const attempts = Object.fromEntries(visits.map((judged, index) => [`v${index}`, visit(judged)]));
+    return failedAttempts({ attempts, results: { read: { stepId: 'read', attempt: `v${visits.length - 1}`, status: 'fail', findings: [] } } }, 'read');
+  };
+  assert.deepEqual([count([undefined, undefined]), count([undefined, true]), count([true, undefined, true, undefined]), count([true])], [2, 0, 2, 0]);
 });

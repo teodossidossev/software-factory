@@ -121,7 +121,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // screen: the ready job's, the landing job's and the archived run's.
     // The composer's also those of a workflow without an Implementer, which has its actions there: the
     // running step's, the completed job's, a command's two stops and the question's.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, ...LANDING_MR]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, ...LANDING_MR]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
@@ -740,15 +740,15 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   assert.equal(holds(planned, [body]), false);
   assert.equal(holds(planned, [body, { ...small, text: '2 min' }]), false);
   assert.equal(holds(planned, [body, { ...small, drawn: false }]), false);
-  // A page of one check: the board, whose one selector asks for the card of the running workflow step,
-  // for the queued Task under Next with the chip of the completed workflow, and for the Cypress
+  // A page of one check: the board, whose one selector asks for the judgement on the card of the running
+  // workflow step, for the queued Task under Next with the chip of the completed workflow, and for the Cypress
   // progress. With any of them missing it matches nothing.
   const board = PAGES.get('#board')!;
   const progress = '.card[data-open="fixture/SF-6"] .meta.progress';
-  const [step17, queued24] = [':has(.card[data-open="fixture/SF-17"])', ':has(.grp-next .card[data-ticket="fixture/SF-24"] .dchip.dep-completed)'];
+  const [step17, queued24] = [':has(.card[data-open="fixture/SF-17"] .judgement)',':has(.grp-next .card[data-ticket="fixture/SF-24"] .dchip.dep-completed)'];
   const card: Modelled = { selectors: [`#cols${step17}${queued24} ${progress}`], text: 'Cypress: 34 of 81 specs, about 34 min left' };
   assert.equal(holds(board, [card]), true);
-  assert.equal(holds(board, [{ ...card, selectors: [`#cols${queued24} ${progress}`] }]), false, 'no card of the running step');
+  assert.equal(holds(board, [{ ...card, selectors: [`#cols${queued24} ${progress}`] }]), false, 'no judgement on the card of the running step');
   assert.equal(holds(board, [{ ...card, selectors: [`#cols${step17} ${progress}`] }]), false, 'no chip of the completed workflow');
   assert.equal(holds(board, [{ ...card, selectors: ['#cols .card[data-open="fixture/SF-17"]'] }]), false, 'no Cypress progress');
   assert.equal(holds(board, [{ ...card, drawn: false }]), false);
@@ -1157,8 +1157,10 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([Date.parse(own[1]!.updated_at) - Date.parse(own[1]!.created_at), PAGES.get(COMPLETED)], [2 * 3600_000, {
     selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed',
   }]);
-  assert.deepEqual(own.map((row) => row.own_step), [{ id: 'group_by_theme', kind: 'skill', state: 'running', visits: 1, number: 3, total: 20 }, undefined]);
-  for (const [row, steps] of [[own[0]!, ['read_feedback', 'check_tone', 'read_feedback', 'check_tone']],[own[1]!, ['read_greetings', 'count_letters', 'go_on', 'compare_greetings']]] as const) {
+  // The running one stands right after a judgement, which its card names. It has the cost of two sessions.
+  assert.deepEqual(own.map((row) => row.own_step), [{ id: 'read_feedback', kind: 'skill', state: 'running', visits: 2, number: 1, total: 20 }, undefined]);
+  assert.deepEqual([own[0]!.now, own[0]!.cost_usd], [{ who: 'check_tone', what: 'asks for 2 changes', ts: '2026-12-10T11:00:00.000Z' }, 0.8]);
+  for (const [row, steps] of [[own[0]!, ['read_feedback', 'check_tone']], [own[1]!, ['read_greetings', 'count_letters', 'go_on', 'compare_greetings']]] as const) {
     const key = `fixture/${row.ticket}`;
     assert.deepEqual(streamEvents(key).at(-1), { event: 'job', data: jsonOf(`/api/jobs/${key}`) });
     const { entries } = jsonOf(`/api/jobs/${key}/stream`, 'from=0') as StreamPage;
@@ -1174,20 +1176,24 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     ['SF-23', 'needs_human', true, 'workflow_question', 'workflow_question', ['answer-yes', 'answer-no', 'abort']],
   ]);
   // Each of their steps has its result beside the entry, which the parser of a saved result reads
-  // whole: its step, status, end and cost, the words of the entry, and the time it took.
+  // whole: its step, status, end and cost, the words, the count of changes and the comments of the entry,
+  // and the time it took.
   const ends = ['SF-17', 'SF-18', 'SF-19', 'SF-20'].map((ticket) => {
     const saved = (jsonOf(`/api/jobs/fixture/${ticket}`) as { review_results: unknown[] }).review_results;
     const results = saved.map((value) => parseResult(JSON.parse(JSON.stringify(value))) as ReviewResult);
     assert.deepEqual(results, saved, ticket);
     const { entries } = jsonOf(`/api/jobs/fixture/${ticket}/stream`, 'from=0') as StreamPage;
-    assert.deepEqual(results.map(({ step_id: id, own: end }) => [id, end!.summary, end!.error, end!.exit_code, end!.answer, end!.ended_at]), entries.flatMap((entry) => (entry.t === 'own_step' ? [[entry.step, entry.summary, entry.error, entry.exit_code, entry.answer, entry.ts]] : [])), ticket);
+    assert.deepEqual(
+      results.map(({ step_id: id, own: end, findings }) => [id, end!.summary, end!.error, end!.exit_code, end!.answer, end!.ended_at, end!.changes_requested, findings]),
+      entries.flatMap((entry) => (entry.t === 'own_step' ? [[entry.step, entry.summary, entry.error, entry.exit_code, entry.answer, entry.ts, entry.changes_requested, entry.findings]] : [])), ticket,
+    );
     assert.deepEqual(results.map(({ metrics }) => metrics.seconds), results.map(({ own: end }) => (Date.parse(end!.ended_at) - Date.parse(end!.started_at)) / 1000), ticket);
-    return results.map(({ step_id: id, status, own: end, metrics }) => [id, status, end!.exit_code, end!.answer, metrics.cost_usd, metrics.seconds]);
+    return results.map(({ step_id: id, status, own: end, metrics }) => [id, status, end!.exit_code, end!.answer, metrics.cost_usd, metrics.seconds, end!.changes_requested]);
   });
   assert.deepEqual(ends, [
-    [['read_feedback', 'pass', undefined, undefined, 0.4, 360], ['check_tone', 'fail', 1, undefined, 0, 120], ['read_feedback', 'pass', undefined, undefined, 0.4, 480], ['check_tone', 'pass', 0, undefined, 0, 60]],
-    [['read_greetings', 'pass', undefined, undefined, 0.4, 360], ['count_letters', 'pass', 0, undefined, 0, 60], ['go_on', 'pass', undefined, 'yes', 0, 180], ['compare_greetings', 'pass', undefined, undefined, 0.4, 420]],
-    [['count_letters', 'fail', 2, undefined, 0, 60]], [['publish_page', 'fail', null, undefined, 0, 600]],
+    [['read_feedback', 'pass', undefined, undefined, 0.4, 360, undefined], ['check_tone', 'fail', undefined, undefined, 0.4, 120, 2]],
+    [['read_greetings', 'pass', undefined, undefined, 0.4, 360, undefined], ['count_letters', 'pass', 0, undefined, 0, 60, undefined], ['go_on', 'pass', undefined, 'yes', 0, 180, undefined], ['compare_greetings', 'pass', undefined, undefined, 0.4, 420, undefined]],
+    [['count_letters', 'fail', 2, undefined, 0, 60, undefined]], [['publish_page', 'fail', null, undefined, 0, 600, undefined]],
   ]);
   assert.deepEqual(jsonOf('/api/jobs/fixture/SF-18/changes'), { base: { ref: 'main', commit: null }, iterations: [] });
   // The Digest's Today has the completed run, at the moment its Stream says it completed, and the digest was made after it.

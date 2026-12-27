@@ -513,21 +513,26 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  bindResult(attempt: string, binding: { adapterAttempt: string; resultRef?: BoundResultRef; sourceRef?: CommandSource }): Promise<WorkflowCheckpointV1> {
+  // The same binding again changes nothing, and any other is refused. Only the bound result of a
+  // marked launch can be a judgement.
+  bindResult(attempt: string, binding: { adapterAttempt: string; resultRef?: BoundResultRef; judged?: true; sourceRef?: CommandSource }): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
       const record = Object.hasOwn(next.attempts, attempt) ? next.attempts[attempt]! : undefined;
       if (record === undefined || record.disposition !== 'active' || !activeAttempts(next).has(attempt)) {
         throw conflict();
       }
-      const { adapterAttempt, resultRef, sourceRef } = binding;
+      const { adapterAttempt, resultRef, judged, sourceRef } = binding;
       if (resultRef !== undefined && resultRef.path !== canonicalResultPath(resultRef.step, resultRef.iteration, resultRef.attempt)) {
         throw malformed();
       }
-      const wanted = { adapterAttempt, ...(resultRef !== undefined ? { resultRef: { ...resultRef } } : {}), ...(sourceRef !== undefined ? { sourceRef: { ...sourceRef } } : {}) };
-      const had = { adapterAttempt: record.adapterAttempt, resultRef: record.resultRef, sourceRef: record.sourceRef };
+      if (judged === true && (resultRef === undefined || record.own_launch === undefined)) {
+        throw malformed();
+      }
+      const wanted = { adapterAttempt, ...(resultRef !== undefined ? { resultRef: { ...resultRef } } : {}), ...(judged === true ? { judged } : {}), ...(sourceRef !== undefined ? { sourceRef: { ...sourceRef } } : {}) };
+      const had = { adapterAttempt: record.adapterAttempt, resultRef: record.resultRef, judged: record.judged, sourceRef: record.sourceRef };
       if (record.adapterAttempt !== undefined) {
-        if (canonical(had) === canonical({ adapterAttempt, resultRef, sourceRef })) {
+        if (canonical(had) === canonical({ adapterAttempt, resultRef, judged, sourceRef })) {
           return undefined;
         }
         throw conflict();

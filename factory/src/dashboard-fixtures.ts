@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
+import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
 import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer } from './dashboard-fixture-stats.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
@@ -42,9 +42,9 @@ const ARCHIVED_PAGE = `#archive/${FACTORY_WORKSPACE}/SF-6/${encodeURIComponent('
 const BASE = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 // Capture uses this order, independent of the order of changed files.
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
-  // One selector asks for the running step's card and the queued Task's fulfilled chip too, because
-  // any one check of a list is enough.
-  ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"]):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
+  // One selector asks for the judgement on the running step's card and the queued Task's fulfilled chip
+  // too, because any one check of a list is enough.
+  ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"] .judgement):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once.
   ['#board?q=garden', { selector: '#cols:has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
   ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
@@ -78,7 +78,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
-  [RUNNING_STEP_PAGE, { selector: '#job:has(#stream [data-own-step="read_feedback"]) #job-own-steps [aria-current="step"]', text: 'Group by theme' }],
+  [RUNNING_STEP_PAGE, { selector: '#job:has(#stream [data-own-step="check_tone"] .findings > li:nth-child(2)) #job-own-steps [aria-current="step"]', text: 'Read feedback' }],
   [COMPLETED_PAGE, { selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed' }],
   [`${COMPLETED_PAGE}/changes`, { selector: '#scrChanges .dempty', text: 'There are no published changes. Workflow step results appear in the Stream.' }],
   [`${COMPLETED_PAGE}/mr`, { selector: '#scrMr .mr-none', text: 'This workflow ended without one. Its results are in the Stream.' }],
@@ -112,7 +112,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE],
-  'review-results.ts': [J, `${J}/mr`, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
+  'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
   'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
@@ -189,6 +189,7 @@ const HOOK_HOLD = jobRow('SF-16', 'Check the greeting', 'needs_human', {
 });
 const RUNNING_STEP = jobRow('SF-17', 'Collect what the readers said about the greeting', 'running_step', {
   iteration: 0, files: 0, review: null, cost_usd: 2 * SESSION_COST, early_step: true, ...ownStepOf('SF-17'), worktree: '/fixture/SF-17',
+  now: { who: 'check_tone', what: 'asks for 2 changes', ts: TONE_JUDGED_AT },
   actions: [{ action: 'pause', label: 'Pause', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
   availability: { pause: '', abort: '', say: 'the workflow step is running.', goon: 'the workflow step is running.' },
 });

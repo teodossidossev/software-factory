@@ -5,16 +5,15 @@ export const DAY = '2026-12-10';
 export const at = (time: string, day = DAY): string => `${day}T${time}:00.000Z`;
 export const GATE_ROUNDS_MESSAGE = "The gate's fix rounds without progress since its first fix reached 5, the limit of SF_GATE_MAX_ROUNDS (5); the fix was not applied. Open blocker or major findings: 2 (1 raised by the last review, 0 of them reopened; 1 carried from earlier rounds).";
 
-// Jobs of a workspace's own steps. The first went back once and is at its third step, the second has ended.
+// Jobs of a workspace's own steps. The first is back at its first step after a judgement, the second has ended.
+export const TONE_JUDGED_AT = at('11:00');
 export const RUNNING_STEP_STREAM: StreamEntry[] = [
-  { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
-  { k: '1', ts: at('10:48'), it: 0, who: 'claude', t: 'own_step', step: 'read_feedback', summary: 'The readers liked the short greeting.', comments: 0, to_fix: 0, error: null, findings: [] },
-  { k: '2', ts: at('10:50'), it: 0, who: 'factory', t: 'own_step', step: 'check_tone', summary: 'feedback.md: 3 wishes, summary: 0 wishes', comments: 0, to_fix: 0, exit_code: 1, error: 'It ended with exit code 1.', findings: [] },
-  { k: '3', ts: at('10:58'), it: 0, who: 'claude', t: 'own_step', step: 'read_feedback', summary: 'Most readers liked the short greeting. Three asked for their name in it.', comments: 1, to_fix: 0, error: null, findings: [
-    { severity: 'advice', path: 'docs/feedback.md', line: 12, text: '[question] Does this reader mean the start page?', source: 'read_feedback' },
+  { k: '0', ts: at('10:52'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  { k: '1', ts: at('10:58'), it: 0, who: 'claude', t: 'own_step', step: 'read_feedback', summary: 'The readers liked the short greeting.', comments: 0, to_fix: 0, error: null, findings: [] },
+  { k: '2', ts: TONE_JUDGED_AT, it: 0, who: 'claude', t: 'own_step', step: 'check_tone', summary: '', comments: 2, to_fix: 0, changes_requested: 2, error: 'It asks for 2 changes.', findings: [
+    { severity: 'advice', path: 'docs/feedback.md', line: 8, text: '[change] Three readers want their name in the greeting. Say so in the summary.', source: 'check_tone' },
+    { severity: 'advice', path: 'docs/feedback.md', line: 21, text: '[change] Say how many readers liked the short greeting.', source: 'check_tone' },
   ] },
-  { k: '4', ts: at('10:59'), it: 0, who: 'factory', t: 'own_step', step: 'check_tone', summary: 'feedback.md: 3 wishes, summary: 3 wishes', comments: 0, to_fix: 0, exit_code: 0, error: null, findings: [] },
-  { k: '5', ts: at('11:00'), it: 0, who: 'factory', t: 'note', text: 'Grouping the feedback by theme.' },
 ];
 export const COMPLETED_STREAM: StreamEntry[] = [
   { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
@@ -45,10 +44,10 @@ export const commandStream = ({ code, ended, message, step, exit_code, error, li
 const ownStep = (id: string, kind: OwnStepView['kind'], state: OwnStepView['state'] = 'waiting', extra: Partial<OwnStepView> = {}): OwnStepView =>
   ({ id, kind, state, visits: state === 'waiting' || state === 'left_out' ? 0 : 1, edges: [], ...extra });
 export const OWN_STEPS: Readonly<Record<string, OwnStepsView>> = {
-  'SF-17': { current: 2, steps: [
-    ownStep('read_feedback', 'skill', 'passed', { visits: 2 }),
-    ownStep('check_tone', 'command', 'passed', { visits: 2, exit_code: 0, edges: [{ to: 'read_feedback', back: true, status: 'fail', cap: 3 }] }),
-    ownStep('group_by_theme', 'skill', 'running'), ownStep('read_summary', 'skill'), ownStep('check_size', 'command'),
+  'SF-17': { current: 0, steps: [
+    ownStep('read_feedback', 'skill', 'running', { visits: 2 }),
+    ownStep('check_tone', 'skill', 'failed', { changes: true, edges: [{ to: 'read_feedback', back: true, status: 'fail', cap: 3 }] }),
+    ownStep('group_by_theme', 'skill'), ownStep('read_summary', 'skill'), ownStep('check_size', 'command'),
     ownStep('shorten', 'skill', 'waiting', { condition: { id: 'check_size', status: 'fail' } }),
     ...['draft_greeting', 'read_aloud', 'check_length', 'check_punctuation', 'check_names', 'check_spelling', 'check_translation', 'write_formal',
       'write_casual', 'write_personal', 'compare_again', 'pick_greeting', 'read_notes', 'finish'].map((id) => ownStep(id, 'skill')),
@@ -85,6 +84,7 @@ export function ownResults(stream: readonly StreamEntry[]): NonNullable<JobDetai
       own: {
         workflow_attempt: id('1'), started_at: started, ended_at: ended, summary: entry.summary, error: entry.error, left_out: 0, routable: entry.exit_code !== null,
         ...(entry.exit_code === undefined ? {} : { exit_code: entry.exit_code }), ...(entry.answer === undefined ? {} : { answer: entry.answer }),
+        ...(entry.changes_requested === undefined ? {} : { changes_requested: entry.changes_requested }),
         ...(entry.files === undefined ? {} : { files: entry.files.map((file) => ({ ...file, sha256: 'a'.repeat(64) })) }),
       },
       metrics: {

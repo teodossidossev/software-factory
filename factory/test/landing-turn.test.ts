@@ -459,8 +459,8 @@ test('an ignored file stands under the name that Git gives a file in conflict, w
   assert.deepEqual([(await events(w, 'tests')).length, (await w.jobs.readTests('app', 'T-1', 1))?.merged_into, await readFile(taken, 'utf8')], [1, undefined, 'unseen\n']);
 });
 
-test('two jobs at the same time: the second command starts only after the first job\'s pass is on record and its landing is over, on a main with its change; each run says one wait at most', { skip: LANE_SKIP }, async () => {
-  const w = await world('two');
+test('two jobs at the same time: the second command starts only after the first job\'s pass is on record and its landing is over, on a main with its change; each run says one wait at most, also in a workspace with an e2e command', { skip: LANE_SKIP }, async () => {
+  const w = await world('two', { e2eCommand: 'npm run e2e' });
   const log = join(temp, 'two.log');
   const command = `echo "run $(ls *.txt | tr '\\n' ' ')" >> '${log}'; sleep 1`;
   const landings: Array<Promise<string>> = [];
@@ -823,13 +823,12 @@ test('an origin that cannot be reached is logged, and the run ends on the target
   await assertOn(w, target);
 });
 
-test('a run outside the rule neither waits nor reads the target again: without auto_land, test_merged or the lane, with an e2e command, on another ticket\'s change, a recovered landing, without a commit_tree, held on the worktree', { skip: LANE_SKIP }, async () => {
+test('a run outside the rule neither waits nor reads the target again: without auto_land, test_merged or the lane, on another ticket\'s change, a recovered landing, without a commit_tree, held on the worktree', { skip: LANE_SKIP }, async () => {
   const commit = 'a'.repeat(40);
   const recovery: Job['landing_recovery'] = { landing_id: 'b'.repeat(64), pushed_sha: commit, base_sha: commit, fix_parent_sha: null, mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1' } };
   const cases: Array<[string, { registry?: Partial<Workspace>; job?: Partial<Job>; tree?: false; lane?: false; context?: Partial<TestsContext> }]> = [
     ['no-auto-land', { registry: { autoLand: undefined } }],
     ['not-merged', { registry: { testMerged: undefined } }],
-    ['e2e', { registry: { e2eCommand: 'npm run e2e' } }],
     ['no-lane', { lane: false }],
     ['builds-on', { job: { builds_on: 'T-9' } }],
     ['recovery', { job: { landing_recovery: recovery } }],

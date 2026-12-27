@@ -21,6 +21,8 @@
   --ws-blue: #3451b2; --ws-teal: #0f766e; --ws-green: #2f855a; --ws-olive: #6b7a12; --ws-orange: #c05621; --ws-red: #c53030; --ws-purple: #6f42c1; --ws-grey: #5f6b7a;
   /* The Goals page's groups: the factory's own Tasks and the product workspaces'. */
   --g-factory: #2b6cb0; --g-product: #d6611a;
+  /* The top bar's height, as web/header.ts measures it: one row or two. */
+  --topbar-h: 49px;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
   --bg: #141619; --panel: #1d2024; --panel-2: #23272c; --fg: #e6e8eb; --muted: #9aa3ad; --border: #343a41; --border-strong: #454c55;
@@ -39,8 +41,10 @@
   --ws-blue: #8da2fb; --ws-teal: #2cc5b4; --ws-green: #56d364; --ws-olive: #b8c74a; --ws-orange: #f0883e; --ws-red: #f47067; --ws-purple: #b392f0; --ws-grey: #a3acb7;
   --g-factory: #6fa8ff; --g-product: #f0883e; }
 * { box-sizing: border-box; }
-html, body { height: 100%; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 var(--sans); }
+/* What the window scrolls to, the page of an address or a focused card, stops under the top bar. */
+html { height: 100%; scroll-padding-top: var(--topbar-h); }
+/* As high as what stands in it, so the top bar sticks over the whole scroll of Home and the Board. */
+body { min-height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 var(--sans); }
 body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--panel); }
 button { font: inherit; color: inherit; }
 a { color: var(--accent); }
@@ -60,10 +64,20 @@ code, pre, .mono { font-family: var(--mono); }
 .tag { font: 11px var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; white-space: nowrap; }
 .muted { color: var(--muted); }
 
+/* The top bar, above every page and in a layer over it, so its menus lie over the page; what covers
+   the whole window (the drawer, a question) lies over the bar. Home and the Board scroll under it,
+   every other page is fixed to the window from its lower edge down. */
+.topbar { position: sticky; top: 0; z-index: 30; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: calc(48px + env(safe-area-inset-top, 0px)); background: var(--panel); border-bottom: 1px solid var(--border);
+  padding-block: calc(8px + env(safe-area-inset-top, 0px)) 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+/* While a question stands the bar is inert, and a click on it would reach the card that scrolled
+   under it: this layer takes that click. */
+body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 auto; height: var(--topbar-h); z-index: 29; }
+/* The first tab stop of every page, in sight while it has the focus. */
+.skip { position: fixed; left: 8px; top: -60px; z-index: 35; padding: 8px 12px; background: var(--panel); color: var(--accent); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); font-size: 13px; }
+.skip:focus { top: calc(8px + env(safe-area-inset-top, 0px)); }
+
 /* Board */
 #board { padding-block: 0 72px; }
-.topbar { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 48px; background: var(--panel); border-bottom: 1px solid var(--border);
-  padding-block: 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 /* The board's four columns side by side; an empty one shrinks to its name and 0. */
 .cols { display: flex; gap: 12px; padding-block: 12px 16px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); align-items: flex-start; }
 .col { min-width: 0; flex: 1 1 0; display: grid; gap: 8px; }
@@ -126,8 +140,8 @@ code, pre, .mono { font-family: var(--mono); }
 .todo .m { width: 12px; flex: none; font: 11px var(--mono); }
 
 /* Job view: a full page */
-#job { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6;
-  padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#job { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6;
+  padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
 .jhead { background: var(--panel); border-bottom: 1px solid var(--border); padding-block: 10px 0; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
   display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; align-items: center; }
 .jhead .crumbs { grid-column: 1 / -1; display: flex; gap: 6px; align-items: baseline; font-size: 12px; color: var(--muted); }
@@ -483,7 +497,7 @@ ul.attention .proof.accepted { color: var(--fg); }
 .rdetail { font-size: 12px; color: var(--muted); }
 .rconflicts { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .handover .ho-next { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-#archived-mr { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#archived-mr { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
 #archived-mr .arc-head { max-width: 1280px; margin: 0 auto 12px; display: grid; gap: 4px; }
 #archived-mr .arc-head h2 { margin: 0; font-size: 18px; }
 #archived-mr .lede { margin: 0; color: var(--muted); font-size: 13px; }
@@ -504,7 +518,7 @@ ul.attention .proof.accepted { color: var(--fg); }
 .hist .t { color: var(--muted); font-variant-numeric: tabular-nums; }
 .dep { display: flex; gap: 8px; align-items: baseline; font-size: 13px; }
 .dep .ok { color: var(--add); } .dep .wait { color: var(--warn); }
-#ticket { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#ticket { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
 
 /* Board: queue, concurrency */
 .stepper { display: inline-flex; align-items: center; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden; }
@@ -566,7 +580,7 @@ ul.attention .proof.accepted { color: var(--fg); }
 .composer .acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .confirm { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--del); }
 
-#toast { position: fixed; z-index: 40; top: calc(12px + env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); background: var(--bar); color: var(--bar-fg); padding: 6px 14px; border-radius: 999px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.25); max-width: calc(100vw - 32px); }
+#toast { position: fixed; z-index: 40; top: calc(var(--topbar-h) + 12px); left: 50%; transform: translateX(-50%); background: var(--bar); color: var(--bar-fg); padding: 6px 14px; border-radius: 999px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.25); max-width: calc(100vw - 32px); }
 
 /* From the prototype's inline styles (CSP): the page's style-src 'self' blocks style="…", so each
    inline style of the prototype's markup is a rule on its element's class. New class names, for
@@ -695,7 +709,7 @@ button.tag:hover { border-color: var(--accent); }
   #home { max-width: 1280px; grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); }
   #home .hm-head { grid-column: 1 / -1; }
   #home .hm-groups { grid-column: 1; }
-  #home .hm-today { grid-column: 2; grid-row: 2; position: sticky; top: 64px; }
+  #home .hm-today { grid-column: 2; grid-row: 2; position: sticky; top: calc(var(--topbar-h) + 16px); }
 }
 
 /* Workspaces and dependencies on the board, and the cards that fit their column (the
@@ -894,8 +908,8 @@ pre.raw.doc .heading { font-weight: 700; }
 /* The morning digest: a full page like the planned ticket's, the Repositories and My daily
    tabs, the cards of the followed workspaces and the dailies; the workspace card's app, description
    and digest line, and its Edit form in the drawer. */
-#digest { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
-#digest .jhead .t1 .title { font-size: 16px; font-weight: 600; }
+#digest { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#digest .jhead .t1 .title { font-size: 16px; font-weight: 600; margin: 0; }
 .dg-pick { font: 13px var(--sans); height: 30px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--panel); color: var(--fg); padding: 0 6px; max-width: 220px; }
 .dg-body { max-width: 1100px; margin: 0 auto; display: grid; gap: 14px; min-width: 0; }
 .dg-tabs { margin-bottom: 2px; }
@@ -931,12 +945,16 @@ pre.raw.doc .heading { font-weight: 700; }
    1000 px, Merged by colleagues, the footer; the English text in a muted line below in Both. */
 #digest .dg-body { max-width: 1232px; }
 #digest .jhead .tools.dg-tools { flex-wrap: wrap; }
-/* A page head whose back button is its direct child (Digest, Worklog, Workflow): the button at its
-   own width with the title beside it. From 768 px up the title's line is under the title and the
-   tools are on the right; below that the tools have the next line and the title's line the one
-   after them, both over the whole width. The job view's and the ticket's heads keep their button in
-   .crumbs and are not matched. */
+/* A page head whose back button is its direct child (Workflow): the button at its own width with the
+   title beside it. From 768 px up the title's line is under the title and the tools are on the
+   right; below that the tools have the next line and the title's line the one after them, both over
+   the whole width. The head of Digest and of Worklog has no button and else the same lines. The job
+   view's and the ticket's heads keep their button in .crumbs and are not matched. */
+:is(#digest, #worklog) .jhead { padding-bottom: 8px; }
+:is(#digest, #worklog) .jhead > .t1 { grid-column: 1; grid-row: 1; min-height: var(--control); align-items: center; }
 @media (max-width: 767px) {
+  :is(#digest, #worklog) .jhead > .tools { grid-column: 1 / -1; grid-row: 2; }
+  :is(#digest, #worklog) .jhead > .t2 { grid-column: 1 / -1; grid-row: 3; }
   .jhead:has(> .back) { grid-template-columns: auto minmax(0, 1fr); padding-bottom: 8px; }
   .jhead:has(> .back) > .back { grid-column: 1; grid-row: 1; }
   .jhead:has(> .back) > .t1 { grid-column: 2; grid-row: 1; }
@@ -945,13 +963,13 @@ pre.raw.doc .heading { font-weight: 700; }
 }
 @media (min-width: 768px) {
   #digest .jhead .tools.dg-tools { justify-content: flex-end; }
+  :is(#digest, #worklog) .jhead > .tools { grid-column: 2; grid-row: 1 / span 2; }
+  :is(#digest, #worklog) .jhead > .t2 { grid-column: 1; grid-row: 2; }
   .jhead:has(> .back) { grid-template-columns: auto minmax(0, 1fr) auto; }
   .jhead:has(> .back) > .back { grid-column: 1; grid-row: 1; }
   .jhead:has(> .back) > .t1 { grid-column: 2; grid-row: 1; }
   .jhead:has(> .back) > .tools { grid-column: 3; grid-row: 1 / span 2; }
   .jhead:has(> .back) > .t2 { grid-column: 2; grid-row: 2; padding-bottom: 8px; }
-  /* A head with no line under the title (Worklog) keeps the same room under its button. */
-  .jhead:has(> .back):not(:has(> .t2)) { padding-bottom: 8px; }
 }
 .dg-waits .dg-waits-title, .dg-card .dg-card-head h3, .dg-colleagues h3 { text-transform: none; letter-spacing: 0; color: var(--fg); }
 :is(.dg-lang, .sk-used).seg2 button { line-height: 28px; padding: 0 10px; font-size: 13px; color: var(--muted); }
@@ -1017,7 +1035,7 @@ pre.raw.doc .heading { font-weight: 700; }
 /* Stats, Goals, Workflow and Settings: full pages like the digest's; tiles in a grid, the charts two
    per row from 900 px and one below, tables that scroll in their own box. The charts are inline SVG
    whose colours are classes over the theme tokens (no style attribute: the CSP has no unsafe-inline). */
-#stats, #goals, #workflow, #settings { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#stats, #goals, #workflow, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
 #goals .jhead .t1 .title, #workflow .jhead .t1 .title { font-size: 16px; font-weight: 600; }
 #goals .jhead .tools, #workflow .jhead .tools { flex-wrap: wrap; }
 /* Goals: the title and controls, four tiles, the 2×2 charts (Factory beneath Product, the user's
@@ -1072,7 +1090,7 @@ pre.raw.doc .heading { font-weight: 700; }
 .gl-tables > summary { cursor: pointer; color: var(--accent); font-size: 14px; }
 .gl-tables-body { display: grid; gap: 18px; margin-top: 12px; min-width: 0; }
 .gl-tasks { display: flex; gap: 8px; align-items: center; }
-.gl-panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 7; width: min(440px, 100vw); display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow); padding-top: env(safe-area-inset-top, 0px); }
+.gl-panel { position: fixed; top: var(--topbar-h); right: 0; bottom: 0; z-index: 7; width: min(440px, 100vw); display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow); }
 .gl-panel-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 .gl-panel-head h3 { margin: 0; font-size: 15px; }
 .gl-panel-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px 16px 24px; display: grid; gap: 16px; align-content: start; }
@@ -1394,7 +1412,7 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
   .st-card { padding: 12px 14px; }
 }
 
-/* Settings (settings.js): the top bar, then one scrolling box: the title and lede, a sticky index on
+/* Settings (settings.js): one scrolling box: the title and lede, a sticky index on
    the left (a row of links above the sections below 760 px) and the sections as cards. The
    workspaces and What it follows are grids of rows, each row's cells stacked below 760 px; the
    skills' table scrolls sideways in its own box. Nothing in the page scrolls sideways. #settings
@@ -1512,7 +1530,7 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 .sk-desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sk-meta { font-size: 12px; }
 .sk-missing { list-style: none; margin: 0; padding: 6px 10px; display: grid; gap: 4px; font-size: 13px; background: var(--warn-bg); border-left: 3px solid var(--warn); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
-.sk-panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(720px, 100vw); box-sizing: border-box; z-index: 7; display: flex; flex-direction: column; gap: 10px; padding: calc(12px + env(safe-area-inset-top, 0px)) 16px 16px; background: var(--bg); border-left: 1px solid var(--border); box-shadow: -4px 0 24px rgba(16, 24, 40, 0.15); }
+.sk-panel { position: fixed; top: var(--topbar-h); right: 0; bottom: 0; width: min(720px, 100vw); box-sizing: border-box; z-index: 7; display: flex; flex-direction: column; gap: 10px; padding: 12px 16px 16px; background: var(--bg); border-left: 1px solid var(--border); box-shadow: -4px 0 24px rgba(16, 24, 40, 0.15); }
 .sk-panel-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 .sk-panel-head .title { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
 .sk-panel p { margin: 0; }
@@ -1520,8 +1538,8 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 
 /* The Worklog page (worklog.js, worklog-day.js): a full page like #stats, the open days and History
    in a left column, the selected day beside it; the board's tokens, chips, cards and notices. */
-#worklog { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
-#worklog .jhead .t1 .title { font-size: 16px; font-weight: 600; }
+#worklog { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#worklog .jhead .t1 .title { font-size: 16px; font-weight: 600; margin: 0; }
 .wl-body { max-width: 1280px; margin: 0 auto; display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
 .wl-body > .wl-wide { grid-column: 1 / -1; margin: 0; }
 .wl-side { display: grid; gap: 6px; min-width: 0; }
@@ -1588,9 +1606,11 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 @media (max-width: 767px) {
   #job, #ticket, #digest, #workflow, #settings, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
   .kbd { display: none; }
-  .cols { flex-direction: column; align-items: stretch; }
+  /* One list that does not wrap: each column is as high as what stands in it. */
+  .cols { flex-flow: column nowrap; align-items: stretch; }
   .col, .col.empty { flex: 0 0 auto; }
-  .topbar { position: static; }
+  /* Relative, not static: the bar's layer over the page holds here too. */
+  .topbar { position: relative; }
   .seg2 { flex-wrap: wrap; max-width: 100%; }
   .jhead .t1 { flex-wrap: wrap; }
   .jhead .t1 .title { white-space: normal; overflow-wrap: anywhere; flex-basis: 100%; }
@@ -1626,17 +1646,20 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .wy-fold > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
 }
 
-/* The board's top bar (web/header.ts): the name, Home with its count, Board, Settings, More and its
-   menu, the health dot, the workspace select and New ticket in one 48 px row; below 1100 px the
-   tabs go and a second row holds the page select and the workspace select, half the width each;
-   below 420 px the name keeps its icon only. Nothing in it scrolls sideways. */
+/* What stands in the top bar (web/header.ts): the name, the pages as links, Settings and its menu,
+   the health dot, the workspace select and New ticket in one 48 px row; below 1100 px the links go
+   and a second row holds the page select and the workspace select, half the width each, or the page
+   select alone where the workspace is no choice; below 420 px the name keeps its icon only. Nothing
+   in it scrolls sideways. */
+/* New ticket while its page is open: marked like a chosen entry, with the line of the other entries. */
+.topbar .btn.primary[aria-current="page"] { background: var(--selected); color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
 .topbar .brand { margin: 0; display: inline-flex; gap: 8px; align-items: center; font-size: 15px; font-weight: 700; white-space: nowrap; }
 .topbar .brand img { width: 20px; height: 20px; flex: none; }
 .navwrap { position: relative; display: inline-flex; align-items: stretch; }
-.navmenu { position: absolute; top: 100%; left: 0; z-index: 20; width: 300px; display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
-.navmenu [role="menuitem"] { all: unset; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
-.navmenu [role="menuitem"][hidden] { display: none; }
+.navmenu { position: absolute; top: 100%; left: 0; z-index: 20; width: 260px; display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
+.navmenu [role="menuitem"] { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
 .navmenu [role="menuitem"] span { color: var(--muted); font-size: 12px; }
+.navmenu [role="menuitem"][aria-current] { background: var(--panel-2); box-shadow: inset 2px 0 0 var(--accent); }
 .navmenu [role="menuitem"]:hover, .navmenu [role="menuitem"]:focus-visible { background: var(--selected); outline: none; }
 .tab .count.you { color: var(--accent-fg); background: var(--a-you); border-radius: 999px; padding: 0 6px; font-weight: 700; }
 .topbar .tabs { display: flex; align-items: stretch; gap: 2px; align-self: stretch; margin-block: -8px; }
@@ -1645,6 +1668,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 .tab[aria-current="page"] { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
 .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .tab .count { font: 11px var(--mono); color: var(--muted); }
+.tab .caret { font-size: 11px; color: var(--muted); }
 .hgap { flex: 1 1 auto; }
 .hbreak, #page-select { display: none; }
 .hselect { height: 30px; min-width: 0; max-width: 300px; padding: 0 8px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--panel); color: var(--fg); font: 13px var(--sans); text-overflow: ellipsis; }
@@ -1654,7 +1678,8 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   #page-select { display: block; }
   .hselect { order: 2; flex: 1 1 0; max-width: none; }
 }
-/* From 1100 px one row whatever the names: the workspace select shrinks. */
+/* From 1100 px one row whatever the names: the workspace select and the words about the factory's
+   health shrink. */
 @media (min-width: 1100px) {
   .topbar { flex-wrap: nowrap; }
   .topbar > :not(.hselect, .hwrap, .hgap) { flex: none; }
@@ -1697,13 +1722,13 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 .rules { border: 0; margin: 0; padding: 0; display: grid; gap: 6px; min-width: 0; }
 .rules legend { margin-bottom: 6px; }
 .rules label { display: flex; gap: 8px; align-items: baseline; cursor: pointer; }
-@media (max-width: 560px) { .hpanel { position: fixed; top: 56px; left: 16px; right: 16px; width: auto; max-height: calc(100vh - 72px); } }
+@media (max-width: 560px) { .hpanel { position: fixed; top: calc(var(--topbar-h) + 6px); left: 16px; right: 16px; width: auto; max-height: calc(100vh - var(--topbar-h) - 22px); } }
 
 /* New ticket (planning-source.js): a full page under the top bar, up to 1072 px wide; the form in
    a panel on the left, What happens next beside it (under it below 900 px), Cancel at the top
    right. Who plans it is two cards, the chosen one outlined; the rail numbers each step in its
    actor's colour (.wp-a-* tokens), the user's own steps ringed. */
-#new-ticket { position: fixed; inset: 0; overflow-y: auto; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#new-ticket { position: fixed; inset: var(--topbar-h) 0 0; overflow-y: auto; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
 #new-ticket[hidden] { display: none; }
 .nt-wrap { max-width: 1072px; margin: 0 auto; padding: 20px 16px 32px; display: grid; gap: 16px; min-width: 0; }
 .nt-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
@@ -1771,7 +1796,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 .tk-details .deps { display: grid; gap: 2px; }
 .thumb-open { all: unset; cursor: zoom-in; display: block; line-height: 0; }
 .thumb-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.tk-viewer { position: fixed; inset: 5vh 5vw; z-index: 20; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; padding: 12px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+.tk-viewer { position: fixed; inset: calc(var(--topbar-h) + 8px) 5vw 5vh; z-index: 20; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; padding: 12px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.25); }
 .tk-viewer img { max-width: 100%; max-height: 100%; object-fit: contain; justify-self: center; min-height: 0; }
 .tk-viewer .row { display: flex; gap: 8px; align-items: center; }
 @media (max-width: 700px) { .strip.tk-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

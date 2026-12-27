@@ -25,8 +25,13 @@ function openGoals(): void {
   page.hidden = false;
   renderGoals();
   setHash();
-  page.querySelector<HTMLElement>('[data-back]')?.focus();
+  focusHeading('goals');
   void loadGoals();
+}
+
+// The open week ends with the page, so the page opens again with its heading in sight.
+function leaveGoals(): void {
+  gl.panel = null;
 }
 
 // Only the latest request can update the visible page.
@@ -629,11 +634,10 @@ function glSelect(label: string, key: string, options: ReadonlyArray<[string, st
 
 function glHead(data: GoalsPayload | null): HTMLElement {
   const head = el('div', 'gl-head');
-  const backButton = button('btn back', '← Board ', { back: '', gl: 'back' });
-  backButton.append(el('span', 'kbd', 'Esc'));
-  backButton.setAttribute('title', 'Back to the board (Esc)');
   const words = el('div', 'gl-words');
   const title = el('h2', 'gl-title', 'How the factory is doing');
+  title.setAttribute('tabindex', '-1');
+  title.dataset.gl = 'title';
   const workspace = data?.workspace ?? gl.workspace;
   words.append(title, el('p', 'muted gl-lede', `Tasks landed in the last ${gl.weeks === 6 ? 'six' : 'twelve'} weeks, ${workspace === null ? 'in every workspace' : `in ${workspace}`}. A week starts on Monday; the current one runs up to today.`));
   const names = [...new Set([...(data?.workspaces ?? []), ...(gl.workspace === null ? [] : [gl.workspace])])];
@@ -655,7 +659,7 @@ function glHead(data: GoalsPayload | null): HTMLElement {
   refresh.addEventListener('click', () => void loadGoals());
   const tools = el('div', 'gl-tools');
   tools.append(pick, period, refresh);
-  head.append(backButton, words, tools);
+  head.append(words, tools);
   return head;
 }
 
@@ -739,7 +743,8 @@ function renderGoals(): void {
   wrap.append(body);
   page.replaceChildren(...(panel === null ? [wrap] : [wrap, panel]));
   wrap.scrollTop = scroll;
+  // The heading can be scrolled away: with preventScroll the page stays where it is.
   if (focused !== undefined) {
-    [...page.querySelectorAll<HTMLElement>('[data-gl]')].find((node) => node.dataset.gl === focused)?.focus();
+    [...page.querySelectorAll<HTMLElement>('[data-gl]')].find((node) => node.dataset.gl === focused)?.focus({ preventScroll: true });
   }
 }

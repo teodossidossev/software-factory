@@ -18,7 +18,6 @@ const FIRST_VIEW: MainView = 'home';
 // pending lets the jobs and tickets events retry an unresolved route.
 interface UiState {
   screen: string;
-  main: MainView;
   job: string | null;
   ticket: string | null;
   opener: string | null;
@@ -42,7 +41,7 @@ interface UiState {
   };
 }
 const ui: UiState = {
-  screen: FIRST_VIEW, main: FIRST_VIEW, job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
+  screen: FIRST_VIEW, job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
   cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', flat: false, collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, line: null },
 };
 
@@ -50,13 +49,10 @@ function leavePages(): void {
   byId('digest').hidden = true;
   leaveDigest();
   byId('stats').hidden = true;
-  // Restore the shared top bar and cancel queued Stats refreshes when leaving a page.
-  const bar = byId('topbar');
-  if (bar.parentElement !== byId('board')) {
-    byId('board-hint').before(bar);
-  }
+  // Cancel queued Stats refreshes when leaving the page.
   stLand.queued.clear();
   byId('goals').hidden = true;
+  leaveGoals();
   byId('workflow').hidden = true;
   leaveWorkflow();
   leaveSettings();
@@ -80,6 +76,7 @@ function boardQuery(): string {
 // Replacing a hash keeps its history mark for the New ticket discard guard.
 // Record the displayed hash even when Home leaves the URL empty.
 // Leaving an archived merge request also stops its poll.
+// Every page that opens comes through here, so the bar and the browser's tab follow it.
 function setHash(replace = false): void {
   syncArchivedPage();
   let h: string;
@@ -102,6 +99,8 @@ function setHash(replace = false): void {
       history.pushState(navMark(), '', `#${h}`);
     }
   }
+  renderPlace();
+  renderTitle();
 }
 
 function readBoardQuery(query: string): void {
@@ -212,6 +211,7 @@ function applyWantedFocus(): void {
 function route(): void {
   let raw = location.hash.slice(1);
   if (ntRoute(raw)) return;
+  tabFromTop();
   // Send saved #merge-requests links to the Board in the same history entry.
   if (raw === 'merge-requests') {
     history.replaceState(history.state, '', '#board');
@@ -317,13 +317,13 @@ function renderJobs(): void {
 function onClick(event: MouseEvent): void {
   const clicked = targetOf(event.target);
   const target = clicked !== null
-    ? clicked.closest<HTMLElement>('[data-group],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-archive],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-wc],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
+    ? clicked.closest<HTMLElement>('[data-group],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-archive],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-wc],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket')
     : null;
   if (clicked !== null && clicked.closest('#health-wrap') === null) {
     closeHealth(false);
   }
-  if (clicked !== null && clicked.closest('#more-wrap') === null) {
-    closeMoreNav(false);
+  if (clicked !== null && clicked.closest('#settings-wrap') === null) {
+    closeSettingsMenu(false);
   }
   if (state.moreMenu && clicked !== null && clicked.closest('[data-homenu]') === null
     && (clicked.closest('.ho-menu') === null || clicked.closest('[role="menuitem"]') !== null)) {
@@ -382,8 +382,6 @@ function onClick(event: MouseEvent): void {
     toast(null);
   } else if (target.id === 'open-new-ticket') {
     openNewTicket();
-  } else if (target.id === 'open-digest' || target.id === 'open-stats' || target.id === 'open-goals') {
-    ntGuard(target.id === 'open-digest' ? () => openDigest(null) : target.id === 'open-stats' ? openStats : openGoals);
   } else if (target.dataset.qact !== undefined) {
     queueAction(target.dataset.qact, target.dataset.key ?? '');
   } else if (target.dataset.qtoggle !== undefined) {
@@ -523,11 +521,16 @@ function onKey(event: KeyboardEvent): void {
     return;
   }
   const target = targetOf(event.target);
-  if (event.key === 'Escape' && (closeHealth(true) || closeMoreNav(true))) {
+  if (event.key === 'Escape' && (closeHealth(true) || closeSettingsMenu(true))) {
     event.preventDefault();
     return;
   }
-  if (moreNavKey(event)) {
+  if (settingsMenuKey(event)) {
+    return;
+  }
+  // On the bar and the skip link every key is the browser's, a page's Ctrl+S and New ticket's
+  // Ctrl+Enter too. Only Escape does there what it does on the page.
+  if (event.key !== 'Escape' && onBar(target)) {
     return;
   }
   if (state.moreMenu && event.key === 'Escape') {

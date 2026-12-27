@@ -1,6 +1,6 @@
 // The Stats page in a real browser (SF-117, rebuilt by SF-430), every api/stats read answered with
 // a populated payload (long titles and warning texts, every state chip, archived runs, more than 25
-// jobs): the header's More menu opens it (the page select below 1100 px) with the top bar on top;
+// jobs): its entry in the top bar opens it (the page select below 1100 px), the bar on top;
 // at 1280 px the four tiles share one row and at 390 x 844 they stack, and at both the page has no
 // horizontal overflow (only the jobs table scrolls sideways, inside its box); the table sorts from
 // the keyboard with the focus kept on the header button; its text has a contrast of at least 4.5:1
@@ -43,20 +43,19 @@ const PAYLOAD = {
   notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
 };
 
-// Every read of the Stats answers PAYLOAD; from 1100 px the top bar's More menu opens the page,
+// Every read of the Stats answers PAYLOAD; from 1100 px the top bar's Stats opens the page,
 // below it the page select.
 async function openStats(fx: Fixture): Promise<void> {
   await fx.page.route(/\/api\/stats\?/, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(PAYLOAD) }));
   await fx.open();
   if ((fx.page.viewportSize()?.width ?? 0) >= 1100) {
-    await fx.page.locator('#open-more').click();
-    await fx.page.getByRole('menuitem', { name: /^Stats/ }).click();
+    await fx.page.getByRole('link', { name: 'Stats', exact: true }).click();
   } else {
     await fx.page.locator('#page-select').selectOption('stats');
   }
   await fx.page.locator('#stats .st-tiles .st-tile-value').first().waitFor();
   assert.equal(new URL(fx.page.url()).hash, '#stats');
-  assert.equal(await fx.page.locator('#stats > #topbar').isVisible(), true);
+  assert.equal(await fx.page.locator('#topbar').isVisible(), true);
 }
 
 // The page's sideways overflow: the document's and the scrolling content's.
@@ -69,11 +68,11 @@ async function overflow(page: Page): Promise<{ page: number; content: number }> 
 
 const tileTops = (fx: Fixture): Promise<number[]> => fx.page.locator('#stats .st-tile').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)));
 
-browserTest('stats page: More, Stats opens it under the top bar; at 1280 px the four tiles share a row and nothing overflows sideways', async (fx) => {
+browserTest('stats page: the top bar\'s Stats opens it under the bar; at 1280 px the four tiles share a row and nothing overflows sideways', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await openStats(fx);
   assert.equal(await fx.page.locator('#stats .st-title').innerText(), 'Stats');
-  assert.equal(await fx.page.locator('#open-more').getAttribute('aria-current'), 'page');
+  assert.equal(await fx.page.locator('#open-stats').getAttribute('aria-current'), 'page');
   assert.equal(new Set(await tileTops(fx)).size, 1);
   assert.equal(await fx.page.locator('#stats .st-card tbody tr').count(), 25);
   assert.deepEqual(await overflow(fx.page), { page: 0, content: 0 });

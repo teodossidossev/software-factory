@@ -1,7 +1,7 @@
 // The Home in a real browser (SF-423): the empty hash opens it under the top bar, its groups (Decide
 // with the stops, Review with the branch ready for review) each with one button to where the next
-// step is; Back and Escape from a job return to the Home with the focus on the card that opened it,
-// or on the Home's heading when the job has no card there; Open the Board keeps the workspace filter,
+// step is; the crumb and Escape of a job lead to the Board with the focus on the job's card, or on
+// the Board's heading when it shows none; Open the Board keeps the workspace filter,
 // and the browser's Back and Forward move between the Home and the filtered Board. With Point gone
 // (SF-431), Shift+P does nothing and no page asks for its window, scripts or pins.
 import assert from 'node:assert/strict';
@@ -25,7 +25,7 @@ browserTest('home: the empty hash opens the Home under the top bar: the headline
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('home: Review opens the Merge request screen and Home returns with the focus on the card; a stop\'s button opens its job and Escape returns; a job without a Home card returns the focus to the heading', async (fx) => {
+browserTest('home: Review opens the Merge request screen and its crumb leads to the Board with the focus on the card; a stop\'s button opens its job and Escape leads there too, the browser\'s Back to the Home; a job without a card on the Board puts the focus on the heading', async (fx) => {
   await fx.open('');
   const ready = homeCard(fx, JOBS.ready);
   await ready.waitFor();
@@ -33,27 +33,35 @@ browserTest('home: Review opens the Merge request screen and Home returns with t
   await fx.page.locator('#scrMr').waitFor();
   assert.equal(hash(fx), `#${WS}/${JOBS.ready}/mr`);
   const backButton = fx.page.locator('#jhead [data-back]');
-  assert.equal(await backButton.innerText(), 'Home');
+  assert.equal(await backButton.innerText(), 'Board');
   await backButton.click();
-  await fx.page.locator('#home').waitFor();
-  assert.deepEqual([hash(fx), await focused(fx)], ['#home', `${WS}/${JOBS.ready}`]);
+  await fx.page.locator('#cols').waitFor();
+  assert.deepEqual([hash(fx), await focused(fx)], ['#board', `${WS}/${JOBS.ready}`]);
 
+  await fx.page.locator('#open-home').click();
   const gate = homeCard(fx, JOBS.gate);
   await gate.getByRole('button', { name: 'Open the decision' }).click();
   await fx.page.locator('#job').waitFor();
   assert.equal(hash(fx), `#${WS}/${JOBS.gate}`);
   await fx.page.locator('#streamwrap').focus();
   await fx.page.keyboard.press('Escape');
+  await fx.page.locator('#cols').waitFor();
+  assert.deepEqual([hash(fx), await focused(fx)], ['#board', `${WS}/${JOBS.gate}`]);
+
+  // The browser's Back over them leads to the Home again, on the card that opened the job.
+  await fx.page.goBack();
+  await fx.page.locator('#job').waitFor();
+  await fx.page.goBack();
   await fx.page.locator('#home').waitFor();
   assert.deepEqual([hash(fx), await focused(fx)], ['#home', `${WS}/${JOBS.gate}`]);
 
-  // A direct link to a working job: no card on the Home, so Escape focuses the Home's heading.
-  await fx.open(`${WS}/${JOBS.working}`);
+  // A direct link to a pushed job, whose card stands folded: Escape focuses the Board's heading.
+  await fx.open(`${WS}/${JOBS.pushed}`);
   await fx.page.locator('#job').waitFor();
   await fx.page.locator('#streamwrap').focus();
   await fx.page.keyboard.press('Escape');
-  await fx.page.locator('#home').waitFor();
-  assert.deepEqual([hash(fx), await focused(fx)], ['#home', 'home-title']);
+  await fx.page.locator('#cols').waitFor();
+  assert.deepEqual([hash(fx), await focused(fx)], ['#board', 'board-title']);
   // A job page follows its own stream: the stream it leaves is aborted.
   assert.deepEqual(fx.problems, []);
 });
@@ -73,7 +81,7 @@ browserTest('home: In your checkout\'s View merge request opens the Merge reques
   await homeCard(fx, 'SF-H1').getByRole('button', { name: 'View merge request' }).click();
   await fx.page.locator('#scrMr').waitFor();
   assert.equal(hash(fx), `#${WS}/SF-H1/mr`);
-  await fx.page.locator('#jhead [data-back]').click();
+  await fx.page.locator('#open-home').click();
   await fx.page.locator('#home').waitFor();
   await homeCard(fx, 'SF-A1').getByRole('button', { name: 'Restart or archive' }).click();
   await fx.page.locator('#composer').waitFor();
@@ -139,8 +147,7 @@ browserTest('Home and Board navigation after Point removal', async (fx) => {
   await fx.page.locator('#cols').waitFor();
   assert.equal(await fx.page.locator('#home').isHidden(), true);
 
-  // Goals through More.
-  await fx.page.locator('#open-more').click();
+  // Goals from the top bar.
   await fx.page.locator('#open-goals').click();
   await fx.page.locator('#goals').waitFor();
   assert.equal(await fx.page.locator('#goals').isVisible(), true);

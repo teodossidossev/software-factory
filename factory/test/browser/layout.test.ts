@@ -104,15 +104,18 @@ browserTest('narrow width: at 390 x 844 the job page has no horizontal scroll an
   assert.ok(scrollWidth <= innerWidth, `scrollWidth ${scrollWidth} > innerWidth ${innerWidth}`);
 });
 
-// The heads whose back button is their direct child (Digest, Worklog, Workflow) at 320, 375, 767,
-// 1440 and 2000 px: the button as wide as its label (under 200 px, the label inside it), the title
-// at most 40 px after it, the tools inside the window and the head not scrolling sideways. On the
-// three narrow ones the tools stand on a line of their own, below the button.
+// The head whose back button is its direct child (Workflow) at 320, 375, 767, 1440 and 2000 px: the
+// button as wide as its label (under 200 px, the label inside it), the title at most 40 px after it,
+// the tools inside the window and the head not scrolling sideways. On the three narrow ones the tools
+// stand on a line of their own, below the button.
+// The page, and what its head shows once it is drawn.
 const BACK_HEADS = [
-  // The page, and what its head shows once it is drawn.
+  ['workflow', '#workflow .jhead [data-wf="yaml"]'],
+] as const;
+// The heads of a title and tools alone: both stay inside the window.
+const PLAIN_HEADS = [
   ['digest', '#digest .jhead .dg-lang'],
   ['worklog', '#worklog .jhead .title'],
-  ['workflow', '#workflow .jhead [data-wf="yaml"]'],
 ] as const;
 // A digest in two languages: its head has the widest tools, the language switch, the earlier
 // digests and Generate now.
@@ -128,10 +131,23 @@ const DIGEST: DigestRecord = {
   cost_usd: 0.31, error: null, notes: [], counts: { landed: 0, live_branches: 0, impact: 0 }, in_progress: [],
 };
 
-browserTest('page heads: on Digest, Worklog and Workflow at 320, 375, 767, 1440 and 2000 px the back button keeps its width, the title follows it and the tools stay in the window', async (fx) => {
+browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the tools of Digest and Worklog stay in the window; on Workflow the back button keeps its width, the title follows it and the tools stay in the window', async (fx) => {
   fx.digests.records.push(DIGEST);
   for (const width of [320, 375, 767, 1440, 2000] as const) {
     await fx.page.setViewportSize({ width, height: 900 });
+    for (const [name, drawn] of PLAIN_HEADS) {
+      await fx.open(name);
+      await fx.page.locator(drawn).waitFor();
+      const head = await fx.page.evaluate((id) => {
+        const node = document.querySelector<HTMLElement>(`#${id} .jhead`)!;
+        const parts = ['h2.title', '.tools'].map((selector) => {
+          const { left, right } = node.querySelector(selector)!.getBoundingClientRect();
+          return { selector, left, right };
+        });
+        return { parts, buttons: node.querySelectorAll('.back').length, over: node.scrollWidth - node.clientWidth };
+      }, name);
+      assert.deepEqual([head.buttons, head.over, head.parts.filter(({ left, right }) => left < 0 || right > width)], [0, 0, []], `#${name} at ${width} px: ${JSON.stringify(head.parts)}`);
+    }
     for (const [name, drawn] of BACK_HEADS) {
       await fx.open(name);
       await fx.page.locator(drawn).waitFor();

@@ -166,51 +166,48 @@ async function started(page: Page, step: () => void): Promise<Page['timers']> {
 // A jobs event with these landings, and the 60-second timers it started.
 const emitJobs = (page: Page, landings: unknown[]): Promise<Page['timers']> => started(page, () => page.streams.at(-1)!.emit('jobs', { jobs: LIVE, landings }));
 
-test('stats client: More and the page select open #stats; the top bar moves into the page, marked Stats, and back to the board on Escape', async () => {
+const heading = (page: Page): FakeElement => root(page).querySelector('h2.st-title')!;
+
+test('stats client: the top bar\'s Stats and the page select open #stats under the bar, marked Stats, with its workspace choice; Escape goes to the board', async () => {
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
-  board.$('open-more').click();
+  const bar = board.$('topbar');
+  const place = bar.parentElement;
+  const current = (): Array<string | null> => ['open-home', 'open-board', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current'));
   board.$('open-stats').click();
   await board.flush();
   assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash, readPaths(board)], [false, true, '#stats', ['api/stats?days=30']]);
-  const bar = board.$('topbar');
-  assert.equal(bar.parentElement, root(board));
-  assert.deepEqual(root(board).children.map((child) => (child as FakeElement).id), ['topbar', 'stats-view']);
-  assert.deepEqual(['open-home', 'open-board', 'open-more', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current')), [null, null, 'page', 'page']);
-  assert.equal(board.$('page-select').value, 'stats');
-  // The period chosen has the focus; Escape goes back to the board with its bar.
-  assert.equal(board.document.activeElement, periodButton(board, 30));
+  assert.deepEqual(root(board).children.map((child) => (child as FakeElement).id), ['stats-view']);
+  assert.deepEqual([current(), board.$('page-select').value, board.$('workspace-filter').hidden], [[null, null, 'page'], 'stats', false]);
+  assert.equal(board.document.activeElement, heading(board));
   board.key('Escape');
   await board.flush();
   assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash], [true, false, '#board']);
-  assert.equal(bar.parentElement, board.$('board'));
-  assert.equal(board.$('board').children.indexOf(bar) + 1, board.$('board').children.indexOf(board.$('board-hint')));
-  assert.deepEqual(['open-board', 'open-more', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current')), ['page', null, null]);
-  assert.equal(board.$('page-select').value, 'board');
+  assert.deepEqual([current(), board.$('page-select').value], [[null, 'page', null], 'board']);
 
   const select = board.$('page-select');
   select.value = 'stats';
   select.dispatch('change');
   await board.flush();
-  assert.deepEqual([root(board).hidden, board.location.hash, select.value, bar.parentElement === root(board)], [false, '#stats', 'stats', true]);
-  // Another page takes the bar back too.
+  assert.deepEqual([root(board).hidden, board.location.hash, select.value, board.document.activeElement], [false, '#stats', 'stats', select]);
+  // Goals has its own workspace choice; the bar has none there.
   board.location.hash = '#goals';
   board.window.dispatch('hashchange');
   await board.flush();
-  assert.equal(bar.parentElement, board.$('board'));
+  assert.deepEqual([bar.parentElement === place, board.$('workspace-filter').hidden], [true, true]);
 });
 
-test('stats client: #stats opens directly with 30 days focused; the period and the bar\'s workspace read at once; an older answer is ignored', async () => {
+test('stats client: #stats opens directly with 30 days chosen and the focus on its heading, also after the data arrive; the period and the bar\'s workspace read at once; an older answer is ignored', async () => {
   const page = await openPage('#stats');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('topbar').parentElement === root(page)], [false, true, true]);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden], [false, true]);
   assert.deepEqual(readPaths(page), ['api/stats?days=30']);
-  assert.equal(page.document.activeElement, periodButton(page, 30));
+  assert.equal(page.document.activeElement, heading(page));
   assert.match(body(page).textContent, /Loading the stats…/);
   assert.deepEqual([7, 30, 90].map((days) => [periodButton(page, days).textContent, periodButton(page, days).getAttribute('aria-pressed')]),
     [['7 days', 'false'], ['30 days', 'true'], ['90 days', 'false']]);
   statsReads(page)[0]!.respond(200, payload());
   await page.flush();
-  assert.equal(view(page).querySelector('.st-title')!.textContent, 'Stats');
+  assert.deepEqual([heading(page).textContent, page.document.activeElement, heading(page).getAttribute('tabindex')], ['Stats', heading(page), '-1']);
   assert.equal(view(page).querySelector('.st-asof')!.textContent, '2026-10-09 to 2026-11-07 · as of 14:05');
 
   periodButton(page, 7).click();
@@ -262,7 +259,7 @@ test('stats client: loading, a failed read with Retry, "No jobs yet"; Escape goe
     page.location.hash = hash;
     page.window.dispatch('hashchange');
     await page.flush();
-    assert.deepEqual([root(page).hidden, page.$(shown).hidden, page.$('topbar').parentElement === page.$('board')], [true, false, true], hash);
+    assert.deepEqual([root(page).hidden, page.$(shown).hidden], [true, false], hash);
   }
 });
 
@@ -664,7 +661,7 @@ test('stats client: the notes of a truncated or partial read stay under the jobs
   ]);
 });
 
-test('stats client: opening #stats from a job page leaves the job (its stream closes); from Settings it hides Settings and keeps the top bar', async () => {
+test('stats client: opening #stats from a job page leaves the job (its stream closes); from Settings it hides Settings', async () => {
   const page = await openPage('#app/T-1');
   assert.equal(page.$('job').hidden, false);
   const jobStream = page.streams.at(-1)!;
@@ -676,10 +673,11 @@ test('stats client: opening #stats from a job page leaves the job (its stream cl
   assert.equal(page.streams.at(-1)!.url, 'api/stream?');
   assert.deepEqual([page.$('job').hidden, root(page).hidden], [true, false]);
   page.$('open-settings').click();
+  page.$('menu-workspaces').closest('a')!.click();
   await page.flush();
-  assert.deepEqual([page.$('settings').hidden, root(page).hidden, page.$('topbar').parentElement?.id], [false, true, 'settings']);
+  assert.deepEqual([page.$('settings').hidden, root(page).hidden, page.$('open-settings').getAttribute('aria-current')], [false, true, 'page']);
   page.location.hash = '#stats';
   page.window.dispatch('hashchange');
   await page.flush();
-  assert.deepEqual([page.$('settings').hidden, root(page).hidden, page.$('topbar').parentElement?.id], [true, false, 'stats']);
+  assert.deepEqual([page.$('settings').hidden, root(page).hidden, page.$('open-settings').getAttribute('aria-current')], [true, false, null]);
 });

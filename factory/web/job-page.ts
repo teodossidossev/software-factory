@@ -45,8 +45,8 @@ function renderHead(): void {
   byId('job').className = `st-${job.state}`;
   const crumbs = el('nav', 'crumbs');
   crumbs.setAttribute('aria-label', 'Breadcrumb');
-  const backButton = button('linkish back', ui.main === 'home' ? 'Home' : 'Board', { back: '' });
-  backButton.setAttribute('title', `Back to the ${ui.main === 'home' ? 'Home' : 'board'} (Esc)`);
+  const backButton = button('linkish back', 'Board', { back: '' });
+  backButton.setAttribute('title', 'Back to the board (Esc)');
   crumbs.append(backButton, el('span', 'muted', '›'), el('span', '', job.ticket));
   const t1 = el('div', 't1');
   const title = el('span', 'title', titleOf(job));

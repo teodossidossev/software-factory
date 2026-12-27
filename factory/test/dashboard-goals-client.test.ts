@@ -1,5 +1,5 @@
 // The Goals page in goals.js, run under node:vm against the fake page of test/support/fake-dom.ts:
-// #goals, the More menu's Goals (SF-421) and the page select below 1100 px open it and read api/goals; the workspace
+// #goals, the top bar's Goals and the page select below 1100 px open it and read api/goals; the workspace
 // filter reads again and an older answer after a newer request is ignored; the period (6 or 12
 // weeks) changes locally without a read; the headline tiles of this week beside last week (the
 // factory's left out for a product-only selection), the four charts oldest first, the measured
@@ -176,36 +176,36 @@ async function openTables(page: Page): Promise<void> {
   await page.flush();
 }
 
-test('goals client: #goals, the More menu\'s Goals and the page select open the page and read api/goals; a workspace reads again; an older answer after a newer request is ignored; Refresh reads again', async () => {
+test('goals client: #goals, the top bar\'s Goals and the page select open the page and read api/goals; the heading has the focus, also after the data arrive; a workspace reads again; an older answer after a newer request is ignored; Refresh reads again', async () => {
   const page = await openPage('#goals');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('stats').hidden], [false, true, true]);
   assert.deepEqual(goalsReads(page).map((request) => request.path), ['api/goals']);
   assert.match(body(page).textContent, /Loading the goals…/);
 
-  // SF-421: the More menu's first item, with what it shows, and the page select's option right after
-  // Settings (a phone's menu) open the same page.
-  const items = page.$('more-menu').querySelectorAll('[role="menuitem"]').map((item) => item.id);
-  assert.deepEqual(items, ['open-goals', 'open-stats', 'open-digest', 'open-worklog']);
-  assert.equal(page.$('open-goals').textContent, 'GoalsHow the factory is doing at a glance');
+  // The entry of the top bar and the page select's option after Board (a phone's menu) open the same
+  // page. The heading takes the focus, but not from the select.
+  const heading = (of: Page): FakeElement => root(of).querySelector('h2.gl-title')!;
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
-  board.$('open-more').click();
-  assert.deepEqual([board.$('more-menu').hidden, board.$('open-more').getAttribute('aria-expanded')], [false, 'true']);
+  assert.deepEqual([board.$('open-goals').textContent, board.$('open-goals').getAttribute('href')], ['Goals', '#goals']);
   board.$('open-goals').click();
   await board.flush();
   assert.deepEqual([root(board).hidden, board.location.hash, goalsReads(board).map((request) => request.path)], [false, '#goals', ['api/goals']]);
-  assert.deepEqual([board.$('more-menu').hidden, board.$('open-more').getAttribute('aria-expanded')], [true, 'false'], 'a choice closes the menu');
+  assert.deepEqual([board.$('open-goals').getAttribute('aria-current'), board.document.activeElement], ['page', heading(board)]);
+  assert.equal(root(board).querySelector('[data-back]'), null, 'the bar leads to the Board');
   const phone = await openPage('');
   const pages = phone.$('page-select');
-  const options = (pages.children as FakeElement[]).map((option) => option.getAttribute('value'));
-  assert.equal(options.indexOf('goals'), options.indexOf('settings') + 1);
+  const options = pages.querySelectorAll('option').map((option) => option.getAttribute('value'));
+  assert.equal(options.indexOf('goals'), options.indexOf('board') + 1);
   pages.value = 'goals';
   pages.dispatch('change');
   await phone.flush();
-  assert.deepEqual([root(phone).hidden, phone.location.hash, pages.value, goalsReads(phone).length], [false, '#goals', 'board', 1]);
+  assert.deepEqual([root(phone).hidden, phone.location.hash, pages.value, goalsReads(phone).length, phone.document.activeElement], [false, '#goals', 'goals', 1, pages]);
 
+  assert.equal(page.document.activeElement, heading(page));
   goalsReads(page)[0]!.respond(200, payload());
   await page.flush();
+  assert.deepEqual([page.document.activeElement, heading(page).getAttribute('tabindex')], [heading(page), '-1']);
   // One title, a one-line lede, the controls at the top right.
   assert.equal(root(page).querySelector('h2')!.textContent, 'How the factory is doing');
   assert.equal(root(page).querySelector('.gl-head .gl-lede')!.textContent, 'Tasks landed in the last six weeks, in every workspace. A week starts on Monday; the current one runs up to today.');
@@ -533,6 +533,14 @@ test('goals client: "Show N Tasks" opens a labelled side panel of the week\'s Ta
   assert.deepEqual([root(page).querySelector('.gl-panel'), root(page).hidden, page.document.activeElement?.dataset.gl], [null, false, 'week-2026-11-02']);
   page.key('Escape');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
+  // The page left with a week open, by the bar, opens again without it, the focus on the heading.
+  page.$('open-goals').click();
+  await openTables(page);
+  root(page).querySelector('[data-gl="week-2026-11-02"]')!.click();
+  assert.notEqual(root(page).querySelector('.gl-panel'), null);
+  page.$('open-digest').click();
+  page.$('open-goals').click();
+  assert.deepEqual([root(page).querySelector('.gl-panel'), page.document.activeElement], [null, root(page).querySelector('h2.gl-title')]);
 });
 
 test('goals client: the coverage with the merges without a landing time and the scan\'s omissions; nothing but identifiers, counts and times', async () => {
@@ -649,7 +657,7 @@ test('goals client: loading, a failed read with Retry; an empty selection says n
   pick.focus();
   page.key('Escape');
   assert.equal(root(page).hidden, false);
-  root(page).querySelector('[data-back]')!.focus();
+  root(page).querySelector('h2')!.focus();
   page.key('Escape');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 

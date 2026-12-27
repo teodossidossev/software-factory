@@ -91,19 +91,23 @@ const wsRow = (page: Page, name: string): FakeElement => wsRows(page).find((row)
 const cells = (page: Page, name: string): string[] => (wsRow(page, name).children[0] as FakeElement).children.map((cell) => (cell as FakeElement).textContent);
 const editForm = (page: Page, name: string): FakeElement => wsRow(page, name).querySelector('form')!;
 const wsf = (page: Page, name: string, key: string): FakeElement => editForm(page, name).querySelector(`[data-wsf="${key}"]`)!;
+// Settings opens by its menu in the top bar: Workspaces, its first part.
+const menuWorkspaces = (page: Page): FakeElement => page.$('menu-workspaces').closest('a')!;
 async function openSettingsPage(page: Page): Promise<void> {
   page.$('open-settings').click();
+  menuWorkspaces(page).click();
   await page.flush();
 }
 // The choices of a select: [value, text, disabled].
 const choices = (select: FakeElement): Array<[string, string, boolean]> => select.children.map((option) => [(option as FakeElement).value, (option as FakeElement).textContent, (option as FakeElement).disabled === true]);
 
-test('setup client: Settings opens #settings under the top bar with its title, lede and index; the rows, the board hint and New ticket follow the stream; no drawer', async () => {
+test('setup client: the menu Settings opens #settings/workspaces under the top bar with its title, lede and index; the rows, the board hint and New ticket follow the stream; no drawer', async () => {
   const empty = await openPage([], [], []);
   assert.equal(empty.$('board-hint').textContent, 'No workspace yet: Settings adds the local checkout of a repository to work in.');
   assert.equal(empty.$('ticket-create').disabled, true);
   await openSettingsPage(empty);
-  assert.deepEqual([empty.$('settings').hidden, empty.$('drawer').hidden, empty.location.hash, empty.$('topbar').parentElement!.id], [false, true, '#settings', 'settings']);
+  assert.deepEqual([empty.$('settings').hidden, empty.$('drawer').hidden, empty.location.hash, empty.$('topbar').parentElement!.tagName], [false, true, '#settings/workspaces', 'BODY']);
+  assert.deepEqual([empty.$('open-settings').getAttribute('aria-current'), empty.$('settings-menu').hidden, empty.document.activeElement], ['page', true, empty.$('open-settings')]);
   assert.deepEqual([empty.$('settings-title').textContent, empty.$('settings').querySelector('.set-lede')!.textContent], ['Settings', 'Manage workspaces, the morning digest, worklog, skills and workflow.']);
   assert.equal(empty.$('settings').textContent.includes('What changed'), false);
   const index = empty.$('settings-index').querySelectorAll('a');
@@ -688,7 +692,7 @@ test('setup client: each digest switch carries its name in a label, shown on nar
 test('setup client: Settings\' index: a click is a new history entry and scrolls to its section; #settings/<section> opens there, Back and Forward too; the old #skills becomes #settings/skills in the same entry; scrolling moves only the highlight', async () => {
   const page = await openPage([], [workspace('app')], []);
   await openSettingsPage(page);
-  assert.deepEqual([page.location.hash, page.pushed.at(-1)], ['#settings', '#settings']);
+  assert.deepEqual([page.location.hash, page.pushed.at(-1)], ['#settings/workspaces', '#settings/workspaces']);
   const link = (section: string): FakeElement => page.$('settings-index').querySelectorAll('a').find((node) => node.dataset.setIndex === section)!;
   const event = link('digest').dispatch('click', { button: 0 });
   assert.equal(event.defaultPrevented, true);
@@ -790,20 +794,37 @@ test('setup client: New ticket checks the key and the title before anything is s
   await page.flush();
   assert.deepEqual([page.$('ticket-key-error').textContent, page.$('ticket-status').textContent, page.document.activeElement], ['W-7 exists: choose another key.', 'Not created: W-7 exists: choose another key.', page.$('ticket-key')]);
   assert.deepEqual([page.$('ticket-key').value, page.$('ticket-title').value, page.$('ticket-create').disabled, page.location.hash], [' W-7 ', ' Seven ', false, '#new-ticket']);
+  // The same refusal while the user is in the menu Settings: the menu keeps the focus.
+  page.$('ticket-create').click();
+  await page.flush();
+  page.$('open-settings').click();
+  const item = page.document.activeElement!;
+  posts(page)[1]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'W-7 exists: choose another key.' } });
+  await page.flush();
+  assert.deepEqual([item.dataset.page, page.document.activeElement, page.$('settings-menu').hidden, page.$('ticket-key-error').textContent], ['settings/workspaces', item, false, 'W-7 exists: choose another key.']);
+  page.key('Escape');
+  // And while the question about leaving stands, which keeps it too.
+  page.$('ticket-create').click();
+  await page.flush();
+  page.$('open-goals').click();
+  posts(page)[2]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'W-7 exists: choose another key.' } });
+  await page.flush();
+  assert.deepEqual([page.$('nt-discard').hidden, page.document.activeElement], [false, page.$('nt-keep')]);
+  page.$('nt-keep').click();
   // Another refusal says its code in the status line.
   const request = 'Make it so.\n\nWith "quotes" — ünïcödé 🚀 ';
   page.$('ticket-request').value = request;
   page.$('ticket-create').click();
   await page.flush();
-  assert.deepEqual(JSON.parse(posts(page)[1]!.body!).request, request);
-  posts(page)[1]!.respond(400, { ok: false, error: { code: 'invalid_content', message: 'The title must be one line of 1 to 200 characters.' } });
+  assert.deepEqual(JSON.parse(posts(page)[3]!.body!).request, request);
+  posts(page)[3]!.respond(400, { ok: false, error: { code: 'invalid_content', message: 'The title must be one line of 1 to 200 characters.' } });
   await page.flush();
   assert.equal(page.$('ticket-status').textContent, 'invalid_content: The title must be one line of 1 to 200 characters.');
   // Created: the toast says so, the form is cleared, and the page goes back to the board it came
   // from, where the new ticket's card is highlighted once the stream lists it.
   page.$('ticket-create').click();
   await page.flush();
-  posts(page)[2]!.respond(200, { ok: true, result: { workspace: 'web', ticket: 'W-7', path: '.software-factory/W-7.md', base: 'develop' } });
+  posts(page)[4]!.respond(200, { ok: true, result: { workspace: 'web', ticket: 'W-7', path: '.software-factory/W-7.md', base: 'develop' } });
   await page.flush();
   assert.deepEqual([page.$('new-ticket').hidden, page.location.hash, page.$('ticket-status').textContent], [true, '#board', '']);
   assert.equal(page.$('toast-text').textContent, 'Ticket created: .software-factory/W-7.md in web (base develop). Plan it from its page.');
@@ -822,10 +843,33 @@ test('setup client: New ticket checks the key and the title before anything is s
   fill(page, 'W-8');
   page.$('ticket-create').click();
   await page.flush();
-  assert.deepEqual(JSON.parse(posts(page)[3]!.body!), { workspace: 'web', ticket: 'W-8', title: 'Ticket W-8', request: 'Make it so.', owner: 'claude_code', planning_source: 'planner' });
-  posts(page)[3]!.respond(200, created('web', 'W-8'));
+  assert.deepEqual(JSON.parse(posts(page)[5]!.body!), { workspace: 'web', ticket: 'W-8', title: 'Ticket W-8', request: 'Make it so.', owner: 'claude_code', planning_source: 'planner' });
+  posts(page)[5]!.respond(200, created('web', 'W-8'));
   await page.flush();
-  assert.equal(posts(page).length, 4);
+  assert.equal(posts(page).length, 6);
+  // Its card comes while the menu Settings is open: it is highlighted, and the menu keeps the focus.
+  page.$('open-settings').click();
+  const kept = page.document.activeElement!;
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7'), ticket('web/W-8')], archived: [] });
+  const late = page.$('list-waiting').querySelectorAll('.card').find((node) => node.dataset.ticket === 'web/W-8')!;
+  assert.deepEqual([late.classList.contains('hl'), kept.dataset.page, page.document.activeElement === kept, page.$('settings-menu').hidden], [true, 'settings/workspaces', true, false]);
+  // The same for the rest of the bar and for the skip link: a select, an entry, the link.
+  const listed = [ticket('web/W-7'), ticket('web/W-8')];
+  for (const [index, id] of ['page-select', 'workspace-filter', 'open-goals', 'skip'].entries()) {
+    const key = `W-${20 + index}`;
+    page.$('open-new-ticket').click();
+    fill(page, key);
+    page.$('ticket-create').click();
+    await page.flush();
+    posts(page).at(-1)!.respond(200, created('web', key));
+    await page.flush();
+    assert.deepEqual([page.location.hash, page.document.activeElement?.id], ['#board', 'board-title'], key);
+    page.$(id).focus();
+    listed.push(ticket(`web/${key}`));
+    page.streams.at(-1)!.emit('tickets', { tickets: [...listed], archived: [] });
+    const shown = page.$('list-waiting').querySelectorAll('.card').find((node) => node.dataset.ticket === `web/${key}`)!;
+    assert.deepEqual([shown.classList.contains('hl'), shown.scrolledIntoView, page.document.activeElement?.id], [true, 1, id], `the card of ${key} arrives with the focus on ${id}`);
+  }
 });
 
 test('setup client: #new-ticket opens the page directly and Cancel goes to the first view; with a draft, Back or Forward, the page select, Settings and a reload ask first; Keep editing puts the page\'s entry back, Discard follows the route asked for', async () => {
@@ -884,22 +928,73 @@ test('setup client: #new-ticket opens the page directly and Cancel goes to the f
   assert.deepEqual([page.location.hash, page.$('board').hidden, page.$('cols').hidden, page.$('workspace-filter').value, page.$('new-ticket').hidden], ['#board?ws=app', false, false, 'app', true]);
   page.$('open-new-ticket').click();
   assert.equal(page.$('ticket-title').value, '');
-  // The phone's page select and Settings ask too; Keep editing leaves the select on the page shown.
+  // The phone's page select and the menu Settings ask too; Keep editing leaves the select on the page shown.
   page.$('ticket-request').value = 'Words.';
   page.$('page-select').value = 'goals';
   page.$('page-select').dispatch('change');
-  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.$('page-select').value], [false, '#new-ticket', 'board']);
+  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.$('page-select').value], [false, '#new-ticket', '']);
   page.key('Escape');
   page.$('open-settings').click();
+  menuWorkspaces(page).click();
   assert.deepEqual([page.$('nt-discard').hidden, page.$('settings').hidden], [false, true]);
   page.$('nt-discard-ok').click();
-  assert.deepEqual([page.$('settings').hidden, page.location.hash, page.$('ticket-request').value], [false, '#settings', '']);
+  assert.deepEqual([page.$('settings').hidden, page.location.hash, page.$('ticket-request').value], [false, '#settings/workspaces', '']);
   // Escape outside the fields is Cancel; with nothing typed it leaves at once.
   page.$('open-new-ticket').click();
   page.document.activeElement = null;
   page.key('Escape');
   assert.equal(page.$('new-ticket').hidden, true);
 });
+
+for (const source of ['planner', 'jira'] as const) {
+  const form = source === 'jira' ? 'the form of a workspace that plans in Jira' : 'an ordinary form';
+  test(`setup client: a begun New ticket asks at a link of the bar, an item of the menu Settings and the page select, in ${form}; meanwhile the bar and the skip link are inert; Keep editing puts the focus back on what was chosen, Discard opens it`, async () => {
+    const page = await openPage([], [workspace('app', 0, null, null, { planning_source: source })], []);
+    const draft = source === 'jira' ? 'ticket-issue' : 'ticket-title';
+    const inert = (): boolean[] => ['topbar', 'skip'].map((id) => page.$(id).hasAttribute('inert'));
+    const ways: Array<{ choose: () => void; back: string; to: string; focus: string | null }> = [
+      { choose: () => page.$('open-goals').click(), back: 'open-goals', to: '#goals', focus: null },
+      { choose: () => { page.$('open-settings').click(); page.$('menu-skills').closest('a')!.click(); }, back: 'open-settings', to: '#settings/skills', focus: 'open-settings' },
+      { choose: () => { page.$('page-select').value = 'settings/digest'; page.$('page-select').dispatch('change'); }, back: 'page-select', to: '#settings/digest', focus: 'page-select' },
+    ];
+    for (const { choose, back, to, focus } of ways) {
+      page.$('open-new-ticket').click();
+      assert.equal(page.document.activeElement, page.$(draft), 'the first field has the focus');
+      page.$(draft).value = 'ABC-1';
+      page.$(draft).dispatch('input');
+      choose();
+      assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.document.activeElement, inert()], [false, '#new-ticket', page.$('nt-keep'), [true, true]], to);
+      assert.deepEqual([page.$('settings-menu').hidden, page.$('page-select').value, page.$('open-new-ticket').getAttribute('aria-current')], [true, '', 'page'], `${to}: the bar still shows the form`);
+      page.$('nt-keep').click();
+      assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.document.activeElement, inert(), page.$(draft).value], [true, '#new-ticket', page.$(back), [false, false], 'ABC-1'], to);
+      choose();
+      page.$('nt-discard-ok').click();
+      await page.flush();
+      assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden, page.location.hash, inert()], [true, true, to, [false, false]], to);
+      if (focus !== null) {
+        assert.equal(page.document.activeElement, page.$(focus), to);
+      }
+    }
+  });
+
+  test(`setup client: Keep editing with the field that had the focus gone meanwhile puts it on the first field of ${form}`, async () => {
+    const other = source === 'jira' ? 'planner' : 'jira';
+    const page = await openPage([], [workspace('app', 0, null, null, { planning_source: other })], []);
+    page.$('open-new-ticket').click();
+    const field = page.$(other === 'jira' ? 'ticket-issue' : 'ticket-title');
+    field.value = 'ABC-1';
+    field.dispatch('input');
+    field.focus();
+    page.location.hash = '#goals';
+    page.window.dispatch('hashchange');
+    assert.equal(page.$('nt-discard').hidden, false);
+    // The workspace plans otherwise from here on, so the form hides that field.
+    page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { planning_source: source })] });
+    await page.flush();
+    page.$('nt-keep').click();
+    assert.equal(page.document.activeElement, page.$(source === 'jira' ? 'ticket-issue' : 'ticket-title'));
+  });
+}
 
 // A browser's history for the page (the fake page's keeps no entries): the entries with their
 // states, the current one, pushState dropping the entries after it, replaceState without a URL
@@ -1002,6 +1097,13 @@ test('setup client: an untouched key follows each workspaces payload, a typed on
   const submit = page.$('ticket-form').dispatch('submit');
   await page.flush();
   assert.deepEqual([submit.defaultPrevented, posts(page).length], [true, 0]);
+  // On a link of the bar and on the skip link Ctrl+Enter is the browser's, which opens a tab.
+  for (const id of ['open-goals', 'skip']) {
+    page.$(id).focus();
+    assert.equal(page.key('Enter', { ctrlKey: true }).defaultPrevented, false, id);
+  }
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.opened.length], [0, 0]);
   // Ctrl+Enter in a field: Create and plan, the ChatGPT tab opened in the key's own call.
   page.$('ticket-title').focus();
   const key = page.key('Enter', { ctrlKey: true });
@@ -2332,7 +2434,7 @@ test('setup client: Create waits for images still being read, so each one pasted
   assert.deepEqual([posts(page).length, posts(page)[2]!.path], [3, 'api/tickets']);
 });
 
-test('setup client: Discard while an image is read drops the read and releases the previews; Keep editing keeps the draft and the focus', async () => {
+test('setup client: Discard while an image is read drops the read and releases the previews; Keep editing keeps the draft',async () => {
   const page = await openPage([], [workspace('app')], []);
   page.$('open-new-ticket').click();
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'kept.png')) });
@@ -2347,11 +2449,11 @@ test('setup client: Discard while an image is read drops the read and releases t
   }
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new SlowFile([GIF], 'slow.gif')) });
   page.$('ticket-request').focus();
-  // The top bar's Board asks first; Keep editing keeps everything and the focus.
+  // The top bar's Board asks first; Keep editing keeps everything, with the focus on Board again.
   page.$('open-board').click();
   assert.deepEqual([page.$('nt-discard').hidden, page.$('nt-discard-title').textContent, page.document.activeElement, page.location.hash], [false, 'Discard this ticket?', page.$('nt-keep'), '#new-ticket']);
   page.$('nt-keep').click();
-  assert.deepEqual([page.$('nt-discard').hidden, page.document.activeElement, page.$('new-ticket').hidden, thumbs(page).length], [true, page.$('ticket-request'), false, 1]);
+  assert.deepEqual([page.$('nt-discard').hidden, page.document.activeElement, page.$('new-ticket').hidden, thumbs(page).length], [true, page.$('open-board'), false, 1]);
   // Escape with the question open is Keep editing too.
   page.$('open-board').click();
   page.key('Escape');
@@ -2790,7 +2892,6 @@ test('setup client: a ticket Create and plan made opens only where the create le
   answerPage(pageReads(page, 'web/W-7')[0]!, ticket('web/W-7'));
   await page.flush();
   // The user went to Stats before the stream lists it: nothing opens, and the wait is over.
-  page.$('open-more').click();
   page.$('open-stats').click();
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7')], archived: [] });
   await page.flush();

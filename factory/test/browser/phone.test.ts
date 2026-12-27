@@ -1,9 +1,9 @@
 // The dashboard on a phone and a tablet in a real browser (SF-119): no screen scrolls sideways at
 // 360, 390 and 768 px; the board as the search above one list with folding groups, two columns at
 // 768 px; the top bar's 44 px controls, the health popover and the run queue inside the screen, its
-// rows at 1100 px and below, nothing sideways at 420 px; the page select's seven destinations; no
-// sideways scroll of the board with a search and every group open or of the Home at 1280 px and
-// on a phone; the composer's full-width box and its 44 px buttons; the Stream rows' time above the
+// rows at 1100 px and below, every page at its lower edge, nothing sideways at 420 px; the page
+// select's pages and parts of Settings; no sideways scroll of the board with a search and every
+// group open or of the Home at 1280 px and on a phone; the composer's full-width box and its 44 px buttons; the Stream rows' time above the
 // text; Changes unified with its tree and filter always shown (SF-432: no fold); a click showing no
 // toast (SF-432: no tap hints); the viewport meta; the hand-over panel.
 import assert from 'node:assert/strict';
@@ -109,6 +109,13 @@ browserTest('phone (SF-119, SF-421): at 390 px the board is the search above one
   const sorted = [...columns].sort((a, b) => a.top - b.top);
   assert.deepEqual(sorted.map((column) => column.name), ['you', 'working', 'waiting', 'landed']);
   assert.ok(sorted.every((column) => Math.abs(column.left - sorted[0]!.left) <= 1), JSON.stringify(sorted));
+  // One list that does not wrap: a column is as high as what stands in it.
+  assert.equal(await fx.page.locator('#cols .cols').evaluate((node) => getComputedStyle(node).flexWrap), 'nowrap');
+  const heights = await fx.page.locator('#cols .col').evaluateAll((nodes) => nodes.map((node) => {
+    const { top, height } = node.getBoundingClientRect();
+    return { name: node.classList[1], height, spare: Math.round(top + height - Math.max(...[...node.children].map((child) => child.getBoundingClientRect().bottom))) };
+  }));
+  assert.ok(heights.find(({ name }) => name === 'working')!.height < 300 && heights.every(({ spare }) => spare <= 1), JSON.stringify(heights));
   const search = await box(fx, '#board-search');
   assert.ok(search.y + search.height <= sorted[0]!.top && search.height >= 44, JSON.stringify(search));
 
@@ -158,39 +165,42 @@ browserTest('phone (SF-119, SF-160, SF-421): at 390 px every top-bar button and 
   assert.deepEqual(await sideScroll(fx, ['#cols', '#qctl']), []);
 });
 
-browserTest('phone (SF-421): at 390 px the page select lists the seven destinations and each opens its page', async (fx) => {
+browserTest('phone (SF-421): at 360 px the page select lists the six pages and the five parts of Settings, each opens its page and keeps the focus but Workflows', async (fx) => {
   // The worklog on: its destination is offered.
   const configDir = process.env.SF_CONFIG_DIR!;
   const registry = await loadRegistry(configDir);
   await saveRegistry({ ...registry, worklog: { on: true } }, configDir);
   try {
-    await fx.page.setViewportSize({ width: 390, height: 844 });
+    await fx.page.setViewportSize({ width: 360, height: 800 });
     await fx.open('board');
     await fx.page.locator('#cols .card').first().waitFor();
     const select = fx.page.locator('#page-select');
-    // Worklog with its count of open days.
-    await eventually(() => select.locator('option:not([disabled])').evaluateAll((options) => options.map((option) => [(option as HTMLOptionElement).value, option.textContent?.trim()])),
-      [['home', 'Home'], ['board', 'Board'], ['settings', 'Settings'], ['goals', 'Goals'], ['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)']]);
-    for (const [value, page, hash] of [['home', '#home', '#home'], ['goals', '#goals', '#goals'], ['stats', '#stats', '#stats'], ['digest', '#digest', '#digest'], ['worklog', '#worklog', '#worklog'], ['board', '#cols', '#board']] as const) {
-      if (await select.isHidden()) {
-        // The other pages have no top bar: their ← Board goes back to it.
-        await fx.page.locator('section:not([hidden]) [data-back]').first().click();
-        await fx.page.locator('#cols').waitFor();
-      }
+    // Worklog with its count of open days; the parts of Settings as a group at the end.
+    await eventually(() => select.locator('option:not([disabled])').evaluateAll((options) => options.map((option) => [option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : '', (option as HTMLOptionElement).value, option.textContent?.trim()])), [
+      ['', 'home', 'Home'], ['', 'board', 'Board'], ['', 'goals', 'Goals'], ['', 'stats', 'Stats'], ['', 'digest', 'Digest'], ['', 'worklog', 'Worklog (0)'],
+      ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflow', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
+    ]);
+    // Each choice opens its page under the bar and leaves the focus on the select, but for Workflows,
+    // which takes it.
+    for (const [value, page] of [
+      ['home', '#home'], ['goals', '#goals'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#settings'], ['workflow', '#workflow'], ['settings/workspaces', '#settings'],
+    ] as const) {
+      await select.focus();
       await select.selectOption(value);
       await fx.page.locator(page).waitFor();
-      assert.equal(new URL(fx.page.url()).hash, hash, value);
-      assert.deepEqual(await sideScroll(fx, [page]), [], value);
+      assert.equal(new URL(fx.page.url()).hash, `#${value}`, value);
+      assert.equal(await select.inputValue(), value);
+      assert.equal(await fx.page.evaluate(() => document.activeElement?.id === 'page-select'), value !== 'workflow', value);
+      assert.deepEqual(await sideScroll(fx, [page, '.topbar']), [], value);
+      // Without a workspace to choose, the select has the row for itself.
+      const alone = await fx.page.locator('#workspace-filter').isHidden();
+      assert.equal(alone, !['home', 'board', 'stats'].includes(value), value);
+      assert.equal((await box(fx, '#page-select')).width > 300, alone, value);
     }
-    // Settings: #settings under the top bar, selected, inside the screen with nothing scrolling
-    // sideways, its index a row above the sections.
-    await select.selectOption('settings');
-    await fx.page.locator('#settings').waitFor();
-    assert.equal(new URL(fx.page.url()).hash, '#settings');
-    assert.equal(await select.inputValue(), 'settings');
+    // Settings: inside the screen with nothing scrolling sideways, its index a row above the sections.
     await fx.page.locator('#workspace-list .set-ws-item').first().waitFor();
     const settings = await box(fx, '#settings .set-wrap');
-    assert.ok(settings.x >= 0 && settings.x + settings.width <= 390, JSON.stringify(settings));
+    assert.ok(settings.x >= 0 && settings.x + settings.width <= 360, JSON.stringify(settings));
     assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings .set-wrap', '#settings .set-sec', '#workspace-list', '#digest-follows']), []);
     // What it follows has no column headings here: each switch shows its name beside it.
     assert.deepEqual(await fx.page.locator('#digest-follows .set-follow-row').first().locator('.set-follow-switch').evaluateAll((labels) =>
@@ -198,7 +208,7 @@ browserTest('phone (SF-421): at 390 px the page select lists the seven destinati
     await fx.page.locator('#settings .set-ws-item button', { hasText: 'Edit' }).first().click();
     await fx.page.locator('#settings form.ws-edit').waitFor();
     assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings form.ws-edit']), []);
-    assert.equal(await select.inputValue(), 'settings');
+    assert.equal(await select.inputValue(), 'settings/workspaces');
   } finally {
     await saveRegistry(registry, configDir);
   }
@@ -216,9 +226,9 @@ for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
     if (width >= 1100) {
       const tops = await fx.page.locator('#cols .col').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)));
       assert.equal(new Set(tops).size, 1, JSON.stringify(tops));
-      await fx.page.locator('#open-more').click();
-      await fx.page.locator('#more-menu').waitFor();
-      assert.deepEqual(await sideScroll(fx, [...columns, '#more-menu']), [], 'the More menu open');
+      await fx.page.locator('#open-settings').click();
+      await fx.page.locator('#settings-menu').waitFor();
+      assert.deepEqual(await sideScroll(fx, [...columns, '#settings-menu']), [], 'the menu Settings open');
       await fx.page.keyboard.press('Escape');
     }
     for (const group of ['waiting:unqueued', 'waiting:drafts', 'you:pushed']) {
@@ -239,11 +249,83 @@ for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
   });
 }
 
-browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px; below, a second row with the page and workspace selects half the width each; at 420 px nothing scrolls sideways and below it the name keeps its icon only', async (fx) => {
+// The daily worklog on while run goes on, so the top bar has all its entries.
+async function withWorklog(run: () => Promise<void>): Promise<void> {
+  const configDir = process.env.SF_CONFIG_DIR!;
+  const registry = await loadRegistry(configDir);
+  await saveRegistry({ ...registry, worklog: { on: true } }, configDir);
+  try {
+    await run();
+  } finally {
+    await saveRegistry(registry, configDir);
+  }
+}
+
+browserTest('top bar: at 1280, 1100, 1099, 768, 767 and 360 px it fits every kind of page, nothing scrolls sideways; one row from 1100 px, each page begins at its lower edge; at 360 px a job\'s three tabs stay in one row', (fx) => withWorklog(async () => {
+  for (const width of [1280, 1100, 1099, 768, 767, 360]) {
+    await fx.page.setViewportSize({ width, height: 800 });
+    // The browser goes to the element that the address names, which is the Board: under the bar.
+    await fx.page.goto('about:blank');
+    await fx.open('board');
+    for (const [address, page] of [
+      ['home', '#board'], ['board', '#board'], ['goals', '#goals'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflow', '#workflow'], ['settings/skills', '#settings'], ['new-ticket', '#new-ticket'],
+      [`${WS}/${JOBS.ready}`, '#job'], [`${WS}/${JOBS.ready}/changes`, '#job'], [`${WS}/${JOBS.ready}/mr`, '#job'], [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket'],
+    ] as const) {
+      await fx.open(address);
+      await fx.page.locator(page).waitFor();
+      await eventually(() => fx.page.locator('#open-worklog').evaluate((node) => (node as HTMLElement).hidden), false);
+      const at = `#${address} at ${width} px`;
+      assert.deepEqual(await sideScroll(fx, ['.topbar', page]), [], at);
+      const bar = await box(fx, '.topbar');
+      const edge = await fx.page.locator(page).evaluate((node) => node.getBoundingClientRect().top);
+      assert.deepEqual([bar.x, bar.y, bar.width, Math.round(edge - bar.height), bar.height <= 49], [0, 0, width, 0, width >= 1100], `${at}: the bar ${bar.height} px high, the page from ${edge}`);
+      if (page === '#job') {
+        await jobTabsFit(fx, width);
+      }
+    }
+  }
+  assert.deepEqual(fx.problems, []);
+}));
+
+browserTest('top bar: at 360 px it scrolls away with the Board and stays in sight above a job; at 1280 px it stays above the Board; a short message covers no entry', async (fx) => {
+  await fx.page.setViewportSize({ width: 360, height: 640 });
+  await fx.open('board');
+  await fx.page.locator('#cols .card').first().waitFor();
+  const barTop = async (): Promise<number> => (await box(fx, '.topbar')).y;
+  await fx.page.evaluate(() => window.scrollTo(0, 400));
+  await eventually(async () => await barTop() < -100, true);
+  // A job: the bar above it stays while the job scrolls, wherever the window stood.
+  await fx.page.locator(`#cols .card[data-key="${WS}/${JOBS.ready}"] .title`).click();
+  await fx.page.locator('#job').waitFor();
+  await eventually(barTop, 0);
+  await fx.page.locator('#streamwrap').evaluate((node) => node.scrollTo(0, 500));
+  assert.equal(await barTop(), 0);
+
+  await fx.page.setViewportSize({ width: 1280, height: 400 });
+  await fx.open('board');
+  await fx.page.locator('#cols .card').first().waitFor();
+  await fx.page.evaluate(() => window.scrollTo(0, 1000));
+  assert.ok(await fx.page.evaluate(() => window.scrollY) > 0);
+  assert.equal(await barTop(), 0);
+  await fx.page.locator('#queue-toggle').click();
+  for (const [width, step] of [[1280, 'One job fewer'], [360, 'One job more']] as const) {
+    await fx.page.setViewportSize({ width, height: 800 });
+    await fx.page.getByRole('button', { name: step }).click();
+    await fx.page.locator('#toast').waitFor();
+    const [bar, toast] = [await box(fx, '.topbar'), await box(fx, '#toast')];
+    assert.equal(Math.round(toast.y - bar.height), 12, `at ${width} px: ${JSON.stringify([bar, toast])}`);
+    await fx.page.locator('#toast-close').click();
+    await fx.page.locator('#toast').waitFor({ state: 'hidden' });
+  }
+});
+
+browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all seven and the count of Worklog; below, a second row with the page and workspace selects half the width each; at 420 px nothing scrolls sideways and below it the name keeps its icon only', (fx) => withWorklog(async () => {
   await fx.page.setViewportSize({ width: 1100, height: 800 });
   await fx.open('board');
   await fx.page.locator('#cols .card').first().waitFor();
   await fx.page.locator('#workspace-filter').waitFor();
+  await fx.page.locator('#open-worklog').waitFor();
+  assert.deepEqual(await fx.page.locator('.topbar .tab:visible').evaluateAll((nodes) => nodes.map((node) => node.textContent!.replace(/\s+/g, ' ').trim())), ['Home 3', 'Board', 'Goals', 'Stats', 'Digest', 'Worklog (0)', 'Settings ▾']);
   const bar = await box(fx, '.topbar');
   assert.ok(bar.height <= 49, `top bar ${bar.height} px high`);
   // A long workspace name and the pill's longest words keep the one row: they shrink.
@@ -270,7 +352,7 @@ browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px; below, 
   await fx.page.setViewportSize({ width: 400, height: 800 });
   await eventually(() => fx.page.locator('.topbar .bname').isVisible(), false);
   assert.equal(await fx.page.locator('.topbar .brand img').isVisible(), true);
-});
+}));
 
 browserTest('phone (SF-119, SF-432): at 390 px the composer\'s box is full width with the buttons under it, primary first, each at least 44 x 44; an open confirmation\'s buttons too; a disabled button keeps its reason as its title, no reasons line', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });

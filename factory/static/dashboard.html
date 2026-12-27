@@ -54,53 +54,65 @@
   <script src="main.js" defer></script>
 </head>
 <body>
+  <a id="skip" class="skip" href="#">Skip to the content</a>
+  <!-- The top bar (web/header.ts), above every page and never moved: the pages as links, Home with
+       what waits for you, Worklog while the daily worklog is on (worklog.js), then Settings, a menu of
+       its parts whose second lines settings.js writes; the health dot (web/health.ts), the workspace
+       filter on the pages it filters, and New ticket. One row from 1100 px; below, a second row with
+       the page select in the place of the links, beside the workspace filter. -->
+  <header class="topbar" id="topbar">
+    <h1 class="brand"><img src="favicon.svg" alt="" width="20" height="20"><span class="bname">Software Factory</span></h1>
+    <nav class="tabs" aria-label="Pages">
+      <a id="open-home" class="tab" href="#home" data-page="home">Home <span id="home-count" class="count you" hidden></span></a>
+      <a id="open-board" class="tab" href="#board" data-page="board">Board</a>
+      <a id="open-goals" class="tab" href="#goals" data-page="goals">Goals</a>
+      <a id="open-stats" class="tab" href="#stats" data-page="stats">Stats</a>
+      <a id="open-digest" class="tab" href="#digest" data-page="digest">Digest</a>
+      <a id="open-worklog" class="tab" href="#worklog" data-page="worklog" hidden>Worklog <span id="worklog-count" class="count"></span></a>
+      <span class="navwrap" id="settings-wrap">
+        <button id="open-settings" type="button" class="tab" aria-haspopup="menu" aria-expanded="false" aria-controls="settings-menu">Settings <span class="caret" aria-hidden="true">▾</span></button>
+        <span id="settings-menu" class="navmenu" role="menu" aria-labelledby="open-settings" hidden>
+          <a role="menuitem" tabindex="-1" href="#settings/workspaces" data-page="settings/workspaces"><b>Workspaces</b><span id="menu-workspaces"></span></a>
+          <a role="menuitem" tabindex="-1" href="#workflow" data-page="workflow"><b>Workflows</b><span id="menu-workflow"></span></a>
+          <a role="menuitem" tabindex="-1" href="#settings/skills" data-page="settings/skills"><b>Skills</b><span id="menu-skills"></span></a>
+          <a role="menuitem" tabindex="-1" href="#settings/digest" data-page="settings/digest"><b>Digest settings</b><span id="menu-digest"></span></a>
+          <a role="menuitem" tabindex="-1" href="#settings/worklog" data-page="settings/worklog"><b>Worklog settings</b><span id="menu-worklog"></span></a>
+        </span>
+      </span>
+    </nav>
+    <span class="hgap"></span>
+    <span class="hbreak"></span>
+    <select id="page-select" class="hselect" aria-label="Page">
+      <!-- The open page where it is no entry of its own. -->
+      <option value="" id="page-none" disabled hidden></option>
+      <option value="home">Home</option>
+      <option value="board">Board</option>
+      <option value="goals">Goals</option>
+      <option value="stats">Stats</option>
+      <option value="digest">Digest</option>
+      <option value="worklog" id="page-worklog" hidden disabled>Worklog</option>
+      <optgroup label="Settings">
+        <option value="settings/workspaces">Workspaces</option>
+        <option value="workflow">Workflows</option>
+        <option value="settings/skills">Skills</option>
+        <option value="settings/digest">Digest settings</option>
+        <option value="settings/worklog">Worklog settings</option>
+      </optgroup>
+    </select>
+    <div class="hwrap" id="health-wrap">
+      <button id="health-light" class="hlight unknown" type="button" aria-expanded="false" aria-controls="health-panel" aria-haspopup="true"><span class="hbulb" aria-hidden="true"></span><span id="health-words" class="hwords"></span></button>
+      <div id="health-panel" class="hpanel" role="region" aria-label="Factory health" hidden>
+        <h3>Health</h3>
+        <div id="health-head" class="hp-head"></div>
+        <ul id="health-list"></ul>
+      </div>
+    </div>
+    <select id="workspace-filter" class="hselect" aria-label="Workspace"></select>
+    <button id="open-new-ticket" type="button" class="btn primary">New ticket</button>
+  </header>
   <div id="board">
     <!-- A card's Copy the message for the planner, where the clipboard cannot be written: the text to select. -->
     <textarea id="card-copy-text" class="copy-fallback" rows="1" readonly aria-label="The message for the planner" hidden></textarea>
-    <!-- The top bar of the two main views, the home (#home) and the board (#cols) (web/header.ts):
-         Home with what waits for you, Board, Settings (#settings, settings.js), More (the other pages),
-         the health dot (web/health.ts), the workspace filter and New ticket; one row from 1100 px,
-         a second row with the page and workspace selects below. The Stats page carries it while
-         it is shown. -->
-    <header class="topbar" id="topbar">
-      <h1 class="brand"><img src="favicon.svg" alt="" width="20" height="20"><span class="bname">Software Factory</span></h1>
-      <nav class="tabs" aria-label="Pages">
-        <button id="open-home" type="button" class="tab" aria-current="page">Home <span id="home-count" class="count you" hidden></span></button>
-        <button id="open-board" type="button" class="tab">Board</button>
-        <button id="open-settings" type="button" class="tab">Settings</button>
-        <span class="navwrap" id="more-wrap">
-          <button id="open-more" type="button" class="tab" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu">More</button>
-          <span id="more-menu" class="navmenu" role="menu" aria-label="More pages" hidden>
-            <button id="open-goals" type="button" role="menuitem"><b>Goals</b><span>How the factory is doing at a glance</span></button>
-            <button id="open-stats" type="button" role="menuitem"><b>Stats</b><span>Cost, jobs, time to ready and warnings</span></button>
-            <button id="open-digest" type="button" role="menuitem"><b>Digest</b><span>The morning digest of your repositories</span></button>
-            <!-- Shown only while the daily worklog is on (worklog.js), with its open days. -->
-            <button id="open-worklog" type="button" role="menuitem" hidden><b>Worklog <span id="worklog-count" class="count"></span></b><span>Each working day's worklog to correct and approve</span></button>
-          </span>
-        </span>
-      </nav>
-      <span class="hgap"></span>
-      <span class="hbreak"></span>
-      <select id="page-select" class="hselect" aria-label="Page">
-        <option value="home">Home</option>
-        <option value="board">Board</option>
-        <option value="settings">Settings</option>
-        <option value="goals">Goals</option>
-        <option value="stats">Stats</option>
-        <option value="digest">Digest</option>
-        <option value="worklog" id="page-worklog" hidden disabled>Worklog</option>
-      </select>
-      <div class="hwrap" id="health-wrap">
-        <button id="health-light" class="hlight unknown" type="button" aria-expanded="false" aria-controls="health-panel" aria-haspopup="true"><span class="hbulb" aria-hidden="true"></span><span id="health-words" class="hwords"></span></button>
-        <div id="health-panel" class="hpanel" role="region" aria-label="Factory health" hidden>
-          <h3>Health</h3>
-          <div id="health-head" class="hp-head"></div>
-          <ul id="health-list"></ul>
-        </div>
-      </div>
-      <select id="workspace-filter" class="hselect" aria-label="Workspace"></select>
-      <button id="open-new-ticket" type="button" class="btn primary">New ticket</button>
-    </header>
     <p id="board-hint" class="bhint" hidden></p>
     <!-- The Home (home.js), the view of an empty hash: what waits for you, grouped by the action it
          needs (Decide, Review, In your checkout, Parked), each oldest first, and Today in the factory. -->
@@ -237,8 +249,7 @@
   <!-- The daily worklog: the open days, History and the selected day (worklog.js, worklog-day.js). -->
   <section id="worklog" hidden aria-label="Worklog"></section>
 
-  <!-- The Stats page (reports.js): the top bar while it is shown, then its content: the main numbers,
-       the warnings and the jobs. -->
+  <!-- The Stats page (reports.js): the main numbers, the warnings and the jobs. -->
   <section id="stats" hidden aria-label="Stats"><div id="stats-view" class="st-view"></div></section>
 
   <!-- The Goals page: the delivered Tasks by week, per point, with the user's actions (goals.js). -->
@@ -253,9 +264,9 @@
        (workflow-editor.js), which one bar saves or undoes. -->
   <section id="workflow" hidden aria-label="How a ticket reaches main"></section>
 
-  <!-- Settings (#settings, #settings/<section>; settings.js): the top bar while it is shown, the
-       title, a sticky index of the five sections and the sections themselves: Workspaces (the rows,
-       Add and Edit), Morning digest, Worklog (worklog.js), Skills (skills.js) and Workflow. -->
+  <!-- Settings (#settings, #settings/<section>; settings.js): the title, a sticky index of the five
+       sections and the sections themselves: Workspaces (the rows, Add and Edit), Morning digest,
+       Worklog (worklog.js), Skills (skills.js) and Workflow. -->
   <section id="settings" hidden aria-labelledby="settings-title">
     <div id="settings-scroll" class="form2 set-scroll">
       <div class="set-wrap">
@@ -444,10 +455,10 @@
     </div>
   </section>
 
-  <!-- New ticket (planning-source.js): the top bar while it is shown, the title and Cancel, the form
-       on the left, What happens next on the right (the workspace's workflow). A workspace that reads
-       Jira issues shows the Jira issue (its key becomes the ticket's; Key shows while it is empty);
-       one whose plans are Jira issues asks only for the issue (Create and check). -->
+  <!-- New ticket (planning-source.js): the title and Cancel, the form on the left, What happens
+       next on the right (the workspace's workflow). A workspace that reads Jira issues shows the Jira
+       issue (its key becomes the ticket's; Key shows while it is empty); one whose plans are Jira
+       issues asks only for the issue (Create and check). -->
   <section id="new-ticket" class="nt" hidden aria-labelledby="nt-title">
     <div class="nt-wrap">
       <div class="nt-head">

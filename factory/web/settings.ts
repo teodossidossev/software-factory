@@ -53,27 +53,34 @@ function openSettings(section: SettingsSection | null = 'workspaces'): void {
     byId('job').hidden = true;
     byId('ticket').hidden = true;
     leavePages();
-    const page = byId('settings');
-    page.hidden = false;
-    page.prepend(byId('topbar'));
-    renderHeader();
+    byId('settings').hidden = false;
     void loadSkills();
   }
+  dropSkillPanel();
   stg.section = section;
   renderSettings();
   setHash();
   scrollToSection(section);
 }
 
-// Discard an in-flight SKILL.md response when Settings closes the skill's panel.
 function leaveSettings(): void {
   byId('settings').hidden = true;
   stg.anchor = null;
-  if (sk.panelSkill !== null) {
-    sk.panelSkill = null;
-    sk.text = null;
-    sk.textError = null;
-    sk.textLoad += 1;
+  dropSkillPanel();
+}
+
+// Every way to another part of Settings closes the panel of Skills, and so does leaving the page. A
+// SKILL.md response on its way is dropped.
+function dropSkillPanel(): void {
+  if (sk.panelSkill === null) {
+    return;
+  }
+  sk.panelSkill = null;
+  sk.text = null;
+  sk.textError = null;
+  sk.textLoad += 1;
+  if (ui.screen === 'settings') {
+    renderSkills();
   }
 }
 
@@ -92,8 +99,10 @@ function routeSettings(hash: string): boolean {
   if (ui.screen !== 'settings') {
     openSettings(section ?? null);
   } else {
+    dropSkillPanel();
     stg.section = section ?? null;
     scrollToSection(stg.section);
+    renderPlace();
   }
   return true;
 }
@@ -144,6 +153,7 @@ function onSettingsIndex(event: MouseEvent): void {
     return;
   }
   event.preventDefault();
+  dropSkillPanel();
   stg.section = section;
   setHash();
   scrollToSection(section);
@@ -170,6 +180,53 @@ function renderSettingsIndex(): void {
       link.removeAttribute('aria-current');
     }
   }
+  renderSettingsMenu();
+}
+
+// How each part of the menu Settings stood when it was last read. A line that cannot be read again
+// keeps its words; the page behind it says when a read failed.
+const menuLines = new Map<SettingsSection, string>();
+
+function renderSettingsMenu(): void {
+  const rows = state.workspaces;
+  const digest = state.wsSettings.digest;
+  const worklog = wl.list?.settings ?? null;
+  const count = rows === null ? null : counted(rows.length, 'workspace');
+  const read: Readonly<Record<SettingsSection, string | null>> = {
+    workspaces: rows?.length === 0 ? 'None yet' : count,
+    workflow: rows?.length === 0 ? 'None yet' : count === null ? null : `In ${count}`,
+    skills: sk.data === null ? null : `${sk.data.skills.filter(skillInUse).length} in use`,
+    digest: digest === null ? null : (digest.times ?? []).join(', ') || 'Not scheduled',
+    worklog: worklog === null ? null : worklog.on ? `On, ${wlTime(worklog.day_minutes)} a day` : 'Off',
+  };
+  const workspacesFailed = state.loadFailed.has('workspaces');
+  const failed: Readonly<Record<SettingsSection, boolean>> = {
+    workspaces: workspacesFailed,
+    workflow: workspacesFailed,
+    skills: sk.error !== null,
+    // The event that brings the workspaces brings the schedule too, or null when it is unreadable.
+    digest: workspacesFailed || homeWorkspaces.seen > 0,
+    worklog: wl.error !== null,
+  };
+  for (const section of SETTINGS_SECTIONS) {
+    const line = read[section];
+    if (line !== null) {
+      menuLines.set(section, line);
+    }
+    setText(byId(`menu-${section}`), menuLines.get(section) ?? (failed[section] ? 'Could not be read' : 'Loading…'));
+  }
+}
+
+// The menu's own read of the skills, while it runs. Settings reads them at every opening besides.
+let menuSkillsRead = false;
+function readMenuSkills(): void {
+  if (sk.data !== null || menuSkillsRead) {
+    return;
+  }
+  menuSkillsRead = true;
+  void loadSkills().finally(() => {
+    menuSkillsRead = false;
+  });
 }
 
 function renderSettings(): void {

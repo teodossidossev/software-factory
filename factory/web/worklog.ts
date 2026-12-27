@@ -245,15 +245,21 @@ function renderWorklogAll(): void {
   renderWorklog();
 }
 
+// An entry that goes while it has the focus gives it to Settings.
 function renderWorklogNav(): void {
   const on = wlOn();
   const count = `(${wl.list?.open.length ?? 0})`;
-  byId('open-worklog').hidden = !on;
-  byId('worklog-count').textContent = count;
+  const entry = byId('open-worklog');
+  if (!on && document.activeElement === entry) {
+    byId('open-settings').focus();
+  }
+  entry.hidden = !on;
+  setText(byId('worklog-count'), count);
   const option = byIdAs('page-worklog', 'option');
   option.hidden = !on;
   option.disabled = !on;
-  option.textContent = `Worklog ${count}`;
+  setText(option, `Worklog ${count}`);
+  renderPlace();
 }
 
 function worklogDigestLine(record: DigestRecord | null): HTMLElement | null {
@@ -305,7 +311,7 @@ function openWorklog(): void {
   wlSync();
   renderWorklogAll();
   setHash();
-  page.querySelector<HTMLElement>('[data-back]')?.focus();
+  focusHeading('worklog');
 }
 
 function leaveWorklog(): void {
@@ -421,14 +427,14 @@ function renderWorklog(): void {
   }
   const page = byId('worklog');
   const list = wl.list;
-  const backButton = button('btn back', '← Board ', { back: '', wl: 'back' });
-  backButton.append(el('span', 'kbd', 'Esc'));
-  backButton.setAttribute('title', 'Back to the board (Esc)');
   const t1 = el('div', 't1');
-  t1.append(el('span', 'title', 'Worklog'));
+  const title = el('h2', 'title', 'Worklog');
+  title.setAttribute('tabindex', '-1');
+  title.dataset.wl = 'title';
+  t1.append(title);
   const tools = el('div', 'tools');
   const head = el('header', 'jhead');
-  head.append(backButton, t1, tools);
+  head.append(t1, tools);
   const body = el('div', 'wl-body');
   if (wl.error !== null) {
     body.append(el('p', 'notline bad wl-wide', wl.error));

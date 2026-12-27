@@ -1,10 +1,12 @@
 // The board in a real browser (SF-091, SF-421): the four columns (Waiting, Working, Needs you,
 // Landed today) and their cards by state, a card's one next step, the dependency chip, the run
-// queue in Waiting's header and the queue's keys, drag and confirmations; the top bar's More menu
-// and Settings with their pages; the search kept in the URL across typing, a reload, Back and
-// Forward; New ticket as its own page (SF-422): its return to the filtered board, a draft held over
-// Back and Forward and a closing tab, and its fit at 1280 px.
+// queue in Waiting's header and the queue's keys, drag and confirmations; the top bar over every page,
+// its links, the menu Settings, the skip link, and what stands under and over the bar; the search kept
+// in the URL across typing, a reload, Back and Forward; New ticket as its own page (SF-422): its
+// return to the filtered board, a draft held over Back and Forward and a closing tab, and its fit at
+// 1280 px.
 import assert from 'node:assert/strict';
+import { fixtureReply } from '../../src/dashboard-fixtures.js';
 import { browserTest, eventually, type Fixture, JOBS, PLANNED, WS } from './support.js';
 
 const keysIn = (fx: Fixture, selector: string): Promise<string[]> => fx.page.locator(`${selector} .card .key`).allTextContents();
@@ -175,40 +177,603 @@ browserTest('queue: a drag of SF-T2 above SF-T1 posts api/queue/move to position
   assert.deepEqual(fx.queue.calls, [{ method: 'move', args: [WS, PLANNED.second, 1] }]);
 });
 
-browserTest('top bar: More opens its menu and each item its page; Settings opens Workspaces, whose Workflow and Skills links open those pages; Home shows Needs you', async (fx) => {
+// The pages' reads of these answered with the data of the page pictures (src/dashboard-fixtures.ts);
+// while hold is set, they wait for it.
+interface Reads { hold: Promise<void> | null }
+async function fixtureData(fx: Fixture): Promise<Reads> {
+  const reads: Reads = { hold: null };
+  await fx.page.route(/\/api\/(goals|stats|digests|worklog|skills)(\/|\?|$)/, async (route) => {
+    await reads.hold;
+    const url = new URL(route.request().url());
+    const reply = fixtureReply(url.pathname.slice(url.pathname.indexOf('/api/')), url.searchParams);
+    await (reply?.kind === 'json' ? route.fulfill({ json: reply.body }) : route.fulfill({ status: 404 })).catch(() => undefined); // the test ended with the read still open
+  });
+  return reads;
+}
+// The focused element: its id, a heading's words, else its tag.
+const focus = (fx: Fixture): Promise<string> => fx.page.evaluate(() => {
+  const node = document.activeElement;
+  return node === null ? '' : node.id !== '' ? node.id : node.tagName === 'H2' ? `h2 ${node.textContent}` : node.tagName;
+});
+const HEADINGS: Readonly<Record<string, string>> = { goals: 'h2 How the factory is doing', stats: 'h2 Stats', digest: 'h2 Morning digest', worklog: 'h2 Worklog' };
+const DRAWN: Readonly<Record<string, string>> = { goals: '#goals .gl-tiles', stats: '#stats .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-table' };
+const menuItem = (fx: Fixture, part: string) => fx.page.locator('#settings-menu').getByRole('menuitem', { name: part });
+async function openPart(fx: Fixture, part: string): Promise<void> {
+  await fx.page.locator('#open-settings').click();
+  await menuItem(fx, part).click();
+}
+// Whether the element is what a click at the middle of the selector's first match hits.
+const onTop = (fx: Fixture, selector: string): Promise<boolean> => fx.page.locator(selector).first().evaluate((node) => {
+  const { left, top, width, height } = node.getBoundingClientRect();
+  return node.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+});
+const topOf = (fx: Fixture, selector: string): Promise<number> => fx.page.locator(selector).first().evaluate((node) => Math.round(node.getBoundingClientRect().top));
+const barEnd = (fx: Fixture): Promise<number> => fx.page.locator('#topbar').evaluate((node) => Math.round(node.getBoundingClientRect().bottom));
+
+// Every kind of page by its address: the element that shows it, and the entry marked.
+const EVERY_PAGE: ReadonlyArray<readonly [string, string, string]> = [
+  ['home', '#board', 'open-home'], ['board', '#board', 'open-board'], ['goals', '#goals', 'open-goals'], ['stats', '#stats', 'open-stats'], ['digest', '#digest', 'open-digest'], ['worklog', '#worklog', 'open-worklog'],
+  ['workflow', '#workflow', 'open-settings'], ['settings', '#settings', 'open-settings'], ['settings/digest', '#settings', 'open-settings'], ['new-ticket', '#new-ticket', 'open-new-ticket'],
+  [`${WS}/${JOBS.ready}`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/changes`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/mr`, '#job', 'open-board'],
+  [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket', 'open-board'], [`archive/${WS}/${JOBS.pushed}/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`, '#archived-mr', 'open-board'],
+];
+
+browserTest('top bar: every page opened by its address, then by Back and Forward, has the same bar above it with its entry marked and nothing of the page under it; Goals, Stats, Digest and Worklog have the focus on their heading before their data arrive and after', async (fx) => {
+  const reads = await fixtureData(fx);
+  await fx.open('home');
+  await fx.page.locator('#open-worklog').waitFor();
+  await fx.page.evaluate(() => {
+    Object.assign(window, { firstBar: document.getElementById('topbar') });
+  });
+  const check = async (index: number, how: string): Promise<void> => {
+    const [address, page, entry] = EVERY_PAGE[index]!;
+    const at = `#${address}, ${how}`;
+    await fx.page.locator(page).waitFor();
+    await eventually(async () => hash(fx), `#${address}`);
+    assert.deepEqual(await fx.page.locator('#topbar [aria-current="page"]').evaluateAll((nodes) => nodes.map((node) => node.id)), [entry], at);
+    assert.equal(await fx.page.evaluate(() => document.getElementById('topbar') === (window as unknown as { firstBar: Element }).firstBar), true, at);
+    assert.deepEqual([await topOf(fx, page) === await barEnd(fx), await onTop(fx, `#${entry}`), await onTop(fx, '.topbar .brand')], [true, true, true], at);
+    if (HEADINGS[address] !== undefined) {
+      await eventually(() => focus(fx), HEADINGS[address]!);
+    }
+  };
+  for (const [index, [address]] of EVERY_PAGE.entries()) {
+    const drawn = DRAWN[address];
+    let release = (): void => undefined;
+    if (drawn !== undefined) {
+      reads.hold = new Promise((resolve) => (release = resolve));
+    }
+    await fx.open(address);
+    await check(index, 'opened');
+    if (drawn !== undefined) {
+      release();
+      reads.hold = null;
+      await fx.page.locator(drawn).first().waitFor();
+      await check(index, 'with its data');
+    }
+  }
+  for (let index = EVERY_PAGE.length - 2; index >= 0; index -= 1) {
+    await fx.page.goBack();
+    await check(index, 'by Back');
+  }
+  for (let index = 1; index < EVERY_PAGE.length; index += 1) {
+    await fx.page.goForward();
+    await check(index, 'by Forward');
+  }
+
+  // Loaded at the address, the browser goes to the element that it names; the heading keeps the focus.
+  for (const address of Object.keys(HEADINGS)) {
+    await fx.page.goto('about:blank');
+    await fx.open(address);
+    await fx.page.locator(DRAWN[address]!).first().waitFor();
+    await eventually(() => focus(fx), HEADINGS[address]!);
+  }
+
+  // The daily worklog off: its address opens its page, and no entry is marked.
+  await fx.page.unroute(/\/api\/(goals|stats|digests|worklog|skills)(\/|\?|$)/);
+  await fx.page.goto('about:blank');
+  await fx.open('worklog');
+  await fx.page.locator('#worklog').waitFor();
+  assert.equal(await fx.page.locator('#open-worklog').isHidden(), true);
+  assert.equal(await fx.page.locator('#topbar [aria-current]').count(), 0);
+});
+
+browserTest('top bar: each entry, New ticket and a card open their page; the four with a heading have the focus there again after New ticket, by Cancel, by Escape and by Back', async (fx) => {
+  await fixtureData(fx);
+  await fx.open('board');
+  await fx.page.locator('#open-worklog').waitFor();
+  for (const [name, entry, heading] of [['home', 'open-home', null], ['board', 'open-board', null], ...Object.entries(HEADINGS).map(([page, words]) => [page, `open-${page}`, words] as const)] as const) {
+    await fx.page.locator(`#${entry}`).click();
+    await eventually(async () => hash(fx), `#${name}`);
+    if (heading === null) {
+      continue;
+    }
+    await eventually(() => focus(fx), heading);
+    for (const leave of [
+      () => fx.page.locator('#nt-cancel').click(),
+      async () => { await fx.page.locator('#ticket-title').press('Escape'); await fx.page.keyboard.press('Escape'); },
+      () => fx.page.goBack(),
+    ]) {
+      await fx.page.locator('#open-new-ticket').click();
+      await eventually(() => focus(fx), 'ticket-title');
+      await leave();
+      await eventually(async () => [hash(fx), await focus(fx)], [`#${name}`, heading]);
+    }
+  }
+  await fx.page.locator('#open-board').click();
+  await card(fx, JOBS.ready).locator('.title').click();
+  await fx.page.locator('#job').waitFor();
+  assert.equal(hash(fx), `#${WS}/${JOBS.ready}`);
+  await fx.page.locator('#open-board').click();
+  await fx.page.locator('[data-group="waiting:unqueued"]').click();
+  await card(fx, PLANNED.unqueued).locator('.title').click();
+  await fx.page.locator('#ticket').waitFor();
+  assert.equal(hash(fx), `#${WS}/${PLANNED.unqueued}/ticket`);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('top bar: the skip link is the first tab stop, in sight while it has the focus, and leads to the page\'s heading or its first crumb without a new address or entry; Enter on it and on an entry leaves the marked entry of the Stream alone', async (fx) => {
+  await fixtureData(fx);
+  await fx.open('board');
+  await card(fx, JOBS.ready).waitFor();
+  const inSight = (): Promise<boolean> => fx.page.locator('#skip').evaluate((node) => node.getBoundingClientRect().top >= 0);
+  assert.equal(await inSight(), false);
+  await fx.page.keyboard.press('Tab');
+  await eventually(() => focus(fx), 'skip');
+  assert.equal(await inSight(), true);
+  await fx.page.keyboard.press('Tab');
+  assert.equal(await focus(fx), 'open-home');
+  for (const [address, page] of EVERY_PAGE) {
+    await fx.open(address);
+    await fx.page.locator(page).waitFor();
+    const entries = await fx.page.evaluate(() => history.length);
+    await fx.page.locator('#skip').focus();
+    await fx.page.keyboard.press('Enter');
+    const start = await fx.page.evaluate((selector) => {
+      const node = document.activeElement!;
+      return [document.querySelector(selector)!.contains(node), node.tagName === 'H2' || node.matches('.crumbs .back')];
+    }, page);
+    assert.deepEqual([start, hash(fx), await fx.page.evaluate(() => history.length)], [[true, true], `#${address}`, entries], address);
+  }
+
+  // The Stream's marked entry opens with Enter, but not from the bar or the skip link.
+  await fx.open(`${WS}/${JOBS.working}`);
+  await fx.page.locator('#stream li.e').first().waitFor();
+  await fx.page.locator('#streamwrap').focus();
+  await fx.page.keyboard.press('j');
+  const stream = (): Promise<string> => fx.page.locator('#stream').evaluate((node) => node.innerHTML);
+  assert.equal(await fx.page.locator('#stream li.e.sel').count(), 1);
+  const before = await stream();
+  await fx.page.locator('#skip').focus();
+  await fx.page.keyboard.press('Enter');
+  assert.equal(await fx.page.evaluate(() => document.activeElement?.matches('#jhead .crumbs .back')), true);
+  assert.equal(await stream(), before);
+  await fx.page.locator('#open-goals').focus();
+  await fx.page.keyboard.press('Enter');
+  await fx.page.locator('#goals').waitFor();
+  assert.deepEqual([hash(fx), await stream()], ['#goals', before]);
+  assert.deepEqual(fx.problems.filter((problem) => !problem.includes('archived-mr') && !problem.includes('404')), []);
+});
+
+browserTest('top bar: the keys of the Board, the Stream and Changes leave a focused entry, the button Settings and the skip link alone, and work again from the page; Escape leads to the Board from there too', async (fx) => {
+  const pages: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+    ['board', '#cols .card', ['j', 'k', '/']],
+    [`${WS}/${JOBS.working}`, '#stream li.e', ['c', 'm', 'j', 'k', 'G']],
+    [`${WS}/${JOBS.ready}/changes`, '#tlist .trow.sel', ['m', 's', 'n', 'p', '/', 'F7', 'ArrowRight', 'ArrowLeft']],
+  ];
+  const marked = (): Promise<string[]> => fx.page.locator('#stream li.e.sel, #tlist .trow.sel').allTextContents();
+  for (const [address, drawn, keys] of pages) {
+    await fx.open(address);
+    await fx.page.locator(drawn).first().waitFor();
+    const before = await marked();
+    for (const id of ['open-goals', 'open-settings', 'skip']) {
+      await fx.page.locator(`#${id}`).focus();
+      for (const key of keys) {
+        await fx.page.keyboard.press(key);
+        assert.deepEqual([await focus(fx), hash(fx), await marked()], [id, `#${address}`, before], `${key} on ${id} at #${address}`);
+      }
+    }
+  }
+  // The same key from the page itself.
+  await fx.page.locator('#tlist .trow.sel').focus();
+  await fx.page.keyboard.press('s');
+  await eventually(async () => hash(fx), `#${WS}/${JOBS.ready}`);
+  await fx.page.locator('#open-goals').focus();
+  await fx.page.keyboard.press('Escape');
+  await eventually(async () => hash(fx), '#board');
+});
+
+browserTest('top bar: Ctrl+S on an entry, an item of the menu Settings, a select or the skip link saves nothing of a plan or a merge request with unsaved changes; from the page itself it saves once', async (fx) => {
+  const pages = [
+    { address: `${WS}/${PLANNED.unqueued}/ticket`, edit: async () => fx.page.locator('#ticket').getByRole('tab', { name: 'Edit' }).click(), text: '#tkText', saves: () => fx.setup.calls.map((call) => call.method), saved: 'saveTask' },
+    { address: `${WS}/${JOBS.ready}/mr`, edit: async () => undefined, text: '#mrBody', saves: () => fx.actions.calls.map((call) => call.method), saved: 'saveMr' },
+  ];
+  for (const { address, edit, text, saves, saved } of pages) {
+    await fx.page.setViewportSize({ width: 1280, height: 800 });
+    await fx.open(address);
+    await edit();
+    const box = fx.page.locator(text);
+    await eventually(async () => (await box.inputValue()) !== '', true);
+    await box.focus();
+    await fx.page.keyboard.press('Control+End');
+    await fx.page.keyboard.type('\nOne more line.');
+    const typed = await box.inputValue();
+    const press = async (where: string): Promise<void> => {
+      await fx.page.keyboard.press('Control+s');
+      // Long enough for a save to reach the fixture.
+      await fx.page.waitForTimeout(150);
+      assert.deepEqual([saves(), hash(fx), await box.inputValue()], [[], `#${address}`, typed], `${where} at #${address}`);
+    };
+    for (const id of ['open-goals', 'open-settings', 'skip']) {
+      await fx.page.locator(`#${id}`).focus();
+      await press(id);
+    }
+    await fx.page.locator('#open-settings').click();
+    assert.equal(await fx.page.evaluate(() => document.activeElement?.getAttribute('data-page')), 'settings/workspaces');
+    await press('an item of the menu');
+    await fx.page.keyboard.press('Escape');
+    await fx.page.setViewportSize({ width: 1000, height: 800 });
+    await fx.page.locator('#page-select').focus();
+    await press('page-select');
+    await box.focus();
+    await fx.page.keyboard.press('Control+s');
+    await eventually(async () => saves(), [saved]);
+  }
+});
+
+browserTest('top bar: a new ticket\'s card that arrives while a select or the skip link has the focus is marked and leaves the focus there; else the card takes it', async (fx) => {
+  await fx.page.setViewportSize({ width: 1000, height: 800 });
+  // The answer to Create comes before the tickets event that brings the card.
+  await fx.page.route((url) => url.pathname.endsWith('/api/tickets'), async (route) => {
+    const { ticket } = route.request().postDataJSON() as { ticket: string };
+    await route.fulfill({ json: { ok: true, result: { workspace: WS, ticket, path: `.software-factory/${ticket}.md`, base: 'main' } } });
+  });
+  await fx.open('board');
+  for (const [index, id] of ['page-select', 'workspace-filter', 'skip', null].entries()) {
+    const ticket = `SF-${20 + index}`;
+    await fx.page.locator('#open-new-ticket').click();
+    await fx.page.locator('#ticket-key').fill(ticket);
+    await fx.page.locator('#ticket-title').fill('A late card');
+    await fx.page.locator('#ticket-request').fill('Words');
+    await fx.page.locator('#ticket-create').click();
+    await fx.page.locator('#cols').waitFor();
+    if (id !== null) {
+      await fx.page.locator(`#${id}`).focus();
+    }
+    assert.equal(await card(fx, ticket).count(), 0);
+    fx.setup.tasks.set(ticket, { ...fx.setup.tasks.get(PLANNED.unqueued)!, title: 'A late card' });
+    // Any change of the queue sends the tickets again.
+    await fx.page.evaluate((max) => fetch('api/queue/limit', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ max_running: max }) }), 3 + index);
+    await card(fx, ticket).waitFor();
+    assert.equal(await card(fx, ticket).evaluate((node) => node.classList.contains('hl')), true);
+    const at = (): Promise<string | null> => fx.page.evaluate(() => document.activeElement?.getAttribute('data-key') ?? document.activeElement?.id ?? null);
+    assert.equal(await at(), id ?? `${WS}/${ticket}`);
+  }
+});
+
+browserTest('top bar: Changes that arrive while the menu Settings is open, or after the user went to the skip link, leave the focus there; else its selected row takes it', async (fx) => {
+  let hold: Promise<void> | null = null;
+  await fx.page.route(/\/api\/jobs\/[^?]*\/changes(\?|$)/, async (route) => {
+    await hold;
+    await route.continue().catch(() => undefined); // the test ended with the read still open
+  });
+  const rowHasFocus = (): Promise<boolean> => fx.page.evaluate(() => document.activeElement?.matches('#tlist .trow.sel') === true);
+  for (const at of ['menu', 'skip', 'page'] as const) {
+    await fx.page.goto('about:blank');
+    let release = (): void => undefined;
+    hold = new Promise((resolve) => (release = resolve));
+    await fx.open(`${WS}/${JOBS.ready}/changes`);
+    await fx.page.locator('#scrChanges', { hasText: 'Loading…' }).waitFor();
+    if (at === 'menu') {
+      await fx.page.locator('#open-settings').click();
+    } else if (at === 'skip') {
+      await fx.page.locator('#skip').focus();
+    }
+    release();
+    await fx.page.locator('#tlist .trow.sel').waitFor();
+    await fx.page.locator('#dbody').getByText('README.md').or(fx.page.locator('#dbody > *')).first().waitFor();
+    if (at === 'page') {
+      await eventually(rowHasFocus, true);
+    } else {
+      assert.deepEqual([await fx.page.locator('#settings-menu').isVisible(), await fx.page.evaluate(() => document.activeElement?.getAttribute('data-page') ?? document.activeElement?.id)],
+        at === 'menu' ? [true, 'settings/workspaces'] : [false, 'skip']);
+    }
+  }
+});
+
+browserTest('top bar: the button New ticket looks different while its page is open, in light and in dark', async (fx) => {
+  const look = (): Promise<string[]> => fx.page.locator('#open-new-ticket').evaluate((node) => {
+    const { backgroundColor, color, boxShadow } = getComputedStyle(node);
+    return [backgroundColor, color, boxShadow];
+  });
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await fx.page.emulateMedia({ colorScheme });
+    await fx.open('board');
+    await fx.page.locator('#cols').waitFor();
+    const elsewhere = await look();
+    await fx.open('new-ticket');
+    await fx.page.locator('#new-ticket').waitFor();
+    const here = await look();
+    assert.deepEqual(here.map((value, index) => value !== elsewhere[index]), [true, true, true], `${colorScheme}: ${here.join(' ')}`);
+  }
+});
+
+browserTest('top bar: a click with Ctrl and one with the middle button on an entry and on an item of the menu open a tab: the page and the open menu stay, and a begun New ticket asks nothing', async (fx) => {
+  await fx.open(`board?ws=${WS}&q=greeting`);
+  await eventually(() => fx.page.locator('#open-board').getAttribute('href'), `#board?ws=${WS}&q=greeting`);
+  await fx.page.locator('#open-new-ticket').click();
+  await fx.page.locator('#ticket-title').fill('Half a thought');
+  const menu = fx.page.locator('#settings-menu');
+  for (const [target, opened] of [['#settings-menu [data-page="settings/skills"]', '#settings/skills'], ['#open-board', `#board?ws=${WS}&q=greeting`]] as const) {
+    for (const how of [{ modifiers: ['Control' as const] }, { button: 'middle' as const }]) {
+      if (await menu.isHidden()) {
+        await fx.page.locator('#open-settings').click();
+      }
+      const tab = fx.page.context().waitForEvent('page');
+      await fx.page.locator(target).click(how);
+      const other = await tab;
+      await eventually(async () => new URL(other.url()).hash, opened);
+      await other.close();
+      assert.deepEqual([hash(fx), await fx.page.locator('#nt-discard').isHidden(), await menu.isVisible()], ['#new-ticket', true, target !== '#open-board'], `${target} ${JSON.stringify(how)}`);
+    }
+  }
+});
+
+browserTest('top bar: a begun New ticket asks before the bar, the menu Settings or the page select leaves it; while it asks, and while the confirmation of a ticket\'s action is open above the Board or a plan, the bar and the skip link take no click and no key', async (fx) => {
+  await fx.open('board');
+  await card(fx, PLANNED.first).waitFor();
+  // A click where the entry stands, whatever lies there, and a key on it.
+  const deaf = async (at: string, stays: string): Promise<void> => {
+    const was = [hash(fx), await focus(fx)];
+    for (const id of ['open-goals', 'open-settings', 'open-new-ticket']) {
+      const box = (await fx.page.locator(`#${id}`).boundingBox())!;
+      await fx.page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    }
+    for (const id of ['open-goals', 'open-settings', 'skip']) {
+      await fx.page.evaluate((name) => document.getElementById(name)!.focus(), id);
+      assert.notEqual(await focus(fx), id, at);
+    }
+    for (let step = 0; step < 12; step += 1) {
+      await fx.page.keyboard.press('Shift+Tab');
+      assert.equal(await fx.page.evaluate(() => document.activeElement?.closest('#topbar, #skip') === null), true, at);
+    }
+    assert.deepEqual([hash(fx), await fx.page.locator(stays).isVisible(), await fx.page.locator('#settings-menu').isHidden()], [was[0], true, true], at);
+  };
+  const question = fx.page.locator('#nt-discard');
+  for (const [choose, back, to] of [
+    [() => fx.page.locator('#open-stats').click(), 'open-stats', '#stats'],
+    [() => openPart(fx, 'Workspaces'), 'open-settings', '#settings/workspaces'],
+    [() => fx.page.locator('#page-select').selectOption('digest'), 'page-select', '#digest'],
+  ] as const) {
+    await fx.page.setViewportSize({ width: back === 'page-select' ? 360 : 1280, height: 800 });
+    await fx.page.locator('#open-new-ticket').click();
+    await fx.page.locator('#ticket-title').fill('Half a thought');
+    await choose();
+    await question.waitFor();
+    if (back !== 'page-select') {
+      await deaf(`the question from ${back}`, '#nt-discard');
+    }
+    assert.deepEqual([await fx.page.locator('#open-new-ticket').getAttribute('aria-current'), await fx.page.locator('#page-select').inputValue()], ['page', '']);
+    await fx.page.locator('#nt-keep').click();
+    assert.deepEqual([await question.isHidden(), hash(fx), await focus(fx), await fx.page.locator('#ticket-title').inputValue()], [true, '#new-ticket', back, 'Half a thought']);
+    await choose();
+    await fx.page.locator('#nt-discard-ok').click();
+    await eventually(async () => hash(fx), to);
+  }
+
+  // The confirmation, with a card of the Board scrolled under the bar.
+  await fx.page.setViewportSize({ width: 1280, height: 300 });
+  const confirm = fx.page.locator('#ticket-confirm');
+  await fx.page.locator('#open-board').click({ timeout: 5000 }).catch(() => fx.open('board'));
+  await card(fx, PLANNED.first).locator('.title').click();
+  await card(fx, PLANNED.first).getByRole('button', { name: 'Remove from queue…' }).click();
+  await confirm.waitFor();
+  await fx.page.evaluate(() => {
+    const under = document.querySelector('#list-you .card')!;
+    window.scrollTo(0, window.scrollY + under.getBoundingClientRect().top + 10);
+  });
+  await deaf('the confirmation above the Board', '#ticket-confirm');
+  await fx.page.locator('#ticket-cancel').click();
+  await fx.page.locator('#open-goals').click();
+  await eventually(async () => hash(fx), '#goals');
+
+  await fx.page.setViewportSize({ width: 1280, height: 800 });
+  await fx.open(`${WS}/${PLANNED.unqueued}/ticket`);
+  await fx.page.locator('#ticket').getByRole('button', { name: 'Start now…' }).click();
+  await confirm.waitFor();
+  await deaf('the confirmation above a plan', '#ticket-confirm');
+  await fx.page.locator('#ticket-cancel').click();
+  await fx.page.locator('#open-settings').click();
+  await menuItem(fx, 'Skills').click();
+  await eventually(async () => hash(fx), '#settings/skills');
+  assert.deepEqual(fx.queue.calls, []);
+});
+
+browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the panel about the factory\'s health: one of them is open, and one Escape closes it with the focus on its button; the minute\'s redraw leaves the menu, a select and the focus alone', async (fx) => {
+  await fixtureData(fx);
+  await fx.page.clock.install();
+  await fx.open('board');
+  await fx.page.locator('#open-worklog').waitFor();
+  assert.deepEqual(await fx.page.locator('.topbar .tabs > a:visible, .topbar .tabs button').allTextContents().then((texts) => texts.map((text) => text.replace(/\s+/g, ' ').trim())),
+    ['Home 3', 'Board', 'Goals', 'Stats', 'Digest', 'Worklog (1)', 'Settings ▾']);
+  const button = fx.page.locator('#open-settings');
+  const menu = fx.page.locator('#settings-menu');
+  await button.click();
+  await menu.waitFor();
+  assert.equal(await button.getAttribute('aria-expanded'), 'true');
+  await eventually(() => menu.locator('[role="menuitem"]').evaluateAll((items) => items.map((item) => [...item.children].map((child) => child.textContent))),
+    [['Workspaces', '1 workspace'], ['Workflows', 'In 1 workspace'], ['Skills', '2 in use'], ['Digest settings', '08:00'], ['Worklog settings', 'On, 8h a day']]);
+  const at = (): Promise<string | null> => fx.page.evaluate(() => document.activeElement?.getAttribute('data-page') ?? document.activeElement?.id ?? null);
+  assert.equal(await at(), 'settings/workspaces');
+  // The minute's redraw.
+  await fx.page.keyboard.press('ArrowDown');
+  await fx.page.clock.runFor(61_000);
+  assert.deepEqual([await menu.isVisible(), await at()], [true, 'workflow']);
+  // The Board's own key for its search does not reach out of the open menu.
+  await fx.page.keyboard.press('/');
+  assert.deepEqual([await menu.isVisible(), await at()], [true, 'workflow']);
+  // A click outside closes it, and so does another click on its button; no focus moves back.
+  await fx.page.locator('#board-search').click();
+  assert.deepEqual([await menu.isHidden(), await at()], [true, 'board-search']);
+  await button.click();
+  await button.click();
+  assert.deepEqual([await menu.isHidden(), await at()], [true, 'open-settings']);
+  // Space and Enter open it on its first item, Up on its last; Tab goes on to what stands after it.
+  for (const [key, first] of [[' ', 'settings/workspaces'], ['Enter', 'settings/workspaces'], ['ArrowDown', 'settings/workspaces'], ['ArrowUp', 'settings/worklog']] as const) {
+    await button.focus();
+    await fx.page.keyboard.press(key);
+    assert.deepEqual([await menu.isVisible(), await at()], [true, first], key);
+    await fx.page.keyboard.press('Escape');
+    assert.deepEqual([await menu.isHidden(), await at(), hash(fx)], [true, 'open-settings', '#board'], key);
+  }
+  await fx.page.keyboard.press('ArrowDown');
+  await fx.page.keyboard.press('Tab');
+  assert.deepEqual([await menu.isHidden(), await at()], [true, 'health-light']);
+
+  // The panel about the health and the menu.
+  const health = fx.page.locator('#health-panel');
+  await fx.page.keyboard.press('Enter');
+  await health.waitFor();
+  await button.focus();
+  await fx.page.keyboard.press('ArrowDown');
+  assert.deepEqual([await menu.isVisible(), await health.isHidden()], [true, true]);
+  await fx.page.locator('#health-light').focus();
+  await fx.page.keyboard.press('Enter');
+  assert.deepEqual([await menu.isHidden(), await health.isVisible()], [true, true]);
+  await fx.page.keyboard.press('Escape');
+  assert.deepEqual([await health.isHidden(), await at(), hash(fx)], [true, 'health-light', '#board']);
+
+  // Enter follows the item, and so does Space; the focus is on the menu's button.
+  for (const [key, down, to] of [['Enter', 2, '#settings/skills'], [' ', 3, '#settings/digest']] as const) {
+    await button.focus();
+    await fx.page.keyboard.press('ArrowDown');
+    for (let step = 0; step < down; step += 1) {
+      await fx.page.keyboard.press('ArrowDown');
+    }
+    await fx.page.keyboard.press(key);
+    await eventually(async () => [hash(fx), await at(), await menu.isHidden()], [to, 'open-settings', true]);
+  }
+  // Scrolled away from the part in the address, a click on it leads back to its start.
+  const part = (): Promise<boolean> => fx.page.locator('#set-digest').evaluate((node) => Math.abs(node.getBoundingClientRect().top - document.getElementById('settings-scroll')!.getBoundingClientRect().top) < 40);
+  await eventually(part, true);
+  await fx.page.locator('#settings-scroll').hover();
+  await fx.page.mouse.wheel(0, -5000);
+  await eventually(part, false);
+  await openPart(fx, 'Digest settings');
+  await eventually(part, true);
+  assert.equal(hash(fx), '#settings/digest');
+
+  // The selects keep their options and the focus over a minute's redraw.
+  await fx.page.setViewportSize({ width: 1000, height: 800 });
+  await fx.open('board');
+  for (const id of ['page-select', 'workspace-filter']) {
+    await fx.page.locator(`#${id}`).focus();
+    const kept = await fx.page.locator(`#${id} option`).elementHandles();
+    await fx.page.clock.runFor(61_000);
+    assert.equal(await focus(fx), id);
+    for (const option of kept) {
+      assert.equal(await option.evaluate((node) => node.isConnected), true, id);
+    }
+  }
+});
+
+for (const width of [1280, 360] as const) {
+  browserTest(`top bar: at ${width} px it stays in sight over the week panel of Goals and the panel of Skills; another page or part, chosen in it or reached by Back, closes them, and Goals opens again on its heading`, async (fx) => {
+    await fixtureData(fx);
+    await fx.page.setViewportSize({ width, height: 800 });
+    await fx.open('digest');
+    const choose = (address: string, item: string): Promise<unknown> => (width < 1100 ? fx.page.locator('#page-select').selectOption(address)
+      : address.startsWith('settings/') ? openPart(fx, item) : fx.page.locator(`#open-${address}`).click());
+    const week = fx.page.locator('.gl-panel');
+    const openWeek = async (): Promise<void> => {
+      await fx.page.locator('#goals .gl-tiles').waitFor();
+      if (await fx.page.locator('.gl-tables').getAttribute('open') === null) {
+        await fx.page.locator('.gl-tables > summary').click();
+      }
+      await fx.page.locator('[data-gl^="week-"]').first().click();
+      await week.waitFor();
+      assert.deepEqual([await topOf(fx, '.gl-panel') === await barEnd(fx), await onTop(fx, '#open-new-ticket'), await onTop(fx, '.topbar .brand img')], [true, true, true]);
+    };
+    const onHeading = async (): Promise<void> => {
+      await fx.page.locator('#goals').waitFor();
+      await eventually(() => focus(fx), HEADINGS.goals!);
+      // Measured in one step, because the page is drawn anew when its data arrive; then once more after that.
+      const shown = (): Promise<[number, boolean]> => fx.page.evaluate(() => {
+        const { top } = document.querySelector('.gl-title')!.getBoundingClientRect();
+        return [document.querySelectorAll('.gl-panel').length, top >= document.getElementById('topbar')!.getBoundingClientRect().bottom && top < 400];
+      });
+      assert.deepEqual(await shown(), [0, true]);
+      await fx.page.locator('#goals .gl-tiles').waitFor();
+      assert.deepEqual([await shown(), await focus(fx)], [[0, true], HEADINGS.goals!]);
+    };
+    await fx.open('goals');
+    await openWeek();
+    await choose('digest', '');
+    await fx.page.locator('#digest').waitFor();
+    await fx.page.goBack();
+    await onHeading();
+    await openWeek();
+    await fx.page.goBack();
+    await eventually(async () => hash(fx), '#digest');
+    await fx.page.goForward();
+    await onHeading();
+
+    const text = fx.page.locator('.sk-panel');
+    const openText = async (): Promise<void> => {
+      await fx.page.locator('[data-sk-open="fixture-skill"]').click();
+      // The panel is drawn anew when its text arrives.
+      await text.getByText('What the fixture skill says.').waitFor();
+      await eventually(async () => [await topOf(fx, '.sk-panel') === await barEnd(fx), await onTop(fx, '#open-new-ticket')], [true, true]);
+    };
+    await fx.open('settings/workspaces');
+    await choose('settings/skills', 'Skills');
+    await openText();
+    await choose('settings/digest', 'Digest settings');
+    assert.deepEqual([await text.count(), hash(fx)], [0, '#settings/digest']);
+    await fx.page.goBack();
+    await openText();
+    await fx.page.goBack();
+    await eventually(async () => [await text.count(), hash(fx)], [0, '#settings/workspaces']);
+    assert.deepEqual(fx.problems, []);
+  });
+}
+
+browserTest('top bar: the menu Settings and the panel about the factory\'s health lie over a page and over the picture of a plan, which begins 8 px under the bar', async (fx) => {
+  const tickets = fx.setup.tickets.bind(fx.setup);
+  fx.setup.tickets = async () => (await tickets()).map((row) => ({ ...row, attachments: [{ name: '1.png' }] as never[] }));
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+  await fx.page.route(/\/attachments\/1\.png/, (route) => route.fulfill({ contentType: 'image/png', body: png }));
+  await fx.page.setViewportSize({ width: 1280, height: 800 });
+  const overAll = async (at: string): Promise<void> => {
+    await fx.page.locator('#open-settings').click();
+    for (const part of ['settings/workspaces', 'settings/worklog']) {
+      assert.equal(await onTop(fx, `#settings-menu [data-page="${part}"]`), true, `${at}: ${part}`);
+    }
+    await fx.page.locator('#health-light').click();
+    assert.equal(await onTop(fx, '#health-panel'), true, `${at}: the health`);
+    await fx.page.locator('#health-light').click();
+  };
+  await fx.open(`${WS}/${JOBS.working}`);
+  await fx.page.locator('#stream li.e').first().waitFor();
+  await overAll('a job');
+  await fx.open(`${WS}/${PLANNED.unqueued}/ticket`);
+  await fx.page.locator('#ticket [data-tkimg="view"]').click();
+  await fx.page.locator('.tk-viewer').waitFor();
+  const viewer = (await fx.page.locator('.tk-viewer').boundingBox())!;
+  assert.deepEqual([Math.round(viewer.x), Math.round(viewer.y) - await barEnd(fx), Math.round(viewer.x + viewer.width), Math.round(viewer.y + viewer.height)], [64, 8, 1216, 760]);
+  await overAll('the picture');
+  await fx.page.locator('#open-goals').click();
+  await eventually(async () => hash(fx), '#goals');
+});
+
+browserTest('top bar: Settings is one page under it, whose Workflow link opens the Workflow page; Home shows Needs you', async (fx) => {
   await fx.open();
   await card(fx, JOBS.working).waitFor();
-  const more = fx.page.locator('#open-more');
-  const menu = fx.page.locator('#more-menu');
-  assert.deepEqual(await fx.page.locator('.topbar .tabs > button, .topbar .tabs > .navwrap > button').allTextContents().then((texts) => texts.map((text) => text.replace(/\s+/g, ' ').trim())),
-    ['Home 3', 'Board', 'Settings', 'More']);
-  // The menu: its items with what each shows, the first focused; Escape closes it, the focus back on More.
-  await more.click();
-  await menu.waitFor();
-  assert.equal(await more.getAttribute('aria-expanded'), 'true');
-  assert.deepEqual(await menu.locator('[role="menuitem"]:visible b').allTextContents(), ['Goals', 'Stats', 'Digest']);
-  assert.equal(await fx.page.evaluate(() => document.activeElement?.id), 'open-goals');
-  await fx.page.keyboard.press('Escape');
-  await menu.waitFor({ state: 'hidden' });
-  assert.equal(await fx.page.evaluate(() => document.activeElement?.id), 'open-more');
-  for (const [item, page] of [['open-goals', 'goals'], ['open-stats', 'stats'], ['open-digest', 'digest']] as const) {
-    await more.click();
-    await fx.page.locator(`#${item}`).click();
-    await fx.page.locator(`#${page}`).waitFor();
-    assert.equal(await menu.isHidden(), true, `${item} closes the menu`);
-    assert.equal(hash(fx), `#${page}`);
-    // The page's own ← Board goes back; Stats, which carries the top bar, goes back by its Board tab.
-    await fx.page.locator(page === 'stats' ? '#stats #open-board' : `#${page} [data-back]`).click();
-    await fx.page.locator('#cols').waitFor();
-    assert.equal(await fx.page.locator(`#${page}`).isHidden(), true);
-  }
-  // Settings: its page under the top bar, Settings marked; its Skills section embedded, with the
-  // skills read; Workflow the last section, whose link opens the Workflow page.
-  await fx.page.locator('#open-settings').click();
+  // Its Skills section embedded, with the skills read; Workflow the last section.
+  await openPart(fx, 'Workspaces');
   await fx.page.locator('#settings').waitFor();
-  assert.equal(hash(fx), '#settings');
+  assert.equal(hash(fx), '#settings/workspaces');
   assert.deepEqual([await fx.page.locator('#settings-title').innerText(), await fx.page.locator('#open-settings').getAttribute('aria-current'), await fx.page.locator('#drawer').isHidden()], ['Settings', 'page', true]);
-  assert.equal(await fx.page.locator('#settings .topbar').count(), 1);
   assert.deepEqual(await fx.page.locator('#settings .set-sec h3').allInnerTexts(), ['Workspaces', 'Morning digest', 'Worklog', 'Skills', 'Workflow']);
   await fx.page.locator('#set-skills .sk-table, #set-skills .sk-body p').first().waitFor();
   assert.equal(await fx.page.locator('#skills').count(), 0);

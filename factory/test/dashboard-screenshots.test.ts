@@ -106,6 +106,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // Digest's Worklog row too.
     ['settings.ts', ['#settings', '#settings/skills']], ['skills.ts', ['#settings/skills']],
     ['worklog.ts', ['#digest', '#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['ticket-images.ts', ['#fixture/SF-4/ticket', '#new-ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
+    // New ticket's form, and a ticket's plan with its source.
+    ['planning-source.ts', ['#fixture/SF-4/ticket', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
     // the job's screens also the workflow agents' two stops (SF-9, SF-10), a pinned skill's stop (SF-15),
     // a failed hook's (SF-16) and the board; the Merge request screen's files every Merge request
@@ -136,6 +138,10 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   for (const path of ['factory/src/dashboard.ts', 'web/board.ts', 'factory/webx/board.ts', 'factory/staticx.css', 'README.md']) {
     assert.deepEqual(dashboardHashesOf([path]), [], path);
   }
+  // A change of the scripts that open the pages under the top bar shows every kind of page.
+  const pages = ['header', 'routing', 'home', 'job-page', 'planning-source', 'reports', 'goals', 'worklog', 'settings'].map((name) => `factory/web/${name}.ts`);
+  const kinds = ['#home', '#board', J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#goals', '#stats', '#digest', '#worklog', '#workflow', '#settings', '#new-ticket'];
+  assert.deepEqual(kinds.filter((hash) => !dashboardHashesOf(pages).includes(hash)), []);
   // Each page once, in PAGES order, whatever the order of the files.
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#settings/skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
@@ -147,11 +153,13 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   assert.deepEqual([ALL.indexOf('#settings/skills') === ALL.indexOf('#settings') + 1, PAGES.get('#settings/skills')], [true, { selector: '#set-skills .sk-use', text: 'fixture', min: 2 }]);
 });
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts the shared pages', () => {
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts and planning-source.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
-  assert.deepEqual(legacyOf(['factory/web/settings.ts']), ALL.filter((hash) => SHARED.includes(hash)));
+  for (const name of ['settings.ts', 'planning-source.ts']) {
+    assert.deepEqual(legacyOf([`factory/web/${name}`]), ALL.filter((hash) => SHARED.includes(hash)), name);
+  }
   const order = [...LEGACY_MAPPING.PAGES.keys()];
   assert.deepEqual(order, ALL.map((hash) => (hash === '#settings' ? '#skills' : hash)));
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
@@ -698,7 +706,7 @@ test('the Goals readiness holds on both versions of the page once both weeks are
 // Why the real capture test skips.
 const realSkip = (): string | false => (!bubblewrapStarts() ? BWRAP_CANNOT_START : browserSkip());
 
-test('with the real browser (through a pass-through bwrap): every page of this checkout\'s dashboard is drawn on the fixture and captured in both themes, Goals and Workflow included', { skip: browserSkip(), timeout: 300_000 }, async (t) => {
+test('with the real browser (through a pass-through bwrap): every page of this checkout\'s dashboard is drawn on the fixture and captured in both themes, in two captures, Goals and Workflow included', { skip: browserSkip(), timeout: 300_000 }, async (t) => {
   const factory = realpathSync(fileURLToPath(PACKAGE_ROOT));
   const tree = join(realpathSync(root), 'wt-pages');
   for (const name of ['web', 'static', 'tsconfig.web.json']) {
@@ -708,14 +716,22 @@ test('with the real browser (through a pass-through bwrap): every page of this c
   // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
-  // Every file WEB_PAGES names: every page.
+  // Every file WEB_PAGES names: every page. In two captures of half the files each, because the pictures
+  // of every page together can be more than one capture's answer holds; a page of both halves is in both.
   const paths = Object.keys(INSTALLED_MAPPING.WEB_PAGES).map((name) => `factory/web/${name}`);
-  const { shots } = await captureDashboard({ worktree: tree, paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
-  assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(ALL));
-  for (const shot of shots) {
-    assert.ok(shot.png.length > 10_000 && shot.png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE), `${shot.label}: ${shot.png.length} bytes`);
+  const half = Math.ceil(paths.length / 2);
+  const bwrap = await passThroughBwrap();
+  const taken = new Set<string>();
+  for (const files of [paths.slice(0, half), paths.slice(half)]) {
+    const { shots } = await captureDashboard({ worktree: tree, paths: files, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap });
+    assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(dashboardHashesOf(files)));
+    for (const shot of shots) {
+      assert.ok(shot.png.length > 10_000 && shot.png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE), `${shot.label}: ${shot.png.length} bytes`);
+      taken.add(shot.label);
+    }
+    assert.deepEqual(await scratchLeft(tmp), []);
   }
-  assert.deepEqual(await scratchLeft(tmp), []);
+  assert.deepEqual([...taken].sort(), dashboardLabels(ALL).sort());
 });
 
 // A test-only page script: api/workflows answered as an older projection, its step nodes without

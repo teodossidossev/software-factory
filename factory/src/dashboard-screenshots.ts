@@ -27,8 +27,9 @@ export { screenshotsApply } from './workspace-engine.js';
 export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
 
 // Use this mapping when a fixture exports neither WEB_PAGES nor SHARED or a result has no labels.
+// A script left out here shows the shared pages.
 const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => name !== 'settings.ts')),
+  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => name !== 'settings.ts' && name !== 'planning-source.ts')),
   'setup.ts': ['#new-ticket'], 'skills.ts': ['#skills'], 'worklog.ts': ['#worklog'], 'digest-brief.ts': ['#digest'],
 };
 export const LEGACY_MAPPING: FixtureMapping = {

@@ -886,7 +886,7 @@ function renderBoard(): void {
   const actionable = actionableCount();
   fillColumn('you', actionable, you, ticketsKnown);
   renderLanded();
-  document.title = `${actionable > 0 ? `(${actionable}) ` : ''}Software Factory`;
+  renderTitle();
   const loading = loadLine();
   let hint = loading !== null && ui.screen === 'board' ? loading : '';
   if (loading === null && (state.workspaces ?? []).length === 0) {
@@ -924,7 +924,11 @@ function showHighlight(): void {
   if (card !== null) {
     state.highlightShown = true;
     card.scrollIntoView({ block: 'nearest' });
-    card.focus();
+    // The row can arrive after the user went to the bar or the skip link, which then keep the focus.
+    // The menu Settings can be open with no focus in it, after a click beside its items.
+    if (!settingsMenuOpen && !onBar(document.activeElement)) {
+      card.focus();
+    }
   }
 }
 

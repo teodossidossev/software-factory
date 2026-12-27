@@ -144,7 +144,7 @@ const READY = jobRow('SF-1', 'Greet the whole world', 'ready_for_human_review', 
   availability: { approve: '', abort: '', say: '' },
 });
 const WORKING = jobRow('SF-2', 'Show the greeting on the start page', 'working', {
-  review: null, now: { who: 'implementer', what: 'Editing src/greeting.ts', ts: at('11:05') },
+  review: null, now: { who: 'Implementer', what: 'Run the tests of the greeting, the start page and the footer, and list only the ones that fail with their first message', ts: at('11:05') },
   progress: { steps: [{ text: 'Code', done: false }, { text: 'Review', done: false }], phase: 'code', fix_round: 0, ready_from: at('11:40'), ready_to: at('12:10') },
 });
 const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {

@@ -238,15 +238,17 @@ test('board jobs (SF-077): now is the Implementer\'s last step from the tail of 
     await store.jobs.write({ ...store.job, state: 'preparing_mr' });
     assert.deepEqual((await rows())['T-1'].now, { who: 'MR writer', what: 'writing the MR text', ts: '2026-11-01T10:05:00.000Z' });
 
-    // Working: the last tool call as the verb and its short input, or the first line of the last text;
-    // the reviewers' messages are not the Implementer's.
+    // Working: what the last tool call does, or the first line of the last text; the reviewers'
+    // messages are not the Implementer's.
     await store.jobs.write({ ...store.job, state: 'working' });
-    assert.deepEqual((await rows())['T-1'].now, { who: 'Implementer', what: 'Bash {"command":"npm test"}', ts: '2026-11-01T10:00:03.000Z' });
+    assert.deepEqual((await rows())['T-1'].now, { who: 'Implementer', what: 'Running npm test', ts: '2026-11-01T10:00:03.000Z' });
     await store.jobs.appendEvent('app', 'T-1', said('2026-11-01T10:10:00.000Z', text('Reading the store'), tool('Read', { file_path: 'factory/src/jobs.ts' })));
     await store.jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:11:00.000Z', iteration: 1, type: 'review_message', reviewer: 'claude', message: said('x', tool('Grep', { pattern: 'x' })).message });
-    assert.deepEqual((await rows())['T-1'].now, { who: 'Implementer', what: 'Read factory/src/jobs.ts', ts: '2026-11-01T10:10:00.000Z' });
+    assert.deepEqual((await rows())['T-1'].now, { who: 'Implementer', what: 'Reading factory/src/jobs.ts', ts: '2026-11-01T10:10:00.000Z' });
     await store.jobs.appendEvent('app', 'T-1', said('2026-11-01T10:12:00.000Z', text('  All tests pass.\nNext: the docs.')));
     assert.deepEqual((await rows())['T-1'].now, { who: 'Implementer', what: 'All tests pass.', ts: '2026-11-01T10:12:00.000Z' });
+    await store.jobs.appendEvent('app', 'T-1', said('2026-11-01T10:12:30.000Z', text(`${'y'.repeat(201)}\nNext: the docs.`)));
+    assert.deepEqual((await rows())['T-1'].now, { who: 'Implementer', what: `${'y'.repeat(199)}…`, ts: '2026-11-01T10:12:30.000Z' });
 
     // Only the tail is read: a step further back than NOW_TAIL_BYTES is not found, though its tool
     // call still counts.
@@ -254,6 +256,55 @@ test('board jobs (SF-077): now is the Implementer\'s last step from the tail of 
     await appendFile(store.jobs.eventsPath('app', 'T-1'), `${filler}\n`.repeat(Math.ceil(NOW_TAIL_BYTES / filler.length) + 1));
     const row = (await rows())['T-1'];
     assert.deepEqual([row.now, row.tool_calls], [null, 2]);
+  });
+});
+
+test('board jobs: now says in words what the Implementer\'s last tool call does, with paths of the worktree relative to it and never the whole input', async () => {
+  await withDashboard('dash-board-now-words', fakeActions(), async (dashboard, store) => {
+    const words = async (name: string, input: unknown): Promise<string> => {
+      await store.jobs.appendEvent('app', 'T-1', said('2026-11-01T10:10:00.000Z', { type: 'tool_use', name, input }));
+      return (JSON.parse((await fetchRaw(new URL('api/jobs', dashboard.url))).body).jobs as Array<Record<string, any>>).find((row) => row.ticket === 'T-1')!.now.what;
+    };
+    const check = async (cases: Array<[name: string, input: unknown, what: string]>): Promise<void> => {
+      for (const [name, input, what] of cases) {
+        assert.equal(await words(name, input), what, `${name} ${JSON.stringify(input)}`);
+      }
+    };
+    await store.jobs.write({ ...store.job, state: 'working', worktree: '/work/T-1' });
+    await check([
+      ['Bash', { command: 'npm run typecheck 2>&1 | tail -5', description: 'Check the types' }, 'Check the types'],
+      ['Bash', { command: 'npm test', description: 'Check the types\n  and the   tests' }, 'Check the types and the tests'],
+      ['Bash', { command: 'npm  test', timeout: 5000 }, 'Running npm test'],
+      ['Bash', { command: '\n  \n  cd factory\nnpm test\n', description: ' \n' }, 'Running cd factory'],
+      ['Bash', { command: 'npm test', description: 7 }, 'Running npm test'],
+      ['Read', { file_path: '/work/T-1/src/a.ts', offset: 10 }, 'Reading src/a.ts'],
+      ['Read', { file_path: 'src/a.ts' }, 'Reading src/a.ts'],
+      ['Edit', { file_path: '/work/T-1/src/a.ts', old_string: 'secret', new_string: 'other' }, 'Editing src/a.ts'],
+      ['Write', { file_path: '/work/T-1/..notes/b.ts', content: 'secret' }, 'Editing ..notes/b.ts'],
+      ['NotebookEdit', { notebook_path: '/work/T-1/plots.ipynb', new_source: 'secret' }, 'Editing plots.ipynb'],
+      // Outside the worktree, also in a folder whose name begins like it.
+      ['Read', { file_path: '/work/T-10/src/a.ts' }, 'Reading /work/T-10/src/a.ts'],
+      ['Read', { file_path: '/work/T-1/../T-2/a.ts' }, 'Reading /work/T-1/../T-2/a.ts'],
+      ['Grep', { pattern: 'interface\\{\\} {"a": 1}', path: 'src' }, 'Searching for interface\\{\\} {"a": 1}'],
+      ['Glob', { pattern: 'src/**/*.{ts,tsx}' }, 'Looking for files: src/**/*.{ts,tsx}'],
+      ['Skill', { skill: 'tdd', args: 'secret' }, 'Using Skill'],
+    ]);
+    // A field that is missing, blank or no string leaves the name of the tool.
+    for (const [name, field] of [['Bash', 'command'], ['Read', 'file_path'], ['Edit', 'file_path'], ['Write', 'file_path'], ['NotebookEdit', 'notebook_path'], ['Grep', 'pattern'], ['Glob', 'pattern']] as const) {
+      await check([{ other: 'secret' }, { [field]: ' \n ' }, { [field]: ['secret'] }].map((input) => [name, input, `Using ${name}`]));
+    }
+    await check([['Read', null, 'Using Read']]);
+    // Too long: with the verb and the ellipsis 200 characters. At 200 nothing is cut.
+    await check([
+      ['Bash', { command: 'x'.repeat(192) }, `Running ${'x'.repeat(192)}`],
+      ['Bash', { command: 'x'.repeat(193) }, `Running ${'x'.repeat(191)}…`],
+      ['Bash', { description: 'x'.repeat(201) }, `${'x'.repeat(199)}…`],
+      ['Read', { file_path: `/work/T-1/${'x'.repeat(300)}` }, `Reading ${'x'.repeat(191)}…`],
+      ['Glob', { pattern: 'x'.repeat(300) }, `Looking for files: ${'x'.repeat(180)}…`],
+      ['x'.repeat(300), {}, `Using ${'x'.repeat(193)}…`],
+    ]);
+    await store.jobs.write({ ...store.job, state: 'working', worktree: null });
+    await check([['Read', { file_path: '/work/T-1/src/a.ts' }, 'Reading /work/T-1/src/a.ts']]);
   });
 });
 

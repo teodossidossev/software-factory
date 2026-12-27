@@ -424,6 +424,24 @@ test('board client: a Working card says the step, the thin progress, the ready e
   assert.deepEqual(actions(card(page, 'app/P')), []);
 });
 
+test('board client: the card names who works in bold and what they do in a span beside it, with the whole words in the line\'s title, for the Implementer, the reviews and the factory', async () => {
+  const long = `Editing ${'src/deep/'.repeat(20)}greeting.ts`;
+  const page = await openBoard([
+    job('W', 'working', { now: { who: 'Implementer', what: long, ts: minutesAgo(1) } }),
+    job('R', 'awaiting_review', { now: { who: 'Claude review', what: 'reviewing iteration 1', ts: minutesAgo(1) } }),
+    job('F', 'preparing_mr', { now: { who: 'Factory', what: 'running the tests', ts: minutesAgo(1) } }),
+  ], []);
+  const lineOf = (key: string): unknown => {
+    const line = part(card(page, key), 'now')!;
+    return [line.getAttribute('title'), line.all().filter((element) => ['B', 'SPAN'].includes(element.tagName)).map((element) => [element.tagName, element.textContent])];
+  };
+  assert.deepEqual(['app/W', 'app/R', 'app/F'].map(lineOf), [
+    [long, [['B', 'Implementer'], ['SPAN', long]]],
+    ['reviewing iteration 1', [['B', 'Claude review'], ['SPAN', 'reviewing iteration 1']]],
+    ['running the tests', [['B', 'Factory'], ['SPAN', 'running the tests']]],
+  ]);
+});
+
 test('board client: a preparing card keeps "Preparing merge request", names who acts in its colour and shows the Cypress progress below, redrawn by a jobs event', async () => {
   const e2eNow = { who: 'Factory', what: 'running the end-to-end tests', ts: minutesAgo(23) };
   const jobs = [

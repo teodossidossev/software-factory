@@ -189,7 +189,7 @@ export function openStream(url: URL): Promise<Stream> {
 
 // A push's approval as a request carries it (the run, the commit).
 type Approved = { run?: string; commit: string };
-export type Call =['start', string, string] | ['approve', string, string] | ['approve', string, string, Approved] | ['abort', string, string, boolean] | ['say', string, string, string] | ['quickFix', string, string, string] | ['retryReview', string, string] | ['retryMr', string, string] | ['acceptGate', string, string] | ['settle', string, string, string, string, string] | ['archiveFinished', string, string]
+export type Call =['start', string, string] | ['answerStep', string, string, string, string, string] |['approve', string, string] | ['approve', string, string, Approved] | ['abort', string, string, boolean] | ['say', string, string, string] | ['quickFix', string, string, string] | ['retryReview', string, string] | ['retryMr', string, string] | ['acceptGate', string, string] | ['settle', string, string, string, string, string] | ['archiveFinished', string, string]
   | ['createMergeRequest', string, string] | ['createMergeRequest', string, string, Approved] | ['mergeMergeRequest', string, string] | ['mergeRequestStatus', string, string]
   | ['pause', string, string] | ['resumePaused', string, string, string] | ['restart', string, string, boolean]
   | ['handover', string, string] | ['takeback', string, string] | ['handedDone', string, string] | ['markMerged', string, string] | ['checkHandedOver', string, string, number]
@@ -227,6 +227,7 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     quickFix: (workspace, ticket, message) => reply(['quickFix', workspace, ticket, message]),
     retryReview: (workspace, ticket) => reply(['retryReview', workspace, ticket]),
     retryMr: (workspace, ticket) => reply(['retryMr', workspace, ticket]),
+    answerStep: (workspace, ticket, said, text, at) => reply(['answerStep', workspace, ticket, said, text, at ?? '']),
     acceptGate: (workspace, ticket) => reply(['acceptGate', workspace, ticket]),
     settle: ((workspace: string, ticket: string, first: string | StopBatch, decision?: string, note?: string) => (typeof first === 'string'
       ? reply(['settle', workspace, ticket, first, decision ?? '', note ?? '']) : reply(['settleBatch', workspace, ticket, first]))) as FakeActions['settle'],

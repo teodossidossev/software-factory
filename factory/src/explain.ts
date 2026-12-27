@@ -127,7 +127,7 @@ export interface StopAnswer {
 export type StopFacts = Pick<JobFacts, 'ledger' | 'review' | 'earlyStep'>;
 
 export function actionCommand(job: Pick<Job, 'workspace' | 'ticket'>, action: ActionId): string {
-  const args = action === 'goon' ? ['say', '"Go on."'] : action === 'say' ? ['say', '"<message>"'] : [action];
+  const args = action === 'goon' ? ['say', '"Go on."'] : action === 'say' ? ['say', '"<message>"'] : action === 'answer-yes' || action === 'answer-no' ? action.split('-') : [action];
   return ['sf', args[0]!, job.workspace, job.ticket, ...args.slice(1)].join(' ');
 }
 

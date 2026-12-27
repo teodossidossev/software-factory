@@ -1540,6 +1540,21 @@ test('a pinned run stays pinned: a later write of the same run without workflow_
   assert.equal((await jobs.read('app', 'K-1'))!.workflow_superseded, undefined);
 });
 
+test('two stops of one job never have the same time, also when the clock was set back; a time that the caller names stays', async () => {
+  const { root, jobs } = await workflowPorts();
+  const core = new Core({ stateDir: root } as Config, async () => assert.fail('no registry'), () => undefined, '', { runner: { workspace: 'app', ticket: 'N-3' } });
+  let current = job('N-3', { state: 'running_step', updated_at: '2999-01-01T00:00:00.000Z' });
+  await jobs.write(current);
+  const times: string[] = [];
+  for (const [to, action] of [['needs_human', 'stop_step'], ['running_step', 'retry_step'], ['needs_human', 'stop_step']] as const) {
+    current = await core.transition(current, to, action, to === 'needs_human' ? { code: 'own_step_failed', message: 'm' } : undefined);
+    times.push((await jobs.read('app', 'N-3'))!.updated_at);
+  }
+  assert.deepEqual(times, ['2999-01-01T00:00:00.001Z', '2999-01-01T00:00:00.002Z', '2999-01-01T00:00:00.003Z']);
+  const named = '2026-12-27T10:00:00.000Z';
+  assert.equal((await core.transition(current, 'running_step', 'retry_step', undefined, undefined, undefined, named)).updated_at, named);
+});
+
 test('Core\'s write hook: a staged stock continuation is applied once, just before its work\'s first change of the job\'s files (an event append is none); work that refuses before any change leaves it unapplied', async () => {
   const { root, jobs, ports } = await workflowPorts();
   const running = job('N-1', { state: 'needs_human', iteration: 1, worktree: '/work/app' });
@@ -1649,7 +1664,7 @@ test('an old run of each kind: the dispatch refuses every request of the runner 
   const requests: { [Kind in Request['kind']]: Extract<Request, { kind: Kind }> } = {
     turn: { kind: 'turn', prompt: 'p' }, say: { kind: 'say', message: 'x' }, quick_fix: { kind: 'quick_fix', message: 'x' }, fix: { kind: 'fix', content: 'x' }, clean: { kind: 'clean', sensitive: [] },
     review: { kind: 'review' }, accept: { kind: 'accept' }, settle: { kind: 'settle', id: 'R1', decision: 'accept', note: '' }, simplify: { kind: 'simplify' }, resume: { kind: 'resume', message: '' },
-    retry: { kind: 'retry' }, move: { kind: 'move' }, limit_reset: { kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: true },
+    retry: { kind: 'retry' }, answer: { kind: 'answer', answer: 'yes', text: '', at: '2026-11-08T10:00:00.000Z' }, move: { kind: 'move' }, limit_reset: { kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: true },
     resolve_decision: { kind: 'resolve_decision', request: 'a'.repeat(64), head: null, action: 'stop', payload: null, reason: 'r', actor: 'user' },
     confirm_decision_batch: { kind: 'confirm_decision_batch', batch: 'b'.repeat(64), answer: 'yes', actor: 'user' }, recover_landing: { kind: 'recover_landing', landing_id: 'l', fix: 'x' },
   };

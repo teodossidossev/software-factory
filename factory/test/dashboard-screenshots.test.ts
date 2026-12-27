@@ -112,8 +112,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // the job's screens also the workflow agents' two stops (SF-9, SF-10), a pinned skill's stop (SF-15),
     // a failed hook's (SF-16) and the board; the Merge request screen's files every Merge request
     // screen: the ready job's, the landing job's and the archived run's.
-    // The composer's also the running step's, which has no message box.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
+    // The composer's also the running step's, which has no message box, and that of the stop whose
+    // message box takes the words of an answer.
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
@@ -414,7 +415,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', J, S5, `${J}/mr`, RUNNING_STEP, ...LANDING_MR];
+  const hashes = ['#board', J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -1065,10 +1066,11 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     const first = entries[0]!;
     assert.deepEqual([first.t === 'state' && first.to, entries.every(({ it }) => it === 0)], ['running_step', true]);
   }
-  // The two jobs at a command's stop, with Retry and Abort.
+  // The two jobs at a command's stop, with Retry and Abort, and where nobody knows how the command
+  // ended with a person's two answers between them.
   const stops = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => COMMANDS.includes(`#fixture/${row.ticket}`));
   assert.deepEqual(stops.map((row) => [row.ticket, row.state, row.early_step, row.error?.code, row.stop_code, row.actions.map(({ action }) => action)]), [
-    ['SF-19', 'needs_human', true, 'own_command_failed', 'own_command_failed', ['retry', 'abort']], ['SF-20', 'needs_human', true, 'own_command_unknown', 'own_command_unknown', ['retry', 'abort']],
+    ['SF-19', 'needs_human', true, 'own_command_failed', 'own_command_failed', ['retry', 'abort']], ['SF-20', 'needs_human', true, 'own_command_unknown', 'own_command_unknown', ['retry', 'answer-yes', 'answer-no', 'abort']],
   ]);
   // Each of their steps has its result beside the entry, which the parser of a saved result reads
   // whole: its step, status, end and cost, the words of the entry, and the time it took.

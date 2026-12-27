@@ -11,6 +11,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { mock, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scratchKey, scratchRoot } from '../src/agent-scratch.js';
+import { checkArgs, COMMANDS, type Serve } from '../src/commands.js';
 import { loadConfig } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { sandboxStopMessage } from '../src/execution/agent-holds.js';
@@ -48,12 +49,12 @@ const waiting = (answer: object): object => ({ ...answer, startFile: 'reading', 
 const NO_SPACE = 'The workflow step could not finish: no space left';
 const NOT_FAILED = /Retry needs a workflow step that failed/;
 
-// Where a runner is held until the test kills it or lets it go on, or where one of its writes fails:
-// the write, the side of it, and what it brings. A result gets its name with a link, and then the file
+// Where a runner is held until the test kills it or lets it go on, or where one of its writes, or its
+// read of a saved result, fails: the write, the side of it, and what it brings. A result gets its name with a link, and then the file
 // beside it goes. The scratch folder of a command goes after its end. The functions run in the runner,
 // so they use nothing from here.
-type Write = WorkflowCheckpointV1 & Job;
-type Point = readonly [kind: 'checkpoint' | 'job' | 'event' | 'result' | 'beside' | 'scratch', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
+type Write = WorkflowCheckpointV1 & Job & { own?: { answer?: string } };
+type Point = readonly [kind: 'checkpoint' | 'job' | 'event' | 'result' | 'beside' | 'scratch' | 'read', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
 const POINTS = {
   entry: ['checkpoint', 'before', (_next, old) => old === undefined],
   opened: ['checkpoint', 'after', (_next, old) => old === undefined],
@@ -73,11 +74,16 @@ const POINTS = {
   binding: ['checkpoint', 'before', (next) => next.attempts[next.position.attempt ?? '']?.resultRef !== undefined],
   launched: ['checkpoint', 'after', (next) => next.attempts[next.position.attempt ?? '']?.own_launch !== undefined],
   unmarked: ['checkpoint', 'after', (next, old) => next.position.attempt !== null && next.attempts[next.position.attempt]?.own_launch === undefined && old?.attempts[next.position.attempt]?.own_launch !== undefined],
+  // The mark of an answer in the place of the one of its command.
+  marked: ['checkpoint', 'after', (next, old) => ![undefined, next.attempts[next.position.attempt ?? '']?.own_launch?.session].includes(old?.attempts[next.position.attempt ?? '']?.own_launch?.session)
+    && next.attempts[next.position.attempt ?? '']?.own_launch !== undefined],
   named: ['job', 'after', (next, old) => next.state === 'running_step' && next.workflow_decision !== undefined && old?.workflow_decision === undefined],
   unstopped: ['job', 'before', (next) => next.state === 'needs_human'],
   ended: ['scratch', 'before', () => true],
   writing: ['result', 'before', () => true],
   linked: ['beside', 'before', () => true],
+  // A read of the saved result of an answer.
+  reading: ['read', 'before', (next) => next?.own?.answer !== undefined],
 } satisfies Record<string, Point>;
 type Cut = keyof typeof POINTS;
 
@@ -164,7 +170,7 @@ import { existsSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename } from 'node:path';
-const { appendFile, link, readFile, rename, rm, unlink, writeFile } = fs;
+const { appendFile, link, open, readFile, rename, rm, unlink, writeFile } = fs;
 process.once('SIGTERM', () => {
   writeFileSync(${JSON.stringify(asked)}, '');
   if (process.listenerCount('SIGTERM') === 0) process.kill(process.pid, 'SIGTERM');
@@ -191,6 +197,12 @@ fs.rm = (path, ...rest) => {
 };
 fs.appendFile = (path, data, ...rest) => String(data).includes('"type":"own_step"')
   ? through('event', {}, undefined, () => appendFile(path, data, ...rest)) : appendFile(path, data, ...rest);
+fs.open = async (path, ...rest) => {
+  let handle;
+  const read = async () => { handle = await open(path, ...rest); };
+  await (basename(String(path)).startsWith('skill.result-') ? through('read', await parsed(path), undefined, read) : read());
+  return handle;
+};
 fs.rename = async (from, to) => {
   const kind = { [${JSON.stringify(CHECKPOINT_FILE)}]: 'checkpoint', 'job.json': 'job' }[basename(String(to))];
   return kind === undefined ? rename(from, to) : through(kind, await parsed(from), await parsed(to), () => rename(from, to));
@@ -1011,13 +1023,15 @@ async function savedEnds(run: World): Promise<Array<{ path: string; result: Reco
   return Promise.all(names.map(async (name) => ({ path: join(folder, name), result: JSON.parse(await readFile(join(folder, name), 'utf8')) })));
 }
 
-// A stop of a command. The factory never runs one again by itself, and a person does with Retry.
+// A stop of a command. The factory never runs one again by itself, and a person does with Retry. Where
+// nobody knows how it ended, a person can say so.
 async function heldCommand(run: World, message: RegExp): Promise<void> {
   const held = await run.state('needs_human');
   assert.match(held.error!.message, message);
   assert.equal(held.error!.code, held.error!.message.includes(' has no result. ') ? 'own_command_unknown' : 'own_command_failed');
   assert.equal(retryCommand(held, new Date()), undefined);
-  assert.deepEqual(jobActions(held, { ...NO_FACTS, earlyStep: true }, new Date()).actions.map(({ action }) => action), ['retry', 'abort']);
+  const choices = held.error!.code === 'own_command_unknown' ? ['retry', 'answer-yes', 'answer-no', 'abort'] : ['retry', 'abort'];
+  assert.deepEqual(jobActions(held, { ...NO_FACTS, earlyStep: true }, new Date()).actions.map(({ action }) => action), choices);
 }
 
 // The stop of a session whose sandbox does not start. The command never ran, and nothing of it stays.
@@ -1414,6 +1428,251 @@ for (const [code, said] of [[0, 0], [143, null]] as const) {
       await completed(run, ['launch', 'tell']);
     }
     assert.deepEqual([await codesOf(run), await runsOf(run)], [said === null ? [['launch', null]] : [['launch', 0], ['tell', 0]], 1]);
+  });
+}
+
+// A person says how a command without a result ended
+
+// Leaves no exit code at once, so nobody knows what it did.
+const LOST = `${COUNTED}; exit 143`;
+const NO_CODE = /^The step launch has no result\. It ended with exit code 143, as a killed command does\./;
+const UNSAVED = /^The step launch has no result\. The last answer could not be saved\. What its command did is not known\. Check that first, because sf retry runs it again\.$/;
+const SAID_FAILED = 'A person said that its command failed.';
+const MOVED_ON = { code: 'invalid_state', message: 'The job has moved on since the page showed this stop. Look at it again.' };
+const NO_RUN = { code: 'invalid_state', message: 'The run that this answer is for is no longer saved. Retry the step, or abort the job.' };
+const NOT_SAVED = { code: 'answer_unsaved', message: 'The last answer could not be saved. Answer again.' };
+// As sf answer hands it over.
+const answered = ({ execution }: Pick<World, 'execution'>, ...words: string[]): Promise<unknown> => COMMANDS.answer.run({ execution } as Serve, checkArgs(COMMANDS.answer, [APP, TICKET, ...words]).args);
+const saidOf = async (run: World): Promise<unknown[]> => (await run.events('own_step')).map(({ step, exit_code: code, answer, summary, error }) => [step, code, answer, summary, error]);
+const LOST_SAID = ['launch', null, undefined, '', 'It ended with exit code 143, as a killed command does.'];
+const PASSED_SAID = (step: string): unknown[] => [step, 0, undefined, '', undefined];
+// What a refused answer leaves as it was. The runner that takes the request writes its own files.
+const untouched = async (run: World): Promise<unknown[]> => [await readFile(join(run.dir, 'job.json'), 'utf8'), await readFile(join(run.dir, CHECKPOINT_FILE), 'utf8').catch(() => 'gone'), await savedEnds(run), await saidOf(run), await runsOf(run)];
+
+readers('It passed: the workflow goes on with the words as the result of the step, and the command does not run again', [], { steps: [command('launch', LOST), TELL] }, async (run) => {
+  await heldCommand(run, NO_CODE);
+  // The words come from the terminal one by one and stay as they were typed.
+  await answered(run, 'yes', 'It', 'landed,', 'I  saw it.');
+  await completed(run, ['launch', 'tell']);
+  assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'yes', 'It landed, I  saw it.', undefined], PASSED_SAID('tell')], 1]);
+  const { resultRef, usageKeys } = Object.values((await run.checkpoint()).attempts)[0]!;
+  const result = parseResult(JSON.parse(await readFile(join(run.dir, resultRef!.path), 'utf8')));
+  assert.deepEqual([result?.status, result?.own?.answer, result?.own?.summary, result?.own?.exit_code, result?.metrics.model, result?.metrics.cost_usd, usageKeys], ['pass', 'yes', 'It landed, I  saw it.', undefined, null, 0, []]);
+  const decided = (await readFile(join(run.dir, 'decisions.jsonl'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(decided.filter(({ action }) => action === 'answer_step').map(({ from, to }) => [from, to]), [['needs_human', 'running_step']]);
+});
+
+readers('It failed without an edge stops the job as failed and quotes no words, and Retry runs the command again in a new visit', [], { steps: [command('launch', LOST), TELL] }, async (run) => {
+  await heldCommand(run, NO_CODE);
+  await answered(run, 'no', 'It fell into the sea.');
+  await heldCommand(run, /^The step launch failed\. A person said that its command failed\. Run sf retry to run its command again\.$/);
+  assert.deepEqual([(await saidOf(run)).at(-1), await runsOf(run)], [['launch', undefined, 'no', 'It fell into the sea.', SAID_FAILED], 1]);
+  // That stop takes no answer.
+  await assert.rejects(answered(run, 'yes'), { code: 'invalid_state', message: 'An answer needs a workflow step whose command has no result. The job is needs_human.' });
+  await run.retry();
+  await eventually(() => runsOf(run), (found) => found === 2);
+  await eventually(run.job, ({ error }) => error?.code === 'own_command_unknown');
+  await answered(run, 'yes');
+  await completed(run, ['launch', 'launch', 'tell']);
+  assert.deepEqual([(await saidOf(run)).at(-2), await runsOf(run)], [['launch', undefined, 'yes', '', undefined], 2]);
+});
+
+readers('It failed follows the edge of a failure; before that every wrong answer is refused and changes nothing', [], {
+  steps: [command('launch', LOST), command('land', COUNTED), command('mourn', 'true')], edge: failEdge('lost', 'launch', 'mourn'),
+}, async (run) => {
+  await heldCommand(run, NO_CODE);
+  const before = await untouched(run);
+  const { updated_at: at } = await run.job();
+  assert.throws(() => answered(run, 'maybe'), { code: 'bad_request', message: 'answer needs <workspace> <ticket> yes|no [text...].' });
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'maybe', ''), { code: 'bad_request' });
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'no', 'x'.repeat(2_001)), { code: 'bad_request', message: 'Write at most 2000 characters with the answer.' });
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', '2026-01-01T00:00:00.000Z'), MOVED_ON);
+  assert.deepEqual(await untouched(run), before);
+  // The spaces around the words do not count.
+  await run.execution.answerStep(APP, TICKET, 'no', `  ${'x'.repeat(2_000)}\n`, at);
+  await completed(run, ['launch', 'mourn']);
+  assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'no', 'x'.repeat(2_000), SAID_FAILED], PASSED_SAID('mourn')], 1]);
+  // Another person's answer took the job on: the old page hears that first, whatever state the job has.
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', at), MOVED_ON);
+  await assert.rejects(answered(run, 'yes'), { code: 'invalid_state', message: 'An answer needs a workflow step whose command has no result. The job is completed.' });
+});
+
+readers('It failed with an edge that leads back runs the command once more, in a visit of its own', [], {
+  steps: [command('launch', `${COUNTED}; [ "$(wc -l < "$HOME/runs")" -gt 1 ] || exit 143`), TELL], edge: failEdge('again', 'launch', 'launch', ', cap: 1'),
+}, async (run) => {
+  await heldCommand(run, NO_CODE);
+  await answered(run, 'no');
+  await completed(run, ['launch', 'launch', 'tell']);
+  assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'no', '', SAID_FAILED], PASSED_SAID('launch'), PASSED_SAID('tell')], 2]);
+});
+
+readers('of two answers for one stop the first counts, and the other one never reaches the next stop', [], { steps: [command('launch', LOST), command('land', LOST)] }, async (run) => {
+  await heldCommand(run, NO_CODE);
+  const { updated_at: first } = await run.job();
+  const sent = await Promise.allSettled([answered(run, 'yes'), answered(run, 'yes')]);
+  assert.deepEqual(sent.flatMap((one) => (one.status === 'rejected' ? [(one.reason as { code?: string }).code] : [])), ['invalid_state']);
+  await eventually(run.job, ({ error }) => error?.message.startsWith('The step land has no result.') === true);
+  // One that nobody checked when it came in, as it waits in line behind the first.
+  const before = await untouched(run);
+  await assert.rejects(run.send({ kind: 'answer', answer: 'yes', text: '', at: first }), MOVED_ON);
+  assert.deepEqual(await untouched(run), before);
+  assert.deepEqual([(await saidOf(run)).map((said) => (said as unknown[]).slice(0, 3)), await runsOf(run)], [[['launch', null, undefined], ['launch', undefined, 'yes'], ['land', null, undefined]], 2]);
+});
+
+for (const [what, point] of [['mark', 'marked'], ['result', 'writing']] as const) {
+  readers(`an answer whose ${what} cannot be written follows no edge, and the next one counts`, [], { steps: [command('launch', LOST), TELL, command('mourn', 'true')], edge: failEdge('lost', 'launch', 'mourn') }, async (run) => {
+    await heldCommand(run, NO_CODE);
+    for (const answer of ['yes', 'no']) {
+      const { updated_at: before } = await run.job();
+      await run.points.arm(point, 'fail');
+      await assert.rejects(answered(run, answer, 'I looked.'), NOT_SAVED);
+      await heldCommand(run, UNSAVED);
+      assert.notEqual((await run.job()).updated_at, before);
+      assert.deepEqual([await saidOf(run), Object.values((await run.checkpoint()).attempts).length, await runsOf(run)], [[LOST_SAID], 1, 1]);
+    }
+    await answered(run, 'no', 'I looked again.');
+    await completed(run, ['launch', 'mourn']);
+    assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'no', 'I looked again.', SAID_FAILED], PASSED_SAID('mourn')], 1]);
+  });
+}
+
+readers('an answer that is saved but whose event cannot be written waits: Retry writes the event once and follows the answer', [], { steps: [command('launch', LOST), TELL] }, async (run) => {
+  await heldCommand(run, NO_CODE);
+  await run.points.arm('saved', 'fail');
+  assert.equal((await answered(run, 'yes', 'It landed.') as Job).state, 'needs_human');
+  assert.deepEqual([await run.stop(), await saidOf(run)], [{ code: 'own_step_failed', message: NO_SPACE }, [LOST_SAID]]);
+  await run.retry();
+  await completed(run, ['launch', 'tell']);
+  assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'yes', 'It landed.', undefined], PASSED_SAID('tell')], 1]);
+});
+
+for (const answer of ['yes', 'no'] as const) {
+  readers(`an answer ${answer} that is saved but cannot be read at once stays: no other answer takes its place, and Retry follows it once`, [], { steps: [command('launch', LOST), TELL, command('mourn', 'true')], edge: failEdge('lost', 'launch', 'mourn') }, async (run) => {
+    await heldCommand(run, NO_CODE);
+    await run.points.arm('reading', 'fail');
+    // It counts, so its sender does not hear that it was not saved.
+    assert.equal((await answered(run, answer, 'I looked.') as Job).state, 'needs_human');
+    const unread = { code: 'own_step_failed', message: 'The workflow step could not finish: its saved result could not be read.' };
+    assert.deepEqual([await run.stop(), await saidOf(run)], [unread, [LOST_SAID]]);
+    const saved = async (): Promise<unknown[]> => (await savedEnds(run)).filter(({ result: { own } }) => own.answer !== undefined).map(({ result }) => [result.attempt, result.own.answer]);
+    const kept = [[(await markOf(run) as { session: string }).session, answer]];
+    assert.deepEqual(await saved(), kept);
+    await assert.rejects(answered(run, answer === 'yes' ? 'no' : 'yes', 'It was the other way.'), { code: 'invalid_state', message: 'An answer needs a workflow step whose command has no result. The job is needs_human.' });
+    // The next read fails too, and still nothing takes its place.
+    await run.points.arm('reading', 'fail');
+    await run.retry();
+    assert.deepEqual([await run.stop(), await saved(), (await markOf(run) as { session: string }).session], [unread, kept, kept[0]![0]]);
+    await run.retry();
+    await completed(run, answer === 'yes' ? ['launch', 'tell', 'mourn'] : ['launch', 'mourn']);
+    const said = ['launch', undefined, answer, 'I looked.', answer === 'yes' ? undefined : SAID_FAILED];
+    assert.deepEqual([(await saidOf(run)).slice(0, 2), (await saidOf(run)).length, await saved(), await runsOf(run)], [[LOST_SAID, said], answer === 'yes' ? 4 : 3, kept, 1]);
+  });
+}
+
+readers('at a pending decision and at a failed hook an answer hears its own refusal: first that the job has moved on, then that no command waits', [], { steps: [command('launch', LOST), TELL] }, async (run) => {
+  await heldCommand(run, NO_CODE);
+  const { updated_at: old, ...held } = await run.job();
+  for (const code of ['decision_requested', 'hook_failed']) {
+    // The next stop, as the job's record has it.
+    const at = new Date(Date.parse(old) + 1_000).toISOString();
+    await writeFile(join(run.dir, 'job.json'), JSON.stringify({ ...held, updated_at: at, error: { code, message: 'Stopped.' } }));
+    const before = await untouched(run);
+    const elsewhere = { code: 'invalid_state', message: 'An answer needs a workflow step whose command has no result. The job is needs_human.' };
+    await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', old), MOVED_ON, code);
+    await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', at), elsewhere, code);
+    await assert.rejects(answered(run, 'no'), elsewhere, code);
+    // One that waited in line, which only the runner checks.
+    await assert.rejects(run.send({ kind: 'answer', answer: 'yes', text: '', at: old }), MOVED_ON, code);
+    await assert.rejects(run.send({ kind: 'answer', answer: 'yes', text: '', at }), elsewhere, code);
+    assert.deepEqual(await untouched(run), before, code);
+  }
+});
+
+// The runner ends with the answer in its hand. The reply never comes.
+async function cutAnswer(run: World, at: Cut, ...words: string[]): Promise<void> {
+  await run.points.arm(at, 'hold');
+  const sent = answered(run, ...words).catch(() => undefined);
+  await run.cut();
+  await run.kill();
+  await run.pickUp();
+  await sent;
+}
+
+for (const [at, stop] of [['retried', NO_CODE], ['marked', CUT_OFF], ['writing', CUT_OFF]] as const) {
+  readers(`a runner killed at the point ${at}, before an answer was saved, stops there again, and the next answer counts`, [], { steps: [command('launch', LOST), TELL] }, async (run) => {
+    await heldCommand(run, NO_CODE);
+    await cutAnswer(run, at, 'yes', 'It landed.');
+    await heldCommand(run, stop);
+    assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID], 1]);
+    await answered(run, 'yes', 'It did land.');
+    await completed(run, ['launch', 'tell']);
+    assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'yes', 'It did land.', undefined], PASSED_SAID('tell')], 1]);
+  });
+}
+
+for (const at of ['linked', 'saved', 'told', 'bound', 'settled'] as const) {
+  readers(`a runner killed at the point ${at}, after an answer was saved, goes on from it: its event stands once, and nobody is asked again`, [], { steps: [command('launch', LOST), TELL] }, async (run) => {
+    await heldCommand(run, NO_CODE);
+    await cutAnswer(run, at, 'yes', 'I saw it land.');
+    await completed(run, ['launch', 'tell']);
+    assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'yes', 'I saw it land.', undefined], PASSED_SAID('tell')], 1]);
+  });
+}
+
+for (const at of ['saved', 'stopping'] as const) {
+  readers(`a runner killed at the point ${at} after It failed brings the stop of the failure, without the words`, [], { steps: [command('launch', LOST), TELL] }, async (run) => {
+    await heldCommand(run, NO_CODE);
+    await cutAnswer(run, at, 'no', 'It fell into the sea.');
+    await heldCommand(run, /^The step launch failed\. A person said that its command failed\. Run sf retry to run its command again\.$/);
+    assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'no', 'It fell into the sea.', SAID_FAILED]], 1]);
+  });
+}
+
+readers('an answer never starts a command: not where a runner ended inside a Retry, and not without the saved place', [], { steps: [command('launch', `${COUNTED}; [ -e "$HOME/release" ] || exit 143`), TELL] }, async (run) => {
+  await heldCommand(run, NO_CODE);
+  // The mark of the launch goes before the job leaves its stop.
+  await run.points.arm('unmarked', 'hold');
+  const retried = run.retry().catch(() => undefined);
+  await run.cut();
+  await run.kill();
+  await run.pickUp();
+  await retried;
+  await heldCommand(run, NO_CODE);
+  const unmarked = await untouched(run);
+  await assert.rejects(answered(run, 'yes'), NO_RUN);
+  assert.deepEqual(await untouched(run), unmarked);
+  const path = join(run.dir, CHECKPOINT_FILE);
+  const kept = await readFile(path, 'utf8');
+  await rm(path);
+  const lost = await untouched(run);
+  await assert.rejects(answered(run, 'yes'), { code: 'workflow_recovery_invalid' });
+  assert.deepEqual([await untouched(run), await runsOf(run)], [lost, 1]);
+  await writeFile(path, kept);
+  await release(run);
+  await run.retry();
+  await completed(run, ['launch', 'tell']);
+  assert.equal(await runsOf(run), 2);
+});
+
+// The first answer's entry is written at once, and that of the second one by a pickup.
+for (const answer of ['yes', 'no'] as const) {
+  readers(`a credential in the words of an answer ${answer} is redacted in the saved summary, the entry and the entry that a pickup restores`, [], {
+    steps: [command('launch', LOST), command('land', LOST), TELL], ...(answer === 'yes' ? {} : { edge: `${failEdge('one', 'launch', 'land')}, ${failEdge('two', 'land', 'tell')}` }),
+  }, async (run) => {
+    const token = `ghp_${'a'.repeat(36)}`;
+    const words = `It used ${token} to land.`;
+    await heldCommand(run, NO_CODE);
+    await answered(run, answer, words);
+    await eventually(run.job, ({ error }) => error?.message.startsWith('The step land has no result.') === true);
+    await cutAnswer(run, 'saved', answer, words);
+    await completed(run, ['launch', 'land', 'tell']);
+    const kept = 'It used [redacted] to land.';
+    assert.deepEqual((await run.events('own_step')).filter((event) => event.answer !== undefined).map(({ step, summary }) => [step, summary]), [['launch', kept], ['land', kept]]);
+    const saved = (await savedEnds(run)).filter(({ result: { own } }) => own.answer !== undefined);
+    assert.deepEqual(saved.map(({ result: { own } }) => [own.answer, own.summary]), [[answer, kept], [answer, kept]]);
+    for (const path of [run.jobs.eventsPath(APP, TICKET), join(run.dir, 'job.json'), join(run.dir, CHECKPOINT_FILE), ...saved.map((each) => each.path)]) {
+      assert.equal((await readFile(path, 'utf8')).includes(token), false, path);
+    }
   });
 }
 

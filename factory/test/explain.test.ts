@@ -545,12 +545,16 @@ test('stopAnswers (SF-129): per row, its commands are those of the actions the j
   }
 });
 
-test('a workflow step that failed before the first change: the answers are exactly Retry and Abort, the actions the job page shows; no Send', () => {
-  for (const code of ['own_step_failed', 'own_command_failed', 'own_command_unknown']) {
+test('a workflow step that failed before the first change: the answers are exactly Retry and Abort, the actions the job page shows; no Send, and a person\'s two answers where a command has no result', () => {
+  const [retry, abort] = [{ label: 'Retry', command: 'sf retry app T-1' }, { label: 'Abort', command: 'sf abort app T-1' }];
+  for (const [code, answers] of [
+    ['own_step_failed', [retry, abort]], ['own_command_failed', [retry, abort]],
+    ['own_command_unknown', [retry, { label: 'It passed', command: 'sf answer app T-1 yes' }, { label: 'It failed', command: 'sf answer app T-1 no' }, abort]],
+  ] as const) {
     const job = stopped(code, { iteration: 0 });
     const facts = { ledger: [], review: undefined, earlyStep: true };
-    assert.deepEqual(jobActions(job, { ...NO_FACTS, ...facts }, new Date()).actions.map((action) => actionCommand(job, action.action)), ['sf retry app T-1', 'sf abort app T-1'], code);
-    assert.deepEqual(stopAnswers(job, facts), [{ label: 'Retry', command: 'sf retry app T-1' }, { label: 'Abort', command: 'sf abort app T-1' }], code);
+    assert.deepEqual(jobActions(job, { ...NO_FACTS, ...facts }, new Date()).actions.map((action) => actionCommand(job, action.action)), answers.map(({ command }) => command), code);
+    assert.deepEqual(stopAnswers(job, facts), answers, code);
   }
 });
 
@@ -596,7 +600,7 @@ test('the explanation, the dashboard\'s list and its detail read the saved job: 
   const cases: Array<[string, Job, string | undefined, boolean, string[], string[]]> = [
     ['failed', stopped('own_step_failed', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
     ['command-failed', stopped('own_command_failed', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
-    ['command-unknown', stopped('own_command_unknown', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
+    ['command-unknown', stopped('own_command_unknown', { iteration: 0 }), undefined, true, ['sf retry app T-1', 'sf answer app T-1 yes', 'sf answer app T-1 no', 'sf abort app T-1'], ['retry', 'answer-yes', 'answer-no', 'abort']],
     ['own-step', stopped(SIGN_IN, { iteration: 0 }), 'read_feedback', true, early, ['retry', 'abort']],
     ['implement', stopped(SIGN_IN, { iteration: 0 }), 'implement', false, today, ['goon', 'abort']],
     ['unreadable', stopped(SIGN_IN, { iteration: 0 }), 'read_feedback', false, today, ['goon', 'abort']],

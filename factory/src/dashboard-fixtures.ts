@@ -100,7 +100,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings', '#settings/skills'], 'skills.ts': ['#settings/skills'],
   'worklog.ts': ['#worklog', '#settings', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', '#home', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES],
+  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMMAND_STOP_PAGES[1]!], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', '#home', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES],
   'review-results.ts': [J, `${J}/mr`, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
   'job-own-steps.ts': ['#board', '#home', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
@@ -186,12 +186,15 @@ const COMPLETED = jobRow('SF-18', 'Compare three ways to greet', 'completed', {
   completion_note: 'The worktree /fixture/SF-18 and the branch SF-18-fixture stay: the worktree has local files or changes.',
   actions: [{ action: 'archive', label: 'Archive', primary: false, danger: false }], availability: { archive: '' },
 });
-const commandStop = (ticket: string, title: string, { code, ended, message }: CommandStop): JobRow => jobRow(ticket, title, 'needs_human', {
+const commandStop = (ticket: string, title: string, { code, ended, message }: CommandStop, answers: JobRow['actions'] = []): JobRow => jobRow(ticket, title, 'needs_human', {
   iteration: 0, files: 0, review: null, cost_usd: 0, early_step: true, ...ownStepOf(ticket), worktree: `/fixture/${ticket}`, updated_at: ended, error: { code, message }, stop_code: code, stop_kind: 'error',
-  actions: [{ action: 'retry', label: 'Retry', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { retry: '', abort: '' },
+  actions: [{ action: 'retry', label: 'Retry', primary: true, danger: false }, ...answers, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  availability: { retry: '', ...Object.fromEntries(answers.map(({ action }) => [action, ''])), abort: '' },
 });
 const COMMAND_FAILED = commandStop('SF-19', 'Count the letters of each greeting', COMMAND_FAILED_STOP);
-const COMMAND_UNKNOWN = commandStop('SF-20', 'Show the greetings on the test page', COMMAND_UNKNOWN_STOP);
+const COMMAND_UNKNOWN = commandStop('SF-20', 'Show the greetings on the test page', COMMAND_UNKNOWN_STOP, [
+  { action: 'answer-yes', label: 'It passed', primary: false, danger: false }, { action: 'answer-no', label: 'It failed', primary: false, danger: false },
+]);
 // The remote preview omits the local port and URL.
 const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
 const PREVIEW_CASES: ReadonlyArray<{ ticket: string; title: string; preview: NonNullable<JobDetail['preview']> }> = [

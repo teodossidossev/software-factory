@@ -48,6 +48,8 @@ export type RunnerRequest =
   | { kind: 'simplify' }
   | { kind: 'resume'; message: string }
   | { kind: 'retry' }
+  // The answer belongs to the stop that the job had at that time, and to no later one.
+  | { kind: 'answer'; answer: 'yes' | 'no'; text: string; at: string }
   | { kind: 'move' }
   // Match paused.at so a reset for an earlier usage limit cannot resume a newly parked job.
   | { kind: 'limit_reset'; parkedAt: string; resume: boolean }

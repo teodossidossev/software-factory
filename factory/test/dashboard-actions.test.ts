@@ -63,6 +63,7 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   decide: { body: { batch_id: 'a'.repeat(64), answer: 'yes' }, call: ['confirmDecisionBatch', 'app', 'T-1', 'a'.repeat(64), 'yes', { kind: 'dashboard_batch' }], refresh: 'job', command: 'decide' },
   review: { body: {}, call: ['retryReview', 'app', 'T-1'], command: 'review' },
   retry: { body: {}, call: ['retryMr', 'app', 'T-1'], command: 'retry', confirm: true },
+  answer: { body: { answer: 'no', text: 'It fell.', at: '2026-11-01T10:00:00.000Z' }, call: ['answerStep', 'app', 'T-1', 'no', 'It fell.', '2026-11-01T10:00:00.000Z'], command: 'answer' },
   accept: { body: {}, call: ['acceptGate', 'app', 'T-1'], command: 'accept' },
   settle: { body: { id: 'R1', decision: 'fix', note: 'n' }, call: ['settle', 'app', 'T-1', 'R1', 'fix', 'n'], command: 'settle' },
   archive: { body: {}, call: ['archiveFinished', 'app', 'T-1'], refresh: 'jobs' },
@@ -97,7 +98,7 @@ const routePath = (name: RouteName): string => (POST_ROUTES[name].kind === 'job'
 test('POST_ROUTES (SF-139): every route as before: its kind, what the pages get again, its body bound, its socket command (an entry of commands.ts), the update gate (pause and mr-status open) and the confirm routes', () => {
   assert.deepEqual(ROUTE_NAMES, Object.keys(ROUTES));
   assert.deepEqual(JOB_ROUTES, [
-    'approve', 'abort', 'say', 'quickfix', 'last-review-send', 'last-review-dismiss', 'decide', 'review', 'retry', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
+    'approve', 'abort', 'say', 'quickfix', 'last-review-send', 'last-review-dismiss', 'decide', 'review', 'retry', 'answer', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
     'merged-archive', 'mr-save', 'mr-reset', 'screenshots-confirm',
   ]);
   for (const name of ROUTE_NAMES) {
@@ -299,6 +300,7 @@ test('dashboard actions: the exact Origin, application/json, a bounded UTF-8 JSO
       ['say', '{"message":["x"]}'], ['say', '{"message":"x","extra":1}'], ['say', '{"message":"x","discard":true}'],
       ['abort', '{"discard":"yes"}'], ['abort', '{"discard":null}'], ['abort', '{"discard":1}'], ['abort', '{"discard":true,"force":true}'], ['abort', '[]'],
       ['approve', '{"x":1}'], ['approve', '[]'], ['approve', 'null'], ['approve', '{"discard":true}'], ['approve', '{"__proto__":{}}'],
+      ['answer', '{}'], ['answer', '{"at":"x"}'], ['answer', '{"answer":"yes"}'], ['answer', '{"answer":"maybe","at":"x"}'], ['answer', '{"answer":"yes","at":1}'], ['answer', '{"answer":"yes","at":"x","text":1}'], ['answer', '{"answer":"yes","at":"x","text":null}'],
       // A push's approval: a full commit OID (never a prefix) and a run.
       ['approve', `{"run":"r","commit":"${'a'.repeat(12)}"}`], ['approve', '{"run":1,"commit":"x"}'], ['mr-create', `{"run":"","commit":"${'a'.repeat(40)}"}`], ['mr-create', `{"commit":"${'A'.repeat(40)}"}`],
     ];
@@ -931,6 +933,12 @@ test('dashboard confirm (SF-126, SF-443): on the remote port the confirm routes 
       assert.deepEqual(fake.calls, [ROUTES[action].call], action);
     }
     assert.deepEqual(error(await remoteAct('mr-status', { confirm: 'T-1' })), { status: 400, code: 'invalid_body' });
+    // An answer without words, on either port.
+    fake.calls.length = 0;
+    for (const send of [remoteAct, localAct]) {
+      assert.equal((await send('answer', { answer: 'yes', at: '2026-11-01T10:00:00.000Z' })).status, 200);
+    }
+    assert.deepEqual(fake.calls, Array(2).fill(['answerStep', 'app', 'T-1', 'yes', '', '2026-11-01T10:00:00.000Z']));
   } finally {
     await dashboard.close();
   }

@@ -194,8 +194,8 @@ test('job client: at a workflow step before the first change there is no message
     ['own_step_failed', 'The step read failed: no answer.', 'The step read failed: no answer', ['Retry'], ['Abort…']],
     ['own_command_failed', 'The step launch failed. It ended with exit code 3. Run sf retry to run its command again.', 'The step launch failed. It ended with exit code 3. Run sf retry to run its command again', ['Retry'], ['Abort…']],
     ['own_command_failed', '', 'The step\'s command failed. Retry or abort the job', ['Retry'], ['Abort…']],
-    ['own_command_unknown', 'The step launch has no result. Its command was cut off while it ran.', 'The step launch has no result. Its command was cut off while it ran', ['Retry'], ['Abort…']],
-    ['own_command_unknown', '', 'Nobody knows what the step\'s command did. Check that, then retry or abort the job', ['Retry'], ['Abort…']],
+    ['own_command_failed', 'The step launch failed. Is the pad free?', 'The step launch failed. Is the pad free?', ['Retry'], ['Abort…']],
+    ['own_command_failed', 'The step launch failed. Clear the pad!', 'The step launch failed. Clear the pad!', ['Retry'], ['Abort…']],
     ['workflow_auth_refresh_required', 'The sign-in expired.', 'Sign in to the agent on this machine, then retry the step', ['Retry'], ['Abort…']],
     ['sandbox_unavailable', sandbox, `${sandbox} Fix it on this machine, then retry the step`, ['Retry'], ['Abort…']],
     ['workflow_edge_cap', cap, `The workflow stopped: ${cap} Restart it from the beginning, or abort`, [], ['Restart…', 'Abort…']],
@@ -204,7 +204,8 @@ test('job client: at a workflow step before the first change there is no message
   ] as const) {
     await follow(page, earlyStop(code, message));
     assert.deepEqual(shown(), [sentence, true, [...acts], [...menu]], `${code} ${message}`);
-    assert.deepEqual(texts(page.$('composer-sentence')), [`${sentence}.`, noBox], `${code} ${message}`);
+    // A question or an exclamation mark of its own ends the sentence.
+    assert.deepEqual(texts(page.$('composer-sentence')), [/[?!]$/.test(sentence) ? sentence : `${sentence}.`, noBox], `${code} ${message}`);
   }
   // A pending decision: its words, Yes and No, and no way on but Abort.
   await follow(page, earlyStop('decision_requested', 'Waiting for a decision: sf decision list app T-1'), { workflow_confirmation: { batches: [batchView(`app/T-1@${BATCH}`, 'pending')], manual_follow_up: [] } });
@@ -225,6 +226,85 @@ test('job client: at a workflow step before the first change there is no message
     await follow(page, job('needs_human', { error: { code, message } }));
     assert.deepEqual([headTitle(page), page.$('msg').hidden, actLabels(page).includes('Tell it to go on'), page.$('composer-sentence').textContent.includes(noBox)], [sentence, false, true, false], code);
   }
+});
+
+// The stop of a command without a result, where a person says how it ended.
+const NO_RESULT = 'The step launch has no result. Its command was cut off while it ran.';
+const noResult = (extra: Record<string, unknown> = {}): Job => job('needs_human', { ...EARLY, error: { code: 'own_command_unknown', message: NO_RESULT }, ...extra });
+const answersSent = (page: Page): unknown[] => posts(page, 'answer').map((request) => JSON.parse(request.body!) as unknown);
+async function clickAnswer(page: Page, answer: 'yes' | 'no'): Promise<void> {
+  page.$(`answer-${answer}-button`).click();
+  await page.flush();
+}
+async function replyAnswer(page: Page, status: number, body: unknown): Promise<void> {
+  posts(page, 'answer').at(-1)!.respond(status, body);
+  await page.flush();
+}
+
+test('job client: at a command without a result It passed and It failed stand beside Retry, the message box is open for the words of the answer, and the stop keeps its sentence', async () => {
+  const page = await openJob(detail(noResult()));
+  for (const [message, sentence] of [[NO_RESULT, NO_RESULT], ['', 'Nobody knows what the step\'s command did. Check that, then retry or abort the job.']] as const) {
+    await follow(page, noResult({ error: { code: 'own_command_unknown', message } }));
+    assert.deepEqual([actLabels(page), menuLabels(page), texts(page.$('composer-sentence'))], [['Retry', 'It passed', 'It failed'], ['Abort…'], [sentence]], message);
+    assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, (page.$('msg') as unknown as HTMLTextAreaElement).placeholder], [false, false, 'Words with your answer, if you write any'], message);
+  }
+});
+
+test('job client: an answer is one request with its words and the time of the stop; the words leave the box only when it was taken', async () => {
+  const stopped = noResult();
+  const page = await openJob(detail(stopped));
+  const status = (): string => page.$('action-status').textContent;
+  // Without words the request has none, and both buttons wait for it.
+  await clickAnswer(page, 'yes');
+  assert.deepEqual(answersSent(page), [{ answer: 'yes', at: stopped.updated_at }]);
+  for (const id of ['answer-yes-button', 'answer-no-button']) {
+    assert.deepEqual([page.$(id).disabled, page.$(id).getAttribute('title')], [true, 'the answer is being sent.'], id);
+  }
+  await clickAnswer(page, 'no');
+  assert.equal(answersSent(page).length, 1);
+  // Words that are written meanwhile stay after a refusal.
+  typeMessage(page, 'It fell into the sea.');
+  const moved = 'The job has moved on since the page showed this stop. Look at it again.';
+  await replyAnswer(page, 409, { ok: false, error: { code: 'invalid_state', message: moved } });
+  assert.deepEqual([page.$('msg').value, status().includes(moved)], ['It fell into the sea.', true]);
+  await clickAnswer(page, 'no');
+  assert.deepEqual(answersSent(page)[1], { answer: 'no', at: stopped.updated_at, text: 'It fell into the sea.' });
+  // An answer that was not saved brings the stop again. The words are still there for it.
+  await replyAnswer(page, 500, { ok: false, error: { code: 'answer_unsaved', message: 'The last answer could not be saved. Answer again.' } });
+  const again = noResult({ updated_at: '2026-11-01T10:06:00.000Z', error: { code: 'own_command_unknown', message: 'The step launch has no result. The last answer could not be saved.' } });
+  await follow(page, again);
+  assert.deepEqual([page.$('msg').hidden, page.$('msg').value, status().includes('The last answer could not be saved. Answer again.')], [false, 'It fell into the sea.', true]);
+  await clickAnswer(page, 'no');
+  assert.deepEqual(answersSent(page)[2], { answer: 'no', at: '2026-11-01T10:06:00.000Z', text: 'It fell into the sea.' });
+  await replyAnswer(page, 200, { ok: true, result: { state: 'running_step' } });
+  assert.deepEqual([page.$('msg').value, status()], ['', 'Answered. The workflow goes on.']);
+  // The answer can bring another stop at once.
+  const next = noResult({ updated_at: '2026-11-01T10:07:00.000Z' });
+  await follow(page, next);
+  await clickAnswer(page, 'no');
+  await replyAnswer(page, 200, { ok: true, result: { state: 'needs_human' } });
+  assert.equal(status(), 'Answered. The workflow waits for you again.');
+});
+
+test('job client: an answer names the stop that its buttons were drawn from, also when the list already has a later one', async () => {
+  const shown = noResult();
+  const page = await openJob(detail(shown));
+  page.streams.at(-1)!.emit('jobs', { jobs: [noResult({ updated_at: '2026-11-01T10:09:00.000Z' })] });
+  await page.flush();
+  await clickAnswer(page, 'yes');
+  assert.deepEqual(answersSent(page), [{ answer: 'yes', at: shown.updated_at }]);
+});
+
+test('job client: words that no answer took stay in the box when the job moves on without them, for the next stop that takes one', async () => {
+  const page = await openJob(detail(noResult()));
+  typeMessage(page, 'It landed.');
+  // Another person answered: the step runs, and then a later one stops.
+  await follow(page, job('running_step', { ...EARLY, updated_at: '2026-11-01T10:06:00.000Z' }));
+  assert.deepEqual([page.$('msg').hidden, posts(page, 'answer')], [true, []]);
+  await follow(page, noResult({ updated_at: '2026-11-01T10:07:00.000Z' }));
+  assert.deepEqual([page.$('msg').hidden, page.$('msg').value], [false, 'It landed.']);
+  await clickAnswer(page, 'yes');
+  assert.deepEqual(answersSent(page), [{ answer: 'yes', at: '2026-11-01T10:07:00.000Z', text: 'It landed.' }]);
 });
 
 test('job client: a job at a workflow step before the first change and a completed workflow have no strip of stages and no round, and their empty Changes view names the Stream; a first Implementer turn keeps all three; the Merge request view of a completed one says that it made none', async () => {

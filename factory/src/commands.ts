@@ -151,6 +151,11 @@ export const COMMANDS = {
     description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; before the first change: run the workflow step again that failed (own_step_failed, own_command_failed), whose command has no result (own_command_unknown) or that its sign-in or sandbox stopped (workflow_auth_refresh_required, sandbox_unavailable)',
     run: (s, [w = '', t = '']) => s.execution.retryMr(w, t),
   },
+  answer: {
+    name: 'answer', args: ['<workspace>', '<ticket>', 'yes|no', '[text...]'],
+    description: 'Answer the workflow step that waits for you, without running it again: yes is a pass, no a fail, and your words are the step\'s result',
+    run: (s, [w = '', t = '', answer = '', ...words]) => s.execution.answerStep(w, t, answer, words.join(' ')),
+  },
   accept: {
     name: 'accept', args: ['<workspace>', '<ticket>'],
     description: 'Accept a clean Claude review over a stopped gate (needs_human with gate_rounds, gate_budget or gate_failed) or a ledger stop (review_churn, review_disputed) or the Fix round limit (iteration_limit) or the workspace\'s tests or e2e specs (tests_failed, tests_unavailable, e2e_failed, e2e_unavailable: without passing them) and prepare the MR; on simplify_offered: skip the suggestions (listed on the Merge request screen)',

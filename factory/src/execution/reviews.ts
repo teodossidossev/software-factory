@@ -56,7 +56,7 @@ import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { reviewAttemptInput } from './review-attempt-input.js';
 import { denialScope, reviewRedactor, sessionDenials } from './review-denials.js';
-import { checkStepRequest, unfinishedStop } from './workflow-step-control.js';
+import { checkStepRequest, type StepAnswer, unfinishedStop } from './workflow-step-control.js';
 import { launchModel, reviewLimits, reviewRules, simplifyOn, stepOff } from './workflow-step-model.js';
 import {
   type ClaudeSettings, hasEvent, publishGateEnd, publishReviewEnd, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip,
@@ -154,7 +154,7 @@ export class ReviewsPart {
   // Hold the operation lock. Resume a saved Fix before considering a new round or its limits.
   // A quick fix can proceed to MR preparation even with reviews off.
   // Resolve the gate level before checking its token budget.
-  async startReview(job: Job): Promise<void> {
+  async startReview(job: Job, answer?: StepAnswer): Promise<void> {
     this.#runner.runnerJob();
     const { config } = this.#settings;
     if (this.#stop.isStopping()) {
@@ -162,7 +162,7 @@ export class ReviewsPart {
     }
     if (job.state === 'running_step') {
       // Before the first change there is no review and no Fix: the workspace's own steps go on.
-      return this.applying(job, async () => void (await this.#ownStep.start(job)));
+      return this.applying(job, async () => void (await this.#ownStep.start(job, answer)));
     }
     if ((await this.#peers.turns.resumeFix?.(job)) === true) {
       return;

@@ -5,8 +5,7 @@ running job, pause, resume, restart, abort and reset, running several jobs at on
 
 ## Starting a job
 
-A job needs a written Task file (not a skeleton) and a running `sf serve`. There are three ways to
-start one.
+A job needs a complete Task file and a running `sf serve`. There are three ways to start one.
 
 **Start on the board.** On the ticket's Queue card press **Start** (or **Start now…** on its page).
 A confirmation names the workspace, the ticket and the base branch, and adds the Task check's note
@@ -15,7 +14,9 @@ M major") and the tickets it waits for that are not merged yet. Once confirmed, 
 appears under Implementing.
 
 **The queue.** Press **Add to queue** on the card (or `sf queue add my-app APP-12 [--at N]`, or ask
-the Context owner to `queue_add` it). `sf serve` starts the first queued ticket by itself when:
+the Context owner to `queue_add` it). For a workflow without an Implementer, **Create and start**
+in **New ticket** saves the Task and adds it to the queue. `sf serve` starts the first queued
+ticket by itself when:
 
 - fewer than `max_running` jobs run (all workspaces together; the board's "Run up to [− N +] jobs
   at once", `sf queue limit N`, default `SF_MAX_JOBS` = 3),
@@ -39,7 +40,7 @@ sf start my-app APP-12
 ```
 
 A start by hand (Start, Start now, `sf start`) always goes, whatever the limit, the check or the
-dependencies say, and its job counts as running. It is refused when the Task file is a skeleton
+dependencies say, and its job counts as running. It is refused when the Task file is a draft
 (`task_draft`) or a live job of the ticket exists (`job_exists`); the job ends `failed` at once
 when the branch exists already (`branch_exists`), a worktree of the ticket is left over
 (`worktree_exists`: you take it away, `git worktree remove`) or the base cannot be fetched

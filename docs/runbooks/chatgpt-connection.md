@@ -185,10 +185,11 @@ chat; an old conversation does not pick up new tools by itself.
 
 ## Working in ChatGPT
 
-From the dashboard (`npm start` at the repository root opens it; SF-025, SF-028): under **New
-ticket** write the ticket key, a title and what you want in your words; the page creates an empty
-skeleton of the Task file and keeps your words for the conversation. Its card appears in the
-**Queue** column; a click opens the ticket's page, where **Plan ↗** in its Planning block opens
+From the dashboard (`npm start` at the repository root opens it), open **New ticket** and choose
+a workflow with an Implementer. Enter the key, title and what you want in your words. Select
+**ChatGPT** and press **Create only**. The page creates a skeleton of the Task file and keeps
+your words for the conversation. Its card appears under **Drafts** in the board's Waiting column.
+Open the ticket's page, where **Plan ↗** in its Planning block opens
 ChatGPT in a new tab with the whole first message in the composer (a message too long for a link
 is copied by **Plan** instead, to paste into a new conversation)
 (the connector, `guide`, your words, the instruction to investigate, discuss, write the Task

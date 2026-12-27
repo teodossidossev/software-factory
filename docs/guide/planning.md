@@ -93,13 +93,14 @@ Then, for every ticket:
 
 1. Start the factory with `npm start` (`sf up`): it runs the tunnel too. Its lines start with
    `tunnel | `.
-2. On the dashboard press **New ticket**: its page opens, the form on the left and **What happens
-   next** on the right (who checks the plan, the queue, the build and the landing, as the
-   workspace's workflow sets them). Choose the workspace (`my-app`; the form starts on the one you
-   last created a ticket in). **Key** is the ticket's key (`APP-12`), required: the factory fills
-   in "The next free key." of the workspace, and a key you type stays. A key any Task file, archived
-   Task file or job of the workspace still holds is refused under the key ("APP-12 exists: choose
-   another key."), and your draft stays. Then a one-line **Title**; **What you want** in your words
+2. On the dashboard press **New ticket**. The form is on the left and **What happens next** is on
+   the right. Choose the workspace (`my-app`; the form starts on the one you last created a ticket
+   in), then choose **Workflow**. The workspace's usual workflow is selected when available. For
+   this walkthrough choose one with an Implementer, such as **Classic**. **Key** is required
+   (`APP-12` in this example). The factory fills in "The next free key." of the workspace, and a
+   key you type stays. A key any Task file, archived Task file or job of the workspace still
+   holds is refused under the key ("APP-12 exists: choose another key."), and your draft stays.
+   Then a one-line **Title**; **What you want** in your words
    is optional and opens the conversation. Paste screenshots anywhere in the form if they help
    (Ctrl+V), drop them, or press **Choose files**: PNG, JPEG, WebP or GIF, up to 5 MB each, 10 at
    most. In a workspace whose `issue_import` is on ([Configuration](configuration.md)), the form
@@ -116,14 +117,24 @@ Then, for every ticket:
    is too long for a link, or the browser blocks the tab, the dashboard says so: open the
    conversation on the ticket's page, as in step 4.) **Create only** saves the ticket and goes back
    where you came from: then steps 3 and 4. **Cancel** goes back too; leaving the page with a draft
-   asks "Discard this ticket?" first. In a workspace whose plans are Jira issues ("A Jira issue as
-   the plan", section 3) the form asks only for the Jira issue: **Create and check** saves the issue
-   as the plan, starts its check, and opens its page.
-3. The factory writes a **skeleton**: `.software-factory/APP-12.md` with the front matter
-   (`ticket`, `title`, `base`: the branch `origin/HEAD` points at, else `main`), a heading and
-   `## Status: waiting for the Context owner`. Your words are kept apart (in the state directory)
-   for the conversation, not written into the file. Its row appears in the board's Waiting column,
-   under Drafts.
+   asks "Discard this ticket?" first.
+
+   If the workspace takes its plans from Jira, a workflow with an Implementer needs the Jira
+   issue key. **Create and check** saves the issue as the plan, asks for a check and opens the
+   ticket's page (see [A Jira issue as the plan](#a-jira-issue-as-the-plan)).
+
+   For a workflow without an Implementer, fill in **Title**, **What you want** and **How you will
+   see that it is done**. Use **Key** even in a workspace that takes its plans from Jira.
+   **Create and start** (Ctrl+Enter) saves the Task and adds the ticket to the queue. The workspace's
+   rules for checks, approval and holds decide when it can start. New ticket returns to the Board
+   when it succeeds.
+3. When you choose a planner, the factory writes a **skeleton** in `.software-factory/APP-12.md`
+   with the front matter (`ticket`, `title`, `base`: the branch `origin/HEAD` points at, else
+   `main`), a heading and `## Status: waiting for the Context owner`. Your words are kept apart
+   (in the state directory) for the conversation. Its row appears in the board's Waiting column,
+   under Drafts. If you chose a workflow other than the workspace's usual one, the skeleton names
+   it in `workflow:`. That choice carries into the finished Task unless the planner writes a
+   different one.
 4. Open Drafts and press its **Open the plan**: the planned ticket's page. Press **Plan ↗** in its
    Planning block: a new tab opens ChatGPT with the first message filled in (the connector,
    `guide`, the ticket, the workspace, your words, the names of the images, and what to do). Press
@@ -192,23 +203,23 @@ and reopen the planner sessions that are open, so they load them.
 
 Then, with `sf serve` running, start from the dashboard:
 
-1. **New ticket** (section 1, step 2) with the Context owner **Claude Code, in a planner
-   session**, then **Create & plan**: the factory starts the ticket's planner session, as
+1. In **New ticket** (section 1, step 2), choose a workflow with an Implementer, select **Claude**
+   under **Who plans it**, then press **Create and plan**. The factory starts the planner session as
    `sf planner start my-app APP-12` does (The planning skill, below), and the dashboard shows the
    ticket's page. The workspace's planning copy must be set up and trusted first (`sf planner
    setup my-app`, then `sf planner trust my-app`); it plans on the base of its last `sf planner
    setup`, so run that again for a newer one. A ticket made with ChatGPT switches on its page:
    *Plan with: ChatGPT · Claude Code* in the Planning block (you can switch back the
    same way, even after the Task file is written). In a workspace switched on with `sf workspace
-   auto-planner my-app on`, *Create the ticket* does the same, so you can create the ticket from
-   your phone and wait for its "planner waits for you" notification; keep the page open until the
-   toast says the planner started.
+   auto-planner my-app on`, *Create only* with **Claude** does the same, so you can create the
+   ticket from your phone and wait for its "planner waits for you" notification. Keep the page
+   open until the toast says the planner started.
 2. The Planning block shows the session: "Starting the planner in the planning copy of my-app…",
    then since when it runs, with **End**. Once the planner first waits for you, **Open the
    conversation ↗** in the block opens it on claude.ai; until then find it as "Planner my-app
    APP-12" in the Claude app. A refused start says why in the message at the top of the page, with
    the command to run, for example `sf planner trust my-app`. **Plan** in the block starts it for a
-   ticket made with *Create the ticket*, after a refusal or after the session ended (a running
+   ticket made with *Create only*, after a refusal or after the session ended (a running
    session is kept, not started twice); **End** asks first, then ends it. Under Plan the block says
    what happens next: the planner's new version replaces the Task, and the factory checks it
    automatically when a check is due (with the workspace's automatic checks off: use **Check
@@ -272,10 +283,11 @@ its planning tools need `sf serve`.
 
 ## 3. New ticket on the dashboard, then plan on its page
 
-New ticket (above, step 2 and 3) always writes the skeleton first. The planned ticket's page then
-shows where the ticket is: its header has the ticket's state (Waiting in the queue with its place
-in the global queue, Not in the queue, or Draft), what it lands after, the plan's readiness ("Plan
-not ready: N to fix") and four stages, Written, Checked, Queued and Job. From the page you can:
+New ticket writes a skeleton when you choose a planner. It writes the plan at creation when you
+take it from Jira or supply the goal and outcome for a workflow without an Implementer. The
+ticket's page shows its state (Waiting in the queue with its place in the global queue, Not in the
+queue, or Draft), what it lands after, the plan's readiness ("Plan not ready: N to fix") and four
+stages, Written, Checked, Queued and Job. From the page you can:
 
 - **add screenshots**: **Add a screenshot** on the Screenshots card picks files, Ctrl+V anywhere
   on the page pastes one, or drop files on the card ("Paste a screenshot here (Ctrl+V) or drop
@@ -284,8 +296,9 @@ not ready: N to fix") and four stages, Written, Checked, Queued and Job. From th
   `.software-factory/APP-12/`. `sf attach my-app APP-12 shot.png` does the same from a terminal
   (`--remove 1.png` removes one);
 - **write the Task file yourself**: *Edit*, replace the skeleton with the whole Task file (front
-  matter included), *Save* (Ctrl+S). A save that would overwrite a newer version (ChatGPT wrote
-  meanwhile) is refused with `task_changed` and your text is kept; *Reload* loads the file;
+  matter included), *Save* (Ctrl+S). Keep the `workflow:` line to keep that choice. A save that
+  would overwrite a newer version (ChatGPT wrote meanwhile) is refused with `task_changed` and
+  your text is kept; *Reload* loads the file;
 - **check the plan**: **Check again** on the Plan check card (the Task check, below), also before
   the first check;
 - **start it**: **Start now…** in the header asks first, then starts a job at once, in the queue or
@@ -300,8 +313,8 @@ not ready: N to fix") and four stages, Written, Checked, Queued and Job. From th
   lands after and what needs it, its History and the plan checks with their cost.
 
 Refer to an image the Task needs with plain Markdown, the path relative to the Task file:
-`![the export dialog after the error](APP-12/1.png)`. Only the images the Task file refers to go to
-the job; every agent of the job (Implementer, reviewers, Task check) sees them.
+`![the export dialog after the error](APP-12/1.png)`. The Task check and the job get the images
+the Task file refers to. A step that runs with skills before the first change sees them too.
 
 ### A Jira issue as the plan
 
@@ -320,9 +333,10 @@ planning:
 The Workflows page shows the source in the Request stage's details. If the overlay does not load,
 the workspace plans with a planner session and the New ticket form says why.
 
-In such a workspace, **New ticket** needs only the issue key: **Fill from the issue** shows the
-issue as a read-only preview, and **Create the ticket** reads the issue again and saves it as the
-Task file, then opens its page. The Task keeps the issue's text between two
+In such a workspace, choose a workflow with an Implementer in **New ticket** and enter the Jira
+issue key. **Create and check** reads the issue, saves it as the Task file, asks for a check and
+opens the ticket's page. If you chose a workflow other than the workspace's usual one, the Task
+names it in `workflow:`. The Task keeps the issue's text between two
 `<!-- sf:jira-snapshot -->` lines and records its source, its revision and a hash of the copied
 part, with the Jira estimate and its points. You may add notes after the copied part, other front
 matter and images; a Save that changes the copied part, the title, the estimate or its points is
@@ -330,11 +344,11 @@ refused (`jira_plan_conflict`: restore the last imported Jira fields and try aga
 
 To take the issue's changes, press **Refresh** on the ticket's Jira source card, or run
 `sf plan refresh <workspace> <ticket>`. It prints `Jira plan refreshed.` or `Jira plan unchanged.`.
-A change is a new revision: your notes and images stay, and the plan check and your approval start
-over. Refresh refuses while a job of the ticket runs, when the workspace's Jira site is no longer
-the saved one, and on a Task without a saved Jira source. With unsaved edits on the page, Refresh
-keeps your text, shows the refreshed file in Preview and turns Save off: copy your edits, then
-Reload.
+A change is a new revision: your notes, images and `workflow:` line stay, and the plan check and
+your approval start over. Refresh refuses while a job of the ticket runs, when the workspace's
+Jira site is no longer the saved one, and on a Task without a saved Jira source. With unsaved
+edits on the page, Refresh keeps your text and shows the refreshed file in Preview. Save waits
+for Reload, so copy your edits before reloading.
 
 The settings of the planning and of the job stand on the Workflows page, in three views. **Steps**
 shows how a ticket reaches main in one workspace: a click on a step or on a value opens a form that
@@ -397,6 +411,7 @@ installed, and the second step runs only when the first passes.
 ```yaml
 schema_version: 1
 id: quick-look
+description: Read the repository and report what needs attention.
 flow:
   id: readers
   kind: sequential
@@ -404,6 +419,11 @@ flow:
     - {id: first, action: skill, skills: [code-review]}
     - {id: second, action: skill, skills: [tdd], when: {result: first, status: pass}}
 ```
+
+The optional `description:` is one line of up to 160 characters. **New ticket** shows it below
+the workflow's name. If you leave it out, the form shows the enabled steps in order, separated
+by commas. It uses their titles or IDs and shortens the list to 160 characters with an ellipsis
+if needed. A workflow you cannot choose is shown with the reason.
 
 A step can run a command instead, whose text stands in `shell`:
 
@@ -438,8 +458,10 @@ For any workflow of your own:
   to write there. When it passes, the command prints the whole workflow with what the factory filled
   in, and warns of a step whose failure nothing in the file handles: the job then waits for you.
   Without `quick-look` it checks the workspace's settings and all of its workflows.
-- **Use it for one Task** with `workflow: quick-look` in the Task's header. The steps then run as the
-  file says; what the settings files change in the workspace's usual workflow stays there.
+- **Use it for one Task** by choosing **Quick look** in **New ticket** and pressing **Create and
+  start** after you fill in the goal and outcome. For a Task you write by hand, put
+  `workflow: quick-look` in its header. The steps then run as the file says. What the settings
+  files change in the workspace's usual workflow does not reach it.
 - **Use it for the whole workspace** with `extends: quick-look` in `workflows/<workspace>.yaml`. That
   file can then change its steps, as it changes those of the classic workflow.
 
@@ -775,6 +797,11 @@ A Task whose workflow changes no file ([A workflow of your own](#a-workflow-of-y
 things: the front matter, the goal, and the outcome, which is how you will see from the steps' answers
 that the goal is reached. Every step of the workflow reads the whole Task.
 
+**New ticket** writes this Task for you from the title, goal and outcome. If you add screenshots,
+the Task stays a draft until the form uploads them all and saves their links. If an upload or
+the save fails, add the missing screenshots and links on the ticket's page. Remove
+`## Status: draft` and save before adding the ticket to the queue.
+
 ```markdown
 ---
 ticket: APP-14
@@ -900,10 +927,11 @@ them per job (the Plan column) and the rounds per ticket of the plan check.
 **When it runs.** `sf serve` runs it by itself 60 seconds after the last change of a Task file
 (written by `write_task`, saved on the page, or changed on disk), and when a ticket without a check
 is added to the queue or, already queued, has nothing else left to wait for, unless
-`SF_TASK_CHECK_AUTO=off`. It does not run for a skeleton, for a Task that needs no check (above), for a version that has a check already, or while a job of the
-ticket runs. Two exceptions, for a ticket in the queue (not forced): a failed check is tried again
-by itself every 15 minutes, up to 3 times, and notified only after the last; a `not_ready` check is
-checked again when a commit on the base changes a path in its `scope` or `may_touch` (any path
+`SF_TASK_CHECK_AUTO=off`. It does not run for a draft, for a Task that needs no check (above), for a
+version that has a check already, or while a job of the ticket runs. Two exceptions, for a ticket in
+the queue (not forced): a failed check is tried again by itself every 15 minutes, up to 3 times, and
+notified only after the last; a `not_ready` check is checked again when a commit on the base
+changes a path in its `scope` or `may_touch` (any path
 without either), and that re-check, if still not ready, is not notified again. Outside the queue,
 press Check to run a failed one again. `SF_TASK_CHECK_PARALLEL` (default 1) checks run at once. You can always run it:
 

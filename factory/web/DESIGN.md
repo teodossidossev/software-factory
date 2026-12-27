@@ -94,7 +94,7 @@ Label example:
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands under Working as "With the coordinator", and is not counted among the things that wait.
   Each of these groups shows the oldest first. A job's card there also says its rounds, or the step
-  of its workflow, its measured cost, the skipped reviews and the comments not sent yet.
+  of its workflow, its measured cost and the comments not sent yet.
 - An aborted job asks for a decision for seven days, the last moment included. After that it stands
   among the folded stopped ones. In a workspace that lands by itself the connected coordinator takes
   these aborts too, and every stop but those that only the user may decide.
@@ -111,7 +111,9 @@ Label example:
   cannot be read again, the last ones stay and count, under a line that says so. Before their first
   answer the counts have the jobs and the plans alone.
 - A question's card is a card like the others for the keys: `j` and `k` visit it, and Enter opens the
-  chat where the coordinator asked.
+  chat where the coordinator asked, in a new tab, so that the Board stays where it was. Where there is
+  no link that the factory accepts, the card says "Answer in the chat where the coordinator asked." and
+  Enter does nothing.
 - Stats shows first how the weeks went, in four tiles and three charts, then the warnings and the jobs.
   Every other number stands in its table, which is closed at first; there the runs that completed
   without a change have a part of their own: their number, median time and cost over the period, and a

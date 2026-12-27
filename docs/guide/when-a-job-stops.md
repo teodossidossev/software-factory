@@ -306,7 +306,7 @@ The queue never stops a job, but a queued ticket may wait. Its card says why:
 | `turn_running` | A turn is running; wait for it. |
 | `job_active` | The Task file or the images cannot change while a job of the ticket runs (pause it first, or wait). |
 | `job_exists` | A live job of the ticket exists; a new one cannot start. |
-| `task_draft` | The Task file is still a skeleton: plan it first. |
+| `task_draft` | The Task is still a draft. Finish the plan, or add any missing screenshots and links for a Task without an Implementer. Remove the draft's `## Status:` line when you save the complete Task. |
 | `worktree_missing` | The job's worktree is gone; Restart…. |
 | `handed_over` | The job is in your checkout: Take it back first. |
 | `checkout_moved` | Ask for changes: your checkout is not on the job's branch any more; switch back, or Take it back. |

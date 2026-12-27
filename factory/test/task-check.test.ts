@@ -16,6 +16,7 @@ import { buildsOnChain, chainLines } from '../src/builds-on.js';
 import { loadConfig, taskCheckFollowUpSetting } from '../src/config.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { DECISION_CHECK_LINES } from '../src/decisions.js';
+import { stepReading } from '../src/plan-steps.js';
 import { checkPrompt, FOLLOW_UP_LINES } from '../src/prompts.js';
 import { readOnlySessionOptions, REVIEW_DENIED_TOOLS } from '../src/review.js';
 import {
@@ -471,6 +472,143 @@ test('sf check-task and an automatic check take Claude\'s turns and the budget o
   await numbers(106, 7);
   assert.equal(await auto(), 'checked');
   assert.deepEqual(await seen(), ['7', true, false]);
+});
+
+// ---------- A Task whose workflow has no Implementer ----------
+
+// The workspace's own workflow: a step, one with a condition and a disabled one.
+const quickLook = (first = 'code-review', off = 'tdd'): string => ['schema_version: 1', 'id: quick-look', 'flow:', '  id: readers', '  kind: sequential', '  children:',
+  `    - {id: first, action: skill, skills: [${first}]}`,
+  '    - {id: second, action: skill, skills: [tdd], when: {result: first, status: fail}}',
+  `    - {id: off, action: skill, skills: [${off}], optional: true, enabled: false}`, ''].join('\n');
+const putWorkflow = async (env: Env, text: string): Promise<void> => {
+  await mkdir(join(env.config, 'workflows', 'app'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app', 'quick-look.yaml'), text);
+};
+const putSettings = async (env: Env, ...lines: string[]): Promise<void> => {
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), ['schema_version: 1', ...lines, ''].join('\n'));
+};
+const LOOK = 'workflow: quick-look\n';
+const LOOK_BODY = '## Goal\n\nKnow whether README.md greets the reader.\n\n## Outcome\n\nThe first step says yes or no, with the line.';
+
+const NO_IMPLEMENTER = 'No Implementer works on this Task, and no file of the repository changes. Its workflow has these steps alone, in this order; a condition can leave one out, and an edge after a pass or a fail can lead to another one. Each step reads the whole Task file. Where the lines of this prompt speak of the Implementer, these steps are meant. The list gives the names of their skills and not the texts: what a step looks at or gives is a gap only when neither the goal nor the outcome tells it. `missing` is here what the goal or the outcome needs and the Task does not say, never a file, a test or an acceptance criterion; this replaces every other definition of `missing` that you get, in a list of the kinds and in the schema of the answer.';
+const LOOK_STEPS = ['- first: a read-only session with the skills code-review', '- second: a read-only session with the skills tdd; it runs only when {"result":"first","status":"fail"}'];
+
+// The prompt that the same Task would get with an Implementer, with all that is different without one.
+function outcomePrompt(withCode: string, steps: readonly string[] = LOOK_STEPS): string {
+  const lines = withCode.split('\n');
+  const replaced = (start: string, change: (line: string) => string): void => {
+    const index = lines.findIndex((line) => line.startsWith(start));
+    assert.ok(index > 0, start);
+    lines[index] = change(lines[index]!);
+  };
+  replaced('- First, before you look', (line) => line.replace('the goal, the change and how it is accepted.', 'the goal, what the steps do for it and how one sees the outcome.'));
+  replaced('- Readiness, ', () => '- Readiness, the Zero-Decision Rule: the Task says its goal and its outcome: how a person sees from the answers of the steps that the goal is reached. A choice that a step would have to guess is a `decision`.');
+  replaced('- files: ', () => '- files: an empty list, because no file of the repository changes.');
+  lines.splice(2, 0, NO_IMPLEMENTER, ...steps);
+  return lines.join('\n');
+}
+
+test('a Task whose workflow has no Implementer: the prompt names the enabled steps and asks for the goal and the outcome, every other line as for a Task with code; a Task of the same workspace with the usual workflow keeps its prompt', async () => {
+  const content = taskText('C-15', `${LOOK}overrides: first:skills=tdd+code-review\n${POINTS}`, LOOK_BODY);
+  const { env, repo } = await checkEnv('check-steps', 'C-15', content);
+  await putWorkflow(env, quickLook());
+  await reviewScript(env, [{ output: { ...OUTPUT, findings: [], files: [] } }, { output: OUTPUT }]);
+  const run = await runCli(env, ['check-task', 'app', 'C-15']);
+  assert.equal(run.code, 0, run.stdout);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, outcomePrompt(checkPrompt('C-15', content), ['- first: a read-only session with the skills tdd, code-review', LOOK_STEPS[1]!]));
+  assert.ok(run.stdout.includes('Files:\n  none') && run.stdout.includes('Verdict: ready (0 blocker, 0 major, 0 nit)'), run.stdout);
+
+  // A skill that a step of a workflow with an Implementer lacks is told by the start.
+  await putSettings(env, 'extends: classic', 'steps: {implement: {skills: [absent]}}');
+  const usual = taskText('C-16', POINTS);
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'C-16', usual, new JobStore(env.state));
+  assert.equal((await runCli(env, ['check-task', 'app', 'C-16'])).code, 0);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, checkPrompt('C-16', usual));
+});
+
+test('a Task without workflow: in a workspace whose settings extend a workflow without an Implementer gets the prompt about the outcome', async () => {
+  const content = taskText('C-17', POINTS, LOOK_BODY);
+  const { env } = await checkEnv('check-steps-inherited', 'C-17', content);
+  await putWorkflow(env, quickLook());
+  await putSettings(env, 'extends: quick-look', 'steps: {first: {skills: [grilling]}}');
+  await reviewScript(env, [{ output: { ...OUTPUT, files: [] } }]);
+  const run = await runCli(env, ['check-task', 'app', 'C-17']);
+  assert.equal(run.code, 0, run.stdout);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, outcomePrompt(checkPrompt('C-17', content), ['- first: a read-only session with the skills grilling', LOOK_STEPS[1]!]));
+});
+
+test('Codex hears the same of a Task whose workflow has no Implementer, alone and beside Claude, and so does an own step of the plan check, which keeps the form of its answer', async () => {
+  const content = taskText('C-18', `${LOOK}${POINTS}`, LOOK_BODY);
+  const { env } = await checkEnv('check-steps-codex', 'C-18', content, { SF_GATE: 'codex', SF_CODEX: fakeCodex });
+  await putWorkflow(env, quickLook());
+  const step = ['insert_after:', '  - after: task_check', '    step: {id: plan_security, executor: claude, action: skill, skills: [grilling], findings: fix, model: fake-security}'];
+  const said = { model: 'fake-security', output: { summary: 'Looked at the plan.', findings: [] } };
+  const expected = outcomePrompt(checkPrompt('C-18', content));
+  await codexScript(env, [{ output: { ...OUTPUT, files: [] } }, { output: { ...OUTPUT, files: [] } }]);
+  await reviewScript(env, [said, { output: { ...OUTPUT, files: [] } }]);
+  for (const [executor, sessions] of [['codex', 1], ['both', 3]] as const) {
+    await putSettings(env, 'extends: classic', `planning: {task_check: {executor: ${executor}}}`, ...step);
+    const run = await runCli(env, ['check-task', 'app', 'C-18']);
+    assert.equal(run.code, 0, run.stdout);
+    assert.equal((await codexLog(env)).at(-1)!.prompt, codexCheckPrompt(expected), executor);
+    const claude = await reviewLog(env);
+    assert.equal(claude.length, sessions, executor);
+    const own = claude.filter(({ argv }) => option(argv, 'model') === 'fake-security').at(-1)!.prompt;
+    const form = stepReading('C-18', { id: 'plan_security', findings: 'fix' });
+    assert.deepEqual(own.split('\n').slice(2, 6 + form.lines.length), [NO_IMPLEMENTER, ...LOOK_STEPS, '', ...form.lines], executor);
+    assert.ok(own.startsWith(`${form.opening}\n`) && !own.includes('write paraphrase'), own);
+  }
+  assert.equal((await reviewLog(env)).find(({ argv }) => option(argv, 'model') === 'fake-checker')!.prompt, expected);
+});
+
+test('a workflow that cannot be used fails the check before any session, with every fault of its loader in one line, cut at 1,000 characters, or with the skill that a step lacks; the faults of the plan check itself come first', async () => {
+  const { env, repo } = await checkEnv('check-steps-refused', 'C-19', taskText('C-19', `${LOOK}${POINTS}`, LOOK_BODY));
+  const put = (ticket: string, extra: string): Promise<unknown> => writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, taskText(ticket, `${extra}${POINTS}`, LOOK_BODY), new JobStore(env.state));
+  // The Task names the workflow and chooses a skill, or has an override that nobody can read.
+  await put('C-20', `${LOOK}overrides: first:skills=tdd+absent\n`);
+  await put('C-21', 'overrides: implement\n');
+  await put('C-22', 'workflow: nobodys\n');
+  await put('C-23', `${LOOK}overrides: first:skills=tdd\n`);
+  const error = async (ticket: string): Promise<string> => {
+    const run = await runCli(env, ['check-task', 'app', ticket]);
+    assert.equal(run.code, 1, run.stdout);
+    return /^Check failed: (.*)$/m.exec(run.stdout)?.[1] ?? assert.fail(run.stdout);
+  };
+  const lacks = (file: string, field: string, position: number, name: string): string => `${file}: ${field}: Skill ${position} ("${name}") is not installed (sf skills lists the installed ones). Install it, or take it out of the list.`;
+  const FILE = 'workflows/app/quick-look.yaml';
+  const HEAD = 'The Task\'s workflow cannot be used: ';
+  const cases: Array<[string, string, string]> = [
+    ['C-19', quickLook('tdd, absent'), lacks(FILE, 'first.skills', 2, 'absent')],
+    ['C-19', quickLook(undefined, 'gone'), lacks(FILE, 'off.skills', 1, 'gone')],
+    ['C-20', quickLook(), lacks('.software-factory/C-20.md', 'first.skills', 2, 'absent')],
+    ['C-19', quickLook().replace('  kind: sequential', '  kind: ordered'), `${FILE}:5:3: flow.kind: Expected "sequential".`],
+    ['C-19', `${quickLook()}one: 1\ntwo: 2\n`, `${FILE}:10:1: one: Unknown field. ${FILE}:11:1: two: Unknown field.`],
+    ['C-21', quickLook(), '.software-factory/C-21.md: overrides entry 1: Expected step-id:field=value.'],
+    ['C-22', quickLook(), '.software-factory/C-22.md: workflow: No workflow of this workspace and no template has this name.'],
+  ];
+  for (const [ticket, workflow, said] of cases) {
+    await putWorkflow(env, workflow);
+    assert.equal(await error(ticket), `${HEAD}${said}`);
+  }
+  await putWorkflow(env, `${quickLook()}${Array.from({ length: 40 }, (_, index) => `field_${index}: 1\n`).join('')}`);
+  const long = await error('C-19');
+  assert.equal(long.length, 1000);
+  assert.ok(long.startsWith(`${HEAD}${FILE}:10:1: field_0: Unknown field. `), long);
+
+  // The plan check's own list keeps its words and comes before the Task's workflow.
+  await putSettings(env, 'extends: classic', 'planning: {task_check: {claude: {skills: [lost]}}}');
+  assert.equal(await error('C-19'), lacks('workflows/app.yaml', 'planning.task_check.claude.skills', 1, 'lost'));
+  await assert.rejects(reviewLog(env), { code: 'ENOENT' });
+
+  // The Task's list replaces the one of the file, so the check goes on.
+  await putSettings(env, 'extends: classic');
+  await putWorkflow(env, quickLook('absent'));
+  await reviewScript(env, [{ output: { ...OUTPUT, files: [] } }]);
+  const run = await runCli(env, ['check-task', 'app', 'C-23']);
+  assert.equal(run.code, 0, run.stdout);
+  assert.ok((await reviewLog(env)).at(-1)!.prompt.includes('\n- first: a read-only session with the skills tdd\n'));
 });
 
 test('sf check-task (SF-220): the workspace\'s own slice.change_max_files of norms.json holds the expected files; the prompt does not change', async () => {

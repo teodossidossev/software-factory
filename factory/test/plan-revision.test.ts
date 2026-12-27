@@ -85,6 +85,7 @@ test('revisionFindings combines both checks by kind, where and problem at the hi
   // The decisions' counts: a finding Codex calls a blocker is one, though Claude called it a major.
   assert.deepEqual(combinedCounts(record()), { blocker: 1, major: 1, nit: 1 });
   const prompt = revisionPrompt('R-1', TASK, findings);
+  assert.equal(prompt.split('\n')[0], 'You revise the Task file of ticket R-1 so that an Implementer, or the steps of its workflow where it has none, can carry it out without a design decision of their own: the findings below come from its plan check (the Claude check and the Codex check).');
   assert.equal(prompt.split('\n')[1], REVISION_TOOLS_SENTENCE);
   for (const words of ['targeted edits', 'repository-relative paths', 'architecture decision records (ADRs)', 'every decision the Task quotes', 'one string, task']) {
     assert.ok(prompt.includes(words), words);

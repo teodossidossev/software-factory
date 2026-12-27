@@ -190,10 +190,16 @@ export function mergeConflictPrompt(input: ConflictPromptInput): string {
   ].join('\n');
 }
 
+// The other lines of the check's prompt and the schema of its answer stay as they are for such a
+// Task, so this paragraph says how to read their words.
+const NO_IMPLEMENTER = 'No Implementer works on this Task, and no file of the repository changes. Its workflow has these steps alone, in this order; a condition can leave one out, and an edge after a pass or a fail can lead to another one. Each step reads the whole Task file. Where the lines of this prompt speak of the Implementer, these steps are meant. The list gives the names of their skills and not the texts: what a step looks at or gives is a gap only when neither the goal nor the outcome tells it. `missing` is here what the goal or the outcome needs and the Task does not say, never a file, a test or an acceptance criterion; this replaces every other definition of `missing` that you get, in a list of the kinds and in the schema of the answer.';
+
 // Omit the dependency Task blocks when the checkout already contains the change they describe.
 // A custom plan step replaces the check instructions but keeps the dependency context.
+// Pass the lines of the workflow's steps for a Task that no Implementer works on.
 export function checkPrompt(
   ticket: string, task: string, rules = '', skills = '', decisions?: DecisionDocs, chain?: CheckChain, prepared?: Pick<PreparedPoint, 'ticket' | 'commit'>, followUp?: FollowUpContext, step?: StepReading,
+  workflowSteps?: readonly string[],
 ): string {
   const ofCheck = (...lines: string[]): string[] => (step === undefined ? lines : []);
   const built = prepared === undefined ? chain ?? [] : [];
@@ -205,11 +211,14 @@ export function checkPrompt(
       : built.length === 0
       ? 'The current directory is a checkout of the repository the Task is about, at the Task\'s base: what the Implementer starts from. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below is all you get of the plan.'
       : `The current directory is a checkout of the repository the Task is about, at the Task's base. The Implementer does not start from it: this Task builds on ${built.map((item) => item.ticket).join(', ')} (\`builds_on\` in the front matter), whose change is not merged yet, and the Implementer starts from what that change leaves. Your tools are Read, Grep and Glob, inside this directory only; nothing else is available. The Task file below and the Task files it builds on (the <builds_on_task> blocks) are all you get of the plan.`,
+    ...(workflowSteps === undefined ? [] : [NO_IMPLEMENTER, ...workflowSteps.map((line) => `- ${line}`)]),
     '',
     ...(step?.lines ?? []),
     ...ofCheck(
-      '- First, before you look for findings, write paraphrase: what the Task proposes, in your own words, in 3 to 8 sentences: the goal, the change and how it is accepted. Where you cannot paraphrase a part, or your paraphrase could differ from what the author meant, that is a finding about the Task (`unclear`).',
-      '- Readiness, the Zero-Decision Rule: the Implementer makes no design decision. Each choice the Task leaves open that the Implementer would have to make is a `decision`. Every file to change must be named as Create, Modify or Delete, and the Task must have a test plan (for a change without code: how the result is checked) and acceptance criteria; what the goal needs and the Task does not name is `missing`.',
+      `- First, before you look for findings, write paraphrase: what the Task proposes, in your own words, in 3 to 8 sentences: the goal, ${workflowSteps === undefined ? 'the change and how it is accepted' : 'what the steps do for it and how one sees the outcome'}. Where you cannot paraphrase a part, or your paraphrase could differ from what the author meant, that is a finding about the Task (\`unclear\`).`,
+      workflowSteps === undefined
+        ? '- Readiness, the Zero-Decision Rule: the Implementer makes no design decision. Each choice the Task leaves open that the Implementer would have to make is a `decision`. Every file to change must be named as Create, Modify or Delete, and the Task must have a test plan (for a change without code: how the result is checked) and acceptance criteria; what the goal needs and the Task does not name is `missing`.'
+        : '- Readiness, the Zero-Decision Rule: the Task says its goal and its outcome: how a person sees from the answers of the steps that the goal is reached. A choice that a step would have to guess is a `decision`.',
       '- Codebase: check every claim of the Task about the repository (files, functions, behaviour, settings, texts) against it. A claim the repository contradicts is a `contradiction`, always a blocker, with the path:line that contradicts it in where.',
     ),
     ...(prepared === undefined ? [] : [
@@ -222,7 +231,9 @@ export function checkPrompt(
       '- Zoom out: a part of the Task the stated goal does not need is `overreach`.',
       '- Give every finding a kind, a severity, where (the Task section, or path:line), the problem and what the Task should say instead. Severities:',
       ...SEVERITIES.map((severity: Severity) => `  - \`${severity}\`: ${SEVERITY_DEFINITIONS[severity]}.`),
-      '- files: every file you expect the change to create, modify or delete, tests and docs included. When the front matter has `scope:`, a file you expect outside it is `missing`, and a scope entry no expected file needs is `overreach`. The factory itself compares the number of these files with the workspace\'s norm of a change slice, which you do not see: make no finding about the size of the change.',
+      workflowSteps === undefined
+        ? '- files: every file you expect the change to create, modify or delete, tests and docs included. When the front matter has `scope:`, a file you expect outside it is `missing`, and a scope entry no expected file needs is `overreach`. The factory itself compares the number of these files with the workspace\'s norm of a change slice, which you do not see: make no finding about the size of the change.'
+        : '- files: an empty list, because no file of the repository changes.',
       '- verdict: `ready` when no finding is a blocker or major; `not_ready` otherwise. The factory applies this rule to your findings, whatever you write.',
     ),
     ...(followUp === undefined ? [] : FOLLOW_UP_LINES),

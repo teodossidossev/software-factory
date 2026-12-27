@@ -52,8 +52,7 @@ Label example:
 ## The pages and the top bar
 
 - One top bar stands above every page, always in the same place: also above a job, a ticket and the
-  New ticket form. A page adds no bar of its own and no "← Board" button. Only the Workflow page
-  keeps its button until the parts of Settings are pages, because its editor puts the focus there.
+  New ticket form. A page adds no bar of its own and no "← Board" button.
 - The bar leads to the Board, Stats, Digest, Worklog (while the daily worklog is on) and the menu
   Settings. Settings holds Workspaces, Workflows, Skills, Digest settings and Worklog settings. Each
   is a page of its own, and its second line in the menu says how it stands now. Home is going: until
@@ -68,23 +67,22 @@ Label example:
   plan and an archived merge request, Settings for every page that its menu holds.
 - A menu opens with Enter, Space, Up and Down. Up and Down move in it, Home and End go to its ends,
   Escape closes it and gives the focus back, Tab and a click outside close it. It opens on its first
-  entry, with Up on its last, and goes round at both ends. An entry that was chosen closes it, and the
-  focus goes to the menu's button, unless the page that opens puts it elsewhere.
+  entry, with Up on its last, and goes round at both ends. Choosing an entry closes the menu and
+  puts the focus on the page's heading.
 - The bar stays in sight: a panel of a page, the picture of a plan and a short message begin under it,
   and the bar's own menus lie over the page. Only what lies over the whole window, a file or a
   question, lies over the bar too. On a phone the bar scrolls away with Home and the Board, which scroll with the
   window; a page with its own scrolling keeps it in sight there too.
 - While a question stands that wants its answer first, before a form is left or before a ticket's
   action, the bar and "Skip to the content" take no click and no key.
-- A panel of a page closes when that page, or the part of Settings that has it, is left, also by Back.
-  Only the Workflow page keeps the step that is open in it, with what was typed there.
+- A panel of a page closes when the page is left, also by Back. Workflows keeps the step that is
+  open in it, with what was typed there.
   The picture of a plan does not hold the focus yet: the plan's controls and the bar work beside it,
   and a plan that is opened again shows the picture that was open.
 - A page has one link in the bar and one name. The name in the bar is the page's title. The
   browser's tab shows the count of what waits for the user, when something does, and then that name:
   "(3) Stats · Software Factory". For a job, a plan and an archived merge request the name is the
-  ticket. While Settings is one long page, the name is "Settings" for each part that stands on it; the
-  Workflow page, which is a page of its own already, is "Workflows".
+  ticket.
 - The bar's links are real links with the page's address. An address that once worked keeps
   working: it opens its page, or the page that took over what stood there. A click that opens a new tab
   is the browser's: the page stays and nothing asks; on an entry of an open menu the menu stays open.
@@ -95,23 +93,38 @@ Label example:
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands under Working as "With the coordinator", and is not counted among the things that wait.
-  Each of these groups shows the oldest first.
+  Each of these groups shows the oldest first. A job's card there also says its rounds, or the step
+  of its workflow, its measured cost, the skipped reviews and the comments not sent yet.
+- An aborted job asks for a decision for seven days, the last moment included. After that it stands
+  among the folded stopped ones. In a workspace that lands by itself the connected coordinator takes
+  these aborts too, and every stop but those that only the user may decide.
+- A plan whose planner waits for an answer has its card in Answer also beside the card of a failed,
+  aborted or completed job of its ticket: they are two things, and each counts where it stands. Beside
+  a job in any other state it has none, because that job's card stands for the ticket. So it is for
+  any other plan.
+- A redraw and a way back keep the focus on the same card: a job, a plan and a question are told
+  apart, also when the job and the plan have the same ticket.
 - The coordinator's questions show under every workspace and every search: they are few, and one of
   them can hold up all the work. The count at Needs you says how many cards show, "2 of 5" when a
   choice or a search hides some. The counts in the bar and in the browser's tab are always the whole.
+- A question's card is a card like the others for the keys: `j` and `k` visit it, and Enter opens the
+  chat where the coordinator asked.
 - Stats shows first how the weeks went, in four tiles and three charts, then the warnings and the jobs.
-  Every other number stands in its table, which is closed at first. The weeks and the jobs are read
-  apart: each part shows when it comes, says the day through which it was read and has a Retry of its
-  own. A part that could not be read again keeps what it showed, with the time of that read, and can
-  still be used. The two days can differ around midnight, and nothing warns of that; when they fall in
-  different weeks, the older part is read again by itself.
+  Every other number stands in its table, which is closed at first; there the runs that completed
+  without a change have a part of their own: their number, median time and cost over the period, and a
+  table with the number of each week. The weeks and the jobs are read apart: each part shows when it
+  comes, says the day through which it was read and has a Retry of its own. A part that could not be
+  read again keeps what it showed, with the time of that read, and can still be used. The two days can
+  differ around midnight, and nothing warns of that; when they fall in different weeks, the older part
+  is read again by itself.
 - A page asks before it is left when unsaved changes would be lost. The texts of a merge request and
-  of a workflow stay until the browser's tab is closed or loaded again, and only that asks. A form of
-  Settings has unsaved changes when its Save would send something, or would refuse what stands in it;
-  one that shows what it was opened with, filled with or saved last has none. The
-  question has two answers: "Keep editing" leaves everything as it was, "Discard" drops the changes and
-  goes on. What was already sent is saved; what waited behind it is dropped with the rest. Opening
-  another form over one with changes asks the same. "Keep editing" puts the focus back on what was
+  of a workflow stay until the browser's tab is closed or loaded again, and only that asks. A form on
+  Workspaces, Digest settings or Worklog settings has unsaved changes when its Save would send
+  something, or would refuse what stands in it. A form that shows what it was opened with, filled
+  with or saved last has none. "Discard unsaved settings?" offers "Keep editing" to stay and
+  "Discard" to drop the changes and go on. What was already sent is saved; what waited behind it
+  is dropped with the rest. Opening another form over one with changes asks the same.
+  "Keep editing" puts the focus back on what was
   clicked or chosen, for an entry of a menu on the menu's button; where that is not in sight, on the
   form's first field.
 - Digest settings is one form with one Save. While its schedule cannot be read, no Save starts, and what
@@ -123,18 +136,18 @@ Label example:
   shows it; the entry Board in the bar goes to the Board's title. The
   first tab stop of every page, "Skip to the content", leads to the title or the crumb. A choice in the
   select of the narrow bar leaves the focus on the select, because an arrow key can be a choice there;
-  only the Workflow page takes it.
+  Workflows takes it to the title.
 - Escape closes what is open first: a menu, a panel, a job's view. The last Escape leads to the
   Board, from the New ticket form to the page where it was opened.
-- Below 1100 px the bar shows the pages as one select in the bar's order, with the parts of Settings
+- Below 1100 px the bar shows the pages as one select in the bar's order, with the settings pages
   as a group at its end.
   A page that is no entry of its own, such as "Board › SF-12" or "New ticket", stands in it as a line
   that cannot be chosen, so that every entry can. The Worklog's address opens its page also while the
   daily worklog is off or not read yet: then it is such a line, and no entry of the bar is marked.
   An entry that goes while it has the focus gives it to Settings.
-- These rules come in the four steps of ADR 0007. What a later step brings stays as it is until then.
-  The first step sets the focus of Stats, Digest and Worklog only. The other pages keep theirs,
-  and so do the entry Board, every way back, and Escape on Home, until the Board's own step.
+- The last step of ADR 0007 is still to come: the groups of Needs you with the coordinator's
+  questions, and the end of Home. Until then the entry Board, every way back and Escape on Home keep
+  their focus.
 
 ## Board and job view
 

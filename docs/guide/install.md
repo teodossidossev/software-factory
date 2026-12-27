@@ -192,9 +192,9 @@ with `sf watch` or the job's Stream).
    prints the full URL for an MCP client such as Claude Code ([Planning](planning.md)); the ChatGPT
    tunnel's script puts it into the tunnel's profile by itself.
 
-4. **Register your repository** as a workspace: on the dashboard, **Workspaces** → a name
-   (`my-app`) and the absolute path of your checkout (`/home/you/work/my-app`) → *Add workspace*;
-   or in a terminal:
+4. **Register your repository** as a workspace. Choose **Workspaces** in Settings or in the page
+   select, then **Add a workspace**. Enter a name (`my-app`) and the absolute path of your checkout
+   (`/home/you/work/my-app`), then press **Add workspace**. Or use a terminal:
 
    ```sh
    sf workspace add my-app --read ~/work/my-app

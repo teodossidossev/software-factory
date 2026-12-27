@@ -818,7 +818,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_REVIEW_EFFORT` | `high` | Reasoning effort of the Claude sessions that judge a job's code: the Claude review, the simplification pass, the last review and the Claude Task check, passed as the `effort` option of `query()`. One of `low`, `medium`, `high`, `xhigh`, `max`; unset or empty gives `high`, any other value stops the factory at start. The Implementer keeps the user's `effortLevel`, unless the workflow file sets an effort for the step (`implement`, `fix`, `mr_text`). |
 | `SF_REVIEW_MAX_TURNS` | `60` | `maxTurns` of the Claude review. |
 | `SF_REVIEW_SKILL` | `code-review/SKILL.md` of the skills snapshot's folder the job pinned at its start (`<state dir>/skills.d/<id>/`), for a reviewer whose step lists `code-review` | The code-review skill whose method both reviewers follow (the `<review_method>` block of the Claude review's and the Codex gate's prompt, section Jobs); set, it wins over the steps' lists; empty sends none. Read at each review; a missing or unreadable file sends none, and the record says `review_method: "none"`. |
-| `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Coordinator column of Settings' Skills section and of `sf skills` shows, read from its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read. |
+| `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Coordinator column of the Skills page and of `sf skills` shows, read from its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read. |
 | `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `secrets.env` or `machine.env`, which every `sf` command reads. |
 | `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies a job's listed skills from into its skills snapshot, and reads the skills listed for the plan check, the plan revision and the planner from (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
@@ -968,7 +968,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
 - **The order of the steps** (`src/workflow-order.ts`). The engine goes on from a step only to the
   steps it knows there. A workflow whose steps that surely run stand in another order is refused, with
   the place in the settings file and what to write instead, by every claim (Start, the run queue,
-  Restart), `sf workflow validate` and Preview and Save of the Workflow page, a change of the shared
+  Restart), `sf workflow validate` and Preview and Save of the Workflows page, a change of the shared
   file for each workspace that reads it. A step whose condition only the job can decide is not refused.
   The loader does not judge this order, so a saved file can still be read. A running job meets the same
   limit as `workflow_route_unsupported`.
@@ -984,7 +984,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   job is handed over again. With the reviews on, a claim is refused (`invalid_content`) when the
   Task's `review:` names a review that the workflow turns off, and when the workflow turns the Claude
   review off and the gate is off too, by the workflow or by a setting, also with a last review;
-  Preview and Save of the Workflow page refuse the second, and the page says what a review that is off
+  Preview and Save of the Workflows page refuse the second, and the page says what a review that is off
   means. The frozen `enabled` of the gate is the workflow's word alone: `SF_GATE` is read in every
   round. A claim with `SF_REVIEW=off` freezes both reviews as off, whatever the workflow says; such a job meets neither refusal, and when the reviews
   come back, the answer of its start decides who reviews it: the settings, the Task's `review:` and the
@@ -999,7 +999,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   none at `simplify` and `last_review`, where `last_review_skill` then decides whether there is a last
   review. An empty list clears the skill selection. Turn the step off with `enabled: false` to skip
   it (section Jobs, The last review). Every claim (Start, the run queue,
-  Restart), `sf workflow validate` and the Workflow page (its read, Preview and Save) check the
+  Restart), `sf workflow validate` and the Workflows page (its read, Preview and Save) check the
   names of the settings files and the Task against the installed skills, each layer's before the next one, cited by file and field or the Task's one-based entry, never by the
   name: `Skill 2 is not installed (sf skills lists the installed ones).`; such a list with a skill at
   another agent step is refused too: `This step's launch takes no skills.` The template's own list is
@@ -3614,7 +3614,7 @@ skill"). It stands in no list, and the snapshot does not hold it.
   each workspace whose workflow cannot be loaded, a `coordinator:` line naming its settings file (or
   why there is no column), and where a list is changed. It goes through `sf serve` and changes nothing.
 - **Where a skill is used** (`src/skill-uses.ts`): the lists in force of every registered workspace,
-  from the Workflow page's own read of the saved files. A job's step counts unless it is off; at the
+  from the Workflows page's own read of the saved files. A job's step counts unless it is off; at the
   plan check the list of each agent that checks, also while the automatic checks are off; the plan
   revision's list where a revision runs; the planner session's, and ChatGPT's where it differs. The
   settings that hold a path (`last_review_skill`, `SF_PLAN_SKILL`, `SF_REVIEW_SKILL`) do not count.
@@ -3640,14 +3640,14 @@ skill"). It stands in no list, and the snapshot does not hold it.
   code, message } }`), without an absolute path: `source` is null for a skill installed from a local
   folder, whose path only `sf skills` prints. `used_by` is `[{ places: [{ step, label, agent }], workspaces,
   all }]`, an entry for the places that the same workspaces have: `step` is the step's key on the
-  Workflow page (`plan:<id>` for a place of the planning), `label` a planning stage's name, `agent`
+  Workflows page (`plan:<id>` for a place of the planning), `label` a planning stage's name, `agent`
   (`claude`, `codex`, `chatgpt`) whose list it is where a place has more than one, `all` that the
   entry has every registered workspace of several. A registry that cannot be read is the answer's
   error, as at `api/workflows`. `GET api/skills/<name>` answers `{ name, text,
   truncated }`, the skill's `SKILL.md` from the source folder, at most 256 KiB (cut at a character's
   start, `truncated` then true), and refuses (400 `skill_not_installed`) a name that is not an
   installed skill's folder name, a path (`/`, `..`) included, before anything is read.
-  The Skills section of Settings (section Dashboard, Skills) uses these two routes and no other.
+  The Skills page (section Dashboard, Skills) uses these two routes and no other.
 - **The source**: `~/.agents/skills/<name>` (where the `skills` tool installs them; links
   followed) and its lock file `~/.agents/.skill-lock.json` (`skills.<name>.skillFolderHash`; a skill
   installed from a local folder has none there, and the sha256 of its files' paths and contents stands
@@ -5772,22 +5772,23 @@ steps:
 **The board (SF-046, v3 since SF-077).** The page is the board of the dashboard v3 design
 (`docs/design/dashboard-v3/`, ported from its prototype: the same CSS, light and dark by the system,
 the same markup and keys), with four columns and one next step on each card (`web/DESIGN.md`). The
-top bar (`web/header.ts`, SF-160) is one 48 px row from 1100 px: the favicon and "Software
-Factory"; *Home* (the Home, section Home, SF-226, SF-423) with the count of what waits for the
-user, hidden at 0: what the Home's Decide, Review and In your checkout hold in every workspace
-whatever the filter; the page title is `(N) Software Factory` while N, the board's count of Needs
-you, is not 0 (the jobs in `needs_human`, `ready_for_human_review` or `handed_over`, not one the
-factory lands by itself, and the plans whose planner waits for an answer); *Board* (the tab of the main view shown is
-current); *Settings*, which opens the Workspaces drawer, whose panel links the Workflow and Skills
-pages; *More*, a menu of *Goals*, *Stats*, *Digest* and, while the worklog is on, *Worklog*, each
-with a line on what it shows (Arrow Down and Up move in it; Escape or a click outside closes it);
-the health dot (section Health checks); the workspace filter, a select of *All workspaces (n)* and
-each workspace's full name with its count of jobs (one workspace keeps its cards and counts); and
-*New ticket*. Below 1100 px the tabs go and a second row holds a page select with the seven
-destinations (Home, Board, Settings, Goals, Stats, Digest and, while the worklog is on, Worklog) and
-the workspace select, half the width each; below 420 px the name keeps its icon only, and nothing
-scrolls sideways. The retired Merge requests page's hash `#merge-requests` shows the Board, `#board`
-in its place.
+top bar (`web/header.ts`) is one 48 px row from 1100 px, with the favicon and "Software Factory",
+the links *Home*, *Board*, *Stats*, *Digest* and, while the worklog is on, *Worklog*, and the
+*Settings* menu. Home counts what waits in its Decide, Review and In your checkout groups across
+all workspaces. The browser's tab shows "(N) Page · Software Factory", with the total that waits
+for the user when it is above zero, and the ticket key in place of the page name on a job, a plan
+or an archived merge request. The bar marks the open page, with Board marked for its job, plan
+and archived merge request pages and Settings marked for its pages. It also holds the health dot
+(section Health checks), the workspace filter on Home, Board and Stats when there are workspaces,
+and *New ticket*.
+
+The Settings menu links to *Workspaces* (`#settings/workspaces`), *Workflows* (`#workflow`), *Skills*
+(`#settings/skills`), *Digest settings* (`#settings/digest`) and *Worklog settings*
+(`#settings/worklog`). A second line on each entry shows its status. Arrow Down and Up move in the
+menu, and Escape or a click outside closes it. Below 1100 px a page select lists the same destinations
+with a Settings group at the end. Below 420 px the name keeps its icon only, and nothing scrolls
+sideways. The old addresses `#settings`, `#settings/workflow`, `#skills`, `#goals` and
+`#merge-requests` open Workspaces, Workflows, Skills, Stats and Board respectively.
 
 Above the columns a **search** ("Search keys and titles"; `/` outside a text field puts the focus
 in it, Escape there clears it) keeps the cards whose key (`<ws>/<ticket>` or the ticket alone) or
@@ -6102,7 +6103,7 @@ and `/mr` the same page on its Changes or Merge request screen, and `#<workspace
 the planned ticket's page (SF-081, below). A hash for a job or
 ticket the board does not have shows the Home. A click on a job card opens its page (below); the
 stream follows that job. A job that leaves the board (its ticket archived or deleted) goes back to
-the main view that opened it. **Keys** on the board: `j` and `k` move between the cards, Enter opens the focused card
+the Board. **Keys** on the board: `j` and `k` move between the cards, Enter opens the focused card
 (a queued row expands or folds), `/` puts the focus in the search (on the home `j`, `k` and Enter
 the same between its cards; Escape there goes nowhere);
 on a job's page `s`, `c` and `m` switch to the Stream, Changes and Merge request, and on the Stream
@@ -6210,26 +6211,33 @@ jobs.
 refusals), and a short word for an action of the job's page that succeeded, show in one toast at
 the top: an ok message goes after 6 s (not while the pointer is on
 it), an error stays until closed; × and Escape close it; a new message replaces the old one. The
-messages of a form in the drawer stay under the form.
+messages of a form stay under the form.
 
-**The drawer.** The drawer on the right is left for **Workspaces**, **New ticket** and an archived
-ticket's Task (the whole width on a phone); ✕, a click beside it or Escape closes it.
-**Workspaces** (the top bar's Settings, kicker *Settings*) starts with "Also in Settings:" and links
-to the Workflow and Skills pages (the drawer closes, the page opens), then lists the registry (name, path, live jobs, a
-problem such as a missing checkout) with Remove (off while the workspace has a live job; the
-registration only, nothing on disk changes), led by a *Vision ↗* link on the card of a workspace
-with a vision (section Vision; its page in a new tab), and an Add form: a name and the path of the local
-checkout, typed or pasted (the page cannot browse the machine's disk), validated as `sf workspace
-add` does (an absolute path that exists and is the root of a non-bare Git work tree, a name not
-registered yet) with the refusal shown as it comes. **New ticket** takes the workspace (by
+**The drawer.** The drawer on the right shows an archived ticket's Task (the whole width on a
+phone). ✕, a click beside it or Escape closes it. The board's search finds archived tickets under
+*From the archive*, and a landed row can also open its archived Task. The drawer reads the file
+(`GET api/tickets/<ws>/<ticket>/task?archived=1`) as text, with Markdown headings in bold.
+**Restore** and **Delete…** (which asks first) are above it and go off while a request for the
+ticket is out or a confirmation is open. The drawer closes when either action succeeds. Archive,
+Restore and Delete… are described under SF-027.
+
+**Workspaces** lists the registry with the checkout, what happens when a job is ready, and the
+live jobs. *Edit* opens the workspace's form, which holds *Remove…* (off while it has a live job).
+*Vision ↗* opens a workspace's vision in a new tab (section Vision). *Add a workspace* opens the
+registration form. Type or paste the absolute path of the root of a non-bare Git work tree and
+choose a name that is free, as for `sf workspace add`. Leaving a form with changes asks
+"Discard unsaved settings?". *Keep editing* stays on the form, and *Discard* drops the changes
+and goes on.
+
+**New ticket** opens its own page (`#new-ticket`) and takes the workspace (by
 default the one the last ticket was created in, in this browser, kept in localStorage as
 `sf-ticket-workspace`; when that one is not registered any more, or the browser keeps nothing, the
 board filter's, else the first), the ticket key, a one-line title, what the user wants in their
-own words and the Context owner (*ChatGPT, in the browser*, the default, or *Claude Code, in a planner session*), and writes a
+own words and the planner (*ChatGPT*, the default, or *Claude*), and writes a
 **ticket skeleton** (SF-028), `.software-factory/<ticket>.md` in the checkout, through the Task
 file writer: the front matter (`ticket`, `title`, `base` = the branch `origin/HEAD` points at, else
 `main`), `# <ticket>: <title>` and `## Status: waiting for the Context owner` with one line of
-explanation. *Fill from the issue* next to the ticket key posts `api/tickets/<ws>/<key>/import`
+explanation. *Fill from Jira* next to the Jira issue posts `api/tickets/<ws>/<key>/import`
 (section Issue import) and fills an empty title and the request (after the words already typed, a
 blank line between); it creates nothing, a refusal changes no field, and Create is off while it
 runs. The user's words are **not** written into it: they are kept in the state directory
@@ -6239,28 +6247,20 @@ conversation. The Context owner is kept next to them, in `<state dir>/requests/<
 (a Task file written without New ticket has none), and the ticket's row carries it as `owner`;
 deleting the ticket removes it with the words. Images pasted or dropped into the form are uploaded after the ticket is created
 (SF-064, section Ticket images). An existing Task file is never replaced from the page (`409 ticket_exists`). Once
-the ticket is created the dialog closes and the board scrolls to the new ticket's Waiting row and
-highlights it, opening the folded group that holds it; a refusal keeps the dialog open with the error and the input.
-Only **Create & plan**, beside *Create the ticket*, opens the ChatGPT tab: it creates the ticket
+the ticket is created with *Create only*, the form returns to the previous page. The board
+highlights the new Waiting row and opens the folded group that holds it. A refusal keeps the form
+open with the error and the input. **Create and plan** with ChatGPT opens its tab: it creates the ticket
 the same way, opening the tab in the click itself (a browser blocks one opened later) without a
 way back to the dashboard; once the ticket and its images are there, it reads the ticket's page
 and points the tab at its conversation's URL (the server's `https://chatgpt.com/?q=` link only).
 Without a link (a message too long, a failed read) the tab closes and the message says to open the
 conversation on the ticket's page; a blocked tab says the same. Then the ticket's planned page
-opens, once the board lists the ticket, unless the user has moved on meanwhile (another page, or
-the drawer open again) or a newer create was sent before it finished (its outcome then goes to
-the toast, and the form stays the newer one's); an image that was not attached keeps the form
-open instead, as with Create. For a Claude Code owner there is no tab: once the ticket and its images are there (one that failed
+opens once the board lists the ticket. An image that could not be attached keeps the form open
+with the error. For a Claude Code owner there is no tab: once the ticket and its images are there (one that failed
 too), it starts the ticket's planner session (`POST api/tickets/<ws>/<ticket>/planner`, as Start
 the planner does, its outcome in the toast), and the ticket's page opens as above, showing it.
-In a workspace with `auto_planner`, *Create the ticket* with Claude Code does the same as *Create &
-plan*. Enter in the form is Create. An archived ticket is found with the board's search (From
-the archive, under Landed today) or opens from a landed row whose ticket the archive has. The
-archived Task drawer shows the file (`GET api/tickets/<ws>/<ticket>/task?archived=1`) as text: one
-line per line, Markdown headings bold by a line rule, never HTML from the file; above it
-**Restore** and **Delete…** (which asks first), off while a request for the ticket is out or a
-confirmation is open; the drawer closes once either is done. Archive, Restore and Delete… are
-described under SF-027 (a finished job of the ticket leaves the board with them). With no workspace, or no ticket
+In a workspace with `auto_planner`, *Create only* with Claude does the same as *Create and plan*.
+Ctrl+Enter creates and plans. With no workspace, or no ticket
 and no job, a line above the board says where to begin.
 
 The ticket's **Planning** block on its page, per Context owner. It starts with the switch
@@ -6513,9 +6513,8 @@ naming the type, when a type of `web/types.d.ts` has neither.
   comments by kind, Send, Send chosen, Dismiss and Dismiss all), drawn again only when what it shows
   changed.
 - `stop-words.js`: the words of each stop for the cards and the job page (`STOPS`), and their helpers.
-- `header.js`: the top bar of the Home and the board: Home with what waits for you, the pages, Settings,
-  the More menu, the workspace filter, and the run queue's controls in Waiting's heading (the run
-  limit, Hold or Release, the reset rule).
+- `header.js`: the top bar on every page, with navigation, the workspace filter and the run queue's
+  controls in Waiting's heading (the run limit, Hold or Release, the reset rule).
 - `zen.js`: Zen's lamps in Landed today's heading, which spell the count of today's landings; it
   reads nothing, board.js passes the count of the landing rows.
 - `board.js`: the board's columns and groups, the search and the landings, workspaces and
@@ -6530,12 +6529,12 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `ticket-images.js`: a ticket's images, on the planned ticket page and in New ticket.
 - `planner.js`: the planned ticket page's Planning block: Plan, Open the conversation, the planner
   session's line, End, the prototypes, the folded first message, and the session's read every 10 s while it runs.
-- `reports.js`: the morning digest (its page and Repositories tab) and the Stats page.
-- `digest-brief.js`: the Digest page's Brief tab with Copy for the stand-up, its two languages (the
-  headings, the switch, the model's `{text, en}`) and the schedule line with its Edit.
-- `setup.js`: the drawer and the setup (workspaces, new ticket, the archived Task with Restore and
-  Delete…, ticket actions and their confirmations).
-- `skills.js`: the Skills section of Settings (the installed skills, with the steps that use each and the coordinator's state).
+- `reports.js`: the Digest page and its Repositories tab, and the Warnings and Jobs on Stats.
+- `stats-page.js`: the Stats page, its period and its reads. `goals.js` draws its weekly delivery.
+- `digest-brief.js`: the Digest's language switch and copy for the stand-up, and Digest settings.
+- `setup.js`: ticket creation, ticket actions and their confirmations, and the archived Task drawer.
+- `settings.js`: the Settings menu's status lines, settings pages, workspace registration and unsaved changes.
+- `skills.js`: the Skills page, with the installed skills, the steps that use them and the coordinator's state.
 - `health.js`: the top bar's health dot and its details with the checks.
 - `main.js`: the stream, the job selected, the page's start and loading; it loads last.
 
@@ -6549,7 +6548,7 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `api/jobs` | `{jobs: [...], landings: [...]}`: workspace, ticket, branch, base, state, iteration, mr_attempts, fixes, gate_fixes, gate_tokens, updated_at, created_at, error, and for the board (SF-046) `title` (of the Task file, or `null`), `cost_usd` (the sum of what its ended Claude sessions have cost, as far as it is known, or `null`), `cost_complete` (whether every part of that sum is known), `review` and `gate` (the last iteration's verdicts: `clean`, `fix`, `failed` or `null`) and `review_ended_at` (the end of that clean or fix Claude review, or `null`); `mr` (the merge request on the Git host or `null`) and `mr_host` (`{host, reason}`: `github`, `gitlab` or `null`, and why the merge request actions are off or `null`); for the v3 card (SF-077) `now` (`{who, what, ts}` of a running job: the Implementer's last tool call or the first line of its last text, read from at most the last 256 KB of `events.jsonl`; the Claude review or the Codex gate reviewing iteration N; the MR writer; else `null`), `tool_calls` (the Implementer's tool calls in the job, counted incrementally: only the bytes added since the last count are read) and `stop` (for `needs_human`, `{items, saves_lines}`: the suggestions of the last simplification pass and the lines they save, the ledger entries to settle (`escalated`, `review_disputed`), the open ones (`review_churn`) or the last gate's items (`gate_rounds`, `gate_budget`), none for other codes; `null` otherwise); `progress` (`src/progress.ts`; the job detail's `job` has it too): for a running job (`starting`, `working`, `awaiting_review`, `preparing_mr`) `{steps, phase, fix_round, ready_from, ready_to}`, else `null` (`waiting_limit` and `paused` too). `steps` (`[{text, done}]`) are the checklist lines of the worktree's `.software-factory/<ticket>.steps.md`, read when the payload is built (none for a missing file, a link or a file without checklist lines; any number, each cut to 200 characters); `phase` is `code` (`starting`, `working`), `claude` (`awaiting_review` while the Claude review runs on the job and the iteration's `review.json` has no verdict yet), `codex` (else in `awaiting_review`) or `mr_text` (`preparing_mr`); `fix_round` is the job's `fixes`. The estimate reads the history of the finished jobs (pushed, aborted, failed, ready for review or handed over; current and archived) of the workspace, or of every workspace while it has fewer than 10, read again at most once an hour: per iteration the working turn (`meta.json` `ended_at − started_at`), the Claude review (`review.json` with a verdict) and the gate (`gate.json`), and the MR text (from the state change into `preparing_mr` to the next one in `events.jsonl`), each over the iterations that have it. Remaining from = (the steps left / the steps, 1 without steps, 0 outside `code`) × the working turn's p25 + the medians of the reviews still ahead (Claude's only on a job with it and until its verdict, the gate's until its verdict) + the MR text's median; to = the same with the p75, plus, while `fix_round` is 0, one fix round (the working turn's median and the medians of the job's reviews). `ready_from` and `ready_to` are now plus those (ISO strings). While the history has no working turn yet (a new installation), the estimate starts from the factory's own history when it was planned (`BASE_DURATIONS`: a working turn's p25, median and p75 10, 19 and 32 min, each review 2 min, the MR text 1 min); SF-129 (`src/stops.ts`): `stop_code`, `stop_kind` and `stop_group` (the canonical row of a `needs_human` job's stop, `null` otherwise), `actions` (`[{action, label, primary, danger}]`: the actions the job's page shows, in order) and `availability` (every action's `''` or why it is off; Accept from the real review); SF-309-3: `last_review: {comments} | null` (the count of the last review's comments the job's detail shows, `null` without its `last_review`); for the board's columns `merged` (a `pushed` job whose current run is merged: its merge request recorded `merged`, or its pushed commit found on its target, `merged_on_target`), `pending_review_comments` (the comments of the last review of the job's iteration neither sent nor dismissed, in any state; 0 without a record, before the first iteration and for a failed run) and `landing` (the status of the automatic landing that owns the job's run at its iteration and prepared commit, else `null`). `landings` (`src/dashboard-landings.ts`) are the Tasks landed in the last 72 hours, newest first, one row per workspace and ticket: `{workspace, ticket, title, created_at, merged_at, landing}`, the run shown (its `created_at`), its title (the Task file's, else that run's copy of the Task file, else the ticket), its merge time (the host's of its first dated landing mark, else its merged merge request's, else `null`) and its landing's status or `null`; a run is landed when its `events.jsonl` holds a landing mark; of a Task's landed runs the one merged last is shown, a dated one before an undated one, the newest `created_at` on a tie. The job directories, current and archived, are listed at most once a minute, and each `events.jsonl` read again only when it changed; a log that cannot be read leaves its run out, with its error on the console |
 | `api/jobs/<ws>/<ticket>` | `{job, iterations: [{number, started_at, ended_at, cost_usd, changed_files, patch_truncated, denials, files, review, gate, gate_override, simplify}], mr, gate, history: [{ts, from, to, error?} or {ts, event: "gate_overridden", code, unapplied} or {ts, event: "merge_request", action, number, url, state} or {ts, event: "quick_fix", iteration} (a quick fix that stayed small: its iteration got no review)], mr_title, ledger, settle_ids, confirm_actions, explanation, lead: {size, target_hours, started_at, ready_at, done_at, seconds: {working, waiting_for_user, in_user_hands, parked, total}, returns, over_target}}`; `lead` is the job's lead time from `history` and its target by the Task's `size:` (SF-219, section Lead time); `job` has the fields of an `api/jobs` row's job part, `stop_code`, `stop_kind`, `stop_group`, `actions` and `availability` included (SF-129); `settle_ids` the ids of the ledger entries the stop block offers *Accept risk* / *Must fix* for (`[]` unless the stop's row has a settlement); `confirm_actions` the actions that need the job's ticket typed again on the remote port (SF-139: `approve`, `retry`, `mr-create`, `mr-merge`), on both ports; `mr_title` is the MR text's first line or `null`; `explanation` is the job's `explanation.json` while it is the current stop's (SF-106, section Stop explanations), else `null`; `ledger` is `ledger.json` as written (`[]` before the first Fix section, SF-052); `gate` is whether the Codex gate is on, `gate_override` the iteration's `gate-override.json` or `null`, `simplify` its `simplify.json` (SF-055) or `null`; `last_review` (SF-309-3) is the last review the job shows while it waits for the user at the iteration it read, `{iteration, summary, comments, sent, dismissed, error, timed_out, ended_at}` (section Jobs, **The last review**), else `null` |
 | `api/landings?ws=<name>&q=<text>` | the board's search beyond the jobs payload (`src/dashboard-landings.ts`): `{landings, archived}`, `landings` the landed Tasks outside the last 72 hours (older, or without a merge time) whose ticket, `<ws>/<ticket>` or title holds `q` in any case, as rows of the jobs payload's `landings`, newest first, undated last; `archived` the archived Task files that match, `[{workspace, ticket, title}]`, less the Tasks of any landed row; an empty `q` answers both empty; an empty or missing `ws` is every workspace; another key, a repeated one or a `ws` that is no workspace name is `400 invalid_request` |
-| `api/workspaces` | `{workspaces: [{name, path, liveJobs, problem, handoff, color, label?, app, description, derived_description, digest, vision?}], handoff_default, digest}`: the registry, the checkout's path, its non-terminal jobs, why the checkout cannot be used now or `null`, its own hand-over setting or `null`, and its colour on the board (SF-084: its `color`, else the one its name picks); SF-280: `label` when the workspace has one (its workspaces.json `label`), else no key; SF-103: its app (its own, else its name), its own description or `null`, the description derived from the repository or `null`, `digest: {track, my_work}`; `vision: true` when the workspace has a vision page (section Vision; the drawer's *Vision ↗* link), else no key; at the top `handoff_default` (`checkout` or `off`, from `SF_HANDOFF`) and the morning digest's `digest: {times, weekdays_only, language}` (SF-210: `times` sorted) |
+| `api/workspaces` | `{workspaces: [{name, path, liveJobs, problem, handoff, color, label?, app, description, derived_description, digest, vision?}], handoff_default, digest}`: the registry, the checkout's path, its non-terminal jobs, why the checkout cannot be used now or `null`, its own hand-over setting or `null`, and its colour on the board (SF-084: its `color`, else the one its name picks); SF-280: `label` when the workspace has one (its workspaces.json `label`), else no key; SF-103: its app (its own, else its name), its own description or `null`, the description derived from the repository or `null`, `digest: {track, my_work}`; `vision: true` when the workspace has a vision page (section Vision; the *Vision ↗* link on Workspaces), else no key; at the top `handoff_default` (`checkout` or `off`, from `SF_HANDOFF`) and the morning digest's `digest: {times, weekdays_only, language}` (SF-210: `times` sorted) |
 | `api/digests` | `{running, digests: [{id, trigger, period, ended_at, counts: {landed, live_branches, impact}, cost_usd, error}]}`, newest first (SF-103); the counts from the Git data, never from the model; 404 without the digest (in-process dashboards) |
 | `api/digests/<id>` | the stored record `digest/<id>.json` (SF-103); an unknown id or any query is an empty 404 |
 | `api/coordinator` | the coordinator's state, `coordinator.json` read as `sf coordinator` reads it (section Coordinator state): `{version, status: {text, at} \| null, questions: [{id, text, at}], link, next_question, status_requested_at}`; any query is an empty 404; written by `sf coordinator` and, for `status_requested_at` only, by `POST api/coordinator/request`; the Home reads it to tell whether the coordinator is connected |
@@ -6832,12 +6831,12 @@ runs), the state checked before and after. Every check comes first; a refusal ch
 
 ### Stats
 
-Stats in the top bar (or `#stats`; `#goals`, the address of the former page Goals, opens it too)
-opens a page of the factory's numbers over the last 6 or 12 weeks, this one included, for the
-workspace chosen in the top bar or for all of them. A week starts on Monday in the time zone of
+Stats (`#stats`) shows weekly delivery, jobs and warnings for the last 6 or 12 weeks, including
+this one, for the workspace chosen in the top bar or for all of them. A week starts on Monday in the time zone of
 `sf serve`. The page reads two parts, the weekly delivery (`GET api/goals`) and the jobs with the
 warnings (`GET api/stats?weeks=6|12[&workspace=<name>]`, both under the dashboard token), and shows
-each as it arrives; one that fails has its own Retry. Refresh reads both again (never on a timer).
+each as it arrives. A part that fails has its own Retry and keeps what it last read for that
+period and workspace. Refresh and new landings in the filter read both parts again.
 Everything is computed by `sf serve` from the state directory (`src/goals.ts`, `src/stats.ts`), which
 it only reads but for one file it keeps beside each archived job's event log (see Limits and caches
 below). The payloads hold numbers, times, workspace names, tickets, job directory names, states,
@@ -6960,13 +6959,11 @@ are the same, so Stats opens at once after a restart too.
 
 ### Skills
 
-The Skills section of Settings (`#settings/skills`; the old `#skills` leads there) shows the installed skills and the
-steps that use each (section The agents' skills); it works on the local and the remote dashboard
-alike. No skill is switched here: the sentence under the title says that a step's skills
-are chosen in the workflow's YAML and shown on the Workflow page, with a link to it. The section reads
-`GET api/skills` on open and on Refresh (never on a timer) and uses no route
-outside `api/skills`. Nothing is installed from it (`npx skills add` in a terminal does). Settings'
-index has the count of the skills in use.
+The Skills page (`#settings/skills`) shows the installed skills and the steps that use each (section
+The agents' skills), on the local and remote dashboard alike. Its link to Workflows leads to the
+page where the workflow's YAML chooses the skills. Skills reads `GET api/skills` on open and on
+*Refresh*. Install skills with `npx skills add` in a terminal. The Settings menu shows how many
+skills are in use.
 
 - **The table**: one row per installed skill, by name: the name (a link to its `SKILL.md`), the
   first line of its description (the whole on hover), its source and updated date in muted text;
@@ -6976,7 +6973,7 @@ index has the count of the skills in use.
   coordinator workspace, an unreadable or unsafe file) the column is left out and the line below the
   table gives the reason. The table scrolls sideways in its own box.
 - **A step's name** is a link to `#workflow/<workspace>:<step>`, the step's details in that
-  workspace's workflow: the workspace last chosen on the Workflow page if the line has it, else the
+  workspace's workflow: the workspace last chosen on the Workflows page if the line has it, else the
   line's first. For screen readers the link names the workspace. Where that workspace is
   called `plan`, the steps have no link, because `#workflow/plan:<id>` is the address of a planning stage.
 - **Around the table**: above it the workspaces whose workflow cannot be loaded, which are not
@@ -7054,13 +7051,11 @@ never from the page.
 The Home (SF-226, SF-423, `web/home.ts`) is the first screen (the empty hash): what waits for the
 user, grouped by the action it needs. It is a view beside the board, under the same top bar.
 
-- **Two main views.** `#board` holds the top bar, the hint, the Home (`#home`) and the columns
-  (`#cols`, with the search); the Home shows `#home` and hides `#cols`, the board the opposite.
-  `showMain` shows one (it leaves a job page and closes the drawer, hides the other pages and
-  draws); `openHome()` shows the Home. Back from a job's page (its ← Home or ← Board, Escape out of
-  its Stream, or the job leaving the board) returns to the main view that opened it, the Home for a
-  direct link; Back from another page returns to the board. The focus goes back on the card that
-  opened the page, else on the view's heading (the Home's headline, the board's hidden heading).
+- **Two main views.** Under the top bar, `#board` holds the hint, the Home (`#home`) and the
+  columns (`#cols`, with the search). `showMain` shows one view and hides the other pages.
+  `openHome()` shows the Home. A job's Board crumb or Escape from its Stream goes to the Board,
+  with the focus on its card there or on the Board's heading. The browser's Back can return to
+  the Home and focus its card.
 - **Addresses.** An empty hash and `#home` are the Home; `#board` is the board, or
   `#board?ws=<name>&q=<text>` with a filter or a search. A hash of a job or ticket the board does
   not have, or an unknown one, shows the Home. The browser's Back and Forward move between them.
@@ -7120,9 +7115,9 @@ and the other pages keep their desktop layout, which fits there; from 1024 px no
   today; from 768 to 1023 px the columns sit two by two (Needs you | Working, Waiting | Landed
   today). The folded groups (Paused, Stopped, Pushed, Not in the queue, Drafts, From the archive)
   open with their heading, at every width.
-- **Top bar.** Below 1100 px its second row holds the page select (the seven destinations) and the
-  workspace select; on a phone it is no longer sticky and scrolls away with the board, and the
-  health details open across the screen under it (below 560 px).
+- **Top bar.** Below 1100 px its second row holds the page select, with the Settings group at the
+  end, and the workspace select when shown. On a phone the bar scrolls away with Home and the
+  Board, and the health details open across the screen under it below 560 px.
 - **Job page.** The header shows the whole title on its own line and the Stream / Changes / Merge
   request switch across the row (the key hints are hidden on a phone; the keys work). A Stream
   row's time and actor sit above its text, which takes the whole width (a stop panel and its
@@ -7166,22 +7161,21 @@ read). They cover the board (the four columns and the cards by state, each job c
 one button, a stop that is a decision and its *Open the decision*, a dependency chip, no console
 error or failed request while it loads), the run queue's controls (Waiting's "N of M running" and
 its stepper, Add to queue, Remove from queue… with its confirmation, Alt+Up and Alt+Down, drag and
-drop), the top bar (More and each of its pages, Settings and its Workflow and Skills links, Home
-with Needs you), the search (`#board?ws=…&q=…` in the URL without new history entries, a reload,
-Back and Forward), the job page (Stream,
+drop), the top bar (the page links, the Settings menu and its pages, and the Home count), the search
+(`#board?ws=…&q=…` in the URL without new history entries, a reload, Back and Forward), the job page (Stream,
 Changes with its tree's keys, Merge request with Ctrl+S), the planned ticket page (the Task file,
 Edit and Save, Ctrl+S, the history), the Stats page (its chart boxes side by side and stacked at
 390 px, its contrast), Escape and Ctrl+Enter in the composer, light and dark with a contrast of at
 least 4.5:1, and a 390 x 844 window, and the job page's Stream at 600, 1200 and 2000 px (full
 width, long tool rows cut with an ellipsis, long outputs wrapped, no sideways scroll), and the phone
 and tablet layout at 360, 390 and 768 px (no sideways scroll on any screen, also with a search and
-every group open, the board as one list and two by two at 768 px, 44 px buttons, the page select's
-seven destinations, Changes unified, SF-119), the ready panel at 360 and 390 px (its row wraps with 44 px
+every group open, the board as one list and two by two at 768 px, 44 px buttons, the page select
+with its Settings group, Changes unified, SF-119), the ready panel at 360 and 390 px (its row wraps with 44 px
 buttons and no sideways scroll; More ▾ a sheet inside the screen that Escape closes) and at 768 and
 1200 px (More ▾ above its toggle), and the Home (`test/browser/home.test.ts`: the empty hash opens it with its headline,
-Decide and Review; Review opens the Merge request screen and *Home* returns with the focus on the
-card, Escape from a stop's job too, and a job without a Home card returns the focus to the
-heading; *Open the hand-over* opens the hand-over panel, Parked holds a paused job and an abort
+Decide and Review. Review opens the Merge request screen, and its Board crumb or Escape from a
+job's Stream goes to the Board, with focus on the card or the heading. The browser's Back can
+return to the Home; *Open the hand-over* opens the hand-over panel, Parked holds a paused job and an abort
 older than 7 days; *Open the Board* keeps the filter, and Back and Forward move between the Home and the
 filtered board; with Point removed, Shift+P changes nothing, a card opened from the Board returns
 to it with Escape, the old address `#goals` opens Stats, and no page asks for `/point`, the four former Point
@@ -7199,11 +7193,13 @@ against the prototype, the flows below) is still checked by hand. With `sf serve
 end), in a browser:
 
 1. Board: open the URL of `sf dashboard --open` next to `web/DESIGN.md`, in light and dark (the OS
-   scheme). The top bar holds Home (with its count), Board, Settings, More, the health dot (grey
-   with "Checking…" until the first check, then green or red; a click shows the details, Escape or
-   a click outside closes them), the workspace filter and New ticket; below 1100 px the page select
-   lists the seven destinations. Four columns with their counts, an empty one shrunk to its name
-   and 0; each job is in the column of its state, each job card with at most one button; a Working
+   scheme). The top bar holds Home (with its count), Board, Stats, Digest, Worklog while it is on,
+   and the Settings menu. Check the five Settings links and their status lines, and the same
+   destinations in the page select below 1100 px. The bar also holds the health dot (click for
+   details, Escape or a click outside closes them), the workspace filter and New ticket. Open
+   Stats to see weekly delivery, warnings and jobs, then return to the Board. Four columns with
+   their counts, an empty one shrunk to its name and 0; each job is in the column of its state,
+   each job card with at most one button; a Working
    card shows its step, the thin progress and the cost, which move every 15 s; a Needs you card
    what it waits for, how long, and one button. The workspace filter keeps one workspace's cards;
    two workspaces' cards differ at a glance by their stripes, and each card names its workspace.
@@ -7301,18 +7297,20 @@ end), in a browser:
 12. Reconnect: stop `sf serve` with the page open: after 30 s the health dot turns red with "sf serve does not answer" and no request
    is re-sent; start it again and reopen the page with the new URL (the old token is 404).
 13. Setup: with an empty registry (`SF_CONFIG_DIR` pointing at an empty directory) the board says
-   to add a workspace; Settings opens the Workspaces drawer with the Add form; add a throwaway repository by
-   its path (a wrong path shows the refusal in place). New ticket with a key, a title and two lines
-   of request writes `.software-factory/<key>.md` as a skeleton (`## Status: waiting for the
-   Context owner`, no request text): the dialog closes and the board scrolls to the new row under
-   Drafts, highlighted, marked `draft`. Its page's Planning block has **Plan ↗**: a new
-   tab on chatgpt.com with your words in the first message (press Enter if it stays there); the
+   to add a workspace. Choose Workspaces in Settings and open *Add a workspace*. A wrong path shows
+   the refusal in place. Change a field and choose another page: "Discard unsaved settings?" offers
+   *Keep editing* and *Discard*. Register a throwaway repository, then open New ticket from the
+   Board. Create only with a key, a title and two lines of request writes
+   `.software-factory/<key>.md` as a skeleton (`## Status: waiting for the Context owner`, no
+   request text). The page returns to the board and highlights the new row under Drafts. Open the
+   ticket's page. **Plan ↗** in the Planning block opens a new tab on chatgpt.com with your words
+   in the first message (press Enter if it stays there); the
    folded First message's Copy puts it on the clipboard; History (in Details) says "Created by
    you". Once ChatGPT wrote the Task file, the row leaves Drafts. *Plan with: Claude Code* on the
    page: Plan becomes a button, the folded first message says where to paste, and it starts "Use
-   the software-factory MCP server."; a new ticket created with *Claude Code, in a planner session*
+   the software-factory MCP server."; a new ticket created with *Claude*
    opens that way; with the workspace's planning copy set up and trusted (`sf planner setup app`,
-   `sf planner trust app`), its Create & plan shows "Starting the planner…", then the running
+   `sf planner trust app`), its *Create and plan* shows "Starting the planner…", then the running
    session with End, and once the planner first waits for you *Open the conversation ↗* in the
    Planning block opens it on claude.ai, from the phone too (nothing of it in the header), and the
    plan is under the board's Needs you with "The planner waits for your answer" until you write to
@@ -7355,7 +7353,7 @@ end), in a browser:
    Change the branch before the push (and to `main`: refused with the reason); switch to the
    Stream and back: the draft stays; reload with unsaved changes: the browser asks. List each
    difference from the prototype with its reason.
-17. Layout: Tab reaches each card, its buttons, the job page's *← Board*, the switch, the Stream's
+17. Layout: Tab reaches each card, its buttons, the job page's *Board* crumb, the switch, the Stream's
    toggles and path links, the composer's message box and buttons and a confirmation's buttons.
    On a phone the header wraps and the composer's buttons go under the message box, each at
    least 44 px high. On a phone a ready job's row wraps with *Abort…* at the right end of its last
@@ -7391,7 +7389,7 @@ parked and left out of the daily (the Repositories tab still shows it). A sectio
 it is left out. Git and the factory's own jobs only: commit messages and the changes, no forge
 API, no issue tracker.
 
-**Settings** (`workspaces.json`, through the Workspaces drawer or by hand): per workspace
+**Settings** (`workspaces.json`, through *Digest settings* or by hand): per workspace
 `digest: {"track": true, "my_work": true}` (follow it in the digest; my commits and the factory's jobs
 here go into the daily of its app; absent: both off), `app` (workspaces with the same app share one daily; absent:
 the workspace's name) and `description` (optional; absent: the first paragraph of the repository's
@@ -7400,10 +7398,9 @@ the Git data wins when they disagree). At the top level `digest: {"times": ["08:
 true, "model": "sonnet", "language": "English"}` (these are the defaults). `times` (SF-210) holds 1
 to 4 distinct `HH:MM` (00:00 to 23:59), in any order (read sorted); `[]`, five times, a time twice or
 a bad time make the file invalid. A file of before `times` with `"at": "HH:MM"` still works: it reads
-as `times: [at]`, and a save that writes `times` removes it; with both, `times` wins. The drawer's
-Morning digest section sets the times (comma-separated), weekdays only and the language, and the
-Digest page's schedule line the times (both `POST api/digest-settings`, which changes only the keys
-it is given); the model only by hand.
+as `times: [at]`, and a save that writes `times` removes it; with both, `times` wins. *Digest settings*
+sets the times (comma-separated), weekdays only, the language, and each workspace's app and digest
+switches, with one *Save*. Edit the model by hand.
 
 **Schedule**: `sf serve` checks at its start and every 60 s, with one timer (`DigestSchedule` of
 `src/digest-schedule.ts`). It rereads `workspaces.json` and finds the due slot (`dueSlot`): on a
@@ -7518,12 +7515,9 @@ landed, live branches not landed, and mine needing attention: not landed with sh
 than 10 commits behind), `GET api/digests/<id>` reads one, `POST api/digests/run` (`{}`) starts a
 manual run.
 
-**The page** (`#digest`, Digest in the top bar's More menu; `web/reports.ts` the page and the Repositories tab,
-`web/digest-brief.ts` the Brief, the languages and the schedule line): the period, the cost,
-Generate now (the page polls every 10 s while a run goes and opens the new digest) and the earlier
-digests. Under the period line the schedule: "Updates at 08:30 · 10:45 (weekdays)" (or "(every
-day)") and **Edit**, which shows the times as one comma-separated field with **Save** and
-**Cancel**; Save posts `{times}`, and a refusal's message stays next to the field.
+**The page** (`#digest`, Digest in the top bar) shows the period, the cost, *Generate now* (the
+page polls every 10 s while a run goes and opens the new digest) and the earlier digests. The footer
+shows when the next digest is due and links to *Digest settings*.
 
 Two tabs. **Brief** (the default): one line per item, in this order: Yesterday (or "Since
 <weekday>": "Yesterday" when the daily's span starts the day before the digest, local dates, else
@@ -7823,7 +7817,7 @@ it; `sf workspace list` shows it. The optional `label` (SF-280: 1 to 24 characte
 one line; anything else makes the file invalid) is what the dashboard's cards show for the
 workspace instead of its name, for names that start alike (`app-frontend`, `app-frontend-second`,
 `app-frontend-beta`); without it the chip shows the whole name; set it with `sf workspace add --label
-<text>` (`""` removes it) or the Workspaces drawer's Edit (*Label on its cards*); `sf workspace
+<text>` (`""` removes it) or Edit on Workspaces (*Label on its cards*); `sf workspace
 list` shows it. The optional `guard` (SF-122: `true` or `false`, absent is
 `false`, any other value makes the file invalid) checks the workspace's pushes and MR texts for the
 names, Git hosts, ticket keys and email domains of your other workspaces and your private list
@@ -7890,9 +7884,10 @@ Edit the file to set it (`sf workspace add` and the dashboard's form do not show
 it); a change applies to the runners started after it.
 The optional `description`, `app` and `digest: {track, my_work}`, and the top-level `digest`
 settings, are the morning digest's (SF-103, section Morning digest); the optional top-level
-`explain: {on, language, model}` is the stop explanations' (SF-106, section Stop explanations). The Workspaces drawer's Edit
-changes an existing workspace's path, description, app, hand-over, colour, label and digest switches (the
-name stays; `work_checkout`, `rules_skip`, `guard`, `test_command`, `test_merged`, `e2e_command`, `e2e_ports`, `last_review_skill`, `notify`, `auto_queue`, `auto_planner`, `issue_import` and `job_node_heap_mb` are kept): its body has every field, `""` removes the
+`explain: {on, language, model}` is the stop explanations' (SF-106, section Stop explanations). Edit
+on the page Workspaces, and Digest settings for the app and the digest switches, change an existing
+workspace's path, description, app, hand-over, colour, label and digest switches (the
+name stays; `work_checkout`, `rules_skip`, `guard`, `test_command`, `test_merged`, `e2e_command`, `e2e_ports`, `last_review_skill`, `notify`, `auto_queue`, `auto_planner`, `issue_import` and `job_node_heap_mb` are kept): the body has every field, `""` removes the
 description, the app and the label, `"default"` the handoff, `"auto"` the color, and a body without
 `label` keeps the label; the path is checked as Add checks it, and a path change while the workspace has a live job is `workspace_busy`.
 
@@ -8166,9 +8161,8 @@ answers that file (section Dashboard, its routes table) under its own policy, `V
 `sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'`.
 It runs as an opaque origin, without the dashboard's cookie, storage or API, and loads nothing;
 its script's `localStorage` calls are caught, so it opens in Bulgarian each time, unless its URL's
-fragment names a place in English (the URL keeps the place). The Workspaces drawer's card of a
-workspace with a page has a *Vision ↗* link (a new tab; on a phone, the page select's
-Workspaces); `api/workspaces` flags it `vision: true`. The link follows the `workspaces` payload:
+fragment names a place in English (the URL keeps the place). On Workspaces, a workspace with a
+page has a *Vision ↗* link that opens it in a new tab. `api/workspaces` flags it `vision: true`. The link follows the `workspaces` payload:
 it shows with the dashboard's next `workspaces` event (a reload, or any setup change), not by
 itself after a put. These are new files that no older factory reads, so the state format version
 does not change.

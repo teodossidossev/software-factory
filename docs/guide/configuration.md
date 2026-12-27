@@ -202,7 +202,7 @@ runs; `npm test` of the factory's own package still caps its test files at 4096 
 | `SF_PLANNING_DIR` | `~/planning` | absolute path | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; a workspace named `prototypes` gets no planning copy. Under your home directory the factory's job sandboxes cannot read it. `sf serve` reads it too, for the prototypes it serves: set it in `machine.env`, since the service copies none from your shell. |
 | `SF_PLANNER_TRUST` | `ask` | `ask`, `auto`, empty | Who accepts Claude Code's trust dialog for a planning copy. `ask`: you do, once per copy, with `sf planner trust <workspace>`; `sf planner start` refuses a copy Claude Code does not trust yet. `auto` is your consent, given once: `sf planner setup`, and `sf planner start` for a copy not trusted yet, open Claude Code in the factory's own planning copy in a terminal of their own and accept the dialog as you would, so Claude Code saves the answer itself; only for the folder `sf planner setup` made, and only while it holds none of the repository's Claude Code configuration. Read by those two commands; anything else stops them (`invalid_config`). |
 | `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | path | The folder of `workspaces.json`, `secrets.env`, `machine.env` and `rules/`. Set it in the environment only: a line in a settings file is refused. |
-| `SF_COORDINATOR_WORKSPACE` | `software-factory` | a workspace name | The workspace whose checkout holds your coordinating Claude Code session: the Coordinator column of Settings' Skills section and of `sf skills` shows its skills from `<checkout>/.claude/settings.local.json` ([The Skills section](#the-skills-section)). Not registered: no column (`no_coordinator_workspace`). |
+| `SF_COORDINATOR_WORKSPACE` | `software-factory` | a workspace name | The workspace whose checkout holds your coordinating Claude Code session: the Coordinator column of the Skills page and of `sf skills` shows its skills from `<checkout>/.claude/settings.local.json` ([The Skills page](#the-skills-page)). Not registered: no column (`no_coordinator_workspace`). |
 | `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | `chat`, `user`, empty | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job leaves the command and this sender in the job's log, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `secrets.env` or `machine.env`, which every `sf` command reads. |
 | `SF_ENV_FILE` | unset: `secrets.env` and `machine.env` in `<config dir>` | path, or empty for none | The one file to read in the place of [the two settings files](#the-settings-files-secretsenv-machineenv). Set it in the environment only: a line in a settings file is refused. |
 | `SF_HANDBOOK` | `factory/HANDBOOK.md` | path | The Handbook served to the Context owner. |
@@ -340,8 +340,8 @@ The full table with every detail is in the reference,
 ## The workspace registry (workspaces.json)
 
 `<config dir>/workspaces.json` lists your repositories. `sf workspace add` and the dashboard's
-**Settings** page (`#settings`) write it; you may edit it by hand (it is read at every use). The parser is
-strict: an unknown key, at the top or in an entry, makes the whole file invalid, and `sf serve`
+**Workspaces** page (`#settings/workspaces`) write it. You may edit it by hand, and it is read
+at every use. An unknown key, at the top or in an entry, makes the whole file invalid, and `sf serve`
 refuses to start (`registry_invalid`). The one exception is a job's runner (`sf run`), which may
 have been built before an update added a setting: it leaves out the keys it does not know inside an
 entry and its nested settings, and names them in one line of the job's `runner.log` at each read.
@@ -356,7 +356,7 @@ The top level is `{"workspaces": {<name>: <entry>}}` and, optionally, the mornin
 | `work_checkout` | no | an absolute path | Retired. Still accepted and checked as an absolute path, then ignored: every job uses a worktree of `read_checkout`. When it differs from `read_checkout`, `sf serve` prints one warning. `sf workspace add --work` is refused. |
 | `handoff` | no | `"checkout"` or `"off"` | The workspace's own hand-over setting; wins over `SF_HANDOFF`. Use `off` for a checkout that must not be switched to every job's branch. |
 | `color` | no | `blue`, `teal`, `green`, `olive`, `orange`, `red`, `purple`, `grey` | The colour of the workspace's stripe and chip on its cards. Without it, one is picked from the name. |
-| `label` | no | text, 1 to 24 characters, one line | What the workspace's chip on the dashboard's cards says instead of its name, for names that start alike: `second` for `app-frontend-second`. Without it the chip shows the whole name. Set it with `sf workspace add --label <text>` (`""` removes it) or the workspace's Edit in Settings (empty: the name). |
+| `label` | no | text, 1 to 24 characters, one line | What the workspace's chip on the dashboard's cards says instead of its name, for names that start alike: `second` for `app-frontend-second`. Without it the chip shows the whole name. Set it with `sf workspace add --label <text>` (`""` removes it) or the workspace's Edit on Workspaces (empty: the name). |
 | `notify` | no | `"full"`, `"brief"` or `"off"` | How much the notifications of the workspace's jobs and Task checks tell. `full` (absent): all of it. `brief`: ntfy gets the title, priority and tags and one line, the workspace's name (and an error's code when the job has one; a "plan not ready" Task check keeps its counts); no branch, path, error message, MR title or link. The desktop notification stays full, since it does not leave the machine. `off`: none on either channel. Health, usage limit reset and digest notifications ignore it. Read for each notification, so a change applies to the next one. Set it with `sf workspace notify <name> full\|brief\|off`; the dashboard's Edit keeps it. |
 | `rules_skip` | no | a list of paths or globs | Repository rule files not given to the agents ([Coding rules](#coding-rules)). Only by editing the file. |
 | `description` | no | text, at most 2,000 characters | What the repository is, for the morning digest. Without it the digest reads the first paragraph of the repository's `README.md` (else its `package.json`'s `description`). When it and the Git data disagree, the data wins. |
@@ -366,7 +366,7 @@ The top level is `{"workspaces": {<name>: <entry>}}` and, optionally, the mornin
 | `product` | no | `true` or `false` | `true`: a product repository, whose merge requests colleagues review. The MR text the Implementer writes is refused (`mr_text_invalid`, naming the line) as well when its prose says how the change was made: "the user decided", "chose", "asked" or "wants", "the coordinator", "hand-over(s)", "iteration(s)" or "the Task" (capital T), an id of one or two capital letters and digits (`RC-2`; put a real two-letter ticket key in backticks), or a heading about findings. Code and inline code are not checked; the text you save on the Merge request screen is not checked for it. Read at Clean, so a change applies to the next MR text. Absent: `false`, the factory's own MR texts may speak of iterations and hand-overs. Only by editing the file; the Edit keeps it. Example: `"product": true`. |
 | `auto_queue` | no | `true` or `false` | `true`: a ticket joins the run queue by itself when a Task check of it ends ready (automatic, or the dashboard's Check) or `write_task` finds it needs no check. The parts of one ticket (`part_of`, `slice`) stand in the order of their numbers. Not when it is already queued, has a live job, is a skeleton, or you removed it from the queue since its Task file last changed. Its history says "Queued by itself after a ready check"; no notification. Absent: `false`, nothing joins by itself. Only by editing the file; the Edit keeps it. |
 | `auto_planner` | no | `true` or `false` | `true`: on the dashboard, *Create the ticket* with the Context owner Claude Code does what *Create & plan* does: once the ticket and its images are stored, its planner session starts, so your phone tells you when the planner waits for you; the planning copy must be set up and trusted first. A refused start leaves the ticket created and says why in the dashboard's message; nothing retries; a page closed before the images are up starts nothing. ChatGPT tickets are not affected. Absent: `false`. Set it with `sf workspace auto-planner <name> on\|off`; the dashboard's Edit keeps it. |
-| `auto_land` | no | `true` or `false`; only for the workspace named `software-factory` without `product` | `true`: `sf serve` lands this workspace's ready jobs by itself, one at a time: it pushes, opens the merge request, runs the merge check and merges, and archives the job and its Task file. Whether it also installs what it has landed says the next row, `auto_land_update`. A job that continues another ticket's merge request, waits for an unmerged `lands_after` or `builds_on` ticket, was handed over, or lacks a proved review, test or e2e pass stays with you. A conflict, or a merge check that failed twice, sends the job back with main merged into its branch and a Fix; the recovered branch gets one more commit and a plain push, never a rebase or force push. Simplification suggestions are skipped by the rule. Any other workspace, or one with `product`, is refused (`registry_invalid`). Absent: `false`. Set it by editing the file, or with **Land it on its own** under "When a job is ready" in the workspace's Edit in Settings: only Edit offers it (Add never does), only for this workspace, and only on this machine's dashboard (from another device `auto_land_local_only`); it saves `handoff: "off"` with it, and choosing another option removes the key. |
+| `auto_land` | no | `true` or `false`; only for the workspace named `software-factory` without `product` | `true`: `sf serve` lands this workspace's ready jobs by itself, one at a time: it pushes, opens the merge request, runs the merge check and merges, and archives the job and its Task file. Whether it also installs what it has landed says the next row, `auto_land_update`. A job that continues another ticket's merge request, waits for an unmerged `lands_after` or `builds_on` ticket, was handed over, or lacks a proved review, test or e2e pass stays with you. A conflict, or a merge check that failed twice, sends the job back with main merged into its branch and a Fix; the recovered branch gets one more commit and a plain push, never a rebase or force push. Simplification suggestions are skipped by the rule. Any other workspace, or one with `product`, is refused (`registry_invalid`). Absent: `false`. Set it by editing the file, or with **Land it on its own** under "When a job is ready" in the workspace's Edit on Workspaces: only Edit offers it (Add never does), only for this workspace, and only on this machine's dashboard (from another device `auto_land_local_only`); it saves `handoff: "off"` with it, and choosing another option removes the key. |
 | `auto_land_update` | no | `true` or `false`; only for the workspace named `software-factory` without `product` | Holds only while `auto_land` is on. Absent or `true`: `sf serve` installs what it has landed by itself with `sf update --auto`, at a calm moment. With no job at work in any workspace, that is at once. Otherwise it is from an hour after the oldest landing that is not installed, once no job prepares its merge request, or within five minutes after a landing when the jobs that prepare theirs still have their whole test before them. It waits while the run queue is held, a landing is not finished, or a plan check, a plan revision, a hand-over, a merge check, a digest or a worklog runs, and until no planner session that the factory started was at work for ten minutes, however long that takes. A chat over MCP does not count as planning here. The running jobs are paused and resumed as by `sf update`. It needs `sf serve` as the active service; otherwise it changes nothing. A failed update, a setting that cannot be used, an install that is not clean or not on `main`, and a smoke test that failed twice hold the run queue, unless it is held already, and notify you: `sf queue release` goes on, and what is still not installed is tried again. After every try that installed nothing, also when only the jobs did not settle in time or the fetch failed, the next one comes 30 minutes later at the earliest; the third in a row notifies you. `sf queue list` says what is not installed yet and what it waits for, and `update-auto.log` in the state directory holds the output. `false`: never; run `sf update` yourself. Set it only by editing the file; it takes effect without a restart. |
 | `issue_import` | no | `{"on": true/false, "prefixes": [...], "site": "...", "hook": "..."}` | The factory may read this workspace's Jira issues through Claude Code's Atlassian MCP server (`atlassian`, `https://mcp.atlassian.com/v2/mcp`, which you add and sign in to in Claude Code: the factory stores no Jira token). `prefixes`: 1 to 20 issue key prefixes (`ABC` for `ABC-123`); a key with any other prefix is refused before anything runs. `site`: the Jira site's host (`example.atlassian.net`). `hook`: the absolute path of your PreToolUse allowlist hook for the Atlassian tools, which the factory runs on every call of the read and whose refusal, failure or rewrite refuses the read. The issue's images are listed by name with their links, not attached. Absent or `"on": false`: no import. Only by editing the file; the Edit keeps it. |
 | `test_command` | no | a shell command, 1 to 2,000 characters, no NUL | The factory runs it itself (`sh -c` in the job's worktree) before a job is ready: after the clean review, before the MR text. It runs in a sandbox without network, with the worktree, private scratch and private `/tmp` writable and your credentials and the factory's files hidden ([Trust model](trust-model.md)), so the dependencies must already be installed in the worktree (with `test_merged`, in the merge's new worktree). Exit 0 passes. Exit 126 or 127 stops with `command_unavailable`. Other nonzero exits and `SF_TEST_TIMEOUT_MS` send a `Tests` Fix (twice at most, then `tests_failed`). If the sandbox cannot start, including when `bwrap` is missing, the job stops with `sandbox_unavailable` or asks for a decision. With `run_on: github` in the workspace's workflow file the run goes to [GitHub's machines](tests-on-github.md) instead, and comes back to this machine when GitHub gives no result. The MR text lists the result in words, without the command, under `### Checks`; a workspace with [headings of its own](planning.md#the-form-of-a-merge-request) says where, or leaves it out. Without a test command there is no run. If the command is required, the job stops with `tests_unavailable` before Commit. Add the command and Retry. `sf workflow validate` and the job's Stream report the missing command. Only by editing the file; the Edit keeps it. Needs `bwrap` (bubblewrap) installed. |
@@ -495,20 +495,23 @@ sf workspace list
 `sf workspace add` resolves the path (so `~` and relative paths work there). Run it again with the
 same name and path and `--handoff`, `--color` or `--label` to change those fields; without them it
 says `workspace_exists`. `sf workspace remove my-api` removes the registration only (nothing on disk
-changes). On the dashboard, **Settings** (`#settings`; its index links `#settings/workspaces`,
-`#settings/digest`, `#settings/worklog`, `#settings/skills` and `#settings/workflow`) holds the
-workspaces, the morning digest, the worklog, the skills and a link to the Workflow page. Its
-**Workspaces** section lists each workspace with its checkout, what happens when a job is ready and
+changes). The dashboard's **Settings** menu and the page select open **Workspaces**
+(`#settings/workspaces`), **Workflows** (`#workflow`), **Skills** (`#settings/skills`),
+**Digest settings** (`#settings/digest`) and **Worklog settings** (`#settings/worklog`).
+`#settings` opens Workspaces, `#settings/workflow` opens Workflows, and `#skills` opens Skills.
+Leaving a form with changes on Workspaces, Digest settings or Worklog settings asks
+"Discard unsaved settings?".
+
+**Workspaces** lists each workspace with its checkout, what happens when a job is ready and
 its live jobs. **Add a workspace** registers one (its name, an absolute path, "When a
 job is ready", the description, the colour, the app and the two digest switches). **Edit** below a
 row changes the path, "When a job is ready", the description, the colour and the label; the name
 stays, and the path cannot change while the workspace has a live job.
 **Remove…** removes the registration only, once nothing of the workspace is live. "When a job is
 ready" shows `SF_HANDOFF`'s choice until you pick one; Edit of the `software-factory` workspace
-also offers **Land it on its own** (`auto_land`, above). Its **Morning digest** section sets
-`times` (up to 4, comma-separated), `weekdays_only`, `language` and, per workspace, the app and
-the two digest switches, with one Save; the Digest page links there. The CLI has no flags for the
-digest's fields: use Settings or edit the file.
+also offers **Land it on its own** (`auto_land`, above). **Digest settings** sets `times` (up to
+4, comma-separated), `weekdays_only`, `language` and, per workspace, the app and the two digest
+switches, with one Save. The Digest page links there. You can also edit the file.
 
 ## Norms (norms.json)
 
@@ -717,14 +720,14 @@ steps:
   `workspaces.json` only when no job started before is still running, because such a job reads it to its
   end.
 - The names are the ones `sf skills` shows; one that starts with a digit or holds a dot cannot be
-  listed. A name that is not installed is refused when you save the file on the Workflow page, by
+  listed. A name that is not installed is refused when you save the file on the Workflows page, by
   `sf workflow validate`, and when a job starts. A skill of the factory's own lists that you have not
   installed is no mistake: the agent works without it, and the job's page names it as missing.
 - A Task can set such a list for itself alone: `overrides: fix:skills=tdd` in its front matter. A Start
   with `last_review:skills` is refused (`workflow_routing_variant`). A Task may repeat
   `last_review:enabled` from the workflow files, and a change to it is refused by the routing check.
 - A change applies to the jobs started after it; a running job keeps the lists it started with. The
-  Workflow page shows each step's skills and who set them: the factory, the shared settings or this
+  Workflows page shows each step's skills and who set them: the factory, the shared settings or this
   workspace.
 - Each checker of the plan check, the plan revision and the planner take a list too, under `planning`
   ([planning.md](planning.md#skills-for-the-plan-check-the-revision-and-the-planner), which says when a
@@ -737,16 +740,15 @@ steps:
 sf skills                      # the installed skills, the steps that use each, and the listed ones that are not installed
 ```
 
-### The Skills section
+### The Skills page
 
-The **Skills** section of the dashboard's Settings (`#settings/skills`; the old `#skills` leads
-there) shows the skills installed on this machine and where each is used, on the local and the remote
-dashboard alike. It switches nothing: a step's skills are chosen in the workflow files. A click on a
-skill's name shows its `SKILL.md` as plain text in a side panel (Close or Esc). The section installs
-nothing: `npx skills add <source>` in a terminal does.
+The **Skills** page (`#settings/skills`) shows the skills installed on this machine and where each
+is used, on the local and remote dashboard alike. A step's skills are chosen in the workflow files.
+A click on a skill's name shows its `SKILL.md` as plain text in a side panel (Close or Esc).
+Install skills with `npx skills add <source>` in a terminal.
 
 The column **Used by** shows the steps that have the skill in the list they go by, with their
-workspaces. A click on a step opens it on the Workflow page, where **YAML** changes its list. A step
+workspaces. A click on a step opens it on the Workflows page, where **YAML** changes its list. A step
 that is off does not count, and neither does a skill that a setting names by its path
 (`last_review_skill`, `SF_PLAN_SKILL`, `SF_REVIEW_SKILL`). Above the table stands the name of a
 workspace whose workflow has a problem, because its steps are not counted. Below it stand the skills

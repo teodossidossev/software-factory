@@ -953,13 +953,15 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   runs a command again by itself, not even where `limits.technical_failure_retries` allows it for a
   session; only Retry does. When the sandbox refused it, the command never ran, and Retry runs it
   for the first time.
-- **A person's word on such a command** (`src/execution/own-answer.ts`). At `own_command_unknown` `sf
-  answer`, and It passed and It failed on the page, say how the command ended, and nothing runs again:
-  yes is a pass and no a failure, whose transition for `fail` may lead on; without one the job stops at
-  `own_command_failed`. The words are the step's summary, redacted. The page sends the time of the stop
-  it showed, and an answer to an older one is refused. The visit stays open until the answer is saved:
-  when a runner ends in between, or the save fails, the job stops there again and says so, and a runner
-  that ends after it goes on from the saved answer.
+- **A question of a workspace's own** (`src/execution/own-answer.ts`). In a workflow of own steps alone
+  a step with `action: ask` stops the job at `workflow_question` with its `text` (at most 500
+  characters), which is all it takes. Yes is a pass and No a failure, whose transition for `fail` may
+  lead on; without one the step asks again. A person's words are the step's summary, redacted. `sf
+  answer`, and Yes and No on the page, answer the stop the job has: the page sends the time of the
+  stop it showed, and the answer is refused when the job has moved on. The visit stays open until its
+  answer is saved: when a runner ends in between, or the save fails, the step asks again and says so,
+  and a runner that ends after it goes on from the saved answer. At `own_command_unknown` the same two
+  answers say how the command ended, and the workflow follows them without running it.
 - **The form of the merge request** (`src/mr-form.ts`). `title` and `template` of the step with the
   handler `mr_text`, and of no other. `title` is one line with the words `{summary}` (once), `{type}`
   and `{ticket}`; `template` is Markdown whose `## ` headings, all of them, in their order and no
@@ -1542,6 +1544,11 @@ Version 37: a request in a job's `queue/` may be of the kind `answer`, a person'
 command of a workflow step without a result ended. An older runner does not know this kind. The
 migration from 36 changes nothing: a job that stands at `own_command_unknown` keeps its record, and
 that is all an answer needs.
+
+Version 38: a job's `workflow.snapshot.json` may hold a step that is a question (an action with the
+handler `ask` and the executor `builtin`, and its `text`), and `job.json` the stop
+`workflow_question`. An older factory's check refuses such a snapshot. Its migration from 37 changes
+nothing: no step asked.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`

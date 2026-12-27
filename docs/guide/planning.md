@@ -389,10 +389,10 @@ stderr that begins `warning: `: a workspace without a `test_command`, for exampl
 ### A workflow of your own
 
 A workspace can have whole workflows of its own, written by hand, one file each. Today such a
-workflow is a sequence of steps that read with your skills or run a command; nothing is changed or
-committed. Save this one as `workflows/<workspace>/quick-look.yaml` in the settings folder. The name
-of the file is the `id` in it; `classic` and `shared` are taken. Both skills must be installed, and
-the second step runs only when the first passes.
+workflow is a sequence of steps that read with your skills, run a command or ask you; nothing is
+changed or committed. Save this one as `workflows/<workspace>/quick-look.yaml` in the settings
+folder. The name of the file is the `id` in it; `classic` and `shared` are taken. Both skills must be
+installed, and the second step runs only when the first passes.
 
 ```yaml
 schema_version: 1
@@ -408,7 +408,7 @@ flow:
 A step can run a command instead, whose text stands in `shell`:
 
 ```yaml
-    - {id: launch, action: run, shell: ./mission/launch.sh, timeout_ms: 120000}
+    - {id: links, action: run, shell: ./scripts/check-links.sh, timeout_ms: 120000}
 ```
 
 - **Where it runs.** In the job's own copy of the repository, which it can read but not change, without
@@ -420,6 +420,17 @@ A step can run a command instead, whose text stands in `shell`:
   pause or a restart of the machine cut off, has no result. The job waits for you, also where the
   step has a failure transition. The factory never runs a command again by itself. **Retry** runs it
   again; when you know how it ended, **It passed** or **It failed** goes on from there instead.
+
+A step can also ask you something, and the job waits for your answer:
+
+```yaml
+    - {id: enough, action: ask, text: "Is the first report enough to go on?"}
+```
+
+- **Answer** with **Yes** or **No** on the job's page, with words of your own if you like, or with
+  `sf answer <workspace> <ticket> yes|no [text...]`. Nobody else answers for you.
+- **What it means.** Yes is a pass. No is a failure: the workflow follows the step's failure
+  transition, and without one the step asks again.
 
 For any workflow of your own:
 

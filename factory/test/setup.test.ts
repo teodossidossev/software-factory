@@ -225,6 +225,43 @@ test('new ticket workflows: a plan revision switched on without rounds stops no 
   await assert.rejects(readFile(join(repo, '.software-factory', 'T-3.md')), { code: 'ENOENT' });
 });
 
+test('new ticket workflows: a file of differences is a choice with code: Create saves a planner draft with its ID, and without it when it is the usual one', async () => {
+  const env = await newEnv('setup-workflow-code');
+  const repo = await newRepo(env, 'setup-workflow-code-repo', false, 'npm test');
+  const setup = setupOf(env.config, new JobStore(env.state));
+  const folder = join(env.config, 'workflows', 'app');
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, 'careful.yaml'), 'schema_version: 1\nextends: classic\nlimits: {review_max_turns: 45}\n');
+  await writeFile(join(folder, 'notes.yaml'), 'schema_version: 1\nid: notes\nflow:\n  id: read\n  kind: sequential\n  children:\n    - {id: like_it, action: run, shell: "./ask.sh"}\n');
+  const choices = async () => (await ticketWorkflows('app', env.config)).map(({ id, code, default: usual, problem }) => [id, code, usual, problem]);
+  const taskOf = (ticket: string): Promise<string> => readFile(join(repo, '.software-factory', `${ticket}.md`), 'utf8');
+  const draft = { workspace: 'app', title: 'Choose', request: 'Fix the guide.' };
+
+  assert.deepEqual(await choices(), [['classic', true, true, null], ['careful', true, false, null], ['notes', false, false, null]]);
+  await setup.createTicket({ ...draft, ticket: 'T-1', workflow: 'careful' });
+  const chosen = await taskOf('T-1');
+  assert.deepEqual([isDraft(chosen), taskWorkflow(chosen).workflow, chosen.includes('## Goal')], [true, 'careful', false]);
+  // A workflow with code has a planner, so it takes no Task that says its goal and its outcome.
+  await refused(setup.createTicket({ ...draft, ticket: 'T-2', workflow: 'careful', outcome: 'A list.' }), 'ticket_workflow_changed');
+  await assert.rejects(taskOf('T-2'), { code: 'ENOENT' });
+  await setup.createTicket({ ...draft, ticket: 'T-3', workflow: 'notes', outcome: 'A list.' });
+  const complete = await taskOf('T-3');
+  assert.deepEqual([isDraft(complete), taskWorkflow(complete).workflow], [false, 'notes']);
+  assert.ok(complete.endsWith('## Goal\n\nFix the guide.\n\n## Outcome\n\nA list.\n'));
+
+  // The claim of a job reads the written header: the workspace's own numbers on the installed template.
+  const bytes = await prepareWorkflowSnapshot(await resolveWorkspace('app', env.config), loadConfig(processEnv(env)), chosen, undefined, env.config, { members: () => skillMembers() });
+  const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: { template_id: string; workflow: { limits: { review_max_turns?: number } } } };
+  assert.deepEqual([payload.template_id, payload.workflow.limits.review_max_turns], ['classic', 45]);
+
+  await writeFile(`${folder}.yaml`, 'schema_version: 1\nextends: careful\n');
+  assert.deepEqual(await choices(), [['careful', true, true, null], ['classic', true, false, null], ['notes', false, false, null]]);
+  await setup.createTicket({ ...draft, ticket: 'T-4', workflow: 'careful' });
+  assert.equal(await taskOf('T-4'), draftContent('T-4', 'Choose', 'main'));
+  await setup.createTicket({ ...draft, ticket: 'T-5', workflow: 'classic' });
+  assert.equal(taskWorkflow(await taskOf('T-5')).workflow, 'classic');
+});
+
 test('setup: workspaces, add with the CLI rules, remove and its live-job guard', async () => {
   const env = await newEnv('setup-ws');
   const repo = await newRepo(env, 'setup-ws-repo', true);

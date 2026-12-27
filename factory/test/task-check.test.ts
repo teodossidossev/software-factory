@@ -590,7 +590,23 @@ test('Codex hears the same of a Task whose workflow has no Implementer, alone an
   assert.equal((await reviewLog(env)).find(({ argv }) => option(argv, 'model') === 'fake-checker')!.prompt, expected);
 });
 
-test('a workflow that cannot be used fails the check before any session, with every fault of its loader in one line, cut at 1,000 characters, or with the skill that a step lacks; the faults of the plan check itself come first', async () => {
+test('a Task whose workflow is an own file of differences gets the prompt of a Task with code and the plan check of the workspace\'s settings, chosen by its name and as the default', async () => {
+  const named = taskText('C-31', `${LOOK}${POINTS}`);
+  const byDefault = taskText('C-32', POINTS);
+  const { env, repo } = await checkEnv('check-differences', 'C-31', named);
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'C-32', byDefault, new JobStore(env.state));
+  await putWorkflow(env, extendsLine('classic', 'steps: {implement: {model: opus}}\ninsert_after:\n  - after: implement\n    step: {id: reader, executor: claude, action: skill, skills: [tdd]}\n'));
+  await reviewScript(env, [{ output: OUTPUT }, { output: OUTPUT }]);
+  for (const [ticket, content, base] of [['C-31', named, 'classic'], ['C-32', byDefault, 'quick-look']] as const) {
+    await putSettings(env, `extends: ${base}`, 'planning: {task_check: {claude: {model: fake-policy}}}');
+    const run = await runCli(env, ['check-task', 'app', ticket]);
+    assert.equal(run.code, 0, run.stdout);
+    const { prompt, argv } = (await reviewLog(env)).at(-1)!;
+    assert.deepEqual([prompt, option(argv, 'model')], [checkPrompt(ticket, content), 'fake-policy'], ticket);
+  }
+});
+
+test('a workflow that cannot be used fails the check before any session,with every fault of its loader in one line, cut at 1,000 characters, or with the skill that a step lacks; the faults of the plan check itself come first', async () => {
   const { env, repo } = await checkEnv('check-steps-refused', 'C-19', taskText('C-19', `${LOOK}${POINTS}`, LOOK_BODY));
   const put = (ticket: string, extra: string): Promise<unknown> => writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, taskText(ticket, `${extra}${POINTS}`, LOOK_BODY), new JobStore(env.state));
   // The Task names the workflow and chooses a skill, or has an override that nobody can read.
@@ -732,7 +748,81 @@ test('the key of a check: the own workflow that the Task names, or gets from the
   }
 });
 
-test('the key of a check: an edit of the settings changes it for the Tasks on the default and for one that names it, and leaves a Task on another own workflow alone', async () => {
+const SHARED_LABEL = 'workflows/_shared.yaml';
+
+test('the key of a check: the shared settings belong to it by their bytes when the own workflow holds differences from them, named or by default; one over a template and a complete one keep their key', async () => {
+  for (const [name, task, inherited] of [['key-shared-named', taskText('C-70', LOOK), false], ['key-shared-default', taskText('C-70'), true]] as const) {
+    const { workflows, own, settings, key } = await keyRig(name);
+    const over = extendsLine('quick-look');
+    if (inherited) {
+      await writeFile(settings, over);
+    }
+    const after: Array<[string, string]> = inherited ? [[SETTINGS_LABEL, sha(over)]] : [];
+    const text = extendsLine('shared', 'steps: {implement: {model: opus}}\n');
+    await writeFile(own, text);
+    const is = async (state: string, what: string): Promise<void> => assert.equal(await key(task), keyOf(task, [OWN_LABEL, sha(text)], ...after, [SHARED_LABEL, state]), `${name}: ${what}`);
+    const shared = join(workflows, '_shared.yaml');
+    const common = extendsLine('classic');
+    await is('missing', 'no shared settings');
+    await writeFile(shared, common);
+    await is(sha(common), 'the file');
+    const raw = Buffer.concat([Buffer.from(`${common}# `), Buffer.from([0xff])]);
+    await writeFile(shared, raw);
+    await is(sha(raw), 'a comment that is no UTF-8');
+    await writeFile(shared, common);
+    await is(sha(common), 'the same bytes again');
+    const aside = join(workflows, 'aside.yaml');
+    await rename(shared, aside);
+    await symlink(aside, shared);
+    await is('refused', 'a link');
+    await rm(shared);
+    await link(aside, shared);
+    await is('refused', 'a second hard link');
+    await rm(shared);
+    await mkdir(shared);
+    await is('refused', 'a folder');
+    await rm(shared, { recursive: true });
+    await rename(aside, shared);
+    await is(sha(common), 'back in its place');
+
+    // The file over a template, a complete definition with a stray extends and one that is no YAML do not read them.
+    for (const alone of [extendsLine('classic'), quickLook(), `${quickLook()}extends: shared\n`, 'extends: shared\nextends: shared\n', '']) {
+      await writeFile(own, alone);
+      const kept = await key(task);
+      assert.equal(kept, keyOf(task, [OWN_LABEL, sha(alone)], ...after), alone);
+      await writeFile(shared, `${common}# another\n`);
+      assert.equal(await key(task), kept, alone);
+      await writeFile(shared, common);
+    }
+  }
+});
+
+test('sf check-task: the record of a Task on an own file over the shared settings, named or by default, counts until those are edited, and again with the same bytes', async () => {
+  const named = taskText('C-75', `${LOOK}${POINTS}`);
+  const byDefault = taskText('C-76', POINTS);
+  const { env } = await checkEnv('check-shared-file', 'C-75', named);
+  const workspace = await resolveWorkspace('app', env.config);
+  await writeTask(workspace, 'C-76', byDefault, new JobStore(env.state));
+  await putWorkflow(env, extendsLine('shared', 'steps: {implement: {model: opus}}\n'));
+  await putSettings(env, 'extends: quick-look');
+  const shared = join(env.config, 'workflows', '_shared.yaml');
+  await writeFile(shared, extendsLine('classic'));
+  const store = new CheckStore(env.state);
+  await reviewScript(env, [{ output: OUTPUT }, { output: OUTPUT }]);
+  for (const [ticket, content] of [['C-75', named], ['C-76', byDefault]] as const) {
+    const current = async (): Promise<CheckRecord | undefined> => store.read('app', ticket, await currentCheckSha256(workspace, ticket, content));
+    const run = await runCli(env, ['check-task', 'app', ticket]);
+    assert.equal(run.code, 0, run.stdout);
+    const kept = await current();
+    assert.equal(kept?.status, 'checked');
+    await writeFile(shared, extendsLine('classic', '# a note\n'));
+    assert.equal(await current(), undefined, ticket);
+    await writeFile(shared, extendsLine('classic'));
+    assert.deepEqual(await current(), kept, ticket);
+  }
+});
+
+test('the key of a check: an edit of the settings changes it for the Tasks on the defaultand for one that names it, and leaves a Task on another own workflow alone', async () => {
   const { own, settings, key } = await keyRig('key-settings');
   const other = own.replace('quick-look', 'other-look');
   const [text, otherText] = [quickLook(), quickLook().replace('id: quick-look', 'id: other-look')];

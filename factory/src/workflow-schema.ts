@@ -535,7 +535,12 @@ export const overlaySchema = z.strictObject({
     .refine((value) => Object.keys(value).length > 0, { path: ['calibrated_budget'], error: 'Required field is missing.', when: ({ issues }) => issues.length === 0 }).register(definitions, { minProperties: 1 }).optional(),
 });
 
-// A workspace's own workflow. workflow-own.ts fills in what the file leaves out.
+// A workspace's own file that holds only differences from a template or the shared settings. It has
+// the form and the bounds of a settings file, whose schema above publishes it too.
+export const ownDifferencesSchema = overlaySchema.omit({ planning: true });
+
+// A workspace's own workflow that is a complete definition. workflow-own.ts fills in what the file
+// leaves out.
 export const ownWorkflowSchema = templateSchema.omit({ planning: true, landing: true }).extend({
   bindings: bindings.optional(),
   limits: limits.partial({ iterations: true, cost_usd: true, codex_tokens: true }).optional(),

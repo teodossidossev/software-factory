@@ -10,9 +10,10 @@ import { configDir, loadRegistry, type Registry, type Workspace, WORKSPACE_NAME_
 import { skillSourcesCommand } from './skill-source-cli.js';
 import { skillMembers } from './skills.js';
 import { taskWorkflow } from './task-workflow.js';
-import { type BuiltWorkflow, type CapCheck, type CheckedLayer, formatDiagnostic, loadWorkflow, WorkflowError, workflowYaml } from './workflow.js';
+import { type BuiltWorkflow, type CapCheck, formatDiagnostic, type Layer, loadWorkflow, WorkflowError, workflowYaml } from './workflow.js';
+import { place } from './workflow-graph.js';
 import { ownWarnings } from './workflow-own.js';
-import { ID_PATTERN } from './workflow-schema.js';
+import { ID_PATTERN, isGroup, type Template } from './workflow-schema.js';
 import { prepareWorkflowSnapshot } from './workflow-snapshot.js';
 import { isOwnId, listOwnWorkflows, OWN_NAME, ownFileLabel, readOwnWorkflow } from './workflow-source.js';
 import { workflowWarnings } from './workflow-warnings.js';
@@ -63,6 +64,18 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
 const members = (): ReturnType<typeof skillMembers> => skillMembers();
 const missing = (file: string): WorkflowError => new WorkflowError([{ file, path: '(root)', message: 'The file does not exist.' }]);
 
+// A copy in which the steps of the base are off. Every step keeps its place, so that it can be cited.
+function withoutSteps(workflow: Template, base: Template): Template {
+  const known = new Set(place(base.flow).map(({ node }) => node.id));
+  const copy = structuredClone(workflow);
+  for (const { node } of place(copy.flow)) {
+    if (!isGroup(node) && known.has(node.id)) {
+      node.enabled = false;
+    }
+  }
+  return copy;
+}
+
 // Every method that returns documents gives none after a refusal, which is then on stderr.
 class Validation {
   readonly #workspace: Workspace;
@@ -98,7 +111,7 @@ class Validation {
       if (absent) {
         throw missing(this.#label(id));
       }
-      return this.#own(id);
+      return this.#own(id, this.#caps());
     });
     return document === undefined ? undefined : [document];
   }
@@ -121,8 +134,8 @@ class Validation {
         documents.push(await this.#attempt(() => this.#own(id)));
       } else if (!accepted) {
         // The load has checked the file by itself too. A claim that names it would only repeat the
-        // refusal of the settings.
-        this.#warnOwn(settings.layers()[0]!);
+        // refusal of the settings, so the warnings are those of the file without them.
+        this.#warnOwn(settings, settings.complete === true ? 'template' : 'own');
       }
     }
     return this.#refused ? undefined : documents.filter((document) => document !== undefined);
@@ -140,17 +153,22 @@ class Validation {
     return ids;
   }
 
-  // Only this document asks for the rounds of a plan revision. No claim does.
+  // The rounds of the settings' plan revision, for the documents that ask for them. No claim does.
+  #caps(): CapCheck {
+    return { rounds: this.#entry.plan_revision?.rounds };
+  }
+
   async #settings(): Promise<string> {
-    const loaded = await this.#load('', { rounds: this.#entry.plan_revision?.rounds });
+    const loaded = await this.#load('', this.#caps());
     await this.#claim('', loaded);
     return workflowYaml(loaded.workflow);
   }
 
   // A job never runs planning or landing, so the document of a workflow that a Task names has none.
-  async #own(id: string): Promise<string> {
+  // Pass caps unless the settings' own document asked for them. Only a file of differences is asked.
+  async #own(id: string, caps?: CapCheck): Promise<string> {
     const task = `---\nworkflow: ${id}\n---\n`;
-    const loaded = await this.#load(task);
+    const loaded = await this.#load(task, caps);
     if (loaded.own !== true) { // Removed since it was found, so the name means a template.
       throw missing(this.#label(id));
     }
@@ -170,12 +188,17 @@ class Validation {
       this.#tell(`warning: ${warning}`);
     }
     if (loaded.own === true) {
-      this.#warnOwn(loaded.layers().at(-1)!);
+      this.#warnOwn(loaded);
     }
   }
 
-  #warnOwn({ workflow, cite }: CheckedLayer): void {
-    for (const warning of ownWarnings(workflow, cite)) {
+  // Warn of the workflow up to the given layer. Own steps are those that a complete definition has,
+  // or that the own file or the settings over it insert.
+  #warnOwn(loaded: BuiltWorkflow, upTo?: Layer): void {
+    const layers = loaded.layers();
+    const { workflow, cite } = layers.find(({ layer }) => layer === upTo) ?? layers.at(-1)!;
+    const base = loaded.complete === true ? undefined : layers[layers.findIndex(({ layer }) => layer === 'own') - 1]!.workflow;
+    for (const warning of ownWarnings(base === undefined ? workflow : withoutSteps(workflow, base), cite)) {
       this.#tell(`warning: ${formatDiagnostic(warning)}`);
     }
   }

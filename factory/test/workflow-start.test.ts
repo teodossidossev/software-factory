@@ -5,7 +5,7 @@
 // replaces the bytes a failed claim left; the tests slot stays without a test command, the e2e
 // step only with an e2e command; an overlay saved by the dashboard's editor is what the next manual
 // and queued claims freeze, and an own workflow saved there reaches a waiting Task and no running
-// job; the frozen reviewer flags match the job's own choice at the claim, also from the settings files' claude_review; where the workspace requires plan approval, every new claim
+// job; two own files of differences freeze two flows, and a changed template reaches the next claim alone; the frozen reviewer flags match the job's own choice at the claim, also from the settings files' claude_review; where the workspace requires plan approval, every new claim
 // (manual, queued, Restart with or without kept files) needs the approval of the exact text it read, and an edit after
 // it reaches none of the first copies; a Task's design claim is admitted, approved, frozen and published at every claim,
 // and its Implement and Fix launches mount the pinned prototype (the section at the end). Those tests run a real Execution in this process (the fake Claude Code as the
@@ -53,6 +53,7 @@ import { createImplementerSession, implementerLaunch, turnKind } from '../src/ex
 import { ACK_PREFIX, Acknowledgement, type AgentLaunch, prepareGuardedLaunch, refusalHold } from '../src/execution/workflow-agent-launch.js';
 import { heldError } from '../src/execution/agent-holds.js';
 import { GuardRefusal } from '../src/protected-paths.js';
+import { reviewRules } from '../src/execution/workflow-step-model.js';
 import { withSkills } from '../src/execution/workflow-skill-launch.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
 import { Setup } from '../src/setup.js';
@@ -399,7 +400,79 @@ test('a save of the workspace\'s own workflow (saveWorkflowFile) starts nothing 
   }
 });
 
-test('the frozen reviewer flags match the job\'s claude_review at the claim: review: claude both, review: codex the gate alone, no key under SF_CLAUDE_REVIEW=ticket the gate alone', TIMEOUT, async () => {
+// The classic template with a change, in this process alone: other tests read the factory's folder at
+// the same time.
+async function changedTemplate(from: string, to: string): Promise<() => void> {
+  const path = join(import.meta.dirname, '..', '..', 'workflows', 'classic.yaml');
+  const { readFile: read } = fs.promises;
+  const text = await read(path, 'utf8');
+  assert.equal(text.split(from).length, 2, from);
+  fs.promises.readFile = (async (...args: Parameters<typeof read>) => (String(args[0]) === path ? text.replace(from, to) : read(...args))) as typeof read;
+  syncBuiltinESMExports();
+  return () => {
+    fs.promises.readFile = read;
+    syncBuiltinESMExports();
+  };
+}
+
+test('two own files of differences are two workflows with code: each start freezes its own flow and its own review settings, over the template\'s ID; a changed template reaches the next claim and no running job', TIMEOUT, async () => {
+  const w = await world('wf-own-differences', {}, { review: true, gate: { on: true, codexPath: fakeCodex }, claudeReview: 'ticket' });
+  let restore = (): void => undefined;
+  try {
+    const service = { config: w.config, configRoot: w.env.config };
+    const careful = [
+      'schema_version: 1', 'extends: classic', 'reviews: {claude_review: always, gate_level: full}', 'steps: {implement: {model: claude-opus-4-1}}',
+      'insert_after:', '  - after: implement', '    step: {id: reader, executor: claude, action: skill, skills: [tdd]}', '',
+    ].join('\n');
+    await saveWorkflowFile('app', { id: 'careful', content: careful }, null, service);
+    await saveWorkflowFile('app', { id: 'quick', content: 'schema_version: 1\nextends: classic\nreviews: {claude_review: ticket}\nsteps: {simplify: {enabled: false}}\n' }, null, service);
+    // The review settings of each file decide, over SF_CLAUDE_REVIEW.
+    const says = (word: string, runs: boolean): unknown[] => [runs, [[runs, `the job's workflow says claude_review: ${word}`]], runs];
+    assert.deepEqual(await reviewSetup(w, 'D-1', 'workflow: careful'), [...says('always', true), { claude_review: 'always', gate_level: 'full' }]);
+    assert.deepEqual(await reviewSetup(w, 'D-2', 'workflow: quick'), [...says('ticket', false), { claude_review: 'ticket' }]);
+    const [first, second] = [await readSnapshot(w, 'D-1'), await readSnapshot(w, 'D-2')];
+    const shown = ({ payload }: typeof first): unknown[] => {
+      const steps = stepsOf(payload.workflow.flow);
+      const { model, ...implement } = steps.find(({ id }) => id === 'implement')!;
+      return [payload.template_id, payload.workflow.id, implement.action, model, steps.some(({ id }) => id === 'reader'), steps.find(({ id }) => id === 'simplify')!.enabled, payload.workflow.limits.review_max_turns];
+    };
+    assert.deepEqual([shown(first), shown(second)], [['classic', 'classic', 'implement', 'claude-opus-4-1', true, undefined, 60], ['classic', 'classic', 'implement', null, false, false, 60]]);
+    assert.deepEqual(first.payload.workflow.transitions!.at(-1), { id: 'reader-fix', from: { node: 'reader', status: 'findings' }, to: 'fix' });
+    assert.deepEqual((await reviewRules({ store: { jobs: w.jobs }, settings: { config: w.config } } as Parameters<typeof reviewRules>[0], (await w.jobs.read('app', 'D-1'))!)).setting, 'full');
+
+    restore = await changedTemplate('  review_max_turns: 60\n', '  review_max_turns: 45\n');
+    await putTask(w, 'D-3', 'workflow: careful');
+    await w.execution.start('app', 'D-3', { queued: true });
+    const next = await readSnapshot(w, 'D-3');
+    assert.deepEqual(shown(next), [...shown(first).slice(0, -1), 45]);
+    assert.deepEqual([(await readSnapshot(w, 'D-1')).bytes, (await readSnapshot(w, 'D-2')).bytes], [first.bytes, second.bytes]);
+    assert.equal((await readWorkflowSnapshot(w.jobs.dir('app', 'D-1')))!.workflow.limits.review_max_turns, 60);
+  } finally {
+    restore();
+    await shutdown(w);
+  }
+});
+
+test('a default of differences with a step that only the workspace settings make runnable: Save refuses the file and a start takes the two together', TIMEOUT, async () => {
+  const w = await world('wf-own-order');
+  try {
+    const service = { config: w.config, configRoot: w.env.config };
+    const content = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step: {id: proofread, executor: claude, action: claude_review}\n';
+    const folder = join(w.env.config, 'workflows', 'app');
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'careful.yaml'), content);
+    await writeFile(`${folder}.yaml`, 'schema_version: 1\nextends: careful\nsteps:\n  proofread: {action: simplify}\n');
+    await assert.rejects(saveWorkflowFile('app', { id: 'careful', content }, createHash('sha256').update(content).digest('hex'), service), /No job can run the step proofread here/);
+    await putTask(w, 'E-1');
+    await w.execution.start('app', 'E-1', { queued: true });
+    const { payload } = await readSnapshot(w, 'E-1');
+    assert.deepEqual([payload.template_id, stepsOf(payload.workflow.flow).find(({ id }) => id === 'proofread')?.action], ['classic', 'simplify']);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('the frozen reviewer flags match the job\'s claude_review at the claim:review: claude both, review: codex the gate alone, no key under SF_CLAUDE_REVIEW=ticket the gate alone', TIMEOUT, async () => {
   const w = await world('wf-reviewers', {}, { review: true, gate: { on: true, codexPath: fakeCodex }, claudeReview: 'ticket' });
   try {
     const cases = [['W-8', 'review: claude', true], ['W-9', 'review: codex', false], ['W-10', '', false]] as const;

@@ -36,8 +36,8 @@ export function formatDiagnostic(diagnostic: Diagnostic): string {
   return `${diagnostic.file}${at}: ${diagnostic.path}: ${diagnostic.message}`;
 }
 
-// Only a workspace's own workflow has own: what its file says, and the classic template that fills
-// in what the file leaves out. Its value is then the whole workflow.
+// Only a workspace's own file that is a complete definition has own: what its file says, and the
+// classic template that fills in what the file leaves out. Its value is then the whole workflow.
 export type Source = { label: string; doc: Document | undefined; lines: LineCounter | undefined; value: unknown; own?: { written: unknown; classic: Template } };
 export type Origin = { source: Source; path: Path };
 
@@ -337,11 +337,25 @@ const inOwnFolder = <T>(root: string, workspace: string, label: string, read: (b
 
 export const parseOwnWorkflow = (workspace: string, id: string, text: string): Source => parseSource(ownFileLabel(workspace, id), text, fixSyntax);
 
+// An own file with id or flow is a complete definition. Any other holds only differences.
+export const isCompleteDefinition = (value: unknown): boolean => typeof value === 'object' && value !== null && (Object.hasOwn(value, 'id') || Object.hasOwn(value, 'flow'));
+// What a file of differences extends, unchecked. Undefined for a complete definition too.
+export const differencesExtend = (value: unknown): unknown => (typeof value !== 'object' || value === null || isCompleteDefinition(value) || !Object.hasOwn(value, 'extends') ? undefined : (value as { extends: unknown }).extends);
+
 // Undefined means that there is no such file, so a template can have the name. Nothing is read under
 // a taken name.
 async function ownFile<T>(root: string, workspace: string, id: string, read: ReadFile<T>): Promise<T | undefined> {
   const label = ownFileLabel(workspace, id);
   return isOwnId(id) ? inOwnFolder(root, workspace, label, (base) => readRegular(join(base, `${id}.yaml`), label, true, read)) : undefined;
+}
+
+// Whether the workspace has an own file of this name. It is neither followed nor read, and an entry
+// of any kind counts. Only ENOENT counts as absent.
+export async function hasOwnWorkflow(root: string, workspace: string, id: string): Promise<boolean> {
+  const label = ownFileLabel(workspace, id);
+  return isOwnId(id) && await inOwnFolder(root, workspace, label, (base) => hasTemplate(id, base).catch((error: unknown) => {
+    throw unread(label, `The workflow file could not be read (${errorCode(error)}).`);
+  })) === true;
 }
 
 // Read one of the workspace's own workflows.

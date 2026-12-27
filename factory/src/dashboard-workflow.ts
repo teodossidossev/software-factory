@@ -518,7 +518,7 @@ function withoutCapture(workflow: Template): Template {
   return { ...workflow, flow: pruned(workflow.flow), bindings: { ...workflow.bindings, actions } };
 }
 
-const changedIn = (workspace: string): { changed: WorkflowViewFile; below: readonly Layer[] } => (workspace === SHARED_FILE ? { changed: 'shared', below: ['template'] } : { changed: 'overlay', below: ['template', 'shared'] });
+const changedIn = (workspace: string): { changed: WorkflowViewFile; below: readonly Layer[] } => (workspace === SHARED_FILE ? { changed: 'shared', below: ['template'] } : { changed: 'overlay', below: ['template', 'shared', 'own'] });
 
 // Pass no registry entry for the shared view. For workspace views, pass ChatGPT's planner skills
 // from the shared view, falling back to classic.yaml if the shared view fails to load.

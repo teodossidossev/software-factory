@@ -1,7 +1,8 @@
 // Check and Save of one of a workspace's own workflows (src/workflow-file-edit.ts). Check judges the
 // text given as the claim of a Task that names it: a missing file or folder and a saved file with bad
 // YAML do not matter, each kind of fault comes with its file and place, and the workspace's default is
-// judged alone first and then with its settings. It takes no lock and writes nothing. Save writes the
+// judged alone first and then with its settings. A file of differences is judged over its template or
+// the shared settings, with the rounds of the settings' plan revision. It takes no lock and writes nothing. Save writes the
 // exact bytes at 0600 in a folder made at 0700, over the digest that was read, under the locks of the
 // settings' Save. What another writer does during its check is found at the last look: a file that
 // came, changed, went, grew over the limit or became a link, and a folder that was renamed and made
@@ -26,7 +27,8 @@ import { saveRegistry } from '../src/registry.js';
 import { skillMembers } from '../src/skills.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { loadWorkflow } from '../src/workflow.js';
-import { checkWorkflowFile, saveWorkflowFile, WORKFLOW_FILE_ERRORS } from '../src/workflow-file-edit.js';
+import { workflowCommand } from '../src/workflow-cli.js';
+import { checkWorkflowFile,saveWorkflowFile, WORKFLOW_FILE_ERRORS } from '../src/workflow-file-edit.js';
 import { type OverlayService, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { prepareClaim } from '../src/workflow-snapshot.js';
 import { newEnv, newRepo, temp } from './support/harness.js';
@@ -203,6 +205,83 @@ test('the workspace\'s default is checked alone first: its own fault is told at 
   await refusedBoth(at, dropped, 'workflows/app.yaml', 4, 3, 'Unknown template step.');
   // The faults of both: the file's comes first.
   await refusedBoth(at, dropped.replace('[tdd]', '[missing]'), FILE, 7, 43, missing);
+});
+
+const CODE = 'schema_version: 1\nextends: classic\nsteps:\n  implement: {model: sonnet}\n';
+
+test('a new file of differences: Check and Save give the projection of a Task that names it, over the template or the shared settings, without planning and landing; one over itself or another own file is refused at extends', async () => {
+  const at = await site('wf-file-differences');
+  const checked = await check(at, CODE);
+  const saved = await save(at, CODE, null);
+  const projection = await taskView(at, 'look');
+  assert.deepEqual([checked, saved], [{ valid: true, projection }, { sha256: sha(CODE), projection }]);
+  assert.deepEqual([projection.own_file, projection.template_id, projection.planning, projection.landing], [FILE, 'classic', null, undefined]);
+  const implement = projection.nodes.find(({ id }) => id === 'implement');
+  assert.ok(implement?.type === 'step' && implement.model === 'sonnet');
+  assert.equal(await readFile(at.file, 'utf8'), CODE);
+
+  await writeFile(join(at.root, 'workflows', '_shared.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement: {effort: high}\n');
+  const over = CODE.replace('classic', 'shared');
+  const shared = await save(at, over, sha(CODE));
+  assert.deepEqual([await check(at, over), shared.projection], [{ valid: true, projection: await taskView(at, 'look') }, await taskView(at, 'look')]);
+  const both = shared.projection.nodes.find(({ id }) => id === 'implement');
+  assert.deepEqual(both?.type === 'step' && [both.model, both.effort], ['sonnet', 'high']);
+
+  await writeFile(join(at.folder, 'other.yaml'), LOOK.replace('id: look', 'id: other'));
+  for (const base of ['look', 'other']) {
+    await refusedBoth(at, CODE.replace('classic', base), FILE, 2, 1, 'Extend an installed template or the shared settings.');
+  }
+  await refusedBoth(at, CODE.replace('classic', 'nobody'), FILE, 2, 1, 'Unknown template.');
+  await refusedBoth(at, `${CODE}planning: {approval: {mode: required}}\n`, FILE, 5, 1, 'Set planning in the workspace settings file.');
+});
+
+test('a default made of differences is checked over its named base alone and then with the settings: its own fault is told although they write over it, theirs at their line; what passes is the projection of a Task without a choice', async () => {
+  const at = await site('wf-file-differences-default', `${DEFAULT}steps:\n  implement: {effort: high}\n  reader: {skills: [tdd]}\n`);
+  const reader = `${CODE}insert_after:\n  - after: implement\n    step: {id: reader, executor: claude, action: skill, skills: [tdd]}\n`;
+  await put(at, reader);
+  const saved = await save(at, reader, sha(reader));
+  const projection = await taskView(at);
+  assert.deepEqual([await check(at, reader), saved.projection], [{ valid: true, projection }, projection]);
+  assert.ok(projection.planning !== null && projection.landing !== undefined);
+  assert.deepEqual(projection, await taskView(at, 'look'));
+  await refusedBoth(at, reader.replace('[tdd]', '[missing]'), FILE, 7, 57, 'Skill 1 is not installed (sf skills lists the installed ones).');
+  // Without the step, the settings are the ones that still change it.
+  await refusedBoth(at, CODE, 'workflows/app.yaml', 5, 3, 'Unknown template step.');
+});
+
+test('a default whose order only its settings repair: Check and Save refuse the file, sf workflow validate and a claim take the two together', async () => {
+  const at = await site('wf-file-order', `${DEFAULT}steps:\n  proofread: {action: simplify}\n`);
+  const reading = 'schema_version: 1\nextends: classic\ninsert_after:\n  - after: clean\n    step: {id: proofread, executor: claude, action: claude_review}\n';
+  const none = 'No job can run the step proofread here: to have the finished change read once more, name the skill at steps.last_review.skills.';
+  await refusedBoth(at, reading, FILE, 5, 45, none);
+  await put(at, reading);
+  await refusedBoth(at, reading, FILE, 5, 45, none);
+  for (const args of [['validate', 'app'], ['validate', 'app', 'look']]) {
+    const [out, lines] = [[] as string[], [] as string[]];
+    const code = await workflowCommand(args, { stdout: (text) => void out.push(text), stderr: (line) => void lines.push(line), configRoot: at.root });
+    assert.deepEqual([code, lines.filter((line) => !line.startsWith('warning: ')), out.join('').includes('id: proofread\n')], [0, [], true], args.join(' '));
+  }
+  for (const line of ['', '---\nworkflow: look\n---\n']) {
+    const { loaded } = await prepareClaim({ name: 'app', readCheckout: at.root, workCheckout: at.root }, CONFIG, line, undefined, at.root, { members: () => skillMembers() });
+    assert.equal(loaded.template, FILE);
+  }
+  // As the default of no workspace it stands alone, and every reader refuses it.
+  await rm(join(at.root, 'workflows', 'app.yaml'));
+  await refusedBoth(at, reading, FILE, 5, 45, none);
+});
+
+test('Check and Save of a file of differences ask for the rounds of the settings\' plan revision, for the default and for another file; for a complete definition they do not', async () => {
+  const revision = 'planning: {plan_revision: {enabled: true}}\n';
+  const missing = 'Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.';
+  const at = await site('wf-file-rounds', `${DEFAULT}${revision}`);
+  await refusedBoth(at, CODE, 'workflows/app.yaml', 3, 12, missing);
+  assert.equal((await check(at, LOOK)).valid, true);
+  await writeFile(join(at.root, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\n${revision}`);
+  await refusedBoth(at, CODE, 'workflows/app.yaml', 3, 12, missing);
+  assert.equal((await check(at, LOOK)).valid, true);
+  const { workspaces } = JSON.parse(await readFile(join(at.root, 'workspaces.json'), 'utf8')) as { workspaces: { app: { read_checkout: string } } };
+  await saveRegistry({ workspaces: { app: { ...workspaces.app, plan_revision: { rounds: 2 } } } }, at.root);
+  assert.deepEqual(await check(at, CODE), { valid: true, projection: (await save(at, CODE, null)).projection });
 });
 
 test('settings that do not load refuse a workflow that they do not extend, as they refuse every Task', async () => {

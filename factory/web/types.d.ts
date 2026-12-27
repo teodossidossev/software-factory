@@ -1628,12 +1628,13 @@ interface WorkflowViewPayload {
   form?: {
     models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] };
     // Turning reviews off also disables workspace steps that read the change, except where the
-    // selection has an own_file.
+    // selection has no Implementer.
     // own_step_places lists the step IDs a workspace step can follow, in workflow order.
     own_step?: 'runs' | 'reviews_off'; own_step_places?: string[];
     // reads says whether the workspace inherits shared settings. A missing file inherits them.
     // Null means the file is unreadable or has no extends.
-    // own lists choice paths explicitly set in the workspace's file. Rows follow workspace order.
+    // own lists choice paths explicitly set in the workspace's file or in the own workflow that it
+    // extends. Rows follow workspace order.
     reach?: Array<{ workspace: string; reads: boolean | null; own: string[] }>;
   };
   // A null profile means the top level of Codex config or no configured value.

@@ -41,7 +41,7 @@ export async function classifiedWorkflows(workspace: string, root: string): Prom
   const { ids, misnamed } = await listOwnWorkflows(root, workspace);
   const home = await homeOf(workspace, root).catch(() => undefined);
   // Without readable settings of the workspace none can be used, and none is the usual one.
-  const usual = home?.workflow.id;
+  const usual = home?.id;
   const rows = await Promise.all([...new Set([usual ?? CLASSIC, CLASSIC, ...ids])].map(async (id): Promise<ClassifiedChoice> => {
     const choice = { id, description: '', code: false, default: id === usual };
     // Without a loaded definition the own file counts, because the loader looks for it first.
@@ -77,7 +77,7 @@ export async function resolveTicketWorkflow(workspace: string, root: string, id:
   try {
     if (!ID_PATTERN.test(id)) throw new Error('Invalid workflow ID');
     const home = await homeOf(workspace, root);
-    usual = home.workflow.id;
+    usual = home.id;
     code = workflowImplements((id === usual ? home : await otherOf(workspace, root, id, installed)).workflow);
   } catch { // An unavailable definition or skill leaves the caller's draft unsaved.
     throw new FactoryError('ticket_workflow_changed', 'The selected workflow changed or is unavailable. Choose a workflow again.');

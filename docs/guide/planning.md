@@ -370,7 +370,7 @@ steps:
     model: claude-opus-5-5
 ```
 
-- A workspace **without a file of its own** inherits the shared file as it is.
+- A workspace **without a settings file of its own** inherits the shared file as it is.
 - To **change a field** for one workspace, give it `workflows/<workspace>.yaml` with
   `extends: shared` and only the fields that differ. The Workflow page starts such a file for you in
   its **YAML** view; it is written with your first change and **Save**.
@@ -385,6 +385,38 @@ every workspace that uses it. The page checks each of them before it saves. Afte
 check them with `sf workflow validate <workspace>`. It checks the file as the start of a job does, with
 the settings of your environment file. A file that passes can still give warnings, each on a line of
 stderr that begins `warning: `: a workspace without a `test_command`, for example.
+
+### A workflow of your own
+
+A workspace can have whole workflows of its own, written by hand, one file each. Today such a workflow
+is a sequence of steps that read with your skills; nothing is changed or committed. Save this one as
+`workflows/<workspace>/quick-look.yaml` in the settings folder. The name of the file is the `id` in
+it; `classic` and `shared` are taken. Both skills must be installed, and the second step runs only
+when the first passes.
+
+```yaml
+schema_version: 1
+id: quick-look
+flow:
+  id: readers
+  kind: sequential
+  children:
+    - {id: first, action: skill, skills: [code-review]}
+    - {id: second, action: skill, skills: [tdd], when: {result: first, status: pass}}
+```
+
+- **Check it** with `sf workflow validate <workspace> quick-look`. Each error names its line and what
+  to write there. When it passes, the command prints the whole workflow with what the factory filled
+  in, and warns of a step whose failure nothing in the file handles: the job then waits for you.
+  Without `quick-look` it checks the workspace's settings and all of its workflows.
+- **Use it for one Task** with `workflow: quick-look` in the Task's header. The steps then run as the
+  file says; what the settings files change in the workspace's usual workflow stays there.
+- **Use it for the whole workspace** with `extends: quick-look` in `workflows/<workspace>.yaml`. That
+  file can then change its steps, as it changes those of the classic workflow.
+
+The plan check, the plan's approval and the messages after a landing always follow the workspace's
+settings, so while those have an error no job starts. A job keeps the workflow it started with; a
+Restart reads the file again.
 
 ### Skills for the plan check, the revision and the planner
 

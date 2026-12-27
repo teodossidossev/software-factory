@@ -19,7 +19,7 @@ export const DETAIL_EVENTS: ReadonlySet<string> = new Set([
   'e2e_started', 'e2e_progress', 'prompt', 'auto_land',
 ]);
 
-// The coordinator event carries no state. It invalidates the Home page's coordinator view.
+// The coordinator event carries no state. It tells the dashboard to read api/coordinator again.
 export type FeedChange = Change & { coordinator?: true };
 export interface DashboardFeed extends ChangeFeed {
   changed(change: FeedChange): void;

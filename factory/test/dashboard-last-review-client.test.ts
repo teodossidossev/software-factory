@@ -295,7 +295,7 @@ test('last review panel (LR4-9): an unknown outcome turns Dismiss off with its r
   assert.deepEqual(posted(quiet), [['api/jobs/app/T-1/last-review-dismiss', { iteration: 1, ids: ['C1', 'C2', 'C3'] }]]);
 });
 
-// The board with these jobs (no job open; #board, as an empty hash shows the Home).
+// The board with these jobs and no job open.
 async function openBoard(rows: Job[]): Promise<Page> {
   const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: rows } : undefined));
   page.location.hash = '#board';

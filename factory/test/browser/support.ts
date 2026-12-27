@@ -801,8 +801,8 @@ export interface Fixture {
   worklog: Worklog;
   // Console errors, page errors, failed requests and responses of 400 and more, since the page opened.
   problems: string[];
-  // Opens the page at the hash (#board without one, for the Board and layout tests; open('') is the
-  // empty hash, the Home) and waits until the stream has delivered the board's data.
+  // Opens the page at the hash (#board without one; open('') is the empty hash) and waits until the
+  // stream has delivered the board's data.
   open(hash?: string): Promise<void>;
   // The next POST to the path under the dashboard URL (e.g. "api/queue/move").
   posted(path: string): Promise<Request>;

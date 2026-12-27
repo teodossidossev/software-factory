@@ -462,6 +462,22 @@ printf %s "$SF_STEP_RESULTS" | jq -r '.[] | select(.step == "route") | .summary'
 
 A command runs in `/bin/sh`. Its `echo` can change such a text, so print it with `printf`.
 
+A command can leave files for the steps after it. Name them in `files`; the command writes them into
+the folder `$SF_OUT`, and a later one reads them in `$SF_FILES`, in a folder with the step's name:
+
+```yaml
+    - {id: route, action: run, shell: './mission/route.sh > "$SF_OUT/route.txt"', files: [route.txt]}
+    - {id: launch, action: run, shell: './mission/launch.sh "$SF_FILES/route/route.txt"'}
+```
+
+- **When they count.** After exit code 0 every file of the list must be there. Otherwise the step has
+  failed, and the job's page says which file. What else the command writes there goes with the folder.
+- **How many and how large.** Up to 20 files, each at most 10 MB, together at most 50 MB. A name may
+  hold folders, as in `art/cover.png`; the factory makes them.
+- **Where they stay.** In the job's own folder, as long as the job stands on the board or in the
+  archive. The job's page names them. When somebody changes one there, the next command does not
+  start: the job waits for you, and Retry looks again.
+
 For any workflow of your own:
 
 - **Check it** with `sf workflow validate <workspace> quick-look`. Each error names its line and what

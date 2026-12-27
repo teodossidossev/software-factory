@@ -130,7 +130,7 @@ function mini(children: string[], transitions: string[] = []): string {
     '    think: {executor: claude, handler: think}',
     '    gate: {executor: codex, handler: gate}',
     '    guess: {executor: other, handler: guess}',
-    '    run: {executor: sh, handler: run}',
+    '    run: {executor: sh, handler: shell}',
     '    tidy: {executor: bot, handler: tidy, settings: {mode: SF_MODE}}',
     '  commands:',
     '    check: {shell: npm test, credentials: {TOKEN: {env: SF_TOKEN}}}',
@@ -718,7 +718,7 @@ test('the printed YAML: keys sorted, two-space indents, joins filled in, explici
     '      handler: guess',
     '    run:',
     '      executor: sh',
-    '      handler: run',
+    '      handler: shell',
     '    think:',
     '      executor: claude',
     '      handler: think',
@@ -2095,7 +2095,7 @@ test('run_on is taken by the action with the handler tests only, and only here o
     assert.deepEqual(await failure(() => load(text)), [`workflows/demo.yaml:${at(text, 'run_on')}: bindings.actions.e2e.settings.run_on: Only the action with the handler tests takes run_on.`], value);
   }
   // A template's line is judged in the same words.
-  const template = mini(['- {id: one, executor: sh, action: run}']).replace('handler: run}', 'handler: tests, settings: {run_on: true}}');
+  const template = mini(['- {id: one, executor: sh, action: run}']).replace('handler: shell}', 'handler: tests, settings: {run_on: true}}');
   assert.deepEqual(failureSync(() => buildWorkflow('mini', template)), [`mini.yaml:${at(template, 'run_on')}: bindings.actions.run.settings.run_on: Expected "here" or "github".`]);
   const frozen = structuredClone((await load(overlay('tests: {executor: command, handler: tests, settings: {run_on: github}}'))).workflow);
   frozen.bindings.actions!.tests!.settings!.run_on = 'elsewhere';
@@ -3737,7 +3737,10 @@ test('an own workflow: what the short file leaves out is filled in, and the shor
     { id: 'second', executor: 'claude', action: 'skill', skills: ['tdd'], when: { result: 'first', status: 'pass' }, findings: 'comments' },
   ]);
   const { bindings } = (await loadWorkflow('demo', root)).workflow;
-  assert.deepEqual(workflow.bindings, { executors: { claude: bindings.executors!.claude, builtin: bindings.executors!.builtin }, actions: { skill: bindings.actions!.skill, message: bindings.actions!.message } });
+  assert.deepEqual(workflow.bindings, {
+    executors: { claude: bindings.executors!.claude, command: bindings.executors!.command, builtin: bindings.executors!.builtin },
+    actions: { skill: bindings.actions!.skill, run: { executor: 'command', handler: 'run' }, message: bindings.actions!.message },
+  });
   const config = await limitConfig({});
   const short = await freezeLook(root, config);
   await putOwn(root, workflowYaml(workflow));
@@ -3760,8 +3763,8 @@ test('an own workflow: a binding of the file replaces the one of its name whole 
   await putOwn(root, text);
   const { workflow } = await loadLook(root);
   assert.deepEqual(workflow.bindings, {
-    executors: { claude: bindings.executors!.claude, builtin: bindings.executors!.builtin, reader: { kind: 'agent', handler: 'claude' } },
-    actions: { skill: { executor: 'claude', handler: 'skill' }, message: bindings.actions!.message, scan: { executor: 'reader', handler: 'skill', settings: { model: 'SF_MODEL' } } },
+    executors: { claude: bindings.executors!.claude, command: bindings.executors!.command, builtin: bindings.executors!.builtin, reader: { kind: 'agent', handler: 'claude' } },
+    actions: { skill: { executor: 'claude', handler: 'skill' }, run: { executor: 'command', handler: 'run' }, message: bindings.actions!.message, scan: { executor: 'reader', handler: 'skill', settings: { model: 'SF_MODEL' } } },
     decisions: { caps: { category_handler: 'cap_reached', mode: 'human', rule_version: 'v1', actions: { stop: 'stop' } } },
   });
   // A step that leaves out its executor has the one of its action.
@@ -3825,11 +3828,11 @@ test('an own workflow: each refusal names the file, the line, the column and the
     [edge('{id: go, from: {node: first, status: findings}, to: second}'), 'status: findings', 'transitions.0.from.status', STATUS_WORDS],
     [when('{result: first, status: needs_human}'), 'status: needs_human', 'flow.children.1.when.status', STATUS_WORDS],
     [when('{result: first, status: fail, blocking_severity: major}'), 'blocking_severity', 'flow.children.1.when.blocking_severity', 'Remove blocking_severity. A condition of this workflow reads only how a step ended.'],
-    [LOOK.replace('kind: sequential', 'kind: parallel'), 'flow', 'flow', 'Write a sequence with at least one skill step.'],
-    [LOOK.replace(/children:\n[^]*$/, 'children: []\n'), 'flow', 'flow', 'Write a sequence with at least one skill step.'],
-    [LOOK.concat('    - {id: empty, kind: sequential, children: []}\n'), '{id: empty', 'flow.children.2', 'Write a sequence with at least one skill step.'],
-    [LOOK.replace('second, action: skill', 'second, action: nobody'), 'action: nobody', 'flow.children.1.action', 'Use the read-only skill action.'],
-    [LOOK.replace('second, action: skill', 'second, action: message'), 'action: message', 'flow.children.1.action', 'Use the read-only skill action.'],
+    [LOOK.replace('kind: sequential', 'kind: parallel'), 'flow', 'flow', 'Write a sequence with at least one step.'],
+    [LOOK.replace(/children:\n[^]*$/, 'children: []\n'), 'flow', 'flow', 'Write a sequence with at least one step.'],
+    [LOOK.concat('    - {id: empty, kind: sequential, children: []}\n'), '{id: empty', 'flow.children.2', 'Write a sequence with at least one step.'],
+    [LOOK.replace('second, action: skill', 'second, action: nobody'), 'action: nobody', 'flow.children.1.action', 'Use the action skill, which reads, or run, which runs a command.'],
+    [LOOK.replace('second, action: skill', 'second, action: message'), 'action: message', 'flow.children.1.action', 'Use the action skill, which reads, or run, which runs a command.'],
     [LOOK.replace('second, action: skill', 'second, findings: fix, action: skill'), 'findings', 'flow.children.1.findings', 'Use findings: comments. This workflow has no Fix step.'],
     // Rules of the templates that hold here too.
     [LOOK.replace(', skills: [tdd]', ''), '{id: second', 'flow.children.1.skills', 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].'],
@@ -3849,7 +3852,7 @@ test('an own workflow: each refusal names the file, the line, the column and the
   assert.deepEqual((await failure(() => loadLook(root))).map((line) => line.replace(/:\d+:\d+/, '')), [`${LOOK_FILE}: (root): Expected object.`]);
 });
 
-test('an own workflow: what the schema refuses, a wrong id and extends come together and first; then all that is no sequence of read-only skill steps; then the rest, also together', async () => {
+test('an own workflow: what the schema refuses, a wrong id and extends come together and first; then all that is no sequence of own steps; then the rest, also together', async () => {
   const root = await settings();
   const said = async (text: string): Promise<string[]> => {
     await putOwn(root, text);
@@ -3891,6 +3894,144 @@ test('an own workflow: an edge whose ends stand gets one refusal, the status bef
     await putOwn(root, text);
     assert.deepEqual((await failure(() => loadLook(root))).map((line) => line.replace(/^workflows\/demo\/quick-look\.yaml:\d+:\d+: /, '')), lines, text);
   }
+});
+
+const LAUNCH = `schema_version: 1
+id: quick-look
+flow:
+  id: mission
+  kind: sequential
+  children:
+    - {id: launch, action: run, shell: ./mission/launch.sh}
+    - {id: tell, action: skill, skills: [tdd]}
+`;
+const PLAIN_WORDS = 'A step with the action run takes a shell command without credentials.';
+
+test('an own workflow: the text of a command stands in its step or in the list of the file, and the job is the same; the printed form reads back', async () => {
+  const { root, validate } = await ownWorld();
+  const load = async (text: string) => (await putOwn(root, text), loadLook(root));
+  const { workflow } = await load(LAUNCH);
+  assert.deepEqual([workflow.bindings.commands, workflow.flow.children[0]], [
+    { launch: { shell: './mission/launch.sh' } }, { id: 'launch', action: 'run', executor: 'command', lock: null, ports: [], command: 'launch' },
+  ]);
+  // A command is never tried again by itself.
+  const stops = PAUSE_WORDS.replace('step still fails after the automatic tries', 'command fails');
+  const { stdout, lines } = validate('quick-look');
+  assert.deepEqual(lines, [`warning: ${LOOK_FILE}:7:7: flow.children.0: ${stops}`, `warning: ${LOOK_FILE}:8:7: flow.children.1: ${PAUSE_WORDS}`]);
+  assert.deepEqual((await load(stdout)).workflow, workflow);
+  const listed = await load(`${LAUNCH.replace('shell: ./mission/launch.sh', 'command: launch')}bindings:\n  commands: {launch: {shell: ./mission/launch.sh}}\n`);
+  assert.deepEqual(listed.workflow, workflow);
+  const both = await load(`${LAUNCH.replace('action: skill, skills: [tdd]', 'action: run, command: horn, timeout_ms: 2147483647, skills: []')}bindings:\n  commands: {horn: {shell: make tell, credentials: {}}}\n`);
+  assert.deepEqual([both.workflow.bindings.commands, both.workflow.flow.children.map((step) => 'command' in step && step.command)], [
+    { horn: { shell: 'make tell', credentials: {} }, launch: { shell: './mission/launch.sh' } }, ['launch', 'horn'],
+  ]);
+});
+
+test('an own workflow: settings may change a command\'s time limit and listed text, name another one and insert a step that names one', async () => {
+  const root = await settings();
+  const load = async (text: string) => {
+    await putOwn(root, LAUNCH);
+    await writeFile(join(root, 'workflows', 'demo.yaml'), `schema_version: 1\nextends: quick-look\n${text}\n`);
+    return loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers);
+  };
+  const more = 'bindings: {commands: {more: {shell: ./more.sh}}}';
+  const inserted = (...fields: string[]): string => `${more}\ninsert_after: [{after: tell, step: {${['id: more', 'action: run', 'executor: command', ...fields].join(', ')}}}]`;
+  for (const [text, steps, commands] of [
+    ['steps: {launch: {timeout_ms: 5000}}', [['launch', 'launch', 5000], ['tell']], { launch: './mission/launch.sh' }],
+    ['bindings: {commands: {launch: {shell: ./more.sh}}}', [['launch', 'launch'], ['tell']], { launch: './more.sh' }],
+    [`${more}\nsteps: {launch: {command: more}}`, [['launch', 'more'], ['tell']], { launch: './mission/launch.sh', more: './more.sh' }],
+    [inserted('command: more', 'lock: null', 'ports: []'), [['launch', 'launch'], ['tell'], ['more', 'more']], { launch: './mission/launch.sh', more: './more.sh' }],
+  ] as const) {
+    const { flow, bindings } = (await load(text)).workflow;
+    assert.deepEqual(flow.children.map((step) => 'action' in step && [step.id, step.command, step.timeout_ms].filter((value) => value != null)), steps, text);
+    assert.deepEqual(Object.fromEntries(Object.entries(bindings.commands ?? {}).map(([name, listed]) => [name, 'shell' in listed && listed.shell])), commands, text);
+  }
+  for (const [text, problem] of [
+    ['steps: {launch: {shell: ./more.sh}}', 'steps.launch.shell: Unknown field.'],
+    ['steps: {launch: {timeout_ms: 2147483648}}', 'steps.launch.timeout_ms: Write at most 2147483647, which is 24 days.'],
+    [inserted('shell: ./more.sh', 'lock: null', 'ports: []'), 'insert_after.0.step.shell: Unknown field.'],
+    // An inserted step is written in full, as every command step is.
+    [inserted('lock: null', 'ports: []'), 'insert_after.0.step.command: A command step requires command.'],
+    [inserted('command: more', 'ports: []'), 'insert_after.0.step.lock: A command step requires lock.'],
+    [inserted('command: more', 'lock: null'), 'insert_after.0.step.ports: A command step requires ports.'],
+    [inserted('command: more', 'lock: pad', 'ports: []'), 'insert_after.0.step.lock: Remove lock. A step with the action run takes none.'],
+    [inserted('command: more', 'lock: null', 'ports: [8080]'), 'insert_after.0.step.ports: Remove ports. A step with the action run takes none.'],
+    ['bindings: {actions: {run: {executor: claude, handler: run}}}', 'bindings.actions.run.executor: Bind the action run to an executor of the kind command.'],
+    ['bindings: {commands: {launch: {setting: test_command}}}', `bindings.commands.launch.setting: ${PLAIN_WORDS}`],
+    ['bindings: {commands: {launch: {shell: ./more.sh, credentials: {TOKEN: {env: SF_TOKEN}}}}}', `bindings.commands.launch.credentials: ${PLAIN_WORDS}`],
+  ] as const) {
+    const said = await failure(() => load(text));
+    assert.ok(said.some((line) => line.startsWith('workflows/demo.yaml:') && line.endsWith(` ${problem}`)), `${problem}\n${said.join('\n')}`);
+  }
+});
+
+test('an own workflow: a command takes a shell text alone, and stands in no workflow with an Implementer', async () => {
+  const root = await settings();
+  const load = () => loadLook(root);
+  const listed = (command: string) => `${LAUNCH.replace('shell: ./mission/launch.sh', 'command: go')}bindings:\n  commands:\n    go: ${command}\n`;
+  const step = (more: string) => LAUNCH.replace('launch.sh}', `launch.sh, ${more}}`);
+  const NONE = 'A step with the action run takes no';
+  // Each refusal at its own line, with the text that it points at.
+  for (const [text, needle, problem] of [
+    [LAUNCH.replace(', shell: ./mission/launch.sh', ''), '{id: launch', 'flow.children.0.shell: Write the command in shell.'],
+    [step('command: go'), 'shell: ./', 'flow.children.0.shell: Write shell or command, not both.'],
+    [`${LAUNCH}bindings:\n  commands: {launch: {shell: ./more.sh}}\n`, 'shell: ./mission', 'flow.children.0.shell: bindings.commands has a command with this step\'s name. Rename the step, or name that command in command.'],
+    [LAUNCH.replace('skills: [tdd]', 'skills: [tdd], shell: make tell'), 'shell: make', 'flow.children.1.shell: Only a step with the action run takes shell.'],
+    [listed('{setting: test_command}'), 'setting: test', `bindings.commands.go.setting: ${PLAIN_WORDS}`],
+    [listed('{shell: ./go.sh, credentials: {TOKEN: {env: SF_TOKEN}}}'), 'credentials', `bindings.commands.go.credentials: ${PLAIN_WORDS}`],
+    [step('lock: pad'), 'lock: pad', 'flow.children.0.lock: Remove lock. A step with the action run takes none.'],
+    [step('ports: [8080]'), 'ports', 'flow.children.0.ports: Remove ports. A step with the action run takes none.'],
+    [step('skills: [tdd]'), 'skills: [tdd]}', 'flow.children.0.skills: Remove skills. A step with the action run takes none.'],
+    [step('timeout_ms: 2147483648'), 'timeout_ms', 'flow.children.0.timeout_ms: Write at most 2147483647, which is 24 days.'],
+    [step('findings: comments'), 'findings', 'flow.children.0.findings: Only a step with the action skill takes findings: remove it here.'],
+    [step('principles: [usability]'), 'principles', `flow.children.0.principles: ${NONE} principles.`],
+    [step('session: fresh'), 'session', `flow.children.0.session: ${NONE} session.`],
+    [step('hooks: {after: [note]}'), 'hooks', `flow.children.0.hooks: ${NONE} hooks.`],
+    [step('escalate: true'), 'escalate', `flow.children.0.escalate: ${NONE} escalate.`],
+    [step('budget: {cost_usd: 1}'), 'budget', `flow.children.0.budget: ${NONE} budget.`],
+    [step('floor: tests'), 'floor', `flow.children.0.floor: ${NONE} floor.`],
+    [`${LAUNCH}bindings:\n  actions: {run: {executor: claude, handler: run}}\n`, 'action: run', 'flow.children.0.action: Bind the action run to an executor of the kind command.'],
+    [`${step('executor: command')}bindings:\n  actions: {run: {executor: claude, handler: run}}\n`, 'action: run', 'flow.children.0.action: Bind the action run to an executor of the kind command.'],
+    [`${LAUNCH}bindings:\n  actions: {run: {executor: claude, handler: skill}}\n`, 'shell: ./', 'flow.children.0.shell: Only a step with the action run takes shell.'],
+    [LAUNCH.replace('id: launch', 'id: implement'), 'id: implement', 'flow.children.0.id: The factory has a step of its own with the ID implement. Give this step another ID.'],
+  ] as const) {
+    await putOwn(root, text);
+    const said = await failure(load);
+    assert.ok(said.includes(`${LOOK_FILE}:${at(text, needle)}: ${problem}`), `${at(text, needle)} ${problem}\n${said.join('\n')}`);
+  }
+  // Another name bound to the same handler is the same action.
+  await putOwn(root, `${LAUNCH.replace('action: run', 'action: fly')}bindings:\n  actions: {fly: {executor: command, handler: run}}\n`);
+  assert.deepEqual((await load()).workflow.bindings.commands, { launch: { shell: './mission/launch.sh' } });
+  // A listed command that no step names runs nowhere, so its credentials are no fault.
+  await putOwn(root, `${LAUNCH}bindings:\n  commands: {spare: {shell: ./spare.sh, credentials: {TOKEN: {env: SF_TOKEN}}}}\n`);
+  assert.deepEqual(Object.keys((await load()).workflow.bindings.commands ?? {}).toSorted(), ['launch', 'spare']);
+  // The file has to hold by itself: a command that it may not have is not mended by the settings.
+  const alone = listed('{setting: test_command}');
+  await putOwn(root, alone);
+  await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: quick-look\nbindings: {commands: {go: {shell: ./go.sh}}}\n');
+  assert.deepEqual(await failure(load), [`${LOOK_FILE}:${at(alone, 'setting: test')}: bindings.commands.go.setting: ${PLAIN_WORDS}`]);
+  // Beside the factory's own steps a command stands nowhere.
+  const beside = `schema_version: 1
+extends: classic
+bindings:
+  actions: {run: {executor: command, handler: run}}
+  commands: {go: {shell: ./go.sh}}
+insert_after:
+  - after: implement
+    step: {id: go, action: run, executor: command, command: go, lock: null, ports: []}
+`;
+  await writeFile(join(root, 'workflows', 'demo.yaml'), beside);
+  const said = await failure(() => loadWorkflow('demo', root));
+  assert.ok(said.includes(`workflows/demo.yaml:${at(beside, 'action: run')}: insert_after.0.step.action: A step with the action run stands only in a workflow that has the workspace's own steps alone (workflows/<workspace>/<id>.yaml).`), said.join('\n'));
+});
+
+test('a template may bind the handler run for an action that no step uses, and refuses a step with it beside other steps', () => {
+  const bound = (children: string[]): string => mini(children).replace('handler: shell}', 'handler: run}');
+  assert.equal(buildWorkflow('mini', bound([A])).workflow.bindings.actions!.run!.handler, 'run');
+  const text = bound([A, '- {id: go, executor: sh, action: run, command: check, lock: null, ports: []}']);
+  const said = failureSync(() => buildWorkflow('mini', text));
+  assert.ok(said.some((line) => line.startsWith(`mini.yaml:${at(text, 'action: run')}: `) && line.includes('stands only in a workflow that has the workspace\'s own steps alone')), said.join('\n'));
+  assert.ok(said.some((line) => line.endsWith(`bindings.commands.check.credentials: ${PLAIN_WORDS}`)), said.join('\n'));
 });
 
 test('an own workflow is read as a regular file with one link in a real folder, for a claim and for sf workflow validate; only a file that is not there leads on to the templates', async () => {

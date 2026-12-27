@@ -65,6 +65,10 @@ const budget = z.strictObject({ cost_usd: z.number().optional(), codex_tokens: z
 const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must be distinct.').register(definitions, { uniqueItems: true });
 // A job's skill step runs right after Implement. A planning skill step runs with the plan check.
 export const OWN_STEP_HANDLER = 'skill';
+// A shell command in a workspace's own workflow.
+export const OWN_COMMAND_HANDLER = 'run';
+export const OWN_HANDLERS: readonly string[] = [OWN_STEP_HANDLER, OWN_COMMAND_HANDLER];
+export const isOwnHandler = (handler: string | undefined): boolean => handler !== undefined && OWN_HANDLERS.includes(handler);
 // These are action handlers. The step IDs may differ.
 export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review', OWN_STEP_HANDLER] as const;
 // Missing findings means fix. Job findings can trigger a Fix before review.
@@ -188,7 +192,7 @@ function flowSchemas<S>(step: z.ZodType<S, unknown>) {
 }
 const { sequential: sequentialSchema, parallel: parallelSchema, group: groupSchema, node: nodeSchema } = flowSchemas(stepSchema);
 const effectiveGroupSchema = flowSchemas(effectiveStepSchema).group;
-const ownFlow = flowSchemas(stepSchema.partial({ executor: true }));
+const ownFlow = flowSchemas(stepSchema.partial({ executor: true }).extend({ shell: text.optional() }));
 
 predicateSchema.register(definitions, { id: 'predicate' });
 sequentialSchema.register(definitions, { id: 'sequential_group' });
@@ -533,7 +537,8 @@ export function isBuiltinHandover(bindings: Template['bindings'], step: Pick<Ste
   return executor?.kind === 'builtin' && action?.handler === PREVIEW_HANDLER;
 }
 
-export function previewCommand(bindings: Template['bindings'], name: string): string | undefined {
+// The text of a listed command that needs no credentials. Undefined for every other command.
+export function plainShell(bindings: Template['bindings'], name: string): string | undefined {
   const command = Object.hasOwn(bindings.commands ?? {}, name) ? bindings.commands![name] : undefined;
   if (command === undefined || !('shell' in command) || Object.keys(command.credentials ?? {}).length > 0) {
     return undefined;
@@ -569,7 +574,7 @@ function previewProblems(workflow: Pick<Template, 'bindings' | 'flow'>): Array<{
     if (!isBuiltinHandover(workflow.bindings, node)) {
       problems.push({ path: [...path, 'preview'], message: PREVIEW_TARGET_ONLY });
     }
-    if (previewCommand(workflow.bindings, node.preview.command) === undefined) {
+    if (plainShell(workflow.bindings, node.preview.command) === undefined) {
       problems.push({ path: [...path, 'preview', 'command'], message: 'The preview\'s command must be a shell command binding without credentials.' });
     }
   };

@@ -12,7 +12,7 @@ import type { MrContent } from './dto.js';
 import type { FixOptions, Live } from './shared.js';
 
 export interface MrControl {
-  request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
+  request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>, byFactory?: boolean): Promise<unknown>;
   // at is the settled turn's time. result is its job-relative result path.
   park(job: Job, step: PauseStep, limit: UsageLimit, options?: { at?: string; result?: string }): Promise<void>;
 }

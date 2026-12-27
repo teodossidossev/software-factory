@@ -3,7 +3,7 @@
 import { mrFormProblems } from './mr-form.js';
 import { takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, type Node, OWN_STEP_HANDLER, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
 // Alternatives let diagnostics cite an overlay field that caused the same problem.
@@ -525,13 +525,34 @@ const AGENT_STEPS: ReadonlySet<string> = new Set([...SKILL_STEPS.filter((id) => 
 export function ownSequence({ flow, bindings }: Pick<Template, 'flow' | 'bindings'>): boolean {
   const own = (node: Node): boolean => (isGroup(node)
     ? node.kind === 'sequential' && node.children.length > 0 && node.children.every(own)
-    : handlerIn(bindings.actions, node.action) === OWN_STEP_HANDLER);
+    : isOwnHandler(handlerIn(bindings.actions, node.action)));
   return own(flow);
 }
 
 export function ownStep(workflow: Pick<Template, 'flow' | 'bindings'>): { step: Step; path: Path } | undefined {
   const found = place(workflow.flow).find((placed) => handlerOf(workflow, placed.node) === OWN_STEP_HANDLER && handlerOf(workflow, before(workflow.flow, placed)?.node) === 'implement');
   return found === undefined ? undefined : { step: found.node as Step, path: found.path };
+}
+
+// The longest delay that a timer takes.
+const MAX_COMMAND_MS = 2 ** 31 - 1;
+
+// The binding, the listed command and the values that a step with the handler run may have. What
+// such a step takes under no value is refused in ownStepProblems.
+export function commandProblems(bindings: Template['bindings'], { action, command, executor, lock, ports, skills, timeout_ms: limit }: Step, path: Path): Problem[] {
+  const { executors = {}, actions = {}, commands = {} } = bindings;
+  // The step can name another executor than its action is bound to.
+  const bound = [executor, Object.hasOwn(actions, action) ? actions[action]!.executor : executor];
+  const listed = command !== undefined && Object.hasOwn(commands, command) && plainShell(bindings, command) === undefined ? commands[command] : undefined;
+  const none = (field: string): Problem => ({ path: [...path, field], message: `Remove ${field}. A step with the action run takes none.` });
+  return [
+    ...(bound.some((name) => Object.hasOwn(executors, name) && executors[name]!.kind !== 'command') ? [{ path: [...path, 'action'], message: `Bind the action ${action} to an executor of the kind command.`, alternatives: [['bindings', 'actions', action, 'executor']] }] : []),
+    ...(listed === undefined ? [] : [{ path: ['bindings', 'commands', command!, 'setting' in listed ? 'setting' : 'credentials'], message: 'A step with the action run takes a shell command without credentials.' }]),
+    ...((lock ?? null) === null ? [] : [none('lock')]),
+    ...((ports ?? []).length === 0 ? [] : [none('ports')]),
+    ...((skills ?? []).length === 0 ? [] : [none('skills')]),
+    ...((limit ?? 0) <= MAX_COMMAND_MS ? [] : [{ path: [...path, 'timeout_ms'], message: `Write at most ${MAX_COMMAND_MS}, which is 24 days.` }]),
+  ];
 }
 
 const NOT_ON_OWN_STEP = {
@@ -554,8 +575,17 @@ export function ownStepProblems(workflow: Template): Problem[] {
     }
     const at = (field: string): Path => [...placed.path, field];
     const byAction: Path[] = [at('action'), ['bindings', 'actions', step.action, 'handler']];
-    const problems: Problem[] = mrFormProblems(step, handlerOf(workflow, step) === 'mr_text').map(({ field, message }) => ({ path: at(field), message, alternatives: byAction }));
-    if (handlerOf(workflow, step) !== OWN_STEP_HANDLER) {
+    const handler = handlerOf(workflow, step);
+    const problems: Problem[] = mrFormProblems(step, handler === 'mr_text').map(({ field, message }) => ({ path: at(field), message, alternatives: byAction }));
+    if (sequence && AGENT_STEPS.has(step.id)) {
+      problems.push({ path: at('id'), message: `The factory has a step of its own with the ID ${step.id}. Give this step another ID.` });
+    }
+    if (handler === OWN_COMMAND_HANDLER) {
+      problems.push(...(sequence ? [] : [{ path: at('action'), message: 'A step with the action run stands only in a workflow that has the workspace\'s own steps alone (workflows/<workspace>/<id>.yaml).' }]),
+        ...commandProblems(workflow.bindings, step, placed.path),
+        ...Object.keys(NOT_ON_OWN_STEP).filter((field) => Object.hasOwn(step, field)).map((field) => ({ path: at(field), message: `A step with the action run takes no ${field}.`, alternatives: byAction })));
+    }
+    if (handler !== OWN_STEP_HANDLER) {
       const resumes = standing !== undefined && typeof step.session === 'object' && step.session.resume === standing.id;
       return [
         ...problems,
@@ -565,9 +595,6 @@ export function ownStepProblems(workflow: Template): Problem[] {
     }
     if ((step.skills ?? []).length === 0) {
       problems.push({ path: at('skills'), message: 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].', alternatives: [at('action')] });
-    }
-    if (sequence && AGENT_STEPS.has(step.id)) {
-      problems.push({ path: at('id'), message: `The factory has a step of its own with the ID ${step.id}. Give this step another ID.` });
     }
     if (!sequence && step !== standing) {
       const previous = before(workflow.flow, placed);

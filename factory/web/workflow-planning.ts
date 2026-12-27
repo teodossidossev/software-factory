@@ -131,11 +131,15 @@ type WpSelect = (key: string, at?: string) => void;
 const wpReadsPlan = (step: WorkflowViewStep): boolean => step.parent === 'task_check';
 const wpSteps = (shown: WfShown): WorkflowViewStep[] => [...shown.planning?.steps ?? [], ...shown.nodes.filter((node) => node.type === 'step')];
 
+// A step of the workspace's own may have the ID of a step that the page describes.
+const wpOwnStep = (step: WorkflowViewStep): boolean => step.action_handler === 'skill' || step.action_handler === 'run';
+
 // Use the effective condition when an override changes the template’s timing.
 function wpStepWords(step: WorkflowViewStep, always = 'In sequence', shown?: WfShown): { name: string; when: string; does: string } {
-  const copy = step.origin === 'template' && Object.hasOwn(WP_COPY, step.id) ? WP_COPY[step.id] : undefined;
+  const own = wpOwnStep(step);
+  const copy = step.origin === 'template' && !own && Object.hasOwn(WP_COPY, step.id) ? WP_COPY[step.id] : undefined;
   const changed = step.origin === 'inserted' || step.when !== step.template_when;
-  const after = shown !== undefined && step.action_handler === 'skill' ? wpBefore(shown, step) : null;
+  const after = shown !== undefined && own ? wpBefore(shown, step) : null;
   const when = wpReadsPlan(step) ? 'beside the plan check' : copy !== undefined && !changed ? copy.when : step.when !== null ? `when ${step.when}` : after === null ? always : `once, right after ${after}`;
   return { name: copy?.name ?? wpHuman(step.id), when, does: copy?.does ?? wpOwnDoes(step) ?? 'Runs the configured action.' };
 }
@@ -150,6 +154,9 @@ function wpBefore(shown: WfShown, step: WorkflowViewStep): string | null {
 
 function wpOwnDoes(step: WorkflowViewStep): string | null {
   const { action_handler: handler, skills, findings } = step;
+  if (handler === 'run') {
+    return 'The factory runs this step\'s command. Exit code 0 is a pass.';
+  }
   if (handler !== 'skill' || skills.length === 0) {
     return null;
   }

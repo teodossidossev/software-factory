@@ -3291,6 +3291,34 @@ test('workflow step: what a step with the action skill says, with one skill and 
   assert.equal(settingRows(other)['What it finds'], undefined);
 });
 
+test('workflow step: a command of a workspace\'s own workflow says what runs and its time limit; under the ID of a step that the page describes, a command and a step with the action skill keep the words of an own step', async () => {
+  const COMMAND = 'The factory runs this step\'s command. Exit code 0 is a pass.';
+  const selection = await withFile(readsBy());
+  // The page with one step of the sample in the place of the skill step.
+  const withStep = (id: string, more: Record<string, unknown>): Promise<Page> =>
+    openSteps({ ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' && node.id === 'human-review' ? { ...node, id, ...more } : node)) });
+  const said = (page: Page, id: string): string[] => {
+    const row = rowOf(page, id);
+    return [own(row, 'wp-title')[0]!.querySelector('.wp-when')!.textContent, own(row, 'wp-does')[0]!.textContent];
+  };
+  const run = { action_handler: 'run', executor_kind: 'command', skills: [] };
+  const command = await withStep('launch', run);
+  assert.deepEqual(said(command, 'launch'), ['once, right after Implement', COMMAND]);
+  stepButton(command, 'launch').click();
+  assert.equal(settingRows(command)['Time limit'], '10 min · the factory\'s own');
+  const limited = await withStep('launch', { ...run, timeout_ms: 5 * 60_000 });
+  stepButton(limited, 'launch').click();
+  assert.equal(settingRows(limited)['Time limit'], '5 min (this step)');
+  const words = said(await openSteps(selection), 'human-review');
+  for (const [more, expected] of [[{ ...run, origin: 'template' }, [words[0]!, COMMAND]], [{ origin: 'template' }, words]] as const) {
+    const named = await withStep('tests', more);
+    assert.deepEqual(said(named, 'tests'), expected);
+    assert.equal(stepButton(named, 'tests').textContent.includes('Tests'), true);
+    // The page's own line about the stops of the step evidence is no line of an own step.
+    assert.equal(own(rowOf(await withStep('evidence', more), 'evidence'), 'wp-stops').length, 0);
+  }
+});
+
 // ---------- The steps that read a plan ----------
 
 // The lines of a file whose plan check has a model and an effort for its Claude, and which adds a step
@@ -4957,7 +4985,7 @@ test('yaml: where the settings extend a workflow of the workspace\'s own, the re
   await page.flush();
   assert.equal(control(page, 'save')?.disabled, false);
   // A refusal of the draft for a fault in that file is said whole, and no line of the draft is marked.
-  const message = 'workflows/app/quick-look.yaml:7:19: Use the read-only skill action.';
+  const message = 'workflows/app/quick-look.yaml:7:19: Use the action skill, which reads, or run, which runs a command.';
   await typeInto(page, `${overlay}planning: {approval: {mode: advisory}}\n`);
   page.tick(300);
   await page.flush();

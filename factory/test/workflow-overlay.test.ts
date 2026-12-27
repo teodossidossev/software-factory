@@ -1051,7 +1051,7 @@ test('a fault in the workspace\'s own workflow that a draft extends: Preview and
   const draft = 'schema_version: 1\nextends: readers\n';
   for (const [text, message] of [
     [sound.replace('skills: [tdd]', 'skills: [missing]'), 'workflows/app/readers.yaml:7:43: Skill 1 is not installed (sf skills lists the installed ones).'],
-    [sound.replace('action: skill', 'action: message'), 'workflows/app/readers.yaml:7:19: Use the read-only skill action.'],
+    [sound.replace('action: skill', 'action: message'), 'workflows/app/readers.yaml:7:19: Use the action skill, which reads, or run, which runs a command.'],
     [sound.replace('id: readers', 'id: other'), 'workflows/app/readers.yaml:2:1: Set id to match the file name without .yaml.'],
   ] as const) {
     await writeFile(own, text);

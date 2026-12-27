@@ -8,7 +8,7 @@ import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
-export const STATE_VERSION = 35;
+export const STATE_VERSION = 36;
 
 export interface Migration {
   from: number; // The step migrates from this version to the next.
@@ -52,6 +52,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { from: 32, run: async () => undefined },
   { from: 33, run: async () => undefined },
   { from: 34, run: async () => undefined },
+  { from: 35, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

@@ -1,31 +1,66 @@
 // A workspace's own workflow (ADR 0006, A workspace can write its own workflow): what its file may
 // leave out, and the rules, texts and warnings that templates do not have.
-// Such a workflow holds only sequences of read-only skill steps, so a rule refuses what its run
+// Such a workflow holds only sequences of the workspace's own steps, so a rule refuses what its run
 // could never follow.
-import { CAP_REQUIRED, handlerIn, isBackward, type Path, place, type Placed, type Problem, UNCAPPED } from './workflow-graph.js';
-import { type Group, isGroup, OWN_STEP_HANDLER, type OwnWorkflow, type Predicate, type Status, type Template } from './workflow-schema.js';
+import { CAP_REQUIRED, commandProblems, handlerIn, isBackward, type Path, place, type Placed, type Problem, UNCAPPED } from './workflow-graph.js';
+import { type Group, isGroup, OWN_COMMAND_HANDLER, OWN_STEP_HANDLER, type OwnWorkflow, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
 import type { Diagnostic, Source } from './workflow-source.js';
 
-// The classic template gives the bindings that skill steps and messages need. A name that the file
-// binds replaces that one binding whole.
-export function expandOwn(written: OwnWorkflow, classic: Template): Template {
+type Bindings = Template['bindings'];
+type Commands = NonNullable<Bindings['commands']>;
+// named: the commands that the file lists itself.
+interface Expansion { actions: NonNullable<Bindings['actions']>; commands: Commands; named: Commands; problems: Problem[] }
+
+// The classic template gives the bindings that own steps and messages need. No template holds a
+// command of a workspace, so the action run is bound here. A name that the file binds replaces that
+// one binding whole. The problems are of the fields that only such a file has.
+export function expandOwn(written: OwnWorkflow, classic: Template): { workflow: Template; problems: Problem[] } {
   const { executors, actions } = classic.bindings;
+  const into: Expansion = {
+    actions: { skill: actions!.skill!, run: { executor: 'command', handler: OWN_COMMAND_HANDLER }, message: actions!.message!, ...written.bindings?.actions },
+    commands: { ...written.bindings?.commands }, named: written.bindings?.commands ?? {}, problems: [],
+  };
+  const flow = expandGroup(written.flow, ['flow'], into);
   const bindings = {
-    ...written.bindings,
-    executors: { claude: executors!.claude!, builtin: executors!.builtin!, ...written.bindings?.executors },
-    actions: { skill: actions!.skill!, message: actions!.message!, ...written.bindings?.actions },
+    ...written.bindings, actions: into.actions,
+    executors: { claude: executors!.claude!, command: executors!.command!, builtin: executors!.builtin!, ...written.bindings?.executors },
+    ...(Object.keys(into.commands).length === 0 ? {} : { commands: into.commands }),
   };
-  return {
-    ...written, facts: written.facts ?? [], bindings, flow: expandGroup(written.flow, bindings.actions),
+  return { problems: into.problems, workflow: {
+    ...written, facts: written.facts ?? [], bindings, flow,
     limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: false, ...written.limits },
-  };
+  } };
+}
+
+function expandGroup(group: OwnWorkflow['flow'], path: Path, into: Expansion): Group {
+  return { ...group, children: group.children.map((node, index) => {
+    const at = [...path, 'children', index];
+    return 'kind' in node ? expandGroup(node, at, into) : expandStep(node, at, into);
+  }) };
 }
 
 // An action that nobody has bound leaves the executor to claude, so that the refusal names the action.
-function expandGroup(group: OwnWorkflow['flow'], actions: NonNullable<Template['bindings']['actions']>): Group {
-  const children = group.children.map((node) => ('kind' in node ? expandGroup(node, actions)
-    : { ...node, executor: node.executor ?? (Object.hasOwn(actions, node.action) ? actions[node.action]!.executor : 'claude'), findings: node.findings ?? 'comments' as const }));
-  return { ...group, children };
+// The text of a command goes into the list of the bindings, under the name of its step.
+function expandStep({ shell, ...step }: Exclude<OwnWorkflow['flow']['children'][number], { kind: string }>, path: Path, { actions, commands, named, problems }: Expansion): Step {
+  const executor = step.executor ?? (Object.hasOwn(actions, step.action) ? actions[step.action]!.executor : 'claude');
+  const refuse = (message: string): void => void problems.push({ path: [...path, 'shell'], message });
+  if (handlerIn(actions, step.action) !== OWN_COMMAND_HANDLER) {
+    if (shell !== undefined) {
+      refuse('Only a step with the action run takes shell.');
+    }
+    return { ...step, executor, findings: step.findings ?? 'comments' };
+  }
+  if (shell === undefined && step.command === undefined) {
+    refuse('Write the command in shell.');
+  } else if (shell !== undefined && step.command !== undefined) {
+    refuse('Write shell or command, not both.');
+  } else if (shell !== undefined && Object.hasOwn(named, step.id)) {
+    refuse('bindings.commands has a command with this step\'s name. Rename the step, or name that command in command.');
+  }
+  if (shell !== undefined) {
+    commands[step.id] = { shell };
+  }
+  return { ...step, executor, lock: step.lock ?? null, ports: step.ports ?? [], ...(shell === undefined ? {} : { command: step.id }) };
 }
 
 // These two come together with what the schema refuses. A file that is no mapping is the schema's.
@@ -53,12 +88,17 @@ export function ownFlowProblems(workflow: Template, classic: Template): Problem[
     }
     if (isGroup(node)) {
       if (node.kind !== 'sequential' || !hasStep(node)) {
-        problems.push({ path, message: 'Write a sequence with at least one skill step.' });
+        problems.push({ path, message: 'Write a sequence with at least one step.' });
       }
       continue;
     }
-    if (handlerIn(workflow.bindings.actions, node.action) !== OWN_STEP_HANDLER) {
-      problems.push({ path: [...path, 'action'], message: 'Use the read-only skill action.', alternatives: [['bindings', 'actions', node.action, 'handler']] });
+    const handler = handlerIn(workflow.bindings.actions, node.action);
+    if (handler === OWN_COMMAND_HANDLER) {
+      problems.push(...commandProblems(workflow.bindings, node, path));
+      continue;
+    }
+    if (handler !== OWN_STEP_HANDLER) {
+      problems.push({ path: [...path, 'action'], message: 'Use the action skill, which reads, or run, which runs a command.', alternatives: [['bindings', 'actions', node.action, 'handler']] });
     }
     // Only a step that the settings insert can leave findings out here. Left out they mean a Fix.
     if (node.findings !== 'comments') {
@@ -71,7 +111,7 @@ export function ownFlowProblems(workflow: Template, classic: Template): Problem[
 const ends = (status: Status): boolean => status === 'pass' || status === 'fail';
 const OWN_STATUS = 'Write status: pass or status: fail. A step passes also when it has comments.';
 
-// The conditions and the edges of a workflow of skill steps. An ID that stands twice means its first
+// The conditions and the edges of a workflow of own steps. An ID that stands twice means its first
 // node, so a settings file whose step takes the ID of another can cause a fault here: the
 // alternatives name the ID, to cite that file.
 export function ownRouteProblems(workflow: Template): Problem[] {
@@ -152,5 +192,5 @@ export function ownRouteProblems(workflow: Template): Problem[] {
 export function ownWarnings(workflow: Template, cite: (path: Path, message: string) => Diagnostic): Diagnostic[] {
   const handled = new Set((workflow.transitions ?? []).filter(({ from }) => from.status === 'fail').map(({ from }) => from.node));
   return place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) || node.enabled === false || handled.has(node.id) ? []
-    : [cite(path, 'If this step still fails after the automatic tries, the job pauses for a person. Add a failure transition to send it to another step.')]));
+    : [cite(path, `${handlerIn(workflow.bindings.actions, node.action) === OWN_COMMAND_HANDLER ? 'If this command fails' : 'If this step still fails after the automatic tries'}, the job pauses for a person. Add a failure transition to send it to another step.`)]));
 }

@@ -371,8 +371,9 @@ export class Execution implements RunnerWork {
     return this.#parts.mr.markClean(workspaceName, ticket, sensitive);
   }
 
-  retryMr(workspaceName: string, ticket: string): Promise<MrOutcome | { state: JobState; iteration: number; branch: string }> {
-    return this.#parts.mr.retryMr(workspaceName, ticket);
+  // byFactory: the factory asks by itself, which runs no command of a workspace's own step again.
+  retryMr(workspaceName: string, ticket: string, byFactory = false): Promise<MrOutcome | { state: JobState; iteration: number; branch: string }> {
+    return this.#parts.mr.retryMr(workspaceName, ticket, byFactory);
   }
 
   // Push approval binds the run and full commit. If the CLI omits the run, use the current one.

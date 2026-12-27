@@ -10,7 +10,7 @@ import type { OwnResultDetails, ReviewResult } from '../review-results.js';
 import { lastReviewSkills } from '../skills.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { AttemptRecord, BoundResultRef, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import { OWN_STEP_HANDLER } from '../workflow-schema.js';
+import { isOwnHandler } from '../workflow-schema.js';
 import { discoverResult } from './workflow-dispatch-hooks.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { ClassicPair, ClassicStop } from './workflow-dispatch.js';
@@ -47,7 +47,7 @@ export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOut
 // False means the expected result could not be verified and routing must stop.
 export async function bindStep(ports: WorkflowPorts, job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string): Promise<boolean> {
   const workflow = (await store.snapshot())!.payload.workflow;
-  const found = stepHandler(workflow, stepId) === OWN_STEP_HANDLER ? await sessionResult(job, store.jobDir, checkpoint.attempts[attempt], attempt, stepId, published)
+  const found = isOwnHandler(stepHandler(workflow, stepId)) ? await sessionResult(job, store.jobDir, checkpoint.attempts[attempt], attempt, stepId, published)
     : await discoverResult(ports.store.jobs, job, store.jobDir, workflow, checkpoint, attempt, stepId, published);
   if (found === null) return true;
   if (found === undefined) {
@@ -92,13 +92,19 @@ export function answersVisit(result: ReviewResult, { own_launch: launch }: Pick<
   return result.attempt === launch.session && result.iteration === launch.iteration && own.workflow_attempt === visit && followable(result, own);
 }
 
-// The saved answer of a visit: the result of the session its mark names. Undefined means the visit
-// has no answer to follow, whatever other results stand beside it.
-export async function markedAnswer(jobDir: string, record: Pick<AttemptRecord, 'stepId' | 'own_launch'>, visit: string): Promise<MarkedAnswer | undefined> {
+// What the launch that a visit's mark names has saved, also an end that nothing may follow.
+export async function markedResult(jobDir: string, record: Pick<AttemptRecord, 'stepId' | 'own_launch'>, visit: string): Promise<MarkedAnswer | undefined> {
   const { own_launch: launch, stepId } = record;
   const found = launch === undefined ? undefined : await skillResultAt(jobDir, launch.iteration, launch.session, stepId);
   const own = found?.result.own;
-  return own !== undefined && answersVisit(found!.result, record, visit) ? { ...found!, own } : undefined;
+  return own !== undefined && own.workflow_attempt === visit ? { ...found!, own } : undefined;
+}
+
+// The saved answer of a visit: the result of the session its mark names. Undefined means the visit
+// has no answer to follow, whatever other results stand beside it.
+export async function markedAnswer(jobDir: string, record: Pick<AttemptRecord, 'stepId' | 'own_launch'>, visit: string): Promise<MarkedAnswer | undefined> {
+  const found = await markedResult(jobDir, record, visit);
+  return found !== undefined && answersVisit(found.result, record, visit) ? found : undefined;
 }
 
 // An own step can have several sessions. Bind the exact publication being routed.

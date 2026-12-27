@@ -50,7 +50,8 @@ export async function publishOnce(target: string, value: unknown): Promise<void>
     }
     await link(temp, target);
   } finally {
-    await rm(temp, { force: true });
+    // The result stands under its name, or its own error counts.
+    await rm(temp, { force: true }).catch((error: unknown) => console.error(error));
   }
 }
 

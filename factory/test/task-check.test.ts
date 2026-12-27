@@ -492,7 +492,7 @@ const putSettings = async (env: Env, ...lines: string[]): Promise<void> => {
 const LOOK = 'workflow: quick-look\n';
 const LOOK_BODY = '## Goal\n\nKnow whether README.md greets the reader.\n\n## Outcome\n\nThe first step says yes or no, with the line.';
 
-const NO_IMPLEMENTER = 'No Implementer works on this Task, and no file of the repository changes. Its workflow has these steps alone, in this order; a condition can leave one out, and an edge after a pass or a fail can lead to another one. Each step reads the whole Task file. Where the lines of this prompt speak of the Implementer, these steps are meant. The list gives the names of their skills and not the texts: what a step looks at or gives is a gap only when neither the goal nor the outcome tells it. `missing` is here what the goal or the outcome needs and the Task does not say, never a file, a test or an acceptance criterion; this replaces every other definition of `missing` that you get, in a list of the kinds and in the schema of the answer.';
+const NO_IMPLEMENTER = 'No Implementer works on this Task, and no file of the repository changes. Its workflow has these steps alone, in this order; a condition can leave one out, and an edge after a pass or a fail can lead to another one. Each session reads the whole Task file, and a command gets nothing of it. Where the lines of this prompt speak of the Implementer, these steps are meant. The list gives the names of a session\'s skills and not their texts, and it gives the text of a command: what a step looks at or gives is a gap only when neither the goal nor the outcome tells it. `missing` is here what the goal or the outcome needs and the Task does not say, never a file, a test or an acceptance criterion; this replaces every other definition of `missing` that you get, in a list of the kinds and in the schema of the answer.';
 const LOOK_STEPS = ['- first: a read-only session with the skills code-review', '- second: a read-only session with the skills tdd; it runs only when {"result":"first","status":"fail"}'];
 
 // The prompt that the same Task would get with an Implementer, with all that is different without one.
@@ -537,6 +537,27 @@ test('a Task without workflow: in a workspace whose settings extend a workflow w
   const run = await runCli(env, ['check-task', 'app', 'C-17']);
   assert.equal(run.code, 0, run.stdout);
   assert.equal((await reviewLog(env)).at(-1)!.prompt, outcomePrompt(checkPrompt('C-17', content), ['- first: a read-only session with the skills grilling', LOOK_STEPS[1]!]));
+});
+
+test('a step of such a workflow that runs a command: the prompt has its text, without a token and at most 200 characters of it, and its condition', async () => {
+  const content = taskText('C-30', `${LOOK}${POINTS}`, LOOK_BODY);
+  const { env } = await checkEnv('check-steps-command', 'C-30', content);
+  const far = `echo ${'far '.repeat(60)}`;
+  // The cut at 200 characters goes through the token.
+  const late = `echo ${'x'.repeat(180)} API_TOKEN=abc123def456 ./late.sh`;
+  await putWorkflow(env, `${quickLook()}    - {id: launch, action: run, shell: "API_TOKEN=abc123 ./launch.sh   --count 3\\nwait"}
+    - {id: land, action: run, shell: "${far}", when: {result: launch, status: pass}}
+    - {id: late, action: run, shell: "${late}"}
+`);
+  await reviewScript(env, [{ output: { ...OUTPUT, files: [] } }]);
+  const run = await runCli(env, ['check-task', 'app', 'C-30']);
+  assert.equal(run.code, 0, run.stdout);
+  const { prompt } = (await reviewLog(env)).at(-1)!;
+  assert.equal(prompt, outcomePrompt(checkPrompt('C-30', content), [...LOOK_STEPS,
+    '- launch: the command "API_TOKEN=[redacted] ./launch.sh   --count 3\\nwait", with a read-only tree and no network',
+    `- land: the command "${far.slice(0, 200)}…", with a read-only tree and no network; it runs only when {"result":"launch","status":"pass"}`,
+    `- late: the command "${`echo ${'x'.repeat(180)} API_TOKEN=[redacted] ./late.sh`.slice(0, 200)}…", with a read-only tree and no network`]));
+  assert.doesNotMatch(String(prompt), /abc1/);
 });
 
 test('Codex hears the same of a Task whose workflow has no Implementer, alone and beside Claude, and so does an own step of the plan check, which keeps the form of its answer', async () => {

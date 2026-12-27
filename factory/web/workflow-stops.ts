@@ -77,7 +77,7 @@ const wpAnswered = (shown: WfShown, nodes: ReadonlySet<string>): WorkflowViewTra
 function wpStopLine(shown: WfShown, rows: readonly WpRow[], anchors: ReadonlyMap<string, WpAnchor>, index: number): string | null {
   const row = rows[index]!;
   const node = shown.nodes.find((item) => item.id === row.id);
-  const copy = node !== undefined && (node.type === 'group' || node.origin === 'template') && Object.hasOwn(WP_COPY, row.id) ? WP_COPY[row.id] : undefined;
+  const copy = node !== undefined && (node.type === 'group' || (node.origin === 'template' && !wpOwnStep(node))) && Object.hasOwn(WP_COPY, row.id) ? WP_COPY[row.id] : undefined;
   const nodes = new Set([...anchors].filter(([, at]) => at.enter === index && at.leave === index).map(([id]) => id));
   const answered = wpAnswered(shown, nodes);
   if (copy?.stops === undefined && answered.length === 0) {

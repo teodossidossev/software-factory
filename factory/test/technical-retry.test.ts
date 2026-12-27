@@ -13,6 +13,7 @@ import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { GO_ON_MESSAGE } from '../src/execution/agent-holds.js';
 import { LOGIN_EXHAUSTED_MESSAGE } from '../src/execution/implementer-adapter.js';
+import { AUTH_REFRESH_INSTRUCTION, STEP_AUTH_INSTRUCTION } from '../src/execution/workflow-agent-launch.js';
 import { atPreparationStop, NO_TEST_COMMAND } from '../src/execution/workflow-dispatch-pickup.js';
 import { GoalsRecords } from '../src/goals-records.js';
 import type { EventRecord } from '../src/job-events.js';
@@ -156,7 +157,7 @@ test('retryCommand: every code and alias of STOPS, and workflow_floor_unmet: the
   const commandOf = (code: string, message = 'It broke.'): RetryCommand | undefined => retryCommand({ state: 'needs_human', error: { code, message } }, new Date(START));
   const listed: Record<string, RetryCommand> = {
     session_failed: 'go_on', turn_failed: 'go_on', workflow_auth_refresh_required: 'go_on',
-    tests_unavailable: 'retry', e2e_unavailable: 'retry', fetch_failed: 'retry', last_review_failed: 'retry', dashboard_screenshots_missing: 'retry', review_failed: 'review',
+    tests_unavailable: 'retry', e2e_unavailable: 'retry', fetch_failed: 'retry', last_review_failed: 'retry', dashboard_screenshots_missing: 'retry', own_step_failed: 'retry', review_failed: 'review',
   };
   const codes = Object.entries(STOPS).flatMap(([code, row]) => [code, ...row.aliases]);
   assert.ok(codes.length > 40 && Object.keys(listed).every((code) => codes.includes(code)));
@@ -167,6 +168,8 @@ test('retryCommand: every code and alias of STOPS, and workflow_floor_unmet: the
     assert.equal(commandOf(code, "You've hit your session limit · resets 11:30pm (Europe/Sofia)"), undefined, code);
     assert.equal(commandOf(code, LOGIN_EXHAUSTED_MESSAGE), undefined, code);
   }
+  // Before the first change the sign-in takes no message, and a sandbox that does not start gets no attempt.
+  assert.deepEqual([commandOf('workflow_auth_refresh_required', STEP_AUTH_INSTRUCTION), commandOf('workflow_auth_refresh_required', AUTH_REFRESH_INSTRUCTION), commandOf('sandbox_unavailable')], ['retry', 'go_on', undefined]);
   // Only a job at its stop.
   assert.deepEqual([retryCommand({ state: 'working', error: { code: 'session_failed', message: 'x' } }, new Date(START)), retryCommand({ state: 'needs_human' }, new Date(START))], [undefined, undefined]);
 });
@@ -282,6 +285,37 @@ test('the count: a second death in the same phase gets no attempt and its failed
   await w.move('working');
   await w.stops(50);
   assert.deepEqual((await w.outcomes()).slice(3), ['planned', 'started', 'planned']);
+});
+
+test('a workflow step before the first change is retried as often as its workflow says, five minutes after each stop, and only then told', async () => {
+  const stops = [['own_step_failed', 'The step read failed. It broke. Run sf retry to run it again.'], ['workflow_auth_refresh_required', STEP_AUTH_INSTRUCTION]] as const;
+  for (const [code, message] of stops) {
+    for (const [retries, attempts] of [[0, 0], [undefined, 1], [2, 2]] as const) {
+      const w = await world(retries, 'running_step', { iteration: 0 });
+      w.answer = () => w.move('running_step');
+      for (let stop = 0; stop <= attempts; stop += 1) {
+        await w.stops(10 * stop, code, message);
+        assert.equal(w.sent.length, stop < attempts ? 0 : 1, `${code}, ${retries}, stop ${stop}`);
+        await w.looks(10 * stop + 4);
+        assert.equal(w.commands.length, stop, 'not before the five minutes');
+        await w.looks(10 * stop + 5);
+      }
+      assert.deepEqual([w.commands, w.sent.map((sent) => sent.code), (await w.job()).state], [Array<string>(attempts).fill('retry'), [code], 'needs_human'], `${code}, ${retries}`);
+    }
+  }
+});
+
+test('a workflow step before the first change whose records cannot be read is told at once; one without a checkpoint gets its attempt', async () => {
+  const broken = await world(undefined, 'running_step', { iteration: 0 });
+  await writeFile(join(broken.jobs.dir('app', 'T-1'), CHECKPOINT_FILE), '{');
+  await broken.stops(1, 'own_step_failed');
+  await broken.looks(6);
+  assert.deepEqual([broken.sent.length, broken.commands], [1, []]);
+  const lost = await world(undefined, 'running_step', { iteration: 0 });
+  lost.answer = () => lost.move('running_step');
+  await lost.stops(1, 'own_step_failed');
+  await lost.looks(6);
+  assert.deepEqual([lost.sent.length, lost.commands], [0, ['retry']]);
 });
 
 test('the count: each phase has its own; a Fix and a review that end well between two deaths in the MR preparation give no new attempt, nor does a pause or a wait on a limit', async () => {

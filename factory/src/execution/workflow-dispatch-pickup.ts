@@ -36,6 +36,8 @@ export type Resend = (job: Job, replace: () => Promise<void>, session: 'resume' 
 export type AnswerRoute = (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => Promise<unknown>;
 
 export interface ReplayAdapters {
+  // Go on with the workspace's own steps before the first change. Hold the operation lock.
+  walk?: (job: Job) => Promise<void>;
   resend?: Resend;
   // Refresh captures older than captureSince, the preparation or capture attempt's start time.
   // With fresh, rerun E2E even if the iteration already has a result.
@@ -165,18 +167,21 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
 
 // Hold the operation lock. Replay can publish an applied decision whose job write was cut off.
 export async function workflowReplay(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  if (oldRun(job) || (job.state !== 'working' && job.state !== 'preparing_mr')) {
+  if (oldRun(job) || (job.state !== 'working' && job.state !== 'running_step' && job.state !== 'preparing_mr')) {
     return false;
   }
   const recovery = await validateRecovery(ports, job).catch(() => undefined);
   if (recovery !== undefined && recovery.checkpoint === undefined) {
-    // Validation allows no checkpoint only when the initial turn is at the head of the queue.
+    // Validation allows no checkpoint only when the initial turn is at the head of the queue, or
+    // when the workspace's own steps have not entered their workflow.
     return true;
   }
   const checkpoint = recovery?.checkpoint;
   if (checkpoint === undefined || hookStopOf(checkpoint) !== undefined) {
     return false;
   }
+  // The walk goes on from any saved place.
+  if (job.state === 'running_step') return true;
   const workflow = recovery!.snapshot.payload.workflow;
   const cursor = checkpoint.position.stepId;
   const attempt = checkpoint.position.attempt;

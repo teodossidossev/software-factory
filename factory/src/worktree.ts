@@ -276,10 +276,94 @@ async function tipOf(checkout: string, name: string): Promise<string | null> {
   return null;
 }
 
+// What Git keeps in a worktree's own folder while an operation is open there, also between two of
+// its commits, when the status can be clean.
+const AT_WORK = /^(?:rebase-.+|sequencer|BISECT_.+|(?:MERGE|CHERRY_PICK|REVERT)_HEAD)$/;
+
+// A lock file can stand at any depth: the worktree's own refs and logs have theirs beside them.
+// Links are not followed, and a folder that cannot be read throws.
+async function hasLock(dir: string): Promise<boolean> {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.name.endsWith('.lock') || (entry.isDirectory() && (await hasLock(join(dir, entry.name))))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function atWork(path: string): Promise<boolean> {
+  const own = (await git(path, ['rev-parse', '--absolute-git-dir'])).trim();
+  return (await readdir(own)).some((name) => AT_WORK.test(name)) || (await hasLock(own));
+}
+
+// The status is silent about these: a file that Git was told to overlook, and what a submodule holds.
+async function untold(path: string): Promise<string | undefined> {
+  const args = ['ls-files', '--stage', '-v', '-z'];
+  const listed = await runGit(path, args, 64 * 1024 * 1024);
+  if (listed.code !== 0 || listed.truncated) {
+    throw gitError(args, listed);
+  }
+  const entries = listed.stdout.toString('utf8').split('\0').filter((entry) => entry !== '');
+  if (entries.some((entry) => !entry.startsWith('H '))) {
+    return 'Git was told to overlook changes in some of its files';
+  }
+  return entries.some((entry) => entry.startsWith('H 160000 ')) ? 'the worktree has a submodule, and Git does not report all of its files' : undefined;
+}
+
+export const completedStays = (path: string, branch: string, why: string, gone = false): string =>
+  `${gone ? `The worktree ${path} is gone, and the branch ${branch} stays` : `The worktree ${path} and the branch ${branch} stay`}: ${why.replace(/\s+/gu, ' ').trim().replace(/\.$/u, '')}.`;
+
+// Hold the workspace's Git lock. Remove the worktree and the branch of a job that made no change.
+// Everything is looked at before anything goes, nothing is forced, and what cannot be told stays.
+// Returns what stays and why, or undefined when nothing is left. What is gone already is no reason
+// to stay, so a cut between the two removals can be finished later.
+export async function cleanCompletedWorktree(checkout: string, path: string, branch: string, base: string | null): Promise<string | undefined> {
+  const ref = `refs/heads/${branch}`;
+  let gone = false;
+  const stays = (why: string): string => completedStays(path, branch, why, gone);
+  try {
+    const list = await registrations(checkout);
+    const own = await registrationAt(list, path);
+    const info = await lstatOrNull(path);
+    const tip = await tipOf(checkout, branch);
+    gone = info === null && own === undefined;
+    // Git leaves a symbolic ref to a missing branch and a ref that it cannot read out of its list, so
+    // ask for the branch by name also when it has no tip there. An unreadable one throws.
+    if ((await headOf(checkout, ref)) !== 'detached') return stays('the branch is a symbolic ref to another branch');
+    if (tip !== null) {
+      if (tip !== base) return stays('the branch is not at the commit that the job started from');
+      if (await configUnder(checkout, branch)) return stays('the branch has settings of its own');
+      if (list.some((entry) => entry !== own && entry.branch === ref)) return stays('the branch is checked out in another worktree');
+    }
+    if (!gone) {
+      if (own === undefined) return stays('Git does not list a worktree there');
+      if (info?.isDirectory() !== true) return stays('Git lists the worktree, but no folder stands in its place');
+      if (own.locked !== null) return stays('the worktree is locked');
+      if (tip === null) return stays('the branch is gone');
+      if (own.branch !== ref) return stays('the worktree has another branch checked out');
+      if (await atWork(path)) return stays('Git is at work in the worktree');
+      const args = ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'];
+      const status = await runGit(path, args);
+      // A folder that Git cannot open gives only a warning.
+      if (status.code !== 0 || status.stderr.trim() !== '') throw gitError(args, status);
+      if (status.stdout.length > 0) return stays('the worktree has local files or changes');
+      const silent = await untold(path);
+      if (silent !== undefined) return stays(silent);
+      await git(checkout, ['worktree', 'remove', path]);
+      gone = true;
+    }
+    // Git deletes the branch only from the tip that was looked at.
+    await (tip === null ? undefined : git(checkout, ['update-ref', '--no-deref', '-d', ref, tip]));
+    return undefined;
+  } catch (error) {
+    return stays(message(error));
+  }
+}
+
 type Head = { ref: string } | 'detached';
 
-async function headOf(dir: string): Promise<Head> {
-  const args = ['symbolic-ref', '-q', 'HEAD'];
+async function headOf(dir: string, name = 'HEAD'): Promise<Head> {
+  const args = ['symbolic-ref', '-q', name];
   const result = await runGit(dir, args);
   if (result.code === 0 && !result.truncated) {
     return { ref: result.stdout.toString('utf8').trim() };

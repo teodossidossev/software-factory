@@ -50,12 +50,13 @@ import { skipSimplifyByRule } from './auto-land-hooks.js';
 import { LEDGER_ACCEPT_CODES } from './errors.js';
 import { e2eEvent, testsEvent } from './events.js';
 import { LastReviewStep } from './last-review-step.js';
-import { OwnStep } from './own-step.js';
+import { OwnStep, type OwnStepPorts } from './own-step.js';
 import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { reviewAttemptInput } from './review-attempt-input.js';
 import { denialScope, reviewRedactor, sessionDenials } from './review-denials.js';
+import { checkStepRequest, unfinishedStop } from './workflow-step-control.js';
 import { launchModel, reviewLimits, reviewRules, simplifyOn, stepOff } from './workflow-step-model.js';
 import {
   type ClaudeSettings, hasEvent, publishGateEnd, publishReviewEnd, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip,
@@ -97,6 +98,11 @@ export interface ReviewsTurns {
   goOn(job: Job, ledger: LedgerEntry[]): Promise<JobState>;
 }
 
+// The own step always needs the workflow's steps, with more of them than SettingsPort offers.
+export interface ReviewsSettings extends SettingsPort {
+  readonly steps: OwnStepPorts['settings']['steps'];
+}
+
 export interface ReviewsPeers {
   readonly control: ReviewsControl;
   readonly mr: ReviewsMr;
@@ -109,7 +115,7 @@ export class ReviewsPart {
   readonly #locks: LockPort;
   readonly #sessions: LivePort;
   readonly #runner: RunnerPort;
-  readonly #settings: SettingsPort;
+  readonly #settings: ReviewsSettings;
   readonly #stop: StopPort;
   readonly #peers: ReviewsPeers;
   readonly #lastReview: LastReviewStep;
@@ -117,7 +123,7 @@ export class ReviewsPart {
   readonly quickFix: QuickFixStep;
   readonly #roundDeps: RoundDeps;
 
-  constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, settings: SettingsPort, stop: StopPort, peers: ReviewsPeers) {
+  constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, settings: ReviewsSettings, stop: StopPort, peers: ReviewsPeers) {
     this.#store = store;
     this.#locks = locks;
     this.#sessions = sessions;
@@ -128,6 +134,7 @@ export class ReviewsPart {
     this.#lastReview = new LastReviewStep({ store, locks, sessions, runner, settings, stop });
     this.#ownStep = new OwnStep({ store, locks, sessions, settings }, {
       control: () => peers.control, turns: () => peers.turns, startReview: (job) => this.startReview(job), applying: (job, work) => this.applying(job, work),
+      stopping: () => stop.isStopping(),
     });
     this.#roundDeps = {
       jobs: store.jobs, config: settings.config, withinDelta: (job, record) => withinDelta(job, record, this.#deltaReads(job)),
@@ -150,7 +157,14 @@ export class ReviewsPart {
   async startReview(job: Job): Promise<void> {
     this.#runner.runnerJob();
     const { config } = this.#settings;
-    if (this.#stop.isStopping() || (await this.#peers.turns.resumeFix?.(job)) === true) {
+    if (this.#stop.isStopping()) {
+      return;
+    }
+    if (job.state === 'running_step') {
+      // Before the first change there is no review and no Fix: the workspace's own steps go on.
+      return this.applying(job, async () => void (await this.#ownStep.start(job)));
+    }
+    if ((await this.#peers.turns.resumeFix?.(job)) === true) {
       return;
     }
     if (job.quick_fix !== undefined) {
@@ -389,6 +403,7 @@ export class ReviewsPart {
     const job = decision === 'fix' ? await this.#store.job(workspaceName, ticket) : undefined;
     if (job !== undefined) {
       refuseOldRun(job);
+      await checkStepRequest(this.#store.jobs, job, request);
       this.checkSettle(job, request);
       if (reopensArbiterRisk(await this.#store.jobs.readLedger(workspaceName, ticket), first, job.state)) {
         const { state } = await send({ kind: 'say', message: reopenedMessage(first), reopens: { id: first, note } }) as { state: JobState };
@@ -615,7 +630,8 @@ export class ReviewsPart {
     }
   }
 
-  // Hold the operation lock. On failure, stop the job if it is waiting for review.
+  // Hold the operation lock. On failure, stop the job if it is waiting for review or runs one of
+  // the workspace's own steps before the first change.
   async applying(job: Job, work: () => Promise<void>): Promise<void> {
     try {
       await work();
@@ -626,7 +642,10 @@ export class ReviewsPart {
       }
       console.error(error);
       const latest = await this.#store.jobs.read(job.workspace, job.ticket);
-      if (latest?.state === 'awaiting_review') {
+      if (latest?.state === 'running_step' && latest.created_at === job.created_at) {
+        this.#settings.steps.takeMark(latest); // No decision of the workflow made this stop, so it names none.
+        await this.#store.transition(latest, 'needs_human', 'stop_step', await unfinishedStop(this.#settings.config.stateDir, latest, error));
+      } else if (latest?.state === 'awaiting_review') {
         const code = error instanceof FactoryError ? error.code : 'review_failed';
         await this.#store.transition(latest, 'needs_human', 'verdict', { code, message: `The review's verdict could not be applied: ${(error as Error).message}`.slice(0, 1000) });
       }

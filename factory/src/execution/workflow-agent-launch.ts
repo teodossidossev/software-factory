@@ -45,6 +45,8 @@ export const WORKFLOW_AUTH_REFRESH_REQUIRED = 'workflow_auth_refresh_required';
 export const AUTH_REFRESH_REASON = 'Agent sign-in required';
 export const AUTH_REFRESH_BUTTON = 'Tell it to go on';
 export const AUTH_REFRESH_INSTRUCTION = 'Sign in to the agent on this machine, then tell it to go on.';
+// Before the first change there is no Implementer to tell. web/stop-words.ts has the same text.
+export const STEP_AUTH_INSTRUCTION = 'Sign in to the agent on this machine, then retry the step.';
 // This prefix identifies sandbox refusals in decision request messages.
 export const WORKFLOW_SANDBOX_STOP = 'The workflow agent sandbox could not start';
 

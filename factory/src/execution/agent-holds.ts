@@ -25,8 +25,8 @@ import { RECOVERY_INVALID, type Recovery, validateRecovery, type WorkflowPorts }
 import { DECISION_REQUESTED, decisionRequestFor } from './workflow-decisions.js';
 import { SKILL_HELD_REFUSAL, SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE } from './workflow-skill-launch.js';
 import {
-  AGENT_ROLES, type AgentHold, type AgentRole, AUTH_REFRESH_INSTRUCTION, launchCurrent, SANDBOX_UNAVAILABLE, type SandboxRefusal, type SandboxRefusalReason, VENDOR_OF, WORKFLOW_AUTH_REFRESH_REQUIRED,
-  WORKFLOW_SANDBOX_STOP,
+  AGENT_ROLES, type AgentHold, type AgentRole, AUTH_REFRESH_INSTRUCTION, launchCurrent, SANDBOX_UNAVAILABLE, type SandboxRefusal, type SandboxRefusalReason, STEP_AUTH_INSTRUCTION, VENDOR_OF,
+  WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP,
 } from './workflow-agent-launch.js';
 
 import { HOOK_FAILED } from '../workflow-hook-checkpoint.js';
@@ -66,7 +66,7 @@ export function holdOf(outcome: { ok: boolean; hold?: AgentHold | undefined }): 
 
 export async function heldError(ports: WorkflowPorts, job: Job, hold: AgentHold): Promise<ClassicPair | undefined> {
   if (hold.code === WORKFLOW_AUTH_REFRESH_REQUIRED) {
-    return { code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION };
+    return { code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: job.state === 'running_step' ? STEP_AUTH_INSTRUCTION : AUTH_REFRESH_INSTRUCTION };
   }
   if (hold.code === SKILL_UNAVAILABLE) {
     return { code: SKILL_UNAVAILABLE, message: SKILL_UNAVAILABLE_MESSAGE };
@@ -82,7 +82,7 @@ export const skillHeld = (job: Pick<Job, 'state' | 'error'>): boolean => job.sta
 export const skillHeldRefusal = (): FactoryError => new FactoryError('invalid_state', SKILL_HELD_REFUSAL);
 
 export interface HoldSite {
-  action: 'publish' | 'verdict' | 'mr_turn_end';
+  action: 'publish' | 'verdict' | 'mr_turn_end' | 'stop_step';
   note?: DecisionNote | undefined;
 }
 

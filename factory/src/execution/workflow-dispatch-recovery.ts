@@ -1,5 +1,6 @@
 // Recover a runner's job on its frozen workflow. WorkflowDispatch filters out old runs.
-// With a verified snapshot and no checkpoint, only the first working turn may run.
+// With a verified snapshot and no checkpoint, only the first working turn may run, or the
+// workspace's own steps that have not entered their workflow.
 // ADR 0006, Delivery amendment. Pickup never starts a new attempt for an interrupted delivery.
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -41,14 +42,15 @@ import { decisionContinuations, type SettlementAdapters, type SettlementContinua
 import { resumeSettlements } from './workflow-settlement-handoff.js';
 import { atHeldReview, heldReviewReplay, pickUpReview, settledOrRenewed } from './workflow-design-proof.js';
 import type { HeldCommand } from './agent-holds.js';
+import { awaitsEntry, checkStepRequest } from './workflow-step-control.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
 const invalid = (): FactoryError => new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
 
 // These states have a recover transition in JOB_TRANSITIONS.
-const RECOVER_FROM: readonly JobState[] = ['working', 'preparing_mr', 'awaiting_review', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over'];
-export const PICKUP_STATES: readonly JobState[] = ['working', 'awaiting_review', 'preparing_mr'];
+const RECOVER_FROM: readonly JobState[] = ['working', 'running_step', 'preparing_mr', 'awaiting_review', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over'];
+export const PICKUP_STATES: readonly JobState[] = ['working', 'running_step', 'awaiting_review', 'preparing_mr'];
 
 export interface WorkflowPorts {
   store: JobStorePort;
@@ -96,7 +98,7 @@ export async function validateRecovery(ports: WorkflowPorts, job: Job, firstTurn
   if (snapshot === undefined) {
     throw invalid();
   }
-  if (checkpoint === undefined) {
+  if (checkpoint === undefined && !awaitsEntry(job, snapshot.payload.workflow)) {
     const initial = job.state === 'working' && job.iteration === 0;
     if (!initial || (!firstTurn && (await queueHead(dir))?.kind !== 'turn')) {
       throw invalid();
@@ -116,8 +118,21 @@ const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence', 'last_re
 
 export { authorizedAccept };
 
-async function decide(store: WorkflowCheckpointStore, id: string, decision: WorkflowDecision): Promise<WorkflowCheckpointV1> {
-  await store.stageDecision(id, decision);
+// Write the checkpoint at the workflow's root and apply the decision of the entry. After a cut
+// between these writes, go on with what is saved: a staged entry applies as it stands, and an
+// applied one is left alone.
+export async function enterWorkflow(ports: WorkflowPorts, { snapshot, store, checkpoint: saved }: Recovery): Promise<WorkflowCheckpointV1> {
+  const { workflow } = snapshot.payload;
+  const at = Date.now();
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  const root = { stepId: workflow.flow.id, attempt: null, iterations: 0, edgeUses: {} };
+  const checkpoint = saved ?? (await store.initialize(root, { facts: {}, results: {}, usage, now: at, edgeCapSettings: edgeCapSettings(ports, snapshot.payload) }));
+  const { last, pending } = checkpoint.decisions;
+  if (last !== null) {
+    return checkpoint;
+  }
+  const id = pending?.id ?? 'entry:start';
+  await (pending === null ? store.stageDecision(id, evaluateSequential(workflow, positionOf(checkpoint), undefined, contextOf(checkpoint, at, budgetOf(snapshot)))) : undefined);
   return store.applyDecision(id);
 }
 
@@ -199,6 +214,12 @@ export class WorkflowRecovery implements WorkflowSide {
       if (job === undefined || !PICKUP_STATES.includes(job.state)) {
         // Held jobs can also have missing warnings, for example after an arbiter settlement.
         await (job === undefined ? undefined : replayBudgetNotes(this.#ports, job));
+        return;
+      }
+      if (job.state === 'running_step') {
+        // The walk checks the records itself and stops the job when it cannot go on.
+        await this.#ports.store.jobs.endTornEvent(job.workspace, job.ticket).then(() => replayBudgetNotes(this.#ports, job)).catch((error: unknown) => console.error(error));
+        await this.#adapters.walk?.(job);
         return;
       }
       let recovery: Recovery;
@@ -357,20 +378,20 @@ export class WorkflowRecovery implements WorkflowSide {
       if (recovery.checkpoint !== undefined) {
         return;
       }
-      const workflow = recovery.snapshot.payload.workflow;
-      const at = Date.now();
-      const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
-      const root = { stepId: workflow.flow.id, attempt: null, iterations: 0, edgeUses: {} };
-      const store = recovery.store;
-      let checkpoint = await store.initialize(root, { facts: {}, results: {}, usage, now: at, edgeCapSettings: edgeCapSettings(this.#ports, recovery.snapshot.payload) });
-      const entry = evaluateSequential(workflow, positionOf(checkpoint), undefined, contextOf(checkpoint, at, budgetOf(recovery.snapshot)));
-      checkpoint = await decide(store, 'entry:start', entry);
+      const { store, snapshot: { payload } } = recovery;
+      const at = now();
+      const checkpoint = await enterWorkflow(this.#ports, recovery);
+      const entry = checkpoint.decisions.last!.decision;
       if (entry.kind === 'advance' && entry.to !== null) {
-        const begun = (await store.beginAttempt(positionOf(checkpoint), new Date(at).toISOString(), usageKeysOf(workflow, entry.to))).position.attempt!;
+        const begun = (await store.beginAttempt(positionOf(checkpoint), at, usageKeysOf(payload.workflow, entry.to))).position.attempt!;
         // Stamp unfused launches for usage recovery. A fused turn gets its stamp at dequeue.
-        await (recovery.snapshot.payload.budget_fuse !== undefined ? undefined : store.amend((next) => (next.attempts[begun]!.admitted_at = new Date(at).toISOString(), true)));
+        await (payload.budget_fuse !== undefined ? undefined : store.amend((next) => (next.attempts[begun]!.admitted_at = at, true)));
       }
     });
+  }
+
+  stepRequest(job: Job, request: RunnerRequest): Promise<boolean> {
+    return checkStepRequest(this.#store.jobs, job, request);
   }
 
   checkSend(job: Job): Promise<void> {
@@ -392,6 +413,8 @@ export class WorkflowRecovery implements WorkflowSide {
         }
         throw error;
       }
+      // Before the first change the walk follows what is saved and asks for the budget at the next launch.
+      if (job.paused?.from === 'running_step') return;
       const stop = await budgetStopNow(this.#store.jobs, job, recovery.snapshot, recovery.checkpoint);
       const published = stop === undefined ? undefined : workflowStop(stop, recovery.checkpoint!.position.stepId);
       if (published?.kind === 'stop') {
@@ -509,11 +532,13 @@ export class WorkflowRecovery implements WorkflowSide {
       // Preserve specific failure codes when their result records prove them.
       const untested = recoveredUntestedStop(workflow, (await validateRecovery(this.#ports, job).catch(() => undefined))?.checkpoint, decision.source.attempt);
       const classic = untested ?? (await recoveredE2eStop(this.#ports, job, decision)) ?? (await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision));
-      const stop = workflowStop(decision.reason, decision.at, classic);
+      const stop = workflowStop(decision.reason, decision.at, classic, undefined, job.state === 'running_step');
       const error = stop.kind === 'stop' ? (await decisionRequestFor(this.#ports, job, decision, stop.error)) ?? stop.error : undefined;
       switch (error === undefined ? undefined : stopAction(job.state)) {
         case 'publish':
           return this.#store.transition(marked, 'needs_human', 'publish', error);
+        case 'stop_step':
+          return this.#store.transition(marked, 'needs_human', 'stop_step', error);
         case 'verdict':
           return this.#store.transition(marked, 'needs_human', 'verdict', error);
         case 'mr_turn_end':
@@ -562,6 +587,7 @@ export class WorkflowRecovery implements WorkflowSide {
         }
         throw error;
       }
+      if (current.paused.from === 'running_step') return 'resume'; // The walk asks for the budget at the next launch.
       const stop = await budgetStopNow(this.#store.jobs, current, recovery.snapshot, recovery.checkpoint);
       if (stop !== undefined) {
         await publishBudgetStop(this.#ports, current, new BudgetRefusal(stop), undefined, { state: 'waiting_limit', action: 'limit_reset' });

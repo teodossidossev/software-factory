@@ -3658,6 +3658,7 @@ any other is refused with `illegal_transition`.
 |---|---|---|
 | (new) | `starting` | `create` |
 | `starting` | `working` | `launch` |
+| `starting` | `running_step` | `launch` |
 | `starting` | `aborted` | `abort` |
 | `starting` | `failed` | `launch` |
 | `starting` | `failed` | `recover` |
@@ -3669,7 +3670,12 @@ any other is refused with `illegal_transition`.
 | `working` | `paused` | `pause` |
 | `working` | `waiting_limit` | `park` |
 | `working` | `aborted` | `abort` |
+| `running_step` | `needs_human` | `recover` |
 | `running_step` | `needs_human` | `repair_handover` |
+| `running_step` | `needs_human` | `stop_step` |
+| `running_step` | `paused` | `pause` |
+| `running_step` | `waiting_limit` | `park` |
+| `running_step` | `completed` | `complete` |
 | `running_step` | `aborted` | `abort` |
 | `awaiting_review` | `working` | `fix` |
 | `awaiting_review` | `working` | `say` |
@@ -3683,6 +3689,7 @@ any other is refused with `illegal_transition`.
 | `awaiting_review` | `aborted` | `abort` |
 | `needs_human` | `working` | `fix` |
 | `needs_human` | `working` | `say` |
+| `needs_human` | `running_step` | `retry_step` |
 | `needs_human` | `awaiting_review` | `review_retry` |
 | `needs_human` | `awaiting_review` | `go_on` |
 | `needs_human` | `needs_human` | `repair_handover` |
@@ -3694,12 +3701,14 @@ any other is refused with `illegal_transition`.
 | `needs_human` | `pushed` | `push` |
 | `needs_human` | `aborted` | `abort` |
 | `paused` | `working` | `resume` |
+| `paused` | `running_step` | `resume` |
 | `paused` | `awaiting_review` | `resume` |
 | `paused` | `needs_human` | `recover` |
 | `paused` | `needs_human` | `repair_handover` |
 | `paused` | `preparing_mr` | `resume` |
 | `paused` | `aborted` | `abort` |
 | `waiting_limit` | `working` | `resume` |
+| `waiting_limit` | `running_step` | `resume` |
 | `waiting_limit` | `awaiting_review` | `resume` |
 | `waiting_limit` | `needs_human` | `recover` |
 | `waiting_limit` | `needs_human` | `repair_handover` |

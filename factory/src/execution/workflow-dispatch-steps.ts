@@ -24,9 +24,12 @@ import { place } from '../workflow-graph.js';
 import type { CodexEffort, ReviewEffort } from '../config.js';
 import { type ResultStatus, SKIPPED } from '../workflow-conditions.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { recoverWorkflow } from '../workflow-recovery.js';
+import { OWN_STEP_HANDLER } from '../workflow-schema.js';
+import { cleanCompletedWorktree, completedStays } from '../worktree.js';
 import { type DeliveryAttempt } from './delivery-effects.js';
 import { type ClassicStop, workflowStop } from './workflow-dispatch.js';
-import { contextOf, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { contextOf, enterWorkflow, type Recovery, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { stagedApply, stopLostJoinProof } from './e2e-baseline.js';
 import { carryProvedChecks, continuedFrom, FLOOR_UNMET, interruptedChecks, pinOf, preparationStale, retriedOf, staleCheck } from './workflow-command-adapters.js';
 import { journalPublishes, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
@@ -490,6 +493,52 @@ export class WorkflowSteps {
     return { go: false, job: await this.#stop(job, stopped, boundary, stop) };
   }
 
+  // Hold the operation lock. Go on from the saved place of a job before its first change: enter the
+  // workflow, follow what is saved, and run the step at the cursor with run, end the job or stop it.
+  // The end of a step comes back through the skill gate.
+  async walk(job: Job, recovery: Recovery, run: (checkpoint: WorkflowCheckpointV1) => Promise<void>): Promise<void> {
+    const { store, snapshot: { payload: { workflow } } } = recovery;
+    await enterWorkflow(this.#ports, recovery);
+    const now = Date.now();
+    const outcome = await recoverWorkflow(store, {
+      now, worktree: job.worktree ?? '', ownedElsewhere: true, usageKeys: (id) => usageKeys(workflow, id),
+      probeSession: async () => 'unavailable', probeEffect: async () => ({ kind: 'unavailable' }),
+    });
+    if (outcome.kind === 'no_checkpoint' || outcome.kind === 'held') {
+      await stopInvalidRecovery(this.#ports, job);
+      return;
+    }
+    const { checkpoint } = outcome;
+    const last = checkpoint.decisions.last?.id ?? 'start';
+    if (outcome.kind === 'completed') {
+      await this.#finish(await this.#named(job, last, outcome.decision));
+    } else if ((outcome.kind === 'human_stop' || outcome.kind === 'cost_stop') && outcome.decision.kind === 'needs_human') {
+      const { decision } = outcome;
+      const classic = await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision);
+      await this.#stop(await this.#named(job, last, decision), decision, 'skill', classic === undefined ? {} : { classic });
+    } else if (outcome.kind === 'dispatch' && handlerOf(workflow, outcome.stepId) === OWN_STEP_HANDLER) {
+      const begun = await beginAdmitted(checkpoint, last, outcome.stepId, (from, to) => store.beginAttempt(positionOf(from), new Date(now).toISOString(), usageKeys(workflow, to)));
+      await ('checkpoint' in begun ? run(begun.checkpoint) : this.#follow(job, workflow, store, checkpoint, begun.id, begun.decision, 'skill', {}, checkpoint.context.facts));
+    } else if (outcome.kind === 'running' && handlerOf(workflow, outcome.stepId) === OWN_STEP_HANDLER) {
+      await run(checkpoint);
+    } else {
+      await stopInvalidRecovery(this.#ports, job);
+    }
+  }
+
+  // End a job that made no change. Remove its worktree and branch where nothing of value is in
+  // them. A note on the job says what stays, and why. A cut before the job's write is finished by
+  // the next walk, which finds what is gone already.
+  async #finish(job: Job, note?: ClassicStop['note']): Promise<Job> {
+    const { worktree, branch, base_commit: base } = job;
+    const stays = worktree === null ? undefined : await this.#ports.locks.gitLocked(job.workspace, async () => {
+      const { workCheckout } = await this.#ports.settings.resolve!(job.workspace);
+      return cleanCompletedWorktree(workCheckout, worktree, branch, base);
+    }).catch((error: unknown) => (console.error(error), completedStays(worktree, branch, `the cleanup could not run: ${error instanceof Error ? error.message : String(error)}`)));
+    const core = this.#ports.store;
+    return core.transition(stays === undefined ? { ...job, worktree: null } : { ...job, completion_note: stays }, 'completed', 'complete', undefined, undefined, note);
+  }
+
   async #follow(job: Job, workflow: EffectiveWorkflow, store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, firstId: string, firstDecision: WorkflowDecision, boundary: Boundary, stop: ClassicStop, facts: Record<string, boolean>): Promise<GateAnswer> {
     let checkpoint = start;
     let id = firstId;
@@ -502,12 +551,12 @@ export class WorkflowSteps {
       // Recheck E2E proof between staging and applying. Lost proof leaves the decision pending.
       checkpoint = await stagedApply(this.#ports, current, store, workflow, id, decision);
       if (checkpoint.decisions.pending?.id === id) return { go: false, job: (await this.#ports.store.jobs.read(current.workspace, current.ticket)) ?? current };
-      current = await this.#mark(current, id);
+      current = await this.#named(current, id, decision);
       if (decision.kind === 'needs_human') {
         return { go: false, job: await this.#stop(current, decision, boundary, stop) };
       }
       if (decision.to === null) {
-        return { go: true, job: current };
+        return current.state === 'running_step' ? { go: false, job: await this.#finish(current, stop.note) } : { go: true, job: current };
       }
       const at = new Date().toISOString();
       const admitted = await beginAdmitted(checkpoint, id, decision.to, (from, to) => store.beginAttempt(positionOf(from), at, usageKeys(workflow, to)));
@@ -612,6 +661,14 @@ export class WorkflowSteps {
     return { ...read, iteration, base_commit, mr_conflict_turn, ...(unpublished_cost_usd !== undefined ? { unpublished_cost_usd } : {}) };
   }
 
+  // Before the first change the job names only a decision that ends or stops the walk. Another one is
+  // published by no state change, so a later Pause or stop would name it. A stop for the budget
+  // decides nothing about a step and stays unnamed.
+  async #named(job: Job, id: string, decision: WorkflowDecision): Promise<Job> {
+    const names = decision.kind === 'needs_human' ? !['cost_cap', 'usage_incomplete'].includes(decision.reason.code) : decision.kind === 'advance' && decision.to === null;
+    return job.state !== 'running_step' || names ? this.#mark(job, id) : (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
+  }
+
   markDecision(job: Pick<Job, 'workspace' | 'ticket' | 'created_at'>, id: string): void {
     this.#marks.set(`${job.workspace}/${job.ticket}`, { createdAt: job.created_at, id });
   }
@@ -625,7 +682,7 @@ export class WorkflowSteps {
   }
 
   async #stop(job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, boundary: Boundary, stop: ClassicStop): Promise<Job> {
-    const published = workflowStop(decision.reason, decision.at, stop.classic, stop.failedMessage);
+    const published = workflowStop(decision.reason, decision.at, stop.classic, stop.failedMessage, job.state === 'running_step');
     if (published.kind === 'hold') {
       // A hold leaves the job in its phase, so write its marker directly.
       const id = this.takeMark(job);
@@ -638,6 +695,9 @@ export class WorkflowSteps {
     const error = (await decisionRequestFor(this.#ports, job, decision, published.error)) ?? published.error;
     // Keep the core.transition call form so the transitions test can find it.
     const core = this.#ports.store;
+    if (job.state === 'running_step') {
+      return core.transition(job, 'needs_human', 'stop_step', error, stop.lines, stop.note);
+    }
     if (job.state === 'working') {
       return core.transition(job, 'needs_human', 'publish', error, stop.lines, stop.note);
     }

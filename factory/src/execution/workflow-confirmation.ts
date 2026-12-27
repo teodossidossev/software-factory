@@ -406,13 +406,13 @@ export async function offerFollowUp(ports: WorkflowPorts, given: Job, entry: Dec
 // Check and queue under the lock so approve, abort and reset see the queued request.
 // An unreconciled continuation defers the check to the runner, after reconciliation.
 // Wait for the reply outside the lock so the runner can take it.
-export async function queueRequest(parts: { locks: LockPort; store: JobStorePort; runner: RunnerPort; check(job: Job): void }, scope: JobScope, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
+export async function queueRequest(parts: { locks: LockPort; store: JobStorePort; runner: RunnerPort; check(job: Job): void | Promise<void> }, scope: JobScope, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
   const decision = request.kind === 'resolve_decision' || request.kind === 'confirm_decision_batch';
   // Answers take the operation lock directly so the pending decision cannot block its own answer.
   const lock = <T>(work: (reconciling: boolean) => Promise<T>): Promise<T> => (decision ? parts.locks.locked(() => work(false)) : lockedJob(parts.locks, scope, work, true));
   const id = await lock(async (reconciling) => {
     const job = await parts.store.job(scope.workspace, scope.ticket);
-    if (!reconciling) parts.check(job);
+    if (!reconciling) await parts.check(job);
     // The run queue limit applies to new starts. User answers can queue even at that limit.
     return parts.runner.serveRunners().queue(scope.workspace, scope.ticket, request);
   });

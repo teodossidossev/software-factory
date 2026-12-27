@@ -2,7 +2,7 @@
 // Match the runtime's expect lists and the handlers its gate runs before resuming the route.
 import { isDeepStrictEqual } from 'node:util';
 import { type Conditions, evaluatePredicate, own, type Truth } from './workflow-conditions.js';
-import type { Path } from './workflow-graph.js';
+import { ownSequence, type Path } from './workflow-graph.js';
 import { isGroup, type Node, type Step, type Template } from './workflow-schema.js';
 
 // Messages identify the step without quoting setting values.
@@ -92,6 +92,8 @@ const otherWhen = ({ step, was }: Placed): boolean => was !== undefined && !isDe
 // Outside parallel groups, an unknown condition leaves a step optional for the order check.
 export function orderProblems(layers: readonly Template[], facts: ReadonlyMap<string, boolean>): OrderProblem[] {
   const workflow = layers.at(-1)!;
+  // One walk runs the workspace's own steps in the order they have.
+  if (ownSequence(workflow)) return [];
   const stepsOf = layers.map((layer) => new Map(placesOf(layer, new Map()).flatMap(({ steps }) => steps).map(({ step, handler }) => [step.id, { step, handler }])));
   const known: Conditions = { facts: { ...Object.fromEntries(facts), review_enabled: true, fix_due: false }, results: {} };
   const runs = ({ enabled, when }: Step): Truth => enabled !== false && (when === undefined || evaluatePredicate(when, known));

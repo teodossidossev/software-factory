@@ -1801,19 +1801,21 @@ runs it by itself after each change of a Task file (below); the user can always 
     each step that is on beside its own sessions: a Claude session in the same checkout with the check's
     tools, denials, guard, sandbox and turns, the check's model and effort where the step names none, and 10
     minutes or its `timeout_ms`. `SF_REVIEW=off` does not switch it off. The prompt is the check's with the
-    step's own opening and instructions and its skills; a follow-up check's step gets the whole plan too.
+    step's own opening and instructions and its skills. In a follow-up check the step starts from the
+    difference and its own findings of the last check, when that check has its answer and the same skills in
+    the same order; otherwise it reads the whole plan.
     The answer is `{summary, findings}`, redacted, a `contradiction` made a blocker, the 30 most severe
     findings and 400 characters of `summary` kept. The check ends with its last session; a cancel ends all.
   - `findings: fix` (also when the field is absent): they go to the end of `output.findings`, `problem`
     beginning with the step's name ("Plan security: …"), and the verdict is taken again from the whole list.
-    A follow-up check gets the check's own findings alone, and after a check that only a step held the next
+    In a follow-up check its own session gets the check's own findings alone, and after a check that only a step held the next
     one is full. `findings: comments`: they stand in `own_steps` alone and count nowhere.
   - A step that failed: a check that failed itself keeps its error, and a plan that is not ready stays so;
     otherwise a `fix` step makes the check `failed` ("Plan security failed: It reached its time limit of 10
     minutes. The plan check itself found the plan ready."), and a `comments` step holds nothing. A skill
     that is not installed fails the check before any session; one that cannot be sent fails its step alone.
   - The record's `own_steps` holds each step that ran, whatever came of the check: `id`, `findings`,
-    `output`, `error`, `model`, `effort`, `skills`, `cost_usd` and its times. The record's `cost_usd` is
+    `output`, `previous` (in a follow-up, what became of its earlier findings), `error`, `model`, `effort`, `skills`, `cost_usd` and its times. The record's `cost_usd` is
     the check's and the steps' together, null when a part is unknown; its times are the check's own.
   - The ticket's page and `sf check-task` say of each step what it found or why it did not finish; the page
     also names each step that is on and has not read the plan as it is now (`step_lines`). When the last

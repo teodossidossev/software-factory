@@ -49,6 +49,28 @@ Label example:
 - Never fill a table with dashes, zeros and "unknown". Leave out the rows or columns that have no
   data, or replace the table with the message above.
 
+## The pages and the top bar
+
+- One top bar stands above every page, always in the same place: also above a job, a ticket and the
+  New ticket form. A page adds no bar of its own and no "← Board" button.
+- The bar leads to the Board, Stats, Digest, Worklog (while the daily worklog is on) and the menu
+  Settings. Settings holds Workspaces, Workflows, Skills, Digest settings and Worklog settings. Each
+  is a page of its own, and its second line in the menu says how it stands now. Home and Goals are
+  going: until the Board and Stats show what they show, they stay in the bar.
+- A page has one link in the bar and one name. The name in the bar is the page's title, and the
+  browser's tab begins with it.
+- The bar's links are real links with the page's address. An address that once worked keeps
+  working: it opens its page, or the page that took over what stood there.
+- A page of the first level has no crumbs. A page that belongs to another one has them from its
+  parent down, in the bar's words: "Board › SF-12".
+- The choice of a workspace stands in the bar only on pages that it filters.
+- What waits for the user stands on the Board under Needs you, in groups named after what they have
+  to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
+  stands under Working as "With the coordinator", and is not counted among the things that wait.
+- A page with unsaved changes asks before it is left.
+- After a change of page the focus is on the new page's title.
+- Below 1100 px the bar shows the pages as one select.
+
 ## Board and job view
 
 - The board stays a kanban.

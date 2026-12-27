@@ -271,7 +271,9 @@ archived) that were handed over, pushed or merged yesterday or today go into Yes
 Today's "done:" items, even before you commit a hand-over. It leaves out branches without recent
 work: an open branch of yours is a problem or a plan only when you committed on it yesterday or
 today, or a job on it is still going (a pushed one counts while its merge request is open, or when it has none). The
-Repositories tab still shows the others.
+Repositories tab still shows the others. A run whose workflow completed without a change has one line
+of its own in Yesterday or in Today's "done:" items, with its title and the time, written by the
+factory and not by the model.
 
 What it never touches: your checkouts. No pull, no checkout, no fetch in them; their refs, index and
 files stay as they are. The digest's texts (your company's code and commit messages) stay on this

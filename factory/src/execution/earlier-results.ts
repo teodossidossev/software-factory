@@ -1,10 +1,14 @@
 // What a visit of an own step left, read from the saved result that its attempt is bound to.
+import { dirname } from 'node:path';
 import type { Job, JobStore } from '../jobs.js';
+import { fileNames, OwnFileInputError, type OwnFileName, type OwnFileSource } from '../own-files.js';
 import { readBoundResult } from '../review-result-store.js';
 import type { ReviewResult } from '../review-results.js';
 import type { AttemptRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { own } from '../workflow-conditions.js';
-import { answersVisit } from './workflow-gate-reads.js';
+import type { EffectiveWorkflow } from '../workflow.js';
+import { answersVisit, commandEndFits } from './workflow-gate-reads.js';
+import { stepOf } from './workflow-hooks.js';
 
 // A binding proves an answer only as far as the same result would answer the visit unbound.
 export async function boundResult(jobs: JobStore, job: Job, visit: string, attempt: AttemptRecord): Promise<ReviewResult | undefined> {
@@ -34,8 +38,39 @@ export const STEP_RESULTS_ENV = 'SF_STEP_RESULTS';
 export const MAX_STEP_RESULTS_BYTES = 64 * 1024;
 
 // The latest result of a step in the checkpoint, with what its visit saved. Where nothing was saved,
-// or its file cannot be read any more, the step's name and status are left.
-export interface StepLeft { step: string; status: ReviewResult['status']; saved: ReviewResult | undefined }
+// or its file cannot be read any more, the step's name and status are left. writes says that the
+// workflow names files for the step.
+export interface StepLeft { step: string; status: ReviewResult['status']; saved: ReviewResult | undefined; resultPath?: string; writes?: boolean }
+
+// Retry takes away the result of the step that runs again. A visit that was skipped leaves it.
+export async function earlierSteps(jobs: JobStore, job: Job, workflow: EffectiveWorkflow, { attempts, results }: Pick<WorkflowCheckpointV1, 'attempts' | 'results'>): Promise<StepLeft[]> {
+  const left: StepLeft[] = [];
+  for (const [visit, attempt] of Object.entries(attempts)) {
+    const step = attempt.stepId;
+    const result = results[step];
+    if (result?.attempt !== visit || result.status === 'skipped') continue;
+    const declared = stepOf(workflow, step)?.files;
+    const saved = await boundResult(jobs, job, visit, attempt);
+    const end = saved?.own;
+    const fits = declared !== undefined || end?.exit_code !== undefined
+      ? end !== undefined && commandEndFits(declared, end)
+      : end?.files === undefined;
+    left.push({ step, status: result.status, saved: fits ? saved : undefined, resultPath: attempt.resultRef?.path, writes: declared !== undefined });
+  }
+  return left;
+}
+
+// Only a saved result knows the files of its step. A pass that lost it may have left some, so a later
+// command is not started without them.
+export function earlierFileSources(steps: readonly StepLeft[]): OwnFileSource[] {
+  return steps.flatMap(({ step, status, saved, resultPath, writes }) => {
+    if (saved === undefined && writes === true && status === 'pass') {
+      throw new OwnFileInputError(`The result of the step ${step}, which lists its files, is missing or was changed.`);
+    }
+    if (saved?.own?.files === undefined || resultPath === undefined) return [];
+    return [{ step, folder: dirname(resultPath), session: saved.attempt, files: saved.own.files }];
+  });
+}
 
 interface Comment { path: string | null; line: number | null; text: string }
 interface EarlierStep {
@@ -44,6 +79,7 @@ interface EarlierStep {
   exit_code?: number | null;
   answer?: 'yes' | 'no';
   error?: string;
+  files?: OwnFileName[];
   // null when it found no place, or is lost.
   summary: string | null;
   comments: Comment[];
@@ -59,11 +95,11 @@ type Texts = Pick<EarlierStep, 'error' | 'summary' | 'comments'>;
 
 // The entry with these of its texts; the comments that are not among them are counted.
 function entryOf({ step, status, saved }: StepLeft, { error, summary, comments }: Texts): EarlierStep {
-  const { exit_code: code, answer, left_out: dropped = 0 } = saved?.own ?? {};
+  const { exit_code: code, answer, files, left_out: dropped = 0 } = saved?.own ?? {};
   const out = dropped + (saved?.findings.length ?? 0) - comments.length;
   return {
     step, status, ...(code === undefined ? {} : { exit_code: code }), ...(answer === undefined ? {} : { answer }),
-    ...(error === undefined ? {} : { error }), summary, comments, ...(out === 0 ? {} : { comments_left_out: out }),
+    ...(files === undefined ? {} : { files: fileNames(files) }), ...(error === undefined ? {} : { error }), summary, comments, ...(out === 0 ? {} : { comments_left_out: out }),
   };
 }
 

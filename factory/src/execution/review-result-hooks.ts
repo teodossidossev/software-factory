@@ -12,10 +12,11 @@ import { type GateOverride, type GateRecord, type Job, type JobStore, now, type 
 import { withoutEmptyReasons } from '../review-delta.js';
 import { LAST_REVIEWER, lastReviewComments, type LastReviewOutput } from '../last-review.js';
 import { type LedgerEntry, SIMPLIFIER } from '../ledger.js';
+import { type CollectedOwnFile, publishOwnFiles } from '../own-files.js';
 import { endField, leftText, type OwnStepOutcome, ownStepResult } from '../own-step-result.js';
 import { type RecordedSkills, REVIEWER, type ReviewOutcome, type ReviewOutput, type StructuredOutcome, type Verdict } from '../review.js';
 import { readReviewerResult, recordLaunchedResult, recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
-import { lastReviewResult, metricsOf, parseResult, type ResultRole, type ReviewResult, safeText, type Scrub, simplifyResult, verdictResult } from '../review-results.js';
+import { bySignal, lastReviewResult, metricsOf, parseResult, type ResultRole, type ReviewResult, safeText, type Scrub, simplifyResult, verdictResult } from '../review-results.js';
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
 import type { EventRecord } from '../job-events.js';
 import type { TestsRecord } from '../test-command.js';
@@ -212,8 +213,15 @@ export async function recordLastReview(jobs: JobStore, job: Job, iteration: numb
 }
 
 // The visit of the step that launched the session, the session's ID chosen before the launch, and
-// whether the workflow may follow what it says.
-export interface OwnStepLaunch { visit: string; session: string; routable: boolean }
+// whether the workflow may follow what it says. A command also has the files that its step names and
+// the ones it wrote.
+export interface OwnStepLaunch {
+  visit: string;
+  session: string;
+  routable: boolean;
+  declared?: readonly string[];
+  collected?: readonly CollectedOwnFile[];
+}
 
 // With a launch, the result keeps the session's ID and what recovery needs without the event log.
 export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number, stepId: string, outcome: OwnStepOutcome, fix: boolean, settings: ClaudeSettings, cancelled = false, launch?: OwnStepLaunch): Promise<ResultAttemptRef | undefined> {
@@ -229,15 +237,18 @@ export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number,
     }
     return recordPublishedResult(jobs, job, 'skill', iteration, outcome.startedAt, make);
   }
-  return recordLaunchedResult(jobs, job, iteration, launch.session, (scrub, attempt) => {
+  return recordLaunchedResult(jobs, job, iteration, launch.session, async (scrub, attempt, dir) => {
+    const collected = outcome.ok && outcome.command?.exitCode === 0 && launch.routable && !cancelled ? launch.collected : undefined;
+    const files = collected === undefined ? undefined : await publishOwnFiles(dir, attempt, collected);
     // Redact before the cut, which could leave part of a secret visible.
     const kept = outcome.ok ? lastReviewComments({ ...outcome.output, summary: leftText(outcome, scrub) }) : undefined;
     const result: ReviewResult = { ...make(scrub, attempt), own: {
       workflow_attempt: launch.visit, started_at: outcome.startedAt, ended_at: outcome.endedAt, summary: kept?.summary ?? leftText(outcome, scrub), error: outcome.ok ? null : safeText(outcome.message, scrub),
-      left_out: kept?.dropped ?? 0, routable: launch.routable, ...endField(outcome),
+      left_out: kept?.dropped ?? 0, ...(files === undefined ? {} : { files }), routable: launch.routable, ...endField(outcome),
     } };
     // Nobody could read back an end that contradicts itself, so it is a gap like one that was not saved.
-    if (!session && parseResult(result) === undefined) {
+    const code = outcome.command?.exitCode;
+    if (!session && (parseResult(result) === undefined || (code !== undefined && bySignal(code)) || (code === 0 && !outcome.ok && launch.declared === undefined))) {
       throw new Error('The end of this command or this answer contradicts itself.');
     }
     return result;

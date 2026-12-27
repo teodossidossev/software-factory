@@ -347,13 +347,14 @@ test('a workspace\'s own steps (SF-528): a group per step before the Claude revi
   const page = await openJob(detail([
     ...RESULTS.slice(1, 3),
     own('human_review', '20261211T101600000Z-00000021', 1, [finding('major', 'src/a.ts', 3, '[change] Say why.', 'human_review'), finding('advice', null, null, '[question] Why?', 'human_review')]),
-    own('copy_check', '20261211T101700000Z-00000022', 1, []),
+    { ...own('copy_check', '20261211T101700000Z-00000022', 1, []), own: { exit_code: 0, files: [{ path: 'route.txt', bytes: 2048 }, { path: 'art/cover.png', bytes: 140 * 1024 }] } },
     own('human_review', '20261211T102100000Z-00000023', 2, []),
   ]));
   const blocks = page.$('review-results-body').children as FakeElement[];
   assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
     ['skill', 'Human review2 attempts'], ['skill', 'Copy check1 attempt'], ['claude_review', 'Claude review1 attempt'], ['codex_gate', 'Codex gate1 attempt'],
   ]);
+  assert.equal(blocks[1]!.querySelector('.expected')!.textContent, 'Files: route.txt (2 KB), art/cover.png (140 KB)');
   const attempts = blocks[0]!.querySelector('ul.findings')!.children as FakeElement[];
   assert.deepEqual(attempts.map((item) => [item.dataset.attempt, item.querySelector('.verdict')!.textContent, item.querySelector('.fid')!.textContent]), [
     ['20261211T101600000Z-00000021', 'findings', 'iteration 1'], ['20261211T102100000Z-00000023', 'pass', 'iteration 2'],
@@ -373,14 +374,28 @@ test('a workflow step\'s result from before the first change says so in the plac
   ]);
 });
 
-test('a workflow step without a session says how its command ended, or the answer, and names no model, no cost and no count of comments', async () => {
+test('the line of a command\'s files keeps every space of a name, in Review results and in the Stream', async () => {
+  const files = [{ path: 'a b.txt', bytes: 1 }, { path: 'a  b.txt', bytes: 2 }];
+  const page = await openJob(detail([{ ...result('skill', '20261211T101600000Z-00000021', 0, 'pass', [], { role: 'advisory' }), step_id: 'launch', own: { exit_code: 0, error: null, files } }]));
+  page.streams.at(-1)!.emit('entries', { line: 1, entries: [{ k: '0', t: 'own_step', step: 'launch', it: 0, who: 'factory', ts: START, summary: 'done', comments: 0, to_fix: 0, findings: [], exit_code: 0, error: null, files }] });
+  await page.flush();
+  for (const id of ['review-results-body', 'stream']) {
+    const line = page.$(id).querySelector('.expected')!;
+    assert.deepEqual([line.textContent, line.style.getPropertyValue('white-space'), line.style.getPropertyValue('overflow-wrap')], ['Files: a b.txt (1 B), a  b.txt (2 B)', 'pre-wrap', 'anywhere'], id);
+  }
+});
+
+test('a workflow step without a session says how its command ended, why it failed after exit code 0, or the answer, and names no model, no cost and no count of comments', async () => {
   const own = (attempt: string, status: string, end: object) => ({ ...result('skill', attempt, 0, status, [], { role: 'advisory', seconds: 5, cost_usd: 0 }), step_id: 'launch', own: end });
   const page = await openJob(detail([
-    own('20261211T101600000Z-00000021', 'pass', { exit_code: 0 }), own('20261211T101700000Z-00000022', 'fail', { exit_code: 3 }), own('20261211T101800000Z-00000023', 'fail', { exit_code: null }),
-    own('20261211T101900000Z-00000024', 'pass', { answer: 'yes' }), own('20261211T102000000Z-00000025', 'fail', { answer: 'no' }),
+    own('20261211T101600000Z-00000021', 'pass', { exit_code: 0, error: null }), own('20261211T101700000Z-00000022', 'fail', { exit_code: 3, error: 'It ended with exit code 3.' }),
+    own('20261211T101800000Z-00000023', 'fail', { exit_code: null, error: 'It ended without an exit code.' }),
+    own('20261211T101900000Z-00000024', 'pass', { answer: 'yes', error: null }), own('20261211T102000000Z-00000025', 'fail', { answer: 'no', error: 'The answer is No.' }),
+    own('20261211T102100000Z-00000026', 'fail', { exit_code: 0, error: 'It did not write route.txt.' }),
   ]));
   assert.deepEqual(page.$('review-results-body').querySelectorAll('[data-attempt]').map((attempt) => [attempt.querySelector('.verdict')!.textContent, attempt.querySelector('.muted')!.textContent, attempt.querySelector('.expected')?.textContent]), [
     ['pass', 'exit code 0 · 5 s', undefined], ['failed', 'exit code 3 · 5 s', undefined], ['failed', 'no exit code · 5 s', undefined], ['pass', 'the answer is Yes · 5 s', undefined], ['failed', 'the answer is No · 5 s', undefined],
+    ['failed', 'exit code 0 · It did not write route.txt. · 5 s', undefined],
   ]);
 });
 

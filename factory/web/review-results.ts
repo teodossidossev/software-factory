@@ -303,6 +303,20 @@ function ownEnd({ exit_code: code, answer }: { exit_code?: number | null; answer
   return code === undefined ? undefined : code === null ? 'no exit code' : `exit code ${code}`;
 }
 
+// The files that a command left. Keep the words and the sizes in sync with ownFilesLine of
+// src/own-files.ts.
+function ownFilesShown(files: ReadonlyArray<{ path: string; bytes: number }> | undefined): HTMLElement[] {
+  if (files === undefined || files.length === 0) {
+    return [];
+  }
+  const size = (bytes: number): string => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+  const line = el('div', 'expected muted fs12', `Files: ${files.map(({ path, bytes }) => `${path} (${size(bytes)})`).join(', ')}`);
+  // A command finds its file by the name, so every space of it shows.
+  line.style.setProperty('white-space', 'pre-wrap');
+  line.style.setProperty('overflow-wrap', 'anywhere');
+  return [line];
+}
+
 function rrAttempt(result: ReviewResultRow): HTMLElement {
   const node = el('li', 'finding');
   node.dataset.attempt = result.attempt;
@@ -314,8 +328,10 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
   }
   const end = ownEnd(result.own ?? {});
   if (end !== undefined) {
-    // Without a session there is no model to name and there are no comments to count.
-    node.append(el('span', 'muted', [end, ...(result.metrics.seconds === null ? [] : [rrSeconds(result.metrics.seconds)])].join(' · ')));
+    // Without a session there is no model to name and there are no comments to count. Exit code 0 does
+    // not say why a command failed, so its sentence stands beside it.
+    const why = result.own?.exit_code === 0 && result.status === 'fail' && result.own.error !== null ? [result.own.error] : [];
+    node.append(el('span', 'muted', [end, ...why, ...(result.metrics.seconds === null ? [] : [rrSeconds(result.metrics.seconds)])].join(' · ')), ...ownFilesShown(result.own?.files));
     return node;
   }
   node.append(el('span', 'muted', rrCounts(result.findings)));
@@ -384,6 +400,7 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElemen
     summary.append(...prose(entry.summary));
     block.append(summary);
   }
+  block.append(...ownFilesShown(entry.files));
   if (entry.findings.length > 0) {
     const list = el('ul', 'findings');
     list.append(...entry.findings.map((finding) => rrFinding(finding, entry.it, false)));

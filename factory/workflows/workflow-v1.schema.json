@@ -1825,6 +1825,17 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "files": {
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^(?:(?!\\.{1,2}(?:\\/|$))[^/\\\\\\x00-\\x1f\\x7f-\\x9f]+)(?:\\/(?!\\.{1,2}(?:\\/|$))[^/\\\\\\x00-\\x1f\\x7f-\\x9f]+)*$",
+                      "maxLength": 200
+                    },
+                    "uniqueItems": true
                   }
                 },
                 "required": [
@@ -3091,6 +3102,17 @@
             },
             "text": {
               "type": "string"
+            },
+            "files": {
+              "minItems": 1,
+              "maxItems": 20,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^(?:(?!\\.{1,2}(?:\\/|$))[^/\\\\\\x00-\\x1f\\x7f-\\x9f]+)(?:\\/(?!\\.{1,2}(?:\\/|$))[^/\\\\\\x00-\\x1f\\x7f-\\x9f]+)*$",
+                "maxLength": 200
+              },
+              "uniqueItems": true
             },
             "shell": {
               "type": "string",

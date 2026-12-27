@@ -25,7 +25,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
-import { link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -3634,7 +3634,7 @@ test('a message after the merge refused, each at its line and without the value:
     [messageStep({ text: undefined }), 'step:', `${of}.text`, TEXT_LENGTH],
     ...['""', `"${'x'.repeat(2001)}"`, '12', 'null', '[SENTINEL]', '{ticket}'].map((text): [string, string, string, string] => [messageStep({ text }), 'text: ', `${of}.text`, TEXT_LENGTH]),
     ...['{author}', '{Ticket}', '{ticket}{SENTINEL-1}', '{größe}'].map((text): [string, string, string, string] => [messageStep({ text: `"${text}"` }), 'text: ', `${of}.text`, TEXT_WORDS]),
-    ...['model: SENTINEL', 'when: {fact: fix_due, equals: true}', 'enabled: false', 'optional: true', 'hooks: {before: []}', 'skills: [tdd]', 'timeout_ms: SENTINEL', 'title: "{summary}"', 'template: "## SENTINEL"', 'color: SENTINEL'].map((line): [string, string, string, string] => {
+    ...['model: SENTINEL', 'when: {fact: fix_due, equals: true}', 'enabled: false', 'optional: true', 'hooks: {before: []}', 'skills: [tdd]', 'timeout_ms: SENTINEL', 'title: "{summary}"', 'template: "## SENTINEL"', 'color: SENTINEL', 'files: [route.txt]'].map((line): [string, string, string, string] => {
       const field = line.split(':')[0]!;
       return [messageStep({ [field]: line.slice(field.length + 2) }), `${field}: `, `${of}.${field}`, MESSAGE_TAKES];
     }),
@@ -4412,4 +4412,48 @@ test('ADR 0006 records interrupted delivery recovery and the approved Commit con
     'In this part, a sandbox or sign-in hold of that conflict turn offers Restart and Abort without a Retry decision request.',
   ];
   assert.ok(paragraph.includes(`${kept} ${added.join(' ')}`), paragraph);
+});
+
+test('own workflow files are validated at their declaration and survive printing and settings inserts', async () => {
+  const root = await settings();
+  const withFiles = (value: string) => LAUNCH.replace('launch.sh}', `launch.sh, files: ${value}}`);
+  for (const [value, field, reason] of [
+    ['[]', 'files', 'Write files as a list of 1 to 20 relative paths.'],
+    ['one', 'files', 'Write files as a list of 1 to 20 relative paths.'],
+    [JSON.stringify(Array.from({ length: 21 }, (_, index) => `f${index}`)), 'files', 'Write files as a list of 1 to 20 relative paths.'],
+    ...['', '/abs', 'ends/', 'two//parts', './dot', 'some/../file', 'dir\\file', 'bad\u007f', 'z'.repeat(201), 'я'.repeat(101), 3].map((path) => [
+      JSON.stringify([path]), 'files.0', 'Write a relative path of at most 200 bytes, with no empty, . or .. part, backslash or control character.',
+    ]),
+    ['[route.txt, route.txt]', 'files.1', 'Write each file path only once.'],
+    ['[art, art/cover.png]', 'files.1', 'Write file paths where none is a folder of another.'],
+    ['[art/cover.png, art]', 'files.1', 'Write file paths where none is a folder of another.'],
+  ] as const) {
+    await putOwn(root, withFiles(value));
+    const lines = await failure(() => loadLook(root));
+    assert.ok(lines.some((line) => line.startsWith(`${LOOK_FILE}:7:`) && line.endsWith(`flow.children.0.${field}: ${reason}`)), lines.join('\n'));
+  }
+  for (const [step, fields] of [['skill', ', skills: [tdd]'], ['ask', ', text: Do we go?']] as const) {
+    await putOwn(root, LAUNCH.replace('action: skill, skills: [tdd]', `action: ${step}${fields}, files: [other.txt]`));
+    const lines = await failure(() => loadLook(root));
+    assert.deepEqual(lines.map((line) => line.replace(/:8:\d+: /u, ':8: ')), [`${LOOK_FILE}:8: flow.children.1.files: Only a step with the action run takes files.`]);
+  }
+  const beside = await settings(ownStep({ id: 'plan_security', skills: '[tdd]', files: '[route.txt]' }, [], 'task_check'));
+  assert.deepEqual(await failure(() => effective(beside)), ['workflows/demo.yaml:13:7: insert_after.0.step.files: With the plan check a step takes only id, executor, action, skills, model, effort, timeout_ms, findings, optional and enabled: remove it here.']);
+  await putOwn(root, withFiles('[route.txt, art/cover.png]'));
+  await putOwn(root, workflowYaml((await loadLook(root)).workflow));
+  const filesOf = async () => (await loadLook(root)).workflow.flow.children.map((step) => 'action' in step && step.files);
+  assert.deepEqual(await filesOf(), [['route.txt', 'art/cover.png'], undefined]);
+
+  const overlay = join(root, 'workflows', 'demo.yaml');
+  await writeFile(overlay, `schema_version: 1
+extends: quick-look
+bindings: {commands: {more: {shell: ./more.sh}}}
+insert_after:
+  - after: tell
+    step: {id: more, action: run, executor: command, command: more, lock: null, ports: [], files: [other.txt]}
+`);
+  assert.deepEqual(await filesOf(), [['route.txt', 'art/cover.png'], undefined, ['other.txt']]);
+  await appendFile(overlay, 'steps: {launch: {files: [different.txt]}}\n');
+  const lines = await failure(() => loadLook(root));
+  assert.ok(lines.some((line) => line.startsWith('workflows/demo.yaml:7:') && line.endsWith('steps.launch.files: Unknown field.')), lines.join('\n'));
 });

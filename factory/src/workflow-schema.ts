@@ -3,6 +3,7 @@
 // Job graph and binding checks also run in workflow-graph.ts.
 import { z } from 'zod';
 import { type CodexEffort, type Config, DEFAULT_QUICK_FIX_MAX_FILES, DEFAULT_QUICK_FIX_MAX_LINES, DEFAULT_TOOL_STALL_MIN, type ReviewEffort, type SourcedSetting } from './config.js';
+import { MAX_OWN_FILES, MAX_OWN_PATH, OWN_FILES_LIST, OWN_FILE_PATH, OWN_PATH_PATTERN, pathClash } from './own-files.js';
 import { MAX_REVISION_ROUNDS } from './registry.js';
 
 const SCHEMA_ID = 'urn:software-factory:workflow:v1';
@@ -38,7 +39,7 @@ const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const distinct = (values: readonly unknown[]): boolean => new Set(values).size === values.length;
 
 // Register IDs for recursive schemas here so the generated JSON Schema can reuse them in $defs.
-const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1; default?: number; type?: 'string' }>();
+const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1; maxLength?: number; default?: number; type?: 'string' }>();
 
 // Keep the severities worst first. A findings result without either counts as a pass.
 export const BLOCKING_SEVERITIES = ['blocker', 'major'] as const;
@@ -167,7 +168,20 @@ const stepSchema =z.strictObject({
   text: messageText,
 });
 
-const effectiveStepSchema = stepSchema.extend({ preview: previewSchema.optional() });
+// The files that a command leaves for the steps after it. The byte limit is checked here: the
+// generated JSON Schema can only count characters.
+const outputPath = z.string(OWN_FILE_PATH).regex(OWN_PATH_PATTERN, OWN_FILE_PATH)
+  .refine((path) => Buffer.byteLength(path) <= MAX_OWN_PATH, OWN_FILE_PATH)
+  .register(definitions, { maxLength: MAX_OWN_PATH });
+const outputPaths = z.array(outputPath, OWN_FILES_LIST).min(1, OWN_FILES_LIST).max(MAX_OWN_FILES, OWN_FILES_LIST)
+  .superRefine((paths, context) => {
+    paths.forEach((_, index) => {
+      const message = pathClash(paths, index);
+      if (message !== undefined) context.addIssue({ code: 'custom', path: [index], message });
+    });
+  }).register(definitions, { uniqueItems: true });
+const fileStepSchema = stepSchema.extend({ files: outputPaths.optional() });
+const effectiveStepSchema = fileStepSchema.extend({ preview: previewSchema.optional() });
 
 export type Step = z.output<typeof effectiveStepSchema>;
 export type Status =(typeof STATUSES)[number];
@@ -195,7 +209,7 @@ function flowSchemas<S>(step: z.ZodType<S, unknown>) {
 }
 const { sequential: sequentialSchema, parallel: parallelSchema, group: groupSchema, node: nodeSchema } = flowSchemas(stepSchema);
 const effectiveGroupSchema = flowSchemas(effectiveStepSchema).group;
-const ownFlow = flowSchemas(stepSchema.partial({ executor: true }).extend({ shell: text.optional() }));
+const ownFlow = flowSchemas(fileStepSchema.partial({ executor: true }).extend({ shell: text.optional() }));
 
 predicateSchema.register(definitions, { id: 'predicate' });
 sequentialSchema.register(definitions, { id: 'sequential_group' });
@@ -514,7 +528,7 @@ export const overlaySchema = z.strictObject({
     planner_session: plannerSessionPolicySchema.optional(),
   }).optional(),
   steps: z.record(id, patch).optional(),
-  insert_after: z.array(z.strictObject({ after: id, step: stepSchema })).optional(),
+  insert_after: z.array(z.strictObject({ after: id, step: fileStepSchema })).optional(),
   reviews: reviews.optional(),
   limits: z.strictObject({ calibrated_budget: z.boolean().optional(), ...limitFields('overlay'), technical_failure_retries: technicalFailureRetries })
     // Report empty limits at calibrated_budget only if field validation passed.

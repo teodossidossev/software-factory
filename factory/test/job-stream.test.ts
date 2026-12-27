@@ -19,6 +19,7 @@ import type { ReviewItem } from '../src/review.js';
 import { lastReviewResult, metricsOf, type ReviewResult } from '../src/review-results.js';
 import { STALL_LEAD } from '../src/tool-stall.js';
 import { CONTINUE_PROMPT } from '../src/turn-limit.js';
+import { formatEvent } from '../src/watch.js';
 import { NO_TEST_COMMAND_WARNING } from '../src/workflow-warnings.js';
 import { temp } from './support/harness.js';
 
@@ -480,6 +481,14 @@ test('lineEntries (SF-528): a workspace\'s own step is one entry with its summar
   assert.deepEqual(await one({ ...bare, exit_code: null, error: 'Its time was up.' }), { ...plain, who: 'factory', exit_code: null, error: 'Its time was up.' });
   assert.deepEqual(await one({ ...bare, answer: 'yes' }), { ...plain, who: 'you', answer: 'yes' });
   assert.deepEqual(await one({ ...bare, answer: 'no', error: 'The answer is No.' }), { ...plain, who: 'you', answer: 'no', error: 'The answer is No.' });
+  // The files that a command left. An event without a saved result names none.
+  const files = [{ path: 'route.txt', bytes: 2048 }, { path: 'art/cover.png', bytes: 140 * 1024 }];
+  const made = { ...bare, exit_code: 0, files };
+  const told = (event: object) => formatEvent(JSON.stringify({ ts: TS, ...event })).slice(1).map((line) => line.trim());
+  assert.deepEqual(await one(made), { ...plain, who: 'factory', exit_code: 0, files });
+  assert.deepEqual(told(made), ['Files: route.txt (2 KB), art/cover.png (140 KB)']);
+  assert.deepEqual(await one({ ...made, attempt: null }), { ...plain, who: 'factory', exit_code: 0 });
+  assert.deepEqual(told({ ...made, attempt: null }), []);
   // The result is gone, a gap, another attempt, step, iteration or kind, or the context has no reader: no comments.
   const alone = { ...entry, findings: [] };
   const elsewhere: Array<[string, Record<string, unknown>, Files]> = [

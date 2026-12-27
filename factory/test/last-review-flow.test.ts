@@ -830,7 +830,8 @@ const dashboardTurns = (ticket: string): unknown[] => [
   { write: { 'factory/tsconfig.web.json': WEB_TSCONFIG, 'factory/web/board.ts': '"use strict";\nconst board: number = 1;\nvoid board;\n' }, text: 'Report of iteration 1' },
   { write: { [`.software-factory/${ticket}.mr.md`]: mrText(ticket) }, text: 'prepared' },
 ];
-const BOARD_LABELS = ['#board [light]', '#board [dark]'];
+// The captures of that change: each page of board.ts in both themes.
+const BOARD_LABELS = ['#board [light]', '#board [dark]', '#board?q=garden [light]', '#board?q=garden [dark]'];
 
 // Workspace software-factory (no origin, no e2e command; its test_command passes unless given) with a fake Chrome
 // of mode, and a last review when skill; its repository holds the capture's fixture package on main,
@@ -877,11 +878,11 @@ test('a dashboard change of the factory\'s own workspace, without e2e specs and 
     const capture = await verifiedScreenshots(jobs, job);
     assert.deepEqual(capture?.shots.map((shot) => [shot.label, shot.png.equals(ONE_PIXEL_PNG)]), BOARD_LABELS.map((label) => [label, true]));
     assert.deepEqual(capture?.result.dashboard_expected_labels, BOARD_LABELS);
-    assert.equal(await screenshotCalls(chrome.log), 2);
+    assert.equal(await screenshotCalls(chrome.log), BOARD_LABELS.length);
     const events = await factoryEvents(env, 'D-1');
     const shot = events.findIndex((event) => event.type === 'dashboard_screenshots');
     const mrPrompt = events.findIndex((event) => typeof event.prompt === 'string' && event.prompt.includes('merge request'));
-    assert.deepEqual(events[shot], { ts: events[shot]!.ts, iteration: 1, type: 'dashboard_screenshots', attempt: capture!.result.attempt, shots: 2 });
+    assert.deepEqual(events[shot], { ts: events[shot]!.ts, iteration: 1, type: 'dashboard_screenshots', attempt: capture!.result.attempt, shots: BOARD_LABELS.length });
     assert.ok(shot >= 0 && mrPrompt > shot, `${shot} ${mrPrompt}`);
     // No last review was asked for: only the review round's session.
     assert.equal((await reviewLog(env)).length, 1);
@@ -906,6 +907,7 @@ test('with a last review: it waits for the screenshots, then sees each as an ima
     const sha = createHash('sha256').update(ONE_PIXEL_PNG).digest('hex');
     assert.deepEqual(blocks.slice(1).map((block) => ('text' in block ? block.text : `${(block as { media_type: string }).media_type} ${(block as { sha256: string }).sha256}`)), [
       'Image dashboard-1.png ("#board [light]"):', `image/png ${sha}`, 'Image dashboard-2.png ("#board [dark]"):', `image/png ${sha}`,
+      'Image dashboard-3.png ("#board?q=garden [light]"):', `image/png ${sha}`, 'Image dashboard-4.png ("#board?q=garden [dark]"):', `image/png ${sha}`,
     ]);
     const events = await factoryEvents(env, 'D-2');
     const order = events.map((event) => event.type).filter((type) => type === 'dashboard_screenshots' || type === 'last_review');
@@ -935,9 +937,9 @@ test('a capture that fails stops the job before its MR text (dashboard_screensho
     assert.equal(retried.code, 0, retried.stdout + retried.stderr);
     const ready = await waitingJob(env, 'D-3');
     assert.equal(ready.state, 'ready_for_human_review', JSON.stringify(ready.error));
-    // A fresh capture: both pages' themes again.
+    // A fresh capture: each page in both themes again.
     assert.notEqual(await verifiedScreenshots(jobs, ready), undefined);
-    assert.equal(await screenshotCalls(chrome.log), before + 2);
+    assert.equal(await screenshotCalls(chrome.log), before + BOARD_LABELS.length);
     const prompts = (await fakeLog(env)).map((run) => run.prompt);
     assert.equal(prompts.length, 2);
     assert.ok(!prompts[1]!.includes('dashboard screenshots'), prompts[1]);
@@ -956,7 +958,7 @@ test('a capture that fails after passing tests; Retry captures once more, with n
     const calls = await screenshotCalls(chrome.log);
     await chrome.setMode('ok');
     await retriedToReady(env, FACTORY_WS, 'D-4', await stateOf(env, FACTORY_WS, 'D-4'));
-    assert.deepEqual([await screenshotCalls(chrome.log), await testRuns(env), (await reviewLog(env)).length, (await fakeLog(env)).length], [calls + 2, 1, 1, 2]);
+    assert.deepEqual([await screenshotCalls(chrome.log), await testRuns(env), (await reviewLog(env)).length, (await fakeLog(env)).length], [calls + BOARD_LABELS.length, 1, 1, 2]);
   } finally {
     await stop(served);
   }
@@ -977,7 +979,7 @@ test('the screenshots become unreadable during the MR text turn; Retry captures 
     await writeFile(join(env.home, 'text'), '');
     assert.equal((await waitingJob(env, 'D-5')).error?.code, 'dashboard_screenshots_missing');
     await retriedToReady(env, FACTORY_WS, 'D-5', await stateOf(env, FACTORY_WS, 'D-5'));
-    assert.deepEqual([await screenshotCalls(chrome.log), await testRuns(env), (await reviewLog(env)).length, (await fakeLog(env)).length], [calls + 2, 1, 1, 3]);
+    assert.deepEqual([await screenshotCalls(chrome.log), await testRuns(env), (await reviewLog(env)).length, (await fakeLog(env)).length], [calls + BOARD_LABELS.length, 1, 1, 3]);
   } finally {
     await stop(served);
   }

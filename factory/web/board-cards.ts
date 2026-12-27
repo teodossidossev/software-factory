@@ -1,4 +1,5 @@
-// board-cards.js, renders the board's job and plan cards. Each card has at most one action button.
+// board-cards.js, draws the job, plan and question cards of the Board and the groups of Working and
+// Needs you. Each card has at most one action.
 'use strict';
 
 function stepOf(job: JobRow): string {
@@ -123,7 +124,9 @@ function workingCard(job: JobRow): HTMLLIElement {
 function waitingAge(since: string): HTMLElement {
   const at = Date.parse(since);
   const age = el('span', 'money age', Number.isFinite(at) ? `waiting ${dur(Date.now() - at)}` : 'waiting');
-  age.setAttribute('title', `Waiting since ${localTime(since)}`);
+  if (Number.isFinite(at)) {
+    age.setAttribute('title', `Waiting since ${localTime(since)}`);
+  }
   return age;
 }
 
@@ -197,13 +200,27 @@ function discussAction(job: JobRow): HTMLElement | null {
   return copy;
 }
 
-function needsCard(job: JobRow): HTMLLIElement {
+// A workflow step before the first change stands in no round, and a measured cost shows also at zero.
+function waitingFacts(job: JobRow): string[] {
+  const position = ownStepPosition(job);
+  return [
+    ...(position !== undefined ? [position] : job.early_step === true ? [] : [counted(job.iteration, 'round')]),
+    ...(typeof job.cost_usd === 'number' ? [costWords(job, false)] : []),
+  ];
+}
+
+// The card of a job that stands still. In the open groups of Needs you and with the coordinator it also
+// says its rounds, its cost and the comments not sent. The ring dot marks what is the user's.
+function needsCard(job: JobRow, place: 'you' | 'coordinator' | 'folded'): HTMLLIElement {
   const key = keyOf(job);
   const item = boardCard(key, job.workspace);
-  item.classList.add('you');
   item.dataset.open = key;
   const head = el('div', 'row1');
-  head.append(youDot(), el('span', 'key', job.ticket), wsChip(job.workspace));
+  if (place !== 'coordinator') {
+    item.classList.add('you');
+    head.append(youDot());
+  }
+  head.append(el('span', 'key', job.ticket), wsChip(job.workspace));
   if (job.state === 'needs_human' && typeof job.error?.code === 'string') {
     const code = el('span', 'tag', job.error.code);
     code.setAttribute('title', 'error code');
@@ -213,25 +230,25 @@ function needsCard(job: JobRow): HTMLLIElement {
   const step = nextStep(job);
   item.append(head, el('div', 'title', titleOf(job)), el('div', `say ${step.sayClass}`.trim(), step.say));
   const position = ownStepPosition(job);
-  if (position !== undefined) {
-    item.append(el('div', 'meta', position));
+  const facts = place !== 'folded' ? waitingFacts(job) : position !== undefined ? [position] : [];
+  if (facts.length > 0) {
+    item.append(el('div', 'meta', facts.join(' · ')));
   }
+  const pending = job.pending_review_comments ?? 0;
+  const unsent = pending > 0 ? [el('div', 'meta note', `${counted(pending, 'review comment')} not sent`)] : [];
   if (job.state === 'pushed') {
     if (hasMr(job)) {
       const line = el('div', 'meta');
       line.append(document.createTextNode(`#${job.mr.number} ${job.mr.state} `), mrLink(job.mr));
       item.append(line);
     }
-    const pending = job.pending_review_comments ?? 0;
-    if (pending > 0) {
-      item.append(el('div', 'meta note', `${counted(pending, 'review comment')} not sent`));
-    }
+    item.append(...unsent);
   } else if (job.state === 'completed') {
     if (typeof job.completion_note === 'string' && job.completion_note !== '') {
       item.append(el('div', 'meta note', job.completion_note));
     }
   } else {
-    item.append(...noticesOf(job));
+    item.append(...noticesOf(job), ...(place === 'folded' ? [] : unsent));
   }
   if (step.action !== null) {
     const act = el('div', 'act');
@@ -259,6 +276,57 @@ function planCard(row: TicketRow): HTMLLIElement {
   act.append(button('btn primary small', 'Open the plan', { ticket: key }));
   item.append(head, el('div', 'title', row.title), el('div', 'say ask', 'The planner waits for your answer'), act);
   return item;
+}
+
+// The question's text is text, with its own line breaks. All questions share the link of the one chat.
+function questionCard(question: CoordinatorQuestion): HTMLLIElement {
+  const item = boardCard(question.id, '');
+  item.classList.add('you');
+  item.dataset.question = question.id;
+  const head = el('div', 'row1');
+  head.append(youDot(), el('span', 'say ask', 'The coordinator asks'), waitingAge(question.at));
+  item.append(head, el('div', 'asked', question.text));
+  if (coord.link === null) {
+    item.append(el('div', 'meta', 'Answer in the chat where the coordinator asked.'));
+  } else {
+    const act = el('div', 'act');
+    act.append(tabLink('btn primary small linkbtn', 'Answer in the chat', coord.link));
+    item.append(act);
+  }
+  return item;
+}
+
+// Says that the questions are not there yet, or that those shown are of an earlier answer.
+function questionsLine(): HTMLElement[] {
+  return coord.read === 'loading' ? [el('p', 'muted grpnote', 'Loading coordinator questions…')]
+    : coord.read === 'failed' ? [el('p', 'err-text grpnote', 'Could not read the coordinator\'s questions.')] : [];
+}
+
+function workingGroups(placed: Placed): HTMLElement[] {
+  return [
+    ...(placed.working.length > 0 ? [groupOf('working', 'main', null, placed.working.map(workingCard), false)] : []),
+    ...(placed.coordinator.length > 0 ? [groupOf('working', 'coordinator', 'With the coordinator', placed.coordinator.map((job) => needsCard(job, 'coordinator')), false)] : []),
+    ...(placed.paused.length > 0 ? [groupOf('working', 'paused', 'Paused', placed.paused.map(workingCard), true)] : []),
+  ];
+}
+
+function youGroups(placed: Placed): HTMLElement[] {
+  const open: ReadonlyArray<[name: string, label: string, cards: HTMLLIElement[]]> = [
+    ['answer', 'Answer', placed.answer.map((entry) => (isPlan(entry) ? planCard(entry) : questionCard(entry)))],
+    ['decide', 'Decide', placed.decide.map((job) => needsCard(job, 'you'))],
+    ['review', 'Review', placed.review.map((job) => needsCard(job, 'you'))],
+    ['checkout', 'In your checkout', placed.checkout.map((job) => needsCard(job, 'you'))],
+  ];
+  const folded: ReadonlyArray<[name: string, label: string, jobs: JobRow[]]> = [
+    ['stopped', 'Stopped, waiting for restart or archive', placed.stopped],
+    ['completed', 'Completed, waiting for archive', placed.completed],
+    ['pushed', 'Pushed, waiting for merge', placed.pushed],
+  ];
+  return [
+    ...questionsLine(),
+    ...open.filter(([, , cards]) => cards.length > 0).map(([name, label, cards]) => groupOf('you', name, label, cards, false)),
+    ...folded.filter(([, , jobs]) => jobs.length > 0).map(([name, label, jobs]) => groupOf('you', name, label, jobs.map((job) => needsCard(job, 'folded')), true)),
+  ];
 }
 
 // A manual start can bypass open dependencies and the global queue.

@@ -87,7 +87,7 @@ interface JobSummary {
   actions: ShownAction[];
   // An empty reason means the action is enabled.
   availability: Readonly<Record<string, string>>;
-  // Home keeps this stop in Decide even when a coordinator owns the workspace's stops.
+  // The Board keeps this stop in Decide even when a coordinator owns the workspace's stops.
   // ADR 0006, Standing delegation.
   home_user_only: boolean;
   planner: JobPlanner;

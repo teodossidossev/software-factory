@@ -45,7 +45,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // One selector asks for the running step's card and the queued Task's fulfilled chip too, because
   // any one check of a list is enough.
   ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"]):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
-  ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
+  // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once.
+  ['#board?q=garden', { selector: '#cols:has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
   ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
   ['#workflow/plan:task_check', { selector: '.wf-inspector:has([data-wfact="plan_security"]) .fm:has([data-wf^="fm:planning.task_check.executor="]) [data-wf="fm:planning.task_check.executor:back"]' }],
@@ -99,7 +100,9 @@ const SKILL_HOLD_PAGE = `#${WS}/SF-15`;
 export const SHARED: readonly string[] = ['#board', '#workflow', '#stats', J, S5, S6, `${J}/changes`, `${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
+  'board.ts': ['#board', '#board?q=garden'], 'board-cards.ts': ['#board', '#board?q=garden'], 'coordinator.ts': ['#board', '#board?q=garden'],
+  // A change that deletes the script still asks for its pages.
+  'home.ts': ['#board'],
   'workflow-view.ts': ['#workflow', '#workflow?view=compare'], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml'], 'workflow-step.ts': ['#workflow'],
   'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare'], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare'],
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
@@ -108,9 +111,9 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'],
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMMAND_STOP_PAGES[1]!], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', '#home', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE],
+  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMMAND_STOP_PAGES[1]!], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE],
   'review-results.ts': [J, `${J}/mr`, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
-  'job-own-steps.ts': ['#board', '#home', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES],
+  'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
@@ -212,7 +215,7 @@ const ASKING = jobRow('SF-23', 'Choose the greeting for the front page', 'needs_
 // The remote preview omits the local port and URL.
 const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
 const PREVIEW_CASES: ReadonlyArray<{ ticket: string; title: string; preview: NonNullable<JobDetail['preview']> }> = [
-  { ticket: 'SF-11', title: 'Preview the greeting', preview: { ...PREVIEW_OF, status: 'ready', port: 4173, url: 'http://127.0.0.1:4173/' } },
+  { ticket: 'SF-11', title: 'Preview the greeting in the garden', preview: { ...PREVIEW_OF, status: 'ready', port: 4173, url: 'http://127.0.0.1:4173/' } },
   { ticket: 'SF-12', title: 'Preview the greeting from the phone', preview: { ...PREVIEW_OF, status: 'ready' } },
   { ticket: 'SF-13', title: 'Start the greeting preview', preview: { ...PREVIEW_OF, status: 'starting' } },
   { ticket: 'SF-14', title: 'Preview on a busy port', preview: { ...PREVIEW_OF, status: 'unavailable', reason: 'port_busy' } },
@@ -226,8 +229,41 @@ const previewedJob = (row: JobRow): boolean => row.workspace === WS && Object.ha
 const PREVIEW_JOBS = PREVIEW_CASES.map(({ ticket, title }) => jobRow(ticket, title, 'handed_over', {
   prepared_commit: BASE, handover: { at: PREVIEW_OF.at }, mr_host: { host: 'github', reason: 'the fixture reads no Git host' },
 }));
+// The search for "garden" leaves one card in each group of Needs you, with the handed-over job and the
+// waiting plan below, and one with the coordinator. In the software-factory workspace the coordinator takes a stop,
+// but not one that only the user may decide.
+const GARDEN_READY = jobRow('SF-25', 'Greet the visitors of the garden', 'ready_for_human_review', {
+  prepared_commit: BASE, iteration: 2, cost_usd: 3.4, pending_review_comments: 2,
+  actions: [{ action: 'approve', label: 'Approve', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  availability: { approve: '', abort: '', say: '' },
+});
+const factoryStop = (ticket: string, title: string, extra: Partial<JobRow>): JobRow => jobRow(ticket, title, 'needs_human', {
+  workspace: FACTORY_WORKSPACE, iteration: 3, review: null, stop_kind: 'decision',
+  actions: [{ action: 'accept', label: 'Accept and prepare MR', primary: true, danger: false }, { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  availability: { accept: '', say: '', abort: '' }, ...extra,
+});
+const GARDEN_USER_STOP = factoryStop('SF-41', 'Test the garden gate', {
+  home_user_only: true, error: { code: 'tests_failed', message: 'The tests still fail after 2 Tests Fix rounds.' }, stop_code: 'tests_failed', stop_group: 'tests',
+});
+const GARDEN_STOP = factoryStop('SF-42', 'Water the garden after each landing', {
+  error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_group: 'gate',
+});
+// The folded groups beside the completed job.
+const FOLDED_JOBS = [
+  jobRow('SF-26', 'Greet in the evening', 'paused', {
+    paused: { from: 'working', step: null, at: at('10:20') }, actions: [{ action: 'resume', label: 'Resume', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+    availability: { resume: '', abort: '' },
+  }),
+  jobRow('SF-27', 'Greet by e-mail', 'failed', {
+    error: { code: 'worktree_failed', message: 'The worktree could not be made.' }, actions: [{ action: 'restart', label: 'Restart…', primary: true, danger: false }, { action: 'archive', label: 'Archive', primary: false, danger: false }],
+    availability: { restart: '', archive: '' },
+  }),
+  jobRow('SF-28', 'Greet the readers by name', 'pushed', {
+    mr: { host: 'github', number: 43, url: 'https://example.invalid/fixture/pull/43', state: 'open' }, mr_host: { host: 'github', reason: 'the fixture reads no Git host' },
+  }),
+];
 const JOBS: JobRow[] = [
-  READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
+  READY, GARDEN_READY, GARDEN_USER_STOP, GARDEN_STOP, ...FOLDED_JOBS, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Factory', what: 'running the tests' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
   LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, COMMAND_FAILED, COMMAND_UNKNOWN, ASKING, LANDING, ...PREVIEW_JOBS,
@@ -267,14 +303,23 @@ const QUEUED: TicketRow = {
   conversation: { message: `Plan ${QUEUED_TICKET}.`, url: null }, queue_position: 1, queue_queued_at: at('10:50'),
 };
 
+const WAITING_PLAN: TicketRow = {
+  ...PLANNED, ticket: 'SF-29', title: 'Plan a greeting for the garden', conversation: { message: 'Plan SF-29.', url: null }, check: null, planner_waiting_since: at('10:50'),
+};
+
 const TICKETS: TicketsPayload = {
-  tickets: [PLANNED, QUEUED], archived: [], job_lands_after: [], chains: [],
+  tickets: [PLANNED, QUEUED, WAITING_PLAN], archived: [], job_lands_after: [], chains: [],
   queue: { max_running: 3, running: 1, queued_total: 1, held: false, hold_reason: null, next: { workspace: WS, ticket: QUEUED.ticket }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
 };
 
 const HEALTH: HealthCheck[] = [{ label: 'Runners', status: 'ok', detail: 'Every runner answers.', since: at('08:00') }];
 
-const COORDINATOR: CoordinatorState = { status: { text: 'Fixture status: one ticket ready for review.', at: at('10:30') }, questions: [], link: null, status_requested_at: null };
+// The status is of the moment of the reply: only a fresh one counts as connected.
+const coordinator = (): CoordinatorState => ({
+  status: { text: 'Fixture status: one ticket ready for review.', at: new Date().toISOString() },
+  questions: [{ id: 'q1', text: 'Two greetings are ready. Shall they land together?', at: at('10:40') }],
+  link: 'https://claude.ai/code/session_fixture', status_requested_at: null,
+});
 
 const ITERATION: IterationRow = {
   number: 1, files: [{ additions: 1, deletions: 1 }], review: { verdict: 'clean', summary: 'The change does what the Task asks.', items: [] },
@@ -606,8 +651,9 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
   }
   const replies: Readonly<Record<string, () => unknown>> = {
     '/api/jobs': () => ({ jobs: JOBS, landings: LANDINGS, remote: false } satisfies JobsPayload),
+    '/api/landings': () => ({ landings: [], archived: [] } satisfies LandingSearch),
     '/api/health': () => HEALTH,
-    '/api/coordinator': () => COORDINATOR,
+    '/api/coordinator': coordinator,
     '/api/goals': () => goalsAnswer(query.get('workspace')),
     '/api/stats': () => statsAnswer(query.get('weeks') === '12' ? 12 : 6, query.get('workspace')),
     '/api/workflows': () => ({

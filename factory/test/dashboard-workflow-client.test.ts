@@ -321,7 +321,7 @@ test('workflow client: #workflow, and Workflows of the menu Settings and of the 
   assert.deepEqual([root(page).querySelector('[data-back]'), page.document.activeElement?.dataset.wf], [null, 'title'], 'the bar leads to the Board, and the focus is on the title');
 
   // The entries of the bar are links, Settings a button with its menu, which has the page.
-  assert.deepEqual(page.document.querySelectorAll('.topbar .tabs > a').map((link) => link.getAttribute('href')), ['#home', '#board', '#stats', '#digest', '#worklog']);
+  assert.deepEqual(page.document.querySelectorAll('.topbar .tabs > a').map((link) => link.getAttribute('href')), ['#board', '#stats', '#digest', '#worklog']);
   assert.deepEqual([page.$('open-settings').tagName, page.$('open-settings').getAttribute('aria-haspopup'), page.$('open-settings').getAttribute('aria-current')], ['BUTTON', 'menu', 'page']);
   assert.deepEqual(page.$('settings-menu').querySelectorAll('a').map((link) => [link.getAttribute('role'), link.getAttribute('href'), link.querySelector('b')!.textContent]), [
     ['menuitem', '#settings/workspaces', 'Workspaces'], ['menuitem', '#workflow', 'Workflows'], ['menuitem', '#settings/skills', 'Skills'], ['menuitem', '#settings/digest', 'Digest settings'], ['menuitem', '#settings/worklog', 'Worklog settings'],

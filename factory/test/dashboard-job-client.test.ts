@@ -108,7 +108,7 @@ test('job client: the hash opens the job as its full page on the Stream; a hash 
   const back = (page.$('jhead').children[0] as FakeElement).querySelector('[data-back]')!;
   assert.deepEqual([page.$('jhead').children[0]!.textContent, back.getAttribute('title')], ['Board›T-2', 'Back to the board (Esc)']);
   back.click();
-  assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.$('home').hidden, page.location.hash], [true, false, true, '#board']);
+  assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 });
 
 test('job client: the header for each state: the state in a word beside its dot (the sentence its title), the round and since when, the cost, the time since the start and the workspace; no checkout command', async () => {
@@ -337,18 +337,16 @@ test('job client: a question of a workflow step has Yes and No, and words writte
   assert.match(page.$('action-status').textContent, /Answered\. The workflow goes on\./);
 });
 
-test('job client: the card of a question on the board and on Home says Question and has the button Open the decision; that of a command without a result has Open the job', async () => {
+test('job client: the card of a question on the board says Question and has the button Open the decision; that of a command without a result has Open the job', async () => {
   for (const [row, say, button] of [
     [earlyStop('workflow_question', 'The step go asks: Do we fly?'), 'Question', 'Open the decision'], [noResult(), 'Workflow command has no result', 'Open the job'],
   ] as const) {
     const page = await openJob(detail(row));
-    for (const [hash, id] of [['#board', 'cols'], ['#home', 'home']] as const) {
-      page.location.hash = hash;
-      page.window.dispatch('hashchange');
-      await page.flush();
-      const cards = page.$(id).querySelectorAll('.card').filter((card) => [card.dataset.key, card.dataset.open].includes('app/T-1'));
-      assert.deepEqual(cards.map((card) => [card.querySelector('.say')?.textContent, card.querySelectorAll('.btn').map((node) => node.textContent)]), [[say, [button]]], `${hash} ${say}`);
-    }
+    page.location.hash = '#board';
+    page.window.dispatch('hashchange');
+    await page.flush();
+    const cards = page.$('cols').querySelectorAll('.card').filter((card) => [card.dataset.key, card.dataset.open].includes('app/T-1'));
+    assert.deepEqual(cards.map((card) => [card.querySelector('.say')?.textContent, card.querySelectorAll('.btn').map((node) => node.textContent)]), [[say, [button]]], say);
   }
 });
 

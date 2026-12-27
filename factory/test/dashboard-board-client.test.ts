@@ -1,8 +1,10 @@
-// Behaviour of the board (web/board.ts, board-cards.ts, zen.ts and the run queue of header.ts), run
-// under node:vm against the fake page of test/support/fake-dom.ts: the four columns (Waiting,
-// Working, Needs you, Landed today) and where every job state and planned ticket goes, one card per
-// ticket, the folded groups, the global count of what needs the user (Needs you's header, the page
-// title, Home's count), the Working and Needs you cards with their one button, the waiting plans,
+// Behaviour of the board (web/board.ts, board-cards.ts, coordinator.ts, zen.ts and the run queue of
+// header.ts), run under node:vm against the fake page of test/support/fake-dom.ts: the four columns
+// (Waiting, Working, Needs you, Landed today) and where every job state and planned ticket goes, one
+// card per ticket, the folded groups, the global count of what needs the user (Needs you's header,
+// the page title, the bar's badge), the Working and Needs you cards with their one button, the plans
+// whose planner waits, the coordinator's questions, the stops a connected coordinator owns in an
+// auto_land workspace and the user-only ones it does not, the age cutoffs, the registry's minute read,
 // Waiting's groups (Next, After other Tasks land with Show N more, Not in the queue, Drafts), a
 // queued row's expansion with Start now… and Remove from queue… and their confirmations, no Start
 // anyway, drag and drop and Alt+Up / Alt+Down with the global positions under a filter or a search,
@@ -10,11 +12,8 @@
 // holds, the rules), Landed today with the landings, Zen's lamps, the search with the older
 // landings and the archive, the board's hash, the 60 s and 15 s reads of api/jobs and the
 // midnight redraw; also the toast, the dependency chips, the chain lines, the workspace chips, the
-// job page reached from the board and its keys, the Home (its groups Decide, Review, In your
-// checkout and Parked over mixed workspaces, the stops a connected coordinator owns in an auto_land
-// workspace and the user-only ones it does not, the age cutoffs, the registry's minute read, the
-// lede's holds and Today in the factory with Zen's rows at midnight) and the page select. Script
-// checks, not browser acceptance.
+// job page reached from the board and its keys, and the page select. Script checks, not browser
+// acceptance.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
@@ -99,6 +98,9 @@ interface BoardOptions {
   answers?: Record<string, () => unknown>;
 }
 
+// The coordinator's state as api/coordinator answers it: no status, no question, no link by default.
+const coordinatorState = (extra: Record<string, unknown> = {}) => ({ status: null, questions: [], link: null, status_requested_at: null, ...extra });
+
 // The board loaded, connected and fed with the jobs, the workspaces and the tickets.
 async function openBoard(jobs: Job[], tickets: Ticket[], options: BoardOptions = {}): Promise<Page> {
   const landings = options.landings ?? [];
@@ -110,16 +112,20 @@ async function openBoard(jobs: Job[], tickets: Ticket[], options: BoardOptions =
     if (path === 'api/jobs') {
       return options.read === undefined ? { jobs, landings } : options.read();
     }
+    if (path === 'api/coordinator') {
+      return coordinatorState();
+    }
     const match = /^api\/jobs\/([^/]+)\/([^/]+)$/.exec(path);
     const found = match ? jobs.find((row) => row.ticket === match[2]) : undefined;
     return found ? { ...detail(found), ...(options.confirm !== undefined ? { confirm_actions: options.confirm } : {}) } : undefined;
   }, options.clipboard, options.globals ?? {});
-  // The Board's own entry: an empty hash shows the Home (home.test.ts has its own entry).
   page.location.hash = options.hash ?? '#board';
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
   const stream = page.streams.at(-1)!;
   stream.emit('open');
+  // The server sends it on every connection.
+  stream.emit('coordinator', {});
   stream.emit('jobs', { jobs, landings });
   stream.emit('workspaces', { workspaces: options.workspaces ?? [workspace('app')] });
   stream.emit('tickets', ticketsEvent(tickets, options));
@@ -185,14 +191,21 @@ const parkedJob = (ticket: string, extra: Record<string, unknown> = {}) => job(t
   iteration: 0, paused: { from: 'working', step: 'turn', at: PARK_AT }, limit: { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' }, ...extra,
 });
 
-// The Home: its cards (every group's); whether #home, #cols and #board are hidden; the tabs marked as
-// the page shown.
-const homeCards = (page: Page): FakeElement[] => page.$('home').all().filter(isCard);
-const homeCard = (page: Page, key: string): FakeElement => homeCards(page).find((item) => item.dataset.key === key)!;
-const views = (page: Page): boolean[] => [page.$('home').hidden, page.$('cols').hidden, page.$('board').hidden];
-const currentTabs = (page: Page): string[] => ['open-home', 'open-board', 'open-settings'].filter((id) => page.$(id).getAttribute('aria-current') === 'page');
-const HOME_SHOWN = [false, true, false];
-const BOARD_SHOWN = [true, false, false];
+// The tabs marked as the page shown.
+const currentTabs = (page: Page): string[] => ['open-board', 'open-settings'].filter((id) => page.$(id).getAttribute('aria-current') === 'page');
+// The keys of a group's cards in their order ("you:decide"), null without the group.
+const groupKeys = (page: Page, id: string): string[] | null => {
+  const [column, name] = id.split(':') as [Column, string];
+  const group = (page.$(`list-${column}`).children as FakeElement[]).find((child) => child.classList.contains(`grp-${name}`));
+  return group === undefined ? null : group.all().filter(isCard).map(keyOfCard);
+};
+// The four open groups of Needs you.
+const YOU = ['you:answer', 'you:decide', 'you:review', 'you:checkout'];
+const waits = (page: Page): Array<string[] | null> => YOU.map((id) => groupKeys(page, id));
+// Needs you's heading, the bar's badge (null while hidden) and the browser's tab.
+const youCounts = (page: Page): [string, string | null, string] => [page.$('count-you').textContent, page.$('board-count').hidden ? null : page.$('board-count').textContent, page.document.title];
+// The small lines of a card.
+const metas = (item: FakeElement): string[] => item.all().filter((element) => element.classList.contains('meta')).map((element) => element.textContent);
 
 // Zen's screen in Landed today's header, and the small lamps lit (0-8, in child order after the
 // bar); the bar is never lit.
@@ -205,7 +218,7 @@ const zenLit = (page: Page): number[] => {
 };
 const zenWords = (page: Page): [string | null, string | null, string | null] => [zen(page).getAttribute('role'), zen(page).getAttribute('aria-label'), zen(page).getAttribute('title')];
 
-test('board client: the four columns place every state, one card per ticket; Needs you, the title and Home count what waits for the user in every workspace, whatever the filter and the search', async () => {
+test('board client: the four columns place every state, one card per ticket; Needs you, the title and the bar\'s badge count what waits for the user in every workspace, whatever the filter and the search, and the heading says how many of them show', async () => {
   const jobs = [
     job('S-1', 'starting'), job('W-1', 'working'), job('A-1', 'awaiting_review'), job('P-1', 'preparing_mr'), parkedJob('L-1'),
     job('G-1', 'ready_for_human_review', { landing: 'merging' }),
@@ -214,16 +227,16 @@ test('board client: the four columns place every state, one card per ticket; Nee
     job('R-1', 'ready_for_human_review'),
     job('H-1', 'handed_over', { prepared_commit: 'a'.repeat(40) }),
     job('F-1', 'failed', { error: { code: 'boom', message: 'it broke' } }),
-    job('X-1', 'aborted'),
-    // Failed, and its ticket queued again: the queued row stands for it.
-    job('F-2', 'failed'),
+    job('X-1', 'aborted', { updated_at: minutesAgo(8 * 24 * 60) }),
+    // Failed or aborted a minute ago, and its ticket queued again: the queued row stands for it.
+    job('F-2', 'failed'), job('X-2', 'aborted'),
     job('U-1', 'pushed', { merged: false }),
     job('M-1', 'pushed', { merged: true, updated_at: minutesAgo(1), mr: { number: 1, state: 'merged', url: 'https://github.com/acme/app/pull/1', merged_at: minutesAgo(2) } }),
     { ...job('N-2', 'needs_human', { error: { code: 'max_turns', message: 'x' } }), workspace: 'web' },
   ];
   const tickets = [
     ticket('app/F-2', { job: 'failed', queue_position: 1 }),
-    ticket('app/Q-1', { queue_position: 2 }),
+    ticket('app/Q-1', { queue_position: 2 }), ticket('app/X-2', { job: 'aborted', queue_position: 4 }),
     // A plan whose planner waits: Needs you once, not also Waiting.
     ticket('app/PL-1', { planner_waiting_since: minutesAgo(8), queue_position: 3 }),
     ticket('app/T-1'), ticket('app/D-1', { draft: true }),
@@ -232,20 +245,18 @@ test('board client: the four columns place every state, one card per ticket; Nee
   ];
   const page = await openBoard(jobs, tickets, { workspaces: [workspace('app'), workspace('web')], queue: QUEUE });
   assert.deepEqual(COLUMNS.map((column) => groups(page, column)), [
-    ['Next 2', 'Not in the queue 1 (folded)', 'Drafts 1 (folded)'],
+    ['Next 3', 'Not in the queue 1 (folded)', 'Drafts 1 (folded)'],
     ['-', 'Paused 1 (folded)'],
-    ['-', 'Stopped, waiting for restart or archive 2 (folded)', 'Pushed, waiting for merge 1 (folded)'],
+    ['Answer 1', 'Decide 2', 'Review 1', 'In your checkout 1', 'Stopped, waiting for restart or archive 2 (folded)', 'Pushed, waiting for merge 1 (folded)'],
     ['-'],
   ]);
-  assert.deepEqual(keys(page, 'waiting'), ['app/F-2', 'app/Q-1']);
+  assert.deepEqual(keys(page, 'waiting'), ['app/F-2', 'app/Q-1', 'app/X-2']);
   assert.deepEqual(keys(page, 'working').sort(), ['app/A-1', 'app/G-1', 'app/L-1', 'app/P-1', 'app/S-1', 'app/W-1']);
-  // The oldest wait first: the plan waits since 8 minutes.
-  assert.equal(keys(page, 'you')[0], 'app/PL-1');
-  assert.deepEqual(keys(page, 'you').sort(), ['app/H-1', 'app/N-1', 'app/PL-1', 'app/R-1', 'web/N-2']);
+  assert.deepEqual(waits(page), [['app/PL-1'], ['app/N-1', 'web/N-2'], ['app/R-1'], ['app/H-1']]);
   assert.deepEqual(keys(page, 'landed'), ['app/M-1']);
   // Needs you counts the three waiting states and the waiting plan, not the landing job, Stopped or Pushed.
-  assert.deepEqual(COLUMNS.map((column) => page.$(`count-${column}`).textContent), ['4', '7', '5', '1']);
-  assert.deepEqual([page.document.title, page.$('home-count').hidden, page.$('home-count').textContent], ['(5) Board · Software Factory', false, '5']);
+  assert.deepEqual(COLUMNS.map((column) => page.$(`count-${column}`).textContent), ['5', '7', '5', '1']);
+  assert.deepEqual(youCounts(page), ['5', '5', '(5) Board · Software Factory']);
   // The step of each Working card.
   for (const [key, step] of [['app/S-1', 'Starting'], ['app/W-1', 'Implementing'], ['app/A-1', 'Reviewing'], ['app/P-1', 'Preparing merge request'], ['app/L-1', 'Waiting for limits'], ['app/G-1', 'Landing']] as const) {
     assert.equal(part(card(page, key), 'step')!.children[0]!.textContent, step, key);
@@ -256,30 +267,36 @@ test('board client: the four columns place every state, one card per ticket; Nee
     assert.equal(groupHead(page, id).getAttribute('aria-expanded'), 'true', id);
   }
   assert.equal(page.document.activeElement, groupHead(page, 'you:pushed'));
-  assert.deepEqual(keys(page, 'waiting'), ['app/F-2', 'app/Q-1', 'app/T-1', 'app/D-1']);
+  assert.deepEqual(keys(page, 'waiting'), ['app/F-2', 'app/Q-1', 'app/X-2', 'app/T-1', 'app/D-1']);
   assert.equal(part(card(page, 'app/Z-1'), 'step')!.children[0]!.textContent, 'Paused');
   assert.deepEqual(keys(page, 'you').slice(-3).sort(), ['app/F-1', 'app/U-1', 'app/X-1']);
   const all = COLUMNS.flatMap((column) => keys(page, column));
-  assert.deepEqual([all.length, new Set(all).size], [20, 20]);
+  assert.deepEqual([all.length, new Set(all).size], [21, 21]);
   // A job card opens the job's Stream and holds at most one button.
   for (const item of page.$('cols').all().filter((element) => isCard(element) && element.dataset.open !== undefined)) {
     assert.deepEqual([item.dataset.open, actions(item).length <= 1], [keyOfCard(item), true], keyOfCard(item));
   }
   // The filter and the search hide cards, not the count of what needs the user.
   choose(page, 'web');
-  assert.deepEqual([keys(page, 'you'), keys(page, 'working'), page.$('count-you').textContent, page.document.title], [['web/N-2'], [], '5', '(5) Board · Software Factory']);
+  assert.deepEqual([keys(page, 'you'), keys(page, 'working'), youCounts(page)], [['web/N-2'], [], ['1 of 5', '5', '(5) Board · Software Factory']]);
+  choose(page, 'app');
+  assert.deepEqual([youCounts(page), page.$('count-working').textContent], [['4 of 5', '5', '(5) Board · Software Factory'], '7']);
+  search(page, '-1');
+  assert.deepEqual(waits(page), [['app/PL-1'], ['app/N-1'], ['app/R-1'], ['app/H-1']]);
   choose(page, '');
+  search(page, 'r-1');
+  assert.deepEqual([waits(page), youCounts(page)], [[null, null, ['app/R-1'], null], ['1 of 5', '5', '(5) Board · Software Factory']]);
   search(page, 'nothing matches');
   assert.deepEqual(COLUMNS.map((column) => keys(page, column).length), [0, 0, 0, 0]);
-  assert.deepEqual([page.$('count-you').textContent, page.$('count-waiting').textContent, page.$('col-waiting').classList.contains('empty'), page.$('home-count').textContent], ['5', '0', true, '5']);
+  assert.deepEqual([youCounts(page), page.$('count-waiting').textContent, page.$('col-waiting').classList.contains('empty')], [['0 of 5', '5', '(5) Board · Software Factory'], '0', true]);
   // Needs you keeps its count when its cards are hidden: it does not shrink.
   assert.equal(page.$('col-you').classList.contains('empty'), false);
   search(page, '');
-  // Nothing at all: each column shrinks to its name and 0; the title and Home's count lose theirs.
+  // Nothing at all: each column shrinks to its name and 0; the title and the badge lose theirs.
   page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });
   page.streams.at(-1)!.emit('tickets', ticketsEvent([], { queue: QUEUE }));
   assert.deepEqual(COLUMNS.map((column) => [page.$(`count-${column}`).textContent, page.$(`col-${column}`).classList.contains('empty')]), [['0', true], ['0', true], ['0', true], ['0', true]]);
-  assert.deepEqual([page.document.title, page.$('home-count').hidden], ['Board · Software Factory', true]);
+  assert.deepEqual(youCounts(page), ['0', null, 'Board · Software Factory']);
 });
 
 test('board client: a job at a workflow step before the first change works or is paused by the step, and its stop opens the job; a completed workflow waits for its archive in a folded group that no count has, and gives way to its ticket while that is queued', async () => {
@@ -288,7 +305,7 @@ test('board client: a job at a workflow step before the first change works or is
   const jobs = [
     job('W-1', 'working'), job('W-2', 'running_step', { ...early, cost_usd: 0.5 }),
     job('P-1', 'paused', { ...early, cost_usd: 0.75, paused: { from: 'running_step', step: 'workflow_step', at: minutesAgo(5) } }),
-    job('X-1', 'aborted'), job('U-1', 'pushed'), job('C-1', 'completed', { iteration: 0, completion_note: note }), job('C-2', 'completed', { iteration: 0 }),
+    job('X-1', 'failed'), job('U-1', 'pushed'), job('C-1', 'completed', { iteration: 0, completion_note: note }), job('C-2', 'completed', { iteration: 0 }),
   ];
   const page = await openBoard(jobs, [ticket('app/C-1', { job: 'completed' })], { queue: QUEUE });
   // The running step: among the running jobs, the factory at work, its cost so far.
@@ -330,14 +347,6 @@ test('board client: a job at a workflow step before the first change works or is
   tickets({});
   assert.deepEqual([keys(page, 'waiting'), keys(page, 'you').sort(), part(card(page, 'app/C-1'), 'say')!.textContent, page.$('count-you').textContent], [[], ['app/C-1', 'app/C-2'], 'Workflow completed.', '0']);
 
-  // On Home the paused step has its cost and no count of rounds, and the running step is one of the running jobs.
-  const home = await openBoard([...jobs, job('P-2', 'paused', { paused: { from: 'awaiting_review', step: 'gate', at: minutesAgo(5) }, cost_usd: 2 })], [], { hash: '#home' });
-  assert.deepEqual(['app/P-1', 'app/P-2'].map((key) => [part(homeCard(home, key), 'say')!.textContent, part(homeCard(home, key), 'meta')!.textContent]), [
-    ['Paused by you during a workflow step.', '$0.75'], ['Paused by you during iteration 1.', '1 round · $2.00'],
-  ]);
-  assert.match(home.$('home').textContent, /2 jobs running/);
-  assert.equal(homeCard(home, 'app/C-1'), undefined);
-
   // A stop before the first change: the job's page has its choices. One after Implement and a pending
   // decision keep their buttons.
   const cap = { code: 'workflow_edge_cap', message: 'Workflow edge repeat reached limit 1.' };
@@ -346,13 +355,12 @@ test('board client: a job at a workflow step before the first change works or is
     job('E-3', 'needs_human', { ...early, error: cap }), job('E-4', 'needs_human', { ...early, error: { code: 'decision_requested', message: 'Is that right?' } }), job('E-5', 'needs_human', { error: cap }),
     job('E-6', 'needs_human', { ...early, error: { code: 'own_command_failed', message: 'The step launch failed.' } }), job('E-7', 'needs_human', { ...early, error: { code: 'own_command_unknown', message: 'The step launch has no result.' } }),
   ];
-  const [stops, decide] = [await openBoard(stopped, []), await openBoard(stopped, [], { hash: '#home' })];
-  for (const find of [(key: string) => card(stops, key), (key: string) => homeCard(decide, key)]) {
-    assert.deepEqual(stopped.map((row) => [part(find(`app/${row.ticket}`), 'say')!.textContent, ...actions(find(`app/${row.ticket}`))]), [
-      ['Workflow step failed', 'Open the job'], ['Claude review could not run', 'Restart or archive'], ['Workflow stopped', 'Open the job'], ['Waiting for a decision', 'Open the decision'], ['Stopped', 'Restart or archive'],
-      ['Workflow command failed', 'Open the job'], ['Workflow command has no result', 'Open the job'],
-    ]);
-  }
+  const stops = await openBoard(stopped, []);
+  // Those before the first change have no place in a workflow here, so they say neither it nor a round.
+  assert.deepEqual(stopped.map((row) => [part(card(stops, `app/${row.ticket}`), 'say')!.textContent, ...actions(card(stops, `app/${row.ticket}`)), ...metas(card(stops, `app/${row.ticket}`))]), [
+    ['Workflow step failed', 'Open the job'], ['Claude review could not run', 'Restart or archive', '1 round'], ['Workflow stopped', 'Open the job'], ['Waiting for a decision', 'Open the decision'], ['Stopped', 'Restart or archive', '1 round'],
+    ['Workflow command failed', 'Open the job'], ['Workflow command has no result', 'Open the job'],
+  ]);
   button(card(stops, 'app/E-3'), 'Open the job')!.click();
   await stops.flush();
   assert.deepEqual([onJobPage(stops), stops.location.hash], [true, '#app/E-3']);
@@ -381,8 +389,9 @@ test('board client: a Working card says the step, the thin progress, the ready e
   const value = bar as unknown as { value: number; max: number };
   assert.deepEqual([bar.tagName, value.value, value.max, bar.getAttribute('aria-label')], ['PROGRESS', 2, 4, '2 of 4 steps']);
   assert.deepEqual([part(w, 'step')!.textContent, part(w, 'money')!.textContent, part(w, 'now')!.textContent], ['Implementing · ready around 15:04–15:28', '$1.23 so far', 'Implementer Read factory/src/jobs.ts']);
-  // No cost and no steps: neither shows.
+  // No cost and no steps: neither shows. A running card says no rounds, and no cost of zero anywhere.
   assert.deepEqual([part(card(page, 'app/Z'), 'money'), part(card(page, 'app/Z'), 'thin'), part(card(page, 'app/Z'), 'step')!.textContent], [undefined, undefined, 'Implementing']);
+  assert.doesNotMatch(card(page, 'app/Z').textContent, /round|\$0/);
   // A cost with a part that is not known says so; when it is zero it still does not show.
   assert.deepEqual(['app/I', 'app/J', 'app/C'].map((key) => part(card(page, key), 'money')?.textContent), ['at least $1.23 so far', undefined, '$1.23 so far']);
   // Before the log names the reviewer: the Codex gate without the Claude review, else Claude.
@@ -562,8 +571,8 @@ test('board client: Open the decision opens the job page at the message box, or 
   assert.deepEqual([page.document.activeElement, page.$('settings-menu').hidden], [item, false]);
 });
 
-// The stop codes of factory/src and their cards: kind, reason, the Home card's one primary button;
-// the counts from stop.
+// The stop codes of factory/src and their cards: kind, reason, the one primary button of the job's
+// page; the counts from stop.
 const STOP_CARDS: Array<[string, 'decision' | 'error', string, string, Record<string, unknown>?]> = [
   ['simplify_offered', 'decision', 'Simplification offered', 'Skip', { stop: { items: [{}, {}], saves_lines: 15 } }],
   ['escalated', 'decision', 'Question for you', 'Answer 2 questions', { stop: { items: [{}, {}], saves_lines: null } }],
@@ -605,7 +614,7 @@ const STOP_CARDS: Array<[string, 'decision' | 'error', string, string, Record<st
   ['something_new', 'error', 'Stopped', 'Open the job'],
 ];
 
-test('board client: a stop for every stop code: on the board its reason, red only for an error, the code as a tag and Open the decision, Restart or archive, or View merge request after a push stop; the Home\'s Decide card the same one button', async () => {
+test('board client: a stop for every stop code: on the board its reason, red only for an error, the code as a tag and Open the decision, Restart or archive, or View merge request after a push stop; all of them in Decide', async () => {
   const jobs = STOP_CARDS.map(([code, , , , extra], index) => job(`N-${index}`, 'needs_human', { error: { code, message: `The ${code} message.\nMore.` }, ...(extra ?? {}) }));
   const page = await openBoard(jobs, []);
   STOP_CARDS.forEach(([code, kind, reason, , extra], index) => {
@@ -625,14 +634,8 @@ test('board client: a stop for every stop code: on the board its reason, red onl
       assert.doesNotMatch(item.textContent, /!|Stopped/, code);
     }
   });
-  // The Home follows the Board's stop: the same one button, pointing at the stop or the composer.
-  const home = await openBoard(jobs, [], { hash: '#home' });
-  const shown = (item: FakeElement) => buttons(item).map((element) => [element.textContent, element.dataset.open, element.dataset.focus]);
-  STOP_CARDS.forEach(([code], index) => {
-    const key = `app/N-${index}`;
-    assert.equal(homeCard(home, key).closest('#home-decide-list'), home.$('home-decide-list'), code);
-    assert.deepEqual(shown(homeCard(home, key)), shown(card(page, key)), code);
-  });
+  // They all wait in Decide.
+  assert.deepEqual([groups(page, 'you'), groupKeys(page, 'you:decide')!.length], [[`Decide ${STOP_CARDS.length}`], STOP_CARDS.length]);
 });
 
 test('board client: a stop of a workspace\'s own step (the message ownStepFailed makes) says the step in words, with Retry step; every other review_failed keeps the Claude review\'s words', async () => {
@@ -665,15 +668,14 @@ test('board client: a plan whose planner waits for the user is in Needs you once
   ];
   const page = await openBoard([job('P-3', 'working')], tickets, { workspaces: [workspace('app'), workspace('web')], queue: QUEUE });
   assert.deepEqual([keys(page, 'you'), keys(page, 'waiting'), keys(page, 'working')], [['app/P-1', 'web/P-2'], [], ['app/P-3']]);
-  // Home's count holds the Home's own groups, not the plans: the Board's Needs you and the title do.
-  assert.deepEqual([page.$('count-you').textContent, page.document.title, page.$('home-count').hidden], ['2', '(2) Board · Software Factory', true]);
+  assert.deepEqual([groups(page, 'you'), youCounts(page)], [['Answer 2'], ['2', '2', '(2) Board · Software Factory']]);
   const item = card(page, 'app/P-1');
   assert.deepEqual([item.dataset.ticket, item.dataset.open, part(item, 'youdot') !== undefined, part(item, 'say')!.className, part(item, 'say')!.textContent, part(item, 'age')!.textContent],
     ['app/P-1', undefined, true, 'say ask', 'The planner waits for your answer', 'waiting 12 min']);
   assert.deepEqual(actions(item), ['Open the plan']);
   // A filter hides the other workspace's plan, not its count.
   choose(page, 'app');
-  assert.deepEqual([keys(page, 'you'), page.$('count-you').textContent], [['app/P-1'], '2']);
+  assert.deepEqual([keys(page, 'you'), youCounts(page).slice(0, 2)], [['app/P-1'], ['1 of 2', '2']]);
   choose(page, '');
   button(card(page, 'app/P-1'), 'Open the plan')!.click();
   await page.flush();
@@ -681,7 +683,7 @@ test('board client: a plan whose planner waits for the user is in Needs you once
   page.key('Escape');
   // The answer given: the plan goes back to Waiting (P-2 to its queue position) and the count drops.
   page.streams.at(-1)!.emit('tickets', ticketsEvent(tickets.map((row) => ({ ...row, planner_waiting_since: null })), { queue: QUEUE }));
-  assert.deepEqual([keys(page, 'you'), keys(page, 'waiting'), page.$('count-you').textContent, page.$('home-count').hidden], [[], ['web/P-2'], '0', true]);
+  assert.deepEqual([keys(page, 'you'), keys(page, 'waiting'), youCounts(page).slice(0, 2)], [[], ['web/P-2'], ['0', null]]);
 });
 
 test('board client: Waiting\'s groups: Next once all a ticket lands after is merged, After other Tasks land with eight rows then Show N more, folded Not in the queue (Open the plan, Add to queue) and Drafts (Open the plan); positions, check notes and two dependencies then "+ N more"', async () => {
@@ -1254,14 +1256,7 @@ test('board client: api/jobs is read every 60 s while the board shows and nothin
   page.tick(15000);
   await page.flush();
   assert.deepEqual([pending(15000), pending(60000)], [0, 1]);
-  // On the Home, nothing runs: still every 60 s, for its Today in the factory.
-  page.$('open-home').click();
-  reads = jobReads(page).length;
-  page.tick(60000);
-  await page.flush();
-  assert.deepEqual([jobReads(page).length, pending(60000)], [reads + 1, 1]);
   // On a job's page: no read and no timer; back on the board it is armed again.
-  page.$('open-board').click();
   card(page, 'app/T-2').click();
   await page.flush();
   reads = jobReads(page).length;
@@ -1449,27 +1444,32 @@ test('board client: the hashes: #ws/T the job, /changes and /mr its tab, /ticket
   assert.equal(page.pushed.at(-1), '#app/T-1');
 });
 
-test('board client: the retired #merge-requests shows the Board, #board in its place (no new history entry), on load and on a hashchange; nothing is read for it', async () => {
-  const loaded = await openBoard([job('T-1', 'working')], [], { hash: '#merge-requests' });
-  assert.deepEqual([views(loaded), loaded.location.hash, currentTabs(loaded)], [BOARD_SHOWN, '#board', ['open-board']]);
-  assert.equal(loaded.document.getElementById('merge-requests'), null);
-  const page = await openBoard([job('T-1', 'working')], [], { hash: '#home' });
-  const pushed = page.pushed.length;
-  page.location.hash = '#merge-requests';
-  page.window.dispatch('hashchange');
-  await page.flush();
-  assert.deepEqual([views(page), page.location.hash, page.pushed.length], [BOARD_SHOWN, '#board', pushed]);
-  // The job page too goes to the Board.
-  page.location.hash = '#app/T-1';
-  page.window.dispatch('hashchange');
-  await page.flush();
-  assert.equal(onJobPage(page), true);
-  page.location.hash = '#merge-requests';
-  page.window.dispatch('hashchange');
-  await page.flush();
-  assert.deepEqual([onJobPage(page), views(page), page.location.hash], [false, BOARD_SHOWN, '#board']);
-  for (const opened of [loaded, page]) {
-    assert.deepEqual(opened.requests.filter((request) => request.path.includes('merge-requests')), []);
+test('board client: no address, #home and the retired #merge-requests show the Board, #board in their place (no new history entry), on load and on a hashchange, from Stats, from a job and with a draft kept; nothing is read for them', async () => {
+  for (const old of ['', '#home', '#merge-requests']) {
+    const loaded = await openBoard([job('T-1', 'working')], [], { hash: old });
+    assert.deepEqual([loaded.$('board').hidden, loaded.$('cols').hidden, loaded.location.hash, loaded.pushed, currentTabs(loaded), loaded.$('page-select').value, keys(loaded, 'working')],
+      [false, false, '#board', [], ['open-board'], 'board', ['app/T-1']], old);
+    assert.deepEqual([loaded.document.getElementById('home'), loaded.document.getElementById('open-home'), loaded.document.getElementById('merge-requests')], [null, null, null]);
+    for (const from of ['#stats', '#app/T-1']) {
+      const page = await openBoard([job('T-1', 'working')], [], { hash: from });
+      assert.equal(page.$('board').hidden, true, from);
+      const pushed = page.pushed.length;
+      await visit(page, old);
+      assert.deepEqual([page.$('board').hidden, onJobPage(page), page.location.hash, page.pushed.length], [false, false, '#board', pushed], `${old} from ${from}`);
+      assert.deepEqual(page.requests.filter((request) => /merge-requests|home/.test(request.path)), []);
+    }
+    // A begun New ticket asks first; Keep editing keeps the page and what was typed.
+    const draft = await openBoard([], []);
+    draft.$('open-new-ticket').click();
+    draft.$('ticket-title').value = 'Half a thought';
+    await visit(draft, old);
+    assert.deepEqual([draft.$('nt-discard').hidden, draft.$('new-ticket').hidden], [false, false], old);
+    draft.$('nt-keep').click();
+    assert.deepEqual([draft.$('nt-discard').hidden, draft.$('new-ticket').hidden, draft.$('ticket-title').value], [true, false, 'Half a thought'], old);
+    await visit(draft, old);
+    draft.$('nt-discard-ok').click();
+    await draft.flush();
+    assert.deepEqual([draft.$('board').hidden, draft.$('new-ticket').hidden, draft.location.hash], [false, true, '#board'], old);
   }
 });
 
@@ -1480,7 +1480,7 @@ test('board client: Escape on a job screen goes to its Stream, from the Stream t
   assert.deepEqual([onJobPage(page), page.location.hash], [true, '#app/T-1']);
   page.key('Escape');
   // A direct link opened the job: Escape goes to the Board, the focus on the card.
-  assert.deepEqual([onJobPage(page), page.location.hash, page.$('home').hidden, page.document.activeElement], [false, '#board', true, card(page, 'app/T-1')]);
+  assert.deepEqual([onJobPage(page), page.location.hash, page.document.activeElement], [false, '#board', card(page, 'app/T-1')]);
   // From the board, the same.
   card(page, 'app/T-1').click();
   await page.flush();
@@ -1734,7 +1734,7 @@ test('board client: each card has its workspace stripe and chip; the configured 
   assert.deepEqual([card(page, 'web/W-1').className.split(' ').some((name) => name.startsWith('ws-')), part(card(page, 'web/W-1'), 'wschip')!.textContent], [false, 'web']);
 });
 
-test('board client: a labelled workspace\'s chip says its label on the Home, the board and the job page header; its title the name; without the label, the whole name', async () => {
+test('board client: a labelled workspace\'s chip says its label on the board and the job page header; its title the name; without the label, the whole name', async () => {
   const name = 'app-frontend-second';
   const labelled = [workspace(name, undefined, 'second')];
   const jobs = [{ ...job('A-1', 'needs_human'), workspace: name }];
@@ -1744,7 +1744,6 @@ test('board client: a labelled workspace\'s chip says its label on the Home, the
     return [chip.className, chip.textContent, chip.getAttribute('title')!];
   };
   const expected = [`wschip ws-${workspaceColor(name)}`, 'second', `Workspace ${name}`];
-  assert.deepEqual(chipOf(homeCard(await openBoard(jobs, [], { workspaces: labelled, hash: '#home' }), `${name}/A-1`)), expected);
   const board = await openBoard(jobs, [], { workspaces: labelled });
   assert.deepEqual(chipOf(card(board, `${name}/A-1`)), expected);
   board.streams.at(-1)!.emit('workspaces', { workspaces: [workspace(name)] });
@@ -1940,12 +1939,12 @@ const visit = async (page: Page, hash: string): Promise<void> => {
 };
 const WORKLOG = (on: boolean) => ({ open: [], history: [], settings: { on, command: '/opt/propose.sh', day_minutes: 450, command_ok: true, command_problem: null } });
 
-test('board client: every page is named in the top bar, the page select and the browser\'s tab: its entry marked, or none; a page without an entry of its own is a line that cannot be chosen; the choice of a workspace stands on Home, the Board and Stats only', async () => {
+test('board client: every page is named in the top bar, the page select and the browser\'s tab: its entry marked, or none; a page without an entry of its own is a line that cannot be chosen; the choice of a workspace stands on the Board and Stats only', async () => {
   const jobs = [job('T-1', 'ready_for_human_review')];
   const page = await openBoard(jobs, [ticket('app/T-2')], { answers: { 'api/worklog': () => WORKLOG(true) } });
   const pages = page.$('page-select');
   assert.deepEqual(pages.querySelectorAll('option').map((option) => [option.getAttribute('value'), option.textContent]), [
-    ['', 'Board'], ['home', 'Home'], ['board', 'Board'], ['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
+    ['', 'Board'], ['board', 'Board'],['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
     ['settings/workspaces', 'Workspaces'], ['workflow', 'Workflows'], ['settings/skills', 'Skills'], ['settings/digest', 'Digest settings'], ['settings/worklog', 'Worklog settings'],
   ]);
   assert.deepEqual([page.$('page-none').disabled, pages.querySelector('optgroup')!.querySelectorAll('option').length], [true, 5]);
@@ -1954,7 +1953,7 @@ test('board client: every page is named in the top bar, the page select and the 
   const marked = (): string[] => bar.querySelectorAll('[aria-current="page"]').map((node) => node.id);
   const archived = `#archive/app/T-9/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`;
   for (const [hash, entry, shown, name, filter] of [
-    ['#home', 'open-home', ['home', null], 'Home', true], ['#board', 'open-board', ['board', null], 'Board', true],
+    ['#board', 'open-board', ['board', null], 'Board', true],
     ['#stats', 'open-stats', ['stats', null], 'Stats', true], ['#digest', 'open-digest', ['digest', null], 'Digest', false], ['#worklog', 'open-worklog', ['worklog', null], 'Worklog', false],
     ['#settings/workspaces', 'open-settings', ['settings/workspaces', null], 'Workspaces', false], ['#workflow', 'open-settings', ['workflow', null], 'Workflows', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Skills', false],
     ['#settings/digest', 'open-settings', ['settings/digest', null], 'Digest settings', false], ['#settings/worklog', 'open-settings', ['settings/worklog', null], 'Worklog settings', false], ['#new-ticket', 'open-new-ticket', ['', 'New ticket'], 'New ticket', false],
@@ -1962,7 +1961,7 @@ test('board client: every page is named in the top bar, the page select and the 
     ['#app/T-2/ticket', 'open-board', ['', 'Board › T-2'], 'T-2', false], [archived, 'open-board', ['', 'Board › T-9'], 'T-9', false],
   ] as const) {
     await visit(page, hash);
-    assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden], [hash, [entry], shown, `(1) ${name} · Software Factory`, !filter], hash);
+    assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden, page.$('board-count').textContent], [hash, [entry], shown, `(1) ${name} · Software Factory`, !filter, '1'], hash);
     assert.equal(bar.parentElement, page.document.body, hash);
   }
   // An address that worked before gives way to its page's.
@@ -2125,38 +2124,47 @@ test('board client: the menu Settings says how each part stands: while it loads,
   assert.deepEqual(lines(page), ['1 workspace', 'In 1 workspace', 'Loading…', 'Not scheduled', 'Off']);
 });
 
-test('board client: an empty hash, the Home tab, the page select and #home show the Home under the top bar; the Board tab and #board the columns; Escape stays on the Home', async () => {
-  const page = await openBoard([job('T-1', 'needs_human')], [], { hash: '' });
+test('board client: the entry Board and the page select lead to the Board, the entry always to its heading, also from a page that a card opened; a way back goes to the opening card; Escape stays on the Board', async () => {
+  const page = await openBoard([job('T-1', 'needs_human')], [ticket('app/P-1', { planner_waiting_since: minutesAgo(3) })]);
   const pages = page.$('page-select');
-  assert.deepEqual([views(page), page.location.hash, currentTabs(page), pages.value, homeCards(page).map(keyOfCard)], [HOME_SHOWN, '', ['open-home'], 'home', ['app/T-1']]);
+  const at = (): [string, string[], string] => [page.location.hash, currentTabs(page), pages.value];
+  const heading = page.$('board-title');
+  for (const [key, opened] of [['app/T-1', '#app/T-1'], ['app/P-1', '#app/P-1/ticket']] as const) {
+    card(page, key).focus();
+    page.key('Enter');
+    await page.flush();
+    assert.equal(page.location.hash, opened);
+    page.$('open-board').click();
+    assert.deepEqual([at(), page.document.activeElement], [['#board', ['open-board'], 'board'], heading], key);
+    card(page, key).focus();
+    page.key('Enter');
+    await page.flush();
+    page.document.activeElement = null;
+    page.key('Escape');
+    assert.deepEqual([at(), page.document.activeElement], [['#board', ['open-board'], 'board'], card(page, key)], key);
+  }
+  // On the Board itself the entry takes the focus to the heading; Escape changes nothing.
   page.$('open-board').click();
-  assert.deepEqual([views(page), page.location.hash, currentTabs(page), pages.value], [BOARD_SHOWN, '#board', ['open-board'], 'board']);
-  page.$('open-home').click();
-  assert.deepEqual([views(page), page.location.hash, currentTabs(page), pages.value], [HOME_SHOWN, '#home', ['open-home'], 'home']);
+  assert.equal(page.document.activeElement, heading);
   page.key('Escape');
-  assert.deepEqual([views(page), page.location.hash], [HOME_SHOWN, '#home']);
-  page.$('open-board').click();
-  assert.deepEqual([views(page), page.location.hash, currentTabs(page), pages.value], [BOARD_SHOWN, '#board', ['open-board'], 'board']);
-  pages.value = 'home';
-  pages.dispatch('change');
-  assert.deepEqual([views(page), page.location.hash, currentTabs(page), pages.value], [HOME_SHOWN, '#home', ['open-home'], 'home']);
+  assert.deepEqual([page.$('board').hidden, page.location.hash], [false, '#board']);
   pages.value = 'settings/workspaces';
   pages.dispatch('change');
-  assert.deepEqual([page.$('settings').hidden, page.$('drawer').hidden, page.location.hash, pages.value, currentTabs(page)], [false, true, '#settings/workspaces', 'settings/workspaces', ['open-settings']]);
+  assert.deepEqual([page.$('settings').hidden, page.$('board').hidden, at()], [false, true, ['#settings/workspaces', ['open-settings'], 'settings/workspaces']]);
   page.document.activeElement = null;
   page.key('Escape');
-  assert.deepEqual([page.$('settings').hidden, views(page), page.location.hash], [true, BOARD_SHOWN, '#board']);
-  const home = await openBoard([job('T-1', 'needs_human')], [], { hash: '#home' });
-  assert.deepEqual([views(home), home.location.hash, currentTabs(home), home.$('page-select').value, homeCards(home).map(keyOfCard)], [HOME_SHOWN, '#home', ['open-home'], 'home', ['app/T-1']]);
-  const board = await openBoard([job('T-1', 'needs_human')], [], { hash: '#board' });
-  assert.deepEqual([views(board), currentTabs(board)], [BOARD_SHOWN, ['open-board']]);
+  assert.deepEqual([page.$('settings').hidden, page.$('board').hidden, at(), page.document.activeElement], [true, false, ['#board', ['open-board'], 'board'], heading]);
+  // Filtered, its address and the way back from a job keep the choice and the search.
+  choose(page, 'app');
+  search(page, 't-1');
+  card(page, 'app/T-1').click();
+  await page.flush();
+  assert.equal(page.$('open-board').getAttribute('href'), '#board?ws=app&q=t-1');
+  page.document.activeElement = null;
+  page.key('Escape');
+  assert.deepEqual([page.location.hash, page.$('workspace-filter').value, page.$('board-search').value, page.document.activeElement], ['#board?ws=app&q=t-1', 'app', 't-1', card(page, 'app/T-1')]);
 });
 
-// The Home's groups as shown: Decide, Review, In your checkout and Parked, each its cards' keys in
-// order, null while the group is hidden; the headline and its lede.
-const homeGroups = (page: Page): Array<string[] | null> => ['decide', 'review', 'checkout', 'parked']
-  .map((group) => (page.$(`home-${group}`).hidden ? null : page.$(`home-${group}-list`).children.filter(isCard).map(keyOfCard)));
-const homeWords = (page: Page): [string, string] => [page.$('home-title').textContent, page.$('home-lede').textContent];
 const DAY_MS = 86_400_000;
 // A Date frozen at clock.now, which the test moves: Date.now() and new Date() read it.
 function frozenDate(clock: { now: number }): DateConstructor {
@@ -2177,7 +2185,7 @@ function frozenDate(clock: { now: number }): DateConstructor {
 // The page's pending timers of exactly ms.
 const pendingAt = (page: Page, ms: number) => page.timers.filter((timer) => timer.ms === ms && !timer.fired && !timer.cleared);
 
-test('board client: the Home groups what waits by the action it needs, oldest first (a tie by key): Decide (stops, aborts of the last 7 days), Review, In your checkout, Parked (paused, older aborts); the headline, the lede and Home\'s count; the Board\'s count and the title stay its own', async () => {
+test('board client: Needs you groups what waits by the action it needs, oldest first (a tie by key): Decide (stops, aborts of the last 7 days), Review, In your checkout; the older abort and the failed job are folded; the facts and the notes of a card there', async () => {
   const daysAgo = (days: number): string => new Date(Date.now() - days * DAY_MS).toISOString();
   const jobs = [
     job('N', 'needs_human', { updated_at: minutesAgo(30), error: { code: 'max_turns', message: 'x' } }),
@@ -2185,71 +2193,85 @@ test('board client: the Home groups what waits by the action it needs, oldest fi
     job('Y', 'aborted', { updated_at: daysAgo(8) }),
     job('R', 'ready_for_human_review', { updated_at: minutesAgo(90), iteration: 2, cost_usd: 1.5, pending_review_comments: 2, handoff_skipped: { code: 'dirty', message: 'The checkout has changes.' } }),
     { ...job('H', 'handed_over', { updated_at: minutesAgo(10), prepared_commit: 'a'.repeat(40) }), workspace: 'web' },
+    job('Z', 'needs_human', { updated_at: minutesAgo(20), iteration: 0, cost_usd: 0, pending_review_comments: 1, error: { code: 'max_turns', message: 'x' } }),
+    // At a workflow step before the first change that the server gives no place: no round and no step.
+    job('S', 'needs_human', { updated_at: minutesAgo(15), iteration: 0, early_step: true, cost_usd: 0.25, error: { code: 'own_step_failed', message: 'x' } }),
     job('P', 'paused', { updated_at: minutesAgo(5), iteration: 0, cost_usd: 0, paused: { from: 'working', step: 'turn', at: minutesAgo(5) } }),
-    job('W', 'working', { updated_at: minutesAgo(120) }), job('F', 'failed', { updated_at: minutesAgo(200) }), job('D', 'pushed', { updated_at: minutesAgo(200) }),
+    job('W', 'working', { updated_at: minutesAgo(120) }), job('F', 'failed', { updated_at: minutesAgo(200), cost_usd: 0, pending_review_comments: 1 }), job('D', 'pushed', { updated_at: minutesAgo(200) }),
     job('G', 'ready_for_human_review', { updated_at: minutesAgo(100), landing: 'merging' }),
   ];
-  const page = await openBoard(jobs, [], { workspaces: [workspace('app'), workspace('web')], hash: '#home' });
-  assert.deepEqual(homeGroups(page), [['app/X', 'app/N'], ['app/R'], ['web/H'], ['app/Y', 'app/P']]);
-  assert.deepEqual(homeWords(page), ['4 things wait for you', 'X has waited longest, 2 days. 2 jobs are stopped until you decide.']);
-  assert.deepEqual([page.$('home-count').textContent, page.$('home-decide-count').textContent, page.$('home-parked-count').textContent, page.$('count-you').textContent, page.document.title],
-    ['4', '2', '2', '3', '(3) Home · Software Factory']);
+  const page = await openBoard(jobs, [], { workspaces: [workspace('app'), workspace('web')] });
+  assert.deepEqual([waits(page), youCounts(page)], [[null, ['app/X', 'app/N', 'app/Z', 'app/S'], ['app/R'], ['web/H']], ['6', '6', '(6) Board · Software Factory']]);
+  assert.deepEqual(groups(page, 'you').slice(3), ['Stopped, waiting for restart or archive 2 (folded)', 'Pushed, waiting for merge 1 (folded)']);
   // One button each, where the next step is; the facts and notes of a card.
-  const act = (key: string) => buttons(homeCard(page, key)).map((element) => [element.textContent, element.dataset.open, element.dataset.screen, element.dataset.focus]);
-  assert.deepEqual(['app/R', 'web/H', 'app/X', 'app/N', 'app/P'].map(act), [
+  const act = (key: string) => buttons(card(page, key)).map((element) => [element.textContent, element.dataset.open, element.dataset.screen, element.dataset.focus]);
+  assert.deepEqual(['app/R', 'web/H', 'app/X', 'app/N'].map(act), [
     [['Review', 'app/R', 'mr', undefined]], [['View merge request', 'web/H', 'mr', undefined]], [['Restart or archive', 'app/X', undefined, 'composer']],
-    [['Open the decision', 'app/N', undefined, 'composer']], [['Resume', 'app/P', undefined, 'composer']],
+    [['Open the decision', 'app/N', undefined, 'composer']],
   ]);
-  const r = homeCard(page, 'app/R');
+  const r = card(page, 'app/R');
   assert.deepEqual([r.dataset.open, part(r, 'key')!.textContent, part(r, 'wschip')!.textContent, part(r, 'age')!.textContent, part(r, 'title')!.textContent, part(r, 'say')!.textContent],
     ['app/R', 'R', 'app', 'waiting 1 h 30 min', 'Title of R', 'Reviews are clean and the MR text is written.']);
-  const metas = (key: string): string[] => homeCard(page, key).all().filter((element) => element.classList.contains('meta')).map((element) => element.textContent);
-  assert.deepEqual(metas('app/R'), ['2 rounds · $1.50', 'Not handed over to your checkout: The checkout has changes.', '2 review comments not sent']);
+  assert.deepEqual(metas(r), ['2 rounds · $1.50', 'Not handed over to your checkout: The checkout has changes.', '2 review comments not sent']);
   // Zero rounds and a zero cost are shown; a cost not known is left out.
-  assert.deepEqual([metas('app/P'), metas('app/X')], [['0 rounds · $0.00'], ['1 round']]);
+  assert.deepEqual(['app/Z', 'app/X', 'app/S'].map((key) => metas(card(page, key))), [['0 rounds · $0.00', '1 review comment not sent'], ['1 round'], ['$0.25']]);
+  // The folded cards say none of these.
+  groupHead(page, 'you:stopped').click();
+  groupHead(page, 'working:paused').click();
+  assert.deepEqual(['app/F', 'app/Y', 'app/P'].map((key) => metas(card(page, key))), [[], [], ['Paused by you during iteration 1']]);
+  assert.deepEqual(groupKeys(page, 'you:stopped'), ['app/F', 'app/Y'], 'the newest first in a folded group');
   // A cost with a part that is not known says so; one not known at all is still left out.
   page.streams.at(-1)!.emit('jobs', { jobs: jobs.map((row) => (row.ticket === 'R' || row.ticket === 'X' ? { ...row, cost_complete: false } : row)), landings: [] });
-  assert.deepEqual([metas('app/R')[0], metas('app/X')], ['2 rounds · at least $1.50', ['1 round']]);
+  assert.deepEqual([metas(card(page, 'app/R'))[0], metas(card(page, 'app/X'))], ['2 rounds · at least $1.50', ['1 round']]);
   // Review opens the Merge request screen; Board › R, Board goes to the Board, the focus on its card.
-  button(homeCard(page, 'app/R'), 'Review')!.click();
+  button(card(page, 'app/R'), 'Review')!.click();
   await page.flush();
-  assert.deepEqual([onJobPage(page), page.location.hash, page.$('jhead').children[0]!.textContent, page.document.title], [true, '#app/R/mr', 'Board›R', '(3) R · Software Factory']);
+  assert.deepEqual([onJobPage(page), page.location.hash, page.$('jhead').children[0]!.textContent, page.document.title], [true, '#app/R/mr', 'Board›R', '(6) R · Software Factory']);
   page.$('jhead').querySelector('[data-back]')!.click();
-  assert.deepEqual([views(page), page.location.hash, page.document.activeElement], [BOARD_SHOWN, '#board', card(page, 'app/R')]);
-  page.$('open-home').click();
-  // A filter shows its workspace's groups; Home's count stays every workspace's.
-  choose(page, 'web');
-  assert.deepEqual([homeGroups(page), homeWords(page), page.$('home-count').textContent], [[[], null, ['web/H'], null], ['1 thing waits for you', 'H has waited longest, 10 min. Nothing waits on you to go on.'], '4']);
-  assert.deepEqual(page.$('home-decide-list').children.map((child) => [(child as FakeElement).className, child.textContent]), [['empty', 'Nothing to decide.']]);
-  choose(page, '');
+  assert.deepEqual([onJobPage(page), page.location.hash, page.document.activeElement], [false, '#board', card(page, 'app/R')]);
   // The open job leaving goes to the Board; without its card the focus is on the heading.
-  homeCard(page, 'app/N').click();
+  card(page, 'app/N').click();
   await page.flush();
   const at = minutesAgo(20);
   page.streams.at(-1)!.emit('jobs', { jobs: [job('B', 'needs_human', { updated_at: at }), job('A', 'needs_human', { updated_at: at })], landings: [] });
   assert.deepEqual([onJobPage(page), page.location.hash, page.document.activeElement], [false, '#board', page.$('board-title')]);
-  page.$('open-home').click();
-  assert.deepEqual(homeGroups(page), [['app/A', 'app/B'], null, null, null]);
+  assert.deepEqual(waits(page), [null, ['app/A', 'app/B'], null, null]);
+  // Nothing waits: the heading and its count alone.
   page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });
-  assert.deepEqual([homeGroups(page), homeWords(page), page.$('home-count').hidden], [[[], null, null, null], ['Nothing waits for you', 'Nothing waits on you to go on.'], true]);
+  assert.deepEqual([page.$('list-you').children.length, youCounts(page)], [0, ['0', null, 'Board · Software Factory']]);
   // Every value is text.
   page.streams.at(-1)!.emit('jobs', { jobs: [job('E', 'needs_human', { title: '<script>alert(1)</script>' })], landings: [] });
-  assert.deepEqual([part(homeCard(page, 'app/E'), 'title')!.textContent, page.$('home').all().some((element) => element.tagName === 'SCRIPT')], ['<script>alert(1)</script>', false]);
+  assert.deepEqual([part(card(page, 'app/E'), 'title')!.textContent, page.$('cols').all().some((element) => element.tagName === 'SCRIPT')], ['<script>alert(1)</script>', false]);
 });
 
-test('board client: an abort waits in Decide for exactly 7 days, then is Parked by the timer at its cutoff', async () => {
+test('board client: an abort waits in Decide for exactly 7 days, then the timer at its cutoff moves it to the folded stopped group, also with Stats open; the focus on it goes to the group\'s button', async () => {
   const clock = { now: Date.now() };
   const aborted = job('U', 'aborted', { updated_at: new Date(clock.now - 7 * DAY_MS).toISOString() });
-  const page = await openBoard([aborted], [], { hash: '#home', globals: { Date: frozenDate(clock) } });
-  assert.deepEqual([homeGroups(page), page.$('home-count').textContent], [[['app/U'], null, null, null], '1']);
-  const [cutoff] = pendingAt(page, 1);
-  assert.ok(cutoff);
-  clock.now += 1;
-  cutoff.fire();
-  assert.deepEqual([homeGroups(page), page.$('home-count').hidden, homeWords(page)[0]], [[[], null, null, ['app/U']], true, 'Nothing waits for you']);
+  for (const hash of ['#board', '#stats']) {
+    clock.now = Date.parse(aborted.updated_at) + 7 * DAY_MS;
+    const page = await openBoard([aborted], [], { hash, globals: { Date: frozenDate(clock) } });
+    assert.deepEqual([waits(page), youCounts(page).slice(0, 2)], [[null, ['app/U'], null, null], ['1', '1']]);
+    if (hash === '#board') {
+      card(page, 'app/U').focus();
+    }
+    const [cutoff] = pendingAt(page, 1);
+    assert.ok(cutoff);
+    clock.now += 1;
+    cutoff.fire();
+    assert.deepEqual([waits(page), groups(page, 'you'), youCounts(page).slice(0, 2)], [[null, null, null, null], ['Stopped, waiting for restart or archive 1 (folded)'], ['0', null]]);
+    assert.equal(page.document.title, hash === '#board' ? 'Board · Software Factory' : 'Stats · Software Factory');
+    if (hash === '#board') {
+      assert.equal(page.document.activeElement, groupHead(page, 'you:stopped'));
+      // Open, the group gives the focus to the card; a redraw keeps it there.
+      groupHead(page, 'you:stopped').click();
+      card(page, 'app/U').focus();
+      page.streams.at(-1)!.emit('jobs', { jobs: [aborted], landings: [] });
+      assert.equal(page.document.activeElement, card(page, 'app/U'));
+    }
+  }
 });
 
-test('board client: in an auto_land workspace a connected coordinator owns the stops and recent aborts, out of every Home group and both counts; a stop only the user decides stays; quiet past 2 h, a request unanswered for 2 min, and back on a new status', async () => {
+test('board client: in an auto_land workspace a connected coordinator has the stops and recent aborts, oldest first, under Working after the running jobs and before Paused, counted there; a stop only the user decides stays; quiet past 2 h, a request unanswered for 2 min, and back on a new status, also with Stats open', async () => {
   const clock = { now: Date.now() };
   const ago = (ms: number): string => new Date(clock.now - ms).toISOString();
   const EMPTY = { version: 1, status: null, questions: [], link: null, next_question: 1, status_requested_at: null };
@@ -2261,60 +2283,72 @@ test('board client: in an auto_land workspace a connected coordinator owns the s
     sf('S-2', 'needs_human', { error: { code: 'tests_failed', message: 'x' }, home_user_only: true }),
     sf('S-5', 'needs_human', { error: { code: 'workflow_floor_unmet', message: 'x' }, home_user_only: true }),
     sf('S-3', 'aborted', { updated_at: ago(DAY_MS) }),
-    sf('S-4', 'ready_for_human_review'),
+    sf('S-4', 'ready_for_human_review'), sf('S-6', 'failed'), sf('S-7', 'aborted', { updated_at: ago(8 * DAY_MS) }),
+    sf('W-1', 'working'), sf('P-1', 'paused', { paused: { from: 'working', step: 'turn', at: ago(60_000) } }),
     { ...job('A-1', 'needs_human', { updated_at: ago(120_000) }), workspace: 'app' },
   ];
   const page = await openBoard(jobs, [], {
-    workspaces: [{ ...workspace('software-factory'), auto_land: true }, workspace('app')], hash: '#home', globals: { Date: frozenDate(clock) },
+    workspaces: [{ ...workspace('software-factory'), auto_land: true }, workspace('app')], globals: { Date: frozenDate(clock) },
     answers: { 'api/coordinator': () => coordinator },
   });
   const reads = (): number => page.requests.filter((request) => request.path === 'api/coordinator').length;
-  const ALL: Array<string[] | null> = [['software-factory/S-3', 'app/A-1', 'software-factory/S-1', 'software-factory/S-2', 'software-factory/S-5'], ['software-factory/S-4'], null, null];
-  const OWNED: Array<string[] | null> = [['app/A-1', 'software-factory/S-2', 'software-factory/S-5'], ['software-factory/S-4'], null, null];
-  const shown = (): unknown[] => [homeGroups(page), page.$('home-count').textContent, homeWords(page)[0], page.$('count-you').textContent];
+  // Decide, Review, With the coordinator; the three counts and Working's.
+  const ALL = [['software-factory/S-3', 'app/A-1', 'software-factory/S-1', 'software-factory/S-2', 'software-factory/S-5'], ['software-factory/S-4'], null, '6', '6', '(6)', '2'];
+  const OWNED = [['app/A-1', 'software-factory/S-2', 'software-factory/S-5'], ['software-factory/S-4'], ['software-factory/S-3', 'software-factory/S-1'], '4', '4', '(4)', '4'];
+  const shown = (): unknown[] => {
+    const [heading, badge, title] = youCounts(page);
+    return [groupKeys(page, 'you:decide'), groupKeys(page, 'you:review'), groupKeys(page, 'working:coordinator'), heading, badge, title.split(' ')[0], page.$('count-working').textContent];
+  };
   const changed = async (state: Record<string, unknown>): Promise<void> => {
     coordinator = state;
     page.streams.at(-1)!.emit('coordinator', {});
     await page.flush();
   };
-  // No state read yet, or no status: disconnected, everything shows.
-  assert.deepEqual([shown(), reads()], [[ALL, '6', '6 things wait for you', '5'], 0]);
+  // No status: disconnected, everything waits for the user. The page reads the state once for each event.
+  assert.deepEqual([shown(), reads()], [ALL, 1]);
   await changed(EMPTY);
-  assert.deepEqual([shown(), reads()], [[ALL, '6', '6 things wait for you', '5'], 1]);
-  // Connected: its stops and recent aborts leave the Home and both counts; the Board keeps them.
+  assert.deepEqual([shown(), reads()], [ALL, 2]);
+  // Connected: its stops and recent aborts stand with the coordinator and are not counted as waiting.
   const connectedAt = clock.now;
   await changed({ ...EMPTY, status: { text: 'Landing SF-1', at: ago(0) } });
-  assert.deepEqual(shown(), [OWNED, '4', '4 things wait for you', '5']);
-  assert.equal(homeWords(page)[1], 'A-1 has waited longest, 2 min. 3 jobs are stopped until you decide.');
-  // Exactly 2 hours old is still connected; past it, the timer at the cutoff gives them back.
+  assert.deepEqual(shown(), OWNED);
+  assert.deepEqual([groups(page, 'working'), groups(page, 'you')], [['-', 'With the coordinator 2', 'Paused 1 (folded)'], ['Decide 3', 'Review 1', 'Stopped, waiting for restart or archive 2 (folded)']]);
+  // A choice of a workspace: Working counts what shows there.
+  choose(page, 'app');
+  assert.deepEqual([groups(page, 'working'), page.$('count-working').textContent, page.$('count-you').textContent], [[], '0', '1 of 4']);
+  choose(page, '');
+  // Exactly 2 hours old is still connected; past it, the timer at the cutoff gives them back, also with Stats open.
   clock.now = connectedAt + 2 * 3600_000;
   page.streams.at(-1)!.emit('jobs', { jobs, landings: [] });
-  assert.deepEqual(shown()[0], OWNED);
+  assert.deepEqual(shown(), OWNED);
   const [quiet] = pendingAt(page, 2 * 3600_000 + 1);
   assert.ok(quiet);
+  page.$('open-stats').click();
+  await page.flush();
   clock.now += 1;
   quiet.fire();
-  assert.deepEqual(shown(), [ALL, '6', '6 things wait for you', '5']);
+  assert.deepEqual([shown(), page.document.title], [ALL, '(6) Stats · Software Factory']);
   // A new status: connected again. A request for a status newer than it: connected for 2 minutes.
   const statusAt = clock.now;
   await changed({ ...EMPTY, status: { text: 'Back', at: ago(0) } });
-  assert.deepEqual(shown()[0], OWNED);
+  assert.deepEqual([shown(), page.document.title], [OWNED, '(4) Stats · Software Factory']);
   clock.now += 30_000;
   await changed({ ...EMPTY, status: { text: 'Back', at: new Date(statusAt).toISOString() }, status_requested_at: ago(0) });
   const requested = clock.now;
   clock.now = requested + 2 * 60_000 - 1;
   page.streams.at(-1)!.emit('jobs', { jobs, landings: [] });
-  assert.deepEqual(shown()[0], OWNED);
+  assert.deepEqual(shown(), OWNED);
   const [expiry] = pendingAt(page, 2 * 60_000);
   assert.ok(expiry);
   clock.now = requested + 2 * 60_000;
   expiry.fire();
-  assert.deepEqual(shown()[0], ALL);
+  assert.deepEqual([shown(), page.document.title], [ALL, '(6) Stats · Software Factory']);
+  page.$('open-board').click();
   // The status that answers the request: connected again; a status time that does not parse is not.
   await changed({ ...EMPTY, status: { text: 'Answered', at: ago(0) } });
-  assert.deepEqual(shown()[0], OWNED);
+  assert.deepEqual(shown(), OWNED);
   await changed({ ...EMPTY, status: { text: 'Odd', at: 'not a time' } });
-  assert.deepEqual(shown()[0], ALL);
+  assert.deepEqual(shown(), ALL);
   // A reconnect of the stream reads the state again (the server sends a coordinator event on connect).
   coordinator = { ...EMPTY, status: { text: 'Again', at: ago(0) } };
   const before = reads();
@@ -2325,123 +2359,250 @@ test('board client: in an auto_land workspace a connected coordinator owns the s
   stream.emit('open');
   stream.emit('coordinator', {});
   await page.flush();
-  assert.deepEqual([shown()[0], reads()], [OWNED, before + 1]);
+  assert.deepEqual([shown(), reads()], [OWNED, before + 1]);
 });
 
-test('board client: the visible page reads api/workspaces on its minute tick, so the Home follows auto_land in the registry; a workspaces event during the read wins; a hidden page reads nothing', async () => {
+test('board client: the visible page reads api/workspaces on its minute tick, so the Board follows auto_land in the registry; a workspaces event during the read wins; a hidden page reads nothing', async () => {
   const intervals: Array<() => void> = [];
   const sfOn = { ...workspace('software-factory'), auto_land: true as const };
   const sfOff = workspace('software-factory');
   let registry: unknown = { workspaces: [sfOn] };
   const page = await openBoard([{ ...job('S-1', 'needs_human'), workspace: 'software-factory' }], [], {
-    workspaces: [sfOn], hash: '#home',
+    workspaces: [sfOn],
     globals: { setInterval: (run: () => void) => intervals.push(run) },
     answers: { 'api/coordinator': () => ({ status: { text: 'x', at: new Date().toISOString() }, questions: [], link: null, status_requested_at: null }), 'api/workspaces': () => registry },
   });
   const reads = (): number => page.requests.filter((request) => request.path === 'api/workspaces').length;
-  page.streams.at(-1)!.emit('coordinator', {});
-  await page.flush();
-  assert.deepEqual([homeGroups(page)[0], intervals.length], [[], 1]);
+  const placed = (): Array<string[] | null> => [groupKeys(page, 'you:decide'), groupKeys(page, 'working:coordinator')];
+  const [WITH_USER, WITH_COORDINATOR] = [[['software-factory/S-1'], null], [null, ['software-factory/S-1']]];
+  assert.deepEqual([placed(), intervals.length], [WITH_COORDINATOR, 1]);
   // auto_land turned off in the registry: the next tick shows the stop.
   registry = { workspaces: [sfOff] };
   intervals[0]!();
   await page.flush();
-  assert.deepEqual([homeGroups(page)[0], reads()], [['software-factory/S-1'], 1]);
+  assert.deepEqual([placed(), reads()], [WITH_USER, 1]);
   // Turned on again, but a workspaces event (off) comes while the read is out: the event wins.
   registry = { workspaces: [sfOn] };
   intervals[0]!();
   page.streams.at(-1)!.emit('workspaces', { workspaces: [sfOff] });
   await page.flush();
-  assert.deepEqual([homeGroups(page)[0], reads()], [['software-factory/S-1'], 2]);
+  assert.deepEqual([placed(), reads()], [WITH_USER, 2]);
   // The next tick reads it.
   intervals[0]!();
   await page.flush();
-  assert.deepEqual([homeGroups(page)[0], reads()], [[], 3]);
+  assert.deepEqual([placed(), reads()], [WITH_COORDINATOR, 3]);
   page.document.visibilityState = 'hidden';
   intervals[0]!();
   await page.flush();
   assert.equal(reads(), 3);
 });
 
-test('board client: the lede says the jobs stopped until the user decides first, else the user\'s hold of the queue, else that nothing waits; the usage limit reset\'s and the automatic landing\'s holds are not the user\'s, and the Board still shows them with Release', async () => {
-  const stopped = job('N', 'needs_human', { updated_at: minutesAgo(30), error: { code: 'max_turns', message: 'x' } });
+test('board client: a hold of the queue by a usage limit reset or an automatic landing is not the user\'s, and has Release', async () => {
   const held = (reason: string, manual: boolean) => ({ ...QUEUE, held: true, hold_reason: reason, manual_hold: manual });
-  const page = await openBoard([stopped], [], { hash: '#home', queue: held('Wait for the release', true) });
-  const lede = (): string => homeWords(page)[1];
-  assert.equal(lede(), 'N has waited longest, 30 min. 1 job is stopped until you decide.');
-  page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });
-  assert.equal(lede(), 'The queue is on hold.');
+  const page = await openBoard([], [], { queue: held('Wait for the release', true) });
+  assert.equal(page.$('qstatus').textContent, 'Held by you: Wait for the release');
   for (const reason of ['usage limit reset; release the queue to go on', 'auto_land:software-factory/SF-1 0123456789ab holds the run queue until its update\'s outcome is applied', 'auto_land:software-factory/SF-1 The update failed: smoke_failed']) {
     page.streams.at(-1)!.emit('tickets', ticketsEvent([], { queue: held(reason, false) }));
-    assert.equal(lede(), 'Nothing waits on you to go on.', reason);
     assert.deepEqual([page.$('queue-hold').textContent, page.$('qstatus').textContent], ['Release the queue', `Held: ${reason}`], reason);
   }
-  page.streams.at(-1)!.emit('tickets', ticketsEvent([], { queue: QUEUE }));
-  assert.equal(lede(), 'Nothing waits on you to go on.');
 });
 
-test('board client: Today in the factory counts the Tasks landed today by the browser\'s clock (the rows Zen reads), the running and queued jobs and the earliest ready estimate in the workspaces shown; Open the Board keeps the filter; at local midnight it starts the new day', async () => {
-  const clock = { offset: 0 };
-  const landings = [landing('app/L-1', minutesAgo(5)), landing('web/L-2', minutesAgo(3)), landing('app/L-3', '2026-11-01T10:00:00.000Z')];
-  const running = [
-    job('W-1', 'working', { progress: progress() }), job('W-2', 'working', { progress: progress({ ready_from: '2026-11-11T14:00:00.000Z', ready_to: '2026-11-11T14:30:00.000Z' }) }),
-    { ...job('W-3', 'working'), workspace: 'web' },
+test('board client: with the coordinator a job\'s card has the lines of a card that waits for the user, once each, and no mark of the user', async () => {
+  const sf = (ticket: string, extra: Record<string, unknown>) => ({ ...job(ticket, 'needs_human', { error: { code: 'max_turns', message: 'x' }, ...extra }), workspace: 'sf' });
+  const place = { id: 'score', kind: 'skill', state: 'failed', visits: 2, number: 3, total: 7 };
+  const jobs = [
+    sf('A', { updated_at: minutesAgo(9), iteration: 2, cost_usd: 0, pending_review_comments: 2, handoff_skipped: { message: 'The checkout has changes.' }, task_changed: true }),
+    sf('B', { updated_at: minutesAgo(8), iteration: 0, early_step: true, own_step: place, cost_usd: 0.5, error: { code: 'own_step_failed', message: 'x' } }),
+    sf('C', { updated_at: minutesAgo(7), iteration: 0, early_step: true, error: { code: 'own_step_failed', message: 'x' } }),
+    sf('D', { updated_at: minutesAgo(6), iteration: 1, cost_usd: 1.5, cost_complete: false }),
   ];
-  const tickets = [ticket('app/Q-1', { queue_position: 1 }), ticket('app/Q-2', { queue_position: 2 }), ticket('app/Q-3')];
-  const page = await openBoard(running, tickets, { workspaces: [workspace('app'), workspace('web')], hash: '#home', landings, queue: QUEUE, globals: { Date: shiftedDate(clock) } });
-  const today = (): string[] => page.$('home-today-list').children.map((child) => child.textContent);
-  assert.deepEqual([today(), page.$('home-open-board').getAttribute('href'), zenWords(page)[1]], [['2 Tasks landed today', '3 jobs running', '2 tickets queued', 'Next ready around 15:04–15:28'], '#board', 'Zen: 2 landed today']);
-  choose(page, 'web');
-  assert.deepEqual([today(), page.$('home-open-board').getAttribute('href'), zenWords(page)[1]], [['1 Task landed today', '1 job running', 'No ticket queued'], '#board?ws=web', 'Zen: 2 landed today']);
-  // The link opens the Board with the filter.
-  page.location.hash = '#board?ws=web';
-  page.window.dispatch('hashchange');
-  await page.flush();
-  assert.deepEqual([views(page), page.$('workspace-filter').value, keys(page, 'working')], [BOARD_SHOWN, 'web', ['web/W-3']]);
-  page.location.hash = '#home';
-  page.window.dispatch('hashchange');
-  choose(page, '');
-  // Midnight: the timer at the next local midnight draws again, for the new day.
-  const now = new Date();
-  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-  const timer = page.timers.find((candidate) => !candidate.fired && !candidate.cleared && Math.abs(candidate.ms - (midnight - now.getTime())) < 5000)!;
-  assert.ok(timer);
-  clock.offset = midnight - Date.now() + 60000;
-  timer.fire();
-  assert.deepEqual([today()[0], zenWords(page)[1]], ['Nothing landed yet today', 'Zen: 0 landed today']);
-  page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });
-  page.streams.at(-1)!.emit('tickets', ticketsEvent([], { queue: QUEUE }));
-  assert.deepEqual(today(), ['Nothing landed yet today', 'No job running', 'No ticket queued']);
+  const lines = [
+    ['2 rounds · $0.00', 'Not handed over to your checkout: The checkout has changes.', 'Task file changed since the job started', '2 review comments not sent'],
+    ['step 3 of 7 · $0.50'], [], ['1 round · at least $1.50'],
+  ];
+  const status = { text: 'x', at: new Date().toISOString() };
+  for (const connected of [true, false]) {
+    const page = await openBoard(jobs, [], { workspaces: [{ ...workspace('sf'), auto_land: true }], answers: { 'api/coordinator': () => coordinatorState({ status: connected ? status : null }) } });
+    const group = connected ? 'working:coordinator' : 'you:decide';
+    assert.deepEqual(groupKeys(page, group), ['sf/A', 'sf/B', 'sf/C', 'sf/D'], group);
+    assert.deepEqual(['sf/A', 'sf/B', 'sf/C', 'sf/D'].map((key) => metas(card(page, key))), lines, group);
+    assert.deepEqual(jobs.map((row) => [part(card(page, `sf/${row.ticket}`), 'youdot') !== undefined, card(page, `sf/${row.ticket}`).classList.contains('you'), actions(card(page, `sf/${row.ticket}`)).length]), jobs.map(() => [!connected, !connected, 1]), group);
+  }
 });
 
-test('board client: on the home j and k move between its cards, a redraw keeps the focus, Enter opens the focused one', async () => {
-  const jobs = [job('A', 'needs_human', { updated_at: minutesAgo(30) }), job('B', 'ready_for_human_review', { updated_at: minutesAgo(10) }), job('W', 'working')];
-  const page = await openBoard(jobs, [ticket('app/Q')], { hash: '#home' });
+// A question of the coordinator, and Answer's cards as they show: a question's ID, or a plan's key.
+const question = (id: string, at: unknown, text = `Text of ${id}`) => ({ id, text, ...(at === undefined ? {} : { at }) });
+const questionCards = (page: Page): FakeElement[] => page.$('list-you').all().filter((item) => isCard(item) && item.dataset.question !== undefined);
+const questionOf = (page: Page, id: string): FakeElement => questionCards(page).find((item) => item.dataset.question === id)!;
+
+test('board client: Answer holds the questions and the waiting plans, oldest first; at one time a question before a plan, q2 before q10, plans by key; questions without a readable time come last with "waiting" and no age', async () => {
+  const at = minutesAgo(20);
+  const questions = [question('q10', at), question('q12', 'yesterday'), question('q2', at), question('q3', undefined), question('q11', minutesAgo(5)), question('q1', minutesAgo(1)), question('q2', minutesAgo(60)), { id: 'q9' }, 'odd'];
+  const tickets = [ticket('web/P', { planner_waiting_since: at }), ticket('app/P', { planner_waiting_since: at, queue_position: 1 }), ticket('app/O', { planner_waiting_since: minutesAgo(30) })];
+  const page = await openBoard([], tickets, { workspaces: [workspace('app'), workspace('web')], queue: QUEUE, answers: { 'api/coordinator': () => coordinatorState({ questions }) } });
+  assert.deepEqual(waits(page), [['app/O', 'q2', 'q10', 'app/P', 'web/P', 'q11', 'q1', 'q3', 'q12'], null, null, null]);
+  assert.deepEqual(youCounts(page), ['9', '9', '(9) Board · Software Factory']);
+  assert.deepEqual(['q2', 'q3', 'q12'].map((id) => [part(questionOf(page, id), 'age')!.textContent, part(questionOf(page, id), 'age')!.getAttribute('title') !== null]), [['waiting 20 min', true], ['waiting', false], ['waiting', false]]);
+});
+
+test('board client: a question\'s card says who asks, its text as text and the age, and opens the one chat in a new tab, else says where to answer; it stands under every workspace and every search', async () => {
+  const text = 'Merge <b>now</b>?\n<script>alert(1)</script>';
+  let state = coordinatorState({ questions: [{ ...question('q1', minutesAgo(12), text), workspace: 'app', ticket: 'T-1' }], link: 'https://claude.ai/code/session_1?x=1#y' });
+  const page = await openBoard([job('T-1', 'needs_human')], [], { workspaces: [workspace('app'), workspace('web')], answers: { 'api/coordinator': () => state } });
+  const shown = questionOf(page, 'q1');
+  assert.deepEqual([part(shown, 'say')!.textContent, part(shown, 'asked')!.textContent, part(shown, 'age')!.textContent, part(shown, 'youdot') !== undefined], ['The coordinator asks', text, 'waiting 12 min', true]);
+  assert.equal(shown.all().some((item) => item.tagName === 'SCRIPT' || item.tagName === 'B'), false);
+  assert.deepEqual(shown.querySelectorAll('a').map((link) => [link.textContent, link.getAttribute('href') ?? link.href, link.target, link.rel]), [['Answer in the chat', 'https://claude.ai/code/session_1?x=1#y', '_blank', 'noopener noreferrer']]);
+  // Counted once, also under another workspace and a search that nothing else passes.
+  choose(page, 'web');
+  assert.deepEqual([waits(page), youCounts(page)], [[['q1'], null, null, null], ['1 of 2', '2', '(2) Board · Software Factory']]);
+  search(page, 'nothing');
+  assert.deepEqual([waits(page), youCounts(page)[0]], [[['q1'], null, null, null], '1 of 2']);
+  choose(page, '');
+  search(page, '');
+  const changed = async (link: unknown): Promise<void> => {
+    state = { ...state, link } as typeof state;
+    page.streams.at(-1)!.emit('coordinator', {});
+    await page.flush();
+  };
+  for (const link of [null, undefined, 7, '', 'claude.ai/code', 'javascript:alert(1)', 'http://claude.ai/code', 'https://claude.ai.evil.test/', 'https://evil.test/claude.ai', 'https://claude.ai:8443/', 'https://user@claude.ai/', 'https://user:pw@claude.ai/', 'https://www.claude.ai/']) {
+    await changed(link);
+    assert.deepEqual([questionOf(page, 'q1').querySelectorAll('a').length, metas(questionOf(page, 'q1'))], [0, ['Answer in the chat where the coordinator asked.']], String(link));
+  }
+  await changed('https://claude.ai');
+  assert.equal(questionOf(page, 'q1').querySelectorAll('a').length, 1);
+});
+
+test('board client: j, k and Enter visit a question\'s card and open its chat; the focus stays on the card or its link over a redraw that changes the order, goes to the card without the link and to the heading without the question', async () => {
+  const [first, second] = [question('q1', minutesAgo(9)), question('q2', minutesAgo(5))];
+  let state = coordinatorState({ questions: [first, second], link: 'https://claude.ai/code/s' });
+  const page = await openBoard([job('T-1', 'needs_human')], [ticket('app/P', { planner_waiting_since: minutesAgo(7) })], { answers: { 'api/coordinator': () => state } });
+  const changed = async (extra: Record<string, unknown>): Promise<void> => {
+    state = { ...state, ...extra };
+    page.streams.at(-1)!.emit('coordinator', {});
+    await page.flush();
+  };
+  const at = (): FakeElement | null => page.document.activeElement;
+  let opened = 0;
+  const listen = (): void => questionOf(page, 'q1').querySelector('a')!.addEventListener('click', () => (opened += 1));
+  listen();
   page.key('j');
-  assert.equal(page.document.activeElement, homeCard(page, 'app/A'));
+  assert.equal(at(), questionOf(page, 'q1'));
+  page.key('Enter');
+  assert.deepEqual([opened, page.location.hash, at()], [1, '#board', questionOf(page, 'q1')]);
   page.key('j');
+  assert.equal(at(), card(page, 'app/P'));
   page.key('j');
-  assert.equal(page.document.activeElement, homeCard(page, 'app/B'));
-  page.streams.at(-1)!.emit('jobs', { jobs, landings: [] });
-  assert.equal(page.document.activeElement, homeCard(page, 'app/B'));
+  assert.equal(at(), questionOf(page, 'q2'));
+  page.key('j');
+  assert.equal(at(), card(page, 'app/T-1'));
   page.key('k');
-  assert.equal(page.document.activeElement, homeCard(page, 'app/A'));
+  // The order changes: the focus stays on the same question, on its card and on its link.
+  await changed({ questions: [first, { ...second, at: minutesAgo(30) }] });
+  assert.deepEqual([groupKeys(page, 'you:answer'), at()], [['q2', 'q1', 'app/P'], questionOf(page, 'q2')]);
+  questionOf(page, 'q2').querySelector('a')!.focus();
+  await changed({ questions: [first, second] });
+  assert.deepEqual([groupKeys(page, 'you:answer'), at()], [['q1', 'app/P', 'q2'], questionOf(page, 'q2').querySelector('a')]);
+  // Only the link goes: its card has the focus, where Enter does nothing.
+  await changed({ link: null });
+  assert.equal(at(), questionOf(page, 'q2'));
   page.key('Enter');
   await page.flush();
-  assert.deepEqual([onJobPage(page), page.location.hash], [true, '#app/A']);
-  page.location.hash = '#home';
-  page.window.dispatch('hashchange');
-  await page.flush();
-  assert.deepEqual([views(page), page.document.activeElement], [HOME_SHOWN, homeCard(page, 'app/A')]);
+  assert.deepEqual([page.location.hash, at(), page.$('board').hidden], ['#board', questionOf(page, 'q2'), false]);
+  // The question goes: the Board's heading. A focus on another card stays there.
+  await changed({ questions: [first] });
+  assert.deepEqual([at(), youCounts(page)[0]], [page.$('board-title'), '3']);
+  card(page, 'app/P').focus();
+  await changed({ questions: [] });
+  assert.deepEqual([at(), questionCards(page).length, youCounts(page)[0]], [card(page, 'app/P'), 0, '2']);
 });
 
-test('board client: a ticket Create and plan made from the home opens its page once listed; Cancel of a clean form goes back to the board with its filter', async () => {
-  const page = await openBoard([], [], { hash: '#home' });
+test('board client: before the first answer Needs you says that the questions load; a failed read says so above the last ones, which stay and count, and its status still ends; only the latest read counts', async () => {
+  const clock = { now: Date.now() };
+  const status = { text: 'x', at: new Date(clock.now).toISOString() };
+  const page = await openBoard([{ ...job('S-1', 'needs_human'), workspace: 'sf' }], [], {
+    workspaces: [{ ...workspace('sf'), auto_land: true }], globals: { Date: frozenDate(clock) }, answers: { 'api/coordinator': () => undefined },
+  });
+  const reads = (): FetchRequest[] => page.requests.filter((request) => request.path === 'api/coordinator');
+  const line = (): string | undefined => part(page.$('list-you'), 'grpnote')?.textContent;
+  const FAILED = 'Could not read the coordinator\'s questions.';
+  const read = async (): Promise<FetchRequest> => {
+    page.streams.at(-1)!.emit('coordinator', {});
+    await page.flush();
+    return reads().at(-1)!;
+  };
+  // Until then the counts have the jobs and the plans, and the coordinator counts as disconnected.
+  assert.deepEqual([line(), groups(page, 'you'), youCounts(page).slice(0, 2)], ['Loading coordinator questions…', ['Decide 1'], ['1', '1']]);
+  reads()[0]!.fail();
+  await page.flush();
+  assert.deepEqual([line(), groups(page, 'you'), youCounts(page).slice(0, 2)], [FAILED, ['Decide 1'], ['1', '1']]);
+  // An older answer that comes after a newer one changes nothing.
+  const older = await read();
+  const newer = await read();
+  newer.respond(200, coordinatorState({ status, questions: [question('q1', minutesAgo(2))] }));
+  await page.flush();
+  older.respond(200, coordinatorState({ questions: [question('q9', minutesAgo(2))] }));
+  await page.flush();
+  assert.deepEqual([line(), groups(page, 'you'), groups(page, 'working'), youCounts(page).slice(0, 2)], [undefined, ['Answer 1'], ['With the coordinator 1'], ['1', '1']]);
+  // An older one that fails late does not either.
+  const late = await read();
+  (await read()).respond(200, coordinatorState({ status, questions: [question('q2', minutesAgo(2))] }));
+  await page.flush();
+  late.fail();
+  await page.flush();
+  assert.deepEqual([line(), groupKeys(page, 'you:answer')], [undefined, ['q2']]);
+  // Each way to fail keeps the last questions under the line, first in the column.
+  for (const end of [(request: FetchRequest) => request.fail(), (request: FetchRequest) => request.respond(500, ''), (request: FetchRequest) => request.respond(200, { questions: 'odd' })]) {
+    end(await read());
+    await page.flush();
+    assert.deepEqual([line(), (page.$('list-you').children[0] as FakeElement).classList.contains('grpnote'), groupKeys(page, 'you:answer'), youCounts(page).slice(0, 2), groups(page, 'working')], [FAILED, true, ['q2'], ['1', '1'], ['With the coordinator 1']]);
+  }
+  // The status of the last good answer ends at its cutoff.
+  clock.now += 2 * 3600_000 + 1;
+  pendingAt(page, 2 * 3600_000 + 1)[0]!.fire();
+  assert.deepEqual([groups(page, 'you'), groups(page, 'working'), youCounts(page).slice(0, 2)], [['Answer 1', 'Decide 1'], [], ['2', '2']]);
+  // The next good answer clears the line; without the question its card is gone.
+  (await read()).respond(200, coordinatorState());
+  await page.flush();
+  assert.deepEqual([line(), groups(page, 'you'), youCounts(page).slice(0, 2)], [undefined, ['Decide 1'], ['1', '1']]);
+});
+
+test('board client: a plan whose planner waits stands beside the ended job of its ticket, each in its group and count: a failed one folded, a recent abort in Decide; the focus tells the two apart over a redraw and a return', async () => {
+  const waiting = (key: string, state: string) => ticket(key, { planner_waiting_since: minutesAgo(5), job: state });
+  const jobs = [job('T-1', 'aborted', { updated_at: minutesAgo(9 * 24 * 60) }), job('T-2', 'aborted'), job('T-3', 'completed'), job('T-4', 'needs_human', { error: { code: 'max_turns', message: 'x' } }), job('T-5', 'pushed')];
+  const tickets = [waiting('app/T-1', 'aborted'), waiting('app/T-2', 'aborted'), waiting('app/T-3', 'completed'), waiting('app/T-4', 'needs_human'), waiting('app/T-5', 'pushed')];
+  const page = await openBoard(jobs, tickets);
+  assert.deepEqual([waits(page), youCounts(page).slice(0, 2)], [[['app/T-1', 'app/T-2', 'app/T-3'], ['app/T-2', 'app/T-4'], null, null], ['5', '5']]);
+  assert.deepEqual(groups(page, 'you').slice(2), ['Stopped, waiting for restart or archive 1 (folded)', 'Completed, waiting for archive 1 (folded)', 'Pushed, waiting for merge 1 (folded)']);
+  groupHead(page, 'you:stopped').click();
+  const find = (kind: 'open' | 'ticket', key: string): FakeElement => page.$('list-you').all().find((item) => isCard(item) && item.dataset[kind] === key)!;
+  const redraw = (): void => page.streams.at(-1)!.emit('jobs', { jobs, landings: [] });
+  for (const key of ['app/T-1', 'app/T-2']) {
+    for (const [kind, address] of [['open', `#${key}`], ['ticket', `#${key}/ticket`]] as const) {
+      find(kind, key).focus();
+      redraw();
+      assert.equal(page.document.activeElement, find(kind, key), `${kind} ${key}`);
+      page.key('Enter');
+      await page.flush();
+      assert.equal(page.location.hash, address);
+      page.document.activeElement = null;
+      page.key('Escape');
+      assert.deepEqual([page.location.hash, page.document.activeElement], ['#board', find(kind, key)], `${kind} ${key}`);
+    }
+  }
+  // The focused job goes: the plan's card of the same ticket does not take its focus.
+  find('open', 'app/T-1').focus();
+  page.streams.at(-1)!.emit('jobs', { jobs: jobs.slice(1), landings: [] });
+  assert.notEqual(page.document.activeElement, find('ticket', 'app/T-1'));
+});
+
+test('board client: a ticket Create and plan made from the Board opens its page once listed; Cancel of a clean form goes back to the board with its filter', async () => {
+  const page = await openBoard([], []);
   page.$('open-new-ticket').click();
   assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.$('board').hidden], ['#new-ticket', false, true]);
   // The top bar keeps its place above the page, New ticket marked as the page shown, no entry.
   assert.equal(page.$('topbar').parentNode, page.document.body);
-  assert.deepEqual(['open-new-ticket', 'open-home', 'open-board'].map((id) => page.$(id).getAttribute('aria-current')), ['page', null, null]);
+  assert.deepEqual(['open-new-ticket', 'open-board'].map((id) => page.$(id).getAttribute('aria-current')), ['page', null]);
   page.$('ticket-workspace').value = 'app';
   page.$('ticket-key').value = 'N-1';
   page.$('ticket-key').dispatch('input');
@@ -2484,31 +2645,17 @@ async function openLoading(hash = ''): Promise<{ page: Page; stream: Page['strea
   return { page, stream };
 }
 const firstJobReads = (page: Page): FetchRequest[] => jobReads(page).filter((request) => request.method === 'GET');
-const homeHead = (page: Page): [string, string] => [page.$('home-title').textContent, page.$('home-lede').textContent];
-const todayLines = (page: Page): string[] => page.$('home-today-list').children.map((line) => (line as FakeElement).textContent);
 const boardCounts = (page: Page): string[] => COLUMNS.map((column) => page.$(`count-${column}`).textContent);
-async function showBoard(page: Page): Promise<void> {
-  page.location.hash = '#board';
-  page.window.dispatch('hashchange');
-  await page.flush();
-}
+const hintOf = (page: Page): string | null => (page.$('board-hint').hidden ? null : page.$('board-hint').textContent);
+const decide = (page: Page): string[] | null => groupKeys(page, 'you:decide');
 
-test('page start: the view and the stream open before api/jobs answers; while the data is missing the Home\'s title says Loading… over an empty lede and the Board\'s hint says it over its columns, every count blank and no empty copy', async () => {
+test('page start: the view and the stream open before api/jobs answers; while the data is missing the Board\'s hint says Loading… over its columns, every count blank, no badge and no number in the tab, and Needs you says that the questions load', async () => {
   const { page } = await openLoading();
   assert.equal(firstJobReads(page).length, 1, 'api/jobs is read beside the stream');
-  assert.equal(page.$('home').hidden, false);
-  assert.deepEqual(homeHead(page), [LOADING, '']);
-  assert.equal(page.$('home-count').hidden, true);
-  assert.deepEqual(['decide', 'review', 'checkout', 'parked'].map((group) => page.$(`home-${group}-count`).textContent), ['', '', '', '']);
-  assert.equal(page.$('home-decide-list').children.length, 0, 'no "Nothing to decide." before the jobs');
-  assert.deepEqual(todayLines(page), []);
-  assert.equal(page.$('zen-slot').children.length, 0);
-  // The Home says it in its title; the hint above the views stays empty there.
-  assert.equal(page.$('board-hint').hidden, true);
-  await showBoard(page);
-  assert.deepEqual([page.$('board-hint').textContent, page.$('board-hint').hidden], [LOADING, false]);
+  assert.deepEqual([page.$('board').hidden, page.location.hash, hintOf(page)], [false, '#board', LOADING]);
   assert.deepEqual(COLUMNS.map((column) => [page.$(`col-${column}`).hidden, page.$(`col-${column}`).classList.contains('empty')]), COLUMNS.map(() => [false, false]));
-  assert.deepEqual(boardCounts(page), ['', '', '', '']);
+  assert.deepEqual([boardCounts(page), youCounts(page)], [['', '', '', ''], ['', null, 'Board · Software Factory']]);
+  assert.equal(page.$('list-you').textContent, 'Loading coordinator questions…');
   assert.equal(page.$('zen-slot').children.length, 0);
 });
 
@@ -2516,34 +2663,37 @@ test('page start: each payload is drawn as it arrives; counts and empty copy com
   const { page, stream } = await openLoading();
   stream.emit('jobs', { jobs: [], landings: [] });
   await page.flush();
-  // The jobs and the landings: their counts and copy, the title still loading.
-  assert.deepEqual(homeHead(page), [LOADING, '']);
-  assert.equal(page.$('home-decide-count').textContent, '0');
-  assert.equal(page.$('home-decide-list').children[0]!.textContent, 'Nothing to decide.');
-  assert.deepEqual(todayLines(page), ['Nothing landed yet today', 'No job running']);
-  assert.equal(page.$('home-count').hidden, true, 'hidden at 0');
+  assert.deepEqual([hintOf(page), boardCounts(page)], [LOADING, ['', '0', '', '0']]);
   stream.emit('workspaces', { workspaces: [] });
   await page.flush();
-  assert.deepEqual(homeHead(page), [LOADING, '']);
+  assert.equal(hintOf(page), LOADING);
   stream.emit('tickets', ticketsEvent([]));
   await page.flush();
-  assert.deepEqual(homeHead(page), ['Nothing waits for you', 'Nothing waits on you to go on.']);
-  assert.deepEqual(todayLines(page), ['Nothing landed yet today', 'No job running', 'No ticket queued']);
-  await showBoard(page);
   assert.deepEqual(boardCounts(page), ['0', '0', '0', '0']);
-  assert.equal(page.$('board-hint').textContent, 'No workspace yet: Settings adds the local checkout of a repository to work in.');
+  assert.equal(hintOf(page), 'No workspace yet: Settings adds the local checkout of a repository to work in.');
+  stream.emit('workspaces', { workspaces: [workspace('app')] });
+  assert.equal(hintOf(page), 'No ticket yet: New ticket writes one, and its conversation plans it.');
 
-  // On the Board from the start: the Working count with the jobs, Waiting and Needs you with the tickets too.
+  // The Working count with the jobs, Waiting and Needs you with the tickets too. A card that waits shows
+  // before the count is known, and so does a question.
   const board = await openLoading('#board');
-  board.stream.emit('jobs', { jobs: [job('T-1', 'working')], landings: [] });
+  board.stream.emit('coordinator', {});
   await board.page.flush();
-  assert.deepEqual(boardCounts(board.page), ['', '1', '', '0']);
-  assert.deepEqual(keys(board.page, 'working'), ['app/T-1']);
+  board.page.requests.find((request) => request.path === 'api/coordinator')!.respond(200, coordinatorState({ questions: [{ id: 'q1', text: 'Which?', at: minutesAgo(1) }] }));
+  board.stream.emit('jobs', { jobs: [job('T-1', 'working'), job('T-2', 'needs_human')], landings: [] });
+  await board.page.flush();
+  assert.deepEqual([boardCounts(board.page), youCounts(board.page)], [['', '1', '', '0'], ['', null, 'Board · Software Factory']]);
+  assert.deepEqual([keys(board.page, 'working'), keys(board.page, 'you')], [['app/T-1'], ['q1', 'app/T-2']]);
   assert.equal(board.page.$('board-hint').textContent, LOADING);
+  board.stream.emit('jobs', { jobs: [job('T-1', 'working')], landings: [] });
+  board.page.$('open-stats').click();
+  await board.page.flush();
+  assert.equal(board.page.document.title, 'Stats · Software Factory');
+  board.page.$('open-board').click();
   board.stream.emit('tickets', ticketsEvent([ticket('app/T-5')]));
   board.stream.emit('workspaces', { workspaces: [workspace('app')] });
   await board.page.flush();
-  assert.deepEqual(boardCounts(board.page), ['1', '1', '0', '0']);
+  assert.deepEqual([boardCounts(board.page), youCounts(board.page)], [['1', '1', '1', '0'], ['1', '1', '(1) Board · Software Factory']]);
   assert.equal(board.page.$('board-hint').hidden, true);
 });
 
@@ -2551,47 +2701,44 @@ test('page start: a failed first read of api/jobs, a lost stream with data missi
   const { page, stream } = await openLoading();
   firstJobReads(page)[0]!.fail();
   await page.flush();
-  assert.deepEqual(homeHead(page), [LOAD_FAILED, '']);
+  assert.equal(hintOf(page), LOAD_FAILED);
   assert.equal(page.tick(3000), 1, 'one read again after RECONNECT_MS');
   await page.flush();
   assert.equal(firstJobReads(page).length, 2);
   firstJobReads(page)[1]!.respond(200, { jobs: [job('T-1', 'needs_human')], landings: [] });
   await page.flush();
   // The jobs arrived: their failure goes; the workspaces and the tickets are still to come.
-  assert.deepEqual(homeHead(page), [LOADING, '']);
-  assert.equal(page.$('home-decide-count').textContent, '1');
+  assert.deepEqual([hintOf(page), decide(page)], [LOADING, ['app/T-1']]);
   assert.equal(page.tick(3000), 0, 'no read again once the jobs are in');
 
   // The stream is lost with the workspaces and the tickets missing: the failure line, the jobs kept.
   stream.emit('error');
   await page.flush();
-  assert.deepEqual(homeHead(page), [LOAD_FAILED, '']);
-  assert.equal(page.$('home-decide-count').textContent, '1');
+  assert.deepEqual([hintOf(page), decide(page)], [LOAD_FAILED, ['app/T-1']]);
   assert.equal(page.tick(3000), 1, 'the stream reconnects after RECONNECT_MS');
   const again = page.streams.at(-1)!;
   assert.notEqual(again, stream);
   again.emit('open');
   again.emit('workspaces', { workspaces: [workspace('app')] });
   await page.flush();
-  assert.deepEqual(homeHead(page), [LOAD_FAILED, ''], 'until the tickets arrive too');
+  assert.equal(hintOf(page), LOAD_FAILED, 'until the tickets arrive too');
   again.emit('tickets', ticketsEvent([]));
   await page.flush();
-  assert.equal(page.$('home-title').textContent, '1 thing waits for you');
+  assert.deepEqual([hintOf(page), youCounts(page)[0]], [null, '1']);
 
   // A build sf serve could not make: the failure line until that payload arrives; the data stays.
   again.emit('dashboard-load-error', { kind: 'tickets' });
   await page.flush();
-  assert.deepEqual(homeHead(page), [LOAD_FAILED, '']);
-  assert.equal(page.$('home-decide-count').textContent, '1');
+  assert.deepEqual([hintOf(page), decide(page)], [LOAD_FAILED, ['app/T-1']]);
   // A kind the page does not know changes nothing.
   again.emit('dashboard-load-error', { kind: 'stats' });
   again.emit('tickets', ticketsEvent([]));
   await page.flush();
-  assert.equal(page.$('home-title').textContent, '1 thing waits for you');
-  // A lost stream with every payload in says nothing on the title (the health dot tells it).
+  assert.equal(hintOf(page), null);
+  // A lost stream with every payload in says nothing above the Board (the health dot tells it).
   again.emit('error');
   await page.flush();
-  assert.equal(page.$('home-title').textContent, '1 thing waits for you');
+  assert.equal(hintOf(page), null);
 });
 
 test('page start: an api/jobs answer a jobs event overtook replaces neither the jobs nor the landings', async () => {
@@ -2623,7 +2770,7 @@ test('page start: Zen\'s lamps and its count wait for the first landings, then s
   assert.deepEqual([zenLit(other.page), zenWords(other.page)[1], other.page.$('count-landed').textContent], [[8], 'Zen: 2 landed today', '2']);
 });
 
-test('board client: the cards on the Board and on Home say the step of a workflow without an Implementer, which visit it is and which of how many', async () => {
+test('board client: the cards say the step of a workflow without an Implementer, which visit it is and which of how many', async () => {
   const at = (ticket: string, state: string, own: [id: string, kind: string, state: string, visits?: number], extra: Record<string, unknown> = {}) => job(ticket, state, {
     early_step: true, iteration: 0, own_step: { id: own[0], kind: own[1], state: own[2], visits: own[3] ?? 1, number: 3, total: 7 }, cost_usd: 0.5, ...extra,
   });
@@ -2637,6 +2784,7 @@ test('board client: the cards on the Board and on Home say the step of a workflo
     at('F-1', 'needs_human', ['record', 'command', 'failed'], { error: { code: 'own_command_failed', message: 'The step record failed.' } }),
     at('S-1', 'needs_human', ['record', 'skill', 'running'], { error: { code: 'workflow_auth_refresh_required', message: 'Sign in.' } }),
     at('A-1', 'aborted', ['score', 'skill', 'running'], { early_step: undefined }),
+    at('A-2', 'aborted', ['score', 'skill', 'running'], { early_step: undefined, updated_at: minutesAgo(8 * 24 * 60) }),
   ];
   const page = await openBoard(rows, []);
   // The factory always works in such a workflow, so no line says who.
@@ -2648,17 +2796,12 @@ test('board client: the cards on the Board and on Home say the step of a workflo
   const paused = card(page, 'app/P-1');
   assert.deepEqual([part(paused, 'step')!.textContent, part(paused, 'meta')!.textContent], ['Paused at Score, 2nd time · step 3 of 7', 'Paused by you during Score']);
   groupHead(page, 'you:stopped').click();
-  const aborted = card(page, 'app/A-1');
-  assert.deepEqual([part(aborted, 'say')!.textContent, part(aborted, 'meta')!.textContent], ['Aborted at Score', 'step 3 of 7']);
-  const said: Array<[key: string, words: string]> = [['app/Q-1', 'Like it waits for your answer, 2nd time'], ['app/U-1', 'Launch has no result'], ['app/F-1', 'Record failed'], ['app/S-1', 'Stopped at Record']];
+  const aborted = card(page, 'app/A-2');
+  assert.deepEqual([part(aborted, 'say')!.textContent, metas(aborted)], ['Aborted at Score', ['step 3 of 7']]);
+  // What waits for the user has its place before the cost, where a job with code has its rounds.
+  const said: Array<[key: string, words: string]> = [['app/Q-1', 'Like it waits for your answer, 2nd time'], ['app/U-1', 'Launch has no result'], ['app/F-1', 'Record failed'], ['app/S-1', 'Stopped at Record'], ['app/A-1', 'Aborted at Score']];
   for (const [key, words] of said) {
     const shown = card(page, key);
-    assert.deepEqual([part(shown, 'say')!.textContent, part(shown, 'meta')!.textContent], [words, 'step 3 of 7'], key);
-  }
-  // Home has its place before the cost, where a job with code has its rounds.
-  const home = await openBoard(rows, [], { hash: '' });
-  for (const [key, words] of [['app/P-1', 'Paused at Score, 2nd time'], ...said] as const) {
-    const shown = homeCard(home, key);
-    assert.deepEqual([part(shown, 'say')!.textContent, part(shown, 'meta')!.textContent], [words, 'step 3 of 7 · $0.50'], key);
+    assert.deepEqual([part(shown, 'say')!.textContent, metas(shown)], [words, ['step 3 of 7 · $0.50']], key);
   }
 });

@@ -53,7 +53,6 @@ async function openPage(jobs: ReturnType<typeof job>[], workspaces: ReturnType<t
     const match = /^api\/jobs\/([^/]+)\/([^/]+)$/.exec(path);
     return match ? detail(match[2]!) : undefined;
   }, clipboard, globals);
-  // The Board (an empty hash shows the Home).
   page.location.hash = '#board';
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
@@ -951,10 +950,10 @@ test('setup client: unsaved settings, three entries of the history, two steps ba
     const { page, browser } = await withHistory('#board', { workspaces: [row103('app')], handoff_default: 'checkout', digest: SCHEDULE });
     page.$('open-stats').click();
     viaMenu(page, 'digest');
-    page.$('open-home').click();
+    page.$('open-digest').click();
     browser.go(-1);
     await page.flush();
-    const entries = ['#board', '#stats', '#settings/digest', '#home'];
+    const entries = ['#board', '#stats', '#settings/digest', '#digest'];
     assert.deepEqual([settingsPart(page), browser.hashes(), browser.index()], ['digest', entries, 2]);
     typeIn(page.$('digest-at'), '09:00');
     browser.go(-1);
@@ -1009,10 +1008,10 @@ for (const { name, open, hash, send, answer, shows } of [
       const { page, browser } = await withHistory('#board', { workspaces: [row103('app')], handoff_default: 'checkout', digest: SCHEDULE });
       page.$('open-stats').click();
       open(page);
-      page.$('open-home').click();
+      page.$('open-digest').click();
       browser.go(-1);
       await page.flush();
-      const entries = ['#board', '#stats', hash, '#home'];
+      const entries = ['#board', '#stats', hash, '#digest'];
       send(page);
       await page.flush();
       browser.go(-1);
@@ -1647,18 +1646,23 @@ test('setup client: New ticket checks the key and the title before anything is s
   }
 });
 
-test('setup client: #new-ticket opens the page directly and Cancel goes to the first view; with a draft, Back or Forward, the page select, Settings and a reload ask first; Keep editing puts the page\'s entry back, Discard follows the route asked for', async () => {
-  // Direct entry (the page loaded at #new-ticket): the page, and Cancel of a clean form goes to the first view (the Home).
-  const direct = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined));
-  direct.location.hash = '#new-ticket';
-  direct.document.dispatch('DOMContentLoaded');
-  await direct.flush();
-  direct.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-1' })] });
-  direct.streams.at(-1)!.emit('tickets', { tickets: [] });
-  await direct.flush();
-  assert.deepEqual([direct.$('new-ticket').hidden, direct.$('ticket-key').value, direct.location.hash], [false, 'APP-1', '#new-ticket']);
-  direct.$('nt-cancel').click();
-  assert.deepEqual([direct.location.hash, direct.$('home').hidden, direct.$('new-ticket').hidden], ['#home', false, true]);
+test('setup client: #new-ticket opens the page directly and Cancel and Escape go to the Board, its heading focused; with a draft, Back or Forward, the page select, Settings and a reload ask first; Keep editing puts the page\'s entry back, Discard follows the route asked for', async () => {
+  // Direct entry (the page loaded at #new-ticket): the page, and leaving a clean form goes to the Board.
+  for (const leave of [(direct: Page) => direct.$('nt-cancel').click(), (direct: Page) => {
+    direct.document.activeElement = null;
+    direct.key('Escape');
+  }]) {
+    const direct = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined));
+    direct.location.hash = '#new-ticket';
+    direct.document.dispatch('DOMContentLoaded');
+    await direct.flush();
+    direct.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-1' })] });
+    direct.streams.at(-1)!.emit('tickets', { tickets: [] });
+    await direct.flush();
+    assert.deepEqual([direct.$('new-ticket').hidden, direct.$('ticket-key').value, direct.location.hash], [false, 'APP-1', '#new-ticket']);
+    leave(direct);
+    assert.deepEqual([direct.location.hash, direct.$('board').hidden, direct.$('new-ticket').hidden, direct.document.activeElement], ['#board', false, true, direct.$('board-title')]);
+  }
 
   const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-1' })], []);
   const hashTo = async (hash: string): Promise<void> => {
@@ -1673,13 +1677,13 @@ test('setup client: #new-ticket opens the page directly and Cancel goes to the f
   await hashTo('#new-ticket');
   page.$('nt-cancel').click();
   assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.$('workspace-filter').value], ['#board?ws=app', true, 'app']);
-  // Reached by its hash or by Back or Forward from another page: Cancel goes back to that page, not the first view.
+  // Reached by its hash or by Back or Forward from another page: Cancel goes back to that page, not the Board.
   // An old address of Goals leads back to Stats, which opened for it.
   for (const [from, to] of [['#stats', '#stats'], ['#goals', '#stats'], ['#workflow', '#workflow']] as const) {
     await hashTo(from);
     await hashTo('#new-ticket');
     page.$('nt-cancel').click();
-    assert.deepEqual([page.location.hash, page.$(to.slice(1)).hidden, page.$('new-ticket').hidden, page.$('home').hidden], [to, false, true, true], from);
+    assert.deepEqual([page.location.hash, page.$(to.slice(1)).hidden, page.$('new-ticket').hidden, page.$('board').hidden], [to, false, true, true], from);
   }
   await hashTo('#board?ws=app');
   // No draft: Back goes at once, and a reload asks nothing.
@@ -2031,13 +2035,13 @@ test('setup client: a Fill answered after its draft was discarded fills nothing 
   assert.equal(thumbs(page).length, 1);
   page.$('ticket-plan').click();
   await page.flush();
-  page.$('open-home').click();
+  page.$('open-digest').click();
   page.$('nt-discard-ok').click();
   posts(page)[1]!.respond(200, created('web', 'W-1'));
   await page.flush();
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1')], archived: [] });
   await page.flush();
-  assert.equal(page.location.hash, '#home');
+  assert.equal(page.location.hash, '#digest');
   assert.equal(page.$('toast-text').textContent, DISCARDED_CREATE('web', 'W-1'));
   assert.equal(posts(page).length, 2);
   // A ChatGPT Create and plan discarded while it is created: its tab closes, no conversation is read.
@@ -3272,8 +3276,8 @@ test('setup client: Discard while an image is read drops the read and releases t
   // A new draft starts clean, and a clean page leaves without asking.
   page.$('open-new-ticket').click();
   assert.deepEqual([page.$('ticket-request').value, thumbs(page)], ['', []]);
-  page.$('open-home').click();
-  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash], [true, '#home']);
+  page.$('open-digest').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash], [true, '#digest']);
 });
 
 test('setup client: a read of a discarded draft that never ends leaves the next draft clean: no question on leaving, its images read at once, its Create sent without waiting (Fix 7, R10)', async () => {
@@ -3298,8 +3302,8 @@ test('setup client: a read of a discarded draft that never ends leaves the next 
   assert.deepEqual([posts(page).length, page.$('ticket-status').textContent, page.location.hash], [0, '', '#board']);
   // The next draft has no read under way: leaving its clean page asks nothing.
   page.$('open-new-ticket').click();
-  page.$('open-home').click();
-  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash], [true, '#home']);
+  page.$('open-digest').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.location.hash], [true, '#digest']);
   // Its paste is read at once, and its Create goes out at once with that image.
   page.$('open-new-ticket').click();
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'next.png')) });

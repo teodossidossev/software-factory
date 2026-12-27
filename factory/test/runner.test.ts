@@ -2129,7 +2129,8 @@ const shotTurns = (ticket: string, mrTurnExtra: Record<string, unknown> = {}): u
   { write: { 'factory/tsconfig.web.json': WEB_TSCONFIG, 'factory/web/board.ts': '"use strict";\nconst board: number = 1;\nvoid board;\n' } },
   { write: { [`.software-factory/${ticket}.mr.md`]: SHOT_MR(ticket) }, text: 'prepared', ...mrTurnExtra },
 ];
-const BOARD = ['#board [light]', '#board [dark]'];
+// The captures of a change of board.ts: each of its pages in both themes.
+const BOARD = ['#board [light]', '#board [dark]', '#board?q=garden [light]', '#board?q=garden [dark]'];
 
 // The factory's own workspace with a test command, a fake Chrome of mode and the given settings; its
 // repository holds the capture's fixture package on main, before any job checks it out.
@@ -2215,7 +2216,8 @@ test('a workflow job whose runner died during the dashboard capture: its runner 
   assert.deepEqual(attempts.map((attempt) => [attempt.disposition, attempt.adapterAttempt]), [['completed', capture?.result.attempt]]);
   assert.equal(checkpoint.results.dashboard_screenshots?.status, 'pass');
   assert.deepEqual(checkpoint.counters.edgeUses, {});
-  assert.equal(await screenshotCallsIn(chrome.log), 3);
+  // The one that hung, then the whole fresh capture.
+  assert.equal(await screenshotCallsIn(chrome.log), 1 + BOARD.length);
 });
 
 test('a workflow job whose runner died during its preparation\'s checks, with a complete capture of the iteration published before that preparation: the replay captures afresh (the older one never bound, no workflow_result_mismatch) to ready', async () => {
@@ -2250,7 +2252,7 @@ test('a workflow job whose runner died during its preparation\'s checks, with a 
   const checkpoint = await checkpointIn(dir);
   const attempts = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'dashboard_screenshots');
   assert.deepEqual(attempts.map((attempt) => [attempt.disposition, attempt.adapterAttempt]), [['completed', capture.result.attempt]]);
-  assert.equal(await screenshotCallsIn(chrome.log), 2);
+  assert.equal(await screenshotCallsIn(chrome.log), BOARD.length);
 });
 
 test('a workflow frozen before the dashboard screenshots (the MR text a child of mr_prep): the capture\'s gate lets the classic continuation run and changes no byte; on the current template the same gate stops a cursor that is not at the capture', async () => {

@@ -106,7 +106,7 @@ function ntCancel(): void {
 function ntReturn(): void {
   const from = nt.from;
   if (from === null) {
-    showMain(FIRST_VIEW);
+    showMain('board');
     return;
   }
   history.pushState(navMark(), '', from);

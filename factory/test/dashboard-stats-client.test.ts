@@ -216,17 +216,25 @@ test('stats client: the top bar\'s Stats and the page select open #stats under t
   assert.equal(root(board).hidden, true);
   const bar = board.$('topbar');
   const place = bar.parentElement;
-  const current = (): Array<string | null> => ['open-home', 'open-board', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current'));
+  const current = (): Array<string | null> => ['open-board', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current'));
   board.$('open-stats').click();
   await board.flush();
   assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash, readPaths(board)], [false, true, '#stats', ['api/stats?weeks=6']]);
   assert.deepEqual(root(board).children.map((child) => (child as FakeElement).id), ['stats-view']);
-  assert.deepEqual([current(), board.$('page-select').value, board.$('workspace-filter').hidden], [[null, null, 'page'], 'stats', false]);
+  assert.deepEqual([current(), board.$('page-select').value, board.$('workspace-filter').hidden], [[null, 'page'], 'stats', false]);
   assert.equal(board.document.activeElement, heading(board));
+  // The count of what waits for the user stands at Board in the bar and in the tab here too.
+  const shownCount = (): [boolean, string, string] => [board.$('board-count').hidden, board.$('board-count').textContent, board.document.title];
+  assert.equal(board.$('board-count').closest('#open-board'), board.$('open-board'));
+  assert.deepEqual([shownCount()[0], shownCount()[2]], [true, 'Stats · Software Factory']);
+  board.streams.at(-1)!.emit('jobs', { jobs: [{ ...LIVE[0]!, ticket: 'N-1', state: 'needs_human', error: { code: 'max_turns', message: 'x' } }], landings: [] });
+  assert.deepEqual(shownCount(), [false, '1', '(1) Stats · Software Factory']);
+  board.streams.at(-1)!.emit('jobs', { jobs: LIVE, landings: [] });
+  assert.equal(shownCount()[0], true);
   board.key('Escape');
   await board.flush();
   assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash], [true, false, '#board']);
-  assert.deepEqual([current(), board.$('page-select').value], [[null, 'page', null], 'board']);
+  assert.deepEqual([current(), board.$('page-select').value], [['page', null], 'board']);
 
   const select = board.$('page-select');
   select.value = 'stats';
@@ -459,7 +467,7 @@ test('stats client: the chosen workspace is removed while Stats shows it: the ba
   }
 });
 
-test('stats client: "No jobs yet"; Escape goes back to the Board; the job, ticket, digest, Board and Home pages hide #stats', async () => {
+test('stats client: "No jobs yet"; Escape goes back to the Board; the job, ticket, digest and Board pages hide #stats, the Board also at no address', async () => {
   const page = await openPage('#stats');
   await answer(page, 'jobs', payload({ jobs: [], warnings: [], workspaces: [], roles: payload().roles.map((row) => ({ ...row, runs: 0 })) }));
   assert.equal(card(page, 'Jobs').querySelectorAll('p').at(-1)!.textContent, 'No jobs yet. The list fills in once the factory has run a job.');
@@ -472,7 +480,7 @@ test('stats client: "No jobs yet"; Escape goes back to the Board; the job, ticke
   page.key('Escape');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 
-  for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['#board', 'cols'], ['', 'home']] as const) {
+  for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['#board', 'board'], ['', 'board'], ['#home', 'board']] as const) {
     page.location.hash = '#stats';
     page.window.dispatch('hashchange');
     await page.flush();
@@ -480,7 +488,7 @@ test('stats client: "No jobs yet"; Escape goes back to the Board; the job, ticke
     page.location.hash = hash;
     page.window.dispatch('hashchange');
     await page.flush();
-    assert.deepEqual([root(page).hidden, page.$(shown).hidden], [true, false], hash);
+    assert.deepEqual([root(page).hidden, page.$(shown).hidden, page.location.hash], [true, false, shown === 'board' ? '#board' : hash], hash);
   }
 });
 

@@ -406,10 +406,10 @@ for (const count of [3, 20]) {
   });
 }
 
-browserTest('job page: a long unbroken name of a step wraps on its cards on the Board and on Home and in the sentence beside the message box, at 1280 and 390 px', async (fx) => {
+browserTest('job page: a long unbroken name of a step wraps on its card on the Board and in the sentence beside the message box, at 1280 and 390 px', async (fx) => {
   await writeOwnSteps(fx, longSteps(3));
   const name = `C${longName(1).slice(1)}`;
-  const card = (page: string): string => `#${page} .card[data-key="${WS}/${OWN_TICKET}"]`;
+  const card = `#cols .card[data-key="${WS}/${OWN_TICKET}"]`;
   const running = (await fx.jobs.read(WS, OWN_TICKET))!;
   const parked = { paused: { from: 'running_step', step: 'workflow_step', at: running.created_at } } as const;
   const states: Array<[Partial<Job>, string, string]> = [
@@ -424,20 +424,15 @@ browserTest('job page: a long unbroken name of a step wraps on its cards on the 
       const place = `${change.state ?? 'running'} at ${width}`;
       await fx.page.setViewportSize({ width, height: 900 });
       await fx.open('board');
-      if (change.state === 'paused') {
-        // Folded at first, and again after Home, which loads the page anew.
+      if (change.state === 'paused' && width === 1280) {
+        // Folded at first; it stays open for the next width.
         await fx.page.locator('#board').getByRole('button', { name: 'Paused' }).click();
       }
-      await eventually(async () => (await fx.page.locator(card('cols')).innerText()).includes(words), true);
-      assert.deepEqual(await tooWide(fx, card('cols')), [], `the Board, ${place}`);
+      await eventually(async () => (await fx.page.locator(card).innerText()).includes(words), true);
+      assert.deepEqual(await tooWide(fx, card), [], `the Board, ${place}`);
       await fx.open(`${WS}/${OWN_TICKET}`);
       await eventually(async () => (await fx.page.locator('#composer-sentence').innerText()).includes(sentence), true);
       assert.deepEqual(await tooWide(fx, '#composer-sentence, #jhead .sentence'), [], `the job page, ${place}`);
-      if (change.state === 'paused') {
-        await fx.open('');
-        await eventually(async () => (await fx.page.locator(card('home')).innerText()).includes(`Paused at ${name}, 2nd time`), true);
-        assert.deepEqual(await tooWide(fx, card('home')), [], `Home, ${place}`);
-      }
     }
   }
   assert.deepEqual(fx.problems, []);

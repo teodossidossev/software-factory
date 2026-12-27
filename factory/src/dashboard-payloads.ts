@@ -137,7 +137,7 @@ export function withoutSimplify({ actions, availability }: JobActions) {
   return { actions: listed.map((shown, index) => (dropped?.primary === true && index === 0 && !shown.danger ? { ...shown, primary: true } : shown)), availability: kept };
 }
 
-// Home keeps user-only stops in Decide even while a coordinator owns the workspace's stops.
+// The Board keeps user-only stops in Decide even while a coordinator owns the workspace's stops.
 // ADR 0006, Standing delegation, reserves risk and proved quality-floor failures for the user. A
 // question of the workflow is for a person.
 const USER_ONLY_STOPS: readonly StopCode[] = ['decision_requested', 'workflow_question', 'tests_failed', 'e2e_failed'];
@@ -431,7 +431,7 @@ async function plannerWaitingSince(planner: DashboardPlanner | undefined, row: T
   return session === undefined || session.result_of !== undefined ? null : session.waiting_since ?? null;
 }
 
-// Home's queue hold label excludes usage-limit resets and failed automatic updates.
+// The Board's queue hold label excludes usage-limit resets and failed automatic updates.
 function manualHold(view: { held: boolean; hold_reason: string | null }): boolean {
   return view.held && view.hold_reason !== LIMIT_RESET_HOLD_REASON && !(view.hold_reason ?? '').startsWith('auto_land:');
 }

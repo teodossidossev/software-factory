@@ -14,7 +14,7 @@ import { readCommandAttempt } from './review-result-store.js';
 import { DASHBOARD_STEP, type ReviewResult } from './review-results.js';
 import { type HiddenMount, hiddenMounts, within } from './test-command.js';
 import { PNG_SIGNATURE } from './e2e-artifacts.js';
-import { type PageReadiness, PAGES, SHARED, THEMES, WEB_PAGES } from './dashboard-fixtures.js';
+import { FIXTURE_WORKSPACE, type PageReadiness, PAGES, SHARED, THEMES, WEB_PAGES } from './dashboard-fixtures.js';
 import type { FixtureMapping } from './dashboard-capture.js';
 import { screenshotsApply } from './workspace-engine.js';
 
@@ -28,19 +28,24 @@ export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
 
 // Use this mapping when a fixture exports neither WEB_PAGES nor SHARED or a result has no labels.
 // A script left out here shows the shared pages. There Goals is a page of its own, between the pages of
-// Workflow and Digest, on which the order of the labels depends.
+// Workflow and Digest, on which the order of the labels depends. Home was a page right after the Board,
+// with cards of its own, and the Board had no picture of a search.
 const LEGACY_SHARED: readonly string[] = SHARED.flatMap((hash) => (hash === '#stats' ? ['#goals', hash] : [hash]));
+const LEGACY_HOME: readonly string[] = ['board-cards.ts', 'home.ts', 'stop-words.ts', 'job-own-steps.ts'];
 const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts'].includes(name))),
+  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts'].includes(name))
+    .map(([name, hashes]) => [name, [...hashes.filter((hash) => hash !== '#board?q=garden'), ...(LEGACY_HOME.includes(name) ? ['#home'] : [])]])),
   'setup.ts': ['#new-ticket'], 'skills.ts': ['#skills'], 'worklog.ts': ['#worklog'], 'digest-brief.ts': ['#digest'],
   'goals.ts': ['#goals'], 'routing.ts': LEGACY_SHARED,
 };
 const LEGACY_READY: Readonly<Record<string, PageReadiness>> = {
+  '#home': { selector: `#home .card[data-open="${FIXTURE_WORKSPACE}/SF-1"]` },
   '#skills': { selector: '[data-sk-open="fixture-skill"]' },
   '#goals': [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }],
   '#stats': { selector: '#stats .st-tiles .st-tile-value' },
 };
-const legacyHashes = (hash: string): string[] => (hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', hash] : [hash]);
+const legacyHashes = (hash: string): string[] => (hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', hash]
+  : hash === '#board' ? [hash, '#home'] : hash === '#board?q=garden' ? [] : [hash]);
 export const LEGACY_MAPPING: FixtureMapping = {
   WEB_PAGES: LEGACY_WEB_PAGES, SHARED: LEGACY_SHARED,
   PAGES: new Map([...PAGES].flatMap(([page, ready]) => legacyHashes(page).map((hash): [string, PageReadiness] => [hash, LEGACY_READY[hash] ?? ready]))),

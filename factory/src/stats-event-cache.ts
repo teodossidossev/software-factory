@@ -10,7 +10,7 @@ import { codesWith } from './stops.js';
 
 export const EVENT_SUMS_FILE = 'stats-event-sums.json';
 // Raise this when the stored shape or the reduction in stats.ts addLine changes.
-export const EVENT_SUMS_VERSION = 2;
+export const EVENT_SUMS_VERSION = 3;
 
 export interface EventSums {
   tokens: Map<string, ClaudeTokens>; // Keyed by role, newline and local day.
@@ -19,6 +19,8 @@ export interface EventSums {
   // The first push counts even if landing recovery pushes again.
   // Null or absent means no push was recorded.
   pushed?: string | null;
+  // The first completion (completionTime in job-outcome.ts). Null or absent means none was recorded.
+  completed?: string | null;
   stops: Array<{ ts: string; code: string }>;
   chosen: Array<{ ts: string; choice: 'simplify' | 'skip' }>;
 }
@@ -105,7 +107,7 @@ export async function writeEventSums(log: string, identity: LogIdentity, sums: E
     version: EVENT_SUMS_VERSION,
     zone: timeZone(),
     log: { ino: identity.ino, size: identity.size, mtime_ms: identity.mtimeMs },
-    sums: { tokens: [...sums.tokens], runs: sums.runs, ready: sums.ready, pushed: sums.pushed ?? null, stops: sums.stops, chosen: sums.chosen },
+    sums: { tokens: [...sums.tokens], runs: sums.runs, ready: sums.ready, pushed: sums.pushed ?? null, completed: sums.completed ?? null, stops: sums.stops, chosen: sums.chosen },
   };
   await writeFileAtomic(sumsPath(log), Buffer.from(`${JSON.stringify(record)}\n`), 0o600);
 }
@@ -114,7 +116,7 @@ function parseSums(value: unknown): EventSums | undefined {
   if (!isObject(value) || !Array.isArray(value.tokens) || !Array.isArray(value.runs) || !Array.isArray(value.stops) || !Array.isArray(value.chosen)) {
     return undefined;
   }
-  if ((value.ready !== null && !isTime(value.ready)) || (value.pushed !== null && !isTime(value.pushed))) {
+  if ([value.ready, value.pushed, value.completed].some((time) => time !== null && !isTime(time))) {
     return undefined;
   }
   const tokens = new Map<string, ClaudeTokens>();
@@ -150,5 +152,5 @@ function parseSums(value: unknown): EventSums | undefined {
     }
     chosen.push({ ts: one.ts, choice: one.choice });
   }
-  return { tokens, runs, ready: value.ready as string | null, pushed: value.pushed as string | null, stops, chosen };
+  return { tokens, runs, ready: value.ready as string | null, pushed: value.pushed as string | null, completed: value.completed as string | null, stops, chosen };
 }

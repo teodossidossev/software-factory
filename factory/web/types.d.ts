@@ -173,6 +173,9 @@ interface ActionResult {
   link?: string;
   error?: { code: string; message: string } | null;
   archived?: string;
+  // The archived job had completed without a delivery. The note says what of it stays.
+  completed?: boolean;
+  completion_note?: string;
   commit?: string;
   mr?: { number: number; url: string; reused?: boolean; merge_commit?: string | null } | null;
   status?: MergeRequestStatus | string | null;
@@ -972,7 +975,7 @@ interface DigestDailySource {
   workspaces: string[];
   commits: Array<{ sha: string; ref: string; date: string; subject: string; workspace: string }>;
   // Read a missing list as empty.
-  jobs?: Array<{ workspace: string; ticket: string; title: string; state: 'handed_over' | 'pushed' | 'merged'; at: string }>;
+  jobs?: Array<{ workspace: string; ticket: string; title: string; state: 'handed_over' | 'pushed' | 'merged' | 'completed'; at: string }>;
 }
 interface DigestOutput {
   repos: Array<{
@@ -1105,6 +1108,8 @@ interface StatsJobRow {
   title: string | null;
   state: JobState;
   created_at: string;
+  // Only a completed job has it: the time of its finish.
+  completed_at?: string;
   iterations: number;
   cost_usd: number;
   cost_complete: boolean;
@@ -1120,6 +1125,14 @@ type StatsTarget =
   | { kind: 'job'; workspace: string; ticket: string; archived: boolean }
   | { kind: 'ticket'; workspace: string; ticket: string }
   | { kind: 'digest'; id: string };
+// The runs that completed without a change. The weeks are local Mondays, newest first.
+interface StatsCompletedRuns {
+  weeks: Array<{ week: string; count: number }>;
+  median_elapsed_s: number | null;
+  // The known amounts. Null when none was measured.
+  cost_usd: number | null;
+  cost_complete: boolean;
+}
 interface StatsPayload {
   generated_at: string;
   period: { from: string; to: string };
@@ -1129,10 +1142,13 @@ interface StatsPayload {
     cost_usd: number;
     codex_tokens: StatsGateTokens;
     jobs_started: number;
-    jobs_finished: { total: number; pushed: number; aborted: number; failed: number };
+    // completed is absent when no run completed without a change.
+    jobs_finished: { total: number; pushed: number; aborted: number; failed: number; completed?: number };
     median_time_to_ready_s: number | null;
     median_iterations: number | null;
   };
+  // Absent when no run of the weeks completed without a change.
+  completed_runs?: StatsCompletedRuns;
   days_rows: StatsDayRow[];
   roles: StatsRoleRow[];
   by_workspace: StatsWorkspaceRow[];

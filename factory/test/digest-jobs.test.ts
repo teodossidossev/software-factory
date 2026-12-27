@@ -4,7 +4,7 @@
 // the dailies built from both; the prompt's daily lines and its two languages; and the jobs in
 // progress now (inProgressOf).
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -86,6 +86,56 @@ test('jobsOf: a pushed job sf serve found on its target and archived (merged_on_
   assert.deepEqual(done.map((entry) => [entry.ticket, entry.title, entry.state, entry.at]), [['SHOP-9', 'Merged by hand', 'merged', today]]);
 });
 
+const running = { from: 'running_step', to: 'completed' } as const;
+
+test('jobsOf: a run completed without a change within the two days, archived too, with its own title or the ticket key, at its first mark; one before the days is out', async () => {
+  const store = new JobStore(join(temp, 'state-completed'));
+  // put writes the mark of the run at its last update.
+  await put(store, job('backend', 'SHOP-1', 'completed', days.yesterday.from), 'Compare the carts');
+  await put(store, job('backend', 'SHOP-2', 'completed', days.today.from), 'At midnight');
+  await put(store, job('backend', 'SHOP-3', 'completed', new Date(Date.parse(days.yesterday.from) - 1).toISOString()), 'A moment too early');
+  // Two runs of one ticket, the first archived; the second keeps no copy of its Task.
+  await put(store, job('backend', 'SHOP-4', 'completed', yesterday), 'The first question');
+  await store.archive('backend', 'SHOP-4');
+  await put(store, job('backend', 'SHOP-4', 'completed', today, { branch: 'SHOP-4-again' }));
+  // Its record was written again today: the first mark is the end, here within the days and there before them.
+  await put(store, job('backend', 'SHOP-5', 'completed', yesterday), 'Written again');
+  await store.write(job('backend', 'SHOP-5', 'completed', today));
+  await store.appendEvent('backend', 'SHOP-5', { ts: today, iteration: 1, state: running });
+  await put(store, job('backend', 'SHOP-6', 'completed', threeDaysAgo), 'Ended before');
+  await store.write(job('backend', 'SHOP-6', 'completed', today));
+  await put(store, job('other', 'SHOP-7', 'completed', today), 'Not my_work');
+
+  const { done, current } = await jobsOf(store, ['backend'], days);
+  const rows = done.map((entry) => [entry.ticket, entry.title, entry.state, entry.at, entry.workspace, entry.branch]);
+  assert.deepEqual(rows.sort((a, b) => a.join().localeCompare(b.join())), [
+    ['SHOP-1', 'Compare the carts', 'completed', days.yesterday.from, 'backend', 'SHOP-1'],
+    ['SHOP-2', 'At midnight', 'completed', days.today.from, 'backend', 'SHOP-2'],
+    ['SHOP-4', 'SHOP-4', 'completed', today, 'backend', 'SHOP-4-again'],
+    ['SHOP-4', 'The first question', 'completed', yesterday, 'backend', 'SHOP-4'],
+    ['SHOP-5', 'Written again', 'completed', yesterday, 'backend', 'SHOP-5'],
+  ]);
+  assert.deepEqual(current.map((entry) => entry.ticket), ['SHOP-1', 'SHOP-2', 'SHOP-3', 'SHOP-4', 'SHOP-5', 'SHOP-6']);
+});
+
+test('jobsOf: records that are no completion mark are passed over for the first one that is; without one, and without a log, the last update is the end', async () => {
+  const store = new JobStore(join(temp, 'state-completed-marks'));
+  const mark = { ts: yesterday, iteration: 1, state: running };
+  // The records of the same case in test/stats.test.ts: typed, a text for the iteration, no time, cut off.
+  const none = [JSON.stringify({ ...mark, type: 'note' }), JSON.stringify({ ...mark, iteration: '1' }), JSON.stringify({ ...mark, ts: 'yesterday' }), `{"ts":"${yesterday}","iteration":1,"state":{"to":"completed"}`];
+  const write = async (ticket: string, lines: string): Promise<void> => {
+    await store.write(job('backend', ticket, 'completed', today));
+    await writeFile(store.eventsPath('backend', ticket), lines);
+  };
+  await write('SHOP-1', [...none, JSON.stringify(mark), ''].join('\n'));
+  // A last line without its newline may still be being written.
+  await write('SHOP-2', [...none, JSON.stringify(mark)].join('\n'));
+  await write('SHOP-3', JSON.stringify(mark));
+  await store.write(job('backend', 'SHOP-4', 'completed', today));
+  const { done } = await jobsOf(store, ['backend'], days);
+  assert.deepEqual(done.map((entry) => [entry.ticket, entry.at]).sort(), [['SHOP-1', yesterday], ['SHOP-2', today], ['SHOP-3', today], ['SHOP-4', today]]);
+});
+
 const branch = (name: string): LiveBranch => ({
   name, local: false, author: 'Me', mine: true, date: threeDaysAgo, age_days: 4, ahead: 2, behind: 171, local_only: 0,
   subject: `${name}: work`, ticket: name, landed: false, earlier_merge: false, files: ['a.ts'], overlap: ['a.ts'], hit_by: [],
@@ -106,6 +156,11 @@ test('liveBranch: a commit of mine in the two days, or a current job of the bran
   assert.equal(liveBranch(parked, 'backend', [], [job('backend', 'SHOP-9', 'handed_over', threeDaysAgo)], days), true);
   assert.equal(liveBranch(parked, 'backend', [], [job('frontend', 'SHOP-9', 'working', today)], days), false);
   assert.equal(liveBranch(parked, 'backend', [], [job('backend', 'SHOP-11', 'working', today, { branch: 'SHOP-11', continues: 'SHOP-9' })], days), true);
+  // A completed run has nothing under way on its branch; a commit of mine or another job of it still has.
+  const completed = job('backend', 'SHOP-9', 'completed', today);
+  assert.equal(liveBranch(parked, 'backend', [], [completed], days), false);
+  assert.equal(liveBranch(parked, 'backend', [commit('SHOP-9', today)], [completed], days), true);
+  assert.equal(liveBranch(parked, 'backend', [], [completed, job('backend', 'SHOP-11', 'working', today, { continues: 'SHOP-9' })], days), true);
 });
 
 function workspace(name: string, branches: LiveBranch[], myCommits: MyCommit[]): DigestWorkspace {

@@ -341,6 +341,7 @@ function stPeriodJobs(data: StatsPayload): HTMLElement {
   const { totals } = data;
   const { codex_tokens: tokens, jobs_finished: done, median_time_to_ready_s: ready, median_iterations: rounds } = totals;
   const section = stSection('Jobs in the period');
+  const completed = done.completed ?? 0;
   if (data.jobs.length === 0 && totals.cost_usd === 0 && tokens.input + tokens.output === 0 && done.total === 0) {
     section.append(el('p', 'muted fs13', 'No jobs in this period: their cost, tokens and times show once one has run.'));
     return section;
@@ -349,11 +350,30 @@ function stPeriodJobs(data: StatsPayload): HTMLElement {
     stTile('Cost', stMoney(totals.cost_usd), 'As Claude\'s runs report it'),
     stTile('Codex gate tokens', stTokens(tokens.input + tokens.output), 'Input and output'),
     stTile('Jobs started', String(totals.jobs_started)),
-    stTile('Jobs finished', String(done.total), `${done.pushed} pushed, ${done.aborted} aborted, ${done.failed} failed`),
+    stTile('Jobs finished', String(done.total), `${done.pushed} pushed, ${done.aborted} aborted, ${done.failed} failed${completed > 0 ? `, ${completed} completed without a change` : ''}`),
     stTile('Median time to ready', ready === null ? 'None yet' : stDuration(ready), ready === null ? 'No job became ready in this period' : 'From start to ready'),
     stTile('Median review rounds', rounds === null ? 'None yet' : stCount(rounds), rounds === null ? 'No job was pushed in this period' : 'Of the pushed jobs'),
   ));
   return section;
+}
+
+// The runs that completed without a change, apart from the weekly delivery, which counts landed Tasks.
+function stCompletedRuns(data: StatsPayload): HTMLElement[] {
+  const { completed_runs: runs } = data;
+  if (runs === undefined) {
+    return [];
+  }
+  const { weeks, median_elapsed_s: elapsed, cost_usd: cost, cost_complete: whole } = runs;
+  const section = stSection('Completed without a change');
+  section.append(
+    el('p', 'fs13', [
+      `${counted(weeks.reduce((total, { count }) => total + count, 0), 'run')} completed without a change.`,
+      elapsed === null ? 'No completion time could be measured.' : `Median time from Start to completion was ${stDuration(elapsed)}.`,
+      cost === null ? 'No cost was recorded.' : `Measured cost was ${whole ? '' : 'at least '}${stMoney(cost)}.`,
+    ].join(' ')),
+    stTable('completed', ['Week starting', 'Completed runs'], weeks.map(({ week, count }) => [week, String(count)])),
+  );
+  return [section];
 }
 
 function stNotes(data: StatsPayload): HTMLElement[] {
@@ -447,7 +467,7 @@ function renderStats(): void {
     body.append(stWarnings(jobs), stJobs(jobs));
   }
   if (delivery !== null || jobs !== null) {
-    body.append(stNumbers([...(jobs === null ? [] : [stPeriodJobs(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown))]));
+    body.append(stNumbers([...(jobs === null ? [] : [stPeriodJobs(jobs), ...stCompletedRuns(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown))]));
   }
   if (jobs !== null) {
     body.append(...stNotes(jobs));

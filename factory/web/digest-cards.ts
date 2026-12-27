@@ -170,12 +170,13 @@ function dgCard(record: DigestRecord, app: string, daily: DigestDaily | null, jo
   }
   card.append(head);
   if (daily !== null) {
-    if ((daily.yesterday ?? []).length > 0) {
+    const yesterday = dgDoneOn(record, daily, 'yesterday');
+    if (yesterday.length > 0) {
       const part = dgPart(dgHead(record, dgYesterdayWords(record), lang), 'dg-yesterday');
-      part.append(dgItems(record, daily.yesterday, lang, `${id} yesterday`));
+      part.append(dgItems(record, yesterday, lang, `${id} yesterday`));
       card.append(part);
     }
-    const done = daily.today_done ?? [];
+    const done = dgDoneOn(record, daily, 'today');
     const ahead = [...(daily.next ?? []), ...(daily.plan ?? [])];
     if (done.length > 0 || ahead.length > 0) {
       const part = dgPart(dgHead(record, DG_WORDS.today, lang), 'dg-today');
@@ -216,14 +217,17 @@ function dgCard(record: DigestRecord, app: string, daily: DigestDaily | null, jo
     card.append(part);
   }
   const source = (record.daily_sources ?? []).find((entry) => entry.app === app);
-  if (source !== undefined) {
+  const sourceJobs = source?.jobs ?? [];
+  const others = sourceJobs.filter((job) => job.state !== 'completed');
+  // Completed runs have their own lines above, so a source with nothing else has nothing to unfold.
+  if (source !== undefined && (sourceJobs.length === 0 || others.length > 0 || source.commits.length > 0)) {
     const list = el('ul', 'dg-commits');
     list.append(...source.commits.map((commit) => {
       const item = el('li', 'fs12');
       item.append(el('span', 'mono', commit.sha), document.createTextNode(` ${commit.subject} `), el('span', 'muted', `${commit.workspace} · ${commit.ref} · ${dgTime(commit.date).slice(5)}`));
       return item;
     }));
-    card.append(dgFold(dgFoldId(record, 'source', app), dgHead(record, dgMadeFrom(source.commits.length, (source.jobs ?? []).length), lang), list));
+    card.append(dgFold(dgFoldId(record, 'source', app), dgHead(record, dgMadeFrom(source.commits.length, others.length), lang), list));
   }
   return card;
 }
@@ -232,13 +236,13 @@ function dgCards(record: DigestRecord, lang: DgLang): HTMLElement | null {
   const working = (record.in_progress ?? []).filter((row) => !DG_WAITING.includes(row.state));
   const dailies = record.output?.dailies ?? [];
   const cards = dailies.map((daily) => dgCard(record, daily.app, daily, working.filter((row) => row.app === daily.app), lang));
-  const others: string[] = [];
-  for (const row of working) {
-    if (!dailies.some((daily) => daily.app === row.app) && !others.includes(row.app)) {
-      others.push(row.app);
-    }
-  }
-  cards.push(...others.map((app) => dgCard(record, app, null, working.filter((row) => row.app === app), lang)));
+  // An app without a model daily has a card for its completed runs, with the copy, or for its work under way.
+  const completed = (record.daily_sources ?? []).map((source) => source.app).filter((app) => dgCompleted(record, app, 'yesterday').length + dgCompleted(record, app, 'today').length > 0);
+  const others = [...new Set([...completed, ...working.map((row) => row.app)])].filter((app) => !dailies.some((daily) => daily.app === app));
+  cards.push(...others.map((app) => {
+    const daily = completed.includes(app) ? { app, workspaces: [], yesterday: [], problems: [], plan: [], next: [] } : null;
+    return dgCard(record, app, daily, working.filter((row) => row.app === app), lang);
+  }));
   if (cards.length === 0) {
     return null;
   }

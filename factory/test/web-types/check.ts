@@ -19,6 +19,7 @@ import type * as DashboardDelivery from '../../src/dashboard-delivery.js';
 import type * as DashboardLandings from '../../src/dashboard-landings.js';
 import type * as DashboardReads from '../../src/dashboard-reads.js';
 import type * as DashboardWorkflow from '../../src/dashboard-workflow.js';
+import type * as ExecutionDto from '../../src/execution/dto.js';
 import type * as Goals from '../../src/goals.js';
 import type * as IssueImport from '../../src/issue-import.js';
 import type * as JiraPlan from '../../src/jira-plan.js';
@@ -302,6 +303,7 @@ export interface Checks {
   StatsFindingsChecklistArmRow: Copy<StatsFindingsChecklistArmRow, ServerStats['arms_findings_checklist'][number]>;
   StatsJobRow: Copy<StatsJobRow, ServerStats['jobs'][number]>;
   StatsTarget: Copy<StatsTarget, NonNullable<ServerStats['warnings'][number]['target']>>;
+  StatsCompletedRuns: Copy<StatsCompletedRuns, NonNullable<ServerStats['completed_runs']>>;
   StatsPayload: Copy<StatsPayload, ServerStats>;
   GoalsMeasure: Copy<GoalsMeasure, ServerGoalsTicket['claude_usd']>;
   GoalsActions: Copy<GoalsActions, ServerGoalsTicket['actions']>;
@@ -378,6 +380,9 @@ export interface Checks {
 type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 // The ready-to-test hand-over the page reads is exactly what the reader returns, absent included.
 export const readyToTestExact: Exact<Awaited<ReturnType<typeof ReadyToTest.readReadyToTest>>, JobDetail['ready_to_test']> = true;
+
+// What the page reads of Archive's answer, the part of ActionResult that one server type gives.
+export const archiveAnswer: Copy<Pick<ActionResult, 'archived' | 'branch' | 'completed' | 'completion_note'>, ExecutionDto.Retired> = true;
 
 // true when every check passes, else each failure as "<page type>: <what differs>".
 type Verdict<F> = [F] extends [never] ? true : F;

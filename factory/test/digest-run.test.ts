@@ -329,6 +329,46 @@ test('a run keeps only the keys merged work backs: a job running on a key backs 
   assert.deepEqual([kept.output.dailies[0]!.today_done[0]!.tickets, kept.notes], [['SHOP-30', 'SHOP-8'], []]);
 });
 
+test('runs completed without a change: stored in the daily\'s sources, none of them to the model, nor an app or a workspace that has only them; they back no key and change no count', async () => {
+  // A checkout without a commit or a branch of mine.
+  const quiet = join(temp, 'quiet');
+  execFileSync('git', ['clone', '-q', join(temp, 'backend.git'), quiet]);
+  execFileSync('git', ['config', 'user.email', ME], { cwd: quiet });
+  const mine = { track: true, my_work: true };
+  const workspaces = {
+    backend: { read_checkout: checkout, app: 'shop', digest: mine },
+    broken: { read_checkout: join(temp, 'no-such-checkout'), app: 'shop', digest: mine },
+    tools: { read_checkout: quiet, app: 'tools', digest: mine },
+  };
+  const now = new Date();
+  const run = async (tickets: Array<[string, string, 'completed' | 'pushed']>) => {
+    const fx = await setUp([ok(outputWith('shop', [], [item('Orders', 'SHOP-50', 'SHOP-51')]))], now, {}, workspaces);
+    const jobs = new JobStore(fx.state);
+    const base = { base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, iteration: 2, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, created_at: '2026-11-01T08:00:00.000Z', updated_at: now.toISOString() };
+    for (const [workspace, ticket, state] of tickets) {
+      await jobs.write({ ...base, workspace, ticket, branch: ticket, state, mr: state === 'pushed' ? { host: 'github', number: 7, url: 'https://x/7', state: 'merged' } : null });
+      await jobs.appendEvent(workspace, ticket, { ts: now.toISOString(), iteration: 2, state: { from: 'working', to: state } });
+    }
+    const { record } = await fx.digests.run('manual');
+    const data = JSON.parse(/<git_data>\n(.*)\n<\/git_data>/s.exec(fx.calls[0]!.prompt)![1]!);
+    return { record, prompt: fx.calls[0]!.prompt, daily: data.daily as Array<{ app: string; workspaces: string[]; jobs: DailyJob[] }> };
+  };
+  const plain = await run([['backend', 'SHOP-50', 'pushed']]);
+  const full = await run([['backend', 'SHOP-50', 'pushed'], ['backend', 'SHOP-51', 'completed'], ['broken', 'SHOP-52', 'completed'], ['tools', 'TOOL-1', 'completed']]);
+  assert.deepEqual(full.record.daily_sources.map((entry) => [entry.app, entry.workspaces, entry.jobs.map((row) => `${row.ticket} ${row.state}`).sort()]), [
+    ['shop', ['backend', 'broken'], ['SHOP-50 merged', 'SHOP-51 completed', 'SHOP-52 completed']], ['tools', ['tools'], ['TOOL-1 completed']],
+  ]);
+  assert.deepEqual(full.record.daily_sources[1]!.jobs, [{ workspace: 'tools', ticket: 'TOOL-1', title: 'TOOL-1', state: 'completed', at: now.toISOString(), branch: 'TOOL-1' }]);
+  // The model reads what it would without them.
+  assert.deepEqual(full.daily.map((entry) => [entry.app, entry.workspaces, entry.jobs.map((row) => row.ticket)]), [['shop', ['backend'], ['SHOP-50']]]);
+  assert.equal(full.prompt, plain.prompt);
+  assert.deepEqual(full.record.counts, plain.record.counts);
+  assert.ok(full.record.counts.landed > 0);
+  // The model called SHOP-51 merged: the completed run does not back it.
+  assert.deepEqual([...backedTickets(full.record.daily_sources[0], full.record.daily_days.today, true)], ['SHOP-50']);
+  assert.deepEqual(full.record.notes, ['Removed SHOP-51 from shop today_done: no merged source in that window']);
+});
+
 test('a run: my commit landed at the daily\'s yesterday\'s midnight, before the period, is in the daily and backs its key; one a second before backs nothing', async () => {
   // 2026-11-11 is a Wednesday; at 07:00 every day the period starts Tuesday 07:00, the daily's
   // yesterday Tuesday 00:00.

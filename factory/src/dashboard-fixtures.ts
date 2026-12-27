@@ -464,8 +464,8 @@ const colleague = (n: number, time: string, day: string, subject: string): Diges
 });
 const progress = (ticket: string, title: string, state: JobState, since: string, workspace = WS): DigestInProgress => ({ workspace, app: workspace, ticket, title, state, stop_code: null, iteration: 2, since });
 const DIGEST: DigestRecord = {
-  id: '20261210T080000Z', started_at: at('08:00'), ended_at: at('08:02'), period: { from: at('08:00', '2026-12-09'), to: at('08:00') }, language: 'en',
-  daily_days: { yesterday: { from: at('00:00', '2026-12-09'), to: at('00:00') }, today: { from: at('00:00'), to: at('08:00') } },
+  id: '20261210T120000Z', started_at: at('12:00'), ended_at: at('12:02'), period: { from: at('08:00', '2026-12-09'), to: at('12:00') }, language: 'en',
+  daily_days: { yesterday: { from: at('00:00', '2026-12-09'), to: at('00:00') }, today: { from: at('00:00'), to: at('12:00') } },
   workspaces: [{
     name: WS, app: WS, track: true, fetch: { message: null, notes: [] }, error: null,
     git: {
@@ -479,7 +479,8 @@ const DIGEST: DigestRecord = {
     },
   }],
   daily_sources: [
-    { app: WS, workspaces: [WS], commits: [{ sha: BASE.slice(0, 8), ref: 'main', date: at('16:00', '2026-12-09'), subject: 'feat(SF-3): Say goodbye', workspace: WS }], jobs: [] },
+    { app: WS, workspaces: [WS], commits: [{ sha: BASE.slice(0, 8), ref: 'main', date: at('16:00', '2026-12-09'), subject: 'feat(SF-3): Say goodbye', workspace: WS }],
+      jobs: [{ workspace: WS, ticket: 'SF-18', title: 'Compare three ways to greet', state: 'completed', at: COMPLETED.updated_at }] },
     { app: FACTORY_WORKSPACE, workspaces: [FACTORY_WORKSPACE], commits: [], jobs: [{ workspace: FACTORY_WORKSPACE, ticket: 'SF-6', title: 'Land after a test pass', state: 'merged', at: at('07:10') }] },
   ],
   output: {
@@ -513,7 +514,7 @@ const DIGEST: DigestRecord = {
     progress('SF-16', 'Another older idea', 'paused', at('09:00', '2026-11-25')),
   ],
 };
-const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger: 'scheduled', ended_at: DIGEST.ended_at }] };
+const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger: 'manual', ended_at: DIGEST.ended_at }] };
 
 const usedAt = (...places: SkillPlace[]): SkillUse[] => [{ places, workspaces: [WS], all: false }];
 const jobPlace = (step: string): SkillPlace => ({ step, label: null, agent: null });

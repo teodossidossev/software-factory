@@ -13,6 +13,7 @@ import { test } from 'node:test';
 import { preparationOf } from '../src/dashboard-preparation.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule } from '../src/mr-form.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../src/rules.js';
+import { completedStays } from '../src/worktree.js';
 import { served, servedDetail } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
@@ -384,7 +385,7 @@ test('job client: a job at a workflow step before the first change and a complet
   assert.deepEqual(view(), ['This workflow made no merge request', ['No merge request', 'This workflow ended without one. Its results are in the Stream.']]);
 });
 
-test('job client: Retry, Pause and Resume of a workflow step say what they do to it, while the request is out, after it and in the question from another device; Restart and Abort name no Implementer there; Archive of a completed workflow says what stays', async () => {
+test('job client: Retry, Pause and Resume of a workflow step say what they do to it, while the request is out, after it and in the question from another device; Restart and Abort name no Implementer there', async () => {
   const failed = earlyStop('own_step_failed', 'The step read failed.');
   const page = await openJob(detail(failed));
   const status = (): string => page.$('action-status').textContent;
@@ -422,9 +423,6 @@ test('job client: Retry, Pause and Resume of a workflow step say what they do to
   assert.match(asked('restart'), /^Starts T-1 again from its current Task file, as a new job on a fresh worktree and branch from main\. Thrown away: the worktree \/wt\/T-1 with its uncommitted changes \(unless kept below\) and the branch T-1-demo, /);
   await press('resume-button');
   assert.equal(await answer('resume', { state: 'running_step', step: 'workflow_step', task_changed: false }), 'Resumed the workflow step.');
-
-  await follow(page, job('completed', { iteration: 0 }));
-  assert.equal(asked('archive'), "Archives the job's record. Any remaining worktree and branch stay in place.");
 
   // From another device the page asks for the ticket first.
   page.streams.at(-1)!.emit('jobs', { jobs: [failed], remote: true });
@@ -759,6 +757,35 @@ test('job client: a paused job has Resume beside Job ▾ and in it; Resume from 
   assert.equal(page.document.getElementById('resume-button') === null, true);
   jobMenuOf(page).click();
   assert.deepEqual(jobItems(page).map((item) => item.textContent), ['Pause', 'Stop…']);
+});
+
+test('job client: Archive of a run completed without a change: the question says what is put away, the outcome where the record is and the toast that it is there; each adds what the job saved about its worktree and branch, and nothing without it', async () => {
+  const question = "Archives the job's record and, if the Task file is still in the workspace, the file with its merge request text and pictures.";
+  const where = 'jobs/app/T-1.20261101T110000Z';
+  // What the factory itself writes: both stay, and the branch alone.
+  const both = completedStays('/wt/T-1', 'T-1-demo', 'the worktree has local files or changes');
+  const branch = completedStays('/wt/T-1', 'T-1-demo', 'the branch has settings of its own', true);
+  assert.deepEqual([both, branch], [
+    'The worktree /wt/T-1 and the branch T-1-demo stay: the worktree has local files or changes.', 'The worktree /wt/T-1 is gone, and the branch T-1-demo stays: the branch has settings of its own.',
+  ]);
+  const cases: Array<[string | undefined, string | undefined, string]> = [
+    // A clean run has no note; a blank one adds nothing.
+    [undefined, where, ''], ['  ', undefined, ''], [both, where, ` ${both}`], [branch, where, ` ${branch}`],
+  ];
+  for (const [note, archived, added] of cases) {
+    const saved = note === undefined ? {} : { completion_note: note };
+    const page = await openJob(detail(job('completed', { iteration: 0, ...saved })));
+    jobMenuOf(page).click();
+    page.$('job-archive').click();
+    assert.equal(page.$('confirm-text').textContent, `${question}${added}`);
+    page.$('confirm-ok').click();
+    await page.flush();
+    page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/archive').at(-1)!
+      .respond(200, { ok: true, result: { branch: 'T-1-demo', completed: true, ...(archived === undefined ? {} : { archived }), ...saved } });
+    await page.flush();
+    assert.equal(page.$('action-status').textContent, `Archived the job's record in ${archived ?? 'the state directory'}.${added}`);
+    assert.equal(page.$('toast-text').textContent, `Archived the job's record.${added}`);
+  }
 });
 
 test('job client: Stop…, Restart… and Archive… of Job ▾ ask first with the key and what they do; Cancel sends nothing; the action is checked again before it is posted; from Changes the Stream opens with it', async () => {

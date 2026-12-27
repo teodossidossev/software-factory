@@ -273,7 +273,7 @@ browserTest('search: typing keeps #board?ws=…&q=… in the URL without new his
   await eventually(async () => hash(fx), `#board?ws=${WS}`);
   await eventually(async () => (await keysIn(fx, '#list-working')).sort(), [JOBS.reviewing, JOBS.working].sort());
   // The reload and the job page end their streams; nothing else failed.
-  assert.deepEqual(fx.problems.filter((problem) => !/^request failed: GET \S+\/api\/stream\?\S* net::ERR_ABORTED$/.test(problem)), []);
+  assert.deepEqual(fx.problems, []);
 });
 
 browserTest('board: New ticket opens as its page from the filtered board and fits 1280 px; a draft holds Back and Forward (Keep editing puts the page\'s entry back, Discard follows), and a closing tab asks; Cancel goes back with the filter', async (fx) => {

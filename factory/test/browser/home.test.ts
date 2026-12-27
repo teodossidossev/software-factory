@@ -25,7 +25,7 @@ browserTest('home: the empty hash opens the Home under the top bar: the headline
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('home: Review opens the Merge request screen and ← Home returns with the focus on the card; a stop\'s button opens its job and Escape returns; a job without a Home card returns the focus to the heading', async (fx) => {
+browserTest('home: Review opens the Merge request screen and Home returns with the focus on the card; a stop\'s button opens its job and Escape returns; a job without a Home card returns the focus to the heading', async (fx) => {
   await fx.open('');
   const ready = homeCard(fx, JOBS.ready);
   await ready.waitFor();
@@ -33,7 +33,7 @@ browserTest('home: Review opens the Merge request screen and ← Home returns wi
   await fx.page.locator('#scrMr').waitFor();
   assert.equal(hash(fx), `#${WS}/${JOBS.ready}/mr`);
   const backButton = fx.page.locator('#jhead [data-back]');
-  assert.equal(await backButton.innerText(), '← Home');
+  assert.equal(await backButton.innerText(), 'Home');
   await backButton.click();
   await fx.page.locator('#home').waitFor();
   assert.deepEqual([hash(fx), await focused(fx)], ['#home', `${WS}/${JOBS.ready}`]);
@@ -55,7 +55,7 @@ browserTest('home: Review opens the Merge request screen and ← Home returns wi
   await fx.page.locator('#home').waitFor();
   assert.deepEqual([hash(fx), await focused(fx)], ['#home', 'home-title']);
   // A job page follows its own stream: the stream it leaves is aborted.
-  assert.deepEqual(fx.problems.filter((problem) => !/^request failed: GET \S+\/api\/stream\?\S* net::ERR_ABORTED$/.test(problem)), []);
+  assert.deepEqual(fx.problems, []);
 });
 
 browserTest('home: In your checkout\'s View merge request opens the Merge request screen; Parked holds a paused job and an abort older than 7 days, Restart or archive opening the composer', async (fx) => {
@@ -78,7 +78,7 @@ browserTest('home: In your checkout\'s View merge request opens the Merge reques
   await homeCard(fx, 'SF-A1').getByRole('button', { name: 'Restart or archive' }).click();
   await fx.page.locator('#composer').waitFor();
   assert.equal(hash(fx), `#${WS}/SF-A1`);
-  assert.deepEqual(fx.problems.filter((problem) => !/^request failed: GET \S+\/api\/stream\?\S* net::ERR_ABORTED$/.test(problem)), []);
+  assert.deepEqual(fx.problems, []);
 });
 
 browserTest('home: Open the Board keeps the workspace filter; Back returns to the Home and Forward to the filtered Board', async (fx) => {
@@ -153,5 +153,5 @@ browserTest('Home and Board navigation after Point removal', async (fx) => {
   }
   assert.deepEqual([`${fx.url}main.js`, `${fx.url}api/pinsx`, `${fx.url}api/jobs`].map(pointRequest), [false, false, false]);
   assert.deepEqual(requests.filter(pointRequest), []);
-  assert.deepEqual(fx.problems.filter((problem) => !/^request failed: GET \S+\/api\/stream\?\S* net::ERR_ABORTED$/.test(problem)), []);
+  assert.deepEqual(fx.problems, []);
 });

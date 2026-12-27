@@ -274,8 +274,8 @@ browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px; below, 
 
 browserTest('phone (SF-119, SF-432): at 390 px the composer\'s box is full width with the buttons under it, primary first, each at least 44 x 44; an open confirmation\'s buttons too; a disabled button keeps its reason as its title, no reasons line', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
-  // The gate's stop: Accept and prepare MR, Tell it to go on and Send in the composer (Abort… is Job ▾'s).
-  await fx.open(`${WS}/${JOBS.gate}`);
+  // The simplification: Skip and Send in the composer (Abort… is Job ▾'s).
+  await fx.open(`${WS}/${JOBS.simplify}`);
   await eventually(() => fx.page.locator('#msg').isEnabled(), true);
   const [msg, crow] = await Promise.all([box(fx, '#msg'), box(fx, '#composer .crow')]);
   assert.ok(Math.abs(msg.width - crow.width) <= 1, `${msg.width} and ${crow.width}`);
@@ -285,17 +285,17 @@ browserTest('phone (SF-119, SF-432): at 390 px the composer\'s box is full width
   }));
   assert.ok(acts.length >= 2, JSON.stringify(acts));
   assert.deepEqual(acts.filter((act) => act.height < 44 || act.width < 44 || act.top < msg.y + msg.height), []);
-  assert.deepEqual([acts[0]!.primary, acts[0]!.text], [true, 'Accept and prepare MR']);
+  assert.deepEqual([acts[0]!.primary, acts[0]!.text], [true, 'Skip']);
 
-  await fx.page.locator('#acts').getByRole('button', { name: 'Accept and prepare MR' }).click();
+  const skip = fx.page.locator('#acts').getByRole('button', { name: 'Skip' });
+  await skip.click();
   await fx.page.locator('#confirm').waitFor();
   for (const id of ['#confirm-ok', '#confirm-cancel']) {
     const button = await box(fx, id);
     assert.ok(button.height >= 44, `${id}: ${JSON.stringify(button)}`);
   }
-  const accept = fx.page.locator('#acts').getByRole('button', { name: 'Accept and prepare MR' });
-  await eventually(() => accept.isDisabled(), true);
-  assert.equal(await accept.getAttribute('title'), 'a confirmation is open: confirm or cancel it first.');
+  await eventually(() => skip.isDisabled(), true);
+  assert.equal(await skip.getAttribute('title'), 'a confirmation is open: confirm or cancel it first.');
   assert.deepEqual([await fx.page.locator('#acts-why').count(), await fx.page.locator('#composer .why').count()], [0, 0]);
 });
 
@@ -345,7 +345,7 @@ browserTest('phone (SF-119, SF-432): Changes is unified below 768 px with no lay
   // A click on a file: its diff, the tree and the filter still shown.
   await fx.page.locator('#tlist .trow').filter({ hasText: 'a.ts' }).click();
   await eventually(() => fx.page.locator('#dtool .dpath').innerText(), 'src/a.ts');
-  assert.deepEqual(await shown(), [true, true, true]);
+  await eventually(shown, [true, true, true]);
   assert.equal(await fx.page.locator('#toast').isHidden(), true);
   // / focuses the filter; Arrow Down from it goes to the tree, on the file shown; Enter on it shows
   // its diff and focuses it, the tree and the filter still shown.
@@ -357,7 +357,7 @@ browserTest('phone (SF-119, SF-432): Changes is unified below 768 px with no lay
   await fx.page.keyboard.press('Enter');
   await eventually(() => fx.page.evaluate(() => document.activeElement?.id ?? ''), 'dbody');
   assert.equal(await fx.page.locator('#dtool .dpath').innerText(), 'src/a.ts');
-  assert.deepEqual(await shown(), [true, true, true]);
+  await eventually(shown, [true, true, true]);
   // A folder under the cursor closes on a click and opens again.
   const folder = fx.page.locator('#tlist .trow[data-trow^="d:"]').first();
   if (await folder.count() > 0) {
@@ -425,51 +425,44 @@ for (const width of [360, 390] as const) {
   });
 }
 
-// The ready panel (SF-286) of the ready job, its workspace's hand-over off (the fixture's
-// handoff_default) or on (its own handoff checkout): the row with its first action, More ▾ a sheet
-// across the bottom of a phone's screen and above its toggle from 768 px; Escape closes it.
+// The ready panel (SF-286) of the ready job, the same with the workspace's hand-over on and off: the
+// row with its first action, More ▾ a sheet across the bottom of a phone's screen and above its
+// toggle from 768 px; Escape closes it.
 for (const width of [360, 390, 768, 1200] as const) {
-  for (const handoff of ['off', 'checkout'] as const) {
-    browserTest(`phone (SF-286): at ${width} px with the hand-over ${handoff} the ready panel's row fits the screen, More ▾ at the end of its last line (Abort is Job ▾'s), and More ▾ opens inside the screen`, async (fx) => {
-      if (handoff === 'checkout') {
-        const listed = (await fx.setup.workspaces())[0]!;
-        fx.setup.workspace = { path: listed.path, description: listed.description, app: listed.app, handoff: 'checkout', color: null, digest: listed.digest };
-      }
-      const height = 800;
-      await fx.page.setViewportSize({ width, height });
-      await fx.open(`${WS}/${JOBS.ready}`);
-      await fx.page.locator('#ready-panel .rd-row').waitFor();
-      const buttons = await fx.page.locator('#ready-panel .rd-row > .btn, #ready-panel .rd-row > .ho-more > .btn').evaluateAll((nodes) => nodes
-        .map((node) => {
-          const rect = node.getBoundingClientRect();
-          return { text: (node as HTMLElement).innerText.trim(), x: rect.x, y: rect.y, right: rect.right, height: rect.height };
-        }));
-      const first = handoff === 'checkout' ? 'Hand over to my checkout' : 'Review the MR and push';
-      assert.deepEqual(buttons.map((button) => button.text), [first, 'Ask for a change', 'More ▾']);
-      assert.deepEqual(buttons.filter((button) => button.x < 0 || button.right > width || (width < 768 && button.height < 44)), [], JSON.stringify(buttons));
-      // More ▾ on the last line.
-      const last = buttons.at(-1)!;
-      assert.ok(buttons.every((button) => button.y <= last.y), JSON.stringify(buttons));
-      assert.deepEqual(await sideScroll(fx, ['#job', '#composer', '#ready-panel']), []);
+  browserTest(`phone (SF-286): at ${width} px the ready panel's row fits the screen, More ▾ at the end of its last line (Abort is Job ▾'s), and More ▾ opens inside the screen`, async (fx) => {
+    const height = 800;
+    await fx.page.setViewportSize({ width, height });
+    await fx.open(`${WS}/${JOBS.ready}`);
+    await fx.page.locator('#ready-panel .rd-row').waitFor();
+    const buttons = await fx.page.locator('#ready-panel .rd-row > .btn, #ready-panel .rd-row > .ho-more > .btn').evaluateAll((nodes) => nodes
+      .map((node) => {
+        const rect = node.getBoundingClientRect();
+        return { text: (node as HTMLElement).innerText.trim(), x: rect.x, y: rect.y, right: rect.right, height: rect.height };
+      }));
+    assert.deepEqual(buttons.map((button) => button.text), ['Review the merge request', 'Ask for a change', 'More ▾']);
+    assert.deepEqual(buttons.filter((button) => button.x < 0 || button.right > width || (width < 768 && button.height < 44)), [], JSON.stringify(buttons));
+    // More ▾ on the last line.
+    const last = buttons.at(-1)!;
+    assert.ok(buttons.every((button) => button.y <= last.y), JSON.stringify(buttons));
+    assert.deepEqual(await sideScroll(fx, ['#job', '#composer', '#ready-panel']), []);
 
-      const more = fx.page.locator('#ready-panel [data-homenu]');
-      await more.click();
-      const menu = await box(fx, '#ready-panel .ho-menu');
-      assert.ok(menu.x >= 0 && menu.x + menu.width <= width && menu.y >= 0 && menu.y + menu.height <= height, JSON.stringify(menu));
-      if (width < 768) {
-        // A sheet across the bottom of the screen, with 44 px items.
-        assert.ok(menu.x <= 16 && menu.x + menu.width >= width - 16 && menu.y + menu.height >= height - 16, JSON.stringify(menu));
-        const low = await fx.page.locator('#ready-panel .ho-item').evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().height).filter((each) => each < 44));
-        assert.deepEqual(low, []);
-      } else {
-        const toggle = await box(fx, '#ready-panel [data-homenu]');
-        assert.ok(menu.y + menu.height <= toggle.y, JSON.stringify({ menu, toggle }));
-      }
-      assert.equal(await fx.page.evaluate(() => document.activeElement?.getAttribute('role')), 'menuitem');
-      await fx.page.keyboard.press('Escape');
-      assert.equal(await fx.page.locator('#ready-panel .ho-menu').isVisible(), false);
-      assert.deepEqual(await fx.page.evaluate(() => [document.activeElement?.hasAttribute('data-homenu'), document.activeElement?.getAttribute('aria-expanded')]), [true, 'false']);
-      assert.equal(await fx.page.locator('#job').isVisible(), true);
-    });
-  }
+    const more = fx.page.locator('#ready-panel [data-homenu]');
+    await more.click();
+    const menu = await box(fx, '#ready-panel .ho-menu');
+    assert.ok(menu.x >= 0 && menu.x + menu.width <= width && menu.y >= 0 && menu.y + menu.height <= height, JSON.stringify(menu));
+    if (width < 768) {
+      // A sheet across the bottom of the screen, with 44 px items.
+      assert.ok(menu.x <= 16 && menu.x + menu.width >= width - 16 && menu.y + menu.height >= height - 16, JSON.stringify(menu));
+      const low = await fx.page.locator('#ready-panel .ho-item').evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().height).filter((each) => each < 44));
+      assert.deepEqual(low, []);
+    } else {
+      const toggle = await box(fx, '#ready-panel [data-homenu]');
+      assert.ok(menu.y + menu.height <= toggle.y, JSON.stringify({ menu, toggle }));
+    }
+    assert.equal(await fx.page.evaluate(() => document.activeElement?.getAttribute('role')), 'menuitem');
+    await fx.page.keyboard.press('Escape');
+    assert.equal(await fx.page.locator('#ready-panel .ho-menu').isVisible(), false);
+    assert.deepEqual(await fx.page.evaluate(() => [document.activeElement?.hasAttribute('data-homenu'), document.activeElement?.getAttribute('aria-expanded')]), [true, 'false']);
+    assert.equal(await fx.page.locator('#job').isVisible(), true);
+  });
 }

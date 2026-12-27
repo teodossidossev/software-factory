@@ -237,7 +237,7 @@ browserTest('job page (SF-308-3): Claude Code plans the ticket: Discuss the resu
   const request = fx.posted(`api/tickets/${WS}/${JOBS.gate}/planner/discuss`);
   await start.click();
   assert.deepEqual((await request).postDataJSON(), {});
-  await eventually(() => fx.page.locator('#planner [role="status"]').innerText().catch(() => ''), `Planner session "sf-plan-${WS}-${JOBS.gate}" runs; its link shows here once it first waits for you, or find it under that name in the Claude app or on claude.ai/code.`);
+  await eventually(() => fx.page.locator('#planner [role="status"]').filter({ hasText: 'Planner session' }).innerText().catch(() => ''), `Planner session "sf-plan-${WS}-${JOBS.gate}" runs; its link shows here once it first waits for you, or find it under that name in the Claude app or on claude.ai/code.`);
   assert.deepEqual(fx.planner.starts, [[WS, JOBS.gate, { iteration }]]);
   assert.equal(await fx.page.locator('#planner [data-act="planner-copy"]').count(), 0);
   assert.deepEqual(fx.problems, []);

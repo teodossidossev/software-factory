@@ -21,6 +21,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { type Browser, chromium, type Page, type Request } from 'playwright';
 import { loadConfig } from '../../src/config.js';
 import type { TicketOwner } from '../../src/conversation.js';
+import { chromePath } from '../../src/dashboard-screenshots.js';
 import { type DashboardActions, type DashboardDigests, type DashboardPlanner, type DashboardQueue, type DashboardSetup, type RunningDashboard, startDashboard } from '../../src/dashboard.js';
 import { digestCounts, type DigestRecord } from '../../src/digest-run.js';
 import { FactoryError } from '../../src/errors.js';
@@ -112,7 +113,7 @@ async function setUp(): Promise<Shared> {
   // Set before any startDashboard: the Changes screen resolves the workspace through it.
   process.env.SF_CONFIG_DIR = join(temp, 'config');
   await saveRegistry({ workspaces: { [WS]: { read_checkout: repo } } }, process.env.SF_CONFIG_DIR);
-  const browser = await chromium.launch({ headless: !HEADED });
+  const browser = await chromium.launch({ headless: !HEADED, executablePath: await chromePath() });
   return { temp, repo, base, patch, files, browser };
 }
 
@@ -836,7 +837,13 @@ export function browserTest(name: string, fn: (fx: Fixture) => Promise<void>, op
       }
     });
     page.on('pageerror', (error) => problems.push(`page error: ${error.message}`));
-    page.on('requestfailed', (request) => problems.push(`request failed: ${request.method()} ${request.url()} ${request.failure()?.errorText ?? ''}`));
+    page.on('requestfailed', (request) => {
+      const reason = request.failure()?.errorText ?? '';
+      // A page that is left or loaded again ends its event stream.
+      if (!(reason === 'net::ERR_ABORTED' && new URL(request.url()).pathname.endsWith('/api/stream'))) {
+        problems.push(`request failed: ${request.method()} ${request.url()} ${reason}`);
+      }
+    });
     page.on('response', (response) => {
       if (response.status() >= 400) {
         problems.push(`HTTP ${response.status()}: ${response.request().method()} ${response.url()}`);

@@ -1,7 +1,7 @@
 // The Worklog page in a real browser over the daily worklog's own service (src/worklog.ts) on the
-// fixture's state directory: the worklog on and three open days; a row's time edited and left
-// sends the full row list, Approve and log closes the oldest day, and the day moves to History
-// while the next open day is shown.
+// fixture's state directory: the worklog on and three open days; a row's time edited and left sends
+// the full row list. With the one row that is not in Jira yet deleted, Approve and log writes
+// nothing there: it closes the oldest day, which moves to History while the next open day is shown.
 import assert from 'node:assert/strict';
 import { loadRegistry, saveRegistry } from '../../src/registry.js';
 import { localDate, newDay, type Proposal, withProposal, workdayBefore } from '../../src/worklog-store.js';
@@ -55,6 +55,12 @@ browserTest('worklog page: edit a row, approve the day, and the day moves to His
   assert.equal(await time.inputValue(), '2h');
   assert.equal(await page.locator('[data-wl-row="r:r1"] .wl-under').first().innerText(), '');
 
+  // The row that is not in Jira yet goes; what is left stands there already, so nothing is written.
+  const removed = fx.posted(`api/worklog/${oldest}/rows`);
+  await page.getByRole('button', { name: 'Delete row 1' }).click();
+  assert.deepEqual((await removed).postDataJSON(), { rows: [{ id: 'r2', issue: 'ABC-2', minutes: 60, comment: 'Review', kind: 'task' }] });
+  await eventually(async () => page.locator('.wl-plan').innerText(), 'Nothing to write; approval closes the day');
+
   // Approve and log: the day closes, History has it, the next open day is shown.
   const approve = fx.posted(`api/worklog/${oldest}/approve`);
   await page.getByRole('button', { name: 'Approve and log' }).click();
@@ -66,8 +72,8 @@ browserTest('worklog page: edit a row, approve the day, and the day moves to His
   const history = page.locator('[data-wl="history-list"] .wl-dayitem');
   assert.equal(await history.count(), 1);
   assert.equal(await history.first().getAttribute('data-wl'), `day:${oldest}`);
-  assert.match(await history.first().innerText(), /3h of 8h\s*approved/);
+  assert.match(await history.first().innerText(), /1h of 8h\s*logged/);
   const stored = await fx.worklog.store.read(oldest);
-  assert.deepEqual([stored?.state, stored?.rows.map((row) => row.minutes)], ['approved', [120, 60]]);
+  assert.deepEqual([stored?.state, stored?.rows.map((row) => row.minutes)], ['logged', [60]]);
   assert.deepEqual(fx.problems, []);
 });

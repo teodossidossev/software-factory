@@ -57,10 +57,13 @@ This page describes what works today. Where the factory is going is in the
 3. **Add a workspace.** Open **Workspaces** on the dashboard and enter a name and the path to
    a clean Git checkout with a fetchable `origin`. Select **Add workspace**, or run
    `npm run sf -- workspace add my-app --read ~/work/my-app` from the factory clone.
-4. **Plan a ticket.** Choose **New ticket** and write the Task file on its page. To use a
-   connected planner, follow the planning guide. If the Task needs a check, wait for
-   it to say `ready`. [Planning a ticket](docs/guide/planning.md)
-5. **Run it.** Press **Start** on the board. Review the handed-over changes in your checkout.
+4. **Plan a ticket.** In **New ticket**, choose a workflow. For one with an Implementer, write the
+   Task file on the ticket's page, use a connected planner, or take the plan from Jira if the
+   workspace is set up for it. For one without an Implementer, fill in the goal and outcome and
+   press **Create and start** to put it in the queue.
+   [Planning a ticket](docs/guide/planning.md)
+5. **Run a Task with an Implementer.** If the Task needs a check, wait for it to say `ready`.
+   Press **Start** on the board. Review the handed-over changes in your checkout.
    Commit and push them yourself, or choose **Approve** to let the factory push.
 
 Run `npm run sf -- smoke` to try the full flow on a temporary repository.

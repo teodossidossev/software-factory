@@ -410,7 +410,7 @@ test('ticket client (SF-427): the Plan check: its verdict, the count to fix and 
     [{ check: null, stale: false, running: true, current_sha256: SHA }, 'Checking…', 'Checking the plan…', ['Checking… a read-only session reads the plan and the code.'], 'Checking…', 'checking now…'],
     [VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }), 'Ready', 'Plan ready', [], 'Check again', 'Nov 5, 10:03 · ready'],
     [VIEW({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: FINDINGS }), 'Not ready', 'Plan not ready: 3 to fix', [], 'Check again', 'Nov 5, 10:03 · not ready: 3 to fix'],
-    [VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { stale: true }), 'Ready', 'Plan ready · the plan changed since', ['The plan changed after this check: check it again.'], 'Check again', 'Nov 5, 10:03 · ready · the plan changed since'],
+    [VIEW({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { stale: true }), 'Ready', 'Plan ready · stale', ['This check is stale. Check again.'], 'Check again', 'Nov 5, 10:03 · ready · stale'],
     [VIEW(null), 'Failed', 'Plan check failed', ['The check failed: The session failed.'], 'Check again', 'Nov 5, 10:03 · failed: Check again'],
   ];
   for (const [view, verdict, word, lines, label, stage] of states) {
@@ -420,6 +420,9 @@ test('ticket client (SF-427): the Plan check: its verdict, the count to fix and 
     assert.equal(statusLine(page).at(-2), word);
     assert.deepEqual(stages(page)[1], ['Checked', stage]);
     assert.deepEqual(box.querySelectorAll('p.fs13').map((node) => node.textContent), lines, verdict);
+    // The badge beside the verdict, only of a stale check.
+    assert.deepEqual(box.querySelectorAll('.tk-verdict .tag').filter((node) => node.textContent === 'stale').map((node) => node.getAttribute('title')),
+      (view as { stale: boolean }).stale ? ['This check read other inputs than the ones of now.'] : [], word);
     assert.equal(action(page, 'check').textContent, label);
     assert.equal(hint(box), 'A read-only session (Claude, Codex or both, as the workspace\'s Workflow chooses) reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50 when Claude checks. It only advises.');
   }
@@ -496,17 +499,17 @@ test('ticket client: the workspace\'s steps that read the plan: their lines unde
   // all that A's steps found stands under their names, and B's is marked as older.
   const [onA, alsoOnA] = [{ ...FINDINGS[3]!, problem: 'on A' }, { ...FINDINGS[2]!, problem: 'to fix on A' }];
   const back = await cardWith({ paraphrase: 'p', verdict: 'ready', files: [], findings: [joined] }, { stale: true, step_lines: said, own_steps: [step('plan_security', 'fix', [alsoOnA]), step('plan-wording', 'comments', [onA])] });
-  assert.deepEqual(folds(back), ['▸ What Plan security found (1)', '▸ What Plan wording found (1)', '▸ What Plan wording found before the plan changed (2)']);
+  assert.deepEqual(folds(back), ['▸ What Plan security found (1)', '▸ What Plan wording found (1)', '▸ What Plan wording found in the earlier check (2)']);
   const inFold = (key: string): string[] => cardOf(back, /^Plan check/).querySelector(`[data-tk="fold:${key}"]`)!.parentElement!.querySelectorAll('li.finding .problem').map((node) => node.textContent);
   assert.deepEqual(['step-plan_security', 'step-plan-wording', 'before-plan-wording'].map(inFold), [['w2to fix on A'], ['w3on A'], ['w0p0', 'w3p3']]);
   // B's own list says so too: a step that found nothing on A may have found something on B.
   const older = await cardWith({ paraphrase: 'p', verdict: 'not_ready', files: [], findings: [FINDINGS[4], joined] }, { stale: true, own_steps: [], step_lines: [{ text: 'Plan security read this plan and found nothing. Read it.', failed: false }] });
-  assert.equal(cardOf(older, /^Plan check/).querySelector('p.muted')!.textContent, 'Found before the plan changed:');
-  assert.deepEqual(folds(older), ['▸ Notes before the plan changed (1)', '▸ What Plan wording found before the plan changed (2)']);
+  assert.equal(cardOf(older, /^Plan check/).querySelector('p.muted')!.textContent, 'Found in the earlier check:');
+  assert.deepEqual(folds(older), ['▸ Notes in the earlier check (1)', '▸ What Plan wording found in the earlier check (2)']);
   assert.equal(box.querySelector('p.muted'), null);
   // Edited since, without a record of its own: only what was found before.
   const edited = await cardWith({ paraphrase: 'p', verdict: 'ready', files: [], findings: [joined] }, { stale: true });
-  assert.deepEqual(folds(edited), ['▸ What Plan wording found before the plan changed (2)']);
+  assert.deepEqual(folds(edited), ['▸ What Plan wording found in the earlier check (2)']);
 
   // While it checks again the lines of before are gone, whatever the last answer held.
   const again = await cardWith({ paraphrase: 'p', verdict: 'ready', files: [], findings: [] }, { step_lines: said, running: true });
@@ -589,12 +592,12 @@ test('ticket client: a stale check says nothing of the current plan: queued, it 
   const ready = { paraphrase: 'p', verdict: 'ready', files: [], findings: [] };
   const inQueue = ticket('T-1', { ...queued(1) });
   const queuedPage = await openTicketPage([inQueue], payload(inQueue, { check: VIEW(ready, { stale: true }) }), [], undefined, QUEUE(1));
-  assert.equal(cardOf(queuedPage, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'The plan changed since this check: it starts on its own once a check of the current plan says ready. Start now starts it anyway.');
+  assert.equal(cardOf(queuedPage, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'This check is stale: the plan or its workflow changed. It starts on its own once a check of the current plan says ready. Start now starts it anyway.');
   const fresh = await openTicketPage([inQueue], payload(inQueue, { check: VIEW(ready) }), [], undefined, QUEUE(1));
   assert.equal(cardOf(fresh, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'It starts on its own when a slot is free and what it lands after is merged or completed without a change.');
   const out = ticket('T-1');
   const outPage = await openTicketPage([out], payload(out, { check: VIEW(ready, { stale: true }) }), [], undefined, QUEUE(1));
-  assert.equal(cardOf(outPage, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'The plan changed since this check: Check again checks the current plan. Start now starts it anyway.');
+  assert.equal(cardOf(outPage, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'This check is stale: the plan or its workflow changed. Check again checks the current plan. Start now starts it anyway.');
 });
 
 test('ticket client: a queued ticket held for its workspace\'s required plan approval says to approve the saved revision first, never that Start now passes it; with a check not ready, that the queue waits for it too', async () => {
@@ -896,7 +899,7 @@ test('ticket client (SF-379): the plan check shows the proposal; Approve plan an
   const card = cardOf(restored, /^Plan check/).textContent;
   assert.match(card, /stale/);
   assert.match(card, /The check failed: boom/);
-  assert.match(card, /The current revision's own check: Proposed points: 5\. Two modules and their tests\./);
+  assert.match(card, /The current check: Proposed points: 5\. Two modules and their tests\./);
   assert.deepEqual([action(restored, `approve:${PROPOSAL_ID}`).textContent, action(restored, `approve:${PROPOSAL_ID}`).disabled], ['Approve plan and 5 points', false]);
   action(restored, `approve:${PROPOSAL_ID}`).click();
   await restored.flush();

@@ -1,7 +1,7 @@
 // Check whether an Implementer, or the steps of a workflow without one, can carry out the Task without
 // making design decisions.
 // The checker reads a temporary checkout and gets plan context through the prompt.
-// A saved check follows the Task's text, images and builds_on chain.
+// A saved check follows the Task's text, images, builds_on chain and the files of its own workflow.
 import { createHash, randomUUID } from 'node:crypto';
 import { renameSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from 'node:fs/promises';
@@ -28,7 +28,7 @@ import type { ClaudeAttemptUsage } from './claude-usage.js';
 import { checkSkills, type SkillList } from './planning-skills.js';
 import type { SkillNames } from './skills.js';
 import { checkAttempt, commitCheck, removedAfter } from './task-check-attempt.js';
-import { stepsWithoutImplementer } from './task-check-flow.js';
+import { stepsWithoutImplementer, workflowFileLines } from './task-check-flow.js';
 import { checkDeniedRules, cutOutsideLinks, guardHooks } from './task-check-guard.js';
 import { BOTH_REASON, type CodexCheck, codexCheckDue, codexCheckLines, type CodexCheckSettings, runCodexCheck } from './task-check-codex.js';
 import { movedIntoScope, scopeGlobs } from './task-check-recheck.js';
@@ -51,14 +51,15 @@ export {
 export type { CheckFinding, CheckOutput, CheckSummary, CheckVerdict, FindingKind, FollowUpOutput, PointsProposal, PreviousAnswer } from './task-check-output.js';
 
 export const taskSha256 = (task: string): string => createHash('sha256').update(task, 'utf8').digest('hex');
-// Keep the text digest for Tasks without images or a chain. Otherwise hash the
-// text, then the sorted name:digest image lines and the ordered builds_on lines,
-// separated by newlines. Unreadable images contribute name:missing.
-export function taskCheckSha256(task: string, images: ReadonlyArray<{ name: string; sha256: string }>, chain: readonly string[] = []): string {
-  if (images.length === 0 && chain.length === 0) {
+// Keep the text digest for Tasks without images or other lines. Otherwise hash the
+// text, then the sorted name:digest image lines and the other lines in their order, the
+// builds_on chain before the workflow's files, separated by newlines. Unreadable images
+// contribute name:missing.
+export function taskCheckSha256(task: string, images: ReadonlyArray<{ name: string; sha256: string }>, others: readonly string[] = []): string {
+  if (images.length === 0 && others.length === 0) {
     return taskSha256(task);
   }
-  const lines = [...images.map((image) => `${image.name}:${image.sha256}`).sort(), ...chain];
+  const lines = [...images.map((image) => `${image.name}:${image.sha256}`).sort(), ...others];
   return createHash('sha256').update(`${task}\n${lines.join('\n')}`, 'utf8').digest('hex');
 }
 
@@ -68,10 +69,15 @@ const imagesDir = (workspace: Workspace, ticket: string, archived = false): stri
 export async function currentCheckSha256(workspace: Workspace, ticket: string, task: string, archived = false): Promise<string> {
   const references = attachmentReferences(ticket, task);
   const images = references.length === 0 ? [] : await imageHashes(imagesDir(workspace, ticket, archived), references);
-  return taskCheckSha256(task, images, chainLines(await buildsOnChain(workspace, ticket, task)));
+  return taskCheckSha256(task, images, [...chainLines(await buildsOnChain(workspace, ticket, task)), ...(await workflowFileLines(workspace, task))]);
 }
 
-export const checkId = (sha256: string): string => sha256.slice(0, 16);
+// The key of one build's reads names the workspace too: two on one checkout can run different workflows.
+export function sharedCheckSha256(reads: LookReads, workspace: Workspace, ticket: string, task: string, archived = false): Promise<string> {
+  return shared(reads, `digest:${workspace.name}:${workspace.workCheckout}:${ticket}:${archived}`, () => currentCheckSha256(workspace, ticket, task, archived));
+}
+
+export const checkId =(sha256: string): string => sha256.slice(0, 16);
 
 // A prepared builds_on entry belongs on every record of that check, even failures.
 // Skill names on the record describe the primary checker.
@@ -289,6 +295,9 @@ export interface CheckOptions {
   executor?: TaskCheckExecutor;
   // TaskChecks permits follow-ups only for automatic checks.
   followUp?: boolean;
+  // workflowFileLines from before the settings were resolved, so that a file that changes later leaves
+  // a stale record. A check of a Task on its workspace's own workflow does not count without them.
+  workflowFiles?: readonly string[];
   signal?: AbortSignal;
   // Receives SDK messages in order. A rejected callback leaves the outcome intact.
   onMessage?: (message: SDKMessage) => Promise<void>;
@@ -347,9 +356,9 @@ export interface FollowUpPlan {
 }
 
 // If eligibility cannot be determined, fall back to a full check.
-// Changes to the chain, previously read images or in-scope paths rule out reuse.
-// After two consecutive follow-ups, run a full check.
-export async function followUpPlan(store: CheckStore, workspace: Workspace, ticket: string, task: string, chain: readonly string[], commit: string, primary: PrimaryExecutor): Promise<FollowUpPlan | undefined> {
+// Changes to the lines (the chain and the workflow's files), previously read images or in-scope
+// paths rule out reuse. After two consecutive follow-ups, run a full check.
+export async function followUpPlan(store: CheckStore, workspace: Workspace, ticket: string, task: string, lines: readonly string[], commit: string, primary: PrimaryExecutor): Promise<FollowUpPlan | undefined> {
   try {
     const records = await store.records(workspace.name, ticket);
     const of = records.at(-1);
@@ -370,7 +379,7 @@ export async function followUpPlan(store: CheckStore, workspace: Workspace, tick
     }
     const references = attachmentReferences(ticket, old);
     const images = references.length === 0 ? [] : await imageHashes(imagesDir(workspace, ticket), references);
-    if (taskCheckSha256(old, images, chain) !== of.sha256) {
+    if (taskCheckSha256(old, images, lines) !== of.sha256) {
       return undefined;
     }
     const fields = parseFrontMatter(task) ?? new Map<string, string>();
@@ -421,6 +430,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     ? { executor: primary, model: options.codex?.model ?? null, effort: options.codex?.effort ?? null, cost_usd: 0 }
     : { executor: primary, model: options.model ?? null, effort: options.effort ?? null, cost_usd: null };
   const chain = await buildsOnChain(workspace, ticket, task);
+  const lines = [...chainLines(chain), ...(options.workflowFiles ?? [])];
   const prepared = await preparedPoint(options.stateDir, workspace, task);
   const reading = prepared === undefined ? {} : { builds_on: [{ ticket: prepared.ticket, sha256: chain.tasks[0]?.sha256 ?? null, how: 'prepared', commit: prepared.commit } satisfies BuildsOnRecord] };
   const references = attachmentReferences(ticket, task);
@@ -430,11 +440,10 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
   } catch (error) {
     const message = error instanceof FactoryError ? error.message : 'The Task file\'s images could not be read.';
     return { record: {
-      workspace: workspace.name, ticket, sha256: taskCheckSha256(task, await imageHashes(imagesDir(workspace, ticket), references), chainLines(chain)), ...reading, commit: null, status: 'failed', output: null,
+      workspace: workspace.name, ticket, sha256: taskCheckSha256(task, await imageHashes(imagesDir(workspace, ticket), references), lines), ...reading, commit: null, status: 'failed', output: null,
       error: message, ...unrun, started_at: startedAt, ended_at: new Date().toISOString(), mode: 'full',
     } };
   }
-  const lines = chainLines(chain);
   const fullRecord = { workspace: workspace.name, ticket, sha256: taskCheckSha256(task, images, lines), ...reading, mode: 'full' as CheckMode };
   let checkout: Awaited<ReturnType<typeof checkCheckout>>;
   try {
@@ -581,7 +590,7 @@ async function currentTask(workspace: Workspace, ticket: string, reads?: LookRea
   for (const archived of [false, true]) {
     try {
       const text = await lookTask(reads, workspace, ticket, archived);
-      return { text, sha256: await shared(reads, `digest:${workspace.workCheckout}:${ticket}:${archived}`, () => currentCheckSha256(workspace, ticket, text, archived)) };
+      return { text, sha256: await sharedCheckSha256(reads, workspace, ticket, text, archived) };
     } catch (error) {
       if (!(error instanceof FactoryError) || error.code !== 'task_not_found') {
         throw error;
@@ -693,12 +702,13 @@ export class TaskChecks {
         observer.manualStart?.(name, ticket);
       }
     }
-    let workspace: Workspace, task: string, settings: CheckSettings;
+    let workspace: Workspace, task: string, workflowFiles: string[], settings: CheckSettings;
     try {
       workspace = await this.#options.resolve(name);
       task = await readTask(workspace, ticket);
       if (expect !== undefined && taskSha256(task) !== expect) throw new FactoryError('task_changed', `The Task file of ${key} is not the text this check was saved for.`);
       refuseDraft(ticket, task);
+      workflowFiles = await workflowFileLines(workspace, task);
       settings = await this.#settings(name, signal !== undefined);
       await onRun?.(taskSha256(task));
     } catch (error) {
@@ -706,7 +716,7 @@ export class TaskChecks {
       this.#end(key, name, ticket, undefined);
       throw error;
     }
-    const ended = tracked(runTaskCheck(workspace, ticket, task, { ...settings, followUp: settings.followUp === true && signal !== undefined && !full, ...(signal !== undefined ? { signal } : {}) })
+    const ended = tracked(runTaskCheck(workspace, ticket, task, { ...settings, workflowFiles, followUp: settings.followUp === true && signal !== undefined && !full, ...(signal !== undefined ? { signal } : {}) })
       .then(async (run) => ((await commitCheck(this.store, run, settings, signal)) === undefined ? undefined : run.record))
       .catch((error: unknown) => {
         console.error(error);

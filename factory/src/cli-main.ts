@@ -66,6 +66,7 @@ import { createQueueResourceCheck, freeSpace } from './machine-resources.js';
 import { liveOwner } from './pid-lock.js';
 import { type CheckRecord, checkerWords, CheckStore, checkLines, checkSettings, codexSettings, commitCheck, drainCheckAttempts, gateReader, manualCheckSettings, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { rulesBudget } from './task-check-settings.js';
+import { workflowFileLines } from './task-check-flow.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
 import { readOnlyPlanCheck } from './plan-revision-admission.js';
 import { queuePlanApproval as principlesQueueApproval } from './workflow-principles.js';
@@ -653,11 +654,13 @@ async function checkTask(args: string[]): Promise<void> {
   const workspace = await resolveWorkspace(name);
   const task = await readTask(workspace, ticket);
   refuseDraft(ticket, task);
+  // Before the settings, so that a file that changes after this leaves a record that is stale at once.
+  const workflowFiles = await workflowFileLines(workspace, task);
   const settings = await manualCheckSettings(config, configDir(), name);
   const abort = new AbortController();
   process.once('SIGINT', () => abort.abort());
   console.error(`Checking ${TASK_DIR}/${ticket}.md of ${name}: ${checkerWords(settings)} it and the repository; this takes a few minutes.`);
-  const run = await runTaskCheck(workspace, ticket, task, { ...settings, followUp: false, signal: abort.signal });
+  const run = await runTaskCheck(workspace, ticket, task, { ...settings, workflowFiles, followUp: false, signal: abort.signal });
   const path = await commitCheck(new CheckStore(config.stateDir), run, { model: settings.model, effort: settings.effort });
   console.log([...checkLines(run.record), '', `stored: ${path}`].join('\n'));
   // Clear a stale Git config lock left by the check only if no job in this workspace needs it.

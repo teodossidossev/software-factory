@@ -4,7 +4,7 @@ import type { PlanCheck, PlanCheckOf } from './queue-plan.js';
 import { type LookReads, lookTask } from './queue-reads.js';
 import type { Workspace } from './registry.js';
 import { shared } from './setup-reads.js';
-import { type CheckRecord, type CheckStore, currentCheckSha256, recordMode } from './task-check.js';
+import { type CheckRecord, type CheckStore, recordMode, sharedCheckSha256 } from './task-check.js';
 import { type CheckGate, DEFAULT_TASK_CHECK_POLICY } from './task-check-settings.js';
 import { taskSha256 } from './task-file.js';
 
@@ -51,7 +51,7 @@ export async function revisionHold(files: Pick<RevisionFiles, 'boundary'>, store
   if (boundary === undefined || boundary.text_sha256 !== textSha) {
     return undefined;
   }
-  const digest = await shared(reads, `digest:${workspace.workCheckout}:${entry.ticket}:false`, () => currentCheckSha256(workspace, entry.ticket, task));
+  const digest = await sharedCheckSha256(reads, workspace, entry.ticket, task);
   const record = await store.readShared(entry.workspace, entry.ticket, digest, reads);
   return boundaryAnswer(record, boundary) === 'awaited' ? 'checking' : undefined;
 }

@@ -20,14 +20,14 @@ import { JOB_STATES } from './jobs.js';
 import { MAX_REPORT_BYTES, readJob } from './planner.js';
 import { SEVERITIES } from './review.js';
 import { handbookSection } from './prompts.js';
-import { resolveWorkspace, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { resolveWorkspace, type Workspace, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { DEFAULT_PAGE_BYTES, MAX_FILE_BYTES, MAX_PAGE_BYTES, MAX_PATH_LENGTH, MIN_PAGE_BYTES, RepoFiles, RepoReadError } from './repo-files.js';
 import { DEFAULT_RESULTS, MAX_QUERY_CHARS, MAX_RESULTS, search } from './search.js';
 import { PACKAGE_ROOT } from './package-root.js';
 import { servedMethod } from './planning-skills.js';
 import { planSkills } from './skills.js';
 import { MCP_TOKEN_FILE, readTokenFile } from './secrets.js';
-import type { TaskChecks } from './task-check.js';
+import { currentCheckSha256, type TaskChecks } from './task-check.js';
 import { TASK_CHECK_RESULT, taskCheckResult } from './task-check-output.js';
 import { AUTO_CHECK_DELAY_MS, type AutoChecks } from './task-check-auto.js';
 import { checkNeed, isDraft, MAX_TASK_BYTES, TICKET_DESCRIPTION, TICKET_PATTERN, writeTaskWithText } from './task-file.js';
@@ -506,7 +506,7 @@ function createMcpServer(
         `Creates or replaces the Task file .software-factory/<ticket>.md in the workspace's work checkout. content is Markdown starting with a front-matter block ("---" lines) containing ticket ` +
         `(equal to the ticket argument), title and base; at most ${MAX_TASK_BYTES} bytes. The folder is kept out of Git through .git/info/exclude. Returns the checkout-relative path, created or ` +
         `replaced, byte count and sha256, and check: what happens to the automatic Task check of what was written: scheduled (it starts after check_after_seconds, ${CHECK_AFTER_SECONDS}), off ` +
-        `(with check_reason when the workspace's plan check settings cannot be read: the file was written all the same), already_checked (this exact text has a check), draft (a skeleton is not ` +
+        `(with check_reason when the workspace's plan check settings cannot be read: the file was written all the same), already_checked (the current inputs have a check), draft (a skeleton is not ` +
         `checked) or not_needed (a small, scoped Task, or any Task of a workspace that turned its plan checks off, starts without a check; check_reason says why). An automatic Task check ` +
         `starts ${CHECK_AFTER_SECONDS} s after the write (unless SF_TASK_CHECK_AUTO=off or not needed); read it with task_check.`,
       inputSchema: z.strictObject({
@@ -533,7 +533,7 @@ function createMcpServer(
         // Use the queue's ticket lock so this write cannot split its final plan check and start.
         // Base the check decision on the saved text, including any Jira estimate carried over.
         const { result: written, text } = await (queue === undefined ? write() : queue.withTicket(workspace, ticket, write));
-        return toolResult({ ...written, ...(await writeCheck(workspace, ticket, text, written.sha256)) });
+        return toolResult({ ...written, ...(await writeCheck(target, ticket, text)) });
       } catch (error) {
         return toolError(error);
       }
@@ -600,7 +600,8 @@ function createMcpServer(
 
   // The Task write has succeeded. A pending recheck or a failed schedule write can
   // mean the check runs in this process only and will not be recovered on restart.
-  async function writeCheck(workspace: string, ticket: string, content: string, sha256: string): Promise<{ check: (typeof WRITE_CHECK_STATES)[number]; check_after_seconds?: number; check_reason?: string }> {
+  async function writeCheck(target: Workspace, ticket: string, content: string): Promise<{ check: (typeof WRITE_CHECK_STATES)[number]; check_after_seconds?: number; check_reason?: string }> {
+    const workspace = target.name;
     if (auto === undefined) {
       return { check: 'off' };
     }
@@ -611,7 +612,7 @@ function createMcpServer(
     if (gate?.kind === 'invalid') {
       return { check: 'off', check_reason: gate.reason };
     }
-    if (checks !== undefined && (await checks.store.read(workspace, ticket, sha256)) !== undefined) {
+    if (checks !== undefined && (await checks.store.read(workspace, ticket, await currentCheckSha256(target, ticket, content))) !== undefined) {
       return { check: 'already_checked' };
     }
     const need = gate?.kind === 'off' ? { needed: false, reason: gate.reason } : checkNeed(content, workspace);

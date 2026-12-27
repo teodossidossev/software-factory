@@ -13,6 +13,7 @@ import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { addAttachment } from '../src/attachments.js';
 import { answerLines, COMMANDS } from '../src/commands.js';
 import { type Config, loadConfig } from '../src/config.js';
 import { ticketsPayload } from '../src/dashboard-payloads.js';
@@ -21,12 +22,15 @@ import type { ExclusiveScope, Execution } from '../src/execution.js';
 import type { runCodex } from '../src/gate.js';
 import { type Job, type JobState, JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { type ChannelResult, type Notification, notifyTaskCheck, taskCheckNotification } from '../src/notify.js';
-import { MAX_REVISION_FAILURES, PlanRevisions, REVISION_RETRY_MS, REVISION_WATCH_MS, type RevisionTarget } from '../src/plan-revision.js';
+import { readOnlyPlanCheck } from '../src/plan-revision-admission.js';
+import { holdable, MAX_REVISION_FAILURES, PlanRevisions, REVISION_RETRY_MS, REVISION_WATCH_MS, type RevisionTarget } from '../src/plan-revision.js';
 import { type QueueEntry, QueueStore, RunQueue } from '../src/queue.js';
-import type { RevisionState } from '../src/queue-store.js';
+import type { PlanCheckOf } from '../src/queue-plan.js';
+import type { QueueReads } from '../src/queue-reads.js';
+import { RevisionFiles, type RevisionState } from '../src/queue-store.js';
 import { type NotifyMode, resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
-import { type CheckRecord, CheckStore, TaskChecks, type TaskChecksOptions, taskSha256 } from '../src/task-check.js';
+import { type CheckRecord, CheckStore, currentCheckSha256, TaskChecks, type TaskChecksOptions, taskSha256 } from '../src/task-check.js';
 import { type CheckGate, CHECKS_OFF_REASON, gateReader, manualCheckSettings, POLICY_INVALID, type TaskCheckPolicy } from '../src/task-check-settings.js';
 import { AutoChecks, planCheck, type WatchFolder } from '../src/task-check-auto.js';
 import { type CodexCheckSettings, type RevisionOutcome, runRevision } from '../src/task-check-codex.js';
@@ -2994,6 +2998,182 @@ test('SF-412: a ticket joins the queue by itself by the gate read again under it
   rig.gate = 'off';
   await saveRegistry({ workspaces: { app: { read_checkout: rig.repo } } }, rig.env.config);
   assert.deepEqual(await join('Q-2'), { queued: false, reason: 'auto_queue_off' });
+});
+
+// ---------- An edit of the workspace's own workflow ----------
+
+const ownWorkflow = (note = ''): string => `schema_version: 1\nid: quick-look\nflow:\n  id: readers\n  kind: sequential\n  children:\n    - {id: first, action: skill, skills: [code-review]}\n${note}`;
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('png-body')]);
+async function putOwnWorkflow(env: Env, content: string, workspace = 'app', id = 'quick-look'): Promise<void> {
+  await mkdir(join(env.config, 'workflows', workspace), { recursive: true });
+  await writeFile(join(env.config, 'workflows', workspace, `${id}.yaml`), content);
+}
+
+test('an edit of the own workflow alone: the stored ready result does not start the Task at the next pass of the queue, which asks for one check with the usual delay, with no event of a watcher; a ready check of the files as they are starts it', async () => {
+  const env = await newEnv('own-workflow-queue');
+  const repo = await newRepo(env, 'own-workflow-queue-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, auto_queue: true } } }, env.config);
+  await putOwnWorkflow(env, ownWorkflow());
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: quick-look\n');
+  const resolve = (name: string): Promise<Workspace> => resolveWorkspace(name, env.config);
+  const workspace = await resolve('app');
+  const jobs = new JobStore(env.state);
+  const clock = new FakeClock();
+  const runner = new FakeRunner(env.state);
+  const gate = gateReader(env.config);
+  const checks = new TaskChecks({ stateDir: env.state, resolve } as unknown as TaskChecksOptions);
+  const auto = new AutoChecks({ checks: runner, jobs, resolve, workspaces: async () => [], parallel: 1, timers: clock, gate });
+  const starts: string[] = [];
+  const execution = { start: async (name: string, ticket: string) => void starts.push(`${name}/${ticket}`), fetchBase: async () => undefined, limitReset: async () => 'resumed' } as unknown as Execution;
+  const setup = new Setup({ configDir: env.config, jobs, exclusive: (work) => work({} as ExclusiveScope) });
+  const queue = new RunQueue(new QueueStore(env.state, 1), execution, setup, jobs, {
+    resolve, planCheck: (name, ticket) => planCheck(checks, auto, name, ticket, gate), onUnchecked: (name, ticket) => void auto.triggerIfUnchecked(name, ticket),
+  });
+  const pass = async (): Promise<void> => {
+    await queue.schedule();
+    await queue.idle();
+    // The request for a check reads the Task on its own.
+    await new Promise((settled) => setTimeout(settled, 100));
+    await auto.idle();
+  };
+  const ready = async (content: string): Promise<CheckRecord> => ({ ...checkRecord('app', 'W-1', content, 'ready'), sha256: await currentCheckSha256(workspace, 'W-1', content) });
+  const content = text('W-1');
+  await writeTask(workspace, 'W-1', content, jobs);
+  const first = await ready(content);
+  await runner.store.write(first);
+  await jobs.write(jobOf('app', 'BUSY-1', 'working'));
+  await queue.add('app', 'W-1');
+  await pass();
+  assert.deepEqual([(await queue.view()).entries.map((row) => row.plan_reason), auto.isPending('app', 'W-1')], [[null], false]);
+
+  await putOwnWorkflow(env, ownWorkflow('# a note\n'));
+  await jobs.write(jobOf('app', 'BUSY-1', TERMINAL_STATES[0]!));
+  await pass();
+  assert.deepEqual([starts, auto.isPending('app', 'W-1'), runner.starts], [[], true, []]);
+  // Nor can that result bring a Task into the queue by itself.
+  await writeTask(workspace, 'W-2', text('W-2'), jobs);
+  assert.deepEqual(await queue.addByItself('app', 'W-2', taskSha256(text('W-2'))), { queued: false, reason: 'task_changed' });
+  // Another pass while the check waits does not put it off.
+  clock.advance(MINUTE - 1_000);
+  await pass();
+  assert.deepEqual(runner.starts, []);
+  clock.advance(1_000);
+  await auto.idle();
+  assert.deepEqual(runner.starts, ['auto app/W-1']);
+  await runner.end('app', 'W-1', await ready(content));
+  await pass();
+  assert.deepEqual([starts, runner.starts], [['app/W-1'], ['auto app/W-1']]);
+});
+
+test('two workspaces on one checkout with different default workflows: in one build of the Board and the queue each has its own check key, also for the hold after a revision; an edit of the workflow of one ends the check of that one alone', async () => {
+  const env = await newEnv('own-workflow-shared');
+  const repo = await newRepo(env, 'own-workflow-shared-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo }, plain: { read_checkout: repo }, web: { read_checkout: repo } } }, env.config);
+  const webWorkflow = (note = ''): string => ownWorkflow(note).replace('id: quick-look', 'id: deep-look');
+  await putOwnWorkflow(env, ownWorkflow());
+  await putOwnWorkflow(env, webWorkflow(), 'web', 'deep-look');
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: quick-look\n');
+  await writeFile(join(env.config, 'workflows', 'web.yaml'), 'schema_version: 1\nextends: deep-look\n');
+  const resolve = (name: string): Promise<Workspace> => resolveWorkspace(name, env.config);
+  const jobs = new JobStore(env.state);
+  const setup = new Setup({ configDir: env.config, jobs, exclusive: (work) => work({} as ExclusiveScope) });
+  const checks = new TaskChecks({ stateDir: env.state, resolve } as unknown as TaskChecksOptions);
+  const gate = async (): Promise<CheckGate> => gateOf('on');
+  const base = (name: string, ticket: string, reads?: QueueReads): ReturnType<typeof planCheck> => planCheck(checks, undefined, name, ticket, gate, reads);
+  const store = new QueueStore(env.state, 1);
+  const queueWith = (plan: PlanCheckOf): RunQueue => new RunQueue(store, {} as Execution, setup, jobs, { resolve, planCheck: plan });
+  const queue = queueWith((name, ticket, _entry, reads) => base(name, ticket, reads));
+  const held = queueWith(readOnlyPlanCheck(env.state, checks.store, (name) => resolve(name).then(holdable), gate, base));
+  await jobs.write(jobOf('app', 'BUSY-1', 'working'));
+  const content = text('W-1');
+  await writeTask(await resolve('app'), 'W-1', content, jobs);
+  const names = ['app', 'plain', 'web'];
+  for (const name of names) {
+    await queue.add(name, 'W-1');
+    // The hold waits for a full check that started after this revision.
+    await new RevisionFiles(env.state).writeBoundary({ workspace: name, ticket: 'W-1' }, { text_sha256: taskSha256(content), at: new Date(Date.now() - MINUTE).toISOString(), reason: 'after_revision' });
+    await checks.store.write({ ...checkRecord(name, 'W-1', content, 'ready'), sha256: await currentCheckSha256(await resolve(name), 'W-1', content), mode: 'full' });
+  }
+  const expectStale = async (...ended: string[]): Promise<void> => {
+    const board = (payload: Awaited<ReturnType<typeof ticketsPayload>>): unknown => payload.tickets.filter(({ ticket }) => ticket === 'W-1').map(({ workspace, check }) => [workspace, check?.stale]).sort();
+    const stale = names.map((name) => [name, ended.includes(name)]);
+    assert.deepEqual(board(await ticketsPayload(setup, checks, undefined)), stale);
+    for (const [view, reason] of [[queue, 'plan not checked'], [held, 'plan being checked']] as const) {
+      const payload = await ticketsPayload(setup, checks, view);
+      const rows = payload.tickets.filter(({ ticket }) => ticket === 'W-1').map(({ workspace, queue_reason }) => [workspace, queue_reason]).sort();
+      assert.deepEqual([board(payload), rows], [stale, names.map((name) => [name, ended.includes(name) ? reason : null])]);
+      assert.deepEqual((await view.view()).entries.map((row) => [row.workspace, row.plan_reason]), rows);
+    }
+  };
+  await expectStale();
+  await putOwnWorkflow(env, ownWorkflow('# a note\n'));
+  await expectStale('app');
+  await putOwnWorkflow(env, webWorkflow('# a note\n'), 'web', 'deep-look');
+  await expectStale('app', 'web');
+  await putOwnWorkflow(env, ownWorkflow());
+  await expectStale('web');
+});
+
+test('sf serve: after an edit of the own workflow alone task_check gives none and write_task of the same text asks for a check; nothing runs by itself for a ticket out of the queue; no answer names the settings folder', { timeout: 90_000 }, async () => {
+  const { env, repo } = await autoEnv('own-workflow-serve');
+  await putOwnWorkflow(env, ownWorkflow());
+  await reviewScript(env, [{ output: { ...OUTPUT, files: [] } }, { output: { ...OUTPUT, files: [] } }, { output: OUTPUT }]);
+  const served = await serve(env);
+  try {
+    const call = async (name: string, args: Record<string, unknown>): Promise<Record<string, any>> => (await served.client.callTool({ name, arguments: { workspace: 'app', ...args } })).structuredContent as Record<string, any>;
+    const checked = async (ticket: string): Promise<void> => {
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        const read = await call('task_check', { ticket });
+        if (!read.pending && !read.running && read.verdict !== 'none') {
+          assert.equal(read.verdict, 'ready');
+          return;
+        }
+        assert.ok(Date.now() < deadline, `the check of ${ticket} did not end`);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    };
+    const content = planText('A-1', 'Look at the README.\n\n## Outcome\n\nThe step says what it reads.', 'workflow: quick-look\n');
+    assert.equal((await call('write_task', { ticket: 'A-1', content })).check, 'scheduled');
+    await checked('A-1');
+    assert.equal((await call('write_task', { ticket: 'A-1', content })).check, 'already_checked');
+    // The watcher's event of that write finds the check.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+    await putOwnWorkflow(env, ownWorkflow('# a note\n'));
+    const read = await call('task_check', { ticket: 'A-1' });
+    assert.deepEqual([read.verdict, read.pending, read.running], ['none', false, false]);
+    const get = async (path: string): Promise<string> => (await fetchRaw(new URL(path, served.dashboard!))).body;
+    const [tickets, page, view] = [await get('api/tickets'), await get('api/tickets/app/A-1/page'), await get('api/tickets/app/A-1/check')];
+    assert.deepEqual((JSON.parse(tickets).tickets as Array<Record<string, any>>).map(({ check }) => [check.state, check.stale]), [['ready', true]]);
+    assert.equal(JSON.parse(view).stale, true);
+    const queue = await served.client.callTool({ name: 'queue_list', arguments: {} });
+    assert.notEqual(queue.isError, true);
+    for (const answer of [tickets, page, view, await get('api/workspaces'), JSON.stringify(read), JSON.stringify(queue)]) {
+      assert.ok(!answer.includes('configRoot') && !answer.includes(env.config), answer);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal((await reviewLog(env)).length, 1);
+
+    assert.equal((await call('write_task', { ticket: 'A-1', content })).check, 'scheduled');
+    await checked('A-1');
+    assert.equal((await reviewLog(env)).length, 2);
+    assert.equal((await call('write_task', { ticket: 'A-1', content })).check, 'already_checked');
+
+    // The key of a Task with an image is not the digest of its text, which the answer still gives.
+    const workspace = await resolveWorkspace('app', env.config);
+    await writeTask(workspace, 'A-2', planText('A-2'), new JobStore(env.state));
+    await addAttachment(workspace, 'A-2', PNG, new JobStore(env.state));
+    const pictured = planText('A-2', 'As in ![the mockup](A-2/1.png).');
+    assert.equal((await call('write_task', { ticket: 'A-2', content: pictured })).check, 'scheduled');
+    await checked('A-2');
+    const again = await call('write_task', { ticket: 'A-2', content: pictured });
+    assert.deepEqual([again.check, again.sha256], ['already_checked', taskSha256(pictured)]);
+    await writeFile(join(repo, '.software-factory', 'A-2', '1.png'), Buffer.concat([PNG, Buffer.from('-changed')]));
+    assert.equal((await call('write_task', { ticket: 'A-2', content: pictured })).check, 'scheduled');
+  } finally {
+    await stop(served);
+  }
 });
 
 test('SF-412: TaskChecks reads the policy afresh at each launch: a manual check runs with the checks off; an automatic one is refused then (task_check_off); a policy that cannot be read refuses both with a safe diagnostic', async () => {

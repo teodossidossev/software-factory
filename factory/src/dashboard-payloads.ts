@@ -14,6 +14,7 @@ import { claudeReviews, type Job, type JobStore } from './jobs.js';
 import { mergedOnTarget } from './digest-jobs.js';
 import { lastReviewCount, pendingReviewComments, shownLastReview } from './last-review-choices.js';
 import { jobLead } from './lead-time.js';
+import { nowText, toolWords } from './now-words.js';
 import { judgementWords } from './own-step-result.js';
 import { waits } from './planner.js';
 import { historyOf, type HistoryReads, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
@@ -41,7 +42,7 @@ import { stepsFacts } from './dashboard-strip.js';
 import { type Preparation, preparationFields, preparationOf, readPreparation } from './dashboard-preparation.js';
 import { visionPages } from './vision.js';
 import type { PreviewReason, PreviewView } from './managed-preview.js';
-import { followLines, parseEvent, shortInput } from './watch.js';
+import { followLines, parseEvent } from './watch.js';
 import { readWorkflowConfirmation } from './workflow-confirmation.js';
 
 async function fileCounts(jobs: JobStore, job: Job): Promise<{ files: number; undeclared: number; deleted: number }> {
@@ -191,7 +192,6 @@ type Listed = Awaited<ReturnType<typeof listLandings>>;
 export const NOW_TAIL_BYTES = 256 * 1024;
 const TOOL_CALL_CHUNK_BYTES = 1024 * 1024;
 const TOOL_USE_BYTES = Buffer.from('"tool_use"');
-const NOW_TEXT_CHARS = 200;
 
 interface NowLine {
   who: string;
@@ -215,16 +215,15 @@ function implementerBlocks(raw: string): { ts: string | null; blocks: Array<Reco
   return Array.isArray(content) ? { ts: typeof record.ts === 'string' ? record.ts : null, blocks: content as Array<Record<string, unknown>> } : undefined;
 }
 
-function lastImplementerStep(lines: string[]): NowLine | null {
+function lastImplementerStep(lines: string[], worktree: string | null): NowLine | null {
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const found = implementerBlocks(lines[index]!);
     for (const block of [...(found?.blocks ?? [])].reverse()) {
       if (block.type === 'tool_use') {
-        return { who: 'Implementer', what: `${String(block.name)} ${shortInput(block.input)}`, ts: found!.ts };
+        return { who: 'Implementer', what: toolWords(String(block.name), block.input, worktree), ts: found!.ts };
       }
       if (block.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
-        const first = block.text.trim().split('\n')[0]!.replace(/\s+/g, ' ').trim();
-        return { who: 'Implementer', what: first.length > NOW_TEXT_CHARS ? `${first.slice(0, NOW_TEXT_CHARS - 1)}…` : first, ts: found!.ts };
+        return { who: 'Implementer', what: nowText(block.text.trim().split('\n')[0]!), ts: found!.ts };
       }
     }
   }
@@ -276,7 +275,7 @@ async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_
   switch (job.state) {
     case 'starting':
     case 'working':
-      return lastImplementerStep(await tailLines(jobs.eventsPath(job.workspace, job.ticket), NOW_TAIL_BYTES));
+      return lastImplementerStep(await tailLines(jobs.eventsPath(job.workspace, job.ticket), NOW_TAIL_BYTES), job.worktree);
     case 'running_step':
       return ownStep === undefined ? null : lastJudgement(jobs, job);
     case 'awaiting_review':

@@ -113,7 +113,7 @@ function workingCard(job: JobRow): HTMLLIElement {
     // In a workflow without an Implementer it is always the factory that works, so its card has no such line.
     const now = nowLine(job);
     const line = el('div', 'meta now');
-    line.append(el('b', FACTORY_ACTORS.includes(now.who) ? 'factory' : '', now.who), document.createTextNode(` ${now.what}`));
+    line.append(el('b', FACTORY_ACTORS.includes(now.who) ? 'factory' : '', now.who), document.createTextNode(' '), el('span', '', now.what));
     line.setAttribute('title', now.what);
     item.append(line);
     if (job.state === 'preparing_mr' && typeof job.cypress_progress === 'string' && job.cypress_progress !== '') {

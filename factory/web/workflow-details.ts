@@ -141,7 +141,7 @@ function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
     settings.length === 0 ? el('p', 'muted fs12', 'It has no settings of its own.') : fmRows(shown, found, settings),
   ));
   if (plans) {
-    parts.push(wfPart('Cost', el('p', 'fs13', 'One more Claude session at every check of a plan. What it took stands on the ticket\'s page.')));
+    parts.push(wfPart('Cost', el('p', 'fs13', `One more ${step?.executor_handler === 'codex' ? 'Codex' : 'Claude'} session at every check of a plan. What it took stands on the ticket's page.`)));
   }
   // After-job stages can share IDs with planning stages. Skip planning routes and readers for them.
   const landing = stage !== null && wlIsStage(shown, stage);

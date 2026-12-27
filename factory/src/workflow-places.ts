@@ -1,7 +1,8 @@
 // Classify inserts into planning, the job, or landing.
 // Diagnostics identify fields without quoting supplied values.
-import { handlerIn, type Path, place, type Problem, runOnProblem } from './workflow-graph.js';
-import { CLAUDE_EFFORTS, isGroup, MERGE_STAGE, MESSAGE_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Step, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { planningExecutor } from './workflow-agent.js';
+import { handlerIn, isCodex, type Path, place, type Problem, runOnProblem } from './workflow-graph.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup, MERGE_STAGE, MESSAGE_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Step, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Container = Json[] | { [key: string]: Json };
@@ -32,7 +33,8 @@ const MAX_MESSAGE_CHARS = 2000;
 export const ADDRESS_NAME = /^SF_[A-Z0-9_]+_SECRET$/;
 
 const BEFORE_START = 'Before the start a step of your own stands only with the plan check: write after: task_check.';
-const ONLY_SKILL = 'With the plan check only a step with the action skill can stand: write executor: claude and action: skill.';
+const ONLY_SKILL = 'With the plan check only a step with the action skill can stand: write action: skill.';
+const ONLY_READERS = 'Write executor: claude or executor: codex for a skill step beside the plan check.';
 const PLAN_STEP_FIELDS = ['id', 'executor', 'action', 'skills', 'model', 'effort', 'timeout_ms', 'findings', 'optional', 'enabled'];
 export const OTHER_PLAN_FIELD ='With the plan check a step takes only id, executor, action, skills, model, effort, timeout_ms, findings, optional and enabled: remove it here.';
 
@@ -147,7 +149,7 @@ export function messageProblems(workflow: Template): Problem[] {
 
 // Installed skills are checked separately by planningSkillProblems.
 export function planStepProblems(workflow: Template): Problem[] {
-  const { planning, landing, bindings: { executors = {}, actions = {} } } = workflow;
+  const { planning, landing, bindings: { actions = {} } } = workflow;
   const ids = new Map<string, Path[]>();
   const taken = (id: string, path: Path): void => void ids.set(id, [...(ids.get(id) ?? []), path]);
   place(workflow.flow).forEach(({ node, path }) => taken(node.id, [...path, 'id']));
@@ -164,19 +166,16 @@ export function planStepProblems(workflow: Template): Problem[] {
       refuse('id', 'Duplicate node ID.', earlier);
     }
     taken(step.id, at('id'));
-    const executor = Object.hasOwn(executors, step.executor) ? executors[step.executor]! : undefined;
+    const executor = planningExecutor(workflow.bindings, step);
+    const codex = isCodex(executor);
     const action = Object.hasOwn(actions, step.action) ? actions[step.action]! : undefined;
-    if (executor === undefined) {
-      refuse('executor', 'Unknown executor.');
-    }
     if (action?.handler !== OWN_STEP_HANDLER) {
       refuse('action', ONLY_SKILL, action === undefined ? undefined : [['bindings', 'actions', step.action, 'handler']]);
     } else {
-      if (executor !== undefined && action.executor !== step.executor) {
+      if (executor?.kind !== 'agent' || (executor.handler !== 'claude' && !codex)) {
+        refuse('executor', ONLY_READERS, [['bindings', 'executors', step.executor, 'handler'], ['bindings', 'executors', step.executor, 'kind']]);
+      } else if (!codex && action.executor !== step.executor) {
         refuse('action', 'The action is bound to another executor.', [at('executor'), ['bindings', 'actions', step.action, 'executor']]);
-      }
-      if (executor !== undefined && (executor.kind !== 'agent' || executor.handler !== 'claude')) {
-        refuse('executor', 'Only Claude runs a step with the action skill: write executor: claude and action: skill.', [['bindings', 'executors', step.executor, 'handler'], ['bindings', 'executors', step.executor, 'kind'], at('action')]);
       }
       if ((step.skills ?? []).length === 0) {
         refuse('skills', 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].', [at('action')]);
@@ -185,8 +184,9 @@ export function planStepProblems(workflow: Template): Problem[] {
     if (step.enabled === false && step.optional !== true) {
       refuse('enabled', 'Only an optional step can be disabled.');
     }
-    if (step.effort !== undefined && step.effort !== null && !(CLAUDE_EFFORTS as readonly string[]).includes(step.effort)) {
-      refuse('effort', `Effort must be one of ${CLAUDE_EFFORTS.join(', ')}.`);
+    const efforts: readonly string[] = codex ? CODEX_EFFORTS : CLAUDE_EFFORTS;
+    if (step.effort !== undefined && step.effort !== null && !efforts.includes(step.effort)) {
+      refuse('effort', `Effort must be one of ${efforts.join(', ')}.`);
     }
     Object.keys(step).filter((field) => !PLAN_STEP_FIELDS.includes(field)).forEach((field) => refuse(field, OTHER_PLAN_FIELD));
     return problems;

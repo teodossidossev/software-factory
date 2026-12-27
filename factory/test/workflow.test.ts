@@ -47,6 +47,7 @@ import { taskWorkflow } from '../src/task-workflow.js';
 import { ownSequence } from '../src/workflow-graph.js';
 import { questionLine } from '../src/workflow-own.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
+import { changeWorkflowText } from '../src/workflow-edit.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
 import { NO_TEST_COMMAND_WARNING, noAddressWarning } from '../src/workflow-warnings.js';
 import { approvalMode, type Group, isGroup, LIMIT_NAMES, PATCH_FIELDS, planningSource, type Step, technicalRetries, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
@@ -3371,6 +3372,7 @@ test('an own step: a workspace turns the shared step\'s findings, model and skil
 });
 
 const NO_SKILL = 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].';
+const CODEX_PLAN_ONLY = 'In a job only Claude runs a step with the action skill: write executor: claude. Codex can run one beside the plan check (after: task_check).';
 const PLACE = 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.';
 
 test('an own step refused, each at its line in words that say what to write: no skill, another place, a second one, a field it does not take, another executor, and findings on any other step', async () => {
@@ -3395,15 +3397,45 @@ test('an own step refused, each at its line in words that say what to write: no 
   for (const [text, needle, field, message] of refusals) {
     assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, needle)}: ${field}: ${message}`]);
   }
-  // Codex as the runner, also with an action bound to it.
-  const codex = ownStep({ executor: 'codex', model: undefined }, ['bindings:', '  actions:', '    skill: {executor: codex, handler: skill}']);
-  const claudeOnly = 'Only Claude runs a step with the action skill: write executor: claude and action: skill.';
-  assert.deepEqual(await failure(async () => effective(await settings(codex))), [`workflows/demo.yaml:${at(codex, 'executor')}: insert_after.0.step.executor: ${claudeOnly}`]);
-  assert.ok((await failure(async () => effective(await settings(ownStep({ executor: 'codex' }))))).some((message) => message.endsWith(claudeOnly)));
+  // Codex as the runner: by its name, also with a model and with an action bound to it, and by another
+  // name that the workflow binds to Codex. That is the only refusal of each.
+  for (const codex of [
+    ownStep({ executor: 'codex' }), ownStep({ executor: 'codex', model: undefined }, ['bindings:', '  actions:', '    skill: {executor: codex, handler: skill}']),
+    ownStep({ executor: 'reader' }, ['bindings:', '  executors:', '    reader: {kind: agent, handler: codex}']),
+  ]) {
+    assert.deepEqual(await failure(async () => effective(await settings(codex))), [`workflows/demo.yaml:${at(codex, 'executor')}: insert_after.0.step.executor: ${CODEX_PLAN_ONLY}`], codex);
+  }
   // Another value of findings, as the schema refuses it.
   const ask = ownStep({ findings: 'ask' });
   const [line, ...rest] = await failure(async () => effective(await settings(ask)));
   assert.deepEqual([rest, line!.startsWith(`workflows/demo.yaml:${at(ask, 'findings')}: insert_after.0.step.findings: `)], [[], true]);
+});
+
+test('a step beside the plan check takes Claude or Codex, by the handler of its executor; every other executor, bound or not, another action and an effort that Codex has not are refused, each alone and at its line', async () => {
+  const beside = (changes: Record<string, string | undefined>, more: string[] = []): string => ownStep(changes, more, 'task_check');
+  const bindings = (...lines: string[]): string[] => ['bindings:', ...lines.map((line) => `  ${line}`)];
+  const swapped = 'executors: {codex: {kind: agent, handler: claude}}';
+  const skillOfCodex = 'actions: {skill: {executor: codex, handler: skill}}';
+  for (const text of [
+    beside({}), beside({ executor: 'codex' }), beside({ executor: 'codex' }, bindings(skillOfCodex)), beside({ executor: 'reader' }, bindings('executors: {reader: {kind: agent, handler: codex}}')),
+    beside({ executor: 'codex' }, bindings(swapped, skillOfCodex)),
+  ]) {
+    assert.deepEqual((await effective(await settings(text))).planning!.steps!.map(({ id }) => id), ['human_review'], text);
+  }
+  const READERS = 'Write executor: claude or executor: codex for a skill step beside the plan check.';
+  const ONLY_SKILL = 'With the plan check only a step with the action skill can stand: write action: skill.';
+  const refusals: Array<[string, string, string]> = [
+    [beside({ executor: 'builtin' }), 'executor', READERS],
+    [beside({ executor: 'nobody' }), 'executor', READERS],
+    [beside({ executor: 'reader' }, bindings('executors: {reader: {kind: command, handler: codex}}')), 'executor', READERS],
+    [beside({ executor: 'codex', action: 'codex_gate' }), 'action', ONLY_SKILL],
+    [beside({ executor: 'codex', effort: 'max' }), 'effort', 'Effort must be one of low, medium, high, xhigh.'],
+    // Claude under the name of Codex: its action has to be bound to it, as for any step of Claude.
+    [beside({ executor: 'codex' }, bindings(swapped)), 'action', 'The action is bound to another executor.'],
+  ];
+  for (const [text, field, message] of refusals) {
+    assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, `${field}: `)}: insert_after.0.step.${field}: ${message}`], text);
+  }
 });
 
 test('an own step whose findings, or the user\'s message at its failure, the step fix could not take is refused at that step\'s field, with findings: fix and with comments: a condition that is not true by a due Fix alone, or another action; every other form of both loads', async () => {
@@ -3756,6 +3788,28 @@ test('an own workflow: what the short file leaves out is filled in, and the shor
   assert.deepEqual(failureSync(() => buildWorkflow('quick-look', LOOK)).map((line) => line.replace(/^quick-look\.yaml:\d+:\d+: /, '')), [`bindings: ${missing}`, `limits: ${missing}`, `flow.children.0.executor: ${missing}`, `flow.children.1.executor: ${missing}`]);
 });
 
+test('the settings form shows the Codex planning reader separately from the Claude check, also after a model is chosen', async () => {
+  const overlay = 'schema_version: 1\nextends: quick-look\ninsert_after:\n  - after: task_check\n    step:\n      id: plan_words\n      executor: codex\n      action: skill\n      skills: [tdd]\n';
+  const root = await settings(overlay);
+  await putOwn(root);
+  const config: WorkflowViewConfig = {
+    ...VIEW_CONFIG, codexModel: 'gpt-5.4', codexEffort: 'xhigh', sources: settingSources({ SF_CODEX_MODEL: 'gpt-5.4', SF_CODEX_EFFORT: 'xhigh' }),
+  };
+  const loaded = await loadWorkflow('demo', root);
+  const view = projectWorkflowView('demo', loaded, ENTRY, config);
+  const [step] = view.planning!.steps!;
+  assert.deepEqual([step!.executor_handler, step!.skills, step!.launch_settings], ['codex', ['tdd'], { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' }]);
+  assert.deepEqual(['model', 'effort'].map((field) => view.choices![`steps.plan_words.${field}`]), [
+    { agent: 'codex', own: false, below: { value: 'gpt-5.4', from: 'setting', setting: 'SF_CODEX_MODEL' } }, { agent: 'codex', own: false, below: { value: 'xhigh', from: 'setting', setting: 'SF_CODEX_EFFORT' } },
+  ]);
+  assert.equal(loaded.workflow.bindings.executors?.codex, undefined);
+  const edit = changeWorkflowText(overlay, 'steps.plan_words.model', 'gpt-5.3-codex');
+  assert.ok('content' in edit);
+  const edited = await loadWorkflow('demo', root, undefined, { text: edit.content });
+  const editedView = projectWorkflowView('demo', edited, ENTRY, config);
+  assert.deepEqual([editedView.planning!.steps![0]!.executor_handler, editedView.planning!.steps![0]!.model, editedView.choices!['steps.plan_words.model']!.own], ['codex', 'gpt-5.3-codex', true]);
+});
+
 test('an own workflow: a binding of the file replaces the one of its name whole and the others stay; it may bind another action to the read-only handler and a decision for a reached cap', async () => {
   const root = await settings();
   const { bindings } = (await loadWorkflow('demo', root)).workflow;
@@ -3787,7 +3841,7 @@ test('an own workflow: a binding of the file replaces the one of its name whole 
   const codex = `${LOOK}bindings: {executors: {claude: {kind: agent, handler: codex}}}\n`;
   await putOwn(root, codex);
   const said = await failure(() => loadLook(root));
-  assert.ok(said.includes(`${LOOK_FILE}:${at(codex, 'handler: codex')}: bindings.executors.claude.handler: Only Claude runs a step with the action skill: write executor: claude and action: skill.`), said.join('\n'));
+  assert.ok(said.includes(`${LOOK_FILE}:${at(codex, 'handler: codex')}: bindings.executors.claude.handler: ${CODEX_PLAN_ONLY}`), said.join('\n'));
 });
 
 test('an own workflow: a limit that the file writes holds over the environment\'s and is one of the workspace on the page; for one that it leaves out the environment counts, also after the printed file is read again', async () => {
@@ -3842,6 +3896,7 @@ test('an own workflow: each refusal names the file, the line, the column and the
     [LOOK.replace('second, action: skill', 'second, findings: fix, action: skill'), 'findings', 'flow.children.1.findings', 'Use findings: comments. This workflow has no Fix step.'],
     // Rules of the templates that hold here too.
     [LOOK.replace(', skills: [tdd]', ''), '{id: second', 'flow.children.1.skills', 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].'],
+    [LOOK.replace('second, action: skill', 'second, executor: codex, action: skill'), 'executor: codex', 'flow.children.1.executor', CODEX_PLAN_ONLY],
     [LOOK.replace('second, action: skill', 'second, session: fresh, action: skill'), 'session', 'flow.children.1.session', 'A step with the action skill takes no session: it always runs in a session of its own.'],
     [LOOK.replace('id: second', 'id: implement'), 'id: implement', 'flow.children.1.id', 'The factory has a step of its own with the ID implement. Give this step another ID.'],
     [LOOK.concat('planning: {}\n'), 'planning', 'planning', 'Unknown field.'],

@@ -14,6 +14,8 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import { join } from 'node:path';
 
 interface Run {
+  // Only a run with this model takes this entry, whatever its place: for runs that start together.
+  model?: string;
   // The JSON written to the output file; default a clean verdict.
   output?: unknown;
   // Writes no output file.
@@ -67,7 +69,8 @@ const countPath = join(home, 'fake-codex.count');
 const runs = existsSync(controlPath) ? ((JSON.parse(readFileSync(controlPath, 'utf8')) as { runs?: Run[] }).runs ?? []) : [];
 const count = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8')) : 0;
 writeFileSync(countPath, String(count + 1));
-const run: Run = runs[count] ?? {};
+const inOrder = runs[count]?.model === undefined ? runs[count] : undefined;
+const run: Run = runs.find(({ model }) => model !== undefined && model === option('model')) ?? inOrder ?? {};
 
 const event = (record: Record<string, unknown>): void => {
   process.stdout.write(`${JSON.stringify(record)}\n`);

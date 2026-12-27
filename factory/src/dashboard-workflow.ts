@@ -310,13 +310,14 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
 // Without a template layer, treat every step as part of the template.
 type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null; simplify: WorkflowViewSetting };
 
+// Every planning step reads by its skills, also one of Codex without a binding.
 const skillsOf = (value: Step, path: Path, { workflow, fileOf }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> => (
-  value.skills === undefined || !takesSkills(workflow, value) ? { skills: [], skills_from: null, skills_in: null } : { skills: [...value.skills], skills_from: 'step', skills_in: fileOf([...path, 'skills']) });
+  value.skills === undefined || (path[0] !== 'planning' && !takesSkills(workflow, value)) ? { skills: [], skills_from: null, skills_in: null } : { skills: [...value.skills], skills_from: 'step', skills_in: fileOf([...path, 'skills']) });
 
 function stepView(value: Step, path: Path, parent: string, projected: Projected): WorkflowViewStep {
   const { workflow, template, fileOf } = projected;
   const ownIn = (field: 'model' | 'effort'): WorkflowViewFile | null => (typeof value[field] === 'string' ? fileOf([...path, field]) : null);
-  const { executor, action, modelled } = launchOf(workflow, value);
+  const { executor, action, modelled } = launchOf(workflow, value, path[0] === 'planning');
   const kind = executor?.kind ?? null;
   const origin = template === undefined || template.has(value.id) ? 'template' : 'inserted';
   const templateStep = template === undefined ? value : template.get(value.id);
@@ -342,15 +343,21 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   };
 }
 
-// Planning steps inherit null or omitted model and effort values from the plan check's Claude.
-// They bypass the action's launch settings.
+// A Claude step inherits null or omitted model and effort values from the plan check's Claude, a Codex
+// step from the factory's Codex settings. Both bypass the action's launch settings.
 function planningWithSteps(planning: WorkflowViewPlanning, projected: Projected): WorkflowViewPlanning {
   const claude = planning.stages.find(({ id }) => id === TASK_CHECK_STAGE)?.policy?.claude;
-  const steps = (projected.workflow.planning?.steps ?? []).map((value, index): WorkflowViewStep => ({
-    ...stepView(value, ['planning', 'steps', index], TASK_CHECK_STAGE, projected), action_settings: [], launch_settings: null,
-    ...(typeof value.model === 'string' ? {} : { model: claude?.model.value ?? null, model_from: 'task_check' }),
-    ...(typeof value.effort === 'string' ? {} : { effort: claude?.effort.value ?? null, effort_from: 'task_check' }),
-  }));
+  const steps = (projected.workflow.planning?.steps ?? []).map((value, index): WorkflowViewStep => {
+    const view: WorkflowViewStep = { ...stepView(value, ['planning', 'steps', index], TASK_CHECK_STAGE, projected), action_settings: [], launch_settings: null };
+    if (view.executor_handler === 'codex') {
+      return { ...view, launch_settings: { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' } };
+    }
+    return {
+      ...view,
+      ...(typeof value.model === 'string' ? {} : { model: claude?.model.value ?? null, model_from: 'task_check' }),
+      ...(typeof value.effort === 'string' ? {} : { effort: claude?.effort.value ?? null, effort_from: 'task_check' }),
+    };
+  });
   return steps.length === 0 ? planning : { ...planning, steps };
 }
 
@@ -542,7 +549,7 @@ export function projectWorkflowView(
   const landing = landingOf(workflow.landing, entry, projected.fileOf);
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined, ...(loaded.own === true ? { own_file: loaded.template } : {}), ...(workflow.description === undefined ? {} : { description: workflow.description }),
-    ...values, ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config), settings: settingsOf(drawn, values.nodes, entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
+    ...values, ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config), settings: settingsOf(drawn, [...values.nodes, ...values.planning?.steps ?? []], entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }
 

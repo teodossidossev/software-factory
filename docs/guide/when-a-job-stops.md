@@ -288,6 +288,7 @@ The queue never stops a job, but a queued ticket may wait. Its card says why:
 | plan being checked | Wait. |
 | plan not checked | It is checked by itself once nothing else holds it (the tickets it waits for are done). To check it now, press Check (`sf check-task`), or force it. With `SF_TASK_CHECK_AUTO=off` every ticket says this until checked. |
 | Waits for `APP-11` (pushed, running, planned, missing) | Merge the tickets it waits for; the queue looks again every 5 minutes. Start by hand does not wait. |
+| Waits for `APP-11` (completed without a change) | That ticket ran a workflow that changes nothing, so there is nothing to merge. Take it out of `lands_after`, or run it again with a workflow that makes a change. |
 | Queue held: `<reason>` | `sf queue release`, or the board. |
 | Queue held: usage limit, resets at 03:00 | Wait, or resume or abort the parked jobs; `sf queue release` does not end this hold. |
 | Queue held: usage limit reset, resume the parked jobs | Resume them (*Resume*), then release the queue. |

@@ -278,7 +278,8 @@ a reason tied to the Task; otherwise it is a major fix item. Without `scope:` no
 
 `lands_after:` (in the same list forms) names the tickets this one waits for: `<ticket>` in the
 same workspace, `<workspace>/<ticket>` in another. The dashboard shows them on the Queue card and
-the job page as "Waits for" with each one's state (merged, pushed, running, planned or missing),
+the job page as "Waits for" with each one's state (merged, pushed, running, completed without a
+change, planned or missing),
 and "Needed by" on the cards of the tickets waited for; a cycle is shown as an error. The run
 queue starts a queued ticket only when every ticket of its `lands_after` is merged (pushed is not
 enough); a start by hand does not wait for them. Entries that are not a valid ticket name are ignored.

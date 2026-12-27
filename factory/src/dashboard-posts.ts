@@ -22,7 +22,7 @@ import { MAX_TASK_BYTES } from './task-file.js';
 import { refuseWhileUpdating } from './update.js';
 import { DISMISS_REASONS } from './worklog-store.js';
 import { ENGINE_STATUS } from './workspace-engine.js';
-import { PLANNING_SOURCES } from './workflow-schema.js';
+import { ID_PATTERN, PLANNING_SOURCES } from './workflow-schema.js';
 
 export const MAX_ACTION_BODY_BYTES = 128 * 1024;
 export const MAX_WORKLOG_ROWS_BODY_BYTES = 256 * 1024;
@@ -77,11 +77,14 @@ const BODIES = {
   // The owner defaults to chatgpt. Jira planning fetches the issue again and ignores
   // the submitted title, request and estimate.
   'ticket-new': {
-    shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira"}',
+    shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira", "workflow"?: string, "outcome"?: string, "draft"?: true}',
     schema: z.strictObject({
       workspace: z.string(), ticket: z.string(), title: z.string(), request: z.string(), owner: z.enum(TICKET_OWNERS).optional(),
       jira_points: z.strictObject({ issue: z.string(), raw: z.number().positive().finite() }).optional(), planning_source: z.enum(PLANNING_SOURCES).optional(),
-    }),
+      workflow: z.string().regex(ID_PATTERN).optional(), outcome: z.string().optional(), draft: z.literal(true).optional(),
+    }).refine((body) => body.workflow !== undefined || body.outcome === undefined)
+      .refine((body) => body.outcome !== undefined || body.draft === undefined)
+      .refine((body) => body.outcome === undefined || (body.owner === undefined && body.jira_points === undefined && body.planning_source === undefined)),
   },
   'ticket-owner': { shape: '{"owner": "chatgpt" | "claude_code"}', schema: z.strictObject({ owner: z.enum(TICKET_OWNERS) }) },
   // Null removes the planning chat link.
@@ -447,6 +450,8 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     }
     return {
       ...setupBody('ticket-new'),
+      bodyLimit: MAX_TASK_BODY_BYTES,
+      statuses: { ticket_workflow_changed: 409, ticket_goal_invalid: 400, ticket_outcome_invalid: 400 },
       call: (data) => {
         const parsed = BODIES['ticket-new'].schema.safeParse(data);
         return parsed.success ? () => setup.createTicket(parsed.data) : undefined;

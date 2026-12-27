@@ -860,6 +860,7 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         selection: { workspace: 'bad', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.', file: 'workflows/bad.yaml', line: 5, column: 5, problems: 2 } },
         // Without the editor configured, it says no editing.
         can_edit_overlay: false,
+        ticket_workflows: [{ id: 'classic', description: '', code: false, default: false, problem: 'This workflow could not be loaded. Run sf workflow validate for details.' }],
       });
       for (const secret of [...WORKFLOW_SECRETS, temp, 'Expected boolean', 'Unknown field', 'escalate']) {
         assert.ok(!badReply.body.includes(secret), secret);
@@ -1107,7 +1108,13 @@ test('dashboard: api/workflows answers the same whatever the engine file of the 
         assert.doesNotMatch(body, /"engine":|(?:old|classic) engine/i);
       }
       const [app, , bad] = before.map((body) => JSON.parse(body));
-      assert.deepEqual(Object.keys(bad), ['workspaces', 'selection', 'can_edit_overlay']);
+      // A folder that cannot be listed takes only the choices away.
+      const folder = join(config, 'workflows', 'app');
+      await writeFile(folder, 'not a folder');
+      assert.deepEqual(JSON.parse((await answers())[0]!), { ...app, ticket_workflows: null });
+      await rm(folder);
+      assert.deepEqual(Object.keys(bad), ['workspaces', 'selection', 'can_edit_overlay', 'ticket_workflows']);
+      assert.deepEqual(bad.ticket_workflows, [{ id: 'classic', description: '', code: false, default: false, problem: 'This workflow could not be loaded. Run sf workflow validate for details.' }]);
       const { nodes, settings: rows, job_limits: limits, job_reviews: reviews } = app.selection;
       const step = (id: string) => nodes.find((node: { id: string }) => node.id === id);
       const sourceOf = (name: string) => rows.find((row: { name: string }) => row.name === name)?.source;

@@ -8,10 +8,11 @@ function ticketFormRow(): WorkspaceRow | undefined {
   return (state.workspaces ?? []).find((row) => row.name === name);
 }
 
-const ntJiraPlan = (): boolean => ticketFormRow()?.planning_source === 'jira';
-const ntJira = (): boolean => !ntJiraPlan() && ticketFormRow()?.jira_available === true;
-const ntBusy = (): boolean => ['ticket', 'ticket-images', 'ticket-fill'].some((what) => state.setupPending.has(what));
-const ntValue = (id: string): string => byIdAs(id, id === 'ticket-request' ? 'textarea' : 'input').value.trim();
+const ntJiraPlan = (): boolean => !ntDirect() && ticketFormRow()?.planning_source === 'jira';
+const ntJira = (): boolean => !ntDirect() && !ntJiraPlan() && ticketFormRow()?.jira_available === true;
+const ntSending = (): boolean => ['ticket', 'ticket-images', 'ticket-start'].some((what) => state.setupPending.has(what));
+const ntBusy = (): boolean => ntSending() || state.setupPending.has('ticket-fill');
+const ntValue = (id: string): string => ntField(id).value.trim();
 
 interface NtAsk {
   go: () => void;
@@ -21,8 +22,10 @@ interface NtAsk {
   step: number | 'push';
 }
 // mark: the history mark of the entry whose page is on screen.
-const nt: { from: string | null; keyEdited: boolean; issue: string; flow: { workspace: string; data: WorkflowViewSelection | 'reading' | 'failed'; reads: number }; ask: NtAsk | null; mark: number | null } = {
+const nt: { from: string | null; keyEdited: boolean; issue: string; flow: { workspace: string; data: WorkflowViewSelection | 'reading' | 'failed'; reads: number }; ask: NtAsk | null; mark: number | null; started: string | null } = {
   from: null, keyEdited: false, issue: '', flow: { workspace: '', data: 'reading', reads: 0 }, ask: null, mark: null,
+  // The last ticket of Create and start. Its page never takes the place of a newer draft or another page.
+  started: null,
 };
 
 // The last view's hash lets Cancel return there when the URL already says #new-ticket.
@@ -112,7 +115,7 @@ function ntReturn(): void {
 
 // Clearing a suggested key counts as editing the draft.
 function ntHasDraft(): boolean {
-  return ['ticket-title', 'ticket-request', 'ticket-issue'].some((id) => ntValue(id) !== '')
+  return ['ticket-title', 'ticket-request', 'ticket-done', 'ticket-issue'].some((id) => ntValue(id) !== '')
     || (nt.keyEdited && ntValue('ticket-key') !== (ticketFormRow()?.suggested_key ?? ''))
     || state.newImages.length > 0 || newImagesReading > 0;
 }
@@ -270,13 +273,17 @@ function ntClear(): void {
   }
   nt.keyEdited = false;
   nt.issue = '';
+  ntFieldError('ticket-workflow', null);
+  ntPicker.again = false;
+  ntPicker.id = ntUsual();
+  drawTicketWorkflows();
   renderNewTicket();
 }
 
-type NtSent = Readonly<Record<'ticket-title' | 'ticket-request' | 'ticket-issue' | 'ticket-key', string>>;
-const NT_SENT_FIELDS = ['ticket-title', 'ticket-request', 'ticket-issue', 'ticket-key'] as const;
-const ntField = (id: string): HTMLInputElement | HTMLTextAreaElement => byIdAs(id, id === 'ticket-request' ? 'textarea' : 'input');
-const ntSent = (): NtSent => ({ 'ticket-title': ntField('ticket-title').value, 'ticket-request': ntField('ticket-request').value, 'ticket-issue': ntField('ticket-issue').value, 'ticket-key': ntField('ticket-key').value });
+const NT_SENT_FIELDS = ['ticket-title', 'ticket-request', 'ticket-done', 'ticket-issue', 'ticket-key'] as const;
+type NtSent = Readonly<Record<(typeof NT_SENT_FIELDS)[number], string>>;
+const ntField = (id: string): HTMLInputElement | HTMLTextAreaElement => byIdAs(id, id === 'ticket-request' || id === 'ticket-done' ? 'textarea' : 'input');
+const ntSent = (): NtSent => ({ 'ticket-title': ntField('ticket-title').value, 'ticket-request': ntField('ticket-request').value, 'ticket-done': ntField('ticket-done').value, 'ticket-issue': ntField('ticket-issue').value, 'ticket-key': ntField('ticket-key').value });
 
 // Clear fields only if they match the values sent. Later edits belong to the next draft.
 function ntClearSent(sent: NtSent): void {
@@ -332,7 +339,7 @@ function ntRequestProblem(request: string): string | null {
   return bytes > NT_MAX_REQUEST_BYTES ? `The words are at most ${NT_MAX_REQUEST_BYTES} UTF-8 bytes; these have ${bytes}.` : null;
 }
 
-function ntInput(): { workspace: string; ticket: string; title: string; request: string; source: string } | null {
+function ntInput(): { workspace: string; ticket: string; title: string; request: string; outcome?: string; source: string } | null {
   const workspace = byIdAs('ticket-workspace', 'select').value;
   if (workspace === '') {
     setSetupStatus('ticket-status', { level: 'error', text: 'No workspace yet: register one under Settings, Workspaces.' });
@@ -349,16 +356,19 @@ function ntInput(): { workspace: string; ticket: string; title: string; request:
     problems.push([source, 'A key is 1 to 64 letters, digits, ".", "_" or "-", starting with a letter or a digit.']);
   }
   if (title === '') {
-    problems.push(['ticket-title', 'Add a title: one line that says what changes.']);
+    problems.push(['ticket-title', ntDirect() ? 'Enter a title.' : 'Add a title: one line that says what changes.']);
   } else if (title.length > NT_MAX_TITLE) {
     problems.push(['ticket-title', `A title is at most ${NT_MAX_TITLE} characters; this one has ${title.length}.`]);
   } else if (/[\r\n\0]/.test(title)) {
     problems.push(['ticket-title', 'A title is one line, with no line break or NUL character.']);
   }
   const request = byIdAs('ticket-request', 'textarea').value;
-  const requestProblem = ntRequestProblem(request);
-  if (requestProblem !== null) {
-    problems.push(['ticket-request', requestProblem]);
+  const outcome = ntDirect() ? ntField('ticket-done').value : undefined;
+  const requestProblem = ntDirect() && request.trim() === '' ? 'Say what you want.' : ntRequestProblem(request);
+  if (requestProblem !== null) problems.push(['ticket-request', requestProblem]);
+  if (outcome !== undefined) {
+    const problem = outcome.trim() === '' ? 'Say how you will see that it is done.' : ntRequestProblem(outcome);
+    if (problem !== null) problems.push(['ticket-done', problem]);
   }
   for (const id of NT_SENT_FIELDS) {
     ntFieldError(id, problems.find(([field]) => field === id)?.[1] ?? null);
@@ -369,22 +379,84 @@ function ntInput(): { workspace: string; ticket: string; title: string; request:
     byId(first[0]).focus();
     return null;
   }
-  return { workspace, ticket, title, request, source };
+  return { workspace, ticket, title, request, outcome, source };
 }
 
-function ntRefusal(error: unknown, source: string): void {
-  if (error instanceof ActionError && ['ticket_exists', 'invalid_ticket', 'issue_key_invalid'].includes(error.code)) {
-    ntFieldError(source, error.message);
+function ntRefusal(error: unknown, workspace: string, source: string): void {
+  const field = error instanceof ActionError ? ({
+    ticket_workflow_changed: 'ticket-workflow', ticket_goal_invalid: 'ticket-request', ticket_outcome_invalid: 'ticket-done',
+    ticket_exists: source, invalid_ticket: source, issue_key_invalid: source,
+  } as Record<string, string>)[error.code] : undefined;
+  if (field !== undefined && error instanceof ActionError) {
     setSetupStatus('ticket-status', { level: 'error', text: `Not created: ${error.message}` });
+    if (field === 'ticket-workflow' && ticketFormRow()?.name !== workspace) {
+      return; // Another workspace was chosen meanwhile, and its workflows were not refused.
+    }
+    ntFieldError(field, error.message);
+    // The list is off until the refused request ends, and takes no focus then.
+    byIdAs('ticket-workflow', 'fieldset').disabled = ntSending();
     // While the ticket was sent the user can have moved to the bar, or be asked about leaving.
     if (nt.ask === null && !onBar(document.activeElement)) {
-      byId(source).focus();
+      byId(field).focus();
     }
+    if (field === 'ticket-workflow') void ntLoadFlow(workspace, true);
     return;
+  }
+  // The ticket may exist. A second press sends the same key, so it is refused and no second one is made.
+  if (!(error instanceof ActionError) && source === 'ticket-key' && ticketFormRow()?.name === workspace) {
+    nt.keyEdited = true;
   }
   setSetupStatus('ticket-status', error instanceof ActionError
     ? { level: 'error', text: `${error.code}: ${error.message}` }
     : { level: 'error', text: `The request failed (${errorMessage(error)}); it may have taken effect. The board refreshes on the next change; reload the page to see the current state.` });
+}
+
+// A refused workflow has to be chosen again, also when the list cannot be read.
+const ntPicker: { id: string | null; choices: TicketWorkflowChoice[] | null; again: boolean } = { id: null, choices: null, again: false };
+const ntNoChoice = (): boolean => (ntPicker.choices ?? []).every(({ problem }) => problem !== null);
+const ntUsual = (): string | null => ntPicker.choices?.find((choice) => choice.default && choice.problem === null)?.id ?? null;
+const ntDirect = (): boolean => ntPicker.choices?.find(({ id }) => id === ntPicker.id)?.code === false;
+// Without a usable choice the form sends no workflow, and the workspace's usual one applies.
+const ntCanCreate = (): boolean => ntPicker.id !== null || (!ntPicker.again && ntNoChoice());
+const ntWorkflowBody = (): { workflow?: string } => ntPicker.id === null ? {} : { workflow: ntPicker.id };
+
+// A form without an Implementer has no Jira: drop a read that still waits, as with a discarded draft.
+function ntEndFill(): void {
+  if (ntDirect() && state.setupPending.has('ticket-fill')) {
+    dropTicketFill();
+    setSetupStatus('ticket-status', null);
+  }
+}
+
+function drawTicketWorkflows(): void {
+  byId('ticket-workflows').replaceChildren(...(ntPicker.choices ?? []).map((choice) => {
+    const card = el('label', 'nt-choice');
+    const radio = el('input');
+    radio.type = 'radio';
+    radio.name = 'ticket-workflow';
+    radio.value = choice.id;
+    radio.disabled = choice.problem !== null;
+    radio.checked = ntPicker.id === choice.id && !radio.disabled;
+    radio.addEventListener('change', () => {
+      ntPicker.id = choice.id;
+      ntPicker.again = false;
+      ntEndFill();
+      // The two forms need different fields.
+      for (const id of [...NT_SENT_FIELDS, 'ticket-workflow']) {
+        ntFieldError(id, null);
+      }
+      renderNewTicket();
+    });
+    const text = el('span');
+    // The ID of a file with an invalid name is that file name.
+    const title = el('b', '', choice.id.endsWith('.yaml') ? choice.id : wpHuman(choice.id));
+    if (choice.default) title.append(' ', el('span', 'nt-default', 'the usual one'));
+    text.append(title);
+    if (choice.description !== '') text.append(el('span', '', choice.description));
+    if (choice.problem !== null) text.append(el('span', 'nt-err', choice.problem));
+    card.append(radio, text);
+    return card;
+  }));
 }
 
 function renderNewTicket(): void {
@@ -398,13 +470,18 @@ function renderNewTicket(): void {
   }));
   select.value = chosen;
   select.disabled = rows.length === 0;
+  if (chosen !== '' && nt.flow.workspace !== chosen && ui.screen === 'new-ticket') {
+    void ntLoadFlow(chosen);
+  }
   // Check the selected workspace and issue together so an old Jira estimate cannot carry over.
   noteTicketPair();
   const row = ticketFormRow();
   const plan = ntJiraPlan();
   const jira = ntJira();
+  const direct = ntDirect();
   const key = byIdAs('ticket-key', 'input');
-  if (!nt.keyEdited) {
+  // The key that was sent stays until its answer comes: the ticket itself moves the suggestion on.
+  if (!nt.keyEdited && !state.setupPending.has('ticket')) {
     key.value = row?.suggested_key ?? '';
   }
   byId('ticket-key-field').hidden = plan || (jira && ntValue('ticket-issue') !== '');
@@ -412,44 +489,86 @@ function renderNewTicket(): void {
   byId('ticket-issue-field').hidden = !plan && !jira;
   byId('ticket-fill').hidden = plan;
   byId('ticket-issue-hint').textContent = plan ? 'The Jira issue is the plan.' : 'Its key becomes the ticket\'s key. Fill from Jira reads its title and text into the form.';
-  for (const id of ['ticket-title-field', 'ticket-request-field', 'ticket-planner', 'ticket-plan', 'ticket-create']) {
+  for (const id of ['ticket-title-field', 'ticket-request-field', 'ticket-plan']) {
     byId(id).hidden = plan;
   }
+  for (const id of ['ticket-request-opt', 'ticket-image-hint', 'ticket-request-hint', 'ticket-kbd']) {
+    byId(id).hidden = direct;
+  }
+  for (const id of ['ticket-planner', 'ticket-create']) {
+    byId(id).hidden = plan || direct;
+  }
+  byId('ticket-done-field').hidden = !direct;
+  byId('nt-code-path').hidden = direct;
+  byId('ticket-goal-hint').hidden = !direct;
   byId('ticket-check').hidden = !plan;
-  const off = rows.length === 0 || ntBusy();
+  byId('ticket-plan').textContent = direct ? 'Create and start' : 'Create and plan';
+  byIdAs('ticket-title', 'input').placeholder = direct ? 'What this ticket is about, in one line…' : 'What changes, in one line…';
+  const request = byIdAs('ticket-request', 'textarea');
+  request.required = direct;
+  request.rows = direct ? 3 : 6;
+  request.placeholder = direct ? 'Review the setup guide for steps that no longer work.' : 'What is wrong today, what you want instead, anything the planner should know…';
+  request.setAttribute('aria-describedby', direct ? 'ticket-goal-hint ticket-request-error' : 'ticket-request-hint ticket-request-error');
+  byIdAs('ticket-done', 'textarea').required = direct;
+  byIdAs('ticket-done', 'textarea').placeholder = 'A revised guide with each setup step checked.';
+  const lede = byId('nt-lede');
+  lede.textContent = direct ? 'Choose a workflow and describe the result you want.' : 'Say what you want. A planner talks it through with you and writes the plan.';
+  // A Fill that waits leaves the choice open: a form without an Implementer drops it.
+  byIdAs('ticket-workflow', 'fieldset').disabled = ntSending();
+  const off = rows.length === 0 || ntBusy() || !ntCanCreate();
   for (const id of ['ticket-plan', 'ticket-create', 'ticket-check', 'ticket-fill']) {
     byIdAs(id, 'button').disabled = off;
   }
   byId('ticket-kbd').textContent = plan ? 'Ctrl+Enter: create and check' : 'Ctrl+Enter: create and plan';
   const claude = byIdAs('owner-claude', 'input').checked;
-  byId('ticket-actions-hint').textContent = plan
+  byId('ticket-actions-hint').textContent = direct ? 'Saves the plan and adds the ticket to the queue.' : plan
     ? 'Create and check saves the Jira issue as the plan and starts its check. Refresh on the ticket\'s page reads the issue again.'
     : !claude ? 'Create and plan opens ChatGPT in a new tab. Create only saves the ticket; you plan it later from its page.'
       : row?.auto_planner === true ? 'Create and plan starts a Claude planner session and opens the ticket\'s page. Create only does the same here: this workspace starts its planner on its own.'
         : 'Create and plan starts a Claude planner session and opens the ticket\'s page. Create only saves the ticket; you plan it later from its page.';
-  const source = row === undefined || row.planning_problem === null ? '' : `This workspace's workflow does not load, so New ticket plans with a planner session: ${row.planning_problem}`;
+  const source = direct || row === undefined || row.planning_problem === null ? '' : `This workspace's workflow does not load, so New ticket plans with a planner session: ${row.planning_problem}`;
   byId('ticket-source').textContent = source;
   byId('ticket-source').hidden = source === '';
-  if (row !== undefined && nt.flow.workspace !== row.name && ui.screen === 'new-ticket') {
-    void ntLoadFlow(row.name);
-  }
   renderNtNext();
 }
 
-async function ntLoadFlow(name: string): Promise<void> {
-  nt.flow = { workspace: name, data: 'reading', reads: nt.flow.reads + 1 };
-  const read = nt.flow.reads;
+async function ntLoadFlow(name: string, again = false): Promise<void> {
+  const read = nt.flow.reads + 1;
+  nt.flow = { workspace: name, data: 'reading', reads: read };
+  ntPicker.choices = null;
+  ntPicker.id = null;
+  ntPicker.again = again;
+  drawTicketWorkflows();
+  const status = byId('ticket-workflow-status');
+  const retry = byId('ticket-workflow-retry');
+  retry.hidden = true;
+  status.textContent = 'Reading workflows…';
+  status.hidden = false;
   let data: WorkflowViewSelection | 'failed' = 'failed';
+  let choices: TicketWorkflowChoice[] | null = null;
   try {
-    const selection = fieldOf(await getJson(`api/workflows?workspace=${encodeURIComponent(name)}`), 'selection');
+    const payload = await getJson(`api/workflows?workspace=${encodeURIComponent(name)}`);
+    const selection = fieldOf(payload, 'selection');
     if (isRecord(selection) && selection.workspace === name) {
       data = selection as WorkflowViewSelection;
+      const catalog = fieldOf(payload, 'ticket_workflows');
+      if (Array.isArray(catalog)) choices = catalog as TicketWorkflowChoice[];
     }
-  } catch { // A fetch or JSON error leaves the workflow unknown and the rail points to its details.
+  } catch { // A fetch or JSON error leaves the usual form available and offers another read.
   }
-  if (read === nt.flow.reads && nt.flow.workspace === name) {
-    nt.flow.data = data;
-    renderNtNext();
+  if (read !== nt.flow.reads || ticketFormRow()?.name !== name) return;
+  nt.flow.data = data;
+  ntPicker.choices = choices;
+  ntPicker.id = ntPicker.again ? null : ntUsual();
+  ntEndFill();
+  status.textContent = choices === null ? 'Workflows could not be read.' : '';
+  status.hidden = choices !== null;
+  retry.hidden = choices !== null && !(ntPicker.again && ntNoChoice());
+  const focused = document.activeElement;
+  drawTicketWorkflows();
+  renderNewTicket();
+  if (ui.screen === 'new-ticket' && nt.ask === null && focused !== null && focused.closest('#ticket-form') !== null && !ntInSight(focused)) {
+    ntFirstField().focus();
   }
 }
 
@@ -495,6 +614,7 @@ function renderNtNext(): void {
   const known = ntApproval();
   const plan = ntJiraPlan();
   const planner = byIdAs('owner-claude', 'input').checked ? 'Claude' : 'ChatGPT';
+  const direct = ntDirect();
   const reading = nt.flow.data === 'reading';
   const approval = reading ? 'Reading the workspace\'s workflow…' : known ?? 'Whether it needs approval is not known here: see Workflows.';
   const checker = reading ? 'Reading the workspace\'s workflow…'
@@ -502,7 +622,7 @@ function renderNtNext(): void {
       : policy.automatic ? `${policy.checker} checks its plans. ${policy.revision} ${approval}`
         : `${policy.checker} checks its plans. Automatic checks are off. You can check manually. ${policy.revision} ${approval}`;
   byId('new-ticket-checker').textContent = row === undefined ? '' : checker;
-  byId('nt-next-for').textContent = row === undefined ? 'Register a workspace first, under Settings.' : `For ${row.name}, ${plan ? 'planned in Jira' : `planned by ${planner}`}.`;
+  byId('nt-next-for').textContent = row === undefined ? 'Register a workspace first, under Settings.' : `For ${row.name}, ${direct ? wpHuman(ntPicker.id!) : plan ? 'planned in Jira' : `planned by ${planner}`}.`;
   const steps: Array<{ title: string; text: string; tokens: WpToken[]; you: boolean }> = [
     plan ? { title: 'The Jira issue is the plan', text: 'Create and check saves the issue as the Task file. Refresh on its page reads it again.', tokens: ['you'], you: true }
       : { title: `You and ${planner} talk it through`, text: `${planner} asks you questions${planner === 'Claude' ? ', may build a prototype,' : ''} then writes the plan.`, tokens: ['you', planner === 'Claude' ? 'claude' : 'chatgpt'], you: true },
@@ -513,7 +633,12 @@ function renderNtNext(): void {
     row?.auto_land === true ? { title: 'It lands on main', text: 'The factory lands it after the checks pass.', tokens: ['factory'], you: false }
       : { title: 'You review and push', text: 'The branch comes back to you to approve and push.', tokens: ['you'], you: true },
   ];
-  byId('nt-rail').replaceChildren(...steps.map((step, index) => {
+  const shown = direct ? [
+    steps[1]!,
+    steps[2]!,
+    { title: 'The workflow runs', text: 'Its steps read the saved goal and outcome.', tokens: ['factory'] as WpToken[], you: false },
+  ] : steps;
+  byId('nt-rail').replaceChildren(...shown.map((step, index) => {
     const item = el('li', `nt-step wp-a-${step.tokens[0] ?? 'other'}${step.you ? ' you' : ''}`);
     const body = el('div', 'nt-step-body');
     const tags = el('span', 'nt-tags');
@@ -552,59 +677,6 @@ function ntKey(event: KeyboardEvent, target: HTMLElement | null): boolean {
   return false;
 }
 
-// Match ISSUE_KEY_PATTERN in src/issue-import.ts.
-const NT_ISSUE_KEY = /^[A-Z][A-Z0-9_]{0,19}-[0-9]{1,10}$/;
-
-// Send empty title and request fields because the server reads the Jira issue afresh.
-async function submitJiraPlan(): Promise<void> {
-  if (ntBusy()) {
-    return;
-  }
-  const workspace = byIdAs('ticket-workspace', 'select').value;
-  const issue = ntValue('ticket-issue');
-  const problem = workspace === '' || issue === '' ? 'Add the Jira issue: it is the plan, such as ABC-123.'
-    : !NT_ISSUE_KEY.test(issue) ? 'A Jira issue is its project\'s capital letters, a "-" and its number, such as ABC-123.' : null;
-  if (problem !== null) {
-    ntFieldError('ticket-issue', problem);
-    setSetupStatus('ticket-status', { level: 'error', text: problem });
-    byId('ticket-issue').focus();
-    return;
-  }
-  ntFieldError('ticket-issue', null);
-  const submission = newTicketSubmission();
-  const done = await createWithImages(submission, { workspace, ticket: issue, title: '', request: '', planning_source: 'jira' }, 'ticket-issue');
-  if (done === undefined) {
-    return;
-  }
-  let check: string;
-  try {
-    await post(`api/tickets/${jobPath(done.key)}/check`, {});
-    check = ' Its check has started.';
-  } catch (error) {
-    check = error instanceof ActionError && error.code === 'check_running' ? ' Its check is already running.' : ` Its check did not start (${refusalText(error)}): start it on its page.`;
-  }
-  finishCreate(submission, done, `Saved ${fieldOf(done.result, 'path')} in ${fieldOf(done.result, 'workspace') ?? workspace} (base ${fieldOf(done.result, 'base')}) from the Jira issue.${check}`, '', true);
-}
-
-// Null means the discard was seen before image uploads started.
-function createdBeforeDiscard(result: unknown, workspace: string, images: { count: number; failed: string[] } | null): void {
-  const failed = images?.failed ?? [];
-  const sent = images === null || images.count === 0 ? 'No image was attached' : `${counted(images.count - failed.length, 'image')} attached${failed.length > 0 ? ` (not attached: ${failed.join('; ')})` : ''}`;
-  toast({ level: failed.length > 0 ? 'error' : 'ok', text: `Ticket created before the discard: ${fieldOf(result, 'path')} in ${fieldOf(result, 'workspace') ?? workspace}. ${sent} and nothing was started: open it from the board.` });
-}
-
-// An image upload failure keeps the form open so the user can see what failed.
-// Report it in a toast if a newer submission owns the form.
-function finishCreate(submission: number, done: CreatedDraft, created: string, note: string, planned: boolean): void {
-  if (done.failed.length > 0) {
-    setSetupStatus(submission === state.ticketSubmits ? 'ticket-status' : 'toast', { level: 'error', text: `${created} Not attached: ${done.failed.join('; ')}. Add ${done.failed.length === 1 ? 'it' : 'them'} on the ticket's page: paste or drop on its Screenshots card.${note}` });
-    renderBoard();
-    return;
-  }
-  toast({ level: 'ok', text: `${created}${done.count > 0 ? ` ${counted(done.count, 'image')} attached.` : ''}${note}` });
-  finishTicketForm(submission, planned ? done.key : null);
-}
-
 // Clear the picker so choosing the same file fires change again.
 function onChosenFiles(event: Event): void {
   const input = targetOf(event.target);
@@ -624,8 +696,12 @@ function initNewTicket(): void {
   byId('ticket-create').addEventListener('click', () => void submitTicket(false));
   byId('ticket-check').addEventListener('click', () => void submitJiraPlan());
   byId('ticket-fill').addEventListener('click', () => void fillTicketFromIssue());
+  byId('ticket-workflow-retry').addEventListener('click', () => {
+    byId('ticket-workflow').focus();
+    void ntLoadFlow(byIdAs('ticket-workspace', 'select').value, ntPicker.again);
+  });
   byId('ticket-workspace').addEventListener('change', () => {
-    for (const id of NT_SENT_FIELDS) {
+    for (const id of [...NT_SENT_FIELDS, 'ticket-workflow']) {
       ntFieldError(id, null);
     }
     renderNewTicket();
@@ -647,6 +723,7 @@ function initNewTicket(): void {
   });
   byId('ticket-title').addEventListener('input', () => ntFieldError('ticket-title', null));
   byId('ticket-request').addEventListener('input', () => ntFieldError('ticket-request', null));
+  byId('ticket-done').addEventListener('input', () => ntFieldError('ticket-done', null));
   for (const id of ['owner-chatgpt', 'owner-claude']) {
     byId(id).addEventListener('change', renderNewTicket);
   }

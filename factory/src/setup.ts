@@ -88,6 +88,10 @@ export interface ArchivedRow {
 export { ARCHIVE_DIR } from './task-file.js';
 
 export interface TicketInput {
+  workflow?: string;
+  outcome?: string;
+  // The Task stays a draft until a later save names its screenshots.
+  draft?: boolean;
   workspace: string;
   ticket: string;
   title: string;
@@ -647,7 +651,7 @@ export class Setup {
     return this.#exclusive(async () => {
       checkNames(name, ticket);
       const workspace = await resolveWorkspace(name, this.#configDir);
-      return writeTask(workspace, ticket, content, this.#jobs, { expectedSha256: sha256, record: this.#record(name, ticket, 'edited') });
+      return writeTask(workspace, ticket, content, this.#jobs, { expectedSha256: sha256, keepWorkflow: false, record: this.#record(name, ticket, 'edited') });
     });
   }
 
@@ -707,7 +711,7 @@ export class Setup {
 
   #ticketDeps(): TicketDeps {
     return { configDir: this.#configDir, jobs: this.#jobs, exclusive: this.#exclusive, withTicket: this.#withTicket, importer: this.#importer, record: (name, ticket, kind) => this.#record(name, ticket, kind),
-      writeOwner: (name, ticket, owner) => this.#writeOwner(name, ticket, owner), requestPath: (name, ticket) => this.#requestPath(name, ticket) };
+      writeOwner: (name, ticket, owner) => this.#writeOwner(name, ticket, owner), requestPath: (name, ticket, ext) => this.#requestPath(name, ticket, ext) };
   }
 
   createTicket(input: TicketInput): Promise<CreatedTicket> {

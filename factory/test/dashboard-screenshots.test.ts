@@ -710,9 +710,12 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   assert.equal(holds(goals, [week('2026-12-07', 1), week('2026-11-30', 2)]), true);
   assert.equal(holds(goals, [week('2026-12-07', 1)]), false);
   assert.equal(holds(goals, []), false);
-  // New ticket: drawn once the plan checker under its workspace names Claude (the fixture's classic workflow).
-  assert.deepEqual(PAGES.get('#new-ticket'), { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' });
-  const checker = (text: string, drawn = true): Modelled => ({ selectors: ['#new-ticket form #new-ticket-checker'], text, drawn });
+  // New ticket: drawn once the plan checker under its workspace names Claude (the fixture's classic workflow)
+  // and a workflow that cannot be used says why.
+  const CHECKER = '#new-ticket form:has(#ticket-workflows .nt-err) #new-ticket-checker';
+  assert.deepEqual(PAGES.get('#new-ticket'), { selector: CHECKER, text: 'Claude' });
+  const checker = (text: string, drawn = true): Modelled => ({ selectors: [CHECKER], text, drawn });
+  assert.equal(holds(PAGES.get('#new-ticket')!, [{ selectors: ['#new-ticket form #new-ticket-checker'], text: 'Claude checks its plans.' }]), false);
   assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval is optional. The queue can start without it.')]), true);
   assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Reading the workspace\'s workflow…')]), false);
   assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans.', false)]), false);

@@ -243,6 +243,7 @@ function finishTicketForm(submission: number, planned: string | null): void {
 // Clear the pending ticket once it's listed. Open its page only from Home, Board or New ticket
 // with no drawer open. If a new draft exists, ntGuard asks before leaving it.
 // While a question about leaving stands already, the page does not open: the toast named the ticket.
+// The page of a ticket of Create and start asks nothing: a newer draft or another page keeps its place.
 function openAwaitedTicket(): void {
   const key = state.openWhenListed;
   if (key === null || ticketByKey(key) === null) {
@@ -251,7 +252,9 @@ function openAwaitedTicket(): void {
   state.openWhenListed = null;
   if ((ui.screen === 'board' || ui.screen === 'home' || ui.screen === 'new-ticket') && state.drawer === null) {
     setSetupStatus('ticket-status', null);
-    ntGuard(() => openTicket(key));
+    if (nt.started !== key || (ui.screen === 'new-ticket' && !ntHolds())) {
+      ntGuard(() => openTicket(key));
+    }
   }
 }
 

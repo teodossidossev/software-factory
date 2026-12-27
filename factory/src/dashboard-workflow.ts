@@ -23,6 +23,7 @@ import {
   type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
+import { type TicketWorkflowChoice, ticketWorkflows } from './ticket-workflows.js';
 import { questionLine } from './workflow-own.js';
 import { isOwnFile, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply } from './workspace-engine.js';
@@ -207,6 +208,7 @@ export type WorkflowViewSelection =
 // A null Codex profile can mean a top-level setting or an unset value.
 export type WorkflowViewPayload = {
   workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean; form?: WorkflowViewForm; addresses?: Record<string, boolean>; last_messages?: Record<string, MessageHistoryItem[]>;
+  ticket_workflows?: TicketWorkflowChoice[] | null;
   codex_defaults?: { model: { value: string | null; profile: string | null }; effort: { value: string | null; profile: string | null } };
 };
 
@@ -590,6 +592,9 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
     return { workspaces: names, selection: null, can_edit_overlay: canEdit };
   }
   const settings = config ?? loadConfig();
-  const view = await selection(chosen, configRoot, all ? undefined : registry.workspaces[chosen]!, settings);
-  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...(view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, settings) } : {}), ...await messageFacts(view, jobs) };
+  const [view, offered] = await Promise.all([
+    selection(chosen, configRoot, all ? undefined : registry.workspaces[chosen]!, settings),
+    all ? undefined : ticketWorkflows(chosen, configRoot).catch(() => null), // Its folder could not be listed.
+  ]);
+  return { workspaces: names, selection: view, can_edit_overlay: canEdit, ...(offered === undefined ? {} : { ticket_workflows: offered }), ...(view.state === 'ok' ? { form: await formOf(chosen, view, names, configRoot, settings) } : {}), ...await messageFacts(view, jobs) };
 }

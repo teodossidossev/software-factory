@@ -457,6 +457,14 @@ readers('two skills run one after the other and complete the job', [ANSWER, ANSW
   assert.deepEqual([over, note, await run.jobs.read(APP, TICKET)], [true, undefined, undefined]);
 });
 
+readers('a skill before the first change receives the screenshot referenced in the Task', [ANSWER], { condition: 'fail' }, async (run) => {
+  await completed(run, ['first']);
+  const [session] = await reviewLog(run.env);
+  assert.ok(session?.blocks);
+  assert.ok(session.blocks.some((block) => block.type === 'text' && block.text.includes('Image S-1/1.png ("The plan")')));
+  assert.deepEqual(session.blocks.filter((block) => block.type === 'image').map(({ media_type, bytes }) => [media_type, bytes]), [['image/png', 8]]);
+});
+
 readers('a workspace whose settings extend its own file runs it, with their changes, for a Task that names no workflow', [ANSWER, ANSWER, ANSWER], {
   settings: 'insert_after:\n  - {after: first, step: {id: between, executor: claude, action: skill, skills: [grilling], findings: comments}}\nsteps:\n  second: {skills: [code-review]}\n',
 }, async (run, started) => {

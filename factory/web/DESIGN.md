@@ -107,7 +107,8 @@ Label example:
   description stand under the title. The page shows the workflow's own steps as Workflow settings does,
   and the file as it is saved, also the file of a workflow that comes with the factory. The planning and
   what follows the merge are the same for every workflow of a workspace: they stand in its settings and
-  not here. The first step is open on entry. Its details cannot be closed and name the step's ID. A file
+  not here. The first step is open on entry. Its details cannot be closed and name the step's ID. They
+  say each value alone; where a value comes from stands in Workflow settings. A file
   that cannot be used opens at its text, with the reason that the list gives. A click on Steps or YAML
   makes an entry in the browser's history; Back and Forward between the two keep the selected step and
   read nothing again. The address of the default opens its workspace's settings. An address without a

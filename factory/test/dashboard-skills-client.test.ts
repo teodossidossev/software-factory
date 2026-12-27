@@ -95,7 +95,7 @@ const CHANGE = 'To change a step\'s skills, open the step from this table and ch
   + 'A change counts for the jobs, plan checks and plan revisions that start after it, for ChatGPT at its next request, and for the planner in Claude Code from the next sf planner setup.';
 const COORDINATOR = 'Coordinator: what Claude Code has on in the software-factory checkout. Change it there with /skills.';
 
-test('skills client: the old #skills is Settings\' Skills section in the same history entry and reads api/skills; a row per skill with the steps that use it, one line per entry, and the coordinator\'s state as text; no box, nothing sent; Settings from the top bar reads it too', async () => {
+test('skills client: the old #skills is Settings\' Skills section in the same history entry and reads api/skills; a row per skill with the steps that use it, one line per entry, and the coordinator\'s state as text; no box, nothing sent; the page select opens it too', async () => {
   const page = await openPage('#skills');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash, page.pushed.includes('#skills')], [false, true, '#settings/skills', false]);
   assert.deepEqual(page.document.querySelectorAll('#skills').length, 0);
@@ -125,13 +125,16 @@ test('skills client: the old #skills is Settings\' Skills section in the same hi
   assert.equal(page.$('set-skills').querySelectorAll('input[type="checkbox"]').length, 0);
   assert.deepEqual(page.requests.filter(({ method }) => method !== 'GET'), []);
 
-  // Settings from the top bar reads the skills; the page select has no Skills entry.
+  // The page select has Skills in its group Settings: its choice opens that part, which reads them.
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
-  board.$('open-settings').click();
+  const pages = board.$('page-select');
+  assert.deepEqual([pages.querySelector('optgroup')!.getAttribute('label'), pages.querySelectorAll('optgroup option').map((option) => option.getAttribute('value'))],
+    ['Settings', ['settings/workspaces', 'workflow', 'settings/skills', 'settings/digest', 'settings/worklog']]);
+  pages.value = 'settings/skills';
+  pages.dispatch('change');
   await board.flush();
-  assert.deepEqual([root(board).hidden, board.location.hash, reads(board).length], [false, '#settings', 1]);
-  assert.equal(board.$('page-select').querySelectorAll('option').some((option) => option.value === 'skills'), false);
+  assert.deepEqual([root(board).hidden, board.location.hash, pages.value, board.document.activeElement, board.$('set-skills').scrolledIntoView > 0, reads(board).length], [false, '#settings/skills', 'settings/skills', pages, true, 1]);
   // Refresh reads them again; an answer to the read before it is dropped, and the count is the last one's.
   board.$('skills-refresh').click();
   assert.equal(reads(board).length, 2);
@@ -140,6 +143,60 @@ test('skills client: the old #skills is Settings\' Skills section in the same hi
   reads(board)[0]!.respond(200, payload());
   await board.flush();
   assert.deepEqual([rows(board).length, board.$('set-n-skills').textContent], [1, '1 in use']);
+});
+
+test('skills client: the menu Settings reads the skills for its line when no read brought them, once at a time and again after a failed one; Skills chosen before the answer reads them once more, and the last answer counts', async () => {
+  const page = await openPage('');
+  const line = (): string => page.$('menu-skills').textContent;
+  const toggle = (): void => page.$('open-settings').click();
+  assert.deepEqual([line(), reads(page).length], ['Loading…', 0]);
+  toggle();
+  toggle();
+  toggle();
+  assert.deepEqual([page.$('settings-menu').hidden, line(), reads(page).length], [false, 'Loading…', 1]);
+  reads(page)[0]!.respond(500, '');
+  await page.flush();
+  assert.deepEqual([line(), reads(page).length], ['Could not be read', 1]);
+  // Opened again, the menu tries again; Skills reads them besides, and the menu's older answer is dropped.
+  toggle();
+  toggle();
+  assert.equal(reads(page).length, 2);
+  page.$('menu-skills').closest('a')!.click();
+  assert.deepEqual([page.location.hash, page.$('settings-menu').hidden, page.document.activeElement, reads(page).length], ['#settings/skills', true, page.$('open-settings'), 3]);
+  reads(page)[2]!.respond(200, payload({ skills: payload().skills.slice(0, 1) }));
+  await page.flush();
+  reads(page)[1]!.respond(200, payload());
+  await page.flush();
+  assert.deepEqual([line(), page.$('set-n-skills').textContent], ['1 in use', '1 in use']);
+  // Read once, the menu reads nothing more, and a failed read of the page leaves its line.
+  toggle();
+  toggle();
+  assert.equal(reads(page).length, 3);
+  page.$('skills-refresh').click();
+  reads(page)[3]!.respond(500, '');
+  await page.flush();
+  assert.equal(line(), '1 in use');
+});
+
+test('skills client: another part of Settings, by the menu, the select, the index or the address, closes the panel of a SKILL.md and drops its read', async () => {
+  const page = await openSkills();
+  const panel = (): FakeElement | null => root(page).querySelector('.sk-panel');
+  const ways: Array<[string, () => void]> = [
+    ['#settings/workspaces', () => { page.$('open-settings').click(); page.$('menu-workspaces').closest('a')!.click(); }],
+    ['#settings/worklog', () => { page.$('page-select').value = 'settings/worklog'; page.$('page-select').dispatch('change'); }],
+    ['#settings/digest', () => page.$('settings-index').querySelector('[data-set-index="digest"]')!.dispatch('click', { button: 0 })],
+    ['#settings/skills', () => { page.location.hash = '#settings/skills'; page.window.dispatch('hashchange'); }],
+  ];
+  for (const [index, [hash, choose]] of ways.entries()) {
+    root(page).querySelector('[data-sk-open="grilling"]')!.click();
+    await page.flush();
+    assert.notEqual(panel(), null, hash);
+    choose();
+    assert.deepEqual([page.location.hash, panel()], [hash, null]);
+    textReads(page)[index]!.respond(200, { name: 'grilling', text: 'late', truncated: false });
+    await page.flush();
+    assert.equal(panel(), null, hash);
+  }
 });
 
 test('skills client: a step\'s name leads to the step in the workspace last chosen on the Workflow page where the entry has it, else in the entry\'s first; its accessible name says which; the steps of a workspace called plan are text', async () => {

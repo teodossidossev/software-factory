@@ -1,18 +1,35 @@
-// header.js, the shared top bar and the run queue controls in the Board’s Waiting column.
+// header.js, the top bar above every page and the run queue controls in the Board’s Waiting column.
+// A redraw of the bar changes only what differs, so an open select, the open menu and the focus stay.
 'use strict';
 
 const LIMIT_MIN = 1;
 const LIMIT_MAX = 20;
 
+// The entries of the bar, of the menu Settings and of the page select, each by its address without
+// the "#".
 const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   home: () => openHome(),
   board: () => showMain('board'),
-  settings: () => openSettings(null),
   goals: () => openGoals(),
   stats: () => openStats(),
   digest: () => openDigest(null),
   worklog: () => openWorklog(),
+  'settings/workspaces': () => openSettings('workspaces'),
+  workflow: () => openWorkflow(),
+  'settings/skills': () => openSettings('skills'),
+  'settings/digest': () => openSettings('digest'),
+  'settings/worklog': () => openSettings('worklog'),
 };
+
+// A page's name in the browser's tab, by its screen. A job, a plan and an archived merge request have
+// their ticket's.
+const PAGE_NAMES: Readonly<Record<string, string>> = {
+  home: 'Home', board: 'Board', goals: 'Goals', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', settings: 'Settings', workflow: 'Workflows', 'new-ticket': 'New ticket',
+};
+const ENTRY_OF: Readonly<Record<string, string>> = {
+  home: 'open-home', board: 'open-board', goals: 'open-goals', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
+};
+const FILTERED_PAGES: readonly string[] = ['home', 'board', 'stats'];
 
 // Keep automatic landings out of the global Needs you count because the factory owns them.
 const WAITING_STATES: readonly JobState[] = ['needs_human', 'ready_for_human_review', 'handed_over'];
@@ -22,75 +39,323 @@ const actionableJobs = (): JobRow[] => state.jobs.filter((job) => WAITING_STATES
 const waitingPlans = (): TicketRow[] => (state.tickets ?? []).filter((row) => typeof row.planner_waiting_since === 'string' && row.planner_waiting_since !== '' && isPlanned(row));
 const actionableCount = (): number => actionableJobs().length + waitingPlans().length;
 
+function setText(node: HTMLElement, text: string): void {
+  if (node.textContent !== text) {
+    node.textContent = text;
+  }
+}
+
+// Null takes the attribute away.
+function setAttr(node: HTMLElement, name: string, value: string | null): void {
+  if (node.getAttribute(name) === value) {
+    return;
+  }
+  if (value === null) {
+    node.removeAttribute(name);
+  } else {
+    node.setAttribute(name, value);
+  }
+}
+
 function renderHomeCount(): void {
   const node = byId('home-count');
   const n = homeCount();
   node.hidden = n === 0 || !state.jobsLoaded;
-  node.textContent = String(n);
-  byId('open-home').setAttribute('title', n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
+  setText(node, String(n));
+  setAttr(byId('open-home'), 'title', n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
 }
 
+// Options that stay keep their elements, so an open list is not closed by a new count.
 function renderFilter(): void {
   const names = (state.workspaces ?? []).map((row) => row.name);
   if (state.filter !== '' && state.workspaces !== null && !names.includes(state.filter)) {
     state.filter = '';
   }
   const node = byIdAs('workspace-filter', 'select');
-  node.hidden = names.length === 0;
   const count = (name: string): number => state.jobs.filter((job) => name === '' || job.workspace === name).length;
-  node.replaceChildren(...[['', 'All workspaces'] as const, ...names.map((name) => [name, name] as const)].map(([name, label]) => {
-    const option = el('option', '', `${label} (${count(name)})`);
-    option.value = name;
-    return option;
-  }));
-  node.value = state.filter;
+  const values = ['', ...names];
+  const kept = new Map([...node.querySelectorAll('option')].map((option) => [option.value, option]));
+  for (const [value, option] of kept) {
+    if (!values.includes(value)) {
+      option.remove();
+    }
+  }
+  values.forEach((value, index) => {
+    const option = kept.get(value) ?? el('option');
+    const there = node.children[index];
+    if (there === undefined) {
+      option.value = value;
+      node.append(option);
+    } else if (there !== option) {
+      option.value = value;
+      there.before(option);
+    }
+    setText(option, `${value === '' ? 'All workspaces' : value} (${count(value)})`);
+  });
+  if (node.value !== state.filter) {
+    node.value = state.filter;
+  }
 }
 
-const mainShown = (): MainView => (ui.screen === 'home' ? 'home' : 'board');
-const pageShown = (): MainView | 'stats' | 'settings' => (ui.screen === 'stats' || ui.screen === 'settings' ? ui.screen : mainShown());
+// Where the user is, in the words of the bar. entry: the key of ENTRY_OF that is marked, null for
+// none. value: the select's, empty where the page is no entry of it, which then shows line. name: the
+// page's name in the browser's tab.
+interface PlaceShown {
+  entry: string | null;
+  value: string;
+  line: string;
+  name: string;
+}
+
+function placeShown(): PlaceShown {
+  const key = ui.job ?? ui.ticket ?? (ui.screen === 'archive-mr' && archived !== null ? `${archived.workspace}/${archived.ticket}` : null);
+  if (key !== null) {
+    const ticket = key.slice(key.indexOf('/') + 1);
+    return { entry: 'board', value: '', line: `Board › ${ticket}`, name: ticket };
+  }
+  const { screen } = ui;
+  const name = PAGE_NAMES[screen] ?? '';
+  if (screen === 'settings') {
+    const address = settingsHash();
+    return { entry: 'settings', value: Object.hasOwn(PAGE_OPEN, address) ? address : '', line: name, name };
+  }
+  if (screen === 'workflow') {
+    return { entry: 'settings', value: screen, line: name, name };
+  }
+  // The Worklog page can be open while its entry is not there.
+  if (screen === 'new-ticket' || (screen === 'worklog' && !wlOn())) {
+    return { entry: screen === 'new-ticket' ? screen : null, value: '', line: name, name };
+  }
+  return { entry: screen, value: screen, line: name, name };
+}
+
+function renderTitle(): void {
+  const n = actionableCount();
+  const title = `${n > 0 ? `(${n}) ` : ''}${placeShown().name} · Software Factory`;
+  if (document.title !== title) {
+    document.title = title;
+  }
+}
+
+// While a question wants its answer first, the bar and the skip link take no click and no key.
+const questionOpen = (): boolean => nt.ask !== null || state.ticketConfirm !== null;
+
+let screenMarked: string | null = null;
+
+// The bar after a change of page, and wherever a redraw can change what it says about the page.
+function renderPlace(): void {
+  const place = placeShown();
+  if (screenMarked !== ui.screen) {
+    screenMarked = ui.screen;
+    closeSettingsMenu(byId('settings-menu').contains(document.activeElement));
+  }
+  for (const [entry, id] of Object.entries(ENTRY_OF)) {
+    setAttr(byId(id), 'aria-current', entry === place.entry ? 'page' : null);
+  }
+  for (const item of settingsMenuItems()) {
+    setAttr(item, 'aria-current', item.dataset.page === place.value ? 'true' : null);
+  }
+  setAttr(byId('open-board'), 'href', `#board${boardQuery()}`);
+  const line = byIdAs('page-none', 'option');
+  setText(line, place.line);
+  line.hidden = place.value !== '';
+  const pages = byIdAs('page-select', 'select');
+  if (pages.value !== place.value) {
+    pages.value = place.value;
+  }
+  byId('workspace-filter').hidden = (state.workspaces ?? []).length === 0 || !FILTERED_PAGES.includes(ui.screen);
+  for (const id of ['topbar', 'skip']) {
+    setAttr(byId(id), 'inert', questionOpen() ? '' : null);
+  }
+  if (!barWatched) {
+    measureBar();
+  }
+}
 
 function renderHeader(): void {
   renderHomeCount();
   renderFilter();
-  const view = ui.screen === 'new-ticket' ? 'new-ticket' : pageShown();
-  for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board'], ['open-settings', 'settings'], ['open-more', 'stats'], ['open-stats', 'stats'], ['open-new-ticket', 'new-ticket']] as const) {
-    if (tab === view) {
-      byId(id).setAttribute('aria-current', 'page');
-    } else {
-      byId(id).removeAttribute('aria-current');
-    }
-  }
-  byIdAs('page-select', 'select').value = pageShown();
+  renderSettingsMenu();
+  renderPlace();
   renderPill();
   renderRunQueue();
 }
 
-let moreOpen = false;
-function setMoreNav(open: boolean, focus = false): void {
-  moreOpen = open;
-  byId('more-menu').hidden = !open;
-  byId('open-more').setAttribute('aria-expanded', String(open));
-  if (open) {
-    byId('more-menu').querySelector<HTMLElement>('[role="menuitem"]:not([hidden])')?.focus();
-  } else if (focus) {
-    byId('open-more').focus();
+let barWatched = false;
+
+// Tells the styles where a page begins that is fixed to the window. A browser with a ResizeObserver
+// calls it at every change of the bar; else it runs after the bar's own redraws.
+function measureBar(): void {
+  document.documentElement.style.setProperty('--topbar-h', `${byId('topbar').getBoundingClientRect().height}px`);
+}
+function watchBar(): void {
+  measureBar();
+  if (typeof ResizeObserver !== 'function') {
+    return;
+  }
+  barWatched = true;
+  new ResizeObserver(() => {
+    measureBar();
+    // The window became too narrow for the entries: the menu goes with them.
+    if (settingsMenuOpen && byId('open-settings').offsetParent === null) {
+      closeSettingsMenu(false);
+    }
+  }).observe(byId('topbar'), { box: 'border-box' });
+}
+
+// A click on a link with a key, or with another button than the first, is the browser's: it opens a
+// tab or a window. One that names neither is a plain click.
+const browserClick = (event: MouseEvent): boolean => event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button > 0;
+
+const onBar = (target: Element | null): boolean => target !== null && target.closest('#topbar, #skip') !== null;
+
+// A page that still reads its content can hold a wish for the focus until the answer arrives. A user
+// who moves into the bar or to the skip link keeps the focus there. The stop of a job is only
+// scrolled to, so that wish stays.
+function dropWantedFocus(): void {
+  state.cx.focusTree = false;
+  if (state.wantFocus !== 'stop') {
+    state.wantFocus = null;
   }
 }
-function closeMoreNav(focus: boolean): boolean {
-  if (!moreOpen) {
+
+// from is what was clicked or chosen: "Keep editing" of a begun New ticket form goes back to it. With
+// stays, it has the focus on the new page too, except on Workflows, which takes it.
+function choosePage(page: string, from: HTMLElement, stays: boolean): void {
+  const open = PAGE_OPEN[page];
+  if (open === undefined) {
+    return;
+  }
+  ntGuard(() => {
+    open();
+    if (stays && page !== 'workflow') {
+      from.focus();
+    }
+  }, from);
+}
+
+function onBarClick(event: MouseEvent): void {
+  const link = closestOf(event.target, '[data-page]');
+  if (link === null || browserClick(event)) {
+    return;
+  }
+  event.preventDefault();
+  if (byId('settings-menu').contains(link)) {
+    closeSettingsMenu(true);
+    choosePage(link.dataset.page ?? '', byId('open-settings'), true);
+  } else {
+    choosePage(link.dataset.page ?? '', link, false);
+  }
+}
+
+// The select shows the open page again before ntGuard asks, in case the user keeps editing. The focus
+// stays on it, because a browser can report an arrow key in it as a choice.
+function onPageChosen(): void {
+  const pages = byIdAs('page-select', 'select');
+  const page = pages.value;
+  renderPlace();
+  choosePage(page, pages, true);
+}
+
+// To the page's first crumb where it has crumbs, else to its heading. The address stays.
+function skipToContent(event: MouseEvent): void {
+  if (browserClick(event)) {
+    return;
+  }
+  event.preventDefault();
+  const page = byId(ui.job !== null ? 'jhead' : ui.screen === 'archive-mr' ? 'archived-mr' : ui.screen === 'board' ? 'cols' : ui.screen);
+  const start = page.querySelector<HTMLElement>('.crumbs .back') ?? page.querySelector<HTMLElement>('h2');
+  if (start !== null && !isTag(start, 'button') && !start.hasAttribute('tabindex')) {
+    start.setAttribute('tabindex', '-1');
+  }
+  start?.focus();
+}
+
+// Where a page of one heading has the focus when it opens. An address that is typed or opened names
+// the page's own element, and the browser goes there with the next frame, which takes the focus off
+// the heading: it comes back then.
+function focusHeading(page: 'goals' | 'digest' | 'worklog' | 'stats'): void {
+  const heading = (): HTMLElement | null => byId(page).querySelector<HTMLElement>('h2');
+  heading()?.focus();
+  requestAnimationFrame(() => {
+    if (ui.screen === page && document.activeElement === document.body) {
+      heading()?.focus();
+    }
+  });
+}
+
+// An address like #board, typed or opened, names the page's own element, and the browser lets Tab go
+// on from there. Where nothing has the focus, Tab starts at the skip link again.
+function tabFromTop(): void {
+  requestAnimationFrame(() => {
+    const { body } = document;
+    if (document.activeElement === body) {
+      body.setAttribute('tabindex', '-1');
+      body.focus({ preventScroll: true });
+      body.removeAttribute('tabindex');
+    }
+  });
+}
+
+// The menu Settings and the panel about the factory's health are never open together.
+let settingsMenuOpen = false;
+const settingsMenuItems = (): HTMLElement[] => [...byId('settings-menu').querySelectorAll<HTMLElement>('[role="menuitem"]')];
+function openSettingsMenu(last = false): void {
+  closeHealth(false);
+  settingsMenuOpen = true;
+  byId('settings-menu').hidden = false;
+  byId('open-settings').setAttribute('aria-expanded', 'true');
+  settingsMenuItems().at(last ? -1 : 0)?.focus();
+  readMenuSkills();
+}
+function closeSettingsMenu(focus: boolean): boolean {
+  if (!settingsMenuOpen) {
     return false;
   }
-  setMoreNav(false, focus);
+  settingsMenuOpen = false;
+  if (focus) {
+    byId('open-settings').focus();
+  }
+  byId('settings-menu').hidden = true;
+  byId('open-settings').setAttribute('aria-expanded', 'false');
   return true;
 }
-function moreNavKey(event: KeyboardEvent): boolean {
-  if (!moreOpen || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) {
+
+// Returns true when the key is the menu's. Enter follows the link as the browser does it.
+function settingsMenuKey(event: KeyboardEvent): boolean {
+  const { key } = event;
+  if (event.altKey || event.ctrlKey || event.metaKey) {
     return false;
   }
-  const items = [...byId('more-menu').querySelectorAll<HTMLElement>('[role="menuitem"]')].filter((item) => !item.hidden);
+  if (!settingsMenuOpen) {
+    if ((key !== 'ArrowDown' && key !== 'ArrowUp') || document.activeElement !== byId('open-settings')) {
+      return false;
+    }
+    event.preventDefault();
+    openSettingsMenu(key === 'ArrowUp');
+    return true;
+  }
+  const items = settingsMenuItems();
   const at = items.findIndex((item) => item === document.activeElement);
+  if (key === 'Tab') {
+    // From the button the browser's own step goes to the entry before it or to what stands after it.
+    closeSettingsMenu(true);
+    return true;
+  }
+  if (key === 'Enter' || key === ' ') {
+    if (key === ' ' && at >= 0) {
+      event.preventDefault();
+      items[at]!.click();
+    }
+    return at >= 0;
+  }
+  const to = key === 'ArrowDown' ? at + 1 : key === 'ArrowUp' ? Math.max(at, 0) - 1 : key === 'Home' ? 0 : key === 'End' ? -1 : null;
+  if (to === null) {
+    // A key of the page would take the focus out of the open menu.
+    return byId('settings-wrap').contains(document.activeElement);
+  }
   event.preventDefault();
-  items[(at + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
+  items.at(to % items.length)?.focus();
   return true;
 }
 
@@ -179,27 +444,23 @@ function setLimit(delta: number): void {
     ({ level: 'ok', text: `Run up to ${fieldOf(data, 'max_running')} job${fieldOf(data, 'max_running') === 1 ? '' : 's'} at once.` }));
 }
 
-// Route navigation through ntGuard so a New ticket draft gets a discard prompt.
 function initHeader(): void {
-  byId('open-home').addEventListener('click', () => ntGuard(openHome));
-  byId('open-board').addEventListener('click', () => ntGuard(() => showMain('board')));
-  byId('open-settings').addEventListener('click', () => ntGuard(() => openSettings(null)));
-  byId('open-more').addEventListener('click', () => setMoreNav(!moreOpen));
-  byId('open-worklog').addEventListener('click', () => ntGuard(openWorklog));
-  byId('more-menu').addEventListener('click', () => setMoreNav(false));
+  byId('skip').addEventListener('click', skipToContent);
+  for (const id of ['skip', 'topbar']) {
+    byId(id).addEventListener('focusin', dropWantedFocus);
+  }
+  byId('topbar').addEventListener('click', onBarClick);
+  // The middle button sends no click. On another entry it closes the menu like one.
+  byId('topbar').addEventListener('auxclick', (event) => {
+    if (event.button === 1 && closestOf(event.target, '#settings-wrap') === null) {
+      closeSettingsMenu(false);
+    }
+  });
+  byId('open-settings').addEventListener('click', () => void (settingsMenuOpen ? closeSettingsMenu(true) : openSettingsMenu()));
+  byId('page-select').addEventListener('change', onPageChosen);
+  watchBar();
   byId('queue-toggle').addEventListener('click', toggleRunQueue);
   byId('queue-hold').addEventListener('click', holdQueue);
-  // Restore the displayed page before ntGuard asks, in case the user keeps editing.
-  const pages = byIdAs('page-select', 'select');
-  pages.value = pageShown();
-  pages.addEventListener('change', () => {
-    const open = PAGE_OPEN[pages.value];
-    pages.value = pageShown();
-    ntGuard(() => {
-      open?.();
-      pages.value = pageShown();
-    });
-  });
   const filter = byIdAs('workspace-filter', 'select');
   filter.addEventListener('change', () => {
     state.filter = filter.value;

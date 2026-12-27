@@ -60,17 +60,17 @@ function openNewTicket(): void {
   byId('job').hidden = true;
   byId('ticket').hidden = true;
   leavePages();
-  const page = byId('new-ticket');
-  page.prepend(byId('topbar'));
-  page.hidden = false;
+  byId('new-ticket').hidden = false;
   setHash();
   markEntry();
   nt.mark = historyMark();
   nt.flow.workspace = '';
   renderNewTicket();
-  renderHeader();
-  (ntJiraPlan() ? byId('ticket-issue') : byId('ticket-title')).focus();
+  ntFirstField().focus();
 }
+
+// The form of a workspace that plans in Jira hides the title.
+const ntFirstField = (): HTMLElement => byId(ntJiraPlan() ? 'ticket-issue' : 'ticket-title');
 
 function leaveNewTicket(): void {
   if (byId('new-ticket').hidden) {
@@ -105,12 +105,14 @@ function ntHasDraft(): boolean {
 }
 const ntDirty = (): boolean => ui.screen === 'new-ticket' && ntHasDraft();
 
-function ntGuard(go: () => void): void {
+// A click, a choice or a key that leaves the form goes through here; ntRoute asks for a change of
+// address. from is what was clicked or chosen in the bar.
+function ntGuard(go: () => void, from: HTMLElement | null = null): void {
   if (!ntDirty()) {
     go();
     return;
   }
-  ntAsk(go, 0);
+  ntAsk(go, 0, from);
 }
 
 // Keep the existing discard question if a create finishes while it is open.
@@ -142,16 +144,26 @@ function ntRoute(raw: string): boolean {
   return true;
 }
 
-function ntAsk(go: () => void, step: NtAsk['step']): void {
-  nt.ask = { go, focus: document.activeElement, step };
+// The browser's Back can ask while a menu of the bar is open. It closes first, so Escape answers the
+// question, and its button stands for the entry that had the focus.
+function ntAsk(go: () => void, step: NtAsk['step'], from: HTMLElement | null = null): void {
+  closeHealth(false);
+  closeSettingsMenu(byId('settings-menu').contains(document.activeElement));
+  nt.ask = { go, focus: from ?? document.activeElement, step };
   byId('nt-discard').hidden = false;
+  renderPlace();
   byId('nt-keep').focus();
 }
 
 function closeNtAsk(): void {
   nt.ask = null;
   byId('nt-discard').hidden = true;
+  renderPlace();
 }
+
+// A window that became narrow or a changed form can hide what had the focus.
+const ntInSight = (node: Element | null): node is HTMLElement => node !== null && 'focus' in node && node.closest('#new-ticket, #topbar') !== null
+  && node.closest('[hidden]') === null && (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
 
 function ntKeep(): void {
   const ask = nt.ask;
@@ -159,8 +171,7 @@ function ntKeep(): void {
     return;
   }
   closeNtAsk();
-  const focus = ask.focus !== null && byId('new-ticket').contains(ask.focus) && 'focus' in ask.focus ? ask.focus as HTMLElement : byId('ticket-title');
-  focus.focus();
+  (ntInSight(ask.focus) ? ask.focus : ntFirstField()).focus();
   if (ask.step === 'push') {
     history.pushState(navMark(), '', '#new-ticket');
     nt.mark = historyMark();
@@ -312,7 +323,10 @@ function ntRefusal(error: unknown, source: string): void {
   if (error instanceof ActionError && ['ticket_exists', 'invalid_ticket', 'issue_key_invalid'].includes(error.code)) {
     ntFieldError(source, error.message);
     setSetupStatus('ticket-status', { level: 'error', text: `Not created: ${error.message}` });
-    byId(source).focus();
+    // While the ticket was sent the user can have moved to the bar, or be asked about leaving.
+    if (nt.ask === null && !onBar(document.activeElement)) {
+      byId(source).focus();
+    }
     return;
   }
   setSetupStatus('ticket-status', error instanceof ActionError

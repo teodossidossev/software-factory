@@ -206,10 +206,14 @@ const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => 
 const root = (page: Page): FakeElement => page.$('workflow');
 // Settings opened from the top bar, then its Workflow section's Open the Workflow.
 async function openFromSettings(page: Page): Promise<void> {
-  page.$('open-settings').click();
-  await page.flush();
+  await openSettings(page);
   assert.equal(page.$('settings').hidden, false);
   page.$('settings-open-workflow').click();
+  await page.flush();
+}
+async function openSettings(page: Page): Promise<void> {
+  page.$('open-settings').click();
+  page.$('menu-workspaces').closest('a')!.click();
   await page.flush();
 }
 const body = (page: Page): FakeElement => root(page).querySelector('.st-body')!;
@@ -306,7 +310,7 @@ async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: 
   }
 }
 
-test('workflow client: #workflow and Settings\' Open the Workflow open the page and read api/workflows; Back and Escape go to the board', async () => {
+test('workflow client: #workflow, Workflows of the menu Settings and of the page select, and Settings\' Open the Workflow open the page and read api/workflows; Back and Escape go to the board', async () => {
   const page = await openPage('#workflow');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('goals').hidden], [false, true, true]);
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
@@ -314,18 +318,29 @@ test('workflow client: #workflow and Settings\' Open the Workflow open the page 
   assert.equal(root(page).querySelector('.jhead .title')!.textContent, 'How a ticket reaches main');
   assert.equal(root(page).getAttribute('aria-label'), 'How a ticket reaches main');
 
-  // No tab and no page select entry; Settings' last section, Workflow, links to it: Settings hides
-  // and the page opens.
-  const tabs = page.document.querySelectorAll('.topbar .tabs button').map((tab) => tab.id);
-  assert.equal(tabs.includes('open-workflow'), false);
+  // The entries of the bar are links, Settings a button with its menu, which has the page.
+  assert.deepEqual(page.document.querySelectorAll('.topbar .tabs > a').map((link) => link.getAttribute('href')), ['#home', '#board', '#goals', '#stats', '#digest', '#worklog']);
+  assert.deepEqual([page.$('open-settings').tagName, page.$('open-settings').getAttribute('aria-haspopup'), page.$('open-settings').getAttribute('aria-current')], ['BUTTON', 'menu', 'page']);
+  assert.deepEqual(page.$('settings-menu').querySelectorAll('a').map((link) => [link.getAttribute('role'), link.getAttribute('href'), link.querySelector('b')!.textContent]), [
+    ['menuitem', '#settings/workspaces', 'Workspaces'], ['menuitem', '#workflow', 'Workflows'], ['menuitem', '#settings/skills', 'Skills'], ['menuitem', '#settings/digest', 'Digest settings'], ['menuitem', '#settings/worklog', 'Worklog settings'],
+  ]);
+  assert.deepEqual([page.$('page-select').value, page.document.title], ['workflow', 'Workflows · Software Factory']);
+  for (const choose of [
+    (of: Page) => { of.$('open-settings').click(); of.$('menu-workflow').closest('a')!.click(); },
+    (of: Page) => { of.$('page-select').value = 'workflow'; of.$('page-select').dispatch('change'); },
+  ]) {
+    const other = await openPage('');
+    choose(other);
+    await other.flush();
+    assert.deepEqual([root(other).hidden, other.location.hash, reads(other).length, root(other).contains(other.document.activeElement)], [false, '#workflow', 1, true], 'the page takes the focus');
+  }
+  // Settings' last section, Workflow, links to it: Settings hides and the page opens.
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
   assert.ok(board.$('settings-open-workflow').closest('#set-workflow') !== null);
   assert.equal(board.$('settings-open-workflow').textContent, 'Open the Workflow');
   await openFromSettings(board);
   assert.deepEqual([root(board).hidden, board.$('settings').hidden, board.location.hash, reads(board).map((request) => request.path)], [false, true, '#workflow', ['api/workflows']]);
-  const options = (board.$('page-select').children as FakeElement[]).map((option) => option.getAttribute('value'));
-  assert.equal(options.includes('workflow'), false);
 
   // Back goes to the board; so does Escape on the page (the select only blurs).
   root(board).querySelector('[data-back]')!.click();
@@ -1198,10 +1213,9 @@ test('workflow client: the address names the workspace and the YAML view; the en
   // Two entries of the same view and workspace apart, over another page of the dashboard.
   await go(1);
   await answerEntry(page);
-  page.$('open-settings').click();
-  await page.flush();
+  await openSettings(page);
   await go(-1);
-  assert.deepEqual([root(page).hidden, await answerEntry(page), entries().at(-1)], [false, 'api/workflows?workspace=_shared', '#settings']);
+  assert.deepEqual([root(page).hidden, await answerEntry(page), entries().at(-1)], [false, 'api/workflows?workspace=_shared', '#settings/workspaces']);
   // From another page's link: the choice remembered, in Steps.
   await go(-2);
   await answerEntry(page);
@@ -2746,7 +2760,7 @@ async function ctrlS(page: Page, init: Record<string, unknown> = { ctrlKey: true
   return event.defaultPrevented;
 }
 
-test('workflow keys: Ctrl+S saves from the text, a field of the panel, a step of the rail and the page itself, and does nothing where there is nothing to save or Save is off, never with the browser\'s dialog; another page keeps the key', async () => {
+test('workflow keys: Ctrl+S saves from the text, a field of the panel, a step of the rail and the page itself, and does nothing where there is nothing to save or Save is off, never with the browser\'s dialog; on the bar, on the skip link and on another page the key is the browser\'s', async () => {
   const shown = { ...editable(await classic()), form: FORM };
   const page = await openPage('#workflow');
   reads(page).at(-1)!.respond(200, shown);
@@ -2797,6 +2811,15 @@ test('workflow keys: Ctrl+S saves from the text, a field of the panel, a step of
   checked(checksOf(page).at(-1)!, projection);
   await page.flush();
   await pickView(page, 'steps');
+  // The bar above the page and the skip link keep the key: nothing is saved from there.
+  for (const id of ['open-goals', 'open-settings', 'page-select', 'skip']) {
+    page.$(id).focus();
+    assert.deepEqual([await ctrlS(page), await ctrlS(page, { metaKey: true }), savesOf(page).length], [false, false, places.length], id);
+  }
+  page.$('open-settings').click();
+  assert.equal(page.document.activeElement?.dataset.page, 'settings/workspaces');
+  assert.deepEqual([await ctrlS(page), savesOf(page).length, page.$('settings-menu').hidden], [false, places.length, false]);
+  page.key('Escape');
   valueButton(page, 'steps.implement.effort')!.focus();
   assert.deepEqual([await ctrlS(page), savesOf(page).length], [true, places.length + 1]);
   savesOf(page).at(-1)!.fail();

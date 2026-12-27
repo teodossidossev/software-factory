@@ -189,7 +189,6 @@ browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two co
 browserTest('digest page: Repositories: the Worklog row\'s place, one ticket across the app, then a card per followed workspace', async (fx) => {
   fx.digests.records.push(record('20261106T070000Z-scheduled'));
   await fx.open();
-  await fx.page.locator('#open-more').click();
   await fx.page.locator('#open-digest').click();
   await repositories(fx);
   await card(fx, 'api').waitFor();

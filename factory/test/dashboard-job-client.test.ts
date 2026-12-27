@@ -85,7 +85,7 @@ const facts = (page: Page): string[] => texts(page.$('jhead').children[3] as Fak
 const shownScreens = (page: Page): string[] => ['scrStream', 'scrChanges', 'scrMr'].filter((id) => !page.$(id).hidden);
 const minutesAgo = (minutes: number): string => new Date(Date.now() - minutes * 60000).toISOString();
 
-test('job client: the hash opens the job as its full page on the Stream; a hash change opens another; ← Board clears the hash', async () => {
+test('job client: the hash opens the job as its full page on the Stream; a hash change opens another; its crumb goes to the Board', async () => {
   const other = { ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' };
   const page = await openJob(detail(job('working')), () => undefined, undefined, [other]);
   assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.$('drawer').hidden], [false, true, true]);
@@ -103,11 +103,11 @@ test('job client: the hash opens the job as its full page on the Stream; a hash 
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-2&from=0');
   assert.equal(t1(page).textContent, 'T-2Other');
 
-  // A job opened by its link goes back to the Home, the first view: Home › T-2, Home goes back.
+  // The crumb leads to the Board: Board › T-2.
   const back = (page.$('jhead').children[0] as FakeElement).querySelector('[data-back]')!;
-  assert.deepEqual([page.$('jhead').children[0]!.textContent, back.getAttribute('title')], ['Home›T-2', 'Back to the Home (Esc)']);
+  assert.deepEqual([page.$('jhead').children[0]!.textContent, back.getAttribute('title')], ['Board›T-2', 'Back to the board (Esc)']);
   back.click();
-  assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.$('home').hidden, page.location.hash], [true, false, false, '#home']);
+  assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.$('home').hidden, page.location.hash], [true, false, true, '#board']);
 });
 
 test('job client: the header for each state: the state in a word beside its dot (the sentence its title), the round and since when, the cost, the time since the start and the workspace; no checkout command', async () => {
@@ -715,7 +715,7 @@ test('job client: the switch: Stream (s), Changes (N) (c), Merge request (m), ar
   page.key('Escape');
   assert.deepEqual(shownScreens(page), ['scrStream']);
   page.key('Escape');
-  assert.deepEqual([page.$('job').hidden, page.location.hash], [true, '#home']);
+  assert.deepEqual([page.$('job').hidden, page.location.hash], [true, '#board']);
 });
 
 // SF-079: the Changes screen replaced the old Changes view: none of its elements is left, and the

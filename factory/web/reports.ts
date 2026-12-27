@@ -41,7 +41,7 @@ function openDigest(id: string | null): void {
   page.hidden = false;
   renderDigest();
   setHash();
-  page.querySelector<HTMLElement>('[data-back]')?.focus();
+  focusHeading('digest');
   void loadDigests();
 }
 
@@ -164,11 +164,10 @@ function renderDigest(): void {
   const list = dg.list;
   const record = list !== null && list.digests.length > 0 ? dg.record : null;
   const running = list?.running === true || dg.starting;
-  const backButton = button('btn back', '← Board ', { back: '' });
-  backButton.append(el('span', 'kbd', 'Esc'));
-  backButton.setAttribute('title', 'Back to the board (Esc)');
   const t1 = el('div', 't1');
-  t1.append(el('span', 'title', 'Morning digest'));
+  const title = el('h2', 'title', 'Morning digest');
+  title.setAttribute('tabindex', '-1');
+  t1.append(title);
   const tools = el('div', 'tools dg-tools');
   const languages = record === null ? null : dgSwitch(record);
   if (languages !== null) {
@@ -197,7 +196,7 @@ function renderDigest(): void {
     t2.append(...dgPeriodNodes(record));
   }
   const head = el('header', 'jhead');
-  head.append(backButton, t1, tools, t2);
+  head.append(t1, tools, t2);
   const body = el('div', 'dg-body');
   const messages: HTMLElement[] = [];
   if (running) {
@@ -247,8 +246,12 @@ function renderDigest(): void {
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
   const wrap = el('div', 'form2');
   wrap.append(body);
+  const onTitle = document.activeElement !== null && document.activeElement === page.querySelector('h2.title');
   keepFocus(page, () => page.replaceChildren(head, wrap));
   wrap.scrollTop = scroll;
+  if (onTitle) {
+    title.focus();
+  }
 }
 
 function dgList(items: readonly DigestText[], lang: DgLang): HTMLElement {
@@ -524,12 +527,10 @@ function openStats(): void {
   leavePages();
   const page = byId('stats');
   page.hidden = false;
-  page.prepend(byId('topbar'));
   st.jobsAll = false;
-  renderHeader();
   renderStats();
   setHash();
-  page.querySelector<HTMLElement>(`[data-st="days-${st.days}"]`)?.focus();
+  focusHeading('stats');
   void loadStats();
 }
 
@@ -929,7 +930,10 @@ function renderStats(): void {
     period.append(node);
   }
   const head = el('div', 'st-head');
-  head.append(el('h2', 'st-title', 'Stats'), period, el('span', 'st-asof', data === null ? '' : `${data.period.from} to ${data.period.to} · as of ${localTime(data.generated_at).slice(11, 16)}`));
+  const title = el('h2', 'st-title', 'Stats');
+  title.setAttribute('tabindex', '-1');
+  title.dataset.st = 'title';
+  head.append(title, period, el('span', 'st-asof', data === null ? '' : `${data.period.from} to ${data.period.to} · as of ${localTime(data.generated_at).slice(11, 16)}`));
   const body = el('div', 'st-body');
   body.append(head);
   if (st.error !== null) {

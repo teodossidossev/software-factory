@@ -245,7 +245,7 @@ test('board client: the four columns place every state, one card per ticket; Nee
   assert.deepEqual(keys(page, 'landed'), ['app/M-1']);
   // Needs you counts the three waiting states and the waiting plan, not the landing job, Stopped or Pushed.
   assert.deepEqual(COLUMNS.map((column) => page.$(`count-${column}`).textContent), ['4', '7', '5', '1']);
-  assert.deepEqual([page.document.title, page.$('home-count').hidden, page.$('home-count').textContent], ['(5) Software Factory', false, '5']);
+  assert.deepEqual([page.document.title, page.$('home-count').hidden, page.$('home-count').textContent], ['(5) Board · Software Factory', false, '5']);
   // The step of each Working card.
   for (const [key, step] of [['app/S-1', 'Starting'], ['app/W-1', 'Implementing'], ['app/A-1', 'Reviewing'], ['app/P-1', 'Preparing merge request'], ['app/L-1', 'Waiting for limits'], ['app/G-1', 'Landing']] as const) {
     assert.equal(part(card(page, key), 'step')!.children[0]!.textContent, step, key);
@@ -267,7 +267,7 @@ test('board client: the four columns place every state, one card per ticket; Nee
   }
   // The filter and the search hide cards, not the count of what needs the user.
   choose(page, 'web');
-  assert.deepEqual([keys(page, 'you'), keys(page, 'working'), page.$('count-you').textContent, page.document.title], [['web/N-2'], [], '5', '(5) Software Factory']);
+  assert.deepEqual([keys(page, 'you'), keys(page, 'working'), page.$('count-you').textContent, page.document.title], [['web/N-2'], [], '5', '(5) Board · Software Factory']);
   choose(page, '');
   search(page, 'nothing matches');
   assert.deepEqual(COLUMNS.map((column) => keys(page, column).length), [0, 0, 0, 0]);
@@ -279,7 +279,7 @@ test('board client: the four columns place every state, one card per ticket; Nee
   page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });
   page.streams.at(-1)!.emit('tickets', ticketsEvent([], { queue: QUEUE }));
   assert.deepEqual(COLUMNS.map((column) => [page.$(`count-${column}`).textContent, page.$(`col-${column}`).classList.contains('empty')]), [['0', true], ['0', true], ['0', true], ['0', true]]);
-  assert.deepEqual([page.document.title, page.$('home-count').hidden], ['Software Factory', true]);
+  assert.deepEqual([page.document.title, page.$('home-count').hidden], ['Board · Software Factory', true]);
 });
 
 test('board client: a job at a workflow step before the first change works or is paused by the step, and its stop opens the job; a completed workflow waits for its archive in a folded group that no count has, and gives way to its ticket while that is queued', async () => {
@@ -300,7 +300,7 @@ test('board client: a job at a workflow step before the first change works or is
   assert.equal(part(card(page, 'app/P-1'), 'meta')!.textContent, 'Paused by you during a workflow step');
   // The completed ones: their group after the stopped jobs, folded, with its number, which no other count has.
   assert.deepEqual(groups(page, 'you'), ['Stopped, waiting for restart or archive 1 (folded)', 'Completed, waiting for archive 2 (folded)', 'Pushed, waiting for merge 1 (folded)']);
-  assert.deepEqual([page.$('count-you').textContent, page.document.title, keys(page, 'you'), keys(page, 'landed')], ['0', 'Software Factory', [], []]);
+  assert.deepEqual([page.$('count-you').textContent, page.document.title, keys(page, 'you'), keys(page, 'landed')], ['0', 'Board · Software Factory', [], []]);
   groupHead(page, 'you:completed').click();
   assert.deepEqual(keys(page, 'you').sort(), ['app/C-1', 'app/C-2']);
   assert.deepEqual(['app/C-1', 'app/C-2'].map((key) => [part(card(page, key), 'say')!.textContent, part(card(page, key), 'note')?.textContent, actions(card(page, key))]), [
@@ -550,6 +550,16 @@ test('board client: Open the decision opens the job page at the message box, or 
   assert.equal(page.document.getElementById('stopblock'), null);
   page.streams.at(-1)!.emit('entries', { line: 0, entries: [stop] });
   assert.equal(page.$('stopblock').scrolledIntoView, 1);
+  // The menu Settings, opened while the job is still read, keeps the focus.
+  page.$('jhead').querySelector('[data-back]')!.click();
+  button(card(page, 'app/M'), 'Open the decision')!.click();
+  await page.flush();
+  page.$('open-settings').click();
+  const item = page.document.activeElement!;
+  assert.equal(item.dataset.page, 'settings/workspaces');
+  item.dispatch('focusin');
+  page.streams.at(-1)!.emit('job', detail(turns));
+  assert.deepEqual([page.document.activeElement, page.$('settings-menu').hidden], [item, false]);
 });
 
 // The stop codes of factory/src and their cards: kind, reason, the Home card's one primary button;
@@ -656,7 +666,7 @@ test('board client: a plan whose planner waits for the user is in Needs you once
   const page = await openBoard([job('P-3', 'working')], tickets, { workspaces: [workspace('app'), workspace('web')], queue: QUEUE });
   assert.deepEqual([keys(page, 'you'), keys(page, 'waiting'), keys(page, 'working')], [['app/P-1', 'web/P-2'], [], ['app/P-3']]);
   // Home's count holds the Home's own groups, not the plans: the Board's Needs you and the title do.
-  assert.deepEqual([page.$('count-you').textContent, page.document.title, page.$('home-count').hidden], ['2', '(2) Software Factory', true]);
+  assert.deepEqual([page.$('count-you').textContent, page.document.title, page.$('home-count').hidden], ['2', '(2) Board · Software Factory', true]);
   const item = card(page, 'app/P-1');
   assert.deepEqual([item.dataset.ticket, item.dataset.open, part(item, 'youdot') !== undefined, part(item, 'say')!.className, part(item, 'say')!.textContent, part(item, 'age')!.textContent],
     ['app/P-1', undefined, true, 'say ask', 'The planner waits for your answer', 'waiting 12 min']);
@@ -1344,7 +1354,7 @@ test('board client: a start whose answer is lost holds Start now… until the bo
   assert.equal(posts(page).length, 2);
 });
 
-test('board client: a row out of the queue opens its plan as a full page, read from its page route; ← Board goes back, the focus on the row; no drawer', async () => {
+test('board client: a row out of the queue opens its plan as a full page, read from its page route; its crumb Board goes back, the focus on the row; no drawer', async () => {
   const page = await openBoard([], [ticket('app/T-2', { base: 'develop' })]);
   groupHead(page, 'waiting:unqueued').click();
   card(page, 'app/T-2').click();
@@ -1361,7 +1371,7 @@ test('board client: a row out of the queue opens its plan as a full page, read f
   assert.deepEqual([page.$('ticket').hidden, page.location.hash], [false, '#app/T-2/ticket']);
 });
 
-test('board client: a job card opens the job as a full page, following it on the stream; ← Board and Escape go back, the focus on the card', async () => {
+test('board client: a job card opens the job as a full page, following it on the stream; its crumb Board and Escape go back, the focus on the card', async () => {
   const page = await openBoard([job('T-1', 'working'), job('T-2', 'awaiting_review')], []);
   assert.equal(page.streams.at(-1)!.url, 'api/stream?');
   card(page, 'app/T-1').click();
@@ -1463,17 +1473,15 @@ test('board client: the retired #merge-requests shows the Board, #board in its p
   }
 });
 
-test('board client: Escape on a job screen goes to its Stream, from the Stream to the view that opened it (the Home for a direct link); j and k move between the cards across the columns, Enter expands a queued row', async () => {
+test('board client: Escape on a job screen goes to its Stream, from the Stream to the Board, the focus on its card there; j and k move between the cards across the columns, Enter expands a queued row', async () => {
   const page = await openBoard([job('T-1', 'working'), job('T-3', 'ready_for_human_review')], [ticket('app/T-2', { queue_position: 1 })], { hash: '#app/T-1/changes', queue: QUEUE });
   assert.equal(onJobPage(page), true);
   page.key('Escape');
   assert.deepEqual([onJobPage(page), page.location.hash], [true, '#app/T-1']);
   page.key('Escape');
-  // A direct link opened the job: Escape goes to the Home, where the working job has no card, so
-  // the focus is on the Home's heading.
-  assert.deepEqual([onJobPage(page), page.location.hash, page.$('home').hidden, page.document.activeElement], [false, '#home', false, page.$('home-title')]);
-  // From the board, Escape goes back to the board, the focus on the card.
-  page.$('open-board').click();
+  // A direct link opened the job: Escape goes to the Board, the focus on the card.
+  assert.deepEqual([onJobPage(page), page.location.hash, page.$('home').hidden, page.document.activeElement], [false, '#board', true, card(page, 'app/T-1')]);
+  // From the board, the same.
   card(page, 'app/T-1').click();
   await page.flush();
   page.key('Escape');
@@ -1878,18 +1886,191 @@ test('board client: the ChatGPT reviewer is not shown anywhere', async () => {
   assert.doesNotMatch(text, /Reviewer|no reviewer|Nudge|test event|Subscriptions/);
 });
 
-test('board client: the page select below 1100 px opens the pages the tabs and More open, then shows the page shown; Settings is #settings under the top bar, selected; no Skills or Workflow entry', async () => {
-  const page = await openBoard([], []);
+// What the page select shows: its value, and the words of the line that stands for a page of no entry
+// (null while that line is hidden).
+const selectShown = (page: Page): [string, string | null] => [page.$('page-select').value, page.$('page-none').hidden ? null : page.$('page-none').textContent];
+const menuItem = (page: Page, part: string): FakeElement => page.$(`menu-${part}`).closest('a')!;
+const visit = async (page: Page, hash: string): Promise<void> => {
+  page.location.hash = hash;
+  page.window.dispatch('hashchange');
+  await page.flush();
+};
+const WORKLOG = (on: boolean) => ({ open: [], history: [], settings: { on, command: '/opt/propose.sh', day_minutes: 450, command_ok: true, command_problem: null } });
+
+test('board client: every page is named in the top bar, the page select and the browser\'s tab: its entry marked, or none; a page without an entry of its own is a line that cannot be chosen; the choice of a workspace stands on Home, the Board and Stats only', async () => {
+  const jobs = [job('T-1', 'ready_for_human_review')];
+  const page = await openBoard(jobs, [ticket('app/T-2')], { answers: { 'api/worklog': () => WORKLOG(true) } });
   const pages = page.$('page-select');
-  assert.deepEqual([pages.value, (pages.children as FakeElement[]).map((option) => option.textContent)], ['board', ['Home', 'Board', 'Settings', 'Goals', 'Stats', 'Digest', 'Worklog']]);
-  assert.deepEqual([page.$('open-worklog').hidden, page.$('page-worklog').hidden], [true, true]);
-  const more = page.$('more-menu').querySelectorAll('[role="menuitem"]').map((item) => item.id);
-  assert.deepEqual(more.filter((id) => /skills|workflow/.test(id)), []);
-  pages.value = 'settings';
-  pages.dispatch('change');
-  assert.deepEqual([page.$('settings').hidden, page.$('drawer').hidden, page.location.hash, pages.value, currentTabs(page)], [false, true, '#settings', 'settings', ['open-settings']]);
-  assert.equal(page.$('open-new-ticket').closest('.topbar')!.tagName, 'HEADER');
-  assert.equal(page.$('topbar').parentElement!.id, 'settings');
+  assert.deepEqual(pages.querySelectorAll('option').map((option) => [option.getAttribute('value'), option.textContent]), [
+    ['', 'Board'], ['home', 'Home'], ['board', 'Board'], ['goals', 'Goals'], ['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
+    ['settings/workspaces', 'Workspaces'], ['workflow', 'Workflows'], ['settings/skills', 'Skills'], ['settings/digest', 'Digest settings'], ['settings/worklog', 'Worklog settings'],
+  ]);
+  assert.deepEqual([page.$('page-none').disabled, pages.querySelector('optgroup')!.querySelectorAll('option').length], [true, 5]);
+  const bar = page.$('topbar');
+  assert.deepEqual([bar.parentElement, page.document.body.children.indexOf(bar)], [page.document.body, 1], 'after the skip link');
+  const marked = (): string[] => bar.querySelectorAll('[aria-current="page"]').map((node) => node.id);
+  const archived = `#archive/app/T-9/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`;
+  for (const [hash, entry, shown, name, filter] of [
+    ['#home', 'open-home', ['home', null], 'Home', true], ['#board', 'open-board', ['board', null], 'Board', true], ['#goals', 'open-goals', ['goals', null], 'Goals', false],
+    ['#stats', 'open-stats', ['stats', null], 'Stats', true], ['#digest', 'open-digest', ['digest', null], 'Digest', false], ['#worklog', 'open-worklog', ['worklog', null], 'Worklog', false],
+    ['#workflow', 'open-settings', ['workflow', null], 'Workflows', false], ['#settings', 'open-settings', ['', 'Settings'], 'Settings', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Settings', false],
+    ['#settings/workflow', 'open-settings', ['', 'Settings'], 'Settings', false], ['#new-ticket', 'open-new-ticket', ['', 'New ticket'], 'New ticket', false],
+    ['#app/T-1', 'open-board', ['', 'Board › T-1'], 'T-1', false], ['#app/T-1/changes', 'open-board', ['', 'Board › T-1'], 'T-1', false], ['#app/T-1/mr', 'open-board', ['', 'Board › T-1'], 'T-1', false],
+    ['#app/T-2/ticket', 'open-board', ['', 'Board › T-2'], 'T-2', false], [archived, 'open-board', ['', 'Board › T-9'], 'T-9', false],
+  ] as const) {
+    await visit(page, hash);
+    assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden], [hash, [entry], shown, `(1) ${name} · Software Factory`, !filter], hash);
+    assert.equal(bar.parentElement, page.document.body, hash);
+  }
+  // Another count alone changes the title, too.
+  page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });
+  assert.equal(page.document.title, 'T-9 · Software Factory');
+
+  // The Worklog's address opens its page while the worklog is off: no entry is it.
+  const off = await openBoard([], [], { hash: '#worklog', answers: { 'api/worklog': () => WORKLOG(false) } });
+  assert.deepEqual([off.$('worklog').hidden, off.$('open-worklog').hidden, off.$('page-worklog').hidden, off.$('topbar').querySelectorAll('[aria-current]').length, selectShown(off), off.document.title],
+    [false, true, true, 0, ['', 'Worklog'], 'Worklog · Software Factory']);
+});
+
+test('board client: the entry Board has the address with the chosen workspace and the search; a click with a key or the middle button on an entry or an item of the menu is the browser\'s: the page and the open menu stay, a begun New ticket asks nothing', async () => {
+  const page = await openBoard([], [], { workspaces: [workspace('app'), workspace('a&b')] });
+  const entry = page.$('open-board');
+  assert.equal(entry.getAttribute('href'), '#board');
+  choose(page, 'a&b');
+  page.$('board-search').value = 'fix it';
+  page.$('board-search').dispatch('input');
+  assert.equal(entry.getAttribute('href'), '#board?ws=a%26b&q=fix+it');
+  page.$('open-new-ticket').click();
+  page.$('ticket-title').value = 'Half a thought';
+  assert.equal(entry.getAttribute('href'), '#board?ws=a%26b&q=fix+it', 'kept on another page');
+  page.$('open-settings').click();
+  const browsers = [{ button: 0, ctrlKey: true }, { button: 0, metaKey: true }, { button: 0, shiftKey: true }, { button: 0, altKey: true }, { button: 1 }];
+  for (const event of browsers) {
+    assert.notEqual(menuItem(page, 'skills').dispatch('click', event).defaultPrevented, true);
+    assert.deepEqual([page.$('settings-menu').hidden, page.$('nt-discard').hidden, page.location.hash], [false, true, '#new-ticket'], JSON.stringify(event));
+  }
+  for (const event of browsers) {
+    assert.notEqual(entry.dispatch('click', event).defaultPrevented, true);
+    // On another entry it is a click outside the menu.
+    assert.deepEqual([page.$('settings-menu').hidden, page.$('nt-discard').hidden, page.location.hash], [true, true, '#new-ticket'], JSON.stringify(event));
+  }
+  assert.equal(entry.dispatch('click', { button: 0 }).defaultPrevented, true);
+  assert.equal(page.$('nt-discard').hidden, false);
+  page.$('nt-discard-ok').click();
+  assert.equal(page.location.hash, '#board?ws=a%26b&q=fix+it');
+});
+
+test('board client: the menu Settings by keys: Down and Up open it on the first and the last item, move and go round, Home and End, Escape closes it with the focus back; one of it and the panel about the health is open', async () => {
+  const page = await openBoard([], []);
+  const button = page.$('open-settings');
+  const items = page.$('settings-menu').querySelectorAll('[role="menuitem"]');
+  const at = (): number => items.indexOf(page.document.activeElement!);
+  const open = (): [boolean, string | null] => [!page.$('settings-menu').hidden, button.getAttribute('aria-expanded')];
+  assert.deepEqual([open(), items.length, items.map((item) => item.getAttribute('tabindex'))], [[false, 'false'], 5, ['-1', '-1', '-1', '-1', '-1']]);
+  button.focus();
+  page.key('ArrowDown');
+  assert.deepEqual([open(), at()], [[true, 'true'], 0]);
+  const seen = ['ArrowDown', 'ArrowUp', 'ArrowUp', 'ArrowDown', 'End', 'Home'].map((key) => (page.key(key), at()));
+  assert.deepEqual(seen, [1, 0, 4, 0, 4, 0]);
+  page.key('Escape');
+  assert.deepEqual([open(), page.document.activeElement, page.location.hash], [[false, 'false'], button, '#board']);
+  page.key('ArrowUp');
+  assert.equal(at(), 4);
+  // Tab closes it and lets the browser go on from the button.
+  assert.notEqual(page.key('Tab')?.defaultPrevented, true);
+  assert.deepEqual([open(), page.document.activeElement], [[false, 'false'], button]);
+  button.click();
+  page.key('ArrowDown');
+  page.key(' ');
+  assert.deepEqual([open(), page.location.hash], [[false, 'false'], '#workflow']);
+
+  // The panel about the health closes when the menu opens, and the other way round.
+  await visit(page, '#board');
+  page.$('health-light').click();
+  assert.equal(page.$('health-panel').hidden, false);
+  button.focus();
+  page.key('ArrowDown');
+  assert.deepEqual([page.$('health-panel').hidden, open(), at()], [true, [true, 'true'], 0]);
+  page.$('health-light').click();
+  assert.deepEqual([page.$('health-panel').hidden, open()], [false, [false, 'false']]);
+  page.key('Escape');
+  assert.deepEqual([page.$('health-panel').hidden, page.location.hash], [true, '#board']);
+});
+
+test('board client: a redraw keeps the open menu, its focus and the options of both selects; the entry Worklog that goes while it has the focus gives it to Settings', async () => {
+  let on = true;
+  const page = await openBoard([job('T-1', 'working')], [], { workspaces: [workspace('app'), workspace('web')], answers: { 'api/worklog': () => WORKLOG(on) } });
+  const options = (): FakeElement[] => ['workspace-filter', 'page-select'].flatMap((id) => page.$(id).querySelectorAll('option'));
+  const before = options();
+  page.$('open-settings').click();
+  page.key('End');
+  const redraw = async (): Promise<void> => {
+    page.streams.at(-1)!.emit('jobs', { jobs: [job('T-1', 'working'), job('T-2', 'working')], landings: [] });
+    page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
+    await page.flush();
+  };
+  await redraw();
+  assert.deepEqual([page.$('settings-menu').hidden, page.document.activeElement], [false, menuItem(page, 'worklog')]);
+  assert.deepEqual(options().map((option, index) => option === before[index]), before.map(() => true));
+  assert.equal(page.$('workspace-filter').children[1]!.textContent, 'app (2)');
+  for (const id of ['workspace-filter', 'page-select']) {
+    page.$(id).focus();
+    await redraw();
+    assert.equal(page.document.activeElement, page.$(id));
+  }
+  // A workspace more and one less: the others keep their options.
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('api'), workspace('web')] });
+  await page.flush();
+  const after = page.$('workspace-filter').querySelectorAll('option');
+  assert.deepEqual([after.map((option) => option.value), after[2] === before[2]], [['', 'api', 'web'], true]);
+
+  for (const hash of ['#board', '#worklog']) {
+    on = true;
+    page.location.hash = hash;
+    page.window.dispatch('hashchange');
+    await redraw();
+    page.$('open-worklog').focus();
+    on = false;
+    await redraw();
+    assert.deepEqual([page.$('open-worklog').hidden, page.document.activeElement, page.location.hash], [true, page.$('open-settings'), hash]);
+  }
+});
+
+test('board client: the menu Settings says how each part stands: while it loads, when it was read, and when the read failed; a line that cannot be read again keeps its words', async () => {
+  const lines = (page: Page): string[] => ['workspaces', 'workflow', 'skills', 'digest', 'worklog'].map((part) => page.$(`menu-${part}`).textContent);
+  let worklog: unknown;
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [], landings: [] } : path === 'api/worklog' ? worklog : undefined));
+  page.location.hash = '#board';
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  assert.deepEqual(lines(page), ['Loading…', 'Loading…', 'Loading…', 'Loading…', 'Loading…']);
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  stream.emit('jobs', { jobs: [], landings: [] });
+  // The start's read of the workspaces failed, and the worklog's.
+  page.requests.filter((request) => request.path === 'api/worklog').at(-1)!.respond(500, '');
+  stream.emit('dashboard-load-error', { kind: 'workspaces' });
+  await page.flush();
+  assert.deepEqual(lines(page), ['Could not be read', 'Could not be read', 'Loading…', 'Could not be read', 'Could not be read']);
+  // The next event brings them all, but for an unreadable schedule.
+  worklog = WORKLOG(true);
+  stream.emit('workspaces', { workspaces: [], digest: null });
+  await page.flush();
+  assert.deepEqual(lines(page), ['None yet', 'None yet', 'Loading…', 'Could not be read', 'On, 7h 30m a day']);
+  stream.emit('workspaces', { workspaces: [workspace('app')], digest: { times: ['06:25', '12:00'], weekdays_only: true, language: 'English' } });
+  await page.flush();
+  assert.deepEqual(lines(page), ['1 workspace', 'In 1 workspace', 'Loading…', '06:25, 12:00', 'On, 7h 30m a day']);
+  // Unreadable again: the words stay.
+  worklog = undefined;
+  stream.emit('workspaces', { workspaces: [workspace('app'), workspace('web')], digest: null });
+  await page.flush();
+  page.requests.filter((request) => request.path === 'api/worklog').at(-1)!.respond(500, '');
+  await page.flush();
+  assert.deepEqual(lines(page), ['2 workspaces', 'In 2 workspaces', 'Loading…', '06:25, 12:00', 'On, 7h 30m a day']);
+  worklog = WORKLOG(false);
+  stream.emit('workspaces', { workspaces: [workspace('app')], digest: { times: [], weekdays_only: true, language: 'English' } });
+  await page.flush();
+  assert.deepEqual(lines(page), ['1 workspace', 'In 1 workspace', 'Loading…', 'Not scheduled', 'Off']);
 });
 
 test('board client: an empty hash, the Home tab, the page select and #home show the Home under the top bar; the Board tab and #board the columns; Escape stays on the Home', async () => {
@@ -1907,11 +2088,12 @@ test('board client: an empty hash, the Home tab, the page select and #home show 
   pages.value = 'home';
   pages.dispatch('change');
   assert.deepEqual([views(page), page.location.hash, currentTabs(page), pages.value], [HOME_SHOWN, '#home', ['open-home'], 'home']);
-  pages.value = 'settings';
+  pages.value = 'settings/workspaces';
   pages.dispatch('change');
-  assert.deepEqual([page.$('settings').hidden, page.location.hash, pages.value], [false, '#settings', 'settings']);
+  assert.deepEqual([page.$('settings').hidden, page.$('drawer').hidden, page.location.hash, pages.value, currentTabs(page)], [false, true, '#settings/workspaces', 'settings/workspaces', ['open-settings']]);
+  page.document.activeElement = null;
   page.key('Escape');
-  assert.deepEqual([page.$('settings').hidden, page.$('topbar').parentElement!.id], [true, 'board']);
+  assert.deepEqual([page.$('settings').hidden, views(page), page.location.hash], [true, BOARD_SHOWN, '#board']);
   const home = await openBoard([job('T-1', 'needs_human')], [], { hash: '#home' });
   assert.deepEqual([views(home), home.location.hash, currentTabs(home), home.$('page-select').value, homeCards(home).map(keyOfCard)], [HOME_SHOWN, '#home', ['open-home'], 'home', ['app/T-1']]);
   const board = await openBoard([job('T-1', 'needs_human')], [], { hash: '#board' });
@@ -1959,7 +2141,7 @@ test('board client: the Home groups what waits by the action it needs, oldest fi
   assert.deepEqual(homeGroups(page), [['app/X', 'app/N'], ['app/R'], ['web/H'], ['app/Y', 'app/P']]);
   assert.deepEqual(homeWords(page), ['4 things wait for you', 'X has waited longest, 2 days. 2 jobs are stopped until you decide.']);
   assert.deepEqual([page.$('home-count').textContent, page.$('home-decide-count').textContent, page.$('home-parked-count').textContent, page.$('count-you').textContent, page.document.title],
-    ['4', '2', '2', '3', '(3) Software Factory']);
+    ['4', '2', '2', '3', '(3) Home · Software Factory']);
   // One button each, where the next step is; the facts and notes of a card.
   const act = (key: string) => buttons(homeCard(page, key)).map((element) => [element.textContent, element.dataset.open, element.dataset.screen, element.dataset.focus]);
   assert.deepEqual(['app/R', 'web/H', 'app/X', 'app/N', 'app/P'].map(act), [
@@ -1976,23 +2158,26 @@ test('board client: the Home groups what waits by the action it needs, oldest fi
   // A cost with a part that is not known says so; one not known at all is still left out.
   page.streams.at(-1)!.emit('jobs', { jobs: jobs.map((row) => (row.ticket === 'R' || row.ticket === 'X' ? { ...row, cost_complete: false } : row)), landings: [] });
   assert.deepEqual([metas('app/R')[0], metas('app/X')], ['2 rounds · at least $1.50', ['1 round']]);
-  // Review opens the Merge request screen; Home › R, Home goes back, the focus on the card.
+  // Review opens the Merge request screen; Board › R, Board goes to the Board, the focus on its card.
   button(homeCard(page, 'app/R'), 'Review')!.click();
   await page.flush();
-  assert.deepEqual([onJobPage(page), page.location.hash, page.$('jhead').children[0]!.textContent], [true, '#app/R/mr', 'Home›R']);
+  assert.deepEqual([onJobPage(page), page.location.hash, page.$('jhead').children[0]!.textContent, page.document.title], [true, '#app/R/mr', 'Board›R', '(3) R · Software Factory']);
   page.$('jhead').querySelector('[data-back]')!.click();
-  assert.deepEqual([views(page), page.location.hash, page.document.activeElement], [HOME_SHOWN, '#home', homeCard(page, 'app/R')]);
+  assert.deepEqual([views(page), page.location.hash, page.document.activeElement], [BOARD_SHOWN, '#board', card(page, 'app/R')]);
+  page.$('open-home').click();
   // A filter shows its workspace's groups; Home's count stays every workspace's.
   choose(page, 'web');
   assert.deepEqual([homeGroups(page), homeWords(page), page.$('home-count').textContent], [[[], null, ['web/H'], null], ['1 thing waits for you', 'H has waited longest, 10 min. Nothing waits on you to go on.'], '4']);
   assert.deepEqual(page.$('home-decide-list').children.map((child) => [(child as FakeElement).className, child.textContent]), [['empty', 'Nothing to decide.']]);
   choose(page, '');
-  // The open job leaving goes back to the Home; without its card the focus is on the heading.
+  // The open job leaving goes to the Board; without its card the focus is on the heading.
   homeCard(page, 'app/N').click();
   await page.flush();
   const at = minutesAgo(20);
   page.streams.at(-1)!.emit('jobs', { jobs: [job('B', 'needs_human', { updated_at: at }), job('A', 'needs_human', { updated_at: at })], landings: [] });
-  assert.deepEqual([onJobPage(page), page.location.hash, page.document.activeElement, homeGroups(page)], [false, '#home', page.$('home-title'), [['app/A', 'app/B'], null, null, null]]);
+  assert.deepEqual([onJobPage(page), page.location.hash, page.document.activeElement], [false, '#board', page.$('board-title')]);
+  page.$('open-home').click();
+  assert.deepEqual(homeGroups(page), [['app/A', 'app/B'], null, null, null]);
   page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });
   assert.deepEqual([homeGroups(page), homeWords(page), page.$('home-count').hidden], [[[], null, null, null], ['Nothing waits for you', 'Nothing waits on you to go on.'], true]);
   // Every value is text.
@@ -2202,8 +2387,8 @@ test('board client: a ticket Create and plan made from the home opens its page o
   const page = await openBoard([], [], { hash: '#home' });
   page.$('open-new-ticket').click();
   assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.$('board').hidden], ['#new-ticket', false, true]);
-  // The top bar keeps its place above the page, New ticket marked as the page shown, no tab.
-  assert.equal(page.$('topbar').parentNode, page.$('new-ticket'));
+  // The top bar keeps its place above the page, New ticket marked as the page shown, no entry.
+  assert.equal(page.$('topbar').parentNode, page.document.body);
   assert.deepEqual(['open-new-ticket', 'open-home', 'open-board'].map((id) => page.$(id).getAttribute('aria-current')), ['page', null, null]);
   page.$('ticket-workspace').value = 'app';
   page.$('ticket-key').value = 'N-1';
@@ -2221,7 +2406,7 @@ test('board client: a ticket Create and plan made from the home opens its page o
   page.streams.at(-1)!.emit('tickets', ticketsEvent([ticket('app/N-1')]));
   await page.flush();
   assert.deepEqual([page.location.hash, page.$('ticket').hidden, page.$('new-ticket').hidden], ['#app/N-1/ticket', false, true]);
-  assert.equal(page.$('topbar').parentNode, page.$('board'));
+  assert.equal(page.$('topbar').parentNode, page.document.body);
 
   // From the board filtered to app and searched: Cancel of a clean form goes back there.
   page.location.hash = '#board?ws=app&q=fix';

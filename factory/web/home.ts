@@ -26,7 +26,6 @@ function showMain(view: MainView): void {
     hideDrawer();
   }
   ui.screen = view;
-  ui.main = view;
   ui.job = null;
   ui.ticket = null;
   byId('job').hidden = true;
@@ -43,8 +42,9 @@ function showMain(view: MainView): void {
   }
 }
 
+// Every page leads back to the Board. Home stays.
 function back(): void {
-  showMain(ui.screen === 'home' || ui.screen === 'board' ? ui.screen : ui.job !== null ? ui.main : 'board');
+  showMain(ui.screen === 'home' ? 'home' : 'board');
 }
 
 function openHome(): void {

@@ -987,11 +987,22 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   session and each command gets the latest saved result of every step before it, the oldest first: a
   skill as the block `<earlier_steps>` of its prompt, a command in the environment variable
   `SF_STEP_RESULTS`, `[]` when there is none. It is one JSON list of `step`, `status` (`pass` or
-  `fail`), `exit_code` of a command, `answer` (`yes` or `no`) of a person, `error`, `summary` and
-  `comments` (`path`, `line`, `text`), redacted as it was saved. It has at most 64 KB: the newest
+  `fail`), `exit_code` of a command, `answer` (`yes` or `no`) of a person, `files` (`path`, `bytes`)
+  that a command left, `error`, `summary` and `comments` (`path`, `line`, `text`), redacted as it was
+  saved. It has at most 64 KB: the newest
   results keep their texts first. An `error` that found no place is left out, such a `summary` is
   null, and `comments_left_out` counts the comments. Where even the bare entries do not fit, the oldest
   steps are left out.
+- **The files of a command** (`src/own-files.ts`). A step with `action: run` may name 1 to 20 `files`,
+  relative paths without `..`. Its command gets `SF_OUT`, an empty folder in the scratch folder of its
+  sandbox and beside `/tmp` the only place that it can write. After exit code 0 the runner reads each
+  named file through descriptors that follow no link, at most 10 MB each and 50 MB together, copies
+  them into `iterations/<NNN>/own-files-<session>/` in one rename and then saves the result with
+  `files` (`path`, `bytes`, `sha256`). A missing file, one that is no plain file and one that is too
+  large fail the step with exit code 0 and an `error`. A later command gets `SF_FILES`, with a folder
+  for each step whose latest result has files, copied from the job's folder and compared with their
+  hashes before the launch. A difference, or a step with `files` whose result is lost, stops the job at
+  `own_command_failed` before the command starts; Retry compares them again.
 - **The form of the merge request** (`src/mr-form.ts`). `title` and `template` of the step with the
   handler `mr_text`, and of no other. `title` is one line with the words `{summary}` (once), `{type}`
   and `{ticket}`; `template` is Markdown whose `## ` headings, all of them, in their order and no
@@ -1579,6 +1590,11 @@ Version 38: a job's `workflow.snapshot.json` may hold a step that is a question 
 handler `ask` and the executor `builtin`, and its `text`), and `job.json` the stop
 `workflow_question`. An older factory's check refuses such a snapshot. Its migration from 37 changes
 nothing: no step asked.
+
+Version 39: a job's `workflow.snapshot.json` may hold a command with `files`, the `own` part of its
+saved result and its `own_step` event may hold them too, and such a result may have exit code 0 with
+an `error`. An older factory's check refuses such a snapshot. Its migration from 38 changes nothing:
+no command left files.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`

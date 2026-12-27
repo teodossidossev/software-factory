@@ -113,6 +113,24 @@ Label example:
   makes an entry in the browser's history; Back and Forward between the two keep the selected step and
   read nothing again. The address of the default opens its workspace's settings. An address without a
   workspace or without an ID opens the list.
+- An own workflow offers “Edit” on its page, also when its readable file fails a check. For an own
+  default, “Edit this workflow” stands in the YAML view of Workflow settings in place of the
+  instruction to edit the file in the settings folder.
+- `#workflows?ws=<ws>&id=<id>&mode=edit` opens the full page “Edit <workflow name>”. The
+  workspace stands below the title. The tab uses the title and the crumbs and narrow bar say
+  “Workflows › Edit <workflow name>”. Workflows stays marked.
+- Focus the first crumb while the file is read. Focus the YAML field when it is ready if focus is
+  still on the crumb. Back and Escape return to the opener, or to Workflows on a direct entry.
+  Return focus to the opener if it is there, otherwise to the parent’s first crumb or heading.
+  Browser Back and Forward follow history.
+- The editor keeps drafts in the tab. Reload and close ask before unsaved text is lost. A browser
+  reload reads the saved file again.
+- Show “Reading the workflow file…”, “Checking the draft…” and “Saving…” while requests run. A
+  failed read offers “Retry”. A file that cannot be edited here says why. A failed Check or Save
+  keeps the text and names the fault. Only a fault in this file marks a line here.
+- A conflict or unknown Save holds further saves and keeps the text. “Reload” changes to “Click
+  again to discard”. The second click discards the draft and rereads the saved file. A confirmed
+  Save stays in the editor and says what happens to running jobs and plan checks.
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands in "With the coordinator" under Working, after the running jobs and before the folded

@@ -172,7 +172,8 @@ test('check client: the planned ticket page shows the check in its Plan check ca
   const box = checkCard(page);
   // SF-427: the verdict, stale, the count to fix and the notes, who checked (a record without an executor is Claude's, of unknown effort).
   assert.equal(box.querySelector('.tk-verdict')!.textContent, 'Not readystale1 to fix · 1 notechecked Nov 5, 12:03 · by Claude (fake-model, effort unknown) · $0.01');
-  assert.deepEqual(box.querySelectorAll('p.fs13').map((node) => node.textContent), ['The plan changed after this check: check it again.']);
+  assert.deepEqual(box.querySelectorAll('p.fs13').map((node) => node.textContent), ['This check is stale. Check again.']);
+  assert.equal(box.querySelectorAll('.tk-verdict .tag').find((node) => node.textContent === 'stale')!.getAttribute('title'), 'This check read other inputs than the ones of now.');
   // The blockers and majors numbered: the number, the severity, the kind in words, where, the problem, what is expected; the notes folded, unnumbered.
   const [numbered, folded] = [box.querySelectorAll('ul.findings')[0]!, box.querySelector('[data-tk="fold:notes"]')!.parentElement!];
   assert.deepEqual(numbered.querySelectorAll('li.finding').map((item) => item.children.map((child) => child.textContent)), [
@@ -186,7 +187,7 @@ test('check client: the planned ticket page shows the check in its Plan check ca
   const expected = page.$('ticket').querySelectorAll('.tk-sec').find((sec) => sec.querySelector('b')!.textContent === 'Files the check expects to change (1)')!;
   assert.deepEqual(expected.querySelectorAll('ul.flist li').map((item) => item.textContent), ['~ README.md']);
   // The header's line and the card's button say it too.
-  assert.match(page.$('ticket').querySelector('.t2')!.textContent, /Plan not ready: 1 to fix · the plan changed since/);
+  assert.match(page.$('ticket').querySelector('.t2')!.textContent, /Plan not ready: 1 to fix · stale/);
   assert.equal(page.$('ticket').querySelectorAll('button').find((node) => node.dataset.tk === 'check')!.textContent, 'Check again');
 
   // A check that ends while the page is open: the tickets refresh, the check is read again at once.

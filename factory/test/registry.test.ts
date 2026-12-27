@@ -91,9 +91,9 @@ test('parseRegistry (SF-122): a workspace may set guard to true or false; any ot
 test('resolveWorkspace and editedEntry (SF-122): guard: true only when the entry says true; the Edit keeps the key', async () => {
   const dir = join(temp, 'resolve-guard');
   await saveRegistry({ workspaces: { on: { read_checkout: repo, guard: true }, off: { read_checkout: repo, guard: false }, unset: { read_checkout: repo } } }, dir);
-  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, guard: true });
-  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
-  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, configRoot: dir, guard: true });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo, configRoot: dir });
+  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', guard: true }, edit), { read_checkout: '/srv/b', guard: true });
 });
@@ -108,9 +108,9 @@ test('parseRegistry, resolveWorkspace and editedEntry (SF-349-1): test_merged tr
   assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', test_merged: 'yes' } } })), /workspaces\.app\.test_merged/);
   const dir = join(temp, 'resolve-test-merged');
   await saveRegistry({ workspaces: { on: { read_checkout: repo, test_merged: true }, off: { read_checkout: repo, test_merged: false }, unset: { read_checkout: repo } } }, dir);
-  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, testMerged: true });
-  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
-  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, configRoot: dir, testMerged: true });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo, configRoot: dir });
+  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', test_merged: true }, edit), { read_checkout: '/srv/b', test_merged: true });
 });
@@ -129,7 +129,7 @@ test('parseRegistry, saveRegistry and editedEntry: job_node_heap_mb is absent or
   const dir = join(temp, 'job-node-heap');
   await saveRegistry({ workspaces: { app: { read_checkout: repo, job_node_heap_mb: 2048 } } }, dir);
   assert.equal((await loadRegistry(dir)).workspaces.app!.job_node_heap_mb, 2048);
-  assert.deepEqual(await resolveWorkspace('app', dir), { name: 'app', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('app', dir), { name: 'app', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', job_node_heap_mb: 2048 }, edit), { read_checkout: '/srv/b', job_node_heap_mb: 2048 });
 });
@@ -142,8 +142,8 @@ test('parseRegistry, resolveWorkspace and editedEntry (LR1-10): last_review_skil
   assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', last_review_skill: 'review' } } })), /workspaces\.app\.last_review_skill/);
   const dir = join(temp, 'resolve-last-review');
   await saveRegistry({ workspaces: { on: { read_checkout: repo, last_review_skill: '/srv/skills/review' }, unset: { read_checkout: repo } } }, dir);
-  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, lastReviewSkill: '/srv/skills/review' });
-  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, configRoot: dir, lastReviewSkill: '/srv/skills/review' });
+  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', last_review_skill: '/srv/skills/review' }, edit), { read_checkout: '/srv/b', last_review_skill: '/srv/skills/review' });
 });
@@ -158,8 +158,8 @@ test('parseRegistry, resolveWorkspace and editedEntry (SF-234): auto_queue is tr
   assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', auto_queue: 'yes' } } })), /workspaces\.app\.auto_queue/);
   const dir = join(temp, 'resolve-auto-queue');
   await saveRegistry({ workspaces: { on: { read_checkout: repo, auto_queue: true }, off: { read_checkout: repo, auto_queue: false } } }, dir);
-  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, autoQueue: true });
-  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, configRoot: dir, autoQueue: true });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', auto_queue: true }, edit), { read_checkout: '/srv/b', auto_queue: true });
 });
@@ -177,9 +177,9 @@ test('parseRegistry, resolveWorkspace and editedEntry: plan_revision holds whole
   assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 9 } } } })), /workspaces\.app\.plan_revision\.rounds/);
   const dir = join(temp, 'resolve-plan-revision');
   await saveRegistry({ workspaces: { on: { read_checkout: repo, plan_revision: { rounds: 2, force_majors: true } }, plain: { read_checkout: repo, plan_revision: { rounds: 3 } }, off: { read_checkout: repo } } }, dir);
-  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, planRevision: { rounds: 2, forceMajors: true } });
-  assert.deepEqual(await resolveWorkspace('plain', dir), { name: 'plain', readCheckout: repo, workCheckout: repo, planRevision: { rounds: 3, forceMajors: false } });
-  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, configRoot: dir, planRevision: { rounds: 2, forceMajors: true } });
+  assert.deepEqual(await resolveWorkspace('plain', dir), { name: 'plain', readCheckout: repo, workCheckout: repo, configRoot: dir, planRevision: { rounds: 3, forceMajors: false } });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', plan_revision: { rounds: 2 } }, edit), { read_checkout: '/srv/b', plan_revision: { rounds: 2 } });
 });
@@ -194,8 +194,8 @@ test('parseRegistry, resolveWorkspace and editedEntry (SF-301): auto_planner is 
   assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', auto_planner: 'yes' } } })), /workspaces\.app\.auto_planner/);
   const dir = join(temp, 'resolve-auto-planner');
   await saveRegistry({ workspaces: { on: { read_checkout: repo, auto_planner: true }, off: { read_checkout: repo, auto_planner: false } } }, dir);
-  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, autoPlanner: true });
-  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, configRoot: dir, autoPlanner: true });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', auto_planner: true }, edit), { read_checkout: '/srv/b', auto_planner: true });
 });
@@ -210,9 +210,9 @@ test('parseRegistry and resolveWorkspace: product true or false; any other value
   assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', product: 'yes' } } })), /workspaces\.app\.product/);
   const dir = join(temp, 'resolve-product');
   await saveRegistry({ workspaces: { on: { read_checkout: repo, product: true }, off: { read_checkout: repo, product: false }, unset: { read_checkout: repo } } }, dir);
-  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, product: true });
-  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
-  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, configRoot: dir, product: true });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo, configRoot: dir });
+  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', product: true }, edit), { read_checkout: '/srv/b', product: true });
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', product: false, guard: true }, edit), { read_checkout: '/srv/b', product: false, guard: true });
@@ -271,8 +271,8 @@ test('parseRegistry, resolveWorkspace and editedEntry (SF-128): test_command is 
   assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', test_command: '' } } })), /workspaces\.app\.test_command/);
   const dir = join(temp, 'resolve-tests');
   await saveRegistry({ workspaces: { with: { read_checkout: repo, test_command: 'npm test' }, without: { read_checkout: repo } } }, dir);
-  assert.deepEqual(await resolveWorkspace('with', dir), { name: 'with', readCheckout: repo, workCheckout: repo, testCommand: 'npm test' });
-  assert.deepEqual(await resolveWorkspace('without', dir), { name: 'without', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('with', dir), { name: 'with', readCheckout: repo, workCheckout: repo, configRoot: dir, testCommand: 'npm test' });
+  assert.deepEqual(await resolveWorkspace('without', dir), { name: 'without', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: 'B', app: '', handoff: 'off', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', test_command: 'npm test' }, edit), { read_checkout: '/srv/b', handoff: 'off', description: 'B', test_command: 'npm test' });
 });
@@ -302,9 +302,9 @@ test('parseRegistry, resolveWorkspace and editedEntry: e2e_command as test_comma
     bare: { read_checkout: repo, e2e_command: 'npm run e2e' },
     without: { read_checkout: repo },
   } }, dir);
-  assert.deepEqual(await resolveWorkspace('ports', dir), { name: 'ports', readCheckout: repo, workCheckout: repo, testCommand: 'npm test', e2eCommand: 'npm run e2e', e2ePorts: [8080, 4200] });
-  assert.deepEqual(await resolveWorkspace('bare', dir), { name: 'bare', readCheckout: repo, workCheckout: repo, e2eCommand: 'npm run e2e' });
-  assert.deepEqual(await resolveWorkspace('without', dir), { name: 'without', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('ports', dir), { name: 'ports', readCheckout: repo, workCheckout: repo, configRoot: dir, testCommand: 'npm test', e2eCommand: 'npm run e2e', e2ePorts: [8080, 4200] });
+  assert.deepEqual(await resolveWorkspace('bare', dir), { name: 'bare', readCheckout: repo, workCheckout: repo, configRoot: dir, e2eCommand: 'npm run e2e' });
+  assert.deepEqual(await resolveWorkspace('without', dir), { name: 'without', readCheckout: repo, workCheckout: repo, configRoot: dir });
   const edit = { read_checkout: '/srv/b', description: 'B', app: '', handoff: 'off', color: 'auto', digest: { track: false, my_work: false } } as const;
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', e2e_command: 'npm run e2e', e2e_ports: [8080] }, edit), { read_checkout: '/srv/b', handoff: 'off', description: 'B', e2e_command: 'npm run e2e', e2e_ports: [8080] });
 });
@@ -541,7 +541,7 @@ test('setRegistryReadMode makes the reads that name no mode runner reads until s
   const { mode, lines } = runnerMode();
   setRegistryReadMode(mode);
   try {
-    assert.deepEqual(await resolveWorkspace('app', dir), { name: 'app', readCheckout: repo, workCheckout: repo });
+    assert.deepEqual(await resolveWorkspace('app', dir), { name: 'app', readCheckout: repo, workCheckout: repo, configRoot: dir });
     assert.equal(await workspaceNotifyMode('app', dir), 'off');
     assert.equal(lines.length, 2);
     await assert.rejects(saveRegistry({ workspaces: { app: { read_checkout: repo, future_setting: true } as never } }, join(temp, 'runner-save')));
@@ -554,7 +554,7 @@ test('setRegistryReadMode makes the reads that name no mode runner reads until s
   assert.equal(lines.length, 2);
 });
 
-test('resolveWorkspace verifies that the checkout is a Git work tree root; work_checkout is ignored', async () => {
+test('resolveWorkspace verifies that the checkout is a Git work tree root and gives the settings folder that it read; work_checkout is ignored', async () => {
   const dir = join(temp, 'resolve');
   const outside = join(temp, 'plain');
   await mkdir(outside);
@@ -570,12 +570,12 @@ test('resolveWorkspace verifies that the checkout is a Git work tree root; work_
     },
     dir,
   );
-  assert.deepEqual(await resolveWorkspace('good', dir), { name: 'good', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('good', dir), { name: 'good', readCheckout: repo, workCheckout: repo, configRoot: dir });
   // The workspace's own hand-over setting comes along (SF-083).
   await saveRegistry({ workspaces: { off: { read_checkout: repo, handoff: 'off' } } }, join(temp, 'resolve-handoff'));
-  assert.deepEqual(await resolveWorkspace('off', join(temp, 'resolve-handoff')), { name: 'off', readCheckout: repo, workCheckout: repo, handoff: 'off' });
+  assert.deepEqual(await resolveWorkspace('off', join(temp, 'resolve-handoff')), { name: 'off', readCheckout: repo, workCheckout: repo, configRoot: join(temp, 'resolve-handoff'), handoff: 'off' });
   // The ignored work_checkout may point anywhere: the checkout is what counts.
-  assert.deepEqual(await resolveWorkspace('plain', dir), { name: 'plain', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('plain', dir), { name: 'plain', readCheckout: repo, workCheckout: repo, configRoot: dir });
   for (const name of ['sub', 'bare', 'gone']) {
     await assert.rejects(resolveWorkspace(name, dir), (error: unknown) => {
       assert.ok(error instanceof FactoryError);

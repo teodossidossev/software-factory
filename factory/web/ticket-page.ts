@@ -379,7 +379,7 @@ const tkVerdict = (record: CheckRecordView): 'failed' | 'ready' | 'not_ready' =>
   (record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict);
 
 // A null view means checks are off. An enabled view can have no check record yet.
-// A changed dependency can make a check stale even if the Task text is the same.
+// A changed dependency or workflow file can make a check stale even if the Task text is the same.
 function tkCheckState(row: TicketEntry, view: CheckView | null): { state: 'draft' | 'checking' | 'not_needed' | 'none' | 'failed' | 'ready' | 'not_ready'; toFix: number; at: string | null; stale: boolean } | null {
   if (view === null) {
     return null;
@@ -412,7 +412,7 @@ function tkReadiness(row: TicketEntry, view: CheckView | null): string {
     draft: 'Plan not written yet', checking: 'Checking the plan…', not_needed: 'Plan check not needed', none: 'Plan not checked yet',
     failed: 'Plan check failed', ready: 'Plan ready', not_ready: `Plan not ready: ${check.toFix} to fix`,
   };
-  return `${words[check.state]}${check.stale ? ' · the plan changed since' : ''}`;
+  return `${words[check.state]}${check.stale ? ' · stale' : ''}`;
 }
 
 function tkDepTarget(dep: DependencyRow, workspace: string): HTMLElement {
@@ -459,7 +459,7 @@ function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLEl
     draft: 'after the plan is written', checking: 'checking now…', not_needed: 'not needed', none: 'not checked yet',
     failed: 'failed: Check again', ready: 'ready', not_ready: check === null ? '' : `not ready: ${check.toFix} to fix`,
   };
-  const checkNote = check === null ? 'Plan checks are off in sf serve.' : `${check.at !== null && check.state !== 'none' && check.state !== 'draft' ? `${day(check.at)} · ` : ''}${notes[check.state]}${check.stale ? ' · the plan changed since' : ''}`;
+  const checkNote = check === null ? 'Plan checks are off in sf serve.' : `${check.at !== null && check.state !== 'none' && check.state !== 'draft' ? `${day(check.at)} · ` : ''}${notes[check.state]}${check.stale ? ' · stale' : ''}`;
   const checked = stage('Checked', checkNote, check?.state === 'ready' ? 'done' : check?.state === 'not_ready' || check?.state === 'failed' ? 'stopped' : check?.state === 'checking' ? 'current' : '');
   if (check !== null) {
     const jump = button('step-jump', undefined, { tk: 'goto-check' });
@@ -755,8 +755,7 @@ function tkStartGuidance(key: string, check: NonNullable<ReturnType<typeof tkChe
     return null;
   }
   if (check.stale) {
-    return queued ? 'The plan changed since this check: it starts on its own once a check of the current plan says ready. Start now starts it anyway.'
-      : 'The plan changed since this check: Check again checks the current plan. Start now starts it anyway.';
+    return `This check is stale: the plan or its workflow changed. ${queued ? 'It starts on its own once a check of the current plan says ready.' : 'Check again checks the current plan.'} Start now starts it anyway.`;
   }
   if (check.state === 'ready') {
     return queued ? 'It starts on its own when a slot is free and what it lands after is merged or completed without a change.' : null;
@@ -801,7 +800,7 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
   line.append(el('span', tags[phase][0], tags[phase][1]));
   if (view.stale && record !== null) {
     const stale = el('span', 'tag', 'stale');
-    stale.setAttribute('title', 'The Task file changed after this check');
+    stale.setAttribute('title', 'This check read other inputs than the ones of now.');
     line.append(stale);
   }
   // A failed primary check can still show the supplemental check's paraphrase and findings.
@@ -834,7 +833,7 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
     card.append(el('p', 'fs13', `The check failed: ${record.error ?? 'unknown error'}`));
   }
   if (view.stale && record !== null && phase !== 'checking') {
-    card.append(el('p', 'fs13 err-text', 'The plan changed after this check: check it again.'));
+    card.append(el('p', 'fs13 err-text', 'This check is stale. Check again.'));
   }
   const guidance = check === null ? null : tkStartGuidance(key, check);
   const acts = el('div', 'tk-acts');
@@ -853,7 +852,7 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
   const toFix = findings.filter((item) => item.severity !== 'nit');
   const notes = findings.filter((item) => item.severity === 'nit');
   // Step lines describe the current plan. Label older findings when both are shown.
-  const older = view.stale && view.step_lines !== undefined ? ' before the plan changed' : '';
+  const older = view.stale && view.step_lines !== undefined ? ' in the earlier check' : '';
   if (toFix.length > 0) {
     const list = el('ul', 'findings');
     list.append(...toFix.map((item, index) => tkFinding(item, index + 1, both)));
@@ -875,12 +874,12 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
       }
     }
   };
-  // Show the current revision's step findings first and label findings from the older revision.
+  // Show the step findings of the current inputs first and label those of the earlier check.
   apart(view.stale ? view.own_steps : record?.own_steps, !view.stale && output !== null, 'step', '');
   if (view.stale) {
-    apart(record?.own_steps, output !== null, 'before', ' before the plan changed');
+    apart(record?.own_steps, output !== null, 'before', ' in the earlier check');
   }
-  card.append(...[view.points_proposal].filter((p) => p !== undefined).map((p) => el('p', 'fs13', `${view.stale ? 'The current revision\'s own check: ' : ''}${p.points === null ? `Split advised: ${p.reason}` : `Proposed points: ${p.points}. ${p.reason}`}`)));
+  card.append(...[view.points_proposal].filter((p) => p !== undefined).map((p) => el('p', 'fs13', `${view.stale ? 'The current check: ' : ''}${p.points === null ? `Split advised: ${p.reason}` : `Proposed points: ${p.points}. ${p.reason}`}`)));
   card.append(el('span', 'hint', TK_HELP.check));
   return card;
 }

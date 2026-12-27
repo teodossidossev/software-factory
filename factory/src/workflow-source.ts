@@ -265,7 +265,11 @@ const FILE_WORDS: Readonly<Record<UnsafeReason, string>> = {
   link: 'The workflow file is a symbolic link.', kind: 'The workflow file is not a regular file.', links: 'The workflow file has more than one link.',
 };
 
-const readRegular = (path: string, label: string, oneLink: boolean): Promise<string | undefined> => withRegular(path, oneLink, (file) => file.readFile('utf8')).catch((error: unknown) => {
+type ReadFile<T> = (file: FileHandle) => Promise<T>;
+const asText: ReadFile<string> = (file) => file.readFile('utf8');
+const asBytes: ReadFile<Buffer> = (file) => file.readFile();
+
+const readRegular = <T>(path: string, label: string, oneLink: boolean, read: ReadFile<T>): Promise<T | undefined> => withRegular(path, oneLink, read).catch((error: unknown) => {
   throw unread(label, error instanceof UnsafeEntry ? FILE_WORDS[error.reason] : `The workflow file could not be read (${errorCode(error)}).`);
 });
 
@@ -307,10 +311,14 @@ export async function readForEdit(path: string, maxBytes: number): Promise<Buffe
 }
 
 // Reject extra hard links on _shared.yaml. A workspace's own settings file may have them.
-export async function readOverlay(root: string, name: string): Promise<string | undefined> {
+function overlay<T>(root: string, name: string, read: ReadFile<T>): Promise<T | undefined> {
   const label = settingsLabel(name);
-  return inFolder(join(root, 'workflows'), 'workflows folder', label, (base) => readRegular(join(base, `${name}.yaml`), label, name === SHARED_FILE));
+  return inFolder(join(root, 'workflows'), 'workflows folder', label, (base) => readRegular(join(base, `${name}.yaml`), label, name === SHARED_FILE, read));
 }
+
+export const readOverlay = (root: string, name: string): Promise<string | undefined> => overlay(root, name, asText);
+// The bytes of the file that readOverlay reads, under the same rules.
+export const readOverlayBytes = (root: string, name: string): Promise<Buffer | undefined> => overlay(root, name, asBytes);
 
 // Settings files and the factory mean the classic template and the shared settings by these names.
 const TAKEN: readonly string[] = [CLASSIC, SHARED_BASE];
@@ -326,13 +334,21 @@ const inOwnFolder = <T>(root: string, workspace: string, label: string, read: (b
 
 export const parseOwnWorkflow = (workspace: string, id: string, text: string): Source => parseSource(ownFileLabel(workspace, id), text, fixSyntax);
 
-// Read one of the workspace's own workflows. Undefined means that there is no such file, so a
-// template can have the name. Nothing is read under a taken name.
-export async function readOwnWorkflow(root: string, workspace: string, id: string): Promise<Source | undefined> {
+// Undefined means that there is no such file, so a template can have the name. Nothing is read under
+// a taken name.
+async function ownFile<T>(root: string, workspace: string, id: string, read: ReadFile<T>): Promise<T | undefined> {
   const label = ownFileLabel(workspace, id);
-  const text = isOwnId(id) ? await inOwnFolder(root, workspace, label, (base) => readRegular(join(base, `${id}.yaml`), label, true)) : undefined;
+  return isOwnId(id) ? inOwnFolder(root, workspace, label, (base) => readRegular(join(base, `${id}.yaml`), label, true, read)) : undefined;
+}
+
+// Read one of the workspace's own workflows.
+export async function readOwnWorkflow(root: string, workspace: string, id: string): Promise<Source | undefined> {
+  const text = await ownFile(root, workspace, id, asText);
   return text === undefined ? undefined : parseOwnWorkflow(workspace, id, text);
 }
+
+// The bytes of the file that readOwnWorkflow reads, under the same rules.
+export const readOwnWorkflowBytes =(root: string, workspace: string, id: string): Promise<Buffer | undefined> => ownFile(root, workspace, id, asBytes);
 
 // List the workspace's own workflows in the order of their IDs. Every entry that ends in .yaml
 // counts, whatever its kind, so the read of each reports one that is not a file.

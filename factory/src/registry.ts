@@ -361,6 +361,9 @@ export interface Workspace {
   // Both fields hold the same verified Git worktree root. Keep it out of client responses.
   readCheckout: string;
   workCheckout: string;
+  // The settings folder that resolveWorkspace read. The key of a plan check reads the workflow's files
+  // there, and gets no line of them without it. Keep it out of client responses.
+  configRoot?: string;
   // SF_HANDOFF applies when absent.
   handoff?: HandoffMode;
   // Globs of rule files to omit.
@@ -517,7 +520,7 @@ export async function resolveWorkspace(name: string, dir = configDir()): Promise
   try {
     const checkout = await verifyCheckout(entry.read_checkout, 'checkout');
     return {
-      name, readCheckout: checkout, workCheckout: checkout, ...(entry.handoff !== undefined ? { handoff: entry.handoff } : {}),
+      name, readCheckout: checkout, workCheckout: checkout, configRoot: dir, ...(entry.handoff !== undefined ? { handoff: entry.handoff } : {}),
       ...(entry.rules_skip !== undefined ? { rulesSkip: entry.rules_skip } : {}),
       ...(entry.guard === true ? { guard: true } : {}),
       ...(entry.product === true ? { product: true } : {}),

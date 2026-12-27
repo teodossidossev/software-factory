@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { addAttachment } from '../src/attachments.js';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -21,12 +21,14 @@ import { checkPrompt, FOLLOW_UP_LINES } from '../src/prompts.js';
 import { readOnlySessionOptions, REVIEW_DENIED_TOOLS } from '../src/review.js';
 import {
   CHECK_SCHEMA, type CheckFinding, type CheckOutput, type CheckRecord, CheckStore, TaskChecks, changedLineCount, checkDeniedRules, checkLines, checkOutput, checkSettings, checkSummary,
-  checkVerdict, cutOutsideLinks, FOLLOW_UP_SCHEMA, type FollowUpOutput, followUpPlan, guardReason, openPrevious, OUTSIDE_LINK_NOTE, type PrimaryExecutor, runTaskCheck, scopeFindings, settleCheck, startNote, taskCheckSha256, taskSha256,
+  checkVerdict, currentCheckSha256, cutOutsideLinks, FOLLOW_UP_SCHEMA, type FollowUpOutput, followUpPlan, guardReason, openPrevious, OUTSIDE_LINK_NOTE, type PrimaryExecutor, runTaskCheck, scopeFindings, settleCheck, startNote, taskCheckSha256, taskSha256,
 } from '../src/task-check.js';
 import {
   checkSchemas, ESTIMATE_CHECK_SCHEMA, ESTIMATE_FOLLOW_UP_SCHEMA, JIRA_SPLIT_REASON, MAX_POINTS_REASON, POINTS_INSTRUCTION, proposalFor, proposalId, proposalOf, proposalSource,
 } from '../src/task-check-output.js';
 import { Redactor } from '../src/redact.js';
+import { resolveWorkspace, type Workspace } from '../src/registry.js';
+import { resolveTaskCheckPolicy } from '../src/task-check-settings.js';
 import { codexCheckPrompt } from '../src/task-check-codex.js';
 import { writeTask } from '../src/task-file.js';
 import { act, fetchRaw } from './support/dashboard-client.js';
@@ -634,6 +636,257 @@ test('a workflow that cannot be used fails the check before any session, with ev
   const run = await runCli(env, ['check-task', 'app', 'C-23']);
   assert.equal(run.code, 0, run.stdout);
   assert.ok((await reviewLog(env)).at(-1)!.prompt.includes('\n- first: a read-only session with the skills tdd\n'));
+});
+
+// ---------- A check belongs to the files of the workspace's own workflow ----------
+
+const OWN_LABEL = 'workflows/app/quick-look.yaml';
+const SETTINGS_LABEL = 'workflows/app.yaml';
+// The key of a text with these files after it, each a label and what stands for its content.
+const keyOf = (task: string, ...files: Array<[label: string, state: string]>): string =>
+  (files.length === 0 ? taskSha256(task) : sha(`${task}\n${files.map(([label, state]) => `workflow file: ${label} ${state}`).join('\n')}`));
+
+// A workspace as resolveWorkspace gives it, with an empty workflows folder, and the key of a text in it.
+async function keyRig(name: string): Promise<{ workspace: Workspace; workflows: string; own: string; settings: string; key: (task: string) => Promise<string> }> {
+  const dir = join(temp, name);
+  const configRoot = join(dir, 'config');
+  const workflows = join(configRoot, 'workflows');
+  await mkdir(join(workflows, 'app'), { recursive: true });
+  const workspace: Workspace = { name: 'app', readCheckout: dir, workCheckout: dir, configRoot };
+  return { workspace, workflows, own: join(workflows, 'app', 'quick-look.yaml'), settings: join(workflows, 'app.yaml'), key: (task) => currentCheckSha256(workspace, 'C-70', task) };
+}
+const extendsLine = (value: string, more = ''): string => `schema_version: 1\nextends: ${value}\n${more}`;
+
+test('the key of a check: of a Task on classic it is the one of its text alone, without a settings file, with one and with one that is broken or refused; so it is for shared, and in a Workspace without its settings folder', async () => {
+  const { workspace, own, settings, key } = await keyRig('key-classic');
+  await writeFile(own, quickLook());
+  const tasks = [taskText('C-70'), taskText('C-70', 'workflow: classic\n'), taskText('C-70', 'workflow: shared\n')];
+  const same = async (what: string): Promise<void> => {
+    for (const task of tasks) {
+      assert.equal(await key(task), taskSha256(task), what);
+    }
+  };
+  await same('no settings file');
+  // The last ones are no YAML, an alias, two documents and no mapping.
+  for (const text of [extendsLine('classic'), extendsLine('shared'), 'schema_version: 1\n', extendsLine('classic', 'one: 1\n'), 'extends: [', 'a: &a quick-look\nextends: *a\n', '---\nextends: quick-look\n---\nextends: classic\n', '- quick-look\n']) {
+    await writeFile(settings, text);
+    await same(text);
+  }
+  // Refused by the loader, whatever it would say.
+  await rm(settings);
+  await writeFile(join(dirname(settings), 'elsewhere.yaml'), extendsLine('quick-look'));
+  await symlink('elsewhere.yaml', settings);
+  await same('a link');
+  await rm(settings);
+  await mkdir(settings);
+  await same('a folder');
+
+  const { configRoot: _root, ...rootless } = workspace;
+  const named = taskText('C-70', LOOK);
+  assert.notEqual(await key(named), taskSha256(named));
+  assert.equal(await currentCheckSha256(rootless, 'C-70', named), taskSha256(named));
+});
+
+test('the key of a check: the own workflow that the Task names, or gets from the settings, belongs to it by its bytes: a comment, a deletion, a link, a second hard link and what is no file each change it, and the same bytes bring it back', async () => {
+  for (const [name, task, inherited] of [['key-named', taskText('C-70', LOOK), false], ['key-default', taskText('C-70'), true]] as const) {
+    const { workflows, own, settings, key } = await keyRig(name);
+    const over = extendsLine('quick-look');
+    if (inherited) {
+      await writeFile(settings, over);
+    }
+    const after: Array<[string, string]> = inherited ? [[SETTINGS_LABEL, sha(over)]] : [];
+    const is = async (state: string, what: string): Promise<void> => assert.equal(await key(task), keyOf(task, [OWN_LABEL, state], ...after), `${name}: ${what}`);
+    const text = quickLook();
+    await writeFile(own, text);
+    await is(sha(text), 'the file');
+    await writeFile(own, `${text}# a note\n`);
+    await is(sha(`${text}# a note\n`), 'a comment');
+    // Bytes and not text: one that is no UTF-8 is told from another.
+    for (const byte of [0xff, 0xfe]) {
+      const raw = Buffer.concat([Buffer.from(`${text}# `), Buffer.from([byte])]);
+      await writeFile(own, raw);
+      await is(sha(raw), `the byte ${byte}`);
+    }
+    await writeFile(own, text);
+    await is(sha(text), 'the same bytes again');
+
+    // The same bytes, reached in a way that the loader refuses.
+    const aside = join(workflows, 'aside.yaml');
+    await rename(own, aside);
+    await is('missing', 'deleted');
+    await symlink(aside, own);
+    await is('refused', 'a link');
+    await rm(own);
+    await link(aside, own);
+    await is('refused', 'a second hard link');
+    await rm(own);
+    await mkdir(own);
+    await is('refused', 'a folder');
+    await rm(own, { recursive: true });
+    await rename(aside, own);
+    await is(sha(text), 'back in its place');
+    await rename(join(workflows, 'app'), join(workflows, 'gone'));
+    await is('missing', 'no folder of own workflows');
+    await symlink('gone', join(workflows, 'app'));
+    await is('refused', 'a linked folder of own workflows');
+  }
+});
+
+test('the key of a check: an edit of the settings changes it for the Tasks on the default and for one that names it, and leaves a Task on another own workflow alone', async () => {
+  const { own, settings, key } = await keyRig('key-settings');
+  const other = own.replace('quick-look', 'other-look');
+  const [text, otherText] = [quickLook(), quickLook().replace('id: quick-look', 'id: other-look')];
+  await writeFile(own, text);
+  await writeFile(other, otherText);
+  const [byDefault, named, elsewhere] = [taskText('C-70'), taskText('C-70', LOOK), taskText('C-70', 'workflow: other-look\n')];
+  for (const over of [extendsLine('quick-look'), extendsLine('quick-look', 'steps: {first: {model: opus}}\n'), extendsLine('quick-look', '# a note\n'), extendsLine('quick-look', 'no_such_field: 1\n')]) {
+    await writeFile(settings, over);
+    for (const task of [byDefault, named]) {
+      assert.equal(await key(task), keyOf(task, [OWN_LABEL, sha(text)], [SETTINGS_LABEL, sha(over)]), over);
+    }
+    assert.equal(await key(elsewhere), keyOf(elsewhere, ['workflows/app/other-look.yaml', sha(otherText)]), over);
+  }
+  // An extends that is no name chooses nothing, and broken settings stand beside a Task that names its workflow.
+  for (const over of [extendsLine('5'), extendsLine('../app/quick-look'), extendsLine('Quick'), extendsLine('[quick-look]'), extendsLine('null'), 'extends: [']) {
+    await writeFile(settings, over);
+    assert.equal(await key(byDefault), taskSha256(byDefault), over);
+    assert.equal(await key(named), keyOf(named, [OWN_LABEL, sha(text)]), over);
+  }
+  // Lines of the Task that nobody can read: the check and the start refuse it, and it has no workflow here.
+  await writeFile(settings, extendsLine('quick-look'));
+  for (const extra of ['workflow: ../app/quick-look\n', 'workflow:\n', `${LOOK}workflow: classic\n`, `${LOOK}overrides: implement\n`, 'overrides: implement\n']) {
+    const task = taskText('C-70', extra);
+    assert.equal(await key(task), taskSha256(task), extra);
+  }
+});
+
+test('the key of a check: a settings file with a second hard link that extends an own workflow gives both lines; a linked workflows folder gives refused; a name that neither the workspace nor a template has gives missing', async () => {
+  const { workflows, own, settings, key } = await keyRig('key-links');
+  const [byDefault, named] = [taskText('C-70'), taskText('C-70', LOOK)];
+  await writeFile(own, quickLook());
+  await writeFile(settings, extendsLine('quick-look'));
+  await link(settings, join(dirname(workflows), 'dotfiles.yaml'));
+  const both = (task: string, over: string): string => keyOf(task, [OWN_LABEL, sha(quickLook())], [SETTINGS_LABEL, sha(over)]);
+  assert.equal(await key(byDefault), both(byDefault, extendsLine('quick-look')));
+  await writeFile(settings, extendsLine('quick-look', '# a note\n'));
+  assert.equal(await key(byDefault), both(byDefault, extendsLine('quick-look', '# a note\n')));
+
+  await rename(workflows, `${workflows}-moved`);
+  await symlink(`${workflows}-moved`, workflows);
+  assert.equal(await key(named), keyOf(named, [OWN_LABEL, 'refused']));
+  // The settings are refused too, so a Task that names nothing has nothing.
+  assert.equal(await key(byDefault), taskSha256(byDefault));
+  await rm(workflows);
+
+  const nobodys = taskText('C-70', 'workflow: nobodys\n');
+  assert.equal(await key(nobodys), keyOf(nobodys, ['workflows/app/nobodys.yaml', 'missing']));
+  // The look for a template of a name that no file can have fails: that fault is the check's to tell.
+  const long = taskText('C-70', `workflow: ${'a'.repeat(300)}\n`);
+  assert.equal(await key(long), taskSha256(long));
+});
+
+test('the key of a check: the lines of the workflow follow those of the images and of the chain, and a check that fails for its images is stored under them too', async () => {
+  const content = taskText('C-71', `${LOOK}builds_on: C-72\n${POINTS}`, `${LOOK_BODY}\n\n![the mockup](C-71/1.png)`);
+  const env = await newEnv('key-order', { SF_REVIEW_MODEL: 'fake-checker' });
+  const repo = await newRepo(env, 'key-order-repo', false);
+  const workspace = await resolveWorkspace('app', env.config);
+  const jobs = new JobStore(env.state);
+  await writeTask(workspace, 'C-72', taskText('C-72'), jobs);
+  await writeTask(workspace, 'C-71', taskText('C-71'), jobs);
+  await addAttachment(workspace, 'C-71', PNG, jobs);
+  await writeTask(workspace, 'C-71', content, jobs);
+  await putWorkflow(env, quickLook());
+  const chain = chainLines(await buildsOnChain(workspace, 'C-71', content));
+  assert.equal(chain.length, 1);
+  const file = `workflow file: ${OWN_LABEL} ${sha(quickLook())}`;
+  assert.equal(await currentCheckSha256(workspace, 'C-71', content), taskCheckSha256(content, [{ name: '1.png', sha256: sha(PNG) }], [...chain, file]));
+
+  await rm(join(repo, '.software-factory', 'C-71', '1.png'));
+  assert.equal((await runCli(env, ['check-task', 'app', 'C-71'])).code, 1);
+  const key = await currentCheckSha256(workspace, 'C-71', content);
+  assert.equal(key, taskCheckSha256(content, [{ name: '1.png', sha256: 'missing' }], [...chain, file]));
+  assert.match((await new CheckStore(env.state).read('app', 'C-71', key))?.error ?? '', /cannot be used: C-71\/1\.png: missing/);
+});
+
+test('sf check-task: the record of a Task on an own workflow counts until its file changes, and one whose file changed while it ran never does', async () => {
+  const content = taskText('C-73', `${LOOK}${POINTS}`, LOOK_BODY);
+  const { env } = await checkEnv('check-own-file', 'C-73', content);
+  await putWorkflow(env, quickLook());
+  const workspace = await resolveWorkspace('app', env.config);
+  const store = new CheckStore(env.state);
+  const current = async (): Promise<CheckRecord | undefined> => store.read('app', 'C-73', await currentCheckSha256(workspace, 'C-73', content));
+  const answer = { ...OUTPUT, findings: [], files: [] };
+  await reviewScript(env, [{ output: answer }, { output: answer, startFile: 'check.started', waitFile: 'check.go' }]);
+  const run = await runCli(env, ['check-task', 'app', 'C-73']);
+  assert.equal(run.code, 0, run.stdout);
+  assert.equal((await current())?.status, 'checked');
+  assert.equal((await current())?.sha256, keyOf(content, [OWN_LABEL, sha(quickLook())]));
+  await putWorkflow(env, `${quickLook()}# a note\n`);
+  assert.equal(await current(), undefined);
+
+  const running = runCli(env, ['check-task', 'app', 'C-73']);
+  const deadline = Date.now() + 60_000;
+  while (!existsSync(join(env.home, 'check.started'))) {
+    assert.ok(Date.now() < deadline, 'the check did not start');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await putWorkflow(env, `${quickLook()}# another note\n`);
+  await writeFile(join(env.home, 'check.go'), '');
+  assert.equal((await running).code, 0);
+  assert.equal((await store.last('app', 'C-73'))?.sha256, keyOf(content, [OWN_LABEL, sha(`${quickLook()}# a note\n`)]));
+  assert.equal(await current(), undefined);
+});
+
+test('TaskChecks takes the workflow\'s files before the check\'s settings: a reader that the settings get between them and the record leaves a record that does not count', async () => {
+  const content = taskText('C-74', POINTS, LOOK_BODY);
+  const { env } = await checkEnv('check-own-settings', 'C-74', content);
+  await putWorkflow(env, quickLook());
+  await putSettings(env, 'extends: quick-look');
+  await reviewScript(env, [{ output: { ...OUTPUT, findings: [], files: [] } }, { output: { ...OUTPUT, findings: [], files: [] } }]);
+  let edit: (() => Promise<void>) | undefined;
+  const checks = new TaskChecks({
+    ...checkSettings(loadConfig(processEnv(env)), env.config), resolve: (name) => resolveWorkspace(name, env.config),
+    policy: async (name) => {
+      const policy = await resolveTaskCheckPolicy(name, env.config);
+      await edit?.();
+      return policy;
+    },
+  });
+  const auto = async (): Promise<CheckRecord | undefined> => asEnv(env, async () => (await checks.startAuto('app', 'C-74', new AbortController().signal)).ended);
+  const read = async (): Promise<[boolean, boolean]> => [(await checks.view('app', 'C-74')).stale, (await checks.current('app', 'C-74')).record !== undefined];
+  assert.equal((await auto())?.status, 'checked');
+  assert.deepEqual(await read(), [false, true]);
+
+  edit = () => putSettings(env, 'extends: quick-look', 'insert_after:', '  - after: task_check', '    step: {id: plan_security, executor: claude, action: skill, skills: [grilling], findings: fix}');
+  // The settings as they were at the first check, up to the edit.
+  const second = await auto();
+  assert.deepEqual([second?.status, second?.own_steps], ['checked', undefined]);
+  assert.deepEqual(await read(), [true, false]);
+});
+
+test('the next automatic check of a revised Task is a follow-up while the files of its workflow are the same, and a full one after an edit of one of them', async () => {
+  const env = await newEnv('follow-up-own-file', { SF_REVIEW_MODEL: 'fake-checker' });
+  await newRepo(env, 'follow-up-own-file-repo', false);
+  const workspace = await resolveWorkspace('app', env.config);
+  const jobs = new JobStore(env.state);
+  await putWorkflow(env, quickLook());
+  await putSettings(env, 'extends: quick-look');
+  const checks = new TaskChecks({ ...checkSettings(loadConfig(processEnv(env)), env.config), resolve: (name) => resolveWorkspace(name, env.config) });
+  const notReady = { paraphrase: 'p', findings: PREVIOUS.slice(0, 1), files: [], verdict: 'not_ready' };
+  const answers = { full: notReady, follow_up: { ...notReady, previous: [{ id: 'F1', status: 'open', note: 'Still open.' }], findings: [] } };
+  const checked = async (changed: readonly number[], mode: 'full' | 'follow_up'): Promise<void> => {
+    await writeTask(workspace, 'C-75', hundredLines('C-75', changed, [], LOOK), jobs);
+    await reviewScript(env, [{ output: answers[mode] }]);
+    const record = await asEnv(env, async () => (await checks.startAuto('app', 'C-75', new AbortController().signal)).ended);
+    assert.deepEqual([record?.status, record?.mode, record?.output?.verdict], ['checked', mode, 'not_ready'], `${changed.length} lines changed: ${record?.error}`);
+  };
+  await checked([], 'full');
+  await checked([1], 'follow_up');
+  await putWorkflow(env, `${quickLook()}# a note\n`);
+  await checked([1, 2], 'full');
+  await checked([1, 2, 3], 'follow_up');
+  await putSettings(env, 'extends: quick-look', '# a note');
+  await checked([1, 2, 3, 4], 'full');
 });
 
 test('sf check-task (SF-220): the workspace\'s own slice.change_max_files of norms.json holds the expected files; the prompt does not change', async () => {

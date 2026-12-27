@@ -452,6 +452,9 @@ A step can also ask you something, and the job waits for your answer:
 - **What it means.** Yes is a pass. No is a failure: the workflow follows the step's failure
   transition, and without one the step asks again.
 
+A completed workflow shows the last text that one of its steps left: a skill's summary, or the last
+lines of a command, at most four. A failed step counts too, your answers do not.
+
 Each step sees what the steps before it left: the latest result of each, with its summary and
 comments, the exit code of a command, and your answer with your words. A skill reads it with the Task.
 A command has it as JSON in `SF_STEP_RESULTS`, for example the summary of the step `route`:

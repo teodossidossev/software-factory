@@ -5884,8 +5884,8 @@ column shrinks to its name and 0:
   **With the coordinator** and, folded, **Paused**. The heading counts their cards, also while
   Paused is folded.
 - **Needs you**: **Answer**, **Decide**, **Review** and **In your checkout** (below); then, folded,
-  **Stopped, waiting for restart or archive** (failed jobs and older aborts), **Completed, waiting
-  for archive** (`completed` workflows) and **Pushed, waiting for merge** (`pushed` and not merged).
+  **Stopped, waiting for restart or archive** (failed jobs and older aborts), **Results to read**
+  (`completed` workflows) and **Pushed, waiting for merge** (`pushed` and not merged).
   The folded groups have their own counts.
 - **Landed today**: the pushed jobs whose current run is merged (`merged` of `api/jobs`) and the
   landings of the jobs payload (the last 72 hours) whose merge time is today by the browser's clock,
@@ -6016,8 +6016,8 @@ focus is on it, so the times move.
 - A **Stopped** card says "Failed: <message>" or "Aborted by you. The branch stays." in red, with
   *Restart or archive* (an outline button) at the job page's message box, where Restart… and Archive
   are (section Jobs, `sf reset` and Archive: the job leaves the board, its active Task file goes to
-  the archive, the branch stays). A **Completed** card says "Workflow completed.", names what its
-  end left when it left something, and has *Open the results*, the job's Stream. A **Pushed** card
+  the archive, the branch stays). A **Completed** card shows the result's last line or "Workflow completed."
+  It shows any note and has *Open the results*, the job's Stream. A **Pushed** card
   says "Pushed and waiting for merge", its merge request (`#N state` with the link), "N review
   comments not sent" while the last review has comments neither sent nor dismissed
   (`pending_review_comments`), and *Discuss the result* while the planner can discuss it: the
@@ -6478,6 +6478,8 @@ a header, then the Stream with the composer pinned at the bottom.
   Restart do; "Running a workflow step" and "Workflow completed". These two, and a job that is
   paused, waits or has stopped before its first change, name no iteration and have no strip of
   stages.
+- **Result** appears above the Stream when a workflow without code completes. It shows how long the
+  workflow took, the result if there is one, and any completion note.
 - **Stream**: one chronological list of the job, from SF-082's entries: the page reads
   `api/jobs/<ws>/<ticket>/stream?from=0`, then each `next` until `end`, and then follows the
   stream's `entries` events from the last `next`; a reconnect resumes at the next line to read, and
@@ -6537,8 +6539,8 @@ a header, then the Stream with the composer pinned at the bottom.
   one), Merge… (an open one), Refresh MR status (always: without a record it finds the open one of
   the branch, SF-200; the found line, or "No open merge request for branch …" alone, shows with the
   status), *Merged — archive* (confirmed in place by a second click) and Archive (it asks first); `aborted`,
-  `failed`: no message box, Restart… and Archive; `completed`: no message box, and Archive… alone in Job ▾; at a
-  workflow step before the first change, whatever its state, no message box. A confirmation opens
+  `failed`: no message box, Restart… and Archive; `completed`: Archive… in Job ▾. A workflow without code also
+  shows its actions below the Stream. Before the first change the message box appears only for an answer. A confirmation opens
   inline in the composer, before anything is sent;
   under it the outcome line and the warning of an unknown outcome, with *Refresh state* when the
   read after it failed.
@@ -6680,7 +6682,9 @@ card With the coordinator in sight.
 Endpoints under `/d/<token>/`. The read endpoints are GET only (anything else `405` with
 `Allow: GET`); the action endpoints are POST only (anything else `405` with `Allow: POST`; GET,
 HEAD and OPTIONS never act); `api/workspaces` and `api/tickets` list on GET and act on
-POST (anything else `405` with `Allow: GET, POST`):
+POST (anything else `405` with `Allow: GET, POST`). A verified workflow without an Implementer has
+`own_workflow: {result: string | null}` on `job` in the detail in any state. The `api/jobs` row has
+it only when completed. `result` is `null` when there is no text to show.
 
 | Path | Answer |
 |---|---|

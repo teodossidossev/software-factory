@@ -40,5 +40,6 @@ page. Last the Board without Home.
 - The day in numbers stands on Stats and in the digest.
 - Workflows opens the list of the registered workspaces and their workflows. The list leads to the
   settings of each workspace, to the shared settings, to the export of a workspace's own workflow, and to
-  New ticket with a workflow chosen. The old addresses still open the settings. A page for one workflow,
-  import, a new workflow, its editing and its deletion are later pieces of work.
+  New ticket with a workflow chosen. The old addresses still open the settings. Every other workflow of
+  the list has a page of its own with its steps and its file, to read. Import, a new workflow, its
+  editing and its deletion are later pieces of work.

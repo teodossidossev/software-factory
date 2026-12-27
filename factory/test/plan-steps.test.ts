@@ -534,30 +534,103 @@ test('the factory\'s own tokens, which have the form of no key, are redacted in 
   assert.ok(long.own_steps![0]!.error!.endsWith('x x [redacted]'), long.own_steps![0]!.error!);
   assert.equal(long.own_steps![1]!.error, `${lead}${WITHHELD}`);
   none(long);
+
+  // The note that answers an earlier finding is saved too.
+  await put(taskText([1, 2, 3]));
+  await check([says([finding('major', 'It logs the token.')]), says([], {}, WORDING), checked({ findings: [OWN] })]);
+  await put(taskText([1, 2, 3, 4]));
+  const noted = await check([
+    says([], { output: { summary: SUMMARY, findings: [], previous: [{ id: 'F1', status: 'resolved', note: `The log showed ${dashboard}.` }] } }),
+    says([], { output: { summary: SUMMARY, findings: [], previous: [] } }, WORDING), { output: { ...READY, previous: [{ id: 'F1', status: 'resolved', note: 'Names one.' }] } },
+  ]);
+  assert.deepEqual([noted.mode, noted.own_steps![0]!.previous], ['follow_up', [{ id: 'F1', status: 'resolved', note: 'The log showed [redacted].' }]]);
+  none(noted);
 });
 
 // ---------- The follow-up, the cost, the points, the lines ----------
 
-test('a follow-up gets the check\'s own findings alone, a step reads the whole plan in it, and the check after one that only a step held is a full one', async (t) => {
+test('a follow-up gives the check and each step their own findings and the same diff, then the check after one that only a step held is full', async (t) => {
   const { env, check, put } = await bench(t, TWO('fix', 'comments'));
   const secret = finding('major', 'The token goes to the log.');
-  const first = await check([says([secret]), says([finding('blocker', 'A comment of the wording.')], {}, WORDING), checked({ findings: [OWN], verdict: 'not_ready' })]);
-  assert.deepEqual([first.mode, first.output!.findings.length], ['full', 2]);
-  // Revised: a follow-up of its own finding. The step's is no previous finding, and the step reads all.
+  const wording = finding('blocker', 'A comment of the wording.');
+  const first = await check([says([NOTE, secret]), says([wording], {}, WORDING), checked({ findings: [OWN], verdict: 'not_ready' })]);
+  assert.deepEqual([first.mode, first.output?.findings.length], ['full', 3], first.error ?? undefined);
   const second = taskText([1]);
   await put(second);
-  const followed = await check([says([secret]), says([], {}, WORDING), { output: { ...READY, previous: [{ id: 'F1', status: 'resolved', note: 'Names one.' }] } }]);
-  assert.deepEqual([followed.mode, followed.follow_up_of, followed.previous], ['follow_up', first.sha256, [{ id: 'F1', status: 'resolved', note: 'Names one.' }]]);
-  const prompt = (await sessionOf(env, 'fake-checker')).prompt;
-  assert.ok(prompt.includes('<previous_findings>\nF1 (kind: missing') && !prompt.includes('F2 (') && !prompt.includes('token goes') && !prompt.includes('comment of the wording'), prompt);
-  const own = (await sessionOf(env, SECURITY)).prompt;
-  assert.ok(!own.includes('previous_findings') && !own.includes('task_file_diff') && own.includes(second.trimEnd()), own);
+  const resolved = [{ id: 'F1', status: 'resolved', note: 'The revision answers it.' }];
+  const open = [{ id: 'F2', status: 'open', note: 'It still goes to the log.' }];
+  const restated = { ...wording, problem: 'The wording still needs work.' };
+  const followed = await check([
+    says([], { output: { summary: SUMMARY, findings: [], previous: [...resolved, ...open] } }),
+    says([], { output: { summary: SUMMARY, findings: [{ ...restated, previous_id: 'F1' }], previous: [] } }, WORDING),
+    { output: { ...READY, previous: resolved } },
+  ]);
+  assert.deepEqual([followed.mode, followed.follow_up_of, followed.previous], ['follow_up', first.sha256, resolved]);
+  const sessions = await Promise.all(['fake-checker', SECURITY, WORDING].map((model) => sessionOf(env, model)));
+  const problems = (prompt: string): string[] => [...prompt.matchAll(/^  problem: (.*)$/gm)].map((match) => match[1]!);
+  assert.deepEqual(sessions.map(({ prompt }) => problems(prompt)), [[OWN.problem], [NOTE.problem, secret.problem], [wording.problem]]);
+  const diffs = sessions.map(({ prompt }) => /<task_file_diff>\n([^]*?)\n<\/task_file_diff>/.exec(prompt)?.[1]);
+  assert.match(diffs[0]!, /-line 1\n\+changed 1/);
+  assert.deepEqual(diffs, [diffs[0], diffs[0], diffs[0]]);
+  assert.deepEqual(followed.own_steps!.map((step) => step.output?.findings), [[secret], [restated]]);
+  assert.deepEqual(followed.own_steps![0]!.previous, [...resolved, ...open]);
   assert.deepEqual(verdictOf(followed), ['checked', 'not_ready', [{ ...secret, problem: 'Plan security: The token goes to the log.' }]]);
   // Only the step held that one: the next is full.
   await put(taskText([1, 2]));
   const third = await check([says([]), says([], {}, WORDING), checked()]);
   assert.deepEqual([third.mode, third.follow_up_of, third.output!.verdict], ['full', undefined, 'ready']);
   assert.equal((await sessionOf(env, 'fake-checker')).prompt, checkPrompt('C-1', taskText([1, 2])));
+});
+
+test('a failed step and a new step get the full prompt and schema when the check follows up', async (t) => {
+  const { env, check, put } = await bench(t, COMMENTS);
+  const first = await check([{ model: SECURITY, noOutput: true }, checked({ findings: [OWN] })]);
+  assert.equal(first.own_steps![0]!.output, null);
+  const full = await sessionOf(env, SECURITY);
+  await putFile(env, TWO('comments', 'comments'));
+  await put(taskText([1]));
+  const second = await check([says([]), says([], {}, WORDING), { output: { ...READY, previous: [] } }]);
+  assert.equal(second.mode, 'follow_up');
+  for (const model of [SECURITY, WORDING]) {
+    const step = await sessionOf(env, model);
+    assert.doesNotMatch(step.prompt, /<previous_findings>|<task_file_diff>/);
+    assert.ok(step.prompt.includes(taskText([1]).trimEnd()));
+    assert.equal(option(step.argv, 'json-schema'), option(full.argv, 'json-schema'));
+  }
+  assert.deepEqual(second.own_steps!.map(({ output, previous }) => [output?.findings, previous]), [[[], undefined], [[], undefined]]);
+});
+
+test('a step whose skills changed, by a name, by their order alone or by one less, gets the full prompt and schema when the check follows up', async (t) => {
+  for (const [before, after] of [['[grilling, tdd]', '[grilling, prototype]'], ['[grilling, tdd]', '[tdd, grilling]'], ['[grilling, tdd]', '[grilling]']] as const) {
+    const { env, check, put } = await bench(t, planStep({ model: SECURITY, findings: 'comments', skills: before }));
+    await check([says([finding('major', 'The token goes to the log.')]), checked({ findings: [OWN] })]);
+    const first = await sessionOf(env, SECURITY);
+    await putFile(env, planStep({ model: SECURITY, findings: 'comments', skills: after }));
+    await put(taskText([1]));
+    const record = await check([says([NOTE]), { output: { ...READY, previous: [] } }]);
+    assert.equal(record.mode, 'follow_up', after);
+    const { prompt, argv } = await sessionOf(env, SECURITY);
+    // A manual check of the same text with the same skills is a full one: the prompt is its, to the byte.
+    await reviewScript(env, [says([NOTE]), checked()]);
+    assert.equal((await runCli(env, ['check-task', 'app', 'C-1'])).code, 0);
+    assert.equal(prompt, (await sessionOf(env, SECURITY)).prompt, after);
+    assert.equal(option(argv, 'json-schema'), option(first.argv, 'json-schema'), after);
+    const [own] = record.own_steps!;
+    assert.deepEqual([own!.output?.findings, Object.hasOwn(own!, 'previous')], [[NOTE], false], after);
+  }
+});
+
+test('the step cuts to its most severe findings after keeping earlier open ones', async (t) => {
+  const { check, put } = await bench(t, FIX);
+  const old = finding('major', 'An open finding.');
+  await check([says([old]), checked({ findings: [OWN] })]);
+  await put(taskText([1]));
+  const nits = Array.from({ length: MAX_STEP_FINDINGS }, (_, index) => finding('nit', `nit ${index}`));
+  const record = await check([
+    says([], { output: { summary: SUMMARY, findings: nits.map((nit) => ({ ...nit, previous_id: null })), previous: [] } }),
+    { output: { ...READY, previous: [] } },
+  ]);
+  assert.deepEqual(record.own_steps![0]!.output?.findings, [...nits.slice(0, -1), old]);
 });
 
 test('the cost is the check\'s and its steps\' together, unknown when a part is; the run\'s usage is the sum over the Claude sessions, and none for Codex alone', async (t) => {

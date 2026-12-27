@@ -21,7 +21,7 @@ import { checkPrompt, FOLLOW_UP_LINES } from '../src/prompts.js';
 import { readOnlySessionOptions, REVIEW_DENIED_TOOLS } from '../src/review.js';
 import {
   CHECK_SCHEMA, type CheckFinding, type CheckOutput, type CheckRecord, CheckStore, TaskChecks, changedLineCount, checkDeniedRules, checkLines, checkOutput, checkSettings, checkSummary,
-  checkVerdict, cutOutsideLinks, FOLLOW_UP_SCHEMA, type FollowUpOutput, followUpPlan, guardReason, openPrevious, OUTSIDE_LINK_NOTE, runTaskCheck, scopeFindings, settleCheck, startNote, taskCheckSha256, taskSha256,
+  checkVerdict, cutOutsideLinks, FOLLOW_UP_SCHEMA, type FollowUpOutput, followUpPlan, guardReason, openPrevious, OUTSIDE_LINK_NOTE, type PrimaryExecutor, runTaskCheck, scopeFindings, settleCheck, startNote, taskCheckSha256, taskSha256,
 } from '../src/task-check.js';
 import {
   checkSchemas, ESTIMATE_CHECK_SCHEMA, ESTIMATE_FOLLOW_UP_SCHEMA, JIRA_SPLIT_REASON, MAX_POINTS_REASON, POINTS_INSTRUCTION, proposalFor, proposalId, proposalOf, proposalSource,
@@ -1090,7 +1090,7 @@ test('followUpPlan (SF-317): all of D-2 met gives a follow-up; each condition on
   const put = async (record: CheckRecord, text?: string): Promise<void> => {
     await store.write(record, text);
   };
-  const plan = (commitNow = at, task = revised): ReturnType<typeof followUpPlan> => followUpPlan(store, workspace, 'C-31', task, [], commitNow);
+  const plan = (commitNow = at, task = revised, primary: PrimaryExecutor = 'claude'): ReturnType<typeof followUpPlan> => followUpPlan(store, workspace, 'C-31', task, [], commitNow, primary);
 
   // No previous check: full.
   assert.equal(await plan(), undefined);
@@ -1101,6 +1101,7 @@ test('followUpPlan (SF-317): all of D-2 met gives a follow-up; each condition on
   assert.deepEqual(ok?.findings, PREVIOUS);
   assert.equal(changedLineCount(ok!.diff), 40);
   assert.match(ok!.diff, /^--- a\/\.software-factory\/C-31\.md\n\+\+\+ b\/\.software-factory\/C-31\.md\n@@/);
+  assert.equal(await plan(at, revised, 'codex'), undefined);
   // 41%: full.
   assert.equal(await plan(at, hundredLines('C-31', Array.from({ length: 20 }, (_item, index) => index + 1), ['one more'])), undefined);
   // The same text: no diff, full.
@@ -1139,6 +1140,17 @@ test('followUpPlan (SF-317): all of D-2 met gives a follow-up; each condition on
   assert.equal(await plan(), undefined);
 });
 
+test('followUpPlan reuses a Codex check only when Codex is still primary', async () => {
+  const { workspace, store, head } = await planEnv('follow-up-codex-plan');
+  const old = hundredLines('C-32');
+  const revised = hundredLines('C-32', [1]);
+  const at = head();
+  const record = { ...planRecord('C-32', taskSha256(old), at, '2026-11-23T08:00:00.000Z'), executor: 'codex' as const };
+  await store.write(record, old);
+  assert.equal(await followUpPlan(store, workspace, 'C-32', revised, [], at, 'claude'), undefined);
+  assert.deepEqual((await followUpPlan(store, workspace, 'C-32', revised, [], at, 'codex'))?.findings, PREVIOUS);
+});
+
 test('followUpPlan (SF-317): a changed builds_on chain gives a full check', async () => {
   const { workspace, store, head } = await planEnv('follow-up-chain');
   const dir = join(workspace.workCheckout, '.software-factory');
@@ -1149,9 +1161,9 @@ test('followUpPlan (SF-317): a changed builds_on chain gives a full check', asyn
   const oldSha = taskCheckSha256(old, [], chainLines(await buildsOnChain(workspace, 'C-41', old)));
   assert.notEqual(oldSha, taskSha256(old));
   await store.write(planRecord('C-41', oldSha, head(), '2026-11-23T08:00:00.000Z'), old);
-  assert.equal((await followUpPlan(store, workspace, 'C-41', revised, await chain(), head()))?.of.sha256, oldSha);
+  assert.equal((await followUpPlan(store, workspace, 'C-41', revised, await chain(), head(), 'claude'))?.of.sha256, oldSha);
   await writeFile(join(dir, 'C-40.md'), taskText('C-40', '', 'Greet the reader twice.'));
-  assert.equal(await followUpPlan(store, workspace, 'C-41', revised, await chain(), head()), undefined);
+  assert.equal(await followUpPlan(store, workspace, 'C-41', revised, await chain(), head(), 'claude'), undefined);
 });
 
 test('CheckStore keeps the checked Task text (SF-317): .task.md beside the record, 0600, by write and writeUnless; none when cancelled; records() ignores it', async () => {

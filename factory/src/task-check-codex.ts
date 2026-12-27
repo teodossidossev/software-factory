@@ -26,11 +26,11 @@ import { type RecordedKind, TicketHistory } from './ticket-history.js';
 
 // A missing executor means Codex here. A null model means unknown.
 // Skill names, when present, belong to this check's own list.
-export interface CodexCheck extends Partial<Omit<CodexRunSettings, 'model'>>, SkillNames {
+export interface CodexCheck<T extends CheckOutput = CheckOutput> extends Partial<Omit<CodexRunSettings, 'model'>>, SkillNames {
   executor?: 'codex';
   reason: string;
   status: 'checked' | 'failed';
-  output: CheckOutput | null;
+  output: T | null;
   error: string | null;
   model: string | null;
   tokens: GateTokens;
@@ -50,7 +50,7 @@ export interface CodexCheckSettings {
   skills?: SkillList;
 }
 
-export interface CodexCheckRun {
+export interface CodexCheckRun<T extends CheckOutput = CheckOutput> {
   workspace: Workspace;
   root: string;
   // Absolute paths to the copied images.
@@ -63,7 +63,7 @@ export interface CodexCheckRun {
   reason: string;
   // The caller supplies the schema to avoid a runtime import cycle.
   schema: Record<string, unknown>;
-  output: z.ZodType<CheckOutput>;
+  output: z.ZodType<T>;
   // Omitted role means supplemental.
   role?: 'primary' | 'supplemental';
   // Called on the runner's spawn event.
@@ -163,13 +163,13 @@ export async function readOnlyCodexWrapper(run: ReadOnlyWrapperRun): Promise<str
 // The caller settles the redacted output. A failed supplemental check leaves
 // the verdict to the primary check.
 // Setup and runner failures return a failed part with an error.
-export async function runCodexCheck(prompt: string, settings: CodexCheckSettings, run: CodexCheckRun): Promise<CodexCheck> {
+export async function runCodexCheck<T extends CheckOutput>(prompt: string, settings: CodexCheckSettings, run: CodexCheckRun<T>): Promise<CodexCheck<T>> {
   const read: CodexRunSettings = await codexRunSettings({ model: settings.model, effort: settings.effort });
   const resolved: CodexRunSettings = {
     ...read, ...(settings.overlay?.model === true ? { model_source: 'overlay' } : {}), ...(settings.overlay?.effort === true ? { reasoning_effort_source: 'overlay' } : {}),
   };
-  const part = (fields: Pick<CodexCheck, 'status' | 'output' | 'error' | 'tokens' | 'started_at' | 'ended_at'>): CodexCheck => ({ executor: 'codex', reason: run.reason, ...fields, ...resolved });
-  const failedNow = (error: string): CodexCheck => {
+  const part = (fields: Pick<CodexCheck<T>, 'status' | 'output' | 'error' | 'tokens' | 'started_at' | 'ended_at'>): CodexCheck<T> => ({ executor: 'codex', reason: run.reason, ...fields, ...resolved });
+  const failedNow = (error: string): CodexCheck<T> => {
     const at = new Date().toISOString();
     return part({ status: 'failed', output: null, error, tokens: noTokens(), started_at: at, ended_at: at });
   };
@@ -190,7 +190,7 @@ export async function runCodexCheck(prompt: string, settings: CodexCheckSettings
   } catch (error) {
     return failedNow(`The Codex check could not start: ${error instanceof Error ? error.message : String(error)}`.slice(0, 1000));
   }
-  const task: CodexTask<CheckOutput> = {
+  const task: CodexTask<T> = {
     noun: 'Codex check',
     schema: codexCheckSchema(run.schema),
     schemaFile: CODEX_CHECK_SCHEMA_FILE,

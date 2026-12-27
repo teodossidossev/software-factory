@@ -9,9 +9,9 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import type { CheckChain } from '../src/builds-on.js';
-import { taskCheckCodexSetting } from '../src/config.js';
+import { loadConfig, taskCheckCodexSetting } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { type CodexTask, GATE_TASK, gateArgs, type GateOptions, runCodex, runGate } from '../src/gate.js';
 import { GoalsRecords } from '../src/goals-records.js';
@@ -23,7 +23,7 @@ import { checkPrompt } from '../src/prompts.js';
 import { Redactor } from '../src/redact.js';
 import type { PathDenials } from '../src/sandbox-denials.js';
 import {
-  CHECK_SCHEMA, type CheckFinding, type CheckOutput, type CheckRecord, checkSummary, recordCounts, recordVerdict, taskSha256,
+  CHECK_SCHEMA, type CheckFinding, type CheckOutput, type CheckRecord, checkSettings, checkSummary, recordCounts, recordVerdict, TaskChecks, taskSha256,
 } from '../src/task-check.js';
 import { planCheck } from '../src/task-check-auto.js';
 import { POINTS_INSTRUCTION } from '../src/task-check-output.js';
@@ -35,7 +35,7 @@ import { writeTask } from '../src/task-file.js';
 import { within } from '../src/test-command.js';
 import { checkSkills, listSkills, type SkillBlocks, type SkillList } from '../src/planning-skills.js';
 import { TicketHistory } from '../src/ticket-history.js';
-import { bwrapLog, call, codexLog, codexScript, type Env, FAKE_SKILLS, fakeCodex, newEnv, newRepo, reviewLog, reviewScript, runCli, serve, stop, temp } from './support/harness.js';
+import { bwrapLog, call, codexLog, codexScript, type Env, FAKE_SKILLS, fakeCodex, newEnv, newRepo, processEnv, reviewLog, reviewScript, runCli, serve, stop, temp } from './support/harness.js';
 
 const OUTSIDE = 'it was written outside the factory\'s tools (an editor or a session\'s file tools)';
 
@@ -614,6 +614,39 @@ test('SF-412: Codex alone, with SF_TASK_CHECK_CODEX off and a Task ChatGPT wrote
   const { attempts } = await new GoalsRecords(new JobStore(env.state)).checks('app', 'P-1');
   assert.equal(attempts.length, 1);
   assert.deepEqual([attempts[0]!.codex, 'usd' in attempts[0]!, 'claude' in attempts[0]!], [TOKENS, false, false]);
+});
+
+async function followUpBench(t: TestContext, ticket: string) {
+  const { env, repo, content } = await codexEnv('follow-up-codex', ticket, { SF_TASK_CHECK_CODEX: 'off' });
+  await policy(env, ['executor: codex']);
+  const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
+  const given = processEnv(env);
+  t.mock.property(process, 'env', { ...process.env, HOME: given.HOME, PATH: given.PATH, TMPDIR: given.TMPDIR });
+  const checks = new TaskChecks({ ...checkSettings(loadConfig(given), env.config), resolve: async () => workspace });
+  const revised = content.replace('Greet the reader in README.md.', 'Greet the reader twice in README.md.');
+  return {
+    env, revised,
+    check: async () => (await (await checks.startAuto('app', ticket, new AbortController().signal)).ended) ?? assert.fail('the check stored no record'),
+    revise: async () => writeTask(workspace, ticket, revised, new JobStore(env.state)),
+  };
+}
+
+test('a Codex primary follow-up reads the earlier findings and diff, and keeps only findings that stay open', async (t) => {
+  const { env, check, revise } = await followUpBench(t, 'P-8');
+  const fixed = finding('major', 'missing', '## Tests', 'No test is named.');
+  const open = finding('major', 'decision', '## Behaviour', 'The greeting is unclear.');
+  const previous = [{ id: 'F1', status: 'resolved', note: 'Names a test.' }, { id: 'F2', status: 'open', note: 'Still unclear beside API_TOKEN=abc123def456' }];
+  const saved = [previous[0]!, { ...previous[1]!, note: 'Still unclear beside API_TOKEN=[redacted]' }];
+  await codexScript(env, [{ output: output([fixed, open], 'not_ready') }, { output: { ...output([], 'ready'), previous } }]);
+  const first = await check();
+  assert.deepEqual([first.executor, first.mode, first.output?.verdict], ['codex', 'full', 'not_ready']);
+  await revise();
+  const second = await check();
+  assert.deepEqual([second.status, second.mode, second.follow_up_of, second.previous], ['checked', 'follow_up', first.sha256, saved], second.error ?? undefined);
+  assert.deepEqual([second.output?.verdict, second.output?.findings], ['not_ready', [open]]);
+  const { prompt } = (await codexLog(env)).at(-1)!;
+  assert.match(prompt, /<previous_findings>\nF1 [^]*No test is named\.[^]*F2 [^]*The greeting is unclear\./);
+  assert.match(prompt, /<task_file_diff>\n[^]*-Greet the reader in README\.md\.\n\+Greet the reader twice in README\.md\./);
 });
 
 test('SF-412: the executor rule: omitted, Codex beside Claude only with SF_TASK_CHECK_CODEX=auto and an author that asks for it; claude never runs Codex; both always does whoever wrote it, its reason the workspace\'s choice and the overlay\'s model cited as overlay; each omitted field inherits its setting', async () => {

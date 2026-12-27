@@ -79,7 +79,7 @@ const sameId = (given: string | null | undefined, id: string): boolean => given?
 
 // A finding that cites an earlier finding's ID replaces it. Otherwise a missing
 // answer or any answer marked open keeps the earlier finding.
-export function openPrevious(output: CheckOutput | FollowUpOutput, previous: readonly CheckFinding[]): CheckFinding[] {
+export function openPrevious(output: Pick<CheckOutput, 'findings'> | Pick<FollowUpOutput, 'findings' | 'previous'>, previous: readonly CheckFinding[]): CheckFinding[] {
   const answers = 'previous' in output ? output.previous : [];
   return previous.filter((_item, index) => {
     const id = previousId(index);

@@ -19,7 +19,7 @@
   /* The workspace palette (stripe and dot, at least 4:1 against --bg, --panel and --panel-2;
      blue and red apart from --accent and --del, so a stripe never reads as a highlight or an error). */
   --ws-blue: #3451b2; --ws-teal: #0f766e; --ws-green: #2f855a; --ws-olive: #6b7a12; --ws-orange: #c05621; --ws-red: #c53030; --ws-purple: #6f42c1; --ws-grey: #5f6b7a;
-  /* The Goals page's groups: the factory's own Tasks and the product workspaces'. */
+  /* The groups in the charts of Stats: the factory's own Tasks and the product workspaces'. */
   --g-factory: #2b6cb0; --g-product: #d6611a;
   /* The top bar's height, as web/header.ts measures it: one row or two. */
   --topbar-h: 49px;
@@ -1050,38 +1050,41 @@ pre.raw.doc .heading { font-weight: 700; }
   .dg-body { gap: 10px; }
 }
 
-/* Stats, Goals, Workflow and Settings: full pages like the digest's; tiles in a grid, the charts two
+/* Stats, Workflow and Settings: full pages like the digest's; tiles in a grid, the charts two
    per row from 900 px and one below, tables that scroll in their own box. The charts are inline SVG
    whose colours are classes over the theme tokens (no style attribute: the CSP has no unsafe-inline). */
-#stats, #goals, #workflow, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
-#goals .jhead .t1 .title, #workflow .jhead .t1 .title { font-size: 16px; font-weight: 600; }
-#goals .jhead .tools, #workflow .jhead .tools { flex-wrap: wrap; }
-/* Goals: the title and controls, four tiles, the 2×2 charts (Factory beneath Product, the user's
-   actions in --a-you, dashed readiness and solid landing lines with ringed markers), the lists, the
-   closed tables, and a week's Tasks in a side panel that scrolls inside. */
-#goals .gl-body { max-width: 1232px; gap: 16px; }
-.gl-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: flex-start; justify-content: space-between; }
-.gl-words { min-width: 0; flex: 1 1 420px; max-width: 620px; }
-.gl-title { margin: 0; font-size: 22px; font-weight: 600; }
-.gl-head .gl-lede { margin: 4px 0 0; font-size: 14px; }
-.gl-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.gl-tools .dg-pick { height: var(--control); font-size: 14px; }
-#goals .gl-tiles { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-.gl-tiles .st-tile { padding: 12px 14px; }
-.gl-tiles .st-tile-label { font-size: 13px; }
-.gl-tiles .st-tile-value { font-size: 28px; line-height: 1.3; }
-.gl-tiles .st-tile-sub { font-size: 13px; }
+#stats, #workflow, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#workflow .jhead .t1 .title { font-size: 16px; font-weight: 600; }
+#workflow .jhead .tools { flex-wrap: wrap; }
+/* The weekly delivery on Stats: four tiles, three charts (Factory beneath Product, the user's actions
+   in --a-you, and over the whole width the hours, with a plot for each group, dashed readiness and
+   solid landing lines with ringed markers), the lists and tables of the disclosure, and a week's Tasks
+   in a side panel that scrolls inside. */
 .gl-tiles .st-tile-sub b { color: var(--fg); }
+#stats .gl-unknown .st-tile-value { font-size: 18px; line-height: 36px; font-weight: 600; color: var(--muted); }
 .gl-unit { font-size: 16px; font-weight: 600; margin-left: 2px; }
-#goals .gl-chart { padding: 12px 14px; gap: 4px; }
+.st-chart.gl-chart { padding: 12px 14px; gap: 4px; }
 .gl-chart h4, .gl-list h4 { margin: 0; font-size: 15px; font-weight: 600; }
-.gl-chart .gl-lede { margin: 0; }
+.gl-chart .gl-lede, .gl-empty { margin: 0; }
+.gl-time { grid-column: 1 / -1; }
+.gl-plots { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px 24px; }
+@media (min-width: 900px) { .gl-plots { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.gl-plot { display: grid; gap: 4px; min-width: 0; align-content: start; }
+.gl-plot h5 { margin: 4px 0 0; font-size: 13px; font-weight: 600; }
 .gl-svg { width: 100%; }
-.gl-svg .st-axis { font-size: 11px; }
+/* A drawing shrinks with its box, its letters with it: a narrow box gives them larger ones. */
+.gl-chart, .gl-plot { container-type: inline-size; }
+.gl-svg .gl-value { fill: var(--fg); font: 600 11px var(--sans); }
+@container (max-width: 520px) {
+  .gl-svg :is(.st-axis, .gl-value) { font-size: 14px; }
+  .gl-end-name { display: none; }
+}
+@container (max-width: 400px) {
+  .gl-svg :is(.st-axis, .gl-value) { font-size: 19px; }
+}
 .gl-grid { stroke: var(--border); stroke-width: 1; opacity: .7; }
 .gl-hit { fill: transparent; }
 .gl-week:hover .gl-hit { fill: var(--panel-2); }
-.gl-value { fill: var(--fg); font: 600 11px var(--sans); }
 .gl-svg path.gl-factory { fill: var(--g-factory); }
 .gl-svg path.gl-product { fill: var(--g-product); }
 .gl-svg path.gl-actions { fill: var(--a-you); }
@@ -1102,11 +1105,9 @@ pre.raw.doc .heading { font-weight: 700; }
 .gl-swatch-line.gl-dashed { border-top-style: dashed; }
 .gl-swatch-line.gl-factory { border-color: var(--g-factory); }
 .gl-swatch-line.gl-product { border-color: var(--g-product); }
-#goals .gl-list { padding: 12px 14px; }
+.st-chart.gl-list { padding: 12px 14px; }
 .gl-list ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 14px; color: var(--muted); }
 .gl-item-name { color: var(--fg); }
-.gl-tables > summary { cursor: pointer; color: var(--accent); font-size: 14px; }
-.gl-tables-body { display: grid; gap: 18px; margin-top: 12px; min-width: 0; }
 .gl-tasks { display: flex; gap: 8px; align-items: center; }
 .gl-panel { position: fixed; top: var(--topbar-h); right: 0; bottom: 0; z-index: 7; width: min(440px, 100vw); display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow); }
 .gl-panel-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }
@@ -1362,29 +1363,36 @@ pre.raw.doc .heading { font-weight: 700; }
 .st-table .num { text-align: right; }
 .st-notes p { margin: 0; }
 .st-link { color: var(--accent); }
-/* The Stats page: the bar, then the title with the period and the read's time, four tiles (one row
-   from 1000 px, two below, one under 520 px; the Warnings tile amber while one is open), the
-   warnings and the jobs in cards. Only the jobs table scrolls sideways, inside its .st-scroll. */
+/* The Stats page: the title with the dates, the period and Refresh; how the weekly delivery was read,
+   its tiles (four in a row from 1000 px, two below, one under 520 px), the line that counts the open
+   warnings and the charts; then the same for the jobs, the warnings and the jobs in cards, and the
+   numbers behind a disclosure. A table scrolls sideways inside its .st-scroll, the page never. */
 .st-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #stats .form2 { overflow-x: hidden; }
-#stats .st-body { max-width: 1240px; gap: 16px; }
-.st-head { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+#stats .st-body { max-width: 1240px; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.st-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
+.st-words { min-width: 0; }
 .st-title { margin: 0; font-size: 20px; font-weight: 700; }
+.st-lede { margin: 2px 0 0; color: var(--muted); }
+.st-tools { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; min-width: 0; }
 .st-period button { line-height: 30px; padding: 0 12px; font-size: 14px; }
 .st-period button.on { background: var(--selected); color: var(--accent); font-weight: 600; }
-.st-asof { font-size: 13px; color: var(--muted); }
+.st-dates { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.st-status { margin: 0; }
+.st-failed { justify-items: start; }
+.st-failed p { margin: 0; overflow-wrap: anywhere; }
 #stats .st-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 999px) { #stats .st-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 519px) { #stats .st-tiles { grid-template-columns: minmax(0, 1fr); } }
 #stats .st-tile { padding: 12px 16px; display: grid; gap: 2px; align-content: start; }
-#stats .st-tile > span { display: block; }
 #stats .st-tile-label { font-size: 13px; font-weight: 600; }
 #stats .st-tile-value { font-size: 28px; line-height: 1.3; font-weight: 700; color: var(--fg); }
 #stats .st-tile-sub { font-size: 13px; }
-.st-tile-go { margin: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
-.st-tile-go:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#stats .st-tile-warn { border-color: var(--warn); background: var(--warn-bg); }
-#stats .st-tile-warn :is(.st-tile-label, .st-tile-sub) { color: var(--fg); }
+.st-warnline { justify-self: start; min-height: var(--control); padding: 0 12px; border: 1px solid var(--warn); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--fg); font-size: 14px; font-weight: 600; text-align: left; cursor: pointer; }
+.st-warnline:hover { text-decoration: underline; }
+.st-numbers > summary { cursor: pointer; color: var(--accent); font-size: 14px; }
+.st-numbers-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; margin-top: 12px; min-width: 0; }
+.st-numbers-body .st-sec > p { margin: 0; }
 .st-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 20px; display: grid; gap: 10px; min-width: 0; }
 .st-card-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
 .st-card-head h3 { margin: 0; font-size: 17px; font-weight: 700; }
@@ -1652,7 +1660,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 @media (max-width: 767px), (hover: none) {
   .btn, .btn.small, :is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn { min-height: 44px; min-width: 44px; height: auto; white-space: normal; max-width: 100%; }
   .switch button, .seg2 button { display: inline-flex; align-items: center; min-height: 44px; }
-  .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
+  .st-warnline, .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"] { min-height: 44px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }

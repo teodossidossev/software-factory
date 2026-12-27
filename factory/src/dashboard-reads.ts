@@ -25,7 +25,7 @@ import { listPrototypes, PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, type Prototype
 import { WORKSPACE_NAME_PATTERN } from './registry.js';
 import { skillsForClients, skillsView } from './skill-uses.js';
 import { skillText } from './skills.js';
-import { STATS_DAYS, type StatsDays } from './stats.js';
+import { STATS_DAYS, STATS_WEEKS } from './stats.js';
 import { type CheckMode, type CheckRecord, type CheckVerdict, recordMode, recordVerdict } from './task-check.js';
 import { jiraSourceOf } from './jira-plan.js';
 import { readVisionPage, VISION_PAGE_CSP } from './vision.js';
@@ -349,13 +349,15 @@ export function readHandlers(ctx: DashboardContext) {
   async function statsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
     const keys = [...query.keys()];
     const days = STATS_DAYS.find((value) => String(value) === query.get('days'));
+    const weeks = STATS_WEEKS.find((value) => String(value) === query.get('weeks'));
+    const period = days !== undefined && !keys.includes('weeks') ? { days } : weeks !== undefined && !keys.includes('days') ? { weeks } : undefined;
     const workspace = query.get('workspace');
-    if (days === undefined || new Set(keys).size !== keys.length || keys.some((key) => key !== 'days' && key !== 'workspace')
+    if (period === undefined || new Set(keys).size !== keys.length || keys.some((key) => key !== 'days' && key !== 'weeks' && key !== 'workspace')
       || (workspace !== null && !WORKSPACE_NAME_PATTERN.test(workspace))) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, await stats.compute({ days: days satisfies StatsDays, workspace }));
+    sendJson(res, 200, await stats.compute({ ...period, workspace }));
   }
 
   async function landingsSearch(res: ServerResponse, query: URLSearchParams): Promise<void> {

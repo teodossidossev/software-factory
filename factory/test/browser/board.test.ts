@@ -195,8 +195,8 @@ const focus = (fx: Fixture): Promise<string> => fx.page.evaluate(() => {
   const node = document.activeElement;
   return node === null ? '' : node.id !== '' ? node.id : node.tagName === 'H2' ? `h2 ${node.textContent}` : node.tagName;
 });
-const HEADINGS: Readonly<Record<string, string>> = { goals: 'h2 How the factory is doing', stats: 'h2 Stats', digest: 'h2 Morning digest', worklog: 'h2 Worklog' };
-const DRAWN: Readonly<Record<string, string>> = { goals: '#goals .gl-tiles', stats: '#stats .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-table' };
+const HEADINGS: Readonly<Record<string, string>> = { stats: 'h2 Stats', digest: 'h2 Morning digest', worklog: 'h2 Worklog' };
+const DRAWN: Readonly<Record<string, string>> = { stats: '#stats .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-table' };
 const menuItem = (fx: Fixture, part: string) => fx.page.locator('#settings-menu').getByRole('menuitem', { name: part });
 async function openPart(fx: Fixture, part: string): Promise<void> {
   await fx.page.locator('#open-settings').click();
@@ -212,13 +212,13 @@ const barEnd = (fx: Fixture): Promise<number> => fx.page.locator('#topbar').eval
 
 // Every kind of page by its address: the element that shows it, and the entry marked.
 const EVERY_PAGE: ReadonlyArray<readonly [string, string, string]> = [
-  ['home', '#board', 'open-home'], ['board', '#board', 'open-board'], ['goals', '#goals', 'open-goals'], ['stats', '#stats', 'open-stats'], ['digest', '#digest', 'open-digest'], ['worklog', '#worklog', 'open-worklog'],
+  ['home', '#board', 'open-home'], ['board', '#board', 'open-board'], ['stats', '#stats', 'open-stats'], ['digest', '#digest', 'open-digest'], ['worklog', '#worklog', 'open-worklog'],
   ['workflow', '#workflow', 'open-settings'], ['settings', '#settings', 'open-settings'], ['settings/digest', '#settings', 'open-settings'], ['new-ticket', '#new-ticket', 'open-new-ticket'],
   [`${WS}/${JOBS.ready}`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/changes`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/mr`, '#job', 'open-board'],
   [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket', 'open-board'], [`archive/${WS}/${JOBS.pushed}/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`, '#archived-mr', 'open-board'],
 ];
 
-browserTest('top bar: every page opened by its address, then by Back and Forward, has the same bar above it with its entry marked and nothing of the page under it; Goals, Stats, Digest and Worklog have the focus on their heading before their data arrive and after', async (fx) => {
+browserTest('top bar: every page opened by its address, then by Back and Forward, has the same bar above it with its entry marked and nothing of the page under it; Stats, Digest and Worklog have the focus on their heading before their data arrive and after; #goals is Stats in the same entry of the history', async (fx) => {
   const reads = await fixtureData(fx);
   await fx.open('home');
   await fx.page.locator('#open-worklog').waitFor();
@@ -260,6 +260,22 @@ browserTest('top bar: every page opened by its address, then by Back and Forward
     await fx.page.goForward();
     await check(index, 'by Forward');
   }
+
+  // The old address of Goals between two pages: Back and Forward go over one entry, which is Stats.
+  await fx.open('digest');
+  const stats = EVERY_PAGE.findIndex(([address]) => address === 'stats');
+  const digest = EVERY_PAGE.findIndex(([address]) => address === 'digest');
+  const before = await fx.page.evaluate(() => history.length);
+  await fx.open('goals');
+  await check(stats, 'for #goals');
+  assert.equal(await fx.page.evaluate(() => history.length), before + 1);
+  await fx.open('worklog');
+  await fx.page.goBack();
+  await check(stats, 'by Back to #goals');
+  await fx.page.goBack();
+  await check(digest, 'by Back over #goals');
+  await fx.page.goForward();
+  await check(stats, 'by Forward to #goals');
 
   // Loaded at the address, the browser goes to the element that it names; the heading keeps the focus.
   for (const address of Object.keys(HEADINGS)) {
@@ -348,10 +364,10 @@ browserTest('top bar: the skip link is the first tab stop, in sight while it has
   await fx.page.keyboard.press('Enter');
   assert.equal(await fx.page.evaluate(() => document.activeElement?.matches('#jhead .crumbs .back')), true);
   assert.equal(await stream(), before);
-  await fx.page.locator('#open-goals').focus();
+  await fx.page.locator('#open-stats').focus();
   await fx.page.keyboard.press('Enter');
-  await fx.page.locator('#goals').waitFor();
-  assert.deepEqual([hash(fx), await stream()], ['#goals', before]);
+  await fx.page.locator('#stats').waitFor();
+  assert.deepEqual([hash(fx), await stream()], ['#stats', before]);
   assert.deepEqual(fx.problems.filter((problem) => !problem.includes('archived-mr') && !problem.includes('404')), []);
 });
 
@@ -366,7 +382,7 @@ browserTest('top bar: the keys of the Board, the Stream and Changes leave a focu
     await fx.open(address);
     await fx.page.locator(drawn).first().waitFor();
     const before = await marked();
-    for (const id of ['open-goals', 'open-settings', 'skip']) {
+    for (const id of ['open-stats', 'open-settings', 'skip']) {
       await fx.page.locator(`#${id}`).focus();
       for (const key of keys) {
         await fx.page.keyboard.press(key);
@@ -378,7 +394,7 @@ browserTest('top bar: the keys of the Board, the Stream and Changes leave a focu
   await fx.page.locator('#tlist .trow.sel').focus();
   await fx.page.keyboard.press('s');
   await eventually(async () => hash(fx), `#${WS}/${JOBS.ready}`);
-  await fx.page.locator('#open-goals').focus();
+  await fx.page.locator('#open-stats').focus();
   await fx.page.keyboard.press('Escape');
   await eventually(async () => hash(fx), '#board');
 });
@@ -404,7 +420,7 @@ browserTest('top bar: Ctrl+S on an entry, an item of the menu Settings, a select
       await fx.page.waitForTimeout(150);
       assert.deepEqual([saves(), hash(fx), await box.inputValue()], [[], `#${address}`, typed], `${where} at #${address}`);
     };
-    for (const id of ['open-goals', 'open-settings', 'skip']) {
+    for (const id of ['open-stats', 'open-settings', 'skip']) {
       await fx.page.locator(`#${id}`).focus();
       await press(id);
     }
@@ -525,11 +541,11 @@ browserTest('top bar: a begun New ticket asks before the bar, the menu Settings 
   // A click where the entry stands, whatever lies there, and a key on it.
   const deaf = async (at: string, stays: string): Promise<void> => {
     const was = [hash(fx), await focus(fx)];
-    for (const id of ['open-goals', 'open-settings', 'open-new-ticket']) {
+    for (const id of ['open-stats', 'open-settings', 'open-new-ticket']) {
       const box = (await fx.page.locator(`#${id}`).boundingBox())!;
       await fx.page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     }
-    for (const id of ['open-goals', 'open-settings', 'skip']) {
+    for (const id of ['open-stats', 'open-settings', 'skip']) {
       await fx.page.evaluate((name) => document.getElementById(name)!.focus(), id);
       assert.notEqual(await focus(fx), id, at);
     }
@@ -574,8 +590,8 @@ browserTest('top bar: a begun New ticket asks before the bar, the menu Settings 
   });
   await deaf('the confirmation above the Board', '#ticket-confirm');
   await fx.page.locator('#ticket-cancel').click();
-  await fx.page.locator('#open-goals').click();
-  await eventually(async () => hash(fx), '#goals');
+  await fx.page.locator('#open-stats').click();
+  await eventually(async () => hash(fx), '#stats');
 
   await fx.page.setViewportSize({ width: 1280, height: 800 });
   await fx.open(`${WS}/${PLANNED.unqueued}/ticket`);
@@ -595,7 +611,7 @@ browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the
   await fx.open('board');
   await fx.page.locator('#open-worklog').waitFor();
   assert.deepEqual(await fx.page.locator('.topbar .tabs > a:visible, .topbar .tabs button').allTextContents().then((texts) => texts.map((text) => text.replace(/\s+/g, ' ').trim())),
-    ['Home 3', 'Board', 'Goals', 'Stats', 'Digest', 'Worklog (1)', 'Settings ▾']);
+    ['Home 3', 'Board', 'Stats', 'Digest', 'Worklog (1)', 'Settings ▾']);
   const button = fx.page.locator('#open-settings');
   const menu = fx.page.locator('#settings-menu');
   await button.click();
@@ -678,7 +694,7 @@ browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the
 });
 
 for (const width of [1280, 360] as const) {
-  browserTest(`top bar: at ${width} px it stays in sight over the week panel of Goals and the panel of Skills; another page or part, chosen in it or reached by Back, closes them, and Goals opens again on its heading`, async (fx) => {
+  browserTest(`top bar: at ${width} px it stays in sight over the week panel of Stats and the panel of Skills; another page or part, chosen in it or reached by Back, closes them, and Stats opens again on its heading`, async (fx) => {
     await fixtureData(fx);
     await fx.page.setViewportSize({ width, height: 800 });
     await fx.open('digest');
@@ -686,27 +702,30 @@ for (const width of [1280, 360] as const) {
       : address.startsWith('settings/') ? openPart(fx, item) : fx.page.locator(`#open-${address}`).click());
     const week = fx.page.locator('.gl-panel');
     const openWeek = async (): Promise<void> => {
-      await fx.page.locator('#goals .gl-tiles').waitFor();
-      if (await fx.page.locator('.gl-tables').getAttribute('open') === null) {
-        await fx.page.locator('.gl-tables > summary').click();
+      // Both parts, so that no answer moves what is clicked.
+      await fx.page.locator('#stats .gl-tiles').waitFor();
+      await fx.page.locator('#stats .st-jobtable').waitFor();
+      if (await fx.page.locator('.st-numbers').getAttribute('open') === null) {
+        await fx.page.locator('.st-numbers > summary').click();
       }
-      await fx.page.locator('[data-gl^="week-"]').first().click();
+      await fx.page.locator('[data-st^="week-"]').first().click();
       await week.waitFor();
       assert.deepEqual([await topOf(fx, '.gl-panel') === await barEnd(fx), await onTop(fx, '#open-new-ticket'), await onTop(fx, '.topbar .brand img')], [true, true, true]);
     };
     const onHeading = async (): Promise<void> => {
-      await fx.page.locator('#goals').waitFor();
-      await eventually(() => focus(fx), HEADINGS.goals!);
+      await fx.page.locator('#stats').waitFor();
+      await eventually(() => focus(fx), HEADINGS.stats!);
       // Measured in one step, because the page is drawn anew when its data arrive; then once more after that.
       const shown = (): Promise<[number, boolean]> => fx.page.evaluate(() => {
-        const { top } = document.querySelector('.gl-title')!.getBoundingClientRect();
+        const { top } = document.querySelector('#stats .st-title')!.getBoundingClientRect();
         return [document.querySelectorAll('.gl-panel').length, top >= document.getElementById('topbar')!.getBoundingClientRect().bottom && top < 400];
       });
       assert.deepEqual(await shown(), [0, true]);
-      await fx.page.locator('#goals .gl-tiles').waitFor();
-      assert.deepEqual([await shown(), await focus(fx)], [[0, true], HEADINGS.goals!]);
+      await fx.page.locator('#stats .gl-tiles').waitFor();
+      await fx.page.locator('#stats .st-jobtable').waitFor();
+      assert.deepEqual([await shown(), await focus(fx)], [[0, true], HEADINGS.stats!]);
     };
-    await fx.open('goals');
+    await fx.open('stats');
     await openWeek();
     await choose('digest', '');
     await fx.page.locator('#digest').waitFor();
@@ -762,8 +781,8 @@ browserTest('top bar: the menu Settings and the panel about the factory\'s healt
   const viewer = (await fx.page.locator('.tk-viewer').boundingBox())!;
   assert.deepEqual([Math.round(viewer.x), Math.round(viewer.y) - await barEnd(fx), Math.round(viewer.x + viewer.width), Math.round(viewer.y + viewer.height)], [64, 8, 1216, 760]);
   await overAll('the picture');
-  await fx.page.locator('#open-goals').click();
-  await eventually(async () => hash(fx), '#goals');
+  await fx.page.locator('#open-stats').click();
+  await eventually(async () => hash(fx), '#stats');
 });
 
 browserTest('top bar: Settings is one page under it, whose Workflow link opens the Workflow page; Home shows Needs you', async (fx) => {

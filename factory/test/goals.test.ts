@@ -101,6 +101,23 @@ test('mondayOf: a Sunday night belongs to its week, the next Monday just after m
   assert.equal(mondayOf('2026-11-08T22:30:00.000Z'), '2026-11-09');
 });
 
+test('local_date: the local day of generated_at, just before and just after midnight; an answer is kept ten seconds, also across midnight', async () => {
+  const env = await newEnv('goals-local-date');
+  let clock = Date.parse(on('2026-11-08', '23:59')) + 55_000;
+  const goals = new Goals(env.state, new JobStore(env.state), { now: () => new Date(clock) });
+  const read = async (): Promise<[string, string, string]> => {
+    const payload = await goals.compute({ workspace: null });
+    return [payload.generated_at, payload.local_date, payload.overview.weeks[0]!.week];
+  };
+  const sunday = ['2026-11-08T21:59:55.000Z', '2026-11-08', '2026-11-02'];
+  assert.deepEqual(await read(), sunday);
+  // 00:00:04 on Monday: still the answer of Sunday.
+  clock += STATS_CACHE_MS - 1000;
+  assert.deepEqual(await read(), sunday);
+  clock += 1000;
+  assert.deepEqual(await read(), ['2026-11-08T22:00:05.000Z', '2026-11-09', '2026-11-09']);
+});
+
 test('weeks: Tasks by the week of their first landing, per-point ratios over the Tasks with both, coverage, unpointed and unknown; undated merges; the workspace filter', async () => {
   const env = await newEnv('goals-weeks');
   const jobs = new JobStore(env.state);

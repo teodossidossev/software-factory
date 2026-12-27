@@ -10,7 +10,6 @@ const LIMIT_MAX = 20;
 const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   home: () => openHome(),
   board: () => showMain('board'),
-  goals: () => openGoals(),
   stats: () => openStats(),
   digest: () => openDigest(null),
   worklog: () => openWorklog(),
@@ -24,10 +23,10 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
 // A page's name in the browser's tab, by its screen. A job, a plan and an archived merge request have
 // their ticket's.
 const PAGE_NAMES: Readonly<Record<string, string>> = {
-  home: 'Home', board: 'Board', goals: 'Goals', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', settings: 'Settings', workflow: 'Workflows', 'new-ticket': 'New ticket',
+  home: 'Home', board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', settings: 'Settings', workflow: 'Workflows', 'new-ticket': 'New ticket',
 };
 const ENTRY_OF: Readonly<Record<string, string>> = {
-  home: 'open-home', board: 'open-board', goals: 'open-goals', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
+  home: 'open-home', board: 'open-board', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
 };
 const FILTERED_PAGES: readonly string[] = ['home', 'board', 'stats'];
 
@@ -65,10 +64,12 @@ function renderHomeCount(): void {
   setAttr(byId('open-home'), 'title', n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
 }
 
-// Options that stay keep their elements, so an open list is not closed by a new count.
-function renderFilter(): void {
+// Options that stay keep their elements, so an open list is not closed by a new count. Returns true
+// when the chosen workspace is no longer registered and the choice went to All workspaces.
+function renderFilter(): boolean {
   const names = (state.workspaces ?? []).map((row) => row.name);
-  if (state.filter !== '' && state.workspaces !== null && !names.includes(state.filter)) {
+  const gone = state.filter !== '' && state.workspaces !== null && !names.includes(state.filter);
+  if (gone) {
     state.filter = '';
   }
   const node = byIdAs('workspace-filter', 'select');
@@ -95,6 +96,7 @@ function renderFilter(): void {
   if (node.value !== state.filter) {
     node.value = state.filter;
   }
+  return gone;
 }
 
 // Where the user is, in the words of the bar. entry: the key of ENTRY_OF that is marked, null for
@@ -174,11 +176,15 @@ function renderPlace(): void {
 
 function renderHeader(): void {
   renderHomeCount();
-  renderFilter();
+  const gone = renderFilter();
   renderSettingsMenu();
   renderPlace();
   renderPill();
   renderRunQueue();
+  // After renderPlace, which hides the choice when no workspace is left.
+  if (gone && ui.screen === 'stats') {
+    statsWorkspaceGone();
+  }
 }
 
 let barWatched = false;
@@ -274,7 +280,7 @@ function skipToContent(event: MouseEvent): void {
 // Where a page of one heading has the focus when it opens. An address that is typed or opened names
 // the page's own element, and the browser goes there with the next frame, which takes the focus off
 // the heading: it comes back then.
-function focusHeading(page: 'goals' | 'digest' | 'worklog' | 'stats'): void {
+function focusHeading(page: 'digest' | 'worklog' | 'stats'): void {
   const heading = (): HTMLElement | null => byId(page).querySelector<HTMLElement>('h2');
   heading()?.focus();
   requestAnimationFrame(() => {
@@ -469,8 +475,7 @@ function initHeader(): void {
       setHash();
     }
     if (ui.screen === 'stats') {
-      renderStats();
-      void loadStats();
+      loadStats();
     }
   });
 }

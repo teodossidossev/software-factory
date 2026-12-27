@@ -32,6 +32,7 @@
   <script src="planner.js" defer></script>
   <script src="planning-source.js" defer></script>
   <script src="reports.js" defer></script>
+  <script src="stats-page.js" defer></script>
   <script src="goals.js" defer></script>
   <script src="workflow-stops.js" defer></script>
   <script src="workflow-planning.js" defer></script>
@@ -66,7 +67,6 @@
     <nav class="tabs" aria-label="Pages">
       <a id="open-home" class="tab" href="#home" data-page="home">Home <span id="home-count" class="count you" hidden></span></a>
       <a id="open-board" class="tab" href="#board" data-page="board">Board</a>
-      <a id="open-goals" class="tab" href="#goals" data-page="goals">Goals</a>
       <a id="open-stats" class="tab" href="#stats" data-page="stats">Stats</a>
       <a id="open-digest" class="tab" href="#digest" data-page="digest">Digest</a>
       <a id="open-worklog" class="tab" href="#worklog" data-page="worklog" hidden>Worklog <span id="worklog-count" class="count"></span></a>
@@ -88,7 +88,6 @@
       <option value="" id="page-none" disabled hidden></option>
       <option value="home">Home</option>
       <option value="board">Board</option>
-      <option value="goals">Goals</option>
       <option value="stats">Stats</option>
       <option value="digest">Digest</option>
       <option value="worklog" id="page-worklog" hidden disabled>Worklog</option>
@@ -250,11 +249,10 @@
   <!-- The daily worklog: the open days, History and the selected day (worklog.js, worklog-day.js). -->
   <section id="worklog" hidden aria-label="Worklog"></section>
 
-  <!-- The Stats page (reports.js): the main numbers, the warnings and the jobs. -->
+  <!-- The Stats page (stats-page.js), for the workspace of the bar and one period of weeks: the weekly
+       delivery in tiles, charts and tables with a week's Tasks in a side panel (goals.js), the
+       warnings and the jobs (reports.js). -->
   <section id="stats" hidden aria-label="Stats"><div id="stats-view" class="st-view"></div></section>
-
-  <!-- The Goals page: the delivered Tasks by week, per point, with the user's actions (goals.js). -->
-  <section id="goals" hidden aria-label="Goals"></section>
 
   <!-- The Workflow page (workflow-view.js) in three views: Steps, how a ticket reaches main, one rail
        from the planning through the Start rule and the job (workflow-planning.js) to the part after

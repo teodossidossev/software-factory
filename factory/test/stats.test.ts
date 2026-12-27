@@ -419,6 +419,81 @@ test('cost_spike: a day above twice the median of the cost days before, with 7 s
   assert.deepEqual(six.warnings, []);
 });
 
+test('weeks: whole local weeks from the oldest Monday through today, over the change of the clock and from Sunday into Monday; the answer has weeks and no days, one to days has no weeks', async () => {
+  const env = await newEnv('stats-weeks');
+  const jobs = new JobStore(env.state);
+  // The first Monday of six weeks, still summer time, and the minute before it.
+  await makeJob(jobs, 'app', 'M-1', [{ ended: '2026-09-27T21:00:00.000Z', cost: 1 }], { state: 'pushed', created_at: '2026-09-27T21:00:00.000Z', updated_at: '2026-09-27T21:00:00.000Z' });
+  await makeJob(jobs, 'app', 'S-1', [{ ended: '2026-09-27T20:59:00.000Z', cost: 2 }], { state: 'pushed', created_at: '2026-09-27T20:59:00.000Z', updated_at: '2026-09-27T20:59:00.000Z' });
+  const six = await stats(env.state, jobs).compute({ weeks: 6, workspace: null });
+  assert.deepEqual([six.weeks, six.days, six.period], [6, null, { from: '2026-09-28', to: '2026-11-07' }]);
+  assert.deepEqual([six.days_rows.length, six.days_rows[0]!.day, six.days_rows.at(-1)!.day], [41, '2026-09-28', '2026-11-07']);
+  assert.deepEqual([six.jobs.map((row) => row.ticket), six.totals.cost_usd], [['M-1'], 1]);
+  const twelve = await stats(env.state, jobs).compute({ weeks: 12, workspace: null });
+  assert.deepEqual([twelve.weeks, twelve.days, twelve.period, twelve.days_rows.length], [12, null, { from: '2026-08-17', to: '2026-11-07' }, 83]);
+  assert.deepEqual([twelve.jobs.map((row) => row.ticket), twelve.totals.cost_usd], [['S-1', 'M-1'], 3]);
+
+  const days = await stats(env.state, jobs).compute({ days: 30, workspace: null });
+  assert.deepEqual([Object.hasOwn(days, 'weeks'), days.days, days.period], [false, 30, { from: '2026-10-09', to: '2026-11-07' }]);
+  assert.deepEqual(Object.keys(six).filter((key) => key !== 'weeks').sort(), Object.keys(days).sort());
+
+  // One Stats keeps the answers of six and of twelve weeks apart, and an answer ten seconds.
+  let clock = Date.parse(on('2026-11-08', '23:59')) + 55_000;
+  const one = stats(env.state, jobs, { now: () => new Date(clock) });
+  const read = async (weeks: 6 | 12): Promise<string> => {
+    const { period } = await one.compute({ weeks, workspace: null });
+    return `${period.from} ${period.to}`;
+  };
+  assert.deepEqual([await read(6), await read(12)], ['2026-09-28 2026-11-08', '2026-08-17 2026-11-08']);
+  clock += STATS_CACHE_MS - 1000;
+  assert.equal(await read(6), '2026-09-28 2026-11-08');
+  clock += 1000;
+  assert.deepEqual([await read(6), await read(12)], ['2026-10-05 2026-11-09', '2026-08-24 2026-11-09']);
+});
+
+test('weeks: a job and warnings that only twelve weeks reach; a job that has not ended is in both, whatever its age; the unusual jobs of the last 7 days in both; the days before the window still compare', async () => {
+  const env = await newEnv('stats-weeks-rows');
+  const jobs = new JobStore(env.state);
+  // Seven days with a cost before the first Monday of twelve weeks, then a costly first Monday.
+  const before = Array.from({ length: 7 }, (_, index) => ({ ended: on(`2026-08-${10 + index}`), cost: 2 }));
+  await makeJob(jobs, 'spike', 'H-1', before, { state: 'pushed', created_at: on('2026-08-10'), updated_at: on('2026-08-16') });
+  await makeJob(jobs, 'spike', 'K-1', [{ ended: on('2026-08-17'), cost: 10 }], { state: 'pushed', created_at: on('2026-08-17'), updated_at: on('2026-08-17') });
+  await makeJob(jobs, 'spike', 'O-1', [], { state: 'paused', created_at: on('2026-01-05'), updated_at: on('2026-01-06') });
+  // Three failed plan checks in a row, the last one in week seven.
+  for (const [index, day] of ['2026-09-21', '2026-09-22', '2026-09-23'].entries()) {
+    await check(env.state, 'spike', 'T-1', String(index), 'failed', on(day), []);
+  }
+  await references(jobs, 'ref', 5, 1, 1, 0);
+  await unusual(jobs, 'ref', 'B-7', 7, 1, on('2026-11-01', '00:05'));
+  await unusual(jobs, 'ref', 'B-8', 7, 1, on('2026-10-31', '23:55'));
+
+  const read = async (weeks: 6 | 12, workspace: string) => {
+    const payload = await stats(env.state, jobs).compute({ weeks, workspace });
+    return { tickets: payload.jobs.map((row) => row.ticket).sort(), warnings: payload.warnings.map((warning) => `${warning.kind} ${warning.at}`) };
+  };
+  assert.deepEqual(await read(6, 'spike'), { tickets: ['O-1'], warnings: [] });
+  assert.deepEqual(await read(12, 'spike'), {
+    tickets: ['K-1', 'O-1'], warnings: [`stage_failing ${on('2026-09-23')}`, `cost_spike ${new Date(2026, 7, 17).toISOString()}`],
+  });
+  for (const weeks of [6, 12] as const) {
+    assert.deepEqual((await read(weeks, 'ref')).warnings, [`job_unusual ${on('2026-11-01', '00:05')}`], `${weeks} weeks`);
+  }
+});
+
+test('weeks: the window comes before the limit of 200 rows: dearer jobs outside it leave a cheaper one in the list, and of more than 200 inside it the 200 dearest stay', async () => {
+  const env = await newEnv('stats-weeks-limit');
+  const jobs = new JobStore(env.state);
+  const old = on('2026-09-01');
+  for (let index = 0; index < 205; index += 1) {
+    await makeJob(jobs, 'app', `D-${index}`, [{ ended: old, cost: 9 }], { state: 'pushed', created_at: old, updated_at: old });
+  }
+  await makeJob(jobs, 'app', 'C-1', [{ ended: on('2026-11-05'), cost: 0.5 }], { state: 'pushed' });
+  const six = await stats(env.state, jobs).compute({ weeks: 6, workspace: 'app' });
+  assert.deepEqual(six.jobs.map((row) => row.ticket), ['C-1']);
+  const twelve = await stats(env.state, jobs).compute({ weeks: 12, workspace: 'app' });
+  assert.deepEqual([twelve.jobs.length, twelve.jobs.every((row) => row.cost_usd === 9), twelve.totals.jobs_started], [200, true, 206]);
+});
+
 test('now from the current job states and queue.json (a broken one gives null); time to ready from the first ready line; the workspace filter', async () => {
   const env = await newEnv('stats-now');
   const jobs = new JobStore(env.state);

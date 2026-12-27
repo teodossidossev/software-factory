@@ -9,7 +9,7 @@
 // fake Chrome (test/support/fake-chrome.ts), the worktree's pages, readiness checks and replies
 // used, a legacy fixture's too, its failures (compile, exports, selection, the fixture worker's
 // exit, overflow, invalid messages, errors and time) and its cancel, the scratch folder gone after each;
-// the Goals readiness on both versions of the page (with tiles, and with one weekly table); where a
+// the readiness of Stats, and that of Goals for a fixture from before, on both versions of that page; where a
 // Chrome is installed, every page of this checkout's dashboard captured with it through the
 // pass-through bwrap (and #workflow on an older api/workflows answer without action_settings), and where the real bubblewrap starts too, one capture in both for real, with a
 // worktree script run in the worker's own sandbox; and the fixture replies.
@@ -75,7 +75,7 @@ const OWN_WORKFLOW = [RUNNING_STEP, COMPLETED, `${COMPLETED}/changes`, `${COMPLE
 const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixture/${ticket}/mr`);
 // The shared pages: the preparing job's page (S6) too, as app.css wraps its strip's Cypress note, and
 // every Merge request screen, so a change of factory/static/ shows each.
-const SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
+const SHARED = ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
 const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
@@ -97,7 +97,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflow-landing.ts', ['#workflow', '#workflow/tell_team']],
     // The comparison has the words of the rows, and a panel of the details once a cell is open.
     ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare']], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare']], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
-    ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
+    // The page of Stats, and what it draws of the weekly delivery; its warnings and jobs share a script with the Digest.
+    ['stats-page.ts', ['#stats']], ['goals.ts', ['#stats']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the Morning digest's controls on Settings share one
     // script; the Digest's cards and footer have their own.
     ['digest-brief.ts', ['#digest', '#settings']], ['digest-cards.ts', ['#digest']],
@@ -128,7 +129,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
     ['test-entries.ts', [S6]],
     ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
-    ['routing.ts', ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
+    ['routing.ts', ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
   for (const [name, hashes] of cases) {
     assert.deepEqual(dashboardHashesOf([`factory/web/${name}`]), hashes, name);
@@ -142,30 +143,36 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     assert.deepEqual(dashboardHashesOf([path]), [], path);
   }
   // A change of the scripts that open the pages under the top bar shows every kind of page.
-  const pages = ['header', 'routing', 'home', 'job-page', 'planning-source', 'reports', 'goals', 'worklog', 'settings'].map((name) => `factory/web/${name}.ts`);
-  const kinds = ['#home', '#board', J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#goals', '#stats', '#digest', '#worklog', '#workflow', '#settings', '#new-ticket'];
+  const pages = ['header', 'routing', 'home', 'job-page', 'planning-source', 'reports', 'stats-page', 'worklog', 'settings'].map((name) => `factory/web/${name}.ts`);
+  const kinds = ['#home', '#board', J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#stats', '#digest', '#worklog', '#workflow', '#settings', '#new-ticket'];
   assert.deepEqual(kinds.filter((hash) => !dashboardHashesOf(pages).includes(hash)), []);
   // Each page once, in PAGES order, whatever the order of the files.
-  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
-  assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#settings/skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
+  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
+  assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared, '#settings/skills'].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
   // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's row has its Edit.
-  assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
+  assert.deepEqual([ALL.includes('#skills') || ALL.includes('#goals'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
     [false, true, { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' }]);
   // Its Skills section right after it, ready once Used by has the lines of the fixture's two skills in use.
   assert.deepEqual([ALL.indexOf('#settings/skills') === ALL.indexOf('#settings') + 1, PAGES.get('#settings/skills')], [true, { selector: '#set-skills .sk-use', text: 'fixture', min: 2 }]);
 });
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts and planning-source.ts the shared pages', () => {
+// The shared pages of a capture without labels, in the order of its pages: Goals was a page of its own.
+const LEGACY_SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
+
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts and stats-page.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
-  for (const name of ['settings.ts', 'planning-source.ts']) {
-    assert.deepEqual(legacyOf([`factory/web/${name}`]), ALL.filter((hash) => SHARED.includes(hash)), name);
+  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
+    assert.deepEqual(legacyOf([path]), LEGACY_SHARED, path);
   }
+  assert.deepEqual([legacyOf(['factory/web/goals.ts']), legacyOf(['factory/web/reports.ts'])], [['#goals'], ['#digest', '#stats']]);
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.map((hash) => (hash === '#settings' ? '#skills' : hash)));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
+  assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
   assert.deepEqual(legacyOf(['factory/web/skills.ts', 'factory/web/goals.ts']), ['#goals', '#skills']);
 });
 
@@ -181,7 +188,7 @@ test('the changed paths: the files with a rename\'s old path; the older changed_
   const file = (path: string, from?: string) => ({ path, status: from === undefined ? 'modified' as const : 'renamed' as const, ...(from !== undefined ? { from } : {}), sensitive: 'no' as const, scope: 'none' as const, additions: 1, deletions: 0 });
   const renamed = changedPathsOf({ files: [file('factory/src/old-goals.ts', 'factory/web/goals.ts')], changed_files: [{ path: 'factory/web/board.ts', added: 1, removed: 0 }] });
   assert.deepEqual(renamed, ['factory/src/old-goals.ts', 'factory/web/goals.ts']);
-  assert.deepEqual(dashboardHashesOf(renamed), ['#goals']);
+  assert.deepEqual(dashboardHashesOf(renamed), ['#stats']);
   assert.deepEqual(changedPathsOf({ changed_files: [{ path: 'factory/web/board.ts', added: 1, removed: 0 }] }), ['factory/web/board.ts']);
   assert.deepEqual(changedPathsOf({ files: [], changed_files: [{ path: 'factory/web/board.ts', added: 1, removed: 0 }] }), []);
 });
@@ -322,6 +329,34 @@ test('a legacy capture (no recorded labels) of digest-brief.ts is checked agains
   await writeFile(resultFile(dir, 1, saved.attempt), JSON.stringify(legacy));
   const verified = await verifiedScreenshots(jobs, job);
   assert.deepEqual([verified?.result.attempt, verified?.shots.map((shot) => shot.label)], [saved.attempt, ['#digest [light]', '#digest [dark]']]);
+});
+
+test('a legacy capture (no recorded labels) of goals.ts alone, of routing.ts or of app.css still verifies with its pages of then, Goals before Stats, in that order; without #goals, or in another order, it is none', async () => {
+  const files: Array<[string, string, string[]]> = [
+    ['goals', 'factory/web/goals.ts', ['#goals']], ['routing', 'factory/web/routing.ts', LEGACY_SHARED], ['app-css', 'factory/static/app.css', LEGACY_SHARED],
+  ];
+  for (const [name, path, hashes] of files) {
+    const { jobs, job } = await jobWith(`legacy-${name}`, 1, [path]);
+    const dir = jobs.dir(job.workspace, job.ticket);
+    // The newest result without its labels, of these pages.
+    const legacyResult = async (at: string, pages: readonly string[]): Promise<string> => {
+      const labels = dashboardLabels(pages);
+      const saved = await saveDashboardScreenshots(dir, 1, at, labels, shotsOf(labels));
+      const legacy = JSON.parse(await readFile(resultFile(dir, 1, saved.attempt), 'utf8')) as Record<string, unknown>;
+      delete legacy.dashboard_expected_labels;
+      await writeFile(resultFile(dir, 1, saved.attempt), JSON.stringify(legacy));
+      return saved.attempt;
+    };
+    const attempt = await legacyResult('2026-12-13T09:00:00.000Z', hashes);
+    const verified = await verifiedScreenshots(jobs, job);
+    assert.deepEqual([verified?.result.attempt, verified?.shots.map((shot) => shot.label)], [attempt, dashboardLabels(hashes)], path);
+    await legacyResult('2026-12-13T09:10:00.000Z', hashes.length === 1 ? ['#stats'] : hashes.filter((hash) => hash !== '#goals'));
+    assert.equal(await verifiedScreenshots(jobs, job), undefined, `${path}: without Goals`);
+    if (hashes.length > 1) {
+      await legacyResult('2026-12-13T09:20:00.000Z', ['#goals', ...hashes.filter((hash) => hash !== '#goals')]);
+      assert.equal(await verifiedScreenshots(jobs, job), undefined, `${path}: in another order`);
+    }
+  }
 });
 
 test('a legacy capture (no recorded labels) is checked against its iteration\'s files by the installed mapping, and is none when its meta.json cannot be read; a malformed newer result is none, and an older complete one is never taken instead; evidence out of its recorded order is none', async () => {
@@ -651,8 +686,14 @@ function holds(ready: PageReadiness, elements: Modelled[]): boolean {
   return runInNewContext(readinessScript(ready), { document, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) }) as boolean;
 }
 
-test('the Goals readiness holds on both versions of the page once both weeks are drawn: the tiles\' "Landed this week" beside last week\'s 2 (its weekly buttons in the closed table), or the older weekly table\'s two week buttons; one week alone, or a tile before last week, is not ready; a single check holds as before', () => {
-  const goals = PAGES.get('#goals')!;
+test('Stats is ready once the charts of its first read stand beside the warnings and the jobs of its second; the readiness of Goals, for a fixture from before, holds on both versions of that page once both weeks are drawn: one week alone, or a tile before last week, is not ready; a single check holds as before', () => {
+  const stats = PAGES.get('#stats')!;
+  assert.deepEqual(stats, { selector: '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr', min: 2 });
+  const row: Modelled = { selectors: ['#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr'], text: 'SF-3 Pushed' };
+  assert.equal(holds(stats, [row, row]), true);
+  assert.equal(holds(stats, [{ ...row, selectors: ['#stats .st-jobtable tbody tr'] }, { ...row, selectors: ['#stats .st-jobtable tbody tr'] }]), false, 'no charts or no warnings');
+  assert.equal(holds(stats, [{ selectors: ['#stats .st-tiles .st-tile-value'], text: '1' }]), false, 'the tiles alone');
+  const goals = LEGACY_MAPPING.PAGES.get('#goals')!;
   const tile = (sub: string): Modelled => ({ selectors: ['.gl-tiles .st-tile'], text: `Landed this week\n1\n0 in the factory, 1 in products${sub}` });
   const week = (id: string, tickets: number, drawn = true): Modelled => ({ selectors: ['[data-gl^="week-"]', `[data-gl="week-${id}"]`], text: `Show ${tickets} Task${tickets === 1 ? '' : 's'}`, drawn });
   // The Goals page with tiles (the overview), its weekly table closed.
@@ -709,7 +750,7 @@ test('the Goals readiness holds on both versions of the page once both weeks are
 // Why the real capture test skips.
 const realSkip = (): string | false => (!bubblewrapStarts() ? BWRAP_CANNOT_START : browserSkip());
 
-test('with the real browser (through a pass-through bwrap): every page of this checkout\'s dashboard is drawn on the fixture and captured in both themes, in two captures, Goals and Workflow included', { skip: browserSkip(), timeout: 300_000 }, async (t) => {
+test('with the real browser (through a pass-through bwrap): every page of this checkout\'s dashboard is drawn on the fixture and captured in both themes, in two captures, Stats and Workflow included', { skip: browserSkip(), timeout: 300_000 }, async (t) => {
   const factory = realpathSync(fileURLToPath(PACKAGE_ROOT));
   const tree = join(realpathSync(root), 'wt-pages');
   for (const name of ['web', 'static', 'tsconfig.web.json']) {
@@ -1148,19 +1189,33 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     weeks: Array<{ week: string; points: number; tickets: unknown[] }>;
     overview: { first_pointed_week: string | null; weeks: Array<{ week: string; factory: Group; product: Group; actions_per_task: number | null }> };
   };
-  assert.deepEqual(goals.weeks.map((week) => [week.week, week.points, week.tickets.length]), [['2026-12-07', 3, 1], ['2026-11-30', 7, 2]]);
-  // The overview: 12 Mondays newest first, the two weeks' Tasks split into the factory's (SF-90) and the product workspaces', with their medians.
-  assert.equal(goals.overview.first_pointed_week, '2026-11-30');
+  assert.deepEqual(goals.weeks.map((week) => [week.week, week.points, week.tickets.length]).slice(0, 3), [['2026-12-07', 5, 2], ['2026-11-30', 7, 2], ['2026-11-23', 10, 3]]);
+  // The overview: 12 Mondays newest first, each week's Tasks split into the factory's and the product workspaces', with their medians.
+  assert.equal(goals.overview.first_pointed_week, '2026-09-21');
   assert.equal(goals.overview.weeks.length, 12);
   assert.deepEqual(goals.overview.weeks.map((week) => week.week).slice(0, 3), ['2026-12-07', '2026-11-30', '2026-11-23']);
   assert.equal(goals.overview.weeks.at(-1)!.week, '2026-09-21');
   const none = { completed: 0, median_start_to_ready_h: null, median_start_to_landed_h: null };
-  assert.deepEqual(goals.overview.weeks.slice(0, 3).map((week) => [week.factory, week.product, week.actions_per_task]), [
-    [none, { completed: 1, median_start_to_ready_h: 3, median_start_to_landed_h: 9 }, 1],
+  assert.deepEqual(goals.overview.weeks.slice(0, 4).map((week) => [week.factory, week.product, week.actions_per_task]), [
+    [{ completed: 1, median_start_to_ready_h: 2, median_start_to_landed_h: 5 }, { completed: 1, median_start_to_ready_h: 3, median_start_to_landed_h: 9 }, 1],
     [{ completed: 1, median_start_to_ready_h: 5, median_start_to_landed_h: 9 }, { completed: 1, median_start_to_ready_h: 2, median_start_to_landed_h: 9 }, 1],
+    [{ completed: 2, median_start_to_ready_h: 3.5, median_start_to_landed_h: 9 }, { completed: 1, median_start_to_ready_h: 9, median_start_to_landed_h: 26 }, 5 / 3],
     [none, none, null],
   ]);
-  assert.equal(goals.overview.weeks.slice(2).every((week) => week.factory.completed + week.product.completed === 0), true);
+  // Both reads of Stats follow the asked workspace, and the jobs the asked weeks: results between week
+  // six and twelve, a job from before both that has not ended, open warnings and one about an archived job.
+  assert.equal(goals.overview.weeks.slice(6).some((week) => week.factory.completed + week.product.completed > 0), true);
+  const ofOne = jsonOf('/api/goals', 'workspace=fixture') as GoalsPayload;
+  assert.deepEqual([ofOne.workspace, ofOne.local_date, ofOne.budget_calibration?.workspace, ofOne.weeks.every((week) => week.tickets.every((ticket) => ticket.workspace === 'fixture'))], ['fixture', '2026-12-10', 'fixture', true]);
+  const stats = (query: string): StatsPayload => jsonOf('/api/stats', query) as StatsPayload;
+  const [six, twelve] = [stats('weeks=6'), stats('weeks=12')];
+  assert.deepEqual([six.period, twelve.period], [{ from: '2026-11-02', to: '2026-12-10' }, { from: '2026-09-21', to: '2026-12-10' }]);
+  assert.ok(six.jobs.length > 2 && six.jobs.length < twelve.jobs.length && six.warnings.length < twelve.warnings.length);
+  for (const { jobs, warnings } of [six, twelve]) {
+    assert.ok(jobs.some((job) => job.ticket === 'SF-15' && job.created_at < '2026-09-21'));
+    assert.deepEqual([...new Set(warnings.map(({ target }) => target?.kind === 'job' && target.archived))].sort(), [false, true]);
+  }
+  assert.equal(stats('weeks=12&workspace=fixture').jobs.every((job) => job.workspace === 'fixture'), true);
   const workflow = jsonOf('/api/workflows') as WorkflowViewPayload;
   assert.ok(workflow.selection?.state === 'ok');
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);

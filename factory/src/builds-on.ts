@@ -77,6 +77,10 @@ export function notReadyAtStart(ticket: string, buildsOn: string): FactoryError 
   return new FactoryError('builds_on_not_ready', `${ticket} builds on ${buildsOn}, which has no prepared commit yet: start it once ${buildsOn} is ready, or queue it.`);
 }
 
+export function completedAtStart(ticket: string, buildsOn: string): FactoryError {
+  return new FactoryError('builds_on_not_ready', `${ticket} builds on ${buildsOn}, which completed without a change: change \`builds_on\`, or run ${buildsOn} again with a workflow that makes a change.`);
+}
+
 export function notReadyAtPreparation(ticket: string, buildsOn: string): FactoryError {
   return new FactoryError('builds_on_not_ready', `${ticket} builds on ${buildsOn}, which is being changed: Retry once ${buildsOn} is ready again.`);
 }

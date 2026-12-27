@@ -149,6 +149,50 @@ test('ticket client (SF-427): the header (Board › key, Start now…, Ticket �
   assert.equal(details(page).querySelector('.tk-fold-body')!.hidden, false);
 });
 
+test('ticket client: a ticket it lands after that completed without a change: the line with the way out, for one and among several, one of another workspace too, the link to its job, the stage Job and the cross in Details; a live update to a running one brings the words and the mark of that state', async () => {
+  const on = (name: string, state: string, workspace = 'app') => ({ workspace, ticket: name, state });
+  const row = (...lands: Array<ReturnType<typeof on>>) => ticket('T-1', { lands_after: lands });
+  const line = (page: Page): string => statusLine(page)[0]!;
+  const jobStage = (page: Page): string => stages(page).find(([name]) => name === 'Job')![1]!;
+  const links = (page: Page): Array<[string, string, string | null]> => head(page).querySelectorAll('.tk-stages a').map((link) => [link.textContent, link.href, link.getAttribute('title')]);
+  const marks = (page: Page): string[][] => section(page, 'Lands after').querySelectorAll('.dep').map((dep) => dep.children.flatMap((child, index) => (index === 0 ? [(child as FakeElement).className, child.textContent] : [child.textContent])));
+
+  // The only one: a whole sentence, and what to do. Its name leads to its job.
+  const alone = row(on('T-2', 'completed'));
+  const page = await openTicketPage([alone], payload(alone), [job('T-2', 'completed')]);
+  assert.equal(line(page), 'Lands after T-2, which completed without a change. Change this Task\'s lands_after, or run T-2 again with a workflow that makes a change.');
+  assert.deepEqual(head(page).querySelectorAll('.t2 code').map((node) => node.textContent), ['lands_after']);
+  assert.equal(jobStage(page), 'waits for T-2, which completed without a change');
+  assert.deepEqual(links(page), [['T-2', '#app/T-2', 'app/T-2: completed without a change']]);
+  assert.deepEqual(marks(page), [['wait', '✗', 'T-2', 'completed without a change']]);
+  assert.equal(section(page, 'Lands after').querySelector('a')!.href, '#app/T-2');
+  const update = async (lands: Array<ReturnType<typeof on>>): Promise<void> => {
+    page.streams.at(-1)!.emit('tickets', { tickets: [row(...lands)], archived: [], queue: null, changed: [on('T-9', '')] });
+    await page.flush();
+  };
+
+  // A merged one beside it: it is still the only one open.
+  await update([on('T-3', 'merged'), on('T-2', 'completed')]);
+  assert.equal(jobStage(page), 'waits for T-2, which completed without a change');
+  // Among several the states stand in brackets, and the way out follows once, for the first such ticket.
+  await update([on('T-3', 'planned'), on('W-1', 'completed', 'web'), on('T-2', 'completed')]);
+  assert.equal(line(page), 'Lands after T-3 (planned, not started), web/W-1 (completed without a change), T-2 (completed without a change).'
+    + ' Change this Task\'s lands_after, or run web/W-1 again with a workflow that makes a change.');
+  assert.equal(jobStage(page), 'starts after T-3, web/W-1, T-2 land');
+  // web/W-1 has no job on the board: its name is text.
+  assert.deepEqual(links(page).map(([name]) => name), ['T-2']);
+  assert.deepEqual(marks(page), [['wait', '◷', 'T-3', 'planned, not started'], ['wait', '✗', 'web/W-1', 'completed without a change'], ['wait', '✗', 'T-2', 'completed without a change']]);
+  await update([on('W-1', 'completed', 'web')]);
+  assert.equal(line(page), 'Lands after web/W-1, which completed without a change. Change this Task\'s lands_after, or run web/W-1 again with a workflow that makes a change.');
+  assert.equal(jobStage(page), 'waits for web/W-1, which completed without a change');
+
+  // It runs again: the words and the mark of a running ticket.
+  await update([on('T-2', 'running')]);
+  assert.equal(line(page), 'Lands after T-2, which is running');
+  assert.equal(jobStage(page), 'starts after T-2 lands');
+  assert.deepEqual(marks(page), [['wait', '◷', 'T-2', 'running']]);
+});
+
 test('ticket client (SF-427): queued: the queue dot, the global position and enqueue time, the history\'s queueing; not queued and a draft say so; a ticket ended as a job shows its last state; Needed by links its tickets', async () => {
   const row = ticket('T-1', { ...queued(20) });
   const history = [{ ts: '2026-11-05T13:00:00.000Z', kind: 'queued_by_itself', by: 'factory', text: 'Queued by itself' }, ...payload(row).history];

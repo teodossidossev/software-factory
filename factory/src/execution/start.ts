@@ -12,7 +12,7 @@ import { checklistPath } from '../findings-checklist.js';
 import { runGit } from '../git.js';
 import { recoverInterrupted } from '../implementer-results.js';
 import { claudeReviewDecision, fixSessionDecision, planningDir } from '../config.js';
-import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js';
+import { buildsOnPoint, buildsOnTarget, completedAtStart, notReadyAtStart } from '../builds-on.js';
 import { startBranch, taskContinues } from '../continues.js';
 import { checkTransition, claudeReviews, type Handover, type Job, type JobState, madeWorktree, now, oldRun, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
@@ -25,6 +25,7 @@ import { TicketHistory } from '../ticket-history.js';
 import { configDir, type Workspace } from '../registry.js';
 import { collectStartRules, writeJobRules } from '../rules-docs.js';
 import { Runners } from '../runner.js';
+import { completedWithoutChange } from '../setup-dependencies.js';
 import { jobSkills, recordSkills, skillMembers, stepLists, turnSkills } from '../skills.js';
 import { pickUpAgentScratch, releaseAllAgentScratch } from '../agent-scratch.js';
 import { claimWriteGrant } from '../protected-paths.js';
@@ -291,7 +292,7 @@ export class StartPart {
     if (buildsOn !== null) {
       const point = await buildsOnPoint(this.#store.jobs, workspace.name, workspace.workCheckout, buildsOn);
       if (point === undefined) {
-        throw notReadyAtStart(ticket, buildsOn);
+        throw (await completedWithoutChange(this.#store.jobs, { workspace: workspace.name, ticket: buildsOn })) ? completedAtStart(ticket, buildsOn) : notReadyAtStart(ticket, buildsOn);
       }
       commit = point === 'merged' ? null : point.commit;
     }

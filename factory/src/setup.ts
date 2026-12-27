@@ -18,7 +18,7 @@ import {
 import { jobDirsByWorkspace, liveJobCount, newTicketFields } from './setup-ticket-keys.js';
 import { approvePlan, type PlanApproval } from './plan-approval.js';
 import { type IssueImporter, type PlanningSourceState, readPlanningSource } from './planning-source.js';
-import { branchMerged, type JobFacts, lastArchivedJob, recordedMerge } from './setup-dependencies.js';
+import { branchMerged, decidingRun, type JobFacts, recordedMerge } from './setup-dependencies.js';
 import { FileCache, rowOf, taskDisplay, type WorkspaceRow } from './setup-display.js';
 import { displayOf, jobOf, shared, type SetupReads, taskFileTicket, taskFiles, taskFolderFiles, usableOf } from './setup-reads.js';
 import { type CreatedTicket, createTicket, type RefreshedPlan, refreshPlan, type TicketDeps } from './setup-ticket.js';
@@ -45,7 +45,7 @@ export interface AddWorkspaceOptions {
   digest?: { track: boolean; my_work: boolean };
 }
 
-export const DEPENDENCY_STATES = ['merged', 'pushed', 'running', 'planned', 'missing'] as const;
+export const DEPENDENCY_STATES = ['merged', 'pushed', 'running', 'completed', 'planned', 'missing'] as const;
 export type DependencyState = (typeof DEPENDENCY_STATES)[number];
 
 export interface DependencyRow {
@@ -115,7 +115,7 @@ export interface SetupOptions {
   withTicket?: <T>(workspace: string, ticket: string, work: () => Promise<T>) => Promise<T>;
 }
 
-export { branchMerged, type JobFacts, lastArchivedJob, recordedMerge, ticketMerged } from './setup-dependencies.js';
+export { branchMerged, type JobFacts, recordedMerge, ticketMerged } from './setup-dependencies.js';
 
 async function isFile(path: string): Promise<boolean> {
   try {
@@ -385,7 +385,7 @@ export class Setup {
 
   async lastJobBase(ref: TicketRef): Promise<string | undefined> {
     const current = await this.#jobs.read(ref.workspace, ref.ticket).catch(() => undefined);
-    return (current ?? (await this.#lastArchivedJob(ref)))?.base;
+    return (await decidingRun(this.#jobs, ref, current)).run?.base;
   }
 
   #dependencyStates(fresh = false, reads?: SetupReads): (refs: TicketRef[]) => Promise<DependencyRow[]> {
@@ -414,19 +414,15 @@ export class Setup {
     const dir = entry === undefined ? undefined : join(entry.read_checkout, TASK_DIR);
     const active = dir !== undefined && (await isFile(join(dir, `${ref.ticket}.md`)));
     const archived = dir !== undefined && !active && (await isFile(join(dir, ARCHIVE_DIR, `${ref.ticket}.md`)));
-    const last: JobFacts | undefined = current !== undefined ? { ...current, eventsPath: this.#jobs.eventsPath(ref.workspace, ref.ticket) } : await lastArchivedJob(this.#jobs, ref, reads);
-    if (last?.state === 'pushed') {
-      if (await this.#merged(ref, last, entry, fresh)) {
+    const { run, passedCompleted } = await decidingRun(this.#jobs, ref, current, reads);
+    if (run?.state === 'pushed') {
+      if (await this.#merged(ref, run, entry, fresh)) {
         return 'merged';
       }
       // An archived Task without a merge counts as planned even with a pushed job.
       return archived ? 'planned' : 'pushed';
     }
-    return active || archived ? 'planned' : 'missing';
-  }
-
-  #lastArchivedJob(ref: TicketRef): Promise<JobFacts | undefined> {
-    return lastArchivedJob(this.#jobs, ref);
+    return passedCompleted ? 'completed' : active || archived ? 'planned' : 'missing';
   }
 
   // The landing event and recorded MR state take precedence over local Git refs, in that order.

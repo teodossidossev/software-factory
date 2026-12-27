@@ -681,6 +681,42 @@ test('lands_after: once the recorded merge request of the ticket it lands after 
   assert.deepEqual((await w.queue.view()).entries, []);
 });
 
+test('a ticket that completed without a change keeps what waits for it in the queue, without a fetch for it, and the next entry starts; sf queue list says so in words; a later run that landed starts what waited', TIMEOUT, async () => {
+  // An hour: no timer's pass can run during the test.
+  const w = await world('queue-completed', { recheckMs: 3_600_000 });
+  await plan(w, 'D-1');
+  await w.jobs.write(jobRecord('app', 'D-1', 'completed'));
+  await w.jobs.write(jobRecord('app', 'D-2', 'running_step'));
+  await plan(w, 'Q-1', { landsAfter: '[D-1, D-2]' });
+  await plan(w, 'Q-2', { buildsOn: 'D-1' });
+  await plan(w, 'Q-3');
+  await w.queue.limit(5);
+  await w.queue.hold();
+  for (const ticket of ['Q-1', 'Q-2', 'Q-3']) {
+    await w.queue.add('app', ticket);
+  }
+  await w.queue.release();
+  await w.queue.idle();
+  assert.deepEqual([w.execution.starts, w.execution.fetches, await queued(w)], [['app/Q-3'], [], ['app/Q-1', 'app/Q-2']]);
+  const view = await w.queue.view();
+  const completed = { workspace: 'app', ticket: 'D-1', state: 'completed' };
+  assert.deepEqual(view.entries.map((entry) => entry.waits_for), [[completed, { workspace: 'app', ticket: 'D-2', state: 'running' }], [completed]]);
+  assert.deepEqual(answerLines(COMMANDS.queueList, view as unknown as Record<string, unknown>, {}).lines.filter((line) => /^ {2}\d/.test(line)), [
+    '  1. app/Q-1  waits for app/D-1 (completed without a change), app/D-2 (running)', '  2. app/Q-2  waits for app/D-1 (completed without a change)',
+  ]);
+
+  // D-1 runs again: the words are those of a running ticket. Its run lands: what waited for it starts.
+  await w.jobs.archive('app', 'D-1');
+  await w.jobs.write(jobRecord('app', 'D-1', 'working'));
+  assert.deepEqual((await w.queue.view()).entries[1]!.waits_for, [{ ...completed, state: 'running' }]);
+  const mr = (number: number) => ({ mr: { host: 'github' as const, number, url: `https://example.test/pr/${number}`, state: 'merged' as const } });
+  await w.jobs.write(jobRecord('app', 'D-1', 'pushed', mr(1)));
+  await w.jobs.write(jobRecord('app', 'D-2', 'pushed', mr(2)));
+  await settle(w.queue);
+  w.queue.close();
+  assert.deepEqual([w.execution.starts, w.execution.fetches, await queued(w)], [['app/Q-3', 'app/Q-1', 'app/Q-2'], [], []]);
+});
+
 test('a failed start leaves the ticket out of the queue with its error and the pass goes on; adding it again clears the error; job_limit keeps the entry in place; job_exists drops it without an error', TIMEOUT, async () => {
   const w = await world('queue-fail');
   for (const ticket of ['F-1', 'F-2', 'F-3', 'F-4']) {

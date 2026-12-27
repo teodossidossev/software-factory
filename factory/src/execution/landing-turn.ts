@@ -14,7 +14,8 @@ import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js'
 import type { RunningReview } from './shared.js';
 import type { TestLaunchSettings } from './workflow-command-settings.js';
 
-// A recent pass can block tests before a landing is claimed.
+// A recent pass can block tests before a landing is claimed. The other job's e2e command runs in
+// this time too: a longer one lets the next job go on, and its merge check then finds the new target.
 export const LANDING_TURN_MS = 10 * 60_000;
 // Expire pending landings by ready_at because the record has no claim timestamp.
 export const LANDING_UNDER_WAY_MS = 60 * 60_000;
@@ -88,7 +89,7 @@ export async function landsNext({ store, settings }: { store: JobStorePort; sett
     return false;
   }
   const registry = await settings.resolve(job.workspace).catch(() => undefined);
-  return registry?.autoLand === true && registry.e2eCommand === undefined && (launch.merged ?? registry.testMerged) === true;
+  return registry?.autoLand === true && (launch.merged ?? registry.testMerged) === true;
 }
 
 // Stop the test when the target moved but could not be saved.

@@ -19,8 +19,11 @@ periods. The user tried a clickable prototype of another structure on 2026-12-27
 - **The Board says what waits for the user.** Needs you is divided by what they have to do: Answer,
   Decide, Review, In your checkout. The coordinator's open questions stand under Answer. Home goes.
 - **Goals and Stats become one page, Stats**, over the last 6 or 12 weeks. The choice applies to
-  everything on it but the calibration of budgets, which keeps the 90 days of ADR 0006 and says so. No
-  number that either page showed goes away.
+  everything on it but what has a span of its own, which the page says where it stands: the tiles
+  compare this week with the last one, unusual jobs and review churn look at seven days, what a scan
+  left out is said of the whole scan, and the calibration of budgets keeps the 90 days of ADR 0006. No
+  number that either page showed goes away. What the records say of a removed workspace counts under
+  All workspaces; such a workspace is no choice of its own.
 - **The rules of the pages** stand in `factory/web/DESIGN.md`, "The pages and the top bar": which entry is
   marked, the keys of a menu, the focus after a change of page, unsaved changes, narrow windows, titles.
   They are part of this decision, and that file is where they change.

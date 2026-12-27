@@ -90,7 +90,8 @@ Label example:
   is the browser's: the page stays and nothing asks; on an entry of an open menu the menu stays open.
 - A page of the first level has no crumbs. A page that belongs to another one has them from its
   parent down, in the bar's words: "Board › SF-12".
-- The choice of a workspace stands in the bar only on pages that it filters.
+- The choice of a workspace stands in the bar only on pages that it filters. It offers the registered
+  workspaces.
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands under Working as "With the coordinator", and is not counted among the things that wait.
@@ -99,14 +100,20 @@ Label example:
   them can hold up all the work. The count at Needs you says how many cards show, "2 of 5" when a
   choice or a search hides some. The counts in the bar and in the browser's tab are always the whole.
 - Stats shows first how the weeks went, in four tiles and three charts, then the warnings and the jobs.
-  Every other number stands in its table, which is closed at first.
+  Every other number stands in its table, which is closed at first. The weeks and the jobs are read
+  apart: each part shows when it comes, says the day through which it was read and has a Retry of its
+  own. The two days can differ around midnight, and nothing warns of that.
 - A page asks before it is left when unsaved changes would be lost. The texts of a merge request and
-  of a workflow stay until the browser's tab is closed or loaded again, and only that asks. The
+  of a workflow stay until the browser's tab is closed or loaded again, and only that asks. A form of
+  Settings has unsaved changes when its Save would send something, or would refuse what stands in it;
+  one that shows what it was opened with, filled with or saved last has none. The
   question has two answers: "Keep editing" leaves everything as it was, "Discard" drops the changes and
   goes on. What was already sent is saved; what waited behind it is dropped with the rest. Opening
   another form over one with changes asks the same. "Keep editing" puts the focus back on what was
   clicked or chosen, for an entry of a menu on the menu's button; where that is not in sight, on the
   form's first field.
+- Digest settings is one form with one Save. While its schedule cannot be read, no Save starts, and what
+  was typed stays. A workspace's form without changes stays open when its page is left; Discard closes it.
 - After a change of page the focus is on the new page's title, or on its first crumb where it has
   crumbs. Two pages put it where the work starts: a job on the view that it opens, New ticket on its
   first field. The link that opened the page can name another place: a card's action, a part of a page.

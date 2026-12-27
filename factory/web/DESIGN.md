@@ -132,6 +132,9 @@ Label example:
 - The board stays a kanban.
 - The job view stays full width, with one chronological stream and the job's files one click
   away.
+- The steps of a workflow without an Implementer stand in one row above the Stream, by the owner's
+  decision of 2026-12-27: the rule for the vertical rail holds for the Workflow screen. A row that
+  does not fit is folded around the step in place, with a button that shows every step.
 - A job's tabs (Stream, Changes, Merge request) show at every width, from 360 px in one row. The line
   under the active tab lies on the header's lower edge.
 

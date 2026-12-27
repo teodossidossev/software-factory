@@ -133,9 +133,9 @@ again; a ticket with `important: true` is never stopped by these three limits. S
 
 ## The job's page
 
-A click on a job's card opens its page (the URL becomes `#my-app/APP-12`). The header has *← Board*,
-the key, the title, the stop code while it waits on a stop, the switch between the three screens,
-and one sentence of where the job is ("The Implementer is working on iteration 2", "Claude and
+A click on a job's card opens its page (the URL becomes `#my-app/APP-12`). The header has a
+*Board › APP-12* breadcrumb, the key, the title, the stop code while it waits on a stop, the switch
+between the three screens, and one sentence of where the job is ("The Implementer is working on iteration 2", "Claude and
 Codex are reviewing iteration 2", "Writing the MR text", "Reviews are clean and the MR text is
 written. Push when you are happy"), the iteration, the estimated cost ("$1.23 so far (Claude,
 est.)": an estimate of the API price, not a charge), the elapsed time and the branch with a button

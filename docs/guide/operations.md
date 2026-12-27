@@ -253,8 +253,9 @@ waking, for the latest. The dashboard's **Digest** (in the header) shows it in t
 (Waits on you: the worklog's days to approve, the jobs waiting for you and the risks to your work;
 a card per app with what merged since the last working day, today and the problems, its jobs
 working now and **Copy for the stand-up**; merged by colleagues) and **Repositories**. Its footer
-says when the next digest comes and links to Settings → Morning digest, where the times are set. A digest in another language than English carries every text in English too: the
-switch "<language> · English · Both" chooses what the page shows and copies. **Generate now**
+says when the next digest comes and links to **Digest settings**, where the times are set. A digest
+in another language than English carries every text in English too. The switch
+"<language> · English · Both" chooses what the page shows and copies. **Generate now**
 makes one at once, and so does `sf digest --now` (it prints the record's path and the cost); `sf
 digest` prints the latest one's period and counts. Each scheduled digest sends one notification
 with counts only.
@@ -305,8 +306,8 @@ A put replaces that language's files, all or nothing, and builds the page again;
 what is wrong (a link, a file that does not belong, a file too large, text that is not UTF-8) and
 changes nothing. With English alone, the page's Bulgarian side shows the English text with a note.
 
-To read it, open **Workspaces** (on a phone, the page select's Workspaces): the card of a
-workspace with a vision has **Vision ↗**, which opens the page in a new tab. A card shows the link
+To read it, choose **Workspaces** in Settings or in the page select. A workspace with a vision
+has **Vision ↗**, which opens the page in a new tab. The row shows the link
 after the dashboard's next update of the workspaces (a reload does it); an open page shows a new
 put when it is reloaded. The page opens in Bulgarian, with a switch to English.
 

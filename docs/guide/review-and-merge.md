@@ -67,7 +67,7 @@ sf handover my-app APP-12
 ```
 
 **Per workspace.** `handoff` in `workspaces.json` (`"checkout"` or `"off"`, set with
-`sf workspace add my-app --read ~/work/my-app --handoff off` or the Workspaces drawer) wins over
+`sf workspace add my-app --read ~/work/my-app --handoff off` or Edit on Workspaces) wins over
 `SF_HANDOFF` (default `checkout`). Use `off` for a checkout that must not switch to every job's
 branch, for example when a coordinating session merges through `sf mr create` and `sf mr merge`.
 It is read when the job is ready, so a change applies to running jobs too.

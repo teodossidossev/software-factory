@@ -317,7 +317,7 @@ planning:
     planning_source: jira   # planner, the default, when omitted
 ```
 
-The Workflow page shows the source in the Request stage's details. If the overlay does not load,
+The Workflows page shows the source in the Request stage's details. If the overlay does not load,
 the workspace plans with a planner session and the New ticket form says why.
 
 In such a workspace, **New ticket** needs only the issue key: **Fill from the issue** shows the
@@ -336,7 +336,7 @@ the saved one, and on a Task without a saved Jira source. With unsaved edits on 
 keeps your text, shows the refreshed file in Preview and turns Save off: copy your edits, then
 Reload.
 
-The settings of the planning and of the job stand on the Workflow page, in three views. **Steps**
+The settings of the planning and of the job stand on the Workflows page, in three views. **Steps**
 shows how a ticket reaches main in one workspace: a click on a step or on a value opens a form that
 changes the model and the effort, whether an optional step, the plan check or the plan revision runs,
 who checks a plan, in how many rounds it is revised, and what becomes of what a step of your own
@@ -349,7 +349,7 @@ workspace that it is made for, and nothing is written before **Save**.
 
 To set the plan check, the plan revision, the approval, the plan source, the budget of the rule files
 ([`rules_max_bytes`](configuration.md#coding-rules)), a step's model or a limit once for all
-workspaces, choose **All workspaces**, the first entry in the Workflow page's list of workspaces. Its
+workspaces, choose **All workspaces**, the first entry in the Workflows page's list of workspaces. Its
 buttons, the **YAML** view with the file as text and **Save** work as for one workspace. The page says
 before Save which workspaces a value reaches, and refuses a value that would break one of them.
 
@@ -372,14 +372,14 @@ steps:
 
 - A workspace **without a settings file of its own** inherits the shared file as it is.
 - To **change a field** for one workspace, give it `workflows/<workspace>.yaml` with
-  `extends: shared` and only the fields that differ. The Workflow page starts such a file for you in
+  `extends: shared` and only the fields that differ. The Workflows page starts such a file for you in
   its **YAML** view; it is written with your first change and **Save**.
 - To **leave the shared file**, write `extends: classic` in the workspace's file: nothing of the
   shared file then reaches that workspace.
 
 A change takes effect without a restart: the planning settings the next time they are read (the
 planner's skills in a planning copy at its next `sf planner setup`), the steps and the limits with the
-next job started. A running job keeps the ones it started with. The Workflow
+next job started. A running job keeps the ones it started with. The Workflows
 page names the file each value comes from. A mistake in the shared file stops
 every workspace that uses it. The page checks each of them before it saves. After a change by hand,
 check them with `sf workflow validate <workspace>`. It checks the file as the start of a job does, with
@@ -469,12 +469,12 @@ planning:
   its own, the next one has the new ones. If a listed skill is no longer installed, the check or the
   revision fails and names it: install it, or take it out of the list.
 
-The Workflow page shows each of these lists and where it comes from.
+The Workflows page shows each of these lists and where it comes from.
 
 ### A step of your own
 
 Claude can read every change by a skill of your choice right after Implement, before the reviews. In
-Steps on the Workflow page, choose "Add a step" after Implement and pick a skill. For all workspaces
+Steps on the Workflows page, choose "Add a step" after Implement and pick a skill. For all workspaces
 that use the shared settings, choose "All workspaces" first.
 
 Or add the step to a workspace's file, or to the shared file for all workspaces:

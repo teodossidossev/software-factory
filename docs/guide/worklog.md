@@ -4,8 +4,9 @@ The factory can propose your Jira worklog for each working day: which tickets yo
 how long, with a short comment, and how your meetings map to tickets. You look at the proposal,
 change it if you like, and approve it; only then is anything written to Jira.
 
-The feature is **off by default**. Nothing runs and nothing is read until you turn it on in the
-Worklog section of the dashboard's settings.
+The feature is **off by default**. Choose **Worklog settings** (`#settings/worklog`) in Settings or
+in the page select. Turn on "On: propose a worklog for each working day" and press **Save**.
+The Worklog link appears in the top bar while the feature is on.
 
 ## How it works
 
@@ -250,9 +251,9 @@ factory refuses a document with any key not listed here, at any level.
 
 ## Your own proposal command
 
-You can replace `propose.sh` with any program of your own: set the proposal command in the
-Worklog settings to its absolute path. The factory runs it directly (not through a shell) with the
-day `YYYY-MM-DD` as its only argument and `SF_CONFIG_DIR` and `SF_STATE_DIR` in its environment.
+You can replace `propose.sh` with any program of your own. Set **Proposal command** on **Worklog
+settings** to its absolute path. The factory runs it directly (not through a shell) with the day
+`YYYY-MM-DD` as its only argument and `SF_CONFIG_DIR` and `SF_STATE_DIR` in its environment.
 It must be executable, print one proposal as above on stdout, and exit 0; anything else is a failed
 proposal. On a failure, print one line on stderr that says what went wrong. Your command may reuse
 `activity.mjs` for the signals and your rules file for the rules, or ignore both. Leave out a

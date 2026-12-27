@@ -472,7 +472,8 @@ export async function validateWorkflowLayers(
 ): Promise<{ loaded: BuiltWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
   const task = source?.task ?? taskWorkflow(content, taskLabel(content));
   const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps, source?.members);
-  if (config.review) {
+  // A workspace's own workflow has no review, so there is no reviewer to check.
+  if (config.review && loaded.own !== true) {
     checkReviewers(loaded, task, config, review);
   }
   const settled = settle(loaded.layers, workspace, config, review);

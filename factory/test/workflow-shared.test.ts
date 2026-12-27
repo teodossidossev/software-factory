@@ -3,35 +3,41 @@
 // checks of each layer with the file and field each refusal names, where a value comes from (setIn),
 // the order of a claim's limits, the reviews section with the frozen Claude review it leads to, and the shared file through every reader of a workspace's workflow:
 // the plan check, the plan revision, the approval, the plan source, the editor's Preview and
-// sf workflow validate; and that a message after the merge stands in a workspace's own file alone. Last, a real claim that freezes the shared file's values while the file
-// changes for the next one.
+// sf workflow validate; and that a message after the merge stands in a workspace's own file alone. A real claim freezes the shared file's values while the file changes for the next one. Last, the
+// workspace's own workflows (src/workflow-own.ts) under these settings: which one a Task gets, what
+// always comes from the settings, and the settings' changes of an own file.
 import assert from 'node:assert/strict';
-import { chmod, link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import fs, { chmod, link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import type { Config } from '../src/config.js';
 import { readWorkflowView } from '../src/dashboard-workflow.js';
 import { JobStore } from '../src/jobs.js';
 import { checkPlanApproval } from '../src/plan-approval.js';
 import { revisionPolicy } from '../src/plan-revision-settings.js';
+import { type SkillList, skillListOf } from '../src/planning-skills.js';
 import { readPlanningSource } from '../src/planning-source.js';
 import { FACTORY_WORKSPACE } from '../src/workspace-engine.js';
-import { resolveTaskCheckPolicy } from '../src/task-check-settings.js';
+import { resolveTaskCheckPolicy, rulesBudget } from '../src/task-check-settings.js';
 import { writeTask } from '../src/task-file.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { previewWorkflowOverlay } from '../src/workflow-overlay.js';
 import { place } from '../src/workflow-graph.js';
 import { LIMIT_NAMES, type Step, type Template } from '../src/workflow-schema.js';
 import { parseSnapshot, prepareWorkflowSnapshot, resolveLimits, SNAPSHOT_FILE, type SnapshotClaim, validateWorkflowLayers, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { NO_TEST_COMMAND_WARNING, workflowWarnings } from '../src/workflow-warnings.js';
 import { buildWorkflow, type CapCheck, formatDiagnostic, loadWorkflow, WorkflowError } from '../src/workflow.js';
 import { exists, until } from './support/gate.js';
-import { call, type Env, fakeLog, newEnv, newRepo, refused, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
+import { call, type Env, fakeLog, git, newEnv, newRepo, refused, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
 
 const SHARED = 'workflows/_shared.yaml';
 const OWN = 'workflows/app.yaml';
 const TASK = '.software-factory/T-1.md';
 const CLASSIC = 'classic.yaml';
+const UNKNOWN = `${TASK}: workflow: No workflow of this workspace and no template has this name.`;
 const file = (base: string, ...lines: string[]): string => ['schema_version: 1', `extends: ${base}`, ...lines, ''].join('\n');
 const taskText = (...lines: string[]): string => ['---', 'ticket: T-1', 'title: Task', 'base: main', ...lines, '---', '', '# T-1: Task', ''].join('\n');
 const taskOf = (...lines: string[]) => taskWorkflow(taskText(...lines), TASK);
@@ -195,7 +201,7 @@ test('setIn names the file that set a value: the template, the shared file, the 
   }
 });
 
-test('the refusals of the selection: a missing shared file, one that extends the shared word or no template, and a Task that names another template, each at its file and field', async () => {
+test('the refusals of the selection: a missing shared file, one that extends the shared word or no template, and a Task that names a workflow nobody has, each at its file and field', async () => {
   const extending = file('shared');
   assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(undefined, extending))), [`${at(OWN, extending, 'extends')}: extends: The shared settings file ${SHARED} does not exist.`]);
   assert.deepEqual(await failure(async () => loadWorkflow('app', join(temp, 'no-such-config'), undefined, { text: extending })), [`${at(OWN, extending, 'extends')}: extends: The shared settings file ${SHARED} does not exist.`]);
@@ -205,7 +211,7 @@ test('the refusals of the selection: a missing shared file, one that extends the
     const root = await settings(plain, own);
     assert.equal((await loadWorkflow('app', root, taskOf('workflow: classic'))).shared, SHARED);
     for (const named of ['other', 'shared']) {
-      assert.deepEqual(await failure(() => loadWorkflow('app', root, taskOf(`workflow: ${named}`))), [`${TASK}: workflow: The workflow must be the template the shared settings file extends.`]);
+      assert.deepEqual(await failure(() => loadWorkflow('app', root, taskOf(`workflow: ${named}`))), [UNKNOWN]);
     }
     assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(extending, own))), [`${at(SHARED, extending, 'extends')}: extends: The shared settings file must extend a template.`]);
     // The shared file's own fault comes before the Task's.
@@ -213,9 +219,12 @@ test('the refusals of the selection: a missing shared file, one that extends the
       assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(unknown, own), taskOf(...lines))), [`${at(SHARED, unknown, 'extends')}: extends: Unknown template.`]);
     }
   }
-  // Without the shared file today's messages stay; the reserved word is no template there either.
-  assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(plain, plain), taskOf('workflow: other'))), [`${TASK}: workflow: The workflow must be the template the workspace file extends.`]);
-  assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(), taskOf('workflow: shared'))), [`${TASK}: workflow: Unknown template.`]);
+  // Without the shared file the message is the same; the reserved word is no template there either.
+  for (const own of [undefined, plain]) {
+    for (const named of ['other', 'shared']) {
+      assert.deepEqual(await failure(async () => loadWorkflow('app', await settings(own, own), taskOf(`workflow: ${named}`))), [UNKNOWN]);
+    }
+  }
 });
 
 test('what the shared file cannot set: the template-only fields, the budget fuse\'s switch, a preview and run_on, each refused once at its field whatever its value; the workspace sets the last three over it', async () => {
@@ -654,7 +663,7 @@ test('every reader of a workspace without a file goes by the shared one: the pla
   assert.ok((await runCli(env, ['help'])).stdout.includes('workflows/_shared.yaml'));
 });
 
-test('a claim refuses a Task that names another template than the shared file\'s at the Task\'s workflow field, with or without a workspace file; without the shared file the routing\'s refusal stays', { timeout: 300_000 }, async () => {
+test('a claim refuses a Task that names a workflow nobody has at the Task\'s workflow field, with or without a shared file and a workspace file; a known name leaves the routing\'s refusal', { timeout: 300_000 }, async () => {
   const env = await newEnv('shared-routing');
   const repo = await newRepo(env, 'shared-routing-repo', false);
   const jobs = new JobStore(env.state);
@@ -663,7 +672,7 @@ test('a claim refuses a Task that names another template than the shared file\'s
   await put('R-2', 'workflow: classic\noverrides: simplify:enabled=false\n');
   await mkdir(join(env.config, 'workflows'));
   const [common, own] = ['_shared', 'app'].map((name) => join(env.config, 'workflows', `${name}.yaml`)) as [string, string];
-  const mismatch = '.software-factory/R-1.md: workflow: The workflow must be the template the shared settings file extends.';
+  const nobody = ['invalid_content', '.software-factory/R-1.md: workflow: No workflow of this workspace and no template has this name.'];
   const variant = (changes: string): string[] => ['workflow_routing_variant', `A workflow claim runs the workspace's routing; the Task changes ${changes} (only model, effort and skills overrides are allowed).`];
   const served = await serve(env);
   // The refusal of a start, which leaves no job.
@@ -673,16 +682,17 @@ test('a claim refuses a Task that names another template than the shared file\'s
     return [code, message];
   };
   try {
-    // No shared file, then one the workspace's own file does not extend: the routing's own refusal.
-    assert.deepEqual(await start('R-1'), variant('workflow, simplify:enabled'));
+    // No settings file, then a shared one that the workspace's file does not extend, one that it
+    // does, and the shared one alone.
+    assert.deepEqual(await start('R-1'), nobody);
     await writeFile(common, file('classic'));
     await writeFile(own, file('classic'));
-    assert.deepEqual(await start('R-1'), variant('workflow, simplify:enabled'));
+    assert.deepEqual(await start('R-1'), nobody);
     await writeFile(own, file('shared'));
-    assert.deepEqual(await start('R-1'), ['invalid_content', mismatch]);
+    assert.deepEqual(await start('R-1'), nobody);
     await rm(own);
-    assert.deepEqual(await start('R-1'), ['invalid_content', mismatch]);
-    // The right template: the routing's other changes stay refused as they were.
+    assert.deepEqual(await start('R-1'), nobody);
+    // A workflow that there is: the routing's own refusal stays.
     assert.deepEqual(await start('R-2'), variant('simplify:enabled'));
   } finally {
     await stop(served);
@@ -747,6 +757,195 @@ test('a real claim freezes the shared file\'s limits over the settings and the T
     assert.deepEqual(await launched(), ['11 later-model', '9 task-model']);
     await cli('abort', 'app', 'S-1');
     await cli('abort', 'app', 'S-2');
+  } finally {
+    await stop(served);
+  }
+});
+
+// ---------- The workspace's own workflows (workflows/<workspace>/<id>.yaml) under the settings ----------
+
+const READERS = 'workflows/app/readers.yaml';
+// Two skill steps, and bindings of the file's own. The same text for another name of the file.
+const readers = (id = 'readers'): string => [
+  'schema_version: 1', `id: ${id}`, 'bindings: {actions: {skill: {executor: claude, handler: skill, settings: {prompt: Look twice}}}}',
+  'flow:', '  id: job', '  kind: sequential', '  children:',
+  '    - {id: first, action: skill, skills: [tdd]}', '    - {id: second, action: skill, skills: [tdd], when: {result: first, status: pass}}', '',
+].join('\n');
+
+async function putReaders(root: string, id = 'readers', text = readers(id)): Promise<void> {
+  await mkdir(join(root, 'workflows', 'app'), { recursive: true });
+  await writeFile(join(root, 'workflows', 'app', `${id}.yaml`), text);
+}
+
+// A second template in this process alone: other tests read the factory's folder at the same time.
+async function secondTemplate(id: string): Promise<() => void> {
+  const path = (name: string): string => fileURLToPath(new URL(`../../workflows/${name}.yaml`, import.meta.url));
+  const text = (await readFile(path('classic'), 'utf8')).replace('\nid: classic\n', `\nid: ${id}\n`);
+  const read = fs.readFile;
+  fs.readFile = (async (...args: Parameters<typeof read>) => (String(args[0]) === path(id) ? text : read(...args))) as typeof read;
+  syncBuiltinESMExports();
+  return () => {
+    fs.readFile = read;
+    syncBuiltinESMExports();
+  };
+}
+
+test('a file of the workspace and a template of one name are two: shared settings change the template alone, and a Task that names the name gets the file as it stands; a file with the taken name classic is never read', async (t) => {
+  t.after(await secondTemplate('readers'));
+  const shared = file('readers', 'steps: {implement: {model: shared-model}}');
+  for (const own of [undefined, file('shared', 'steps: {simplify: {model: own-model}}')]) {
+    const root = await settings(shared, own);
+    // Without the workspace's file the name means the template, with every change of the settings.
+    assert.deepEqual([(await loadWorkflow('app', root, taskOf('workflow: readers'))).template, stepOf((await loadWorkflow('app', root, taskOf('workflow: readers'))).workflow, 'implement').model], ['readers.yaml', 'shared-model']);
+    await putReaders(root);
+    await putReaders(root, 'classic', 'schema_version: 1\n');
+    const inherited = await loadWorkflow('app', root);
+    assert.deepEqual([inherited.template, inherited.own, inherited.shared, stepOf(inherited.workflow, 'implement').model], ['readers.yaml', undefined, SHARED, 'shared-model']);
+    const chosen = await loadWorkflow('app', root, taskOf('workflow: readers', 'overrides: first:model=task-model'));
+    assert.deepEqual([chosen.template, chosen.own, chosen.shared, chosen.overlay, childIds(chosen.workflow), stepOf(chosen.workflow, 'first').model], [READERS, true, undefined, undefined, ['first', 'second'], 'task-model']);
+    const other = await loadWorkflow('app', root, taskOf('workflow: classic'));
+    assert.deepEqual([other.template, other.own, other.shared, stepOf(other.workflow, 'implement').model], [CLASSIC, undefined, undefined, null]);
+  }
+  // The workspace's own extends finds its file first; without any settings a workspace runs classic.
+  const root = await settings(undefined, file('readers', 'steps: {first: {model: own-model}}'));
+  await putReaders(root);
+  for (const lines of [[], ['workflow: readers']]) {
+    const loaded = await loadWorkflow('app', root, taskOf(...lines));
+    assert.deepEqual([loaded.template, loaded.own, loaded.overlay, stepOf(loaded.workflow, 'first').model], [READERS, true, OWN, 'own-model']);
+  }
+  const bare = await settings();
+  await putReaders(bare);
+  await putReaders(bare, 'classic', 'schema_version: 1\n');
+  assert.deepEqual([(await loadWorkflow('app', bare)).template, (await loadWorkflow('app', bare, taskOf('workflow: classic'))).template], [CLASSIC, CLASSIC]);
+});
+
+test('the plan check, the size of the rules, the approval and the planner\'s skills come from the workspace\'s settings, whichever workflow a Task names; without a word there, from the classic template', async () => {
+  const workspace = { name: 'app', readCheckout: temp, workCheckout: temp };
+  const planned = ['planning:', '  rules_max_bytes: 43210', '  approval: {mode: required}', '  task_check: {executor: codex}'];
+  const approval = (root: string, ...lines: string[]) => checkPlanApproval(workspace, 'T-1', root, { approvedAt: async () => undefined }, taskText(...lines));
+  for (const own of [file('classic', ...planned), file('readers', ...planned)]) {
+    const root = await settings(undefined, own);
+    await putReaders(root);
+    await putReaders(root, 'look');
+    for (const named of ['readers', 'look', 'classic']) {
+      await assert.rejects(approval(root, `workflow: ${named}`), { code: 'plan_approval_required' });
+    }
+    assert.deepEqual(await rulesBudget('app', root, 1), { maxBytes: 43210, file: OWN });
+    assert.equal((await resolveTaskCheckPolicy('app', root)).executor, 'codex');
+    const [planner, classic] = [await loadWorkflow('app', root), await loadWorkflow('app', await settings())].map((loaded) => skillListOf(loaded, 'planner_session')) as [SkillList, SkillList];
+    assert.deepEqual(planner, classic);
+    assert.deepEqual([planner.file, planner.names.length > 0], [null, true]);
+  }
+  // A Task that names an own file brings no approval, no plan check and no size of the rules.
+  const root = await settings();
+  await putReaders(root);
+  assert.equal(await approval(root, 'workflow: readers'), 'advisory');
+  assert.deepEqual(await rulesBudget('app', root, 1), { maxBytes: 1 });
+});
+
+test('the bindings of an own file reach the plan steps of the settings that extend it, and of no other; the warning about the tests goes by the workflow that a Task names', async () => {
+  const planStep = 'insert_after: [{after: task_check, step: {id: plan_words, executor: claude, action: skill, skills: [tdd], findings: comments}}]';
+  const read = async (own: string): Promise<unknown[]> => {
+    const root = await settings(undefined, own);
+    await putReaders(root);
+    const { workflow } = await loadWorkflow('app', root);
+    return [workflow.planning!.steps!.map(({ id }) => id), workflow.bindings.actions!.skill!.settings?.prompt];
+  };
+  assert.deepEqual(await read(file('readers', planStep)), [['plan_words'], 'Look twice']);
+  assert.deepEqual(await read(file('classic', planStep)), [['plan_words'], undefined]);
+  // A plan step keeps its own rules: left out, its findings are no fault of the own workflow.
+  assert.deepEqual(await read(file('readers', planStep.replace(', findings: comments', ''))), [['plan_words'], 'Look twice']);
+
+  const warned = async (own: string | undefined, ...lines: string[]): Promise<boolean> => {
+    const root = await settings(undefined, own);
+    await putReaders(root);
+    return (await workflowWarnings({ name: 'app' }, root, (await loadWorkflow('app', root, taskOf(...lines))).workflow)).includes(NO_TEST_COMMAND_WARNING);
+  };
+  assert.deepEqual([await warned(undefined), await warned(undefined, 'workflow: readers'), await warned(file('readers')), await warned(file('readers'), 'workflow: classic')], [true, false, false, true]);
+  const off = structuredClone((await loadWorkflow('app', await settings())).workflow);
+  stepOf(off, 'tests').enabled = false;
+  assert.deepEqual(await workflowWarnings({ name: 'app' }, await settings(), off), []);
+});
+
+test('settings that do not load refuse a Task that names a sound workflow; so does an own file at fault that they extend, and one that nobody names refuses nothing', async () => {
+  const wrong = file('classic', 'steps: {missing: {model: m}}');
+  const root = await settings(undefined, wrong);
+  await putReaders(root);
+  const said = `${at(OWN, wrong, 'missing')}: steps.missing: `;
+  for (const lines of [[], ['workflow: readers'], ['workflow: classic'], ['workflow: nobody']]) {
+    const [first] = await failure(() => loadWorkflow('app', root, taskOf(...lines)));
+    assert.ok(first!.startsWith(said), first);
+  }
+  const broken = readers('look').replace('second, action: skill', 'second, action: tests');
+  await putReaders(root, 'look', broken);
+  await writeFile(join(root, OWN), file('look'));
+  for (const lines of [[], ['workflow: readers']]) {
+    assert.deepEqual(await failure(() => loadWorkflow('app', root, taskOf(...lines))), [`${at('workflows/app/look.yaml', broken, 'action: tests')}: flow.children.1.action: Use the read-only skill action.`]);
+  }
+  await rm(join(root, OWN));
+  assert.equal((await loadWorkflow('app', root, taskOf('workflow: readers'))).template, READERS);
+});
+
+test('the rules of an own file hold for what the settings make of it: a fault that a change brings is cited at the line of that change, also a changed binding', async () => {
+  const insert = (step: string, after = 'first'): string => file('readers', 'insert_after:', `  - after: ${after}`, `    step: {id: again, executor: claude, ${step}}`);
+  const root = await settings();
+  await putReaders(root);
+  const FIX = 'Use findings: comments. This workflow has no Fix step.';
+  const ACTION = 'Use the read-only skill action.';
+  const HANDLER = 'bindings: {actions: {skill: {executor: claude, handler: tests}}}';
+  const cases: ReadonlyArray<readonly [own: string, ...told: Array<readonly [needle: string, rest: string]>]> = [
+    [file('readers', 'steps: {first: {findings: fix}}'), ['findings: fix', `steps.first.findings: ${FIX}`]],
+    [insert('action: skill, skills: [tdd]'), ['step:', `insert_after.0.step: ${FIX}`]],
+    [insert('action: skill, skills: [tdd], findings: fix'), ['findings: fix', `insert_after.0.step.findings: ${FIX}`]],
+    // Both faults of the step are told at once.
+    [insert('action: implement'), ['action: implement', `insert_after.0.step.action: ${ACTION}`], ['step:', `insert_after.0.step: ${FIX}`]],
+    [insert('action: implement, findings: comments'), ['action: implement', `insert_after.0.step.action: ${ACTION}`]],
+    // Both steps have this action. The one line is told once.
+    [file('readers', HANDLER), ['handler', `bindings.actions.skill.handler: ${ACTION}`]],
+    [insert('action: skill, skills: [tdd], findings: comments, when: {result: second, status: pass}'), ['result', 'insert_after.0.step.when.result: Use the result of an earlier step.']],
+    [insert('action: skill, skills: [tdd], findings: comments, when: {result: first, status: findings}'), ['status', 'insert_after.0.step.when.status: Write status: pass or status: fail. A step passes also when it has comments.']],
+  ];
+  for (const [own, ...told] of cases) {
+    await writeFile(join(root, OWN), own);
+    assert.deepEqual(await failure(() => loadWorkflow('app', root)), told.map(([needle, rest]) => `${at(OWN, own, needle)}: ${rest}`), own);
+  }
+  // The step got the executor of its action before the settings changed the binding.
+  const bound = file('readers', 'bindings: {actions: {skill: {executor: builtin, handler: skill}}}');
+  await writeFile(join(root, OWN), bound);
+  for (const line of await failure(() => loadWorkflow('app', root))) {
+    assert.ok(line.startsWith(`${at(OWN, bound, 'executor')}: bindings.actions.skill.executor: `), line);
+  }
+  // Sound changes make one flow: the inserted step runs, and a later condition reads it.
+  await writeFile(join(root, OWN), insert('action: skill, skills: [tdd], findings: comments, when: {result: second, status: fail}', 'second'));
+  assert.deepEqual(childIds((await loadWorkflow('app', root)).workflow), ['first', 'second', 'again']);
+});
+
+test('a start whose settings extend an own file that breaks before the rules are collected stops with rules_failed and names the file; a restart after the correction runs it', { timeout: 300_000 }, async () => {
+  const env = await newEnv('own-rules');
+  const repo = await newRepo(env, 'own-rules-repo', false);
+  const path = join(env.config, 'workflows', 'app', 'readers.yaml');
+  await putReaders(env.config);
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), file('readers'));
+  // Git runs this filter when it writes the worktree, after the claim has read the file. It breaks the
+  // file once.
+  await writeFile(join(repo, '.gitattributes'), 'README.md filter=late\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-q', '-m', 'filter');
+  git(repo, 'config', 'filter.late.smudge', `sh -c 'test -e "${env.home}/broken" || { echo "extends: classic" >> "${path}"; touch "${env.home}/broken"; }; cat'`);
+  const jobs = new JobStore(env.state);
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'R-1', task('R-1', 'Look'), jobs);
+  const answer = { output: { summary: 'Nothing to say.', comments: [] }, costTotal: 0.02 };
+  await reviewScript(env, [answer, answer]);
+  const served = await serve(env);
+  try {
+    const said = `The plan check settings of app cannot be read: ${at(READERS, `${readers()}extends`, 'extends')}: extends: Remove extends. This file defines the whole workflow. Fix it, then sf restart the ticket.`;
+    assert.deepEqual(await refused(served, 'start', { workspace: 'app', ticket: 'R-1' }), { code: 'rules_failed', message: said });
+    const failed = await jobs.read('app', 'R-1');
+    assert.deepEqual([failed?.state, failed?.error?.code], ['failed', 'rules_failed']);
+    await putReaders(env.config);
+    const again = await runCli(env, ['restart', 'app', 'R-1']);
+    assert.equal(again.code, 0, again.stdout + again.stderr);
+    await waitFor(served, 'R-1', 'completed');
   } finally {
     await stop(served);
   }

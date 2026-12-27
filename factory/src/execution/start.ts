@@ -373,7 +373,7 @@ export class StartPart {
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
     await publishClaimNote(this.#store.jobs, job, snapshot);
-    await publishStartWarnings(this.#store.jobs, job, workspace, configDir());
+    await publishStartWarnings(this.#store.jobs, job, workspace, configDir(), frozen);
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), {
       job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log'), steps: stepLists(frozen),
     });

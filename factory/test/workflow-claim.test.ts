@@ -101,10 +101,10 @@ async function files(name: string, workspace: string): Promise<{ configRoot: str
   };
 }
 
-test('a claim runs the workspace\'s routing: a Task that changes an executor, turns a step on or off or names another template is refused, naming what it changes; model, effort and skills go on', async () => {
+test('a claim runs the workspace\'s routing: a Task that changes an executor or turns a step on or off is refused, naming what it changes; model, effort and skills go on', async () => {
   const { configRoot, workspace } = await files('routing', 'software-factory');
   for (const [header, keys] of [
-    ['overrides: claude_review:executor=codex', 'claude_review:executor'], ['overrides: simplify:enabled=false', 'simplify:enabled'], ['workflow: other', 'workflow'],
+    ['overrides: claude_review:executor=codex', 'claude_review:executor'], ['overrides: simplify:enabled=false', 'simplify:enabled'],
     ['overrides: implement:skills=tdd, simplify:enabled=false', 'simplify:enabled'], ['overrides: implement:skills=tdd, claude_review:executor=codex', 'claude_review:executor'],
   ] as const) {
     await assert.rejects(claim(workspace, configRoot, header, async () => assert.fail('the check let it pass')), routingRefusal(keys), header);
@@ -113,6 +113,44 @@ test('a claim runs the workspace\'s routing: a Task that changes an executor, tu
   for (const header of ['overrides: implement:model=opus, implement:effort=high', 'overrides: implement:skills=implement+tdd, fix:skills=[]', 'overrides: claude_review:skills=[]']) {
     await claim(workspace, configRoot, header);
   }
+});
+
+test('the routing and the claim\'s own checks are asked of the workflow that the Task names: its overrides are judged by that workflow\'s values, and a workspace\'s workflow that only a claim refuses holds no Task back that names a sound one', async () => {
+  const { configRoot, workspace, put } = await files('named', 'app');
+  const own = join(configRoot, 'workflows', 'app', 'readers.yaml');
+  await mkdir(join(own, '..'));
+  const definition = 'schema_version: 1\nid: readers\nflow: {id: job, kind: sequential, children: [{id: first, action: skill, skills: [tdd]}, {id: second, action: skill, skills: [tdd], optional: true}]}\n';
+  await writeFile(own, definition);
+  await put('simplify: {enabled: false}');
+  const named = 'workflow: readers\n';
+  assert.deepEqual([(await claim(workspace, configRoot, named)).id, (await claim(workspace, configRoot, '')).id], ['readers', 'classic']);
+  await claim(workspace, configRoot, `${named}overrides: second:enabled=true, first:model=opus`);
+  await assert.rejects(claim(workspace, configRoot, `${named}overrides: second:enabled=false`, async () => assert.fail('the check let it pass')), routingRefusal('second:enabled'));
+  // A Task that names the workspace's own template is judged by the settings' value for the step.
+  for (const header of ['', 'workflow: classic\n']) {
+    await claim(workspace, configRoot, `${header}overrides: simplify:enabled=false`);
+    await assert.rejects(claim(workspace, configRoot, `${header}overrides: simplify:enabled=true`), routingRefusal('simplify:enabled'));
+  }
+  // Where the settings extend the file, their value decides for the Task that names it.
+  await writeFile(join(configRoot, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: readers\nsteps: {second: {enabled: false}}\n');
+  await claim(workspace, configRoot, `${named}overrides: second:enabled=false`);
+  await assert.rejects(claim(workspace, configRoot, `${named}overrides: second:enabled=true`), routingRefusal('second:enabled'));
+  await assert.rejects(claim(workspace, configRoot, `${named}overrides: last_review:skills=tdd`), lastReviewRefusal('last_review:skills'));
+
+  // Both reviewers off is a fault that only a claim tells.
+  await put('claude_review: {enabled: false}\n  codex_gate: {enabled: false}');
+  await loadWorkflow('app', configRoot);
+  for (const header of ['', 'workflow: classic']) {
+    await assert.rejects(claim(workspace, configRoot, header), /app\.yaml: \(root\): Every route to a delivery step must run a review; one does not\./);
+  }
+  assert.equal((await claim(workspace, configRoot, named)).id, 'readers');
+  // A review of its Task changes nothing in the run.
+  assert.deepEqual(await claim(workspace, configRoot, `${named}review: codex`), await claim(workspace, configRoot, named));
+  // And a skill of the named file that is not installed holds back the Task that names it alone.
+  await put();
+  await writeFile(own, definition.replace('[tdd]', '[ghost]'));
+  await assert.rejects(claim(workspace, configRoot, named), /workflows\/app\/readers\.yaml:3:\d+: flow\.children\.0\.skills\.0: Skill 1 is not installed/);
+  assert.equal((await claim(workspace, configRoot, '')).id, 'classic');
 });
 
 test('a Task decides nothing about the last review: its last_review:skills is refused whatever its value, its last_review:enabled by the routing unless the files say so too; simplify:skills goes on, and another fault of the Task or of a file is refused first, in its own words', async () => {
@@ -167,9 +205,9 @@ test('a Task decides nothing about the last review: its last_review:skills is re
   for (const line of lists) {
     await faulted(line, /software-factory\.yaml: \(root\): Every route to a delivery step must run a review; one does not\./);
   }
-  // And the Task's other faults: its template, or another of its overrides, cited at its entry.
+  // And the Task's other faults: its workflow, or another of its overrides, cited at its entry.
   await file('{skills: [tdd]}');
-  await faulted('workflow: other\noverrides: last_review:skills=[]', /K-1\.md: workflow: The workflow must be the template the workspace file extends\./);
+  await faulted('workflow: other\noverrides: last_review:skills=[]', /K-1\.md: workflow: No workflow of this workspace and no template has this name\./);
   await faulted('overrides: last_review:skills=[], nowhere:model=opus', /K-1\.md: overrides entry 2: Unknown step\./);
   await faulted('overrides: nowhere:model=opus, last_review:skills=ghost', /^\S*K-1\.md: overrides entry 1: Unknown step\.$/);
   await faulted('overrides: implement:skills=ghost, last_review:skills=[]', /K-1\.md: overrides entry 1: Skill 1 is not installed/);

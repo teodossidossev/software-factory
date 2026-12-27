@@ -19,7 +19,7 @@ import { addWorkflowStep, changeWorkflowText, insertedAction, removeWorkflowStep
 import { handlerIn, ownStep } from './workflow-graph.js';
 import { MESSAGE_HANDLER } from './workflow-schema.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
-import { readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
+import { isOwnFile, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 // The limit is in UTF-8 bytes.
 export const MAX_OVERLAY_BYTES = 65_536;
@@ -62,11 +62,15 @@ const SHARED_PREVIEW = 'Set per workspace: the shared settings file cannot set a
 const refusal = (code: keyof typeof OVERLAY_ERRORS): FactoryError => new FactoryError(code, OVERLAY_ERRORS[code]);
 const SHARED_LABEL = settingsLabel(SHARED_FILE);
 // Replace errors that echo a shared step's preview key so they do not expose the step name.
-// Prefix errors from the shared file when checking a workspace draft.
+// Prefix errors from the shared file when checking a workspace draft. An error in the workspace's own
+// workflow that the draft extends also says its line and column, because it has no place in the draft.
 function firstMessage(error: WorkflowError, workspace: string): string {
   const first = error.diagnostics[0];
   if (first === undefined) {
     return INVALID;
+  }
+  if (isOwnFile(first.file, workspace)) {
+    return `${first.file}${first.line === undefined ? '' : `:${first.line}:${first.column}`}: ${first.message}`;
   }
   if (first.file !== SHARED_LABEL) {
     return first.message;

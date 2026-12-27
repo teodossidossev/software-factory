@@ -418,8 +418,9 @@ function wfYaml(shown: WfShown): HTMLElement {
   const pane = el('section', 'wf-def');
   pane.setAttribute('aria-label', 'The whole workflow in force');
   const files = [...(shown.shared ? ['the shared settings'] : []), ...(shown.overlay ? ['the workspace overlay'] : [])];
+  const template = `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${files.length === 0 ? `no ${wpAll() ? 'shared settings' : 'workspace overlay'}` : `with ${files.join(' and ')}`}; without command bodies, credentials or settings' values.`;
   pane.append(
-    el('p', 'muted fs12', `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${files.length === 0 ? `no ${wpAll() ? 'shared settings' : 'workspace overlay'}` : `with ${files.join(' and ')}`}; without command bodies, credentials or settings' values.`),
+    el('p', 'muted fs12', shown.own_file === undefined ? template : `Read-only. Edit ${shown.own_file} in the settings folder.`),
     yamlList('wf-yaml', shown.yaml.replace(/\n$/, '')),
   );
   return pane;

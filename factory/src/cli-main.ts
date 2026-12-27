@@ -1403,7 +1403,7 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === 'workflow') {
-    if (rest[0] === 'validate' && rest.length === 2) {
+    if (rest[0] === 'validate' && (rest.length === 2 || rest.length === 3)) {
       loadEnvFile(); // Validation uses the loaded SF_* settings.
     }
     // Load the workflow CLI here to keep its YAML parser out of other commands' startup.

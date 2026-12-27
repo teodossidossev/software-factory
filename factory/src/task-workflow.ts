@@ -1,4 +1,5 @@
-// A Task selects an installed workflow by its filename without .yaml (ADR 0006, Tasks).
+// A Task selects one of its workspace's own workflows or an installed template by its filename
+// without .yaml (ADR 0006, Tasks).
 // Scan the raw header to reject duplicates, continuations and alternate line breaks.
 // The override byte limit covers everything after the colon through the end of the line.
 // Parser errors omit supplied values.

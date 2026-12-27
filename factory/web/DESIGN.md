@@ -188,14 +188,14 @@ Label example:
   read on, and the ticket offers Check again.
 - The job view stays full width with one chronological Stream. A step's files stand under its own
   visit in the Stream and under its latest visit in Review results.
-- A step's picture uses the Task picture's thumbnail, viewer and size limit. Sound uses the browser's
-  named player. Text starts closed and opens as plain text, with a word when some was left out. A file
-  that is there has Download beside its name. A file that is gone keeps its name and says so, in both
-  places, until the job's page is opened again. A file that cannot be read for another reason says that
-  and keeps its controls; when the page could not learn what the file is, it offers Download and Try
-  again. When the page draws them again while the job runs, a sound plays on, opened text and the viewer
-  stay open, and a download goes on. All of it ends when another job, another run of the ticket or
-  another page is opened.
+- A step's picture uses the Task picture's thumbnail and size limit and opens in a new tab, as the
+  evidence of the job page does. Sound uses the browser's named player. Text starts closed and opens
+  as plain text, with a word when some was left out. A file that is there has Download beside its
+  name. A file that is gone keeps its name and says so, in both places, until the job's page is
+  opened again. A file that cannot be read for another reason says that and keeps its controls; when
+  the page could not learn what the file is, it offers Download and Try again. When the page draws
+  them again while the job runs, a sound plays on, opened text stays open and a download goes on.
+  All of it ends when another job, another run of the ticket or another page is opened.
 - The steps of a workflow without an Implementer stand in one row above the Stream, by the owner's
   decision of 2026-12-27: the rule for the vertical rail holds for the Workflow screen. The row
   holds 7 cells from 1160 px on, 5 from 768 px, otherwise 3. A longer workflow is folded around the

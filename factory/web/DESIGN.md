@@ -88,8 +88,9 @@ Label example:
   another form over one with changes asks the same.
 - After a change of page the focus is on the new page's title, or on its first crumb where it has
   crumbs. Two pages put it where the work starts: a job on the view that it opens, New ticket on its
-  first field. The first page of a freshly loaded tab leaves the focus alone. The link that opened the
-  page can name another place: a card's action, a part of a page. The
+  first field. The link that opened the page can name another place: a card's action, a part of a page.
+  A way back (Escape, a crumb, the browser's Back) goes to the card that opened the page while the Board
+  shows it; the entry Board in the bar goes to the Board's title. The
   first tab stop of every page, "Skip to the content", leads to the title or the crumb.
 - Escape closes what is open first: a menu, a panel, a job's view. The last Escape leads to the
   Board, from the New ticket form to the page where it was opened.
@@ -97,6 +98,7 @@ Label example:
   A page that is no entry of its own, such as "Board › SF-12" or "New ticket", stands in it as a line
   that cannot be chosen, so that every entry can.
 - These rules come in the four steps of ADR 0007. What a later step brings stays as it is until then.
+  The first step sets the focus of Goals, Stats, Digest and Worklog only; the other pages keep theirs.
 
 ## Board and job view
 

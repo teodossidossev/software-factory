@@ -73,6 +73,9 @@ Label example:
   menus lie over the page. Only what lies over the whole window, a file, a picture or a question, lies
   over the bar too. On a phone the bar scrolls away with Home and the Board, which scroll with the
   window; a page with its own scrolling keeps it in sight there too.
+- A panel of a page closes when that page, or the part of Settings that has it, is left, also by Back.
+  The picture of a plan does not hold the focus yet: the plan's controls and the bar behind it work,
+  and a plan that is opened again shows the picture that was open.
 - A page has one link in the bar and one name. The name in the bar is the page's title. The
   browser's tab shows the count of what waits for the user, when something does, and then that name:
   "(3) Stats · Software Factory". For a job, a plan and an archived merge request the name is the
@@ -95,7 +98,9 @@ Label example:
   of a workflow stay until the browser's tab is closed or loaded again, and only that asks. The
   question has two answers: "Keep editing" leaves everything as it was, "Discard" drops the changes and
   goes on. What was already sent is saved; what waited behind it is dropped with the rest. Opening
-  another form over one with changes asks the same.
+  another form over one with changes asks the same. "Keep editing" puts the focus back on what was
+  clicked or chosen, for an entry of a menu on the menu's button; where that is not in sight, on the
+  form's first field.
 - After a change of page the focus is on the new page's title, or on its first crumb where it has
   crumbs. Two pages put it where the work starts: a job on the view that it opens, New ticket on its
   first field. The link that opened the page can name another place: a card's action, a part of a page.

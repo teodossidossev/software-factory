@@ -152,8 +152,8 @@ browserTest('settings: each page of the menu stands alone under its heading and 
   assert.deepEqual(await sideways(), []);
   // The untouched form is still open after the way to Workflows and back.
   await openMenu(fx, 'Workflows');
-  await fx.page.locator('#workflow').waitFor();
-  assert.deepEqual([hash(fx), await shown(fx)], ['#workflow', []]);
+  await fx.page.locator('#workflows').waitFor();
+  assert.deepEqual([hash(fx), await shown(fx)], ['#workflows', []]);
   await fx.page.goBack();
   await form(fx).waitFor();
   // The Digest page: no schedule line.

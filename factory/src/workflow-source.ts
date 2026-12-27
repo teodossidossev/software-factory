@@ -241,8 +241,11 @@ function refuseUnsafe(stats: Stats, oneLink: boolean): void {
   }
 }
 
+// The stats are those of the open file, which passed the checks.
+type ReadFile<T> = (file: FileHandle, stats: Stats) => Promise<T>;
+
 // Only ENOENT counts as absent. The open rejects symlinks and avoids FIFO blocks.
-async function withRegular<T>(path: string, oneLink: boolean, read: (file: FileHandle) => Promise<T>): Promise<T | undefined> {
+async function withRegular<T>(path: string, oneLink: boolean, read: ReadFile<T>): Promise<T | undefined> {
   let file: FileHandle;
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -254,8 +257,9 @@ async function withRegular<T>(path: string, oneLink: boolean, read: (file: FileH
     throw code === 'ELOOP' ? new UnsafeEntry('link') : error;
   }
   try {
-    refuseUnsafe(await file.stat(), oneLink);
-    return await read(file);
+    const stats = await file.stat();
+    refuseUnsafe(stats, oneLink);
+    return await read(file, stats);
   } finally {
     await file.close();
   }
@@ -265,7 +269,6 @@ const FILE_WORDS: Readonly<Record<UnsafeReason, string>> = {
   link: 'The workflow file is a symbolic link.', kind: 'The workflow file is not a regular file.', links: 'The workflow file has more than one link.',
 };
 
-type ReadFile<T> = (file: FileHandle) => Promise<T>;
 const asText: ReadFile<string> = (file) => file.readFile('utf8');
 const asBytes: ReadFile<Buffer> = (file) => file.readFile();
 
@@ -349,6 +352,13 @@ export async function readOwnWorkflow(root: string, workspace: string, id: strin
 
 // The bytes of the file that readOwnWorkflow reads, under the same rules.
 export const readOwnWorkflowBytes =(root: string, workspace: string, id: string): Promise<Buffer | undefined> => ownFile(root, workspace, id, asBytes);
+
+export interface OwnFile { bytes: Buffer; changed: Date }
+
+// The bytes of one own workflow as its file holds them, also when they are no workflow, and when they
+// changed. Both come from the one file that passed the checks. Undefined means that there is none.
+export const readOwnFile = (root: string, workspace: string, id: string): Promise<OwnFile | undefined> =>
+  ownFile(root, workspace, id, async (file, stats) => ({ bytes: await file.readFile(), changed: stats.mtime }));
 
 // List the workspace's own workflows in the order of their IDs. Every entry that ends in .yaml
 // counts, whatever its kind, so the read of each reports one that is not a file.

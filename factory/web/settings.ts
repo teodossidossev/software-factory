@@ -4,8 +4,8 @@
 
 type SettingsPage = 'workspaces' | 'skills' | 'digest' | 'worklog';
 const SETTINGS_PAGES: readonly SettingsPage[] = ['workspaces', 'skills', 'digest', 'worklog'];
-// The menu's entries: the pages here and Workflows (workflow-view.js).
-type SettingsEntry = SettingsPage | 'workflow';
+// The menu's entries: the pages here and Workflows (workflows.js).
+type SettingsEntry = SettingsPage | 'workflows';
 
 type Delivery = 'checkout' | 'off' | 'land';
 const DELIVERY_ROW: Readonly<Record<Delivery, string>> = { checkout: 'Handed over to you', off: 'Waits in Needs you', land: 'Lands on its own' };
@@ -161,7 +161,7 @@ function renderSettingsMenu(): void {
   const count = rows === null ? null : counted(rows.length, 'workspace');
   const read: Readonly<Record<SettingsEntry, string | null>> = {
     workspaces: rows?.length === 0 ? 'None yet' : count,
-    workflow: rows?.length === 0 ? 'None yet' : count === null ? null : `In ${count}`,
+    workflows: rows?.length === 0 ? 'None yet' : count === null ? null : `In ${count}`,
     skills: sk.data === null ? null : `${sk.data.skills.filter(skillInUse).length} in use`,
     digest: digest === null ? null : (digest.times ?? []).join(', ') || 'Not scheduled',
     worklog: worklog === null ? null : worklog.on ? `On, ${wlTime(worklog.day_minutes)} a day` : 'Off',
@@ -169,12 +169,12 @@ function renderSettingsMenu(): void {
   const workspacesFailed = state.loadFailed.has('workspaces');
   const failed: Readonly<Record<SettingsEntry, boolean>> = {
     workspaces: workspacesFailed,
-    workflow: workspacesFailed,
+    workflows: workspacesFailed,
     skills: sk.error !== null,
     digest: digestUnread(),
     worklog: wl.error !== null,
   };
-  for (const entry of [...SETTINGS_PAGES, 'workflow'] as const) {
+  for (const entry of [...SETTINGS_PAGES, 'workflows'] as const) {
     const line = read[entry];
     if (line !== null) {
       menuLines.set(entry, line);

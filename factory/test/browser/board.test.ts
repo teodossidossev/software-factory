@@ -443,9 +443,10 @@ const focus = (fx: Fixture): Promise<string> => fx.page.evaluate(() => {
   return node === null ? '' : node.id !== '' ? node.id : node.tagName === 'H2' ? `h2 ${node.textContent}` : node.tagName;
 });
 const HEADINGS: Readonly<Record<string, string>> = { stats: 'h2 Stats', digest: 'h2 Digest', worklog: 'h2 Worklog' };
-// The pages of the menu Settings, with the heading that has the focus when each opens.
+// The pages of the menu Settings, with the heading that has the focus when each opens, and Workflow
+// settings, which belongs to Workflows: its first crumb has it.
 const SETTINGS_HEADINGS: Readonly<Record<string, string>> = {
-  'settings/workspaces': 'set-workspaces-title', workflow: 'h2 Workflows', 'settings/skills': 'set-skills-title', 'settings/digest': 'set-digest-title', 'settings/worklog': 'set-worklog-title',
+  'settings/workspaces': 'set-workspaces-title', workflows: 'h2 Workflows', workflow: 'BUTTON', 'settings/skills': 'set-skills-title', 'settings/digest': 'set-digest-title', 'settings/worklog': 'set-worklog-title',
 };
 const DRAWN: Readonly<Record<string, string>> = { stats: '#stats .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-table' };
 const menuItem = (fx: Fixture, part: string) => fx.page.locator('#settings-menu').getByRole('menuitem', { name: part });
@@ -464,7 +465,7 @@ const barEnd = (fx: Fixture): Promise<number> => fx.page.locator('#topbar').eval
 // Every kind of page by its address: the element that shows it, and the entry marked.
 const EVERY_PAGE: ReadonlyArray<readonly [string, string, string]> = [
   ['board','#board', 'open-board'], ['stats', '#stats', 'open-stats'], ['digest', '#digest', 'open-digest'], ['worklog', '#worklog', 'open-worklog'],
-  ['workflow', '#workflow', 'open-settings'], ['settings/workspaces', '#settings', 'open-settings'], ['settings/skills', '#settings', 'open-settings'], ['settings/digest', '#settings', 'open-settings'], ['settings/worklog', '#settings', 'open-settings'],
+  ['workflows', '#workflows', 'open-settings'], ['workflow', '#workflow', 'open-settings'], ['settings/workspaces', '#settings', 'open-settings'], ['settings/skills', '#settings', 'open-settings'], ['settings/digest', '#settings', 'open-settings'], ['settings/worklog', '#settings', 'open-settings'],
   ['new-ticket', '#new-ticket', 'open-new-ticket'],
   [`${WS}/${JOBS.ready}`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/changes`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/mr`, '#job', 'open-board'],
   [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket', 'open-board'], [`archive/${WS}/${JOBS.pushed}/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`, '#archived-mr', 'open-board'],
@@ -874,10 +875,10 @@ browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the
   // The minute's redraw.
   await fx.page.keyboard.press('ArrowDown');
   await fx.page.clock.runFor(61_000);
-  assert.deepEqual([await menu.isVisible(), await at()], [true, 'workflow']);
+  assert.deepEqual([await menu.isVisible(), await at()], [true, 'workflows']);
   // The Board's own key for its search does not reach out of the open menu.
   await fx.page.keyboard.press('/');
-  assert.deepEqual([await menu.isVisible(), await at()], [true, 'workflow']);
+  assert.deepEqual([await menu.isVisible(), await at()], [true, 'workflows']);
   // A click outside closes it, and so does another click on its button; no focus moves back.
   await fx.page.locator('#board-search').click();
   assert.deepEqual([await menu.isHidden(), await at()], [true, 'board-search']);
@@ -1040,7 +1041,7 @@ browserTest('top bar: each entry of the menu Settings opens its page with the fo
   await fx.open();
   await card(fx, JOBS.working).waitFor();
   for (const [name, address, page] of [
-    ['Workspaces', 'settings/workspaces', '#set-workspaces'], ['Workflows', 'workflow', '#workflow'], ['Skills', 'settings/skills', '#set-skills'], ['Digest settings', 'settings/digest', '#set-digest'], ['Worklog settings', 'settings/worklog', '#set-worklog'],
+    ['Workspaces', 'settings/workspaces', '#set-workspaces'], ['Workflows', 'workflows', '#workflows'], ['Skills', 'settings/skills', '#set-skills'], ['Digest settings', 'settings/digest', '#set-digest'], ['Worklog settings', 'settings/worklog', '#set-worklog'],
   ] as const) {
     await openPart(fx, name);
     await fx.page.locator(page).waitFor();
@@ -1049,7 +1050,7 @@ browserTest('top bar: each entry of the menu Settings opens its page with the fo
     assert.equal(await fx.page.locator(`${page} [data-back]`).count(), 0);
     await fx.page.locator('#open-board').click();
     await fx.page.locator('#cols').waitFor();
-    assert.deepEqual([hash(fx), await fx.page.locator('#settings').isHidden(), await fx.page.locator('#workflow').isHidden(), await focus(fx)], ['#board', true, true, 'board-title']);
+    assert.deepEqual([hash(fx), await fx.page.locator('#settings').isHidden(), await fx.page.locator('#workflows').isHidden(), await focus(fx)], ['#board', true, true, 'board-title']);
   }
   assert.deepEqual([await fx.page.locator('#open-board').getAttribute('aria-current'), await fx.page.locator('#board-count').innerText(), await fx.page.locator('#count-you').innerText(), await fx.page.title()], ['page', '3', '3', '(3) Board · Software Factory']);
   assert.deepEqual(fx.problems, []);

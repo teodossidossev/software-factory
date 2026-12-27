@@ -5,7 +5,14 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-25, a workspace's message after the merge ("A workspace's message after the merge
+Last checked: 2026-12-27, [workflow refactor audit](audits/2026-12-27-workflow.md) at
+`aba490c6`. The push check reads all effective push addresses. Local paths are allowed and
+project matching ignores port and case. Both hosts have a target check immediately before
+merge. The read and merge are separate requests, so a concurrent change is still possible.
+All 123 sampled merge trees matched their recorded checks. This review covered delivery and
+recovery. It did not repeat the sandbox experiments.
+
+Before it: 2026-12-25, a workspace's message after the merge ("A workspace's message after the merge
 goes only to the address in the environment files" below), by `landing-messages.test.ts` with stand-in
 requests: for an address with a secret in its path, in its query, in its user and password, and for a
 value that is no address, each kind of failure leaves neither it nor a part of eight or more characters

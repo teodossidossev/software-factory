@@ -6903,6 +6903,10 @@ stand and the next computation reads the log again; this file never counts in a 
 size rules above apply first: an archived log outside them is not read and its saved sums are not
 used.
 
+Goals reads the same jobs for its weeks. What it takes from an archived job is saved in that job's
+folder as `goals-facts.json` (`src/goals-facts.ts`, mode 0600) and used while the files it came from
+are the same, so Goals opens at once after a restart too.
+
 ### Skills
 
 The Skills section of Settings (`#settings/skills`; the old `#skills` leads there) shows the installed skills and the

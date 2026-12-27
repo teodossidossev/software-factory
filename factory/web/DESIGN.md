@@ -75,8 +75,17 @@ Label example:
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands under Working as "With the coordinator", and is not counted among the things that wait.
+  Each of these groups shows the oldest first.
+- The coordinator's questions show under every workspace and every search: they are few, and one of
+  them can hold up all the work. The count at Needs you says how many cards show, "2 of 5" when a
+  choice or a search hides some. The counts in the bar and in the browser's tab are always the whole.
+- Stats shows first how the weeks went, in four tiles and three charts, then the warnings and the jobs.
+  Every other number stands in its table, which is closed at first.
 - A page asks before it is left when unsaved changes would be lost. The texts of a merge request and
-  of a workflow stay until the browser's tab is closed or loaded again, and only that asks.
+  of a workflow stay until the browser's tab is closed or loaded again, and only that asks. The
+  question has two answers: "Keep editing" leaves everything as it was, "Discard" drops the changes and
+  goes on. What was already sent is saved; what waited behind it is dropped with the rest. Opening
+  another form over one with changes asks the same.
 - After a change of page the focus is on the new page's title, or on its first crumb where it has
   crumbs. The link that opened the page can name another place: a card's action, a part of a page. The
   first tab stop of every page, "Skip to the content", leads to the title or the crumb.

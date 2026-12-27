@@ -388,11 +388,11 @@ stderr that begins `warning: `: a workspace without a `test_command`, for exampl
 
 ### A workflow of your own
 
-A workspace can have whole workflows of its own, written by hand, one file each. Today such a workflow
-is a sequence of steps that read with your skills; nothing is changed or committed. Save this one as
-`workflows/<workspace>/quick-look.yaml` in the settings folder. The name of the file is the `id` in
-it; `classic` and `shared` are taken. Both skills must be installed, and the second step runs only
-when the first passes.
+A workspace can have whole workflows of its own, written by hand, one file each. Today such a
+workflow is a sequence of steps that read with your skills or run a command; nothing is changed or
+committed. Save this one as `workflows/<workspace>/quick-look.yaml` in the settings folder. The name
+of the file is the `id` in it; `classic` and `shared` are taken. Both skills must be installed, and
+the second step runs only when the first passes.
 
 ```yaml
 schema_version: 1
@@ -404,6 +404,23 @@ flow:
     - {id: first, action: skill, skills: [code-review]}
     - {id: second, action: skill, skills: [tdd], when: {result: first, status: pass}}
 ```
+
+A step can run a command instead, whose text stands in `shell`:
+
+```yaml
+    - {id: launch, action: run, shell: ./mission/launch.sh, timeout_ms: 120000}
+```
+
+- **Where it runs.** In the job's own copy of the repository, which it can read but not change, without
+  network and without your keys. It ends after `timeout_ms`, or after 10 minutes without it.
+- **What its end means.** Exit code 0 is a pass. Any other code is a failure, except those of a killed
+  command (129 to 192): the workflow follows the step's failure transition, or the job waits for you.
+  The step's last 40 lines stand on the job's page.
+- **When nobody knows how it ended.** A command that was killed or reached its limit, or that a
+  pause or a restart of the machine cut off, has no result. The job waits for you, also where the
+  step has a failure transition. The factory never runs a command again by itself; Retry does.
+
+For any workflow of your own:
 
 - **Check it** with `sf workflow validate <workspace> quick-look`. Each error names its line and what
   to write there. When it passes, the command prints the whole workflow with what the factory filled

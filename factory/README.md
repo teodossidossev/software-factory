@@ -939,6 +939,20 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
   comments that cannot start stops the job there too, and both then send that Fix; so does a failed
   write of the checkpoint once the answer is recorded, and both then go on from that answer.
+- **A command of a workspace's own** (`src/execution/own-command.ts`). In a workflow of own steps
+  alone a step with `action: run` runs a shell command: its text stands in `shell`, which the loader
+  writes into `bindings.commands` under the step's ID, or it names a command of that list in
+  `command`. The text is all it takes: no `lock`, `ports`, credentials, `skills` or `findings`. It
+  runs in the sandbox of the hooks with the job's worktree read-only, without network and
+  credentials, for at most `timeout_ms` (10 minutes without it). Exit code 0 is a pass and any other
+  code a failure, which its transition for `fail` may lead on from; the last 40 lines of its output,
+  redacted and at most 2,000 characters, are its summary in both cases. Without an exit code (its
+  time limit, a pause, a runner that ended meanwhile), with the code of a signal (129 to 192), or
+  when a file that the sandbox protects changed or the result could not be saved, nobody knows what
+  it did: the job stops at `own_command_unknown` whatever its transitions say. The factory never
+  runs a command again by itself, not even where `limits.technical_failure_retries` allows it for a
+  session; only Retry does. When the sandbox refused it, the command never ran, and Retry runs it
+  for the first time.
 - **The form of the merge request** (`src/mr-form.ts`). `title` and `template` of the step with the
   handler `mr_text`, and of no other. `title` is one line with the words `{summary}` (once), `{type}`
   and `{ticket}`; `template` is Markdown whose `## ` headings, all of them, in their order and no
@@ -1509,6 +1523,13 @@ Version 35: in a job's `workflow.checkpoint.json` a visit of a workspace's own s
 and `completed`, the pause step `workflow_step` and a `completion_note`. An older factory's checks
 refuse such a checkpoint and such a job. The migration from 34 changes nothing: a visit without
 `own_launch` keeps the result bound to it, and one still open runs its step again.
+
+Version 36: a job's `workflow.snapshot.json` may hold a step that is a command (an action with the
+handler `run`, the executor `command` and a shell text among its `commands`); the `own` part of its
+saved result and its `own_step` event may hold `exit_code`, null where the command ended without
+one, and `job.json` the stops `own_command_failed` and `own_command_unknown`. An older factory's
+check refuses such a snapshot.
+Its migration from 35 changes nothing: a step without an exit code was a session.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`

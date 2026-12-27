@@ -133,12 +133,12 @@ Label example:
 - The job view stays full width, with one chronological stream and the job's files one click
   away.
 - The steps of a workflow without an Implementer stand in one row above the Stream, by the owner's
-  decision of 2026-12-27: the rule for the vertical rail holds for the Workflow screen. The row holds
-  7 cells from 1160 px on, 5 from 768 px, otherwise 3. A longer workflow is folded around the step in
-  place, or after its end around the last step with a visit. What is hidden at an end takes one cell
-  that counts it (“2 earlier”, “14 more”). The middle step always shows, then the one before it, then
-  up to three after it, as many as fit; a cell that stays free stays free. A button shows every step
-  and folds them again.
+  decision of 2026-12-27: the rule for the vertical rail holds for the Workflow screen. The row
+  holds 7 cells from 1160 px on, 5 from 768 px, otherwise 3. A longer workflow is folded around the
+  step in place, or after its end around the last step with a visit, the first when none had one.
+  What is hidden at an end takes one cell that counts it (“2 earlier”, “14 more”). The middle step
+  always shows, then the one before it, then up to three after it, as many as fit; a cell that
+  stays free stays free. A button shows every step and folds them again.
 - A job's tabs (Stream, Changes, Merge request) show at every width, from 360 px in one row. The line
   under the active tab lies on the header's lower edge.
 

@@ -87,7 +87,7 @@ Label example:
   Workflow page, which is a page of its own already, is "Workflows".
 - The bar's links are real links with the page's address. An address that once worked keeps
   working: it opens its page, or the page that took over what stood there. A click that opens a new tab
-  is the browser's: the page, an open menu and the focus stay, and nothing asks.
+  is the browser's: the page stays and nothing asks; on an entry of an open menu the menu stays open.
 - A page of the first level has no crumbs. A page that belongs to another one has them from its
   parent down, in the bar's words: "Board › SF-12".
 - The choice of a workspace stands in the bar only on pages that it filters.

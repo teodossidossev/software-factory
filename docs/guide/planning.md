@@ -418,7 +418,8 @@ A step can run a command instead, whose text stands in `shell`:
   The step's last 40 lines stand on the job's page.
 - **When nobody knows how it ended.** A command that was killed or reached its limit, or that a
   pause or a restart of the machine cut off, has no result. The job waits for you, also where the
-  step has a failure transition. The factory never runs a command again by itself; Retry does.
+  step has a failure transition. The factory never runs a command again by itself. **Retry** runs it
+  again; when you know how it ended, **It passed** or **It failed** goes on from there instead.
 
 For any workflow of your own:
 

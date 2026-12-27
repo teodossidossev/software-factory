@@ -55,8 +55,7 @@ Label example:
   New ticket form. A page adds no bar of its own and no "← Board" button.
 - The bar leads to the Board, Stats, Digest, Worklog (while the daily worklog is on) and the menu
   Settings. Settings holds Workspaces, Workflows, Skills, Digest settings and Worklog settings. Each
-  is a page of its own, and its second line in the menu says how it stands now. Home is going: until
-  the Board shows what it shows, it stays in the bar.
+  is a page of its own, and its second line in the menu says how it stands now.
 - The second lines: "3 workspaces" at Workspaces and "In 3 workspaces" at Workflows, because each has
   its workflow ("None yet" at both without one), "7 in use" at Skills, the times or "Not scheduled"
   at Digest settings, "On, 8h a day" or "Off" at Worklog settings. Before the first read a line says
@@ -71,8 +70,8 @@ Label example:
   puts the focus on the page's heading.
 - The bar stays in sight: a panel of a page, the picture of a plan and a short message begin under it,
   and the bar's own menus lie over the page. Only what lies over the whole window, a file or a
-  question, lies over the bar too. On a phone the bar scrolls away with Home and the Board, which scroll with the
-  window; a page with its own scrolling keeps it in sight there too.
+  question, lies over the bar too. On a phone the Board scrolls with the window and the bar
+  scrolls away with it. A page with its own scrolling keeps the bar in sight there too.
 - While a question stands that wants its answer first, before a form is left or before a ticket's
   action, the bar and "Skip to the content" take no click and no key.
 - A panel of a page closes when the page is left, also by Back. Workflows keeps the step that is
@@ -90,11 +89,24 @@ Label example:
   parent down, in the bar's words: "Board › SF-12".
 - The choice of a workspace stands in the bar only on pages that it filters. It offers the registered
   workspaces.
+- Workflows opens at `#workflows`. It shows the registered workspaces in sections and follows the
+  workspace choice of the bar as it stands. All workspaces shows the link "Settings for all workspaces"
+  first when there are workspaces. A choice of one workspace shows just its section.
+- A row shows the workflow's name, its description, its source or the day it changed, and the same mark
+  of the default and the same reason as New ticket. The name of the default opens its workspace's
+  settings. The other names stand as text. A workflow that can be used offers New ticket with that
+  workflow chosen and the draft kept as on a choice by hand. A workspace's own file can be exported, also
+  when it fails its checks. An invalid name is plain text with no actions. On a phone the row stacks.
+- The old workflow addresses still open the settings of a workspace's default and the shared settings.
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
-  stands under Working as "With the coordinator", and is not counted among the things that wait.
+  stands in "With the coordinator" under Working, after the running jobs and before the folded
+  Paused. It counts with Working.
   Each of these groups shows the oldest first. A job's card there also says its rounds, or the step
   of its workflow, its measured cost and the comments not sent yet.
+- A question's card says "The coordinator asks". A question whose time cannot be read says
+  "waiting" in place of its age and comes after those with one. At the same time a question comes
+  before a plan.
 - An aborted job asks for a decision for seven days, the last moment included. After that it stands
   among the folded stopped ones. In a workspace that lands by itself the connected coordinator takes
   these aborts too, and every stop but those that only the user may decide.
@@ -104,12 +116,14 @@ Label example:
   any other plan.
 - A redraw and a way back keep the focus on the same card: a job, a plan and a question are told apart,
   also when the job and the plan have the same ticket. A card that a redraw puts into a closed group
-  gives the focus to that group's button.
+  gives the focus to that group's button. When the focused question goes, the Board's heading
+  takes the focus.
 - The coordinator's questions show under every workspace and every search: they are few, and one of them
   can hold up all the work. The count at Needs you says how many cards show, "2 of 5" when a choice or a
-  search hides some. The counts in the bar and in the browser's tab are always the whole. While they
-  cannot be read again, the last ones stay and count, under a line that says so. Before their first
-  answer the counts have the jobs and the plans alone.
+  search hides some. The counts in the bar and in the browser's tab are always the whole. While the
+  questions load, Needs you says "Loading coordinator questions…". After a failed read it says
+  "Could not read the coordinator's questions." above the last good ones, which stay and count.
+  Before their first answer the counts have the jobs and the plans alone.
 - A question's card is a card like the others for the keys: `j` and `k` visit it, and Enter opens the
   chat where the coordinator asked, in a new tab, so that the Board stays where it was. Where there is
   no link that the factory accepts, the card says "Answer in the chat where the coordinator asked." and
@@ -141,7 +155,7 @@ Label example:
   shows it; the entry Board in the bar goes to the Board's title. The
   first tab stop of every page, "Skip to the content", leads to the title or the crumb. A choice in the
   select of the narrow bar leaves the focus on the select, because an arrow key can be a choice there;
-  Workflows takes it to the title.
+  The list of Workflows takes it to its title.
 - Escape closes what is open first: a menu, a panel, a job's view. The last Escape leads to the
   Board, from the New ticket form to the page where it was opened.
 - Below 1100 px the bar shows the pages as one select in the bar's order, with the settings pages
@@ -150,9 +164,7 @@ Label example:
   that cannot be chosen, so that every entry can. The Worklog's address opens its page also while the
   daily worklog is off or not read yet: then it is such a line, and no entry of the bar is marked.
   An entry that goes while it has the focus gives it to Settings.
-- The last step of ADR 0007 is still to come: the groups of Needs you with the coordinator's
-  questions, and the end of Home. Until then the entry Board, every way back and Escape on Home keep
-  their focus.
+- The Board opens first. An empty hash and `#home` open `#board` in the same history entry.
 
 ## Board and job view
 

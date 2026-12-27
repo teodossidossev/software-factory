@@ -85,10 +85,10 @@ rule changes, change it here, through a pull request like any other change.
   for a person.
 - Wait for jobs with a background watcher; do not poll. Read job results with short summaries
   (states, verdicts, counts), never whole logs or diffs.
-- **Keep your status current** (the user follows the chat on another device). The dashboard's
-  Home counts you as connected while your status is at most 2 hours old and no request for a
-  status has waited 2 minutes; while you are connected, the Home leaves the stops of the
-  `auto_land` workspace to you (a stop only the user decides stays on the Home):
+- **Keep your status current** (the user follows the chat on another device). The Board counts
+  you as connected while your status is at most 2 hours old and no newer request for a status has
+  waited 2 minutes. While you are connected, stops and recent aborts of an `auto_land` workspace
+  stand under Working in With the coordinator. A stop only the user decides stays in Decide.
   - Once per session, set the chat's link: `sf coordinator link https://claude.ai/chat/<id>`.
   - When you start a step that takes minutes, set your status, written as your answer to
     "status?": a first paragraph of one or two lines, then one "- " line per ticket in play, by its
@@ -104,11 +104,12 @@ rule changes, change it here, through a pull request like any other change.
     )"
     ```
 
-    `sf coordinator status --clear` when you are idle: the Home then shows the user every stop.
+    `sf coordinator status --clear` when you are idle. Your stops and recent aborts stand in Decide.
   - Each question you put to the user: `sf coordinator ask "<the question>"` (it prints the id,
-    `q1`, `q2`, ...). When the answer comes, `sf coordinator answered <id>`. A question about one
-    ticket names it: `sf coordinator ask --workspace <ws> --ticket <ticket> "<the question>"` (the
-    Task file may come later); its answer time then counts on the page Stats.
+    `q1`, `q2`, ...). The Board shows it under Answer. When the answer comes,
+    `sf coordinator answered <id>`. For a question about one ticket, use
+    `sf coordinator ask --workspace <ws> --ticket <ticket> "<the question>"`. The Task file may
+    come later. The answer time counts on Stats.
   - Which Tasks wait for the user's approval of their exact text: those that change the steps of a
     template (`factory/workflows/*.yaml`). A Task that only adds lines to the generated
     `factory/workflows/workflow-v1.schema.json` starts without it (the user, 2026-12-25).
@@ -140,9 +141,9 @@ rule changes, change it here, through a pull request like any other change.
   - `sf coordinator` shows your state as the dashboard reads it. The answers to your questions
     come in the chat.
   - A request for a status (`POST api/coordinator/request`; the dashboard has no button for it)
-    asks you for a status; left unanswered for 2 minutes, the Home counts you as disconnected and
-    shows the user every stop again. Keep
-    `sf coordinator wait-request` running in the background: start it once per session, after
+    asks you for a status. After 2 minutes without an answer, the Board counts you as disconnected
+    and puts your stops and recent aborts in Decide. Keep `sf coordinator wait-request` running in
+    the background. Start it once per session, after
     `sf coordinator link`. When it exits 0 (a request), write the status with
     `sf coordinator status`, in the same plain, short form as a status in the chat (what landed,
     what waits for the user, what stopped and why), then start it again. When it exits 1 (sf serve

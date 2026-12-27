@@ -28,15 +28,17 @@ periods. The user tried a clickable prototype of another structure on 2026-12-27
   marked, the keys of a menu, the focus after a change of page, unsaved changes, narrow windows, titles.
   They are part of this decision, and that file is where they change.
 
-It comes in four steps, each a whole dashboard: the bar, with the Board's columns on a phone; the pages
-of Settings, with the titles of Digest and Workflow; Goals and Stats as one page; the Board without Home.
-What a later step brings stays as it is until then.
+The four steps are each a whole dashboard. First the bar, with the Board's columns on a phone.
+Then the pages of Settings, with the titles of Digest and Workflow. Then Goals and Stats as one
+page. Last the Board without Home.
 
 ## Consequences
 
-- An address that once worked keeps working. `#home` will open the Board, `#goals` Stats, `#settings/workflow`
+- An address that once worked keeps working. `#home` opens the Board, `#goals` Stats, `#settings/workflow`
   the Workflow page; `#skills` opens Skills as before.
 - A new page gets one entry in the bar or in the menu, or belongs to a page that has one.
-- What only Home showed goes to the Board or away: the day in numbers stands on Stats and in the digest.
-- The list of workflows with export, import and delete is another piece of work. Until it comes, Workflows
-  opens the page that shows one workspace's workflow.
+- The day in numbers stands on Stats and in the digest.
+- Workflows opens the list of the registered workspaces and their workflows. The list leads to the
+  settings of each workspace, to the shared settings, to the export of a workspace's own workflow, and to
+  New ticket with a workflow chosen. The old addresses still open the settings. A page for one workflow,
+  import, a new workflow, its editing and its deletion are later pieces of work.

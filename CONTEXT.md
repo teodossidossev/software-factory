@@ -127,8 +127,8 @@ The one order of the planned Tickets of every Workspace that the factory starts 
 run limit `max_running`: how many Jobs may run at once (starting, working, running a workflow step,
 awaiting review, preparing the MR or Waiting for limits) in every Workspace together; the User sets it, `SF_MAX_JOBS` is only its
 default. When a slot is free, `sf serve` starts the first queued Ticket whose Task check is
-`ready` (or not needed, or forced with Start anyway), whose `lands_after` Tickets are all merged
-and whose `builds_on` Ticket has a prepared commit or is merged; it never starts one twice. The
+`ready` (or not needed, or forced with Start anyway), whose `lands_after` Tickets are all merged or
+completed without a change and whose `builds_on` Ticket has a prepared commit or is merged; it never starts one twice. The
 limit gates only these starts: a start by
 hand always goes, and its Job counts as running. The User adds, removes, reorders, holds and
 releases it (the board, `sf queue`); the Context owner reads it and adds to it.

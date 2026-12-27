@@ -21,7 +21,8 @@ says where the dashboard shows a different label.
    Task asks, and lists what is missing, contradictory or left undecided. It only advises.
 4. **You start the job**, or put the ticket in the **queue**, which starts it when a slot is free,
    its plan check is `ready` (or the Task needs none) and what it waits for is done: its
-   `lands_after` tickets merged, its `builds_on` ticket prepared or merged.
+   `lands_after` tickets merged or completed without a change, its `builds_on` ticket prepared or
+   merged.
 5. **The Implementer works**: Claude Code, headless, in a Git worktree of its own on a new branch
    `APP-12-<slug>`, never in your checkout. Its first turn runs `/implement .software-factory/APP-12.md`.
    When it stops, the factory publishes an **iteration**: its Report and the Patch (the uncommitted

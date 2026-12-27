@@ -937,7 +937,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   finds different bytes, a missing file or an occupied name, it returns `409 workflow_file_conflict`.
   Read the file again before retrying. A hand edit after the last check can still be overwritten.
   A waiting Task reads the definition at Start. A running job keeps the definition it started with.
-  The Workflows page shows the usual workflow's YAML as read-only when it comes from an own file.
+  Workflow settings shows the default workflow's YAML as read-only when it comes from an own file.
   Create and edit these files by hand. **New ticket** lets you choose an available workflow.
   See [ADR 0006](../docs/adr/0006-workflow-engine.md) for the workflow rules.
 - **The last review is the files' to decide.** Its list of skills decides whether it runs, so no Task
@@ -1011,7 +1011,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
 - **The order of the steps** (`src/workflow-order.ts`). The engine goes on from a step only to the
   steps it knows there. A workflow whose steps that surely run stand in another order is refused, with
   the place in the settings file and what to write instead, by every claim (Start, the run queue,
-  Restart), `sf workflow validate` and Preview and Save of the Workflows page, a change of the shared
+  Restart), `sf workflow validate` and Preview and Save in Workflow settings, a change of the shared
   file for each workspace that reads it. A step whose condition only the job can decide is not refused.
   The loader does not judge this order, so a saved file can still be read. A running job meets the same
   limit as `workflow_route_unsupported`.
@@ -1027,7 +1027,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   job is handed over again. With the reviews on, a claim is refused (`invalid_content`) when the
   Task's `review:` names a review that the workflow turns off, and when the workflow turns the Claude
   review off and the gate is off too, by the workflow or by a setting, also with a last review;
-  Preview and Save of the Workflows page refuse the second, and the page says what a review that is off
+  Preview and Save in Workflow settings refuse the second, and the page says what a review that is off
   means. The frozen `enabled` of the gate is the workflow's word alone: `SF_GATE` is read in every
   round. A claim with `SF_REVIEW=off` freezes both reviews as off, whatever the workflow says; such a job meets neither refusal, and when the reviews
   come back, the answer of its start decides who reviews it: the settings, the Task's `review:` and the
@@ -1042,7 +1042,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   none at `simplify` and `last_review`, where `last_review_skill` then decides whether there is a last
   review. An empty list clears the skill selection. Turn the step off with `enabled: false` to skip
   it (section Jobs, The last review). Every claim (Start, the run queue,
-  Restart), `sf workflow validate` and the Workflows page (its read, Preview and Save) check the
+  Restart), `sf workflow validate` and Workflow settings (its read, Preview and Save) check the
   names of the settings files and the Task against the installed skills, each layer's before the next one, cited by file and field or the Task's one-based entry, never by the
   name: `Skill 2 is not installed (sf skills lists the installed ones).`; such a list with a skill at
   another agent step is refused too: `This step's launch takes no skills.` The template's own list is
@@ -3676,7 +3676,7 @@ skill"). It stands in no list, and the snapshot does not hold it.
   each workspace whose workflow cannot be loaded, a `coordinator:` line naming its settings file (or
   why there is no column), and where a list is changed. It goes through `sf serve` and changes nothing.
 - **Where a skill is used** (`src/skill-uses.ts`): the lists in force of every registered workspace,
-  from the Workflows page's own read of the saved files. A job's step counts unless it is off; at the
+  from the Workflow settings page's read of the saved files. A job's step counts unless it is off; at the
   plan check the list of each agent that checks, also while the automatic checks are off; the plan
   revision's list where a revision runs; the planner session's, and ChatGPT's where it differs. The
   settings that hold a path (`last_review_skill`, `SF_PLAN_SKILL`, `SF_REVIEW_SKILL`) do not count.
@@ -3702,7 +3702,7 @@ skill"). It stands in no list, and the snapshot does not hold it.
   code, message } }`), without an absolute path: `source` is null for a skill installed from a local
   folder, whose path only `sf skills` prints. `used_by` is `[{ places: [{ step, label, agent }], workspaces,
   all }]`, an entry for the places that the same workspaces have: `step` is the step's key on the
-  Workflows page (`plan:<id>` for a place of the planning), `label` a planning stage's name, `agent`
+  Workflow settings page (`plan:<id>` for a place of the planning), `label` a planning stage's name, `agent`
   (`claude`, `codex`, `chatgpt`) whose list it is where a place has more than one, `all` that the
   entry has every registered workspace of several. A registry that cannot be read is the answer's
   error, as at `api/workflows`. `GET api/skills/<name>` answers `{ name, text,
@@ -5841,16 +5841,16 @@ workspaces. The browser's tab shows "(N) Page · Software Factory", with the sam
 for the user when it is above zero, and the ticket key in place of the page name on a job, a plan
 or an archived merge request. The bar marks the open page, with Board marked for its job, plan
 and archived merge request pages and Settings marked for its pages. It also holds the health dot
-(section Health checks), the workspace filter on Board and Stats when there are workspaces,
+(section Health checks), the workspace filter on Board, Stats and Workflows when there are workspaces,
 and *New ticket*.
 
-The Settings menu links to *Workspaces* (`#settings/workspaces`), *Workflows* (`#workflow`), *Skills*
+The Settings menu links to *Workspaces* (`#settings/workspaces`), *Workflows* (`#workflows`), *Skills*
 (`#settings/skills`), *Digest settings* (`#settings/digest`) and *Worklog settings*
 (`#settings/worklog`). A second line on each entry shows its status. Arrow Down and Up move in the
 menu, and Escape or a click outside closes it. Below 1100 px a page select lists the same destinations
 with Board first and a Settings group at the end. Below 420 px the name keeps its icon only, and
-nothing scrolls sideways. The old addresses `#settings`, `#settings/workflow`, `#skills`, `#goals`
-and `#merge-requests` open Workspaces, Workflows, Skills, Stats and Board respectively.
+nothing scrolls sideways. The addresses `#settings`, `#settings/workflow`, `#skills`, `#goals`
+and `#merge-requests` open Workspaces, Workflow settings, Skills, Stats and Board respectively.
 
 Above the columns a **search** ("Search keys and titles"; `/` outside a text field puts the focus
 in it, Escape there clears it) keeps the tickets whose key (`<ws>/<ticket>` or the ticket alone)
@@ -6338,15 +6338,25 @@ choose a name that is free, as for `sf workspace add`. Leaving a form with chang
 "Discard unsaved settings?". *Keep editing* stays on the form, and *Discard* drops the changes
 and goes on.
 
+**Workflows** lists the workflows by workspace and follows the workspace filter. Rows show the name,
+description, source or last change, and any reason the workflow cannot be used.
+**Export** downloads a workspace's readable workflow file, even if it has errors.
+**New ticket** on a usable row opens the form with that workspace and workflow.
+Choose the name marked **default** to open **Workflow settings** (`#workflow`) for that workspace.
+Under **All workspaces**, choose **Settings for all workspaces** for the shared settings.
+The **Workflows** breadcrumb returns to the list.
+
 **New ticket** opens its own page (`#new-ticket`) and takes the workspace (by
 default the one the last ticket was created in, in this browser, kept in localStorage as
 `sf-ticket-workspace`; when that one is not registered any more, or the browser keeps nothing, the
-board filter's, else the first). **Workflow** lists the workspace's usual workflow first, then
+board filter's, else the first). **Workflow** lists the workspace's default workflow first, then
 Classic and the workspace's other workflows, with each choice shown once. The form selects the
-usual one when it is available and marks it "the usual one". A row shows the workflow's description
+default when it is available and marks it "default". A row shows the workflow's description
 or its enabled step names, limited to 160 characters. Unavailable workflows show the reason and
-cannot be selected. The form can submit without a workflow choice while the list is loading, if
-the read fails, or if it offers no usable choice. If creation refuses a choice with
+cannot be selected. A form opened without a workflow can submit while the choices load, if the
+read fails, or if it offers no usable choice. A form opened from a workflow waits for a usable
+choice. If the read fails, choose **Try again**. If the workflow is unavailable, choose another.
+From a row's form, Cancel or Escape returns to Workflows. If creation refuses a choice with
 `ticket_workflow_changed`, the form keeps the draft, reloads the list and requires a new choice.
 
 When a planner will write the Task, the form takes the ticket key, a one-line title, the user's
@@ -6354,7 +6364,7 @@ request and the planner (*ChatGPT*, the default, or *Claude*), and writes a
 **ticket skeleton** (SF-028), `.software-factory/<ticket>.md` in the checkout, through the Task
 file writer: the front matter (`ticket`, `title`, `base` = the branch `origin/HEAD` points at, else
 `main`), `# <ticket>: <title>` and `## Status: waiting for the Context owner` with one line of
-explanation. The skeleton records `workflow:` if the choice differs from the workspace's usual
+explanation. The skeleton records `workflow:` if the choice differs from the workspace's default
 workflow. A planner writing over the skeleton keeps that line unless its Task supplies one.
 *Fill from Jira* next to the Jira issue posts `api/tickets/<ws>/<key>/import`
 (section Issue import) and fills an empty title and the request (after the words already typed, a
@@ -6381,7 +6391,7 @@ the planner does, its outcome in the toast), and the ticket's page opens as abov
 In a workspace with `auto_planner`, *Create only* with Claude does the same as *Create and plan*.
 In a workspace that takes plans from Jira, a workflow with an Implementer uses the Jira issue
 key. *Create and check* saves the issue as the plan, requests a check and opens the ticket's page.
-The Task records a choice other than the usual workflow, and Refresh keeps that line.
+The Task records a choice other than the default workflow, and Refresh keeps that line.
 
 For a workflow without an Implementer, the form takes the key, title, **What you want** and
 **How you will see that it is done**. It hides the Jira and planner fields, including in workspaces
@@ -6699,7 +6709,9 @@ it only when completed. `result` is `null` when there is no text to show.
 | `prototypes/<ws>/<ticket>/<name>` | the factory's page for one of the ticket's prototypes (section MCP endpoint, The planning copy): its title and the file in a sandboxed frame that fills the screen, under `PROTOTYPE_PAGE_CSP` (no script, one frame from the dashboard's origin); an empty 404 for a name that is not a workspace's, a ticket's or a prototype's (`[a-z0-9][a-z0-9-]*.html`, at most 64 characters), a missing file, a link anywhere on the way, a file over 4 MiB, any query, and without the dashboard's prototypes folder (`startDashboard`'s `prototypes` option) |
 | `prototype-frames/<ws>/<ticket>/<name>` | the prototype's file, `text/html`, under `PROTOTYPE_FRAME_CSP` (a sandbox with scripts only: an opaque origin that reaches neither the dashboard's cookie, storage nor API, loads nothing and runs only in a frame of the dashboard's origin); only for a frame's request (`Sec-Fetch-Dest: iframe`) with no query, else an empty 404; the page above asks for it at the root, through the cookie, so its address never holds the token |
 | `api/tickets` | `{tickets: [{workspace, ticket, title, base, draft, request, job, lands_after, attachments, conversation: {message, url}, queue_position, queue_error, queue_reason, queue_force, queue_retry, planner_waiting_since}], archived: [{workspace, ticket, title}], job_lands_after: [{workspace, ticket, lands_after}], chains: [{workspace, ticket, count, parts: [{ticket, n, base, state}]}], queue: {max_running, running, held, hold_reason, next, on_limit, limit_hold}}`: the Task files without a live job; `queue_position` its 1-based place in the run queue or `null`, `queue_error` the queue's failed start `{code, message}` or `null`, `queue_reason` why its plan holds it in the queue ("plan not ready: N blocker, M major", "plan check failed", "plan being checked", "plan not checked") or `null`, `queue_force` whether the entry is forced (`sf queue force`, SF-086), `queue_retry` the next try of a queued start that could not fetch `{code: "fetch_failed", at, retries}` or `null` (SF-236), `queue` the run queue (`next`: `{workspace, ticket}` of the first entry that waits for nothing and whose plan does not hold it, or `null`; `on_limit` the rule at a usage limit's reset and `limit_hold` `{parked, resets_at}` while a job is parked, else `null`, SF-072; the whole `queue` is `null` without a run queue) (SF-071, section Run queue); `lands_after` the tickets its Task file waits for, `[{workspace, ticket, state}]` with `state` `merged`, `pushed`, `running`, `planned` or `missing` (SF-084, section Dashboard), and `job_lands_after` the same for the Task files with a live job; `chains`: each chain of parts with an active Task file among its parts or as its main ticket: `ticket` the `part_of`, `count` the largest M of `slice`, each part's `state` `merged`, `submitted` (pushed), `ready` (waits for you with its change on its base), `on_part` (waits for you, still on the part it builds on), `stopped`, `working` or `planned` (`src/chains.ts`); `attachments` its images `[{name, bytes, type}]` (SF-064, section Ticket images); `draft` is true for a Task with a draft status line. `request` is the user's words for the planner or `null`; `job` is the last job's state or `null`; `url` is `https://chatgpt.com/?q=<message URL-encoded>`, or `null` when too long; `planner_waiting_since` since when the ticket's planner session waits for the user's answer (its record's `waiting_since`, section MCP endpoint, The planner session), `null` without one, for a session started on a job's result and without the dashboard's planner |
-| `api/workflows[?workspace=<ws>]` | The workflow view includes `ticket_workflows: [{id, description, code, default, problem}]` for the workspace shown, including the default view without a workspace query. `code` flags an enabled step with the `implement` handler, `default` marks the usual workflow, and `problem` is a refusal message or `null`. The field is `null` if the workflow directory cannot be listed and absent in the shared settings view or with an empty registry. |
+| `api/workflows[?workspace=<ws>]` | The Workflow settings view includes `ticket_workflows: [{id, description, code, default, problem}]` for the workspace shown, including the default view without a workspace query. `code` flags an enabled step with the `implement` handler, `default` marks the workspace's default workflow, and `problem` is a refusal message or `null`. The field is `null` if the workflow directory cannot be listed and absent in the shared settings view or with an empty registry. |
+| `api/workflow-list` | `{workspaces: [{workspace, rows}]}` for every registered workspace. Each row adds `source` (`own`, `template` or `invalid-name`), `changed_at` (the file's modification time or `null`) and `exportable` to a New ticket choice. `rows` is `null` if the workspace's workflow directory cannot be listed. Any query gives an empty 404. |
+| `api/workflow-export?workspace=<ws>&id=<id>` | The original bytes of a readable workflow file of the workspace, as an `application/yaml` attachment named `<id>.yaml` with `X-Content-Type-Options: nosniff`. An unavailable export or a query without exactly one of each key gives an empty 404. |
 | `api/jobs/<ws>/<ticket>/iterations/<n>/report` | the Report, `text/markdown` |
 | `api/jobs/<ws>/<ticket>/iterations/<n>/patch` | the Patch, `text/x-diff` |
 | `api/jobs/<ws>/<ticket>/mr` | the MR text, `text/markdown`; 404 until there is one |
@@ -7114,7 +7126,7 @@ are the same, so Stats opens at once after a restart too.
 ### Skills
 
 The Skills page (`#settings/skills`) shows the installed skills and the steps that use each (section
-The agents' skills), on the local and remote dashboard alike. Its link to Workflows leads to the
+The agents' skills), on the local and remote dashboard alike. Its link to Workflow settings leads to the
 page where the workflow's YAML chooses the skills. Skills reads `GET api/skills` on open and on
 *Refresh*. Install skills with `npx skills add` in a terminal. The Settings menu shows how many
 skills are in use.
@@ -7127,7 +7139,7 @@ skills are in use.
   coordinator workspace, an unreadable or unsafe file) the column is left out and the line below the
   table gives the reason. The table scrolls sideways in its own box.
 - **A step's name** is a link to `#workflow/<workspace>:<step>`, the step's details in that
-  workspace's workflow: the workspace last chosen on the Workflows page if the line has it, else the
+  workspace's Workflow settings: the workspace last chosen there if the line has it, else the
   line's first. For screen readers the link names the workspace. Where that workspace is
   called `plan`, the steps have no link, because `#workflow/plan:<id>` is the address of a planning stage.
 - **Around the table**: above it the workspaces whose workflow cannot be loaded, which are not

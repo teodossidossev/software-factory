@@ -389,25 +389,42 @@ steps:
 - To **change a field** for one workspace, give it `workflows/<workspace>.yaml` with
   `extends: shared` and only the fields that differ. Workflow settings starts such a file for you in
   its **YAML** view; it is written with your first change and **Save**.
-- To **leave the shared file**, write `extends: classic` in the workspace's file: nothing of the
-  shared file then reaches that workspace.
+- To **leave the shared file** for the default workflow, write `extends: classic` in the workspace's file.
 
 A change takes effect without a restart: the planning settings the next time they are read (the
 planner's skills in a planning copy at its next `sf planner setup`), the steps and the limits with the
 next job started. A running job keeps the ones it started with. Workflow settings
 names the file each value comes from. A mistake in the shared file stops
-every workspace that uses it. The page checks each of them before it saves. After a change by hand,
+every workspace that uses it, so Save checks the default workflow of each. After a change by hand,
 check them with `sf workflow validate <workspace>`. It checks the file as the start of a job does, with
 the settings of your environment file. A file that passes can still give warnings, each on a line of
 stderr that begins `warning: `: a workspace without a `test_command`, for example.
 
 ### A workflow of your own
 
-A workspace can have whole workflows of its own, written by hand, one file each. Today such a
-workflow is a sequence of steps that read with your skills, run a command or ask you; nothing is
-changed or committed. Save this one as `workflows/<workspace>/quick-look.yaml` in the settings
-folder. The name of the file is the `id` in it; `classic` and `shared` are taken. Both skills must be
-installed, and the second step runs only when the first passes.
+A workspace can have several workflows. Each is a file that you write by hand,
+`workflows/<workspace>/<id>.yaml` in the settings folder, and **New ticket** offers them all.
+
+For a second workflow with code, write only what is different. This one, `quick.yaml`, gives the
+Implementer a low effort and leaves the Claude review out:
+
+```yaml
+schema_version: 1
+extends: classic
+steps:
+  implement:
+    effort: low
+  claude_review: {enabled: false}
+```
+
+`extends` names a workflow that comes with the factory, or `shared` for the settings of all
+workspaces. The rest is written as in the workspace's settings file. Only `planning` and `landing`
+stay there, because they are the same for every workflow of the workspace.
+
+For work without code, write all the steps yourself: each reads with your skills, runs a command or
+asks you, and nothing is changed or committed. Save this one as `quick-look.yaml`. The name of the file
+is the `id` in it; `classic` and `shared` are taken. Both skills must be installed, and the second step
+runs only when the first passes.
 
 ```yaml
 schema_version: 1
@@ -485,8 +502,9 @@ the folder `$SF_OUT`, and a later one reads them in `$SF_FILES`, in a folder wit
 For any workflow of your own:
 
 - **Check it** with `sf workflow validate <workspace> quick-look`. Each error names its line and what
-  to write there. When it passes, the command prints the whole workflow with what the factory filled
-  in, and warns of a step whose failure nothing in the file handles: the job then waits for you.
+  to write there. When it passes, the command prints the whole workflow of the job, with what the file
+  extends and the workspace's settings that extend the file. It warns of a step of yours whose failure
+  nothing handles: the job then waits for you.
   Without `quick-look` it checks the workspace's settings and all of its workflows.
 - **Use it for one Task** by choosing **Quick look** in **New ticket** and pressing **Create and
   start** after you fill in the goal and outcome. For a Task you write by hand, put
@@ -942,8 +960,8 @@ A workspace whose globs match no file gets none of this: its prompts are as they
 A check belongs to the Task file, its images, the Task files it builds on and any prepared commit
 it reads. A change to any of these makes the check **stale** ("· stale" on the card). So does a new
 prepared commit to build on. If the Task runs a workspace's own workflow, the check also belongs to
-that workflow file and to the workspace settings file if it extends that workflow. Any edit to
-either file makes the check stale, even a comment. So does a missing or unreadable file. After a
+that workflow file, any workspace settings that extend it and the shared settings if it extends `shared`.
+Any edit to those files makes the check stale, even a comment. So does a missing or unreadable file. After a
 workflow change, an automatic check reads the whole plan. Approval belongs to the saved Task text.
 
 **Where it pays.** A small, well-scoped Task starts without a check. A Task needs one when its

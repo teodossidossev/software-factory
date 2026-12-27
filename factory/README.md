@@ -912,7 +912,8 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   goes to `failed`. A parked job stops when its usage limit resets.
 
 - **The routing.** A Task's `workflow:` names the workflow its job runs: one of the workspace's own
-  (`workflows/<workspace>/<id>.yaml` in the settings folder), which comes first, or a template. A
+  (`workflows/<workspace>/<id>.yaml` in the settings folder), which comes first, or a template. An own
+  file defines its own steps or uses `extends` to hold differences from an installed template or `shared`. A
   claim (`src/workspace-engine.ts`) keeps that workflow's routing: a Task whose `overrides:` change a
   step's `executor` or `enabled` is refused (`workflow_routing_variant`); `model`, `effort` and
   `skills` overrides are allowed (a step's skills never change the routing, but the last review's).
@@ -938,7 +939,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   Read the file again before retrying. A hand edit after the last check can still be overwritten.
   A waiting Task reads the definition at Start. A running job keeps the definition it started with.
   Workflow settings shows the default workflow's YAML as read-only when it comes from an own file.
-  Create and edit these files by hand. **New ticket** lets you choose an available workflow.
+  Create and edit these files by hand. `sf workflow validate <workspace> <id>` prints the merged job YAML without planning or landing.
   See [ADR 0006](../docs/adr/0006-workflow-engine.md) for the workflow rules.
 - **The last review is the files' to decide.** Its list of skills decides whether it runs, so no Task
   sets it: a Task with `last_review:skills`, whatever its value, is refused at the claim with the same
@@ -1902,7 +1903,7 @@ runs it by itself after each change of a Task file (below); the user can always 
   Codex checks that version. It is never in the work checkout.
   A check is **stale** when the Task file, one of its images or a Task file it builds on changes.
   For a Task that runs a workspace's own workflow, any edit to that file or to the workspace
-  settings file that extends it makes the check stale. So does a missing or unreadable file.
+  settings file that extends it makes the check stale. So does an edit to shared settings that the own file extends, or a missing or unreadable file.
   A workflow edit alone sends no notice to the open page and schedules no check. The next read sees
   whether the check counts. The next eligible queue pass asks for a check with the usual delay.
   A check is also stale when its reading of the ticket it builds on differs from what a check would
@@ -2184,7 +2185,7 @@ SF-065. The agents of a job see the images its Task file refers to without havin
   makes the check stale. For a Task with `builds_on` the lines of its chain follow the image
   lines, in the chain's order (`builds_on <ticket>:<sha256>`, `chainLines` in
   `src/builds-on.ts`). A workspace's own workflow and the workspace settings file that extends it
-  add their file hashes after those lines. `write_task`'s sha256 and `job.json`'s `task_sha256` stay text-only.
+  add their file hashes after those lines, followed by shared settings if the own file extends them. `write_task`'s sha256 and `job.json`'s `task_sha256` stay text-only.
 - **Logs**: the `prompt` event records the image names, types and sizes (`images`), never the
   bytes; image data in a logged SDK message (a Read of an image) is replaced by a note of its
   length. The Stream shows "Images: 1.png, 2.png" under the prompt. A Task file without a
@@ -2388,9 +2389,8 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
   Claude review and stores it as `claude_review` in `job.json`, with a `review_setup` event that
   gives the reason (`claudeReviewDecision` in `src/config.ts`): with the gate off (by a setting or
   by the job's workflow), always; else the Task file's `review: claude` or `review: codex`; else
-  `reviews.claude_review` of the workspace's settings file, then of the shared one, which a
-  workspace's file that extends a template never reads (`ticket`: no, `always`: yes; ADR 0006,
-  amendment 2026-12-25), as the job's snapshot freezes it; else
+  `reviews.claude_review` from the job's snapshot (`ticket` or `always`), which uses the last value set
+  by the shared settings, the workflow's own file or the workspace settings that apply to the job; else
   `SF_CLAUDE_REVIEW` (the same two words); never where the job's workflow turns the Claude review off (section The engine of a job). A job without the field (started before) counts as `true`. With `claude_review` false the
   gate is the review: `startReview` starts the gate (at level `full`, `gate_level` reasons `no
   Claude review`), its prompt says it is the only reviewer, its fix verdict is the next Fix section
@@ -6359,7 +6359,7 @@ choice. If the read fails, choose **Try again**. If the workflow is unavailable,
 From a row's form, Cancel or Escape returns to Workflows. If creation refuses a choice with
 `ticket_workflow_changed`, the form keeps the draft, reloads the list and requires a new choice.
 
-When a planner will write the Task, the form takes the ticket key, a one-line title, the user's
+For a workflow with an Implementer, also one of the workspace's own, the form takes the ticket key, a one-line title, the user's
 request and the planner (*ChatGPT*, the default, or *Claude*), and writes a
 **ticket skeleton** (SF-028), `.software-factory/<ticket>.md` in the checkout, through the Task
 file writer: the front matter (`ticket`, `title`, `base` = the branch `origin/HEAD` points at, else

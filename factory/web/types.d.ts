@@ -1308,6 +1308,8 @@ interface GoalsOverview {
 
 interface GoalsPayload {
   generated_at: string;
+  // The service's local day at generated_at, as YYYY-MM-DD.
+  local_date: string;
   workspace: string | null;
   workspaces: string[];
   weeks: GoalsWeek[];

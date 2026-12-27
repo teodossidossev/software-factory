@@ -806,7 +806,7 @@ test('setup client: New ticket checks the key and the title before anything is s
   // And while the question about leaving stands, which keeps it too.
   page.$('ticket-create').click();
   await page.flush();
-  page.$('open-goals').click();
+  page.$('open-stats').click();
   posts(page)[2]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'W-7 exists: choose another key.' } });
   await page.flush();
   assert.deepEqual([page.$('nt-discard').hidden, page.document.activeElement], [false, page.$('nt-keep')]);
@@ -855,7 +855,7 @@ test('setup client: New ticket checks the key and the title before anything is s
   assert.deepEqual([late.classList.contains('hl'), kept.dataset.page, page.document.activeElement === kept, page.$('settings-menu').hidden], [true, 'settings/workspaces', true, false]);
   // The same for the rest of the bar and for the skip link: a select, an entry, the link.
   const listed = [ticket('web/W-7'), ticket('web/W-8')];
-  for (const [index, id] of ['page-select', 'workspace-filter', 'open-goals', 'skip'].entries()) {
+  for (const [index, id] of ['page-select', 'workspace-filter', 'open-stats', 'skip'].entries()) {
     const key = `W-${20 + index}`;
     page.$('open-new-ticket').click();
     fill(page, key);
@@ -899,11 +899,12 @@ test('setup client: #new-ticket opens the page directly and Cancel goes to the f
   page.$('nt-cancel').click();
   assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.$('workspace-filter').value], ['#board?ws=app', true, 'app']);
   // Reached by its hash or by Back or Forward from another page: Cancel goes back to that page, not the first view.
-  for (const from of ['#goals', '#workflow']) {
+  // An old address of Goals leads back to Stats, which opened for it.
+  for (const [from, to] of [['#stats', '#stats'], ['#goals', '#stats'], ['#workflow', '#workflow']] as const) {
     await hashTo(from);
     await hashTo('#new-ticket');
     page.$('nt-cancel').click();
-    assert.deepEqual([page.location.hash, page.$(from.slice(1)).hidden, page.$('new-ticket').hidden, page.$('home').hidden], [from, false, true, true]);
+    assert.deepEqual([page.location.hash, page.$(to.slice(1)).hidden, page.$('new-ticket').hidden, page.$('home').hidden], [to, false, true, true], from);
   }
   await hashTo('#board?ws=app');
   // No draft: Back goes at once, and a reload asks nothing.
@@ -930,7 +931,7 @@ test('setup client: #new-ticket opens the page directly and Cancel goes to the f
   assert.equal(page.$('ticket-title').value, '');
   // The phone's page select and the menu Settings ask too; Keep editing leaves the select on the page shown.
   page.$('ticket-request').value = 'Words.';
-  page.$('page-select').value = 'goals';
+  page.$('page-select').value = 'stats';
   page.$('page-select').dispatch('change');
   assert.deepEqual([page.$('nt-discard').hidden, page.location.hash, page.$('page-select').value], [false, '#new-ticket', '']);
   page.key('Escape');
@@ -953,7 +954,7 @@ for (const source of ['planner', 'jira'] as const) {
     const draft = source === 'jira' ? 'ticket-issue' : 'ticket-title';
     const inert = (): boolean[] => ['topbar', 'skip'].map((id) => page.$(id).hasAttribute('inert'));
     const ways: Array<{ choose: () => void; back: string; to: string; focus: string | null }> = [
-      { choose: () => page.$('open-goals').click(), back: 'open-goals', to: '#goals', focus: null },
+      { choose: () => page.$('open-stats').click(), back: 'open-stats', to: '#stats', focus: null },
       { choose: () => { page.$('open-settings').click(); page.$('menu-skills').closest('a')!.click(); }, back: 'open-settings', to: '#settings/skills', focus: 'open-settings' },
       { choose: () => { page.$('page-select').value = 'settings/digest'; page.$('page-select').dispatch('change'); }, back: 'page-select', to: '#settings/digest', focus: 'page-select' },
     ];
@@ -993,6 +994,14 @@ for (const source of ['planner', 'jira'] as const) {
     await page.flush();
     page.$('nt-keep').click();
     assert.equal(page.document.activeElement, page.$(source === 'jira' ? 'ticket-issue' : 'ticket-title'));
+    // Asked for by the old address of Goals, Discard opens Stats.
+    page.$(source === 'jira' ? 'ticket-issue' : 'ticket-title').value = 'ABC-2';
+    page.$(source === 'jira' ? 'ticket-issue' : 'ticket-title').dispatch('input');
+    page.location.hash = '#goals';
+    page.window.dispatch('hashchange');
+    page.$('nt-discard-ok').click();
+    await page.flush();
+    assert.deepEqual([page.$('new-ticket').hidden, page.$('stats').hidden, page.location.hash], [true, false, '#stats']);
   });
 }
 
@@ -1098,7 +1107,7 @@ test('setup client: an untouched key follows each workspaces payload, a typed on
   await page.flush();
   assert.deepEqual([submit.defaultPrevented, posts(page).length], [true, 0]);
   // On a link of the bar and on the skip link Ctrl+Enter is the browser's, which opens a tab.
-  for (const id of ['open-goals', 'skip']) {
+  for (const id of ['open-stats', 'skip']) {
     page.$(id).focus();
     assert.equal(page.key('Enter', { ctrlKey: true }).defaultPrevented, false, id);
   }

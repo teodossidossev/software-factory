@@ -39,6 +39,7 @@ import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, freezeApprovedAcceptance, READY_FILE } from '../src/ready-to-test.js';
 import { taskSha256 } from '../src/task-file.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
+import { localTime } from '../src/local-time.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
 import { saveRegistry } from '../src/registry.js';
 import { skillsSource } from '../src/skills.js';
@@ -170,8 +171,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // workspaces, workflow-compare.js; the Stream's test runs,
     // test-entries.js, right after job-screens.js; the words of the messages after the merge,
     // landing-messages.js, right before job-delivery.js; the row of a workflow's own steps,
-    // job-own-steps.js, right after job-rounds.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // job-own-steps.js, right after job-rounds.js; SF-654: the page of Stats, stats-page.js,
+    // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -595,7 +597,7 @@ test('dashboard: GET api/skills has where each skill is used and the coordinator
   });
 });
 
-test('dashboard (SF-117): GET api/stats with days 7, 30 or 90 and a workspace; any other query or a longer path is an empty 404; POST is 405', async () => {
+test('dashboard (SF-117, SF-654): GET api/stats with days 7, 30 or 90, or weeks 6 or 12, and a workspace; both, a repeated key, any other query or a longer path is an empty 404; POST is 405', async () => {
   await withDashboard('dash-stats', fakeActions(), async (dashboard, { jobs, job }) => {
     const base = dashboard.url;
     await jobs.write({ ...job, workspace: 'web', ticket: 'W-1', branch: 'W-1-x', state: 'working' });
@@ -611,7 +613,18 @@ test('dashboard (SF-117): GET api/stats with days 7, 30 or 90 and a workspace; a
     assert.ok(rows(app).includes('app/T-1') && rows(app).every((row) => row.startsWith('app/')));
     assert.deepEqual(app.by_workspace.map((row: { workspace: string }) => row.workspace), ['app']);
     assert.equal(JSON.parse((await fetchRaw(new URL('api/stats?days=90', base))).body).days_rows.length, 90);
-    for (const path of ['api/stats', 'api/stats?days=14', 'api/stats?days=30&x=1', 'api/stats?days=30&days=7', 'api/stats?workspace=app', 'api/stats?days=30&workspace=../x', 'api/stats/x', 'api/stats/x?days=30']) {
+    assert.equal(Object.hasOwn(payload, 'weeks'), false);
+    for (const weeks of [6, 12]) {
+      const weekly = JSON.parse((await fetchRaw(new URL(`api/stats?weeks=${weeks}&workspace=app`, base))).body);
+      assert.deepEqual([weekly.weeks, weekly.days, weekly.workspace], [weeks, null, 'app']);
+      // From a Monday through today.
+      assert.equal(new Date(`${weekly.period.from}T12:00:00`).getDay(), 1);
+      assert.ok(weekly.days_rows.length > 7 * (weeks - 1) && weekly.days_rows.length <= 7 * weeks);
+      assert.ok(rows(weekly).includes('app/T-1') && rows(weekly).every((row) => row.startsWith('app/')));
+    }
+    for (const path of ['api/stats', 'api/stats?days=14', 'api/stats?days=30&x=1', 'api/stats?days=30&days=7', 'api/stats?workspace=app', 'api/stats?days=30&workspace=../x', 'api/stats/x', 'api/stats/x?days=30',
+      'api/stats?weeks=7', 'api/stats?weeks=', 'api/stats?weeks=06', 'api/stats?weeks=6&days=30', 'api/stats?days=30&weeks=', 'api/stats?weeks=6&days=', 'api/stats?weeks=6&weeks=12', 'api/stats?weeks=6&weeks=6',
+      'api/stats?weeks=6&x=1', 'api/stats?weeks=6&workspace=../x', 'api/stats?weeks=6&workspace=app&workspace=web']) {
       const reply = await fetchRaw(new URL(path, base));
       assert.deepEqual([reply.status, reply.body], [404, ''], path);
     }
@@ -629,6 +642,7 @@ test('dashboard (SF-363): GET api/goals with no query or one workspace, with the
     assert.deepEqual([all.status, all.headers['content-type']], [200, 'application/json; charset=utf-8']);
     const payload = JSON.parse(all.body);
     assert.deepEqual([payload.workspace, payload.workspaces, payload.coverage.completed], [null, ['app', 'web'], 1]);
+    assert.equal(payload.local_date, localTime(payload.generated_at)!.slice(0, 10));
     assert.deepEqual(payload.weeks[0].tickets.map((row: { workspace: string; ticket: string }) => `${row.workspace}/${row.ticket}`), ['web/W-1']);
     // Every workspace: no budget calibration; one workspace: its own, with its runs only.
     assert.equal(payload.budget_calibration, null);
@@ -2335,6 +2349,7 @@ test('dashboard (SF-140): every GET route of the table answers with its status, 
       ['api/workspaces', JSON_TYPE, (body) => assert.equal(JSON.parse(body).workspaces[0].name, 'app')],
       ['api/tickets', JSON_TYPE, (body) => assert.deepEqual(JSON.parse(body).tickets.map((row: { ticket: string }) => row.ticket), ['T-5'])],
       ['api/stats?days=7', JSON_TYPE, (body) => assert.equal(typeof JSON.parse(body), 'object')],
+      ['api/stats?weeks=6', JSON_TYPE, (body) => assert.equal(JSON.parse(body).weeks, 6)],
       ['api/goals', JSON_TYPE, (body) => assert.deepEqual(JSON.parse(body).weeks, [])],
       ['api/digests', JSON_TYPE, (body) => assert.deepEqual(JSON.parse(body), { running: false, digests: [] })],
       ['api/digests/d1', JSON_TYPE, (body) => assert.deepEqual(JSON.parse(body), record)],

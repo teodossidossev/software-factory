@@ -1,0 +1,482 @@
+// stats-page.js, the page of Stats: one period of weeks for the workspace of the top bar. It reads the
+// weekly delivery and the jobs with their warnings apart, so each part shows when it comes and fails
+// alone. goals.js draws the first part, reports.js the second.
+'use strict';
+
+// One of the two reads. data and error belong to key, what the read asks for. reading: an answer is
+// awaited. auto: the page started the last read by itself, because its part was of an older week.
+interface StPart<T> {
+  key: string | null;
+  data: T | null;
+  error: string | null;
+  reading: boolean;
+  auto: boolean;
+  load: number;
+}
+type StPartName = 'delivery' | 'jobs';
+const stPart = <T>(): StPart<T> => ({ key: null, data: null, error: null, reading: false, auto: false, load: 0 });
+
+// panel: the week whose Tasks are open. again: the wait before the part of an older week is read once
+// more. The period, the sort and the open disclosures stay while the dashboard is open.
+const st: {
+  weeks: 6 | 12;
+  delivery: StPart<GoalsPayload>;
+  jobs: StPart<StatsPayload>;
+  again: ReturnType<typeof setTimeout> | null;
+  sort: { key: StSortKey; desc: boolean };
+  jobsAll: boolean;
+  open: Set<string>;
+  panel: string | null;
+} = { weeks: 6, delivery: stPart(), jobs: stPart(), again: null, sort: { key: 'started', desc: true }, jobsAll: false, open: new Set(), panel: null };
+
+const ST_PARTS: Readonly<Record<StPartName, { title: string; waiting: string }>> = {
+  delivery: { title: 'Weekly delivery', waiting: 'Reading weekly delivery records…' },
+  jobs: { title: 'Jobs and warnings', waiting: 'Reading jobs and warning history…' },
+};
+// A service keeps an answer for ten seconds.
+const ST_KEPT_MS = 11_000;
+
+// A null seen set means no landing list has arrived. An empty list can seed an empty set.
+const ST_LANDING_MS = 60_000;
+const stLand: { seen: Set<string> | null; drawn: Set<string>; window: ReturnType<typeof setTimeout> | null; queued: Set<string> } = {
+  seen: null, drawn: new Set(), window: null, queued: new Set(),
+};
+
+function openStats(): void {
+  if (ui.job !== null) {
+    leaveJob();
+  }
+  if (state.drawer !== null) {
+    hideDrawer();
+  }
+  ui.screen = 'stats';
+  ui.job = null;
+  ui.ticket = null;
+  ui.pending = false;
+  byId('board').hidden = true;
+  byId('job').hidden = true;
+  byId('ticket').hidden = true;
+  leavePages();
+  byId('stats').hidden = false;
+  st.jobsAll = false;
+  loadStats();
+  setHash();
+  focusHeading('stats');
+}
+
+// Answers under way are dropped, and nothing reads again until the page opens. The open week ends with
+// the page, so the page opens with its heading in sight.
+function leaveStats(): void {
+  for (const part of [st.delivery, st.jobs]) {
+    part.load += 1;
+    part.reading = false;
+  }
+  stForgetAgain();
+  stLand.queued.clear();
+  st.panel = null;
+}
+
+function stForgetAgain(): void {
+  if (st.again !== null) {
+    clearTimeout(st.again);
+    st.again = null;
+  }
+}
+
+// What a part shows for another key goes at once. Only its last read can still answer.
+async function stRead<T>(part: StPart<T>, key: string, path: string, auto: boolean): Promise<void> {
+  stForgetAgain();
+  if (part.key !== key) {
+    part.key = key;
+    part.data = null;
+    part.error = null;
+  }
+  part.load += 1;
+  part.reading = true;
+  part.auto = auto;
+  const { load } = part;
+  let data: T | null = null;
+  let error: string | null = null;
+  try {
+    data = payload<T>(await getText(path));
+  } catch (failure) {
+    error = errorMessage(failure);
+  }
+  if (load !== part.load) {
+    return;
+  }
+  part.reading = false;
+  part.error = error;
+  part.data = data ?? part.data;
+  stSameWeek();
+  renderStats();
+}
+
+function stReadPart(name: StPartName, auto = false): void {
+  const workspace = state.filter === '' ? '' : `workspace=${encodeURIComponent(state.filter)}`;
+  if (name === 'delivery') {
+    void stRead(st.delivery, state.filter, `api/goals${workspace === '' ? '' : `?${workspace}`}`, auto);
+  } else {
+    void stRead(st.jobs, `${st.weeks} ${state.filter}`, `api/stats?weeks=${st.weeks}${workspace === '' ? '' : `&${workspace}`}`, auto);
+  }
+}
+
+function loadStats(): void {
+  stReadPart('delivery');
+  stReadPart('jobs');
+  renderStats();
+}
+
+// The delivery answer has the weeks of both periods, so only the jobs are read again.
+function stChoosePeriod(weeks: 6 | 12): void {
+  if (st.weeks === weeks) {
+    return;
+  }
+  st.weeks = weeks;
+  stReadPart('jobs');
+  renderStats();
+}
+
+// The Monday of a local day of the service.
+function stMonday(day: string): string {
+  const [year, month, date] = day.split('-').map(Number) as [number, number, number];
+  const weekday = (new Date(Date.UTC(year, month - 1, date)).getUTCDay() + 6) % 7;
+  return new Date(Date.UTC(year, month - 1, date - weekday)).toISOString().slice(0, 10);
+}
+
+// The page can stand open over a Monday, and then its two answers can be of different weeks. The older
+// part is read once more by itself when its service no longer keeps the old answer.
+function stSameWeek(): void {
+  const { delivery, jobs } = st;
+  if (delivery.data === null || jobs.data === null || delivery.reading || jobs.reading) {
+    return;
+  }
+  const [week, other] = [stMonday(delivery.data.local_date), stMonday(jobs.data.period.to)];
+  if (week === other) {
+    delivery.auto = false;
+    jobs.auto = false;
+    return;
+  }
+  const older: StPartName = week < other ? 'delivery' : 'jobs';
+  if (st[older].auto) {
+    return;
+  }
+  stForgetAgain();
+  st.again = setTimeout(() => {
+    st.again = null;
+    stReadPart(older, true);
+    renderStats();
+  }, ST_KEPT_MS);
+}
+
+// The chosen workspace is no longer registered and the bar went to All workspaces: the page follows. A
+// panel that had the focus closes with it; the focus goes to the bar's choice, while there is one.
+function statsWorkspaceGone(): void {
+  const inPanel = byId('stats-view').querySelector('.gl-panel')?.contains(document.activeElement) === true;
+  loadStats();
+  if (inPanel) {
+    const choice = byId('workspace-filter');
+    if (choice.hidden) {
+      focusHeading('stats');
+    } else {
+      choice.focus();
+    }
+  }
+}
+
+const stLandingKey = (row: LandingRow): string => JSON.stringify([row.workspace, row.ticket, row.created_at]);
+const stShows = (workspace: string): boolean => state.filter === '' || state.filter === workspace;
+
+// The first landing list seeds deduplication. Replays can redraw chips without a read.
+// While Stats is open, new landings in the filter read both parts again, at most once per minute.
+function stLanded(text: string): void {
+  const rows = payload<JobsPayload>(text).landings;
+  const now = new Set((Array.isArray(rows) ? rows : []).map(stLandingKey));
+  const drawn = stLand.drawn;
+  stLand.drawn = now;
+  if (now.size !== drawn.size || [...now].some((key) => !drawn.has(key))) {
+    renderStats();
+  }
+  if (!Array.isArray(rows)) {
+    return;
+  }
+  const seen = stLand.seen;
+  stLand.seen = new Set([...(seen ?? []), ...rows.map(stLandingKey)]);
+  if (seen === null || ui.screen !== 'stats') {
+    return;
+  }
+  const fresh = rows.filter((row) => !seen.has(stLandingKey(row)) && stShows(row.workspace));
+  if (fresh.length === 0) {
+    return;
+  }
+  if (stLand.window === null) {
+    stLandingRead();
+  } else {
+    fresh.forEach((row) => stLand.queued.add(row.workspace));
+  }
+}
+
+// Read both parts immediately and start a one-minute window. At the end,
+// read again if Stats is open and a queued landing matches the workspace filter.
+function stLandingRead(): void {
+  stLand.queued.clear();
+  stLand.window = setTimeout(() => {
+    const due = ui.screen === 'stats' && [...stLand.queued].some(stShows);
+    stLand.window = null;
+    stLand.queued.clear();
+    if (due) {
+      stLandingRead();
+    }
+  }, ST_LANDING_MS);
+  loadStats();
+}
+
+// The panel with a week's Tasks
+
+const statsPanelShown = (): boolean => ui.screen === 'stats' && st.panel !== null;
+
+function openStatsPanel(week: string): void {
+  st.panel = week;
+  renderStats();
+  stFind('panel-close')?.focus();
+}
+
+function closeStatsPanel(): void {
+  const week = st.panel;
+  st.panel = null;
+  renderStats();
+  stFind(`week-${week}`)?.focus();
+}
+
+// The page
+
+const stFind = (key: string): HTMLElement | undefined => [...byId('stats-view').querySelectorAll<HTMLElement>('[data-st]')].find((node) => node.dataset.st === key);
+
+// Where the focus goes when a redraw took away what had it: to the heading of its part, or to the
+// summary of the disclosure that held it.
+const ST_FOCUS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^(run-|sort-|jobs-all|scroll-jobs)/, 'st-jobs'], [/^(warn-|archived|rules|retry-jobs)/, 'st-warnings'], [/^(week-|panel-|scroll-)/, 'tables'],
+];
+function stRefocus(key: string): void {
+  const part = ST_FOCUS.find(([of]) => of.test(key))?.[1];
+  // With preventScroll both scroll positions stay when the control is out of sight.
+  (stFind(key) ?? (part === undefined ? undefined : stFind(part)) ?? stFind('title'))?.focus({ preventScroll: true });
+}
+
+// The dates of the period, by the newest answer.
+function stDates(): string {
+  const spans: Array<{ from: string; to: string }> = [];
+  const { delivery, jobs } = st;
+  const first = delivery.data?.overview.weeks[st.weeks - 1];
+  if (delivery.data !== null && first !== undefined) {
+    spans.push({ from: first.week, to: delivery.data.local_date });
+  }
+  if (jobs.data !== null) {
+    spans.push(jobs.data.period);
+  }
+  const span = spans.sort((a, b) => b.to.localeCompare(a.to))[0];
+  return span === undefined ? '' : `${glDay(span.from, span.from.slice(0, 4) !== span.to.slice(0, 4))} to ${glDay(span.to, true)}`;
+}
+
+function stHead(): HTMLElement {
+  const head = el('div', 'st-head');
+  const words = el('div', 'st-words');
+  const title = el('h2', 'st-title', 'Stats');
+  title.setAttribute('tabindex', '-1');
+  title.dataset.st = 'title';
+  words.append(title, el('p', 'st-lede', 'Weekly delivery, jobs and warnings.'));
+  const period = el('span', 'seg2 st-period');
+  period.setAttribute('role', 'group');
+  period.setAttribute('aria-label', 'Period');
+  for (const weeks of [6, 12] as const) {
+    const node = button(st.weeks === weeks ? 'on' : '', `Last ${weeks} weeks`, { st: `weeks-${weeks}` });
+    node.setAttribute('aria-pressed', String(st.weeks === weeks));
+    node.addEventListener('click', () => stChoosePeriod(weeks));
+    period.append(node);
+  }
+  const refresh = button('btn', 'Refresh', { st: 'refresh' });
+  refresh.addEventListener('click', loadStats);
+  const tools = el('div', 'st-tools');
+  tools.append(el('span', 'st-dates', stDates()), period, refresh);
+  head.append(words, tools);
+  return head;
+}
+
+// How a part stands: it waits, it failed, or the day it was read through.
+function stStatus(name: StPartName): HTMLElement {
+  const { data, error, reading } = st[name];
+  const { title, waiting } = ST_PARTS[name];
+  const day = name === 'delivery' ? st.delivery.data?.local_date : st.jobs.data?.period.to;
+  const through = day === undefined ? '' : glDay(day, true);
+  if (error !== null) {
+    const card = el('div', 'card2 st-failed');
+    card.dataset.part = name;
+    const kept = data === null ? '' : ` What shows was read at ${localTime(data.generated_at).slice(0, 16)}, through ${through}.`;
+    const retry = button('btn', 'Retry', { st: `retry-${name}` });
+    retry.setAttribute('aria-label', `Retry: ${title}`);
+    retry.addEventListener('click', () => {
+      stReadPart(name);
+      renderStats();
+    });
+    card.append(el('p', 'err-text fs13', `${title} could not be read (${error}).${kept}${reading ? ` ${data === null ? waiting : 'Updating…'}` : ''}`), retry);
+    return card;
+  }
+  const line = el('p', 'muted fs13 st-status', data === null ? waiting : `${title}, read through ${through} at ${localTime(data.generated_at).slice(11, 16)}${reading ? ' · Updating…' : ''}`);
+  line.dataset.part = name;
+  return line;
+}
+
+function stWarningLine(data: StatsPayload): HTMLElement[] {
+  const open = stOpen(data).length;
+  if (open === 0) {
+    return [];
+  }
+  const line = button('st-warnline', `${counted(open, 'open warning')} in this period`, { st: 'warn-line' });
+  line.addEventListener('click', () => stFind('st-warnings')?.focus());
+  return [line];
+}
+
+// The numbers of all jobs together. A median without a job to count is told in words.
+function stPeriodJobs(data: StatsPayload): HTMLElement {
+  const { totals } = data;
+  const { codex_tokens: tokens, jobs_finished: done, median_time_to_ready_s: ready, median_iterations: rounds } = totals;
+  const section = stSection('Jobs in the period');
+  if (data.jobs.length === 0 && totals.cost_usd === 0 && tokens.input + tokens.output === 0 && done.total === 0) {
+    section.append(el('p', 'muted fs13', 'No jobs in this period: their cost, tokens and times show once one has run.'));
+    return section;
+  }
+  section.append(stTiles(
+    stTile('Cost', stMoney(totals.cost_usd), 'As Claude\'s runs report it'),
+    stTile('Codex gate tokens', stTokens(tokens.input + tokens.output), 'Input and output'),
+    stTile('Jobs started', String(totals.jobs_started)),
+    stTile('Jobs finished', String(done.total), `${done.pushed} pushed, ${done.aborted} aborted, ${done.failed} failed`),
+    stTile('Median time to ready', ready === null ? 'None yet' : stDuration(ready), ready === null ? 'No job became ready in this period' : 'From start to ready'),
+    stTile('Median review rounds', rounds === null ? 'None yet' : stCount(rounds), rounds === null ? 'No job was pushed in this period' : 'Of the pushed jobs'),
+  ));
+  return section;
+}
+
+function stNotes(data: StatsPayload): HTMLElement[] {
+  const { notes } = data;
+  const scan = notes.truncated > 0 || notes.unreadable > 0 || notes.events_skipped > 0;
+  const lines = [
+    ...(scan ? ['What the whole scan of the jobs left out, whatever the period:'] : []),
+    ...(notes.truncated > 0 ? [`Only the newest 1000 jobs are counted; ${notes.truncated} older ones are left out.`] : []),
+    ...(notes.unreadable > 0 ? [`${notes.unreadable} files could not be read and are left out.`] : []),
+    ...(notes.events_skipped > 0 ? [`${notes.events_skipped} event logs are too large to read; their tokens and time to ready are missing.`] : []),
+    ...(notes.digest_excluded ? ['Digests have no workspace and are not counted here.'] : []),
+  ];
+  if (lines.length === 0) {
+    return [];
+  }
+  const section = stSection('Notes', 'st-notes');
+  for (const line of lines) {
+    section.append(el('p', 'muted fs13', line));
+  }
+  return [section];
+}
+
+// Which disclosures stand open, read from the page. The browser tells of a click on one in an event
+// that comes later, and a redraw in between would undo the click. True: the numbers were closed.
+function stReadOpen(): boolean {
+  const had = st.open.has('tables');
+  for (const details of byId('stats-view').querySelectorAll<HTMLDetailsElement>('details')) {
+    if (details.open) {
+      st.open.add(details.dataset.more!);
+    } else {
+      st.open.delete(details.dataset.more!);
+    }
+  }
+  return had && !st.open.has('tables');
+}
+
+function stNumbers(content: readonly Node[]): HTMLElement {
+  const details = el('details', 'st-numbers');
+  details.dataset.more = 'tables';
+  details.open = st.open.has('tables');
+  // The week's panel closes with the numbers. The event of a disclosure that a redraw replaced says
+  // nothing about the one that stands.
+  details.addEventListener('toggle', () => {
+    if (!byId('stats-view').contains(details)) {
+      return;
+    }
+    if (details.open) {
+      stReadOpen();
+    } else if (st.open.has('tables')) {
+      renderStats();
+    }
+  });
+  const summary = el('summary', '', 'Show the numbers as a table');
+  summary.dataset.st = 'tables';
+  const inner = el('div', 'st-numbers-body');
+  inner.append(...content);
+  details.append(summary, inner);
+  return details;
+}
+
+// The open week, while the disclosure with its row is open and the period has it.
+function stPanelWeek(shown: readonly GoalsOverviewWeek[]): GoalsWeek | undefined {
+  if (st.panel === null || !st.open.has('tables') || !shown.some((week) => week.week === st.panel)) {
+    return undefined;
+  }
+  return st.delivery.data?.weeks.find((week) => week.week === st.panel && week.tickets.length > 0);
+}
+
+function renderStats(): void {
+  if (ui.screen !== 'stats') {
+    return;
+  }
+  const page = byId('stats-view');
+  const closed = stReadOpen();
+  const { delivery: { data: delivery }, jobs: { data: jobs } } = st;
+  // The answer lists the Mondays newest first.
+  const shown = delivery?.overview.weeks.slice(0, st.weeks) ?? [];
+  const body = el('div', 'st-body');
+  body.append(stHead(), stStatus('delivery'));
+  if (delivery !== null) {
+    body.append(glTiles(delivery));
+  }
+  if (jobs !== null) {
+    body.append(...stWarningLine(jobs));
+  }
+  if (delivery !== null) {
+    body.append(...glCharts(delivery, shown));
+  }
+  body.append(stStatus('jobs'));
+  if (jobs !== null) {
+    body.append(stWarnings(jobs), stJobs(jobs));
+  }
+  if (delivery !== null || jobs !== null) {
+    body.append(stNumbers([...(jobs === null ? [] : [stPeriodJobs(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown))]));
+  }
+  if (jobs !== null) {
+    body.append(...stNotes(jobs));
+  }
+  const week = stPanelWeek(shown);
+  if (week === undefined) {
+    st.panel = null;
+  }
+
+  const active = document.activeElement;
+  const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.st : undefined;
+  const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
+  const inPanel = page.querySelector('.gl-panel-body')?.scrollTop ?? 0;
+  const panelWas = page.querySelector<HTMLElement>('.gl-panel')?.dataset.week;
+  const sideways = new Map([...page.querySelectorAll<HTMLElement>('.st-scroll')].map((box) => [box.dataset.st, box.scrollLeft]));
+  const wrap = el('div', 'form2');
+  wrap.append(body);
+  page.replaceChildren(...(week === undefined ? [wrap] : [wrap, glPanel(week)]));
+  wrap.scrollTop = scroll;
+  for (const box of page.querySelectorAll<HTMLElement>('.st-scroll')) {
+    box.scrollLeft = sideways.get(box.dataset.st) ?? 0;
+  }
+  const panel = page.querySelector('.gl-panel-body');
+  if (panel !== null && panelWas === week?.week) {
+    panel.scrollTop = inPanel;
+  }
+  if (closed) {
+    stRefocus('tables');
+  } else if (focused !== undefined) {
+    stRefocus(focused);
+  }
+}

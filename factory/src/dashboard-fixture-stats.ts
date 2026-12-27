@@ -1,0 +1,201 @@
+// The sample answers of both reads of Stats: the weekly delivery (api/goals) and the jobs with their
+// warnings (api/stats). Both follow the asked workspace, and the second also the asked weeks.
+/// <reference path="../web/types.d.ts" />
+import { at, DAY } from './dashboard-fixture-streams.js';
+import { FACTORY_WORKSPACE } from './workspace-engine.js';
+
+export const FIXTURE_WORKSPACE = 'fixture';
+const WS = FIXTURE_WORKSPACE;
+const GENERATED = at('11:00');
+
+const DAY_MS = 86_400_000;
+const dayPlus = (day: string, days: number): string => new Date(Date.parse(`${day}T00:00:00.000Z`) + days * DAY_MS).toISOString().slice(0, 10);
+// The current Monday and the eleven before it, newest first.
+const MONDAYS = Array.from({ length: 12 }, (_, index) => dayPlus('2026-12-07', -7 * index));
+
+const measure = (value: number): GoalsMeasure => ({ value, known: 1, unknown: 0 });
+const series = (sum: number, points: number, tasks: number): GoalsSeries => ({ sum, points, tasks, per_point: points === 0 ? null : sum / points, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
+const interval = (sum: number, points: number, tasks: number): GoalsIntervalSeries => ({ ...series(sum, points, tasks), estimated: 0 });
+
+// A Task that started at 09:00 of its day, was ready hours later and landed after landed hours.
+function goalsTicket(ticket: string, workspace: string, points: number, day: string, usd: number, hours: number, landed: number, say = 1): GoalsTicket {
+  const after = (count: number): string => new Date(Date.parse(at('09:00', day)) + count * 3_600_000).toISOString();
+  return {
+    workspace, ticket, points, engine: 'classic', runs: 1, first_write: at('08:00', day), first_write_estimated: false, first_start: at('09:00', day), first_ready: after(hours),
+    landed_at: after(landed), landing: 'merge_request', merged_at: after(landed), to_merge_s: (landed + 1) * 3600, to_ready_s: (hours + 1) * 3600,
+    claude_usd: measure(usd), claude_tokens: measure(usd * 100_000), codex_tokens: measure(40_000), actions: { say, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: false, findings_at_accept: 0, findings_unknown: 0,
+    question_responses: { implementer: { answered: 0, duration: measure(0) }, coordinator: { answered: 0, duration: measure(0) } }, plan_approval_count: 1, plan_approval_times: [at('08:30', day)],
+  };
+}
+
+// The landed Tasks of the twelve weeks. Two weeks have none.
+const LANDED: readonly GoalsTicket[] = [
+  goalsTicket('SF-3', WS, 3, '2026-12-09', 4.5, 3, 9), goalsTicket('SF-92', FACTORY_WORKSPACE, 2, '2026-12-08', 1.9, 2, 5),
+  goalsTicket('SF-90', FACTORY_WORKSPACE, 5, '2026-12-02', 7.25, 5, 9), goalsTicket('SF-91', WS, 2, '2026-12-03', 2.1, 2, 9),
+  goalsTicket('SF-86', FACTORY_WORKSPACE, 3, '2026-11-24', 4.2, 4, 11), goalsTicket('SF-87', FACTORY_WORKSPACE, 2, '2026-11-26', 2.6, 3, 7), goalsTicket('SF-82', WS, 5, '2026-11-25', 6.8, 9, 26, 3),
+  goalsTicket('SF-80', FACTORY_WORKSPACE, 8, '2026-11-10', 13.4, 10, 20, 2), goalsTicket('SF-79', WS, 3, '2026-11-11', 3.9, 6, 30, 2),
+  goalsTicket('SF-76', FACTORY_WORKSPACE, 2, '2026-11-03', 3.1, 5, 12, 2), goalsTicket('SF-77', FACTORY_WORKSPACE, 3, '2026-11-05', 4.8, 7, 16, 2),
+  goalsTicket('SF-70', FACTORY_WORKSPACE, 5, '2026-10-27', 9.2, 9, 22, 3), goalsTicket('SF-71', WS, 2, '2026-10-28', 2.7, 5, 34, 2),
+  goalsTicket('SF-66', FACTORY_WORKSPACE, 3, '2026-10-20', 5.4, 8, 24, 3),
+  goalsTicket('SF-60', FACTORY_WORKSPACE, 5, '2026-10-06', 10.1, 12, 28, 4), goalsTicket('SF-61', FACTORY_WORKSPACE, 2, '2026-10-07', 3.6, 6, 18, 2), goalsTicket('SF-62', WS, 3, '2026-10-08', 5.2, 10, 40, 3),
+  goalsTicket('SF-55', FACTORY_WORKSPACE, 8, '2026-09-29', 17.5, 14, 36, 5),
+  goalsTicket('SF-50', FACTORY_WORKSPACE, 3, '2026-09-22', 6.6, 11, 30, 4), goalsTicket('SF-51', WS, 1, '2026-09-23', 2.4, 8, 44, 3),
+];
+
+function goalsWeek(week: string, tickets: GoalsTicket[]): GoalsWeek {
+  const points = tickets.reduce((sum, ticket) => sum + (ticket.points ?? 0), 0);
+  const total = (pick: (ticket: GoalsTicket) => number | null): number => tickets.reduce((sum, ticket) => sum + (pick(ticket) ?? 0), 0);
+  const of = (sum: number): GoalsSeries => series(sum, points, tickets.length);
+  const responses: GoalsWeekResponseSource = { answered: 0, duration: of(0), mean_s: null };
+  return {
+    week, completed: tickets.length, pointed: tickets.length, points,
+    to_merge: interval(total((ticket) => ticket.to_merge_s), points, tickets.length), to_ready: interval(total((ticket) => ticket.to_ready_s), points, tickets.length),
+    claude_usd: of(total((ticket) => ticket.claude_usd.value)), claude_tokens: of(total((ticket) => ticket.claude_tokens.value)), codex_tokens: of(total((ticket) => ticket.codex_tokens.value)),
+    actions: { say: total((ticket) => ticket.actions.say), settle: 0, accept: 0, quick_fix: 0 }, actions_partial: 0, findings_at_accept: 0, findings_unknown: 0,
+    question_responses: { implementer: responses, coordinator: responses }, plan_approval_count: tickets.length,
+    human_mr_findings: { findings: 1, covered: tickets.length, pending: 0, gaps: 0 },
+    // Bugs count for thirty days after the week.
+    recorded_linked_bugs: { known: 0, merge_time_known: tickets.length, link_gaps: 0, maturity: dayPlus(week, 7 + 30) <= DAY ? 'mature' : 'immature' }, tickets,
+  };
+}
+
+function goalsGroup(tickets: readonly GoalsTicket[]): GoalsGroupWeek {
+  const hours = (end: (ticket: GoalsTicket) => string | null): number | null => median(tickets.flatMap((ticket) => {
+    const ts = end(ticket);
+    return ts === null ? [] : [(Date.parse(ts) - Date.parse(ticket.first_start)) / 3_600_000];
+  }));
+  return { completed: tickets.length, median_start_to_ready_h: hours((ticket) => ticket.first_ready), median_start_to_landed_h: hours((ticket) => ticket.landed_at) };
+}
+
+function median(values: readonly number[]): number | null {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length === 0 ? null : sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
+}
+
+function calibration(workspace: string): BudgetCalibration {
+  const row = (points: BudgetCalibrationRow['points'], provider: BudgetCalibrationRow['provider'], runs: number, middle: number): BudgetCalibrationRow => ({
+    points, provider, unit: provider === 'claude' ? 'usd' : 'tokens', observed: runs, measured: runs, partial: 0, without_usable_measurements: 0, measured_share: runs === 0 ? null : 1,
+    ...(runs < 5 ? { median: null, proposed_warning: null, proposed_stop: null, reason: 'insufficient_samples' } : { median: middle, proposed_warning: middle * 2, proposed_stop: provider === 'codex' ? null : middle * 3, reason: null }),
+  });
+  return {
+    workspace, window_start: '2026-09-11T11:00:00.000Z', window_end: GENERATED, minimum_samples: 5,
+    rows: ([[1, 2, 0, 0], [2, 9, 2.4, 41_000], [3, 7, 4.6, 78_000], [5, 6, 8.1, 122_000], [8, 2, 0, 0], [13, 0, 0, 0]] as const).flatMap(([points, runs, usd, tokens]) => [row(points, 'claude', runs, usd), row(points, 'codex', runs, tokens)]),
+    coverage: { unpointed_runs: 0, undated_landings: 0, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false },
+  };
+}
+
+// workspace: the asked one, null for all of them.
+export function goalsAnswer(workspace: string | null): GoalsPayload {
+  const tickets = LANDED.filter((ticket) => workspace === null || ticket.workspace === workspace);
+  const mondayOf = (ticket: GoalsTicket): string => MONDAYS.find((monday) => ticket.landed_at.slice(0, 10) >= monday)!;
+  const weeks = MONDAYS.flatMap((monday) => {
+    const landed = tickets.filter((ticket) => mondayOf(ticket) === monday);
+    return landed.length === 0 ? [] : [goalsWeek(monday, landed)];
+  });
+  return {
+    generated_at: GENERATED, local_date: DAY, workspace, workspaces: [WS, FACTORY_WORKSPACE], weeks, engines: { classic: weeks, workflow: [] },
+    overview: {
+      first_pointed_week: weeks.at(-1)?.week ?? null,
+      weeks: MONDAYS.map((monday) => {
+        const week = weeks.find((row) => row.week === monday);
+        const landed = week?.tickets ?? [];
+        return {
+          week: monday, factory: goalsGroup(landed.filter((ticket) => ticket.workspace === FACTORY_WORKSPACE)), product: goalsGroup(landed.filter((ticket) => ticket.workspace !== FACTORY_WORKSPACE)),
+          actions: week?.actions ?? { say: 0, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: 0, actions_per_task: week === undefined ? null : week.actions.say / landed.length,
+          claude_usd: week?.claude_usd ?? series(0, 0, 0), to_ready: week?.to_ready ?? interval(0, 0, 0), to_merge: week?.to_merge ?? interval(0, 0, 0),
+        };
+      }),
+    },
+    coverage: { completed: tickets.length, pointed: tickets.length, undated: workspace === FACTORY_WORKSPACE ? [] : [{ workspace: WS, ticket: 'SF-52' }] },
+    notes: { truncated: 0, unreadable: 0, events_skipped: 0 }, budget_calibration: workspace === null ? null : calibration(workspace),
+  };
+}
+
+const findings = (blocker: number, major: number, nit: number): StatsFindings => ({ blocker, major, nit });
+function statsJob(ticket: string, workspace: string, title: string, state: JobState, created: string, iterations: number, usd: number, codexTokens: number, readyHours: number | null, archived = false): StatsJobRow {
+  return {
+    workspace, ticket, archived, title, state, created_at: created, iterations, cost_usd: usd, cost_complete: true, codex_tokens: codexTokens,
+    claude: findings(0, iterations - 1, 1), codex: findings(0, iterations > 2 ? 1 : 0, 2), time_to_ready_s: readyHours === null ? null : readyHours * 3600, plan_checks: 1, plan_check_usd: 0.4, plan_check_usd_complete: true,
+  };
+}
+
+// The last one is older than twelve weeks and has not ended, so both periods list it.
+const STATS_JOBS: readonly StatsJobRow[] = [
+  statsJob('SF-5', WS, 'Hold the run queue while it updates', 'needs_human', at('09:00'), 9, 12.4, 96_000, null),
+  statsJob('SF-3', WS, 'Say goodbye', 'pushed', at('10:00', '2026-12-09'), 2, 4.5, 40_000, 3),
+  statsJob('SF-92', FACTORY_WORKSPACE, 'Name the step that waits', 'pushed', at('09:00', '2026-12-08'), 1, 1.9, 22_000, 2, true),
+  statsJob('SF-91', WS, 'Greet in the chosen language', 'pushed', at('09:00', '2026-12-03'), 2, 2.1, 31_000, 2, true),
+  statsJob('SF-90', FACTORY_WORKSPACE, 'Count the rounds of a gate', 'pushed', at('09:00', '2026-12-02'), 4, 7.25, 64_000, 5, true),
+  statsJob('SF-82', WS, 'Open a project without an error', 'pushed', at('09:00', '2026-11-25'), 3, 6.8, 58_000, 9, true),
+  statsJob('SF-80', FACTORY_WORKSPACE, 'Keep evidence of every run', 'pushed', at('09:00', '2026-11-10'), 5, 13.4, 118_000, 10, true),
+  statsJob('SF-78', FACTORY_WORKSPACE, 'Try a second reviewer', 'aborted', at('09:00', '2026-11-06'), 2, 3.3, 27_000, null, true),
+  statsJob('SF-70', FACTORY_WORKSPACE, 'Land after a test pass', 'pushed', at('09:00', '2026-10-27'), 4, 9.2, 83_000, 9, true),
+  statsJob('SF-60', FACTORY_WORKSPACE, 'Read the plan before the start', 'pushed', at('09:00', '2026-10-06'), 6, 10.1, 104_000, 12, true),
+  statsJob('SF-55', FACTORY_WORKSPACE, 'Run a workflow of its own', 'pushed', at('09:00', '2026-09-29'), 7, 17.5, 142_000, 14, true),
+  statsJob('SF-15', WS, 'An older idea', 'paused', at('09:00', '2026-09-02'), 1, 0.9, 0, null),
+];
+const ENDED: ReadonlySet<JobState> = new Set<JobState>(['pushed', 'aborted']);
+
+const jobTarget = (ticket: string, workspace: string, archived: boolean): StatsTarget => ({ kind: 'job', workspace, ticket, archived });
+const STATS_WARNINGS: StatsPayload['warnings'] = [
+  { kind: 'job_unusual', text: 'SF-5: cost $12.40 (usual $4.50); 9 iterations (usual 2) — compared with the last 10 finished jobs of fixture.', at: at('09:00'), target: jobTarget('SF-5', WS, false) },
+  { kind: 'review_churn', text: 'SF-90: review churn, finding R3 was reopened 2 times.', at: at('09:00', '2026-12-04'), target: jobTarget('SF-90', FACTORY_WORKSPACE, true) },
+  { kind: 'cost_spike', text: '2026-11-10 cost $13.40, more than twice the usual $4.80 (median of the 30 days before).', at: at('22:00', '2026-11-09'), target: null },
+  { kind: 'cost_spike', text: '2026-09-29 cost $17.50, more than twice the usual $6.60 (median of the 30 days before).', at: at('21:00', '2026-09-28'), target: null },
+];
+
+const COST_ROLES: readonly StatsCostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation'];
+// Four fifths of a job's cost are the Implementer's, the rest the review's.
+const costOf = (usd: number): Record<StatsCostRole, number> => ({ ...Object.fromEntries(COST_ROLES.map((role) => [role, 0])), implementer: usd * 0.8, claude_review: usd * 0.2 }) as Record<StatsCostRole, number>;
+const gateTokens = (tokens: number): StatsGateTokens => ({ input: tokens * 0.9, cached_input: tokens * 0.3, output: tokens * 0.1 });
+const sum = (rows: readonly StatsJobRow[], pick: (row: StatsJobRow) => number): number => rows.reduce((total, row) => total + pick(row), 0);
+const arm = (name: 'on' | 'off'): StatsArmRow => ({ arm: name, jobs: 2, delivered: 2, aborted: 0, cost_usd: 8, cost_complete: true, usd_per_delivered: 4, median_iterations: 2, codex_findings: 3, codex_findings_per_job: 1.5 });
+const opinion: StatsSecondOpinion = { iterations: 4, caught: 1, findings: 2, fixed: 2, cases: [] };
+
+// workspace: the asked one, null for all of them.
+export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPayload & { days: null; weeks: 6 | 12 } {
+  const from = MONDAYS[weeks - 1]!;
+  const shows = (name: string | undefined): boolean => workspace === null || workspace === name;
+  const jobs = STATS_JOBS.filter((job) => shows(job.workspace) && (!ENDED.has(job.state) || job.created_at.slice(0, 10) >= from));
+  const started = jobs.filter((job) => job.created_at.slice(0, 10) >= from);
+  const ended = started.filter((job) => ENDED.has(job.state));
+  const pushed = ended.filter((job) => job.state === 'pushed');
+  const usd = sum(started, (job) => job.cost_usd);
+  const tokens = sum(started, (job) => job.codex_tokens);
+  const ready = (rows: readonly StatsJobRow[]): number | null => median(rows.flatMap((job) => (job.time_to_ready_s === null ? [] : [job.time_to_ready_s])));
+  const runs = sum(started, (job) => job.iterations);
+  const all = (pick: (job: StatsJobRow) => StatsFindings): StatsFindings => findings(sum(started, (job) => pick(job).blocker), sum(started, (job) => pick(job).major), sum(started, (job) => pick(job).nit));
+  return {
+    generated_at: GENERATED, days: null, weeks, period: { from, to: DAY }, workspaces: [WS, FACTORY_WORKSPACE].filter(shows), now: { running: 1, waiting_for_you: 1, paused: 1, queued: 0 },
+    totals: {
+      cost_usd: usd, codex_tokens: gateTokens(tokens), jobs_started: started.length, jobs_finished: { total: ended.length, pushed: pushed.length, aborted: ended.length - pushed.length, failed: 0 },
+      median_time_to_ready_s: ready(started), median_iterations: median(pushed.map((job) => job.iterations)),
+    },
+    days_rows: started.map((job) => ({ day: job.created_at.slice(0, 10), cost: costOf(job.cost_usd), codex_tokens: gateTokens(job.codex_tokens), started: 1 })).reverse(),
+    roles: [
+      { role: 'implementer', cost_usd: usd * 0.8, complete: true, tokens: { input: 900_000, output: 60_000 }, runs },
+      { role: 'claude_review', cost_usd: usd * 0.2, complete: true, tokens: { input: 300_000, output: 20_000 }, runs },
+      { role: 'codex_gate', cost_usd: null, complete: true, tokens: gateTokens(tokens), runs },
+    ],
+    by_workspace: [WS, FACTORY_WORKSPACE].filter(shows).map((name) => {
+      const own = started.filter((job) => job.workspace === name);
+      const { digest: _digest, ...cost } = costOf(sum(own, (job) => job.cost_usd));
+      return { workspace: name, cost, total_usd: sum(own, (job) => job.cost_usd), codex_tokens: sum(own, (job) => job.codex_tokens), jobs_started: own.length, median_time_to_ready_s: ready(own) };
+    }),
+    stages: [
+      { stage: 'claude_review', runs, failed: 0, findings: all((job) => job.claude), fixed: 2, tickets: started.length, cost_usd: usd * 0.2, tokens: { input: 300_000, output: 20_000 } },
+      { stage: 'codex_gate', runs, failed: 0, findings: all((job) => job.codex), fixed: 4, tickets: started.length, cost_usd: null, tokens: gateTokens(tokens) },
+    ],
+    task_check_modes: [{ mode: 'full', runs: 3, failed: 0, cost_usd: 1.2, cost_complete: true, usd_per_run: 0.4, started: 3, over_two: 0, over_two_share: 0 }],
+    second_opinion: { codex_after_claude: opinion, claude_after_codex: opinion },
+    arms: [arm('on'), arm('off')],
+    arms_fix_session: [{ ...arm('on'), arm: 'fresh', mean_iterations: 2, fix_round_usd: 1.5, fix_round_complete: true }],
+    arms_findings_checklist: [{ ...arm('on'), arm: 'with', codex_fix_verdicts: 2, codex_fix_verdicts_per_job: 1, mean_iterations: 2, implementer_usd: 6, implementer_complete: true, implementer_usd_per_delivered: 3 }],
+    simplify: { offered: 1, taken: 1, skipped: 0 },
+    jobs,
+    // A spike of all workspaces together has no job, so it shows with every workspace chosen only.
+    warnings: STATS_WARNINGS.filter((warning) => warning.at.slice(0, 10) >= from && (warning.target?.kind === 'job' ? shows(warning.target.workspace) : workspace === null)),
+    notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: workspace !== null },
+  };
+}

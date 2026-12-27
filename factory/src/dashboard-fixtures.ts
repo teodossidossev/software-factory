@@ -4,12 +4,13 @@
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
 import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, OWN_STEPS, ownResults, ownStepOf, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM } from './dashboard-fixture-streams.js';
+import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer } from './dashboard-fixture-stats.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS } from './rules.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
-export const FIXTURE_WORKSPACE = 'fixture';
+export { FIXTURE_WORKSPACE };
 const WS = FIXTURE_WORKSPACE;
 
 // Count visible matches with text or graphics. With value, require a nonempty input instead.
@@ -50,9 +51,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow/tell_team', { selector: '#workflow:has([data-wfrow="tell_boss"]):has([data-wfrow="tell_team"]) .wf-inspector:has(.wl-text ~ .wl-text) p:has(> a[href^="#archive/"])', text: 'sent', min: 2 }],
   ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '50' }],
   ['#workflow?view=compare', { selector: `.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:${WS}:"]) [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'max' }],
-  ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
-  ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
+  // The two reads come apart, so one selector asks for the charts of the first beside both parts of the second.
+  ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr', min: 2 }],
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/skills', { selector: '#set-skills .sk-use', text: WS, min: 2 }],
   ['#worklog', { selector: '.wl-dayitem' }],
@@ -88,13 +89,13 @@ const PREVIEW_PAGES = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#${W
 const SKILL_HOLD_PAGE = `#${WS}/SF-15`;
 
 // Use SHARED for unmapped web files and every static file. All hashes must be in PAGES.
-export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/changes`, `${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
+export const SHARED: readonly string[] = ['#board', '#workflow', '#stats', J, S5, S6, `${J}/changes`, `${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
   'workflow-view.ts': ['#workflow', '#workflow?view=compare'], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml'], 'workflow-yaml.ts': ['#workflow?view=yaml'], 'workflow-step.ts': ['#workflow'],
   'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare'], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare'],
-  'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'goals.ts': ['#goals'],
+  'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings'], 'planning-source.ts': ['#new-ticket', `#${WS}/SF-4/ticket`],
   'settings.ts': ['#settings', '#settings/skills'], 'skills.ts': ['#settings/skills'],
@@ -444,114 +445,6 @@ const TICKET_PAGE: TicketPage = {
   history: [{ ts: at('08:30'), kind: 'checked', by: 'factory', text: 'Checked: ready' }, { ts: at('08:00'), kind: 'created', by: 'context_owner', text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
 };
 
-const measure = (value: number): GoalsMeasure => ({ value, known: 1, unknown: 0 });
-const series = (sum: number, points: number, tasks: number): GoalsSeries => ({ sum, points, tasks, per_point: points === 0 ? null : sum / points, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
-const interval = (sum: number, points: number, tasks: number) => ({ ...series(sum, points, tasks), estimated: 0 });
-const ACTIONS: GoalsActions = { say: 1, settle: 0, accept: 0, quick_fix: 0 };
-const RECORDED_WRITE = { first_write_estimated: false };
-
-function goalsTicket(ticket: string, points: number, day: string, usd: number, hours: number, workspace = WS): GoalsTicket {
-  return {
-    ...RECORDED_WRITE, workspace, ticket, points, engine: 'classic', runs: 1, first_write: at('08:00', day), first_start: at('09:00', day), first_ready: at(`${String(9 + hours).padStart(2, '0')}:00`, day),
-    landed_at: at('18:00', day), landing: 'merge_request', merged_at: at('18:00', day), to_merge_s: 9 * 3600, to_ready_s: hours * 3600,
-    claude_usd: measure(usd), claude_tokens: measure(usd * 100_000), codex_tokens: measure(40_000), actions: ACTIONS, actions_partial: false, findings_at_accept: 0, findings_unknown: 0,
-    question_responses: { implementer: { answered: 0, duration: measure(0) }, coordinator: { answered: 0, duration: measure(0) } }, plan_approval_count: 1, plan_approval_times: [at('08:30', day)],
-  };
-}
-
-function goalsWeek(week: string, tickets: GoalsTicket[]): GoalsWeek {
-  const points = tickets.reduce((sum, ticket) => sum + (ticket.points ?? 0), 0);
-  const total = (pick: (ticket: GoalsTicket) => number): number => tickets.reduce((sum, ticket) => sum + pick(ticket), 0);
-  const responses: GoalsWeekResponseSource = { answered: 0, duration: series(0, points, tickets.length), mean_s: null };
-  return {
-    week, completed: tickets.length, pointed: tickets.length, points,
-    to_merge: interval(total((ticket) => ticket.to_merge_s ?? 0), points, tickets.length), to_ready: interval(total((ticket) => ticket.to_ready_s ?? 0), points, tickets.length),
-    claude_usd: series(total((ticket) => ticket.claude_usd.value ?? 0), points, tickets.length), claude_tokens: series(total((ticket) => ticket.claude_tokens.value ?? 0), points, tickets.length),
-    codex_tokens: series(total((ticket) => ticket.codex_tokens.value ?? 0), points, tickets.length),
-    actions: { say: tickets.length, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: 0, findings_at_accept: 0, findings_unknown: 0,
-    question_responses: { implementer: responses, coordinator: responses }, plan_approval_count: tickets.length,
-    human_mr_findings: { findings: 1, covered: 1, pending: 0, gaps: 0 }, recorded_linked_bugs: { known: 0, merge_time_known: 0, link_gaps: 0, maturity: 'immature' }, tickets,
-  };
-}
-
-const WEEKS: GoalsWeek[] = [
-  goalsWeek('2026-12-07', [goalsTicket('SF-3', 3, '2026-12-09', 4.5, 3)]),
-  goalsWeek('2026-11-30', [goalsTicket('SF-90', 5, '2026-12-02', 7.25, 5, FACTORY_WORKSPACE), goalsTicket('SF-91', 2, '2026-12-03', 2.1, 2)]),
-];
-
-function goalsGroup(tickets: readonly GoalsTicket[]) {
-  const median = (end: (ticket: GoalsTicket) => string | null): number | null => {
-    const hours = tickets.flatMap((ticket) => {
-      const ts = end(ticket);
-      return ts === null ? [] : [(Date.parse(ts) - Date.parse(ticket.first_start)) / 3_600_000];
-    }).sort((a, b) => a - b);
-    const middle = Math.floor(hours.length / 2);
-    return hours.length === 0 ? null : hours.length % 2 === 1 ? hours[middle]! : (hours[middle - 1]! + hours[middle]!) / 2;
-  };
-  return { completed: tickets.length, median_start_to_ready_h: median((ticket) => ticket.first_ready), median_start_to_landed_h: median((ticket) => ticket.landed_at) };
-}
-
-const GOALS_OVERVIEW = {
-  overview: {
-    first_pointed_week: WEEKS.at(-1)!.week,
-    weeks: Array.from({ length: 12 }, (_, index) => {
-      const monday = new Date(Date.parse(`${WEEKS[0]!.week}T00:00:00.000Z`) - index * 7 * 86_400_000).toISOString().slice(0, 10);
-      const week = WEEKS.find((row) => row.week === monday);
-      const tickets = week?.tickets ?? [];
-      const actions = week?.actions ?? { say: 0, settle: 0, accept: 0, quick_fix: 0 };
-      const done = actions.say + actions.settle + actions.accept + actions.quick_fix;
-      return {
-        week: monday, factory: goalsGroup(tickets.filter((ticket) => ticket.workspace === FACTORY_WORKSPACE)),
-        product: goalsGroup(tickets.filter((ticket) => ticket.workspace !== FACTORY_WORKSPACE)), actions, actions_partial: week?.actions_partial ?? 0,
-        actions_per_task: tickets.length === 0 ? null : done / tickets.length,
-        claude_usd: week?.claude_usd ?? series(0, 0, 0), to_ready: week?.to_ready ?? interval(0, 0, 0), to_merge: week?.to_merge ?? interval(0, 0, 0),
-      };
-    }),
-  },
-};
-
-const GOALS: GoalsPayload = {
-  ...GOALS_OVERVIEW, generated_at: at('11:00'), workspace: null, workspaces: [WS, FACTORY_WORKSPACE], weeks: WEEKS, engines: { classic: WEEKS, workflow: [] },
-  coverage: { completed: 3, pointed: 3, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 }, budget_calibration: null,
-};
-
-const COST_ROLES: readonly StatsCostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation'];
-const cost = (implementer: number, review: number): Record<StatsCostRole, number> => ({ ...Object.fromEntries(COST_ROLES.map((role) => [role, 0])), implementer, claude_review: review }) as Record<StatsCostRole, number>;
-const TOKENS: StatsGateTokens = { input: 30_000, cached_input: 10_000, output: 4_000 };
-const STATS_DAYS: StatsDayRow[] = ['2026-12-02', '2026-12-03', '2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10'].map((day, index) => ({
-  day, cost: cost([6.1, 1.6, 0.8, 2.4, 1.2, 3.9, 1.1][index]!, [1.15, 0.5, 0.2, 0.6, 0.3, 0.6, 0.15][index]!), codex_tokens: TOKENS, started: index % 3 === 0 ? 2 : 1,
-}));
-const findings = (blocker: number, major: number, nit: number): StatsFindings => ({ blocker, major, nit });
-const arm = (name: 'on' | 'off'): StatsArmRow => ({ arm: name, jobs: 2, delivered: 2, aborted: 0, cost_usd: 8, cost_complete: true, usd_per_delivered: 4, median_iterations: 2, codex_findings: 3, codex_findings_per_job: 1.5 });
-const opinion: StatsSecondOpinion = { iterations: 4, caught: 1, findings: 2, fixed: 2, cases: [] };
-
-const STATS: StatsPayload = {
-  generated_at: at('11:00'), period: { from: '2026-12-04', to: DAY }, workspaces: [WS], now: { running: 1, waiting_for_you: 1, paused: 0, queued: 0 },
-  totals: { cost_usd: 20.6, codex_tokens: { input: 210_000, cached_input: 70_000, output: 28_000 }, jobs_started: 10, jobs_finished: { total: 3, pushed: 3, aborted: 0, failed: 0 }, median_time_to_ready_s: 3 * 3600, median_iterations: 2 },
-  days_rows: STATS_DAYS,
-  roles: [
-    { role: 'implementer', cost_usd: 17.1, complete: true, tokens: { input: 900_000, output: 60_000 }, runs: 14 },
-    { role: 'claude_review', cost_usd: 3.5, complete: true, tokens: { input: 300_000, output: 20_000 }, runs: 6 },
-    { role: 'codex_gate', cost_usd: null, complete: true, tokens: TOKENS, runs: 7 },
-  ],
-  by_workspace: [{ workspace: WS, cost: { implementer: 17.1, claude_review: 3.5, simplify: 0, last_review: 0, task_check: 0, explanation: 0 }, total_usd: 20.6, codex_tokens: 308_000, jobs_started: 10, median_time_to_ready_s: 3 * 3600 }],
-  stages: [
-    { stage: 'claude_review', runs: 6, failed: 0, findings: findings(0, 2, 3), fixed: 2, tickets: 3, cost_usd: 3.5, tokens: { input: 300_000, output: 20_000 } },
-    { stage: 'codex_gate', runs: 7, failed: 0, findings: findings(1, 3, 4), fixed: 4, tickets: 3, cost_usd: null, tokens: TOKENS },
-  ],
-  task_check_modes: [{ mode: 'full', runs: 3, failed: 0, cost_usd: 1.2, cost_complete: true, usd_per_run: 0.4, started: 3, over_two: 0, over_two_share: 0 }],
-  second_opinion: { codex_after_claude: opinion, claude_after_codex: opinion },
-  arms: [arm('on'), arm('off')],
-  arms_fix_session: [{ ...arm('on'), arm: 'fresh', mean_iterations: 2, fix_round_usd: 1.5, fix_round_complete: true }],
-  arms_findings_checklist: [{ ...arm('on'), arm: 'with', codex_fix_verdicts: 2, codex_fix_verdicts_per_job: 1, mean_iterations: 2, implementer_usd: 6, implementer_complete: true, implementer_usd_per_delivered: 3 }],
-  simplify: { offered: 1, taken: 1, skipped: 0 },
-  jobs: [{
-    workspace: WS, ticket: 'SF-3', archived: false, title: 'Say goodbye', state: 'pushed', created_at: at('10:00', '2026-12-09'), iterations: 2, cost_usd: 4.5, cost_complete: true,
-    codex_tokens: 40_000, claude: findings(0, 1, 1), codex: findings(0, 1, 2), time_to_ready_s: 3 * 3600, plan_checks: 1, plan_check_usd: 0.4, plan_check_usd_complete: true,
-  }],
-  warnings: [], notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
-};
-
 const en = (text: string): { text: string; en: string } => ({ text, en: text });
 const theme = (topic: string, text: string, tickets: string[]): DigestItem => ({ topic: en(topic), text: en(text), tickets });
 const colleague = (n: number, time: string, day: string, subject: string): DigestLanded => ({
@@ -694,8 +587,8 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/jobs': () => ({ jobs: JOBS, landings: LANDINGS, remote: false } satisfies JobsPayload),
     '/api/health': () => HEALTH,
     '/api/coordinator': () => COORDINATOR,
-    '/api/goals': () => GOALS,
-    '/api/stats': () => STATS,
+    '/api/goals': () => goalsAnswer(query.get('workspace')),
+    '/api/stats': () => statsAnswer(query.get('weeks') === '12' ? 12 : 6, query.get('workspace')),
     '/api/workflows': () => workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE], lastMessages(MESSAGE_RUNS)),
     '/api/digests': () => DIGESTS,
     [`/api/digests/${DIGEST.id}`]: () => DIGEST,

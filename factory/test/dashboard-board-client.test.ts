@@ -1902,7 +1902,7 @@ test('board client: every page is named in the top bar, the page select and the 
   const page = await openBoard(jobs, [ticket('app/T-2')], { answers: { 'api/worklog': () => WORKLOG(true) } });
   const pages = page.$('page-select');
   assert.deepEqual(pages.querySelectorAll('option').map((option) => [option.getAttribute('value'), option.textContent]), [
-    ['', 'Board'], ['home', 'Home'], ['board', 'Board'], ['goals', 'Goals'], ['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
+    ['', 'Board'], ['home', 'Home'], ['board', 'Board'], ['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
     ['settings/workspaces', 'Workspaces'], ['workflow', 'Workflows'], ['settings/skills', 'Skills'], ['settings/digest', 'Digest settings'], ['settings/worklog', 'Worklog settings'],
   ]);
   assert.deepEqual([page.$('page-none').disabled, pages.querySelector('optgroup')!.querySelectorAll('option').length], [true, 5]);
@@ -1911,7 +1911,7 @@ test('board client: every page is named in the top bar, the page select and the 
   const marked = (): string[] => bar.querySelectorAll('[aria-current="page"]').map((node) => node.id);
   const archived = `#archive/app/T-9/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`;
   for (const [hash, entry, shown, name, filter] of [
-    ['#home', 'open-home', ['home', null], 'Home', true], ['#board', 'open-board', ['board', null], 'Board', true], ['#goals', 'open-goals', ['goals', null], 'Goals', false],
+    ['#home', 'open-home', ['home', null], 'Home', true], ['#board', 'open-board', ['board', null], 'Board', true],
     ['#stats', 'open-stats', ['stats', null], 'Stats', true], ['#digest', 'open-digest', ['digest', null], 'Digest', false], ['#worklog', 'open-worklog', ['worklog', null], 'Worklog', false],
     ['#workflow', 'open-settings', ['workflow', null], 'Workflows', false], ['#settings', 'open-settings', ['', 'Settings'], 'Settings', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Settings', false],
     ['#settings/workflow', 'open-settings', ['', 'Settings'], 'Settings', false], ['#new-ticket', 'open-new-ticket', ['', 'New ticket'], 'New ticket', false],
@@ -1922,6 +1922,10 @@ test('board client: every page is named in the top bar, the page select and the 
     assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden], [hash, [entry], shown, `(1) ${name} · Software Factory`, !filter], hash);
     assert.equal(bar.parentElement, page.document.body, hash);
   }
+  // The old address of Goals is Stats in all of them.
+  await visit(page, '#goals');
+  assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden], ['#stats', ['open-stats'], ['stats', null], '(1) Stats · Software Factory', false]);
+  await visit(page, archived);
   // Another count alone changes the title, too.
   page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });
   assert.equal(page.document.title, 'T-9 · Software Factory');

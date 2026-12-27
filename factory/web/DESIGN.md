@@ -57,7 +57,8 @@ Label example:
 - The bar leads to the Board, Stats, Digest, Worklog (while the daily worklog is on) and the menu
   Settings. Settings holds Workspaces, Workflows, Skills, Digest settings and Worklog settings. Each
   is a page of its own, and its second line in the menu says how it stands now. Workflows and
-  Workspaces both count the workspaces: each has its workflow. Home and Goals are going: until the
+  Workspaces both count the workspaces: each has its workflow. A line that could not be read again
+  keeps its last words, without a sign; the page behind it says when a read failed. Home and Goals are going: until the
   Board and Stats show what they show, they stay in the bar.
 - The entry of the open page is marked, also for a page that belongs to it: the Board for a job, a
   plan and an archived merge request, Settings for every page that its menu holds.
@@ -98,7 +99,8 @@ Label example:
   A page that is no entry of its own, such as "Board › SF-12" or "New ticket", stands in it as a line
   that cannot be chosen, so that every entry can.
 - These rules come in the four steps of ADR 0007. What a later step brings stays as it is until then.
-  The first step sets the focus of Goals, Stats, Digest and Worklog only; the other pages keep theirs.
+  The first step sets the focus of Goals, Stats, Digest and Worklog only. The other pages keep theirs,
+  and so do the entry Board, every way back, and Escape on Home, until the Board's own step.
 
 ## Board and job view
 

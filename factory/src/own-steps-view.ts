@@ -1,0 +1,164 @@
+// The steps of a workflow that has only the workspace's own steps, as the pages show them. They are
+// read from the saved workflow and its checkpoint. The states and visits are those of ADR 0006.
+import { latestResults } from './execution/earlier-results.js';
+import { type Job, type JobState, type JobStore, oldRun } from './jobs.js';
+import type { ReviewResult } from './review-results.js';
+import { WorkflowCheckpointStore } from './workflow-checkpoint.js';
+import { READ_ONLY_SCRUB } from './workflow-checkpoint-budget.js';
+import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
+import { effectiveStatus, own } from './workflow-conditions.js';
+import { handlerIn, isBackward, ownSequence, place, type Placed } from './workflow-graph.js';
+import { isGroup, type Predicate, type Step, type Template } from './workflow-schema.js';
+import { readVerifiedSnapshot } from './workflow-snapshot.js';
+
+export interface OwnStepView {
+  id: string;
+  kind: 'skill' | 'command' | 'question';
+  state: 'waiting' | 'running' | 'asks' | 'passed' | 'failed' | 'left_out';
+  visits: number;
+  answer?: 'yes' | 'no';
+  exit_code?: number;
+  changes?: true;
+  condition?: { id: string; status: 'pass' | 'fail' };
+  edges: { to: string; back: boolean; status: 'pass' | 'fail'; cap?: number }[];
+}
+
+// The step in place is counted from 0. A completed workflow has none.
+export interface OwnStepsView { steps: OwnStepView[]; current: number | null }
+
+// The step in place in a job's row. Its number is counted from 1.
+export type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits'> & { number: number; total: number };
+
+type SavedPlace = Pick<WorkflowCheckpointV1, 'position' | 'attempts' | 'results'> & { context: Pick<WorkflowCheckpointV1['context'], 'edgeCapSettings'> };
+type StepAt = Placed & { node: Step; kind: OwnStepView['kind'] };
+
+const KINDS: Readonly<Record<string, OwnStepView['kind']>> = { skill: 'skill', run: 'command', ask: 'question' };
+// The states in which a job at iteration 0 can have a step in place.
+const STEP_STATES: readonly JobState[] = ['running_step', 'needs_human', 'paused', 'waiting_limit', 'aborted'];
+const FAILED_STOPS: readonly string[] = ['own_step_failed', 'own_command_failed'];
+const ASKING_STOPS: readonly string[] = ['workflow_question', 'own_command_unknown'];
+
+// Only a look at the pass or the fail of one step has words, and one `not` around it the opposite ones.
+function conditionOf(when: Predicate | undefined): OwnStepView['condition'] {
+  if (when === undefined) {
+    return undefined;
+  }
+  const test = 'not' in when ? when.not : when;
+  if (!('result' in test) || test.blocking_severity !== undefined || (test.status !== 'pass' && test.status !== 'fail')) {
+    return undefined;
+  }
+  return { id: test.result, status: 'not' in when ? (test.status === 'pass' ? 'fail' : 'pass') : test.status };
+}
+
+// An edge enters the first enabled step inside its target. Without such a step it does nothing, and
+// neither does one that leads back on a pass. One with a condition of its own is not named.
+function edgesOf({ transitions }: Template, placed: readonly Placed[], steps: readonly StepAt[], from: StepAt, caps: SavedPlace['context']['edgeCapSettings']): OwnStepView['edges'] {
+  return (transitions ?? []).flatMap((edge) => {
+    const { node, status } = edge.from;
+    if (node !== from.node.id || edge.when !== undefined || (status !== 'pass' && status !== 'fail')) {
+      return [];
+    }
+    const to = placed.find((at) => at.node.id === edge.to);
+    if (to === undefined) {
+      return [];
+    }
+    const back = isBackward(from, to);
+    const target = back && status === 'pass' ? undefined : steps.find((step) => step.entry >= to.entry && step.exit <= to.exit);
+    if (target === undefined) {
+      return [];
+    }
+    const cap = typeof edge.cap === 'object' && edge.cap !== null ? own(caps, edge.cap.setting) : edge.cap ?? undefined;
+    return [{ to: target.node.id, back, status, ...(cap === undefined ? {} : { cap }) }];
+  });
+}
+
+// How a visit ended. The checkpoint says pass or fail, and only the saved result has the details.
+function endOf(kind: OwnStepView['kind'], result: WorkflowCheckpointV1['results'][string], saved: ReviewResult | undefined): Pick<OwnStepView, 'state' | 'answer' | 'exit_code' | 'changes'> {
+  const { answer, exit_code: code } = saved?.own ?? {};
+  const failed = effectiveStatus(result) !== 'pass';
+  return {
+    state: failed ? 'failed' : 'passed', ...(answer === undefined ? {} : { answer }), ...(typeof code === 'number' ? { exit_code: code } : {}),
+    ...(kind === 'skill' && failed && effectiveStatus(saved ?? result) === 'findings' ? { changes: true as const } : {}),
+  };
+}
+
+export function projectOwnSteps(workflow: Template, checkpoint: SavedPlace, job: Pick<Job, 'state' | 'error'>, saved: ReadonlyMap<string, ReviewResult> = new Map()): OwnStepsView | undefined {
+  if (!ownSequence(workflow)) {
+    return undefined;
+  }
+  const placed = place(workflow.flow);
+  const steps = placed.flatMap((at): StepAt[] => {
+    const { node } = at;
+    const kind = isGroup(node) || node.enabled === false ? undefined : own(KINDS, handlerIn(workflow.bindings.actions, node.action) ?? '');
+    return isGroup(node) || kind === undefined ? [] : [{ ...at, node, kind }];
+  });
+  const { position, attempts, results, context } = checkpoint;
+  const completed = job.state === 'completed';
+  const here = steps.findIndex(({ node }) => node.id === position.stepId);
+  // Until its first step is chosen, a workflow stands at its root.
+  if (steps.length === 0 || (here === -1 && !completed)) {
+    return undefined;
+  }
+  const stop = job.state === 'needs_human' ? job.error?.code ?? '' : undefined;
+  const ended = Object.values(attempts).filter(({ disposition }) => disposition === 'completed');
+  // A step whose visit ended stays in place when the workflow stopped there or was cut before its next step.
+  const visitEnded = position.attempt !== null && own(attempts, position.attempt)?.disposition === 'completed';
+
+  const stateOf = ({ node, kind }: StepAt, index: number): Pick<OwnStepView, 'state' | 'answer' | 'exit_code' | 'changes'> => {
+    const result = own(results, node.id);
+    const end = result === undefined || result.status === 'skipped' ? undefined : endOf(kind, result, saved.get(node.id));
+    if (completed || index !== here) {
+      return end ?? { state: completed || index < here ? 'left_out' : 'waiting' };
+    }
+    if (stop === undefined) {
+      return { state: 'running' };
+    }
+    if (ASKING_STOPS.includes(stop)) {
+      return { state: 'asks' };
+    }
+    const atStop = visitEnded && result?.attempt === position.attempt ? end : undefined;
+    if (FAILED_STOPS.includes(stop)) {
+      return atStop?.state === 'failed' ? atStop : { state: 'failed' };
+    }
+    return atStop ?? { state: 'running' };
+  };
+
+  return {
+    steps: steps.map((step, index) => {
+      const condition = conditionOf(step.node.when);
+      const visits = ended.filter(({ stepId }) => stepId === step.node.id).length;
+      return {
+        id: step.node.id, kind: step.kind, ...stateOf(step, index), visits: visits + (!completed && index === here && !visitEnded ? 1 : 0),
+        ...(condition === undefined ? {} : { condition }), edges: edgesOf(workflow, placed, steps, step, context.edgeCapSettings),
+      };
+    }),
+    current: completed ? null : here,
+  };
+}
+
+export function ownStepSummary(view: OwnStepsView | undefined): OwnStepSummary | undefined {
+  const step = view === undefined || view.current === null ? undefined : view.steps[view.current];
+  return step === undefined ? undefined : { id: step.id, kind: step.kind, state: step.state, visits: step.visits, number: view!.current! + 1, total: view!.steps.length };
+}
+
+// Never throws. Undefined leaves the pages as they are without a list. Only the job's detail reads
+// the saved results, and only the detail shows a job that cannot have a step in place.
+export async function readOwnSteps(jobs: JobStore, job: Job, detail = false): Promise<OwnStepsView | undefined> {
+  if (oldRun(job) || job.iteration !== 0 || (!detail && !STEP_STATES.includes(job.state))) {
+    return undefined;
+  }
+  try {
+    const dir = jobs.dir(job.workspace, job.ticket);
+    const snapshot = await readVerifiedSnapshot(dir, job.engine);
+    if (snapshot === undefined || !ownSequence(snapshot.payload.workflow)) {
+      return undefined;
+    }
+    const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
+    if (checkpoint === undefined || checkpoint.snapshot_digest !== snapshot.digest) {
+      return undefined;
+    }
+    return projectOwnSteps(snapshot.payload.workflow, checkpoint, job, detail ? await latestResults(jobs, job, checkpoint) : undefined);
+  } catch { // The saved workflow or its checkpoint cannot be read or is invalid: the job has no list.
+    return undefined;
+  }
+}

@@ -11,7 +11,7 @@ import { LAST_REVIEW_TIMEOUT_MS, type LastReviewInput, type LastReviewOutput, la
 import { ownStepEvent, ownStepFailed, type OwnStepOutcome } from '../own-step-result.js';
 import type { Redactor } from '../redact.js';
 import { oneLine, REVIEWER } from '../review.js';
-import { readBoundResult, type ResultAttemptRef } from '../review-result-store.js';
+import type { ResultAttemptRef } from '../review-result-store.js';
 import { attemptId, commentFindings, type OwnResultDetails, type ResultFinding, type ReviewResult } from '../review-results.js';
 import { USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { jobSkills } from '../skills.js';
@@ -25,6 +25,7 @@ import { goesToFix, isOwnHandler, OWN_COMMAND_HANDLER, OWN_HANDLERS, OWN_STEP_HA
 import type { EffectiveWorkflow } from '../workflow.js';
 import { publishHold } from './agent-holds.js';
 import { journaledLaunch } from './continuation-journal.js';
+import { boundResult } from './earlier-results.js';
 import { commandFailed, commandUnknown, cutOff, minutes, nameEntry, type OwnStepEnd, runOwnCommand } from './own-command.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort } from './ports.js';
 import { messagesUpTo } from './review-attempt-input.js';
@@ -39,7 +40,7 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, type Recovery, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import type { StepOutcome, WorkflowSteps } from './workflow-dispatch-steps.js';
 import { ownStepFixOf } from './workflow-escalation-settlement.js';
-import { answersVisit, bindStep, gateFacts, markedAnswer, markedResult } from './workflow-gate-reads.js';
+import { bindStep, gateFacts, markedAnswer, markedResult } from './workflow-gate-reads.js';
 import { stepOf } from './workflow-hooks.js';
 import { settleActive } from './workflow-sessions.js';
 import { launchModel } from './workflow-step-model.js';
@@ -118,14 +119,6 @@ async function endsOf(jobs: JobStore, job: Job, { stepId, startedAt }: AttemptRe
       return [];
     }
   }).filter((event) => event.type === 'own_step' && event.step === stepId && event.iteration === job.iteration && event.ignored !== true && typeof event.ts === 'string' && event.ts >= startedAt);
-}
-
-// A binding proves an answer only as far as the same result would answer the visit unbound.
-async function boundResult(jobs: JobStore, job: Job, visit: string, attempt: AttemptRecord): Promise<ReviewResult | undefined> {
-  const { stepId, adapterAttempt, resultRef, own_launch: launch } = attempt;
-  const result = resultRef === undefined ? undefined : await readBoundResult(jobs.dir(job.workspace, job.ticket), resultRef);
-  return result?.step === 'skill' && result.step_id === stepId && result.iteration === (launch?.iteration ?? job.iteration) && result.attempt === adapterAttempt
-    && answersVisit(result, attempt, visit) ? result : undefined;
 }
 
 const changesIn = (result: ReviewResult): ResultFinding[] => result.findings.filter((finding) => finding.severity === 'major');

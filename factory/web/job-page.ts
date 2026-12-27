@@ -16,11 +16,13 @@ const hasDataset = (node: Element): node is HTMLElement => 'dataset' in node;
 function keepFocus(container: HTMLElement, work: () => void): void {
   const active = document.activeElement;
   const data: Readonly<DOMStringMap> = active !== null && active !== undefined && container.contains(active) && hasDataset(active) ? active.dataset ?? {} : {};
-  const name = ['act', 'goto', 'back', 'tk', 'tktab', 'homenu', 'jobmenu'].find((key) => data[key] !== undefined);
+  const name = ['act', 'goto', 'back', 'tk', 'tktab', 'homenu', 'jobmenu', 'ownSteps', 'ownJump'].find((key) => data[key] !== undefined);
   work();
   if (name !== undefined) {
     const attribute = name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
-    [...container.querySelectorAll<HTMLElement>(`[data-${attribute}]`)].find((node) => node.dataset[name] === data[name])?.focus();
+    const same = [...container.querySelectorAll<HTMLElement>(`[data-${attribute}]`)].find((node) => node.dataset[name] === data[name]);
+    // A step can leave the folded row while its link has the focus.
+    (same ?? (name === 'ownJump' ? container.querySelector<HTMLElement>('[data-own-steps]') : null))?.focus();
   }
 }
 
@@ -76,8 +78,12 @@ function renderHead(): void {
   // During MR preparation, prefer the detail's label because it can be newer than the board's.
   const followed = shownDetail()?.job;
   const label = job.state === 'preparing_mr' ? (followed?.state === 'preparing_mr' ? followed.preparation_label : undefined) ?? job.preparation_label : undefined;
-  line.setAttribute('title', headSentence(label === undefined ? job : { ...job, preparation_label: label }, reviewersNow(job, shownDetail())));
-  line.append(el('span', 'dot'), el('b', '', label ?? STATE_HEAD[job.state] ?? job.state));
+  // The next step of a workflow can begin without a write of the job, so of two equally new the detail,
+  // which has the row of steps too, says the step.
+  const newest = followed !== undefined && followed.updated_at >= job.updated_at ? followed : job;
+  const named = ownStepSentence(newest);
+  line.setAttribute('title', headSentence(named !== undefined ? newest : label === undefined ? job : { ...job, preparation_label: label }, reviewersNow(job, shownDetail())));
+  line.append(el('span', 'dot'), el('b', '', named ?? label ?? STATE_HEAD[job.state] ?? job.state));
   t2.append(line, el('span', '', roundLine(job)));
   const [from, to] = [clock(job.progress?.ready_from), clock(job.progress?.ready_to)];
   if (running && from !== '' && to !== '') {
@@ -89,15 +95,27 @@ function renderHead(): void {
   const end = running ? Date.now() : Date.parse(job.updated_at);
   t2.append(el('span', '', `${dur(end - Date.parse(job.created_at))} since the start`), wsChip(job.workspace));
   t2.append(...dependencyLines(keyOf(job), dependencyGraph(), 'span').lines);
-  const strip = outsideRounds(job) ? [] : [progressStrip(job, shownDetail())];
+  const ownSteps = shownDetail()?.own_steps;
+  const strip = ownSteps !== undefined ? [ownStepStrip(ownSteps, newest)] : outsideRounds(job) ? [] : [progressStrip(job, shownDetail())];
+  // The list of steps scrolls in its own frame.
+  const scrolled = $('job-own-steps')?.scrollTop ?? 0;
   keepFocus(byId('jhead'), () => byId('jhead').replaceChildren(crumbs, t1, tools, t2, ...strip, switcher));
+  const list = $('job-own-steps');
+  if (list !== null) {
+    list.scrollTop = scrolled;
+  }
 }
 
 const mrAvailable = (): boolean => shownDetail()?.mr === true;
 
 function renderDetail(detail: JobDetail): void {
+  const before = shownDetail()?.own_steps;
   state.detail = detail;
   renderHead();
+  // The head of the group "Workflow steps" counts the steps that are done.
+  if (JSON.stringify(before) !== JSON.stringify(shownDetail()?.own_steps)) {
+    renderRounds();
+  }
   // Keep the displayed Changes index until its replacement arrives.
   if (ui.screen === 'changes') {
     if (byId('scrChanges').children.length === 0) {

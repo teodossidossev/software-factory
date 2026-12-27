@@ -120,6 +120,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // what they draw of the jobs of own steps.
     ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]],
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ...LANDING_MR, ...PREVIEW_MR]],
+    // The steps of a workflow without an Implementer: its jobs, and the two pages whose cards say the step.
+    ['job-own-steps.ts', ['#board', '#home', RUNNING_STEP, COMPLETED, ...COMMANDS]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
     ['workflow-confirmation.ts', [S5]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
@@ -1054,7 +1056,8 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     ['SF-17', 'running_step', true, 0, ['pause', 'abort']], ['SF-18', 'completed', undefined, 0, ['archive']],
   ]);
   assert.deepEqual(own.map((row) => typeof row.completion_note), ['undefined', 'string']);
-  for (const [row, steps] of [[own[0]!, ['read_feedback']], [own[1]!, ['read_greetings', 'count_letters', 'go_on', 'compare_greetings']]] as const) {
+  assert.deepEqual(own.map((row) => row.own_step), [{ id: 'group_by_theme', kind: 'skill', state: 'running', visits: 1, number: 3, total: 20 }, undefined]);
+  for (const [row, steps] of [[own[0]!, ['read_feedback', 'check_tone', 'read_feedback', 'check_tone']],[own[1]!, ['read_greetings', 'count_letters', 'go_on', 'compare_greetings']]] as const) {
     const key = `fixture/${row.ticket}`;
     assert.deepEqual(streamEvents(key).at(-1), { event: 'job', data: jsonOf(`/api/jobs/${key}`) });
     const { entries } = jsonOf(`/api/jobs/${key}/stream`, 'from=0') as StreamPage;
@@ -1079,7 +1082,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     return results.map(({ step_id: id, status, own: end, metrics }) => [id, status, end!.exit_code, end!.answer, metrics.cost_usd, metrics.seconds]);
   });
   assert.deepEqual(ends, [
-    [['read_feedback', 'pass', undefined, undefined, 0.4, 960]],
+    [['read_feedback', 'pass', undefined, undefined, 0.4, 360], ['check_tone', 'fail', 1, undefined, 0, 120], ['read_feedback', 'pass', undefined, undefined, 0.4, 480], ['check_tone', 'pass', 0, undefined, 0, 60]],
     [['read_greetings', 'pass', undefined, undefined, 0.4, 360], ['count_letters', 'pass', 0, undefined, 0, 60], ['go_on', 'pass', undefined, 'yes', 0, 180], ['compare_greetings', 'pass', undefined, undefined, 0.4, 420]],
     [['count_letters', 'fail', 2, undefined, 0, 60]], [['publish_page', 'fail', null, undefined, 0, 600]],
   ]);

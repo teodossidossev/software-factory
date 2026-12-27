@@ -3,15 +3,26 @@
 // api/tickets/<ws>/<ticket>/task, ?archived=1) and the facts each job row carries for its card,
 // with the v3 card's now, tool_calls and stop (SF-077).
 import assert from 'node:assert/strict';
-import { appendFile, open, rename, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { appendFile, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { MAX_ACTION_BODY_BYTES, NOW_TAIL_BYTES, ToolCallCounter } from '../src/dashboard.js';
+import { jobDetail, jobsPayload } from '../src/dashboard-payloads.js';
+import type { Job } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { FactoryError } from '../src/errors.js';
+import { type OwnStepsView, projectOwnSteps, readOwnSteps } from '../src/own-steps-view.js';
+import { recordLaunchedResult } from '../src/review-result-store.js';
+import { type ReviewResult, skillResult } from '../src/review-results.js';
+import { followJobs } from '../src/runner.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, ticketRow, workspaceRow } from './support/dashboard-client.js';
-import { withDashboard } from './support/dashboard-state.js';
+import { fixture, withDashboard } from './support/dashboard-state.js';
 import { taskSha256 } from '../src/task-file.js';
+import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
+import type { Node, Predicate, Step, Template } from '../src/workflow-schema.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { temp } from './support/harness.js';
 
 const error = (reply: Reply): { status: number; code: string } => ({ status: reply.status, code: JSON.parse(reply.body).error.code });
@@ -460,4 +471,248 @@ test('board jobs (SF-077): stop lists what a needs_human job waits on, by code; 
       assert.deepEqual(await stop(), { items: [], saves_lines: null }, code);
     }
   });
+});
+
+// ---------- The steps of a workflow without an Implementer (ADR 0006) ----------
+
+const skill = (id: string, extra: Partial<Step> = {}): Step => ({ id, executor: 'claude', action: 'skill', skills: ['read'], findings: 'comments', ...extra });
+const command = (id: string, extra: Partial<Step> = {}): Step => ({ id, executor: 'command', action: 'run', command: 'check', lock: null, ports: [], ...extra });
+const off = (id: string): Step => skill(id, { optional: true, enabled: false });
+const ownWorkflow = (children: Node[], transitions: Template['transitions'] = []): Template => ({
+  schema_version: 1, id: 'greetings', limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: false },
+  bindings: {
+    executors: { claude: { kind: 'agent', handler: 'claude' }, command: { kind: 'command', handler: 'command' } },
+    actions: { skill: { executor: 'claude', handler: 'skill' }, run: { executor: 'command', handler: 'run' } }, commands: { check: { shell: 'true' } },
+  },
+  flow: { id: 'root', kind: 'sequential', children }, transitions,
+});
+const OWN_STEPS = ['theme', 'like_it', 'shorten', 'score', 'draw', 'record'];
+const OWN_WORKFLOW = ownWorkflow([
+  skill('theme'), off('disabled'), command('like_it'), skill('shorten', { when: { result: 'like_it', status: 'fail' } }), command('score'), skill('draw'),
+  { id: 'quiet', kind: 'sequential', children: [off('hidden')] },
+  { id: 'ending', kind: 'sequential', children: [off('silent'), skill('record', { when: { not: { result: 'draw', status: 'pass' } } })] },
+], [
+  { id: 'again', from: { node: 'like_it', status: 'fail' }, to: 'theme', cap: 3 },
+  { id: 'skip_draw', from: { node: 'score', status: 'fail' }, to: 'ending' },
+  { id: 'to_disabled', from: { node: 'theme', status: 'fail' }, to: 'disabled' },
+  { id: 'to_quiet', from: { node: 'shorten', status: 'pass' }, to: 'quiet' },
+  { id: 'sometimes', from: { node: 'draw', status: 'fail' }, to: 'theme', when: { result: 'like_it', status: 'pass' }, cap: 1 },
+  { id: 'capped', from: { node: 'record', status: 'fail' }, to: 'draw', cap: { setting: 'SF_MAX_ITERATIONS' } },
+  { id: 'echo', from: { node: 'record', status: 'pass' }, to: 'theme', cap: 2 },
+]);
+const OWN_TS = '2026-11-01T10:00:00.000Z';
+const ownAttempt = (n: number): string => `20261101T100000000Z-${String(n).padStart(8, '0')}`;
+type OwnVisit = [step: string, end: 'pass' | 'fail' | 'interrupted' | 'active'];
+// The checkpoint after these visits. Its step in place has the last of them, or no attempt yet.
+function ownCheckpoint(at: string, visits: OwnVisit[], digest = '', ticket = 'T-2'): WorkflowCheckpointV1 {
+  const attempts: WorkflowCheckpointV1['attempts'] = {};
+  const results: WorkflowCheckpointV1['results'] = {};
+  visits.forEach(([stepId, end], index) => {
+    const attempt = ownAttempt(index + 1);
+    const ended = end === 'pass' || end === 'fail';
+    attempts[attempt] = { stepId, startedAt: OWN_TS, usageKeys: [], disposition: ended ? 'completed' : end, artifacts: [] };
+    if (ended) {
+      results[stepId] = { stepId, attempt, status: end, findings: [] };
+    }
+  });
+  return {
+    schema_version: 1, workspace: 'app', ticket, created_at: OWN_TS, snapshot_digest: digest, position: { stepId: at, attempt: visits.at(-1)?.[0] === at ? ownAttempt(visits.length) : null }, attempts, results,
+    counters: { iterations: 0, edgeUses: {} }, context: { facts: {}, edgeCapSettings: {} }, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } },
+    decisions: { pending: null, last: null, applied: [] }, effects: {}, sessions: {},
+  };
+}
+const ownView = (at: string, visits: OwnVisit[], state: Job['state'] = 'running_step', code?: string, saved?: ReadonlyMap<string, ReviewResult>): OwnStepsView | undefined =>
+  projectOwnSteps(OWN_WORKFLOW, ownCheckpoint(at, visits), { state, ...(code === undefined ? {} : { error: { code, message: '' } }) }, saved);
+// Each step's state and visits in one line.
+const ownStates = (view: OwnStepsView | undefined): string[] | undefined => view?.steps.map(({ id, state, visits }) => `${id} ${state} ${visits}`);
+const LOOPED: OwnVisit[] = [['theme', 'pass'], ['like_it', 'fail'], ['theme', 'pass']];
+
+test('own steps: the list follows the visits through a loop, a jump forward, a step back and an interruption to the end', () => {
+  assert.deepEqual(ownView('like_it', [...LOOPED, ['like_it', 'active']])!.steps.map(({ id }) => id), OWN_STEPS);
+  assert.deepEqual(ownStates(ownView('like_it', [...LOOPED, ['like_it', 'active']])), ['theme passed 2', 'like_it running 2', 'shorten waiting 0', 'score waiting 0', 'draw waiting 0', 'record waiting 0']);
+  // The first way forward leaves the step out that its condition closed, and an edge the ones it jumps over.
+  const ahead: OwnVisit[] = [...LOOPED, ['like_it', 'pass'], ['score', 'fail']];
+  assert.deepEqual(ownStates(ownView('record', [...ahead, ['record', 'active']])), ['theme passed 2', 'like_it passed 2', 'shorten left_out 0', 'score failed 1', 'draw left_out 0', 'record running 1']);
+  // Back at a step before them they wait again, and what has a result keeps it.
+  assert.deepEqual(ownStates(ownView('theme', [...ahead, ['theme', 'active']])), ['theme running 3', 'like_it passed 2', 'shorten waiting 0', 'score failed 1', 'draw waiting 0', 'record waiting 0']);
+  // An interrupted visit of the step in place is the same visit when it runs again. One that the workflow left does not count.
+  assert.deepEqual(['interrupted', 'active'].map((end) => ownStates(ownView('theme', [['theme', 'interrupted'], ['theme', end as 'active']]))![0]), ['theme running 1', 'theme running 1']);
+  assert.deepEqual(ownStates(ownView('like_it', [['theme', 'interrupted'], ['theme', 'pass'], ['like_it', 'active']]))!.slice(0, 2), ['theme passed 1', 'like_it running 1']);
+  assert.deepEqual(ownStates(ownView('draw', [['theme', 'pass'], ['like_it', 'fail'], ['shorten', 'interrupted'], ['draw', 'active']]))![2], 'shorten left_out 0');
+  // A step is in place, and its visit counts, before its attempt begins.
+  assert.deepEqual(ownStates(ownView('theme', LOOPED.slice(0, 2))), ownStates(ownView('theme', [...LOOPED.slice(0, 2), ['theme', 'active']])));
+  assert.equal(ownStates(ownView('theme', LOOPED.slice(0, 2)))![0], 'theme running 2');
+  const over = ownView('record', [...ahead, ['record', 'pass']], 'completed')!;
+  assert.deepEqual([over.current, ownStates(over)], [null, ['theme passed 2', 'like_it passed 2', 'shorten left_out 0', 'score failed 1', 'draw left_out 0', 'record passed 1']]);
+  // Paused after the workflow's last decision: the last step stays in place until Resume completes the job.
+  const paused = ownView('record', [...ahead, ['record', 'pass']], 'paused')!;
+  assert.deepEqual([paused.current, ownStates(paused)![5]], [5, 'record running 1']);
+});
+
+test('own steps: a job without a step in place, without an enabled step or with a step of the factory has no list; a completed workflow that ran nothing left every step out', () => {
+  for (const state of ['running_step', 'paused', 'needs_human'] as const) {
+    assert.equal(ownView('root', [], state), undefined, state);
+  }
+  assert.deepEqual([ownView('root', [], 'completed')!.current, ownStates(ownView('root', [], 'completed'))], [null, OWN_STEPS.map((id) => `${id} left_out 0`)]);
+  for (const state of ['running_step', 'completed'] as const) {
+    assert.equal(projectOwnSteps(ownWorkflow([off('theme'), off('score')]), ownCheckpoint('root', []), { state }), undefined, state);
+  }
+  const mixed: Template = {
+    ...OWN_WORKFLOW, bindings: { ...OWN_WORKFLOW.bindings, actions: { ...OWN_WORKFLOW.bindings.actions, implement: { executor: 'claude', handler: 'implement' } } },
+    flow: { ...OWN_WORKFLOW.flow, children: [...OWN_WORKFLOW.flow.children, { id: 'implement', action: 'implement', executor: 'claude' }] },
+  };
+  assert.equal(projectOwnSteps(mixed, ownCheckpoint('theme', [['theme', 'active']]), { state: 'running_step' }), undefined);
+});
+
+test('own steps: the step in place at a stop is failed, asks, has its result or stays running, by the stop and by its visit', () => {
+  const before: OwnVisit[] = [['theme', 'pass'], ['like_it', 'pass']];
+  const cases: Array<[code: string, visits: OwnVisit[], state: string]> = [
+    ['own_step_failed', [...before, ['score', 'interrupted']], 'failed'], ['own_command_failed', [...before, ['score', 'interrupted']], 'failed'],
+    ['own_step_failed', [...before, ['score', 'fail']], 'failed'], ['own_command_failed', [...before, ['score', 'fail']], 'failed'],
+    // The stop says that the step failed, and it has the last word.
+    ['own_step_failed', [...before, ['score', 'pass']], 'failed'],
+    ['own_command_unknown', [...before, ['score', 'active']], 'asks'], ['workflow_question', [...before, ['score', 'active']], 'asks'],
+    ['sandbox_unavailable', [...before, ['score', 'interrupted']], 'running'], ['workflow_auth_refresh_required', before, 'running'],
+    ['workflow_auth_refresh_required', [...before, ['score', 'active']], 'running'],
+    ['workflow_edge_cap', [...before, ['score', 'fail']], 'failed'], ['workflow_state_invalid', [...before, ['score', 'pass']], 'passed'],
+  ];
+  for (const [code, visits, state] of cases) {
+    assert.equal(ownStates(ownView('score', visits, 'needs_human', code))![3], `score ${state} 1`, `${code} ${visits.at(-1)![1]}`);
+  }
+  // Without a stop it runs, whatever its visit says, and it shows nothing of the visit before.
+  const code3 = new Map([['score', { status: 'fail', findings: [], own: { exit_code: 3 } } as unknown as ReviewResult]]);
+  const again: OwnVisit[] = [...before, ['score', 'fail'], ['theme', 'pass'], ['like_it', 'pass'], ['score', 'active']];
+  for (const state of ['running_step', 'paused', 'waiting_limit', 'aborted'] as const) {
+    assert.deepEqual(ownView('score', again, state, undefined, code3)!.steps[3], { id: 'score', kind: 'command', state: 'running', visits: 2, edges: [{ to: 'record', back: false, status: 'fail' }] }, state);
+  }
+  assert.equal(ownView('score', again, 'needs_human', 'sandbox_unavailable', code3)!.steps[3]!.exit_code, undefined);
+  // The end of its own visit has its details, also at the stop.
+  assert.equal(ownView('score', [...before, ['score', 'fail']], 'needs_human', 'own_command_failed', code3)!.steps[3]!.exit_code, 3);
+});
+
+test('own steps: the details of a result: an exit code, an answer, and the changes that a skill asks for', () => {
+  const finding = { severity: 'major', path: null, line: null, text: 'Say hello.', source: 'theme' } as const;
+  const saved = new Map([
+    ['theme', { status: 'findings', findings: [finding], own: {} } as unknown as ReviewResult], ['like_it', { status: 'fail', findings: [], own: { answer: 'no' } } as unknown as ReviewResult],
+    ['score', { status: 'pass', findings: [], own: { exit_code: 0 } } as unknown as ReviewResult],
+  ]);
+  const checkpoint = ownCheckpoint('draw', [['theme', 'fail'], ['like_it', 'fail'], ['score', 'pass'], ['draw', 'active']]);
+  checkpoint.results.theme = { ...checkpoint.results.theme!, status: 'findings', findings: [finding] };
+  const details = (view: OwnStepsView): unknown[] => view.steps.slice(0, 4).map(({ state, answer, exit_code: code, changes }) => [state, answer, code, changes]);
+  assert.deepEqual(details(projectOwnSteps(OWN_WORKFLOW, checkpoint, { state: 'running_step' }, saved)!), [['failed', undefined, undefined, true], ['failed', 'no', undefined, undefined], ['left_out', undefined, undefined, undefined], ['passed', undefined, 0, undefined]]);
+  // From the checkpoint alone the states are the same.
+  assert.deepEqual(details(projectOwnSteps(OWN_WORKFLOW, checkpoint, { state: 'running_step' })!).map((step) => (step as unknown[])[0]), ['failed', 'failed', 'left_out', 'passed']);
+});
+
+test('own steps: a condition on one pass or fail, and the edges that lead somewhere', () => {
+  const settled = (settings: Record<string, number>) => projectOwnSteps(OWN_WORKFLOW, { ...ownCheckpoint('theme', []), context: { edgeCapSettings: settings } }, { state: 'running_step' })!.steps;
+  assert.deepEqual(settled({ SF_MAX_ITERATIONS: 2 }).map(({ id, condition, edges }) => [id, condition, edges]), [
+    ['theme', undefined, []], // to a disabled step, with an enabled one after it
+    ['like_it', undefined, [{ to: 'theme', back: true, status: 'fail', cap: 3 }]],
+    ['shorten', { id: 'like_it', status: 'fail' }, []], // to a group of disabled steps
+    ['score', undefined, [{ to: 'record', back: false, status: 'fail' }]], // to a group whose first step is disabled
+    ['draw', undefined, []], // with a condition of its own
+    ['record', { id: 'draw', status: 'fail' }, [{ to: 'draw', back: true, status: 'fail', cap: 2 }]], // and one back on a pass
+  ]);
+  assert.deepEqual(settled({})[5]!.edges, [{ to: 'draw', back: true, status: 'fail' }]);
+  const pass: Predicate = { result: 'theme', status: 'pass' };
+  const conditionOf = (when: Predicate) => projectOwnSteps(ownWorkflow([skill('theme'), skill('draw', { when })]), ownCheckpoint('theme', []), { state: 'running_step' })!.steps[1]!.condition;
+  assert.deepEqual([pass, { not: { result: 'theme', status: 'fail' } } as Predicate].map(conditionOf), [{ id: 'theme', status: 'pass' }, { id: 'theme', status: 'pass' }]);
+  const wordless: Predicate[] = [{ not: { not: pass } }, { all: [pass] }, { any: [pass] }, { not: { all: [pass] } }, { result: 'theme', status: 'findings' }, { fact: 'code_changed', equals: true }];
+  assert.deepEqual(wordless.map(conditionOf), wordless.map(() => undefined));
+});
+
+// A saved job of a workflow of own steps at record, its command score bound to a saved result with exit code 0.
+async function savedOwnJob(name: string) {
+  const { jobs, job } = await fixture(name);
+  const own: Job = { ...job, ticket: 'T-2', engine: 'workflow', iteration: 0, state: 'running_step', created_at: OWN_TS };
+  await jobs.write(own);
+  const dir = jobs.dir(own.workspace, own.ticket);
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: OWN_WORKFLOW.id, workflow: OWN_WORKFLOW, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const digest = workflowSnapshotDigest(payload);
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
+  const checkpoint = ownCheckpoint('record', [['theme', 'pass'], ['like_it', 'pass'], ['score', 'pass'], ['draw', 'fail'], ['record', 'active']], digest);
+  const [visit, session] = [ownAttempt(3), ownAttempt(42)];
+  const published = await recordLaunchedResult(jobs, own, 0, session, (_scrub, attempt) => ({
+    ...skillResult(0, 'score', { status: 'pass', reason: null, findings: [] }, { model: null, model_version: null, effort: null, seconds: 1, cost_usd: 0, tokens: null, role: 'advisory' }, attempt),
+    own: { workflow_attempt: visit, started_at: OWN_TS, ended_at: OWN_TS, summary: 'Success', left_out: 0, routable: true, error: null, exit_code: 0 },
+  }));
+  const result = join(dir, published!.path);
+  Object.assign(checkpoint.attempts[visit]!, {
+    own_launch: { session, iteration: 0 }, adapterAttempt: session,
+    resultRef: { path: published!.path, attempt: session, iteration: 0, step: 'skill', sha256: createHash('sha256').update(await readFile(result)).digest('hex') },
+  });
+  const save = (next: unknown): Promise<void> => writeFile(join(dir, CHECKPOINT_FILE), typeof next === 'string' ? next : JSON.stringify(next));
+  await save(checkpoint);
+  const [setup, actions] = [fakeSetup(), fakeActions()];
+  const row = async (ticket = own.ticket) => (await jobsPayload(jobs, setup, actions, new ToolCallCounter())).jobs.find((found) => found.ticket === ticket)!;
+  const detail = (of: Job = own) => jobDetail(jobs, of, true, actions, setup);
+  return { jobs, job, own, dir, digest, checkpoint, result, save, row, detail };
+}
+
+test('own steps: a job\'s row has its step in place and the detail all steps with the details of their bound results; a job of another kind has neither', async () => {
+  const { jobs, job, own, row, detail, result } = await savedOwnJob('own-steps-payload');
+  const place = { id: 'record', kind: 'skill', state: 'running', visits: 1, number: 6, total: 6 };
+  assert.deepEqual((await row()).own_step, place);
+  const shown = await detail();
+  assert.deepEqual([shown.job.own_step, shown.own_steps?.current], [place, 5]);
+  assert.deepEqual(shown.own_steps!.steps.map(({ id, state, visits, exit_code: code }) => [id, state, visits, code]), [
+    ['theme', 'passed', 1, undefined], ['like_it', 'passed', 1, undefined], ['shorten', 'left_out', 0, undefined], ['score', 'passed', 1, 0], ['draw', 'failed', 1, undefined], ['record', 'running', 1, undefined],
+  ]);
+  const other = await detail(job);
+  assert.deepEqual([Object.hasOwn(await row(job.ticket), 'own_step'), Object.hasOwn(other, 'own_steps'), Object.hasOwn(other.job, 'own_step')], [false, false, false]);
+  // The row reads them only in a state that can have a step in place; the detail also after the end.
+  const at = (state: Job['state'], full = false) => readOwnSteps(jobs, { ...own, state }, full);
+  for (const state of ['running_step', 'needs_human', 'paused', 'waiting_limit', 'aborted'] as const) {
+    assert.equal((await at(state))?.current, 5, state);
+  }
+  for (const state of ['starting', 'working', 'completed', 'failed'] as const) {
+    assert.equal(await at(state), undefined, state);
+  }
+  const completed = await detail({ ...own, state: 'completed' });
+  assert.deepEqual([completed.own_steps!.current, Object.hasOwn(completed.job, 'own_step')], [null, false]);
+  // A result that cannot be read takes its own details with it, and nothing else.
+  for (const spoil of [() => writeFile(result, '{'), () => rm(result)]) {
+    await spoil();
+    assert.deepEqual((await detail()).own_steps!.steps[3], { id: 'score', kind: 'command', state: 'passed', visits: 1, edges: [{ to: 'record', back: false, status: 'fail' }] });
+  }
+});
+
+test('own steps: an old run, a job past its first change and a checkpoint that is missing, unreadable or of another workflow leave the row and the detail as they are without steps', async () => {
+  const { jobs, own, dir, checkpoint, save, row, detail } = await savedOwnJob('own-steps-absent');
+  const { engine: _engine, ...old } = own;
+  for (const other of [old, { ...own, iteration: 1 }]) {
+    assert.equal(await readOwnSteps(jobs, other, true), undefined);
+  }
+  const absent = async (what: string): Promise<void> => {
+    const shown = await detail();
+    assert.deepEqual([Object.hasOwn(await row(), 'own_step'), Object.hasOwn(shown.job, 'own_step'), Object.hasOwn(shown, 'own_steps'), shown.job.state], [false, false, false, 'running_step'], what);
+  };
+  await save({ ...checkpoint, snapshot_digest: 'f'.repeat(64) });
+  await absent('of another workflow');
+  await save('{');
+  await absent('unreadable');
+  await rm(join(dir, CHECKPOINT_FILE));
+  await absent('missing');
+});
+
+test('own steps: the follower tells the pages of the next step after a write of the checkpoint alone, once, and of nothing when the list is the same', async () => {
+  const { jobs, own, digest, checkpoint, save, row } = await savedOwnJob('own-steps-follower');
+  const [news, listened]: [string[], string[]] = [[], []];
+  const follower = followJobs(jobs, ({ ticket }) => listened.push(ticket), 30, { watch: false, onCheckpoint: (_workspace, ticket) => news.push(ticket) });
+  try {
+    await delay(300);
+    await save(checkpoint);
+    await delay(300);
+    assert.deepEqual(news, []);
+    await save(ownCheckpoint('theme', [['theme', 'pass'], ['record', 'fail'], ['theme', 'active']], digest));
+    for (let scan = 0; scan < 100 && news.length === 0; scan += 1) {
+      await delay(50);
+    }
+    await delay(150);
+    assert.deepEqual([news, listened], [[own.ticket], []]);
+    assert.deepEqual((await row()).own_step, { id: 'theme', kind: 'skill', state: 'running', visits: 2, number: 1, total: 6 });
+  } finally {
+    follower.close();
+  }
 });

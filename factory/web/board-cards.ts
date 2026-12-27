@@ -5,6 +5,10 @@ function stepOf(job: JobRow): string {
   if (landingOf(job) !== null) {
     return 'Landing';
   }
+  const named = ownStepSentence(job);
+  if (named !== undefined) {
+    return named;
+  }
   switch (job.state) {
     case 'starting':
       return 'Starting';
@@ -71,6 +75,10 @@ function workingCard(job: JobRow): HTMLLIElement {
   item.append(jobHead(job, cost), el('div', 'title', titleOf(job)));
   const step = el('div', 'step');
   step.append(el('b', '', stepOf(job)));
+  const position = ownStepPosition(job);
+  if (position !== undefined) {
+    step.append(document.createTextNode(` · ${position}`));
+  }
   const progress = job.progress;
   if (RUNNING.includes(job.state) && landingOf(job) === null && progress !== null && typeof progress === 'object') {
     const [from, to] = [localTime(progress.ready_from).slice(11, 16), localTime(progress.ready_to).slice(11, 16)];
@@ -97,7 +105,8 @@ function workingCard(job: JobRow): HTMLLIElement {
       act.append(resume);
       item.append(act);
     }
-  } else {
+  } else if (position === undefined) {
+    // In a workflow without an Implementer it is always the factory that works, so its card has no such line.
     const now = nowLine(job);
     const line = el('div', 'meta now');
     line.append(el('b', FACTORY_ACTORS.includes(now.who) ? 'factory' : '', now.who), document.createTextNode(` ${now.what}`));
@@ -135,6 +144,7 @@ function noticesOf(job: JobRow): HTMLElement[] {
 
 function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLElement | null } {
   const key = keyOf(job);
+  const named = ownStepSentence(job);
   if (job.state === 'ready_for_human_review') {
     return { say: 'Reviews are clean and the MR text is written.', sayClass: 'ready', action: button('btn primary small', 'Review', { open: key, screen: 'mr' }) };
   }
@@ -142,7 +152,7 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
     return { say: 'In your checkout. Review it there and push when you are ready.', sayClass: 'ready', action: button('btn primary small', 'View merge request', { open: key, screen: 'mr' }) };
   }
   if (RESTARTABLE.includes(job.state)) {
-    const say = job.state === 'aborted' ? 'Aborted by you. The branch stays.' : `Failed${typeof job.error?.message === 'string' ? `: ${job.error.message}` : '.'}`;
+    const say = named ?? (job.state === 'aborted' ? 'Aborted by you. The branch stays.' : `Failed${typeof job.error?.message === 'string' ? `: ${job.error.message}` : '.'}`);
     return { say, sayClass: 'err', action: button('btn small', 'Restart or archive', { open: key, focus: 'composer' }) };
   }
   if (job.state === 'completed') {
@@ -158,9 +168,9 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
   if (job.stop_kind === 'error') {
     // A stop before the first change cannot be archived, and only the job's page has all its choices.
     const label = job.early_step === true ? 'Open the job' : 'Restart or archive';
-    return { say: stop.reason, sayClass: 'err', action: button('btn primary small', label, { open: key, focus: 'composer' }) };
+    return { say: named ?? stop.reason, sayClass: 'err', action: button('btn primary small', label, { open: key, focus: 'composer' }) };
   }
-  const say = job.stop_code === 'implementer_question' ? 'The Implementer waits for your answer.' : stop.reason;
+  const say = named ?? (job.stop_code === 'implementer_question' ? 'The Implementer waits for your answer.' : stop.reason);
   const focus = (stopCount(job) ?? 0) > 0 ? 'stop' : 'composer';
   return { say, sayClass: 'ask', action: button('btn primary small', 'Open the decision', { open: key, focus }) };
 }
@@ -202,6 +212,10 @@ function needsCard(job: JobRow): HTMLLIElement {
   head.append(waitingAge(job.updated_at));
   const step = nextStep(job);
   item.append(head, el('div', 'title', titleOf(job)), el('div', `say ${step.sayClass}`.trim(), step.say));
+  const position = ownStepPosition(job);
+  if (position !== undefined) {
+    item.append(el('div', 'meta', position));
+  }
   if (job.state === 'pushed') {
     if (hasMr(job)) {
       const line = el('div', 'meta');

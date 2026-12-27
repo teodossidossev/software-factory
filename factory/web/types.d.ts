@@ -27,6 +27,24 @@ type PauseStep = 'turn' | 'review' | 'gate' | 'simplify' | 'mr_text' | 'mr_rebas
 type StopKind = 'decision' | 'error';
 type StopGroup = 'gate' | 'ledger' | 'limit' | 'simplify' | 'tests';
 
+// A step of a workflow without an Implementer.
+interface OwnStepView {
+  id: string;
+  kind: 'skill' | 'command' | 'question';
+  state: 'waiting' | 'running' | 'asks' | 'passed' | 'failed' | 'left_out';
+  visits: number;
+  // These three are of its latest result.
+  answer?: 'yes' | 'no';
+  exit_code?: number;
+  changes?: true;
+  condition?: { id: string; status: 'pass' | 'fail' };
+  edges: { to: string; back: boolean; status: 'pass' | 'fail'; cap?: number }[];
+}
+// The step in place is counted from 0. A completed workflow has none.
+interface OwnStepsView { steps: OwnStepView[]; current: number | null }
+// The step in place. Its number is counted from 1.
+type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits'> & { number: number; total: number };
+
 interface JobSummary {
   workspace: string;
   ticket: string;
@@ -45,6 +63,8 @@ interface JobSummary {
   completion_note?: string;
   // The job stands at a workflow step before the first published change, so nobody reads a message.
   early_step?: true;
+  // Only in a workflow without an Implementer, while a step is in place.
+  own_step?: OwnStepSummary;
   fixes: number;
   gate_fixes: number;
   gate_tokens: number;
@@ -328,6 +348,8 @@ type VisualVerdictRow = { kind: 'expected'; criterion: string; text: string } | 
 
 interface JobDetail {
   job: JobSummary;
+  // Only for a workflow without an Implementer, also after its end.
+  own_steps?: OwnStepsView;
   iterations: IterationRow[];
   mr: boolean;
   mr_title: string | null;

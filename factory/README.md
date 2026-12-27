@@ -912,12 +912,14 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   Unowned working, reviewing or preparing jobs stop in `needs_human`. An interrupted start
   goes to `failed`. A parked job stops when its usage limit resets.
 
-- **The routing.** A claim (`src/workspace-engine.ts`) runs the workspace's routing: a Task whose
-  `workflow:` names another template or whose `overrides:` change a step's `executor` or `enabled` is
-  refused (`workflow_routing_variant`); `model`, `effort` and `skills` overrides are allowed (a step's
-  skills never change the routing, but the last review's). Start asks before anything is created. A
-  Restart asks before its runner stops, again once it stopped, and a last time right before the old run
-  is archived: refused there, the old worktree and branch are put back.
+- **The routing.** A Task's `workflow:` names the workflow its job runs: one of the workspace's own
+  (`workflows/<workspace>/<id>.yaml` in the settings folder), which comes first, or a template. A
+  claim (`src/workspace-engine.ts`) keeps that workflow's routing: a Task whose `overrides:` change a
+  step's `executor` or `enabled` is refused (`workflow_routing_variant`); `model`, `effort` and
+  `skills` overrides are allowed (a step's skills never change the routing, but the last review's).
+  Start asks before anything is created. A Restart asks before its runner stops, again once it
+  stopped, and a last time right before the old run is archived: refused there, the old worktree and
+  branch are put back.
 - **The last review is the files' to decide.** Its list of skills decides whether it runs, so no Task
   sets it: a Task with `last_review:skills`, whatever its value, is refused at the claim with the same
   code: `Only the workflow files decide whether the last review runs; remove last_review:skills from

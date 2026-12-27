@@ -124,7 +124,7 @@ function issueProblems(issues: readonly Issue[], root: unknown, prefix: Path): P
         problems.push({ path, message: issue.origin === 'string' ? 'Must not be empty.' : `Must be ${issue.inclusive === true ? 'at least' : 'greater than'} ${String(issue.minimum)}.` });
         break;
       case 'too_big':
-        problems.push({ path, message: `Must be ${issue.inclusive === true ? 'at most' : 'less than'} ${String(issue.maximum)}.` });
+        problems.push({ path, message: `Must be ${issue.inclusive === true ? 'at most' : 'less than'} ${String(issue.maximum)}${issue.origin === 'string' ? ' characters' : ''}.` });
         break;
       default:
         problems.push({ path, message: issue.message });

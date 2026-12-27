@@ -577,8 +577,9 @@ function wfLede(): string {
   if (wpAll()) {
     return 'The shared settings: these values hold for every workspace that does not set its own.';
   }
-  const where = wf.workspace === null ? '' : ` in ${wf.workspace}`;
-  return `From your request to a merge${where}. You act at the request, the grilling${wfShown()?.landing === undefined
+  const shown = wfShown();
+  const purpose = shown?.description?.trimEnd() ?? `From your request to a merge${wf.workspace === null ? '' : ` in ${wf.workspace}`}`;
+  return `${purpose}${/[.!?…]$/.test(purpose) ? '' : '.'} You act at the request, the grilling${shown?.landing === undefined
     ? ' and the plan approval; after Start only when the factory asks.' : ', the plan approval and the merge; else only when the factory asks.'}`;
 }
 
@@ -653,7 +654,10 @@ function renderWorkflow(): void {
     tools.append(views);
   }
   const t2 = el('div', 't2');
-  t2.append(el('span', '', wfLede()));
+  const lede = el('span', '', wfLede());
+  // A workflow's description can be one long word: it breaks inside the header instead of leaving it.
+  lede.style.setProperty('overflow-wrap', 'anywhere');
+  t2.append(lede);
   const head = el('header', 'jhead');
   head.append(backButton, t1, tools, t2);
   const focused = wfFocus();

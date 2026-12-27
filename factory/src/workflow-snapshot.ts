@@ -533,9 +533,10 @@ export async function prepareWorkflowSnapshot(workspace: Workspace, config: Conf
   return workflowSnapshotBytes(workflow, report, floorGaps, workspace, claim === undefined ? undefined : claimLimits(loaded, workflow.limits, config));
 }
 
-// Exclude planning and landing so edits to either cannot change the run's snapshot digest.
+// Exclude planning, landing and the description so edits to them cannot change the run's snapshot
+// digest.
 export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace, limits?: readonly ResolvedLimit[]): Buffer {
-  const { planning: _planning, landing: _landing, ...merged } = settled;
+  const { planning: _planning, landing: _landing, description: _description, ...merged } = settled;
   const workflow: Template = limits === undefined ? merged : { ...merged, limits: { ...merged.limits, ...Object.fromEntries(limits.map(({ field, value }) => [field, value])) } };
   const payload: WorkflowSnapshotV1 = {
     schema_version: 1, template_id: workflow.id, workflow, required_check_ids: requiredChecks(report), floor_gaps: floorGaps, command_fingerprints: fingerprints(workflow, workspace),

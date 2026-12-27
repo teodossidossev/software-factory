@@ -42,6 +42,7 @@ export function definition(workflow: Template, edges: WorkflowViewTransition[], 
   return {
     schema_version: workflow.schema_version,
     id: workflow.id,
+    ...(workflow.description === undefined ? {} : { description: workflow.description }),
     limits: Object.fromEntries(Object.entries(shownLimits).filter(([key, value]) => value !== null || key === 'iterations' || key === 'cost_usd' || key === 'codex_tokens')),
     ...(reviews === undefined ? {} : { reviews }), ...(declared.length > 0 ? { planning: Object.fromEntries(declared) } : {}),
     flow: nodeDefinition(workflow.flow),

@@ -13,6 +13,10 @@
           "type": "string",
           "pattern": "^[a-z][a-z0-9_-]*$"
         },
+        "description": {
+          "type": "string",
+          "maxLength": 160
+        },
         "facts": {
           "type": "array",
           "items": {
@@ -1965,6 +1969,10 @@
         "id": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 160
         },
         "facts": {
           "type": "array",

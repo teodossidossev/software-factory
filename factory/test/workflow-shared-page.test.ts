@@ -3884,7 +3884,7 @@ test('the words of All workspaces beside a workspace\'s own: the lede, the rows,
       text: [SHARED, 'These values hold for every workspace that does not set its own. Everything else comes from what this file extends.', asText, `Unsaved changes in ${SHARED}`], waits, failed,
     });
     assert.deepEqual(await words('app'), {
-      steps: 'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.', names: ['Automatic checks in this workspace', 'Who checks', 'Revision in this workspace', 'Rounds'], controls: [2, 2],
+      steps: 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.', names: ['Automatic checks in this workspace', 'Who checks', 'Revision in this workspace', 'Rounds'], controls: [2, 2],
       simplify: 'off · set for this workspace', rule: 'What the workspace overlay may change', may: `A workspace overlay ${may}`, without: without('app'), tags: ['off in this workspace'], checks: true,
       yaml: yaml('with the workspace overlay'), others: ['Hand-over in this workspace', 'The workspace\'s end-to-end ports'],
       line: 'Claude review, Effort: high · the factory\'s own, as this workspace\'s file says → low · set for this workspace', rail: 'Effort low only here, not saved',
@@ -4116,7 +4116,7 @@ test('the panel is of the cursor\'s line: a step, an added step, a planning stag
     // The step of the cursor is the one that Steps shows.
     at(18);
     named(page, 'steps')!.click();
-    assert.deepEqual([heading(page), lede(page).startsWith('From your request to a merge')], ['Polish', true]);
+    assert.deepEqual([heading(page), lede(page).startsWith('Changes the code: ')], ['Polish', true]);
   });
 });
 

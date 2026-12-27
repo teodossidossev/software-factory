@@ -401,8 +401,23 @@ test('workflow client (SF-435): the dashboard screenshots\' browser shows only w
 test('workflow client (SF-416): the classic workflow on one rail: the title, the lede and the tools; the planning, the Start rule and the job in order, groups flattened or as cards with their join, the classic names, actors, dots and settings lines', async () => {
   const page = await openWorkflow(await classic());
   const head = root(page).querySelector('.jhead')!;
-  assert.equal(head.querySelector('.t2')!.textContent, 'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.');
+  assert.equal(head.querySelector('.t2')!.textContent, 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.');
   assert.deepEqual(head.querySelectorAll('.tools button, .tools select').map((node) => node.dataset.wf), ['workspace', 'steps', 'compare', 'yaml']);
+  // The first sentence is the workflow's own line, as text; one that says nothing of itself has the page's words.
+  // A line without an end of a sentence gets a full stop.
+  const { description: _description, ...silent } = await classic();
+  for (const [shown, first] of [
+    [{ ...silent, description: 'Reads <b>two</b> pages.' }, 'Reads <b>two</b> pages.'], [silent, 'From your request to a merge in app.'],
+    [{ ...silent, description: 'W'.repeat(160) }, `${'W'.repeat(160)}.`],
+    ...['Reads two pages', 'Reads <b>two</b>', 'Reads two pages '].map((description) => [{ ...silent, description }, `${description.trimEnd()}.`]),
+    ...['.', '!', '?', '…'].map((end) => [{ ...silent, description: `Reads two pages${end}` }, `Reads two pages${end}`]),
+  ] as Array<[unknown, string]>) {
+    const opened = await openWorkflow(shown);
+    assert.equal(lede(opened), `${first} You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.`);
+    assert.deepEqual(root(opened).querySelectorAll('.jhead .t2 b'), [], first);
+    // One long word breaks inside the header.
+    assert.equal(root(opened).querySelector('.jhead .t2 span')!.style.getPropertyValue('overflow-wrap'), 'anywhere');
+  }
   // The three views, one of them pressed.
   const view = head.querySelector('.tools .seg2')!;
   assert.deepEqual([view.getAttribute('role'), view.getAttribute('aria-label')], ['group', 'View']);
@@ -3551,8 +3566,8 @@ test('workflow after the job: the line Done and the stages with the messages bet
   assert.deepEqual((root(without).querySelector('.wp-railcard')!.children as FakeElement[]).map((node) => node.getAttribute('aria-label')), ['Planning', 'Start: the queue starts the job in its own worktree', 'The job']);
   assert.deepEqual(acts(without), acts(await openSteps(selection)).slice(0, -1));
   assert.deepEqual([page, without].map(lede), [
-    'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.',
-    'From your request to a merge in app. You act at the request, the grilling and the plan approval; after Start only when the factory asks.',
+    'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.',
+    'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling and the plan approval; after Start only when the factory asks.',
   ]);
   // The rows before are the same with this part and without it.
   for (const name of ['Planning', 'The job']) {
@@ -4055,7 +4070,7 @@ test('workflow comparison: the view reads the workspaces that the page does not 
     await clicked(world, page, `cell:app:${EFFORT}`);
     assert.deepEqual([detailsTitle(page), page.location.hash], ['app: Implement', '#workflow?ws=app&view=compare']);
     await pickView(page, 'steps');
-    assert.deepEqual([selected(page), lede(page), detailsTitle(page)], ['app', 'From your request to a merge in app. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.', 'Implement']);
+    assert.deepEqual([selected(page), lede(page), detailsTitle(page)], ['app', 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.', 'Implement']);
 
     // Left with a read under way: its answer, which is from before, is not taken by the view opened anew.
     await pickView(page, 'compare');

@@ -287,7 +287,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  function setupPost(target: Exclude<Target, { kind: 'read' | 'action' | 'ticket-check' | 'ticket-task' | 'queue' | 'ticket-attachment-add' | 'ticket-attachment-remove' | 'ticket-planner' | 'workflow-overlay' }>): Post | undefined {
+  function setupPost(target: Exclude<Target, { kind: 'read' | 'action' | 'ticket-check' | 'ticket-task' | 'queue' | 'ticket-attachment-add' | 'ticket-attachment-remove' | 'ticket-planner' | 'workflow-overlay' | 'workflow-file' }>): Post | undefined {
     if (target.kind === 'worklog') {
       return worklogPost(target);
     }

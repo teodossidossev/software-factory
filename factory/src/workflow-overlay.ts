@@ -2,8 +2,7 @@
 // Pin the workflows directory while accessing an overlay to avoid following a swapped symlink.
 // Take the shared lock first so shared and workspace saves cannot race each other's validation.
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import type { Config } from './config.js';
@@ -19,7 +18,7 @@ import { addWorkflowStep, changeWorkflowText, insertedAction, removeWorkflowStep
 import { handlerIn, ownStep } from './workflow-graph.js';
 import { MESSAGE_HANDLER } from './workflow-schema.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
-import { isOwnFile, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
+import { isOwnFile, openFolder, pinnedFolder, readForEdit, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE, UnsafeEntry } from './workflow-source.js';
 
 // The limit is in UTF-8 bytes.
 export const MAX_OVERLAY_BYTES = 65_536;
@@ -79,7 +78,7 @@ function firstMessage(error: WorkflowError, workspace: string): string {
   return workspace === SHARED_FILE ? message : `${first.file}: ${message}`;
 }
 const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
-const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
+export const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
 // The shared editor requires at least one registered workspace with a valid name.
 async function checkRegistered(workspace: string, configRoot: string): Promise<void> {
@@ -113,68 +112,49 @@ function checkSize(content: string): Buffer {
   return bytes;
 }
 
+export const workflowsPath = (configRoot: string): string => join(configRoot, WORKFLOWS_DIR);
+
+// Make a private folder unless something has its name already. The open that follows judges that.
+export async function makeFolder(path: string): Promise<void> {
+  await mkdir(path, { mode: 0o700 }).catch((error: unknown) => (errorCode(error) === 'EEXIST' ? undefined : Promise.reject(error)));
+}
+
 // Use the open folder's /proc/self/fd path so replacing its name cannot redirect I/O.
-// Without create, a missing folder returns undefined.
-async function inWorkflows<T>(configRoot: string, create: boolean, work: (dir: string) => Promise<T>): Promise<T | undefined> {
-  const path = join(configRoot, WORKFLOWS_DIR);
+// Without create, a missing folder returns undefined. A folder that must not be used throws UnsafeEntry.
+export async function inWorkflows<T>(configRoot: string, create: boolean, work: (dir: string) => Promise<T>): Promise<T | undefined> {
+  const path = workflowsPath(configRoot);
   if (create) {
-    await mkdir(path, { mode: 0o700 }).catch((error: unknown) => (errorCode(error) === 'EEXIST' ? undefined : Promise.reject(error)));
+    await makeFolder(path);
   }
-  let folder: FileHandle;
-  try {
-    folder = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT' && !create) {
-      return undefined;
+  const folder = await openFolder(path);
+  if (folder === undefined) {
+    if (create) {
+      throw new Error('The workflows folder was removed while it was opened.');
     }
-    throw code === 'ELOOP' || code === 'ENOTDIR' ? refusal('overlay_unsafe') : error;
+    return undefined;
   }
   try {
-    return await work(`/proc/self/fd/${folder.fd}`);
+    return await work(pinnedFolder(folder));
   } finally {
     await folder.close();
   }
 }
 
-// Reject symlinks and hard links. Open without blocking so a FIFO cannot hang the read.
+const lockIn = (dir: string, name: string): string => join(dir, `${name}.yaml.lock`);
+
+// Every writer takes the shared lock before a workspace's, so two of them cannot wait for each other.
+export const withWorkflowLocks = <T>(dir: string, workspace: string, work: () => Promise<T>): Promise<T> => withLock(lockIn(dir, SHARED_FILE), () => (workspace === SHARED_FILE ? work() : withLock(lockIn(dir, workspace), work)));
+
+const unsafeRefused = (error: unknown): never => {
+  throw error instanceof UnsafeEntry ? refusal('overlay_unsafe') : error;
+};
+
 async function overlayBytes(dir: string, workspace: string): Promise<Buffer | undefined> {
-  let handle: FileHandle;
-  try {
-    handle = await open(join(dir, `${workspace}.yaml`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === 'ENOENT') {
-      return undefined;
-    }
-    // Opening a symlink can give ELOOP. Opening a socket can give ENXIO.
-    throw code === 'ELOOP' || code === 'ENXIO' ? refusal('overlay_unsafe') : error;
+  const found = await readForEdit(join(dir, `${workspace}.yaml`), MAX_OVERLAY_BYTES);
+  if (found === 'too_large') {
+    throw refusal('overlay_too_large');
   }
-  try {
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.nlink > 1) {
-      throw refusal('overlay_unsafe');
-    }
-    if (stats.size > MAX_OVERLAY_BYTES) {
-      throw refusal('overlay_too_large');
-    }
-    // Read one byte past the limit in case the file grew beyond it after stat.
-    const buffer = Buffer.alloc(MAX_OVERLAY_BYTES + 1);
-    let length = 0;
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
-      length += bytesRead;
-      if (bytesRead === 0 || length === buffer.length) {
-        break;
-      }
-    }
-    if (length > MAX_OVERLAY_BYTES) {
-      throw refusal('overlay_too_large');
-    }
-    return buffer.subarray(0, length);
-  } finally {
-    await handle.close();
-  }
+  return found;
 }
 
 // Test for an entry without following it. A dangling symlink also counts.
@@ -196,7 +176,7 @@ export async function readWorkflowOverlay(workspace: string, configRoot: string)
   const found = await inWorkflows(configRoot, false, async (dir) => {
     const own = await overlayBytes(dir, workspace);
     return { own, shared: own === undefined && workspace !== SHARED_FILE && await hasShared(dir) };
-  });
+  }).catch(unsafeRefused);
   const bytes = found?.own;
   if (bytes === undefined) {
     return { content: null, sha256: null, ...(found?.shared === true ? { starter: SHARED_STARTER } : {}) };
@@ -362,10 +342,7 @@ export async function openWorkflowOverlay(workspace: string, service: OverlaySer
 export async function saveWorkflowOverlay(workspace: string, content: string, sha256: string | null, service: OverlayService): Promise<OverlaySaved> {
   await checkRegistered(workspace, service.configRoot);
   const bytes = checkSize(content);
-  const lockIn = (dir: string, name: string): string => join(dir, `${name}.yaml.lock`);
-  const locked = <T>(dir: string, work: () => Promise<T>): Promise<T> => (workspace === SHARED_FILE ? withLock(lockIn(dir, SHARED_FILE), work)
-    : withLock(lockIn(dir, SHARED_FILE), () => withLock(lockIn(dir, workspace), work)));
-  const saved = await inWorkflows(service.configRoot, true, (dir) => locked(dir, async () => {
+  const saved = await inWorkflows(service.configRoot, true, (dir) => withWorkflowLocks(dir, workspace, async () => {
     const current = await overlayBytes(dir, workspace);
     if ((current === undefined ? null : digest(current)) !== sha256) {
       throw refusal('overlay_changed');
@@ -381,6 +358,6 @@ export async function saveWorkflowOverlay(workspace: string, content: string, sh
     }
     await writeFileAtomic(join(dir, `${workspace}.yaml`), bytes, 0o600);
     return { sha256: digest(bytes), projection };
-  }));
+  })).catch(unsafeRefused);
   return saved!;
 }

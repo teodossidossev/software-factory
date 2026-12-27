@@ -1,0 +1,583 @@
+// Check and Save of one of a workspace's own workflows (src/workflow-file-edit.ts). Check judges the
+// text given as the claim of a Task that names it: a missing file or folder and a saved file with bad
+// YAML do not matter, each kind of fault comes with its file and place, and the workspace's default is
+// judged alone first and then with its settings. It takes no lock and writes nothing. Save writes the
+// exact bytes at 0600 in a folder made at 0700, over the digest that was read, under the locks of the
+// settings' Save. What another writer does during its check is found at the last look: a file that
+// came, changed, went, grew over the limit or became a link, and a folder that was renamed and made
+// anew or became a link. A changed folder is told also when the check fails, before the fault. Check
+// never opens the saved file, and Save opens it only to compare a digest. Unsafe entries, the limits
+// and the names that the factory keeps are refused by both.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, dirname, join } from 'node:path';
+import { test } from 'node:test';
+import type { Config } from '../src/config.js';
+import { projectWorkflowView, type WorkflowViewProjection } from '../src/dashboard-workflow.js';
+import { FactoryError } from '../src/errors.js';
+import { claimHookProblem } from '../src/execution/workflow-hooks.js';
+import { shownChatGptList } from '../src/planning-skills.js';
+import { tryLock } from '../src/pid-lock.js';
+import { saveRegistry } from '../src/registry.js';
+import { skillMembers } from '../src/skills.js';
+import { taskWorkflow } from '../src/task-workflow.js';
+import { loadWorkflow } from '../src/workflow.js';
+import { checkWorkflowFile, saveWorkflowFile, WORKFLOW_FILE_ERRORS } from '../src/workflow-file-edit.js';
+import { type OverlayService, saveWorkflowOverlay } from '../src/workflow-overlay.js';
+import { prepareClaim } from '../src/workflow-snapshot.js';
+import { newEnv, newRepo, temp } from './support/harness.js';
+
+const CONFIG: Config = {
+  stateDir: '', checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: 'claude',
+  sandbox: undefined, model: undefined, worktreeRoot: '', maxJobs: 3, sensitivePaths: [],
+  review: true, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+  gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+  forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
+};
+
+const LOOK = `schema_version: 1
+id: look
+flow:
+  id: job
+  kind: sequential
+  children:
+    - {id: first, action: skill, skills: [tdd]}
+    - {id: second, action: skill, skills: [tdd]}
+`;
+const DEFAULT = 'schema_version: 1\nextends: look\n';
+const sha = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
+const HOOK = '#!/bin/sh\nexit 0\n';
+const hooks = (digest: string): string => `bindings:\n  hooks:\n    lint: {script: lint, sha256: "${digest}", timeout_ms: 5000}\n`;
+
+interface Site { root: string; service: OverlayService; folder: string; file: string }
+
+// A settings folder with app and web registered.
+async function site(name: string, settings?: string): Promise<Site> {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo }, web: { read_checkout: repo } } }, env.config);
+  const folder = join(env.config, 'workflows', 'app');
+  const at = { root: env.config, service: { config: CONFIG, configRoot: env.config }, folder, file: join(folder, 'look.yaml') };
+  if (settings !== undefined) {
+    await mkdir(dirname(folder), { mode: 0o700 });
+    await writeFile(join(dirname(folder), 'app.yaml'), settings);
+  }
+  return at;
+}
+async function put(at: Site, bytes: string | Buffer = LOOK): Promise<string> {
+  await mkdir(at.folder, { recursive: true });
+  await writeFile(at.file, bytes);
+  return sha(bytes);
+}
+
+const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+const check = (at: Site, content: string, id = 'look') => checkWorkflowFile('app', { id, content }, at.service);
+const save = (at: Site, content: string, digest: string | null, id = 'look') => saveWorkflowFile('app', { id, content }, digest, at.service);
+const refusal = (code: string, message = (WORKFLOW_FILE_ERRORS as Record<string, string>)[code]) => (error: unknown): boolean => {
+  assert.ok(error instanceof FactoryError, String(error));
+  assert.deepEqual([error.code, error.message], [code, message]);
+  return true;
+};
+const invalid = (file: string, line: number | null, column: number | null, message: string) => ({ valid: false, diagnostic: { code: 'workflow_file_invalid', file, line, column, message } });
+const FILE = 'workflows/app/look.yaml';
+
+// Check and Save refuse the text alike, and Save leaves what is saved.
+async function refusedBoth(at: Site, content: string, file: string, line: number | null, column: number | null, message: string): Promise<void> {
+  const before = await readFile(at.file).catch(() => null);
+  assert.deepEqual(await check(at, content), invalid(file, line, column, message));
+  await assert.rejects(save(at, content, before === null ? null : sha(before)), refusal('workflow_file_invalid', `${file}${line === null ? '' : `:${line}:${column}`}: ${message}`));
+  assert.deepEqual(await readFile(at.file).catch(() => null), before);
+}
+
+// What the page shows of the workflow that a Task gets from the saved files: one that names the ID,
+// or one that names none.
+async function taskView(at: Site, id?: string): Promise<WorkflowViewProjection> {
+  const task = id === undefined ? undefined : taskWorkflow(`---\nworkflow: ${id}\n---\n`);
+  const loaded = await loadWorkflow('app', at.root, task, undefined, undefined, () => skillMembers());
+  const { workspaces } = JSON.parse(await readFile(join(at.root, 'workspaces.json'), 'utf8')) as { workspaces: { app: { read_checkout: string } } };
+  return projectWorkflowView('app', loaded, workspaces.app, CONFIG, await shownChatGptList(at.root));
+}
+
+// Run work, and once meanwhile, right before a read of the given file by the check. CLAIMED: the
+// claim has read the settings files by the time that it reads the classic template. A default that is
+// checked alone first reads them again after that; for any other workflow only the last look is left.
+// UNCLAIMED: the second read of the registry, after the first look and before the claim reads a setting.
+const CLAIMED = ['classic.yaml', 1] as const;
+const UNCLAIMED = ['workspaces.json', 2] as const;
+async function during<T>(meanwhile: () => Promise<void>, work: () => Promise<T>, [file, nth]: readonly [string, number] = CLAIMED): Promise<T> {
+  const { readFile: read } = fs.promises;
+  let reads = 0;
+  fs.promises.readFile = (async (...args: Parameters<typeof read>) => {
+    if (basename(String(args[0])) === file && ++reads === nth) {
+      await meanwhile();
+    }
+    return read(...args);
+  }) as typeof read;
+  syncBuiltinESMExports();
+  try {
+    return await work();
+  } finally {
+    fs.promises.readFile = read;
+    syncBuiltinESMExports();
+    assert.ok(reads >= nth, `the check read ${file}`);
+  }
+}
+
+test('Check: a text without a file or a folder passes and makes neither; one over a saved file with bad YAML passes; the projection is the one of a Task that names the workflow', async () => {
+  const at = await site('wf-file-check');
+  const alone = await check(at, LOOK);
+  assert.equal(await exists(join(at.root, 'workflows')), false);
+  await put(at, 'flow: [');
+  const repair = await check(at, LOOK);
+  assert.equal(await readFile(at.file, 'utf8'), 'flow: [');
+  await put(at);
+  const projection = await taskView(at, 'look');
+  assert.deepEqual([projection.own_file, projection.template_id, projection.nodes.map(({ id }) => id)], [FILE, 'look', ['job', 'first', 'second']]);
+  assert.deepEqual([alone, repair], [{ valid: true, projection }, { valid: true, projection }]);
+});
+
+test('Check and Save refuse the first fault with its file, line and column: YAML, the ID, the schema, what the file leaves out, the order of the steps, a skill that is not installed', async () => {
+  const at = await site('wf-file-faults');
+  await put(at);
+  for (const [text, line, column, message] of [
+    ['flow: [\n', 2, 1, 'Fix the YAML syntax. Put quotes around text that contains punctuation.'],
+    [LOOK.replace('id: look', 'id: other'), 2, 1, 'Set id to match the file name without .yaml.'],
+    [LOOK.replace('kind: sequential', 'kind: SENTINEL'), 5, 3, 'Expected "sequential".'],
+    [LOOK.replace('{id: first, action: skill, skills: [tdd]}', '{id: first, action: run}'), 7, 7, 'Write the command in shell.'],
+    [LOOK.replace('{id: first,', '{id: first, when: {result: second, status: pass},'), 7, 26, 'Use the result of an earlier step.'],
+    [LOOK.replace('[tdd]', '[missing]'), 7, 43, 'Skill 1 is not installed (sf skills lists the installed ones).'],
+  ] as const) {
+    await refusedBoth(at, text, FILE, line, column, message);
+  }
+});
+
+test('the look at the hooks of a claim\'s snapshot names the binding and what is wrong with its script: missing, then changed; the registered script passes', async () => {
+  const at = await site('wf-file-hooks', `schema_version: 1\nextends: classic\n${hooks(sha(HOOK))}steps:\n  implement: {hooks: {before: [lint]}}\n`);
+  const { snapshot } = await prepareClaim({ name: 'app', readCheckout: at.root, workCheckout: at.root }, CONFIG, '', undefined, at.root);
+  const problem = (message: string) => ({ id: 'lint', script: 'hooks/lint.sh', message: `bindings.hooks.lint: ${message}` });
+  assert.deepEqual(await claimHookProblem(snapshot, at.root), problem('The hook\'s script is missing.'));
+  await mkdir(join(at.root, 'hooks'));
+  await writeFile(join(at.root, 'hooks', 'lint.sh'), `${HOOK}# edited\n`);
+  assert.deepEqual(await claimHookProblem(snapshot, at.root), problem('The hook\'s script is not the registered one: its SHA-256 differs.'));
+  await writeFile(join(at.root, 'hooks', 'lint.sh'), HOOK);
+  assert.equal(await claimHookProblem(snapshot, at.root), undefined);
+});
+
+test('no step of an own workflow takes a hook, neither in its file nor from the settings: Check and Save refuse it where it stands, before any script is read', async () => {
+  const at = await site('wf-file-own-hooks');
+  await put(at);
+  const none = 'A step with the action skill takes no hooks: put them on the implement step.';
+  await refusedBoth(at, `${LOOK.replace('id: first, action: skill,', 'id: first, action: skill, hooks: {before: [lint]},')}${hooks(sha(HOOK))}`, FILE, 7, 34, none);
+  await writeFile(join(at.root, 'workflows', 'app.yaml'), `${DEFAULT}${hooks(sha(HOOK))}steps:\n  first: {hooks: {before: [lint]}}\n`);
+  await refusedBoth(at, LOOK, 'workflows/app.yaml', 7, 11, none);
+});
+
+test('the workspace\'s default passes with the change that its settings make over it, and another own workflow has no such change; Check and Save give the projection of a Task with that choice', async () => {
+  const at = await site('wf-file-default', `${DEFAULT}steps:\n  first: {model: sonnet}\n`);
+  await put(at);
+  const other = LOOK.replace('id: look', 'id: other');
+  const [asDefault, chosen] = [await check(at, LOOK), await check(at, other, 'other')];
+  const saved = [await save(at, LOOK, sha(LOOK)), await save(at, other, null, 'other')];
+  const views = [await taskView(at, 'look'), await taskView(at, 'other')];
+  assert.deepEqual([asDefault, chosen], views.map((projection) => ({ valid: true, projection })));
+  assert.deepEqual(saved.map(({ projection }) => projection), views);
+  assert.deepEqual(views[0], await taskView(at));
+  const models = views.map(({ nodes }) => nodes.flatMap((node) => (node.type === 'step' ? [node.model] : [])));
+  assert.deepEqual(models, [['sonnet', null], [null, null]]);
+  assert.deepEqual(views.map(({ planning }) => planning === null), [false, true]);
+});
+
+test('the workspace\'s default is checked alone first: its own fault is told at its line although the settings write over that field; a step that it drops is told at the settings that still change it', async () => {
+  const at = await site('wf-file-layers', `${DEFAULT}steps:\n  first: {skills: [tdd]}\n`);
+  await put(at);
+  const missing = 'Skill 1 is not installed (sf skills lists the installed ones).';
+  const broken = LOOK.replace('[tdd]', '[missing]');
+  await refusedBoth(at, broken, FILE, 7, 43, missing);
+  assert.equal((await check(at, LOOK)).valid, true);
+  await writeFile(join(at.root, 'workflows', 'app.yaml'), `${DEFAULT}steps:\n  second: {model: sonnet}\n`);
+  const dropped = LOOK.replace('    - {id: second, action: skill, skills: [tdd]}\n', '');
+  await refusedBoth(at, dropped, 'workflows/app.yaml', 4, 3, 'Unknown template step.');
+  // The faults of both: the file's comes first.
+  await refusedBoth(at, dropped.replace('[tdd]', '[missing]'), FILE, 7, 43, missing);
+});
+
+test('settings that do not load refuse a workflow that they do not extend, as they refuse every Task', async () => {
+  const at = await site('wf-file-settings', 'schema_version: 1\nextends: nobody\n');
+  await refusedBoth(at, LOOK, 'workflows/app.yaml', 2, 1, 'Unknown template.');
+  await writeFile(join(at.root, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: base\n');
+  await put(at);
+  await writeFile(join(at.folder, 'base.yaml'), LOOK);
+  await refusedBoth(at, LOOK, 'workflows/app/base.yaml', 2, 1, 'Set id to match the file name without .yaml.');
+  // A fault without a place in the text has no coordinates.
+  await rm(join(at.root, 'workflows', 'app.yaml'));
+  await symlink(join(at.folder, 'base.yaml'), join(at.root, 'workflows', 'app.yaml'));
+  await refusedBoth(at, LOOK, 'workflows/app.yaml', null, null, 'The workflow file is a symbolic link.');
+});
+
+test('Check ends while a save of the settings holds both locks, and writes nothing', async () => {
+  const at = await site('wf-file-lockless', 'schema_version: 1\nextends: classic\n');
+  const locks = ['_shared', 'app'].map((name) => join(at.root, 'workflows', `${name}.yaml.lock`));
+  const held = await Promise.all(locks.map((path) => tryLock(path)));
+  assert.equal((await check(at, LOOK)).valid, true);
+  assert.deepEqual((await readdir(join(at.root, 'workflows'))).sort(), ['_shared.yaml.lock', 'app.yaml', 'app.yaml.lock']);
+  for (const lock of held) {
+    assert.ok('held' in lock);
+    await lock.held.release();
+  }
+});
+
+test('Save writes the exact bytes and answers their digest: comments, blank lines, a byte order mark, Unicode, CRLF and no final newline; 0600 in a folder of 0700, also over an open file and in an empty folder', async () => {
+  const at = await site('wf-file-bytes');
+  const text = `﻿# é ✓ 𝄞\r\n\r\n${LOOK.trimEnd().replaceAll('\n', '\r\n')}\r\n\r\n# the end`;
+  const first = await save(at, text, null);
+  const bytes = await readFile(at.file);
+  assert.deepEqual(bytes, Buffer.from(text, 'utf8'));
+  assert.equal(first.sha256, sha(bytes));
+  const modes = async (): Promise<number[]> => Promise.all([at.file, at.folder, dirname(at.folder)].map(async (path) => (await stat(path)).mode & 0o777));
+  assert.deepEqual(await modes(), [0o600, 0o700, 0o700]);
+  await chmod(at.file, 0o644);
+  assert.equal((await save(at, LOOK, first.sha256)).sha256, sha(LOOK));
+  assert.deepEqual([await readFile(at.file, 'utf8'), await modes()], [LOOK, [0o600, 0o700, 0o700]]);
+  // What a first save leaves that ended after it made the folder.
+  await rm(at.file);
+  await save(at, LOOK, null);
+  assert.deepEqual([await readdir(at.folder), await readdir(dirname(at.folder))], [['look.yaml'], ['app']]);
+});
+
+test('Save refuses a file that is not the one that was read: changed, gone, or there for a new one; of two saves over one digest, or of two first ones, one wins', async () => {
+  const at = await site('wf-file-conflicts');
+  const conflict = refusal('workflow_file_conflict');
+  await assert.rejects(save(at, LOOK, sha(LOOK)), conflict);
+  const theirs = `${LOOK}# theirs\n`;
+  await put(at, theirs);
+  await assert.rejects(save(at, LOOK, sha(LOOK)), conflict);
+  await assert.rejects(save(at, LOOK, null), conflict);
+  assert.equal(await readFile(at.file, 'utf8'), theirs);
+  await rm(at.file);
+  await assert.rejects(save(at, LOOK, sha(theirs)), conflict);
+  assert.deepEqual(await readdir(at.folder), []);
+
+  for (const digest of [null, await put(at)]) {
+    if (digest === null) {
+      await rm(at.folder, { recursive: true });
+    }
+    const texts = [`${LOOK}# one\n`, `${LOOK}# two\n`];
+    const saves = await Promise.allSettled(texts.map((text) => save(at, text, digest)));
+    const won = saves.findIndex(({ status }) => status === 'fulfilled');
+    const lost = saves[1 - won]!;
+    assert.ok(lost.status === 'rejected' && conflict(lost.reason));
+    assert.equal(await readFile(at.file, 'utf8'), texts[won]);
+    assert.deepEqual([await readdir(at.folder), await readdir(dirname(at.folder))], [['look.yaml'], ['app']]);
+    await put(at);
+  }
+});
+
+test('Save finds at its last look what another writer did during the check: a file that came, changed, went, grew over the limit or became a link stays as that writer left it, and no temporary file is left', async () => {
+  const theirs = `${LOOK}# theirs\n`;
+  const large = 'x'.repeat(65_537);
+  const cases: Array<[string, 'first' | 'replacement', (at: Site) => Promise<unknown>, string, string | null]> = [
+    ['came', 'first', (at) => put(at, theirs), 'workflow_file_conflict', theirs],
+    ['changed', 'replacement', (at) => put(at, theirs), 'workflow_file_conflict', theirs],
+    ['went', 'replacement', (at) => rm(at.file), 'workflow_file_conflict', null],
+    ['grew', 'replacement', (at) => put(at, large), 'workflow_file_conflict', large],
+    ['link', 'replacement', async (at) => {
+      await writeFile(join(at.root, 'elsewhere.yaml'), LOOK);
+      await rm(at.file);
+      await symlink(join(at.root, 'elsewhere.yaml'), at.file);
+    }, 'workflow_file_unsafe', LOOK],
+    ['hard link', 'replacement', (at) => link(at.file, join(at.root, 'twin.yaml')), 'workflow_file_unsafe', LOOK],
+  ];
+  for (const [name, kind, meanwhile, code, left] of cases) {
+    const at = await site(`wf-file-look-${name.replace(' ', '-')}`);
+    const digest = kind === 'first' ? null : await put(at);
+    await assert.rejects(during(async () => void await meanwhile(at), () => save(at, `${LOOK}# mine\n`, digest)), refusal(code), name);
+    assert.equal(await readFile(at.file, 'utf8').catch(() => null), left, name);
+    assert.deepEqual([await readdir(at.folder), await readdir(dirname(at.folder))], [left === null ? [] : ['look.yaml'], ['app']], name);
+  }
+});
+
+test('Save puts nothing into a folder that changed during the check: the workflows folder and the workspace\'s, each renamed and made anew, gone, and replaced by a link', async () => {
+  for (const which of ['workflows', 'workspace'] as const) {
+    for (const how of ['anew', 'gone', 'link'] as const) {
+      const at = await site(`wf-file-folder-${which}-${how}`);
+      const digest = await put(at);
+      const folder = which === 'workspace' ? at.folder : dirname(at.folder);
+      const aside = join(at.root, 'aside');
+      const swap = async (): Promise<void> => {
+        await rename(folder, aside);
+        if (how === 'link') {
+          await symlink(aside, folder);
+        } else if (how === 'anew') {
+          await put(at);
+        }
+      };
+      await assert.rejects(during(swap, () => save(at, `${LOOK}# mine\n`, digest)), refusal(how === 'link' ? 'workflow_file_unsafe' : 'workflow_file_conflict'), `${which} ${how}`);
+      const old = which === 'workspace' ? aside : join(aside, 'app');
+      assert.deepEqual([await readdir(old), await readFile(join(old, 'look.yaml'), 'utf8')], [['look.yaml'], LOOK], `${which} ${how}`);
+      if (how === 'anew') {
+        assert.deepEqual([await readdir(at.folder), await readFile(at.file, 'utf8')], [['look.yaml'], LOOK], which);
+      }
+    }
+  }
+});
+
+test('a folder that changed during the check is told before a fault of the settings read through it: before the first claim of a default and between its two, as a link and as another folder with bad settings', async () => {
+  for (const [when, at] of [[UNCLAIMED, await site('wf-file-passes-first', DEFAULT)], [CLAIMED, await site('wf-file-passes-second', DEFAULT)]] as const) {
+    const digest = await put(at);
+    const folder = dirname(at.folder);
+    const aside = join(at.root, 'aside');
+    const back = async (): Promise<void> => {
+      await rm(folder, { recursive: true });
+      await rename(aside, folder);
+    };
+    const linked = async (): Promise<void> => {
+      await rename(folder, aside);
+      await symlink(aside, folder);
+    };
+    const anew = async (): Promise<void> => {
+      await rename(folder, aside);
+      await put(at);
+      await writeFile(join(folder, 'app.yaml'), 'flow: [');
+    };
+    for (const [swap, code] of [[linked, 'workflow_file_unsafe'], [anew, 'workflow_file_conflict']] as const) {
+      await assert.rejects(during(swap, () => save(at, `${LOOK}# mine\n`, digest), when), refusal(code), `${when[0]} ${code}`);
+      for (const place of [aside, folder]) {
+        assert.deepEqual([await readdir(join(place, 'app')), await readFile(join(place, 'app', 'look.yaml'), 'utf8')], [['look.yaml'], LOOK], `${when[0]} ${code}`);
+      }
+      await back();
+    }
+    // Check refuses an unsafe folder alike. It has no digest to hold on to, so it judges the settings
+    // of another folder as they are.
+    await assert.rejects(during(linked, () => check(at, LOOK), when), refusal('workflow_file_unsafe'));
+    await back();
+    assert.deepEqual(await during(anew, () => check(at, LOOK), when), invalid('workflows/app.yaml', 1, 8, 'Invalid YAML (BAD_INDENT).'));
+  }
+});
+
+test('the workspace\'s folder that changed during the check is told before a fault of the settings\' own base in it, also where a first save found no folder', async () => {
+  const BASED = 'schema_version: 1\nextends: base\n';
+  for (const [how, code] of [['link', 'workflow_file_unsafe'], ['anew', 'workflow_file_conflict'], ['new link', 'workflow_file_unsafe']] as const) {
+    const at = await site(`wf-file-base-${how.replace(' ', '-')}`, BASED);
+    const aside = join(at.root, 'aside');
+    const digest = how === 'new link' ? null : await put(at);
+    await (how === 'new link' ? mkdir(aside) : writeFile(join(at.folder, 'base.yaml'), LOOK.replace('id: look', 'id: base')));
+    const swap = async (): Promise<void> => {
+      if (how !== 'new link') {
+        await rename(at.folder, aside);
+      }
+      await (how === 'anew' ? mkdir(at.folder) : symlink(aside, at.folder));
+    };
+    await assert.rejects(during(swap, () => save(at, `${LOOK}# mine\n`, digest), UNCLAIMED), refusal(code), how);
+    assert.deepEqual([(await readdir(aside)).sort(), await readdir(at.folder).then((names) => names.length)], how === 'anew' ? [['base.yaml', 'look.yaml'], 0] : how === 'link' ? [['base.yaml', 'look.yaml'], 2] : [[], 0], how);
+  }
+});
+
+test('a first save makes no folder in a workflows folder that was deleted during the check: gone or made anew it is a conflict, a link in its place is unsafe', async () => {
+  for (const [how, code] of [['gone', 'workflow_file_conflict'], ['anew', 'workflow_file_conflict'], ['link', 'workflow_file_unsafe']] as const) {
+    const at = await site(`wf-file-deleted-${how}`);
+    const folder = dirname(at.folder);
+    const elsewhere = join(at.root, 'elsewhere');
+    await mkdir(elsewhere);
+    const swap = async (): Promise<void> => {
+      await rm(folder, { recursive: true });
+      await (how === 'anew' ? mkdir(folder) : how === 'link' ? symlink(elsewhere, folder) : undefined);
+    };
+    await assert.rejects(during(swap, () => save(at, LOOK, null)), refusal(code), how);
+    assert.deepEqual([await readdir(elsewhere), await readdir(folder).catch(() => null)], [[], how === 'gone' ? null : []], how);
+  }
+});
+
+test('Save waits for the locks of a settings save, the shared one first, and its check sees what was written meanwhile', async () => {
+  for (const held of ['_shared', 'app']) {
+    const at = await site(`wf-file-wait-${held.replace('_', '')}`, DEFAULT);
+    const digest = await put(at);
+    const folder = join(at.root, 'workflows');
+    const lock = await tryLock(join(folder, `${held}.yaml.lock`));
+    assert.ok('held' in lock);
+    let ended = false;
+    const outcome = assert.rejects(save(at, `${LOOK}# mine\n`, digest).finally(() => { ended = true; }), refusal('workflow_file_invalid', 'workflows/app.yaml:4:3: Unknown template step.'));
+    await new Promise((resolve) => { setTimeout(resolve, 400); });
+    assert.deepEqual([ended, (await readdir(folder)).filter((name) => name.endsWith('.lock')).sort()], [false, held === 'app' ? ['_shared.yaml.lock', 'app.yaml.lock'] : ['_shared.yaml.lock']]);
+    await writeFile(join(folder, 'app.yaml'), `${DEFAULT}steps:\n  third: {model: sonnet}\n`);
+    await lock.held.release();
+    await outcome;
+    assert.equal(await readFile(at.file, 'utf8'), LOOK);
+  }
+  // Two saves at once that only together would break the workspace: one is refused.
+  const at = await site('wf-file-both', DEFAULT);
+  const digest = await put(at);
+  const saves = await Promise.allSettled([
+    save(at, LOOK.replace('id: second', 'id: third'), digest), saveWorkflowOverlay('app', `${DEFAULT}steps:\n  second: {model: sonnet}\n`, sha(DEFAULT), at.service),
+  ]);
+  assert.deepEqual(saves.map(({ status }) => status).sort(), ['fulfilled', 'rejected']);
+  assert.equal((await taskView(at)).state, 'ok');
+});
+
+test('a publication that fails before its rename keeps the saved bytes, leaves no temporary file and frees the locks; the failure is thrown as it is', async () => {
+  const at = await site('wf-file-failed');
+  const digest = await put(at);
+  const { rename: move } = fs.promises;
+  fs.promises.rename = async () => {
+    throw Object.assign(new Error('rename refused'), { code: 'EIO' });
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(save(at, `${LOOK}# mine\n`, digest), { code: 'EIO' });
+  } finally {
+    fs.promises.rename = move;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual([await readFile(at.file, 'utf8'), await readdir(at.folder), await readdir(dirname(at.folder))], [LOOK, ['look.yaml'], ['app']]);
+  assert.equal((await save(at, `${LOOK}# mine\n`, digest)).sha256, sha(`${LOOK}# mine\n`));
+});
+
+test('Check and Save refuse what is not the workspace\'s own plain file: either folder as a link or a file; the file as a link, a dangling one, a second hard link, a folder, a pipe or a socket', async () => {
+  const unsafe = refusal('workflow_file_unsafe');
+  const at = await site('wf-file-unsafe');
+  const elsewhere = join(at.root, 'elsewhere');
+  await mkdir(join(elsewhere, 'app'), { recursive: true });
+  await writeFile(join(elsewhere, 'app', 'look.yaml'), LOOK);
+  const refused = async (layout: string): Promise<void> => {
+    await assert.rejects(check(at, LOOK), unsafe, layout);
+    for (const digest of [null, sha(LOOK)]) {
+      await assert.rejects(save(at, `${LOOK}# mine\n`, digest), unsafe, layout);
+    }
+    assert.deepEqual([await readdir(elsewhere), await readdir(join(elsewhere, 'app')), await readFile(join(elsewhere, 'app', 'look.yaml'), 'utf8')], [['app'], ['look.yaml'], LOOK], layout);
+  };
+  for (const [path, target] of [[dirname(at.folder), elsewhere], [at.folder, join(elsewhere, 'app')]] as const) {
+    for (const [layout, make] of [['link', () => symlink(target, path)], ['dangling link', () => symlink(join(at.root, 'nowhere'), path)], ['file', () => writeFile(path, 'a file')]] as const) {
+      await make();
+      await refused(`${layout} at ${path}`);
+      await rm(path);
+    }
+    await mkdir(path);
+  }
+  const socket = (): void => void execFileSync(process.execPath, ['-e', 'const s = require("node:net").createServer().listen("look.yaml", () => process.kill(process.pid, "SIGKILL"));'], { cwd: at.folder, stdio: 'ignore' });
+  for (const [layout, make] of [
+    ['link', () => symlink(join(elsewhere, 'app', 'look.yaml'), at.file)], ['dangling link', () => symlink(join(at.root, 'nowhere.yaml'), at.file)], ['hard link', () => link(join(elsewhere, 'app', 'look.yaml'), at.file)],
+    ['folder', () => mkdir(at.file)], ['pipe', async () => void execFileSync('mkfifo', [at.file])],
+    ['socket', async () => {
+      assert.throws(socket);
+      assert.equal((await stat(at.file)).isSocket(), true);
+    }],
+  ] as const) {
+    await make();
+    await refused(layout);
+    await rm(at.file, { recursive: true });
+  }
+});
+
+// Run work, which opens the workspace's folder and never the saved file.
+async function unopened(work: () => Promise<unknown>): Promise<void> {
+  const { open } = fs.promises;
+  const opened: string[] = [];
+  fs.promises.open = (async (...args: Parameters<typeof open>) => {
+    opened.push(basename(String(args[0])));
+    return open(...args);
+  }) as typeof open;
+  syncBuiltinESMExports();
+  try {
+    await work();
+  } finally {
+    fs.promises.open = open;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual([opened.includes('app'), opened.includes('look.yaml')], [true, false]);
+}
+
+test('Check never opens the saved file: one that nobody may read does not matter to it', async () => {
+  const at = await site('wf-file-unread');
+  await put(at);
+  await chmod(at.file, 0o000);
+  await unopened(async () => assert.equal((await check(at, LOOK)).valid, true));
+});
+
+test('Save tells without opening a saved file that nobody may read what its entry shows: a second hard link is unsafe, over the limit it is too large, for a new file the name is occupied; at the last look one that became unreadable is a conflict or unsafe', async () => {
+  const mine = `${LOOK}# mine\n`;
+  const large = 'x'.repeat(65_537);
+  const [unsafe, conflict] = [refusal('workflow_file_unsafe'), refusal('workflow_file_conflict')];
+  const at = await site('wf-file-unread-save');
+  const twin = join(at.root, 'twin.yaml');
+  const locked = async (bytes: string): Promise<void> => {
+    await put(at, bytes);
+    await chmod(at.file, 0o000);
+  };
+  // The file is as locked put it. It can be read and written again after this.
+  const unlockLeft = async (bytes: string): Promise<void> => {
+    assert.equal((await stat(at.file)).mode & 0o777, 0);
+    await chmod(at.file, 0o600);
+    assert.deepEqual([await readFile(at.file, 'utf8'), await readdir(at.folder)], [bytes, ['look.yaml']]);
+  };
+
+  const digest = sha(LOOK);
+  await locked(LOOK);
+  await unopened(() => assert.rejects(save(at, mine, null), conflict));
+  await link(at.file, twin);
+  for (const given of [null, digest]) {
+    await unopened(() => assert.rejects(save(at, mine, given), unsafe));
+  }
+  await rm(twin);
+  await unlockLeft(LOOK);
+  await locked(large);
+  await unopened(() => assert.rejects(save(at, mine, sha(large)), refusal('workflow_file_too_large')));
+  await unlockLeft(large);
+
+  // What another writer puts there during the check.
+  await rm(at.file);
+  await unopened(() => assert.rejects(during(() => locked(LOOK), () => save(at, mine, null)), conflict));
+  await unlockLeft(LOOK);
+  for (const theirs of [large, `${LOOK}# theirs\n`]) {
+    await put(at);
+    await assert.rejects(during(() => locked(theirs), () => save(at, mine, digest)), conflict);
+    await unlockLeft(theirs);
+  }
+  await put(at);
+  await assert.rejects(during(async () => {
+    await locked(LOOK);
+    await link(at.file, twin);
+  }, () => save(at, mine, digest)), unsafe);
+  await unlockLeft(LOOK);
+});
+
+test('the size: 65,536 bytes are checked and saved and one more is refused; a saved file over the limit does not matter to a check, is a conflict for a new one and too large to replace', async () => {
+  const at = await site('wf-file-size');
+  const filled = (bytes: number): string => `${LOOK}# ${'é'.repeat(Math.floor((bytes - LOOK.length - 2) / 2))}${(bytes - LOOK.length) % 2 === 1 ? 'x' : ''}`;
+  const [largest, over] = [filled(65_536), filled(65_537)];
+  assert.deepEqual([Buffer.byteLength(largest), Buffer.byteLength(over)], [65_536, 65_537]);
+  assert.equal((await check(at, largest)).valid, true);
+  assert.equal((await save(at, largest, null)).sha256, sha(largest));
+  const tooLarge = refusal('workflow_file_too_large');
+  await assert.rejects(check(at, over), tooLarge);
+  await assert.rejects(save(at, over, sha(largest)), tooLarge);
+  await put(at, over);
+  assert.equal((await check(at, LOOK)).valid, true);
+  await assert.rejects(save(at, LOOK, null), refusal('workflow_file_conflict'));
+  await assert.rejects(save(at, LOOK, sha(over)), tooLarge);
+  assert.equal(await readFile(at.file, 'utf8'), over);
+});
+
+test('the ID of an installed template is refused as the reserved ones are, by its file name alone; a workspace that is not registered under its own key is refused, the shared settings too', async () => {
+  const at = await site('wf-file-names');
+  const templates = await mkdtemp(join(temp, 'wf-file-templates-'));
+  await writeFile(join(templates, 'look.yaml'), 'flow: [');
+  const taken = refusal('workflow_id_unavailable');
+  await assert.rejects(checkWorkflowFile('app', { id: 'look', content: LOOK }, at.service, templates), taken);
+  await assert.rejects(saveWorkflowFile('app', { id: 'look', content: LOOK }, null, at.service, templates), taken);
+  for (const id of ['classic', 'shared', '../look', '']) {
+    await assert.rejects(check(at, LOOK, id), taken, id);
+    await assert.rejects(save(at, LOOK, null, id), taken, id);
+  }
+  const unknown = refusal('workspace_invalid');
+  for (const workspace of ['_shared', 'ghost', 'constructor', '__proto__', '../app', 'App', '']) {
+    await assert.rejects(checkWorkflowFile(workspace, { id: 'look', content: LOOK }, at.service), unknown, workspace);
+    await assert.rejects(saveWorkflowFile(workspace, { id: 'look', content: LOOK }, null, at.service), unknown, workspace);
+  }
+  assert.equal(await exists(join(at.root, 'workflows')), false);
+  // With a folder that has no such template the same name is free.
+  await rm(join(templates, 'look.yaml'));
+  assert.equal((await saveWorkflowFile('app', { id: 'look', content: LOOK }, null, at.service, templates)).sha256, sha(LOOK));
+});

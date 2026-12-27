@@ -19,7 +19,7 @@ import {
   templateSchema,
 } from './workflow-schema.js';
 import {
-  CLASSIC, type Diagnostic, diagnostic, fieldPath, type Origin, parseSource, readOverlay, readOwnWorkflow, readTemplate, settingsLabel, SHARED_BASE, SHARED_FILE, type Source, WorkflowError,
+  CLASSIC, type Diagnostic, diagnostic, fieldPath, type Origin, parseOwnWorkflow, parseSource, readOverlay, readOwnWorkflow, readTemplate, settingsLabel, SHARED_BASE, SHARED_FILE, type Source, WorkflowError,
 } from './workflow-source.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
@@ -42,6 +42,9 @@ export type LoadedWorkflow = {
   template: string;
   // The base is one of the workspace's own workflows.
   own?: true;
+  // Only for a supplied own file that is asked for alone: the settings extend it, and their changes
+  // are left out here.
+  extended?: true;
   shared?: string;
   overlay?: string;
   task?: string;
@@ -620,10 +623,16 @@ async function classicTemplate(): Promise<Source> {
   return classic;
 }
 
+// The text of one own workflow of the workspace, in place of the file of that ID or of none. With
+// alone, a file that the settings extend comes without their changes, as extended says.
+export type SuppliedOwn = { id: string; text: string; alone?: boolean };
+// text and shared replace the workspace's and the shared settings file.
+export type SuppliedSources = { text?: string; shared?: string; own?: SuppliedOwn };
+
 // The workspace's own workflows come first, so a template that a later factory brings never
 // replaces one. Omit workspace to look among the templates alone.
-async function findBase(id: string, workspace: string | undefined, configRoot: string): Promise<Source | undefined> {
-  const source = workspace === undefined ? undefined : await readOwnWorkflow(configRoot, workspace, id);
+async function findBase(id: string, workspace: string | undefined, configRoot: string, supplied?: SuppliedOwn): Promise<Source | undefined> {
+  const source = workspace === undefined ? undefined : supplied?.id === id ? parseOwnWorkflow(workspace, id, supplied.text) : await readOwnWorkflow(configRoot, workspace, id);
   if (source === undefined) {
     return findTemplate(id);
   }
@@ -650,9 +659,9 @@ function staged(source: Source): Source {
 // Task names, because planning, plan approval and landing messages always come from them.
 // A Task without workflow, or with that same base, gets it with the settings' changes. Any other
 // base stands alone under the Task's overrides.
-// Supplied text replaces the corresponding settings file. Pass caps to check the revision cap.
+// Supplied text replaces the corresponding file. Pass caps to check the revision cap.
 // Pass members to check skills. It runs once for nonempty skill lists that a person wrote.
-export async function loadWorkflow(workspace: string | undefined, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text?: string; shared?: string }, caps?: CapCheck, members?: SkillMembers): Promise<BuiltWorkflow> {
+export async function loadWorkflow(workspace: string | undefined, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: SuppliedSources, caps?: CapCheck, members?: SkillMembers): Promise<BuiltWorkflow> {
   if (workspace !== undefined && !WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('bad_request', 'The workspace name is not valid.');
   }
@@ -665,7 +674,7 @@ export async function loadWorkflow(workspace: string | undefined, configRoot: st
   }
   const extending = shared ?? overlay;
   const extended = shared !== undefined ? checkShared(shared).extends : base;
-  const found = extended === undefined ? await classicTemplate() : await findBase(extended, shared === undefined ? workspace : undefined, configRoot);
+  const found = extended === undefined ? await classicTemplate() : await findBase(extended, shared === undefined ? workspace : undefined, configRoot, supplied?.own);
   if (found === undefined) {
     throw new WorkflowError([diagnostic({ source: extending!, path: ['extends'] }, 'Unknown template.')]);
   }
@@ -675,11 +684,14 @@ export async function loadWorkflow(workspace: string | undefined, configRoot: st
   const settings: unknown[] = [home.own?.written, shared?.value, overlay?.value];
   const overrides = task?.overrides ?? [];
   const taskLists = overrides.map(({ field, value }) => ({ [field]: value }));
+  if (supplied?.own?.alone === true && found.own !== undefined && extended === supplied.own.id) {
+    return { ...build(found, {}, task, workspace, await registeredFor(found.own.written, ...taskLists)), extended: true };
+  }
   const inForce = build(home, { shared, overlay }, undefined, workspace, await registeredFor(...settings));
   if (caps !== undefined && workspace !== undefined) {
     await checkRevisionCap({ shared, overlay }, workspace, configRoot, caps);
   }
-  const chosen = task?.workflow === undefined ? home : await findBase(task.workflow, workspace, configRoot);
+  const chosen = task?.workflow === undefined ? home : await findBase(task.workflow, workspace, configRoot, supplied?.own);
   if (chosen === undefined) {
     throw new WorkflowError([{ file: task!.label, path: 'workflow', message: 'No workflow of this workspace and no template has this name.' }]);
   }

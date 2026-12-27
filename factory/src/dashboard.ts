@@ -14,6 +14,7 @@ import { ToolCallCounter } from './dashboard-payloads.js';
 import { postHandlers } from './dashboard-posts.js';
 import { RETIRED_JOB_ACTIONS } from './dashboard-routes.js';
 import { readHandlers } from './dashboard-reads.js';
+import { workflowFilePost } from './dashboard-own-workflow-editor.js';
 import { type WorkflowEditor, workflowOverlayPost } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
 import type { Digests } from './digest-run.js';
@@ -373,14 +374,18 @@ export async function startDashboard(
       }
     };
     const what = targetOf(path);
-    if (what.kind === 'workflow-overlay') {
+    if (what.kind === 'workflow-overlay' || what.kind === 'workflow-file') {
       if (workflowEditor === undefined || (req.url ?? '').includes('?')) {
         empty(res, 404);
         return;
       }
-      const methods = what.validate ? ['POST'] : ['GET', 'POST'];
+      const methods = what.validate || what.kind === 'workflow-file' ? ['POST'] : ['GET', 'POST'];
       if (!methods.includes(req.method ?? '')) {
         empty(res, 405, { allow: methods.join(', ') });
+        return;
+      }
+      if (what.kind === 'workflow-file') {
+        posts.handlePost(req, res, workflowFilePost(workflowEditor, what.name ?? '', what.validate), remote).catch(failed);
         return;
       }
       (req.method === 'GET' ? reads.route(req, res, path, target.searchParams, remote) : posts.handlePost(req, res, workflowOverlayPost(workflowEditor, what.name ?? '', what.validate), remote)).catch(failed);
@@ -492,8 +497,8 @@ export async function startDashboard(
       posts.handlePost(req, res, posts.setupPost(what)!, remote).catch(failed);
       return;
     }
-    // Reject malformed overlay paths before the generic method check.
-    if (path[0] === 'api' && path[1] === 'workspaces' && path[3] === 'workflow-overlay') {
+    // Reject malformed overlay and workflow file paths before the generic method check.
+    if (path[0] === 'api' && path[1] === 'workspaces' && (path[3] === 'workflow-overlay' || path[3] === 'workflow-file')) {
       empty(res, 404);
       return;
     }

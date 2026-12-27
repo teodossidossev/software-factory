@@ -14,7 +14,7 @@ import { configDir, type Workspace } from './registry.js';
 import { stepLists } from './skills.js';
 import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { type TaskWorkflow, taskWorkflow } from './task-workflow.js';
-import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, type SkillMembers, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
+import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, type SkillMembers, type SuppliedSources, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { place } from './workflow-graph.js';
 import { orderProblems } from './workflow-order.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
@@ -466,9 +466,9 @@ export function taskLabel(content: string): string {
 }
 
 // Reviewer and order errors take precedence over floor gaps.
-// Supplied overlay text and parsed Task settings take precedence over loading and parsing them.
+// Supplied workflow texts and parsed Task settings take precedence over loading and parsing them.
 export async function validateWorkflowLayers(
-  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text?: string; shared?: string }; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow },
+  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: SuppliedSources | undefined; caps?: CapCheck; members?: SkillMembers; task?: TaskWorkflow },
 ): Promise<{ loaded: BuiltWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
   const task = source?.task ?? taskWorkflow(content, taskLabel(content));
   const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps, source?.members);
@@ -506,10 +506,10 @@ export async function validateWorkflowLayers(
 
 // Retry layer validation without last-review overrides so unrelated layer errors surface first.
 // Routing checks still use the original Task. If the retry succeeds, keep the first refusal.
-async function validateClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim: SnapshotClaim): ReturnType<typeof validateWorkflowLayers> {
+async function validateClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim: SnapshotClaim, supplied?: SuppliedSources): ReturnType<typeof validateWorkflowLayers> {
   const task = taskWorkflow(content, taskLabel(content));
   const judged = async (overrides: TaskWorkflow['overrides']): ReturnType<typeof validateWorkflowLayers> => {
-    const found = await validateWorkflowLayers(workspace, config, content, review, { configRoot, members: claim.members, task: { ...task, overrides } });
+    const found = await validateWorkflowLayers(workspace, config, content, review, { configRoot, overlay: supplied, members: claim.members, task: { ...task, overrides } });
     const files = found.loaded.layers().findLast(({ layer }) => layer !== 'task')!.workflow;
     checkTaskOverrides(task, files);
     return found;
@@ -523,14 +523,20 @@ async function validateClaim(workspace: Workspace, config: Config, content: stri
   });
 }
 
-// A claim also freezes resolved limits and checks routing overrides and skill membership.
-export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir(), claim?: SnapshotClaim): Promise<Buffer> {
+// The workflow that a Task would get, and the snapshot that its claim would freeze. The caller asks
+// verifyClaimHooks or claimHookProblem about the hooks of that snapshot. A claim also freezes
+// resolved limits and checks routing overrides and skill membership.
+export async function prepareClaim(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string, claim?: SnapshotClaim, supplied?: SuppliedSources): Promise<{ loaded: BuiltWorkflow; snapshot: Buffer }> {
   const { loaded, settled, floorGaps } = claim === undefined
-    ? await validateWorkflowLayers(workspace, config, content, review, { configRoot })
-    : await validateClaim(workspace, config, content, review, configRoot, claim);
+    ? await validateWorkflowLayers(workspace, config, content, review, { configRoot, overlay: supplied })
+    : await validateClaim(workspace, config, content, review, configRoot, claim, supplied);
   const workflow = settled.layers.at(-1)!.workflow;
   const report = settled.reports.at(-1)!;
-  return workflowSnapshotBytes(workflow, report, floorGaps, workspace, claim === undefined ? undefined : claimLimits(loaded, workflow.limits, config));
+  return { loaded, snapshot: workflowSnapshotBytes(workflow, report, floorGaps, workspace, claim === undefined ? undefined : claimLimits(loaded, workflow.limits, config)) };
+}
+
+export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir(), claim?: SnapshotClaim): Promise<Buffer> {
+  return (await prepareClaim(workspace, config, content, review, configRoot, claim)).snapshot;
 }
 
 // Exclude planning, landing and the description so edits to them cannot change the run's snapshot

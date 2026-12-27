@@ -104,12 +104,12 @@ browserTest('narrow width: at 390 x 844 the job page has no horizontal scroll an
   assert.ok(scrollWidth <= innerWidth, `scrollWidth ${scrollWidth} > innerWidth ${innerWidth}`);
 });
 
-// The heads of a title and tools alone, each page with what its head shows once it is drawn: both stay
-// inside the window.
+// The heads of a title and tools, each page with what its head shows once it is drawn and the number of
+// its crumbs that lead back: all of them stay inside the window.
 const PLAIN_HEADS = [
-  ['digest', '#digest .jhead .dg-lang'],
-  ['worklog', '#worklog .jhead .title'],
-  ['workflow', '#workflow .jhead [data-wf="yaml"]'],
+  ['digest', '#digest .jhead .dg-lang', 0],
+  ['worklog', '#worklog .jhead .title', 0],
+  ['workflow', '#workflow .jhead [data-wf="yaml"]', 1],
 ] as const;
 // A digest in two languages: its head has the widest tools, the language switch, the earlier
 // digests and Generate now.
@@ -125,22 +125,22 @@ const DIGEST: DigestRecord = {
   cost_usd: 0.31, error: null, notes: [], counts: { landed: 0, live_branches: 0, impact: 0 }, in_progress: [],
 };
 
-browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the tools of Digest, Worklog and Workflows stay in the window', async (fx) => {
+browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the tools of Digest, Worklog and Workflow settings stay in the window, and so do the crumbs of Workflow settings', async (fx) => {
   fx.digests.records.push(DIGEST);
   for (const width of [320, 375, 767, 1440, 2000] as const) {
     await fx.page.setViewportSize({ width, height: 900 });
-    for (const [name, drawn] of PLAIN_HEADS) {
+    for (const [name, drawn, crumbs] of PLAIN_HEADS) {
       await fx.open(name);
       await fx.page.locator(drawn).waitFor();
       const head = await fx.page.evaluate((id) => {
         const node = document.querySelector<HTMLElement>(`#${id} .jhead`)!;
-        const parts = ['h2.title', '.tools'].map((selector) => {
-          const { left, right } = node.querySelector(selector)!.getBoundingClientRect();
+        const parts = ['h2.title', '.tools', '.crumbs > *'].flatMap((selector) => [...node.querySelectorAll(selector)].map((part) => {
+          const { left, right } = part.getBoundingClientRect();
           return { selector, left, right };
-        });
+        }));
         return { parts, buttons: node.querySelectorAll('.back').length, over: node.scrollWidth - node.clientWidth };
       }, name);
-      assert.deepEqual([head.buttons, head.over, head.parts.filter(({ left, right }) => left < 0 || right > width)], [0, 0, []], `#${name} at ${width} px: ${JSON.stringify(head.parts)}`);
+      assert.deepEqual([head.parts.length, head.buttons, head.over, head.parts.filter(({ left, right }) => left < 0 || right > width)], [2 + 3 * crumbs, crumbs, 0, []], `#${name} at ${width} px: ${JSON.stringify(head.parts)}`);
     }
   }
 });

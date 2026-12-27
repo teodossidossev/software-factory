@@ -13,7 +13,7 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   digest: () => openDigest(null),
   worklog: () => openWorklog(),
   'settings/workspaces': () => openSettings('workspaces'),
-  workflow: () => openWorkflow(),
+  workflows: () => openWorkflows(),
   'settings/skills': () => openSettings('skills'),
   'settings/digest': () => openSettings('digest'),
   'settings/worklog': () => openSettings('worklog'),
@@ -22,13 +22,13 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
 // A page's name in the browser's tab, by its screen, for one of Settings by its address. A job, a plan
 // and an archived merge request have their ticket's.
 const PAGE_NAMES: Readonly<Record<string, string>> = {
-  board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflow: 'Workflows', 'new-ticket': 'New ticket',
+  board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflows: 'Workflows', workflow: 'Workflow settings', 'new-ticket': 'New ticket',
   'settings/workspaces': 'Workspaces', 'settings/skills': 'Skills', 'settings/digest': 'Digest settings', 'settings/worklog': 'Worklog settings',
 };
 const ENTRY_OF: Readonly<Record<string, string>> = {
   board: 'open-board', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
 };
-const FILTERED_PAGES: readonly string[] = ['board', 'stats'];
+const FILTERED_PAGES: readonly string[] = ['board', 'stats', 'workflows'];
 
 const WAITING_STATES: readonly JobState[] = ['needs_human', 'ready_for_human_review', 'handed_over'];
 
@@ -95,11 +95,13 @@ function renderFilter(): boolean {
 }
 
 // Where the user is, in the words of the bar. entry: the key of ENTRY_OF that is marked, null for
-// none. value: the select's, empty where the page is no entry of it, which then shows line. name: the
-// page's name in the browser's tab.
+// none. value: the select's, empty where the page is no entry of it, which then shows line. menu: the
+// marked entry of the menu Settings, where that is not value. name: the page's name in the browser's
+// tab.
 interface PlaceShown {
   entry: string | null;
   value: string;
+  menu?: string;
   line: string;
   name: string;
 }
@@ -113,8 +115,12 @@ function placeShown(): PlaceShown {
   const { screen } = ui;
   const address = screen === 'settings' ? settingsHash() : screen;
   const name = PAGE_NAMES[address] ?? '';
-  if (screen === 'settings' || screen === 'workflow') {
+  if (screen === 'settings' || screen === 'workflows') {
     return { entry: 'settings', value: address, line: name, name };
+  }
+  // The settings of a workflow belong to the list, which is their entry.
+  if (screen === 'workflow') {
+    return { entry: 'settings', value: '', menu: 'workflows', line: `${PAGE_NAMES.workflows} › ${name}`, name };
   }
   // The Worklog page can be open while its entry is not there.
   if (screen === 'new-ticket' || (screen === 'worklog' && !wlOn())) {
@@ -150,7 +156,7 @@ function renderPlace(): void {
     setAttr(byId(id), 'aria-current', entry === place.entry ? 'page' : null);
   }
   for (const item of settingsMenuItems()) {
-    setAttr(item, 'aria-current', item.dataset.page === place.value ? 'true' : null);
+    setAttr(item, 'aria-current', item.dataset.page === (place.menu ?? place.value) ? 'true' : null);
   }
   setAttr(byId('open-board'), 'href', `#board${boardQuery()}`);
   const line = byIdAs('page-none', 'option');
@@ -183,6 +189,7 @@ function renderHeader(): void {
   if (gone && ui.screen === 'stats') {
     statsWorkspaceGone();
   }
+  followWorkflows();
 }
 
 let barWatched = false;
@@ -233,7 +240,7 @@ function choosePage(page: string, from: HTMLElement, stays: boolean): void {
   }
   const go = (): void => {
     open();
-    if (stays && page !== 'workflow') {
+    if (stays && page !== 'workflows') {
       from.focus();
     }
   };
@@ -281,11 +288,11 @@ function skipToContent(event: MouseEvent): void {
   start?.focus();
 }
 
-// Where a page of one heading has the focus when it opens. An address that is typed or opened names
-// the page's own element, and the browser goes there with the next frame, which takes the focus off
-// the heading: it comes back then.
-function focusHeading(page: 'digest' | 'worklog' | 'stats' | 'workflow' | `set-${SettingsPage}`): void {
-  const heading = (): HTMLElement | null => byId(page).querySelector<HTMLElement>('h2');
+// Where a page of one heading has the focus when it opens: its first crumb where it has crumbs, else
+// that heading. An address that is typed or opened names the page's own element, and the browser goes
+// there with the next frame, which takes the focus away: it comes back then.
+function focusHeading(page: 'digest' | 'worklog' | 'stats' | 'workflows' | 'workflow' | `set-${SettingsPage}`): void {
+  const heading = (): HTMLElement | null => byId(page).querySelector<HTMLElement>('.crumbs .back') ?? byId(page).querySelector<HTMLElement>('h2');
   heading()?.focus();
   requestAnimationFrame(() => {
     if (pageId() === page && document.activeElement === document.body) {

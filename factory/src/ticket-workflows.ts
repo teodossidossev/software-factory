@@ -29,30 +29,45 @@ function descriptionOf(workflow: Template): string {
   return names.length <= MAX_DESCRIPTION_CHARS ? names : `${names.slice(0, MAX_DESCRIPTION_CHARS - 1)}…`;
 }
 
-export async function ticketWorkflows(workspace: string, root: string): Promise<TicketWorkflowChoice[]> {
+// Where a choice is defined, as the loader resolved it: an own file comes before a template of the
+// same ID, except for the base of shared settings, which is always a template.
+// invalid-name: a file in the workspace's folder whose name no workflow can have.
+export type WorkflowSourceKind = 'own' | 'template' | 'invalid-name';
+export interface ClassifiedChoice { choice: TicketWorkflowChoice; source: WorkflowSourceKind }
+
+// Every choice of the workspace, its usual workflow first. It rejects when the folder of the
+// workspace's own workflows could not be listed.
+export async function classifiedWorkflows(workspace: string, root: string): Promise<ClassifiedChoice[]> {
   const { ids, misnamed } = await listOwnWorkflows(root, workspace);
   const home = await homeOf(workspace, root).catch(() => undefined);
   // Without readable settings of the workspace none can be used, and none is the usual one.
   const usual = home?.workflow.id;
-  const rows = await Promise.all([...new Set([usual ?? CLASSIC, CLASSIC, ...ids])].map(async (id): Promise<TicketWorkflowChoice> => {
+  const rows = await Promise.all([...new Set([usual ?? CLASSIC, CLASSIC, ...ids])].map(async (id): Promise<ClassifiedChoice> => {
     const choice = { id, description: '', code: false, default: id === usual };
-    if (home === undefined) return { ...choice, problem: unavailable };
+    // Without a loaded definition the own file counts, because the loader looks for it first.
+    const unloaded: ClassifiedChoice = { choice: { ...choice, problem: unavailable }, source: ids.includes(id) ? 'own' : 'template' };
+    if (home === undefined) return unloaded;
     try {
       // The settings loaded with the installed skills, so only a skill of this workflow can be missing.
       const usable = choice.default ? home : await otherOf(workspace, root, id, installed).catch(() => undefined);
-      const { workflow } = usable ?? await otherOf(workspace, root, id);
+      const { workflow, own } = usable ?? await otherOf(workspace, root, id);
       return {
-        ...choice, description: descriptionOf(workflow), code: workflowImplements(workflow),
-        problem: usable === undefined ? 'This workflow names a skill that is not installed.' : null,
+        choice: {
+          ...choice, description: descriptionOf(workflow), code: workflowImplements(workflow),
+          problem: usable === undefined ? 'This workflow names a skill that is not installed.' : null,
+        },
+        source: own === true ? 'own' : 'template',
       };
     } catch { // A malformed or unreadable choice is disabled while its siblings stay available.
-      return { ...choice, problem: unavailable };
+      return unloaded;
     }
   }));
-  return [...rows, ...misnamed.map(({ file }) => ({
-    id: file.split('/').at(-1)!, description: '', code: false, default: false, problem: home === undefined ? unavailable : 'This workflow file has an invalid name.',
+  return [...rows, ...misnamed.map(({ file }): ClassifiedChoice => ({
+    choice: { id: file.split('/').at(-1)!, description: '', code: false, default: false, problem: home === undefined ? unavailable : 'This workflow file has an invalid name.' }, source: 'invalid-name',
   }))];
 }
+
+export const ticketWorkflows = async (workspace: string, root: string): Promise<TicketWorkflowChoice[]> => (await classifiedWorkflows(workspace, root)).map(({ choice }) => choice);
 
 type SelectedWorkflow = { code: true; header?: string } | { code: false; header: string };
 

@@ -1605,6 +1605,19 @@ interface TicketWorkflowChoice {
   problem: string | null;
 }
 
+interface WorkflowListRow extends TicketWorkflowChoice {
+  source: 'own' | 'template' | 'invalid-name';
+  // When the own file changed, null without one that can be read.
+  changed_at: string | null;
+  // True when the own file can be downloaded, also when it is no usable workflow.
+  exportable: boolean;
+}
+
+interface WorkflowListPayload {
+  // rows is null when the folder of the workspace's own workflows could not be listed.
+  workspaces: Array<{ workspace: string; rows: WorkflowListRow[] | null }>;
+}
+
 interface WorkflowViewPayload {
   workspaces: string[];
   // The workflows that New ticket offers for this workspace.

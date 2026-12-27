@@ -1,6 +1,6 @@
 // The Workflow page in workflow-planning.js and workflow-view.js, run under node:vm against the fake
-// page of test/support/fake-dom.ts: #workflow, Workflows of the menu Settings and the old address
-// #settings/workflow open it and read api/workflows; the bar and Escape; a workspace change reads again,
+// page of test/support/fake-dom.ts: #workflow and the old address #settings/workflow open Workflow
+// settings and read api/workflows; the list Workflows (workflows.js), to which it belongs; the bar and Escape; a workspace change reads again,
 // clearing the rail and the details, and an older answer or one to a page left is dropped; an
 // explicit choice is remembered (sf-workflow-workspace), a remembered one the server no longer knows
 // is removed and the default read silently; the loading, empty, error and invalid states with Retry.
@@ -193,9 +193,10 @@ async function openWithHistory(hash: string, globals: Record<string, unknown> = 
       return;
     }
     at += 1;
-    entries.splice(at, entries.length, link.href);
+    const href = link.getAttribute('href')!;
+    entries.splice(at, entries.length, href);
     states.splice(at, states.length, null);
-    shown.location.hash = link.href;
+    shown.location.hash = href;
     shown.window.dispatch('hashchange');
     await shown.flush();
   };
@@ -204,12 +205,12 @@ async function openWithHistory(hash: string, globals: Record<string, unknown> = 
 
 const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/workflows'));
 const root = (page: Page): FakeElement => page.$('workflow');
-// Settings opened from the top bar, then Workflows from its menu.
+// Settings opened from the top bar, then the bare address of Workflow settings, as the link on Skills has it.
 async function openFromSettings(page: Page): Promise<void> {
   await openSettings(page);
   assert.equal(page.$('settings').hidden, false);
-  page.$('open-settings').click();
-  page.$('menu-workflow').closest('a')!.click();
+  page.location.hash = '#workflow';
+  page.window.dispatch('hashchange');
   await page.flush();
 }
 async function openSettings(page: Page): Promise<void> {
@@ -311,31 +312,30 @@ async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: 
   }
 }
 
-test('workflow client: #workflow, and Workflows of the menu Settings and of the page select, open the page with the focus on its title and read api/workflows; the bar\'s Board and Escape go to the board', async () => {
+test('workflow client: #workflow is Workflow settings: it opens with the focus on its crumb Workflows, which leads to the list, and reads api/workflows; the bar has the one entry Workflows for both; the bar\'s Board and Escape go to the board', async () => {
   const page = await openPage('#workflow');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('stats').hidden], [false, true, true]);
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
   assert.match(body(page).textContent, /Loading the workflow…/);
-  assert.deepEqual([root(page).querySelector('.jhead .title')!.tagName, root(page).querySelector('.jhead .title')!.textContent], ['H2', 'Workflows']);
-  assert.equal(root(page).getAttribute('aria-label'), 'Workflows');
-  assert.deepEqual([root(page).querySelector('[data-back]'), page.document.activeElement?.dataset.wf], [null, 'title'], 'the bar leads to the Board, and the focus is on the title');
+  assert.deepEqual([root(page).querySelector('.jhead .title')!.tagName, root(page).querySelector('.jhead .title')!.textContent], ['H2', 'Workflow settings']);
+  assert.equal(root(page).getAttribute('aria-label'), 'Workflow settings');
+  assert.equal(root(page).querySelector('.crumbs')!.textContent, 'Workflows›Workflow settings');
+  assert.deepEqual([root(page).querySelector('[data-back]'), page.document.activeElement?.dataset.wf], [null, 'list'], 'the bar leads to the Board, and the focus is on the first crumb');
 
   // The entries of the bar are links, Settings a button with its menu, which has the page.
   assert.deepEqual(page.document.querySelectorAll('.topbar .tabs > a').map((link) => link.getAttribute('href')), ['#board', '#stats', '#digest', '#worklog']);
   assert.deepEqual([page.$('open-settings').tagName, page.$('open-settings').getAttribute('aria-haspopup'), page.$('open-settings').getAttribute('aria-current')], ['BUTTON', 'menu', 'page']);
   assert.deepEqual(page.$('settings-menu').querySelectorAll('a').map((link) => [link.getAttribute('role'), link.getAttribute('href'), link.querySelector('b')!.textContent]), [
-    ['menuitem', '#settings/workspaces', 'Workspaces'], ['menuitem', '#workflow', 'Workflows'], ['menuitem', '#settings/skills', 'Skills'], ['menuitem', '#settings/digest', 'Digest settings'], ['menuitem', '#settings/worklog', 'Worklog settings'],
+    ['menuitem', '#settings/workspaces', 'Workspaces'], ['menuitem', '#workflows', 'Workflows'], ['menuitem', '#settings/skills', 'Skills'], ['menuitem', '#settings/digest', 'Digest settings'], ['menuitem', '#settings/worklog', 'Worklog settings'],
   ]);
-  assert.deepEqual([page.$('page-select').value, page.document.title], ['workflow', 'Workflows · Software Factory']);
-  for (const choose of [
-    (of: Page) => { of.$('open-settings').click(); of.$('menu-workflow').closest('a')!.click(); },
-    (of: Page) => { of.$('page-select').value = 'workflow'; of.$('page-select').dispatch('change'); },
-  ]) {
-    const other = await openPage('');
-    choose(other);
-    await other.flush();
-    assert.deepEqual([root(other).hidden, other.location.hash, reads(other).length, other.document.activeElement?.dataset.wf], [false, '#workflow', 1, 'title'], 'the title takes the focus');
-  }
+  // The page is no entry of the select, which says where it stands in a line that cannot be chosen.
+  assert.deepEqual([page.$('page-select').value, page.$('page-none').textContent, page.$('page-none').hidden, page.document.title], ['', 'Workflows › Workflow settings', false, 'Workflow settings · Software Factory']);
+  assert.deepEqual(page.$('settings-menu').querySelectorAll('[aria-current]').map((link) => [link.dataset.page, link.getAttribute('aria-current')]), [['workflows', 'true']]);
+  // The first crumb leads to the list, whose heading takes the focus.
+  const listed = await openPage('#workflow');
+  listed.document.activeElement!.click();
+  await listed.flush();
+  assert.deepEqual([root(listed).hidden, listed.$('workflows').hidden, listed.location.hash, listed.document.activeElement?.textContent], [true, false, '#workflows', 'Workflows']);
   // From a page of Settings, which hides.
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
@@ -366,6 +366,245 @@ test('workflow client: #workflow, and Workflows of the menu Settings and of the 
     await page.flush();
     assert.deepEqual([root(page).hidden, page.$(shown).hidden], [true, false], hash);
   }
+});
+
+// The list of the workflows (workflows.js).
+const CLASSIC_ROW = { id: 'classic', description: 'Implement, Fix', code: true, default: true, problem: null as string | null, source: 'template', changed_at: null as string | null, exportable: false };
+// Noon of that day in the test's own time zone, which is the page's too.
+const FILE_CHANGED = new Date(2026, 11, 4, 12).toISOString();
+const LISTED = [
+  { workspace: 'app', rows: [
+    { ...CLASSIC_ROW, default: false },
+    { ...CLASSIC_ROW, id: 'my_review', description: 'Reads it.', source: 'own', changed_at: FILE_CHANGED, exportable: true },
+    { ...CLASSIC_ROW, id: 'broken', description: '', default: false, problem: 'This workflow could not be loaded.', source: 'own', changed_at: FILE_CHANGED, exportable: true },
+    { ...CLASSIC_ROW, id: 'linked', description: '', default: false, problem: 'This workflow could not be loaded.', source: 'own' },
+    { ...CLASSIC_ROW, id: 'My Notes.yaml', description: '', default: false, problem: 'This workflow file has an invalid name.', source: 'invalid-name' },
+  ] },
+  { workspace: 'web', rows: [CLASSIC_ROW] },
+];
+const listReads = (page: Page): FetchRequest[] => page.requests.filter(({ path }) => path === 'api/workflow-list');
+const list = (page: Page): FakeElement => page.$('workflows');
+const listStatus = (page: Page): string | null => (page.$('workflows-status').hidden ? null : page.$('workflows-status').textContent);
+const sectionNames = (page: Page): string[] => list(page).querySelectorAll('.wfl-sec h3').map((title) => title.textContent);
+const answerList = async (page: Page, workspaces: unknown = LISTED, read: FetchRequest = listReads(page).at(-1)!): Promise<void> => {
+  read.respond(200, { workspaces });
+  await page.flush();
+};
+const registered = async (page: Page, ...names: string[]): Promise<void> => {
+  page.streams.at(-1)!.emit('workspaces', { workspaces: names.map((name) => ({ name, path: `/srv/${name}`, liveJobs: 0, problem: null, handoff: null, color: 'teal' })) });
+  await page.flush();
+};
+const filterTo = async (page: Page, name: string): Promise<void> => {
+  page.$('workspace-filter').value = name;
+  page.$('workspace-filter').dispatch('change');
+  await page.flush();
+};
+// The list with app and web registered and its first read under way.
+async function openList(from = '#board'): Promise<Page> {
+  const page = await openPage(from);
+  await registered(page, 'app', 'web');
+  page.$('open-settings').click();
+  page.$('menu-workflows').closest('a')!.click();
+  await page.flush();
+  return page;
+}
+
+test('workflow list: Workflows of the menu and of the page select opens #workflows with the focus on its heading and reads the workflows; a row says its name, mark, description, problem and source, and offers New ticket and Export', async () => {
+  const page = await openList();
+  assert.deepEqual([page.location.hash, list(page).hidden, root(page).hidden, page.document.activeElement?.textContent, page.document.title], ['#workflows', false, true, 'Workflows', 'Workflows · Software Factory']);
+  assert.equal(list(page).querySelector('.t2')!.textContent, 'The steps a ticket goes through. Each workspace has a default and can have others.');
+  assert.deepEqual([listStatus(page), listReads(page).length, sectionNames(page)], ['Reading workflows…', 1, []]);
+  await answerList(page);
+  assert.deepEqual([listStatus(page), sectionNames(page), page.document.activeElement?.textContent], [null, ['All workspaces', 'app', 'web'], 'Workflows']);
+  const [shared, app, web] = list(page).querySelectorAll('.wfl-sec') as [FakeElement, FakeElement, FakeElement];
+  assert.deepEqual([shared.querySelector('p')!.textContent, shared.querySelector('a')!.getAttribute('href')], ['Settings for all workspacesThese settings hold for workspaces that use them.', '#workflow?ws=_shared']);
+  // Name and mark, then what the row says of it, then its actions by their accessible names.
+  const rows = (section: FakeElement): unknown[] => section.querySelectorAll('.wfl-row').map((row) => [
+    row.querySelector('.wfl-about')!.children.map((part) => (part as FakeElement).textContent), row.querySelectorAll('.wfl-acts button, .wfl-acts a').map((action) => [action.textContent, action.getAttribute('aria-label')]),
+  ]);
+  assert.deepEqual(rows(app), [
+    [['Classic', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in app']]],
+    [['My review default', 'Reads it.', 'Changed 4 Dec 2026'], [['New ticket', 'New ticket with My review in app'], ['Export', 'Export My review from app']]],
+    [['Broken', 'This workflow could not be loaded.', 'Changed 4 Dec 2026'], [['Export', 'Export Broken from app']]],
+    [['Linked', 'This workflow could not be loaded.'], []],
+    [['My Notes.yaml', 'This workflow file has an invalid name.'], []],
+  ]);
+  assert.deepEqual(rows(web), [[['Classic default', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in web']]]]);
+  // Only the default's name is a link, to the settings of its workspace.
+  assert.deepEqual([app, web].map((section) => section.querySelectorAll('.wfl-about a').map((link) => [link.textContent, link.getAttribute('href')])), [[['My review', '#workflow?ws=app']], [['Classic', '#workflow?ws=web']]]);
+  assert.deepEqual(app.querySelectorAll('[download]').map((link) => link.getAttribute('href')), ['api/workflow-export?workspace=app&id=my_review', 'api/workflow-export?workspace=app&id=broken']);
+
+  const narrow = await openPage('#stats');
+  narrow.$('page-select').value = 'workflows';
+  narrow.$('page-select').dispatch('change');
+  await narrow.flush();
+  assert.deepEqual([narrow.location.hash, narrow.document.activeElement?.textContent, narrow.$('page-select').value], ['#workflows', 'Workflows', 'workflows']);
+});
+
+test('workflow list: the day of a changed file is the one of the browser\'s own calendar, also where UTC has another', async () => {
+  const zone = process.env.TZ;
+  try {
+    for (const [tz, changed_at, day] of [
+      ['Pacific/Kiritimati', '2026-12-04T12:00:00.000Z', '5 Dec 2026'], ['America/Los_Angeles', '2026-12-05T02:00:00.000Z', '4 Dec 2026'], ['UTC', '2026-12-04T12:00:00.000Z', '4 Dec 2026'],
+    ] as const) {
+      process.env.TZ = tz;
+      const page = await openList();
+      await answerList(page, [{ workspace: 'app', rows: [{ ...CLASSIC_ROW, id: 'my_review', source: 'own', changed_at, exportable: true }] }, LISTED[1]]);
+      assert.equal(list(page).querySelector('.wfl-about .muted')!.textContent, `Changed ${day}`, tz);
+    }
+  } finally {
+    if (zone === undefined) {
+      delete process.env.TZ;
+    } else {
+      process.env.TZ = zone;
+    }
+  }
+});
+
+test('workflow list: the links to the settings of the default and of all workspaces open that page, whose crumb leads back; each entry reads again, also with Back', async () => {
+  const { page, entries, go, follow } = await openWithHistory('#workflows', { localStorage: storageOf(new Map([['sf-workflow-workspace', 'web']])) });
+  await registered(page, 'app', 'web');
+  for (const [index, [key, entry]] of ([['shared', '_shared'], ['settings app my_review', 'app']] as const).entries()) {
+    await answerList(page);
+    await follow(list(page).querySelectorAll('a').find((link) => link.dataset.wfl === key)!);
+    assert.deepEqual([await answerEntry(page), list(page).hidden, root(page).hidden, root(page).querySelector('select')!.value, page.document.activeElement?.textContent], [`api/workflows?workspace=${entry}`, true, false, entry, 'Workflows']);
+    if (index === 0) {
+      root(page).querySelector('.crumbs .back')!.click();
+    } else {
+      await go(-1);
+    }
+    await page.flush();
+    assert.deepEqual([page.location.hash, list(page).hidden, listReads(page).length, listStatus(page)], ['#workflows', false, index + 2, 'Reading workflows…']);
+  }
+  assert.deepEqual(entries(), ['#workflows', '#workflow?ws=_shared', '> #workflows', '#workflow?ws=app']);
+  page.document.activeElement = null;
+  page.key('Escape');
+  assert.equal(page.location.hash, '#board');
+});
+
+test('workflow list: it shows the workspace that the bar has chosen, on entry and while it is open, without another read; an unreadable section stands beside the others', async () => {
+  const page = await openPage('#board');
+  await registered(page, 'app', 'web');
+  await filterTo(page, 'web');
+  page.location.hash = '#workflows';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  await answerList(page, [{ workspace: 'app', rows: null }, LISTED[1]]);
+  assert.deepEqual([sectionNames(page), page.$('workspace-filter').hidden, page.$('workspace-filter').value], [['web'], false, 'web']);
+  await filterTo(page, '');
+  assert.deepEqual(list(page).querySelectorAll('.wfl-sec').map((section) => section.querySelectorAll('.err-text').map((line) => line.textContent)), [[], ['This workspace\'s workflows could not be read.'], []]);
+  assert.deepEqual([sectionNames(page), list(page).querySelectorAll('.wfl-row').length], [['All workspaces', 'app', 'web'], 1]);
+  await filterTo(page, 'app');
+  assert.deepEqual([sectionNames(page), listReads(page).length, page.location.hash], [['app'], 1, '#workflows']);
+  // A redraw of the bar leaves the list and the focus in it alone.
+  await filterTo(page, 'web');
+  const button = list(page).querySelector('.wfl-acts button')!;
+  button.focus();
+  page.streams.at(-1)!.emit('jobs', { jobs: [job('T-2', 'working')] });
+  await registered(page, 'app', 'web');
+  assert.deepEqual([page.document.activeElement === button, list(page).contains(button), listReads(page).length], [true, true, 1]);
+});
+
+test('workflow list: a failed read, also one of another shape, offers Try again; a superseded reply, and one after the page was left, is dropped; an empty registry says where to add a workspace', async () => {
+  const page = await openList();
+  for (const fail of [(read: FetchRequest) => read.fail(), (read: FetchRequest) => read.respond(500, ''), (read: FetchRequest) => read.respond(200, { workspaces: null })]) {
+    fail(listReads(page).at(-1)!);
+    await page.flush();
+    const again = list(page).querySelector('button')!;
+    assert.deepEqual([listStatus(page), again.textContent, sectionNames(page)], ['Workflows could not be read.', 'Try again', []]);
+    again.focus();
+    again.click();
+    await page.flush();
+    assert.deepEqual([listStatus(page), page.document.activeElement?.textContent], ['Reading workflows…', 'Workflows'], 'the heading takes the focus of the button');
+  }
+  const late = listReads(page).at(-1)!;
+  page.$('open-board').click();
+  page.$('menu-workflows').closest('a')!.click();
+  await page.flush();
+  await answerList(page, LISTED, late);
+  assert.deepEqual([listStatus(page), sectionNames(page)], ['Reading workflows…', []]);
+  const left = listReads(page).at(-1)!;
+  page.$('open-board').click();
+  await answerList(page, LISTED, left);
+  assert.deepEqual([sectionNames(page), list(page).hidden], [[], true]);
+  page.$('menu-workflows').closest('a')!.click();
+  await registered(page);
+  await answerList(page, []);
+  assert.deepEqual([listStatus(page), page.$('workflows-list').textContent], [null, 'No workspace is registered: add one under Workspaces.']);
+});
+
+test('workflow list: a workspace that is added or removed is read again, under All workspaces and under its own choice; the choice that is gone follows the bar to All workspaces, and the older reply is dropped', async () => {
+  const api = { workspace: 'api', rows: [CLASSIC_ROW] };
+  const page = await openList();
+  await answerList(page);
+  await registered(page, 'api', 'app', 'web');
+  assert.deepEqual([listReads(page).length, listStatus(page)], [2, 'Reading workflows…']);
+  await answerList(page, [api, ...LISTED]);
+  assert.deepEqual(sectionNames(page), ['All workspaces', 'api', 'app', 'web']);
+  // Another workspace goes while one is chosen: the choice stays.
+  await filterTo(page, 'web');
+  await registered(page, 'app', 'web');
+  assert.equal(listReads(page).length, 3);
+  const older = listReads(page).at(-1)!;
+  // Then the chosen one goes, while that read is still out.
+  await registered(page, 'app');
+  assert.deepEqual([listReads(page).length, page.$('workspace-filter').value], [4, '']);
+  await answerList(page, LISTED, older);
+  assert.deepEqual([listStatus(page), sectionNames(page)], ['Reading workflows…', []]);
+  await answerList(page, [LISTED[0]]);
+  assert.deepEqual(sectionNames(page), ['All workspaces', 'app']);
+  await registered(page, 'app', 'web');
+  await answerList(page);
+  assert.deepEqual([listReads(page).length, sectionNames(page)], [5, ['All workspaces', 'app', 'web']]);
+});
+
+test('workflow list: opened before the page knows the registered workspaces, it reads again once when its answer and the first names differ, whichever comes first, and not when they agree', async () => {
+  const names = ['All workspaces', 'app', 'web'];
+  const openEarly = async (): Promise<Page> => {
+    const page = await loadPage(STATIC_DIR, () => undefined);
+    page.location.hash = '#workflows';
+    page.document.dispatch('DOMContentLoaded');
+    page.streams.at(-1)!.emit('open');
+    await page.flush();
+    return page;
+  };
+  // The answer first, of a registry before or after the page's: the names that follow ask for a new one.
+  for (const older of [[], [LISTED[0]], [...LISTED, { workspace: 'gone', rows: [CLASSIC_ROW] }]]) {
+    const page = await openEarly();
+    await answerList(page, older);
+    assert.deepEqual([listStatus(page), listReads(page).length], [null, 1]);
+    await registered(page, 'web', 'app');
+    assert.deepEqual([listStatus(page), listReads(page).length], ['Reading workflows…', 2]);
+    await answerList(page);
+    assert.deepEqual([sectionNames(page), listReads(page).length], [names, 2]);
+  }
+  // The names first, while the read is out: its answer is not shown when it is of another registry.
+  for (const older of [[], [LISTED[0]]]) {
+    const page = await openEarly();
+    await registered(page, 'app', 'web');
+    assert.deepEqual([listStatus(page), listReads(page).length], ['Reading workflows…', 1]);
+    await answerList(page, older);
+    assert.deepEqual([listStatus(page), sectionNames(page), listReads(page).length], ['Reading workflows…', [], 2]);
+    // One read at most, also when the server's registry stays another one.
+    await answerList(page, older);
+    assert.deepEqual([listStatus(page), listReads(page).length], [null, 2]);
+  }
+  for (const first of ['answer', 'names']) {
+    const page = await openEarly();
+    await (first === 'answer' ? answerList(page) : registered(page, 'app', 'web'));
+    await (first === 'answer' ? registered(page, 'app', 'web') : answerList(page));
+    assert.deepEqual([listStatus(page), sectionNames(page), listReads(page).length], [null, names, 1], first);
+    // The next change of the registry counts from there.
+    await registered(page, 'app');
+    assert.deepEqual([listStatus(page), listReads(page).length], ['Reading workflows…', 2], first);
+  }
+  // A failed read stays with its Try again when the first names come, and a later change reads again.
+  const failed = await openEarly();
+  listReads(failed)[0]!.fail();
+  await registered(failed, 'app');
+  assert.deepEqual([listStatus(failed), listReads(failed).length], ['Workflows could not be read.', 1]);
+  await registered(failed, 'app', 'web');
+  assert.deepEqual([listStatus(failed), listReads(failed).length], ['Reading workflows…', 2]);
 });
 
 test('workflow client (SF-435): an older projection without action_settings draws the rail, Implement with its executor\'s default model, and opens each step\'s details on that fallback', async () => {
@@ -1179,11 +1418,11 @@ test('workflow client: #workflow/<workspace>:<step> opens Steps with that step\'
   }
 });
 
-test('workflow client: #settings/workflow, the old address, opens Workflows with the remembered workspace, else the default one, in the same history entry; it opens it from another page too', async () => {
+test('workflow client: #settings/workflow, the old address, opens Workflow settings with the remembered workspace, else the default one, in the same history entry; it opens it from another page too', async () => {
   for (const [remembered, path, entry] of [['web', 'api/workflows?workspace=web', '#workflow?ws=web'], [null, 'api/workflows', '#workflow']] as const) {
     const { page, entries } = await openWithHistory('#settings/workflow', { localStorage: storageOf(new Map(remembered === null ? [] : [['sf-workflow-workspace', remembered]])) });
     assert.equal(await answerEntry(page), path);
-    assert.deepEqual([root(page).hidden, page.$('settings').hidden, entries(), viewShown(page), page.document.activeElement?.dataset.wf, page.document.title], [false, true, [`> ${entry}`], 'steps', 'title', 'Workflows · Software Factory']);
+    assert.deepEqual([root(page).hidden, page.$('settings').hidden, entries(), viewShown(page), page.document.activeElement?.dataset.wf, page.document.title], [false, true, [`> ${entry}`], 'steps', 'list', 'Workflow settings · Software Factory']);
   }
   // In a page that shows already, as the address bar opens it.
   const page = await openPage('#stats');

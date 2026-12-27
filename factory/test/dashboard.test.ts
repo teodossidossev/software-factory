@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { appendFile, chmod, mkdir, readdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, link, mkdir, readdir, readFile, readlink, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, mock, test } from 'node:test';
@@ -35,6 +35,7 @@ import { commandProved } from '../src/execution/auto-land-evidence.js';
 import type { Workspace } from '../src/registry.js';
 import { OutputTail } from '../src/result-evidence.js';
 import { NOT_SHOWN, projectWorkflowView, readWorkflowView } from '../src/dashboard-workflow.js';
+import type { WorkflowListPayload } from '../src/dashboard-workflow-catalog.js';
 import { formOf } from '../src/dashboard-workflow-choices.js';
 import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, freezeApprovedAcceptance, READY_FILE } from '../src/ready-to-test.js';
@@ -58,6 +59,7 @@ import type { HealthCheck } from '../src/health.js';
 import { resolveAgent } from '../src/execution/workflow-agent-session.js';
 import { resolveWorkflowModel } from '../src/workflow-agent.js';
 import { place, STOCK_EDGES } from '../src/workflow-graph.js';
+import { ticketWorkflows } from '../src/ticket-workflows.js';
 import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import type { OverlayPreview } from '../src/workflow-overlay.js';
 import type { Predicate, Step } from '../src/workflow-schema.js';
@@ -169,13 +171,13 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // its settings in words, workflow-settings.js, right before workflow-view.js, and
     // its form, workflow-form.js, right after workflow-editor.js, then the settings file's view,
     // workflow-yaml.js, a step of the user's own on it, workflow-step.js, and the comparison of the
-    // workspaces, workflow-compare.js; the Stream's test runs,
+    // workspaces, workflow-compare.js, then the list of the workflows that leads to it, workflows.js; the Stream's test runs,
     // test-entries.js, right after job-screens.js; the words of the messages after the merge,
     // landing-messages.js, right before job-delivery.js; the row of a workflow's own steps,
     // job-own-steps.js, right after job-rounds.js; SF-654: the page of Stats, stats-page.js,
     // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows; what the page
     // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -889,6 +891,180 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.deepEqual([post.status, post.headers.allow], [405, 'GET']);
     });
   });
+});
+
+// Own workflow files: one with comments, line ends of Windows and no line end at its end, one that is no
+// text at all, and what the factory refuses to read, also where a file stands behind it.
+const NOTES_FILE = Buffer.from(['# What the notes are for: Überblick', 'schema_version: 1', 'id: notes', 'description: Reads the notes.', 'flow:', '  id: read', '  kind: sequential', '  children:', '    - {id: like_it, action: run, shell: "./ask.sh"} # last'].join('\r\n'));
+const BROKEN_FILE = Buffer.from([0x66, 0x6c, 0x6f, 0x77, 0x3a, 0x20, 0x5b, 0xff, 0xfe, 0x0d, 0x0a]);
+const FILE_DATE = new Date('2026-12-04T10:20:30.000Z');
+
+async function workflowFolders(config: string): Promise<void> {
+  const checkout = { read_checkout: join(temp, 'app-repo') };
+  await saveRegistry({ workspaces: { web: checkout, shut: checkout, app: checkout, bare: checkout } }, config);
+  const folder = (name: string): string => join(config, 'workflows', name);
+  for (const name of ['app', 'web', 'elsewhere']) {
+    await mkdir(folder(name), { recursive: true });
+  }
+  await writeFile(join(folder('app'), 'notes.yaml'), NOTES_FILE);
+  await writeFile(join(folder('app'), 'broken.yaml'), BROKEN_FILE);
+  await writeFile(join(folder('app'), 'Bad Name.yaml'), NOTES_FILE);
+  await writeFile(join(folder('app'), 'classic.yaml'), NOTES_FILE);
+  await writeFile(join(config, 'outside.yaml'), NOTES_FILE);
+  await symlink(join(config, 'outside.yaml'), join(folder('app'), 'link.yaml'));
+  await link(join(config, 'outside.yaml'), join(folder('app'), 'hard.yaml'));
+  await mkdir(join(folder('app'), 'dir.yaml'));
+  execFileSync('mkfifo', [join(folder('app'), 'pipe.yaml')]);
+  for (const name of ['notes', 'broken']) {
+    await utimes(join(folder('app'), `${name}.yaml`), FILE_DATE, FILE_DATE);
+  }
+  // app's own workflow is its default, with settings beside it.
+  await writeFile(`${folder('app')}.yaml`, 'schema_version: 1\nextends: notes\n');
+  // web's settings cannot be used, beside an own file that can be read.
+  await writeFile(join(folder('web'), 'notes.yaml'), NOTES_FILE.toString('utf8').replace('Reads the notes.', 'Of web.'));
+  await utimes(join(folder('web'), 'notes.yaml'), FILE_DATE, FILE_DATE);
+  await writeFile(`${folder('web')}.yaml`, 'schema_version: 1\nextends: classic\nunknown_key: 1\n');
+  // The folder of shut is a link, so it cannot be listed. bare has none.
+  await symlink(folder('elsewhere'), folder('shut'));
+}
+
+test('dashboard: GET api/workflow-list: every registered workspace with the choices of New ticket, each with its source, the time of an own file and whether it can be downloaded; a folder that cannot be listed gives no rows; the answer of api/workflows stays', async () => {
+  await withConfigDir('dash-workflow-list', async (config) => {
+    await workflowFolders(config);
+    await withDashboard('dash-workflow-list-state', fakeActions(), async (dashboard) => {
+      const reply = await fetchRaw(new URL('api/workflow-list', dashboard.url));
+      assert.deepEqual([reply.status, reply.headers['content-type']], [200, 'application/json; charset=utf-8']);
+      const { workspaces } = JSON.parse(reply.body) as WorkflowListPayload;
+      const rowsOf = (name: string) => workspaces.find(({ workspace }) => workspace === name)!.rows;
+      const at = FILE_DATE.toISOString();
+      assert.deepEqual(workspaces.map(({ workspace }) => workspace), ['app', 'bare', 'shut', 'web']);
+      assert.deepEqual(rowsOf('app')!.map(({ id, default: usual, problem, source, changed_at: changed, exportable }) => [id, usual, problem !== null, source, changed, exportable]), [
+        ['notes', true, false, 'own', at, true], ['classic', false, false, 'template', null, false], ['broken', false, true, 'own', at, true], ['dir', false, true, 'own', null, false],
+        ['hard', false, true, 'own', null, false], ['link', false, true, 'own', null, false], ['pipe', false, true, 'own', null, false],
+        ['Bad Name.yaml', false, true, 'invalid-name', null, false], ['classic.yaml', false, true, 'invalid-name', null, false],
+      ]);
+      assert.deepEqual(rowsOf('bare')!.map(({ id, default: usual, problem, source, exportable }) => [id, usual, problem, source, exportable]), [['classic', true, null, 'template', false]]);
+      assert.equal(rowsOf('shut'), null);
+      // Unusable settings: no default and no usable choice, but the own file keeps its source and its time.
+      assert.deepEqual(rowsOf('web')!.map(({ id, default: usual, problem, source, changed_at: changed, exportable }) => [id, usual, problem !== null, source, changed, exportable]), [
+        ['classic', false, true, 'template', null, false], ['notes', false, true, 'own', at, true],
+      ]);
+      // The choices are those of New ticket, whose answer has no field more.
+      for (const name of ['app', 'bare', 'web']) {
+        const choices = rowsOf(name)!.map(({ source: _source, changed_at: _changed, exportable: _exportable, ...choice }) => choice);
+        assert.deepEqual(choices, await ticketWorkflows(name, config), name);
+        assert.deepEqual(JSON.parse((await fetchRaw(new URL(`api/workflows?workspace=${name}`, dashboard.url))).body).ticket_workflows, choices, name);
+      }
+      for (const secret of [temp, config, 'outside', 'symbolic link', 'unknown_key']) {
+        assert.ok(!reply.body.includes(secret), secret);
+      }
+      await saveRegistry({ workspaces: {} }, config);
+      assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflow-list', dashboard.url))).body), { workspaces: [] });
+      // A registry that cannot be read is no empty one.
+      await writeFile(join(config, 'workspaces.json'), '{');
+      assert.notEqual((await fetchRaw(new URL('api/workflow-list', dashboard.url))).status, 200);
+    });
+  });
+});
+
+test('dashboard: GET api/workflow-export sends the exact bytes of an own workflow, also of a broken one and of the default; a template, an invalid name, a refused file and whatever is not there are an empty 404', async () => {
+  await withConfigDir('dash-workflow-export', async (config) => {
+    await workflowFolders(config);
+    await withDashboard('dash-workflow-export-state', fakeActions(), async (dashboard) => {
+      const get = (query: string) => fetchRaw(new URL(`api/workflow-export?${query}`, dashboard.url));
+      const web = await readFile(join(config, 'workflows', 'web', 'notes.yaml'));
+      for (const [workspace, id, bytes] of [['app', 'notes', NOTES_FILE], ['app', 'broken', BROKEN_FILE], ['web', 'notes', web]] as const) {
+        for (const query of [`workspace=${workspace}&id=${id}`, `id=${id}&workspace=${workspace}`]) {
+          const { status, headers, raw } = await get(query);
+          assert.deepEqual([status, headers['content-type'], headers['content-disposition'], headers['x-content-type-options']], [200, 'application/yaml', `attachment; filename="${id}.yaml"`, 'nosniff'], query);
+          assert.ok(raw.equals(bytes), query);
+        }
+      }
+      for (const query of [
+        'workspace=app&id=classic', 'workspace=bare&id=classic', 'workspace=app&id=shared', 'workspace=_shared&id=notes', 'workspace=app&id=_shared', 'workspace=app&id=app',
+        'workspace=app&id=link', 'workspace=app&id=hard', 'workspace=app&id=dir', 'workspace=app&id=pipe', 'workspace=app&id=Bad+Name', 'workspace=app&id=Bad+Name.yaml', 'workspace=app&id=classic.yaml', 'workspace=app&id=notes.yaml',
+        'workspace=app&id=nope', 'workspace=app&id=../web/notes', 'workspace=nope&id=notes', 'workspace=elsewhere&id=notes', 'workspace=constructor&id=notes', 'workspace=../workflows/app&id=notes', 'workspace=shut&id=notes',
+        '', 'workspace=app', 'id=notes', 'workspace=&id=notes', 'workspace=app&id=', 'workspace=app&id=notes&x=1', 'workspace=app&x=notes',
+        'workspace=app&workspace=app&id=notes', 'workspace=app&id=notes&id=notes', 'workspace=app&workspace=app', 'id=notes&id=notes',
+      ]) {
+        const reply = await get(query);
+        assert.deepEqual([reply.status, reply.body], [404, ''], query);
+      }
+      for (const path of ['api/workflow-list?x=1', 'api/workflow-list?workspace=app', 'api/workflow-list/app', 'api/workflow-export/app/notes']) {
+        const reply = await fetchRaw(new URL(path, dashboard.url));
+        assert.deepEqual([reply.status, reply.body], [404, ''], path);
+      }
+    });
+  });
+});
+
+test('dashboard: with a template and own files of one ID, the list and the download follow the file that the loader took: the template where shared settings extend that ID, also beside a readable own file, else the own one, also a broken one', async () => {
+  const classic = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
+  const template = classic.replace(/^id: classic\ndescription: .*$/m, 'id: notes\ndescription: Of the template.');
+  assert.notEqual(template, classic);
+  // The factory brings only the classic template, so a second one is put into the read of its folder.
+  const read = fs.promises.readFile;
+  const mocked = mock.method(fs.promises, 'readFile', async (...args: Parameters<typeof read>) => (String(args[0]).endsWith('/factory/workflows/notes.yaml') ? template : read(...args)));
+  syncBuiltinESMExports();
+  try {
+    await withConfigDir('dash-workflow-source', async (config) => {
+      const checkout = { read_checkout: join(temp, 'app-repo') };
+      const own = { inherits: NOTES_FILE, 'inherits-broken': BROKEN_FILE, 'extends-own': NOTES_FILE, other: NOTES_FILE, 'other-broken': BROKEN_FILE };
+      await saveRegistry({ workspaces: Object.fromEntries([...Object.keys(own), 'without'].map((name) => [name, checkout])) }, config);
+      for (const [name, bytes] of Object.entries(own)) {
+        await mkdir(join(config, 'workflows', name), { recursive: true });
+        await writeFile(join(config, 'workflows', name, 'notes.yaml'), bytes);
+      }
+      // A workspace without settings, as inherits-broken, has the shared ones.
+      for (const [name, base] of [['_shared', 'notes'], ['inherits', 'shared'], ['extends-own', 'notes'], ['other', 'classic'], ['other-broken', 'classic'], ['without', 'notes']]) {
+        await writeFile(join(config, 'workflows', `${name}.yaml`), `schema_version: 1\nextends: ${base}\n`);
+      }
+      await withDashboard('dash-workflow-source-state', fakeActions(), async (dashboard) => {
+        const { workspaces } = JSON.parse((await fetchRaw(new URL('api/workflow-list', dashboard.url))).body) as WorkflowListPayload;
+        const expected: Record<string, unknown[]> = {
+          'extends-own': [true, true, 'own', true, 'Reads the notes.'], inherits: [true, true, 'template', false, 'Of the template.'], 'inherits-broken': [true, true, 'template', false, 'Of the template.'],
+          other: [false, true, 'own', true, 'Reads the notes.'], 'other-broken': [false, false, 'own', true, ''], without: [true, true, 'template', false, 'Of the template.'],
+        };
+        for (const { workspace, rows } of workspaces) {
+          const [row, ...more] = rows!.filter(({ id }) => id === 'notes');
+          const { default: usual, problem, source, exportable, changed_at: changed, description } = row!;
+          assert.deepEqual([usual, problem === null, source, exportable, description], expected[workspace], workspace);
+          assert.deepEqual([changed !== null, more.length], [exportable, 0], workspace);
+          const reply = await fetchRaw(new URL(`api/workflow-export?workspace=${workspace}&id=notes`, dashboard.url));
+          assert.equal(reply.status, exportable ? 200 : 404, workspace);
+          assert.ok(reply.raw.equals(exportable ? own[workspace as keyof typeof own] : Buffer.alloc(0)), workspace);
+        }
+        assert.deepEqual(workspaces.map(({ workspace }) => workspace), Object.keys(expected));
+      });
+    });
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('dashboard: api/workflow-list and api/workflow-export answer the token or the cookie of a visit with it only, take GET only, and read the folder that the settings\' editor has', async () => {
+  const { configRoot, dashboard, token } = await editorDashboard('dash-workflow-list-editor');
+  try {
+    const base = dashboard.url;
+    await mkdir(join(configRoot, 'workflows', 'app'));
+    await writeFile(join(configRoot, 'workflows', 'app', 'notes.yaml'), NOTES_FILE);
+    const cookie = (side: 'local' | 'remote') => ({ headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, side)}` } });
+    for (const path of ['api/workflow-list', 'api/workflow-export?workspace=app&id=notes']) {
+      assert.equal((await fetchRaw(new URL(path, base))).status, 200, path);
+      for (const options of [{}, cookie('remote')]) {
+        const refused = await fetchRaw(new URL(`/${path}`, base), options);
+        assert.deepEqual([refused.status, refused.body], [404, ''], path);
+      }
+      assert.equal((await fetchRaw(new URL(`/${path}`, base), cookie('local'))).status, 200, path);
+      const post = await act(base, path, {});
+      assert.deepEqual([post.status, post.headers.allow], [405, 'GET'], path);
+    }
+    const { workspaces } = JSON.parse((await fetchRaw(new URL('api/workflow-list', base))).body) as WorkflowListPayload;
+    assert.deepEqual(workspaces.map(({ workspace, rows }) => [workspace, rows!.map(({ id }) => id)]), [['app', ['classic', 'notes']], ['bad', ['classic']], ['web', ['classic']]]);
+  } finally {
+    await dashboard.close();
+  }
 });
 
 test('dashboard (SF-416): readWorkflowView\'s default: software-factory when registered, else the first sorted, none for an empty registry; a named workspace as asked', async () => {

@@ -952,21 +952,29 @@ pre.raw.doc .heading { font-weight: 700; }
    1000 px, Merged by colleagues, the footer; the English text in a muted line below in Both. */
 #digest .dg-body { max-width: 1232px; }
 #digest .jhead .tools.dg-tools { flex-wrap: wrap; }
-/* The head of Digest, Worklog and Workflows, which have no crumbs. From 768 px up the title's line
-   is under the title and the tools are on the right; below that the tools have the next line and the
-   title's line the one after them, both over the whole width. */
-:is(#digest, #worklog, #workflow) .jhead { padding-bottom: 8px; }
+/* The head of Digest, Worklog and Workflow settings. From 768 px up the title's line is under the
+   title and the tools are on the right; below that the tools have the next line and the title's line
+   the one after them, both over the whole width. Workflow settings has its crumbs in a row above, so
+   its other rows stand one further down. Workflows has the same head without tools and crumbs. */
+:is(#digest, #worklog, #workflow, #workflows) .jhead { padding-bottom: 8px; }
 :is(#digest, #worklog, #workflow) .jhead > .t1 { grid-column: 1; grid-row: 1; min-height: var(--control); align-items: center; }
 :is(#digest, #worklog) .jhead .tools > .linkish { font-size: 13px; white-space: nowrap; }
 @media (max-width: 767px) {
   :is(#digest, #worklog, #workflow) .jhead > .tools { grid-column: 1 / -1; grid-row: 2; }
   :is(#digest, #worklog, #workflow) .jhead > .t2 { grid-column: 1 / -1; grid-row: 3; }
+  #workflow .jhead > .tools { grid-row: 3; }
+  #workflow .jhead > .t2 { grid-row: 4; }
 }
 @media (min-width: 768px) {
   #digest .jhead .tools.dg-tools { justify-content: flex-end; }
   :is(#digest, #worklog, #workflow) .jhead > .tools { grid-column: 2; grid-row: 1 / span 2; }
   :is(#digest, #worklog, #workflow) .jhead > .t2 { grid-column: 1; grid-row: 2; }
+  #workflow .jhead > .tools { grid-row: 2 / span 2; }
+  #workflow .jhead > .t2 { grid-row: 3; }
 }
+#workflow .jhead > .crumbs { grid-row: 1; }
+#workflow .jhead > .t1 { grid-row: 2; }
+#workflows .jhead > .t2 { grid-column: 1 / -1; }
 .dg-waits .dg-waits-title, .dg-card .dg-card-head h3, .dg-colleagues h3 { text-transform: none; letter-spacing: 0; color: var(--fg); }
 :is(.dg-lang, .sk-used).seg2 button { line-height: 28px; padding: 0 10px; font-size: 13px; color: var(--muted); }
 :is(.dg-lang, .sk-used).seg2 button.on { background: var(--selected); color: var(--fg); font-weight: 600; }
@@ -1028,12 +1036,32 @@ pre.raw.doc .heading { font-weight: 700; }
   .dg-body { gap: 10px; }
 }
 
-/* Stats, Workflow and Settings: full pages like the digest's; tiles in a grid, the charts two
+/* Stats, Workflows, Workflow settings and Settings: full pages like the digest's; tiles in a grid, the charts two
    per row from 900 px and one below, tables that scroll in their own box. The charts are inline SVG
    whose colours are classes over the theme tokens (no style attribute: the CSP has no unsafe-inline). */
-#stats, #workflow, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
-#workflow .jhead .t1 .title { margin: 0; font-size: 16px; font-weight: 600; }
+#stats, #workflows, #workflow, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+:is(#workflows, #workflow) .jhead .t1 .title { margin: 0; font-size: 16px; font-weight: 600; }
 #workflow .jhead .tools { flex-wrap: wrap; }
+/* Workflows: a card for the shared settings and for each workspace, with a row for each workflow, its
+   actions on the right. On a phone the actions stand under what the row says. */
+#workflows .wfl-list { max-width: 1040px; margin: 0 auto; display: grid; gap: 14px; justify-items: start; min-width: 0; }
+#workflows-status { max-width: 1040px; margin: 0 auto 14px; }
+#workflows .wfl-list > p { margin: 0; }
+.wfl-sec { justify-self: stretch; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 20px; display: grid; gap: 4px; min-width: 0; }
+.wfl-sec > h3 { margin: 0; display: flex; gap: 8px; align-items: center; font-size: 15px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.wfl-sec > p { margin: 0; font-size: 13px; }
+.wfl-shared { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.wfl-rows { list-style: none; margin: 0; padding: 0; display: grid; }
+.wfl-row { display: flex; gap: 8px 16px; align-items: center; padding: 10px 0; min-width: 0; }
+.wfl-row + .wfl-row { border-top: 1px solid var(--border); }
+.wfl-about { flex: 1 1 auto; display: grid; gap: 2px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.wfl-about > b { font-size: 14px; font-weight: 600; }
+.wfl-acts { flex: none; display: flex; flex-wrap: wrap; gap: 8px; }
+.wfl-acts .btn { display: inline-flex; align-items: center; justify-content: center; color: inherit; text-decoration: none; }
+@media (max-width: 767px) {
+  .wfl-sec { padding: 12px 14px; }
+  .wfl-row { flex-direction: column; align-items: stretch; }
+}
 /* The weekly delivery on Stats: four tiles, three charts (Factory beneath Product, the user's actions
    in --a-you, and over the whole width the hours, with a plot for each group, dashed readiness and
    solid landing lines with ringed markers), the lists and tables of the disclosure, and a week's Tasks
@@ -1600,7 +1628,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 /* A phone: one list, the top bar scrolls away, the header's whole title and full-width switch, the
    Stream's time and actor above the text, the composer's full-width box, Changes stacked. */
 @media (max-width: 767px) {
-  #job, #ticket, #digest, #workflow, #settings, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  #job, #ticket, #digest, #workflows, #workflow, #settings, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
   .kbd { display: none; }
   /* One list that does not wrap: each column is as high as what stands in it. */
   .cols { flex-flow: column nowrap; align-items: stretch; }

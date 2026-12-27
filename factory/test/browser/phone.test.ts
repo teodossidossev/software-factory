@@ -2,12 +2,13 @@
 // 360, 390 and 768 px; the board as the search above one list with folding groups, two columns at
 // 768 px; the top bar's 44 px controls, the health popover and the run queue inside the screen, its
 // rows at 1100 px and below, every page at its lower edge, nothing sideways at 420 px; the page
-// select's pages and parts of Settings; no sideways scroll of the board with a search, a long question
+// select's pages and parts of Settings; the rows of Workflows with their actions; no sideways scroll of the board with a search, a long question
 // of the coordinator and every group open at 1280 px and on a phone; the composer's full-width box and its 44 px buttons; the Stream rows' time above the
 // text; Changes unified with its tree and filter always shown (SF-432: no fold); a click showing no
 // toast (SF-432: no tap hints); the viewport meta; the hand-over panel.
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { askQuestion, setLink } from '../../src/coordinator.js';
 import { explanationPath } from '../../src/explain.js';
 import { loadRegistry, saveRegistry } from '../../src/registry.js';
@@ -179,23 +180,23 @@ browserTest('phone (SF-421): at 360 px the page select lists the five pages and 
     // Worklog with its count of open days; the parts of Settings as a group at the end.
     await eventually(() => select.locator('option:not([disabled])').evaluateAll((options) => options.map((option) => [option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : '', (option as HTMLOptionElement).value, option.textContent?.trim()])), [
       ['', 'board', 'Board'], ['', 'stats', 'Stats'], ['', 'digest', 'Digest'], ['', 'worklog', 'Worklog (0)'],
-      ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflow', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
+      ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflows', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
     ]);
     // Each choice opens its page under the bar and leaves the focus on the select, but for Workflows,
     // which takes it.
     for (const [value, page] of [
-      ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflow', '#workflow'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
+      ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflows', '#workflows'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
     ] as const) {
       await select.focus();
       await select.selectOption(value);
       await fx.page.locator(page).waitFor();
       assert.equal(new URL(fx.page.url()).hash, `#${value}`, value);
       assert.equal(await select.inputValue(), value);
-      assert.equal(await fx.page.evaluate(() => document.activeElement?.id === 'page-select'), value !== 'workflow', value);
+      assert.equal(await fx.page.evaluate(() => document.activeElement?.id === 'page-select'), value !== 'workflows', value);
       assert.deepEqual(await sideScroll(fx, [page, '.topbar']), [], value);
       // Without a workspace to choose, the select has the row for itself.
       const alone = await fx.page.locator('#workspace-filter').isHidden();
-      assert.equal(alone, !['board', 'stats'].includes(value), value);
+      assert.equal(alone, !['board', 'stats', 'workflows'].includes(value), value);
       assert.equal((await box(fx, '#page-select')).width > 300, alone, value);
     }
     // The pages of Settings: inside the screen with nothing scrolling sideways, the head's action below
@@ -242,6 +243,48 @@ browserTest('phone (SF-421): at 360 px the page select lists the five pages and 
     assert.deepEqual([await select.inputValue(), await fx.page.evaluate(() => document.activeElement?.id)], ['settings/workspaces', 'page-select']);
   } finally {
     await saveRegistry(registry, configDir);
+  }
+});
+
+// Own workflows with a long name, a long description and a broken file: at 1280 px the actions stand on
+// the right of what a row says, on a phone under it, and nothing scrolls sideways. A download is the file.
+browserTest('Workflows: at 1280, 390 and 360 px the rows fit, stacked on a phone; Export downloads the file; New ticket opens with the row\'s workflow, and Back returns to the list; the default leads to its settings', async (fx) => {
+  const folder = join(process.env.SF_CONFIG_DIR!, 'workflows', WS);
+  const long = `read-${'the-very-long-guide-'.repeat(2)}twice`;
+  const own = `# Mine\r\nschema_version: 1\r\nid: ${long}\r\ndescription: ${'Reads what the workspace says about itself. '.repeat(3).trim()}\r\nflow:\r\n  id: read\r\n  kind: sequential\r\n  children:\r\n    - {id: like_it, action: run, shell: "./ask.sh"}`;
+  await mkdir(folder, { recursive: true });
+  try {
+    await writeFile(join(folder, `${long}.yaml`), own);
+    await writeFile(join(folder, 'broken.yaml'), 'flow: [');
+    for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
+      await fx.page.setViewportSize({ width, height });
+      await fx.page.goto('about:blank');
+      await fx.open('workflows');
+      await eventually(() => fx.page.locator('#workflows .wfl-row').count(), 3);
+      assert.deepEqual(await sideScroll(fx, ['#workflows', '#workflows .form2', '#workflows .wfl-sec', '#workflows .wfl-row']), [], `${width} px`);
+      const [about, actions] = [await box(fx, '#workflows .wfl-row:has(.wfl-acts) .wfl-about'), await box(fx, '#workflows .wfl-acts')];
+      assert.equal(actions.y >= about.y + about.height, width < 768, `${width} px: ${JSON.stringify([about, actions])}`);
+      assert.ok(actions.x + actions.width <= width);
+    }
+    const row = fx.page.locator('#workflows .wfl-row', { has: fx.page.locator(`[data-wfl="export ${WS} ${long}"]`) });
+    const [download] = await Promise.all([fx.page.waitForEvent('download'), row.getByRole('link', { name: /^Export / }).click()]);
+    assert.equal(download.suggestedFilename(), `${long}.yaml`);
+    assert.equal(await readFile(await download.path(), 'utf8'), own);
+    assert.equal(new URL(fx.page.url()).hash, '#workflows');
+    await row.getByRole('button', { name: /^New ticket with / }).click();
+    await eventually(() => fx.page.locator('#ticket-workflows input:checked').evaluateAll((nodes) => nodes.map((node) => (node as HTMLInputElement).value)), [long]);
+    await fx.page.goBack();
+    await fx.page.locator('#workflows .wfl-row').first().waitFor();
+    await fx.page.locator(`[data-wfl="settings ${WS} classic"]`).click();
+    await fx.page.locator('#workflow .crumbs .back').waitFor();
+    assert.equal(new URL(fx.page.url()).hash, `#workflow?ws=${WS}`);
+    await fx.page.locator('#workflow .crumbs .back').click();
+    await fx.page.locator('#workflows .wfl-row').first().waitFor();
+    assert.equal(new URL(fx.page.url()).hash, '#workflows');
+    // The browser can report a link that becomes a download as a request that it ended itself.
+    assert.deepEqual(fx.problems.filter((problem) => !(problem.includes('/api/workflow-export?') && problem.endsWith('net::ERR_ABORTED'))), []);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
   }
 });
 
@@ -309,7 +352,7 @@ browserTest('top bar: at 1280, 1100, 1099, 768, 767 and 360 px it fits every kin
     await fx.page.goto('about:blank');
     await fx.open('board');
     for (const [address, page] of [
-      ['board', '#board'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflow', '#workflow'],
+      ['board', '#board'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflows', '#workflows'], ['workflow', '#workflow'],
       ['settings/workspaces', '#settings'], ['settings/skills', '#settings'], ['settings/digest', '#settings'], ['settings/worklog', '#settings'], ['new-ticket', '#new-ticket'],
       [`${WS}/${JOBS.ready}`, '#job'], [`${WS}/${JOBS.ready}/changes`, '#job'], [`${WS}/${JOBS.ready}/mr`, '#job'], [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket'],
     ] as const) {

@@ -888,7 +888,7 @@ for (const draft of DRAFTS) {
       { name: 'the bar', go: (page) => page.$('open-stats').click(), to: '#stats', back: 'open-stats' },
       { name: 'New ticket', go: (page) => page.$('open-new-ticket').click(), to: '#new-ticket', back: 'open-new-ticket' },
       { name: 'the menu', go: (page) => viaMenu(page, 'skills'), to: '#settings/skills', back: 'open-settings' },
-      { name: 'Workflows of the menu', go: (page) => viaMenu(page, 'workflow'), to: '#workflow', back: 'open-settings' },
+      { name: 'Workflows of the menu', go: (page) => viaMenu(page, 'workflows'), to: '#workflows', back: 'open-settings' },
       { name: 'the select', go: (page) => viaSelect(page, 'settings/worklog'), to: '#settings/worklog', back: 'page-select' },
       { name: 'a typed address', go: (page) => hashTo(page, '#stats'), to: '#stats', back: null },
       { name: 'Escape', go: (page) => { page.document.activeElement = null; page.key('Escape'); }, to: '#board', back: null },
@@ -4167,11 +4167,11 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
     [{ executor: 'claude', rounds: null }, 'Claude checks its plans. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
     [{ executor: 'claude', rounds: 1 }, 'Claude checks its plans. Codex revises queued plans, up to 1 round. Approval is optional. The queue can start without it.'],
     // The approval is said only as the workflow states it: no approval stage, or a mode it does not name.
-    [{ executor: 'claude', approval: null }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see Workflows.'],
-    [{ executor: 'claude', approval: 'strict' }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see Workflows.'],
-    [{ executor: 'nobody', approval: 'required' }, 'Who checks its plans is not known here: see Workflows. Approval required before Start or Force.'],
-    [{ executor: 'nobody', approval: null }, 'Who checks its plans and whether it needs approval are not known here: see Workflows.'],
-    [null, 'Who checks its plans and whether it needs approval are not known here: see Workflows.'],
+    [{ executor: 'claude', approval: null }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see Workflow settings.'],
+    [{ executor: 'claude', approval: 'strict' }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see Workflow settings.'],
+    [{ executor: 'nobody', approval: 'required' }, 'Who checks its plans is not known here: see Workflow settings. Approval required before Start or Force.'],
+    [{ executor: 'nobody', approval: null }, 'Who checks its plans and whether it needs approval are not known here: see Workflow settings.'],
+    [null, 'Who checks its plans and whether it needs approval are not known here: see Workflow settings.'],
   ];
   for (const [policy, words] of variants) {
     page.$('nt-cancel').click();
@@ -4191,15 +4191,15 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   page.$('open-new-ticket').click();
   reads('web').at(-1)!.respond(200, flowOf('web', { executor: 'claude', approval: null }));
   await page.flush();
-  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.');
+  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflow settings. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.');
   // A read that fails: where to look, for the check and for the approval.
   page.$('nt-cancel').click();
   page.$('open-new-ticket').click();
   reads('web').at(-1)!.fail();
   await page.flush();
-  assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see Workflows.');
-  assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see Workflows.');
-  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.');
+  assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see Workflow settings.');
+  assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see Workflow settings.');
+  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflow settings. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.');
   assert.equal(page.$('ticket-workflow-retry').hidden, false);
   page.$('ticket-title').value = 'Keep this draft';
   page.$('ticket-workflow-retry').click();
@@ -4219,13 +4219,13 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   });
   await page.flush();
   assert.equal(page.$('ticket-workflow-retry').hidden, true);
-  assert.match(page.$('ticket-workflows').textContent, /My review the usual one/);
+  assert.match(page.$('ticket-workflows').textContent, /My review defaultRead it\./);
   assert.equal(page.$('ticket-workflows').querySelector('input')!.checked, true);
   assert.equal(page.$('ticket-title').value, 'Keep this draft');
   page.$('ticket-title').value = '';
-  // The links of What happens next: Workflows, a click away; Workspaces, after the discard question
-  // when there is a draft.
-  assert.deepEqual(['nt-open-workflow', 'nt-open-workspaces'].map((id) => page.$(id).textContent), ['Workflows', 'Workspaces']);
+  // The links of What happens next: Workflow settings, a click away; Workspaces, after the discard
+  // question when there is a draft.
+  assert.deepEqual(['nt-open-workflow', 'nt-open-workspaces'].map((id) => page.$(id).textContent), ['Workflow settings', 'Workspaces']);
   page.$('nt-open-workflow').click();
   assert.equal(page.location.hash, '#workflow');
   page.$('open-new-ticket').click();
@@ -4235,6 +4235,315 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   assert.deepEqual([page.$('nt-discard').hidden, page.$('settings').hidden], [false, true]);
   page.$('nt-discard-ok').click();
   assert.deepEqual([page.$('settings').hidden, page.location.hash, page.$('set-workspaces').hidden, page.document.activeElement], [false, '#settings/workspaces', false, page.$('set-workspaces-title')]);
+});
+
+// New ticket opened from a row of Workflows, whose two workspaces have a workflow read_guide each.
+const CHOICES = [
+  { id: 'classic', description: '', code: true, default: true, problem: null as string | null }, { id: 'read_guide', description: 'Read the guide.', code: false, default: false, problem: null as string | null },
+];
+type Choices = typeof CHOICES;
+const without = (id: string): Choices => CHOICES.filter((choice) => choice.id !== id);
+const broken = (id: string): Choices => CHOICES.map((choice) => (choice.id === id ? { ...choice, problem: 'This workflow could not be loaded.' } : choice));
+const CHOICE_GONE = 'The selected workflow changed or is unavailable. Choose a workflow again.';
+
+async function openRow(id = 'read_guide', opened?: Page) {
+  const page = opened ?? await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-1' }), workspace('web', 0, null, null, { suggested_key: 'WEB-1' })], []);
+  viaMenu(page, 'workflows');
+  const row = { source: 'template', changed_at: null, exportable: false };
+  page.requests.filter(({ path }) => path === 'api/workflow-list').at(-1)!.respond(200, { workspaces: ['app', 'web'].map((name) => ({ workspace: name, rows: CHOICES.map((choice) => ({ ...choice, ...row })) })) });
+  await page.flush();
+  const words = `New ticket with ${id === 'classic' ? 'Classic' : 'Read guide'} in web`;
+  page.$('workflows-list').querySelectorAll('button').find((node) => node.getAttribute('aria-label') === words)!.click();
+  await page.flush();
+  const reads = (name: string): FetchRequest[] => page.requests.filter(({ path }) => path === `api/workflows?workspace=${name}`);
+  return {
+    page, reads,
+    answer: async (name: string, choices: Choices = CHOICES, read: FetchRequest = reads(name).at(-1)!) => {
+      read.respond(200, { ...flowOf(name, { executor: 'claude' }), ticket_workflows: choices });
+      await page.flush();
+    },
+    change: (name: string) => {
+      page.$('ticket-workspace').value = name;
+      page.$('ticket-workspace').dispatch('change');
+    },
+    registered: async (...names: string[]) => {
+      page.streams.at(-1)!.emit('workspaces', { workspaces: names.map((name) => workspace(name, 0, null, null, { suggested_key: `${name.toUpperCase()}-1` })) });
+      await page.flush();
+    },
+    // The workspace, the selected workflow, whether the form can create, and what it says of its workflows.
+    form: () => [
+      page.$('ticket-workspace').value, page.$('ticket-workflows').querySelectorAll('input').find((radio) => radio.checked)?.value ?? null, !page.$('ticket-plan').disabled,
+      ['ticket-workflow-status', 'ticket-workflow-error'].filter((name) => !page.$(name).hidden).map((name) => page.$(name).textContent).join(' '),
+    ],
+    // A send by key while the button is off, or by the button itself: whether a ticket went out.
+    sends: async (): Promise<boolean> => {
+      const before = posts(page).length;
+      page.$('ticket-title').value = 'Read it';
+      page.$('ticket-request').value = 'Read it all.';
+      page.$('ticket-done').value = 'A list.';
+      page.$('ticket-plan').dispatch('click');
+      page.$('ticket-title').focus();
+      page.key('Enter', { ctrlKey: true });
+      await page.flush();
+      return posts(page).length > before;
+    },
+    retry: async () => {
+      page.$('ticket-workflow-retry').click();
+      await page.flush();
+    },
+  };
+}
+
+test('setup client: New ticket from a row of Workflows waits for the read of its workspace, then selects that workflow, in both forms; a read that failed offers another one for the same choice; Cancel and Escape return to the list', async () => {
+  for (const [id, title] of [['read_guide', 'Create and start'], ['classic', 'Create and plan']] as const) {
+    const { page, reads, answer, form, sends, retry } = await openRow(id);
+    assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.$('workflows').hidden, reads('web').length, reads('app').length], ['#new-ticket', false, true, 1, 0]);
+    assert.deepEqual([form(), page.document.activeElement], [['web', null, false, 'Reading workflows…'], page.$('ticket-title')]);
+    assert.equal(await sends(), false, 'nothing goes out while it reads');
+    reads('web')[0]!.fail();
+    await page.flush();
+    assert.deepEqual([form(), page.$('ticket-workflow-retry').hidden, page.$('ticket-workflow-retry').textContent], [['web', null, false, 'Workflows could not be read.'], false, 'Try again']);
+    assert.equal(await sends(), false, 'nothing goes out after a failed read');
+    await retry();
+    assert.deepEqual([form(), reads('web').length], [['web', null, false, 'Reading workflows…'], 2]);
+    await answer('web');
+    assert.deepEqual([form(), page.$('ticket-plan').textContent, page.$('ticket-done-field').hidden, page.$('ticket-title').value], [['web', id, true, ''], title, id === 'classic', 'Read it']);
+    assert.equal(await sends(), true);
+    const { workspace: sentTo, workflow } = JSON.parse(posts(page)[0]!.body!) as { workspace: string; workflow: string };
+    assert.deepEqual([sentTo, workflow], ['web', id]);
+  }
+  for (const leave of [(page: Page) => page.$('nt-cancel').click(), (page: Page) => { page.document.activeElement = null; page.key('Escape'); }]) {
+    const { page } = await openRow();
+    leave(page);
+    await page.flush();
+    assert.deepEqual([page.location.hash, page.$('workflows').hidden, page.$('new-ticket').hidden, page.requests.filter(({ path }) => path === 'api/workflow-list').length], ['#workflows', false, true, 2]);
+  }
+});
+
+test('setup client: the workflow of a row that is gone or cannot be used leaves every choice open, also when none can be used, until the person chooses', async () => {
+  for (const choices of [without('read_guide'), broken('read_guide')]) {
+    const { page, answer, form, sends } = await openRow();
+    await answer('web', choices);
+    assert.deepEqual(form(), ['web', null, false, CHOICE_GONE]);
+    assert.equal(await sends(), false);
+    const classic = page.$('ticket-workflows').querySelector('input[value="classic"]')!;
+    classic.checked = true;
+    classic.dispatch('change');
+    assert.deepEqual(form(), ['web', 'classic', true, '']);
+    assert.equal(await sends(), true);
+  }
+  const { page, answer, form, sends, retry } = await openRow();
+  await answer('web', broken('read_guide').map((choice) => ({ ...choice, problem: 'This workflow could not be loaded.' })));
+  assert.deepEqual([form(), page.$('ticket-workflow-retry').hidden, await sends()], [['web', null, false, CHOICE_GONE], false, false]);
+  await retry();
+  await answer('web');
+  assert.deepEqual(form(), ['web', null, false, CHOICE_GONE]);
+});
+
+test('setup client: another workspace chosen by hand drops the workflow of the row: its late reply changes nothing, the new one\'s usual workflow is selected, and the form waits for that read, also after it failed', async () => {
+  const { page, reads, answer, change, form, sends, retry } = await openRow();
+  page.$('ticket-title').value = 'A draft';
+  change('app');
+  assert.deepEqual([form(), reads('app').length], [['app', null, false, 'Reading workflows…'], 1]);
+  await answer('web', CHOICES, reads('web')[0]!);
+  assert.deepEqual([form(), await sends()], [['app', null, false, 'Reading workflows…'], false]);
+  reads('app')[0]!.fail();
+  await page.flush();
+  assert.deepEqual([form(), await sends()], [['app', null, false, 'Workflows could not be read.'], false]);
+  await retry();
+  await answer('app');
+  assert.deepEqual([form(), page.$('ticket-plan').textContent], [['app', 'classic', true, ''], 'Create and plan']);
+  // Back in the row's workspace by hand it is the usual one there too.
+  change('web');
+  await answer('web');
+  assert.deepEqual(form(), ['web', 'classic', true, '']);
+});
+
+test('setup client: another workspace chosen by hand where settings leave no workflow usable: the form of a row creates nothing, by the button or by key, and offers another read; a form opened without a row still creates', async () => {
+  const none = CHOICES.map((choice) => ({ ...choice, default: false, problem: 'The settings of this workspace could not be loaded.' }));
+  const { page, reads, answer, change, form, sends, retry } = await openRow();
+  await answer('web');
+  change('app');
+  await answer('app', none);
+  assert.deepEqual([form(), page.$('ticket-workflow-retry').hidden, page.$('ticket-create').disabled], [['app', null, false, ''], false, true]);
+  assert.deepEqual(page.$('ticket-workflows').querySelectorAll('input').map((radio) => radio.disabled), [true, true]);
+  assert.equal(await sends(), false);
+  await retry();
+  assert.deepEqual([form(), reads('app').length], [['app', null, false, 'Reading workflows…'], 2]);
+  await answer('app');
+  assert.deepEqual([form(), await sends()], [['app', 'classic', true, ''], true]);
+
+  const plain = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-1' })], []);
+  plain.$('open-new-ticket').click();
+  plain.requests.filter(({ path }) => path === 'api/workflows?workspace=app').at(-1)!.respond(200, { ...flowOf('app', { executor: 'claude' }), ticket_workflows: none });
+  await plain.flush();
+  assert.deepEqual([plain.$('ticket-plan').disabled, plain.$('ticket-workflow-retry').hidden], [false, true]);
+});
+
+test('setup client: New ticket from a row before the page knows the registered workspaces says at once that it reads, and reads that workspace once with the first registry, by an event or by the minute read', async () => {
+  const early = async () => {
+    const ticks: Array<() => void> = [];
+    const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined), undefined, { setInterval: (run: () => void) => ticks.push(run) });
+    page.location.hash = '#board';
+    page.document.dispatch('DOMContentLoaded');
+    await page.flush();
+    page.streams.at(-1)!.emit('open');
+    const row = await openRow('read_guide', page);
+    const minute = async (...names: string[]): Promise<void> => {
+      ticks[0]!();
+      page.requests.filter(({ path }) => path === 'api/workspaces').at(-1)!.respond(200, { workspaces: names.map((name) => workspace(name, 0, null, null, { suggested_key: `${name.toUpperCase()}-1` })) });
+      await page.flush();
+    };
+    return { ...row, arrivals: { event: row.registered, minute } };
+  };
+  for (const by of ['event', 'minute'] as const) {
+    const { page, reads, answer, form, sends, arrivals } = await early();
+    assert.deepEqual([form(), reads('web').length, page.document.activeElement], [['', null, false, 'Reading workflows…'], 0, page.$('ticket-title')], by);
+    assert.equal(page.$('nt-next-for').textContent, '', 'it does not ask for a workspace that it only does not know yet');
+    assert.equal(await sends(), false, by);
+    await arrivals[by]('app', 'web');
+    assert.deepEqual([form(), reads('web').length, reads('app').length], [['web', null, false, 'Reading workflows…'], 1, 0], by);
+    assert.equal(await sends(), false, by);
+    await arrivals.minute('app', 'web');
+    await arrivals.event('app', 'web');
+    assert.equal(reads('web').length, 1, by);
+    await answer('web');
+    assert.deepEqual([form(), page.$('ticket-title').value], [['web', 'read_guide', true, ''], 'Read it'], by);
+    assert.equal(await sends(), true, by);
+
+    // The first registry does not have the row's workspace, or has none yet.
+    const other = await early();
+    await other.arrivals[by]('app');
+    assert.deepEqual([other.form(), other.reads('app').length, other.reads('web').length], [['app', null, false, `Reading workflows… ${CHOICE_GONE}`], 1, 0], by);
+    await other.answer('app');
+    assert.deepEqual([other.form(), await other.sends()], [['app', null, false, CHOICE_GONE], false], by);
+    const empty = await early();
+    await empty.arrivals[by]();
+    assert.deepEqual([empty.form(), empty.page.$('nt-next-for').textContent], [['', null, false, CHOICE_GONE], 'Register a workspace first, under Settings.'], by);
+    await empty.arrivals[by]('web');
+    assert.deepEqual([empty.form(), empty.reads('web').length], [['web', null, false, `Reading workflows… ${CHOICE_GONE}`], 1], by);
+  }
+  // The next form, opened without a row, has nothing of it.
+  const { page, form, arrivals } = await early();
+  page.$('nt-cancel').click();
+  page.$('open-new-ticket').click();
+  await arrivals.event();
+  assert.deepEqual(form(), ['', null, false, '']);
+});
+
+test('setup client: the workspace that was chosen by hand after a row is removed while it is read: the form reads the one that shows instead, or the same one when it comes back, and does not wait for the dropped reply', async () => {
+  for (const by of ['event', 'minute'] as const) {
+    const ticks: Array<() => void> = [];
+    const rows = ['app', 'web'].map((name) => workspace(name, 0, null, null, { suggested_key: `${name.toUpperCase()}-1` }));
+    const start = async () => {
+      const row = await openRow('read_guide', await openPage([], rows, [], undefined, { setInterval: (run: () => void) => ticks.push(run) }));
+      const { page } = row;
+      page.$('ticket-title').value = 'A draft';
+      row.change('app');
+      const names = async (...left: string[]): Promise<void> => {
+        if (by === 'event') {
+          await row.registered(...left);
+          return;
+        }
+        ticks.at(-1)!();
+        page.requests.filter(({ path }) => path === 'api/workspaces').at(-1)!.respond(200, { workspaces: rows.filter(({ name }) => left.includes(name)) });
+        await page.flush();
+      };
+      return { ...row, names };
+    };
+    const other = await start();
+    await other.names('web');
+    assert.deepEqual([other.form(), other.reads('web').length], [['web', null, false, 'Reading workflows…'], 2], by);
+    await other.answer('app', CHOICES, other.reads('app')[0]!);
+    assert.deepEqual(other.form(), ['web', null, false, 'Reading workflows…'], by);
+    await other.answer('web');
+    assert.deepEqual([other.form(), other.page.$('ticket-title').value], [['web', 'classic', true, ''], 'A draft'], by);
+
+    const back = await start();
+    await back.names();
+    assert.deepEqual([back.form(), await back.sends()], [['', null, false, ''], false], by);
+    await back.answer('app', CHOICES, back.reads('app')[0]!);
+    await back.names('app');
+    assert.deepEqual([back.form(), back.reads('app').length], [['app', null, false, 'Reading workflows…'], 2], by);
+    await back.answer('app');
+    assert.deepEqual([back.form(), back.page.$('ticket-title').value], [['app', 'classic', true, ''], 'Read it'], by);
+  }
+});
+
+test('setup client: the workspace of a row that is removed: its reply no longer counts, nothing is selected in the workspace that shows instead, which has a workflow of that ID, until the person chooses; so too once it was confirmed, and with no workspace left', async () => {
+  const pick = (page: Page): void => {
+    const radio = page.$('ticket-workflows').querySelector('input[value="read_guide"]')!;
+    radio.checked = true;
+    radio.dispatch('change');
+  };
+  for (const confirmed of [false, true]) {
+    const { page, reads, answer, registered, form, sends } = await openRow();
+    page.$('ticket-title').value = 'A draft';
+    if (confirmed) await answer('web');
+    await registered('app');
+    assert.deepEqual([form(), reads('app').length, page.$('ticket-title').value], [['app', null, false, `Reading workflows… ${CHOICE_GONE}`], 1, 'A draft']);
+    if (!confirmed) await answer('web', CHOICES, reads('web')[0]!);
+    assert.deepEqual([form(), await sends()], [['app', null, false, `Reading workflows… ${CHOICE_GONE}`], false]);
+    await answer('app');
+    assert.deepEqual([form(), await sends()], [['app', null, false, CHOICE_GONE], false]);
+    pick(page);
+    assert.deepEqual([form(), await sends()], [['app', 'read_guide', true, ''], true]);
+  }
+  // Removed outside the dashboard: the page's minute read of the workspaces says so, without an event.
+  for (const confirmed of [false, true]) {
+    const ticks: Array<() => void> = [];
+    const rows = [workspace('app', 0, null, null, { suggested_key: 'APP-1' }), workspace('web', 0, null, null, { suggested_key: 'WEB-1' })];
+    const { page, reads, answer, form, sends } = await openRow('read_guide', await openPage([], rows, [], undefined, { setInterval: (run: () => void) => ticks.push(run) }));
+    if (confirmed) await answer('web');
+    ticks[0]!();
+    page.requests.filter(({ path }) => path === 'api/workspaces').at(-1)!.respond(200, { workspaces: [rows[0]] });
+    await page.flush();
+    assert.deepEqual([form(), reads('app').length], [['app', null, false, `Reading workflows… ${CHOICE_GONE}`], 1]);
+    if (!confirmed) await answer('web', CHOICES, reads('web')[0]!);
+    await answer('app');
+    assert.deepEqual([form(), await sends()], [['app', null, false, CHOICE_GONE], false]);
+  }
+  // Without a workspace there is nothing to read. The next one that is registered is no choice of the person's.
+  const { reads, answer, registered, form } = await openRow();
+  await registered();
+  assert.deepEqual(form(), ['', null, false, CHOICE_GONE]);
+  await registered('web');
+  assert.deepEqual([form(), reads('web').length], [['web', null, false, `Reading workflows… ${CHOICE_GONE}`], 2]);
+  await answer('web');
+  assert.deepEqual(form(), ['web', null, false, CHOICE_GONE]);
+});
+
+test('setup client: a workflow of a row that Create refuses has to be chosen again; the form opened next without a row falls back to the usual one as ever, also after a failed read', async () => {
+  const { page, reads, answer, form, sends } = await openRow();
+  await answer('web');
+  assert.equal(await sends(), true);
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_workflow_changed', message: 'The selected workflow needs a different form. Choose a workflow again.' } });
+  await page.flush();
+  assert.equal(form()[3], 'Reading workflows… The selected workflow needs a different form. Choose a workflow again.');
+  await answer('web');
+  assert.deepEqual([form(), page.$('ticket-title').value], [['web', null, false, 'The selected workflow needs a different form. Choose a workflow again.'], 'Read it']);
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  await page.flush();
+  page.$('open-new-ticket').click();
+  await page.flush();
+  assert.deepEqual(form(), ['web', null, true, 'Reading workflows…'], 'no row asks for a workflow');
+  reads('web').at(-1)!.fail();
+  await page.flush();
+  assert.deepEqual(form(), ['web', null, true, 'Workflows could not be read.']);
+});
+
+test('setup client: the form of a row that the browser\'s history opens again is one without a workflow', async () => {
+  const { page: opened, browser } = await withHistory('#board', { workspaces: [workspace('app'), workspace('web')] });
+  const { page, answer, form } = await openRow('read_guide', opened);
+  await answer('web');
+  assert.deepEqual([form(), browser.hashes()], [['web', 'read_guide', true, ''], ['#board', '#workflows', '#new-ticket']]);
+  browser.go(-1);
+  await page.flush();
+  browser.go(1);
+  await page.flush();
+  await answer('web');
+  assert.deepEqual([page.location.hash, form()], ['#new-ticket', ['web', 'classic', true, '']]);
 });
 
 test('setup client: a Jira plan\'s page shows its source with Refresh instead of the conversation; Refresh posts the sha256 shown; unchanged says so; changed reloads; with unsaved edits it keeps them and their version, previews the refreshed file and blocks Save until Reload', async () => {

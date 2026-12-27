@@ -36,6 +36,7 @@ import { chatLink } from '../src/coordinator.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
 import type { MessageView } from '../src/dashboard-messages.js';
 import type { WorkflowViewPayload } from '../src/dashboard-workflow.js';
+import type { WorkflowListPayload } from '../src/dashboard-workflow-catalog.js';
 import type { OpenedOverlay } from '../src/workflow-overlay.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
 import { type IterationMeta, JobStore } from '../src/jobs.js';
@@ -80,7 +81,7 @@ const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixtur
 // The shared pages: the preparing job's page (S6) too, as app.css wraps its strip's Cypress note, and
 // every Merge request screen, so a change of factory/static/ shows each.
 const SHARED = ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
-// The pages of Settings, in the order of its menu. Workflows, its other page, is #workflow.
+// The pages of Settings, in the order of its menu. Workflows, its other page, is #workflows.
 const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'];
 const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
@@ -90,6 +91,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const cases: Array<[string, string[]]> = [
     // A change that deletes home.ts still asks for its page.
     ['board.ts', ['#board', GARDEN]], ['board-cards.ts', ['#board', GARDEN]], ['coordinator.ts', ['#board', GARDEN]], ['home.ts', ['#board']],
+    // The list of the workflows, and the same names and marks in New ticket.
+    ['workflows.ts', ['#workflows', '#new-ticket']],
     // The page's head with the button of the third view, and that view.
     ['workflow-view.ts', ['#workflow', '#workflow?view=compare']], ['workflow-compare.ts', ['#workflow?view=compare']], ['workflow-graph.ts', ['#workflow']],
     // The planning rows, and a model in words, which the planned ticket's page writes too.
@@ -172,11 +175,11 @@ test('each file of factory/web/ shows its pages; every other file there and ever
 // The shared pages of a capture without labels, in the order of its pages: Goals was a page of its own.
 const LEGACY_SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, and no search of the Board; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts and stats-page.ts the shared pages', () => {
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board and no list of workflows; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts and workflows.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
-  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
+  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
     assert.deepEqual(legacyOf([path]), LEGACY_SHARED, path);
   }
   assert.deepEqual([legacyOf(['factory/web/goals.ts']), legacyOf(['factory/web/reports.ts'])], [['#goals'], ['#digest', '#stats']]);
@@ -188,7 +191,7 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   }
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : hash === GARDEN ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : hash === GARDEN || hash === '#workflows' ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
   assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
@@ -1108,7 +1111,7 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 
 test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
   const reads = [
-    '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
+    '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/workflow-list', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
     '/api/workspaces', '/api/workspaces/fixture/workflow-overlay',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
@@ -1296,6 +1299,22 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const workflow = jsonOf('/api/workflows') as WorkflowViewPayload;
   assert.ok(workflow.selection?.state === 'ok');
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);
+  // The list of the workflows: both workspaces, each with the choices that its New ticket has, two files
+  // with a day among them. Its page waits for the shared link, both sections and the file with a problem.
+  // There is nothing to download.
+  const listed = jsonOf('/api/workflow-list') as WorkflowListPayload;
+  assert.deepEqual(listed.workspaces.map(({ workspace, rows }) => [workspace, rows!.map(({ id, source, default: usual, problem, changed_at: changed }) => [id, source, usual, problem !== null, changed !== null])]), [
+    ['fixture', [['classic', 'template', true, false, false], ['symphony', 'own', false, false, true], ['read-guide', 'own', false, true, true]]],
+    ['software-factory', [['classic', 'template', true, false, false]]],
+  ]);
+  for (const { workspace, rows } of listed.workspaces) {
+    assert.deepEqual((jsonOf('/api/workflows', `workspace=${workspace}`) as WorkflowViewPayload).ticket_workflows, rows!.map(({ id, description, code, default: usual, problem }) => ({ id, description, code, default: usual, problem })), workspace);
+  }
+  assert.deepEqual(PAGES.get('#workflows'), {
+    selector: '#workflows:has([data-wfl="shared"]):has([data-wfl="settings fixture classic"]):has([data-wfl="settings software-factory classic"]) .wfl-row .nt-err', text: 'names a skill that is not installed',
+  });
+  assert.equal(ALL.indexOf('#workflows') + 1, ALL.indexOf('#workflow'));
+  assert.equal(fixtureReply('/api/workflow-export', new URLSearchParams('workspace=fixture&id=symphony')), undefined);
   // The settings of all workspaces: their file sets Implement's effort, which the first of the two takes.
   const all = jsonOf('/api/workflows', 'workspace=_shared') as WorkflowViewPayload;
   assert.ok(all.selection?.state === 'ok');

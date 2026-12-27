@@ -117,7 +117,7 @@ test('skills client: the old #skills is the page Skills of Settings in the same 
   assert.deepEqual([description.textContent, description.getAttribute('title')], ['Review the changes since a fixed point.', 'Review the changes since a fixed point.\nAlong two axes.']);
   assert.equal(first.querySelector('.sk-meta.muted')!.textContent, 'mattpocock/skills · 2026-11-10');
   assert.equal(rows(page)[2]!.querySelector('.sk-desc'), null);
-  assert.equal(page.$('set-skills').querySelector('.set-note')!.textContent, 'A step\'s skills are chosen in its workflow\'s YAML and shown on Workflows.');
+  assert.equal(page.$('set-skills').querySelector('.set-note')!.textContent, 'A step\'s skills are chosen in its workflow\'s YAML and shown on Workflow settings.');
   assert.equal(page.$('set-skills').querySelector('.set-note a')!.getAttribute('href'), '#workflow');
   assert.deepEqual(paragraphs(page), [CHANGE, COORDINATOR]);
   assert.equal(page.$('menu-skills').textContent, '2 in use');
@@ -130,7 +130,7 @@ test('skills client: the old #skills is the page Skills of Settings in the same 
   assert.equal(root(board).hidden, true);
   const pages = board.$('page-select');
   assert.deepEqual([pages.querySelector('optgroup')!.getAttribute('label'), pages.querySelectorAll('optgroup option').map((option) => option.getAttribute('value'))],
-    ['Settings', ['settings/workspaces', 'workflow', 'settings/skills', 'settings/digest', 'settings/worklog']]);
+    ['Settings', ['settings/workspaces', 'workflows', 'settings/skills', 'settings/digest', 'settings/worklog']]);
   pages.value = 'settings/skills';
   pages.dispatch('change');
   await board.flush();
@@ -293,6 +293,7 @@ test('skills client: another page, of Settings or not, by the menu, the select, 
     ['#settings/digest', () => { page.location.hash = '#settings/digest'; page.window.dispatch('hashchange'); }],
     ['#stats', () => page.$('open-stats').click()],
     ['#workflow', () => { page.location.hash = '#workflow'; page.window.dispatch('hashchange'); }],
+    ['#workflows', () => { page.$('page-select').value = 'workflows'; page.$('page-select').dispatch('change'); }],
   ];
   for (const [index, [hash, choose]] of ways.entries()) {
     page.location.hash = '#settings/skills';

@@ -47,6 +47,8 @@ function leavePages(): void {
   leaveDigest();
   byId('stats').hidden = true;
   leaveStats();
+  byId('workflows').hidden = true;
+  leaveWorkflows();
   byId('workflow').hidden = true;
   leaveWorkflow();
   leaveSettings();
@@ -120,7 +122,7 @@ function setHash(replace = false): void {
   } else if (ui.screen === 'workflow') {
     h = `workflow${workflowQuery()}`;
   } else {
-    const page = ['stats', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    const page = ['stats', 'worklog', 'workflows', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
   if (ui.screen === 'archive-mr' && archived !== null) {
@@ -271,7 +273,7 @@ function route(): void {
   // Parse the workflow query before decoding so escaped delimiters stay inside values.
   const workflowHash = /^workflow(?:\?(.*))?$/.exec(raw);
   if (workflowHash !== null) return readWorkflowQuery(workflowHash[1] ?? '');
-  // A second address of Workflows, which bookmarks can hold.
+  // A second address of Workflow settings, which bookmarks can hold.
   if (raw === 'settings/workflow') return readWorkflowQuery('');
   // Split archived merge request paths before decoding so escaped slashes stay inside their parts.
   if (archiveRoute(raw)) {
@@ -292,9 +294,9 @@ function route(): void {
     return;
   }
   if (routeSettings(hash)) return;
-  if (hash === 'stats' || hash === 'worklog' || hash === 'new-ticket') {
+  if (hash === 'stats' || hash === 'worklog' || hash === 'workflows' || hash === 'new-ticket') {
     if (ui.screen !== hash) {
-      ({ stats: openStats, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
+      ({ stats: openStats, worklog: openWorklog, workflows: openWorkflows, 'new-ticket': openNewTicket })[hash]();
     }
     return;
   }

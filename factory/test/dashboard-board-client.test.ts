@@ -1943,13 +1943,13 @@ const visit = async (page: Page, hash: string): Promise<void> => {
 };
 const WORKLOG = (on: boolean) => ({ open: [], history: [], settings: { on, command: '/opt/propose.sh', day_minutes: 450, command_ok: true, command_problem: null } });
 
-test('board client: every page is named in the top bar, the page select and the browser\'s tab: its entry marked, or none; a page without an entry of its own is a line that cannot be chosen; the choice of a workspace stands on the Board and Stats only', async () => {
+test('board client: every page is named in the top bar, the page select and the browser\'s tab: its entry marked, or none; a page without an entry of its own is a line that cannot be chosen; the choice of a workspace stands on the Board, Stats and Workflows only; the menu marks Workflows also for Workflow settings', async () => {
   const jobs = [job('T-1', 'ready_for_human_review')];
   const page = await openBoard(jobs, [ticket('app/T-2')], { answers: { 'api/worklog': () => WORKLOG(true) } });
   const pages = page.$('page-select');
   assert.deepEqual(pages.querySelectorAll('option').map((option) => [option.getAttribute('value'), option.textContent]), [
     ['', 'Board'], ['board', 'Board'],['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
-    ['settings/workspaces', 'Workspaces'], ['workflow', 'Workflows'], ['settings/skills', 'Skills'], ['settings/digest', 'Digest settings'], ['settings/worklog', 'Worklog settings'],
+    ['settings/workspaces', 'Workspaces'], ['workflows', 'Workflows'], ['settings/skills', 'Skills'], ['settings/digest', 'Digest settings'], ['settings/worklog', 'Worklog settings'],
   ]);
   assert.deepEqual([page.$('page-none').disabled, pages.querySelector('optgroup')!.querySelectorAll('option').length], [true, 5]);
   const bar = page.$('topbar');
@@ -1959,7 +1959,7 @@ test('board client: every page is named in the top bar, the page select and the 
   for (const [hash, entry, shown, name, filter] of [
     ['#board', 'open-board', ['board', null], 'Board', true],
     ['#stats', 'open-stats', ['stats', null], 'Stats', true], ['#digest', 'open-digest', ['digest', null], 'Digest', false], ['#worklog', 'open-worklog', ['worklog', null], 'Worklog', false],
-    ['#settings/workspaces', 'open-settings', ['settings/workspaces', null], 'Workspaces', false], ['#workflow', 'open-settings', ['workflow', null], 'Workflows', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Skills', false],
+    ['#settings/workspaces', 'open-settings', ['settings/workspaces', null], 'Workspaces', false], ['#workflows', 'open-settings', ['workflows', null], 'Workflows', true], ['#workflow', 'open-settings', ['', 'Workflows › Workflow settings'], 'Workflow settings', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Skills', false],
     ['#settings/digest', 'open-settings', ['settings/digest', null], 'Digest settings', false], ['#settings/worklog', 'open-settings', ['settings/worklog', null], 'Worklog settings', false], ['#new-ticket', 'open-new-ticket', ['', 'New ticket'], 'New ticket', false],
     ['#app/T-1', 'open-board', ['', 'Board › T-1'], 'T-1', false], ['#app/T-1/changes', 'open-board', ['', 'Board › T-1'], 'T-1', false], ['#app/T-1/mr', 'open-board', ['', 'Board › T-1'], 'T-1', false],
     ['#app/T-2/ticket', 'open-board', ['', 'Board › T-2'], 'T-2', false], [archived, 'open-board', ['', 'Board › T-9'], 'T-9', false],
@@ -1967,11 +1967,13 @@ test('board client: every page is named in the top bar, the page select and the 
     await visit(page, hash);
     assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden, page.$('board-count').textContent], [hash, [entry], shown, `(1) ${name} · Software Factory`, !filter, '1'], hash);
     assert.equal(bar.parentElement, page.document.body, hash);
+    const items = page.$('settings-menu').querySelectorAll('[aria-current]').map((item) => [item.dataset.page, item.getAttribute('aria-current')]);
+    assert.deepEqual(items, entry !== 'open-settings' ? [] : [[hash === '#workflow' ? 'workflows' : hash.slice(1), 'true']], hash);
   }
   // An address that worked before gives way to its page's.
-  for (const [old, hash, value, name] of [['#settings', '#settings/workspaces', 'settings/workspaces', 'Workspaces'], ['#skills', '#settings/skills', 'settings/skills', 'Skills'], ['#settings/workflow', '#workflow', 'workflow', 'Workflows']] as const) {
+  for (const [old, hash, value, name] of [['#settings', '#settings/workspaces', 'settings/workspaces', 'Workspaces'], ['#skills', '#settings/skills', 'settings/skills', 'Skills'], ['#settings/workflow', '#workflow', '', 'Workflow settings']] as const) {
     await visit(page, old);
-    assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title], [hash, ['open-settings'], [value, null], `(1) ${name} · Software Factory`], old);
+    assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title], [hash, ['open-settings'], [value, value === '' ? 'Workflows › Workflow settings' : null], `(1) ${name} · Software Factory`], old);
   }
   // The old address of Goals is Stats in all of them.
   await visit(page, '#goals');
@@ -2037,7 +2039,7 @@ test('board client: the menu Settings by keys: Down and Up open it on the first 
   button.click();
   page.key('ArrowDown');
   page.key(' ');
-  assert.deepEqual([open(), page.location.hash], [[false, 'false'], '#workflow']);
+  assert.deepEqual([open(), page.location.hash], [[false, 'false'], '#workflows']);
 
   // The panel about the health closes when the menu opens, and the other way round.
   await visit(page, '#board');
@@ -2092,7 +2094,7 @@ test('board client: a redraw keeps the open menu, its focus and the options of b
 });
 
 test('board client: the menu Settings says how each part stands: while it loads, when it was read, and when the read failed; a line that cannot be read again keeps its words', async () => {
-  const lines = (page: Page): string[] => ['workspaces', 'workflow', 'skills', 'digest', 'worklog'].map((part) => page.$(`menu-${part}`).textContent);
+  const lines = (page: Page): string[] => ['workspaces', 'workflows', 'skills', 'digest', 'worklog'].map((part) => page.$(`menu-${part}`).textContent);
   let worklog: unknown;
   const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [], landings: [] } : path === 'api/worklog' ? worklog : undefined));
   page.location.hash = '#board';

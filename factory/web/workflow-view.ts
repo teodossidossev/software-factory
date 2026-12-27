@@ -1,4 +1,5 @@
-// workflow-view.js, the Workflow page shows the effective workflow in Steps, Compare workspaces and YAML.
+// workflow-view.js, the page Workflow settings shows the effective workflow in Steps, Compare workspaces
+// and YAML. It belongs to the list Workflows (workflows.ts), where its first crumb leads.
 // Steps and YAML share one draft per workspace (workflow-editor.ts).
 // Insert server strings as text so the browser cannot interpret them as HTML.
 'use strict';
@@ -625,8 +626,13 @@ function renderWorkflow(): void {
     return;
   }
   const page = byId('workflow');
+  const crumbs = el('nav', 'crumbs');
+  crumbs.setAttribute('aria-label', 'Breadcrumb');
+  const list = button('linkish back', 'Workflows', { wf: 'list' });
+  list.addEventListener('click', openWorkflows);
+  crumbs.append(list, el('span', 'muted', '›'), el('span', '', 'Workflow settings'));
   const t1 = el('div', 't1');
-  const title = el('h2', 'title', 'Workflows');
+  const title = el('h2', 'title', 'Workflow settings');
   title.setAttribute('tabindex', '-1');
   title.dataset.wf = 'title';
   t1.append(title);
@@ -662,7 +668,7 @@ function renderWorkflow(): void {
   lede.style.setProperty('overflow-wrap', 'anywhere');
   t2.append(lede);
   const head = el('header', 'jhead');
-  head.append(t1, tools, t2);
+  head.append(crumbs, t1, tools, t2);
   const focused = wfFocus();
   if (edOpen() && yamlMounted() && edDraft() !== undefined && wf.selection !== null) {
     page.querySelector('.jhead')?.replaceWith(head);

@@ -45,6 +45,7 @@
   <script src="workflow-yaml.js" defer></script>
   <script src="workflow-step.js" defer></script>
   <script src="workflow-compare.js" defer></script>
+  <script src="workflows.js" defer></script>
   <script src="worklog.js" defer></script>
   <script src="worklog-day.js" defer></script>
   <script src="digest-brief.js" defer></script>
@@ -73,7 +74,7 @@
         <button id="open-settings" type="button" class="tab" aria-haspopup="menu" aria-expanded="false" aria-controls="settings-menu">Settings <span class="caret" aria-hidden="true">▾</span></button>
         <span id="settings-menu" class="navmenu" role="menu" aria-labelledby="open-settings" hidden>
           <a role="menuitem" tabindex="-1" href="#settings/workspaces" data-page="settings/workspaces"><b>Workspaces</b><span id="menu-workspaces"></span></a>
-          <a role="menuitem" tabindex="-1" href="#workflow" data-page="workflow"><b>Workflows</b><span id="menu-workflow"></span></a>
+          <a role="menuitem" tabindex="-1" href="#workflows" data-page="workflows"><b>Workflows</b><span id="menu-workflows"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/skills" data-page="settings/skills"><b>Skills</b><span id="menu-skills"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/digest" data-page="settings/digest"><b>Digest settings</b><span id="menu-digest"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/worklog" data-page="settings/worklog"><b>Worklog settings</b><span id="menu-worklog"></span></a>
@@ -91,7 +92,7 @@
       <option value="worklog" id="page-worklog" hidden disabled>Worklog</option>
       <optgroup label="Settings">
         <option value="settings/workspaces">Workspaces</option>
-        <option value="workflow">Workflows</option>
+        <option value="workflows">Workflows</option>
         <option value="settings/skills">Skills</option>
         <option value="settings/digest">Digest settings</option>
         <option value="settings/worklog">Worklog settings</option>
@@ -222,19 +223,32 @@
        warnings and the jobs (reports.js). -->
   <section id="stats" hidden aria-label="Stats"><div id="stats-view" class="st-view"></div></section>
 
-  <!-- The page Workflows (workflow-view.js) in three views: Steps, how a ticket reaches main, one rail
+  <!-- The page Workflows (workflows.js): the settings for all workspaces, then each registered workspace
+       with its workflows, for the workspace of the bar. -->
+  <section id="workflows" hidden aria-label="Workflows">
+    <header class="jhead">
+      <div class="t1"><h2 class="title" tabindex="-1">Workflows</h2></div>
+      <div class="t2"><span>The steps a ticket goes through. Each workspace has a default and can have others.</span></div>
+    </header>
+    <div class="form2">
+      <p id="workflows-status" class="muted fs13" role="status" hidden></p>
+      <div id="workflows-list" class="wfl-list"></div>
+    </div>
+  </section>
+
+  <!-- The page Workflow settings (workflow-view.js), which belongs to Workflows, in three views: Steps, how a ticket reaches main, one rail
        from the planning through the Start rule and the job (workflow-planning.js) to the part after
        it, the merge and the workspace's messages (workflow-landing.js); Compare workspaces, a table
        with a column for each (workflow-compare.js); and YAML, the workspace's file as text
        (workflow-yaml.js). Beside each the selected step's details (workflow-settings.js) with the
        controls that choose a value (workflow-form.js). All change one draft of the file
        (workflow-editor.js), which one bar saves or undoes. -->
-  <section id="workflow" hidden aria-label="Workflows"></section>
+  <section id="workflow" hidden aria-label="Workflow settings"></section>
 
   <!-- The pages of the menu Settings that settings.js shows, one at a time, each from its own heading:
        Workspaces (the rows, Add and Edit), Skills (skills.js), Digest settings (digest-brief.js) and
        Worklog settings (worklog.js), at #settings/<page>. Workflows, the menu's other page, is
-       #workflow above. -->
+       #workflows above. -->
   <section id="settings" hidden>
     <div id="settings-scroll" class="form2 set-scroll">
       <div class="set-wrap">
@@ -417,7 +431,7 @@
             <button id="skills-refresh" type="button" class="btn">Refresh</button>
           </div>
           <div class="set-sec">
-            <p class="set-note">A step's skills are chosen in its workflow's YAML and shown on <a class="linkish" href="#workflow">Workflows</a>.</p>
+            <p class="set-note">A step's skills are chosen in its workflow's YAML and shown on <a class="linkish" href="#workflow">Workflow settings</a>.</p>
             <div id="set-skills-body"></div>
           </div>
         </section>
@@ -519,7 +533,7 @@
           <h3 id="nt-next-title">What happens next</h3>
           <p id="nt-next-for" class="hint"></p>
           <ol id="nt-rail" class="nt-rail"></ol>
-          <p class="nt-links">The workspace's settings decide the check and the approval: <button id="nt-open-workspaces" type="button" class="linkbtn">Workspaces</button>.<span id="nt-code-path"> The whole path: <button id="nt-open-workflow" type="button" class="linkbtn">Workflows</button>.</span></p>
+          <p class="nt-links">The workspace's settings decide the check and the approval: <button id="nt-open-workspaces" type="button" class="linkbtn">Workspaces</button>.<span id="nt-code-path"> The whole path: <button id="nt-open-workflow" type="button" class="linkbtn">Workflow settings</button>.</span></p>
         </aside>
       </div>
     </div>

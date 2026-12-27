@@ -13,6 +13,7 @@ import { landingsOf } from './dashboard-landings.js';
 import { type MessageView, readMessageViews } from './dashboard-messages.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
 import { modelOrNull, plainOrNull, readWorkflowView, type WorkflowViewPayload } from './dashboard-workflow.js';
+import { exportedWorkflow, workflowList } from './dashboard-workflow-catalog.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
 import { type CodexSettingSource, codexRunSettings } from './gate.js';
@@ -144,6 +145,8 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/stats', handler: ({ res, query }) => statsView(res, query) },
     { pattern: 'api/goals', handler: ({ res, query }) => goalsView(res, query) },
     { pattern: 'api/workflows', handler: ({ res, query }) => workflowsView(res, query) },
+    { pattern: 'api/workflow-list', when: noQuery, handler: ({ res }) => hostRead(res, workflowList(workflowEditor?.configRoot)) },
+    { pattern: 'api/workflow-export', handler: ({ res, query }) => workflowExport(res, query) },
     { pattern: 'api/workspaces/*/workflow-overlay', when: (query) => overlayRead !== undefined && noQuery(query), handler: ({ res, params: [workspace] }) => overlayRead!(res, workspace!) },
     { pattern: 'api/health', when: (query) => health !== undefined && noQuery(query), handler: ({ res }) => sendJson(res, 200, health!.list()) },
     { pattern: 'api/coordinator', when: noQuery, handler: async ({ res }) => sendJson(res, 200, await coordinatorView(ctx.stateDir)) },
@@ -407,6 +410,28 @@ export function readHandlers(ctx: DashboardContext) {
       return;
     }
     await hostRead(res, withCodexDefaults(readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined, workflowEditor?.config, jobs)));
+  }
+
+  // Send an own workflow file as it is stored. Its ID follows the pattern of a workflow ID, so it can
+  // stand in the header.
+  async function workflowExport(res: ServerResponse, query: URLSearchParams): Promise<void> {
+    const [workspace, id] = [query.get('workspace'), query.get('id')];
+    if ([...query.keys()].length !== 2 || workspace === null || id === null) {
+      empty(res, 404);
+      return;
+    }
+    let bytes: Buffer | undefined;
+    try {
+      bytes = await exportedWorkflow(workspace, id, workflowEditor?.configRoot);
+    } catch (error) {
+      refuseRead(res, error);
+      return;
+    }
+    if (bytes === undefined) {
+      empty(res, 404);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/yaml', 'content-disposition': `attachment; filename="${id}.yaml"`, 'x-content-type-options': 'nosniff' }).end(bytes);
   }
 
   // Compare the iteration named by to against its base or the immediately preceding iteration.

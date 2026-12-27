@@ -104,12 +104,14 @@ Label example:
 - `#workflows?ws=<workspace>&id=<id>` opens one workflow to read. That page belongs to Workflows too and
   changes nothing. Its title is the workflow's name, also in the browser's tab. Its crumbs are
   "Workflows › Symphony", and the select of the narrow bar shows that line. The workspace and the
-  description stand under the title. The page shows the steps as Workflow settings does, and the file as
-  it is saved, also the file of a workflow that comes with the factory. The first step of the job is open
-  on entry. Its details cannot be closed and name the step's ID. A file that cannot be used opens at its
-  text, with the reason that the list gives. A click on Steps or YAML makes an entry in the browser's
-  history; Back and Forward between the two keep the selected step and read nothing again. The address
-  of the default opens its workspace's settings.
+  description stand under the title. The page shows the workflow's own steps as Workflow settings does,
+  and the file as it is saved, also the file of a workflow that comes with the factory. The planning and
+  what follows the merge are the same for every workflow of a workspace: they stand in its settings and
+  not here. The first step is open on entry. Its details cannot be closed and name the step's ID. A file
+  that cannot be used opens at its text, with the reason that the list gives. A click on Steps or YAML
+  makes an entry in the browser's history; Back and Forward between the two keep the selected step and
+  read nothing again. The address of the default opens its workspace's settings. An address without a
+  workspace or without an ID opens the list.
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands in "With the coordinator" under Working, after the running jobs and before the folded

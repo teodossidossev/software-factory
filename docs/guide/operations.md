@@ -499,13 +499,12 @@ The script lines in `factory/package.json`:
 "test:browser": "npm run build && node scripts/check-browser.mjs && node scripts/run-tests.mjs browser"
 ```
 
-The dashboard's browser tests open the page in a real Chromium through Playwright; they are not
-part of `npm test`:
+The dashboard's browser tests open the page in the installed Chrome or Chromium
+(`SF_DASHBOARD_CHROME` names another one) through Playwright; they are not part of `npm test`:
 
 ```sh
 cd factory
-npm run browsers         # once per machine: playwright install chromium
-npm run test:browser     # build, check that Chromium is installed, run test/browser/ (node scripts/run-tests.mjs browser: the same concurrency and nice)
+npm run test:browser     # build, look for Chrome (without one: exit code 127), run test/browser/ (node scripts/run-tests.mjs browser: the same concurrency and nice)
 SF_BROWSER_HEADED=1 npm run test:browser   # with a visible window
 ```
 

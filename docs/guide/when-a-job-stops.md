@@ -82,7 +82,7 @@ limits:
 ```
 
 The number counts for jobs started afterwards; a running job keeps the one it started with. The
-Workflows page shows it in its **YAML** view, under **The whole workflow in force**.
+Workflow settings page shows it in its **YAML** view, under **The whole workflow in force**.
 
 ## Decisions: the factory needs your choice
 

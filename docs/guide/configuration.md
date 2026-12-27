@@ -496,11 +496,15 @@ sf workspace list
 same name and path and `--handoff`, `--color` or `--label` to change those fields; without them it
 says `workspace_exists`. `sf workspace remove my-api` removes the registration only (nothing on disk
 changes). The dashboard's **Settings** menu and the page select open **Workspaces**
-(`#settings/workspaces`), **Workflows** (`#workflow`), **Skills** (`#settings/skills`),
+(`#settings/workspaces`), **Workflows** (`#workflows`), **Skills** (`#settings/skills`),
 **Digest settings** (`#settings/digest`) and **Worklog settings** (`#settings/worklog`).
-`#settings` opens Workspaces, `#settings/workflow` opens Workflows, and `#skills` opens Skills.
+`#settings` opens Workspaces, `#settings/workflow` opens Workflow settings, and `#skills` opens Skills.
 Leaving a form with changes on Workspaces, Digest settings or Worklog settings asks
 "Discard unsaved settings?".
+
+**Workflows** follows the workspace filter. Choose the **default** workflow's name to open
+**Workflow settings** (`#workflow`). For shared settings, choose **Settings for all workspaces** under **All workspaces**.
+Use **Export** to download a workspace's workflow file or **New ticket** to use a workflow.
 
 **Workspaces** lists each workspace with its checkout, what happens when a job is ready and
 its live jobs. **Add a workspace** registers one (its name, an absolute path, "When a
@@ -720,14 +724,14 @@ steps:
   `workspaces.json` only when no job started before is still running, because such a job reads it to its
   end.
 - The names are the ones `sf skills` shows; one that starts with a digit or holds a dot cannot be
-  listed. A name that is not installed is refused when you save the file on the Workflows page, by
+  listed. A name that is not installed is refused when you save the file in Workflow settings, by
   `sf workflow validate`, and when a job starts. A skill of the factory's own lists that you have not
   installed is no mistake: the agent works without it, and the job's page names it as missing.
 - A Task can set such a list for itself alone: `overrides: fix:skills=tdd` in its front matter. A Start
   with `last_review:skills` is refused (`workflow_routing_variant`). A Task may repeat
   `last_review:enabled` from the workflow files, and a change to it is refused by the routing check.
 - A change applies to the jobs started after it; a running job keeps the lists it started with. The
-  Workflows page shows each step's skills and who set them: the factory, the shared settings or this
+  Workflow settings page shows each step's skills and who set them: the factory, the shared settings or this
   workspace.
 - Each checker of the plan check, the plan revision and the planner take a list too, under `planning`
   ([planning.md](planning.md#skills-for-the-plan-check-the-revision-and-the-planner), which says when a
@@ -748,7 +752,7 @@ A click on a skill's name shows its `SKILL.md` as plain text in a side panel (Cl
 Install skills with `npx skills add <source>` in a terminal.
 
 The column **Used by** shows the steps that have the skill in the list they go by, with their
-workspaces. A click on a step opens it on the Workflows page, where **YAML** changes its list. A step
+workspaces. A click on a step opens it in Workflow settings, where **YAML** changes its list. A step
 that is off does not count, and neither does a skill that a setting names by its path
 (`last_review_skill`, `SF_PLAN_SKILL`, `SF_REVIEW_SKILL`). Above the table stands the name of a
 workspace whose workflow has a problem, because its steps are not counted. Below it stand the skills

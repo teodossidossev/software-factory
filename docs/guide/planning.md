@@ -95,7 +95,7 @@ Then, for every ticket:
    `tunnel | `.
 2. On the dashboard press **New ticket**. The form is on the left and **What happens next** is on
    the right. Choose the workspace (`my-app`; the form starts on the one you last created a ticket
-   in), then choose **Workflow**. The workspace's usual workflow is selected when available. For
+   in), then choose **Workflow**. The workspace's default is selected when available. For
    this walkthrough choose one with an Implementer, such as **Classic**. **Key** is required
    (`APP-12` in this example). The factory fills in "The next free key." of the workspace, and a
    key you type stays. A key any Task file, archived Task file or job of the workspace still
@@ -132,7 +132,7 @@ Then, for every ticket:
    with the front matter (`ticket`, `title`, `base`: the branch `origin/HEAD` points at, else
    `main`), a heading and `## Status: waiting for the Context owner`. Your words are kept apart
    (in the state directory) for the conversation. Its row appears in the board's Waiting column,
-   under Drafts. If you chose a workflow other than the workspace's usual one, the skeleton names
+   under Drafts. If you choose a workflow other than the workspace's default, the skeleton names
    it in `workflow:`. That choice carries into the finished Task unless the planner writes a
    different one.
 4. Open Drafts and press its **Open the plan**: the planned ticket's page. Press **Plan ↗** in its
@@ -330,12 +330,12 @@ planning:
     planning_source: jira   # planner, the default, when omitted
 ```
 
-The Workflows page shows the source in the Request stage's details. If the overlay does not load,
+Workflow settings shows the source in the Request stage's details. If the overlay does not load,
 the workspace plans with a planner session and the New ticket form says why.
 
 In such a workspace, choose a workflow with an Implementer in **New ticket** and enter the Jira
 issue key. **Create and check** reads the issue, saves it as the Task file, asks for a check and
-opens the ticket's page. If you chose a workflow other than the workspace's usual one, the Task
+opens the ticket's page. If you choose a workflow other than the workspace's default, the Task
 names it in `workflow:`. The Task keeps the issue's text between two
 `<!-- sf:jira-snapshot -->` lines and records its source, its revision and a hash of the copied
 part, with the Jira estimate and its points. You may add notes after the copied part, other front
@@ -350,7 +350,8 @@ Jira site is no longer the saved one, and on a Task without a saved Jira source.
 edits on the page, Refresh keeps your text and shows the refreshed file in Preview. Save waits
 for Reload, so copy your edits before reloading.
 
-The settings of the planning and of the job stand on the Workflows page, in three views. **Steps**
+In **Settings** › **Workflows**, choose the workspace's **default** workflow to open
+**Workflow settings**. It has three views for planning and job settings. **Steps**
 shows how a ticket reaches main in one workspace: a click on a step or on a value opens a form that
 changes the model and the effort, whether an optional step, the plan check or the plan revision runs,
 who checks a plan, in how many rounds it is revised, and what becomes of what a step of your own
@@ -363,8 +364,8 @@ workspace that it is made for, and nothing is written before **Save**.
 
 To set the plan check, the plan revision, the approval, the plan source, the budget of the rule files
 ([`rules_max_bytes`](configuration.md#coding-rules)), a step's model or a limit once for all
-workspaces, choose **All workspaces**, the first entry in the Workflows page's list of workspaces. Its
-buttons, the **YAML** view with the file as text and **Save** work as for one workspace. The page says
+workspaces, choose **All workspaces** in the top bar on **Workflows**, then **Settings for all
+workspaces**. The buttons, **YAML** view and **Save** work as for one workspace. The page says
 before Save which workspaces a value reaches, and refuses a value that would break one of them.
 
 The page writes `workflows/_shared.yaml` in the settings folder (`~/.config/software-factory`), which
@@ -386,15 +387,15 @@ steps:
 
 - A workspace **without a settings file of its own** inherits the shared file as it is.
 - To **change a field** for one workspace, give it `workflows/<workspace>.yaml` with
-  `extends: shared` and only the fields that differ. The Workflows page starts such a file for you in
+  `extends: shared` and only the fields that differ. Workflow settings starts such a file for you in
   its **YAML** view; it is written with your first change and **Save**.
 - To **leave the shared file**, write `extends: classic` in the workspace's file: nothing of the
   shared file then reaches that workspace.
 
 A change takes effect without a restart: the planning settings the next time they are read (the
 planner's skills in a planning copy at its next `sf planner setup`), the steps and the limits with the
-next job started. A running job keeps the ones it started with. The Workflows
-page names the file each value comes from. A mistake in the shared file stops
+next job started. A running job keeps the ones it started with. Workflow settings
+names the file each value comes from. A mistake in the shared file stops
 every workspace that uses it. The page checks each of them before it saves. After a change by hand,
 check them with `sf workflow validate <workspace>`. It checks the file as the start of a job does, with
 the settings of your environment file. A file that passes can still give warnings, each on a line of
@@ -490,7 +491,7 @@ For any workflow of your own:
 - **Use it for one Task** by choosing **Quick look** in **New ticket** and pressing **Create and
   start** after you fill in the goal and outcome. For a Task you write by hand, put
   `workflow: quick-look` in its header. The steps then run as the file says. What the settings
-  files change in the workspace's usual workflow does not reach it.
+  files change in the workspace's default workflow does not reach it.
 - **Use it for the whole workspace** with `extends: quick-look` in `workflows/<workspace>.yaml`. That
   file can then change its steps, as it changes those of the classic workflow.
 
@@ -531,12 +532,12 @@ planning:
   its own, the next one has the new ones. If a listed skill is no longer installed, the check or the
   revision fails and names it: install it, or take it out of the list.
 
-The Workflows page shows each of these lists and where it comes from.
+Workflow settings shows each of these lists and where it comes from.
 
 ### A step of your own
 
 Claude can read every change by a skill of your choice right after Implement, before the reviews. In
-Steps on the Workflows page, choose "Add a step" after Implement and pick a skill. For all workspaces
+**Steps** in Workflow settings, choose "Add a step" after Implement and pick a skill. For all workspaces
 that use the shared settings, choose "All workspaces" first.
 
 Or add the step to a workspace's file, or to the shared file for all workspaces:

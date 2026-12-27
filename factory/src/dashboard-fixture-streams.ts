@@ -60,6 +60,7 @@ export const OWN_STEPS: Readonly<Record<string, OwnStepsView>> = {
   ] },
   'SF-19': { current: 0, steps: [ownStep('count_letters', 'command', 'failed', { exit_code: 2 })] },
   'SF-20': { current: 0, steps: [ownStep('publish_page', 'command', 'asks')] },
+  'SF-23': { current: 1, steps: [ownStep('compare_greetings', 'skill', 'passed'), ownStep('go_on', 'question', 'asks')] },
 };
 // The step in place, for the job's row.
 export function ownStepOf(ticket: string): Pick<JobRow, 'own_step'> {
@@ -92,6 +93,13 @@ export function ownResults(stream: readonly StreamEntry[]): NonNullable<JobDetai
     }];
   });
 }
+// A workflow step that asks, after the one before it has left its result.
+export const QUESTION = 'The step go_on asks: The short greeting came out best. Shall we write it on the front page?';
+export const QUESTION_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('10:49'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  { k: '1', ts: at('11:00'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'Readers remember the short greeting. The long one says the same twice.', comments: 0, to_fix: 0, error: null, findings: [] },
+  { k: '2', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code: 'workflow_question', msg: QUESTION, stop_code: 'workflow_question', stop_kind: 'decision' },
+];
 
 export const STREAM: StreamEntry[] = [
   { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-1.', first: 'Implement SF-1.', task_changed: false },

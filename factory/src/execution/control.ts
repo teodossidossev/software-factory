@@ -32,7 +32,7 @@ import { atCommandStop, commandStop, factoryRetryRefused, mayRunAgain, OWN_COMMA
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { classicRunGone, refuseOldRun } from './workflow-dispatch.js';
 import { validateRecovery, workflowReplay } from './workflow-dispatch-recovery.js';
-import { answerUnsaved, atEarlyOwnStep, checkStepRequest, checkStepWorktree, type StepAnswer, stepAnswer, workflowOver } from './workflow-step-control.js';
+import { answerUnsaved, atEarlyOwnStep, checkStepRequest, checkStepWorktree, type StepAnswer, stepAnswer, WORKFLOW_QUESTION, workflowOver } from './workflow-step-control.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { checkMrWorktree } from './mr-limit.js';
 import { refuseDesignHold } from './workflow-design-proof.js';
@@ -570,8 +570,8 @@ export class ControlPart {
   // step, which the checkpoint has before the job leaves its stop. Any other saved result is
   // followed, and a session without one runs again. A shell command runs again only where its own
   // two stops asked for it. An edge of the template for a command of the user is not asked.
-  // An answer enters the step here too. The mark of the launch is not taken away for it, so nothing
-  // runs again, and the step puts the answer's own mark in its place.
+  // An answer to a command keeps its launch mark until the step marks the answer in its place.
+  // After an unhandled No the next answer opens a visit of the same question.
   #enterStep(workspace: string, ticket: string, request: Extract<RunnerRequest, { kind: 'retry' | 'answer' }> & AskedAt): Promise<{ state: JobState; iteration: number; branch: string }> {
     return lockedJob(this.#locks, { workspace, ticket }, async () => {
       const job = await this.#store.job(workspace, ticket);
@@ -579,8 +579,11 @@ export class ControlPart {
         throw new FactoryError('invalid_state', `The job is not at a step before its first change; it is ${job.state}.`);
       }
       const { store, snapshot, checkpoint } = await this.#recovery(job);
-      const answer = request.kind === 'answer' ? stepAnswer(request, checkpoint) : undefined;
-      await (answer !== undefined || checkpoint === undefined || !mayRunAgain(job, snapshot.payload.workflow, checkpoint, request.asked_at) ? undefined : store.amend((next) => {
+      const question = job.error?.code === WORKFLOW_QUESTION;
+      const answer = request.kind === 'answer' ? stepAnswer(request, checkpoint, question) : undefined;
+      const again = checkpoint !== undefined && (answer === undefined ? mayRunAgain(job, snapshot.payload.workflow, checkpoint, request.asked_at)
+        : question && checkpoint.attempts[checkpoint.position.attempt ?? '']?.disposition === 'completed');
+      await (!again ? undefined : store.amend((next) => {
         const { position, decisions: { last } } = next;
         if (position.attempt !== null && job.error?.code === OWN_COMMAND_UNKNOWN) {
           // Without the mark of its launch the command runs again in the same visit.
@@ -592,7 +595,7 @@ export class ControlPart {
         position.attempt = null;
         delete next.results[position.stepId];
         return true;
-      }));
+      }).catch((error: unknown) => { throw question ? (console.error(error), answerUnsaved()) : error; }));
       const next = answer === undefined ? await this.#store.transition(job, 'running_step', 'retry_step') : await this.#store.transition(job, 'running_step', 'answer_step');
       await this.#peers.reviews.startReview(next, answer);
       if (answer?.saved === false) {

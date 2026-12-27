@@ -539,13 +539,15 @@ test('a Task without workflow: in a workspace whose settings extend a workflow w
   assert.equal((await reviewLog(env)).at(-1)!.prompt, outcomePrompt(checkPrompt('C-17', content), ['- first: a read-only session with the skills grilling', LOOK_STEPS[1]!]));
 });
 
-test('a step of such a workflow that runs a command: the prompt has its text, without a token and at most 200 characters of it, and its condition', async () => {
+test('a command or a question in such a workflow: the prompt has its text, without a token and at most 200 characters of it, and its condition', async () => {
   const content = taskText('C-30', `${LOOK}${POINTS}`, LOOK_BODY);
   const { env } = await checkEnv('check-steps-command', 'C-30', content);
   const far = `echo ${'far '.repeat(60)}`;
   // The cut at 200 characters goes through the token.
   const late = `echo ${'x'.repeat(180)} API_TOKEN=abc123def456 ./late.sh`;
-  await putWorkflow(env, `${quickLook()}    - {id: launch, action: run, shell: "API_TOKEN=abc123 ./launch.sh   --count 3\\nwait"}
+  await putWorkflow(env, `${quickLook()}    - {id: go, action: ask, text: "Is API_TOKEN=\\"abc123\\n abc124\\"   good?\\nDo we fly?"}
+    - {id: signs, action: ask, text: "${'🌤'.repeat(201)}?"}
+    - {id: launch, action: run, shell: "API_TOKEN=abc123 ./launch.sh   --count 3\\nwait"}
     - {id: land, action: run, shell: "${far}", when: {result: launch, status: pass}}
     - {id: late, action: run, shell: "${late}"}
 `);
@@ -554,6 +556,8 @@ test('a step of such a workflow that runs a command: the prompt has its text, wi
   assert.equal(run.code, 0, run.stdout);
   const { prompt } = (await reviewLog(env)).at(-1)!;
   assert.equal(prompt, outcomePrompt(checkPrompt('C-30', content), [...LOOK_STEPS,
+    '- go: the question "Is API_TOKEN=[redacted]   good? Do we fly?", which a person answers with Yes or No',
+    `- signs: the question "${'🌤'.repeat(200)}…", which a person answers with Yes or No`,
     '- launch: the command "API_TOKEN=[redacted] ./launch.sh   --count 3\\nwait", with a read-only tree and no network',
     `- land: the command "${far.slice(0, 200)}…", with a read-only tree and no network; it runs only when {"result":"launch","status":"pass"}`,
     `- late: the command "${`echo ${'x'.repeat(180)} API_TOKEN=[redacted] ./late.sh`.slice(0, 200)}…", with a read-only tree and no network`]));

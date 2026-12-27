@@ -25,6 +25,7 @@ import { coordinatorView } from '../src/dashboard-reads.js';
 import { Landings, LANDINGS_READ_MS } from '../src/dashboard-landings.js';
 import { landingId, type LandingRecord, type LandingStatus, listLandings, writeLanding } from '../src/execution/auto-land.js';
 import { archivedDelivery, type DeliveryView, deliveryView } from '../src/dashboard-delivery.js';
+import { projectOwnSteps } from '../src/own-steps-view.js';
 import { commandClassic, readCommandAttempt, writeResultAt } from '../src/review-result-store.js';
 import { visualResult } from '../src/review-results.js';
 import { type VisualCase, visualFolder } from '../src/visual-result.js';
@@ -967,6 +968,36 @@ test('dashboard (SF-416): the settings a workflow references, with values and so
         process.env.SF_MAX_JOBS = saved;
       }
     }
+  });
+});
+
+test('dashboard: a step of a workspace\'s own workflow shows what it asks, without a secret, and only the settings that the loader takes there', async () => {
+  await withConfigDir('dash-workflows-own', async (config) => {
+    await saveRegistry({ workspaces: { app: { read_checkout: join(temp, 'app-repo') } } }, config);
+    await mkdir(join(config, 'workflows', 'app'), { recursive: true });
+    const secret = `ghp_${'a1B2'.repeat(9)}`;
+    await writeFile(join(config, 'workflows', 'app', 'route.yaml'), [
+      'schema_version: 1', 'id: route', 'flow:', '  id: steps', '  kind: sequential', '  children:',
+      '    - {id: look, action: skill, skills: [code-review], optional: true}', '    - {id: launch, action: run, shell: "true"}',
+      `    - {id: tests, action: ask, text: "Do we fly\\nwith ${secret}?", optional: true}`, '    - {id: land, action: ask, text: "Is API_TOKEN=\\"abc123\\n  def456\\" right?"}', '',
+    ].join('\n'));
+    await writeFile(join(config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: route\n');
+    const shown = async () => {
+      const view = (await readWorkflowView('app', config, false, EDITOR_CONFIG))!.selection!;
+      assert.ok(view.state === 'ok', JSON.stringify(view));
+      assert.ok(![secret, 'abc123', 'def456'].some((part) => JSON.stringify(view).includes(part)));
+      return Object.fromEntries(view.nodes.flatMap((node) => (node.type === 'step' ? [[node.id, node]] : [])));
+    };
+    const steps = await shown();
+    assert.deepEqual([steps.tests!.question, steps.land!.question, steps.launch!.question, steps.look!.question], ['Do we fly with [redacted]?', 'Is API_TOKEN=[redacted] right?', null, null]);
+    assert.deepEqual([steps.tests!.overlay_paths, steps.land!.overlay_paths], [['steps.tests.when', 'steps.tests.enabled'], ['steps.land.when']]);
+    const fields = (id: string) => steps[id]!.overlay_paths.map((path) => path.split(' ')[0]!.split('.')[2]);
+    assert.deepEqual(fields('launch'), ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'command', 'lock', 'ports']);
+    assert.deepEqual(fields('look'), ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled']);
+    // A job that waits at the last one shows both of them as questions above its Stream.
+    const at = { groupPath: [], stepId: 'land', attempt: null };
+    const list = projectOwnSteps((await loadWorkflow('app', config)).workflow, { position: at, attempts: {}, results: {}, context: { edgeCapSettings: {} } }, { state: 'needs_human', error: { code: 'workflow_question', message: '' } });
+    assert.deepEqual(list!.steps.map(({ id, kind }) => [id, kind]), [['look', 'skill'], ['launch', 'command'], ['tests', 'question'], ['land', 'question']]);
   });
 });
 
@@ -2044,7 +2075,7 @@ test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical ro
   });
 });
 
-test('dashboard (SF-423): home_user_only marks the stops only the user decides: a waiting decision, failed tests or e2e, the unmet quality floor, ledger entries to settle; no other stop or state', async () => {
+test('dashboard (SF-423): home_user_only marks the stops only the user decides: a waiting decision, a question of the workflow, failed tests or e2e, the unmet quality floor, ledger entries to settle; no other stop or state', async () => {
   await withDashboard('dash-home-user-only', fakeActions(), async (dashboard, { jobs, job }) => {
     const base = dashboard.url;
     const at = '2026-11-01T10:06:00.000Z';
@@ -2054,7 +2085,7 @@ test('dashboard (SF-423): home_user_only marks the stops only the user decides: 
     });
     const row = async (): Promise<Record<string, unknown>> => JSON.parse((await fetchRaw(new URL('api/jobs', base))).body).jobs.find((candidate: Job) => candidate.ticket === 'T-1');
     const cases: Array<[string, boolean]> = [
-      ['decision_requested', true], ['tests_failed', true], ['e2e_failed', true], ['workflow_floor_unmet', true],
+      ['decision_requested', true], ['workflow_question', true], ['tests_failed', true], ['e2e_failed', true], ['workflow_floor_unmet', true],
       // A review cap with a Fix or Say path, an error and an unknown code follow the ordinary ownership.
       ['gate_rounds', false], ['iteration_limit', false], ['max_turns', false], ['mr_failed', false], ['tests_unavailable', false], ['odd_code', false],
     ];

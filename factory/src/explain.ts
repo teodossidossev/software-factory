@@ -8,7 +8,7 @@ import { acceptedBy } from './accepted-findings.js';
 import { writeFileAtomic } from './atomic.js';
 import { MAX_MODEL_INPUT_CHARS } from './digest.js';
 import { digestSessionOptions } from './digest-run.js';
-import { atEarlyOwnStep } from './execution/workflow-step-control.js';
+import { atEarlyOwnStep, WORKFLOW_QUESTION } from './execution/workflow-step-control.js';
 import { jobUserMessages } from './job-stream.js';
 import { claudeReviews, type Job, type JobStore, oldRun } from './jobs.js';
 import { DECISIONS, type LedgerEntry, unsettled } from './ledger.js';
@@ -55,7 +55,8 @@ export interface StopId {
 }
 
 export function stopId(job: Job): StopId | null {
-  return job.state === 'needs_human' ? { at: job.updated_at, code: job.error?.code ?? '' } : null;
+  // A question explains itself.
+  return job.state === 'needs_human' && job.error?.code !== WORKFLOW_QUESTION ? { at: job.updated_at, code: job.error?.code ?? '' } : null;
 }
 
 export const sameStop = (a: StopId, b: StopId): boolean => a.at === b.at && a.code === b.code;

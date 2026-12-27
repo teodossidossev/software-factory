@@ -70,6 +70,7 @@ const RUNNING_STEP = '#fixture/SF-17';
 const COMPLETED = '#fixture/SF-18';
 // The two stops of a workflow step's command.
 const COMMANDS = ['#fixture/SF-19', '#fixture/SF-20'];
+const QUESTION = '#fixture/SF-23';
 const OWN_WORKFLOW = [RUNNING_STEP, COMPLETED, `${COMPLETED}/changes`, `${COMPLETED}/mr`];
 // The Merge request screens of the four managed previews, in PAGES order.
 const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixture/${ticket}/mr`);
@@ -116,7 +117,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // screen: the ready job's, the landing job's and the archived run's.
     // The composer's also the running step's, which has no message box, and that of the stop whose
     // message box takes the words of an answer.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMMANDS[1]!, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION]], ['review-results.ts', [J, `${J}/mr`, COMPLETED, ...COMMANDS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
@@ -1084,6 +1085,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
     '/api/jobs/fixture/SF-17', '/api/jobs/fixture/SF-17/stream', '/api/jobs/fixture/SF-18', '/api/jobs/fixture/SF-18/stream', '/api/jobs/fixture/SF-18/changes',
     '/api/jobs/fixture/SF-19', '/api/jobs/fixture/SF-19/stream', '/api/jobs/fixture/SF-20', '/api/jobs/fixture/SF-20/stream',
+    '/api/jobs/fixture/SF-23', '/api/jobs/fixture/SF-23/stream',
   ];
   for (const path of reads) {
     assert.equal(fixtureReply(path, new URLSearchParams())?.kind, 'json', path);
@@ -1115,10 +1117,11 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.deepEqual([first.t === 'state' && first.to, entries.every(({ it }) => it === 0)], ['running_step', true]);
   }
   // The two jobs at a command's stop, with Retry and Abort, and where nobody knows how the command
-  // ended with a person's two answers between them.
-  const stops = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => COMMANDS.includes(`#fixture/${row.ticket}`));
+  // ended with a person's two answers between them. The question offers the two answers and Abort.
+  const stops = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => [...COMMANDS, QUESTION].includes(`#fixture/${row.ticket}`));
   assert.deepEqual(stops.map((row) => [row.ticket, row.state, row.early_step, row.error?.code, row.stop_code, row.actions.map(({ action }) => action)]), [
     ['SF-19', 'needs_human', true, 'own_command_failed', 'own_command_failed', ['retry', 'abort']], ['SF-20', 'needs_human', true, 'own_command_unknown', 'own_command_unknown', ['retry', 'answer-yes', 'answer-no', 'abort']],
+    ['SF-23', 'needs_human', true, 'workflow_question', 'workflow_question', ['answer-yes', 'answer-no', 'abort']],
   ]);
   // Each of their steps has its result beside the entry, which the parser of a saved result reads
   // whole: its step, status, end and cost, the words of the entry, and the time it took.

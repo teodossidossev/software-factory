@@ -1,7 +1,7 @@
 // Classify inserts into planning, the job, or landing.
 // Diagnostics identify fields without quoting supplied values.
 import { handlerIn, type Path, place, type Problem, runOnProblem } from './workflow-graph.js';
-import { CLAUDE_EFFORTS, isGroup, MERGE_STAGE, MESSAGE_HANDLER, OWN_STEP_HANDLER, type Step, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { CLAUDE_EFFORTS, isGroup, MERGE_STAGE, MESSAGE_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Step, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Container = Json[] | { [key: string]: Json };
@@ -117,7 +117,7 @@ export function messageProblems(workflow: Template): Problem[] {
   const nodes = place(workflow.flow);
   const inJob = nodes.flatMap(({ node, path }): Problem[] => (isGroup(node) ? []
     : isMessage(bindings, node) ? [{ path: [...path, 'action'], message: ONLY_AFTER_MERGE, alternatives: [['bindings', 'actions', node.action, 'handler']] }]
-      : ['to', 'text'].filter((field) => Object.hasOwn(node, field)).map((field) => ({ path: [...path, field], message: `Only a step with the action message takes ${field}: remove it here.` }))));
+      : ['to', ...(handlerIn(bindings.actions, node.action) === OWN_QUESTION_HANDLER ? [] : ['text'])].filter((field) => Object.hasOwn(node, field)).map((field) => ({ path: [...path, field], message: `Only a step with the action message takes ${field}: remove it here.` }))));
   const ids = new Set([...nodes.map(({ node }) => node.id), ...(landing?.stages ?? []).map((stage) => stage.id)]);
   const builtin = (name: string | undefined): boolean => name !== undefined && bindings.executors !== undefined && Object.hasOwn(bindings.executors, name) && bindings.executors[name]!.kind === 'builtin';
   return [...inJob, ...(landing?.steps ?? []).flatMap((step, index) => {

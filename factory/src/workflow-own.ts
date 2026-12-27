@@ -2,8 +2,9 @@
 // leave out, and the rules, texts and warnings that templates do not have.
 // Such a workflow holds only sequences of the workspace's own steps, so a rule refuses what its run
 // could never follow.
-import { CAP_REQUIRED, commandProblems, handlerIn, isBackward, type Path, place, type Placed, type Problem, UNCAPPED } from './workflow-graph.js';
-import { type Group, isGroup, OWN_COMMAND_HANDLER, OWN_STEP_HANDLER, type OwnWorkflow, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
+import type { Scrub } from './result-text.js';
+import { CAP_REQUIRED, commandProblems, handlerIn, isBackward, type Path, place, type Placed, type Problem, questionProblems, UNCAPPED } from './workflow-graph.js';
+import { type Group, isGroup, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type OwnWorkflow, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
 import type { Diagnostic, Source } from './workflow-source.js';
 
 type Bindings = Template['bindings'];
@@ -17,7 +18,7 @@ interface Expansion { actions: NonNullable<Bindings['actions']>; commands: Comma
 export function expandOwn(written: OwnWorkflow, classic: Template): { workflow: Template; problems: Problem[] } {
   const { executors, actions } = classic.bindings;
   const into: Expansion = {
-    actions: { skill: actions!.skill!, run: { executor: 'command', handler: OWN_COMMAND_HANDLER }, message: actions!.message!, ...written.bindings?.actions },
+    actions: { skill: actions!.skill!, run: { executor: 'command', handler: OWN_COMMAND_HANDLER }, ask: { executor: 'builtin', handler: OWN_QUESTION_HANDLER }, message: actions!.message!, ...written.bindings?.actions },
     commands: { ...written.bindings?.commands }, named: written.bindings?.commands ?? {}, problems: [],
   };
   const flow = expandGroup(written.flow, ['flow'], into);
@@ -44,11 +45,12 @@ function expandGroup(group: OwnWorkflow['flow'], path: Path, into: Expansion): G
 function expandStep({ shell, ...step }: Exclude<OwnWorkflow['flow']['children'][number], { kind: string }>, path: Path, { actions, commands, named, problems }: Expansion): Step {
   const executor = step.executor ?? (Object.hasOwn(actions, step.action) ? actions[step.action]!.executor : 'claude');
   const refuse = (message: string): void => void problems.push({ path: [...path, 'shell'], message });
-  if (handlerIn(actions, step.action) !== OWN_COMMAND_HANDLER) {
+  const handler = handlerIn(actions, step.action);
+  if (handler !== OWN_COMMAND_HANDLER) {
     if (shell !== undefined) {
       refuse('Only a step with the action run takes shell.');
     }
-    return { ...step, executor, findings: step.findings ?? 'comments' };
+    return { ...step, executor, ...(handler === OWN_QUESTION_HANDLER ? {} : { findings: step.findings ?? 'comments' }) };
   }
   if (shell === undefined && step.command === undefined) {
     refuse('Write the command in shell.');
@@ -95,6 +97,10 @@ export function ownFlowProblems(workflow: Template, classic: Template): Problem[
     const handler = handlerIn(workflow.bindings.actions, node.action);
     if (handler === OWN_COMMAND_HANDLER) {
       problems.push(...commandProblems(workflow.bindings, node, path));
+      continue;
+    }
+    if (handler === OWN_QUESTION_HANDLER) {
+      problems.push(...questionProblems(workflow.bindings, node, path));
       continue;
     }
     if (handler !== OWN_STEP_HANDLER) {
@@ -188,9 +194,23 @@ export function ownRouteProblems(workflow: Template): Problem[] {
   return [...steps, ...edges];
 }
 
+// A question as it is shown: redacted, with each line break as a space. Zl and Zp are the separators
+// of lines and paragraphs. A line break can hide a secret from the redaction, and a secret can hold
+// one itself, so the text is redacted both as it is written and on its one line.
+export function questionLine(text: string, scrub: Scrub): string {
+  return scrub.freeText(scrub.freeText(text).replace(/\s*[\r\n\p{Zl}\p{Zp}]\s*/gu, ' ').trim());
+}
+
+const ONWARD = 'Add a failure transition to send it to another step.';
+const OWN_FAILURE: Readonly<Record<string, string>> = {
+  [OWN_STEP_HANDLER]: `If this step still fails after the automatic tries, the job pauses for a person. ${ONWARD}`,
+  [OWN_COMMAND_HANDLER]: `If this command fails, the job pauses for a person. ${ONWARD}`,
+  [OWN_QUESTION_HANDLER]: `If the answer is No, the job asks again. ${ONWARD}`,
+};
+
 // Start and Restart do not repeat these warnings, only the command that checks the file gives them.
 export function ownWarnings(workflow: Template, cite: (path: Path, message: string) => Diagnostic): Diagnostic[] {
   const handled = new Set((workflow.transitions ?? []).filter(({ from }) => from.status === 'fail').map(({ from }) => from.node));
   return place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) || node.enabled === false || handled.has(node.id) ? []
-    : [cite(path, `${handlerIn(workflow.bindings.actions, node.action) === OWN_COMMAND_HANDLER ? 'If this command fails' : 'If this step still fails after the automatic tries'}, the job pauses for a person. Add a failure transition to send it to another step.`)]));
+    : [cite(path, OWN_FAILURE[handlerIn(workflow.bindings.actions, node.action) ?? ''] ?? OWN_FAILURE[OWN_STEP_HANDLER]!)]));
 }

@@ -44,6 +44,8 @@ import { DEFAULT_TASK_CHECK_POLICY, policyOf, resolveTaskCheckPolicy, rulesBudge
 import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview, taskWriteFiles } from '../src/task-file.js';
 import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
+import { ownSequence } from '../src/workflow-graph.js';
+import { questionLine } from '../src/workflow-own.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
 import { NO_TEST_COMMAND_WARNING, noAddressWarning } from '../src/workflow-warnings.js';
@@ -53,7 +55,7 @@ import { claimLimits, parseSnapshot, prepareWorkflowSnapshot, resolveLimits, typ
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
-import { WITHHELD_LINE } from '../src/redact.js';
+import { Redactor, WITHHELD_LINE } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
 import { DEFAULT_ROLES } from '../src/skill-roles.js';
 import { jobSkills, stepLists, turnSkills } from '../src/skills.js';
@@ -3743,7 +3745,7 @@ test('an own workflow: what the short file leaves out is filled in, and the shor
   const { bindings } = (await loadWorkflow('demo', root)).workflow;
   assert.deepEqual(workflow.bindings, {
     executors: { claude: bindings.executors!.claude, command: bindings.executors!.command, builtin: bindings.executors!.builtin },
-    actions: { skill: bindings.actions!.skill, run: { executor: 'command', handler: 'run' }, message: bindings.actions!.message },
+    actions: { skill: bindings.actions!.skill, run: { executor: 'command', handler: 'run' }, ask: { executor: 'builtin', handler: 'question' }, message: bindings.actions!.message },
   });
   const config = await limitConfig({});
   const short = await freezeLook(root, config);
@@ -3768,7 +3770,7 @@ test('an own workflow: a binding of the file replaces the one of its name whole 
   const { workflow } = await loadLook(root);
   assert.deepEqual(workflow.bindings, {
     executors: { claude: bindings.executors!.claude, command: bindings.executors!.command, builtin: bindings.executors!.builtin, reader: { kind: 'agent', handler: 'claude' } },
-    actions: { skill: { executor: 'claude', handler: 'skill' }, run: { executor: 'command', handler: 'run' }, message: bindings.actions!.message, scan: { executor: 'reader', handler: 'skill', settings: { model: 'SF_MODEL' } } },
+    actions: { skill: { executor: 'claude', handler: 'skill' }, run: { executor: 'command', handler: 'run' }, ask: { executor: 'builtin', handler: 'question' }, message: bindings.actions!.message, scan: { executor: 'reader', handler: 'skill', settings: { model: 'SF_MODEL' } } },
     decisions: { caps: { category_handler: 'cap_reached', mode: 'human', rule_version: 'v1', actions: { stop: 'stop' } } },
   });
   // A step that leaves out its executor has the one of its action.
@@ -4036,6 +4038,96 @@ test('a template may bind the handler run for an action that no step uses, and r
   const said = failureSync(() => buildWorkflow('mini', text));
   assert.ok(said.some((line) => line.startsWith(`mini.yaml:${at(text, 'action: run')}: `) && line.includes('stands only in a workflow that has the workspace\'s own steps alone')), said.join('\n'));
   assert.ok(said.some((line) => line.endsWith(`bindings.commands.check.credentials: ${PLAIN_WORDS}`)), said.join('\n'));
+});
+
+test('an own workflow: a question takes its text alone, and stands in no workflow with an Implementer', async () => {
+  const { root, validate } = await ownWorld();
+  const load = async (text: string) => (await putOwn(root, text), loadLook(root));
+  const asks = (fields: string): string => LAUNCH.replace('{id: launch, action: run, shell: ./mission/launch.sh}', `{id: launch, action: ask${fields}}`);
+  const text = 'Do we fly?';
+  const { workflow } = await load(asks(`, text: ${text}`));
+  assert.deepEqual(workflow.flow.children[0], { id: 'launch', action: 'ask', executor: 'builtin', text });
+  const { stdout, lines: warnings } = validate('quick-look');
+  assert.deepEqual(warnings, [`warning: ${LOOK_FILE}:7:7: flow.children.0: If the answer is No, the job asks again. Add a failure transition to send it to another step.`, `warning: ${LOOK_FILE}:8:7: flow.children.1: ${PAUSE_WORDS}`]);
+  assert.match(stdout, /action: ask\n\s+(?:text: Do we fly\?\n\s+)?executor: builtin/);
+  assert.deepEqual((await load(stdout)).workflow, workflow);
+  assert.deepEqual((await load(asks(`, text: ${text}, executor: builtin`))).workflow, workflow);
+  // A template's handler ask is something else, which no job runs.
+  const bound = (handler: string) => ({ ...workflow, bindings: { ...workflow.bindings, actions: { ...workflow.bindings.actions, ask: { executor: 'builtin', handler } } } });
+  assert.deepEqual([ownSequence(bound('question')), ownSequence(bound('ask'))], [true, false]);
+  // The rocket is one character on the screen and two in the file's text.
+  const longest = `${'a'.repeat(498)}\u{1F680}`;
+  assert.deepEqual((await load(asks(`, text: ${longest}`))).workflow.flow.children[0], { id: 'launch', action: 'ask', executor: 'builtin', text: longest });
+  const missing = 'flow.children.0.text: Write the question in text, in at most 500 characters.';
+  // Each file with the place of its fault in it.
+  for (const [fields, needle, problem] of [
+    ['', '{id: launch', missing], [', text: " "', 'text', missing], [`, text: ${'a'.repeat(501)}`, 'text', missing], [`, text: a${longest}`, 'text', missing],
+    ...['timeout_ms: 5000', 'principles: [usability]', 'session: fresh', 'floor: review', 'lock: null', 'ports: []', 'model: null', 'command: launch'].map((field) => {
+      const name = field.split(':')[0]!;
+      return [`, text: ${text}, ${field}`, field, `flow.children.0.${name}: A step with the action ask takes no ${name}.`] as const;
+    }),
+    [`, text: ${text}, executor: claude`, 'action: ask', 'flow.children.0.action: Bind the action ask to an executor of the kind builtin.'],
+    [`, text: ${text}, skills: [tdd]`, 'skills: [tdd]}', 'flow.children.0.skills: Only a Claude or Codex agent step takes skills.'],
+    [`, text: ${text}, shell: ls`, 'shell: ls', 'flow.children.0.shell: Only a step with the action run takes shell.'],
+    [`, text: ${text}, to: SF_WEBHOOK`, 'to: SF_', 'flow.children.0.to: Only a step with the action message takes to: remove it here.'],
+  ] as const) {
+    const own = asks(fields);
+    const lines = await failure(() => load(own));
+    assert.ok(lines.includes(`${LOOK_FILE}:${at(own, needle)}: ${problem}`), `${at(own, needle)} ${problem}\n${lines.join('\n')}`);
+  }
+  const human = `${asks(`, text: ${text}`)}bindings:\n  actions: {ask: {executor: person, handler: question}}\n  executors: {person: {kind: human, handler: human}}\n`;
+  const person = await failure(() => load(human));
+  assert.ok(person.includes(`${LOOK_FILE}:${at(human, 'action: ask')}: flow.children.0.action: Bind the action ask to an executor of the kind builtin.`), person.join('\n'));
+  // A settings file's own question, and its change of the binding, go through the same checks, at its line.
+  await load(asks(`, text: ${text}`));
+  await writeFile(join(root, 'workflows', 'demo.yaml'), `schema_version: 1
+extends: quick-look
+insert_after:
+  - after: launch
+    step: {id: again, action: ask, executor: builtin}
+`);
+  const inserted = await failure(() => loadWorkflow('demo', root));
+  assert.ok(inserted.some((line) => line.startsWith('workflows/demo.yaml:5:') && line.endsWith('Write the question in text, in at most 500 characters.')), inserted.join('\n'));
+  await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: quick-look\nbindings: {actions: {ask: {executor: claude, handler: question}}}\n');
+  const changed = await failure(() => loadWorkflow('demo', root));
+  assert.ok(changed.some((line) => line.startsWith('workflows/demo.yaml:3:') && line.endsWith('Bind the action ask to an executor of the kind builtin.')), changed.join('\n'));
+  // Each change stands at the field that makes the fault, beside one that is right.
+  const kindWords = 'Bind the action ask to an executor of the kind builtin.';
+  const boundTo = (executor: string): string => `bindings:\n  actions:\n    ask:\n      handler: question\n      executor: ${executor}\n`;
+  for (const [change, needle, problem] of [
+    ['steps:\n  launch:\n    when: {result: launch, status: pass}\n    executor: claude\n', 'executor: claude', `steps.launch.executor: ${kindWords}`],
+    [`steps:\n  launch:\n    executor: claude\n${boundTo('builtin')}`, 'executor: claude', `steps.launch.executor: ${kindWords}`],
+    [`steps:\n  launch:\n    executor: builtin\n${boundTo('claude')}`, 'executor: claude', `bindings.actions.ask.executor: ${kindWords}`],
+    ['bindings:\n  executors:\n    builtin:\n      handler: human\n      kind: human\n', 'kind: human', `bindings.executors.builtin.kind: ${kindWords}`],
+    ['steps:\n  tell:\n    executor: builtin\n    action: ask\n', 'action: ask', 'steps.tell.action: Write the question in text, in at most 500 characters.'],
+  ] as const) {
+    const overlay = `schema_version: 1\nextends: quick-look\n${change}`;
+    await writeFile(join(root, 'workflows', 'demo.yaml'), overlay);
+    const lines = await failure(() => loadWorkflow('demo', root));
+    assert.ok(lines.includes(`workflows/demo.yaml:${at(overlay, needle)}: ${problem}`), `${at(overlay, needle)} ${problem}\n${lines.join('\n')}`);
+  }
+  await writeFile(join(root, 'workflows', 'demo.yaml'), `schema_version: 1
+extends: classic
+bindings:
+  actions: {ask: {executor: builtin, handler: question}}
+insert_after:
+  - after: implement
+    step: {id: go, action: ask, executor: builtin, text: Do we fly?}
+`);
+  const mixed = await failure(() => loadWorkflow('demo', root));
+  assert.ok(mixed.some((line) => line.startsWith('workflows/demo.yaml:7:') && line.endsWith('A step with the action ask stands only in a workflow that has the workspace\'s own steps alone (workflows/<workspace>/<id>.yaml).')), mixed.join('\n'));
+});
+
+test('a question is shown on one line without a secret that a line break splits, or that has one itself', () => {
+  const scrub = new Redactor({ cwd: '', env: { SF_TEST_LINES: 'first-line\nsecond-line' } });
+  for (const [text, shown] of [
+    ['Is API_TOKEN="abc\ndef" right?', 'Is API_TOKEN=[redacted] right?'],
+    ['Is {"password": "abc\r\n  def"} right?', 'Is {"password": "[redacted]"} right?'],
+    ['Is first-line\nsecond-line right?', 'Is [redacted] right?'],
+    ['\nGo   on?  Now?\n', 'Go   on? Now?'],
+  ] as const) {
+    assert.equal(questionLine(text, scrub), shown);
+  }
 });
 
 test('an own workflow is read as a regular file with one link in a real folder, for a claim and for sf workflow validate; only a file that is not there leads on to the templates', async () => {

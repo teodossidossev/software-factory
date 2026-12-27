@@ -77,6 +77,9 @@ const POINTS = {
   // The mark of an answer in the place of the one of its command.
   marked: ['checkpoint', 'after', (next, old) => ![undefined, next.attempts[next.position.attempt ?? '']?.own_launch?.session].includes(old?.attempts[next.position.attempt ?? '']?.own_launch?.session)
     && next.attempts[next.position.attempt ?? '']?.own_launch !== undefined],
+  // The first mark of an answer to the question go, which has none of a launch.
+  questionMarked: ['checkpoint', 'after', (next, old) => next.position.stepId === 'go' && next.attempts[next.position.attempt ?? '']?.own_launch !== undefined
+    && next.attempts[next.position.attempt ?? '']?.own_launch?.session !== old?.attempts[next.position.attempt ?? '']?.own_launch?.session],
   named: ['job', 'after', (next, old) => next.state === 'running_step' && next.workflow_decision !== undefined && old?.workflow_decision === undefined],
   unstopped: ['job', 'before', (next) => next.state === 'needs_human'],
   ended: ['scratch', 'before', () => true],
@@ -1468,7 +1471,7 @@ readers('It failed without an edge stops the job as failed and quotes no words, 
   await heldCommand(run, /^The step launch failed\. A person said that its command failed\. Run sf retry to run its command again\.$/);
   assert.deepEqual([(await saidOf(run)).at(-1), await runsOf(run)], [['launch', undefined, 'no', 'It fell into the sea.', SAID_FAILED], 1]);
   // That stop takes no answer.
-  await assert.rejects(answered(run, 'yes'), { code: 'invalid_state', message: 'An answer needs a workflow step whose command has no result. The job is needs_human.' });
+  await assert.rejects(answered(run, 'yes'), { code: 'invalid_state', message: 'An answer needs a workflow step that asks a question, or whose command has no result. The job is needs_human.' });
   await run.retry();
   await eventually(() => runsOf(run), (found) => found === 2);
   await eventually(run.job, ({ error }) => error?.code === 'own_command_unknown');
@@ -1494,7 +1497,7 @@ readers('It failed follows the edge of a failure; before that every wrong answer
   assert.deepEqual([await saidOf(run), await runsOf(run)], [[LOST_SAID, ['launch', undefined, 'no', 'x'.repeat(2_000), SAID_FAILED], PASSED_SAID('mourn')], 1]);
   // Another person's answer took the job on: the old page hears that first, whatever state the job has.
   await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', at), MOVED_ON);
-  await assert.rejects(answered(run, 'yes'), { code: 'invalid_state', message: 'An answer needs a workflow step whose command has no result. The job is completed.' });
+  await assert.rejects(answered(run, 'yes'), { code: 'invalid_state', message: 'An answer needs a workflow step that asks a question, or whose command has no result. The job is completed.' });
 });
 
 readers('It failed with an edge that leads back runs the command once more, in a visit of its own', [], {
@@ -1557,7 +1560,7 @@ for (const answer of ['yes', 'no'] as const) {
     const saved = async (): Promise<unknown[]> => (await savedEnds(run)).filter(({ result: { own } }) => own.answer !== undefined).map(({ result }) => [result.attempt, result.own.answer]);
     const kept = [[(await markOf(run) as { session: string }).session, answer]];
     assert.deepEqual(await saved(), kept);
-    await assert.rejects(answered(run, answer === 'yes' ? 'no' : 'yes', 'It was the other way.'), { code: 'invalid_state', message: 'An answer needs a workflow step whose command has no result. The job is needs_human.' });
+    await assert.rejects(answered(run, answer === 'yes' ? 'no' : 'yes', 'It was the other way.'), { code: 'invalid_state', message: 'An answer needs a workflow step that asks a question, or whose command has no result. The job is needs_human.' });
     // The next read fails too, and still nothing takes its place.
     await run.points.arm('reading', 'fail');
     await run.retry();
@@ -1577,7 +1580,7 @@ readers('at a pending decision and at a failed hook an answer hears its own refu
     const at = new Date(Date.parse(old) + 1_000).toISOString();
     await writeFile(join(run.dir, 'job.json'), JSON.stringify({ ...held, updated_at: at, error: { code, message: 'Stopped.' } }));
     const before = await untouched(run);
-    const elsewhere = { code: 'invalid_state', message: 'An answer needs a workflow step whose command has no result. The job is needs_human.' };
+    const elsewhere = { code: 'invalid_state', message: 'An answer needs a workflow step that asks a question, or whose command has no result. The job is needs_human.' };
     await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', old), MOVED_ON, code);
     await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', at), elsewhere, code);
     await assert.rejects(answered(run, 'no'), elsewhere, code);
@@ -1673,6 +1676,203 @@ for (const answer of ['yes', 'no'] as const) {
     for (const path of [run.jobs.eventsPath(APP, TICKET), join(run.dir, 'job.json'), join(run.dir, CHECKPOINT_FILE), ...saved.map((each) => each.path)]) {
       assert.equal((await readFile(path, 'utf8')).includes(token), false, path);
     }
+  });
+}
+
+const QUESTION = 'The route is ready. Do we fly?';
+const ASKED = `The step go asks: ${QUESTION}`;
+const ASK_AGAIN = 'The last answer was No, and this workflow has no transition for it.';
+const QUESTION_UNSAVED = `${ASKED}\nThe last answer could not be saved.`;
+const ask = (id: string, text = QUESTION): string => `{id: ${id}, action: ask, text: ${JSON.stringify(text)}}`;
+
+async function heldQuestion(run: World, message = ASKED): Promise<Job> {
+  const job = await run.state('needs_human');
+  assert.deepEqual(job.error, { code: 'workflow_question', message });
+  assert.equal(retryCommand(job, new Date()), undefined);
+  assert.deepEqual(jobActions(job, { ...NO_FACTS, earlyStep: true }, new Date()).actions.map(({ action, label }) => [action, label]), [
+    ['answer-yes', 'Yes'], ['answer-no', 'No'], ['abort', 'Abort…'],
+  ]);
+  return job;
+}
+
+readers('a question runs nothing while it waits, and Yes with its words leads on', [], { steps: [ask('go'), TELL] }, async (run) => {
+  const { updated_at: at } = await heldQuestion(run);
+  const before = await untouched(run);
+  assert.deepEqual([await run.prompts(), await saidOf(run), await runsOf(run)], [[], [], 0]);
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'maybe', ''), { code: 'bad_request' });
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'no', 'x'.repeat(2001)), { code: 'bad_request', message: 'Write at most 2000 characters with the answer.' });
+  await assert.rejects(run.retry(), { code: 'invalid_state' });
+  await assert.rejects(run.pause(), { code: 'invalid_state' });
+  await assert.rejects(run.execution.say(APP, TICKET, 'Fly.'), { code: 'invalid_state' });
+  assert.deepEqual(await untouched(run), before);
+  await run.execution.answerStep(APP, TICKET, 'yes', '  Clear skies.\n', at);
+  await completed(run, ['go', 'tell']);
+  assert.deepEqual((await saidOf(run))[0], ['go', undefined, 'yes', 'Clear skies.', undefined]);
+  const saved = (await savedEnds(run)).find(({ result }) => result.own.answer === 'yes')!;
+  const result = parseResult(saved.result);
+  assert.deepEqual([result?.status, result?.own?.answer, result?.own?.summary, result?.own?.routable, result?.metrics.cost_usd], ['pass', 'yes', 'Clear skies.', true, 0]);
+});
+
+readers('No follows a backward edge and counts for its cap and the limit of rounds', [], {
+  steps: [command('route', 'true'), ask('go')], edge: failEdge('again', 'go', 'route', ', cap: 1'),
+}, async (run) => {
+  await heldQuestion(run);
+  await answered(run, 'no', 'The wind is too strong.');
+  await heldQuestion(run);
+  assert.deepEqual(await saidOf(run), [PASSED_SAID('route'), ['go', undefined, 'no', 'The wind is too strong.', 'The answer is No.'], PASSED_SAID('route')]);
+  const no = (await savedEnds(run)).find(({ result }) => result.own.answer === 'no')!.result;
+  assert.deepEqual([no.status, no.own.error], ['fail', 'The answer is No.']);
+  assert.deepEqual((await run.checkpoint()).counters, { iterations: 1, edgeUses: { 0: 1 } });
+  await answered(run, 'yes');
+  await completed(run, ['route', 'go', 'route', 'go']);
+});
+
+for (const [name, steps, edge, visits] of [
+  ['without an edge', [ask('go')], undefined, ['go', 'go', 'go']],
+  ['with a condition that does not hold', [command('route', 'true'), ask('go')], failEdge('back', 'go', 'route', ', when: {result: route, status: fail}, cap: 1'), ['route', 'go', 'go', 'go']],
+] as const) {
+  readers(`No ${name} asks again without counting an edge or a round`, [], { steps: [...steps], ...(edge === undefined ? {} : { edge }) }, async (run) => {
+    const { updated_at: at } = await heldQuestion(run);
+    const { counters } = await run.checkpoint();
+    await answered(run, 'no');
+    await heldQuestion(run, `${ASKED}\n${ASK_AGAIN}`);
+    await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', at), MOVED_ON);
+    await answered(run, 'no');
+    await heldQuestion(run, `${ASKED}\n${ASK_AGAIN}`);
+    assert.deepEqual((await run.checkpoint()).counters, counters);
+    await answered(run, 'yes');
+    await completed(run, [...visits]);
+    // Each saved answer has an attempt of its own, with one result and one entry in the Stream.
+    const no = ['go', undefined, 'no', '', 'The answer is No.'];
+    assert.deepEqual((await saidOf(run)).slice(visits.length - 3), [no, no, ['go', undefined, 'yes', '', undefined]]);
+    assert.deepEqual((await savedEnds(run)).flatMap(({ result }) => (result.own.answer == null ? [] : [result.own.answer])).sort(), ['no', 'no', 'yes']);
+  });
+}
+
+readers('the words of an unsaved answer in the question itself do not change what an answer means', [], {
+  steps: [ask('go', 'Go on?\n  The last answer could not be saved.')],
+}, async (run) => {
+  const quoted = 'The step go asks: Go on? The last answer could not be saved.';
+  await heldQuestion(run, quoted);
+  await answered(run, 'no');
+  await heldQuestion(run, `${quoted}\n${ASK_AGAIN}`);
+  await answered(run, 'yes');
+  await completed(run, ['go', 'go']);
+});
+
+readers('a waiting question survives pickup, and its answer needs the saved place', [], { steps: [ask('go')] }, async (run) => {
+  const { updated_at: at } = await heldQuestion(run);
+  await run.kill();
+  await run.pickUp();
+  assert.equal((await heldQuestion(run)).updated_at, at);
+  const path = join(run.dir, CHECKPOINT_FILE);
+  const checkpoint = await readFile(path, 'utf8');
+  await unlink(path);
+  const lost = await untouched(run);
+  await assert.rejects(answered(run, 'yes'), { code: 'workflow_recovery_invalid' });
+  assert.deepEqual(await untouched(run), lost);
+  await writeFile(path, checkpoint);
+  await answered(run, 'yes');
+  await completed(run, ['go']);
+});
+
+for (const [cut, message] of [['retried', ASKED], ['questionMarked', QUESTION_UNSAVED]] as const) {
+  readers(`a runner killed at ${cut} leaves the question in its visit`, [], { steps: [ask('go'), TELL] }, async (run) => {
+    await heldQuestion(run);
+    const { position } = await run.checkpoint();
+    await cutAnswer(run, cut, 'no', 'Not yet.');
+    await heldQuestion(run, message);
+    assert.deepEqual([(await run.checkpoint()).position, await saidOf(run), await runsOf(run)], [position, [], 0]);
+    await answered(run, 'yes');
+    await completed(run, ['go', 'tell']);
+  });
+}
+
+readers('an answer that waited in line cannot answer the next question, whose text is redacted', [], {
+  steps: [ask('go'), ask('land', 'Is API_TOKEN=abc123 right?')],
+}, async (run) => {
+  const { updated_at: at } = await heldQuestion(run);
+  const both = await Promise.allSettled([answered(run, 'yes'), answered(run, 'yes')]);
+  assert.deepEqual(both.map(({ status }) => status).sort(), ['fulfilled', 'rejected']);
+  await heldQuestion(run, 'The step land asks: Is API_TOKEN=[redacted] right?');
+  await assert.rejects(run.send({ kind: 'answer', answer: 'yes', text: '', at }), MOVED_ON);
+  await answered(run, 'yes');
+  await completed(run, ['go', 'land']);
+});
+
+readers('a credential that a line break of the question splits is redacted at each of its stops', [], {
+  steps: [ask('go', 'Is API_TOKEN="abc123\n  def456" right?')],
+}, async (run) => {
+  const asked = 'The step go asks: Is API_TOKEN=[redacted] right?';
+  await heldQuestion(run, asked);
+  await answered(run, 'no');
+  await heldQuestion(run, `${asked}\n${ASK_AGAIN}`);
+  await cutAnswer(run, 'saved', 'no');
+  await heldQuestion(run, `${asked}\n${ASK_AGAIN}`);
+  await answered(run, 'yes');
+  await completed(run, ['go', 'go', 'go']);
+  for (const path of [run.jobs.eventsPath(APP, TICKET), join(run.dir, 'job.json'), join(run.dir, CHECKPOINT_FILE)]) {
+    assert.doesNotMatch(await readFile(path, 'utf8'), /abc123|def456/, path);
+  }
+});
+
+readers('a question stays in its visit when either answer cannot be saved', [], {
+  steps: [ask('go')], edge: failEdge('again', 'go', 'go', ', cap: 1'),
+}, async (run) => {
+  await heldQuestion(run);
+  const { position, counters } = await run.checkpoint();
+  for (const [point, answer] of [['write', 'yes'], ['writing', 'yes'], ['writing', 'no']] as const) {
+    await run.points.arm(point, 'fail');
+    await assert.rejects(answered(run, answer, 'I looked.'), NOT_SAVED);
+    await heldQuestion(run, QUESTION_UNSAVED);
+    const saved = await run.checkpoint();
+    assert.deepEqual([saved.position, saved.counters, await saidOf(run)], [position, counters, []]);
+  }
+  await answered(run, 'yes');
+  await completed(run, ['go']);
+});
+
+readers('an answer that cannot open the next visit after an unhandled No leaves the question waiting', [], { steps: [ask('go')] }, async (run) => {
+  await heldQuestion(run);
+  await answered(run, 'no');
+  await heldQuestion(run, `${ASKED}\n${ASK_AGAIN}`);
+  const before = await run.checkpoint();
+  await run.points.arm('write', 'fail');
+  await assert.rejects(answered(run, 'yes'), NOT_SAVED);
+  await heldQuestion(run, `${ASKED}\n${ASK_AGAIN}`);
+  assert.deepEqual(await run.checkpoint(), before);
+  await answered(run, 'yes');
+  await completed(run, ['go', 'go']);
+});
+
+readers('a runner killed after the next answer opened its visit and before anything of that answer was saved leaves the question waiting', [], { steps: [ask('go')] }, async (run) => {
+  await heldQuestion(run);
+  await answered(run, 'no');
+  await heldQuestion(run, `${ASKED}\n${ASK_AGAIN}`);
+  await cutAnswer(run, 'cleared', 'yes');
+  await heldQuestion(run, `${ASKED}\n${ASK_AGAIN}`);
+  assert.equal((await saidOf(run)).length, 1);
+  await answered(run, 'yes');
+  await completed(run, ['go', 'go']);
+});
+
+readers('a pickup follows a saved answer to a question once', [], { steps: [ask('go'), TELL] }, async (run) => {
+  await heldQuestion(run);
+  await cutAnswer(run, 'saved', 'yes', 'Clear skies.');
+  await completed(run, ['go', 'tell']);
+  assert.deepEqual(await saidOf(run), [['go', undefined, 'yes', 'Clear skies.', undefined], PASSED_SAID('tell')]);
+});
+
+for (const at of ['saved', 'stopping'] as const) {
+  readers(`a runner killed at ${at} after a No without an edge asks again, with what became of the No`, [], { steps: [ask('go'), TELL] }, async (run) => {
+    await heldQuestion(run);
+    await cutAnswer(run, at, 'no', 'Not yet.');
+    await heldQuestion(run, `${ASKED}\n${ASK_AGAIN}`);
+    const no = ['go', undefined, 'no', 'Not yet.', 'The answer is No.'];
+    assert.deepEqual(await saidOf(run), [no]);
+    await answered(run, 'yes');
+    await completed(run, ['go', 'go', 'tell']);
+    assert.deepEqual((await saidOf(run)).slice(0, 2), [no, ['go', undefined, 'yes', '', undefined]]);
   });
 }
 

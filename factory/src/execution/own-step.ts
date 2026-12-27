@@ -1,4 +1,5 @@
-// A workspace's own step at the workflow's cursor: a read-only skill, or a command. See ADR 0006.
+// A workspace's own step at the workflow's cursor: a read-only skill, a command, or a question to a
+// person. See ADR 0006.
 // After Implement, the Fix of a skill bypasses the iteration cap and the ledger. Before the first
 // change there is no Fix, and the end of a step leads to the next step or to the end of the job.
 // Publish the result and event before the workflow gate. Recovery can reuse a saved
@@ -11,7 +12,7 @@ import { GATE_REVIEWER } from '../gate.js';
 import { claudeReviews, type Job, type JobStore, now } from '../jobs.js';
 import { LAST_REVIEW_TIMEOUT_MS, type LastReviewInput, type LastReviewOutput, lastReviewComments, MAX_COMMENTS, MAX_SUMMARY_CHARS, ownStepPrompt, runLastReview, skillsMethod } from '../last-review.js';
 import { ownStepEvent, ownStepFailed, type OwnStepOutcome } from '../own-step-result.js';
-import type { Redactor } from '../redact.js';
+import { Redactor } from '../redact.js';
 import { oneLine, REVIEWER } from '../review.js';
 import { canonicalResultPath, type ResultAttemptRef } from '../review-result-store.js';
 import { attemptId, commentFindings, type OwnResultDetails, parseResult, type ResultFinding, type ReviewResult, safeText } from '../review-results.js';
@@ -22,8 +23,9 @@ import { usageLimit } from '../usage-limit.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import type { AttemptRecord } from '../workflow-checkpoint-schema.js';
 import type { WorkflowDecision } from '../workflow-evaluator.js';
+import { questionLine } from '../workflow-own.js';
 import { recoverWorkflow } from '../workflow-recovery.js';
-import { goesToFix, isOwnHandler, OWN_COMMAND_HANDLER, OWN_HANDLERS, OWN_STEP_HANDLER, plainShell, type Step } from '../workflow-schema.js';
+import { goesToFix, isOwnHandler, OWN_COMMAND_HANDLER, OWN_HANDLERS, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Step } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { publishHold } from './agent-holds.js';
 import { journaledLaunch } from './continuation-journal.js';
@@ -45,7 +47,7 @@ import { ownStepFixOf } from './workflow-escalation-settlement.js';
 import { answersVisit, bindStep, gateFacts, type MarkedAnswer, markedAnswer, markedResult } from './workflow-gate-reads.js';
 import { stepOf } from './workflow-hooks.js';
 import { settleActive } from './workflow-sessions.js';
-import { ANSWER_UNSAVED, answerOutcome, type StepAnswer } from './workflow-step-control.js';
+import { ANSWER_UNSAVED, answerOutcome, NO_TRANSITION_FOR_NO, questionAsked, type StepAnswer } from './workflow-step-control.js';
 import { launchModel } from './workflow-step-model.js';
 import { admittedLaunch } from './workflow-stock-launch.js';
 
@@ -64,8 +66,9 @@ export interface OwnStepPeers {
   applying(job: Job, work: () => Promise<void>): Promise<void>;
 }
 
-// An own step with its shell command, which only the handler run has.
-interface OwnAt { step: Step; shell: string | undefined }
+// Only the handler run has a shell command, and only the handler question a question, which is
+// redacted and on one line.
+interface OwnAt { step: Step; shell: string | undefined; question: string | undefined }
 
 type OwnStepAnswer =
   | { ref: ResultAttemptRef | undefined; failed: { code: string; message: string } }
@@ -140,29 +143,39 @@ function failedStop(job: Job, stepId: string, why: string): { code: string; mess
   return { code: 'own_step_failed', message: `The step ${stepId} failed. ${reason}${/[.!?]$/u.test(reason) ? '' : '.'} Run sf retry to run it again.` };
 }
 const NOT_RECORDED = 'Its result could not be recorded.';
-function failedAt(job: Job, stepId: string, end: SavedEnd | undefined, command = false): { code: string; message: string } {
+function failedAt(job: Job, stepId: string, end: SavedEnd | undefined, command = false, question?: string): { code: string; message: string } {
+  if (question !== undefined) {
+    return questionAsked(stepId, question, NO_TRANSITION_FOR_NO);
+  }
   const why = end === undefined ? 'The runner ended before it saved the reason.' : end.error ?? NOT_RECORDED;
   return command ? commandFailed(stepId, why, end?.lines ?? '') : failedStop(job, stepId, why);
 }
 
-const savedAnswer = (job: Job, { step, shell }: OwnAt, result: ReviewResult, ref: ResultAttemptRef, end: SavedEnd | undefined): OwnStepAnswer =>
-  (result.status === 'fail' ? { ref, failed: failedAt(job, step.id, end, shell !== undefined) } : { ref, findings: changesIn(result), left: leftOutAt(end) });
+const savedAnswer = (job: Job, { step, shell, question }: OwnAt, result: ReviewResult, ref: ResultAttemptRef, end: SavedEnd | undefined): OwnStepAnswer =>
+  (result.status === 'fail' ? { ref, failed: failedAt(job, step.id, end, shell !== undefined, question) } : { ref, findings: changesIn(result), left: leftOutAt(end) });
 
-function ownAt(workflow: EffectiveWorkflow, stepId: string): OwnAt | undefined {
+function ownAt(job: Job, workflow: EffectiveWorkflow, stepId: string): OwnAt | undefined {
   const handler = stepHandler(workflow, stepId);
   const step = isOwnHandler(handler) ? stepOf(workflow, stepId) : undefined;
-  return step === undefined ? undefined : { step, shell: handler === OWN_COMMAND_HANDLER && step.command !== undefined ? plainShell(workflow.bindings, step.command) : undefined };
+  if (step === undefined) {
+    return undefined;
+  }
+  if (handler === OWN_QUESTION_HANDLER) {
+    return typeof step.text === 'string' ? { step, shell: undefined, question: questionLine(step.text, new Redactor({ cwd: job.worktree ?? '' })) } : undefined;
+  }
+  return { step, shell: handler === OWN_COMMAND_HANDLER && step.command !== undefined ? plainShell(workflow.bindings, step.command) : undefined, question: undefined };
 }
 
-// A command's saved end answers only with an exit code or with a person's answer. One without either
-// says nothing of what it did.
-const answersStep = ({ shell }: OwnAt, { exit_code: code, answer }: OwnResultDetails): boolean => shell === undefined || typeof code === 'number' || answer !== undefined;
+// Only a person's answer answers a question. A command's saved end answers with an exit code or with
+// a person's answer. One without either says nothing of what it did.
+const answersStep = ({ shell, question }: OwnAt, { exit_code: code, answer }: OwnResultDetails): boolean =>
+  answer !== undefined || (question === undefined && (shell === undefined || typeof code === 'number'));
 
-// What is saved for the visit of a command that was launched: its end, or a person's answer. The mark
-// does not say which. Only a file that is missing, or one that reads and answers nothing, means that
+// What is saved under the mark of a visit: the end of a command, or a person's answer. The mark does
+// not say which. Only a file that is missing, or one that reads and answers nothing, means that
 // nothing is saved. One that cannot be read throws: the job stops with the mark in its place, where no
 // new answer is taken, and Retry reads the file again.
-async function savedForCommand(jobDir: string, record: AttemptRecord, visit: string): Promise<MarkedAnswer | undefined> {
+async function savedUnderMark(jobDir: string, record: AttemptRecord, visit: string): Promise<MarkedAnswer | undefined> {
   const found = await markedAnswer(jobDir, record, visit);
   const { own_launch: launch, stepId } = record;
   if (found !== undefined || launch === undefined) {
@@ -201,7 +214,8 @@ export async function recoveredOwnStepStop(ports: WorkflowPorts, job: Job, { rea
   if (attempt === undefined || !isOwnHandler(handler) || result?.attempt !== source.attempt || result.status !== 'fail') {
     return undefined;
   }
-  return failedAt(job, attempt.stepId, await endOf(ports.store.jobs, job, source.attempt, attempt), handler === OWN_COMMAND_HANDLER);
+  const question = handler === OWN_QUESTION_HANDLER ? ownAt(job, snapshot!.payload.workflow, attempt.stepId)?.question : undefined;
+  return failedAt(job, attempt.stepId, await endOf(ports.store.jobs, job, source.attempt, attempt), handler === OWN_COMMAND_HANDLER, question);
 }
 
 async function unsaved(ports: WorkflowPorts, job: Job, { snapshot, checkpoint }: Recovery): Promise<{ stepId: string; again: boolean; findings: ResultFinding[]; left: string } | undefined> {
@@ -339,7 +353,7 @@ export class OwnStep {
       return false;
     }
     const { workflow } = recovery.snapshot.payload;
-    const own = ownAt(workflow, checkpoint.position.stepId);
+    const own = ownAt(job, workflow, checkpoint.position.stepId);
     if (own === undefined) {
       return this.#fixLeft(job, recovery);
     }
@@ -348,16 +362,26 @@ export class OwnStep {
       await this.#peers.applying(job, () => this.#bound(job, own, visit, attempt));
       return true;
     }
+    const { question } = own;
     const launched = own.shell !== undefined && attempt.own_launch !== undefined;
-    const given = launched && answer?.stepId === own.step.id ? answer : undefined;
+    const given = (launched || question !== undefined) && answer?.stepId === own.step.id ? answer : undefined;
     // From here an answer goes the way of one that a pickup finds: its event once, then its edge.
-    const saved = given !== undefined ? await this.#saveAnswer(job, recovery.store, visit, given)
-      : await (launched ? savedForCommand : markedAnswer)(recovery.store.jobDir, attempt, visit);
+    const saved = given !== undefined ? await this.#saveAnswer(job, recovery.store, visit, given, question !== undefined)
+      : await (launched || question !== undefined ? savedUnderMark : markedAnswer)(recovery.store.jobDir, attempt, visit);
     if (saved !== undefined && answersStep(own, saved.own)) {
       const { result, resultRef } = saved;
       await this.#peers.applying(job, async () => {
         await this.#tell(job, attempt, result);
         await this.#follow(job, own.step.id, savedAnswer(job, own, result, { id: resultRef.attempt, path: resultRef.path }, savedEnd(saved.own)));
+      });
+      return true;
+    }
+    if (question !== undefined) {
+      // The mark of an answer without its result means that the answer was not saved.
+      const last = given !== undefined || attempt.own_launch !== undefined ? ANSWER_UNSAVED : undefined;
+      await this.#peers.applying(job, async () => {
+        await nameEntry(this.#ports, job, checkpoint);
+        await this.#ports.store.transition(await this.#ports.store.job(job.workspace, job.ticket), 'needs_human', 'stop_step', questionAsked(own.step.id, question, last));
       });
       return true;
     }
@@ -424,7 +448,7 @@ export class OwnStep {
   async #bound(job: Job, own: OwnAt, visit: string, attempt: AttemptRecord): Promise<void> {
     const { jobs } = this.#ports.store;
     const result = await boundResult(jobs, job, visit, attempt);
-    if (result === undefined) {
+    if (result === undefined || (own.question !== undefined && result.own?.answer === undefined)) {
       return stopInvalidRecovery(this.#ports, job);
     }
     await this.#tell(job, attempt, result);
@@ -451,7 +475,7 @@ export class OwnStep {
   // the place of its command's first, so a pickup finds the answer once it is saved, and asks again
   // before that. Undefined means it does not count: its mark or its result could not be written. Once
   // its result stands it counts, also where that cannot be read: this throws then.
-  async #saveAnswer(job: Job, store: Recovery['store'], visit: string, answer: StepAnswer): Promise<MarkedAnswer | undefined> {
+  async #saveAnswer(job: Job, store: Recovery['store'], visit: string, answer: StepAnswer, question: boolean): Promise<MarkedAnswer | undefined> {
     const { jobs } = this.#ports.store;
     const at = now();
     const launch = { session: attemptId(at), iteration: job.iteration };
@@ -464,12 +488,12 @@ export class OwnStep {
         return true;
       });
       marked = attempts[visit]!;
-      answer.saved = (await recordOwnStep(jobs, job, job.iteration, answer.stepId, answerOutcome({ yes: answer.yes, text }, at), false, { reviewModel: undefined }, false, { visit, session: launch.session, routable: true })) !== undefined;
+      answer.saved = (await recordOwnStep(jobs, job, job.iteration, answer.stepId, answerOutcome({ yes: answer.yes, text }, at, question), false, { reviewModel: undefined }, false, { visit, session: launch.session, routable: true })) !== undefined;
     } catch (error) {
       console.error(error);
       return undefined;
     }
-    const saved = answer.saved ? await savedForCommand(store.jobDir, marked, visit) : undefined;
+    const saved = answer.saved ? await savedUnderMark(store.jobDir, marked, visit) : undefined;
     answer.saved = saved !== undefined;
     return saved;
   }

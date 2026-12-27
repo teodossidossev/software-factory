@@ -307,6 +307,50 @@ test('job client: words that no answer took stay in the box when the job moves o
   assert.deepEqual(answersSent(page), [{ answer: 'yes', at: '2026-11-01T10:07:00.000Z', text: 'It landed.' }]);
 });
 
+test('job client: a question of a workflow step has Yes and No, and words written in the message box go with the answer', async () => {
+  const question = job('needs_human', { ...EARLY, error: { code: 'workflow_question', message: 'The step go asks: The route is ready. Do we fly?' } });
+  const page = await openJob(detail(question));
+  assert.match(page.$('scrStream').textContent, /The step go asks: The route is ready\. Do we fly\?/);
+  assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, page.$('acts').querySelectorAll('button').map((node) => node.textContent), page.$('composer-sentence').textContent.includes('takes no messages')], [false, false, ['Yes', 'No'], false]);
+  // Without words the request has none.
+  page.$('answer-yes-button').click();
+  await page.flush();
+  assert.deepEqual(posts(page, 'answer').map((request) => JSON.parse(request.body!) as unknown), [{ answer: 'yes', at: question.updated_at }]);
+  // Both buttons wait for the one request.
+  assert.deepEqual(['answer-yes-button', 'answer-no-button'].map((id) => page.$(id).disabled), [true, true]);
+  posts(page, 'answer')[0]!.respond(409, { ok: false, error: { code: 'invalid_state', message: 'The job has moved on since the page showed this stop. Look at it again.' } });
+  await page.flush();
+  typeMessage(page, 'The wind is too strong.');
+  page.$('answer-no-button').click();
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page, 'answer')[1]!.body!), { answer: 'no', at: question.updated_at, text: 'The wind is too strong.' });
+  // An answer that was not saved leaves the words in the box.
+  posts(page, 'answer')[1]!.respond(500, { ok: false, error: { code: 'answer_unsaved', message: 'The last answer could not be saved. Answer again.' } });
+  await page.flush();
+  assert.equal(page.$('msg').value, 'The wind is too strong.');
+  page.$('answer-no-button').click();
+  await page.flush();
+  posts(page, 'answer')[2]!.respond(200, { ok: true, result: { state: 'running_step' } });
+  await page.flush();
+  assert.equal(page.$('msg').value, '');
+  assert.match(page.$('action-status').textContent, /Answered\. The workflow goes on\./);
+});
+
+test('job client: the card of a question on the board and on Home says Question and has the button Open the decision; that of a command without a result has Open the job', async () => {
+  for (const [row, say, button] of [
+    [earlyStop('workflow_question', 'The step go asks: Do we fly?'), 'Question', 'Open the decision'], [noResult(), 'Workflow command has no result', 'Open the job'],
+  ] as const) {
+    const page = await openJob(detail(row));
+    for (const [hash, id] of [['#board', 'cols'], ['#home', 'home']] as const) {
+      page.location.hash = hash;
+      page.window.dispatch('hashchange');
+      await page.flush();
+      const cards = page.$(id).querySelectorAll('.card').filter((card) => [card.dataset.key, card.dataset.open].includes('app/T-1'));
+      assert.deepEqual(cards.map((card) => [card.querySelector('.say')?.textContent, card.querySelectorAll('.btn').map((node) => node.textContent)]), [[say, [button]]], `${hash} ${say}`);
+    }
+  }
+});
+
 test('job client: a job at a workflow step before the first change and a completed workflow have no strip of stages and no round, and their empty Changes view names the Stream; a first Implementer turn keeps all three; the Merge request view of a completed one says that it made none', async () => {
   const limit = { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' };
   const parked = (extra: Record<string, unknown>): Job => job('waiting_limit', { ...EARLY, paused: CUT_STEP, limit: { ...limit, ...extra } });

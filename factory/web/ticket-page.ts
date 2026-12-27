@@ -177,7 +177,7 @@ interface TicketEditor {
 const TK: Record<string, TicketEditor> = {};
 const KIND_WORD: Readonly<Record<string, string>> = { decision: 'Needs a decision', contradiction: 'Contradicts itself', missing: 'Something is missing', overreach: 'Does more than asked', unclear: 'Unclear' };
 const SEVERITY_WORD: Readonly<Record<string, string>> = { blocker: 'Blocker', major: 'Major', nit: 'Note' };
-const WAIT_WORD: Readonly<Record<string, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', planned: 'planned, not started', missing: 'unknown ticket' };
+const WAIT_WORD: Readonly<Record<string, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', completed: 'completed without a change', planned: 'planned, not started', missing: 'unknown ticket' };
 const waitWord = (stateName: string): string => WAIT_WORD[stateName] ?? WAIT_WORD.missing ?? '';
 const TK_HELP = {
   base: 'The job\'s branch is created from this branch. A feature branch when this ticket needs work that is not merged yet.',
@@ -420,7 +420,7 @@ function tkDepTarget(dep: DependencyRow, workspace: string): HTMLElement {
   const label = depLabel(key, workspace);
   const planned = ticketByKey(key);
   const href = dep.state === 'planned' && planned !== null && isPlanned(planned) ? `#${key}/ticket`
-    : (dep.state === 'running' || dep.state === 'pushed') && jobByKey(key) !== null ? `#${key}` : null;
+    : (dep.state === 'running' || dep.state === 'pushed' || dep.state === 'completed') && jobByKey(key) !== null ? `#${key}` : null;
   if (href === null) {
     return el('span', 'mono', label);
   }
@@ -436,8 +436,14 @@ function tkLandsAfter(row: TicketEntry, open: DependencyRow[]): HTMLElement | nu
     return null;
   }
   const label = (dep: DependencyRow): string => depLabel(keyOf(dep), row.workspace);
-  return el('span', '', open.length === 1 ? `Lands after ${label(first)}, which is ${waitWord(first.state)}`
+  const line = el('span', '', open.length === 1 ? `Lands after ${label(first)}, which ${first.state === 'completed' ? '' : 'is '}${waitWord(first.state)}`
     : `Lands after ${open.map((dep) => `${label(dep)} (${waitWord(dep.state)})`).join(', ')}`);
+  // Nothing lands from a completed run, so the line says what to do about the first such ticket.
+  const completed = open.find((dep) => dep.state === 'completed');
+  if (completed !== undefined) {
+    line.append(document.createTextNode('. Change this Task\'s '), el('code', 'mono', 'lands_after'), document.createTextNode(`, or run ${label(completed)} again with a workflow that makes a change.`));
+  }
+  return line;
 }
 
 function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLElement {
@@ -474,7 +480,10 @@ function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLEl
     : `${queuedAt !== '' ? `${queuedAt} · ` : ''}${ordinal(queue.row.queue_position)} of ${queue.total}`, queue.row !== null ? 'done' : ''));
   const open = tkOutstanding(row);
   let jobNote: string | Node[];
-  if (open.length > 0) {
+  const [first] = open;
+  if (first?.state === 'completed' && open.length === 1) {
+    jobNote = [document.createTextNode('waits for '), tkDepTarget(first, row.workspace), document.createTextNode(`, which ${waitWord(first.state)}`)];
+  } else if (open.length > 0) {
     const nodes: Node[] = [document.createTextNode('starts after ')];
     open.forEach((dep, index) => nodes.push(...(index > 0 ? [document.createTextNode(', ')] : []), tkDepTarget(dep, row.workspace)));
     nodes.push(document.createTextNode(open.length === 1 ? ' lands' : ' land'));
@@ -931,7 +940,7 @@ function tkDetails(key: string, row: TicketEntry, data: TicketPage, view: CheckV
   for (const dep of deps) {
     const line = el('div', 'dep');
     const merged = depState(dep) === 'merged';
-    line.append(el('span', merged ? 'ok' : 'wait', merged ? '✓' : '◷'), tkDepTarget(dep, row.workspace), el('span', 'muted', waitWord(dep.state)));
+    line.append(el('span', merged ? 'ok' : 'wait', merged ? '✓' : dep.state === 'completed' ? '✗' : '◷'), tkDepTarget(dep, row.workspace), el('span', 'muted', waitWord(dep.state)));
     lands.append(line);
   }
   content.push(section('Lands after', lands));

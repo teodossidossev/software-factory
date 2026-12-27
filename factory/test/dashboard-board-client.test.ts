@@ -1627,6 +1627,23 @@ const chainPart = (ticket: string, n: number, state: string, base = 'main') => (
 const chain = (ticket: string, count: number, parts: Array<ReturnType<typeof chainPart>>) => ({ workspace: 'app', ticket, count, parts });
 const chainLines = (page: Page, key: string): string[] => card(page, key).all().filter((element) => element.classList.contains('chain')).map((element) => element.textContent);
 
+test('board client: a ticket that completed without a change has the cross and its words at the chip, short and expanded, and in the chain\'s line, where it does not count as merged; a live update brings the other words back', async () => {
+  const waiting = (state: string) => [ticket('app/Q-1', { queue_position: 1, lands_after: [dep('app/D-1', state), dep('web/D-2', 'planned')] }), ticket('app/C-3', { queue_position: 2 })];
+  const parts = (state: string) => [chain('C', 3, [chainPart('C-1', 1, 'merged'), chainPart('C-2', 2, state), chainPart('C-3', 3, 'planned')])];
+  const page = await openBoard([job('D-1', 'completed')], waiting('completed'), { queue: QUEUE, chains: parts('completed') });
+  const said = (): Array<[string, string, string | null]> => lineOf(card(page, 'app/Q-1'), 'waits')!.all().filter((element) => element.classList.contains('dchip')).map((element) => [element.textContent, element.className, element.getAttribute('title')]);
+  const other: [string, string, string] = ['⧗ web/D-2', 'dchip dep-planned', 'web/D-2: planned, not started'];
+  assert.deepEqual(said(), [['✗ D-1', 'dchip dep-completed', 'app/D-1: completed without a change'], other]);
+  card(page, 'app/Q-1').click();
+  card(page, 'app/C-3').click();
+  assert.deepEqual(said(), [['✗ D-1', 'dchip dep-completed', 'app/D-1: completed without a change'], other]);
+  assert.deepEqual(chainLines(page, 'app/C-3'), ['C: 1/3 merged, 2nd completed without a change']);
+  // D-1 and the part run again.
+  page.streams.at(-1)!.emit('tickets', ticketsEvent(waiting('running'), { queue: QUEUE, chains: parts('working') }));
+  assert.deepEqual(said(), [['⧗ D-1', 'dchip dep-running', 'app/D-1: running'], other]);
+  assert.deepEqual(chainLines(page, 'app/C-3'), ['C: 1/3 merged, 2nd in progress']);
+});
+
 test('board client: an expanded queued row of a chain\'s part or of its main ticket says how far the chain is; job cards, other rows and a payload without chains get no line', async () => {
   const tickets = [ticket('app/APP-12-4', { queue_position: 1 }), ticket('app/APP-12', { queue_position: 2 }), ticket('app/T-9', { queue_position: 3 })];
   const app12 = chain('APP-12', 4, [chainPart('APP-12-1', 1, 'merged'), chainPart('APP-12-2', 2, 'merged'), chainPart('APP-12-3', 3, 'ready'), chainPart('APP-12-4', 4, 'planned')]);

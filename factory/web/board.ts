@@ -144,8 +144,8 @@ function wsChip(name: string): HTMLElement {
 }
 
 // The title spells out the state because some dependency marks are shared.
-const DEP_MARK: Readonly<Record<DependencyState, string>> = { merged: '✓', pushed: '⧗', running: '⧗', planned: '⧗', missing: '✗' };
-const DEP_WORD: Readonly<Record<DependencyState, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', planned: 'planned, not started', missing: 'no Task file and no job' };
+const DEP_MARK: Readonly<Record<DependencyState, string>> = { merged: '✓', pushed: '⧗', running: '⧗', completed: '✗', planned: '⧗', missing: '✗' };
+const DEP_WORD: Readonly<Record<DependencyState, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', completed: 'completed without a change', planned: 'planned, not started', missing: 'no Task file and no job' };
 const depState = (dep: DependencyRow): DependencyState => (Object.hasOwn(DEP_MARK, dep.state) ? dep.state : 'missing');
 const depLabel = (key: string, workspace: string): string => (key.startsWith(`${workspace}/`) ? key.slice(workspace.length + 1) : key);
 
@@ -230,7 +230,7 @@ function dependencyLines(key: string, graph: DependencyGraph, className: 'div' |
 
 const CHAIN_PHRASES: Readonly<Record<ChainState, (part: ChainPart) => string>> = {
   ready: () => 'ready to submit', on_part: (part) => `to be moved onto ${part.base}`, submitted: () => 'submitted',
-  working: () => 'in progress', stopped: () => 'waits for you', planned: () => 'planned', merged: () => 'merged',
+  working: () => 'in progress', stopped: () => 'waits for you', completed: () => 'completed without a change', planned: () => 'planned', merged: () => 'merged',
 };
 
 // Count a part number as merged as soon as any of its tickets merges, even out of order.

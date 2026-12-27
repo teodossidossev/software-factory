@@ -116,6 +116,14 @@ test('the states: from the live job first, else from the dependency rule; states
   assert.deepEqual(fake.calls, [['T-7', 'T-8', 'T-9', 'T-10', 'T-11'].map((ticket) => ({ workspace: 'app', ticket }))]);
 });
 
+test('a part that completed without a change says so in its place and is not merged; a later run of it has its own state', async () => {
+  const completed = job('T-2', 'completed');
+  const files = (second: Job): ChainFile[] => [file('app', 'T-3', part(3, 3)), file('app', 'T-2', part(2, 3), { job: second }), file('app', 'T-1', part(1, 3), { archived: true })];
+  const states = { 'T-1': 'merged', 'T-2': 'completed' } as const;
+  assert.deepEqual(summary(await chainRows(files(completed), rule(states).states)), ['app/APP-12 3: 1:T-1:merged 2:T-2:completed 3:T-3:planned']);
+  assert.deepEqual(summary(await chainRows(files(job('T-2', 'working')), rule(states).states)), ['app/APP-12 3: 1:T-1:merged 2:T-2:working 3:T-3:planned']);
+});
+
 test('states is not called when every part has a live job, nor with no part at all', async () => {
   const fake = rule();
   assert.deepEqual(summary(await chainRows([file('app', 'T-1', part(1, 2), { job: job('T-1', 'working') })], fake.states)), ['app/APP-12 2: 1:T-1:working']);

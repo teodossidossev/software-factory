@@ -4,7 +4,8 @@
 // change alone; MR preparation replays its one commit onto that ticket's new prepared commit; it
 // stops with builds_on_not_ready while that ticket is being changed, and Retry goes on once it is
 // ready again; Approve is refused while that ticket is not merged; a start by hand is refused
-// while it has no prepared commit; once it is merged the job starts from origin/<base>; and once it
+// while it has no prepared commit, with the way out once it completed without a change; once it is
+// merged the job starts from origin/<base>, whatever completed after the landing; and once it
 // is merged, Merged — archive moves a part waiting for review onto origin/<base>, a conflict of the
 // move being the Fix `Conflict`; a handed-over part is taken back from the checkout, moved and handed
 // over again, unless the checkout changed since the hand-over.
@@ -250,6 +251,48 @@ test('a start by hand is refused while the part it builds on has no prepared com
     const job = (await p.jobs.read('app', 'T-2'))!;
     const tip = git(p.repo, 'rev-parse', 'origin/main').trim();
     assert.notEqual(tip, rev(p.repo, 'main'));
+    assert.deepEqual([job.builds_on, job.builds_on_commit, job.base_commit], ['T-1', null, tip]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a start on a part that completed without a change is refused with the way out; after a pushed run that is not merged it keeps the words of a part that is not ready; after a run that landed the job starts from origin/<base>', TIMEOUT, async () => {
+  const p = await parts('builds-on-completed');
+  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }]);
+  const tip = await squashOnOrigin(p, { 'part1.txt': 'part one\n' });
+  const served = await serve(p.env);
+  const start = { workspace: 'app', ticket: 'T-2' };
+  // T-1's record put away as Archive does, a day after the one before it.
+  let day = 0;
+  const putAway = (): Promise<void> => rename(p.jobs.dir('app', 'T-1'), join(p.jobs.root, 'app', `T-1.2026110${day += 1}T100000Z`));
+  // A pushed run of T-1 with its merge request in state, put away, then one that completed without a change.
+  const completedAfter = async (state: 'open' | 'merged'): Promise<void> => {
+    await p.jobs.write(partOneJob('pushed', p.first, { mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state } }));
+    await putAway();
+    await p.jobs.write(partOneJob('completed', null));
+  };
+  try {
+    await p.jobs.write(partOneJob('completed', null));
+    const completed = { code: 'builds_on_not_ready', message: 'T-2 builds on T-1, which completed without a change: change `builds_on`, or run T-1 again with a workflow that makes a change.' };
+    assert.deepEqual(await refused(served, 'start', start), completed);
+    // Its record put away: the archive says the same.
+    await putAway();
+    assert.deepEqual(await refused(served, 'start', start), completed);
+
+    // A pushed run whose merge request is open decides, but the latest run has no branch to build on.
+    await completedAfter('open');
+    assert.deepEqual(await refused(served, 'start', start), {
+      code: 'builds_on_not_ready', message: 'T-2 builds on T-1, which has no prepared commit yet: start it once T-1 is ready, or queue it.',
+    });
+    assert.equal(await p.jobs.read('app', 'T-2'), undefined);
+
+    // A run landed: the later completed one takes nothing back.
+    await putAway();
+    await completedAfter('merged');
+    await call(served, 'start', start);
+    await waitFor(served, 'T-2', 'awaiting_review', 1);
+    const job = (await p.jobs.read('app', 'T-2'))!;
     assert.deepEqual([job.builds_on, job.builds_on_commit, job.base_commit], ['T-1', null, tip]);
   } finally {
     await stop(served);
@@ -753,6 +796,27 @@ test('a handed-over part on the workflow engine: a move asked of it there is ref
     await until('the notification of the second hand-over', async () => (await notified()).length === 2);
     assert.deepEqual((await notified()).map((line) => /T-2: (in your checkout|ready to submit)/u.exec(line)?.[1]), ['in your checkout', 'ready to submit']);
   });
+});
+
+test('a part waiting for review is moved onto origin/<base> by the pass of Merged — archive although the part it builds on ran again after its landing and completed without a change', TIMEOUT, async () => {
+  const p = await parts('builds-on-move-completed');
+  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, TEXT_TURN, TEXT_TURN]);
+  const served = await serve(p.env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
+    await waitFor(served, 'T-2', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' });
+    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+    const target = await landed({ 'part1.txt': 'part one\n' })(p);
+    await p.jobs.archive('app', 'T-1');
+    await p.jobs.write(partOneJob('completed', null));
+    // Any ticket's merge runs the pass, which looks at every waiting part.
+    await p.jobs.write(partOneJob('pushed', p.first, { ticket: 'T-9', branch: 'T-9-x' }));
+    await sayMerged(p, 'T-9');
+    assert.equal((await movedOnto(p, target)).state, 'ready_for_human_review');
+  } finally {
+    await stop(served);
+  }
 });
 
 test('a conflict while moving is the Fix Conflict, which names the file, and its resolution waits for a review of its own', TIMEOUT, async () => {

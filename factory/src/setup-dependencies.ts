@@ -3,8 +3,9 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mergedOnTarget } from './digest-jobs.js';
 import { runGit } from './git.js';
-import { type JobStore, TERMINAL_STATES } from './jobs.js';
+import type { JobStore } from './jobs.js';
 import { mergeTime } from './merge-time.js';
+import type { DependencyState } from './setup.js';
 import { shared, type SetupReads } from './setup-reads.js';
 import type { TicketRef } from './task-file.js';
 
@@ -43,13 +44,27 @@ export async function branchMerged(checkout: string, job: Omit<JobFacts, 'events
   }
 }
 
-// Skip unreadable archives and try older records.
-export async function lastArchivedJob(jobs: Pick<JobStore, 'root' | 'eventsPath'>, ref: TicketRef, reads?: SetupReads): Promise<JobFacts | undefined> {
+export interface DecidingRun {
+  run: JobFacts | undefined;
+  // A newer run ended in completed and was passed over.
+  passedCompleted: boolean;
+}
+
+// Choose the run that says whether the ticket landed: the current record, else the newest archive.
+// Pass over completed runs, which changed nothing that can land, and skip unreadable archives.
+// No run older than the chosen one is asked.
+export async function decidingRun(
+  jobs: Pick<JobStore, 'root' | 'eventsPath'>, ref: TicketRef, current: Omit<JobFacts, 'eventsPath'> | undefined, reads?: SetupReads,
+): Promise<DecidingRun> {
+  if (current !== undefined && current.state !== 'completed') {
+    return { run: { ...current, eventsPath: jobs.eventsPath(ref.workspace, ref.ticket) }, passedCompleted: false };
+  }
+  let passedCompleted = current !== undefined;
   let names: string[];
   try {
     names = await shared(reads, `jobdirs:${ref.workspace}`, () => readdir(join(jobs.root, ref.workspace)));
   } catch { // A missing or unreadable job directory has no usable archives.
-    return undefined;
+    return { run: undefined, passedCompleted };
   }
   const prefix = `${ref.ticket}.`;
   const archived = names.filter((name) => name.startsWith(prefix) && ARCHIVED_JOB_STAMP.test(name.slice(prefix.length))).sort();
@@ -58,16 +73,30 @@ export async function lastArchivedJob(jobs: Pick<JobStore, 'root' | 'eventsPath'
       const data = JSON.parse(await readFile(join(jobs.root, ref.workspace, name, 'job.json'), 'utf8')) as Record<string, unknown>;
       const mr = data.mr as Record<string, unknown> | null | undefined;
       if (data.workspace === ref.workspace && data.ticket === ref.ticket && typeof data.state === 'string' && typeof data.branch === 'string' && typeof data.base === 'string') {
-        return {
+        if (data.state === 'completed') {
+          passedCompleted = true;
+          continue;
+        }
+        const run: JobFacts = {
           state: data.state, branch: data.branch, base: data.base, prepared_commit: typeof data.prepared_commit === 'string' ? data.prepared_commit : null,
           mr: mr !== null && typeof mr === 'object' && typeof mr.state === 'string' ? { state: mr.state, merged_at: mergeTime(mr.merged_at) } : null, eventsPath: jobs.eventsPath(ref.workspace, name),
         };
+        return { run, passedCompleted };
       }
     } catch { // Skip the archive if its job record is unreadable or malformed.
     }
   }
-  return undefined;
+  return { run: undefined, passedCompleted };
 }
+
+// The dependency state completed: a completed run was passed over and the run that decides was not pushed.
+export async function completedWithoutChange(jobs: DependencyJobs, ref: TicketRef): Promise<boolean> {
+  const { run, passedCompleted } = await decidingRun(jobs, ref, await jobs.read(ref.workspace, ref.ticket).catch(() => undefined));
+  return passedCompleted &&run?.state !== 'pushed';
+}
+
+// The state as the queue's list and sf health print it.
+export const dependencyWord = (state: DependencyState): string => (state === 'completed' ? 'completed without a change' : state);
 
 // A merged_on_target event takes precedence over the stored merge request state.
 // Undefined leaves the decision to Git.
@@ -87,14 +116,10 @@ export async function ticketMerged(jobs: DependencyJobs, ref: TicketRef, checkou
   return (await recordedMerge(last)) ?? (await branchMerged(checkout, last)) !== undefined;
 }
 
-// A current record takes precedence over every archive, even when it is not pushed.
+// A current record takes precedence over every archive, even when it is not pushed, unless it completed.
 async function lastPushedJob(jobs: DependencyJobs, ref: TicketRef): Promise<JobFacts | undefined> {
-  const current = await jobs.read(ref.workspace, ref.ticket).catch(() => undefined);
-  if (current !== undefined && !TERMINAL_STATES.includes(current.state)) {
-    return undefined;
-  }
-  const last: JobFacts | undefined = current !== undefined ? { ...current, eventsPath: jobs.eventsPath(ref.workspace, ref.ticket) } : await lastArchivedJob(jobs, ref);
-  return last?.state === 'pushed' ? last : undefined;
+  const { run } = await decidingRun(jobs, ref, await jobs.read(ref.workspace, ref.ticket).catch(() => undefined));
+  return run?.state === 'pushed' ? run : undefined;
 }
 
 // Return the host's merge time for the last pushed run if it counts as merged.

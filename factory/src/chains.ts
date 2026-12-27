@@ -4,13 +4,13 @@ import { type Job, TERMINAL_STATES } from './jobs.js';
 import type { DependencyRow, DependencyState } from './setup.js';
 import { taskSlice, type TicketRef } from './task-file.js';
 
-export const CHAIN_STATES = ['merged', 'submitted', 'ready', 'on_part', 'stopped', 'working', 'planned'] as const;
+export const CHAIN_STATES = ['merged', 'submitted', 'ready', 'on_part', 'stopped', 'working', 'completed', 'planned'] as const;
 export type ChainState = (typeof CHAIN_STATES)[number];
 export interface ChainPart { ticket: string; n: number; base: string; state: ChainState }
 export interface ChainRow { workspace: string; ticket: string; count: number; parts: ChainPart[] }
 export interface ChainFile { name: string; ticket: string; fields: Map<string, string>; job: Job | undefined; archived: boolean }
 
-const RULE_STATES: Record<DependencyState, ChainState> = { merged: 'merged', pushed: 'submitted', running: 'working', planned: 'planned', missing: 'planned' };
+const RULE_STATES: Record<DependencyState, ChainState> = { merged: 'merged', pushed: 'submitted', running: 'working', completed: 'completed', planned: 'planned', missing: 'planned' };
 
 function liveState(job: Job): ChainState {
   switch (job.state) {

@@ -1,13 +1,15 @@
-// The Stats page in static/reports.js (SF-117, rebuilt by SF-430), run under node:vm against the
-// fake page of test/support/fake-dom.ts: the top bar it carries (More and the page select open it,
-// it is marked current, leavePages takes the bar back), the period and the bar's workspace in each
-// read (an older answer ignored), the loading, error and empty states, Escape, the reads a new
-// landing causes (seeded, deduplicated, at most one per 60 seconds with one at their end, dropped on
-// leaving), the four tiles, the warnings (open first, newest first, the ones about archived jobs
+// The Stats page in stats-page.js and reports.js (SF-117, rebuilt by SF-430 and SF-654), run under
+// node:vm against the fake page of test/support/fake-dom.ts: the bar and the page select open it, the
+// period and the bar's workspace in its two reads (an older answer ignored), each part waiting,
+// failing and read again apart, the older part read once more when the two are of different weeks, a
+// workspace removed while it shows, Escape, the reads a new landing causes (seeded, deduplicated, at
+// most one of each per 60 seconds with one at their end, dropped on leaving), the order of the page,
+// the numbers of the jobs, the warnings (open first, newest first, the ones about archived jobs
 // folded, labels and links), and the jobs table (state chips with the landing proof, redrawn when
 // the landings change, the archive's keys, the warning dots, every sort, 25 rows then all), and the
-// focus kept across redraws. Script checks, not browser acceptance: the
-// layout is test/browser/stats-page.test.ts.
+// focus kept across redraws. The tiles, the charts and the tables of the weekly delivery:
+// dashboard-goals-client.test.ts. Script checks, not browser acceptance: the layout is
+// test/browser/stats-page.test.ts.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -68,7 +70,7 @@ const LANDINGS = [
 
 function payload(extra: Record<string, unknown> = {}) {
   return {
-    generated_at: '2026-11-07T12:05:00.000Z', days: 30, workspace: null, period: { from: '2026-10-09', to: '2026-11-07' }, workspaces: ['app', 'web'],
+    generated_at: '2026-11-07T12:05:00.000Z', days: null, weeks: 6, workspace: null, period: { from: '2026-09-28', to: '2026-11-07' }, workspaces: ['app', 'web'],
     now: { running: 2, waiting_for_you: 1, paused: 0, queued: null },
     totals: {
       cost_usd: 4037.2, codex_tokens: { input: 2_100_000, cached_input: 1_000_000, output: 40_000 }, jobs_started: 242,
@@ -85,6 +87,34 @@ function payload(extra: Record<string, unknown> = {}) {
     jobs: JOBS, warnings: WARNINGS,
     notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
     ...extra,
+  };
+}
+
+const DAY_MS = 86_400_000;
+const NO_SERIES = { sum: 0, points: 0, tasks: 0, per_point: null, covered: null, partial: 0, unknown: 0, unpointed: 0, estimated: 0 };
+// An answer of api/goals read on day: landed factory Tasks in its week, one in each of the other eleven.
+function delivery(landed: number, day = '2026-11-07', extra: Record<string, unknown> = {}) {
+  const at = Date.parse(`${day}T00:00:00.000Z`);
+  const monday = at - ((new Date(at).getUTCDay() + 6) % 7) * DAY_MS;
+  const weeks = Array.from({ length: 12 }, (_, index) => new Date(monday - index * 7 * DAY_MS).toISOString().slice(0, 10));
+  const none = { say: 0, settle: 0, accept: 0, quick_fix: 0 };
+  const answers = { answered: 0, duration: NO_SERIES, mean_s: null };
+  const count = (index: number): number => (index === 0 ? landed : 1);
+  return {
+    generated_at: `${day}T12:06:00.000Z`, local_date: day, workspace: null, workspaces: ['app', 'web'],
+    weeks: weeks.map((week, index) => ({
+      week, completed: count(index), pointed: 0, points: 0, to_merge: NO_SERIES, to_ready: NO_SERIES, claude_usd: NO_SERIES, claude_tokens: NO_SERIES, codex_tokens: NO_SERIES, actions: none, actions_partial: 0,
+      findings_at_accept: 0, findings_unknown: 0, question_responses: { implementer: answers, coordinator: answers }, plan_approval_count: 0,
+      human_mr_findings: { findings: 0, covered: 0, pending: 0, gaps: 0 }, recorded_linked_bugs: { known: 0, merge_time_known: 0, link_gaps: 0, maturity: 'unknown' }, tickets: [],
+    })).filter((week) => week.completed > 0),
+    overview: {
+      first_pointed_week: null,
+      weeks: weeks.map((week, index) => ({
+        week, factory: { completed: count(index), median_start_to_ready_h: 1, median_start_to_landed_h: 2 }, product: { completed: 0, median_start_to_ready_h: null, median_start_to_landed_h: null },
+        actions: none, actions_partial: 0, actions_per_task: count(index) === 0 ? null : 0, claude_usd: NO_SERIES, to_ready: NO_SERIES, to_merge: NO_SERIES,
+      })),
+    },
+    engines: { classic: [], workflow: [] }, coverage: { completed: landed + 11, pointed: 0, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 }, budget_calibration: null, ...extra,
   };
 }
 
@@ -111,7 +141,7 @@ const landing = (workspace: string, ticket: string, createdAt = '2026-11-07T10:0
 // The page at the hash, with the board's data: api/jobs answers landings when given (none: the
 // field is absent), and the stream's first jobs event carries streamed (by default the same
 // landings; none: no landings field).
-// GETs of api/stats stay pending for the test.
+// GETs of api/stats and api/goals stay pending for the test.
 async function openPage(hash: string, options: { landings?: unknown[]; streamed?: unknown[]; archived?: unknown[] } = {}): Promise<Page> {
   const jobs = LIVE;
   const answer = options.landings === undefined ? { jobs } : { jobs, landings: options.landings };
@@ -130,9 +160,17 @@ async function openPage(hash: string, options: { landings?: unknown[]; streamed?
 }
 
 const statsReads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/stats'));
+const goalsReads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/goals'));
 const readPaths = (page: Page): string[] => statsReads(page).map((request) => request.path);
+// How often each part was read.
+const readCounts = (page: Page): [number, number] => [goalsReads(page).length, statsReads(page).length];
+// Answers the newest read of a part.
+async function answer(page: Page, part: 'delivery' | 'jobs', data: unknown, status = 200): Promise<void> {
+  (part === 'delivery' ? goalsReads(page) : statsReads(page)).at(-1)!.respond(status, data);
+  await page.flush();
+}
 
-// #stats opened and answered with data.
+// #stats opened, its jobs answered with data; the weekly delivery stays pending.
 async function openStats(data: unknown = payload(), options: Parameters<typeof openPage>[1] = { landings: LANDINGS }): Promise<Page> {
   const page = await openPage('#stats', options);
   statsReads(page).at(-1)!.respond(200, data);
@@ -143,10 +181,15 @@ async function openStats(data: unknown = payload(), options: Parameters<typeof o
 const root = (page: Page): FakeElement => page.$('stats');
 const view = (page: Page): FakeElement => page.$('stats-view');
 const body = (page: Page): FakeElement => view(page).querySelector('.st-body')!;
-const periodButton = (page: Page, days: number): FakeElement => view(page).querySelector(`[data-st="days-${days}"]`)!;
+const find = (page: Page, key: string): FakeElement => view(page).querySelector(`[data-st="${key}"]`)!;
+const periodButton = (page: Page, weeks: number): FakeElement => find(page, `weeks-${weeks}`);
+// How a part stands in words: its line, or the card of its failed read.
+const standing = (page: Page, part: 'delivery' | 'jobs'): string => view(page).querySelectorAll('.st-status, .st-failed').find((node) => node.dataset.part === part)!.textContent;
 const cards = (page: Page): FakeElement[] => body(page).querySelectorAll('.st-card');
 const card = (page: Page, title: string): FakeElement => cards(page).find((one) => one.querySelector('h3')!.textContent.startsWith(title))!;
-const tiles = (page: Page): string[][] => body(page).querySelectorAll('.st-tile').map((tile) => ['.st-tile-label', '.st-tile-value', '.st-tile-sub'].map((part) => tile.querySelector(part)!.textContent));
+// The tiles of a section of the disclosure, and the first headline tile (null while it waits).
+const tilesOf = (page: Page, title: string): string[] => body(page).querySelectorAll('.st-numbers-body section').find((section) => section.querySelector('h3')!.textContent === title)!.querySelectorAll('.st-tile').map((tile) => tile.textContent);
+const landedTile = (page: Page): string | null => body(page).querySelector('.gl-tiles .st-tile-value')?.textContent ?? null;
 const jobRows = (page: Page): FakeElement[] => card(page, 'Jobs').querySelectorAll('tbody tr');
 const tickets = (page: Page): string[] => jobRows(page).map((row) => row.querySelector('.st-tkey')!.textContent);
 const sortButton = (page: Page, key: string): FakeElement => view(page).querySelector(`[data-st="sort-${key}"]`)!;
@@ -176,7 +219,7 @@ test('stats client: the top bar\'s Stats and the page select open #stats under t
   const current = (): Array<string | null> => ['open-home', 'open-board', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current'));
   board.$('open-stats').click();
   await board.flush();
-  assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash, readPaths(board)], [false, true, '#stats', ['api/stats?days=30']]);
+  assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash, readPaths(board)], [false, true, '#stats', ['api/stats?weeks=6']]);
   assert.deepEqual(root(board).children.map((child) => (child as FakeElement).id), ['stats-view']);
   assert.deepEqual([current(), board.$('page-select').value, board.$('workspace-filter').hidden], [[null, null, 'page'], 'stats', false]);
   assert.equal(board.document.activeElement, heading(board));
@@ -190,64 +233,242 @@ test('stats client: the top bar\'s Stats and the page select open #stats under t
   select.dispatch('change');
   await board.flush();
   assert.deepEqual([root(board).hidden, board.location.hash, select.value, board.document.activeElement], [false, '#stats', 'stats', select]);
-  // Goals has its own workspace choice; the bar has none there.
-  board.location.hash = '#goals';
-  board.window.dispatch('hashchange');
-  await board.flush();
-  assert.deepEqual([bar.parentElement === place, board.$('workspace-filter').hidden], [true, true]);
+  assert.equal(bar.parentElement === place, true);
 });
 
-test('stats client: #stats opens directly with 30 days chosen and the focus on its heading, also after the data arrive; the period and the bar\'s workspace read at once; an older answer is ignored', async () => {
+test('stats client: #stats opens with six weeks chosen and the focus on its heading, also after the data arrive; the period reads the jobs, the bar\'s workspace both parts; an older answer is ignored; Refresh reads both; the period stays for the next visit', async () => {
   const page = await openPage('#stats');
   assert.deepEqual([root(page).hidden, page.$('board').hidden], [false, true]);
-  assert.deepEqual(readPaths(page), ['api/stats?days=30']);
+  assert.deepEqual([goalsReads(page).map(({ path }) => path), readPaths(page)], [['api/goals'], ['api/stats?weeks=6']]);
   assert.equal(page.document.activeElement, heading(page));
-  assert.match(body(page).textContent, /Loading the stats…/);
-  assert.deepEqual([7, 30, 90].map((days) => [periodButton(page, days).textContent, periodButton(page, days).getAttribute('aria-pressed')]),
-    [['7 days', 'false'], ['30 days', 'true'], ['90 days', 'false']]);
-  statsReads(page)[0]!.respond(200, payload());
-  await page.flush();
+  assert.deepEqual([standing(page, 'delivery'), standing(page, 'jobs')], ['Reading weekly delivery records…', 'Reading jobs and warning history…']);
+  assert.deepEqual([6, 12].map((weeks) => [periodButton(page, weeks).textContent, periodButton(page, weeks).getAttribute('aria-pressed')]), [['Last 6 weeks', 'true'], ['Last 12 weeks', 'false']]);
+  await answer(page, 'jobs', payload());
   assert.deepEqual([heading(page).textContent, page.document.activeElement, heading(page).getAttribute('tabindex')], ['Stats', heading(page), '-1']);
-  assert.equal(view(page).querySelector('.st-asof')!.textContent, '2026-10-09 to 2026-11-07 · as of 14:05');
+  const dates = (): string => view(page).querySelector('.st-dates')!.textContent;
+  assert.deepEqual([dates(), standing(page, 'jobs')], ['28 Sep to 7 Nov 2026', 'Jobs and warnings, read through 7 Nov 2026 at 14:05']);
 
-  periodButton(page, 7).click();
+  periodButton(page, 12).click();
   await page.flush();
-  assert.deepEqual([periodButton(page, 7).getAttribute('aria-pressed'), periodButton(page, 30).getAttribute('aria-pressed')], ['true', 'false']);
+  assert.deepEqual([periodButton(page, 12).getAttribute('aria-pressed'), periodButton(page, 6).getAttribute('aria-pressed')], ['true', 'false']);
+  // The chosen period again reads nothing.
+  periodButton(page, 12).click();
   await filterTo(page, 'app');
   await filterTo(page, '');
   await filterTo(page, 'web');
-  assert.deepEqual(readPaths(page), ['api/stats?days=30', 'api/stats?days=7', 'api/stats?days=7&workspace=app', 'api/stats?days=7', 'api/stats?days=7&workspace=web']);
+  assert.deepEqual(readPaths(page), ['api/stats?weeks=6', 'api/stats?weeks=12', 'api/stats?weeks=12&workspace=app', 'api/stats?weeks=12', 'api/stats?weeks=12&workspace=web']);
+  assert.deepEqual(goalsReads(page).map(({ path }) => path), ['api/goals', 'api/goals?workspace=app', 'api/goals', 'api/goals?workspace=web']);
   // The newest answer first, then an older one: the older is ignored.
   const reads = statsReads(page);
-  reads[4]!.respond(200, payload({ period: { from: '2026-11-01', to: '2026-11-07' } }));
+  reads[4]!.respond(200, payload({ period: { from: '2026-08-17', to: '2026-11-07' } }));
   await page.flush();
-  reads[2]!.respond(200, payload({ period: { from: '2026-10-31', to: '2026-11-06' } }));
+  reads[2]!.respond(200, payload({ period: { from: '2026-08-10', to: '2026-11-01' } }));
   await page.flush();
-  assert.equal(view(page).querySelector('.st-asof')!.textContent, '2026-11-01 to 2026-11-07 · as of 14:05');
-  // The bar's workspace select is the only one: the page has none of its own, nor Refresh, Back or What changed.
+  assert.equal(dates(), '17 Aug to 7 Nov 2026');
+  // The bar's workspace select is the only one: the page has none of its own, nor Back or What changed.
   assert.deepEqual(view(page).querySelectorAll('select'), []);
-  assert.deepEqual(view(page).querySelectorAll('button').map((node) => node.textContent).filter((text) => /Refresh|Board|What changed|Esc/.test(text)), []);
+  assert.deepEqual(view(page).querySelectorAll('button').map((node) => node.textContent).filter((text) => /Refresh|Board|What changed|Esc/.test(text)), ['Refresh']);
   assert.doesNotMatch(view(page).textContent, /anonymi/);
+  find(page, 'refresh').click();
+  assert.deepEqual([goalsReads(page).at(-1)!.path, readPaths(page).at(-1), readCounts(page)], ['api/goals?workspace=web', 'api/stats?weeks=12&workspace=web', [5, 6]]);
+  page.$('open-digest').click();
+  page.$('open-stats').click();
+  assert.deepEqual([readPaths(page).at(-1), periodButton(page, 12).getAttribute('aria-pressed')], ['api/stats?weeks=12&workspace=web', 'true']);
 });
 
-test('stats client: loading, a failed read with Retry, "No jobs yet"; Escape goes back to the Board; the job, ticket, digest, Board and Home pages hide #stats', async () => {
+test('stats client: each part waits, shows and fails apart: Retry reads the failed one alone; a failed refresh keeps what the part showed, usable, with the time of that read, and the other part', async () => {
   const page = await openPage('#stats');
-  statsReads(page)[0]!.respond(500, '');
+  // The delivery first: its tiles and charts beside the words of the other wait.
+  await answer(page, 'delivery', delivery(4));
+  assert.deepEqual([landedTile(page), standing(page, 'delivery'), standing(page, 'jobs'), cards(page).length], ['4', 'Weekly delivery, read through 7 Nov 2026 at 14:06', 'Reading jobs and warning history…', 0]);
+  assert.equal(body(page).querySelectorAll('.gl-chart').length, 3);
+  await answer(page, 'jobs', '', 500);
+  assert.equal(standing(page, 'jobs'), 'Jobs and warnings could not be read (api/stats?weeks=6: HTTP 500).Retry');
+  assert.equal(landedTile(page), '4');
+  find(page, 'retry-jobs').focus();
+  find(page, 'retry-jobs').click();
+  assert.deepEqual([readCounts(page), standing(page, 'jobs')], [[1, 2], 'Jobs and warnings could not be read (api/stats?weeks=6: HTTP 500). Reading jobs and warning history…Retry']);
+  await answer(page, 'jobs', payload());
+  assert.deepEqual([standing(page, 'jobs'), jobRows(page).length, landedTile(page)], ['Jobs and warnings, read through 7 Nov 2026 at 14:05', 9, '4']);
+  assert.equal(page.document.activeElement, view(page).querySelector('#st-warnings'), 'the focus of the Retry that went');
+
+  // A refresh: both parts stay, marked; the delivery fails, then the jobs.
+  find(page, 'refresh').click();
+  assert.deepEqual([standing(page, 'delivery'), standing(page, 'jobs'), landedTile(page), jobRows(page).length],
+    ['Weekly delivery, read through 7 Nov 2026 at 14:06 · Updating…', 'Jobs and warnings, read through 7 Nov 2026 at 14:05 · Updating…', '4', 9]);
+  await answer(page, 'delivery', '', 503);
+  assert.equal(standing(page, 'delivery'), 'Weekly delivery could not be read (api/goals: HTTP 503). What shows was read at 2026-11-07 14:06, through 7 Nov 2026.Retry');
+  assert.deepEqual([landedTile(page), body(page).querySelectorAll('.gl-chart').length], ['4', 3]);
+  await answer(page, 'jobs', '', 500);
+  assert.equal(standing(page, 'jobs'), 'Jobs and warnings could not be read (api/stats?weeks=6: HTTP 500). What shows was read at 2026-11-07 14:05, through 7 Nov 2026.Retry');
+  // What stands there still works: a sort and the twelve weeks of the charts.
+  sortButton(page, 'cost').click();
   await page.flush();
-  assert.match(body(page).textContent, /The stats could not be read \(api\/stats\?days=30: HTTP 500\)\.Retry$/);
-  view(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
+  assert.equal(tickets(page)[0], 'T-1');
+  find(page, 'retry-delivery').click();
+  assert.deepEqual(readCounts(page), [3, 3]);
+  assert.match(standing(page, 'delivery'), /through 7 Nov 2026\. Updating…Retry$/);
+  await answer(page, 'delivery', delivery(5));
+  assert.deepEqual([landedTile(page), standing(page, 'delivery')], ['5', 'Weekly delivery, read through 7 Nov 2026 at 14:06']);
+  assert.match(standing(page, 'jobs'), /could not be read/);
+  // Another period clears the jobs of the first one, with its failure; the delivery stays.
+  periodButton(page, 12).click();
+  assert.deepEqual([standing(page, 'jobs'), cards(page).length, landedTile(page), readCounts(page)], ['Reading jobs and warning history…', 0, '5', [3, 4]]);
+});
+
+test('stats client: a period changed while the delivery read waits keeps that read, and its answer draws the new period; late answers after both filters changed, or after the page was left, are dropped', async () => {
+  const page = await openPage('#stats');
+  periodButton(page, 12).click();
   await page.flush();
-  assert.equal(statsReads(page).length, 2);
-  statsReads(page)[1]!.respond(200, payload({ workspaces: [], roles: payload().roles.map((row) => ({ ...row, runs: 0 })) }));
+  assert.deepEqual(readCounts(page), [1, 2]);
+  await answer(page, 'delivery', delivery(4));
+  assert.equal(body(page).querySelectorAll('.gl-chart')[0]!.querySelectorAll('title').length, 12);
+  // The first period's jobs come late.
+  statsReads(page)[0]!.respond(200, payload({ jobs: [] }));
   await page.flush();
-  assert.match(body(page).textContent, /No jobs yet\. The stats fill in once the factory has run a job\.$/);
-  assert.deepEqual(cards(page), []);
+  assert.equal(standing(page, 'jobs'), 'Reading jobs and warning history…');
+
+  // The workspace and the period change: nothing of the old choice shows, and its answers are dropped.
+  await filterTo(page, 'app');
+  periodButton(page, 6).click();
+  assert.deepEqual([landedTile(page), cards(page).length, body(page).querySelector('details.st-numbers')], [null, 0, null]);
+  const [oldJobs, wrongPeriod] = statsReads(page).slice(1);
+  oldJobs!.respond(200, payload());
+  wrongPeriod!.respond(500, '');
+  await page.flush();
+  assert.deepEqual([standing(page, 'jobs'), cards(page).length], ['Reading jobs and warning history…', 0]);
+  await answer(page, 'jobs', payload({ jobs: [JOBS[0]] }));
+  await answer(page, 'delivery', delivery(7));
+  assert.deepEqual([tickets(page), landedTile(page)], [['T-1'], '7']);
+
+  // The page closes over two reads: their answers draw and start nothing, and the next visit reads anew.
+  find(page, 'refresh').click();
+  const late = [goalsReads(page).at(-1)!, statsReads(page).at(-1)!];
+  page.$('open-digest').click();
+  const timers = page.timers.length;
+  late[0]!.respond(200, delivery(99, '2026-11-09'));
+  late[1]!.respond(200, payload({ jobs: [] }));
+  await page.flush();
+  assert.equal(page.timers.slice(timers).some((timer) => timer.ms === 11_000), false);
+  const before = readCounts(page);
+  page.$('open-stats').click();
+  assert.deepEqual([readCounts(page), landedTile(page), tickets(page)], [[before[0] + 1, before[1] + 1], '7', ['T-1']]);
+  assert.match(standing(page, 'delivery'), /Updating…$/);
+});
+
+test('stats client: a page that stood open over a Monday reads the older part once more by itself, eleven seconds later: also when the period changes and the first answer is still Sunday\'s; a newer read, a filter or leaving takes that wait away', async () => {
+  const [SUNDAY, MONDAY] = ['2026-11-08', '2026-11-09'];
+  const jobsOf = (day: string) => payload({ generated_at: `${day}T12:05:00.000Z`, period: { from: day === SUNDAY ? '2026-09-28' : '2026-10-05', to: day } });
+  const waits = (page: Page) => page.timers.filter((timer) => timer.ms === 11_000 && !timer.cleared && !timer.fired);
+  const page = await openPage('#stats');
+  await answer(page, 'delivery', delivery(4, SUNDAY));
+  await answer(page, 'jobs', jobsOf(SUNDAY));
+  assert.equal(waits(page).length, 0);
+  // After midnight the period changes: the jobs are of the new week, the delivery of the old one.
+  periodButton(page, 12).click();
+  await answer(page, 'jobs', { ...jobsOf(MONDAY), weeks: 12, period: { from: '2026-08-24', to: MONDAY } });
+  assert.deepEqual([standing(page, 'delivery'), standing(page, 'jobs')], ['Weekly delivery, read through 8 Nov 2026 at 14:06', 'Jobs and warnings, read through 9 Nov 2026 at 14:05']);
+  assert.equal(view(page).querySelector('.st-dates')!.textContent, '24 Aug to 9 Nov 2026');
+  assert.deepEqual([waits(page).length, readCounts(page)], [1, [1, 2]]);
+  waits(page)[0]!.fire();
+  await page.flush();
+  assert.deepEqual([readCounts(page), landedTile(page)], [[2, 2], '4']);
+  await answer(page, 'delivery', delivery(0, MONDAY));
+  assert.deepEqual([landedTile(page), waits(page).length], ['0', 0]);
+
+  // The first answer after the change is still Sunday's, of a service that kept it: the next read finds the difference.
+  const kept = await openPage('#stats');
+  await answer(kept, 'delivery', delivery(4, SUNDAY));
+  await answer(kept, 'jobs', jobsOf(SUNDAY));
+  periodButton(kept, 12).click();
+  await answer(kept, 'jobs', jobsOf(SUNDAY));
+  assert.equal(waits(kept).length, 0);
+  find(kept, 'refresh').click();
+  await answer(kept, 'delivery', delivery(0, MONDAY));
+  assert.equal(waits(kept).length, 0, 'the jobs still wait');
+  await answer(kept, 'jobs', jobsOf(SUNDAY));
+  assert.equal(waits(kept).length, 1);
+  waits(kept)[0]!.fire();
+  assert.deepEqual(readCounts(kept), [2, 4]);
+  // Once only: an answer that is still the old one starts no other wait, until the weeks agree again.
+  await answer(kept, 'jobs', jobsOf(SUNDAY));
+  assert.deepEqual([waits(kept).length, readCounts(kept)], [0, [2, 4]]);
+  find(kept, 'refresh').click();
+  await answer(kept, 'delivery', delivery(0, MONDAY));
+  await answer(kept, 'jobs', jobsOf(MONDAY));
+  assert.equal(waits(kept).length, 0);
+
+  // A newer read, another workspace and leaving each cancel the wait.
+  for (const [name, step] of [
+    ['refresh', (of: Page) => find(of, 'refresh').click()], ['period', (of: Page) => periodButton(of, 12).click()], ['filter', (of: Page) => void filterTo(of, 'app')], ['leaving', (of: Page) => of.$('open-digest').click()],
+  ] as const) {
+    const open = await openPage('#stats');
+    await answer(open, 'delivery', delivery(4, SUNDAY));
+    await answer(open, 'jobs', jobsOf(MONDAY));
+    assert.equal(waits(open).length, 1, name);
+    step(open);
+    await open.flush();
+    assert.equal(waits(open).length, 0, name);
+  }
+});
+
+test('stats client: the chosen workspace is removed while Stats shows it: the bar goes to All workspaces, both parts are read for it and a late answer of the old one is dropped; a week\'s panel closes and its focus goes to the bar\'s choice, or to the heading without one; the bar offers no removed workspace, and All workspaces counts its landings', async () => {
+  const workspaces = async (page: Page, names: string[]): Promise<void> => {
+    page.streams.at(-1)!.emit('workspaces', { workspaces: names.map(workspaceRow) });
+    await page.flush();
+  };
+  const offered = (page: Page): string[] => page.$('workspace-filter').querySelectorAll('option').map((option) => option.getAttribute('value') ?? '');
+  const page = await openPage('#stats');
+  await filterTo(page, 'web');
+  assert.deepEqual([goalsReads(page).at(-1)!.path, readPaths(page).at(-1)], ['api/goals?workspace=web', 'api/stats?weeks=6&workspace=web']);
+  const old = [goalsReads(page).at(-1)!, statsReads(page).at(-1)!];
+  await workspaces(page, ['app', 'api']);
+  assert.deepEqual([page.$('workspace-filter').value, offered(page)], ['', ['', 'app', 'api']]);
+  assert.deepEqual([goalsReads(page).at(-1)!.path, readPaths(page).at(-1), readCounts(page)], ['api/goals', 'api/stats?weeks=6', [3, 3]]);
+  old[0]!.respond(200, delivery(99));
+  old[1]!.respond(200, payload({ jobs: [] }));
+  await page.flush();
+  assert.deepEqual([landedTile(page), cards(page).length], [null, 0]);
+  await answer(page, 'delivery', delivery(6));
+  await answer(page, 'jobs', payload());
+  // The records still have web's jobs and landings: they count here.
+  assert.deepEqual([landedTile(page), jobRows(page).some((row) => row.querySelector('.st-ws')!.textContent === 'web')], ['6', true]);
+  // Another snapshot of the same workspaces reads nothing.
+  await workspaces(page, ['app', 'api']);
+  assert.deepEqual(readCounts(page), [3, 3]);
+
+  // With a week's panel open and the focus in it.
+  for (const [left, focus] of [[['app', 'api'], 'workspace-filter'], [[], null]] as const) {
+    const open = await openPage('#stats');
+    await filterTo(open, 'web');
+    const week = (delivery(1) as { weeks: Array<Record<string, unknown>> }).weeks;
+    week[0]!.tickets = [{
+      workspace: 'web', ticket: 'W-1', points: null, engine: 'classic', runs: 1, first_write: null, first_write_estimated: false, first_start: '2026-11-05T08:00:00.000Z', first_ready: null, landed_at: '2026-11-06T08:00:00.000Z', landing: 'merge_request', merged_at: null,
+      to_merge_s: null, to_ready_s: null, claude_usd: { value: null, known: 0, unknown: 1 }, claude_tokens: { value: null, known: 0, unknown: 1 }, codex_tokens: { value: null, known: 0, unknown: 1 }, actions: { say: 0, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: false,
+      findings_at_accept: 0, findings_unknown: 0, question_responses: { implementer: { answered: 0, duration: { value: null, known: 0, unknown: 0 } }, coordinator: { answered: 0, duration: { value: null, known: 0, unknown: 0 } } }, plan_approval_count: 0, plan_approval_times: [],
+    }];
+    await answer(open, 'delivery', delivery(1, '2026-11-07', { workspace: 'web', weeks: week }));
+    const details = view(open).querySelector('details.st-numbers')!;
+    details.open = true;
+    details.dispatch('toggle');
+    find(open, 'week-2026-11-02').click();
+    assert.equal(open.document.activeElement, find(open, 'panel-close'));
+    await workspaces(open, [...left]);
+    assert.equal(view(open).querySelector('.gl-panel'), null);
+    assert.deepEqual([open.$('workspace-filter').hidden, open.document.activeElement], [focus === null, focus === null ? heading(open) : open.$(focus)]);
+  }
+});
+
+test('stats client: "No jobs yet"; Escape goes back to the Board; the job, ticket, digest, Board and Home pages hide #stats', async () => {
+  const page = await openPage('#stats');
+  await answer(page, 'jobs', payload({ jobs: [], warnings: [], workspaces: [], roles: payload().roles.map((row) => ({ ...row, runs: 0 })) }));
+  assert.equal(card(page, 'Jobs').querySelectorAll('p').at(-1)!.textContent, 'No jobs yet. The list fills in once the factory has run a job.');
 
   // Escape in the bar's workspace select only blurs it; on the page it goes back to the board.
   page.$('workspace-filter').focus();
   page.key('Escape');
   assert.equal(root(page).hidden, false);
-  periodButton(page, 30).focus();
+  periodButton(page, 6).focus();
   page.key('Escape');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 
@@ -269,7 +490,9 @@ test('stats client: the landings seen at start read nothing; a new one reads at 
   assert.equal(statsReads(page).length, 1);
   const [window] = await emitJobs(page, [...LANDINGS, landing('app', 'N-1')]);
   assert.equal(statsReads(page).length, 2);
-  assert.equal(statsReads(page)[1]!.path, 'api/stats?days=30');
+  assert.equal(statsReads(page)[1]!.path, 'api/stats?weeks=6');
+  // Both parts are read again.
+  assert.deepEqual(readCounts(page), [2, 2]);
   // A reconnect replays the list: nothing new, nothing waits for the window's end.
   const lost = page.streams.at(-1)!;
   lost.emit('error');
@@ -297,7 +520,7 @@ test('stats client: the landings seen at start read nothing; a new one reads at 
   assert.deepEqual(await emitJobs(other, [...LANDINGS, landing('web', 'W-1')]), []);
   assert.equal(statsReads(other).length, 2);
   await emitJobs(other, [...LANDINGS, landing('web', 'W-1'), landing('app', 'C-1', '2026-11-07T11:00:00.000Z')]);
-  assert.deepEqual(readPaths(other).slice(2), ['api/stats?days=30&workspace=app']);
+  assert.deepEqual(readPaths(other).slice(2), ['api/stats?weeks=6&workspace=app']);
 
   // A landing while another page is shown reads nothing, and is not new when Stats opens.
   const away = await openPage('', { landings: LANDINGS });
@@ -314,17 +537,19 @@ test('stats client: a landing read at once, the next ones in 60 seconds wait for
   const [first] = await emitJobs(page, [...LANDINGS, landing('app', 'N-1')]);
   assert.equal(statsReads(page).length, 2);
   // A user read inside the window keeps it: the next landings wait.
-  periodButton(page, 7).click();
+  periodButton(page, 12).click();
   await page.flush();
   assert.equal(statsReads(page).length, 3);
   await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2')]);
   await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2'), landing('web', 'N-3')]);
   assert.equal(statsReads(page).length, 3);
-  // The filter moves to web before the end: web's landing still matches; the read has 7 days and web.
+  // The filter moves to web before the end: web's landing still matches; the reads have twelve weeks and web.
   await filterTo(page, 'web');
   assert.equal(statsReads(page).length, 4);
   const [second] = await started(page, () => first!.fire());
-  assert.deepEqual(readPaths(page), ['api/stats?days=30', 'api/stats?days=30', 'api/stats?days=7', 'api/stats?days=7&workspace=web', 'api/stats?days=7&workspace=web']);
+  assert.deepEqual(readPaths(page), ['api/stats?weeks=6', 'api/stats?weeks=6', 'api/stats?weeks=12', 'api/stats?weeks=12&workspace=web', 'api/stats?weeks=12&workspace=web']);
+  // The delivery with each of them, but not for the period.
+  assert.deepEqual(goalsReads(page).map(({ path }) => path), ['api/goals', 'api/goals', 'api/goals?workspace=web', 'api/goals?workspace=web']);
   // That read starts another window: a landing in it waits; at its end nothing else waits.
   assert.ok(second !== undefined);
   assert.deepEqual(await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2'), landing('web', 'N-3'), landing('web', 'N-4')]), []);
@@ -368,26 +593,41 @@ test('stats client: leaving the page drops the read waiting for the end of the 6
   assert.equal(statsReads(page).length, 3);
 });
 
-test('stats client: the four tiles with their exact lines (the Codex gate in input and output tokens, no run counts); the Warnings tile is amber and focuses the Warnings title', async () => {
+test('stats client: the order of the page: the tiles, the line that counts the open warnings, the charts, Warnings, Jobs, the closed disclosure; the line focuses the Warnings heading and is not there without an open warning', async () => {
   const page = await openStats();
-  assert.deepEqual(tiles(page), [
-    ['Cost', '$4037', 'As Claude\'s runs report it; the Codex gate in tokens: 2.1M'],
-    ['Jobs finished', '228', '217 pushed, 4 aborted, 7 failed; 242 started'],
-    ['Time to ready', '1.6h', 'Median from start to ready · 2 median review rounds'],
-    ['Warnings', '5', 'Open warnings · 7 in all'],
+  await answer(page, 'delivery', delivery(4));
+  assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.dataset.part ?? node.dataset.st ?? (node.querySelector('h3') === null || node.tagName === 'DETAILS' ? node.className : node.querySelector('h3')!.textContent)), [
+    'st-head', 'delivery', 'st-tiles gl-tiles', 'warn-line', 'st-charts gl-charts', 'jobs', 'Warnings 7', 'Jobs 9', 'st-numbers',
   ]);
-  assert.doesNotMatch(body(page).querySelector('.st-tiles')!.textContent, /runs?\b(?! report)/);
-  const warn = body(page).querySelectorAll('.st-tile')[3]!;
-  assert.deepEqual([warn.tagName, warn.className], ['BUTTON', 'st-tile st-tile-go st-tile-warn']);
-  assert.deepEqual(body(page).querySelectorAll('.st-tile').slice(0, 3).map((tile) => tile.tagName), ['DIV', 'DIV', 'DIV']);
-  warn.click();
+  assert.equal(body(page).querySelector('details.st-numbers')!.open, false);
+  const line = find(page, 'warn-line');
+  assert.deepEqual([line.tagName, line.textContent], ['BUTTON', '5 open warnings in this period']);
+  line.click();
   await page.flush();
   assert.equal(page.document.activeElement, view(page).querySelector('#st-warnings'));
   assert.equal(page.location.hash, '#stats');
+  const one = await openStats(payload({ warnings: WARNINGS.slice(0, 1) }));
+  assert.equal(find(one, 'warn-line').textContent, '1 open warning in this period');
+  for (const warnings of [FOLDED, []]) {
+    assert.equal(find(await openStats(payload({ warnings })), 'warn-line'), null);
+  }
+});
 
-  const calm = await openStats(payload({ warnings: FOLDED, totals: { ...payload().totals, median_time_to_ready_s: null, median_iterations: null } }));
-  assert.deepEqual(tiles(calm).slice(2), [['Time to ready', '—', 'Median from start to ready · — median review rounds'], ['Warnings', '0', 'Open warnings · 2 in all']]);
-  assert.equal(body(calm).querySelectorAll('.st-tile')[3]!.className, 'st-tile st-tile-go');
+test('stats client: "Jobs in the period" begins the disclosure with its exact lines (the Codex gate in input and output tokens, no run counts); a median without a job and an empty period say so in words', async () => {
+  const page = await openStats();
+  assert.deepEqual(tilesOf(page, 'Jobs in the period'), [
+    'Cost$4037As Claude\'s runs report it', 'Codex gate tokens2.1MInput and output', 'Jobs started242', 'Jobs finished228217 pushed, 4 aborted, 7 failed',
+    'Median time to ready1.6hFrom start to ready', 'Median review rounds2Of the pushed jobs',
+  ]);
+  await answer(page, 'delivery', delivery(4));
+  assert.equal(body(page).querySelector('.st-numbers-body')!.querySelector('h3')!.textContent, 'Jobs in the period');
+  const early = await openStats(payload({ totals: { ...payload().totals, median_time_to_ready_s: null, median_iterations: null } }));
+  assert.deepEqual(tilesOf(early, 'Jobs in the period').slice(4), ['Median time to readyNone yetNo job became ready in this period', 'Median review roundsNone yetNo job was pushed in this period']);
+
+  const none = { cost_usd: 0, codex_tokens: { input: 0, cached_input: 0, output: 0 }, jobs_started: 0, jobs_finished: { total: 0, pushed: 0, aborted: 0, failed: 0 }, median_time_to_ready_s: null, median_iterations: null };
+  const empty = await openStats(payload({ jobs: [], warnings: [], totals: none }));
+  assert.match(body(empty).querySelector('.st-numbers-body')!.textContent, /No jobs in this period: their cost, tokens and times show once one has run\./);
+  assert.equal(card(empty, 'Jobs').querySelectorAll('p').at(-1)!.textContent, 'No jobs in this period.');
 });
 
 test('stats client: open warnings first, newest first, with labels, times and links; the archived jobs\' ones folded; the rules folded; disclosures stay open across a redraw', async () => {
@@ -425,16 +665,16 @@ test('stats client: open warnings first, newest first, with labels, times and li
 
   const none = await openStats(payload({ warnings: [] }));
   assert.equal(card(none, 'Warnings').querySelector('h3')!.textContent, 'Warnings 0');
-  assert.equal(card(none, 'Warnings').querySelector('p')!.textContent, 'No warnings: nothing is far from the usual.');
+  assert.equal(card(none, 'Warnings').querySelector('p')!.textContent, 'No open warnings in this period: nothing is far from the usual.');
   assert.deepEqual(card(none, 'Warnings').querySelectorAll('summary').map((one) => one.textContent), ['How warnings are found']);
   const onlyArchived = await openStats(payload({ warnings: FOLDED }));
-  assert.equal(card(onlyArchived, 'Warnings').querySelector('p')!.textContent, 'No open warnings.');
+  assert.equal(card(onlyArchived, 'Warnings').querySelector('p')!.textContent, 'No open warnings in this period.');
 });
 
 test('stats client: the jobs table: its columns and caption, state chips with the exact-run landing proof, the archive\'s keys, workspace lines and dots per workspace', async () => {
   const page = await openStats();
   const jobs = card(page, 'Jobs');
-  assert.equal(jobs.querySelector('.st-card-head')!.textContent, 'Jobs 9Up to 200 jobs with the highest recorded cost.');
+  assert.equal(jobs.querySelector('.st-card-head')!.textContent, 'Jobs 9The jobs of the period and every job that has not ended, up to 200 with the highest recorded cost.');
   assert.deepEqual(jobs.querySelectorAll('thead th').map((th) => th.textContent), ['Ticket', 'State', 'Started ↓', 'Rounds', 'Cost', 'Time to ready']);
   const cells = jobRows(page).map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent));
   assert.deepEqual(cells, [
@@ -530,8 +770,8 @@ test('stats client: the focus stays on a job\'s link, an archived Task button, a
   await page.flush();
   assert.equal(page.document.activeElement, key(4));
   assert.equal(jobRows(page)[4]!.children[2]!.textContent, '2026-10-30 12:00');
-  // The Warnings title the tile focused, and a warning's link.
-  body(page).querySelectorAll('.st-tile')[3]!.click();
+  // The Warnings title that the line above it focused, and a warning's link.
+  find(page, 'warn-line').click();
   await snapshot();
   assert.equal(page.document.activeElement, view(page).querySelector('#st-warnings'));
   const digest = (): FakeElement => card(page, 'Warnings').querySelectorAll('.st-link').find((link) => link.textContent === 'Open the Digest')!;
@@ -656,7 +896,7 @@ test('stats client: the notes of a truncated or partial read stay under the jobs
   const notes = body(page).querySelector('.st-notes')!;
   assert.equal(body(page).children.at(-1), notes);
   assert.deepEqual(notes.querySelectorAll('p').map((p) => p.textContent), [
-    'Only the newest 1000 jobs are counted; 4 older ones are left out.', '2 files could not be read and are left out.',
+    'What the whole scan of the jobs left out, whatever the period:', 'Only the newest 1000 jobs are counted; 4 older ones are left out.', '2 files could not be read and are left out.',
     '1 event logs are too large to read; their tokens and time to ready are missing.', 'Digests have no workspace and are not counted here.',
   ]);
 });

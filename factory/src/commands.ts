@@ -18,6 +18,7 @@ import { landingUpdates, loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAM
 import { CHECKS_ANSWERS, CHECKS_COMMANDS } from './rule-checks.js';
 import type { ServeBusy } from './service.js';
 import type { Setup } from './setup.js';
+import { dependencyWord } from './setup-dependencies.js';
 import { type SkillsView, skillsLines, skillsView } from './skill-uses.js';
 import type { TaskChecks } from './task-check.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
@@ -515,7 +516,7 @@ function queueLines(view: QueueView & { landing_updates_off?: true; to_install?:
   ];
   lines.push(view.entries.length === 0 ? 'queue: empty' : 'queue:');
   for (const entry of view.entries) {
-    const waits = entry.waits_for.map((dep) => `${ref(dep)} (${dep.state})`).join(', ');
+    const waits = entry.waits_for.map((dep) => `${ref(dep)} (${dependencyWord(dep.state)})`).join(', ');
     const plan = [...(entry.force ? ['forced (Start anyway)'] : []), ...(entry.plan_reason !== null ? [entry.plan_reason] : [])].map((part) => `  ${part}`).join('');
     const retry = entry.retry !== null ? `  start failed (${entry.retry.code}); next try ${localTime(entry.retry.at)?.slice(11, 16) ?? entry.retry.at}` : '';
     lines.push(`  ${entry.position}. ${ref(entry)}${waits !== '' ? `  waits for ${waits}` : ''}${retry}${plan}`);

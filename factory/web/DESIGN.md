@@ -56,8 +56,8 @@ Label example:
   keeps its button until the parts of Settings are pages, because its editor puts the focus there.
 - The bar leads to the Board, Stats, Digest, Worklog (while the daily worklog is on) and the menu
   Settings. Settings holds Workspaces, Workflows, Skills, Digest settings and Worklog settings. Each
-  is a page of its own, and its second line in the menu says how it stands now. Home and Goals are
-  going: until the Board and Stats show what they show, they stay in the bar.
+  is a page of its own, and its second line in the menu says how it stands now. Home is going: until
+  the Board shows what it shows, it stays in the bar.
 - The second lines: "3 workspaces" at Workspaces and "In 3 workspaces" at Workflows, because each has
   its workflow ("None yet" at both without one), "7 in use" at Skills, the times or "Not scheduled"
   at Digest settings, "On, 8h a day" or "Off" at Worklog settings. Before the first read a line says
@@ -133,7 +133,7 @@ Label example:
   daily worklog is off or not read yet: then it is such a line, and no entry of the bar is marked.
   An entry that goes while it has the focus gives it to Settings.
 - These rules come in the four steps of ADR 0007. What a later step brings stays as it is until then.
-  The first step sets the focus of Goals, Stats, Digest and Worklog only. The other pages keep theirs,
+  The first step sets the focus of Stats, Digest and Worklog only. The other pages keep theirs,
   and so do the entry Board, every way back, and Escape on Home, until the Board's own step.
 
 ## Board and job view
@@ -169,7 +169,7 @@ For the Workflow screen:
 - "Compare workspaces": a table with a column for each workspace, without the rail and its actor tags;
   nothing scrolls sideways, with any number of workspaces.
 
-For the Goals screen:
+For the weekly delivery on Stats:
 
 - One title and a one-line lede, no long introduction.
 - No table full of dashes, zeros or "unknown"; missing data says what is missing and how to get it.

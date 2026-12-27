@@ -4,7 +4,7 @@
 // folders hidden; redaction with the factory's tokens; the token cap; an unusable answer; the
 // checkout removed on every way out, a cancel included), the Codex settings whatever
 // SF_TASK_CHECK_CODEX says, the checkout at the record's exact commit, the sidecars and the attempts,
-// the service under the updating marker, and the coordinator question. The rest of the service is
+// the service under the updating marker and with a dependency that completed without a change, and the coordinator question. The rest of the service is
 // tested in task-check-auto.test.ts.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -17,13 +17,13 @@ import { answerQuestion, askQuestion, MAX_QUESTION_CHARS, readCoordinator } from
 import { FactoryError } from '../src/errors.js';
 import { type CodexTask, GATE_SANDBOX_UNAVAILABLE, type GateOptions, runCodex } from '../src/gate.js';
 import type { Execution } from '../src/execution.js';
-import { JobStore } from '../src/jobs.js';
+import { type Job, type JobState, JobStore } from '../src/jobs.js';
 import { PlanRevisions, prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
 import { boundaryAnswer } from '../src/plan-revision-admission.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
 import { REVISION_DIR, RevisionFiles } from '../src/queue-store.js';
-import type { Workspace } from '../src/registry.js';
-import type { Setup } from '../src/setup.js';
+import { saveRegistry, type Workspace } from '../src/registry.js';
+import { Setup } from '../src/setup.js';
 import { SKILL_BLOCKS_LINE } from '../src/skills.js';
 import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, TaskChecks, type TaskChecksOptions, taskSha256, withPolicy } from '../src/task-check.js';
 import {
@@ -520,6 +520,68 @@ test('an updating marker written after a pass began: no revision starts; the nex
     end();
     await revisions.idle();
     assert.deepEqual([revisions.running, revisions.atWork], [false, []]);
+  } finally {
+    revisions.close();
+    queue.close();
+    end();
+  }
+});
+
+test('a revision waits for a lands_after ticket that completed without a change: one under way when it completed is not applied, and none is chosen after it, with majors alone too', async () => {
+  const dir = join(temp, 'completed');
+  const [work, state, config] = [join(dir, 'work'), join(dir, 'state'), join(dir, 'config')];
+  const file = join(work, TASK_DIR, 'R-1.md');
+  const task = TASK.replace('base: main\r\n', 'base: main\r\nlands_after: [D-1]\r\n');
+  await mkdir(join(work, TASK_DIR), { recursive: true });
+  await writeFile(file, task);
+  execFileSync('git', ['init', '-q', work]);
+  await saveRegistry({ workspaces: { app: { read_checkout: work } } }, config);
+  const resolve = async (): Promise<Workspace> => ({ name: 'app', readCheckout: work, workCheckout: work, planRevision: { rounds: 2, forceMajors: false } });
+  const jobs = new JobStore(state);
+  const at = '2026-12-13T09:00:00.000Z';
+  const dependency = (jobState: JobState): Job => ({
+    workspace: 'app', ticket: 'D-1', branch: 'D-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
+    mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: jobState, iteration: 0, session_id: null, mr: null, created_at: at, updated_at: at,
+  });
+  // The ticket runs its own steps: a plan with majors alone does not wait for a running ticket.
+  await jobs.write(dependency('running_step'));
+  const store = new QueueStore(state, 1);
+  await store.write({ ...(await store.read()), entries: [{ workspace: 'app', ticket: 'R-1', queued_at: '2026-12-13T10:00:00.000Z' }] });
+  const checks = new TaskChecks({ stateDir: state, resolve } as unknown as TaskChecksOptions);
+  const { codex: _codex, ...majors } = record();
+  await checks.store.write({ ...majors, sha256: taskSha256(task) });
+  const fetches: string[] = [];
+  const execution = { start: async () => assert.fail('no job starts'), fetchBase: async (_workspace: string, base: string) => void fetches.push(base), limitReset: async () => 'resumed' } as unknown as Execution;
+  const setup = new Setup({ configDir: config, jobs, exclusive: async () => assert.fail('nothing is changed') });
+  const queue = new RunQueue(store, execution, setup, jobs, { resolve });
+  let end: () => void = () => undefined;
+  let revised = 0;
+  const revisions = new PlanRevisions({
+    stateDir: state, enabled: true, resolve, queue, checks, auto: () => undefined, jobs, history: new TicketHistory(state), entries: async () => (await store.read()).entries,
+    codex: { gate: { on: true, codexPath: '/bin/codex' } as CodexCheckSettings['gate'], model: 'gpt-x', timeoutMs: 1_000, maxTokens: 1_000 },
+    revise: (target) => new Promise((settled) => {
+      revised += 1;
+      end = () => settled({ ok: true, task: `${target.task}Revised.\r\n`, tokens });
+    }),
+    sandboxMissing: () => undefined,
+    questions: { ask: async () => assert.fail('nothing is asked'), answer: async () => undefined, recover: async () => undefined },
+  });
+  try {
+    await revisions.wake();
+    assert.deepEqual([revised, revisions.running], [1, true]);
+
+    // It completes without a change before the revision ends: the revised text is not written.
+    await jobs.write(dependency('completed'));
+    end();
+    await revisions.idle();
+    assert.deepEqual((await revisions.files.attempts({ workspace: 'app', ticket: 'R-1' })).map((attempt) => [attempt.error, attempt.saved_sha256]), [[null, null]]);
+    assert.equal(await readFile(file, 'utf8'), task);
+
+    // The next look chooses no revision and watches the ticket, without a fetch for it.
+    await revisions.wake();
+    await revisions.wake();
+    assert.deepEqual([revised, revisions.running, fetches], [1, false, []]);
+    assert.deepEqual((await store.read()).entries[0]!.revision?.recheck_after, [{ workspace: 'app', ticket: 'D-1' }]);
   } finally {
     revisions.close();
     queue.close();

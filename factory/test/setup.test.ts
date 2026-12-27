@@ -16,6 +16,7 @@ import type { ExclusiveScope } from '../src/execution.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { loadRegistry, saveRegistry, workspaceColor } from '../src/registry.js';
 import { defaultBranch, draftContent, DRAFT_MARKER, DRAFT_NOTE, isDraft, MAX_REQUEST_BYTES, MERGE_CHECK_TTL_MS, Setup } from '../src/setup.js';
+import { ticketLandedAt, ticketMerged } from '../src/setup-dependencies.js';
 import { taskDisplay } from '../src/setup-display.js';
 import { MAX_TASK_BYTES, parseFrontMatter, taskSha256, withTaskWriteLock } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
@@ -894,6 +895,76 @@ test('setup (SF-084): lands_after with each dependency state from the jobs, the 
   await rm(log);
   assert.equal(await stateOf('OPEN'), 'pushed');
   assert.equal(targetMarks.reads, reads + 4);
+});
+
+test('setup: a run that completed without a change is passed over: the newest other one decides the state, the base for the fetch, the merge and the landing time; completed where that one was not pushed or there is none', async () => {
+  const env = await newEnv('setup-completed');
+  const repo = await newRepo(env, 'setup-completed-app', true);
+  const jobs = new JobStore(env.state);
+  const setup = setupOf(env.config, jobs);
+  const at = '2026-11-20T09:00:00.000Z';
+  const mr = (state: 'merged' | 'open') => ({ host: 'github' as const, number: 7, url: 'https://example.test/7', state, ...(state === 'merged' ? { merged_at: at } : {}) });
+  // A landing that only Git knows: the branch is in origin/main, no merge request recorded.
+  const tip = branchWithCommit(repo, 'BY-GIT-x');
+  git(repo, 'push', '-q', 'origin', 'BY-GIT-x:main');
+  git(repo, 'fetch', '-q', 'origin');
+  const unmerged = branchWithCommit(repo, 'UNMERGED-x');
+
+  // The runs, each on a base of its own, that tells which one was chosen.
+  type Run = Partial<Job> & Pick<Job, 'state'>;
+  const landed: Run = { state: 'pushed', base: 'landed', mr: mr('merged') };
+  const pushed: Run = { state: 'pushed', base: 'pushed', mr: mr('open') };
+  const failed: Run = { state: 'failed', base: 'failed' };
+  const completed: Run = { state: 'completed', base: 'completed' };
+  const unreadable = 'unreadable';
+  // Oldest first; with current, the last one is the job's own record, else every run is archived.
+  const histories: Array<{ ticket: string; runs: Array<Run | typeof unreadable>; current?: false; task?: 'active' | 'archived'; expected: [state: string, base: string | undefined, landedAt: string | undefined] }> = [
+    { ticket: 'ALONE', runs: [completed], task: 'active', expected: ['completed', undefined, undefined] },
+    { ticket: 'NO-TASK', runs: [completed], expected: ['completed', undefined, undefined] },
+    { ticket: 'SHELVED', runs: [completed], current: false, task: 'archived', expected: ['completed', undefined, undefined] },
+    { ticket: 'AFTER-LANDED', runs: [landed, completed], task: 'active', expected: ['merged', 'landed', at] },
+    { ticket: 'BY-GIT', runs: [{ state: 'pushed', branch: 'BY-GIT-x', prepared_commit: tip }, completed], task: 'active', expected: ['merged', 'main', undefined] },
+    { ticket: 'AFTER-PUSHED', runs: [pushed, completed], task: 'active', expected: ['pushed', 'pushed', undefined] },
+    { ticket: 'UNMERGED', runs: [{ state: 'pushed', branch: 'UNMERGED-x', prepared_commit: unmerged }, completed], task: 'active', expected: ['pushed', 'main', undefined] },
+    { ticket: 'PUSHED-SHELVED', runs: [pushed, completed], current: false, task: 'archived', expected: ['planned', 'pushed', undefined] },
+    { ticket: 'AFTER-FAILED', runs: [failed, completed], task: 'active', expected: ['completed', 'failed', undefined] },
+    { ticket: 'RUNNING', runs: [landed, completed, { state: 'running_step', base: 'running' }], task: 'active', expected: ['running', 'running', undefined] },
+    // A run after the completed one decides.
+    { ticket: 'FAILED-LAST', runs: [completed, failed], task: 'active', expected: ['planned', 'failed', undefined] },
+    { ticket: 'LANDED-LAST', runs: [completed, landed], task: 'active', expected: ['merged', 'landed', at] },
+    // Three runs: every completed one is passed over, but no run before the one that decides is asked.
+    { ticket: 'TWICE', runs: [landed, completed, completed], task: 'active', expected: ['merged', 'landed', at] },
+    { ticket: 'TWICE-SHELVED', runs: [landed, completed, completed], current: false, task: 'archived', expected: ['merged', 'landed', at] },
+    { ticket: 'TWICE-GAP', runs: [landed, completed, unreadable, completed], task: 'active', expected: ['merged', 'landed', at] },
+    { ticket: 'NOT-ASKED', runs: [landed, failed, completed], task: 'active', expected: ['completed', 'failed', undefined] },
+  ];
+  for (const { ticket, runs, current, task } of histories) {
+    for (const [index, run] of runs.entries()) {
+      await jobs.write({ ...jobOf('app', ticket, 'completed'), ...(run === unreadable ? {} : run) });
+      if (current === false || index < runs.length - 1) {
+        const archive = join(jobs.root, 'app', `${ticket}.2026110${index + 1}T100000Z`);
+        await rename(jobs.dir('app', ticket), archive);
+        await (run === unreadable ? writeFile(join(archive, 'job.json'), '{"state":"fai') : undefined);
+      }
+    }
+    await (task === undefined ? undefined : putLanding(repo, ticket, '', task === 'archived'));
+  }
+  await putLanding(repo, 'MAIN', histories.map(({ ticket }) => ticket).join(', '));
+
+  const refs = histories.map(({ ticket }) => ({ workspace: 'app', ticket }));
+  const expected = histories.map(({ ticket, expected: [state] }) => `${ticket}: ${state}`);
+  const said = (rows: Array<{ ticket: string; state: string }>): string[] => rows.map((row) => `${row.ticket}: ${row.state}`);
+  assert.deepEqual(said((await setup.tickets()).find((row) => row.ticket === 'MAIN')!.lands_after), expected);
+  assert.deepEqual(said(await setup.dependencyStates(refs, { fresh: true })), expected);
+  for (const { ticket, expected: [state, base, landedAt] } of histories) {
+    const ref = { workspace: 'app', ticket };
+    assert.deepEqual([await setup.lastJobBase(ref), await ticketMerged(jobs, ref, repo), await ticketLandedAt(jobs, ref, async () => repo)], [base, state === 'merged', landedAt], ticket);
+  }
+
+  // A landing that only the log of the archived run dates counts too.
+  const log = '{"ts":"2026-11-21T10:00:00.000Z","type":"merged_on_target","merged_at":"2026-11-21T09:00:00.000Z"}\n';
+  await writeFile(join(jobs.root, 'app', 'BY-GIT.20261101T100000Z', 'events.jsonl'), log);
+  assert.equal(await ticketLandedAt(jobs, { workspace: 'app', ticket: 'BY-GIT' }, async () => undefined), '2026-11-21T09:00:00.000Z');
 });
 
 test('setup: the tickets payload without a queue and Task checks verifies each workspace once per build and reads each Task file and events log once while they stay', async () => {

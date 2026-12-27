@@ -1,4 +1,5 @@
-// reports.js, renders the morning digest and Stats. Newly seen landings can trigger a Stats refresh.
+// reports.js, renders the morning digest, and the tiles, tables, warnings and jobs of Stats. The page
+// of Stats itself, its state and its reads are in stats-page.js.
 'use strict';
 
 // A null digest ID follows the newest record.
@@ -451,22 +452,7 @@ function dgBranches(branches: readonly DigestBranch[], repo: DigestRepo | null, 
   return list;
 }
 
-// Stats use the workspace selected in the top bar.
 type StSortKey = 'ticket' | 'state' | 'started' | 'rounds' | 'cost' | 'ready';
-const st: {
-  days: number;
-  data: StatsPayload | null;
-  error: string | null;
-  load: number;
-  sort: { key: StSortKey; desc: boolean };
-  jobsAll: boolean;
-  open: Set<string>;
-} = { days: 30, data: null, error: null, load: 0, sort: { key: 'started', desc: true }, jobsAll: false, open: new Set() };
-// A null seen set means no landing list has arrived. An empty list can seed an empty set.
-const ST_LANDING_MS = 60_000;
-const stLand: { seen: Set<string> | null; drawn: Set<string>; window: ReturnType<typeof setTimeout> | null; queued: Set<string> } = {
-  seen: null, drawn: new Set(), window: null, queued: new Set(),
-};
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ST_JOBS_SHOWN = 25;
 const ST_KINDS: Readonly<Record<string, string>> = { job_unusual: 'Unusual job', review_churn: 'Review churn', cost_spike: 'Costly day', stage_failing: 'Stage failing' };
@@ -516,104 +502,16 @@ function stDuration(seconds: unknown): string {
 }
 const stCount = (value: unknown): string => (typeof value !== 'number' ? '—' : Number.isInteger(value) ? String(value) : value.toFixed(1));
 
-function openStats(): void {
-  if (ui.job !== null) {
-    leaveJob();
-  }
-  if (state.drawer !== null) {
-    hideDrawer();
-  }
-  ui.screen = 'stats';
-  ui.job = null;
-  ui.ticket = null;
-  ui.pending = false;
-  byId('board').hidden = true;
-  byId('job').hidden = true;
-  byId('ticket').hidden = true;
-  leavePages();
-  const page = byId('stats');
-  page.hidden = false;
-  st.jobsAll = false;
-  renderStats();
-  setHash();
-  focusHeading('stats');
-  void loadStats();
-}
-
-async function loadStats(): Promise<void> {
-  st.load += 1;
-  const load = st.load;
-  const path = `api/stats?days=${st.days}${state.filter === '' ? '' : `&workspace=${encodeURIComponent(state.filter)}`}`;
-  try {
-    const data = payload<StatsPayload>(await getText(path));
-    if (load !== st.load || ui.screen !== 'stats') {
-      return;
-    }
-    st.data = data;
-    st.error = null;
-  } catch (error) {
-    if (load !== st.load || ui.screen !== 'stats') {
-      return;
-    }
-    st.error = errorMessage(error);
-  }
-  renderStats();
-}
-
-const stLandingKey = (row: LandingRow): string => JSON.stringify([row.workspace, row.ticket, row.created_at]);
-const stShows = (workspace: string): boolean => state.filter === '' || state.filter === workspace;
-
-// The first landing list seeds deduplication. Replays can redraw chips without fetching Stats.
-// While Stats is open, fetch for new landings in the filter at most once per minute.
-function stLanded(text: string): void {
-  const rows = payload<JobsPayload>(text).landings;
-  const now = new Set((Array.isArray(rows) ? rows : []).map(stLandingKey));
-  const drawn = stLand.drawn;
-  stLand.drawn = now;
-  if (now.size !== drawn.size || [...now].some((key) => !drawn.has(key))) {
-    renderStats();
-  }
-  if (!Array.isArray(rows)) {
-    return;
-  }
-  const seen = stLand.seen;
-  stLand.seen = new Set([...(seen ?? []), ...rows.map(stLandingKey)]);
-  if (seen === null || ui.screen !== 'stats') {
-    return;
-  }
-  const fresh = rows.filter((row) => !seen.has(stLandingKey(row)) && stShows(row.workspace));
-  if (fresh.length === 0) {
-    return;
-  }
-  if (stLand.window === null) {
-    stLandingRead();
-  } else {
-    fresh.forEach((row) => stLand.queued.add(row.workspace));
-  }
-}
-
-// Read Stats immediately and start a one-minute window. At the end,
-// read again if Stats is open and a queued landing matches the workspace filter.
-function stLandingRead(): void {
-  stLand.queued.clear();
-  stLand.window = setTimeout(() => {
-    const due = ui.screen === 'stats' && [...stLand.queued].some(stShows);
-    stLand.window = null;
-    stLand.queued.clear();
-    if (due) {
-      stLandingRead();
-    }
-  }, ST_LANDING_MS);
-  void loadStats();
-}
-
-function stScroll(table: HTMLElement): HTMLElement {
+// The key names the box in a redraw, which keeps how far it was scrolled.
+function stScroll(key: string, table: HTMLElement): HTMLElement {
   const wrap = el('div', 'st-scroll');
+  wrap.dataset.st = `scroll-${key}`;
   wrap.append(table);
   return wrap;
 }
 
-function stTable(head: readonly string[], rows: ReadonlyArray<ReadonlyArray<string | Node>>): HTMLElement {
+// The last cell of a row with fewer cells than the head goes on to the end of the row.
+function stTable(key: string, head: readonly string[], rows: ReadonlyArray<ReadonlyArray<string | Node>>): HTMLElement {
   const table = el('table', 'st-table');
   const thead = el('thead');
   const top = el('tr');
@@ -624,15 +522,18 @@ function stTable(head: readonly string[], rows: ReadonlyArray<ReadonlyArray<stri
   const tbody = el('tbody');
   for (const cells of rows) {
     const row = el('tr');
-    for (const cell of cells) {
+    cells.forEach((cell, index) => {
       const td = el('td');
       td.append(cell);
+      if (index === cells.length - 1 && cells.length < head.length) {
+        td.setAttribute('colspan', String(head.length - index));
+      }
       row.append(td);
-    }
+    });
     tbody.append(row);
   }
   table.append(thead, tbody);
-  return stScroll(table);
+  return stScroll(key, table);
 }
 
 function stSection(title: string, className = ''): HTMLElement {
@@ -641,15 +542,11 @@ function stSection(title: string, className = ''): HTMLElement {
   return section;
 }
 
-function stTile(label: string, value: string, sub: string | undefined = undefined, action: (() => void) | undefined = undefined): HTMLElement {
-  const part = action === undefined ? 'div' : 'span';
-  const tile = action === undefined ? el('div', 'st-tile') : button('st-tile st-tile-go', undefined, { st: `tile-${label}` });
-  tile.append(el(part, 'st-tile-label', label), el(part, 'st-tile-value', value));
+function stTile(label: string, value: string, sub: string | undefined = undefined): HTMLElement {
+  const tile = el('div', 'st-tile');
+  tile.append(el('div', 'st-tile-label', label), el('div', 'st-tile-value', value));
   if (sub !== undefined) {
-    tile.append(el(part, 'st-tile-sub', sub));
-  }
-  if (action !== undefined) {
-    tile.addEventListener('click', action);
+    tile.append(el('div', 'st-tile-sub', sub));
   }
   return tile;
 }
@@ -686,16 +583,11 @@ function stCard(title: string, count: number, lede: string, id: string): HTMLEle
   return section;
 }
 
+// A redraw of the page reads from it whether the disclosure stands open (stReadOpen).
 function stDisclosure(id: string, summary: string, ...content: Node[]): HTMLElement {
   const details = el('details', 'st-more');
+  details.dataset.more = id;
   details.open = st.open.has(id);
-  details.addEventListener('toggle', () => {
-    if (details.open) {
-      st.open.add(id);
-    } else {
-      st.open.delete(id);
-    }
-  });
   const head = el('summary', '', summary);
   head.dataset.st = id;
   details.append(head, ...content);
@@ -725,9 +617,11 @@ function stWarningRow(warning: StWarning): HTMLElement {
   return row;
 }
 
+const stOpen = (data: StatsPayload): StWarning[] => stNewest(data.warnings.filter((warning) => !stFolded(warning)));
+
 function stWarnings(data: StatsPayload): HTMLElement {
   const section = stCard('Warnings', data.warnings.length, 'Jobs and days far from the usual.', 'st-warnings');
-  const open = stNewest(data.warnings.filter((warning) => !stFolded(warning)));
+  const open = stOpen(data);
   const folded = stNewest(data.warnings.filter(stFolded));
   const list = (warnings: readonly StWarning[]): HTMLElement => {
     const node = el('ul', 'st-warn');
@@ -735,9 +629,9 @@ function stWarnings(data: StatsPayload): HTMLElement {
     return node;
   };
   if (data.warnings.length === 0) {
-    section.append(el('p', 'muted fs13', 'No warnings: nothing is far from the usual.'));
+    section.append(el('p', 'muted fs13', 'No open warnings in this period: nothing is far from the usual.'));
   } else if (open.length === 0) {
-    section.append(el('p', 'muted fs13', 'No open warnings.'));
+    section.append(el('p', 'muted fs13', 'No open warnings in this period.'));
   } else {
     section.append(list(open));
   }
@@ -846,9 +740,9 @@ function stTicketCell(row: StatsJobRow, warned: boolean): HTMLElement {
 }
 
 function stJobs(data: StatsPayload): HTMLElement {
-  const section = stCard('Jobs', data.jobs.length, 'Up to 200 jobs with the highest recorded cost.', 'st-jobs');
+  const section = stCard('Jobs', data.jobs.length, 'The jobs of the period and every job that has not ended, up to 200 with the highest recorded cost.', 'st-jobs');
   if (data.jobs.length === 0) {
-    section.append(el('p', 'muted fs13', 'No job in this period.'));
+    section.append(el('p', 'muted fs13', data.workspaces.length === 0 ? 'No jobs yet. The list fills in once the factory has run a job.' : 'No jobs in this period.'));
     return section;
   }
   const warned = new Set(data.warnings.flatMap((warning) => (warning.target?.kind === 'job' && !warning.target.archived ? [`${warning.target.workspace}/${warning.target.ticket}`] : [])));
@@ -870,7 +764,7 @@ function stJobs(data: StatsPayload): HTMLElement {
     tbody.append(tr);
   }
   table.append(thead, tbody);
-  section.append(stScroll(table));
+  section.append(stScroll('jobs', table));
   if (!st.jobsAll && rows.length > ST_JOBS_SHOWN) {
     const more = button('btn small', `Show all ${rows.length}`, { st: 'jobs-all' });
     more.addEventListener('click', () => {
@@ -880,97 +774,4 @@ function stJobs(data: StatsPayload): HTMLElement {
     section.append(more);
   }
   return section;
-}
-
-function stTilesOf(data: StatsPayload): HTMLElement {
-  const { totals } = data;
-  const done = totals.jobs_finished;
-  const open = data.warnings.filter((warning) => !stFolded(warning)).length;
-  const warnings = stTile('Warnings', String(open), `Open warnings · ${data.warnings.length} in all`, () => document.getElementById('st-warnings')?.focus());
-  warnings.classList.toggle('st-tile-warn', open > 0);
-  return stTiles(
-    stTile('Cost', stMoney(totals.cost_usd), `As Claude's runs report it; the Codex gate in tokens: ${stTokens(totals.codex_tokens.input + totals.codex_tokens.output)}`),
-    stTile('Jobs finished', String(done.total), `${done.pushed} pushed, ${done.aborted} aborted, ${done.failed} failed; ${totals.jobs_started} started`),
-    stTile('Time to ready', stDuration(totals.median_time_to_ready_s), `Median from start to ready · ${stCount(totals.median_iterations)} median review rounds`),
-    warnings,
-  );
-}
-
-function stNotes(data: StatsPayload): HTMLElement[] {
-  const { notes } = data;
-  const lines = [
-    ...(notes.truncated > 0 ? [`Only the newest 1000 jobs are counted; ${notes.truncated} older ones are left out.`] : []),
-    ...(notes.unreadable > 0 ? [`${notes.unreadable} files could not be read and are left out.`] : []),
-    ...(notes.events_skipped > 0 ? [`${notes.events_skipped} event logs are too large to read; their tokens and time to ready are missing.`] : []),
-    ...(notes.digest_excluded ? ['Digests have no workspace and are not counted here.'] : []),
-  ];
-  if (lines.length === 0) {
-    return [];
-  }
-  const section = stSection('Notes', 'st-notes');
-  for (const line of lines) {
-    section.append(el('p', 'muted fs13', line));
-  }
-  return [section];
-}
-
-function renderStats(): void {
-  if (ui.screen !== 'stats') {
-    return;
-  }
-  const page = byId('stats-view');
-  const data = st.data;
-  const period = el('span', 'seg2 st-period');
-  period.setAttribute('role', 'group');
-  period.setAttribute('aria-label', 'Period');
-  for (const days of [7, 30, 90]) {
-    const node = button(st.days === days ? 'on' : '', `${days} days`, { st: `days-${days}` });
-    node.setAttribute('aria-pressed', String(st.days === days));
-    node.addEventListener('click', () => {
-      if (st.days !== days) {
-        st.days = days;
-        renderStats();
-        void loadStats();
-      }
-    });
-    period.append(node);
-  }
-  const head = el('div', 'st-head');
-  const title = el('h2', 'st-title', 'Stats');
-  title.setAttribute('tabindex', '-1');
-  title.dataset.st = 'title';
-  head.append(title, period, el('span', 'st-asof', data === null ? '' : `${data.period.from} to ${data.period.to} · as of ${localTime(data.generated_at).slice(11, 16)}`));
-  const body = el('div', 'st-body');
-  body.append(head);
-  if (st.error !== null) {
-    const card = el('div', 'card2');
-    const retry = button('btn', 'Retry', { st: 'retry' });
-    retry.addEventListener('click', () => void loadStats());
-    card.append(el('p', 'err-text fs13', `The stats could not be read (${st.error}).`), retry);
-    body.append(card);
-  } else if (data === null) {
-    body.append(el('p', 'muted fs13', 'Loading the stats…'));
-  } else if (data.workspaces.length === 0 && data.roles.every((row) => row.runs === 0)) {
-    const card = el('div', 'card2');
-    card.append(el('p', 'fs13', 'No jobs yet. The stats fill in once the factory has run a job.'));
-    body.append(card);
-  } else {
-    body.append(stTilesOf(data), stWarnings(data), stJobs(data), ...stNotes(data));
-  }
-  const active = document.activeElement;
-  const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.st : undefined;
-  const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
-  const sideways = page.querySelector('.st-scroll')?.scrollLeft ?? 0;
-  const wrap = el('div', 'form2');
-  wrap.append(body);
-  page.replaceChildren(wrap);
-  wrap.scrollTop = scroll;
-  const table = wrap.querySelector('.st-scroll');
-  if (table !== null) {
-    table.scrollLeft = sideways;
-  }
-  // Restore focus with preventScroll to keep both scroll positions when the control is offscreen.
-  if (focused !== undefined) {
-    [...page.querySelectorAll<HTMLElement>('[data-st]')].find((node) => node.dataset.st === focused)?.focus({ preventScroll: true });
-  }
 }

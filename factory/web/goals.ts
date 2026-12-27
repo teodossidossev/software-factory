@@ -1,78 +1,6 @@
-// goals.js, the Goals page shows weekly delivery metrics. Changing the period reuses the loaded payload.
+// goals.js, draws the weekly delivery on the page of Stats: its tiles, charts and tables, and the
+// panel with a week's Tasks. The page, its period and its reads are in stats-page.js.
 'use strict';
-
-// A null workspace selects all workspaces. The page keeps its choices in memory.
-const gl: { workspace: string | null; weeks: 6 | 12; data: GoalsPayload | null; error: string | null; load: number; tables: boolean; panel: string | null } = {
-  workspace: null, weeks: 6, data: null, error: null, load: 0, tables: false, panel: null,
-};
-
-function openGoals(): void {
-  if (ui.job !== null) {
-    leaveJob();
-  }
-  if (state.drawer !== null) {
-    hideDrawer();
-  }
-  ui.screen = 'goals';
-  ui.job = null;
-  ui.ticket = null;
-  ui.pending = false;
-  byId('board').hidden = true;
-  byId('job').hidden = true;
-  byId('ticket').hidden = true;
-  leavePages();
-  const page = byId('goals');
-  page.hidden = false;
-  renderGoals();
-  setHash();
-  focusHeading('goals');
-  void loadGoals();
-}
-
-// The open week ends with the page, so the page opens again with its heading in sight.
-function leaveGoals(): void {
-  gl.panel = null;
-}
-
-// Only the latest request can update the visible page.
-async function loadGoals(): Promise<void> {
-  gl.load += 1;
-  const load = gl.load;
-  const path = `api/goals${gl.workspace === null ? '' : `?workspace=${encodeURIComponent(gl.workspace)}`}`;
-  try {
-    const data = payload<GoalsPayload>(await getText(path));
-    if (load !== gl.load || ui.screen !== 'goals') {
-      return;
-    }
-    gl.data = data;
-    gl.error = null;
-  } catch (error) {
-    if (load !== gl.load || ui.screen !== 'goals') {
-      return;
-    }
-    gl.error = errorMessage(error);
-  }
-  renderGoals();
-}
-
-function goalsPanelShown(): boolean {
-  return ui.screen === 'goals' && gl.panel !== null && byId('goals').querySelector('.gl-panel') !== null;
-}
-
-function closeGoalsPanel(): void {
-  const week = gl.panel;
-  gl.panel = null;
-  renderGoals();
-  if (week !== null) {
-    [...byId('goals').querySelectorAll<HTMLElement>('[data-gl]')].find((node) => node.dataset.gl === `week-${week}`)?.focus();
-  }
-}
-
-function openGoalsPanel(week: string): void {
-  gl.panel = week;
-  renderGoals();
-  byId('goals').querySelector<HTMLElement>('[data-gl="panel-close"]')?.focus();
-}
 
 const GL_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 function glDay(week: string, year = false): string {
@@ -142,8 +70,15 @@ const glApprovals = (ticket: GoalsTicket): string => (ticket.plan_approval_count
 
 const GL_ENGINES: Record<GoalsEngine, string> = { classic: 'Classic', workflow: 'Workflow' };
 
-// Leave room to the right of the plot for end labels.
-const [GL_X0, GL_X1, GL_Y0, GL_Y1] = [44, 470, 14, 196];
+// Leave room to the right of the plot for end labels, and above it for a value in a larger font.
+const [GL_X1, GL_Y0, GL_Y1] = [500, 26, 196];
+
+// Where the plot begins: right of its longest tick. A narrow chart has letters of 19 units (app.css), in
+// which a digit of a wide system font takes 12.2 and the point 6.1.
+function glLeft(ticks: readonly string[]): number {
+  const widths = ticks.map((tick) => [...tick].reduce((sum, char) => sum + (char === '.' ? 6.1 : 12.2), 0));
+  return Math.max(48, Math.ceil(Math.max(...widths)) + 10);
+}
 
 // Aim for three intervals with rounded steps. Keep a positive axis for an empty chart.
 function glTicks(max: number): number[] {
@@ -154,19 +89,25 @@ function glTicks(max: number): number[] {
   return Array.from({ length: count + 1 }, (_, index) => Number((index * step).toFixed(6)));
 }
 
-function glFrame(title: string, weeks: readonly string[], max: number, unit: string): { svg: SVGElement; x: (index: number) => number; slot: number; y: (value: number) => number } {
+// Up to six weeks have a date each. With more, every second week has one, counted from the newest, so
+// that the dates do not touch; the tooltip names each week.
+function glFrame(title: string, weeks: readonly string[], max: number): { svg: SVGElement; x: (index: number) => number; slot: number; y: (value: number) => number } {
   const svg = svgEl('svg', { viewBox: '0 0 600 220', width: '100%', role: 'img', 'aria-label': title, class: 'st-svg gl-svg' });
   const ticks = glTicks(max);
   const top = ticks.at(-1)!;
+  const left = glLeft(ticks.map(String));
   const y = (value: number): number => GL_Y1 - (value / top) * (GL_Y1 - GL_Y0);
   for (const tick of ticks) {
-    svg.append(svgEl('line', { x1: GL_X0, x2: GL_X1, y1: y(tick), y2: y(tick), class: 'gl-grid' }));
-    svg.append(svgEl('text', { x: GL_X0 - 8, y: y(tick) + 4, 'text-anchor': 'end', class: 'st-axis' }, `${String(tick)}${unit}`));
+    svg.append(svgEl('line', { x1: left, x2: GL_X1, y1: y(tick), y2: y(tick), class: 'gl-grid' }));
+    svg.append(svgEl('text', { x: left - 8, y: y(tick) + 4, 'text-anchor': 'end', class: 'st-axis' }, String(tick)));
   }
-  const slot = (GL_X1 - GL_X0) / Math.max(1, weeks.length);
-  const x = (index: number): number => GL_X0 + slot * (index + 0.5);
+  const slot = (GL_X1 - left) / Math.max(1, weeks.length);
+  const x = (index: number): number => left + slot * (index + 0.5);
+  const every = weeks.length > 6 ? 2 : 1;
   weeks.forEach((week, index) => {
-    svg.append(svgEl('text', { x: x(index).toFixed(1), y: 214, 'text-anchor': 'middle', class: 'st-axis' }, glDay(week)));
+    if ((weeks.length - 1 - index) % every === 0) {
+      svg.append(svgEl('text', { x: x(index).toFixed(1), y: 214, 'text-anchor': 'middle', class: 'st-axis gl-date' }, glDay(week)));
+    }
   });
   return { svg, x, slot, y };
 }
@@ -206,7 +147,7 @@ function glLegend(items: ReadonlyArray<[string, string]>): HTMLElement {
 
 function glLandedChart(weeks: readonly GoalsOverviewWeek[]): HTMLElement {
   const title = 'Landed Tasks per week';
-  const { svg, x, slot, y } = glFrame(title, weeks.map((week) => week.week), Math.max(0, ...weeks.map(glTotal)), '');
+  const { svg, x, slot, y } = glFrame(title, weeks.map((week) => week.week), Math.max(0, ...weeks.map(glTotal)));
   const width = Math.min(40, slot * 0.6);
   weeks.forEach((week, index) => {
     const group = glSlot(svg, x(index), slot, `Week of ${glDay(week.week)}: ${glTotal(week)} landed, ${week.factory.completed} factory, ${week.product.completed} product`);
@@ -229,7 +170,7 @@ function glLandedChart(weeks: readonly GoalsOverviewWeek[]): HTMLElement {
 
 function glActionsChart(weeks: readonly GoalsOverviewWeek[]): HTMLElement {
   const title = 'Your actions per landed Task';
-  const { svg, x, slot, y } = glFrame(title, weeks.map((week) => week.week), Math.max(0, ...weeks.map((week) => week.actions_per_task ?? 0)), '');
+  const { svg, x, slot, y } = glFrame(title, weeks.map((week) => week.week), Math.max(0, ...weeks.map((week) => week.actions_per_task ?? 0)));
   const width = Math.min(40, slot * 0.6);
   let latest = -1;
   weeks.forEach((week, index) => {
@@ -254,20 +195,29 @@ function glActionsChart(weeks: readonly GoalsOverviewWeek[]): HTMLElement {
   return glChart('actions', title, lede, svg);
 }
 
-function glTimeChart(group: 'factory' | 'product', weeks: readonly GoalsOverviewWeek[]): HTMLElement {
-  const title = `Median hours from Start, ${group} Tasks`;
+function glTimePlot(group: 'factory' | 'product', weeks: readonly GoalsOverviewWeek[]): HTMLElement {
+  const plot = el('div', 'gl-plot');
+  plot.dataset.plot = group;
+  plot.append(el('h5', '', group === 'factory' ? 'Factory Tasks' : 'Product Tasks'));
+  if (group === 'product') {
+    plot.append(el('p', 'muted fs12 gl-lede', 'They wait for your review and merge, so they land later.'));
+  }
   const lines: Array<{ key: 'median_start_to_landed_h' | 'median_start_to_ready_h'; name: string; className: string }> = [
     { key: 'median_start_to_landed_h', name: 'to landed', className: 'gl-landed' },
     { key: 'median_start_to_ready_h', name: 'to ready', className: 'gl-ready' },
   ];
   const known = weeks.flatMap((week) => lines.map((line) => week[group][line.key])).filter((value): value is number => value !== null);
-  const { svg, x, slot, y } = glFrame(title, weeks.map((week) => week.week), Math.max(0, ...known), ' h');
+  if (known.length === 0) {
+    plot.append(el('p', 'muted fs13 gl-lede', `No ${group} Task landed in these weeks with a valid time from its first Start.`));
+    return plot;
+  }
+  const { svg, x, slot, y } = glFrame(`Median hours from Start, ${group} Tasks`, weeks.map((week) => week.week), Math.max(0, ...known));
   weeks.forEach((week, index) => {
     const { completed, median_start_to_landed_h: landed, median_start_to_ready_h: ready } = week[group];
     glSlot(svg, x(index), slot, completed === 0 ? `Week of ${glDay(week.week)}: no ${group} Task landed`
       : `Week of ${glDay(week.week)}: ${counted(completed, `${group} Task`)} · median ${landed === null ? 'unknown' : glHours(landed)} to landed, ${ready === null ? 'unknown' : glHours(ready)} to ready`);
   });
-  const ends: Array<{ y: number; x: number; text: string }> = [];
+  const ends: Array<{ y: number; x: number; hours: string; name: string }> = [];
   for (const line of lines) {
     const values = weeks.map((week) => week[group][line.key]);
     // Start a new path segment after missing data to keep the gap visible.
@@ -281,74 +231,114 @@ function glTimeChart(group: 'factory' | 'product', weeks: readonly GoalsOverview
     }
     const end = points.at(-1);
     if (end !== undefined) {
-      ends.push({ x: x(end.index) + 10, y: y(end.value) + 4, text: `${glHours(end.value)} ${line.name}` });
+      ends.push({ x: x(end.index) + 10, y: y(end.value) + 4, hours: glHours(end.value), name: ` ${line.name}` });
     }
   }
-  // Leave vertical space between nearby end labels.
-  if (ends.length === 2 && Math.abs(ends[0]!.y - ends[1]!.y) < 14) {
+  // Leave vertical space between nearby end labels, above the dates.
+  if (ends.length === 2 && Math.abs(ends[0]!.y - ends[1]!.y) < 20) {
     const [upper, lower] = ends[0]!.y <= ends[1]!.y ? [ends[0]!, ends[1]!] : [ends[1]!, ends[0]!];
-    lower.y = upper.y + 14;
+    lower.y = Math.min(upper.y + 20, GL_Y1);
+    upper.y = lower.y - 20;
   }
   for (const end of ends) {
-    svg.append(svgEl('text', { x: end.x.toFixed(1), y: end.y.toFixed(1), class: 'gl-value' }, end.text));
+    // A narrow chart shows the hours alone: the legend tells the lines apart.
+    const label = svgEl('text', { x: end.x.toFixed(1), y: end.y.toFixed(1), class: 'gl-value' });
+    label.append(svgEl('tspan', {}, end.hours), svgEl('tspan', { class: 'gl-end-name' }, end.name));
+    svg.append(label);
   }
-  const head = el('div');
-  head.append(glLegend([[`gl-swatch-line gl-${group}`, 'to landed'], [`gl-swatch-line gl-dashed gl-${group}`, 'to ready']]));
-  if (group === 'product') {
-    head.append(el('p', 'muted fs12 gl-lede', 'Product Tasks wait for your review and merge, so they land later.'));
-  }
-  if (known.length === 0) {
-    head.append(el('p', 'muted fs12 gl-lede', `No ${group} Task landed in these weeks with a valid time from its first Start.`));
-  }
-  return glChart(`time-${group}`, title, head, svg);
+  plot.append(glLegend([[`gl-swatch-line gl-${group}`, 'to landed'], [`gl-swatch-line gl-dashed gl-${group}`, 'to ready']]), svg);
+  return plot;
 }
 
-function glTile(label: string, value: string, unit: string, sub: Array<string | [string]>): HTMLElement {
-  const tile = stTile(label, value);
-  if (unit !== '') {
+function glTimeChart(weeks: readonly GoalsOverviewWeek[]): HTMLElement {
+  const plots = el('div', 'gl-plots');
+  plots.append(glTimePlot('factory', weeks), glTimePlot('product', weeks));
+  const chart = glChart('time', 'Median hours from Start', null, plots);
+  chart.classList.add('gl-time');
+  return chart;
+}
+
+const glSpan = (weeks: number): string => (weeks === 6 ? 'six' : 'twelve');
+
+// shown is newest first. The charts read it oldest first.
+function glCharts(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLElement[] {
+  if (data.weeks.length === 0) {
+    const card = el('div', 'card2');
+    card.append(el('p', 'fs13', `No recorded landings${data.workspace === null ? '' : ` in ${data.workspace}`} yet: the charts fill in once a Task lands.`));
+    return [card];
+  }
+  const oldest = [...shown].reverse();
+  const charts = el('div', 'st-charts gl-charts');
+  charts.append(glLandedChart(oldest), glActionsChart(oldest), glTimeChart(oldest));
+  return [...(shown.some((week) => glTotal(week) > 0) ? [] : [el('p', 'fs13 gl-empty', glNoneLanded(data, shown))]), charts];
+}
+
+// Why a whole period shows nothing.
+const glNoneLanded = (data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): string => {
+  const where = data.workspace === null ? '' : ` in ${data.workspace}`;
+  return data.weeks.length === 0 ? `No Task has a recorded landing${where} yet: a week fills in once one lands.`
+    : `No Tasks landed${where} in these ${glSpan(shown.length)} weeks${shown.length < data.overview.weeks.length && data.overview.weeks.some((week) => glTotal(week) > 0) ? ': the last twelve weeks have some' : ''}.`;
+};
+
+// A null value is not known: the tile stays, and its words say what supplies it.
+function glTile(label: string, value: string | null, unit: string, sub: Array<string | [string]>): HTMLElement {
+  const tile = stTile(label, value ?? 'Not known yet');
+  if (value === null) {
+    tile.classList.add('gl-unknown');
+  } else if (unit !== '') {
     tile.querySelector('.st-tile-value')!.append(el('span', 'gl-unit', unit));
   }
-  if (sub.length > 0) {
-    const line = el('div', 'st-tile-sub');
-    for (const part of sub) {
-      line.append(typeof part === 'string' ? document.createTextNode(part) : el('b', '', part[0]));
-    }
-    tile.append(line);
+  const line = el('div', 'st-tile-sub');
+  for (const part of sub) {
+    line.append(typeof part === 'string' ? document.createTextNode(part) : el('b', '', part[0]));
   }
+  tile.append(line);
   return tile;
 }
 
-function glTiles(current: GoalsOverviewWeek, last: GoalsOverviewWeek | undefined, firstPointed: string | null): HTMLElement {
-  const tiles: HTMLElement[] = [];
-  tiles.push(glTile('Landed this week', String(glTotal(current)), '', [
-    [String(current.factory.completed)], ' in the factory, ', [String(current.product.completed)], ' in products',
-    ...(last === undefined ? [] : [`; last week ${glTotal(last)}`]),
-  ]));
-  const landed = current.factory.median_start_to_landed_h;
-  if (landed !== null) {
-    const before = last?.factory.median_start_to_landed_h ?? null;
-    const ready = current.factory.median_start_to_ready_h;
-    const notes = [before === null ? '' : `last week ${glHours(before)}`, ready === null ? '' : `to ready ${glHours(ready)}`].filter((text) => text !== '');
-    tiles.push(glTile('Start to landed, factory median', glHours(landed).slice(0, -2), ' h', notes.length === 0 ? [] : [notes.join('; ')]));
+// The four tiles compare this week so far with the week before it, whatever the period.
+function glTiles(data: GoalsPayload): HTMLElement {
+  const [current, last] = data.overview.weeks;
+  if (current === undefined) {
+    return stTiles();
   }
-  if (current.actions_per_task !== null) {
-    const { say, settle, accept, quick_fix: quick } = current.actions;
-    const before = last?.actions_per_task ?? null;
-    tiles.push(glTile('Your actions per Task', glRatio(current.actions_per_task), '', [
-      `${glActionCount(current.actions)} in all: ${say} messages, ${settle} settled, ${accept} accepts${quick > 0 ? `, ${quick} quick fixes` : ''}`,
-      ...(current.actions_partial > 0 ? [`; ${current.actions_partial} of ${glTotal(current)} Tasks with partial counts`] : []),
-      ...(before === null ? [] : [`; last week ${glRatio(before)}`]),
-    ]));
-  }
+  const total = glTotal(current);
+  const before = (value: number | null | undefined, format: (value: number) => string): string[] =>
+    (value === null || value === undefined ? [] : [`; previous week ${format(value)}`]);
+  const none = (supplies: string): string => `No Task has landed this week so far: the first one${supplies} supplies this`;
+
+  const landed = glTile('Landed Tasks', String(total), '', [
+    'This week so far: ', [String(current.factory.completed)], ' in the factory, ', [String(current.product.completed)], ' in products', ...before(last === undefined ? null : glTotal(last), String),
+  ]);
+
+  const { say, settle, accept, quick_fix: quick } = current.actions;
+  const actions = glTile('Your actions per landed Task', current.actions_per_task === null ? null : glRatio(current.actions_per_task), '', [
+    ...(current.actions_per_task === null ? [none('')] : [
+      `This week so far, ${glActionCount(current.actions)} in all: ${say} messages, ${settle} settled, ${accept} accepts${quick > 0 ? `, ${quick} quick fixes` : ''}`,
+      ...(current.actions_partial > 0 ? [`; ${current.actions_partial} of ${total} Tasks with partial counts`] : []),
+    ]),
+    ...before(last?.actions_per_task, glRatio),
+  ]);
+
   const usd = current.claude_usd;
-  if (usd.per_point !== null) {
-    const before = last?.claude_usd.per_point ?? null;
-    tiles.push(glTile('Claude cost per story point', stMoney(usd.per_point), '', [
-      `${stMoney(usd.sum)} for ${counted(usd.tasks, 'Task')} with ${counted(usd.points, 'point')}`,
-      ...(current.week === firstPointed ? ['; the first week with points'] : before === null ? [] : [`; last week ${stMoney(before)}`]),
-    ]));
-  }
-  const grid = stTiles(...tiles);
+  const pointed = data.weeks.find((week) => week.week === current.week)?.pointed ?? 0;
+  const cost = glTile('Recorded cost per story point', usd.per_point === null ? null : stMoney(usd.per_point), '', [
+    usd.per_point !== null ? `This week so far, ${stMoney(usd.sum)} for ${counted(usd.tasks, 'Task')} with ${counted(usd.points, 'point')}${current.week === data.overview.first_pointed_week ? '; the first week with points' : ''}`
+      : total === 0 ? none(' with points and a recorded cost')
+        : pointed === 0 ? 'No Task that landed this week so far has points: points in its Task file at Start supply this'
+          : 'No Task with points that landed this week so far has a recorded cost: the usage of its runs supplies this',
+    ...before(last?.claude_usd.per_point, stMoney),
+  ]);
+
+  const { completed, median_start_to_landed_h: hours, median_start_to_ready_h: ready } = current.factory;
+  const time = glTile('Start to landing, factory median', hours === null ? null : glHours(hours).slice(0, -2), ' h', [
+    hours !== null ? `This week so far${ready === null ? '' : `; to ready ${glHours(ready)}`}`
+      : completed === 0 ? 'No factory Task has landed this week so far: the first one supplies this'
+        : 'No factory Task that landed this week so far has a valid time from its first Start: one that has supplies this',
+    ...before(last?.factory.median_start_to_landed_h, glHours),
+  ]);
+
+  const grid = stTiles(landed, actions, cost, time);
   grid.classList.add('gl-tiles');
   return grid;
 }
@@ -361,8 +351,11 @@ function glItem(name: string, text: string): HTMLElement {
 
 const glSum = <T>(rows: readonly T[], read: (row: T) => number): number => rows.reduce((total, row) => total + read(row), 0);
 
-function glMeasures(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): [HTMLElement[], HTMLElement[]] {
+// Budget calibration has a landing window of its own, so its values stay apart from the measures of
+// the shown weeks.
+function glMeasures(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): { measured: HTMLElement[]; calibrated: HTMLElement[]; missing: HTMLElement[] } {
   const measured: HTMLElement[] = [];
+  const calibrated: HTMLElement[] = [];
   const missing: HTMLElement[] = [];
   const filled = shown.filter((week) => glTotal(week) > 0);
   const weeks = filled.map((week) => data.weeks.find((row) => row.week === week.week)).filter((week): week is GoalsWeek => week !== undefined);
@@ -411,20 +404,19 @@ function glMeasures(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): [H
     missing.push(glItem(`Cost per story point before ${glDay(first)}`, `Points are recorded from ${current ? 'this week' : `the week of ${glDay(first)}`}; ${pointedTasks} of ${glSum(weeks, (week) => week.completed)} Tasks in these weeks have them.`));
   }
 
-  // Require a report for the current selection because the previous payload can still be displayed.
   const report = data.budget_calibration;
-  if (gl.workspace === null) {
-    missing.push(glItem('Budget calibration', 'Select a workspace: thresholds are computed for one workspace at a time.'));
-  } else if (report !== null && data.workspace === gl.workspace && report.workspace === gl.workspace) {
+  if (report === null) {
+    missing.push(glItem('Budget calibration', 'Choose a workspace in the top bar: thresholds are computed for one workspace at a time.'));
+  } else {
     const usable = report.rows.filter((row) => row.reason === null && row.median !== null);
     const format = (row: BudgetCalibrationRow, value: number | null): string => (value === null ? 'none' : row.unit === 'usd' ? stMoney(value) : `${stTokens(value)} tokens`);
     const provider = (row: BudgetCalibrationRow): string => (row.provider === 'claude' ? 'Claude' : 'Codex');
     if (usable.length > 0) {
-      measured.push(glItem('Budget calibration', `${usable.map((row) => `${row.points} pt ${provider(row)}: median ${format(row, row.median)}, warning ${format(row, row.proposed_warning)}, ${row.provider === 'codex' ? 'warning only' : `stop ${format(row, row.proposed_stop)}`} (${row.measured} of ${row.observed} runs measured)`).join('; ')}.`));
+      calibrated.push(glItem('Budget calibration', `${usable.map((row) => `${row.points} pt ${provider(row)}: median ${format(row, row.median)}, warning ${format(row, row.proposed_warning)}, ${row.provider === 'codex' ? 'warning only' : `stop ${format(row, row.proposed_stop)}`} (${row.measured} of ${row.observed} runs measured)`).join('; ')}.`));
     } else {
       const most = [...report.rows].sort((a, b) => b.measured - a.measured)[0];
       const zero = report.rows.filter((row) => row.reason === 'unusable_median').length;
-      missing.push(glItem('Budget calibration', `It needs ${report.minimum_samples} measured runs of one point size and provider landed in the last 90 days`
+      missing.push(glItem('Budget calibration', `It needs ${report.minimum_samples} measured runs of one point size and provider landed in its own window, the last 90 days (UTC)`
         + `${most !== undefined && most.measured > 0 ? `; the most so far is ${most.measured} (${most.points} pt ${provider(most)})` : '; none is measured yet'}`
         + `${zero > 0 ? `; ${counted(zero, 'cohort')} with a zero median` : ''}.`));
     }
@@ -460,7 +452,7 @@ function glMeasures(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): [H
   } else if (weeks.length > 0) {
     missing.push(glItem('Recorded linked bugs', `A week counts once every Task has a host merge time, readable links and a closed 30-day window${why.length > 0 ? `: ${why.join('; ')}` : ''}.`));
   }
-  return [measured, missing];
+  return { measured, calibrated, missing };
 }
 
 function glList(title: string, items: HTMLElement[]): HTMLElement {
@@ -471,24 +463,28 @@ function glList(title: string, items: HTMLElement[]): HTMLElement {
   return card;
 }
 
+const GL_NONE = 'No Tasks landed';
 const glWeekSeries = (week: GoalsWeek): Array<string | HTMLElement> => [
   `${week.points} (${week.pointed} of ${week.completed} pointed)`, glSeries(week.to_merge, stDuration), glSeries(week.to_ready, stDuration),
   glSeries(week.claude_usd, stMoney), glSeries(week.claude_tokens, stTokens), glSeries(week.codex_tokens, stTokens),
 ];
 
-function glWeeks(data: GoalsPayload, mondays: readonly string[]): HTMLElement {
+function glWeeks(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLElement {
   const section = stSection('Weekly delivery');
+  if (shown.every((week) => glTotal(week) === 0)) {
+    section.append(el('p', 'fs13 gl-empty', glNoneLanded(data, shown)));
+  }
   section.append(el('p', 'muted fs13', 'Weeks start on Monday, local time; a Task counts in the week of its first observed landing. Per point: the sum of the measurements over the points of the Tasks that have both. Elapsed time runs from the first recorded Task write before the first Start (writes outside the factory included); without one, from the start of the first stored Task check, counted as estimated. Claude USD is the SDK\'s API-equivalent cost; Codex usage is in tokens. Answers: the Implementer\'s questions timed from its stop to your message that answered it, the coordinator\'s questions about the Task from the ask to its answer (general questions left out); the mean counts Tasks without points too. Plan approvals: one per approved revision of the Task file.'));
   const head = ['Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals', 'Findings of human MR reviews', 'Recorded linked bugs'];
-  section.append(stTable(head, mondays.map((monday) => {
+  section.append(stTable('weeks', head, shown.map(({ week: monday }) => {
     const week = data.weeks.find((row) => row.week === monday);
     if (week === undefined || week.completed === 0) {
-      return [monday, '0', ...head.slice(2).map(() => '')];
+      return [monday, GL_NONE];
     }
     const tasks = el('div', 'gl-tasks');
-    const toggle = button('btn small', `Show ${counted(week.tickets.length, 'Task')}`, { gl: `week-${week.week}` });
+    const toggle = button('btn small', `Show ${counted(week.tickets.length, 'Task')}`, { st: `week-${week.week}` });
     toggle.setAttribute('aria-haspopup', 'dialog');
-    toggle.addEventListener('click', () => openGoalsPanel(week.week));
+    toggle.addEventListener('click', () => openStatsPanel(week.week));
     tasks.append(el('span', '', String(week.completed)), toggle);
     const actions = el('div');
     actions.append(el('div', '', glActions(week.actions)));
@@ -505,19 +501,19 @@ function glWeeks(data: GoalsPayload, mondays: readonly string[]): HTMLElement {
   return section;
 }
 
-function glEngines(data: GoalsPayload, mondays: readonly string[]): HTMLElement {
+function glEngines(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLElement {
   const section = stSection('By engine');
   section.append(el('p', 'muted fs13', 'Each Task counts under the engine of the run that first landed it. A cohort\'s per-point values, coverage, findings and bugs are over its own Tasks only.'));
   const head = ['Week', 'Engine', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Findings of human MR reviews', 'Recorded linked bugs'];
   const rows: Array<Array<string | Node>> = [];
-  for (const monday of mondays) {
+  for (const { week: monday } of shown) {
     for (const engine of ['classic', 'workflow'] as const) {
       const week = data.engines[engine].find((row) => row.week === monday);
-      rows.push(week === undefined || week.completed === 0 ? [monday, GL_ENGINES[engine], '0', ...head.slice(3).map(() => '')]
+      rows.push(week === undefined || week.completed === 0 ? [monday, GL_ENGINES[engine], GL_NONE]
         : [week.week, GL_ENGINES[engine], String(week.completed), ...glWeekSeries(week), glHumanFindings(week), glLinkedBugs(week)]);
     }
   }
-  section.append(stTable(head, rows));
+  section.append(stTable('engines', head, rows));
   return section;
 }
 
@@ -537,16 +533,18 @@ function glTicketFields(ticket: GoalsTicket): Array<[string, string]> {
 
 function glPanel(week: GoalsWeek): HTMLElement {
   const panel = el('aside', 'gl-panel');
+  panel.dataset.week = week.week;
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-labelledby', 'gl-panel-title');
   const head = el('div', 'gl-panel-head');
   const title = el('h3', '', `${counted(week.tickets.length, 'Task')} landed in the week of ${glDay(week.week, true)}`);
   title.id = 'gl-panel-title';
-  const close = button('btn small', 'Close', { gl: 'panel-close' });
+  const close = button('btn small', 'Close', { st: 'panel-close' });
   close.setAttribute('title', 'Close (Esc)');
-  close.addEventListener('click', closeGoalsPanel);
+  close.addEventListener('click', closeStatsPanel);
   head.append(title, close);
   const body = el('div', 'gl-panel-body');
+  body.dataset.st = 'panel-body';
   for (const ticket of week.tickets) {
     const item = el('article', 'gl-ticket');
     const list = el('dl');
@@ -568,19 +566,15 @@ const glNumber = (value: number | null): string => (value === null ? '' : String
 function glBudget(data: GoalsPayload): HTMLElement {
   const section = stSection('Budget calibration');
   const report = data.budget_calibration;
-  if (gl.workspace === null) {
-    section.append(el('p', 'muted fs13', 'Select a workspace to see budget calibration.'));
+  if (report === null) {
+    section.append(el('p', 'muted fs13', 'Choose a workspace in the top bar to see its budget calibration.'));
     return section;
   }
-  if (report === null || data.workspace !== gl.workspace || report.workspace !== gl.workspace) {
-    section.append(el('p', 'muted fs13', `Loading the budget calibration of ${gl.workspace}…`));
-    return section;
-  }
-  section.append(el('p', 'muted fs13', `Landing window (UTC): ${report.window_start} to ${report.window_end}. Minimum measured runs: ${report.minimum_samples}. Typical cost is the median of the measured runs of the same story-point size and provider (Claude in the SDK's API-equivalent USD, Codex in input plus output tokens). Codex usage only warns, at 2× the median; Claude cost warns at 2× and stops at 3×.`));
+  section.append(el('p', 'muted fs13', `Its own landing window of 90 days in UTC, whatever the period above: ${report.window_start} to ${report.window_end}. Minimum measured runs: ${report.minimum_samples}. Typical cost is the median of the measured runs of the same story-point size and provider (Claude in the SDK's API-equivalent USD, Codex in input plus output tokens). Codex usage only warns, at 2× the median; Claude cost warns at 2× and stops at 3×.`));
   const observed = report.rows.filter((row) => row.observed > 0);
   section.append(observed.length === 0
     ? el('p', 'muted fs13', `No run of ${report.workspace} with story points landed in this window: give its Tasks points (points: in the Task file) and land them to fill this table.`)
-    : stTable(GL_BUDGET_COLUMNS, observed.map((row) => [
+    : stTable('budget', GL_BUDGET_COLUMNS, observed.map((row) => [
       String(row.points), row.provider === 'claude' ? 'Claude' : 'Codex', row.unit === 'usd' ? 'USD' : 'tokens', String(row.observed), String(row.measured), glNumber(row.measured_share),
       String(row.partial), String(row.without_usable_measurements), glNumber(row.median), glNumber(row.proposed_warning), glNumber(row.proposed_stop),
       row.reason === null ? '' : GL_BUDGET_REASONS[row.reason],
@@ -599,14 +593,18 @@ function glBudget(data: GoalsPayload): HTMLElement {
   return section;
 }
 
-function glCoverage(data: GoalsPayload): HTMLElement {
+// The first two tiles count the shown weeks. A merge without a landing time belongs to no week, and
+// what the scan left out can be of any time.
+function glCoverage(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLElement {
   const coverage = stSection('Coverage');
+  const weeks = data.weeks.filter((week) => shown.some((one) => one.week === week.week));
+  const span = `in these ${glSpan(shown.length)} weeks`;
   coverage.append(stTiles(
-    stTile('Tasks landed', String(data.coverage.completed)), stTile('With points', String(data.coverage.pointed)),
-    stTile('Merged, landing time unknown', String(data.coverage.undated.length), 'outside the weeks'),
+    stTile('Tasks landed', String(glSum(weeks, (week) => week.completed)), span), stTile('With points', String(glSum(weeks, (week) => week.pointed)), span),
+    stTile('Merged, landing time unknown', String(data.coverage.undated.length), 'in the whole scan, outside the weeks'),
   ));
   if (data.coverage.undated.length > 0) {
-    coverage.append(el('p', 'muted fs13', `Merged without an observed landing time: ${data.coverage.undated.map((ref) => `${ref.workspace}/${ref.ticket}`).join(', ')}.`));
+    coverage.append(el('p', 'muted fs13', `Merged without an observed landing time, in the whole scan: ${data.coverage.undated.map((ref) => `${ref.workspace}/${ref.ticket}`).join(', ')}.`));
   }
   const { truncated, unreadable, events_skipped: skipped } = data.notes;
   const omissions = [
@@ -614,137 +612,18 @@ function glCoverage(data: GoalsPayload): HTMLElement {
     unreadable > 0 ? `${unreadable} file${unreadable === 1 ? '' : 's'} could not be read` : null,
     skipped > 0 ? `${skipped} event log${skipped === 1 ? '' : 's'} too large to read` : null,
   ].filter((line): line is string => line !== null);
-  coverage.append(el('p', 'muted fs13', omissions.length === 0 ? 'Scan: nothing left out.' : `Scan: ${omissions.join('; ')}.`));
+  coverage.append(el('p', 'muted fs13', omissions.length === 0 ? 'The whole scan, of every week: nothing left out.' : `The whole scan, of every week: ${omissions.join('; ')}.`));
   return coverage;
 }
 
-function glSelect(label: string, key: string, options: ReadonlyArray<[string, string]>, chosen: string, change: (value: string) => void): HTMLSelectElement {
-  const pick = el('select', 'dg-pick');
-  pick.setAttribute('aria-label', label);
-  pick.dataset.gl = key;
-  for (const [value, text] of options) {
-    const option = el('option', '', text);
-    option.value = value;
-    pick.append(option);
-  }
-  pick.value = chosen;
-  pick.addEventListener('change', () => change(pick.value));
-  return pick;
-}
-
-function glHead(data: GoalsPayload | null): HTMLElement {
-  const head = el('div', 'gl-head');
-  const words = el('div', 'gl-words');
-  const title = el('h2', 'gl-title', 'How the factory is doing');
-  title.setAttribute('tabindex', '-1');
-  title.dataset.gl = 'title';
-  const workspace = data?.workspace ?? gl.workspace;
-  words.append(title, el('p', 'muted gl-lede', `Tasks landed in the last ${gl.weeks === 6 ? 'six' : 'twelve'} weeks, ${workspace === null ? 'in every workspace' : `in ${workspace}`}. A week starts on Monday; the current one runs up to today.`));
-  const names = [...new Set([...(data?.workspaces ?? []), ...(gl.workspace === null ? [] : [gl.workspace])])];
-  // Changing the period uses the loaded payload. Changing workspace fetches another one.
-  const pick = glSelect('Workspace', 'workspace', [['', 'All workspaces'], ...names.map((name): [string, string] => [name, name])], gl.workspace ?? '', (value) => {
-    gl.workspace = value === '' ? null : value;
-    gl.panel = null;
-    renderGoals();
-    void loadGoals();
-  });
-  const period = glSelect('Period', 'period', [['6', 'Last 6 weeks'], ['12', 'Last 12 weeks']], String(gl.weeks), (value) => {
-    gl.weeks = value === '12' ? 12 : 6;
-    renderGoals();
-  });
-  const refresh = button('btn', 'Refresh', { gl: 'refresh' });
-  if (data !== null) {
-    refresh.setAttribute('title', `Read again (last read at ${localTime(data.generated_at).slice(11, 16)})`);
-  }
-  refresh.addEventListener('click', () => void loadGoals());
-  const tools = el('div', 'gl-tools');
-  tools.append(pick, period, refresh);
-  head.append(words, tools);
-  return head;
-}
-
-function glTables(data: GoalsPayload, mondays: readonly string[]): HTMLElement {
-  const details = el('details', 'gl-tables');
-  details.open = gl.tables;
-  details.addEventListener('toggle', () => {
-    gl.tables = details.open;
-  });
-  const summary = el('summary', '', 'Show the numbers as a table');
-  summary.dataset.gl = 'tables';
-  details.append(summary);
-  const inner = el('div', 'gl-tables-body');
-  if (data.weeks.length > 0) {
-    inner.append(glWeeks(data, mondays), glEngines(data, mondays));
-  }
-  inner.append(glBudget(data), glCoverage(data));
-  details.append(inner);
-  return details;
-}
-
-function renderGoals(): void {
-  if (ui.screen !== 'goals') {
-    return;
-  }
-  const page = byId('goals');
-  const data = gl.data;
-  const body = el('div', 'st-body gl-body');
-  body.append(glHead(data));
-  let panel: HTMLElement | null = null;
-  if (gl.error !== null) {
-    const card = el('div', 'card2');
-    const retry = button('btn', 'Retry', { gl: 'retry' });
-    retry.addEventListener('click', () => void loadGoals());
-    card.append(el('p', 'err-text fs13', `The goals could not be read (${gl.error}).`), retry);
-    body.append(card);
-  } else if (data === null) {
-    body.append(el('p', 'muted fs13', 'Loading the goals…'));
-  } else {
-    // The payload lists Mondays newest first. The charts read them oldest first.
-    const shown = data.overview.weeks.slice(0, gl.weeks);
-    const mondays = shown.map((week) => week.week);
-    if (data.weeks.length === 0) {
-      const card = el('div', 'card2');
-      card.append(el('p', 'fs13', 'No data yet: no Task has an observed landing.'));
-      body.append(card);
-    } else {
-      const oldest = [...shown].reverse();
-      if (shown[0] !== undefined) {
-        body.append(glTiles(shown[0], shown[1], data.overview.first_pointed_week));
-      }
-      const charts = el('div', 'st-charts gl-charts');
-      charts.append(glLandedChart(oldest), glActionsChart(oldest));
-      for (const group of ['factory', 'product'] as const) {
-        if (data.workspace === null || oldest.some((week) => week[group].completed > 0)) {
-          charts.append(glTimeChart(group, oldest));
-        }
-      }
-      body.append(charts);
-      const [measured, missing] = glMeasures(data, shown);
-      if (measured.length > 0) {
-        body.append(glList('Measured over these weeks', measured));
-      }
-      if (missing.length > 0) {
-        body.append(glList('Not measured yet', missing));
-      }
-      const week = gl.panel === null ? undefined : data.weeks.find((row) => row.week === gl.panel && row.tickets.length > 0);
-      if (week === undefined) {
-        gl.panel = null;
-      } else {
-        panel = glPanel(week);
-      }
-    }
-    body.append(glTables(data, mondays));
-  }
-  // Restore the matching control and the page scroll after replacing the DOM.
-  const active = document.activeElement;
-  const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.gl : undefined;
-  const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
-  const wrap = el('div', 'form2');
-  wrap.append(body);
-  page.replaceChildren(...(panel === null ? [wrap] : [wrap, panel]));
-  wrap.scrollTop = scroll;
-  // The heading can be scrolled away: with preventScroll the page stays where it is.
-  if (focused !== undefined) {
-    [...page.querySelectorAll<HTMLElement>('[data-gl]')].find((node) => node.dataset.gl === focused)?.focus({ preventScroll: true });
-  }
+// What the closed disclosure of the page holds about the weekly delivery.
+function glDetails(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLElement[] {
+  const { measured, calibrated, missing } = glMeasures(data, shown);
+  return [
+    glWeeks(data, shown), glEngines(data, shown),
+    ...(measured.length > 0 ? [glList('Measured over these weeks', measured)] : []),
+    ...(calibrated.length > 0 ? [glList('Measured over the landings of the last 90 days (UTC)', calibrated)] : []),
+    ...(missing.length > 0 ? [glList('Not measured yet', missing)] : []),
+    glCoverage(data, shown), glBudget(data),
+  ];
 }

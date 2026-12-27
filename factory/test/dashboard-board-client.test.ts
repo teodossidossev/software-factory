@@ -1627,6 +1627,23 @@ const chainPart = (ticket: string, n: number, state: string, base = 'main') => (
 const chain = (ticket: string, count: number, parts: Array<ReturnType<typeof chainPart>>) => ({ workspace: 'app', ticket, count, parts });
 const chainLines = (page: Page, key: string): string[] => card(page, key).all().filter((element) => element.classList.contains('chain')).map((element) => element.textContent);
 
+test('board client: a ticket that completed without a change has the cross and its words at the chip, short and expanded, and in the chain\'s line, where it does not count as merged; a live update brings the other words back', async () => {
+  const waiting = (state: string) => [ticket('app/Q-1', { queue_position: 1, lands_after: [dep('app/D-1', state), dep('web/D-2', 'planned')] }), ticket('app/C-3', { queue_position: 2 })];
+  const parts = (state: string) => [chain('C', 3, [chainPart('C-1', 1, 'merged'), chainPart('C-2', 2, state), chainPart('C-3', 3, 'planned')])];
+  const page = await openBoard([job('D-1', 'completed')], waiting('completed'), { queue: QUEUE, chains: parts('completed') });
+  const said = (): Array<[string, string, string | null]> => lineOf(card(page, 'app/Q-1'), 'waits')!.all().filter((element) => element.classList.contains('dchip')).map((element) => [element.textContent, element.className, element.getAttribute('title')]);
+  const other: [string, string, string] = ['⧗ web/D-2', 'dchip dep-planned', 'web/D-2: planned, not started'];
+  assert.deepEqual(said(), [['✗ D-1', 'dchip dep-completed', 'app/D-1: completed without a change'], other]);
+  card(page, 'app/Q-1').click();
+  card(page, 'app/C-3').click();
+  assert.deepEqual(said(), [['✗ D-1', 'dchip dep-completed', 'app/D-1: completed without a change'], other]);
+  assert.deepEqual(chainLines(page, 'app/C-3'), ['C: 1/3 merged, 2nd completed without a change']);
+  // D-1 and the part run again.
+  page.streams.at(-1)!.emit('tickets', ticketsEvent(waiting('running'), { queue: QUEUE, chains: parts('working') }));
+  assert.deepEqual(said(), [['⧗ D-1', 'dchip dep-running', 'app/D-1: running'], other]);
+  assert.deepEqual(chainLines(page, 'app/C-3'), ['C: 1/3 merged, 2nd in progress']);
+});
+
 test('board client: an expanded queued row of a chain\'s part or of its main ticket says how far the chain is; job cards, other rows and a payload without chains get no line', async () => {
   const tickets = [ticket('app/APP-12-4', { queue_position: 1 }), ticket('app/APP-12', { queue_position: 2 }), ticket('app/T-9', { queue_position: 3 })];
   const app12 = chain('APP-12', 4, [chainPart('APP-12-1', 1, 'merged'), chainPart('APP-12-2', 2, 'merged'), chainPart('APP-12-3', 3, 'ready'), chainPart('APP-12-4', 4, 'planned')]);
@@ -1902,7 +1919,7 @@ test('board client: every page is named in the top bar, the page select and the 
   const page = await openBoard(jobs, [ticket('app/T-2')], { answers: { 'api/worklog': () => WORKLOG(true) } });
   const pages = page.$('page-select');
   assert.deepEqual(pages.querySelectorAll('option').map((option) => [option.getAttribute('value'), option.textContent]), [
-    ['', 'Board'], ['home', 'Home'], ['board', 'Board'], ['goals', 'Goals'], ['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
+    ['', 'Board'], ['home', 'Home'], ['board', 'Board'], ['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
     ['settings/workspaces', 'Workspaces'], ['workflow', 'Workflows'], ['settings/skills', 'Skills'], ['settings/digest', 'Digest settings'], ['settings/worklog', 'Worklog settings'],
   ]);
   assert.deepEqual([page.$('page-none').disabled, pages.querySelector('optgroup')!.querySelectorAll('option').length], [true, 5]);
@@ -1911,7 +1928,7 @@ test('board client: every page is named in the top bar, the page select and the 
   const marked = (): string[] => bar.querySelectorAll('[aria-current="page"]').map((node) => node.id);
   const archived = `#archive/app/T-9/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`;
   for (const [hash, entry, shown, name, filter] of [
-    ['#home', 'open-home', ['home', null], 'Home', true], ['#board', 'open-board', ['board', null], 'Board', true], ['#goals', 'open-goals', ['goals', null], 'Goals', false],
+    ['#home', 'open-home', ['home', null], 'Home', true], ['#board', 'open-board', ['board', null], 'Board', true],
     ['#stats', 'open-stats', ['stats', null], 'Stats', true], ['#digest', 'open-digest', ['digest', null], 'Digest', false], ['#worklog', 'open-worklog', ['worklog', null], 'Worklog', false],
     ['#settings/workspaces', 'open-settings', ['settings/workspaces', null], 'Workspaces', false], ['#workflow', 'open-settings', ['workflow', null], 'Workflows', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Skills', false],
     ['#settings/digest', 'open-settings', ['settings/digest', null], 'Digest settings', false], ['#settings/worklog', 'open-settings', ['settings/worklog', null], 'Worklog settings', false], ['#new-ticket','open-new-ticket', ['', 'New ticket'], 'New ticket', false],
@@ -1927,6 +1944,9 @@ test('board client: every page is named in the top bar, the page select and the 
     await visit(page, old);
     assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title], [hash, ['open-settings'], [value, null], `(1) ${name} · Software Factory`], old);
   }
+  // The old address of Goals is Stats in all of them.
+  await visit(page, '#goals');
+  assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden], ['#stats', ['open-stats'], ['stats', null], '(1) Stats · Software Factory', false]);
   await visit(page, archived);
   // Another count alone changes the title, too.
   page.streams.at(-1)!.emit('jobs', { jobs: [], landings: [] });

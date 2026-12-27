@@ -49,10 +49,7 @@ function leavePages(): void {
   byId('digest').hidden = true;
   leaveDigest();
   byId('stats').hidden = true;
-  // Cancel queued Stats refreshes when leaving the page.
-  stLand.queued.clear();
-  byId('goals').hidden = true;
-  leaveGoals();
+  leaveStats();
   byId('workflow').hidden = true;
   leaveWorkflow();
   leaveSettings();
@@ -85,7 +82,7 @@ function setHash(replace = false): void {
   } else if (ui.screen === 'workflow') {
     h = `workflow${workflowQuery()}`;
   } else {
-    const page = ['home', 'stats', 'goals', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    const page = ['home', 'stats', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
   if (ui.screen === 'archive-mr' && archived !== null) {
@@ -212,10 +209,11 @@ function route(): void {
   let raw = location.hash.slice(1);
   if (ntRoute(raw)) return;
   tabFromTop();
-  // Send saved #merge-requests links to the Board in the same history entry.
-  if (raw === 'merge-requests') {
-    history.replaceState(history.state, '', '#board');
-    raw = 'board';
+  // Send saved #merge-requests links to the Board and #goals links to Stats in the same history entry.
+  const page = raw === 'merge-requests' ? 'board' : raw === 'goals' ? 'stats' : null;
+  if (page !== null) {
+    history.replaceState(history.state, '', `#${page}`);
+    raw = page;
   }
   // Parse the board query before decoding so escaped delimiters stay inside values.
   const boardHash = /^board(?:\?(.*))?$/.exec(raw);
@@ -262,9 +260,9 @@ function route(): void {
     return;
   }
   if (routeSettings(hash)) return;
-  if (hash === 'stats' || hash === 'goals' || hash === 'worklog' || hash === 'new-ticket') {
+  if (hash === 'stats' || hash === 'worklog' || hash === 'new-ticket') {
     if (ui.screen !== hash) {
-      ({ stats: openStats, goals: openGoals, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
+      ({ stats: openStats, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
     }
     return;
   }
@@ -670,8 +668,8 @@ function onKey(event: KeyboardEvent): void {
       closeWorklogConfirm();
     } else if (workflowInspectorShown()) {
       closeWorkflowInspector();
-    } else if (goalsPanelShown()) {
-      closeGoalsPanel();
+    } else if (statsPanelShown()) {
+      closeStatsPanel();
     } else if (ui.screen === 'changes' || ui.screen === 'mr') {
       if (ui.job !== null) {
         go(ui.job, 'stream');

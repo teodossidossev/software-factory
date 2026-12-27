@@ -15,6 +15,7 @@ import { healthNotification, type Notification } from './notify.js';
 import type { QueueView } from './queue.js';
 import { digestSettings, loadRegistry, type Registry } from './registry.js';
 import { mcpUrl, type ProbeOutcome } from './server.js';
+import { dependencyWord } from './setup-dependencies.js';
 import { durationText } from './test-command.js';
 
 export const HEALTH_STATUSES = ['ok', 'recovering', 'down', 'off'] as const;
@@ -290,7 +291,7 @@ function waitReason(row: QueueView['entries'][number]): string {
     return row.plan_reason;
   }
   if (row.waits_for.length > 0) {
-    return `waits for ${row.waits_for.map((dependency) => `${dependency.ticket} (${dependency.state})`).join(', ')}`;
+    return `waits for ${row.waits_for.map((dependency) => `${dependency.ticket} (${dependencyWord(dependency.state)})`).join(', ')}`;
   }
   return 'nothing holds it, yet it did not start';
 }

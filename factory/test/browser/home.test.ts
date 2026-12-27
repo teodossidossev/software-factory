@@ -147,10 +147,10 @@ browserTest('Home and Board navigation after Point removal', async (fx) => {
   await fx.page.locator('#cols').waitFor();
   assert.equal(await fx.page.locator('#home').isHidden(), true);
 
-  // Goals from the top bar.
-  await fx.page.locator('#open-goals').click();
-  await fx.page.locator('#goals').waitFor();
-  assert.equal(await fx.page.locator('#goals').isVisible(), true);
+  // Stats from the top bar.
+  await fx.page.locator('#open-stats').click();
+  await fx.page.locator('#stats .st-title').waitFor();
+  assert.deepEqual([hash(fx), await fx.page.locator('#cols').isHidden()], ['#stats', true]);
 
   assert.ok(requests.some((url) => new URL(url).pathname.endsWith('/main.js')), 'the page loaded its scripts');
   // The filter matches each former path, bare and under the token, and no surviving one.

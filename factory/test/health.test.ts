@@ -203,6 +203,9 @@ test('queue: down when not held, not empty, nothing runs and nothing started for
   const waiting = queueFacts();
   waiting.view.entries[0] = { ...waiting.view.entries[0]!, plan_reason: null, waits_for: [{ workspace: 'app', ticket: 'T-8', state: 'pushed' } as never] };
   assert.match(checkQueue(waiting, NOW).detail, /waits: waits for T-8 \(pushed\)/);
+  // A ticket that completed without a change says so in words; another one beside it keeps its word.
+  waiting.view.entries[0]!.waits_for = [{ workspace: 'app', ticket: 'T-7', state: 'completed' }, { workspace: 'app', ticket: 'T-8', state: 'planned' }];
+  assert.equal(checkQueue(waiting, NOW).detail, 'nothing started for 3 h and nothing runs; the head app/T-9 waits: waits for T-7 (completed without a change), T-8 (planned)');
 });
 
 test('queue: while a busy machine holds the next ticket back its wait text stands for the head\'s, even behind a row its plan holds; ok at 10 minutes since the later of the oldest entry and the last start (queued or by hand), down just after', () => {

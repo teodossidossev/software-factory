@@ -14,7 +14,7 @@ import { readCommandAttempt } from './review-result-store.js';
 import { DASHBOARD_STEP, type ReviewResult } from './review-results.js';
 import { type HiddenMount, hiddenMounts, within } from './test-command.js';
 import { PNG_SIGNATURE } from './e2e-artifacts.js';
-import { PAGES, SHARED, THEMES, WEB_PAGES } from './dashboard-fixtures.js';
+import { type PageReadiness, PAGES, SHARED, THEMES, WEB_PAGES } from './dashboard-fixtures.js';
 import type { FixtureMapping } from './dashboard-capture.js';
 import { screenshotsApply } from './workspace-engine.js';
 
@@ -27,14 +27,23 @@ export { screenshotsApply } from './workspace-engine.js';
 export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
 
 // Use this mapping when a fixture exports neither WEB_PAGES nor SHARED or a result has no labels.
-// A script left out here shows the shared pages.
+// A script left out here shows the shared pages. There Goals is a page of its own, between the pages of
+// Workflow and Digest, on which the order of the labels depends.
+const LEGACY_SHARED: readonly string[] = SHARED.flatMap((hash) => (hash === '#stats' ? ['#goals', hash] : [hash]));
 const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => name !== 'settings.ts' && name !== 'planning-source.ts')),
+  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts'].includes(name))),
   'setup.ts': ['#new-ticket'], 'skills.ts': ['#skills'], 'worklog.ts': ['#worklog'], 'digest-brief.ts': ['#digest'],
+  'goals.ts': ['#goals'], 'routing.ts': LEGACY_SHARED,
 };
+const LEGACY_READY: Readonly<Record<string, PageReadiness>> = {
+  '#skills': { selector: '[data-sk-open="fixture-skill"]' },
+  '#goals': [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }],
+  '#stats': { selector: '#stats .st-tiles .st-tile-value' },
+};
+const legacyHashes = (hash: string): string[] => (hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', hash] : [hash]);
 export const LEGACY_MAPPING: FixtureMapping = {
-  WEB_PAGES: LEGACY_WEB_PAGES, SHARED,
-  PAGES: new Map([...PAGES].map(([hash, ready]) => (hash === '#settings' ? ['#skills', { selector: '[data-sk-open="fixture-skill"]' }] : [hash, ready]))),
+  WEB_PAGES: LEGACY_WEB_PAGES, SHARED: LEGACY_SHARED,
+  PAGES: new Map([...PAGES].flatMap(([page, ready]) => legacyHashes(page).map((hash): [string, PageReadiness] => [hash, LEGACY_READY[hash] ?? ready]))),
 };
 const WEB_DIR = 'factory/web/';
 const STATIC_DIR = 'factory/static/';

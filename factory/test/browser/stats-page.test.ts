@@ -1,12 +1,15 @@
-// The Stats page in a real browser (SF-117, rebuilt by SF-430), every api/stats read answered with
-// a populated payload (long titles and warning texts, every state chip, archived runs, more than 25
-// jobs): its entry in the top bar opens it (the page select below 1100 px), the bar on top;
-// at 1280 px the four tiles share one row and at 390 x 844 they stack, and at both the page has no
-// horizontal overflow (only the jobs table scrolls sideways, inside its box); the table sorts from
-// the keyboard with the focus kept on the header button; its text has a contrast of at least 4.5:1
-// in the light and the dark scheme.
+// The Stats page in a real browser (SF-117, rebuilt by SF-430 and SF-654), every api/stats read
+// answered with a populated payload (long titles and warning texts, every state chip, archived runs,
+// more than 25 jobs) and every api/goals read with twelve weeks of landings: its entry in the top bar
+// opens it (the page select below 1100 px), the bar on top; at 1280 px the four tiles share one row
+// and at 390 x 844 they stack; the charts, Warnings, Jobs and the closed disclosure stand below them,
+// oldest week first; at both widths, with twelve weeks, the disclosure and a week's Tasks open, the
+// page has no horizontal overflow and no clipped chart (only the tables scroll sideways, each inside
+// its box); the table sorts from the keyboard with the focus kept on the header button; its text has a
+// contrast of at least 4.5:1 in the light and the dark scheme.
 import assert from 'node:assert/strict';
 import type { Page } from 'playwright';
+import { goalsAnswer } from '../../src/dashboard-fixture-stats.js';
 import { browserTest, contrast, eventually, type Fixture, WS } from './support.js';
 
 const STATES = ['starting', 'working', 'awaiting_review', 'preparing_mr', 'waiting_limit', 'paused', 'needs_human', 'ready_for_human_review', 'handed_over', 'pushed', 'aborted', 'failed'];
@@ -23,7 +26,7 @@ function statsJob(index: number, extra: Record<string, unknown> = {}) {
 
 const target = (ticket: string, archived: boolean) => ({ kind: 'job', workspace: WS, ticket, archived });
 const PAYLOAD = {
-  generated_at: '2026-12-13T15:33:00.000Z', days: 30, workspace: null, period: { from: '2026-11-14', to: '2026-12-13' }, workspaces: [WS, 'product-frontend'],
+  generated_at: '2026-12-13T15:33:00.000Z', days: null, weeks: 6, workspace: null, period: { from: '2026-11-02', to: '2026-12-13' }, workspaces: [WS, 'product-frontend'],
   now: { running: 3, waiting_for_you: 1, paused: 0, queued: 2 },
   totals: { cost_usd: 4037.2, codex_tokens: { input: 300_000_000, cached_input: 120_000_000, output: 31_100_000 }, jobs_started: 242, jobs_finished: { total: 228, pushed: 217, aborted: 4, failed: 7 }, median_time_to_ready_s: 5820, median_iterations: 2 },
   days_rows: [], roles: [{ role: 'implementer', cost_usd: 4000, complete: true, tokens: null, runs: 240 }], by_workspace: [], stages: [], task_check_modes: [],
@@ -43,17 +46,23 @@ const PAYLOAD = {
   notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
 };
 
-// Every read of the Stats answers PAYLOAD; from 1100 px the top bar's Stats opens the page,
-// below it the page select.
-async function openStats(fx: Fixture): Promise<void> {
-  await fx.page.route(/\/api\/stats\?/, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(PAYLOAD) }));
+// Every read of the Stats answers PAYLOAD for the asked weeks, and the weekly delivery is that of the
+// page pictures (src/dashboard-fixture-stats.ts) unless a test gives its own; from 1100 px the top
+// bar's Stats opens the page, below it the page select.
+async function openStats(fx: Fixture, weekly = goalsAnswer(null)): Promise<void> {
+  await fx.page.route(/\/api\/stats\?/, (route) => {
+    const twelve = new URL(route.request().url()).searchParams.get('weeks') === '12';
+    return route.fulfill({ json: twelve ? { ...PAYLOAD, weeks: 12, period: { ...PAYLOAD.period, from: '2026-09-21' } } : PAYLOAD });
+  });
+  await fx.page.route(/\/api\/goals(\?|$)/, (route) => route.fulfill({ json: { ...weekly, generated_at: PAYLOAD.generated_at, local_date: PAYLOAD.period.to } }));
   await fx.open();
   if ((fx.page.viewportSize()?.width ?? 0) >= 1100) {
     await fx.page.getByRole('link', { name: 'Stats', exact: true }).click();
   } else {
     await fx.page.locator('#page-select').selectOption('stats');
   }
-  await fx.page.locator('#stats .st-tiles .st-tile-value').first().waitFor();
+  await fx.page.locator('#stats .gl-tiles .st-tile-value').first().waitFor();
+  await fx.page.locator('#stats .st-jobtable').waitFor();
   assert.equal(new URL(fx.page.url()).hash, '#stats');
   assert.equal(await fx.page.locator('#topbar').isVisible(), true);
 }
@@ -66,7 +75,26 @@ async function overflow(page: Page): Promise<{ page: number; content: number }> 
   });
 }
 
-const tileTops = (fx: Fixture): Promise<number[]> => fx.page.locator('#stats .st-tile').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)));
+// The parts of the page that stand on it, from its top down, each with what it says first.
+const partsOf = (page: Page): Promise<Array<[string, number]>> => page.evaluate(() => [...document.querySelectorAll('#stats .st-body > *, #stats [data-chart]')].filter((node) => !node.classList.contains('gl-charts') && node.getBoundingClientRect().height > 0)
+  .map((node): [string, number] => [(node.querySelector('h2, h3, h4, summary') ?? node).textContent!.slice(0, 27).trim(), Math.round(node.getBoundingClientRect().top)]).sort((a, b) => a[1] - b[1]));
+
+// What is cut off in a chart: a picture, a title or a legend that leaves its card or the window, and a
+// word that leaves its picture, which draws nothing outside its own edges.
+const clipped = (page: Page): Promise<string[]> => page.locator('#stats .gl-chart').evaluateAll((charts) => charts.flatMap((chart) => {
+  return [...chart.querySelectorAll('svg, svg text, h4, h5, .st-legend, .gl-lede')].filter((node) => {
+    const box = node.getBoundingClientRect();
+    const around = (node.tagName === 'text' ? node.closest('svg')! : chart).getBoundingClientRect();
+    return box.left < around.left - 0.5 || box.right > Math.min(around.right, window.innerWidth) + 0.5 || box.top < around.top - 0.5 || box.bottom > around.bottom + 0.5;
+  }).map((node) => `${(chart as HTMLElement).dataset.chart}: ${node.tagName} ${node.textContent!.slice(0, 30)}`);
+}));
+// The dates of a chart that touch each other.
+const crowded = (page: Page): Promise<string[]> => page.locator('#stats .gl-svg').evaluateAll((charts) => charts.flatMap((chart) => {
+  const dates = [...chart.querySelectorAll('.gl-date')].map((node) => ({ box: node.getBoundingClientRect(), text: node.textContent! }));
+  return dates.filter(({ box }, index) => index > 0 && box.left < dates[index - 1]!.box.right + 2).map(({ text }) => text);
+}));
+
+const tileTops = (fx: Fixture): Promise<number[]> => fx.page.locator('#stats .gl-tiles .st-tile').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)));
 
 browserTest('stats page: the top bar\'s Stats opens it under the bar; at 1280 px the four tiles share a row and nothing overflows sideways', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
@@ -79,6 +107,128 @@ browserTest('stats page: the top bar\'s Stats opens it under the bar; at 1280 px
   assert.deepEqual(fx.problems, []);
 });
 
+browserTest('stats page: below the tiles stand the line of the warnings, the three charts with their weeks oldest first, Warnings, Jobs and the closed disclosure; the line brings the Warnings heading into view with the focus', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 900 });
+  await openStats(fx);
+  const parts = await partsOf(fx.page);
+  assert.deepEqual(parts.map(([name]) => name), [
+    'Stats', 'Weekly delivery, read throu', 'Landed Tasks2This week so f', '4 open warnings in this per', 'Landed Tasks per week', 'Your actions per landed Tas', 'Median hours from Start',
+    'Jobs and warnings, read thr', 'Warnings 5', 'Jobs 30', 'Show the numbers as a table',
+  ]);
+  assert.deepEqual(await fx.page.locator('[data-chart="landed"] .gl-date').allTextContents(), ['2 Nov', '9 Nov', '16 Nov', '23 Nov', '30 Nov', '7 Dec']);
+  assert.deepEqual([await fx.page.locator('#stats .gl-chart svg').count(), await clipped(fx.page), await crowded(fx.page)], [4, [], []]);
+  assert.equal(await fx.page.locator('.st-numbers').getAttribute('open'), null);
+  assert.equal(await fx.page.locator('.st-numbers-body').isVisible(), false);
+  await fx.page.locator('.st-warnline').focus();
+  await fx.page.keyboard.press('Enter');
+  const heading = await fx.page.locator('#st-warnings').evaluate((node) => ({ focused: node === document.activeElement, box: node.getBoundingClientRect().toJSON() as DOMRect, height: window.innerHeight }));
+  assert.ok(heading.focused && heading.box.top > 48 && heading.box.bottom < heading.height, JSON.stringify(heading));
+});
+
+for (const [width, height] of [[1280, 900], [390, 844]] as const) {
+  browserTest(`stats page: at ${width} px with twelve weeks, the disclosure and a week's Tasks open nothing overflows sideways and no chart is clipped; the week's table scrolls inside its box, and keeps its place and the page's when the week opens and closes`, async (fx) => {
+    await fx.page.setViewportSize({ width, height });
+    await openStats(fx);
+    await fx.page.locator('[data-st="weeks-12"]').click();
+    await eventually(() => fx.page.locator('#stats .st-dates').innerText(), '21 Sep to 13 Dec 2026');
+    await fx.page.locator('#stats .st-jobtable').waitFor();
+    assert.equal(await fx.page.locator('[data-chart="landed"] .gl-week').count(), 12);
+    assert.deepEqual([await clipped(fx.page), await crowded(fx.page), await overflow(fx.page)], [[], [], { page: 0, content: 0 }]);
+
+    await fx.page.locator('.st-numbers > summary').click();
+    await fx.page.locator('.st-numbers-body').waitFor();
+    assert.deepEqual(await overflow(fx.page), { page: 0, content: 0 });
+    const table = fx.page.locator('[data-st="scroll-weeks"]');
+    const inside = await table.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      return { more: node.scrollWidth > node.clientWidth, left: box.left >= 0, right: box.right <= window.innerWidth };
+    });
+    assert.deepEqual(inside, { more: true, left: true, right: true });
+    assert.equal(await fx.page.locator('#stats .st-scroll').evaluateAll((nodes) => nodes.every((node) => node.getBoundingClientRect().right <= window.innerWidth)), true);
+
+    const opener = fx.page.locator('[data-st="week-2026-10-05"]');
+    await opener.scrollIntoViewIfNeeded();
+    await table.evaluate((node) => { node.scrollLeft = 30; });
+    const place = (): Promise<number[]> => fx.page.evaluate(() => ['#stats .form2', '[data-st="scroll-weeks"]'].flatMap((selector) => {
+      const node = document.querySelector(selector)!;
+      return [Math.round(node.scrollTop), Math.round(node.scrollLeft)];
+    }));
+    const before = await place();
+    assert.ok(before[0]! > 0 && before[3] === 30, JSON.stringify(before));
+    await opener.evaluate((node) => (node as HTMLElement).click());
+    const panel = fx.page.locator('.gl-panel');
+    await panel.getByRole('heading', { name: '3 Tasks landed in the week of 5 Oct 2026' }).waitFor();
+    const box = (await panel.boundingBox())!;
+    assert.ok(box.x >= 0 && box.x + box.width <= width, JSON.stringify(box));
+    assert.equal(await panel.evaluate((node) => [node, ...node.querySelectorAll('*')].every((one) => one.scrollWidth <= one.clientWidth + 1 || getComputedStyle(one).display === 'inline')), true);
+    assert.deepEqual([await overflow(fx.page), await place()], [{ page: 0, content: 0 }, before]);
+    assert.equal(await fx.page.evaluate(() => document.activeElement?.textContent), 'Close');
+    await fx.page.keyboard.press('Escape');
+    await eventually(() => panel.count(), 0);
+    assert.deepEqual([await place(), await opener.evaluate((node) => node === document.activeElement)], [before, true]);
+    assert.deepEqual(fx.problems, []);
+  });
+}
+
+// One action in the weeks with many Tasks gives the axis fractional ticks, and a Task that waited for
+// weeks gives it long ones.
+for (const width of [1280, 500, 390]) {
+  browserTest(`stats page: at ${width} px the words of the charts stay inside their pictures, with fractional ticks and with hours of four digits`, async (fx) => {
+    await fx.page.setViewportSize({ width, height: 844 });
+    const answer = goalsAnswer(null);
+    for (const week of answer.overview.weeks) {
+      week.factory = { completed: 14, median_start_to_ready_h: 640.4, median_start_to_landed_h: 2750.2 };
+      week.actions_per_task = 1 / 14;
+    }
+    await openStats(fx, answer);
+    const ticks = (chart: string): Promise<string[]> => fx.page.locator(`${chart} .st-axis:not(.gl-date)`).allTextContents();
+    assert.deepEqual([await ticks('[data-chart="actions"]'), await ticks('[data-plot="factory"]')], [['0', '0.025', '0.05', '0.075'], ['0', '1000', '2000', '3000']]);
+    assert.deepEqual([await clipped(fx.page), await crowded(fx.page)], [[], []]);
+    await fx.page.locator('[data-st="weeks-12"]').click();
+    await eventually(() => fx.page.locator('[data-chart="actions"] .gl-week').count(), 12);
+    assert.deepEqual([await clipped(fx.page), await crowded(fx.page), await overflow(fx.page)], [[], [], { page: 0, content: 0 }]);
+  });
+}
+
+// The browser tells the page of an opened or closed disclosure in an event after the click. redraw runs
+// between the two, as an answer that comes at that moment does.
+const clickAndRedraw = (page: Page, summary: string): Promise<void> => page.evaluate((selector) => {
+  const node = document.querySelector<HTMLElement>(selector)!;
+  node.focus();
+  node.click();
+  (window as unknown as { renderStats: () => void }).renderStats();
+}, summary);
+// Past the events that the click and the redraw have queued.
+const settle = (page: Page): Promise<void> => page.evaluate(() => new Promise((done) => { requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 50))); }));
+
+browserTest('stats page: a disclosure keeps the last choice when the page is drawn again before the browser tells of it: closed stays closed with the focus on its summary, open stays open', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 900 });
+  await openStats(fx);
+  for (const [summary, body] of [['.st-numbers > summary', '.st-numbers-body'], ['[data-st="rules"]', '[data-st="rules"] + *']] as const) {
+    const stands = (): Promise<boolean[]> => fx.page.evaluate(([of, inside]) => [
+      document.querySelector(of!)!.closest('details')!.open, document.querySelector<HTMLElement>(inside!)!.checkVisibility(), document.activeElement === document.querySelector(of!),
+    ], [summary, body]);
+    for (const open of [true, false, true, false]) {
+      await clickAndRedraw(fx.page, summary);
+      await settle(fx.page);
+      assert.deepEqual(await stands(), [open, open, true], `${summary} ${open ? 'opened' : 'closed'}`);
+      // A later redraw has the same.
+      await fx.page.locator('[data-st="sort-cost"]').evaluate((node) => (node as HTMLElement).click());
+      await settle(fx.page);
+      assert.deepEqual(await stands(), [open, open, true], `${summary} ${open ? 'opened' : 'closed'}, drawn again`);
+    }
+  }
+  // A week's panel goes with the disclosure that holds the week.
+  await fx.page.locator('.st-numbers > summary').click();
+  await fx.page.locator('[data-st="week-2026-11-30"]').click();
+  await fx.page.locator('.gl-panel').waitFor();
+  await clickAndRedraw(fx.page, '.st-numbers > summary');
+  await settle(fx.page);
+  assert.deepEqual([await fx.page.locator('.gl-panel').count(), await fx.page.locator('.st-numbers-body').isVisible()], [0, false]);
+  assert.equal(await fx.page.locator('.st-numbers > summary').evaluate((node) => node === document.activeElement), true);
+  assert.deepEqual(fx.problems, []);
+});
+
 browserTest('stats page: at 390 x 844 the tiles stack and only the jobs table scrolls sideways', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
   await openStats(fx);
@@ -88,14 +238,14 @@ browserTest('stats page: at 390 x 844 the tiles stack and only the jobs table sc
   assert.ok(page <= 0, `the page is ${page} px too wide`);
   assert.ok(content <= 0, `the content scrolls ${content} px sideways`);
   // A sort redraws the table; it stays scrolled sideways where it was.
-  const wrap = fx.page.locator('#stats .st-scroll');
+  const wrap = fx.page.locator('#stats [data-st="scroll-jobs"]');
   await wrap.evaluate((node) => { node.scrollLeft = node.scrollWidth; });
   const left = await wrap.evaluate((node) => node.scrollLeft);
   assert.ok(left > 0, 'the jobs table does not scroll sideways at 390 px');
   // A plain click event: Playwright's click would first scroll the button into view itself.
   await fx.page.locator('#stats [data-st="sort-cost"]').evaluate((node) => (node as HTMLElement).click());
   await eventually(() => fx.page.locator('#stats th:has([data-st="sort-cost"])').getAttribute('aria-sort'), 'descending');
-  assert.equal(await fx.page.locator('#stats .st-scroll').evaluate((node) => node.scrollLeft), left);
+  assert.equal(await wrap.evaluate((node) => node.scrollLeft), left);
   // The focus on a header out of the scrolled table's view (left of it when scrolled to the end, else
   // right of it when scrolled by 1 px): a redraw (Enter sorts) puts the focus on the new header and
   // leaves the table where it was.
@@ -120,7 +270,7 @@ browserTest('stats page: at 390 x 844 the tiles stack and only the jobs table sc
   const sortBefore = await fx.page.locator(`#stats th:has([data-st="${outOfView.key}"])`).getAttribute('aria-sort');
   await fx.page.keyboard.press('Enter');
   await eventually(async () => (await fx.page.locator(`#stats th:has([data-st="${outOfView.key}"])`).getAttribute('aria-sort')) !== sortBefore, true);
-  assert.equal(await fx.page.locator('#stats .st-scroll').evaluate((node) => node.scrollLeft), outOfView.scrolled);
+  assert.equal(await wrap.evaluate((node) => node.scrollLeft), outOfView.scrolled);
   assert.equal(await header.evaluate((node) => node === document.activeElement && (node as HTMLElement & { old?: boolean }).old !== true), true);
   assert.deepEqual(fx.problems, []);
 });
@@ -175,7 +325,8 @@ for (const scheme of ['light', 'dark'] as const) {
     await fx.page.setViewportSize({ width: 1280, height: 900 });
     await openStats(fx);
     await fx.page.locator('#stats details summary').first().click();
-    const selector = ['.st-title', '.st-asof', '.st-period button', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
+    await fx.page.locator('.st-numbers > summary').click();
+    const selector = ['.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
       '.st-warn-text', '.st-when', '.st-link', '.st-more summary', '.st-table th button', '.st-tkey', '.st-jtitle', '.st-ws', '.st-chip', '.st-table td.num', '.st-table td:nth-child(3)']
       .map((one) => `#stats ${one}`).join(', ');
     const colours = await coloursOf(fx.page, selector);

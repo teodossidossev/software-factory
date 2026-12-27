@@ -621,7 +621,19 @@ async function followUpBench(t: TestContext, ticket: string) {
   await policy(env, ['executor: codex']);
   const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
   const given = processEnv(env);
-  t.mock.property(process, 'env', { ...process.env, HOME: given.HOME, PATH: given.PATH, TMPDIR: given.TMPDIR });
+  // os.tmpdir() reads the environment of the process, not an object put in its place. Without this the
+  // checkouts go to the machine's folder of Task checks, which a sandbox may mount read-only.
+  const own = process.env;
+  const { TMPDIR: before } = own;
+  own.TMPDIR = given.TMPDIR;
+  t.after(() => {
+    if (before === undefined) {
+      delete own.TMPDIR;
+    } else {
+      own.TMPDIR = before;
+    }
+  });
+  t.mock.property(process, 'env', { ...own, HOME: given.HOME, PATH: given.PATH });
   const checks = new TaskChecks({ ...checkSettings(loadConfig(given), env.config), resolve: async () => workspace });
   const revised = content.replace('Greet the reader in README.md.', 'Greet the reader twice in README.md.');
   return {

@@ -718,7 +718,7 @@ interface CheckSummary {
 
 type TicketOwner = 'chatgpt' | 'claude_code';
 
-type DependencyState = 'merged' | 'pushed' | 'running' | 'planned' | 'missing';
+type DependencyState = 'merged' | 'pushed' | 'running' | 'completed' | 'planned' | 'missing';
 interface DependencyRow {
   workspace: string;
   ticket: string;
@@ -729,7 +729,7 @@ interface JobDependencies {
   ticket: string;
   lands_after: DependencyRow[];
 }
-type ChainState = 'merged' | 'submitted' | 'ready' | 'on_part' | 'stopped' | 'working' | 'planned';
+type ChainState = 'merged' | 'submitted' | 'ready' | 'on_part' | 'stopped' | 'working' | 'completed' | 'planned';
 // The part number comes from N in the Task's slice: N/M.
 interface ChainPart {
   ticket: string;
@@ -1308,6 +1308,8 @@ interface GoalsOverview {
 
 interface GoalsPayload {
   generated_at: string;
+  // The service's local day at generated_at, as YYYY-MM-DD.
+  local_date: string;
   workspace: string | null;
   workspaces: string[];
   weeks: GoalsWeek[];

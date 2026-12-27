@@ -165,7 +165,7 @@ browserTest('phone (SF-119, SF-160, SF-421): at 390 px every top-bar button and 
   assert.deepEqual(await sideScroll(fx, ['#cols', '#qctl']), []);
 });
 
-browserTest('phone (SF-421): at 360 px the page select lists the six pages and the five parts of Settings, each opens its page and keeps the focus but Workflows', async (fx) => {
+browserTest('phone (SF-421): at 360 px the page select lists the five pages and the five parts of Settings, each opens its page and keeps the focus but Workflows', async (fx) => {
   // The worklog on: its destination is offered.
   const configDir = process.env.SF_CONFIG_DIR!;
   const registry = await loadRegistry(configDir);
@@ -177,13 +177,13 @@ browserTest('phone (SF-421): at 360 px the page select lists the six pages and t
     const select = fx.page.locator('#page-select');
     // Worklog with its count of open days; the parts of Settings as a group at the end.
     await eventually(() => select.locator('option:not([disabled])').evaluateAll((options) => options.map((option) => [option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : '', (option as HTMLOptionElement).value, option.textContent?.trim()])), [
-      ['', 'home', 'Home'], ['', 'board', 'Board'], ['', 'goals', 'Goals'], ['', 'stats', 'Stats'], ['', 'digest', 'Digest'], ['', 'worklog', 'Worklog (0)'],
+      ['', 'home', 'Home'], ['', 'board', 'Board'], ['', 'stats', 'Stats'], ['', 'digest', 'Digest'], ['', 'worklog', 'Worklog (0)'],
       ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflow', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
     ]);
     // Each choice opens its page under the bar and leaves the focus on the select, but for Workflows,
     // which takes it.
     for (const [value, page] of [
-      ['home', '#home'], ['goals', '#goals'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflow', '#workflow'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
+      ['home', '#home'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflow', '#workflow'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
     ] as const) {
       await select.focus();
       await select.selectOption(value);
@@ -298,7 +298,7 @@ browserTest('top bar: at 1280, 1100, 1099, 768, 767 and 360 px it fits every kin
     await fx.page.goto('about:blank');
     await fx.open('board');
     for (const [address, page] of [
-      ['home', '#board'], ['board', '#board'], ['goals', '#goals'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflow', '#workflow'],
+      ['home', '#board'], ['board', '#board'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflow', '#workflow'],
       ['settings/workspaces', '#settings'], ['settings/skills', '#settings'], ['settings/digest', '#settings'], ['settings/worklog', '#settings'], ['new-ticket', '#new-ticket'],
       [`${WS}/${JOBS.ready}`, '#job'], [`${WS}/${JOBS.ready}/changes`, '#job'], [`${WS}/${JOBS.ready}/mr`, '#job'], [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket'],
     ] as const) {
@@ -350,13 +350,13 @@ browserTest('top bar: at 360 px it scrolls away with the Board and stays in sigh
   }
 });
 
-browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all seven and the count of Worklog; below, a second row with the page and workspace selects half the width each; at 420 px nothing scrolls sideways and below it the name keeps its icon only', (fx) => withWorklog(async () => {
+browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all six and the count of Worklog; below, a second row with the page and workspace selects half the width each; at 420 px nothing scrolls sideways and below it the name keeps its icon only', (fx) => withWorklog(async () => {
   await fx.page.setViewportSize({ width: 1100, height: 800 });
   await fx.open('board');
   await fx.page.locator('#cols .card').first().waitFor();
   await fx.page.locator('#workspace-filter').waitFor();
   await fx.page.locator('#open-worklog').waitFor();
-  assert.deepEqual(await fx.page.locator('.topbar .tab:visible').evaluateAll((nodes) => nodes.map((node) => node.textContent!.replace(/\s+/g, ' ').trim())), ['Home 3', 'Board', 'Goals', 'Stats', 'Digest', 'Worklog (0)', 'Settings ▾']);
+  assert.deepEqual(await fx.page.locator('.topbar .tab:visible').evaluateAll((nodes) => nodes.map((node) => node.textContent!.replace(/\s+/g, ' ').trim())), ['Home 3', 'Board', 'Stats', 'Digest', 'Worklog (0)', 'Settings ▾']);
   const bar = await box(fx, '.topbar');
   assert.ok(bar.height <= 49, `top bar ${bar.height} px high`);
   // A long workspace name and the pill's longest words keep the one row: they shrink.

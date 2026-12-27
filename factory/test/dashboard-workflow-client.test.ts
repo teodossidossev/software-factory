@@ -313,7 +313,7 @@ async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: 
 
 test('workflow client: #workflow, and Workflows of the menu Settings and of the page select, open the page with the focus on its title and read api/workflows; the bar\'s Board and Escape go to the board', async () => {
   const page = await openPage('#workflow');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('goals').hidden], [false, true, true]);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('stats').hidden], [false, true, true]);
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
   assert.match(body(page).textContent, /Loading the workflow…/);
   assert.deepEqual([root(page).querySelector('.jhead .title')!.tagName, root(page).querySelector('.jhead .title')!.textContent], ['H2', 'Workflows']);
@@ -321,7 +321,7 @@ test('workflow client: #workflow, and Workflows of the menu Settings and of the 
   assert.deepEqual([root(page).querySelector('[data-back]'), page.document.activeElement?.dataset.wf], [null, 'title'], 'the bar leads to the Board, and the focus is on the title');
 
   // The entries of the bar are links, Settings a button with its menu, which has the page.
-  assert.deepEqual(page.document.querySelectorAll('.topbar .tabs > a').map((link) => link.getAttribute('href')), ['#home', '#board', '#goals', '#stats', '#digest', '#worklog']);
+  assert.deepEqual(page.document.querySelectorAll('.topbar .tabs > a').map((link) => link.getAttribute('href')), ['#home', '#board', '#stats', '#digest', '#worklog']);
   assert.deepEqual([page.$('open-settings').tagName, page.$('open-settings').getAttribute('aria-haspopup'), page.$('open-settings').getAttribute('aria-current')], ['BUTTON', 'menu', 'page']);
   assert.deepEqual(page.$('settings-menu').querySelectorAll('a').map((link) => [link.getAttribute('role'), link.getAttribute('href'), link.querySelector('b')!.textContent]), [
     ['menuitem', '#settings/workspaces', 'Workspaces'], ['menuitem', '#workflow', 'Workflows'], ['menuitem', '#settings/skills', 'Skills'], ['menuitem', '#settings/digest', 'Digest settings'], ['menuitem', '#settings/worklog', 'Worklog settings'],
@@ -355,8 +355,8 @@ test('workflow client: #workflow, and Workflows of the menu Settings and of the 
   root(page).querySelector('[data-wf="title"]')!.focus();
   page.key('Escape');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
-  // The other pages hide it.
-  for (const [hash, shown] of [['#app/T-1', 'job'], ['#goals', 'goals'], ['#stats', 'stats'], ['', 'board']] as const) {
+  // The other pages hide it. The old address of Goals opens Stats.
+  for (const [hash, shown] of [['#app/T-1', 'job'], ['#goals', 'stats'], ['#stats', 'stats'], ['', 'board']] as const) {
     page.location.hash = '#workflow';
     page.window.dispatch('hashchange');
     await page.flush();
@@ -2841,7 +2841,7 @@ test('workflow keys: Ctrl+S saves from the text, a field of the panel, a step of
   await page.flush();
   await pickView(page, 'steps');
   // The bar above the page and the skip link keep the key: nothing is saved from there.
-  for (const id of ['open-goals', 'open-settings', 'page-select', 'skip']) {
+  for (const id of ['open-stats', 'open-settings', 'page-select', 'skip']) {
     page.$(id).focus();
     assert.deepEqual([await ctrlS(page), await ctrlS(page, { metaKey: true }), savesOf(page).length], [false, false, places.length], id);
   }

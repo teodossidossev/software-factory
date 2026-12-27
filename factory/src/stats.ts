@@ -8,7 +8,7 @@ import { GATE_REVIEWER } from './gate.js';
 import { type CostEntry, costOf, costSum, keptJobCosts } from './job-cost.js';
 import { type GateTokens, type Job, type JobDir, type JobState, type JobStore, RUNNING_STATES, statesWith, TERMINAL_STATES } from './jobs.js';
 import { type LedgerEntry, SIMPLIFIER } from './ledger.js';
-import { localTime } from './local-time.js';
+import { dateOf, firstMonday, localTime } from './local-time.js';
 import { entryOf, type Outcome, type Outcomes, outcomeOf } from './metrics.js';
 import { QueueStore } from './queue.js';
 import { REVIEWER, type ReviewItem, type Severity } from './review.js';
@@ -18,9 +18,12 @@ import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
 import { parseFrontMatter } from './task-file.js';
 
-// Periods are in local days ending today.
+// A period ends today. It is a number of local days, or of local weeks from Monday that end with the
+// current one.
 export const STATS_DAYS = [7, 30, 90] as const;
 export type StatsDays = (typeof STATS_DAYS)[number];
+export const STATS_WEEKS = [6, 12] as const;
+export type StatsWeeks = (typeof STATS_WEEKS)[number];
 export const STATS_MAX_JOBS = 1000;
 export const STATS_MAX_EVENTS_BYTES = 256 * 1024 * 1024;
 export const STATS_CACHE_MS = 10_000;
@@ -46,11 +49,9 @@ export interface ClaudeTokens {
   output: number;
 }
 
-export interface StatsQuery {
-  days: StatsDays;
-  // Null selects all workspaces.
-  workspace: string | null;
-}
+export type StatsPeriod = { days: StatsDays; weeks?: undefined } | { days?: undefined; weeks: StatsWeeks };
+// A null workspace selects all workspaces.
+export type StatsQuery = StatsPeriod & { workspace: string | null };
 
 export interface DayRow {
   day: string;
@@ -184,7 +185,9 @@ export interface StatsNotes {
 
 export interface StatsPayload {
   generated_at: string;
-  days: StatsDays;
+  // Null in an answer to weeks. Only that answer has the key weeks.
+  days: StatsDays | null;
+  weeks?: StatsWeeks;
   workspace: string | null;
   // Both endpoints are inclusive local dates.
   period: { from: string; to: string };
@@ -228,8 +231,6 @@ const EVENT_MARKS = ['"type":"result"', '"type":"review"', '"type":"review_faile
 const CHECK_FILE = /^[0-9a-f]{16}\.json$/;
 const READ_CHUNK = 1024 * 1024;
 
-const pad = (value: number): string => String(value).padStart(2, '0');
-const dateOf = (date: Date): string => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 const dayOf = (ts: unknown): string | undefined => localTime(ts)?.slice(0, 10);
 
 function localDays(now: Date, count: number): string[] {
@@ -238,6 +239,14 @@ function localDays(now: Date, count: number): string[] {
     days.push(dateOf(new Date(now.getFullYear(), now.getMonth(), now.getDate() - back)));
   }
   return days;
+}
+
+function daysOf(now: Date, period: StatsPeriod): string[] {
+  if (period.weeks === undefined) {
+    return localDays(now, period.days);
+  }
+  const first = firstMonday(now, period.weeks);
+  return localDays(now, 7 * period.weeks).filter((day) => day >= first);
 }
 
 function midnight(day: string): string {
@@ -486,7 +495,7 @@ export class Stats {
   }
 
   compute(query: StatsQuery): Promise<StatsPayload> {
-    const key = `${query.days}\n${query.workspace ?? ''}`;
+    const key = `${query.weeks === undefined ? `days ${query.days}` : `weeks ${query.weeks}`}\n${query.workspace ?? ''}`;
     const kept = this.#payloads.get(key);
     if (kept !== undefined && (kept.at === null || this.#now().getTime() - kept.at < STATS_CACHE_MS)) {
       return kept.payload;
@@ -746,8 +755,8 @@ export class Stats {
   async #compute(query: StatsQuery): Promise<StatsPayload> {
     const now = this.#now();
     const { workspace } = query;
-    const periodDays = localDays(now, query.days);
-    const windowDays = localDays(now, query.days + SPIKE_DAYS);
+    const periodDays = daysOf(now, query);
+    const windowDays = localDays(now, periodDays.length + SPIKE_DAYS);
     const from = periodDays[0]!;
     const to = periodDays[periodDays.length - 1]!;
     const windowFrom = windowDays[0]!;
@@ -1113,7 +1122,7 @@ export class Stats {
 
     return {
       generated_at: now.toISOString(),
-      days: query.days,
+      ...(query.weeks === undefined ? { days: query.days } : { days: null, weeks: query.weeks }),
       workspace,
       period: { from, to },
       workspaces: workspaceNames,

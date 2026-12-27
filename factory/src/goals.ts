@@ -10,9 +10,12 @@ import { type AcceptMark, GoalsRecords, type JobFacts, sameTime, type TokenRole,
 import { attemptsThrough, tokensOf } from './goals-usage.js';
 import { type JobStore, sameMr, type TaskPoints } from './jobs.js';
 import { firstLanding, landingMergeTime } from './landings.js';
+import { dateOf, firstMonday, mondayOf } from './local-time.js';
 import { STATS_CACHE_MS, STATS_MAX_JOBS } from './stats.js';
 import { type HistoryEvent, TicketHistory } from './ticket-history.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
+
+export { mondayOf };
 
 export interface GoalsQuery {
   // Null selects all workspaces.
@@ -177,6 +180,8 @@ export interface GoalsOverview {
 
 export interface GoalsPayload {
   generated_at: string;
+  // The local day of generated_at.
+  local_date: string;
   workspace: string | null;
   workspaces: string[];
   // Newest first, from the later of the current or latest landing week to the first landing.
@@ -196,21 +201,9 @@ export interface GoalsOptions {
 }
 
 const TOKEN_ROLES: readonly TokenRole[] = ['implementer', 'claude_review', 'simplify'];
-const pad = (value: number): string => String(value).padStart(2, '0');
-const dateOf = (date: Date): string => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 const timeMs = (ts: string): number => Date.parse(ts);
 const earliest = (times: ReadonlyArray<string | null>): string | null =>
   times.reduce<string | null>((found, ts) => (ts !== null && Number.isFinite(timeMs(ts)) && (found === null || timeMs(ts) < timeMs(found)) ? ts : found), null);
-
-export function mondayOf(ts: string | Date): string {
-  const date = new Date(ts);
-  return dateOf(new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7)));
-}
-
-function mondayBefore(monday: string, weeks: number): string {
-  const [year, month, day] = monday.split('-').map(Number) as [number, number, number];
-  return dateOf(new Date(year, month - 1, day - 7 * weeks));
-}
 
 // Inclusive, newest first.
 function weeksBetween(first: string, last: string): string[] {
@@ -341,8 +334,8 @@ function groupWeek(tickets: readonly GoalsTicket[]): GoalsGroupWeek {
   return { completed: tickets.length, median_start_to_ready_h: hours((ticket) => ticket.first_ready), median_start_to_landed_h: hours((ticket) => ticket.landed_at) };
 }
 
-function overviewOf(current: string, byWeek: ReadonlyMap<string, GoalsTicket[]>, week: (monday: string) => GoalsWeek): GoalsOverview {
-  const mondays = weeksBetween(mondayBefore(current, OVERVIEW_WEEKS - 1), current);
+function overviewOf(now: Date, byWeek: ReadonlyMap<string, GoalsTicket[]>, week: (monday: string) => GoalsWeek): GoalsOverview {
+  const mondays = weeksBetween(firstMonday(now, OVERVIEW_WEEKS), mondayOf(now));
   const pointed = [...byWeek.entries()].filter(([, tickets]) => tickets.some((ticket) => ticket.points !== null)).map(([monday]) => monday).sort();
   return {
     first_pointed_week: pointed[0] ?? null,
@@ -451,9 +444,9 @@ export class Goals {
     const mondays = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current);
     const weeks = mondays.map((week) => weekOf(week, byWeek.get(week) ?? [], delivery, now));
     const cohort = (engine: GoalsEngine): GoalsWeek[] => mondays.map((week) => weekOf(week, (byWeek.get(week) ?? []).filter((ticket) => ticket.engine === engine), delivery, now));
-    const overview = overviewOf(current, byWeek, (monday) => weeks.find((week) => week.week === monday) ?? weekOf(monday, [], delivery, now));
+    const overview = overviewOf(now, byWeek, (monday) => weeks.find((week) => week.week === monday) ?? weekOf(monday, [], delivery, now));
     return {
-      generated_at: now.toISOString(), workspace, workspaces: await this.#jobs.workspaceNames(), weeks, overview, engines: { classic: cohort('classic'), workflow: cohort('workflow') },
+      generated_at: now.toISOString(), local_date: dateOf(now), workspace, workspaces: await this.#jobs.workspaceNames(), weeks, overview, engines: { classic: cohort('classic'), workflow: cohort('workflow') },
       coverage: { completed: tickets.length, pointed: tickets.filter((ticket) => ticket.points !== null).length, undated: undated.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`)) },
       notes, budget_calibration: budget,
     };

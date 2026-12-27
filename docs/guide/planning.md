@@ -740,6 +740,30 @@ ask you a question between Start and your own review, so leave no decision open.
   Product tickets carry `check: required`.
 - **Never write a `## Fix N` section**: those are the factory's.
 
+### A Task without code
+
+A Task whose workflow changes no file ([A workflow of your own](#a-workflow-of-your-own)) needs three
+things: the front matter, the goal, and the outcome, which is how you will see from the steps' answers
+that the goal is reached. Every step of the workflow reads the whole Task.
+
+```markdown
+---
+ticket: APP-14
+title: Say whether the README still fits the command line
+base: main
+workflow: quick-look
+---
+
+## Goal
+
+A newcomer can follow README.md. Compare the commands it names with those in `src/cli.ts`.
+
+## Outcome
+
+The answer lists each command that README.md names and the program does not have, or says that there
+is none.
+```
+
 ## A follow-up to an open merge request
 
 When a merge request is already open (review comments to address, a small extension) and the
@@ -783,7 +807,12 @@ finding of its own), then lists findings, each with a kind and a severity:
 | `overreach` | a part the goal does not need |
 | `unclear` | a passage that can be read two ways |
 
-and the files it expects to change. With a `scope`, an expected file outside it is a `missing`
+and the files it expects to change. For a [Task without code](#a-task-without-code) it asks for no
+files and no tests; it looks for the goal, for the outcome and for what a step would have to guess.
+A Task whose workflow cannot be used fails the check at once, with the reason, because no job of it
+could start.
+
+With a `scope`, an expected file outside it is a `missing`
 major finding, and a scope entry no expected file matches is an `overreach` nit.
 
 **The size of a slice.** For a Task of `kind: change` (or no `kind`) or `kind: switch`, more

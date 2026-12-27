@@ -87,7 +87,9 @@ Label example:
   goes on. What was already sent is saved; what waited behind it is dropped with the rest. Opening
   another form over one with changes asks the same.
 - After a change of page the focus is on the new page's title, or on its first crumb where it has
-  crumbs. The link that opened the page can name another place: a card's action, a part of a page. The
+  crumbs. Two pages put it where the work starts: a job on the view that it opens, New ticket on its
+  first field. The first page of a freshly loaded tab leaves the focus alone. The link that opened the
+  page can name another place: a card's action, a part of a page. The
   first tab stop of every page, "Skip to the content", leads to the title or the crumb.
 - Escape closes what is open first: a menu, a panel, a job's view. The last Escape leads to the
   Board, from the New ticket form to the page where it was opened.

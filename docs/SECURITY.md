@@ -602,12 +602,16 @@ refused), and the factory's test command passed in a sandbox without network on 
     than one link is refused. No refusal, diagnostic or log line holds the file's text, a folder's
     path or an exception's details. A refusal of the shared file names the workspace it would break
     and, where the fault stands there, that workspace's file.
-  - The logins in `SF_DASHBOARD_REMOTE_LOGINS` may edit those files from another device too, and each
-    file can name a command that the factory runs on its machine, the shared one for every workspace
-    that reads it at once: each of those logins, with the token or the remote cookie, can choose such
-    a command. Save asks for no second confirmation there. The remote listener checks the Tailscale
-    login first and, for Save and the check, the exact remote Origin, then the token or its own
-    cookie (the local one opens nothing there); the other checks above hold the same. List only
+  - The dashboard server also checks and saves a workspace's own workflow at
+    `workflows/<workspace>/<id>.yaml` in the settings folder. Its routes use the same sign-in,
+    Origin, update and JSON checks. The remote listener first checks the Tailscale login against
+    `SF_DASHBOARD_REMOTE_LOGINS` and checks the exact remote Origin. It then requires the dashboard
+    token or the remote session cookie.
+  - Those logins can write commands into a workspace's own workflow or its settings. A command in
+    the shared settings can affect every workspace that reads them. Check and Save require no typed
+    confirmation. Save starts no job. When a job reaches an own command step, it can run without a
+    separate confirmation. The command guard requires a working sandbox with a read-only worktree,
+    no network and no credentials. A remote Retry still requires typing the ticket. List only
     logins you trust with that.
 - **What is published is checked.**
   - The guard refuses a push or an MR text that holds a secret, in every workspace. The push of a

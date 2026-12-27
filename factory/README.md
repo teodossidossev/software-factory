@@ -919,6 +919,27 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   Start asks before anything is created. A Restart asks before its runner stops, again once it
   stopped, and a last time right before the old run is archived: refused there, the old worktree and
   branch are put back.
+- **Checking and saving a workspace's own workflow.** The server checks the submitted YAML as Start
+  checks a Task that names it. It checks the file ID, expanded steps and transitions, installed
+  skills, routing, reviewer order and the quality floor. It also makes Start's check for hook
+  scripts. If the workspace's settings extend the file, the server checks it alone first and then
+  with those settings applied. A check writes nothing and reports the first fault with its file
+  and, when available, its line and column.
+  Both routes require a registered workspace and an ID of at most 100 characters. The ID starts
+  with a lowercase letter and uses lowercase letters, digits, `_` and `-`. Reserved names and
+  installed template IDs are refused. The text must be valid UTF-8 without a NUL and at most 65,536
+  bytes. Both routes take JSON with only the listed fields and no query string. They refuse symbolic
+  links, invalid file or folder types and files with extra links. Save refuses to replace a file
+  over the byte limit.
+  Save repeats the check under the shared and workspace settings locks. It compares the saved
+  file's SHA-256, or checks that the name is free when `sha256` is `null`. It checks the folders and
+  file again before replacing the file in one step with the exact submitted text. If a comparison
+  finds different bytes, a missing file or an occupied name, it returns `409 workflow_file_conflict`.
+  Read the file again before retrying. A hand edit after the last check can still be overwritten.
+  A waiting Task reads the definition at Start. A running job keeps the definition it started with.
+  The Workflows page shows the usual workflow's YAML as read-only when it comes from an own file.
+  Create and edit these files by hand. **New ticket** lets you choose an available workflow.
+  See [ADR 0006](../docs/adr/0006-workflow-engine.md) for the workflow rules.
 - **The last review is the files' to decide.** Its list of skills decides whether it runs, so no Task
   sets it: a Task with `last_review:skills`, whatever its value, is refused at the claim with the same
   code: `Only the workflow files decide whether the last review runs; remove last_review:skills from
@@ -6727,6 +6748,8 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/digest-settings` | `{"times"?: ["HH:MM", ...], "weekdays_only"?: boolean, "language"?: string}`, at least one key | `Setup.saveDigestSettings` (SF-103, SF-210): only the keys given change; `times` 1 to 4 distinct `HH:MM`, written sorted, a stored `at` removed; bad times or a bad language `400 invalid_digest_settings` ("1 to 4 times, each HH:MM from 00:00 to 23:59, no time twice"); the model stays; result the settings `{times, weekdays_only, language}` |
 | `POST api/digests/run` | `{}` | `Digests.start('manual')` (SF-103): answers at once `{started: true}`; `409 digest_running` while a digest runs; 404 without the digest |
 | `POST api/workspaces/<name>/remove` | `{}` | `Setup.removeWorkspace`; `409 workspace_busy` while the workspace has a live job; result `{removed}` |
+| `POST api/workspaces/<workspace>/workflow-file/validate` | `{id, content}` | Checks a draft. Result `{valid: true, projection}` or `{valid: false, diagnostic: {code, file, line, column, message}}`. |
+| `POST api/workspaces/<workspace>/workflow-file` | `{id, content, sha256}` | Saves a checked draft. Send the saved file's SHA-256 or `null` for an unused name. Result `{sha256, projection}`. An invalid workflow returns `400 workflow_file_invalid`. |
 | `POST api/tickets` | `{"workspace", "ticket", "title", "request", "owner"?: "chatgpt" \| "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" \| "jira", "workflow"?: string, "outcome"?: string, "draft"?: true}` | `Setup.createTicket` returns `{workspace, ticket, path, base, planning_source}`. A planner skeleton keeps the request and owner (`chatgpt` by default) and can return `auto_planner: true`. A Jira plan reads the issue again. `outcome` requires `workflow` and excludes `owner`, `jira_points` and `planning_source`. It writes a Task with `request` as its goal and returns `plan: {text, sha256}` and `planning_source: "planner"` without `auto_planner`. `draft: true` requires `outcome` and adds the draft status line. A malformed workflow ID or body is `400 invalid_body`. A workflow that is unavailable or needs the other form is `409 ticket_workflow_changed`. `jira_points` takes no other key (`points` included) and a finite positive `raw`, else `400 invalid_body`. An `issue` that is not the ticket is `400 invalid_content` (section Issue import, Jira points). |
 | `POST api/tickets/<ws>/<ticket>/owner` | `{"owner": "chatgpt" \| "claude_code"}` | `Setup.setTicketOwner` (the ticket page's *Plan with*): rewrites `<state dir>/requests/<ws>/<ticket>.owner`; the names checked, `409 job_active` while a job of the ticket is live, `404 task_not_found` without a Task file listed as a ticket; result the ticket's row as the tickets payload has it (with `owner` and its `conversation`, without the queue fields); every page gets the tickets again; POST only |
 | `POST api/tickets/<ws>/<ticket>/chat` | `{"url": string \| null}` | `Setup.setPlanningChat` (SF-208, the planning chat link's Save and Remove): writes `<state dir>/requests/<ws>/<ticket>.chat` (null removes it); the names checked, allowed while a job of the ticket is live, `404 task_not_found` without the ticket's active Task file, `400 invalid_chat_link` for anything but a `https://chatgpt.com/` link or a `https://claude.ai/code/<session>` link; result `{workspace, ticket, planning_chat}`; every page gets the tickets and the jobs again; POST only |

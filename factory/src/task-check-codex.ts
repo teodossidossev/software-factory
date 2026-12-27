@@ -281,7 +281,7 @@ export const REVISION_TOOLS_SENTENCE = 'You work read-only: you may run read-onl
 
 export function revisionPrompt(ticket: string, task: string, findings: readonly RevisionFinding[], skills = ''): string {
   return [
-    `You revise the Task file of ticket ${ticket} so that an Implementer can build it without a design decision of their own: the findings below come from its plan check (the Claude check and the Codex check).`,
+    `You revise the Task file of ticket ${ticket} so that an Implementer, or the steps of its workflow where it has none, can carry it out without a design decision of their own: the findings below come from its plan check (the Claude check and the Codex check).`,
     REVISION_TOOLS_SENTENCE,
     '',
     'Rules:',

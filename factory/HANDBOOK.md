@@ -36,7 +36,8 @@ on the dashboard. You cannot propose a change to a running job yourself.
    what it does, its estimated size), and agree on it before you write the Task files.
 3. Write the Task file with `write_task` (format below) only after the user confirmed you agree,
    with a `## Review brief`: you are not there when the reviewers review, so the brief carries what
-   they must check and why the plan's decisions were made. Show the user the plan. When the user
+   they must check and why the plan's decisions were made (a Task whose workflow changes no file
+   needs none, see the format). Show the user the plan. When the user
    says to skip the questions ("just write it"), write it at once, and list in the task text the
    decisions you took without asking, under a list headed "Decisions taken without asking".
 4. The Task is checked before Start only when it needs a check: a small Task (a `scope:` of up to
@@ -241,6 +242,7 @@ scope: [src/export/**, test/export.test.ts, README.md]   # optional: every file 
 lands_after: [PROJ-120, web/WEB-7]   # optional: the tickets this one waits for; another workspace's as <workspace>/<ticket>
 check: required       # optional: required (always a Task check) or skip (never); without it only a Task that is not small is checked
 review: claude        # optional: claude (the Claude review and the Codex gate in one round) or codex (the gate alone); without it the user's SF_CLAUDE_REVIEW decides
+workflow: quick-look  # optional: the workflow the job runs, one of the workspace's own or a template; without it the one of the workspace's settings
 important: true       # optional: only when the user calls the ticket important: the three loop limits (SF_MAX_ITERATIONS, SF_GATE_MAX_ROUNDS, the gate budget) do not stop its job
 agreed_files: 14      # optional: only when the user agrees to a change of more files than the workspace's norm: the most files the change may have before the rule checks' changed_files_over_norm finds it
 size: medium          # optional: small, medium or complex, your estimate; picks the job's lead-time target (any other value or none: medium)
@@ -347,9 +349,16 @@ image the Task needs with plain Markdown, the path relative to the Task file:
 for the job. `write_task` refuses a reference (outside fenced code blocks) to an image the ticket
 does not have; other image targets (a URL) are not attachments and are not checked.
 
-Always write a `## Review brief`. The reviewers read it with the rest of the Task file; the
-Implementer sees it too, so it states checks and reasons, not instructions. The `## Fix N`
-sections are the factory's; never write one.
+Always write a `## Review brief`, except in a Task whose workflow changes no file. The reviewers
+read it with the rest of the Task file; the Implementer sees it too, so it states checks and
+reasons, not instructions. The `## Fix N` sections are the factory's; never write one.
+
+A Task whose workflow changes no file (one without an Implementer, whose steps only read) needs
+its header, a goal and an outcome: how the user sees from the answers of the steps that the goal
+is reached. Write them best under `## Goal` and `## Outcome`; the Task check asks for what they
+say, not for these two words. It may leave out `## Files`, tests and `## Review brief`. Leave out
+`scope:` too, because the check would name its entries as needless; without it such a Task always
+gets a Task check, unless it says `check: skip`.
 
 The Implementer is started with `/implement .software-factory/<ticket>.md` for the first iteration
 and `/implement .software-factory/<ticket>.md Fix N` for each later one. `/implement` runs the

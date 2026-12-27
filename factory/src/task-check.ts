@@ -1,4 +1,5 @@
-// Check whether an Implementer can build the Task without making design decisions.
+// Check whether an Implementer, or the steps of a workflow without one, can carry out the Task without
+// making design decisions.
 // The checker reads a temporary checkout and gets plan context through the prompt.
 // A saved check follows the Task's text, images and builds_on chain.
 import { createHash, randomUUID } from 'node:crypto';
@@ -27,6 +28,7 @@ import type { ClaudeAttemptUsage } from './claude-usage.js';
 import { checkSkills, type SkillList } from './planning-skills.js';
 import type { SkillNames } from './skills.js';
 import { checkAttempt, commitCheck, removedAfter } from './task-check-attempt.js';
+import { stepsWithoutImplementer } from './task-check-flow.js';
 import { checkDeniedRules, cutOutsideLinks, guardHooks } from './task-check-guard.js';
 import { BOTH_REASON, type CodexCheck, codexCheckDue, codexCheckLines, type CodexCheckSettings, runCodexCheck } from './task-check-codex.js';
 import { movedIntoScope, scopeGlobs } from './task-check-recheck.js';
@@ -490,6 +492,11 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     }
     const signal = options.signal ?? new AbortController().signal;
     const maxFiles = (await norms(workspace.name, options.configDir)).norms.slice.change_max_files;
+    // Last before the sessions, so the faults of the check's own settings and skills come first.
+    const flow = await stepsWithoutImplementer(workspace.name, task, options.configDir);
+    if ('error' in flow) {
+      return failed(flow.error);
+    }
     const codexRun = { workspace, root: cwd, images: refs.map((ref) => ref.path), stateDir: options.stateDir, worktreeRoot: options.worktreeRoot, configDir: options.configDir, sandbox: options.sandbox !== undefined, signal, onSpawn };
     // Use the check's hook in place of the general path hooks. The sandbox exposes
     // this check's folder and the session's temporary folder.
@@ -501,11 +508,11 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     };
     const guard = async () => ({ deny: checkDeniedRules(workspace.workCheckout, options.stateDir, options.configDir), hooks: guardHooks(cwd, await tmpRoots()) });
     const startSteps = (decisions: DecisionDocs | undefined): void => {
-      stepRuns = readPlan(steps, { session, guard, ticket, stateDir: options.stateDir, prompt: (reading, blocks) => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, undefined, reading) });
+      stepRuns = readPlan(steps, { session, guard, ticket, stateDir: options.stateDir, prompt: (reading, blocks) => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, undefined, reading, flow.steps) });
     };
     if (primary === 'codex') {
       const decisions = await workspaceDecisionDocs(workspace.name, cwd, options.configDir);
-      const fullPrompt = checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared);
+      const fullPrompt = checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared, undefined, undefined, flow.steps);
       startSteps(decisions);
       const schemas = checkSchemas(false, source === 'claude');
       const part = await runCodexCheck(source === 'claude' ? `${fullPrompt}${POINTS_INSTRUCTION}` : fullPrompt, options.codex ?? NO_CODEX, {
@@ -525,7 +532,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     let codex: Promise<CodexCheck> | undefined;
     try {
       const decisions = await workspaceDecisionDocs(workspace.name, cwd, options.configDir);
-      const promptWith = (blocks: string, previous?: Pick<FollowUpPlan, 'findings' | 'diff'>): string => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, previous);
+      const promptWith = (blocks: string, previous?: Pick<FollowUpPlan, 'findings' | 'diff'>): string => checkPrompt(ticket, task, rules, blocks, decisions, sent.chain, prepared, previous, undefined, flow.steps);
       const chosen = promptWith(skills.text, plan === undefined ? undefined : { findings: plan.findings, diff: plan.diff });
       const prompt = source === 'claude' ? `${chosen}${POINTS_INSTRUCTION}` : chosen;
       startSteps(decisions);

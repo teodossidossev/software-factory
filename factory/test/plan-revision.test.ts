@@ -527,11 +527,29 @@ test('an updating marker written after a pass began: no revision starts; the nex
   }
 });
 
-test('a revision waits for a lands_after ticket that completed without a change: one under way when it completed is not applied, and none is chosen after it, with majors alone too', async () => {
-  const dir = join(temp, 'completed');
+interface AfterRig {
+  revisions: PlanRevisions;
+  task: string;
+  // The Task file as it is on disk.
+  text: () => Promise<string>;
+  // Writes the job of a ticket that R-1 lands after.
+  put: (ticket: string, state: JobState, extra?: Partial<Job>) => Promise<void>;
+  watched: () => Promise<string[] | undefined>;
+  revised: () => number;
+  // Ends the revision under way with a revised text.
+  end: () => void;
+  // The checks asked for, by reason, and the bases fetched.
+  asked: string[];
+  fetches: string[];
+  close: () => void;
+}
+
+// The queued R-1, not ready, that lands after the tickets of after, over a real queue, job store and dependency check.
+async function afterRig(name: string, after: string[], check: Pick<CheckRecord, 'codex' | 'output'>): Promise<AfterRig> {
+  const dir = join(temp, name);
   const [work, state, config] = [join(dir, 'work'), join(dir, 'state'), join(dir, 'config')];
   const file = join(work, TASK_DIR, 'R-1.md');
-  const task = TASK.replace('base: main\r\n', 'base: main\r\nlands_after: [D-1]\r\n');
+  const task = TASK.replace('base: main\r\n', `base: main\r\nlands_after: [${after.join(', ')}]\r\n`);
   await mkdir(join(work, TASK_DIR), { recursive: true });
   await writeFile(file, task);
   execFileSync('git', ['init', '-q', work]);
@@ -539,25 +557,25 @@ test('a revision waits for a lands_after ticket that completed without a change:
   const resolve = async (): Promise<Workspace> => ({ name: 'app', readCheckout: work, workCheckout: work, planRevision: { rounds: 2, forceMajors: false } });
   const jobs = new JobStore(state);
   const at = '2026-12-13T09:00:00.000Z';
-  const dependency = (jobState: JobState): Job => ({
-    workspace: 'app', ticket: 'D-1', branch: 'D-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
-    mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: jobState, iteration: 0, session_id: null, mr: null, created_at: at, updated_at: at,
+  const put = (ticket: string, jobState: JobState, extra: Partial<Job> = {}): Promise<void> => jobs.write({
+    workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
+    mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: jobState, iteration: 0, session_id: null, mr: null, created_at: at, updated_at: at, ...extra,
   });
-  // The ticket runs its own steps: a plan with majors alone does not wait for a running ticket.
-  await jobs.write(dependency('running_step'));
   const store = new QueueStore(state, 1);
   await store.write({ ...(await store.read()), entries: [{ workspace: 'app', ticket: 'R-1', queued_at: '2026-12-13T10:00:00.000Z' }] });
   const checks = new TaskChecks({ stateDir: state, resolve } as unknown as TaskChecksOptions);
-  const { codex: _codex, ...majors } = record();
-  await checks.store.write({ ...majors, sha256: taskSha256(task) });
-  const fetches: string[] = [];
+  const { codex: _codex, ...rest } = record();
+  await checks.store.write({ ...rest, ...check, sha256: taskSha256(task) });
+  const [asked, fetches]: [string[], string[]] = [[], []];
   const execution = { start: async () => assert.fail('no job starts'), fetchBase: async (_workspace: string, base: string) => void fetches.push(base), limitReset: async () => 'resumed' } as unknown as Execution;
   const setup = new Setup({ configDir: config, jobs, exclusive: async () => assert.fail('nothing is changed') });
-  const queue = new RunQueue(store, execution, setup, jobs, { resolve });
+  // As in sf serve: the revision's own plan check holds the entry, so that the queue never starts the job.
+  const queue: RunQueue = new RunQueue(store, execution, setup, jobs, { resolve, planCheck: (workspace, ticket, entry, reads) => revisions.planCheck(workspace, ticket, entry, reads) });
   let end: () => void = () => undefined;
   let revised = 0;
-  const revisions = new PlanRevisions({
-    stateDir: state, enabled: true, resolve, queue, checks, auto: () => undefined, jobs, history: new TicketHistory(state), entries: async () => (await store.read()).entries,
+  const revisions: PlanRevisions = new PlanRevisions({
+    stateDir: state, enabled: true, resolve, queue, checks, jobs, history: new TicketHistory(state), entries: async () => (await store.read()).entries,
+    auto: () => ({ isPending: () => false, trigger: (_workspace, _ticket, reason) => void asked.push(String(reason)) }),
     codex: { gate: { on: true, codexPath: '/bin/codex' } as CodexCheckSettings['gate'], model: 'gpt-x', timeoutMs: 1_000, maxTokens: 1_000 },
     revise: (target) => new Promise((settled) => {
       revised += 1;
@@ -566,26 +584,77 @@ test('a revision waits for a lands_after ticket that completed without a change:
     sandboxMissing: () => undefined,
     questions: { ask: async () => assert.fail('nothing is asked'), answer: async () => undefined, recover: async () => undefined },
   });
+  return {
+    revisions, task, put, asked, fetches, text: () => readFile(file, 'utf8'), revised: () => revised, end: () => end(),
+    watched: async () => (await store.read()).entries[0]!.revision?.recheck_after.map((ref) => ref.ticket),
+    close: () => {
+      revisions.close();
+      queue.close();
+      end();
+    },
+  };
+}
+
+const R1 = { workspace: 'app', ticket: 'R-1' };
+const MAJORS: Pick<CheckRecord, 'output'> = { output: record().output };
+const BLOCKER: Pick<CheckRecord, 'output'> = { output: { paraphrase: 'p', files: [], verdict: 'not_ready', findings: [finding('blocker')] } };
+const MERGED: Partial<Job> = { mr: { host: 'github', number: 7, url: 'https://example.test/pr/7', state: 'merged' } };
+
+test('a revision does not wait for a lands_after ticket that completed without a change: it starts after it, and one under way when the ticket completes is applied; nothing is watched or fetched', async () => {
+  for (const before of ['completed', 'running_step'] as const) {
+    const rig = await afterRig(`completed-${before}`, ['D-1'], MAJORS);
+    try {
+      await rig.put('D-1', before);
+      await rig.revisions.wake();
+      assert.deepEqual([rig.revised(), rig.revisions.running], [1, true], before);
+      await rig.put('D-1', 'completed');
+      rig.end();
+      await rig.revisions.idle();
+      const revisedText = `${rig.task}Revised.\r\n`;
+      assert.deepEqual([await rig.text(), await rig.watched(), rig.fetches], [revisedText, [], []], before);
+      assert.deepEqual((await rig.revisions.files.attempts(R1)).map((attempt) => [attempt.error, attempt.saved_sha256]), [[null, taskSha256(revisedText)]], before);
+      assert.equal((await rig.revisions.files.boundary(R1))?.reason, 'after_revision', before);
+    } finally {
+      rig.close();
+    }
+  }
+});
+
+test('a kept watch ends without a new check when its ticket completes without a change, and the revision goes on; a watched ticket beside it that lands still asks for its check, after it or in the same look', async () => {
+  // The plan has a blocker, so it waits for the running tickets and watches both.
+  const alone = await afterRig('watch-completed', ['D-1'], BLOCKER);
   try {
-    await revisions.wake();
-    assert.deepEqual([revised, revisions.running], [1, true]);
-
-    // It completes without a change before the revision ends: the revised text is not written.
-    await jobs.write(dependency('completed'));
-    end();
-    await revisions.idle();
-    assert.deepEqual((await revisions.files.attempts({ workspace: 'app', ticket: 'R-1' })).map((attempt) => [attempt.error, attempt.saved_sha256]), [[null, null]]);
-    assert.equal(await readFile(file, 'utf8'), task);
-
-    // The next look chooses no revision and watches the ticket, without a fetch for it.
-    await revisions.wake();
-    await revisions.wake();
-    assert.deepEqual([revised, revisions.running, fetches], [1, false, []]);
-    assert.deepEqual((await store.read()).entries[0]!.revision?.recheck_after, [{ workspace: 'app', ticket: 'D-1' }]);
+    await alone.put('D-1', 'running_step');
+    await alone.revisions.wake();
+    assert.deepEqual([await alone.watched(), alone.revised()], [['D-1'], 0]);
+    await alone.put('D-1', 'completed');
+    await alone.revisions.wake();
+    assert.deepEqual([await alone.watched(), await alone.revisions.files.boundary(R1), alone.asked, alone.fetches], [[], undefined, [], []]);
+    await alone.revisions.wake();
+    assert.deepEqual([alone.revised(), alone.revisions.running, alone.asked], [1, true, []]);
   } finally {
-    revisions.close();
-    queue.close();
-    end();
+    alone.close();
+  }
+
+  for (const together of [false, true]) {
+    const both = await afterRig(`watch-both-${together}`, ['D-1', 'D-2'], BLOCKER);
+    try {
+      await both.put('D-1', 'running_step');
+      await both.put('D-2', 'working');
+      await both.revisions.wake();
+      assert.deepEqual(await both.watched(), ['D-1', 'D-2']);
+      await both.put('D-1', 'completed');
+      if (!together) {
+        await both.revisions.wake();
+        await both.revisions.wake();
+        assert.deepEqual([await both.watched(), await both.revisions.files.boundary(R1), both.asked, both.revised()], [['D-2'], undefined, [], 0]);
+      }
+      await both.put('D-2', 'pushed', MERGED);
+      await both.revisions.wake();
+      assert.deepEqual([await both.watched(), (await both.revisions.files.boundary(R1))?.reason, both.asked, both.revised()], [[], 'after_landing', ['after_landing'], 0], String(together));
+    } finally {
+      both.close();
+    }
   }
 });
 

@@ -261,9 +261,9 @@ function planCard(row: TicketRow): HTMLLIElement {
   return item;
 }
 
-// A manual start can bypass unmerged dependencies and the global queue.
+// A manual start can bypass open dependencies and the global queue.
 function startNowText(row: TicketRow): string {
-  const open = landsAfter(row).filter((dep) => depState(dep) !== 'merged').map((dep) => depLabel(keyOf(dep), row.workspace));
+  const open = landsAfter(row).filter(depOpen).map((dep) => depLabel(keyOf(dep), row.workspace));
   const waits = open.length > 0 ? ` It lands after ${open.join(', ')}, not merged yet: a start by hand does not wait for them.` : '';
   if (!isQueued(row)) {
     return waits;

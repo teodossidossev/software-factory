@@ -77,6 +77,13 @@ interface Claimed {
 
 const FETCH_TIMEOUT_MS = 60_000;
 
+export interface StartOptions {
+  // The run queue's own start: the limit can refuse it, and a failed fetch leaves no job.
+  queued?: boolean;
+  // Called under the operation lock with the Task text to be claimed. A rejection refuses the start.
+  admit?: (task: string) => Promise<void>;
+}
+
 export interface StartControl {
   endSession(workspace: string, ticket: string): Promise<void>;
   readonly recovery: Pick<LandingRecovery, 'orphaned'>;
@@ -246,14 +253,15 @@ export class StartPart {
   }
 
   // Serialize claims under the operation lock, then launch.
-  // Check approval, the landing fence and any queue slot before archiving the previous run.
-  async start(workspaceName: string, ticket: string, { queued = false }: { queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
+  // Check the caller's admission, the landing fence, approval and any queue slot before archiving
+  // the previous run.
+  async start(workspaceName: string, ticket: string, { queued = false, admit }: StartOptions = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
     const claimed = await this.#locks.locked(async () => {
       if (!TICKET_PATTERN.test(ticket)) {
         throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
       }
       const workspace = await this.#settings.resolve(workspaceName);
-      const plan = await this.#plan(workspace, ticket);
+      const plan = await this.#plan(workspace, ticket, admit);
       const images = await resolveTaskImages(workspace.workCheckout, ticket, plan.content);
       const existing = await this.#store.jobs.read(workspace.name, ticket);
       if (existing !== undefined && !TERMINAL_STATES.includes(existing.state)) {
@@ -281,11 +289,13 @@ export class StartPart {
     return this.#launch(claimed, { queued });
   }
 
-  async #plan(workspace: Workspace, ticket: string): Promise<Plan> {
+  async #plan(workspace: Workspace, ticket: string, admit?: StartOptions['admit']): Promise<Plan> {
     const content = await readTask(workspace, ticket);
     if (isDraft(content)) {
       throw new FactoryError('task_draft', `${TASK_DIR}/${ticket}.md is still the skeleton: the Context owner writes the Task with write_task first, then the user starts the job.`);
     }
+    // Before builds_on, whose refusal is a failed start: a ticket in both fields only has to be awaited.
+    await admit?.(content);
     const fields = parseFrontMatter(content)!;
     const buildsOn = taskBuildsOn(fields);
     let commit: string | null = null;

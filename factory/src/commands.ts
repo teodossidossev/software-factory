@@ -94,7 +94,7 @@ export const COMMANDS = {
   },
   queueAdd: {
     name: 'queue add', args: ['<workspace>', '<ticket>'], flags: ['--at N'],
-    description: 'Queue a planned ticket at position N (1-based; default: the end); sf serve starts it by itself when a slot is free, its lands_after tickets are merged and the Task check of its current Task file is ready',
+    description: 'Queue a planned ticket at position N (1-based; default: the end); sf serve starts it by itself when a slot is free, its lands_after tickets are merged, or completed without a change, and the Task check of its current Task file is ready',
     run: (s, [w = '', t = ''], { at }) => s.queue.add(w, t, typeof at === 'string' ? Number(at) : undefined),
   },
   queueRemove: {

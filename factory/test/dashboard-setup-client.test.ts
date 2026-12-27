@@ -4129,7 +4129,7 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   assert.deepEqual(rail(), [
     'You and ChatGPT talk it through: ChatGPT asks you questions then writes the plan.',
     'Claude checks the plan: Codex revises queued plans, up to 2 rounds.',
-    'It waits in the queue: Approval is optional. The queue can start without it. It starts on its own when a slot is free and the Tasks it needs have landed.',
+    'It waits in the queue: Approval is optional. The queue can start without it. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.',
     'The factory builds it: The Implementer writes the change, Claude and Codex review it, and the factory writes the MR text.',
     'You review and push: The branch comes back to you to approve and push.',
   ]);
@@ -4187,7 +4187,7 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   page.$('open-new-ticket').click();
   reads('web').at(-1)!.respond(200, flowOf('web', { executor: 'claude', approval: null }));
   await page.flush();
-  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed.');
+  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.');
   // A read that fails: where to look, for the check and for the approval.
   page.$('nt-cancel').click();
   page.$('open-new-ticket').click();
@@ -4195,7 +4195,7 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   await page.flush();
   assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see Workflows.');
   assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see Workflows.');
-  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed.');
+  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.');
   assert.equal(page.$('ticket-workflow-retry').hidden, false);
   page.$('ticket-title').value = 'Keep this draft';
   page.$('ticket-workflow-retry').click();

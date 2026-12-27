@@ -214,7 +214,7 @@ function tkHistory(): TicketPage['history'] {
 const tkRow = (): TicketEntry | null => ticketByKey(ui.ticket) ?? tkData()?.ticket ?? null;
 const tkDirty = (s: TicketEditor): boolean => s.text !== s.saved;
 const tkChecking = (key: string, view: CheckView | null): boolean => state.setupPending.has(`check:${key}`) || view?.running === true;
-const tkOutstanding = (row: TicketEntry): DependencyRow[] => (Array.isArray(row.lands_after) ? row.lands_after : []).filter((dep) => depState(dep) !== 'merged');
+const tkOutstanding = (row: TicketEntry): DependencyRow[] => (Array.isArray(row.lands_after) ? row.lands_after : []).filter(depOpen);
 function tkQueue(key: string): { on: boolean; row: QueuedRow | null; total: number } {
   const queue = state.queue;
   const row = ticketByKey(key);
@@ -436,14 +436,8 @@ function tkLandsAfter(row: TicketEntry, open: DependencyRow[]): HTMLElement | nu
     return null;
   }
   const label = (dep: DependencyRow): string => depLabel(keyOf(dep), row.workspace);
-  const line = el('span', '', open.length === 1 ? `Lands after ${label(first)}, which ${first.state === 'completed' ? '' : 'is '}${waitWord(first.state)}`
+  return el('span', '', open.length === 1 ? `Lands after ${label(first)}, which is ${waitWord(first.state)}`
     : `Lands after ${open.map((dep) => `${label(dep)} (${waitWord(dep.state)})`).join(', ')}`);
-  // Nothing lands from a completed run, so the line says what to do about the first such ticket.
-  const completed = open.find((dep) => dep.state === 'completed');
-  if (completed !== undefined) {
-    line.append(document.createTextNode('. Change this Task\'s '), el('code', 'mono', 'lands_after'), document.createTextNode(`, or run ${label(completed)} again with a workflow that makes a change.`));
-  }
-  return line;
 }
 
 function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLElement {
@@ -480,10 +474,7 @@ function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLEl
     : `${queuedAt !== '' ? `${queuedAt} · ` : ''}${ordinal(queue.row.queue_position)} of ${queue.total}`, queue.row !== null ? 'done' : ''));
   const open = tkOutstanding(row);
   let jobNote: string | Node[];
-  const [first] = open;
-  if (first?.state === 'completed' && open.length === 1) {
-    jobNote = [document.createTextNode('waits for '), tkDepTarget(first, row.workspace), document.createTextNode(`, which ${waitWord(first.state)}`)];
-  } else if (open.length > 0) {
+  if (open.length > 0) {
     const nodes: Node[] = [document.createTextNode('starts after ')];
     open.forEach((dep, index) => nodes.push(...(index > 0 ? [document.createTextNode(', ')] : []), tkDepTarget(dep, row.workspace)));
     nodes.push(document.createTextNode(open.length === 1 ? ' lands' : ' land'));
@@ -518,7 +509,7 @@ function tkMenu(key: string, row: TicketEntry): HTMLElement {
     menu.append(item('Remove from queue…', 'queue-remove', busy || queuing, 'The factory no longer starts it by itself (asks first)'));
   } else if (queue.on) {
     menu.append(item('Add to queue', 'queue-add', busy || queuing || row.draft,
-      row.draft ? 'The plan is not written yet' : 'The factory starts it by itself when a slot is free, what it lands after is merged and its plan check is ready'));
+      row.draft ? 'The plan is not written yet' : 'The factory starts it by itself when a slot is free, what it lands after is merged or completed without a change and its plan check is ready'));
   }
   menu.append(item('Archive…', 'archive', busy || state.setupPending.has(`ticket:${key}`), 'Move the Task file to .software-factory/archive/ (asks first)'));
   wrap.append(toggle, menu);
@@ -768,7 +759,7 @@ function tkStartGuidance(key: string, check: NonNullable<ReturnType<typeof tkChe
       : 'The plan changed since this check: Check again checks the current plan. Start now starts it anyway.';
   }
   if (check.state === 'ready') {
-    return queued ? 'It starts on its own when a slot is free and what it lands after is merged.' : null;
+    return queued ? 'It starts on its own when a slot is free and what it lands after is merged or completed without a change.' : null;
   }
   return queued ? 'It starts on its own once the check says ready. Start now starts it anyway.' : 'The check only advises: Start now starts it anyway.';
 }
@@ -939,8 +930,8 @@ function tkDetails(key: string, row: TicketEntry, data: TicketPage, view: CheckV
   }
   for (const dep of deps) {
     const line = el('div', 'dep');
-    const merged = depState(dep) === 'merged';
-    line.append(el('span', merged ? 'ok' : 'wait', merged ? '✓' : dep.state === 'completed' ? '✗' : '◷'), tkDepTarget(dep, row.workspace), el('span', 'muted', waitWord(dep.state)));
+    const open = depOpen(dep);
+    line.append(el('span', open ? 'wait' : 'ok', open ? '◷' : '✓'), tkDepTarget(dep, row.workspace), el('span', 'muted', waitWord(dep.state)));
     lands.append(line);
   }
   content.push(section('Lands after', lands));
@@ -1083,7 +1074,7 @@ function tkAction(action: string | undefined): void {
       void checkTicket(row);
     }
   } else if (action === 'start') {
-    // Manual starts can bypass the queue and unmerged dependencies. Warn in the confirmation.
+    // Manual starts can bypass the queue and open dependencies. Warn in the confirmation.
     const fresh = ticketByKey(key);
     if (!row.draft && state.ticketConfirm === null) {
       openTicketConfirm('start', row, fresh === null ? '' : startNowText(fresh));

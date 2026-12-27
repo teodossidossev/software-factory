@@ -25,7 +25,8 @@ export function writable(entry: QueueEntry | undefined, textSha: string): Revisi
   return state ?? freshState(textSha);
 }
 
-export const defers = (state: string, blockers: boolean): boolean => state === 'planned' || state === 'completed' || state === 'missing' || (blockers && (state === 'running' || state === 'pushed'));
+// A completed ticket brings no change to main, so a revision has nothing to wait for.
+export const defers = (state: string, blockers: boolean): boolean => state === 'planned' || state === 'missing' || (blockers && (state === 'running' || state === 'pushed'));
 
 export interface RevisionWrites {
   files: RevisionFiles;

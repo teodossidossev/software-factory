@@ -1627,21 +1627,47 @@ const chainPart = (ticket: string, n: number, state: string, base = 'main') => (
 const chain = (ticket: string, count: number, parts: Array<ReturnType<typeof chainPart>>) => ({ workspace: 'app', ticket, count, parts });
 const chainLines = (page: Page, key: string): string[] => card(page, key).all().filter((element) => element.classList.contains('chain')).map((element) => element.textContent);
 
-test('board client: a ticket that completed without a change has the cross and its words at the chip, short and expanded, and in the chain\'s line, where it does not count as merged; a live update brings the other words back', async () => {
-  const waiting = (state: string) => [ticket('app/Q-1', { queue_position: 1, lands_after: [dep('app/D-1', state), dep('web/D-2', 'planned')] }), ticket('app/C-3', { queue_position: 2 })];
+test('board client: a ticket that completed without a change stands where a merged one does: a queued Task with nothing else open under Next, the check mark in the short card, nothing in the open one or in Start now…, beside an open ticket in both; its words are in the tooltip alone; the chain does not count it as merged; a run after it is awaited again', async () => {
+  const waiting = (state: string) => [
+    ticket('app/Q-1', { queue_position: 1, lands_after: [dep('app/D-1', state), dep('web/D-2', 'planned')] }), ticket('app/Q-2', { queue_position: 2, lands_after: [dep('app/D-1', state)] }),
+    ticket('app/Q-3', { queue_position: 3, lands_after: [dep('app/M-1', 'merged')] }), ticket('app/C-3', { queue_position: 4, lands_after: [dep('app/C-2', state)] }), ticket('app/U-1'),
+  ];
   const parts = (state: string) => [chain('C', 3, [chainPart('C-1', 1, 'merged'), chainPart('C-2', 2, state), chainPart('C-3', 3, 'planned')])];
   const page = await openBoard([job('D-1', 'completed')], waiting('completed'), { queue: QUEUE, chains: parts('completed') });
-  const said = (): Array<[string, string, string | null]> => lineOf(card(page, 'app/Q-1'), 'waits')!.all().filter((element) => element.classList.contains('dchip')).map((element) => [element.textContent, element.className, element.getAttribute('title')]);
-  const other: [string, string, string] = ['⧗ web/D-2', 'dchip dep-planned', 'web/D-2: planned, not started'];
-  assert.deepEqual(said(), [['✗ D-1', 'dchip dep-completed', 'app/D-1: completed without a change'], other]);
-  card(page, 'app/Q-1').click();
-  card(page, 'app/C-3').click();
-  assert.deepEqual(said(), [['✗ D-1', 'dchip dep-completed', 'app/D-1: completed without a change'], other]);
+  type Chip = [string, string, string | null];
+  const said = (key: string): Chip[] | undefined => lineOf(card(page, key), 'waits')?.all().filter((element) => element.classList.contains('dchip')).map((element) => [element.textContent, element.className, element.getAttribute('title')]);
+  const under = (group: string): string[] => page.$('list-waiting').all().find((element) => element.classList.contains(`grp-${group}`))?.all().filter(isCard).map(keyOfCard) ?? [];
+  const startText = (key: string): string => {
+    button(card(page, key), 'Start now…')!.click();
+    const text = page.$('ticket-confirm-text').textContent;
+    page.$('ticket-cancel').click();
+    return text;
+  };
+  const other: Chip = ['⧗ web/D-2', 'dchip dep-planned', 'web/D-2: planned, not started'];
+  const done = (ticket: string): Chip => [`✓ ${ticket}`, 'dchip dep-completed', `app/${ticket}: completed without a change`];
+  assert.deepEqual([under('next'), under('blocked')], [['app/Q-2', 'app/Q-3', 'app/C-3'], ['app/Q-1']]);
+  // The short cards: the label and the check mark of the merged one.
+  assert.deepEqual([said('app/Q-1'), said('app/Q-2'), said('app/Q-3'), said('app/C-3')], [[done('D-1'), other], [done('D-1')], [['✓ M-1', 'dchip dep-merged', 'app/M-1: merged']], [done('C-2')]]);
+  assert.deepEqual(['app/Q-2', 'app/Q-3'].map((key) => (lineOf(card(page, key), 'waits')!.children[0] as FakeElement).textContent), ['Waits for', 'Waits for']);
+  assert.doesNotMatch(card(page, 'app/Q-2').textContent, /completed/);
+  // The open cards: beside an open ticket it stays; alone nothing is said, as of the merged one.
+  for (const key of ['app/Q-1', 'app/Q-2', 'app/Q-3', 'app/C-3']) {
+    card(page, key).click();
+  }
+  assert.deepEqual([said('app/Q-1'), said('app/Q-2'), said('app/Q-3'), said('app/C-3')], [[done('D-1'), other], undefined, undefined, undefined]);
   assert.deepEqual(chainLines(page, 'app/C-3'), ['C: 1/3 merged, 2nd completed without a change']);
-  // D-1 and the part run again.
+  assert.match(startText('app/Q-1'), / It lands after web\/D-2, not merged yet: a start by hand does not wait for them\./);
+  assert.doesNotMatch(startText('app/Q-2'), /lands after|completed/);
+  page.$('list-waiting').all().find((element) => element.dataset.group === 'waiting:unqueued')!.click();
+  assert.equal(titleOf(button(card(page, 'app/U-1'), 'Add to queue')!), 'The factory starts it by itself when a slot is free, what it waits for is merged or completed without a change and its plan check is ready');
+
+  // D-1 and the part run again: what lands after them waits again.
   page.streams.at(-1)!.emit('tickets', ticketsEvent(waiting('running'), { queue: QUEUE, chains: parts('working') }));
-  assert.deepEqual(said(), [['⧗ D-1', 'dchip dep-running', 'app/D-1: running'], other]);
+  const again = (ticket: string): Chip => [`⧗ ${ticket}`, 'dchip dep-running', `app/${ticket}: running`];
+  assert.deepEqual([under('next'), under('blocked')], [['app/Q-3'], ['app/Q-1', 'app/Q-2', 'app/C-3']]);
+  assert.deepEqual([said('app/Q-1'), said('app/Q-2'), said('app/C-3')], [[again('D-1'), other], [again('D-1')], [again('C-2')]]);
   assert.deepEqual(chainLines(page, 'app/C-3'), ['C: 1/3 merged, 2nd in progress']);
+  assert.match(startText('app/Q-2'), / It lands after D-1, not merged yet: /);
 });
 
 test('board client: an expanded queued row of a chain\'s part or of its main ticket says how far the chain is; job cards, other rows and a payload without chains get no line', async () => {

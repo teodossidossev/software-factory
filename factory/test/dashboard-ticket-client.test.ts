@@ -149,42 +149,41 @@ test('ticket client (SF-427): the header (Board › key, Start now…, Ticket �
   assert.equal(details(page).querySelector('.tk-fold-body')!.hidden, false);
 });
 
-test('ticket client: a ticket it lands after that completed without a change: the line with the way out, for one and among several, one of another workspace too, the link to its job, the stage Job and the cross in Details; a live update to a running one brings the words and the mark of that state', async () => {
+test('ticket client: a ticket it lands after that completed without a change counts as a merged one: nothing in the status and the stage Job, alone or beside an open one; Details has the check mark, the words and the link to its job while there is one; a live update to a running one brings the words and the mark of that state', async () => {
   const on = (name: string, state: string, workspace = 'app') => ({ workspace, ticket: name, state });
   const row = (...lands: Array<ReturnType<typeof on>>) => ticket('T-1', { lands_after: lands });
-  const line = (page: Page): string => statusLine(page)[0]!;
+  const line = (page: Page): string | undefined => statusLine(page).find((text) => text.startsWith('Lands after'));
   const jobStage = (page: Page): string => stages(page).find(([name]) => name === 'Job')![1]!;
-  const links = (page: Page): Array<[string, string, string | null]> => head(page).querySelectorAll('.tk-stages a').map((link) => [link.textContent, link.href, link.getAttribute('title')]);
+  const links = (page: Page): Array<[string, string, string | null]> => section(page, 'Lands after').querySelectorAll('a').map((link) => [link.textContent, link.href, link.getAttribute('title')]);
   const marks = (page: Page): string[][] => section(page, 'Lands after').querySelectorAll('.dep').map((dep) => dep.children.flatMap((child, index) => (index === 0 ? [(child as FakeElement).className, child.textContent] : [child.textContent])));
 
-  // The only one: a whole sentence, and what to do. Its name leads to its job.
+  // The only one: nothing is open. In Details, once opened, its name leads to its job.
   const alone = row(on('T-2', 'completed'));
   const page = await openTicketPage([alone], payload(alone), [job('T-2', 'completed')]);
-  assert.equal(line(page), 'Lands after T-2, which completed without a change. Change this Task\'s lands_after, or run T-2 again with a workflow that makes a change.');
-  assert.deepEqual(head(page).querySelectorAll('.t2 code').map((node) => node.textContent), ['lands_after']);
-  assert.equal(jobStage(page), 'waits for T-2, which completed without a change');
+  details(page).querySelector('[data-tk="fold:details"]')!.click();
+  assert.equal(details(page).querySelector('.tk-fold-body')!.hidden, false);
+  assert.deepEqual([line(page), jobStage(page)], [undefined, 'No job yet.']);
+  assert.doesNotMatch(head(page).textContent, /T-2|completed/);
   assert.deepEqual(links(page), [['T-2', '#app/T-2', 'app/T-2: completed without a change']]);
-  assert.deepEqual(marks(page), [['wait', '✗', 'T-2', 'completed without a change']]);
-  assert.equal(section(page, 'Lands after').querySelector('a')!.href, '#app/T-2');
+  assert.deepEqual(marks(page), [['ok', '✓', 'T-2', 'completed without a change']]);
   const update = async (lands: Array<ReturnType<typeof on>>): Promise<void> => {
     page.streams.at(-1)!.emit('tickets', { tickets: [row(...lands)], archived: [], queue: null, changed: [on('T-9', '')] });
     await page.flush();
   };
 
-  // A merged one beside it: it is still the only one open.
+  // A merged one beside it: still nothing is open.
   await update([on('T-3', 'merged'), on('T-2', 'completed')]);
-  assert.equal(jobStage(page), 'waits for T-2, which completed without a change');
-  // Among several the states stand in brackets, and the way out follows once, for the first such ticket.
+  assert.deepEqual([line(page), jobStage(page)], [undefined, 'No job yet.']);
+  assert.deepEqual(marks(page), [['ok', '✓', 'T-3', 'merged'], ['ok', '✓', 'T-2', 'completed without a change']]);
+  // Beside an open one the status and the stage name that one alone.
   await update([on('T-3', 'planned'), on('W-1', 'completed', 'web'), on('T-2', 'completed')]);
-  assert.equal(line(page), 'Lands after T-3 (planned, not started), web/W-1 (completed without a change), T-2 (completed without a change).'
-    + ' Change this Task\'s lands_after, or run web/W-1 again with a workflow that makes a change.');
-  assert.equal(jobStage(page), 'starts after T-3, web/W-1, T-2 land');
-  // web/W-1 has no job on the board: its name is text.
+  assert.deepEqual([line(page), jobStage(page)], ['Lands after T-3, which is planned, not started', 'starts after T-3 lands']);
+  // web/W-1 is archived and has no job on the board: its name is text.
   assert.deepEqual(links(page).map(([name]) => name), ['T-2']);
-  assert.deepEqual(marks(page), [['wait', '◷', 'T-3', 'planned, not started'], ['wait', '✗', 'web/W-1', 'completed without a change'], ['wait', '✗', 'T-2', 'completed without a change']]);
+  assert.deepEqual(marks(page), [['wait', '◷', 'T-3', 'planned, not started'], ['ok', '✓', 'web/W-1', 'completed without a change'], ['ok', '✓', 'T-2', 'completed without a change']]);
   await update([on('W-1', 'completed', 'web')]);
-  assert.equal(line(page), 'Lands after web/W-1, which completed without a change. Change this Task\'s lands_after, or run web/W-1 again with a workflow that makes a change.');
-  assert.equal(jobStage(page), 'waits for web/W-1, which completed without a change');
+  assert.deepEqual([line(page), jobStage(page), links(page)], [undefined, 'No job yet.', []]);
+  assert.deepEqual(marks(page), [['ok', '✓', 'web/W-1', 'completed without a change']]);
 
   // It runs again: the words and the mark of a running ticket.
   await update([on('T-2', 'running')]);
@@ -221,6 +220,7 @@ test('ticket client (SF-427): Ticket ▾: Add to queue posts once without a conf
   action(page, 'menu').click();
   assert.equal(head(page).querySelector('[data-tk="menu"]')!.getAttribute('aria-expanded'), 'true');
   assert.deepEqual(menuItems(page).map((item) => item.textContent), ['Add to queue', 'Archive…']);
+  assert.equal(menuItems(page)[0]!.getAttribute('title'), 'The factory starts it by itself when a slot is free, what it lands after is merged or completed without a change and its plan check is ready');
   menuItems(page)[0]!.click();
   await page.flush();
   assert.deepEqual(posts(page).map((request) => [request.path, JSON.parse(request.body!)]), [['api/queue/add', { workspace: 'app', ticket: 'T-1' }]]);
@@ -591,7 +591,7 @@ test('ticket client: a stale check says nothing of the current plan: queued, it 
   const queuedPage = await openTicketPage([inQueue], payload(inQueue, { check: VIEW(ready, { stale: true }) }), [], undefined, QUEUE(1));
   assert.equal(cardOf(queuedPage, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'The plan changed since this check: it starts on its own once a check of the current plan says ready. Start now starts it anyway.');
   const fresh = await openTicketPage([inQueue], payload(inQueue, { check: VIEW(ready) }), [], undefined, QUEUE(1));
-  assert.equal(cardOf(fresh, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'It starts on its own when a slot is free and what it lands after is merged.');
+  assert.equal(cardOf(fresh, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'It starts on its own when a slot is free and what it lands after is merged or completed without a change.');
   const out = ticket('T-1');
   const outPage = await openTicketPage([out], payload(out, { check: VIEW(ready, { stale: true }) }), [], undefined, QUEUE(1));
   assert.equal(cardOf(outPage, /^Plan check/).querySelector('.tk-acts .muted')!.textContent, 'The plan changed since this check: Check again checks the current plan. Start now starts it anyway.');
@@ -961,7 +961,8 @@ test('ticket client: Start now asks with today\'s confirmation, the check\'s not
   assert.match(await confirmText([{ workspace: 'app', ticket: 'T-0', state: 'merged' }]), /Task check: not ready: 2 blocker, 1 major\.$/);
   assert.match(await confirmText([{ workspace: 'app', ticket: 'SF-071', state: 'running' }, { workspace: 'app', ticket: 'SF-072', state: 'planned' }, { workspace: 'app', ticket: 'T-0', state: 'merged' }]),
     /Task check: not ready: 2 blocker, 1 major\. It lands after SF-071, SF-072, not merged yet: a start by hand does not wait for them\.$/);
-  assert.match(await confirmText([{ workspace: 'web', ticket: 'W-1', state: 'pushed' }]), / It lands after web\/W-1, not merged yet: a start by hand does not wait for them\.$/);
+  assert.match(await confirmText([{ workspace: 'app', ticket: 'T-0', state: 'completed' }]), /Task check: not ready: 2 blocker, 1 major\.$/);
+  assert.match(await confirmText([{ workspace: 'app', ticket: 'T-0', state: 'completed' }, { workspace: 'web', ticket: 'W-1', state: 'pushed' }]), / It lands after web\/W-1, not merged yet: a start by hand does not wait for them\.$/);
   // Queued: how many tickets of the global queue it passes.
   assert.match(await confirmText([], queued(20), QUEUE(22)), / It starts now instead of waiting in the queue, passing 19 tickets ahead of it\.$/);
   assert.match(await confirmText([], queued(1), QUEUE(22)), / It starts now instead of waiting in the queue, where it is first\.$/);

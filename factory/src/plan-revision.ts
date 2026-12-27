@@ -78,10 +78,12 @@ export interface PlanRevisionOptions {
   timers?: AutoTimers;
 }
 
+interface EndedWatches { landed: TicketRef[]; completed: TicketRef[] }
+
 type Decision =
   | { kind: 'none'; again?: true }
   | { kind: 'reset' | 'recover' }
-  | { kind: 'landed'; landed: TicketRef[]; textSha: string }
+  | { kind: 'watch_ended'; ended: EndedWatches; textSha: string }
   | { kind: 'await_check'; reason: RecheckBoundary['reason']; trigger: boolean }
   | { kind: 'defer'; watch: TicketRef[]; textSha: string }
   | { kind: 'retry_wait'; at: number }
@@ -95,16 +97,21 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 // Apply queue holds even if the overlay enabled revisions without workspaces.json plan_revision.
 export const holdable = (workspace: Workspace): Workspace => (workspace.planRevision !== undefined ? workspace : { ...workspace, planRevision: { rounds: 1, forceMajors: false } });
 
-// Confirm merged states with a fresh read before triggering the recheck.
-async function landedOf(lookup: DependencyLookup, refs: readonly TicketRef[]): Promise<TicketRef[]> {
+// Confirm merged states with a fresh read before triggering the recheck. The completed state comes
+// from job records, which every read takes anew.
+async function endedOf(lookup: DependencyLookup, refs: readonly TicketRef[]): Promise<EndedWatches> {
   const fetched = new Map<string, boolean>();
-  const result: TicketRef[] = [];
+  const ended: EndedWatches = { landed: [], completed: [] };
   for (const ref of refs) {
-    if ((await dependenciesMerged(lookup, [ref], fetched)) && (await lookup.setup.dependencyStates([ref], { fresh: true }))[0]?.state === 'merged') {
-      result.push(refOf(ref));
+    const merged = await dependenciesMerged(lookup, [ref], fetched);
+    const state = (await lookup.setup.dependencyStates([ref], { fresh: merged }))[0]?.state;
+    if (merged && state === 'merged') {
+      ended.landed.push(refOf(ref));
+    } else if (state === 'completed') {
+      ended.completed.push(refOf(ref));
     }
   }
-  return result;
+  return ended;
 }
 
 const boundTo = (forced: RevisionState['forced'] | undefined, final: { textSha: string; majors: number; at: string }): boolean =>
@@ -323,7 +330,7 @@ export class PlanRevisions {
 
   #act(entry: QueueEntry, decision: Decision): Promise<void> | undefined {
     const kind = decision.kind;
-    return kind === 'reset' ? this.#reset(entry) : kind === 'recover' ? this.#recover(entry) : kind === 'landed' ? this.#landed(entry, decision.landed, decision.textSha)
+    return kind === 'reset' ? this.#reset(entry) : kind === 'recover' ? this.#recover(entry) : kind === 'watch_ended' ? this.#endWatches(entry, decision.ended, decision.textSha)
       : kind === 'defer' ? this.#watch(entry, decision.watch, decision.textSha) : kind === 'ask' ? this.#ask(entry, decision.reason, decision.textSha)
         : kind === 'force' ? this.#force(entry, decision) : undefined;
   }
@@ -350,9 +357,9 @@ export class PlanRevisions {
       return { kind: 'reset' };
     }
     if (state !== null && state.recheck_after.length > 0) {
-      const landed = await landedOf(this.#o.queue.dependencyLookup, state.recheck_after);
-      if (landed.length > 0) {
-        return { kind: 'landed', landed, textSha };
+      const ended = await endedOf(this.#o.queue.dependencyLookup, state.recheck_after);
+      if (ended.landed.length > 0 || ended.completed.length > 0) {
+        return { kind: 'watch_ended', ended, textSha };
       }
     }
     const busy = this.#o.checks.isRunning(entry.workspace, entry.ticket) || this.#o.auto()?.isPending(entry.workspace, entry.ticket) === true;
@@ -465,17 +472,21 @@ export class PlanRevisions {
   }
 
   // Write the recheck boundary before clearing the watch so the queue keeps holding the ticket.
-  async #landed(entry: QueueEntry, landed: readonly TicketRef[], textSha: string): Promise<void> {
+  // Only a landing needs the recheck: a completed ticket left main as it was.
+  async #endWatches(entry: QueueEntry, { landed, completed }: EndedWatches, textSha: string): Promise<void> {
+    const endedKeys = new Set([...landed, ...completed].map(keyOf));
     const changed = await this.#o.queue.reviseEntry(entry.workspace, entry.ticket, async (current) => {
       const state = writable(current, textSha);
       if (current === undefined || state === undefined) {
         return false;
       }
-      await this.files.writeBoundary(entry, { text_sha256: textSha, at: this.#now(), reason: 'after_landing' });
-      current.revision = { ...state, recheck_after: state.recheck_after.filter((ref) => !landed.some((other) => keyOf(other) === keyOf(ref))) };
+      if (landed.length > 0) {
+        await this.files.writeBoundary(entry, { text_sha256: textSha, at: this.#now(), reason: 'after_landing' });
+      }
+      current.revision = { ...state, recheck_after: state.recheck_after.filter((ref) => !endedKeys.has(keyOf(ref))) };
       return true;
     });
-    if (changed) {
+    if (changed && landed.length > 0) {
       this.#o.auto()?.trigger(entry.workspace, entry.ticket, 'after_landing');
     }
   }

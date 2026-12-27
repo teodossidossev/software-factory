@@ -842,8 +842,9 @@ export class MrPart {
   }
 
   // Automatic landing merges only the commit it selected. The check observer reports its
-  // outcome without deciding whether the merge goes ahead.
-  mergeMergeRequest(workspaceName: string, ticket: string, landing?: { id: string; sha: string; onOutcome?: (observed: MergeCheckObservation) => void }): Promise<{ state: JobState; branch: string; mr: JobMr; remote_branch: RemoteBranch }> {
+  // outcome without deciding whether the merge goes ahead. beforeMerge can still refuse it: it
+  // runs under the operation lock, after the check and right before the host merges.
+  mergeMergeRequest(workspaceName: string, ticket: string, landing?: { id: string; sha: string; onOutcome?: (observed: MergeCheckObservation) => void; beforeMerge?: () => Promise<void> }): Promise<{ state: JobState; branch: string; mr: JobMr; remote_branch: RemoteBranch }> {
     return this.#mergeChecks.merge(workspaceName, ticket, async (job) => {
       await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket, landing?.id);
       refuseOldRun(job);
@@ -853,6 +854,7 @@ export class MrPart {
       checkLandingHead(landing, head ?? landing?.sha ?? null, `The head the merge check tested (${head})`);
       // Recheck the recovered MR because its target may have changed during the merge check.
       if (landing !== undefined && (await landsRecovered(this.#workflowPorts(), job, landing.id))) await recoveryRequest(forge, job);
+      await landing?.beforeMerge?.();
       return landMergeRequest({ store: landing === undefined ? this.#store : landingStore(this.#store, landing.id), notice: this.#notice }, job, forge, landing?.sha ?? head);
     }, landing?.onOutcome !== undefined ? { onOutcome: landing.onOutcome } : {});
   }

@@ -32,6 +32,7 @@ const RUNNING_STEP_PAGE = `#${WS}/SF-17`;
 const COMPLETED_PAGE = `#${WS}/SF-18`;
 const COMMAND_STOP_PAGES = [`#${WS}/SF-19`, `#${WS}/SF-20`];
 const QUESTION_PAGE = `#${WS}/SF-23`;
+const QUEUED_TICKET = 'SF-24';
 const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE, `${COMPLETED_PAGE}/changes`, `${COMPLETED_PAGE}/mr`];
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
@@ -41,8 +42,9 @@ const ARCHIVED_PAGE = `#archive/${FACTORY_WORKSPACE}/SF-6/${encodeURIComponent('
 const BASE = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 // Capture uses this order, independent of the order of changed files.
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
-  // One selector asks for the running step's card too, because any one check of a list is enough.
-  ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"]) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
+  // One selector asks for the running step's card and the queued Task's fulfilled chip too, because
+  // any one check of a list is enough.
+  ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"]):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
   ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
@@ -259,9 +261,15 @@ const PLANNED: TicketRow = {
   queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null, queue_queued_at: null,
 };
 
+// The Task after the completed workflow: nothing it lands after is open, so it stands under Next.
+const QUEUED: TicketRow = {
+  ...PLANNED, ticket: QUEUED_TICKET, title: 'Use the greeting that compared best', lands_after: [{ workspace: WS, ticket: COMPLETED.ticket, state: 'completed' }],
+  conversation: { message: `Plan ${QUEUED_TICKET}.`, url: null }, queue_position: 1, queue_queued_at: at('10:50'),
+};
+
 const TICKETS: TicketsPayload = {
-  tickets: [PLANNED], archived: [], job_lands_after: [], chains: [],
-  queue: { max_running: 3, running: 1, queued_total: 0, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
+  tickets: [PLANNED, QUEUED], archived: [], job_lands_after: [], chains: [],
+  queue: { max_running: 3, running: 1, queued_total: 1, held: false, hold_reason: null, next: { workspace: WS, ticket: QUEUED.ticket }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
 };
 
 const HEALTH: HealthCheck[] = [{ label: 'Runners', status: 'ok', detail: 'Every runner answers.', since: at('08:00') }];

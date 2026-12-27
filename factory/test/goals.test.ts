@@ -13,20 +13,25 @@
 // unreadable records and the workspace filter; the findings of human MR reviews and the linked bugs
 // per week (first-run attribution and ties, workspace isolation, roots once per merge request,
 // every missing or invalid record, malformed link files, the window's ends, late links, maturity,
-// the scan limit); and the user_action events themselves: their helper (its gap file) and the
-// runner's Say, Resume with a message and Settle.
+// the scan limit); the facts an archived job keeps on disk (src/goals-facts.ts) over new starts: when
+// they are used, when the job is read again and when nothing is saved; and the user_action events
+// themselves: their helper (its gap file) and the runner's Say, Resume with a message and Settle.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFile, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { appendFile, chmod, mkdir, readFile, rename, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { acceptsOf, claudeTokensOf, Goals, type GoalsPayload, type GoalsTicket, mondayOf, userActionsOf } from '../src/goals.js';
+import { GOALS_FACTS_FILE } from '../src/goals-facts.js';
 import { type EventRecord, type GateTokens, type Job, JobStore } from '../src/jobs.js';
 import { firstLanding, readLandings } from '../src/landings.js';
 import { FINDINGS_FILE, type FindingsRecord, writeFindings } from '../src/mr-findings.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import type { ReviewResult, ResultStep } from '../src/review-results.js';
 import { writeResult } from '../src/review-result-store.js';
+import { EVENT_SUMS_FILE } from '../src/stats-event-cache.js';
+import { Stats, STATS_CACHE_MS, STATS_MAX_EVENTS_BYTES } from '../src/stats.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { recordSay, recordSettle, USER_ACTION_GAP_FILE, userActionGapLine, userActionUnmarkedLine } from '../src/user-actions.js';
 import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
@@ -551,6 +556,234 @@ test('a Task: its archived runs through the landing, the landing job\'s frozen p
   clock += 60_000;
   assert.equal(ticketOf(await goals.compute({ workspace: null }), 'app/B-1').actions.say, 1);
   assert.equal(goals.records.jobReads, reads + 2);
+});
+
+// A Goals of a new start over the same state. It checks the number of jobs that this start read.
+const startOf = (state: string, jobs: JobStore) => async (reads: number, what?: string): Promise<GoalsPayload> => {
+  const goals = new Goals(state, jobs, { now: () => NOW });
+  const payload = await goals.compute({ workspace: null });
+  assert.equal(goals.records.jobReads, reads, what);
+  return payload;
+};
+
+test('saved facts: a new start reads no archived job again and gives the same answer; it reads one again whose saved file does not fit, and saves it anew; a job that has ended and is not archived has no file', async () => {
+  const env = await newEnv('goals-saved');
+  const jobs = new JobStore(env.state);
+  const archived = 'F-1.20261105T100000Z';
+  await makeJob(jobs, 'app', archived, job('app', 'F-1'), [2]);
+  await makeJob(jobs, 'app', 'F-2', job('app', 'F-2'), [3]);
+  for (const name of [archived, 'F-2']) {
+    await event(jobs, 'app', name, on('2026-11-04', '10:00'), result(100, 20));
+    await event(jobs, 'app', name, on('2026-11-04', '11:00'), landed(7));
+  }
+  const start = startOf(env.state, jobs);
+  const first = await start(2);
+  assert.deepEqual([ticketOf(first, 'app/F-1').claude_usd.value, ticketOf(first, 'app/F-1').claude_tokens.value], [2, 135]);
+  assert.deepEqual(await start(1), first);
+  assert.equal(existsSync(join(jobs.dir('app', 'F-2'), GOALS_FACTS_FILE)), false);
+
+  const saved = join(jobs.dir('app', archived), GOALS_FACTS_FILE);
+  assert.equal((await stat(saved)).mode & 0o777, 0o600);
+  const good = await readFile(saved, 'utf8');
+  const kept = JSON.parse(good) as { facts: object };
+  const again = async (what: string): Promise<void> => {
+    assert.deepEqual([await start(2, what), await readFile(saved, 'utf8'), await start(1, what)], [first, good, first], what);
+  };
+  for (const [what, text] of Object.entries({
+    'not JSON': '{',
+    'no object': 'null',
+    'another version': JSON.stringify({ ...kept, version: 0 }),
+    'another signature': JSON.stringify({ ...kept, signature: 'another' }),
+    'changed facts': JSON.stringify({ ...kept, facts: { ...kept.facts, attempts: [] } }),
+  })) {
+    await writeFile(saved, text);
+    await again(what);
+  }
+  await rm(saved);
+  await again('missing');
+  // A link to a file that would fit.
+  await rename(saved, `${saved}.real`);
+  await symlink(`${saved}.real`, saved);
+  await again('a link');
+  await rm(saved);
+  execFileSync('mkfifo', [saved]);
+  await again('a FIFO');
+});
+
+test('saved facts: a new start reads an archived job again after a change of any file its facts come from, once; at every start while one of them is a link; and not after Stats saved its sums in the folder', async () => {
+  const env = await newEnv('goals-saved-changes');
+  const jobs = new JobStore(env.state);
+  const name = 'F-1.20261105T100000Z';
+  const dir = jobs.dir('app', name);
+  await makeJob(jobs, 'app', name, job('app', 'F-1'), [2]);
+  await event(jobs, 'app', name, on('2026-11-04', '11:00'), landed(7));
+  const start = startOf(env.state, jobs);
+  await start(1);
+  const once = async <T>(read: (payload: GoalsPayload) => T): Promise<T> => {
+    const value = read(await start(1));
+    assert.deepEqual(read(await start(0)), value);
+    return value;
+  };
+  const cost = (payload: GoalsPayload): number | null => ticketOf(payload, 'app/F-1').claude_usd.value;
+  const says = (payload: GoalsPayload): number => ticketOf(payload, 'app/F-1').actions.say;
+  const accepts = (payload: GoalsPayload): number => ticketOf(payload, 'app/F-1').actions.accept;
+  const replace = async (path: string, text: string): Promise<void> => {
+    await writeFile(`${path}.new`, text);
+    await rename(`${path}.new`, path);
+  };
+
+  await event(jobs, 'app', name, on('2026-11-04', '10:30'), { type: 'user_action', action: 'say' });
+  assert.equal(await once(says), 1);
+
+  await new Stats(env.state, jobs, { now: () => NOW }).compute({ days: 7, workspace: null });
+  assert.equal(existsSync(join(dir, EVENT_SUMS_FILE)), true);
+  await start(0);
+
+  const meta = join(jobs.iterationDir('app', name, 1), 'meta.json');
+  await replace(meta, JSON.stringify({ ...(JSON.parse(await readFile(meta, 'utf8')) as object), cost_usd: 5 }));
+  assert.equal(await once(cost), 5);
+
+  // The test records: a new one, one replaced, and one replaced by another of the same size and time.
+  const failing = JSON.stringify({ outcome: 'failed' });
+  const accepted = JSON.stringify({ outcome: 'accepted_failing', accepted_at: on('2026-11-04', '10:40') });
+  for (const kind of ['tests', 'e2e']) {
+    const record = join(dir, `${kind}-1.json`);
+    await writeFile(record, failing);
+    assert.equal(await once(accepts), 0);
+    await replace(record, accepted);
+    // A time of whole seconds, which utimes gives to both records exactly.
+    const time = new Date('2026-11-04T08:40:00.000Z');
+    await utimes(record, time, time);
+    const before = await stat(record);
+    assert.equal(await once(accepts), 1);
+    await writeFile(`${record}.new`, accepted.replace('accepted_failing', 'accepted_FAILING'));
+    await utimes(`${record}.new`, time, time);
+    await rename(`${record}.new`, record);
+    const replaced = await stat(record);
+    assert.deepEqual([replaced.mtimeMs, replaced.size], [before.mtimeMs, before.size]);
+    assert.equal(await once(accepts), 0);
+  }
+
+  // A link in the place of a test record: what it leads to can change and the link not show it.
+  const tests = join(dir, 'tests-1.json');
+  const target = join(env.state, 'linked.json');
+  await rm(tests);
+  await writeFile(target, failing);
+  await symlink(target, tests);
+  assert.deepEqual([accepts(await start(1)), accepts(await start(1))], [0, 0]);
+  await writeFile(target, accepted);
+  assert.deepEqual([accepts(await start(1)), accepts(await start(1))], [1, 1]);
+  await rm(tests);
+  await writeFile(tests, accepted);
+  assert.equal(await once(accepts), 1);
+
+  // A dangling link in the place of the gap file. The file saved before it stays, and fits again.
+  const gap = join(dir, USER_ACTION_GAP_FILE);
+  await symlink('missing', gap);
+  await start(1);
+  await start(1);
+  await rm(gap);
+  const whole = await start(0);
+
+  // A log that cannot be read for a while, with the same content, size and modification time.
+  await chmod(jobs.eventsPath('app', name), 0o000);
+  assert.deepEqual([(await start(1)).notes.unreadable, (await start(1)).notes.unreadable], [1, 1]);
+  await chmod(jobs.eventsPath('app', name), 0o600);
+  assert.deepEqual(await once((payload) => payload), whole);
+
+  // The findings of a merge request's reviews arrive after the job was archived.
+  const findings = (payload: GoalsPayload): unknown => {
+    const { covered, pending } = payload.weeks.find(({ week }) => week === '2026-11-02')!.human_mr_findings;
+    return { covered, pending };
+  };
+  await writeFindings(dir, snapshot(on('2026-11-02', '09:00'), on('2026-11-04', '11:00'), 7, 'pending'));
+  assert.deepEqual(await once(findings), { covered: 0, pending: 1 });
+  await writeFindings(dir, snapshot(on('2026-11-02', '09:00'), on('2026-11-04', '11:00'), 7, 'complete'));
+  assert.deepEqual(await once(findings), { covered: 1, pending: 0 });
+
+  // The facts name their workspace, so a folder that was moved is read again.
+  await mkdir(join(jobs.root, 'other'));
+  await rename(dir, jobs.dir('other', name));
+  assert.equal(await once((payload) => ticketOf(payload, 'other/F-1').actions.say), 1);
+});
+
+test('saved facts: within one Goals a link in the place of a record is compared by its own times, so another link is read and the same one is not', async () => {
+  const env = await newEnv('goals-saved-link');
+  const jobs = new JobStore(env.state);
+  const name = 'F-4.20261105T100000Z';
+  await makeJob(jobs, 'app', name, job('app', 'F-4'), [2]);
+  await event(jobs, 'app', name, on('2026-11-04', '11:00'), landed(7));
+  const tests = join(jobs.dir('app', name), 'tests-1.json');
+  for (const [file, outcome] of [['a.json', 'failed'], ['b.json', 'accepted_failing']] as const) {
+    await writeFile(join(env.state, file), JSON.stringify({ outcome, accepted_at: on('2026-11-04', '10:40') }));
+  }
+  let clock = NOW.getTime();
+  const goals = new Goals(env.state, jobs, { now: () => new Date(clock) });
+  const next = async (): Promise<[number, number]> => {
+    clock += STATS_CACHE_MS + 1;
+    const accepts = ticketOf(await goals.compute({ workspace: null }), 'app/F-4').actions.accept;
+    return [goals.records.jobReads, accepts];
+  };
+  await symlink(join(env.state, 'a.json'), tests);
+  assert.deepEqual([await next(), await next()], [[1, 0], [1, 0]]);
+  await rm(tests);
+  await symlink(join(env.state, 'b.json'), tests);
+  assert.deepEqual([await next(), await next()], [[2, 1], [2, 1]]);
+});
+
+test('saved facts: the count of damaged log lines is kept; nothing is saved when the log changes while it is read, and an archived job that could not be read whole or saved is read at every start with the same answer', async () => {
+  const env = await newEnv('goals-saved-gap');
+  const jobs = new JobStore(env.state);
+  const name = 'F-3.20261105T100000Z';
+  const dir = jobs.dir('app', name);
+  const saved = join(dir, GOALS_FACTS_FILE);
+  await makeJob(jobs, 'app', name, job('app', 'F-3'), [2]);
+  await event(jobs, 'app', name, on('2026-11-04', '11:00'), landed(7));
+  await appendFile(jobs.eventsPath('app', name), 'not JSON\n');
+  const start = startOf(env.state, jobs);
+  const first = await start(1);
+  assert.equal(first.notes.unreadable, 1);
+  assert.deepEqual(await start(0), first);
+
+  // The log gets a line after it was read and before the reading ends.
+  const say = (time: string): Promise<void> => event(jobs, 'app', name, on('2026-11-04', time), { type: 'user_action', action: 'say' });
+  const older = await readFile(saved, 'utf8');
+  await say('10:20');
+  const appending = mock.method(jobs, 'readLedger', async (workspace: string, ticket: string) => {
+    await say('10:30');
+    return JobStore.prototype.readLedger.call(jobs, workspace, ticket);
+  });
+  await start(1);
+  assert.equal(await readFile(saved, 'utf8'), older);
+  await rm(saved);
+  await start(1);
+  assert.equal(existsSync(saved), false);
+  appending.mock.restore();
+  assert.equal(ticketOf(await start(1), 'app/F-3').actions.say, 3);
+  const whole = await start(0);
+
+  // A folder in the place of a file: it can be neither read nor replaced.
+  for (const [file, unreadable] of [[GOALS_FACTS_FILE, 1], [FINDINGS_FILE, 1], ['ledger.json', 2]] as const) {
+    await rm(saved, { recursive: true });
+    await mkdir(join(dir, file));
+    const again = await start(1, file);
+    assert.equal(again.notes.unreadable, unreadable, file);
+    assert.deepEqual(await start(1, file), again, file);
+    await rm(join(dir, file), { recursive: true });
+    assert.deepEqual([await start(1, file), await start(0, file)], [whole, whole], file);
+  }
+  // A damaged decision row is a gap, unlike a damaged log line.
+  const decisions = join(dir, 'decisions.jsonl');
+  await writeFile(decisions, '{ torn');
+  const torn = await start(1);
+  assert.equal(torn.notes.unreadable, 2);
+  assert.deepEqual(await start(1), torn);
+  await rm(decisions);
+  // A log over the size limit is not read.
+  await truncate(jobs.eventsPath('app', name), STATS_MAX_EVENTS_BYTES + 1);
+  const skipped = await start(1);
+  assert.equal(skipped.notes.events_skipped, 1);
+  assert.deepEqual(await start(1), skipped);
 });
 
 test('host merge time: the first landing mark\'s valid time, else the landing job\'s merged merge request of the same host, number and URL; live and archived runs, both mark types; mismatched or insufficient identity, legacy and malformed fields unknown; the week still the observed landing\'s', async () => {

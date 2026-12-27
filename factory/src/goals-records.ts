@@ -1,11 +1,13 @@
 // Read the job and Task records for Goals and budget calibration.
 // Keep attempts with unknown usage when their records are unreadable.
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, open, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { type AnsweredQuestion, coordinatorFile, stateOf } from './coordinator.js';
 import { readOwnFile } from './decision-settings.js';
 import { type BugLinksFile, readBugLinks } from './bug-links.js';
+import { readSavedFacts, saveFacts } from './goals-facts.js';
 import type { GateTokens, Job, JobDir, JobStore, TaskPoints } from './jobs.js';
 import { type Landing, type LandingMr, readLanding } from './landings.js';
 import { type LedgerEntry, SIMPLIFIER } from './ledger.js';
@@ -351,17 +353,22 @@ async function readEvents(path: string): Promise<{ status: JobFacts['events']; f
   }
 }
 
+// Begins the part of a link, which some readers follow and others refuse, and is the whole part of a
+// file that cannot be looked at. A signature with such a part counts in memory only, never on disk.
+const UNSURE = '?';
+const MISSING = 'missing';
+
 async function signatureOf(path: string): Promise<string> {
   try {
     const info = await lstat(path);
-    return `${info.mtimeMs}:${info.size}`;
-  } catch { // missing or unreadable: signature 0:0
-    return '0:0';
+    return `${info.isSymbolicLink() ? UNSURE : ''}${info.ino}:${info.mtimeMs}:${info.ctimeMs}:${info.size}`;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? MISSING : UNSURE;
   }
 }
 
 export class GoalsRecords {
-  // Counts cache misses in tests.
+  // Counts the readings of a job's records, for tests.
   jobReads = 0;
   readonly #jobs: JobStore;
   readonly #kept = new Map<string, { signature: string; facts: JobFacts }>();
@@ -379,21 +386,43 @@ export class GoalsRecords {
     }
   }
 
-  // The signature uses the iteration directories' metadata, without reading their files.
-  async job(dir: ReadableDir): Promise<JobFacts> {
+  // What a job's facts come from. The iteration directories' own metadata stands for the records in
+  // them, because each of those is replaced or linked into place, never changed in place. An archived
+  // job has its test records here instead of its directory, whose times saved facts and sums change.
+  async #signature(dir: ReadableDir): Promise<{ signature: string; sure: boolean }> {
     const base = this.#jobs.dir(dir.workspace, dir.name);
+    const numbers = Array.from({ length: dir.job.iteration }, (_, index) => index + 1);
+    const names = ['job.json', 'events.jsonl', 'ledger.json', 'decisions.jsonl', USER_ACTION_GAP_FILE, FINDINGS_FILE];
+    const tests = numbers.flatMap((number) => [`tests-${number}.json`, `e2e-${number}.json`]);
     const parts = await Promise.all([
-      base, ...['job.json', 'events.jsonl', 'ledger.json', 'decisions.jsonl', USER_ACTION_GAP_FILE, FINDINGS_FILE].map((name) => join(base, name)),
-      ...Array.from({ length: dir.job.iteration }, (_, index) => this.#jobs.iterationDir(dir.workspace, dir.name, index + 1)),
+      ...(dir.archived ? tests : ['.']).concat(names).map((name) => join(base, name)),
+      ...numbers.map((number) => this.#jobs.iterationDir(dir.workspace, dir.name, number)),
     ].map(signatureOf));
-    const signature = parts.join('|');
+    const job = createHash('sha256').update(JSON.stringify(dir.job)).digest('hex');
+    return { signature: [dir.workspace, dir.name, job, ...parts].join('|'), sure: !parts.some((part) => part.startsWith(UNSURE)) };
+  }
+
+  // Facts come from memory, else for an archived job from its saved file, else from its records.
+  async job(dir: ReadableDir): Promise<JobFacts> {
+    const { signature, sure } = await this.#signature(dir);
     const key = `${dir.workspace}/${dir.name}`;
     const kept = this.#kept.get(key);
     if (kept !== undefined && kept.signature === signature) {
       return kept.facts;
     }
-    const facts = await this.#read(dir);
-    this.jobReads += 1;
+    const base = this.#jobs.dir(dir.workspace, dir.name);
+    const onDisk = dir.archived && sure;
+    let facts = onDisk ? await readSavedFacts(base, signature) : undefined;
+    if (facts === undefined) {
+      facts = await this.#read(dir);
+      this.jobReads += 1;
+      // Damaged log lines stay as they are, so their count can be saved. After any other unreadable
+      // record, or a change while the job was read, the next start reads the job again.
+      const whole = facts.events === 'read' && facts.unreadable === facts.malformed && facts.findings !== 'invalid';
+      if (onDisk && whole && (await this.#signature(dir)).signature === signature) {
+        await saveFacts(base, signature, facts);
+      }
+    }
     this.#kept.set(key, { signature, facts });
     return facts;
   }

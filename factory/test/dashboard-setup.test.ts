@@ -176,11 +176,17 @@ test('dashboard setup: the action checks apply to the setup POSTs; exact argumen
       assert.deepEqual(error(await act(base, path, {}, { headers: { origin: '' } })), { status: 403, code: 'invalid_origin' }, path);
       assert.deepEqual(error(await act(base, path, {}, { headers: { 'content-type': 'text/plain' } })), { status: 415, code: 'unsupported_media_type' }, path);
       assert.deepEqual(error(await act(base, path, undefined, { body: '{' })), { status: 400, code: 'invalid_json' }, path);
-      assert.deepEqual(error(await act(base, path, undefined, { body: 'x'.repeat(MAX_ACTION_BODY_BYTES + 1) })), { status: 413, code: 'body_too_large' }, path);
+      assert.deepEqual(error(await act(base, path, undefined, { body: 'x'.repeat((path === 'api/tickets' ? MAX_TASK_BODY_BYTES : MAX_ACTION_BODY_BYTES) + 1) })), { status: 413, code: 'body_too_large' }, path);
     }
     const bad: Array<[string, string]> = [
       ['api/workspaces', '{}'], ['api/workspaces', '{"name":"app"}'], ['api/workspaces', '{"name":"app","path":1}'], ['api/workspaces', '{"name":"app","path":"/x","work":"/y"}'], ['api/workspaces', '{"name":"app","path":"/x","handoff":"on"}'], ['api/workspaces', '{"name":"app","path":"/x","handoff":null}'], ['api/workspaces', '[]'], ['api/workspaces', 'null'],
       ['api/tickets', '{}'], ['api/tickets', '{"workspace":"app","ticket":"T-1","title":"t"}'], ['api/tickets', '{"workspace":"app","ticket":"T-1","title":"t","request":null}'], ['api/tickets', '{"workspace":"app","ticket":"T-1","title":"t","request":"r","base":"main"}'],
+      ...[
+        { workflow: ['classic'] }, { workflow: '../other' }, { workflow: 'notes', outcome: 'done', ticket: undefined },
+        { workflow: 'notes', outcome: 123 }, { outcome: 'done' }, { workflow: 'notes', draft: true }, { workflow: 'notes', outcome: 'done', draft: false },
+        { workflow: 'notes', outcome: 'done', owner: 'claude_code' }, { workflow: 'notes', outcome: 'done', planning_source: 'planner' },
+        { workflow: 'notes', outcome: 'done', jira_points: { issue: 'T-1', raw: 2 } },
+      ].map((extra): [string, string] => ['api/tickets', JSON.stringify({ workspace: 'app', ticket: 'T-1', title: 't', request: 'r', ...extra })]),
       ['api/workspaces/app/remove', '{"force":true}'], ['api/workspaces/app/remove', '[]'],
       ['api/tickets/app/T-5/start', '{"now":true}'], ['api/tickets/app/T-5/start', '[]'], ['api/tickets/app/T-5/start', 'null'],
       // The Context owner: one of the two names, in New ticket and in the ticket page's switch.
@@ -1286,6 +1292,17 @@ test('dashboard setup end to end: sf workspace auto-planner switches it, and the
     assert.deepEqual([session.status, JSON.parse(session.body)], [200, { session: null, prototypes: [] }]);
     const chatgpt = result(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-2', title: 'Two', request: 'Plan it.', owner: 'chatgpt' }));
     assert.deepEqual(chatgpt, { workspace: 'app', ticket: 'T-2', path: '.software-factory/T-2.md', base: 'main', planning_source: 'planner', auto_planner: true });
+
+    // Between the two limits of a body the length of the text decides.
+    const long = await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-5', title: 'Five', request: 'x'.repeat(MAX_ACTION_BODY_BYTES) });
+    assert.deepEqual(error(long), { status: 400, code: 'invalid_content' });
+    // A complete Task has no planner to start, and its answer names none.
+    const own = join(env.config, 'workflows', 'app');
+    await mkdir(own, { recursive: true });
+    await writeFile(join(own, 'notes.yaml'), 'schema_version: 1\nid: notes\nflow: {id: steps, kind: sequential, children: [{id: read, action: run, shell: "true"}]}\n');
+    const complete = result(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-4', title: 'Four', request: 'Read it.', workflow: 'notes', outcome: 'A list.' }));
+    assert.deepEqual(complete, { workspace: 'app', ticket: 'T-4', path: '.software-factory/T-4.md', base: 'main', planning_source: 'planner', plan: { text: complete.plan.text, sha256: complete.plan.sha256 } });
+    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/tickets/app/T-4/planner', base))).body), { session: null, prototypes: [] });
 
     // off: the key and the line go; the next create, with no restart, answers without it.
     const off = await runCli(env, ['workspace', 'auto-planner', 'app', 'off']);

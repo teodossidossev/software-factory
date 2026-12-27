@@ -965,6 +965,29 @@ test('add refuses a missing Task file, a skeleton, a live job and a ticket alrea
   await assert.rejects(w.queue.add('app', 'S-9'), { code: 'task_not_found' });
   await assert.rejects(w.queue.add('app', 'S-1'), { code: 'task_draft' });
   await assert.rejects(w.queue.add('app', 'S-3'), { code: 'job_exists' });
+  // Asked for its first run alone, a ticket whose job has ended is refused; a ticket without a job is not.
+  await plan(w, 'S-5');
+  await w.queue.add('app', 'S-5', undefined, true);
+  await w.queue.remove('app', 'S-5');
+  await w.jobs.write(jobRecord('app', 'S-5', 'completed'));
+  await assert.rejects(w.queue.add('app', 'S-5', undefined, true), { code: 'job_exists' });
+  await w.queue.add('app', 'S-5');
+  await w.queue.remove('app', 'S-5');
+  // The archive keeps that job when the ticket is restored; a job of a longer key is another ticket's.
+  const archiving = new Setup({ configDir: w.env.config, jobs: w.jobs, exclusive: (work) => work({
+    retireFinished: async (workspace, ticket) => ({ archived: await w.jobs.archive(workspace, ticket), branch: `${ticket}-branch` }),
+  }) });
+  assert.equal((await archiving.archiveTicket('app', 'S-5')).jobArchived, true);
+  await archiving.restoreTicket('app', 'S-5');
+  assert.equal(await w.jobs.read('app', 'S-5'), undefined);
+  await assert.rejects(w.queue.add('app', 'S-5', undefined, true), { code: 'job_exists' });
+  await w.queue.add('app', 'S-5');
+  await w.queue.remove('app', 'S-5');
+  await w.jobs.write(jobRecord('app', 'S-60', 'completed'));
+  await w.jobs.archive('app', 'S-60');
+  await plan(w, 'S-6');
+  await w.queue.add('app', 'S-6', undefined, true);
+  await w.queue.remove('app', 'S-6');
   await w.queue.add('app', 'S-2');
   await assert.rejects(w.queue.add('app', 'S-2'), { code: 'already_queued' });
   await assert.rejects(w.queue.add('nope', 'S-2'), { code: 'workspace_not_found' });

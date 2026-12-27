@@ -62,7 +62,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#settings/worklog', { selector: '#set-worklog #worklog-hours', value: true }],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#tk-check p.muted', text: 'Opus 5.5 · $0.31 · 2 min' }],
-  ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],
+  ['#new-ticket', { selector: '#new-ticket form:has(#ticket-workflows .nt-err) #new-ticket-checker', text: 'Claude' }],
   // Wait for both comment groups and the design rationales in the opened Review results.
   // Pending screenshot confirmation opens Review results automatically.
   [J, { selector: '#scrStream:has(#stream li.e):has(#last-review .findings ~ .findings) #review-results[open] [data-step="design_review"] .problem li.finding', text: 'src/greeting.ts', min: 2 }],
@@ -601,7 +601,14 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/coordinator': () => COORDINATOR,
     '/api/goals': () => goalsAnswer(query.get('workspace')),
     '/api/stats': () => statsAnswer(query.get('weeks') === '12' ? 12 : 6, query.get('workspace')),
-    '/api/workflows': () => workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE], lastMessages(MESSAGE_RUNS)),
+    '/api/workflows': () => ({
+      ...workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE], lastMessages(MESSAGE_RUNS)),
+      ticket_workflows: [
+        { id: 'classic', description: 'Implement, Review round, Prepare merge request', code: true, default: true, problem: null },
+        { id: 'symphony', description: 'Idea, Like it, Score', code: false, default: false, problem: null },
+        { id: 'read-guide', description: 'Read guide', code: false, default: false, problem: 'This workflow names a skill that is not installed.' },
+      ],
+    }),
     '/api/digests': () => DIGESTS,
     [`/api/digests/${DIGEST.id}`]: () => DIGEST,
     '/api/workspaces': () => WORKSPACES,

@@ -66,11 +66,11 @@ Implementer, holds a goal and an outcome for the steps of that workflow, and no 
 _Avoid_: instruction, instruction.md, spec
 
 **Ticket draft**:
-A Task file as the Dashboard writes it for a new Ticket before the Context owner has planned: the
-front matter, the title heading, a `## Status: waiting for the Context owner` line and a note (the
-older marker `## Status: draft` counts the same). The User's request is not in it: it opens the
-Context owner's conversation instead. The Context owner replaces it with the Task format through
-`write_task`; until then it cannot be started or queued (`task_draft`).
+A Task file with a `## Status: waiting for the Context owner` or `## Status: draft` line. The
+first is a skeleton whose request opens the Context owner's conversation. The Context owner
+replaces it through `write_task`. New ticket uses the second line in a Task without an
+Implementer until it saves the screenshot links. A draft cannot be started or queued
+(`task_draft`).
 _Avoid_: stub, placeholder task, request file
 
 **Task check**:

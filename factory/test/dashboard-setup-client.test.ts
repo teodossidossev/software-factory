@@ -4124,6 +4124,7 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   // Claude checks, revision and approval: both places say it; the rail's five steps.
   reads('app')[0]!.respond(200, flowOf('app', { executor: 'claude' }));
   await page.flush();
+  assert.equal(page.$('ticket-workflow-status').textContent, 'Workflows could not be read.');
   assert.equal(checker(), 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.');
   assert.deepEqual(rail(), [
     'You and ChatGPT talk it through: ChatGPT asks you questions then writes the plan.',
@@ -4195,6 +4196,29 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see Workflows.');
   assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see Workflows.');
   assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflows. It starts on its own when a slot is free and the Tasks it needs have landed.');
+  assert.equal(page.$('ticket-workflow-retry').hidden, false);
+  page.$('ticket-title').value = 'Keep this draft';
+  page.$('ticket-workflow-retry').click();
+  reads('web').at(-1)!.respond(200, {
+    ...flowOf('web', { executor: 'claude' }),
+    ticket_workflows: [{ id: 'classic', description: '', code: false, default: false, problem: 'This workflow could not be loaded.' }],
+  });
+  await page.flush();
+  // None can be used: the form goes on as it does without a choice.
+  assert.equal(page.$('ticket-workflows').querySelector('input')!.disabled, true);
+  assert.equal(page.$('ticket-plan').disabled, false);
+  choose('app');
+  choose('web');
+  reads('web').at(-1)!.respond(200, {
+    ...flowOf('web', { executor: 'claude' }),
+    ticket_workflows: [{ id: 'my_review', description: 'Read it.', code: true, default: true, problem: null }],
+  });
+  await page.flush();
+  assert.equal(page.$('ticket-workflow-retry').hidden, true);
+  assert.match(page.$('ticket-workflows').textContent, /My review the usual one/);
+  assert.equal(page.$('ticket-workflows').querySelector('input')!.checked, true);
+  assert.equal(page.$('ticket-title').value, 'Keep this draft');
+  page.$('ticket-title').value = '';
   // The links of What happens next: Workflows, a click away; Workspaces, after the discard question
   // when there is a draft.
   assert.deepEqual(['nt-open-workflow', 'nt-open-workspaces'].map((id) => page.$(id).textContent), ['Workflows', 'Workspaces']);
@@ -4293,3 +4317,454 @@ test('setup client: a Jira plan\'s page shows its source with Refresh instead of
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'jira_plan_conflict: Restore the last imported Jira fields and try again.');
 });
+
+test('New ticket shows complete-plan fields in a Jira workspace and opens the saved ticket if the queue refuses it', async () => {
+  const page = await openPage([], [sourced('jira', 'jira')], []);
+  page.$('open-new-ticket').click();
+  page.requests.find(({ path }) => path === 'api/workflows?workspace=jira')!.respond(200, {
+    ...flowOf('jira', { executor: 'claude' }),
+    ticket_workflows: [
+      { id: 'classic', description: 'Claude writes code', code: true, default: true, problem: null },
+      { id: 'notes', description: 'Read it, Approve', code: false, default: false, problem: null },
+      { id: 'broken', description: '', code: false, default: false, problem: 'This workflow could not be loaded.' },
+    ],
+  });
+  await page.flush();
+  const [classic, notes, broken] = page.$('ticket-workflows').querySelectorAll('input');
+  assert.equal(classic!.checked, true);
+  assert.equal(broken!.disabled, true);
+  notes!.checked = true;
+  notes!.dispatch('change');
+  assert.deepEqual(['ticket-key-field', 'ticket-issue-field', 'ticket-title-field', 'ticket-request-field', 'ticket-done-field', 'ticket-planner', 'ticket-image-hint'].map((id) => page.$(id).hidden), [false, true, false, false, false, true, true]);
+  assert.equal(page.$('ticket-plan').textContent, 'Create and start');
+  page.$('ticket-key').value = 'T-42';
+  page.$('ticket-key').dispatch('input');
+  page.$('ticket-title').value = 'Read the guide';
+  page.$('ticket-plan').click();
+  assert.equal(posts(page).length, 0);
+  assert.equal(page.$('ticket-request-error').textContent, 'Say what you want.');
+  assert.equal(page.$('ticket-done-error').textContent, 'Say how you will see that it is done.');
+  // Another choice takes the errors of this form away.
+  notes!.dispatch('change');
+  assert.deepEqual(['ticket-request-error', 'ticket-done-error'].map((id) => page.$(id).textContent), ['', '']);
+  page.$('ticket-request').value = 'Read the guide.';
+  page.$('ticket-done').value = 'A summary.';
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'shot.png')) });
+  await page.flush();
+  page.$('ticket-plan').click();
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { workspace: 'jira', ticket: 'T-42', title: 'Read the guide', request: 'Read the guide.', outcome: 'A summary.', workflow: 'notes', draft: true });
+  posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'jira', ticket: 'T-42', plan: { text: '---\nticket: T-42\n---\n\n## Status: draft\n\n## Goal\n\nRead the guide.\n\n## Outcome\n\nA summary.\n', sha256: 'b'.repeat(64) } } });
+  await page.flush();
+  assert.equal(posts(page)[1]!.path, 'api/tickets/jira/T-42/attachments?name=1.png');
+  posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png' } });
+  await page.flush();
+  assert.equal(posts(page)[2]!.path, 'api/tickets/jira/T-42/task');
+  assert.match(JSON.parse(posts(page)[2]!.body!).content, /^---\nticket: T-42\n---\n\n## Goal\n\n!\[Screenshot 1.png\]\(T-42\/1.png\)/);
+  posts(page)[2]!.respond(200, { ok: true, result: {} });
+  await page.flush();
+  assert.equal(posts(page)[3]!.path, 'api/queue/add');
+  assert.deepEqual(JSON.parse(posts(page)[3]!.body!), { workspace: 'jira', ticket: 'T-42', first: true });
+  posts(page)[3]!.respond(409, { ok: false, error: { code: 'queue_refused', message: 'The queue refused this ticket.' } });
+  await page.flush();
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('jira/T-42', { draft: false })], archived: [] });
+  await page.flush();
+  assert.equal(page.location.hash, '#jira/T-42/ticket');
+  assert.equal(posts(page).filter(({ path }) => path === 'api/tickets').length, 1);
+  assert.match(page.$('toast-text').textContent, /The queue refused this ticket/);
+});
+
+test('New ticket: a workspace row that still says its workflow does not load shows that only in the form with a planner', async () => {
+  const page = await openPage([], [sourced('app', 'planner', 'workflows/app.yaml: broken.')], []);
+  const says = (): [boolean, string] => [page.$('ticket-source').hidden, page.$('ticket-source').textContent];
+  const planner: [boolean, string] = [false, 'This workspace\'s workflow does not load, so New ticket plans with a planner session: workflows/app.yaml: broken.'];
+  page.$('open-new-ticket').click();
+  assert.deepEqual(says(), planner);
+  // The settings were repaired: the list loads before the row of the workspace says so.
+  page.requests.find(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+    ...flowOf('app', { executor: 'claude' }),
+    ticket_workflows: [{ id: 'read_guide', description: 'Read the guide.', code: false, default: true, problem: null }, { id: 'classic', description: '', code: true, default: false, problem: null }],
+  });
+  await page.flush();
+  assert.equal(page.$('ticket-plan').textContent, 'Create and start');
+  assert.deepEqual(says(), [true, '']);
+  const classic = page.$('ticket-workflows').querySelectorAll('input')[1]!;
+  classic.checked = true;
+  classic.dispatch('change');
+  assert.deepEqual(says(), planner);
+});
+
+for (const mode of ['checks on', 'checks off', 'upload refused'] as const) {
+  test(`Create and start asks only for a place in the queue: ${mode}`, async () => {
+    const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9', jira_available: true })], []);
+    page.$('open-new-ticket').click();
+    page.requests.find(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+      ...flowOf('app', { executor: 'claude', enabled: mode === 'checks on' ? 'on' : 'off' }),
+      ticket_workflows: [{ id: 'read_guide', description: 'Read the guide.', code: false, default: true, problem: null }],
+    });
+    await page.flush();
+    assert.equal(page.$('ticket-issue-field').hidden, true);
+    assert.equal(page.$('ticket-key-field').hidden, false);
+    assert.equal(page.$('ticket-key').value, 'T-9');
+    assert.equal(page.$('ticket-create').hidden, true);
+    page.$('ticket-title').value = 'Read the guide';
+    page.$('ticket-request').value = 'Read the guide.';
+    page.$('ticket-done').value = 'A summary.';
+    if (mode === 'upload refused') {
+      page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'shot.png')) });
+      await page.flush();
+    }
+    page.$('ticket-plan').click();
+    await page.flush();
+    assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { workspace: 'app', ticket: 'T-9', title: 'Read the guide', request: 'Read the guide.', outcome: 'A summary.', workflow: 'read_guide', ...(mode === 'upload refused' ? { draft: true } : {}) });
+    posts(page)[0]!.respond(200, created('app', 'T-9'));
+    await page.flush();
+    const row = ticket('app/T-9', { draft: false });
+    if (mode === 'upload refused') {
+      assert.equal(posts(page)[1]!.path, 'api/tickets/app/T-9/attachments?name=1.png');
+      posts(page)[1]!.respond(400, { ok: false, error: { code: 'invalid_attachment', message: 'Bad image.' } });
+    } else {
+      assert.deepEqual([posts(page)[1]!.path, JSON.parse(posts(page)[1]!.body!)], ['api/queue/add', { workspace: 'app', ticket: 'T-9', first: true }]);
+      posts(page)[1]!.respond(200, { ok: true, result: { position: 1 } });
+    }
+    await page.flush();
+    page.streams.at(-1)!.emit('tickets', { tickets: [row], archived: [] });
+    await page.flush();
+    assert.equal(posts(page).length, 2);
+    if (mode === 'upload refused') {
+      assert.equal(page.location.hash, '#app/T-9/ticket');
+      assert.match(page.$('toast-text').textContent, /Bad image/);
+    } else {
+      assert.equal(page.location.hash, '#board');
+      assert.equal(waitingCard(page, 'app/T-9')?.classList.contains('hl'), true);
+    }
+  });
+}
+
+test('New ticket: a refused workflow has to be chosen again, also while its list cannot be read or offers nothing', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9' })], []);
+  const reads = (): FetchRequest => page.requests.findLast(({ path }) => path === 'api/workflows?workspace=app')!;
+  const list = (problem: string | null) => ({
+    ...flowOf('app', { executor: 'claude' }),
+    ticket_workflows: [{ id: 'classic', description: '', code: true, default: true, problem }, { id: 'read_guide', description: 'Read the guide.', code: false, default: false, problem }],
+  });
+  const refusal = 'The selected workflow changed or is unavailable. Choose a workflow again.';
+  const shown = () => [page.$('ticket-create').disabled, page.$('ticket-workflow-retry').hidden, page.$('ticket-workflow-error').textContent];
+  const rows = () => page.$('ticket-workflows').querySelectorAll('input');
+  page.$('open-new-ticket').click();
+  reads().respond(200, list(null));
+  await page.flush();
+  page.$('ticket-title').value = 'Fix the guide';
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.equal(JSON.parse(posts(page)[0]!.body!).workflow, 'classic');
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_workflow_changed', message: refusal } });
+  await page.flush();
+  assert.deepEqual(shown(), [true, true, refusal]);
+  reads().respond(500, {});
+  await page.flush();
+  assert.deepEqual(shown(), [true, false, refusal]);
+  page.$('ticket-workflow-retry').click();
+  reads().respond(200, list('This workflow could not be loaded.'));
+  await page.flush();
+  assert.deepEqual(shown(), [true, false, refusal]);
+  page.$('ticket-workflow-retry').click();
+  reads().respond(200, list(null));
+  await page.flush();
+  assert.deepEqual([...shown(), ...rows().map((row) => row.checked)], [true, true, refusal, false, false]);
+  page.$('ticket-create').click();
+  assert.equal(posts(page).length, 1);
+  rows()[0]!.checked = true;
+  rows()[0]!.dispatch('change');
+  assert.deepEqual([...shown(), page.$('ticket-title').value], [false, true, '', 'Fix the guide']);
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.equal(JSON.parse(posts(page)[1]!.body!).workflow, 'classic');
+});
+
+test('New ticket: a refusal that comes after another workspace was chosen leaves the usual workflow of that one chosen', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9' }), workspace('web', 0, null, null, { suggested_key: 'W-3' })], []);
+  const answer = (name: string) => page.requests.findLast(({ path }) => path === `api/workflows?workspace=${name}`)!.respond(200, {
+    ...flowOf(name, { executor: 'claude' }), ticket_workflows: [{ id: 'classic', description: '', code: true, default: true, problem: null }],
+  });
+  page.$('open-new-ticket').click();
+  answer('app');
+  await page.flush();
+  page.$('ticket-title').value = 'Fix the guide';
+  page.$('ticket-create').click();
+  await page.flush();
+  page.$('ticket-workspace').value = 'web';
+  page.$('ticket-workspace').dispatch('change');
+  answer('web');
+  await page.flush();
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_workflow_changed', message: 'Choose a workflow again.' } });
+  await page.flush();
+  assert.deepEqual([page.$('ticket-status').textContent, page.$('ticket-workflow-error').textContent, page.$('ticket-create').disabled], ['Not created: Choose a workflow again.', '', false]);
+  assert.equal(page.$('ticket-workflows').querySelector('input')!.checked, true);
+});
+
+const DRAFT_SAYS = 'Add what is missing on its page, then delete the line “## Status: draft” there.';
+const taskText = (...lines: string[]): string => ['---', 'ticket: T-9', '---', '', '# T-9: Read the guide', '', ...lines, 'Read the guide.', ''].join('\n');
+
+// Create and start of a workflow without an Implementer, with these screenshots, up to the first upload.
+async function startWith(...names: string[]): ReturnType<typeof openPage> {
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9' })], []);
+  page.$('open-new-ticket').click();
+  page.requests.find(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+    ...flowOf('app', { executor: 'claude' }), ticket_workflows: [{ id: 'read_guide', description: 'Read the guide.', code: false, default: true, problem: null }],
+  });
+  await page.flush();
+  page.$('ticket-title').value = 'Read the guide';
+  page.$('ticket-request').value = 'Read the guide.';
+  page.$('ticket-done').value = 'A summary.';
+  page.$('ticket-form').dispatch('paste', { clipboardData: files(...names.map((name) => new File([PNG], `${name}.png`))) });
+  await page.flush();
+  page.$('ticket-plan').click();
+  await page.flush();
+  assert.equal(JSON.parse(posts(page)[0]!.body!).draft, true);
+  posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-9', plan: { text: taskText('## Status: draft', '', '## Goal', ''), sha256: 'b'.repeat(64) } } });
+  await page.flush();
+  return page;
+}
+
+for (const [save, said] of [[200, 'attach screenshots. 2.png (invalid_attachment: Bad image.)'], [409, 'save screenshot links. The Task changed.']] as const) {
+  test(`Create and start: a refused upload stops neither the other uploads nor the save of their links (${save}), and the ticket stays a draft`, async () => {
+    const page = await startWith('a', 'b', 'c');
+    for (const n of [1, 2, 3]) {
+      assert.equal(posts(page)[n]!.path, `api/tickets/app/T-9/attachments?name=${n}.png`);
+      posts(page)[n]!.respond(n === 2 ? 400 : 200, n === 2 ? { ok: false, error: { code: 'invalid_attachment', message: 'Bad image.' } } : { ok: true, result: { name: `${n}.png` } });
+      await page.flush();
+    }
+    assert.equal(posts(page)[4]!.path, 'api/tickets/app/T-9/task');
+    assert.equal(JSON.parse(posts(page)[4]!.body!).content, taskText('## Status: draft', '', '## Goal', '', '![Screenshot 1.png](T-9/1.png)', '![Screenshot 3.png](T-9/3.png)', ''));
+    posts(page)[4]!.respond(save, save === 200 ? { ok: true, result: {} } : { ok: false, error: { code: 'task_changed', message: 'The Task changed.' } });
+    await page.flush();
+    assert.deepEqual([posts(page).length, page.$('toast-text').textContent], [5, `Saved T-9 as a draft. Could not ${said} ${DRAFT_SAYS}`]);
+  });
+}
+
+for (const during of ['nothing', 'a newer text', 'a newer screenshot', 'another page', 'a discard', 'a question about leaving'] as const) {
+  test(`Create and start: the save that names every screenshot makes the Task complete, and its place in the queue follows; meanwhile: ${during}`, async () => {
+    const page = await startWith('shot');
+    if (during === 'a newer text') {
+      page.$('ticket-title').value = 'The next one';
+    }
+    if (during === 'a newer screenshot') {
+      page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'next.png')) });
+      await page.flush();
+    }
+    if (during === 'a question about leaving') {
+      page.$('nt-cancel').click();
+    }
+    posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png' } });
+    await page.flush();
+    assert.deepEqual([posts(page)[2]!.path, JSON.parse(posts(page)[2]!.body!)], ['api/tickets/app/T-9/task', { content: taskText('## Goal', '', '![Screenshot 1.png](T-9/1.png)', ''), sha256: 'b'.repeat(64) }]);
+    if (during === 'a discard') {
+      page.$('ticket-title').value = 'The next one';
+    }
+    if (during === 'a discard' || during === 'another page') {
+      page.$('nt-cancel').click();
+    }
+    if (during === 'a discard') {
+      page.$('nt-discard-ok').click();
+    }
+    const place = page.location.hash;
+    posts(page)[2]!.respond(200, { ok: true, result: {} });
+    await page.flush();
+    assert.deepEqual([posts(page)[3]!.path, JSON.parse(posts(page)[3]!.body!)], ['api/queue/add', { workspace: 'app', ticket: 'T-9', first: true }]);
+    posts(page)[3]!.respond(200, { ok: true, result: { position: 1 } });
+    await page.flush();
+    // Only the form that was sent, still open and empty, gives way to the Board.
+    assert.deepEqual([posts(page).length, page.location.hash], [4, during === 'nothing' ? '#board' : place]);
+    assert.deepEqual([page.$('ticket-title').value, thumbs(page).length], [during === 'a newer text' ? 'The next one' : '', during === 'a newer screenshot' ? 1 : 0]);
+    // A question that stands waits for its answer, also over a form that the creation has emptied.
+    assert.equal(page.$('nt-discard').hidden, during !== 'a question about leaving');
+    if (during === 'a question about leaving') {
+      assert.equal(place, '#new-ticket');
+      page.$('nt-discard-ok').click();
+      assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden], [true, true]);
+    }
+  });
+}
+
+// The save and the place in the queue, up to the request that ends as end does.
+async function endsWith(at: 'save' | 'queue', end: (request: FetchRequest, page: Awaited<ReturnType<typeof openPage>>) => void, before?: (page: Awaited<ReturnType<typeof openPage>>) => void): ReturnType<typeof openPage> {
+  const page = await startWith('shot');
+  before?.(page);
+  posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png' } });
+  await page.flush();
+  if (at === 'queue') {
+    posts(page)[2]!.respond(200, { ok: true, result: {} });
+    await page.flush();
+  }
+  end(posts(page).at(-1)!, page);
+  await page.flush();
+  assert.equal(posts(page).length, at === 'save' ? 3 : 4);
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('app/T-9', { draft: false })], archived: [] });
+  await page.flush();
+  return page;
+}
+
+for (const at of ['save', 'queue'] as const) {
+  test(`Create and start: without an answer to the ${at === 'save' ? 'save of the links' : 'place in the queue'} the page says that it may have worked, and opens the ticket`, async () => {
+    const page = await endsWith(at, (request) => request.fail());
+    assert.match(page.$('toast-text').textContent, /^Saved T-9\. The request failed \(.+\); it may have taken effect\. Its page shows the current state\.$/);
+    assert.equal(page.location.hash, '#app/T-9/ticket');
+  });
+}
+
+for (const code of ['already_queued', 'job_exists']) {
+  test(`Create and start: a ticket that the factory took by itself is a success (${code})`, async () => {
+    const page = await endsWith('queue', (request) => request.respond(409, { ok: false, error: { code, message: 'It is there.' } }));
+    assert.deepEqual([page.location.hash, page.$('toast-text').textContent.includes('Could not')], ['#board', false]);
+  });
+}
+
+const queueFull = (request: FetchRequest): void => request.respond(409, { ok: false, error: { code: 'queue_refused', message: 'The queue is full.' } });
+
+for (const newer of ['a text', 'a screenshot', 'another page', 'a question about leaving'] as const) {
+  test(`Create and start: a failure leaves what came meanwhile on the screen and asks nothing itself: ${newer}`, async () => {
+    let place = '#new-ticket';
+    const page = await endsWith('queue', (request, at) => {
+      if (newer === 'another page') {
+        at.$('nt-cancel').click();
+        place = at.location.hash;
+        assert.notEqual(place, '#new-ticket');
+      }
+      queueFull(request);
+    }, (at) => {
+      if (newer === 'a text') {
+        at.$('ticket-title').value = 'The next one';
+      } else if (newer === 'a screenshot') {
+        at.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'next.png')) });
+      } else if (newer === 'a question about leaving') {
+        at.$('nt-cancel').click();
+      }
+    });
+    assert.equal(page.$('toast-text').textContent, 'Saved T-9. Could not add it to the queue. The queue is full.');
+    assert.deepEqual([page.location.hash, page.$('nt-discard').hidden], [place, newer !== 'a question about leaving']);
+    assert.deepEqual([page.$('ticket-title').value, thumbs(page).length], [newer === 'a text' ? 'The next one' : '', newer === 'a screenshot' ? 1 : 0]);
+  });
+}
+
+test('Create and start: a draft begun after the failure stays when the board lists the ticket', async () => {
+  const page = await startWith('shot');
+  posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png' } });
+  await page.flush();
+  posts(page)[2]!.respond(200, { ok: true, result: {} });
+  await page.flush();
+  queueFull(posts(page)[3]!);
+  await page.flush();
+  page.$('ticket-title').value = 'The next one';
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('app/T-9', { draft: false })], archived: [] });
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('nt-discard').hidden, page.$('ticket-title').value, page.$('ticket-status').textContent], ['#new-ticket', true, 'The next one', '']);
+});
+
+for (const when of ['before', 'after'] as const) {
+  test(`New ticket: a creation without an answer keeps its key, so a second press makes no second ticket; the suggestion moves on ${when} the failure`, async () => {
+    const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9' })], []);
+    page.$('open-new-ticket').click();
+    page.requests.find(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+      ...flowOf('app', { executor: 'claude' }), ticket_workflows: [{ id: 'read_guide', description: 'Read the guide.', code: false, default: true, problem: null }],
+    });
+    await page.flush();
+    page.$('ticket-title').value = 'Read the guide';
+    page.$('ticket-request').value = 'Read the guide.';
+    page.$('ticket-done').value = 'A summary.';
+    page.$('ticket-plan').click();
+    await page.flush();
+    const moveOn = async (): Promise<void> => {
+      page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'T-10' })] });
+      await page.flush();
+    };
+    if (when === 'before') {
+      await moveOn();
+    }
+    posts(page)[0]!.fail();
+    await page.flush();
+    if (when === 'after') {
+      await moveOn();
+    }
+    page.$('ticket-plan').click();
+    await page.flush();
+    assert.deepEqual(posts(page).map(({ body }) => JSON.parse(body!).ticket), ['T-9', 'T-9']);
+    posts(page)[1]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'T-9 exists: choose another key.' } });
+    await page.flush();
+    assert.equal(page.$('ticket-key-error').textContent, 'T-9 exists: choose another key.');
+  });
+}
+
+test('New ticket: a text that the chosen form hides stays and counts for the question; a changed choice alone does not', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9' })], []);
+  const open = async (): Promise<FakeElement[]> => {
+    page.$('open-new-ticket').click();
+    page.requests.findLast(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+      ...flowOf('app', { executor: 'claude' }),
+      ticket_workflows: [{ id: 'classic', description: '', code: true, default: true, problem: null }, { id: 'read_guide', description: 'Read the guide.', code: false, default: false, problem: null }],
+    });
+    await page.flush();
+    return page.$('ticket-workflows').querySelectorAll('input');
+  };
+  const pick = (row: FakeElement): void => {
+    row.checked = true;
+    row.dispatch('change');
+  };
+  pick((await open())[1]!);
+  page.$('nt-cancel').click();
+  assert.deepEqual([page.$('nt-discard').hidden, page.$('new-ticket').hidden], [true, true]);
+  const [classic, guide] = await open();
+  pick(guide!);
+  page.$('ticket-done').value = 'A summary.';
+  pick(classic!);
+  assert.equal(page.$('ticket-done-field').hidden, true);
+  page.$('nt-cancel').click();
+  assert.equal(page.$('nt-discard').hidden, false);
+  page.$('nt-keep').click();
+  assert.equal(page.$('ticket-done').value, 'A summary.');
+});
+
+test('Create and start: a draft discarded during the uploads leaves a ticket that waits as a draft, and says how it goes on', async () => {
+  const page = await startWith('shot');
+  page.$('ticket-title').value = 'The next one';
+  page.$('nt-cancel').click();
+  page.$('nt-discard-ok').click();
+  posts(page)[1]!.respond(200, { ok: true, result: { name: '1.png' } });
+  await page.flush();
+  assert.equal(posts(page).length, 2);
+  assert.ok(page.$('toast-text').textContent.endsWith(`1 image attached and nothing was started: open it from the board. ${DRAFT_SAYS}`), page.$('toast-text').textContent);
+});
+
+for (const by of ['a click', 'the list that comes late'] as const) {
+  test(`New ticket: a workflow without an Implementer, chosen by ${by}, drops a Fill from Jira that still waits`, async () => {
+    const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'T-9', jira_available: true })], []);
+    page.$('open-new-ticket').click();
+    const list = (usual: string) => page.requests.find(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+      ...flowOf('app', { executor: 'claude' }),
+      ticket_workflows: [{ id: 'classic', description: '', code: true, default: usual === 'classic', problem: null }, { id: 'read_guide', description: 'Read the guide.', code: false, default: usual === 'read_guide', problem: null }],
+    });
+    if (by === 'a click') {
+      list('classic');
+      await page.flush();
+    }
+    page.$('ticket-title').value = 'My own title';
+    page.$('ticket-issue').value = 'T-1';
+    page.$('ticket-fill').click();
+    await page.flush();
+    assert.equal(posts(page)[0]!.path, 'api/tickets/app/T-1/import');
+    // The list takes a click while the read waits.
+    assert.deepEqual([page.$('ticket-plan').disabled, page.$('ticket-workflow').disabled], [true, false]);
+    if (by === 'a click') {
+      const row = page.$('ticket-workflows').querySelectorAll('input')[1]!;
+      row.checked = true;
+      row.dispatch('change');
+    } else {
+      list('read_guide');
+      await page.flush();
+    }
+    assert.deepEqual([page.$('ticket-status').textContent, page.$('ticket-plan').disabled], ['', false]);
+    posts(page)[0]!.respond(200, { ok: true, result: { title: 'The title in Jira', request: 'The text in Jira.' } });
+    await page.flush();
+    assert.deepEqual([page.$('ticket-title').value, page.$('ticket-request').value, page.$('ticket-status').textContent], ['My own title', '', '']);
+  });
+}

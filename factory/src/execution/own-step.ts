@@ -6,6 +6,7 @@
 // answer and finish an interrupted Fix, review or stop.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { imageRefs } from '../attachments.js';
 import { readOwnFile } from '../decision-settings.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
@@ -586,6 +587,7 @@ export class OwnStep {
       const method = await skillsMethod(skills.folder, (Object.hasOwn(skills.steps, step.id) ? skills.steps[step.id] : step.skills) ?? []);
       const fix = !early(job) && goesToFix(step);
       outcome = await runLastReview(ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix, earlier }), {
+        ...(early(job) ? { images: imageRefs(ticket, store.jobs.attachmentsDir(workspace, ticket), job.attachments ?? [], task) } : {}),
         cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns, signal: running.controller.signal,
         pathDenials: (sessionTmp) => sessionDenials(settings, job, worktree, sessionTmp), ...launch,
       }, { timeoutMs, noun: 'own step' });

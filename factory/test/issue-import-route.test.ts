@@ -7,7 +7,7 @@
 // the approved reads' results only, the read end to end, and the estimate through Create, write_task
 // and the page's Save with a stale workspace engine file.
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,7 +24,7 @@ import { type IssueImporter, issueImporter, type PlanExpectation } from '../src/
 import { editedEntry, parseRegistry, resolveWorkspace, saveRegistry, workspaceIssueImport } from '../src/registry.js';
 import { requestFile, Setup } from '../src/setup.js';
 import { TicketHistory } from '../src/ticket-history.js';
-import { DRAFT_MARKER, DRAFT_NOTE, draftContent, jiraDraftRaw, jiraTaskPoints, MAX_TASK_BYTES, readJiraEstimate, taskSha256, writeTask, writeTaskWithText } from '../src/task-file.js';
+import { DRAFT_MARKER, DRAFT_NOTE, draftContent, jiraDraftRaw, jiraTaskPoints, MAX_TASK_BYTES, parseFrontMatter, readJiraEstimate, taskSha256, writeTask, writeTaskWithText } from '../src/task-file.js';
 import { act, fakeActions, fakeSetup, fetchRaw, openStream, type Reply } from './support/dashboard-client.js';
 import { call, type Env, newEnv, newRepo, probeLog, readyCheck, serve, stop } from './support/harness.js';
 
@@ -454,7 +454,7 @@ test('sf serve: Create writes the estimate into the skeleton; write_task and Sav
     // Refused before anything is written: another issue; a body with another key or a raw that is not a finite positive number.
     const other = await create(ticketBody('app', 'ABC-5', { jira_points: { issue: 'ABC-6', raw: 4 } }));
     assert.deepEqual([other.status, parsed(other).error], [400, { code: 'invalid_content', message: 'The Jira estimate must be a positive number read from ABC-5 itself.' }]);
-    const shape = 'ticket-new expects {"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira"}; no other keys, no null.';
+    const shape = 'ticket-new expects {"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira", "workflow"?: string, "outcome"?: string, "draft"?: true}; no other keys, no null.';
     const bodies: Array<[unknown, string?]> = [
       [ticketBody('app', 'ABC-7', { jira_points: { issue: 'ABC-7', raw: 4, points: 5 } })],
       [ticketBody('app', 'ABC-7', { jira_points: { issue: 'ABC-7' } })],
@@ -887,6 +887,30 @@ test('Jira Refresh: unchanged keeps the bytes and the History; a change is a new
   const kept = await readFile(r.path('app', 'ABC-1'), 'utf8');
   await assert.rejects(r.setup.refreshPlan('app', 'ABC-1'), coded('issue_not_found'));
   assert.equal(await readFile(r.path('app', 'ABC-1'), 'utf8'), kept);
+});
+
+test('Jira Create and Refresh keep a chosen workflow that is not the usual one', async () => {
+  const r = await jiraRig('jira-workflow');
+  await mkdir(join(r.env.config, 'workflows', 'app'), { recursive: true });
+  await writeFile(join(r.env.config, 'workflows', 'app', 'notes.yaml'), 'schema_version: 1\nid: notes\nflow:\n  id: read\n  kind: sequential\n  children:\n    - {id: ask, action: run, shell: "./ask.sh"}\n');
+  await writeFile(join(r.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: notes\nplanning:\n  request:\n    planning_source: jira\n');
+  const read = async (): Promise<string> => readFile(r.path('app', 'ABC-1'), 'utf8');
+  await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-1', title: '', request: '', planning_source: 'jira', workflow: 'classic' });
+  const created = await read();
+  assert.equal(parseFrontMatter(created)!.get('workflow'), 'classic');
+  r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Export the report', request: 'Changed.\n', images: [], jira_points: null });
+  assert.equal((await r.setup.refreshPlan('app', 'ABC-1', taskSha256(created))).changed, true);
+  const refreshed = await read();
+  assert.ok(refreshed.includes('Changed.'));
+  assert.equal(parseFrontMatter(refreshed)!.get('workflow'), 'classic');
+  // A complete Task reads no issue and has the same answer as in every workspace.
+  const { plan, ...direct } = await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-3', title: 'Read', request: 'Read it.', outcome: 'A list.', workflow: 'notes' });
+  assert.deepEqual(direct, { workspace: 'app', ticket: 'ABC-3', path: '.software-factory/ABC-3.md', base: 'main', planning_source: 'planner' });
+  assert.equal(plan!.text, await readFile(r.path('app', 'ABC-3'), 'utf8'));
+  // Settings that break while Jira is read refuse the choice before anything is written.
+  r.importer.reading = () => writeFileSync(join(r.env.config, 'workflows', 'app.yaml'), 'broken: [');
+  await assert.rejects(r.setup.createTicket({ workspace: 'app', ticket: 'ABC-2', title: '', request: '', planning_source: 'jira', workflow: 'classic' }), coded('ticket_workflow_changed'));
+  assert.equal(existsSync(r.path('app', 'ABC-2')), false);
 });
 
 test('Jira Create and Refresh: the read gets the issue_import settings read before it; prefixes, hook or points_field changed while it runs refuse the commit (issue_import_refused) and nothing is written; a retry with the settings as they are works', async () => {

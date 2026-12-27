@@ -432,16 +432,18 @@ function releaseNewImages(): void {
 
 // Pass the pre-Create snapshot. A failed upload leaves the ticket created.
 // Release only the snapshot's previews so images added during Create stay in the form.
-async function uploadNewImages(key: string, images: SentImage[]): Promise<{ count: number; failed: string[] }> {
+async function uploadNewImages(key: string, images: SentImage[]): Promise<{ count: number; failed: string[]; attached: string[] }> {
   const failed: string[] = [];
+  const attached: string[] = [];
   for (const image of images) {
     try {
       await postBytes(`api/tickets/${jobPath(key)}/attachments?name=${encodeURIComponent(image.name)}`, image.file);
+      attached.push(image.name);
     } catch (error) {
       failed.push(`${image.name} (${refusalText(error)})`);
     }
   }
   images.forEach((entry) => URL.revokeObjectURL(entry.image.url));
   state.newImages = state.newImages.filter((image) => !images.some((entry) => entry.image === image));
-  return { count: images.length, failed };
+  return { count: images.length, failed, attached };
 }

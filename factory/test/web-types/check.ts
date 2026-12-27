@@ -340,6 +340,7 @@ export interface Checks {
   WorkflowViewRevisionPolicy: Copy<WorkflowViewRevisionPolicy, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['revision_policy']>>;
   WorkflowViewDiagnostic: Copy<WorkflowViewDiagnostic, Extract<ServerWorkflowSelection, { state: 'invalid' }>['diagnostic']>;
   WorkflowViewSelection: Copy<WorkflowViewSelection, ServerWorkflowSelection>;
+  TicketWorkflowChoice: Copy<TicketWorkflowChoice, NonNullable<ServerWorkflowView['ticket_workflows']>[number]>;
   WorkflowViewPayload: Copy<WorkflowViewPayload, ServerWorkflowView>;
   WorkflowOverlaySource: Copy<WorkflowOverlaySource, Awaited<ReturnType<typeof WorkflowOverlay.openWorkflowOverlay>>>;
   WorkflowOverlayDiagnostic: Copy<WorkflowOverlayDiagnostic, WorkflowOverlay.OverlayDiagnostic>;

@@ -247,8 +247,9 @@ export function checkNeed(content: string, workspace: string): { needed: boolean
   return { needed: false, reason: `small: ${scope.length} scope entries, ${words} words` };
 }
 
-// Either draft marker bars a new job until the Context owner writes the Task.
+// Either draft marker bars a new job until a write of the Task leaves it out.
 export const DRAFT_MARKER = '## Status: waiting for the Context owner';
+// In the drafts of an older factory, and in a complete Task that waits for its screenshots.
 export const OLD_DRAFT_MARKER = '## Status: draft';
 
 export function isDraft(content: string): boolean {
@@ -258,11 +259,27 @@ export function isDraft(content: string): boolean {
 export const DRAFT_NOTE ='Created from the dashboard. The Context owner writes the Task here with write_task after discussing the ticket with the User; the User starts the job on the dashboard.';
 
 // The user's ticket description opens the planning conversation and stays out of the draft.
-export function draftContent(ticket: string, title: string, base: string, jiraRaw?: number): string {
+export function draftContent(ticket: string, title: string, base: string, jiraRaw?: number, workflow?: string): string {
   const points = jiraRaw === undefined ? undefined : jiraTaskPoints(jiraRaw);
   const estimate = jiraRaw === undefined ? '' : `${jiraPrefix(ticket)} ${String(jiraRaw)}\n${points !== undefined ? `points: ${points}\n` : ''}`;
   const split = jiraRaw !== undefined && points === undefined ? `\n${splitAdvice(jiraRaw)}\n` : '';
-  return `---\nticket: ${ticket}\ntitle: ${title}\nbase: ${base}\n${estimate}---\n\n# ${ticket}: ${title}\n\n${DRAFT_MARKER}\n\n${DRAFT_NOTE}\n${split}`;
+  return `---\nticket: ${ticket}\ntitle: ${title}\nbase: ${base}\n${workflowLine(workflow)}${estimate}---\n\n# ${ticket}: ${title}\n\n${DRAFT_MARKER}\n\n${DRAFT_NOTE}\n${split}`;
+}
+
+const workflowLine = (id?: string): string => id === undefined ? '' : `workflow: ${id}\n`;
+
+export function withTaskWorkflow(content: string, id?: string): string {
+  if (id === undefined) return content;
+  const newline = /\r?\n/.exec(content)?.[0] ?? '\n';
+  return content.replace(/^---\r?\n/, `---${newline}workflow: ${id}${newline}`);
+}
+
+// The words stay the Markdown that the person typed, also the indent of a first line. Only the empty
+// lines and spaces around them go.
+const typed = (words: string): string => words.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd();
+
+export function completeTaskContent(ticket: string, title: string, base: string, goal: string, outcome: string, workflow: string, draft = false): string {
+  return `---\nticket: ${ticket}\ntitle: ${title}\nbase: ${base}\n${workflowLine(workflow)}---\n\n# ${ticket}: ${title}\n\n${draft ? `${OLD_DRAFT_MARKER}\n\n` : ''}## Goal\n\n${typed(goal)}\n\n## Outcome\n\n${typed(outcome)}\n`;
 }
 
 export function checkTaskContent(ticket: string, content: string): Buffer {
@@ -401,6 +418,9 @@ export interface WriteTaskOptions {
   createOnly?: boolean;
   // Require an intact factory plan with the same Jira source.
   refreshJira?: boolean;
+  // False for a person's own save, which writes what it says. Else a draft's workflow line goes
+  // into a text without one.
+  keepWorkflow?: boolean;
   // First check under the Task write lock. A rejection refuses the save.
   refuseIf?: () => Promise<void>;
 }
@@ -459,6 +479,9 @@ async function writeTaskLocked(workspace: Workspace, ticket: string, content: st
     guardJiraWrite(saved, content, ticket);
     const planner = saved !== undefined && !hasJiraMarks(saved) && !isDraft(content);
     text = planner ? carriedEstimate(content, saved, ticket) : content;
+    if (options.keepWorkflow !== false && saved !== undefined && isDraft(saved) && !parseFrontMatter(text)?.has('workflow')) {
+      text = withTaskWorkflow(text, parseFrontMatter(saved)?.get('workflow'));
+    }
   }
   const buffer = checkTaskContent(ticket, text);
   await refuseWhileJobRunning(workspace, ticket, jobs);

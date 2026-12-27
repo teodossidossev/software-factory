@@ -86,3 +86,33 @@ browserTest('Ctrl+S on the planned ticket page\'s Edit tab posts the write', asy
   await eventually(() => fx.page.locator('#toast-text').innerText(), `Saved .software-factory/${PLANNED.unqueued}.md.`);
   assert.deepEqual(fx.setup.calls, [{ method: 'saveTask', args: [WS, PLANNED.unqueued, text, sha256(read)] }]);
 });
+
+browserTest('New ticket: the form of a workflow without an Implementer fits at both widths and says what is missing', async (fx) => {
+  const choice = (id: string, code: boolean, problem: string | null = null) => ({ id, description: `What ${id} is for.`, code, default: code, problem });
+  await fx.page.route('**/api/workflows*', async (route) => {
+    const response = await route.fetch();
+    const view = await response.json() as Record<string, unknown>;
+    await route.fulfill({ response, json: { ...view, ticket_workflows: [choice('classic', true), choice('ux-audit', false), choice('read-guide', false, 'This workflow names a skill that is not installed.')] } });
+  });
+  await fx.open('new-ticket');
+  const rows = fx.page.locator('#ticket-workflows input');
+  await eventually(() => rows.evaluateAll((inputs) => inputs.map((input) => [(input as HTMLInputElement).checked, (input as HTMLInputElement).disabled])), [[true, false], [false, false], [false, true]]);
+  await rows.nth(1).check();
+  for (const width of [1280, 390]) {
+    await fx.page.setViewportSize({ width, height: 900 });
+    await fx.page.getByRole('button', { name: 'Create and start' }).click();
+    await eventually(() => fx.page.locator('#new-ticket .nt-err:visible').allInnerTexts(),
+      ['This workflow names a skill that is not installed.', 'Enter a title.', 'Say what you want.', 'Say how you will see that it is done.']);
+    assert.equal(await fx.page.evaluate(() => document.activeElement?.id), 'ticket-title');
+    assert.equal(await fx.page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${width} px`);
+  }
+  // A refused workflow takes the focus to its list, where none is chosen then.
+  await fx.page.route('**/api/tickets', (route) => route.fulfill({ status: 409, json: { ok: false, error: { code: 'ticket_workflow_changed', message: 'Choose a workflow again.' } } }));
+  await fx.page.locator('#ticket-title').fill('Read the guide');
+  await fx.page.locator('#ticket-request').fill('Read the guide.');
+  await fx.page.locator('#ticket-done').fill('A summary.');
+  await fx.page.getByRole('button', { name: 'Create and start' }).click();
+  await eventually(() => fx.page.locator('#ticket-workflow-error').innerText(), 'Choose a workflow again.');
+  await eventually(() => rows.evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).checked)), [false, false, false]);
+  assert.equal(await fx.page.evaluate(() => document.activeElement?.id), 'ticket-workflow');
+});

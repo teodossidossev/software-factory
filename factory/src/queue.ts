@@ -20,6 +20,7 @@ import {
 } from './queue-store.js';
 import { resolveWorkspace, type Workspace, workspaceNotifyMode } from './registry.js';
 import type { DependencyRow, Setup } from './setup.js';
+import { jobDirTicket } from './setup-ticket-keys.js';
 import { taskSha256 } from './task-check.js';
 import { isDraft, landsAfter, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TicketRef } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
@@ -97,7 +98,7 @@ export interface RunQueueOptions {
 
 type QueueExecution = Pick<Execution, 'start' | 'fetchBase' | 'limitReset'>;
 type QueueSetup = Pick<Setup, 'dependencyStates' | 'lastJobBase'>;
-type QueueJobs = Pick<JobStore, 'list' | 'read'>;
+type QueueJobs = Pick<JobStore, 'list' | 'listAll' | 'read'>;
 
 // A missing Task or workspace is gone. Other read errors leave no known dependencies and an
 // empty base so the start can report the failure.
@@ -237,11 +238,15 @@ export class RunQueue {
   }
 
   // A manual add clears the removal that would suppress auto-queueing.
-  async add(workspace: string, ticket: string, at?: number): Promise<{ position: number }> {
+  // With first a ticket that has a job already is refused, also one whose job has ended or is archived.
+  async add(workspace: string, ticket: string, at?: number, first = false): Promise<{ position: number }> {
     checkRef(workspace, ticket);
     const index = at === undefined ? undefined : checkPosition(at, 'at');
     const result = await this.#change(async (queue) => {
       await this.#admit(queue, workspace, ticket);
+      if (first && (await this.#jobs.listAll()).some((dir) => dir.workspace === workspace && jobDirTicket(dir) === ticket)) {
+        throw new FactoryError('job_exists', `${workspace}/${ticket} has had a job already.`);
+      }
       await this.#removed.forget({ workspace, ticket });
       return { position: insert(queue, { workspace, ticket }, index ?? queue.entries.length) };
     });

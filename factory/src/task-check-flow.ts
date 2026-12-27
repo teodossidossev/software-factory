@@ -29,6 +29,9 @@ function stepLine({ id, action, command, text, skills = [], when }: Step, bindin
   return `${id}: ${does}${when === undefined ? '' : `; it runs only when ${JSON.stringify(when)}`}`;
 }
 
+export const workflowImplements = ({ flow, bindings }: Template): boolean =>
+  place(flow).some(({ node }) => !isGroup(node) && node.enabled !== false && handlerIn(bindings.actions, node.action) === 'implement');
+
 // One line for each enabled step, in the order of the flow. Undefined means that an Implementer works
 // on the Task: the start of its job tells a skill that is not installed. Without one, a disabled
 // step's list counts too, because the start refuses the job for it.
@@ -37,7 +40,7 @@ export async function stepsWithoutImplementer(workspace: string, task: string, c
     const { workflow, setIn } = await loadWorkflow(workspace, configRoot, taskWorkflow(task, taskLabel(task)));
     const placed = place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) ? [] : [{ step: node, path }]));
     const enabled = placed.map(({ step }) => step).filter((step) => step.enabled !== false);
-    if (enabled.some((step) => handlerIn(workflow.bindings.actions, step.action) === 'implement')) {
+    if (workflowImplements(workflow)) {
       return { steps: undefined };
     }
     const missing = await missingSkill(placed.map(({ step, path }) => ({ names: step.skills ?? [], file: setIn([...path, 'skills']) ?? null, field: `${step.id}.skills` })));

@@ -30,7 +30,7 @@ npm install && npm run build      # once, inside factory/
 bin/sf workspace add <name> --read <path> [--handoff checkout|off] [--color <name>] [--label <text>]   # the local checkout; every job works in a worktree of it (--work is retired); --color: its colour on the board; --label: what its cards show instead of its name; again with the same path: changes --handoff/--color/--label
 bin/sf workspace list             # also the label when there is one, the notify setting when it is not full, auto-planner: on when it is on
 bin/sf workspace notify <name> full|brief|off   # how much the workspace's notifications tell (section Notifications); applies to the next one
-bin/sf workspace auto-planner <name> on|off   # whether New ticket for Claude Code starts the ticket's planner session as Create & plan does (section Workspace registry)
+bin/sf workspace auto-planner <name> on|off   # start the Claude planner from Create only
 bin/sf workspace remove <name>
 bin/sf digest [--now]             # the morning digest (section Morning digest): the latest digest's period and counts; --now makes one at once and prints its record's path and cost; needs sf serve
 bin/sf explain <ws> <ticket>      # the plain explanation of the job's current stop (section Stop explanations): headline, explanation, choices, recommendation; or "No explanation for the current stop."; no sf serve, no model call
@@ -953,7 +953,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   runs a command again by itself, not even where `limits.technical_failure_retries` allows it for a
   session; only Retry does. When the sandbox refused it, the command never ran, and Retry runs it
   for the first time.
-- **A question of a workspace's own** (`src/execution/own-answer.ts`). In a workflow of own steps alone
+- **A question of a workspace's own** (`src/execution/own-step.ts`). In a workflow of own steps alone
   a step with `action: ask` stops the job at `workflow_question` with its `text` (at most 500
   characters), which is all it takes. Yes is a pass and No a failure, whose transition for `fail` may
   lead on; without one the step asks again. A person's words are the step's summary, redacted. `sf
@@ -1597,7 +1597,7 @@ runs it by itself after each change of a Task file (below); the user can always 
     stores nothing: its record is written to a temporary file and renamed into place only when no
     cancel came first, the look and the rename in one synchronous step.
   - **When it fires**, nothing runs, and the trigger is dropped, when the Task file is missing or a
-    skeleton, when a check record of any status exists for its current sha256 (unless the trigger is
+    draft, when a check record of any status exists for its current sha256 (unless the trigger is
     a re-check of that record, below), when the Task needs no check (SF-130, above), or when a job of the ticket runs (non-terminal and not paused,
     as `write_task`'s guard says). A paused job's Task file is checked.
   - **Re-checks of a queued ticket** (SF-171, `src/task-check-recheck.ts`, `Rechecks`): every 10
@@ -1872,8 +1872,9 @@ runs it by itself after each change of a Task file (below); the user can always 
   verdict, and where it stored the record (an open dashboard shows it at its next refresh). On the dashboard the planned ticket page's Plan check has **Check again** (also before the first check; `POST
   api/tickets/<ws>/<ticket>/check`: answers at once, refused with `check_running` while one runs
   or is being set up for the ticket (the ticket is reserved before anything else, so two requests
-  at once start one check) and with `task_draft` for a skeleton), and a Waiting row of the board a note with the last check (`not
-  checked`, `checking…`, `check: ready`, `not ready: N blocker, M major`, `check failed`, `· stale`,
+  at once start one check) and with `task_draft` for a draft), and a Waiting row of the board a
+  note with the last check (`not checked`, `checking…`, `check: ready`, `not ready: N blocker,
+  M major`, `check failed`, `· stale`,
   or `check not needed` with the reason as its title, SF-130); the tickets of the stream carry the
   summary (`check`, with `state` `not_needed` and `check_reason` for a Task that needs no check).
   `GET api/tickets/<ws>/<ticket>/check` is the last check with `stale`, `running`, the current
@@ -1894,8 +1895,8 @@ runs it by itself after each change of a Task file (below); the user can always 
   of the ticket runs now) and `pending` (an automatic one is scheduled and has not started) say
   whether to wait. It cannot run one: the factory runs it after `write_task`, whose answer says
   `check: "scheduled"` (with `check_after_seconds: 60`), `"off"` (`SF_TASK_CHECK_AUTO=off`),
-  `"already_checked"` (this exact text has a check), `"draft"` (a skeleton) or `"not_needed"`
-  (SF-130: the Task needs no check, with `check_reason`), in that order.
+  `"already_checked"` (this exact text has a check), `"draft"` (a Task with a draft status line)
+  or `"not_needed"` (SF-130: the Task needs no check, with `check_reason`), in that order.
 
 ## Development
 
@@ -2056,7 +2057,7 @@ checked, and neither is a Fix section.
 reference in `archive/<ticket>.md` still resolves next to it; Restore moves it back after the Task
 file and is refused with `ticket_exists` before anything moves while `.software-factory/<ticket>/`
 exists; Delete removes both folders with the Task files. A new ticket starts without images (a
-folder left behind by a Task file removed by hand goes when New ticket writes the skeleton).
+folder left behind by a Task file removed by hand goes when New ticket writes the new Task file).
 
 **`read_attachment(workspace, ticket, name)`** returns the image as MCP image content
 (`{type: "image", data, mimeType}`) and one text line `<name>: <type>, <bytes> bytes`. Whether
@@ -2073,10 +2074,11 @@ directly, without `sf serve`, with the same guard.
 
 **On the dashboard** (section Dashboard): New ticket takes images pasted anywhere in its form or
 dropped on it, shows each as a thumbnail (`blob:` URLs, so the CSP's `img-src` is `'self' blob:`)
-named `1.png`, `2.png`, … in paste order with its real type's extension, with ×; "Create the ticket"
-posts `api/tickets` as before, then uploads each image in order under that name. When an upload
-fails the ticket stays created, and the form says which images failed and why, to be added on the
-ticket's page. The planned ticket page's **Screenshots** card shows each image (a click on its
+named `1.png`, `2.png`, … in paste order with its real type's extension, with ×. Creation posts
+`api/tickets`, then uploads the images in order. When an upload fails the ticket stays created
+and the dashboard names the failed files. With *Create and start*, the ticket stays a draft
+until the missing images and links are saved and the draft line is removed on its page.
+The planned ticket page's **Screenshots** card shows each image (a click on its
 thumbnail opens it whole in the page's dialog, closed by Close or Escape), × to remove it and
 **Copy image** (`navigator.clipboard.write` with an `image/png` item; JPEG, WebP and GIF are drawn
 on a canvas and copied as PNG), **Add a screenshot** (a file picker) and the area "Paste a
@@ -2121,6 +2123,7 @@ SF-065. The agents of a job see the images its Task file refers to without havin
   Continuations after a turn limit and the MR text turn are unchanged.
 - **The reviewers**: the Claude review and the simplification pass get the same image blocks after
   their prompt; the Codex gate gets `--image <path in the job's copy>` per image, before `--cd`.
+- **Steps with skills before the first change** get the referenced images from the job's copy.
 - **The Task check** gets them as blocks too, read by the factory from the checkout's folder (the
   check's session may not read `.software-factory/`); a missing or unusable one stores a failed
   check naming it, and no session runs. A check is stored and found by `taskCheckSha256`: the
@@ -5640,7 +5643,7 @@ last started a queued ticket, written with the entry's removal before each start
   restart, holds for any version of the Task file and ends when the entry leaves the queue;
   `not_queued` when the ticket is not queued. Start by hand is never held by it.
 - **Changes**: `sf queue add <ws> <ticket> [--at N]` (refused: `task_not_found`, `task_draft` for a
-  skeleton, `job_exists` for a ticket with a live job, `already_queued`; N beyond the end is the
+  draft Task, `job_exists` for a ticket with a live job, `already_queued`; N beyond the end is the
   end), `sf queue remove` and `sf queue move <ws> <ticket> <N>` (`not_queued` for a ticket not
   queued), `sf queue limit <N>` (`invalid_limit` outside 1-20), `sf queue hold [reason…]` and
   `sf queue release` (the hold and its reason survive a restart; a job parked on a usage limit
@@ -5656,7 +5659,7 @@ last started a queued ticket, written with the entry's removal before each start
   ends `ready` (an automatic one, or the dashboard's Check; `sf check-task` runs without `sf serve`
   and queues nothing), and when `write_task` answers `check: "not_needed"` (with
   `SF_TASK_CHECK_AUTO=off` `write_task` answers `off` and nothing joins). It does not join when it is
-  already queued, has a live job, its Task file is a skeleton, the Task file is not the version the
+  already queued, has a live job, its Task file is a draft, the Task file is not the version the
   ready check read (for `not_needed`: it now needs a check), or the user removed it since its Task
   file last changed. The look at the Task file and the write of the entry hold the queue's lock of
   the ticket (`RunQueue.withTicket`), as the scheduler's last look does, so a `write_task` or a Save
@@ -5808,10 +5811,11 @@ column shrinks to its name and 0:
   job or whose last job is `failed` or `aborted`. First the run queue's tickets in their global
   order, in two groups: **Next** (everything they land after is merged) and **After other Tasks
   land** (the first eight, then *Show N more*, which becomes *Show fewer*); then, folded behind
-  their heading and count, **Not in the queue** and **Drafts** (the skeletons). The heading counts
-  them all. At its right, with the run queue (SF-071, section Run queue), "N of M running" ("·
-  held", or "· held by a usage limit") opens the queue's controls under it: "Run up to [− N +] jobs
-  at once" (the stepper posts `api/queue/limit`, off at 1 and 20 and while a change is out);
+  their heading and count, **Not in the queue** and **Drafts** (Tasks with a draft status line).
+  The heading counts them all. At its right, with the run queue (SF-071, section Run queue),
+  "N of M running" ("· held", or "· held by a usage limit") opens the queue's controls under it:
+  "Run up to [− N +] jobs at once" (the stepper posts `api/queue/limit`, off at 1 and 20 and while
+  a change is out);
   *Hold the queue* or *Release the queue*, as the queue's `held` says, posted once with `{}` to
   `api/queue/hold` or `api/queue/release` without a question (Release ends the hold by hand only);
   the queue's status, "2 slots free · next: SF-069" ("nothing ready" when no entry can start) or,
@@ -5930,8 +5934,8 @@ the card and on the job's page: the one under way while the Implementer works on
 A **Waiting row** shows, for a queued ticket, its position in the global queue, then the ticket
 key, the workspace chip, the Task check's note at the right (`checking…`, `check: ready`, `not
 ready: 1 blocker, 2 major`, `check failed`, each with ` · stale` when the Task file changed since,
-`check not needed` with the reason as its title, `not checked`, or `draft` for a skeleton), the
-title and what it lands after, short: **Waits for** with the first two tickets as chips, then "+ N
+`check not needed` with the reason as its title, `not checked`, or `draft`), the title and what it
+lands after, short: **Waits for** with the first two tickets as chips, then "+ N
 more"; on a queued row "Start failed: <message>" when the queue's start of it failed (SF-071), the
 next try of a start that could not fetch, and the reason when the queue skips it for its plan
 (SF-086: plan not ready, plan check failed, plan being checked, plan not checked; section Run
@@ -6239,20 +6243,30 @@ and goes on.
 **New ticket** opens its own page (`#new-ticket`) and takes the workspace (by
 default the one the last ticket was created in, in this browser, kept in localStorage as
 `sf-ticket-workspace`; when that one is not registered any more, or the browser keeps nothing, the
-board filter's, else the first), the ticket key, a one-line title, what the user wants in their
-own words and the planner (*ChatGPT*, the default, or *Claude*), and writes a
+board filter's, else the first). **Workflow** lists the workspace's usual workflow first, then
+Classic and the workspace's other workflows, with each choice shown once. The form selects the
+usual one when it is available and marks it "the usual one". A row shows the workflow's description
+or its enabled step names, limited to 160 characters. Unavailable workflows show the reason and
+cannot be selected. The form can submit without a workflow choice while the list is loading, if
+the read fails, or if it offers no usable choice. If creation refuses a choice with
+`ticket_workflow_changed`, the form keeps the draft, reloads the list and requires a new choice.
+
+When a planner will write the Task, the form takes the ticket key, a one-line title, the user's
+request and the planner (*ChatGPT*, the default, or *Claude*), and writes a
 **ticket skeleton** (SF-028), `.software-factory/<ticket>.md` in the checkout, through the Task
 file writer: the front matter (`ticket`, `title`, `base` = the branch `origin/HEAD` points at, else
 `main`), `# <ticket>: <title>` and `## Status: waiting for the Context owner` with one line of
-explanation. *Fill from Jira* next to the Jira issue posts `api/tickets/<ws>/<key>/import`
+explanation. The skeleton records `workflow:` if the choice differs from the workspace's usual
+workflow. A planner writing over the skeleton keeps that line unless its Task supplies one.
+*Fill from Jira* next to the Jira issue posts `api/tickets/<ws>/<key>/import`
 (section Issue import) and fills an empty title and the request (after the words already typed, a
 blank line between); it creates nothing, a refusal changes no field, and Create is off while it
 runs. The user's words are **not** written into it: they are kept in the state directory
 (`<state dir>/requests/<workspace>/<ticket>.md`) and become the first message of the ticket's
 conversation. The Context owner is kept next to them, in `<state dir>/requests/<workspace>/<ticket>.owner`
-(`chatgpt` or `claude_code`); a missing file, or one with anything else in it, reads as `chatgpt`
-(a Task file written without New ticket has none), and the ticket's row carries it as `owner`;
-deleting the ticket removes it with the words. Images pasted or dropped into the form are uploaded after the ticket is created
+(`chatgpt` or `claude_code`); a missing file, or one with anything else in it, reads as `chatgpt`.
+The ticket's row carries it as `owner`. Deleting the ticket removes it with the words.
+Images pasted or dropped into the form are uploaded after the ticket is created
 (SF-064, section Ticket images). An existing Task file is never replaced from the page (`409 ticket_exists`). Once
 the ticket is created with *Create only*, the form returns to the previous page. The board
 highlights the new Waiting row and opens the folded group that holds it. A refusal keeps the form
@@ -6267,8 +6281,23 @@ with the error. For a Claude Code owner there is no tab: once the ticket and its
 too), it starts the ticket's planner session (`POST api/tickets/<ws>/<ticket>/planner`, as Start
 the planner does, its outcome in the toast), and the ticket's page opens as above, showing it.
 In a workspace with `auto_planner`, *Create only* with Claude does the same as *Create and plan*.
-Ctrl+Enter creates and plans. With no workspace, or no ticket
-and no job, a line above the board says where to begin.
+In a workspace that takes plans from Jira, a workflow with an Implementer uses the Jira issue
+key. *Create and check* saves the issue as the plan, requests a check and opens the ticket's page.
+The Task records a choice other than the usual workflow, and Refresh keeps that line.
+
+For a workflow without an Implementer, the form takes the key, title, **What you want** and
+**How you will see that it is done**. It hides the Jira and planner fields, including in workspaces
+that take their plans from Jira. **Create and start** writes the Task with `workflow:`, `## Goal`
+and `## Outcome`. Creation stores no planner request or owner. If there are screenshots, the form
+creates the Task with `## Status: draft`, uploads them and saves their links under `## Goal`
+against the SHA-256 returned at creation. The save removes the draft line once all screenshots
+are uploaded. The form then requests `api/queue/add` with `first: true`, treating an already queued
+or started ticket as success. The workspace's rules for checks, revision, approval and holds apply.
+Success returns to the Board. If a step after creation fails, the form reports what failed and
+opens the saved ticket. A newer draft or another open page keeps its place.
+
+Ctrl+Enter runs the form's primary action. With no workspace, or no ticket and no job, a line above
+the board says where to begin.
 
 The ticket's **Planning** block on its page, per Context owner. It starts with the switch
 *Plan with: ChatGPT · Claude Code*: the owner in use is pressed, the other posts `POST
@@ -6562,7 +6591,8 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `vision/<workspace>` | the workspace's vision page (section Vision), `page.html` as `sf vision` stored it, `text/html; charset=utf-8` under its own `content-security-policy` (`VISION_PAGE_CSP`: a sandbox with scripts only, an opaque origin that loads nothing), with `cache-control: no-store`, `nosniff`, `no-referrer` and `x-frame-options: DENY` kept; a name without a page, any query or a longer path is an empty 404; another method `405`; written only by `sf vision` |
 | `prototypes/<ws>/<ticket>/<name>` | the factory's page for one of the ticket's prototypes (section MCP endpoint, The planning copy): its title and the file in a sandboxed frame that fills the screen, under `PROTOTYPE_PAGE_CSP` (no script, one frame from the dashboard's origin); an empty 404 for a name that is not a workspace's, a ticket's or a prototype's (`[a-z0-9][a-z0-9-]*.html`, at most 64 characters), a missing file, a link anywhere on the way, a file over 4 MiB, any query, and without the dashboard's prototypes folder (`startDashboard`'s `prototypes` option) |
 | `prototype-frames/<ws>/<ticket>/<name>` | the prototype's file, `text/html`, under `PROTOTYPE_FRAME_CSP` (a sandbox with scripts only: an opaque origin that reaches neither the dashboard's cookie, storage nor API, loads nothing and runs only in a frame of the dashboard's origin); only for a frame's request (`Sec-Fetch-Dest: iframe`) with no query, else an empty 404; the page above asks for it at the root, through the cookie, so its address never holds the token |
-| `api/tickets` | `{tickets: [{workspace, ticket, title, base, draft, request, job, lands_after, attachments, conversation: {message, url}, queue_position, queue_error, queue_reason, queue_force, queue_retry, planner_waiting_since}], archived: [{workspace, ticket, title}], job_lands_after: [{workspace, ticket, lands_after}], chains: [{workspace, ticket, count, parts: [{ticket, n, base, state}]}], queue: {max_running, running, held, hold_reason, next, on_limit, limit_hold}}`: the Task files without a live job; `queue_position` its 1-based place in the run queue or `null`, `queue_error` the queue's failed start `{code, message}` or `null`, `queue_reason` why its plan holds it in the queue ("plan not ready: N blocker, M major", "plan check failed", "plan being checked", "plan not checked") or `null`, `queue_force` whether the entry is forced (`sf queue force`, SF-086), `queue_retry` the next try of a queued start that could not fetch `{code: "fetch_failed", at, retries}` or `null` (SF-236), `queue` the run queue (`next`: `{workspace, ticket}` of the first entry that waits for nothing and whose plan does not hold it, or `null`; `on_limit` the rule at a usage limit's reset and `limit_hold` `{parked, resets_at}` while a job is parked, else `null`, SF-072; the whole `queue` is `null` without a run queue) (SF-071, section Run queue); `lands_after` the tickets its Task file waits for, `[{workspace, ticket, state}]` with `state` `merged`, `pushed`, `running`, `planned` or `missing` (SF-084, section Dashboard), and `job_lands_after` the same for the Task files with a live job; `chains`: each chain of parts with an active Task file among its parts or as its main ticket: `ticket` the `part_of`, `count` the largest M of `slice`, each part's `state` `merged`, `submitted` (pushed), `ready` (waits for you with its change on its base), `on_part` (waits for you, still on the part it builds on), `stopped`, `working` or `planned` (`src/chains.ts`); `attachments` its images `[{name, bytes, type}]` (SF-064, section Ticket images); `draft` is true for a skeleton; `request` the user's words of New ticket or `null`; `job` is the last job's state or `null`; `url` is `https://chatgpt.com/?q=<message URL-encoded>`, or `null` when too long; `planner_waiting_since` since when the ticket's planner session waits for the user's answer (its record's `waiting_since`, section MCP endpoint, The planner session), `null` without one, for a session started on a job's result and without the dashboard's planner |
+| `api/tickets` | `{tickets: [{workspace, ticket, title, base, draft, request, job, lands_after, attachments, conversation: {message, url}, queue_position, queue_error, queue_reason, queue_force, queue_retry, planner_waiting_since}], archived: [{workspace, ticket, title}], job_lands_after: [{workspace, ticket, lands_after}], chains: [{workspace, ticket, count, parts: [{ticket, n, base, state}]}], queue: {max_running, running, held, hold_reason, next, on_limit, limit_hold}}`: the Task files without a live job; `queue_position` its 1-based place in the run queue or `null`, `queue_error` the queue's failed start `{code, message}` or `null`, `queue_reason` why its plan holds it in the queue ("plan not ready: N blocker, M major", "plan check failed", "plan being checked", "plan not checked") or `null`, `queue_force` whether the entry is forced (`sf queue force`, SF-086), `queue_retry` the next try of a queued start that could not fetch `{code: "fetch_failed", at, retries}` or `null` (SF-236), `queue` the run queue (`next`: `{workspace, ticket}` of the first entry that waits for nothing and whose plan does not hold it, or `null`; `on_limit` the rule at a usage limit's reset and `limit_hold` `{parked, resets_at}` while a job is parked, else `null`, SF-072; the whole `queue` is `null` without a run queue) (SF-071, section Run queue); `lands_after` the tickets its Task file waits for, `[{workspace, ticket, state}]` with `state` `merged`, `pushed`, `running`, `planned` or `missing` (SF-084, section Dashboard), and `job_lands_after` the same for the Task files with a live job; `chains`: each chain of parts with an active Task file among its parts or as its main ticket: `ticket` the `part_of`, `count` the largest M of `slice`, each part's `state` `merged`, `submitted` (pushed), `ready` (waits for you with its change on its base), `on_part` (waits for you, still on the part it builds on), `stopped`, `working` or `planned` (`src/chains.ts`); `attachments` its images `[{name, bytes, type}]` (SF-064, section Ticket images); `draft` is true for a Task with a draft status line. `request` is the user's words for the planner or `null`; `job` is the last job's state or `null`; `url` is `https://chatgpt.com/?q=<message URL-encoded>`, or `null` when too long; `planner_waiting_since` since when the ticket's planner session waits for the user's answer (its record's `waiting_since`, section MCP endpoint, The planner session), `null` without one, for a session started on a job's result and without the dashboard's planner |
+| `api/workflows[?workspace=<ws>]` | The workflow view includes `ticket_workflows: [{id, description, code, default, problem}]` for the workspace shown, including the default view without a workspace query. `code` flags an enabled step with the `implement` handler, `default` marks the usual workflow, and `problem` is a refusal message or `null`. The field is `null` if the workflow directory cannot be listed and absent in the shared settings view or with an empty registry. |
 | `api/jobs/<ws>/<ticket>/iterations/<n>/report` | the Report, `text/markdown` |
 | `api/jobs/<ws>/<ticket>/iterations/<n>/patch` | the Patch, `text/x-diff` |
 | `api/jobs/<ws>/<ticket>/mr` | the MR text, `text/markdown`; 404 until there is one |
@@ -6587,6 +6617,8 @@ method rule of each path, and builds one context the other modules share (SF-188
 - `src/dashboard-payloads.ts`: the payloads of `api/jobs`, `api/workspaces`, `api/tickets` and a
   job's detail, which the reads and the stream share.
 - `src/dashboard-reads.ts`: the GET route table and its handlers.
+- `src/ticket-workflows.ts`: lists the workflows available to New ticket and checks the chosen
+  workflow again at creation using the job's workflow loader.
 - `src/dashboard-posts.ts`: the POST handlers: the routes of `POST_ROUTES`, the setup, Task check,
   task, attachment and planner posts, and their transport checks.
 - `src/dashboard-changes.ts`: the change feed: the event streams and what they are told after a
@@ -6632,25 +6664,31 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/digest-settings` | `{"times"?: ["HH:MM", ...], "weekdays_only"?: boolean, "language"?: string}`, at least one key | `Setup.saveDigestSettings` (SF-103, SF-210): only the keys given change; `times` 1 to 4 distinct `HH:MM`, written sorted, a stored `at` removed; bad times or a bad language `400 invalid_digest_settings` ("1 to 4 times, each HH:MM from 00:00 to 23:59, no time twice"); the model stays; result the settings `{times, weekdays_only, language}` |
 | `POST api/digests/run` | `{}` | `Digests.start('manual')` (SF-103): answers at once `{started: true}`; `409 digest_running` while a digest runs; 404 without the digest |
 | `POST api/workspaces/<name>/remove` | `{}` | `Setup.removeWorkspace`; `409 workspace_busy` while the workspace has a live job; result `{removed}` |
-| `POST api/tickets` | `{"workspace", "ticket", "title", "request", "owner"?: "chatgpt" \| "claude_code", "jira_points"?: {"issue": string, "raw": number}}` | `Setup.createTicket`: the ticket skeleton through the Task file writer, the request and the Context owner (`chatgpt` when left out) kept for the conversation; result `{workspace, ticket, path, base}`, with `auto_planner: true` when the workspace has it (section Workspace registry); `jira_points` takes no other key (`points` included) and a finite positive `raw`, else `400 invalid_body`; an `issue` that is not the ticket is `400 invalid_content` (section Issue import, Jira points) |
+| `POST api/tickets` | `{"workspace", "ticket", "title", "request", "owner"?: "chatgpt" \| "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" \| "jira", "workflow"?: string, "outcome"?: string, "draft"?: true}` | `Setup.createTicket` returns `{workspace, ticket, path, base, planning_source}`. A planner skeleton keeps the request and owner (`chatgpt` by default) and can return `auto_planner: true`. A Jira plan reads the issue again. `outcome` requires `workflow` and excludes `owner`, `jira_points` and `planning_source`. It writes a Task with `request` as its goal and returns `plan: {text, sha256}` and `planning_source: "planner"` without `auto_planner`. `draft: true` requires `outcome` and adds the draft status line. A malformed workflow ID or body is `400 invalid_body`. A workflow that is unavailable or needs the other form is `409 ticket_workflow_changed`. `jira_points` takes no other key (`points` included) and a finite positive `raw`, else `400 invalid_body`. An `issue` that is not the ticket is `400 invalid_content` (section Issue import, Jira points). |
 | `POST api/tickets/<ws>/<ticket>/owner` | `{"owner": "chatgpt" \| "claude_code"}` | `Setup.setTicketOwner` (the ticket page's *Plan with*): rewrites `<state dir>/requests/<ws>/<ticket>.owner`; the names checked, `409 job_active` while a job of the ticket is live, `404 task_not_found` without a Task file listed as a ticket; result the ticket's row as the tickets payload has it (with `owner` and its `conversation`, without the queue fields); every page gets the tickets again; POST only |
 | `POST api/tickets/<ws>/<ticket>/chat` | `{"url": string \| null}` | `Setup.setPlanningChat` (SF-208, the planning chat link's Save and Remove): writes `<state dir>/requests/<ws>/<ticket>.chat` (null removes it); the names checked, allowed while a job of the ticket is live, `404 task_not_found` without the ticket's active Task file, `400 invalid_chat_link` for anything but a `https://chatgpt.com/` link or a `https://claude.ai/code/<session>` link; result `{workspace, ticket, planning_chat}`; every page gets the tickets and the jobs again; POST only |
 | `POST api/tickets/<ws>/<ticket>/import` | `{}` | `importIssue` (section Issue import): the issue read of the key in the path for the New ticket form; result `{ticket, title, request, images: [{name, url}], jira_points}`, `jira_points` always there (`{issue, raw, points?}`, or `null` without a usable estimate); nothing is stored and no page is told; `409 issue_import_off`, `400 issue_key_invalid`, `403 issue_key_not_allowed`, `403 issue_import_refused` (the allowlist hook's refusal), `503 issue_import_unavailable`, `404 issue_not_found`, `502 issue_import_failed`, `404 workspace_not_found`; names that fail the workspace or ticket pattern: an empty 404, as every ticket route; an empty 404 without the issue read; POST only |
 | `POST api/tickets/<ws>/<ticket>/planner` | `{}` | `startPlanner` (`sf planner start`, section MCP endpoint, The planner session) through the dashboard's planner: only for a ticket of the tickets list (an empty 404 otherwise, before the body is read); it answers once start has watched the new session (about 3 s): `{started, session}`, `started` false with the session that runs already; `409` for `planner_starting`, `planning_copy_missing`, `planning_copy_unsafe` and `planning_copy_untrusted`, `404 workspace_not_found`, `500` with its code for `planner_start_failed` and `invalid_config`; every page gets the tickets again |
 | `POST api/tickets/<ws>/<ticket>/planner/stop` | `{}` | `stopPlanner` (`sf planner stop`): result `{stopped}`, the session it ended or `null` when none ran; for any ticket names (a job of the ticket may have started); `409 planner_starting` while a start of the ticket is under way; every page gets the tickets again; POST only |
 | `POST api/tickets/<ws>/<ticket>/planner/discuss` | `{}` | `startPlanner` on the job's result (*Discuss the result* for a ticket the Claude planner plans): only for a ticket with a job (an empty 404 otherwise, before the body is read); with the job read again, `404 job_not_found` "There is no job for <ws>/<ticket>.", `409 job_merged` for a pushed job whose run is merged, and `409 invalid_state` "The job is <state>; Discuss the result needs a job that waits for the user (needs_human, ready_for_human_review, handed_over) or a pushed job that waits for its merge.", else the start with the job's iteration: a new session in the planning copy whose first message is the message about the job's result, `result_of` the iteration; result `{started, session}` as `POST .../planner`, `started` false with the session that runs already (never restarted, typed into or given a new `result_of`); the planner's refusals as start's; who plans the ticket is not checked; no remote `confirm`; every page gets the tickets again; POST only |
-| `POST api/tickets/<ws>/<ticket>/start` | `{}` | `Execution.start(ws, ticket)` (`sf start`, SF-040, SF-046): the job's record, branch and worktree, then iteration 1; result `{branch, state, check_after_minutes, worktree}`; refusals as they come (`409 task_draft` for a skeleton, `409 job_exists`, `409 branch_exists`, `404 task_not_found`, ...; a start by hand is never held by the run limit); every page gets the jobs, the workspaces and the tickets again |
+| `POST api/tickets/<ws>/<ticket>/start` | `{}` | `Execution.start(ws, ticket)` (`sf start`, SF-040, SF-046): the job's record, branch and worktree, then iteration 1; result `{branch, state, check_after_minutes, worktree}`; refusals as they come (`409 task_draft` for a draft Task, `409 job_exists`, `409 branch_exists`, `404 task_not_found`, ...; a start by hand is never held by the run limit); every page gets the jobs, the workspaces and the tickets again |
 | `POST api/tickets/<ws>/<ticket>/archive`, `.../restore`, `.../delete` | `{}` | `Setup.archiveTicket`, `restoreTicket`, `deleteTicket` (SF-027); the ticket's images folder with them (SF-064) |
 | `POST api/tickets/<ws>/<ticket>/attachments?name=<name>` | the image's raw bytes, `Content-Type: application/octet-stream` (not JSON), at most 5 MB | `Setup.addAttachment` (SF-064, section Ticket images): `name` optional (the next number when left out; another query key or a second `name` is an empty 404); result `{name, bytes, type}`; `400 attachment_type`, `400 invalid_name`, `413 attachment_too_large` (also a body over 5 MB, checked against `Content-Length` and while reading), `409 attachment_limit`, `409 job_active`, `404 task_not_found`; every page gets the tickets again |
 | `POST api/tickets/<ws>/<ticket>/attachments/<name>/remove` | `{}` | `Setup.removeAttachment` (SF-064): result `{name}`; `400 attachment_missing`, `400 invalid_name`, `409 job_active`; there is no DELETE method |
 | `POST api/coordinator/request` | `{}` | `src/coordinator.ts` `requestStatus` (a request for a status, section Coordinator state, Asking for a status; the page sends none): result `{requested_at, opened}`; while a request younger than 2 minutes is open nothing is written and no page is told (`opened: false`, its time); otherwise `status_requested_at` is set to now, every page gets a `coordinator` event and every `sf coordinator wait-request` wakes (`opened: true`); allowed from another device without `confirm`; `409 update_in_progress` while `sf update` drains or builds; POST only |
-| `POST api/queue/add` | `{"workspace": string, "ticket": string, "at"?: integer >= 1}` | `RunQueue.add` (`sf queue add`, SF-071): result `{position}`; `404 task_not_found`, `409 task_draft`, `409 job_exists`, `409 already_queued` |
+| `POST api/queue/add` | `{"workspace": string, "ticket": string, "at"?: integer >= 1, "first"?: true}` | `RunQueue.add` (`sf queue add`, SF-071): result `{position}`. `404 task_not_found`, `409 task_draft`, `409 job_exists`, `409 already_queued`. With `first: true`, `job_exists` also covers ended and archived jobs. |
 | `POST api/queue/remove` | `{"workspace": string, "ticket": string}` | `RunQueue.remove` (`sf queue remove`); `409 not_queued` |
 | `POST api/queue/move` | `{"workspace": string, "ticket": string, "to": integer >= 1}` | `RunQueue.move` (`sf queue move`): result `{position}`; `409 not_queued` |
 | `POST api/queue/limit` | `{"max_running": number}` | `RunQueue.limit` (`sf queue limit`): result `{max_running}`; `400 invalid_limit` outside 1-20 or not whole |
 | `POST api/queue/hold`, `.../release` | `{"reason"?: string}`, `{}` | `RunQueue.hold`, `release` (`sf queue hold`, `release`); a release does not end the limit hold of a parked job (SF-072) |
 | `POST api/queue/rule` | `{"rule": string}` | `RunQueue.rule` (`sf queue on-limit`, SF-072): result `{on_limit}`; `400 invalid_rule` unless `resume-then-queue`, `resume-only` or `wait` |
 | `POST api/queue/force` | `{"workspace": string, "ticket": string}` | `RunQueue.force` (`sf queue force`, SF-086; the board has no button for it): result `{force: true}`; `409 not_queued` |
+
+`POST api/tickets` accepts the same body size as a Task save (twice the Task file limit plus
+1 KiB). Other JSON action bodies normally have a 128 KiB limit. For a Task without an Implementer,
+the goal and outcome each allow up to 64 KiB of UTF-8. Blank text or a draft status line gives
+`400 ticket_goal_invalid` or `400 ticket_outcome_invalid`. Add screenshots through the form or
+the attachment route before saving their links into the Task.
 
 The actions go to the same `Execution` as the socket commands, under its lock and guards; there
 is no second state machine and no other mutation endpoint. The setup
@@ -6662,7 +6700,7 @@ port; a missing Origin, another loopback address or port and the MCP origin are 
 `403 invalid_origin`; a `null` or foreign Origin is already refused, `403`, by the loopback
 Origin check every request passes), `Content-Type: application/json` (a `charset=utf-8`
 parameter is accepted; anything else `415 unsupported_media_type`; an image upload takes
-`application/octet-stream` instead, SF-064) and a body of at most 128 KiB
+`application/octet-stream` instead, SF-064) and a body within the route's size limit
 (`413 body_too_large`, checked against `Content-Length` and while reading; nothing is truncated)
 that is UTF-8 JSON (`400 invalid_json`) of exactly the shape above: an object with the listed keys
 of the listed types, no other key, no null, no array (`400 invalid_body`). Invalid names and
@@ -7258,9 +7296,9 @@ end), in a browser:
    same way. Drop a JPEG and a text file renamed `.png` on the area: the JPEG is attached, the text
    file refused ("not a PNG, JPEG, WebP or GIF image"). Paste text into the Task file editor: it
    goes in as text. Copy image, then paste into a ChatGPT conversation: the image arrives (a JPEG
-   as PNG). × removes one. In New ticket paste two screenshots into "What you want": two thumbnails
-   `1.png`, `2.png` with ×; Create: `.software-factory/<ticket>/1.png` and `2.png` exist, and the
-   ticket's first message names them.
+   as PNG). × removes one. In New ticket choose a workflow with an Implementer and paste two
+   screenshots into "What you want". Two thumbnails `1.png`, `2.png` appear with ×. After
+   *Create only*, both images are in `.software-factory/<ticket>/` and the first message names them.
    Check: on the page click Check again: "Checking…", then the verdict a few minutes later without
    a reload. Save a change: the check says "The plan changed after this check", and Start now…'s
    dialog says "Task check: stale" (and what the ticket lands after) and starts once confirmed;
@@ -7307,7 +7345,8 @@ end), in a browser:
    to add a workspace. Choose Workspaces in Settings and open *Add a workspace*. A wrong path shows
    the refusal in place. Change a field and choose another page: "Discard unsaved settings?" offers
    *Keep editing* and *Discard*. Register a throwaway repository, then open New ticket from the
-   Board. Create only with a key, a title and two lines of request writes
+   Board. With a workflow that has an Implementer, choose *Create only* with a key, a title and
+   two lines of request. This writes
    `.software-factory/<key>.md` as a skeleton (`## Status: waiting for the Context owner`, no
    request text). The page returns to the board and highlights the new row under Drafts. Open the
    ticket's page. **Plan ↗** in the Planning block opens a new tab on chatgpt.com with your words
@@ -7767,11 +7806,13 @@ name alone, so a crafted link cannot pose as the site's.
   5, 8 and 13 at or above `raw` (an off-scale value and a fraction round up: 4 is 5, 0.5 is 1), or
   `{issue, raw}` above 13 (the ticket should be split), or `null` without a usable estimate.
 
-The New ticket form shows the estimate after Fill's status: `Jira estimate <issue>: <raw> →
-<points> points.` or `Jira estimate <issue>: <raw> points. Split this ticket.`. A change of the
+When New ticket uses a planner, the form shows the estimate after Fill's status:
+`Jira estimate <issue>: <raw> → <points> points.` or
+`Jira estimate <issue>: <raw> points. Split this ticket.`. A change of the
 form's workspace or key (a change back included) drops it, and an answer that comes after such a
-change fills nothing: `The workspace or issue key changed. Fill from the issue again.`. Create and
-Create & plan send `jira_points: {issue, raw}` of the last Fill of the same workspace and key; a
+change fills nothing: `The workspace or issue key changed. Fill from the issue again.`. Choosing
+a workflow without an Implementer drops a Fill that is still running. *Create only* and
+*Create and plan* send `jira_points: {issue, raw}` of the last Fill of the same workspace and key; a
 refused create keeps the estimate, a create drops it. `Setup.createTicket` takes it only for its own
 ticket (else `400 invalid_content` before anything is written) and writes
 `# Jira estimate <ticket>: <raw>` and `points: <points>` as the skeleton's last front-matter
@@ -7834,11 +7875,12 @@ set it; the Edit keeps it). The optional `notify` (SF-215: `"full"`, `"brief"` o
 workspace's jobs and Task checks tell (section Notifications); `sf workspace notify <name>
 full|brief|off` sets it (`full` removes the key), `sf workspace list` shows it when it is not
 `full`, the dashboard's Edit keeps it. The optional `auto_planner` (SF-301: `true` or `false`,
-absent is `false`, any other value makes the file invalid): on the dashboard, *Create the ticket*
-with the Context owner Claude Code does what *Create & plan* does: once the ticket and its images
-are stored, the page starts the ticket's planner session (`POST api/tickets/<ws>/<ticket>/planner`)
-and opens its page; a refused start says why in the message, and nothing retries. A page closed
-before the images are up starts nothing: start it on the ticket's page. ChatGPT tickets are not
+absent is `false`, any other value makes the file invalid). In New ticket, when the workflow has
+an Implementer and **Claude** is the planner, *Create only* works like *Create and plan*. Once the
+ticket and its images are stored, the page starts the ticket's planner session
+(`POST api/tickets/<ws>/<ticket>/planner`) and opens its page. A refused start says why in the
+message and nothing retries. If the page closes before the images are up, start the planner
+on the ticket's page. ChatGPT tickets are not
 affected. `sf workspace auto-planner <name> on|off` sets it (`off` removes the key), `sf workspace
 list` shows it when it is on, the dashboard's Edit keeps it; each create reads it. The optional `test_command` (SF-128: 1 to 2000 characters without NUL;
 anything else makes the file invalid) is the command the factory runs in a sandbox on the reviewed

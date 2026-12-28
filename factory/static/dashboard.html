@@ -21,6 +21,7 @@
   <script src="last-review.js" defer></script>
   <script src="step-files.js" defer></script>
   <script src="review-results.js" defer></script>
+  <script src="archived-results.js" defer></script>
   <script src="stop-words.js" defer></script>
   <script src="header.js" defer></script>
   <script src="zen.js" defer></script>
@@ -211,8 +212,9 @@
     <div class="scr" id="scrMr" hidden></div>
   </section>
 
-  <!-- An archived run's merge request (#archive/<ws>/<ticket>/<run>/mr): job-delivery.js builds it. -->
-  <section id="archived-mr" hidden aria-label="Archived merge request"></section>
+  <!-- An archived run (#archive/<ws>/<ticket>/<run>/mr): job-delivery.js builds its merge request, or
+       archived-results.js the results of its steps. -->
+  <section id="archived-mr" hidden aria-label="Archived run"></section>
 
   <!-- The planned ticket's page: ticket-page.js builds its header, the Task file and the plan in it. -->
   <section id="ticket" hidden aria-label="Planned ticket"></section>

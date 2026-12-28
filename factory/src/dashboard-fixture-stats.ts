@@ -2,6 +2,7 @@
 // warnings (api/stats). Both follow the asked workspace, and the second also the asked weeks.
 /// <reference path="../web/types.d.ts" />
 import { at, DAY } from './dashboard-fixture-streams.js';
+import { completedRuns } from './stats-completed.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 export const FIXTURE_WORKSPACE = 'fixture';
@@ -123,6 +124,8 @@ function statsJob(ticket: string, workspace: string, title: string, state: JobSt
 // The last one is older than twelve weeks and has not ended, so both periods list it.
 const STATS_JOBS: readonly StatsJobRow[] = [
   statsJob('SF-5', WS, 'Hold the run queue while it updates', 'needs_human', at('09:00'), 9, 12.4, 96_000, null),
+  // The archived run of own steps, whose results have a page (dashboard-fixture-archive.ts).
+  { ...statsJob('SF-36', WS, 'Compare three ways to greet', 'completed', at('09:00'), 0, 0.8, 0, null, true), completed_at: at('09:25'), claude: findings(0, 0, 0), codex: findings(0, 0, 0) },
   statsJob('SF-3', WS, 'Say goodbye', 'pushed', at('10:00', '2026-12-09'), 2, 4.5, 40_000, 3),
   statsJob('SF-92', FACTORY_WORKSPACE, 'Name the step that waits', 'pushed', at('09:00', '2026-12-08'), 1, 1.9, 22_000, 2, true),
   statsJob('SF-91', WS, 'Greet in the chosen language', 'pushed', at('09:00', '2026-12-03'), 2, 2.1, 31_000, 2, true),
@@ -135,7 +138,7 @@ const STATS_JOBS: readonly StatsJobRow[] = [
   statsJob('SF-55', FACTORY_WORKSPACE, 'Run a workflow of its own', 'pushed', at('09:00', '2026-09-29'), 7, 17.5, 142_000, 14, true),
   statsJob('SF-15', WS, 'An older idea', 'paused', at('09:00', '2026-09-02'), 1, 0.9, 0, null),
 ];
-const ENDED: ReadonlySet<JobState> = new Set<JobState>(['pushed', 'aborted']);
+const ENDED: ReadonlySet<JobState> = new Set<JobState>(['pushed', 'aborted', 'completed']);
 
 const jobTarget = (ticket: string, workspace: string, archived: boolean): StatsTarget => ({ kind: 'job', workspace, ticket, archived });
 const STATS_WARNINGS: StatsPayload['warnings'] = [
@@ -161,6 +164,8 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
   const started = jobs.filter((job) => job.created_at.slice(0, 10) >= from);
   const ended = started.filter((job) => ENDED.has(job.state));
   const pushed = ended.filter((job) => job.state === 'pushed');
+  const completed = ended.flatMap(({ completed_at: end, created_at, cost_usd }) => (end === undefined ? [] : [{ created_at, completed_at: end, cost: { usd: cost_usd, complete: true } }]));
+  const completedNumbers = completedRuns(completed, Array.from({ length: weeks * 7 }, (_, index) => dayPlus(from, index)));
   const usd = sum(started, (job) => job.cost_usd);
   const tokens = sum(started, (job) => job.codex_tokens);
   const ready = (rows: readonly StatsJobRow[]): number | null => median(rows.flatMap((job) => (job.time_to_ready_s === null ? [] : [job.time_to_ready_s])));
@@ -169,9 +174,12 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
   return {
     generated_at: GENERATED, days: null, weeks, period: { from, to: DAY }, workspaces: [WS, FACTORY_WORKSPACE].filter(shows), now: { running: 1, waiting_for_you: 1, paused: 1, queued: 0 },
     totals: {
-      cost_usd: usd, codex_tokens: gateTokens(tokens), jobs_started: started.length, jobs_finished: { total: ended.length, pushed: pushed.length, aborted: ended.length - pushed.length, failed: 0 },
+      cost_usd: usd, codex_tokens: gateTokens(tokens), jobs_started: started.length, jobs_finished: {
+        total: ended.length, pushed: pushed.length, aborted: ended.length - pushed.length - completed.length, failed: 0, ...(completed.length === 0 ? {} : { completed: completed.length }),
+      },
       median_time_to_ready_s: ready(started), median_iterations: median(pushed.map((job) => job.iterations)),
     },
+    ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
     days_rows: started.map((job) => ({ day: job.created_at.slice(0, 10), cost: costOf(job.cost_usd), codex_tokens: gateTokens(job.codex_tokens), started: 1 })).reverse(),
     roles: [
       { role: 'implementer', cost_usd: usd * 0.8, complete: true, tokens: { input: 900_000, output: 60_000 }, runs },

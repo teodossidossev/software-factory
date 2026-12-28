@@ -15,6 +15,7 @@ import type * as Changes from '../../src/changes.js';
 import type * as Coordinator from '../../src/coordinator.js';
 import type * as CoordinatorSkills from '../../src/coordinator-skills.js';
 import type * as Dashboard from '../../src/dashboard.js';
+import type * as DashboardArchives from '../../src/dashboard-archives.js';
 import type * as DashboardDelivery from '../../src/dashboard-delivery.js';
 import type * as DashboardLandings from '../../src/dashboard-landings.js';
 import type * as DashboardReads from '../../src/dashboard-reads.js';
@@ -264,6 +265,9 @@ export interface Checks {
   WorkflowDecisionBatchView: Copy<WorkflowDecisionBatchView, WorkflowConfirmation.WorkflowDecisionBatchView>;
   WorkflowDecisionBatchReceipt: Copy<WorkflowDecisionBatchReceipt, WorkflowConfirmation.WorkflowDecisionBatchReceipt>;
   ArchivedMrView: Copy<ArchivedMrView, NonNullable<Awaited<ReturnType<typeof DashboardReads.archivedMrView>>>>;
+  ArchivedResultsView: Copy<ArchivedResultsView, NonNullable<Awaited<ReturnType<typeof DashboardArchives.archivedResults>>>>;
+  ArchivedStep: Copy<ArchivedStep, DashboardArchives.ArchivedStep>;
+  ArchivedResult: Copy<ArchivedResult, DashboardArchives.ArchivedResult>;
   MessageView: Copy<MessageView, Exclude<NonNullable<NonNullable<Awaited<ReturnType<typeof DashboardReads.archivedMrView>>>['messages']>, string>[number]>;
   MessageHistoryItem: Copy<MessageHistoryItem, NonNullable<ServerWorkflowView['last_messages']>[string][number]>;
   LandingSearch: Copy<LandingSearch, Awaited<ReturnType<DashboardLandings.Landings['search']>>>;

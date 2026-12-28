@@ -382,14 +382,18 @@ const ownJudgementWords = (changes: number | undefined): string | undefined =>
 // A judgement takes the place of the failure's words and always has its block, for the comments. A
 // workflow without an Implementer makes no change to the code and no fix, so its entries name no
 // iteration and no fix, and an answer there is what the reader said.
-function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElement {
+// The page of an archived run has no job: such a workflow is the only one it shows. Every step has its
+// block there, a failed command says its exit code too, and no comment leads to a job's changes. Its
+// files stand in the list of the results, because rows of the list 'stream' outlive a change of the run.
+function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>, { inArchive }: { inArchive: boolean } = { inArchive: false }): HTMLElement {
   const name = wpHuman(entry.step);
-  const alone = shownDetail()?.job.own_workflow !== undefined;
+  const alone = inArchive || shownDetail()?.job.own_workflow !== undefined;
   const end = ownEnd(entry);
   const said = entry.answer === undefined ? undefined : alone ? `You said ${entry.answer === 'yes' ? 'Yes' : 'No'}` : end;
-  const failed = typeof entry.error === 'string' ? `failed: ${firstLine(entry.error)}` : undefined;
+  const why = typeof entry.error === 'string' ? `failed: ${firstLine(entry.error)}` : undefined;
+  const failed = why !== undefined && end !== undefined && inArchive ? `${why} · ${end}` : why;
   const judgement = ownJudgementWords(entry.changes_requested);
-  if (judgement === undefined && entry.summary === '' && (said ?? failed) !== undefined) {
+  if (!inArchive && judgement === undefined && entry.summary === '' && (said ?? failed) !== undefined) {
     return el('div', 'line', said === undefined ? `${name} ${failed}` : `${name}: ${said}`);
   }
   const block = el('div', 'block');
@@ -404,10 +408,10 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElemen
     summary.append(...prose(entry.summary));
     block.append(summary);
   }
-  block.append(...stepFileRows('stream', entry.attempt, entry.it, entry.files));
+  block.append(...stepFileRows(inArchive ? 'results' : 'stream', entry.attempt, entry.it, entry.files));
   if (entry.findings.length > 0) {
     const list = el('ul', 'findings');
-    list.append(...entry.findings.map((finding) => rrFinding(finding, entry.it, false)));
+    list.append(...entry.findings.map((finding) => rrFinding(finding, inArchive ? null : entry.it, false)));
     block.append(list);
   }
   return block;
@@ -415,8 +419,13 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElemen
 
 // Skip redraws when the Review results content is unchanged to preserve its open state and scroll.
 // Every draw first says which job and run the page shows, for the files of its steps. A detail can come
-// late from a run before the shown one, by any way that sets it: that draw changes nothing.
+// late from a run before the shown one, by any way that sets it: that draw changes nothing. While the
+// page of an archived run is open, the files are that run's, and a late draw of the hidden job page
+// leaves them.
 function renderReviewResults(): void {
+  if (ui.screen === 'archive-mr') {
+    return;
+  }
   const panel = byId('review-results');
   const detail = shownDetail();
   const run = detail?.job.created_at ?? null;

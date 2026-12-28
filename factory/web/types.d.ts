@@ -534,6 +534,33 @@ interface ArchivedMrView {
   // An unreadable or invalid record is 'broken'. Absent for a missing, empty, or mismatched record.
   messages?: MessageView[] | 'broken';
 }
+// The same address answers with this one for a workflow of own steps alone. Only this one has a kind.
+interface ArchivedResultsView {
+  kind: 'results';
+  workspace: string;
+  ticket: string;
+  created_at: string;
+  // In the order of the workflow. Null when the saved workflow or its checkpoint cannot be verified.
+  steps: ArchivedStep[] | null;
+}
+type ArchivedStep =
+  | { step: string; state: 'saved'; result: ArchivedResult }
+  | { step: string; state: 'left_out' | 'not_run' | 'unavailable'; result: null };
+interface ArchivedResult {
+  // The session and the iteration name the visit whose files these are.
+  attempt: string;
+  iteration: number;
+  status: 'pass' | 'findings' | 'fail' | 'needs_human';
+  summary: string;
+  error: string | null;
+  findings: NonNullable<JobDetail['review_results']>[number]['findings'];
+  // Comments that the record does not hold.
+  left_out: number;
+  answer?: 'yes' | 'no';
+  exit_code?: number | null;
+  changes_requested?: number;
+  files?: Array<{ path: string; bytes: number }>;
+}
 interface MessageView {
   step: string;
   status: 'pending' | 'sent' | 'failed';

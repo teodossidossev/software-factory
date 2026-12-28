@@ -867,7 +867,7 @@ test('job client: a paused job has Resume beside Job ▾ and in it; Resume from 
   assert.deepEqual(jobItems(page).map((item) => item.textContent), ['Pause', 'Stop…']);
 });
 
-test('job client: Archive of a run completed without a change: the question says what is put away, the outcome where the record is and the toast that it is there; each adds what the job saved about its worktree and branch, and nothing without it', async () => {
+test('job client: Archive of a run completed without a change: the question says what is put away, the outcome where the record is and the toast that it is there, and both where its results stay; each adds what the job saved about its worktree and branch, and nothing without it', async () => {
   const question = "Archives the job's record and, if the Task file is still in the workspace, the file with its merge request text and pictures.";
   const where = 'jobs/app/T-1.20261101T110000Z';
   // What the factory itself writes: both stay, and the branch alone.
@@ -891,8 +891,9 @@ test('job client: Archive of a run completed without a change: the question says
     page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/archive').at(-1)!
       .respond(200, { ok: true, result: { branch: 'T-1-demo', completed: true, ...(archived === undefined ? {} : { archived }), ...saved } });
     await page.flush();
-    assert.equal(page.$('action-status').textContent, `Archived the job's record in ${archived ?? 'the state directory'}.${added}`);
-    assert.equal(page.$('toast-text').textContent, `Archived the job's record.${added}`);
+    assert.equal(page.$('action-status').textContent, `Archived the job's record in ${archived ?? 'the state directory'}. Its results stay in Stats, under Jobs.${added}`);
+    assert.equal(page.$('toast-text').textContent, `Archived the job's record. Its results stay in Stats, under Jobs.${added}`);
+    assert.equal(page.location.hash.startsWith('#archive/'), false);
   }
 });
 

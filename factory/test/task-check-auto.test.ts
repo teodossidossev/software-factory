@@ -3974,6 +3974,13 @@ function realRun(t: TestContext, rig: RevisionRig, output: (target: RevisionTarg
   };
 }
 
+// The text of W-1 saved with its line in the history, by the planner (write_task) or by you (the page).
+async function writes(rig: RevisionRig, by: 'context_owner' | 'you', text: string): Promise<string> {
+  await writeTask(await resolveWorkspace('app', rig.env.config), 'W-1', text, rig.jobs, { record: (sha256) => rig.history.append('app', 'W-1', { kind: by === 'you' ? 'edited' : 'written', by, sha256 }) });
+  return text;
+}
+const planned = (rig: RevisionRig, body?: string): Promise<string> => writes(rig, 'context_owner', planText('W-1', body));
+
 const taskOf = async (rig: RevisionRig, ticket = 'W-1'): Promise<string> => readTask(await resolveWorkspace('app', rig.env.config), ticket);
 const savedChecks = async (rig: RevisionRig): Promise<string[]> => readdir(join(rig.env.state, 'auto-checks', 'app')).catch(() => []);
 const noteOf = (rig: RevisionRig): Promise<RecheckBoundary | undefined> => rig.revisions.files.boundary(W1);
@@ -3989,7 +3996,7 @@ async function waitingRig(name: string, { edited = true, rounds = 3, ...options 
   const rig = await revisionRig(name, { rounds }, { patch: TARGETED, ...options });
   rig.outcome = answersWith(edited);
   await takeSlot(rig);
-  await rig.put('W-1');
+  await planned(rig);
   await rig.queue.add('app', 'W-1');
   await rig.check('W-1', ['blocker']);
   await rig.settle();
@@ -4005,7 +4012,7 @@ test('targeted revision, through the real run: the edits of the same answer are 
   await takeSlot(rig);
   await writeFile(join(rig.env.state, 'mcp-token'), `${token}\n`, { mode: 0o600 });
   const line = `Show “${'the revised plan '.repeat(8)}”.`;
-  await rig.put('W-1', `Change the README.\n\n${line}`);
+  await planned(rig, `Change the README.\n\n${line}`);
   await rig.queue.add('app', 'W-1');
   await rig.check('W-1', ['nit', 'major', 'blocker', 'major', 'major', 'major', 'major', 'blocker', 'nit', 'major', 'major', 'major']);
   const long = `${'a'.repeat(70)} ${token} ${'b'.repeat(900)}`;
@@ -4048,7 +4055,7 @@ test('targeted revision: the mode of the launch parses the answer and shapes the
   for (const launched of [true, false]) {
     const rig = await revisionRig(`targeted-switch-${launched}`, { rounds: 3 }, { patch: { targeted: launched } });
     await takeSlot(rig);
-    await rig.put('W-1');
+    await planned(rig);
     await rig.queue.add('app', 'W-1');
     await rig.check('W-1', ['blocker']);
     let release!: () => void;
@@ -4073,12 +4080,136 @@ test('targeted revision: the mode of the launch parses the answer and shapes the
   }
 });
 
+const CHOICES = 'Change the README.\n\n## Decisions taken without asking\n\n- One module.\n- One test.';
+// An answer for the one finding of a check: an edit of the plan's choices.
+const choice = (old: string, next: string) => () => ({ edits: [{ findings: [1], old, new: next }], answers: [{ finding: 1, result: 'fixed', reason: 'The code has it.', line: null }] });
+const wordsOf = async (rig: RevisionRig): Promise<string[]> => (await rig.history.read('app', 'W-1')).map((event) => `${event.kind} by ${event.by}${'planner' in event ? `, planner ${event.planner}` : ''}`);
+// The check that is due runs and ends with a blocker, which brings the next revision.
+async function nextRound(rig: RevisionRig): Promise<void> {
+  await delayPasses(rig);
+  rig.clock.advance(5);
+  await rig.check('W-1', ['blocker']);
+  await rig.settle();
+}
+
+test('the planner\'s own choices, from the recorded writes to the save: a revision of the planner\'s text, in both modes, hands the last word on, so that the next round edits a free item again; after the page\'s write every item is refused and the revision hands on nothing, until the planner writes again', async (t) => {
+  for (const first of ['targeted', 'ordinary'] as const) {
+    const rig = await revisionRig(`targeted-choices-${first}`, { rounds: 3 }, { patch: { targeted: first === 'targeted' } });
+    await takeSlot(rig);
+    const text = await planned(rig, CHOICES);
+    await rig.queue.add('app', 'W-1');
+    rig.outcome = realRun(t, rig, first === 'targeted' ? choice('- One module.', '- Two modules.') : (target) => ({ task: `${target.task}\nSee README.md.\n` }));
+    await nextRound(rig);
+    const one = first === 'targeted' ? text.replace('One module', 'Two modules') : `${text}\nSee README.md.\n`;
+    assert.deepEqual([await taskOf(rig), await wordsOf(rig)], [one, ['written by context_owner', 'revised by factory, planner true']], first);
+    assert.deepEqual(rig.revises.map(({ target }) => [target.targeted, target.lastWord]), [first === 'targeted' ? [true, 'planner'] : [undefined, undefined]]);
+    rig.patch = TARGETED;
+    rig.outcome = realRun(t, rig, choice('- One test.', '- Two tests.'));
+    await nextRound(rig);
+    const two = one.replace('One test', 'Two tests');
+    assert.deepEqual([await taskOf(rig), await roundsOf(rig), (await wordsOf(rig)).slice(1)], [two, [2, null], ['revised by factory, planner true', 'revised by factory, planner true']], first);
+
+    // The page's text: the same edit is refused, an added line saves, and its event hands on nothing.
+    const page = await writes(rig, 'you', planText('W-1', `${CHOICES}\n\n## Notes\n\nBy hand.`));
+    await rig.settle();
+    await nextRound(rig);
+    assert.equal(rig.revises.at(-1)!.target.lastWord, 'other');
+    assert.deepEqual([await taskOf(rig), (await rig.revisions.files.attempts(W1)).at(-1)!.error], [page, 'The revision\'s answer cannot be used: edit 1 drops, changes or moves a protected line of the Task (a decision, a quotation, an approval, a waiver or a grant).']);
+    rig.outcome = realRun(t, rig, choice('By hand.', 'By hand.\nSee README.md.'));
+    rig.clock.advance(REVISION_RETRY_MS);
+    await rig.settle();
+    assert.deepEqual([await taskOf(rig), (await wordsOf(rig)).slice(3)], [page.replace('By hand.', 'By hand.\nSee README.md.'), ['edited by you', 'revised by factory']]);
+    rig.patch = { targeted: first === 'targeted' };
+    rig.outcome = realRun(t, rig, first === 'targeted' ? choice('By hand.', 'By your hand.') : (target) => ({ task: `${target.task}More.\n` }));
+    await nextRound(rig);
+    assert.deepEqual([await roundsOf(rig), (await wordsOf(rig)).slice(4)], [[2, null], ['revised by factory', 'revised by factory']], first);
+
+    rig.patch = TARGETED;
+    const again = await planned(rig, `${CHOICES}\n\nAgain.`);
+    await rig.settle();
+    rig.outcome = realRun(t, rig, choice('- One test.', '- Two tests.'));
+    await nextRound(rig);
+    assert.deepEqual([await taskOf(rig), (await wordsOf(rig)).slice(6)], [again.replace('One test', 'Two tests'), ['written by context_owner', 'revised by factory, planner true']], first);
+  }
+});
+
+test('targeted revision: a planner\'s text that the page changes and brings back while Codex runs drops the revision, and no round counts; where the last word was not the planner\'s such an edit changes nothing', async () => {
+  for (const word of ['planner', 'other', 'unknown'] as const) {
+    const rig = await revisionRig(`targeted-back-${word}`, { rounds: 3 }, { patch: TARGETED });
+    await takeSlot(rig);
+    const text = word === 'unknown' ? await rig.put('W-1', CHOICES) : await planned(rig, CHOICES);
+    if (word === 'other') {
+      await writes(rig, 'you', text);
+    }
+    await rig.queue.add('app', 'W-1');
+    await rig.check('W-1', ['blocker']);
+    const { release } = heldRevision(rig);
+    await revisionsStarted(rig, 1);
+    assert.equal(rig.revises[0]!.target.lastWord, word);
+    await writes(rig, 'you', planText('W-1', 'Edited by hand.'));
+    await writes(rig, 'you', text);
+    release();
+    if (word === 'planner') {
+      // The next look begins anew, with the text that is now another's.
+      await revisionsStarted(rig, 2);
+      assert.equal(rig.revises[1]!.target.lastWord, 'other');
+      assert.deepEqual([await taskOf(rig), await roundsOf(rig), (await rig.entry('W-1'))?.revision?.failures ?? 0, await wordsOf(rig)], [text, [0, null], 0, ['written by context_owner', 'edited by you', 'edited by you']]);
+      assert.deepEqual([(await rig.revisions.files.attempts(W1)).map((attempt) => attempt.saved_sha256), await noteOf(rig), await rig.revisions.files.staged(W1)], [[null], undefined, undefined]);
+      rig.revisions.close();
+      release();
+      await rig.revisions.idle();
+    } else {
+      await rig.settle();
+      assert.deepEqual([await taskOf(rig), await roundsOf(rig), (await wordsOf(rig)).at(-1)], [text.replace(/\n$/, '\nHeld revision.\n'), [1, null], 'revised by factory'], word);
+    }
+  }
+});
+
+test('a stop between the write of the revised Task and its event, in both modes: recovery ends the round once and adds the event, with the planner\'s last word after its write and without it when the page wrote before the revision or after the stop', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  for (const targeted of [true, false]) {
+    for (const page of ['never', 'before', 'after'] as const) {
+      const what = `${targeted ? 'targeted' : 'ordinary'}, page ${page}`;
+      const rig = await revisionRig(`targeted-event-${targeted}-${page}`, { rounds: 3 }, { patch: { targeted } });
+      rig.outcome = answersWith(true, ['fixed']);
+      await takeSlot(rig);
+      const text = await planned(rig, CHOICES);
+      if (page === 'before') {
+        await writes(rig, 'you', text);
+      }
+      await rig.queue.add('app', 'W-1');
+      await rig.check('W-1', ['blocker']);
+      const { append } = rig.history;
+      rig.history.append = async () => {
+        rig.revisions.close();
+        throw new Error('stopped');
+      };
+      await rig.revisions.wake();
+      await rig.revisions.idle();
+      const saved = text.replace(/\n$/, '\nEdited.\n');
+      const before = page === 'before' ? ['written by context_owner', 'edited by you'] : ['written by context_owner'];
+      assert.deepEqual([await taskOf(rig), (await roundsOf(rig))[0], (await rig.entry('W-1'))?.revision?.apply?.new_sha256, await wordsOf(rig)], [saved, 0, taskSha256(saved), before], what);
+      rig.history.append = append;
+      if (page === 'after') {
+        await writes(rig, 'you', planText('W-1', 'Edited by hand.'));
+        await writes(rig, 'you', saved);
+        before.push('edited by you', 'edited by you');
+      }
+      for (let start = 0; start < 2; start += 1) {
+        rig.restart();
+        await rig.settle();
+        assert.deepEqual([await taskOf(rig), await roundsOf(rig), rig.revises.length, await wordsOf(rig)], [saved, [1, null], 1, [...before, page === 'never' ? 'revised by factory, planner true' : 'revised by factory']], what);
+      }
+    }
+  }
+});
+
 test('targeted revision: a nit that waits and a finding that is dropped hold nothing: the round counts, also with an unchanged text, and gets its full check', async () => {
   for (const [name, severities, results, edited] of [['nit', ['major', 'nit'], ['fixed', 'waits'], true], ['dropped', ['blocker', 'major'], ['dropped', 'dropped'], false]] as const) {
     const rig = await revisionRig(`targeted-${name}`, { rounds: 3 }, { patch: TARGETED });
     rig.outcome = answersWith(edited, [...results]);
     await takeSlot(rig);
-    const text = await rig.put('W-1');
+    const text = await planned(rig);
     await rig.queue.add('app', 'W-1');
     await rig.check('W-1', [...severities]);
     await rig.settle();
@@ -4094,7 +4225,7 @@ test('targeted revision: a nit that waits and a finding that is dropped hold not
 test('targeted revision: the wait stands before the round cap, the bypass of force_majors and the advice on an approved plan, and behind a required approval', async () => {
   const rig = await revisionRig('targeted-order', { rounds: 1, force_majors: true }, { patch: TARGETED });
   rig.outcome = answersWith(true);
-  await rig.put('W-1');
+  await planned(rig);
   await rig.check('W-1', ['major', 'major']);
   await rig.queue.add('app', 'W-1');
   await rig.settle();
@@ -4169,7 +4300,7 @@ test('targeted revision: no automatic start gets past a wait: a pending save del
   const held = await revisionRig('targeted-due-held', { rounds: 3 }, { patch: TARGETED });
   const { release } = heldRevision(held);
   await takeSlot(held);
-  await held.put('W-1');
+  await planned(held);
   await held.queue.add('app', 'W-1');
   await held.check('W-1', ['blocker']);
   await revisionsStarted(held, 1);
@@ -4276,7 +4407,7 @@ test('targeted revision: a look that began before a revision was published takes
       const what = `stops at ${stopsAt}, ${noteFails ? 'the note fails' : 'the note is written'}`;
       const rig = await revisionRig(`targeted-stale-${stopsAt}-${noteFails}`, { rounds: 3 }, { patch: TARGETED });
       await takeSlot(rig);
-      await rig.put('W-1');
+      await planned(rig);
       await rig.queue.add('app', 'W-1');
       // A first round without a wait, so that the entry has a state of its own.
       rig.outcome = answersWith(true, ['fixed']);
@@ -4501,7 +4632,7 @@ test('targeted revision: one question for a text: a restart between the ask and 
   rig.outcome = answersWith(false);
   rig.sandbox = 'SF_SANDBOX is off.';
   await takeSlot(rig);
-  await rig.put('W-1');
+  await planned(rig);
   await rig.queue.add('app', 'W-1');
   await rig.check('W-1', ['blocker']);
   await rig.settle();
@@ -4568,13 +4699,13 @@ test('targeted revision: a failed save of the attempt or of the intent leaves th
   const queued = async (rig: RevisionRig): Promise<string> => {
     rig.outcome = answersWith(true);
     await takeSlot(rig);
-    const text = await rig.put('W-1');
+    const text = await planned(rig);
     await rig.queue.add('app', 'W-1');
     await rig.check('W-1', ['blocker']);
     return text;
   };
   const untouched = async (rig: RevisionRig, text: string): Promise<void> => {
-    assert.deepEqual([await taskOf(rig), await roundsOf(rig), await noteOf(rig), rig.asked, (await rig.history.read('app', 'W-1')).length], [text, [0, null], undefined, [], 0]);
+    assert.deepEqual([await taskOf(rig), await roundsOf(rig), await noteOf(rig), rig.asked, (await rig.history.read('app', 'W-1')).length], [text, [0, null], undefined, [], 1]);
   };
   const attempt = await revisionRig('targeted-fail-attempt', { rounds: 3 }, { patch: TARGETED });
   const text = await queued(attempt);
@@ -4611,14 +4742,14 @@ test('targeted revision: a failed save of the attempt or of the intent leaves th
   await rig.settle();
   await rig.settle();
   assert.deepEqual([await roundsOf(rig), await noteOf(rig), await rig.row('W-1'), rig.asked.map((item) => item.text), rig.revises.length, rig.runner.starts], [[1, null], note, WAIT_ROW, [WAIT_QUESTION], 2, []]);
-  assert.deepEqual([await rig.revisions.files.staged(W1), (await rig.history.read('app', 'W-1')).length], [undefined, 1]);
+  assert.deepEqual([await rig.revisions.files.staged(W1), (await rig.history.read('app', 'W-1')).length], [undefined, 2]);
 });
 
 test('targeted revision: a replay after a restart whose note cannot be written leaves the intent, and the next restart ends the round once; the source text alone on disk, without the stage, counts none', async (t) => {
   t.mock.method(console, 'error', () => undefined);
   const rig = await revisionRig('targeted-replay', { rounds: 3 }, { patch: TARGETED });
   await takeSlot(rig);
-  const input = await rig.put('W-1');
+  const input = await planned(rig);
   const source = await rig.check('W-1', ['blocker']);
   const proposed = planText('W-1', 'Change README.md.');
   const files = rig.revisions.files;
@@ -4634,11 +4765,12 @@ test('targeted revision: a replay after a restart whose note cannot be written l
   rig.restart();
   await rig.settle();
   await rig.settle();
-  assert.deepEqual([await roundsOf(rig), (await noteOf(rig))?.waits, await rig.row('W-1'), rig.asked.length, (await rig.history.read('app', 'W-1')).length], [[1, null], waits, WAIT_ROW, 1, 1]);
+  assert.deepEqual([await roundsOf(rig), (await noteOf(rig))?.waits, await rig.row('W-1'), rig.asked.length, (await rig.history.read('app', 'W-1')).length], [[1, null], waits, WAIT_ROW, 1, 2]);
+  assert.equal((await rig.history.read('app', 'W-1'))[1]!.planner, true);
   // Only the source text is there and the stage is gone.
   const old = await revisionRig('targeted-replay-old', { rounds: 3 }, { patch: TARGETED });
   await takeSlot(old);
-  await old.put('W-1');
+  await planned(old);
   await old.check('W-1', ['blocker']);
   old.sandbox = 'SF_SANDBOX is off.';
   await old.store.write({ ...(await old.store.read()), entries: [{ ...W1, queued_at: old.now(), revision }] });
@@ -4656,7 +4788,7 @@ test('targeted revision: with the new text on disk, a changed and an unchanged o
         const what = `${changed ? 'changed' : 'unchanged'}, ${lost}, note ${published}`;
         const rig = await revisionRig(`targeted-recover-${made += 1}`, { rounds: 3 }, { patch: TARGETED });
         await takeSlot(rig);
-        const input = await rig.put('W-1');
+        const input = await planned(rig);
         const source = await rig.check('W-1', ['blocker']);
         rig.clock.advance(100);
         const text = changed ? await rig.put('W-1', 'Change README.md.') : input;
@@ -4698,7 +4830,7 @@ test('targeted revision: a check that is due after the revised Task was written 
       const rig = await revisionRig(`targeted-note-${targeted}-${restarted}`, { rounds: 3 }, { patch: { targeted } });
       rig.outcome = targeted ? answersWith(true) : undefined;
       await takeSlot(rig);
-      const input = await rig.put('W-1');
+      const input = await planned(rig);
       await rig.queue.add('app', 'W-1');
       await rig.check('W-1', ['blocker']);
       const write = rig.revisions.files.writeBoundary;

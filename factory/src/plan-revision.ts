@@ -22,7 +22,7 @@ import {
   type CodexCheckSettings, combinedCounts, type QuestionReason, type RevisionCheckout, type RevisionFinding, revisionFindings, type RevisionOutcome, type RevisionQuestions, revisionQuestion,
 } from './task-check-codex.js';
 import { isDraft, readTask, taskSha256, type TicketRef } from './task-file.js';
-import type { TicketHistory } from './ticket-history.js';
+import { lastWord, type LastWord, type TicketHistory } from './ticket-history.js';
 
 export const REVISION_RETRY_MS = 10 * 60_000;
 export const MAX_REVISION_FAILURES = 2;
@@ -39,6 +39,8 @@ export interface RevisionTarget {
   rounds: number;
   // Codex returns edits and answers. Set at the launch, and kept whatever the settings say later.
   targeted?: true;
+  // Whose the last word on the text is. Set beside targeted.
+  lastWord?: LastWord;
 }
 
 // Use the exact commit the check read.
@@ -696,13 +698,14 @@ export class PlanRevisions {
     await this.#o.queue.withTicket(ws, target.ticket, async () => {
       const entry = (await this.#o.entries()).find((other) => other.workspace === ws && other.ticket === target.ticket);
       const text = await readTask(target.workspace, target.ticket).catch(() => undefined);
+      const word = lastWord(await this.#o.history.read(ws, target.ticket), target.textSha);
       if (this.#running !== undefined || this.#ended !== ended || this.#closed || entry === undefined || text === undefined || taskSha256(text) !== target.textSha || isDraft(text)
         || writable(entry, target.textSha)?.rounds !== target.rounds || (await this.#liveJob(entry)) || (await this.#o.history.approvedAt(ws, target.ticket, target.textSha)) !== undefined) {
         return;
       }
       const { stance } = await this.#stance(ws);
       if (belowCap(stance, target.rounds) && this.#o.updating?.() !== true) {
-        this.#launch({ ...target, ...(stance.policy!.targeted ? { targeted: true } : {}) }, revisionCodexSettings(this.#o.codex, stance.policy!));
+        this.#launch({ ...target, ...(stance.policy!.targeted ? { targeted: true, lastWord: word } : {}) }, revisionCodexSettings(this.#o.codex, stance.policy!));
       }
     });
   }

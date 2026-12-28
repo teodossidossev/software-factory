@@ -11,7 +11,7 @@ import { belowCap, type RevisionStance } from './plan-revision-settings.js';
 import { type CheckRecord, type CheckStore, currentCheckSha256, recordVerdict } from './task-check.js';
 import { combinedCounts } from './task-check-codex.js';
 import { readTask, taskSha256, type TicketRef, writeTask } from './task-file.js';
-import type { TicketHistory } from './ticket-history.js';
+import { lastWord, type LastWord, type TicketHistory } from './ticket-history.js';
 
 export const freshState =(textSha: string): RevisionState => ({ text_sha256: textSha, rounds: 0, failures: 0, retry_at: null, recheck_after: [], question_id: null, forced: null, apply: null });
 const keyOf = (ref: TicketRef): string => `${ref.workspace}/${ref.ticket}`;
@@ -47,9 +47,18 @@ export interface WriteTarget {
   textSha: string;
   rounds: number;
   record: CheckRecord;
+  // The case that the edits of a targeted revision were judged by.
+  lastWord?: LastWord;
 }
 
-const recordOf = (w: RevisionWrites, ref: TicketRef) => (sha256: string): Promise<unknown> => w.history.append(ref.workspace, ref.ticket, { kind: 'revised', by: 'factory', sha256 });
+const wordOn = async (w: RevisionWrites, ref: TicketRef, textSha: string): Promise<LastWord> => lastWord(await w.history.read(ref.workspace, ref.ticket), textSha);
+
+// inputSha is the digest of the text that was revised. When the last word on that text is the planner's
+// as the event is recorded, the event says so: the revised text then counts as the planner's too.
+const recordOf = (w: RevisionWrites, ref: TicketRef, inputSha: string) => async (sha256: string): Promise<void> => {
+  const planner = (await wordOn(w, ref, inputSha)) === 'planner';
+  await w.history.append(ref.workspace, ref.ticket, { kind: 'revised', by: 'factory', sha256, ...(planner ? { planner } : {}) });
+};
 
 async function markAttempt(w: RevisionWrites, ref: TicketRef, name: string | undefined, fields: Partial<RevisionAttempt>): Promise<void> {
   const attempt = name === undefined ? undefined : await w.files.attempt(ref, name).catch(() => undefined);
@@ -74,6 +83,10 @@ export async function applyRevision(w: RevisionWrites, target: WriteTarget, text
     const workspace = await w.resolve(ws);
     const task = await readTask(workspace, target.ticket).catch(() => undefined);
     if (task === undefined || taskSha256(task) !== target.textSha || (await w.history.approvedAt(ws, target.ticket, target.textSha)) !== undefined) {
+      return 'dropped';
+    }
+    // The same text can have been written again by someone else while Codex ran.
+    if (target.lastWord !== undefined && (await wordOn(w, ref, target.textSha)) !== target.lastWord) {
       return 'dropped';
     }
     const record = await w.store.read(ws, target.ticket, await currentCheckSha256(workspace, target.ticket, task));
@@ -104,7 +117,7 @@ export async function applyRevision(w: RevisionWrites, target: WriteTarget, text
     let written = newSha;
     try {
       if (newSha !== target.textSha) {
-        written = (await writeTask(workspace, target.ticket, text, w.jobs, { expectedSha256: target.textSha, preserveFrontMatter: true, record: recordOf(w, ref) })).sha256;
+        written = (await writeTask(workspace, target.ticket, text, w.jobs, { expectedSha256: target.textSha, preserveFrontMatter: true, record: recordOf(w, ref, target.textSha) })).sha256;
       }
     } catch (error) {
       await clear();
@@ -138,7 +151,7 @@ async function finalize(w: RevisionWrites, entry: QueueEntry, save: () => Promis
   const since = Date.parse(state.apply?.at ?? '') || 0;
   const unchanged = state.apply?.intent_sha256 === state.apply?.new_sha256;
   if (!unchanged && !(await w.history.read(entry.workspace, entry.ticket)).some((event) => event.kind === 'revised' && event.sha256 === written && Date.parse(event.ts) >= since)) {
-    await recordOf(w, entry)(written);
+    await recordOf(w, entry, state.apply!.intent_sha256)(written);
   }
   if (!(await published(w, entry, written, since))) {
     // Without a readable attempt the note is an ordinary one, whose full check finds the plan's state.
@@ -221,7 +234,7 @@ export async function recoverRevision(w: RevisionWrites, entry: QueueEntry): Pro
     if (onDisk === apply.intent_sha256 && current.force !== true && !(await w.liveJob(current)) && (await w.history.approvedAt(entry.workspace, entry.ticket, apply.intent_sha256)) === undefined
       && staged?.meta.intent_sha256 === apply.intent_sha256 && taskSha256(staged.text) === apply.new_sha256 && (await replayable(w, current, workspace, task!, staged.meta))
       && belowCap(await w.stance(entry.workspace), state.rounds)) {
-      const written = await writeTask(workspace, entry.ticket, staged.text, w.jobs, { expectedSha256: apply.intent_sha256, preserveFrontMatter: true, record: recordOf(w, entry) }).then((result) => result.sha256, (error: unknown) => {
+      const written = await writeTask(workspace, entry.ticket, staged.text, w.jobs, { expectedSha256: apply.intent_sha256, preserveFrontMatter: true, record: recordOf(w, entry, apply.intent_sha256) }).then((result) => result.sha256, (error: unknown) => {
         console.error(`warning: the plan revision of ${keyOf(entry)} could not be written again after a restart (${errorText(error)}); it is dropped.`);
         return undefined;
       });

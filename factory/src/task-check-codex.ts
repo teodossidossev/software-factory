@@ -11,6 +11,7 @@ import { FactoryError } from './errors.js';
 import { plural } from './queue-plan.js';
 import { type CodexRunSettings, codexRunSettings, type CodexTask, findBwrap, GATE_SANDBOX_UNAVAILABLE, noTokens, redactedGateOutcome, runCodex } from './gate.js';
 import type { GateTokens } from './jobs.js';
+import { droppedProtected, PROTECTED_KINDS } from './plan-protection.js';
 import { applyTargeted, hasBody, type RevisionAnswer, type TargetedOutput, targetedPrompt, targetedTask, UnusableAnswer } from './plan-revision-targeted.js';
 import { listSkills, type SkillBlocks, type SkillList } from './planning-skills.js';
 import { Redactor } from './redact.js';
@@ -22,7 +23,7 @@ import { guardJiraWrite } from './jira-plan.js';
 import { SKILL_BLOCKS_LINE, type SkillNames } from './skills.js';
 import { checkTaskContent, TASK_DIR, taskSha256, type TicketRef, withFrontMatterOf } from './task-file.js';
 import type { CheckFinding, CheckOutput, CheckRecord } from './task-check.js';
-import { type RecordedKind, TicketHistory } from './ticket-history.js';
+import { type LastWord, type RecordedKind, TicketHistory } from './ticket-history.js';
 
 export { CHECK_TOOLS_SENTENCE, codexCheckSchema, withTaskFolderHidden } from './codex-reader.js';
 
@@ -258,66 +259,6 @@ export function revisionPrompt(ticket: string, task: string, findings: readonly 
   ].join('\n');
 }
 
-// Protect decisions sections and whole list items or paragraphs containing
-// a quote of at least three characters or an approval, waiver or grant word.
-const QUOTATION = /“[^”]{3,}”|"[^"]{3,}"/;
-const PERMISSION = /\b(?:approv|waiv|grant)\w*/i;
-const HEADING = /^(#{1,6})\s/;
-const LIST_ITEM = /^(?:[-*+]|\d+[.)])\s/;
-export function protectedLines(task: string): string[] {
-  const lines = task.split(/\r?\n/);
-  return protectedIndexes(task).map((index) => lines[index]!.trim());
-}
-
-// The zero-based places of those lines among all lines of the Task. Another line with the same text
-// is not protected.
-export function protectedIndexes(task: string): number[] {
-  const all = task.split(/\r?\n/);
-  const close = all[0] === '---' ? all.indexOf('---', 1) : -1;
-  const lines = all.slice(close + 1).map((line) => line.trim());
-  const kept = new Set<number>();
-  let unit: number[] = [];
-  const flush = (): void => {
-    const text = unit.map((index) => lines[index]).join('\n');
-    if (QUOTATION.test(text) || PERMISSION.test(text)) {
-      unit.forEach((index) => kept.add(index));
-    }
-    unit = [];
-  };
-  let decisions: number | undefined;
-  for (const [index, line] of lines.entries()) {
-    const heading = HEADING.exec(line);
-    if (heading !== null) {
-      flush();
-      const level = heading[1]!.length;
-      if (decisions !== undefined && level <= decisions) {
-        decisions = undefined;
-      }
-      if (decisions === undefined && /decision/i.test(line)) {
-        decisions = level;
-      }
-    } else if (line === '') {
-      flush();
-    } else {
-      if (LIST_ITEM.test(line)) {
-        flush();
-      }
-      unit.push(index);
-    }
-    if (decisions !== undefined && line !== '') {
-      kept.add(index);
-    }
-  }
-  flush();
-  return [...kept].sort((a, b) => a - b).map((index) => index + close + 1);
-}
-
-// Match trimmed lines anywhere in the output. Order and repetition do not matter.
-export function droppedProtected(input: string, output: string): string[] {
-  const kept = new Set(output.split(/\r?\n/).map((line) => line.trim()));
-  return protectedLines(input).filter((line) => !kept.has(line));
-}
-
 export const REVISION_SCHEMA: Record<string, unknown> = { type: 'object', properties: { task: { type: 'string' } }, required: ['task'], additionalProperties: false };
 export const revisionOutput = z.strictObject({ task: z.string() });
 export const REVISION_SCHEMA_FILE = 'revision-schema.json';
@@ -344,6 +285,8 @@ export interface RevisionRun {
   findings: RevisionFinding[];
   // Codex returns edits and answers in place of the whole Task. Set at the launch.
   targeted?: boolean;
+  // Whose the last word on the text is, for a targeted revision. Missing means unknown.
+  lastWord?: LastWord;
   stateDir: string;
   worktreeRoot: string;
   configDir: string;
@@ -416,7 +359,8 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     if (run.signal.aborted) {
       return cancelled();
     }
-    const prompt = run.targeted === true ? targetedPrompt(run.ticket, run.task, { tools: REVISION_TOOLS_SENTENCE, findings: promptFindings(run.findings), skills: skills?.text })
+    const lastWord = run.lastWord ?? 'unknown';
+    const prompt = run.targeted === true ? targetedPrompt(run.ticket, run.task, { lastWord, tools: REVISION_TOOLS_SENTENCE, findings: promptFindings(run.findings), skills: skills?.text })
       : revisionPrompt(run.ticket, run.task, run.findings, skills?.text);
     const outcome = await (deps.runCodex ?? runCodex)<{ task: string } | TargetedOutput>(prompt, {
       codexPath: settings.gate.codexPath, cwd: checkout.root, dir, model: settings.model, effort: settings.effort, timeoutMs: settings.timeoutMs,
@@ -440,7 +384,7 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     let answers: RevisionAnswer[] | undefined;
     try {
       if ('edits' in outcome.output) {
-        ({ task: text, answers } = applyTargeted(run.task, protectedIndexes(run.task), outcome.output, run.findings.length, (value) => redactor.freeText(value)));
+        ({ task: text, answers } = applyTargeted(run.task, lastWord, outcome.output, run.findings.length, (value) => redactor.freeText(value)));
         if (!hasBody(text)) {
           throw new FactoryError('invalid_content', 'nothing is left below its front matter.');
         }
@@ -453,9 +397,10 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     } catch (error) {
       return fail('failed', error instanceof UnusableAnswer ? error.message : `The revision is not a usable Task file: ${errorText(error)}`, outcome.tokens);
     }
-    const dropped = droppedProtected(run.task, text);
+    // A targeted answer has passed its own check of the protected lines, which knows their places.
+    const dropped = answers === undefined ? droppedProtected(run.task, text) : [];
     if (dropped.length > 0) {
-      return fail('failed', `The revision drops or changes ${plural(dropped.length, 'protected line')} of the Task (a decision, a quotation, an approval, a waiver or a grant); it is not used.`, outcome.tokens);
+      return fail('failed', `The revision drops or changes ${plural(dropped.length, 'protected line')} of the Task (${PROTECTED_KINDS}); it is not used.`, outcome.tokens);
     }
     return { ok: true, task: text, ...(answers === undefined ? {} : { answers }), tokens: outcome.tokens, ...sent };
   } catch (error) {

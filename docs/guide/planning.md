@@ -602,9 +602,11 @@ Workflow settings shows each of these lists and where it comes from.
 
 ### A step of your own
 
-Claude or Codex can read every change by a skill of your choice right after Implement, before the
-reviews. In **Steps** in Workflow settings, choose "Add a step" after Implement and pick a skill. For all workspaces
-that use the shared settings, choose "All workspaces" first.
+Claude or Codex can read by a skill of your choice at two places: every change right after Implement,
+before the reviews, and the Task with the code
+[before the Implementer begins](#before-the-implementer-begins). For a step after Implement choose
+"Add a step" there in **Steps** in Workflow settings and pick a skill. For all workspaces that use the
+shared settings, choose "All workspaces" first.
 
 Or add the step to a workspace's file, or to the shared file for all workspaces:
 
@@ -659,11 +661,44 @@ reviews and replaces none of them. If it fails, the job stops at
 `review_failed` ([When a job stops](when-a-job-stops.md#errors-of-the-reviewers)).
 
 Not possible yet: a second step after Implement (name both skills in one step instead); a step at another
-place than after Implement or, for the plan, with the plan check
+place than before or after Implement or, for the plan, with the plan check
 ([A step that reads the plan](#a-step-that-reads-the-plan)); one that changes the code or the plan; a
 command as the reader; one that asks you what to do with its comments; and another step after the job
 than the message below. A file that asks for one is refused when it is checked, and the message says what to
 write instead.
+
+#### Before the Implementer begins
+
+With `insert_before` a step reads the Task, its pictures and the code as they stand before the first
+change:
+
+```yaml
+schema_version: 1
+extends: classic
+insert_before:
+  - before: implement
+    step:
+      id: look_first
+      executor: claude
+      action: skill
+      skills: [codebase-design]
+```
+
+`before` is always `implement`, and the step takes the fields of the example above. Several steps read
+one after the other in the order of the file, and each sees what the ones before it found. What becomes
+of its comments:
+
+- With `findings: comments`, also when you leave the line out, its summary and its comments go to the
+  Implementer with the first prompt. They stay on the job's page too.
+- With `findings: fail` a comment that asks for a change stops the job before the first change.
+  **Retry** lets the step read again. When the Task itself has to change, abort the job, change the
+  Task and start it again.
+
+The job shows these steps by their names until the Implementer begins. Until then you can pause, resume,
+abort and restart it, and a message has to wait. When a step fails, the job stops at `own_step_failed`,
+and **Retry** runs it again. These steps run with the reviews off too; `optional: true` with
+`enabled: false` switches one off. Workflow settings shows them, but you add and change them only in the
+file for now.
 
 #### A message after the merge
 

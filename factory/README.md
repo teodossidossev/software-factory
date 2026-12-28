@@ -1024,6 +1024,14 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   `fail` leads on. Without one the job stops at `own_step_failed`, and
   `limits.technical_failure_retries` does not count for it: the attempt in the checkpoint is marked
   `judged`, and only Retry runs the step again.
+- **When the rounds run out** (`src/execution/workflow-step-control.ts`). In a workflow of own steps
+  alone a failed step whose transition for `fail` has used its `cap` stops the job at
+  `workflow_edge_question` in place of `workflow_edge_cap`. Yes routes the visit as a pass, while its
+  saved result, comments and files stay a failure. No follows the same transition once more, and the
+  next failure asks again. One write saves the answer on the visit (`cap_answer`: `answer`, `text`)
+  together with the route it chose, so a runner that ends after it follows that route once, and one
+  that ends before it asks again. Later steps read `cap_answer` beside the result. A mixed workflow
+  and every other limit keep their stops.
 - **The form of the merge request** (`src/mr-form.ts`). `title` and `template` of the step with the
   handler `mr_text`, and of no other. `title` is one line with the words `{summary}` (once), `{type}`
   and `{ticket}`; `template` is Markdown whose `## ` headings, all of them, in their order and no
@@ -1624,6 +1632,10 @@ refuse the result or follow it as a failed session. Its migration from 39 change
 Version 41: a step with skills may have `files`, also in its saved result and its `own_step` event. An
 older factory refuses such a result. It can also take the step up as one that only reads, or start one
 without the files of the steps before it. Its migration from 40 changes nothing.
+
+Version 42: a job may stop at `workflow_edge_question`, and its attempt in the checkpoint may hold the
+answer to it (`cap_answer`). An older factory treats the stop as an ordinary one and cannot follow a
+saved answer. Its migration from 41 changes nothing: no job was asked.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`

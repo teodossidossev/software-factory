@@ -478,7 +478,7 @@ const ST_RULES = [
   'A day costs more than twice the median of the days with a cost among the 30 days before (with at least 7 such days), and at least $5.',
 ];
 
-const stMoney = (value: unknown): string => (typeof value !== 'number' ? '—' : value >= 100 ? `$${Math.round(value)}` : `$${value.toFixed(2)}`);
+const stMoney = (value: unknown): string => (typeof value !== 'number' ? '—' : value >= 100 ? `$${Math.round(value).toLocaleString('en-US')}` : `$${value.toFixed(2)}`);
 function stTokens(value: number): string {
   if (value >= 999500) {
     return `${(value / 1e6).toFixed(1)}M`;

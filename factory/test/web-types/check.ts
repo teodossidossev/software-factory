@@ -328,8 +328,6 @@ export interface Checks {
   GoalsWeek: Copy<GoalsWeek, ServerGoals['weeks'][number]>;
   GoalsHumanFindings: Copy<GoalsHumanFindings, ServerGoals['weeks'][number]['human_mr_findings']>;
   GoalsLinkedBugs: Copy<GoalsLinkedBugs, ServerGoals['weeks'][number]['recorded_linked_bugs']>;
-  GoalsEngine: Same<GoalsEngine, Goals.GoalsEngine>;
-  GoalsEngines: Copy<GoalsEngines, ServerGoals['engines']>;
   GoalsTicketRef: Copy<GoalsTicketRef, ServerGoals['coverage']['undated'][number]>;
   GoalsGroupWeek: Copy<GoalsGroupWeek, ServerGoals['overview']['weeks'][number]['factory']>;
   GoalsOverviewWeek: Copy<GoalsOverviewWeek, ServerGoals['overview']['weeks'][number]>;

@@ -645,11 +645,13 @@ test('dashboard (SF-117, SF-654): GET api/stats with days 7, 30 or 90, or weeks 
 test('dashboard (SF-363): GET api/goals with no query or one workspace, with the token only; any other key, a repeated key, a bad name or a longer path is an empty 404; POST is 405', async () => {
   await withDashboard('dash-goals', fakeActions(), async (dashboard, { jobs, job }) => {
     const base = dashboard.url;
-    await jobs.write({ ...job, workspace: 'web', ticket: 'W-1', branch: 'W-1-x', state: 'pushed', points: 3, created_at: new Date(Date.now() - 60_000).toISOString() });
+    await jobs.write({ ...job, workspace: 'web', ticket: 'W-1', branch: 'W-1-x', state: 'pushed', points: 3, engine: 'workflow', created_at: new Date(Date.now() - 60_000).toISOString() });
     await jobs.appendEvent('web', 'W-1', { ts: new Date().toISOString(), iteration: 0, type: 'merged_on_target', commit: null, target: 'main' });
     const all = await fetchRaw(new URL('api/goals', base));
     assert.deepEqual([all.status, all.headers['content-type']], [200, 'application/json; charset=utf-8']);
     const payload = JSON.parse(all.body);
+    // Neither the answer nor a Task of it names an engine, though the run's record does.
+    assert.doesNotMatch(all.body, /"engines?":/);
     assert.deepEqual([payload.workspace, payload.workspaces, payload.coverage.completed], [null, ['app', 'web'], 1]);
     assert.equal(payload.local_date, localTime(payload.generated_at)!.slice(0, 10));
     assert.deepEqual(payload.weeks[0].tickets.map((row: { workspace: string; ticket: string }) => `${row.workspace}/${row.ticket}`), ['web/W-1']);

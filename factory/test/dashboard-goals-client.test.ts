@@ -1,16 +1,16 @@
 // The weekly delivery on Stats, in goals.js, run under node:vm against the fake page of
 // test/support/fake-dom.ts: #goals opens Stats in the same history entry; api/goals is read with the
 // workspace of the top bar, and an older answer after a newer request is ignored; the period (6 or 12
-// weeks) reads it no second time; the four tiles of this week beside the previous one, each kept with
-// what would supply it when its measure is missing; the three charts oldest first; the closed
-// disclosure with the tables of the weeks shown joined by week, the engine cohorts and their
-// denominators, the measured and the not measured yet lists (first-plan intervals with unpointed and
-// estimated durations, cost per point with missing points or usage and a measured zero, budget
-// calibration sparse or usable, findings of human reviews measured zero, linked bugs mature or
-// incomplete), the coverage and the budget calibration; a week's Tasks in a labelled side panel
-// (timestamps, estimated first writes, what closes it and where the focus goes then); a failed read,
-// Retry and an empty selection. Script checks, not browser acceptance. The page itself, its two reads
-// and the jobs: dashboard-stats-client.test.ts.
+// weeks) reads it no second time; the four weekly tiles of this week beside the previous one, each kept
+// with what would supply it when its measure is missing; the three charts oldest first; the closed
+// disclosure with the tables of the weeks shown joined by week, the measured and the not measured yet
+// lists (first-plan intervals with unpointed and estimated durations, cost per point with missing
+// points or usage and a measured zero, budget calibration sparse or usable, findings of human reviews
+// measured zero, linked bugs mature or incomplete), the coverage and the budget calibration; a week's
+// Tasks in a labelled side panel (timestamps, estimated first writes, what closes it and where the
+// focus goes then); a failed read, Retry and an empty selection. Script checks, not browser
+// acceptance. The page itself, its two reads, the tile of the cost and the jobs:
+// dashboard-stats-client.test.ts.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -25,7 +25,7 @@ const NO_ACTIONS = { say: 0, settle: 0, accept: 0, quick_fix: 0 };
 
 function ticket(name: string, extra: Record<string, unknown> = {}) {
   return {
-    workspace: 'app', ticket: name, points: 3, engine: 'classic', runs: 2, first_write: '2026-11-02T07:00:00.000Z', first_write_estimated: false, first_start: '2026-11-02T08:00:00.000Z', first_ready: '2026-11-03T07:00:00.000Z',
+    workspace: 'app', ticket: name, points: 3, runs: 2, first_write: '2026-11-02T07:00:00.000Z', first_write_estimated: false, first_start: '2026-11-02T08:00:00.000Z', first_ready: '2026-11-03T07:00:00.000Z',
     landed_at: '2026-11-04T08:30:00.000Z', landing: 'merge_request', merged_at: '2026-11-04T09:29:59.5+01:00', to_merge_s: 178200, to_ready_s: 86400,
     claude_usd: measure(4.5, 3, 1), claude_tokens: measure(1_500_000, 2, 0), codex_tokens: measure(null, 0, 1),
     actions: { say: 2, settle: 1, accept: 1, quick_fix: 0 }, actions_partial: true, findings_at_accept: 2, findings_unknown: 0,
@@ -57,9 +57,9 @@ function overviewWeek(day: string, extra: Record<string, unknown> = {}) {
 // The 12 weeks, the given ones replaced.
 const overview = (weeks: Record<string, Record<string, unknown>>, first: string | null = null) => ({ first_pointed_week: first, weeks: MONDAYS.map((day) => overviewWeek(day, weeks[day] ?? {})) });
 
-// A-2 has a recorded workflow landing.
+// A-2 landed on the target, without points or a first write.
 const A2 = ticket('A-2', {
-  engine: 'workflow', points: null, landing: 'merged_on_target', merged_at: null, first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1,
+  points: null, landing: 'merged_on_target', merged_at: null, first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1,
   question_responses: { implementer: { answered: 0, duration: measure(null, 0, 0) }, coordinator: { answered: 0, duration: measure(null, 0, 0) } }, plan_approval_count: 0, plan_approval_times: [],
 });
 
@@ -75,14 +75,6 @@ const EARLY = week('2026-11-02', [ticket('A-1'), A2], {
 function payload(extra: Record<string, unknown> = {}) {
   return {
     generated_at: '2026-11-12T12:05:00.000Z', local_date: '2026-11-12', workspace: null, workspaces: ['app', 'web'],
-    // Each cohort over its own Tasks: A-1 classic with its 3 points, A-2 workflow without points.
-    engines: {
-      classic: [week('2026-11-09', []), week('2026-11-02', [ticket('A-1')], { human_mr_findings: { findings: 3, covered: 1, pending: 0, gaps: 0 } })],
-      workflow: [week('2026-11-09', []), week('2026-11-02', [A2], {
-        pointed: 0, points: 0, to_merge: interval({ unknown: 1, covered: 0 }), claude_usd: series({ covered: 0, partial: 0, unknown: 1, unpointed: 1 }),
-        human_mr_findings: { findings: 0, covered: 0, pending: 0, gaps: 1 }, recorded_linked_bugs: { known: 0, merge_time_known: 0, link_gaps: 0, maturity: 'unknown' },
-      })],
-    },
     weeks: [week('2026-11-09', []), EARLY],
     // The same two app Tasks in the product group of 2026-11-02.
     overview: overview({ '2026-11-02': { product: group(2, 23, 24.5), actions: EARLY.actions, actions_partial: 1, actions_per_task: 2, claude_usd: EARLY.claude_usd, to_merge: EARLY.to_merge, to_ready: EARLY.to_ready } }),
@@ -156,7 +148,8 @@ const find = (page: Page, key: string): FakeElement => root(page).querySelector(
 const tables = (page: Page): FakeElement => root(page).querySelector('details.st-numbers')!;
 const sectionOf = (page: Page, title: string): FakeElement => (tables(page).querySelector('.st-numbers-body')!.children as FakeElement[]).find((child) => child.tagName === 'SECTION' && child.querySelector('h3')!.textContent === title)!;
 const rowsOf = (table: FakeElement): string[][] => table.querySelectorAll('tbody > tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent));
-const tiles = (page: Page): string[] => body(page).querySelectorAll('.gl-tiles .st-tile').map((tile) => tile.textContent);
+// The weekly tiles, without the tile of the cost before them, which belongs to the jobs.
+const tiles = (page: Page): string[] => body(page).querySelectorAll('.gl-tiles .st-tile').map((tile) => tile.textContent).filter((text) => !text.startsWith('Cost at API prices'));
 const chart = (page: Page, id: string): FakeElement | undefined => body(page).querySelectorAll('.gl-chart').find((box) => box.dataset.chart === id);
 const plot = (page: Page, group: 'factory' | 'product'): FakeElement => chart(page, 'time')!.querySelectorAll('.gl-plot').find((box) => box.dataset.plot === group)!;
 const tips = (box: FakeElement): string[] => box.querySelectorAll('title').map((title) => title.textContent);
@@ -239,7 +232,7 @@ const HEADLINE = overview({
   '2026-09-21': { factory: group(5, 1, 1), product: group(1, 4, 40) },
 }, '2026-11-09');
 
-test('goals client: the four tiles, this week so far beside the previous week, in both periods: landings by group, actions per Task with their breakdown and partial counts, the recorded cost per point and the factory median', async () => {
+test('goals client: the four weekly tiles, this week so far beside the previous week, in both periods: landings by group, actions per Task with their breakdown and partial counts, the recorded cost per point and the factory median', async () => {
   const page = await openGoals(payload({ overview: HEADLINE }));
   const shown = [
     'Landed Tasks46This week so far: 44 in the factory, 2 in products; previous week 41',
@@ -444,7 +437,7 @@ test('goals client: not measured yet with what is missing and how to get it: no 
   assert.equal(listOf(sparse, 'Measured over the landings of the last 90 days (UTC)'), undefined);
 });
 
-test('goals client: the tables, closed at first, of the Mondays shown newest first joined by week: an empty Monday says so, nothing unavailable; the cohorts with their own denominators; open across a period change', async () => {
+test('goals client: the tables, closed at first, of the Mondays shown newest first joined by week: an empty Monday says so, nothing unavailable; no table by engine; open across a period change', async () => {
   const page = await openGoals();
   assert.equal(tables(page).open, false);
   assert.equal(tables(page).querySelector('summary')!.textContent, 'Show the numbers as a table');
@@ -472,27 +465,16 @@ test('goals client: the tables, closed at first, of the Mondays shown newest fir
     '3 known · 1/2 covered · 0 pending · 1 gaps', '1 known · 1/2 merge times known · 0 link gaps · immature',
   ]);
 
-  const engines = sectionOf(page, 'By engine');
-  assert.match(engines.textContent, /Each Task counts under the engine of the run that first landed it/);
-  const cohorts = rowsOf(engines.querySelector('table')!);
-  assert.equal(cohorts.length, 12);
-  assert.deepEqual(cohorts.slice(0, 4).map((cells) => cells.slice(0, 4)), [
-    ['2026-11-09', 'Classic', none], ['2026-11-09', 'Workflow', none],
-    ['2026-11-02', 'Classic', '1', '3 (1 of 1 pointed)'], ['2026-11-02', 'Workflow', '1', '0 (0 of 1 pointed)'],
-  ]);
-  // The workflow cohort's own denominators: its one Task without points, nothing per point.
-  assert.deepEqual(cohorts[3]!.slice(4, 7), ['0 pt · 0% covered · 1 unknown', '0 pt · 0% covered · 1 unknown', '0 pt · 0% covered · 1 unknown · 1 without points']);
-  assert.deepEqual(cohorts[2]!.slice(9), ['3 known · 1/1 covered · 0 pending · 0 gaps', '0 known · 0/1 merge times known · 0 link gaps · unknown']);
-  assert.deepEqual(cohorts[3]!.slice(9), ['0 known · 0/1 covered · 0 pending · 1 gaps', '0 known · 0/1 merge times known · 0 link gaps · unknown']);
+  assert.deepEqual(tables(page).querySelectorAll('.st-numbers-body section > h3').map((node) => node.textContent), ['Weekly delivery', 'Coverage', 'Budget calibration']);
+  assert.doesNotMatch(tables(page).textContent, /engine/i);
 
   // Twelve weeks: the tables stay open and follow the period.
   await period(page, 12);
   assert.equal(tables(page).open, true);
   assert.equal(rowsOf(sectionOf(page, 'Weekly delivery').querySelector('table')!).length, 12);
-  assert.equal(rowsOf(sectionOf(page, 'By engine').querySelector('table')!).length, 24);
 });
 
-test('goals client: the estimated first writes: a positive count in each interval\'s cell of both tables, none for zero; the usage series\' partial and unknown counts', async () => {
+test('goals client: the estimated first writes: a positive count in each interval\'s cell, none for zero; the usage series\' partial and unknown counts', async () => {
   const estimated = ticket('A-1', { first_write_estimated: true, to_ready_s: null });
   const recorded = ticket('A-3', { first_write_estimated: false });
   const intervals = {
@@ -503,22 +485,20 @@ test('goals client: the estimated first writes: a positive count in each interva
   const day = '2026-11-09';
   const page = await openGoals(payload({
     weeks: [week(day, [estimated, recorded], intervals)],
-    engines: {
-      classic: [week(day, [estimated, recorded], intervals)],
-      workflow: [week(day, [ticket('A-4', { engine: 'workflow', points: null, first_write_estimated: true, to_ready_s: null })], {
-        to_merge: interval({ covered: 0, unpointed: 1, estimated: 1 }), to_ready: interval({ covered: 0, unknown: 1, estimated: 0 }),
-      })],
-    },
     overview: overview({ [day]: { product: group(2), actions_per_task: 2 } }),
   }));
   await openTables(page);
   const [row] = rowsOf(sectionOf(page, 'Weekly delivery').querySelector('table')!);
   assert.deepEqual(row!.slice(3, 5), ['16.5h / pt6 pt · 100% covered · 3 estimated', '8.0h / pt3 pt · 50% covered · 1 unknown']);
   assert.equal(row![6], '4k / pt3 pt · 50% covered · 1 partial · 4 unknown');
-  assert.deepEqual(rowsOf(sectionOf(page, 'By engine').querySelector('table')!).slice(0, 2).map((cells) => cells.slice(4, 6)), [
-    ['16.5h / pt6 pt · 100% covered · 3 estimated', '8.0h / pt3 pt · 50% covered · 1 unknown'],
-    ['0 pt · 0% covered · 1 estimated · 1 without points', '0 pt · 0% covered · 1 unknown'],
-  ]);
+  // No Task with points among the usable ones: the count of the estimates stands without a value per point.
+  const bare = await openGoals(payload({
+    weeks: [week(day, [ticket('A-4', { points: null, first_write_estimated: true, to_ready_s: null })], {
+      to_merge: interval({ covered: 0, unpointed: 1, estimated: 1 }), to_ready: interval({ covered: 0, unknown: 1, estimated: 0 }),
+    })],
+    overview: overview({ [day]: { product: group(1), actions_per_task: 2 } }),
+  }));
+  assert.deepEqual(rowsOf(sectionOf(bare, 'Weekly delivery').querySelector('table')!)[0]!.slice(3, 5), ['0 pt · 0% covered · 1 estimated · 1 without points', '0 pt · 0% covered · 1 unknown']);
 });
 
 test('goals client: "Show N Tasks" opens a labelled side panel of the week\'s Tasks with their fields as labelled values (estimated first write, host merge time verbatim); Close and Escape restore the toggle\'s focus; a second Escape goes back to the board', async () => {
@@ -542,15 +522,16 @@ test('goals client: "Show N Tasks" opens a labelled side panel of the week\'s Ta
     return terms.map((term, index) => [term, values[index]!]);
   };
   assert.deepEqual(fields(items[0]!), [
-    ['Engine', 'Classic'], ['Points', '3'], ['Runs', '2'], ['First Task write', '2026-11-02 09:00 (estimated: first Task check)'], ['First Start', '2026-11-02 10:00'], ['First ready', '2026-11-03 09:00'],
+    ['Points', '3'], ['Runs', '2'], ['First Task write', '2026-11-02 09:00 (estimated: first Task check)'], ['First Start', '2026-11-02 10:00'], ['First ready', '2026-11-03 09:00'],
     ['Observed landing', '2026-11-04 10:30 (merge request)'], ['Exact host merge time', '2026-11-04T09:29:59.5+01:00'], ['Write → ready', '1.0d'], ['Write → landing', '2.1d'],
     ['Claude USD', '$0.00'], ['Claude tokens', '1.5M'], ['Codex tokens', 'unknown'], ['Say / Settle / Accept / Quick fix', '2 / 1 / 1 / 0 (partial)'], ['Findings at Accept', '2'],
     ['Implementer answers', '2 · 1.5h'], ['Coordinator answers', '1 · time unavailable'], ['Plan approvals', '2 (2026-11-02 09:30, 2026-11-03 08:00)'],
   ]);
-  assert.deepEqual(fields(items[1]!).filter(([term]) => ['Engine', 'Points', 'First Task write', 'Observed landing', 'Exact host merge time', 'Write → landing', 'Findings at Accept'].includes(term)), [
-    ['Engine', 'Workflow'], ['Points', 'no points'], ['First Task write', 'unknown'], ['Observed landing', '2026-11-04 10:30 (on the target)'], ['Exact host merge time', 'Unknown'],
+  assert.deepEqual(fields(items[1]!).filter(([term]) => ['Points', 'First Task write', 'Observed landing', 'Exact host merge time', 'Write → landing', 'Findings at Accept'].includes(term)), [
+    ['Points', 'no points'], ['First Task write', 'unknown'], ['Observed landing', '2026-11-04 10:30 (on the target)'], ['Exact host merge time', 'Unknown'],
     ['Write → landing', 'unknown'], ['Findings at Accept', '2 (partial, 1 unknown)'],
   ]);
+  assert.doesNotMatch(panel.textContent, /engine/i);
   // Close: the panel goes, the focus back on the toggle.
   buttonOf(page, 'Close').click();
   await page.flush();
@@ -648,7 +629,7 @@ test('goals client: the budget calibration: the prompt for every workspace; the 
   // web, then app: while app's read is pending nothing of the other workspaces shows.
   await pick(page, 'web');
   await pick(page, 'app');
-  assert.deepEqual([root(page).querySelector('details.st-numbers'), root(page).querySelector('.gl-tiles')], [null, null]);
+  assert.deepEqual([root(page).querySelector('details.st-numbers'), tiles(page)], [null, []]);
   assert.match(body(page).textContent, /Reading weekly delivery records…/);
   const [, webRead, appRead] = goalsReads(page);
   appRead!.respond(200, payload({ workspace: 'app', budget_calibration: calibration('app') }));
@@ -714,13 +695,13 @@ test('goals client: a failed read with Retry; without a recorded landing the til
   buttonOf(page, 'Retry').click();
   await page.flush();
   assert.equal(goalsReads(page).length, 2);
-  goalsReads(page)[1]!.respond(200, payload({ weeks: [], engines: { classic: [], workflow: [] }, overview: overview({}), coverage: { completed: 0, pointed: 0, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 } }));
+  goalsReads(page)[1]!.respond(200, payload({ weeks: [], overview: overview({}), coverage: { completed: 0, pointed: 0, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 } }));
   await page.flush();
   assert.match(body(page).textContent, /No recorded landings yet: the charts fill in once a Task lands\./);
   assert.deepEqual([tiles(page).length, body(page).querySelector('.gl-chart')], [4, null]);
   await openTables(page);
   assert.deepEqual((tables(page).querySelector('.st-numbers-body')!.children as FakeElement[]).map((child) => (child.querySelector('h3') ?? child.querySelector('h4'))!.textContent),
-    ['Weekly delivery', 'By engine', 'Not measured yet', 'Coverage', 'Budget calibration']);
+    ['Weekly delivery', 'Not measured yet', 'Coverage', 'Budget calibration']);
   assert.match(sectionOf(page, 'Weekly delivery').querySelector('.gl-empty')!.textContent, /^No Task has a recorded landing yet: a week fills in once one lands\.$/);
   assert.equal(rowsOf(sectionOf(page, 'Weekly delivery').querySelector('table')!).every((cells) => cells[1] === 'No Tasks landed'), true);
 

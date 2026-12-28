@@ -1,6 +1,7 @@
 // stats-page.js, the page of Stats: one period of weeks for the workspace of the top bar. It reads the
 // weekly delivery and the jobs with their warnings apart, so each part shows when it comes and fails
-// alone. goals.js draws the first part, reports.js the second.
+// alone. goals.js draws the first part, reports.js the second. The tile of the period's cost comes from
+// the jobs and stands first among the weekly tiles, also before either answer.
 'use strict';
 
 // One of the two reads. data and error belong to key, what the read asks for. reading: an answer is
@@ -326,6 +327,33 @@ function stStatus(name: StPartName): HTMLElement {
   return line;
 }
 
+// The parts of the cost, by the roles that have a price. The own steps of a workflow are recorded as
+// last_review. The Codex gate has no price and stands in none.
+const ST_COSTS: ReadonlyArray<{ name: string; roles: readonly StatsRole[] }> = [
+  { name: 'Implement', roles: ['implementer'] }, { name: 'plan checks', roles: ['task_check'] },
+  { name: 'reviews and own steps', roles: ['claude_review', 'last_review'] }, { name: 'other', roles: ['simplify', 'digest', 'explanation'] },
+];
+
+// What the chosen period cost in the chosen workspace. It comes with the jobs, whose status below says
+// the reason of a failure and has the Retry.
+function stCostTile(): HTMLElement {
+  const { data, reading } = st.jobs;
+  const label = 'Cost at API prices';
+  const span = `Last ${st.weeks} weeks, ${state.filter === '' ? 'all workspaces' : state.filter}`;
+  if (data === null) {
+    return glTile(label, null, '', [span], reading ? 'Reading…' : 'Not read');
+  }
+  const parts = ST_COSTS.map(({ name, roles }) => {
+    const rows = data.roles.filter((row) => roles.includes(row.role));
+    return { name, usd: glSum(rows, (row) => row.cost_usd ?? 0), whole: rows.every((row) => row.complete) };
+  });
+  return glTile(label, `${parts.every((part) => part.whole) ? '' : 'At least '}${stMoney(data.totals.cost_usd)}`, '', [
+    `${span}: `,
+    ...parts.flatMap(({ name, usd, whole }, index): Array<string | [string]> => [`${index === 0 ? '' : ', '}${name} ${whole ? '' : 'at least '}`, [stMoney(usd)]]),
+    '. Codex has no price and is not in it.',
+  ]);
+}
+
 function stWarningLine(data: StatsPayload): HTMLElement[] {
   const open = stOpen(data).length;
   if (open === 0) {
@@ -336,18 +364,18 @@ function stWarningLine(data: StatsPayload): HTMLElement[] {
   return [line];
 }
 
-// The numbers of all jobs together. A median without a job to count is told in words.
+// The numbers of all jobs together but for their cost, which has a tile at the top of the page. A
+// median without a job to count is told in words.
 function stPeriodJobs(data: StatsPayload): HTMLElement {
   const { totals } = data;
   const { codex_tokens: tokens, jobs_finished: done, median_time_to_ready_s: ready, median_iterations: rounds } = totals;
   const section = stSection('Jobs in the period');
   const completed = done.completed ?? 0;
-  if (data.jobs.length === 0 && totals.cost_usd === 0 && tokens.input + tokens.output === 0 && done.total === 0) {
-    section.append(el('p', 'muted fs13', 'No jobs in this period: their cost, tokens and times show once one has run.'));
+  if (data.jobs.length === 0 && tokens.input + tokens.output === 0 && done.total === 0) {
+    section.append(el('p', 'muted fs13', 'No jobs in this period: their tokens and times show once one has run.'));
     return section;
   }
   section.append(stTiles(
-    stTile('Cost', stMoney(totals.cost_usd), 'As Claude\'s runs report it'),
     stTile('Codex gate tokens', stTokens(tokens.input + tokens.output), 'Input and output'),
     stTile('Jobs started', String(totals.jobs_started)),
     stTile('Jobs finished', String(done.total), `${done.pushed} pushed, ${done.aborted} aborted, ${done.failed} failed${completed > 0 ? `, ${completed} completed without a change` : ''}`),
@@ -452,10 +480,9 @@ function renderStats(): void {
   // The answer lists the Mondays newest first.
   const shown = delivery?.overview.weeks.slice(0, st.weeks) ?? [];
   const body = el('div', 'st-body');
-  body.append(stHead(), stStatus('delivery'));
-  if (delivery !== null) {
-    body.append(glTiles(delivery));
-  }
+  const tiles = stTiles(stCostTile(), ...(delivery === null ? [] : glTiles(delivery)));
+  tiles.classList.add('gl-tiles');
+  body.append(stHead(), stStatus('delivery'), tiles);
   if (jobs !== null) {
     body.append(...stWarningLine(jobs));
   }

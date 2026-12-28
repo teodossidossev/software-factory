@@ -202,7 +202,7 @@ test('weeks: Tasks by the week of their first landing, per-point ratios over the
   assert.ok(!JSON.stringify(all).includes('A-1-x') && !JSON.stringify(all).includes(env.state));
 });
 
-test('the first write: the earliest recorded write before the first Start (a write by file included), else the earliest valid stored Task check start, estimated (never a sidecar\'s); neither, unknown; the estimated counts per interval, unpointed and per engine', async () => {
+test('the first write: the earliest recorded write before the first Start (a write by file included), else the earliest valid stored Task check start, estimated (never a sidecar\'s); neither, unknown; the estimated counts per interval and unpointed', async () => {
   const env = await newEnv('goals-first-write');
   const jobs = new JobStore(env.state);
   const ready = on('2026-11-09', '12:00');
@@ -228,14 +228,14 @@ test('the first write: the earliest recorded write before the first Start (a wri
   await rows('F-1', [{ ts: on('2026-11-09', '07:30'), kind: 'fix_added', by: 'factory' }, { ts: on('2026-11-09', '08:00'), kind: 'written', by: 'file' }]);
   await check('F-1', 'a', on('2026-11-09', '06:00'));
   await landedJob('F-1', { points: 1 });
-  // F-2, two points, workflow: only a Fix and a write after its Start; its checks: one without a valid
+  // F-2, two points: only a Fix and a write after its Start; its checks: one without a valid
   // start, 07:00 and 06:00 (read in that order), and an attempt sidecar of 04:00 with no stored record.
   await rows('F-2', [{ ts: on('2026-11-09', '10:00'), kind: 'fix_added', by: 'factory' }, { ts: on('2026-11-09', '11:00'), kind: 'written', by: 'context_owner' }]);
   await check('F-2', 'a', 'not a time');
   await check('F-2', 'b', on('2026-11-09', '07:00'));
   await check('F-2', 'd', on('2026-11-09', '06:00'));
   await sidecar(join(env.state, 'checks', 'app', 'F-2', `${'c'.repeat(16)}.json`), 'task_check', null, on('2026-11-09', '04:00'), { cost: 1 });
-  await landedJob('F-2', { points: 2, engine: 'workflow' } as Partial<Job>);
+  await landedJob('F-2', { points: 2 });
   // F-3, one point: no history, no check: both intervals unknown.
   await landedJob('F-3', { points: 1 });
   // F-4, no points: no history, a check after its first ready: to ready runs backwards, to landing counts.
@@ -258,9 +258,6 @@ test('the first write: the earliest recorded write before the first Start (a wri
   const [week] = payload.weeks;
   assert.deepEqual(week!.to_merge, { sum: 52 * 3600, points: 3, tasks: 2, per_point: 52 * 3600 / 3, covered: 0.4, partial: 0, unknown: 2, unpointed: 1, estimated: 2 });
   assert.deepEqual(week!.to_ready, { sum: 10 * 3600, points: 3, tasks: 2, per_point: 10 * 3600 / 3, covered: 0.4, partial: 0, unknown: 3, unpointed: 0, estimated: 1 });
-  // Per engine: F-2 is the workflow cohort's only Task; the classic cohort keeps F-4's estimate.
-  assert.deepEqual([payload.engines.workflow[0]!.to_merge.estimated, payload.engines.workflow[0]!.to_ready.estimated], [1, 1]);
-  assert.deepEqual([payload.engines.classic[0]!.to_merge.estimated, payload.engines.classic[0]!.to_ready.estimated], [1, 0]);
 });
 
 test('overview: 12 local Mondays newest first, each first landing in the factory or the product group (a removed workspace and both registry flag values in product), empty Mondays, medians from the first Start over valid intervals only, the selection\'s actions and series, an older first pointed week; the workspace filter first', async () => {
@@ -1261,7 +1258,7 @@ async function bugLinks(state: string, workspace: string, ticket: string, conten
 }
 const bug = (id: string, reportedAt: string, createdAt: string, landedAt: string): Record<string, unknown> => ({ bug_id: id, reported_at: reportedAt, selector: 'T', created_at: createdAt, landed_at: landedAt, mr_key: null });
 
-test('Goals groups Tasks by their first recorded landing, including archived runs, and counts a missing engine as classic', async () => {
+test('Goals groups Tasks by their first recorded landing, including archived runs, whatever engine a run had: a Task counts once with the cost of every run until then, a later run stays out, and the answer names no engine', async () => {
   const env = await newEnv('goals-engines');
   const jobs = new JobStore(env.state);
   const engine = (record: Job, value: 'classic' | 'workflow'): Job => ({ ...record, engine: value }) as Job;
@@ -1275,7 +1272,7 @@ test('Goals groups Tasks by their first recorded landing, including archived run
   await event(jobs, 'app', 'E-2.20261103T120000Z', on('2026-11-03', '13:00'), merged);
   await makeJob(jobs, 'app', 'E-2', engine(job('app', 'E-2', { points: 1, created_at: on('2026-11-09', '09:00') }), 'classic'), [9]);
   await event(jobs, 'app', 'E-2', on('2026-11-10'), onTarget);
-  // E-3: without an engine field, the landing counts in the classic cohort.
+  // E-3: no engine field.
   await makeJob(jobs, 'app', 'E-3', job('app', 'E-3', { points: 3, created_at: on('2026-11-03', '09:00') }), [3]);
   await event(jobs, 'app', 'E-3', on('2026-11-04'), onTarget);
   // E-4: workflow, one point, the next week; E-5: workflow without points.
@@ -1284,39 +1281,22 @@ test('Goals groups Tasks by their first recorded landing, including archived run
   await makeJob(jobs, 'app', 'E-5', engine(job('app', 'E-5', { created_at: on('2026-11-03', '10:00') }), 'workflow'), [4]);
   await event(jobs, 'app', 'E-5', on('2026-11-04', '13:00'), onTarget);
 
+  // E-6: a classic run that was aborted, then a workflow run that landed first; a third run came later.
+  await makeJob(jobs, 'app', 'E-6.20261104T080000Z', engine(job('app', 'E-6', { state: 'aborted', points: 2, created_at: on('2026-11-03', '11:00') }), 'classic'), [4]);
+  await makeJob(jobs, 'app', 'E-6.20261106T080000Z', engine(job('app', 'E-6', { points: 2, created_at: on('2026-11-04', '11:00') }), 'workflow'), [6]);
+  await event(jobs, 'app', 'E-6.20261106T080000Z', on('2026-11-05', '14:00'), onTarget);
+  await makeJob(jobs, 'app', 'E-6', engine(job('app', 'E-6', { points: 2, created_at: on('2026-11-06', '09:00') }), 'workflow'), [50]);
+  await event(jobs, 'app', 'E-6', on('2026-11-10', '14:00'), onTarget);
+
   const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
-  const tickets = payload.weeks.flatMap((week) => week.tickets).map((ticket) => [ticket.ticket, ticket.engine, ticket.runs]);
-  assert.deepEqual(tickets.sort(), [['E-1', 'classic', 1], ['E-2', 'workflow', 1], ['E-3', 'classic', 1], ['E-4', 'workflow', 1], ['E-5', 'workflow', 1]]);
-  // The same Mondays in every list; the cohorts split each week's Tasks between them.
-  const mondays = payload.weeks.map((week) => week.week);
-  assert.deepEqual(mondays, ['2026-11-09', '2026-11-02']);
-  assert.deepEqual([payload.engines.classic.map((week) => week.week), payload.engines.workflow.map((week) => week.week)], [mondays, mondays]);
-  assert.deepEqual(payload.engines.classic.map((week) => week.tickets.map((ticket) => ticket.ticket)), [[], ['E-1', 'E-3']]);
-  assert.deepEqual(payload.engines.workflow.map((week) => week.tickets.map((ticket) => ticket.ticket)), [['E-4'], ['E-2', 'E-5']]);
-  payload.weeks.forEach((week, index) => assert.equal(payload.engines.classic[index]!.completed + payload.engines.workflow[index]!.completed, week.completed));
-  // Cohort denominators: classic's week of 2026-11-02 is E-1's $1 over 2 points and E-3's $3 over 3
-  // (the rerun's $5 came after the landing); workflow's is E-2's $2 over 1 point, E-5 unpointed.
-  const [, classic] = payload.engines.classic;
-  const [workflowLate, workflow] = payload.engines.workflow;
-  assert.deepEqual(classic!.claude_usd, { sum: 4, points: 5, tasks: 2, per_point: 0.8, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
-  assert.deepEqual([classic!.completed, classic!.pointed, classic!.points], [2, 2, 5]);
-  assert.deepEqual(workflow!.claude_usd, { sum: 2, points: 1, tasks: 1, per_point: 2, covered: 0.5, partial: 0, unknown: 0, unpointed: 1 });
-  assert.deepEqual([workflow!.completed, workflow!.pointed, workflow!.points], [2, 1, 1]);
-  assert.deepEqual(payload.weeks[1]!.claude_usd, { sum: 6, points: 6, tasks: 3, per_point: 1, covered: 0.75, partial: 0, unknown: 0, unpointed: 1 });
-  // A cohort without Tasks in a week: nothing per point, its findings and bugs over none.
-  assert.deepEqual([payload.engines.classic[0]!.completed, payload.engines.classic[0]!.claude_usd.per_point, payload.engines.classic[0]!.human_mr_findings], [0, null, { findings: 0, covered: 0, pending: 0, gaps: 0 }]);
-  assert.deepEqual([workflowLate!.completed, workflowLate!.claude_usd.per_point], [1, 2]);
-  // Findings of human MR reviews per cohort: each of its Tasks once.
-  for (const [index, week] of payload.weeks.entries()) {
-    for (const cohort of [payload.engines.classic[index]!, payload.engines.workflow[index]!]) {
-      const { covered, pending, gaps } = cohort.human_mr_findings;
-      assert.equal(covered + pending + gaps, cohort.completed);
-    }
-    assert.equal(payload.engines.classic[index]!.human_mr_findings.pending + payload.engines.workflow[index]!.human_mr_findings.pending, week.human_mr_findings.pending);
-  }
-  // No Task landed: both cohorts empty lists.
-  const empty = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'web' });
-  assert.deepEqual([empty.weeks, empty.engines], [[], { classic: [], workflow: [] }]);
+  assert.deepEqual(payload.weeks.map((week) => [week.week, week.tickets.map((ticket) => [ticket.ticket, ticket.runs, ticket.claude_usd.value])]), [
+    ['2026-11-09', [['E-4', 1, 2]]], ['2026-11-02', [['E-1', 1, 1], ['E-2', 1, 2], ['E-3', 1, 3], ['E-5', 1, 4], ['E-6', 2, 10]]],
+  ]);
+  const [late, early] = payload.weeks;
+  assert.deepEqual([early!.completed, early!.pointed, early!.points, late!.completed, payload.coverage.completed], [5, 4, 8, 1, 6]);
+  assert.deepEqual(early!.claude_usd, { sum: 16, points: 8, tasks: 4, per_point: 2, covered: 0.8, partial: 0, unknown: 0, unpointed: 1 });
+  assert.deepEqual(late!.claude_usd, { sum: 2, points: 1, tasks: 1, per_point: 2, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
+  assert.doesNotMatch(JSON.stringify(payload), /"engines?"/);
 });
 
 test('findings of human MR reviews and linked bugs per week: complete records covered with each merge request\'s root once, pending and every kind of gap; links in (merged_at, merged_at + 720 h], malformed files as gaps; mature, immature and unknown weeks; the first run\'s landing only; the workspace filter', async () => {
@@ -1501,7 +1481,7 @@ test('linked bugs never move to a later run: with the first run beyond the scan,
   assert.deepEqual(full.weeks.find((entry) => entry.week === '2026-09-28')!.recorded_linked_bugs, { known: 0, merge_time_known: 1, link_gaps: 0, maturity: 'mature' });
 });
 
-test('the shared scan (src/budget-calibration-records.ts): at a fixed clock the weekly output, the overview, the engines, the coverage and the notes stay the same whatever a run\'s checkpoint holds; only the calibration reads it', async () => {
+test('the shared scan (src/budget-calibration-records.ts): at a fixed clock the weekly output, the overview, the coverage and the notes stay the same whatever a run\'s checkpoint holds; only the calibration reads it', async () => {
   const env = await newEnv('goals-scan-parity');
   const jobs = new JobStore(env.state);
   // Two landed runs a week apart, one still running (never scanned), one unreadable directory.

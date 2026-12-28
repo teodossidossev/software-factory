@@ -1,12 +1,13 @@
 // The Stats page in a real browser (SF-117, rebuilt by SF-430 and SF-654), every api/stats read
 // answered with a populated payload (long titles and warning texts, every state chip, archived runs,
 // more than 25 jobs) and every api/goals read with twelve weeks of landings: its entry in the top bar
-// opens it (the page select below 1100 px), the bar on top; at 1280 px the four tiles share one row
-// and at 390 x 844 they stack; the charts, Warnings, Jobs and the closed disclosure stand below them,
-// oldest week first; at both widths, with twelve weeks, the disclosure and a week's Tasks open, the
-// page has no horizontal overflow and no clipped chart (only the tables scroll sideways, each inside
-// its box); the table sorts from the keyboard with the focus kept on the header button; its text has a
-// contrast of at least 4.5:1 in the light and the dark scheme.
+// opens it (the page select below 1100 px), the bar on top; at 1280 px the five tiles share one row, at
+// 900 px they take three and at 390 x 844 they stack, the cost first and in its place before the weeks
+// come; the charts, Warnings, Jobs and the closed disclosure stand below them, oldest week first; at
+// 1280 and 390 px, with twelve weeks, the disclosure and a week's Tasks open, the page has no
+// horizontal overflow and no clipped chart (only the tables scroll sideways, each inside its box); the
+// table sorts from the keyboard with the focus kept on the header button; its text has a contrast of at
+// least 4.5:1 in the light and the dark scheme.
 import assert from 'node:assert/strict';
 import type { Page } from 'playwright';
 import { goalsAnswer } from '../../src/dashboard-fixture-stats.js';
@@ -29,7 +30,9 @@ const PAYLOAD = {
   generated_at: '2026-12-13T15:33:00.000Z', days: null, weeks: 6, workspace: null, period: { from: '2026-11-02', to: '2026-12-13' }, workspaces: [WS, 'product-frontend'],
   now: { running: 3, waiting_for_you: 1, paused: 0, queued: 2 },
   totals: { cost_usd: 4037.2, codex_tokens: { input: 300_000_000, cached_input: 120_000_000, output: 31_100_000 }, jobs_started: 242, jobs_finished: { total: 231, pushed: 217, aborted: 4, failed: 7, completed: 3 }, median_time_to_ready_s: 5820, median_iterations: 2 },
-  days_rows: [], roles: [{ role: 'implementer', cost_usd: 4000, complete: true, tokens: null, runs: 240 }], by_workspace: [], stages: [], task_check_modes: [],
+  days_rows: [],
+  roles: [['implementer', 2400], ['claude_review', 500.5], ['simplify', 40], ['last_review', 101], ['codex_gate', null], ['task_check', 980.5], ['digest', 12.2], ['explanation', 3]].map(([role, usd]) => ({ role, cost_usd: usd, complete: true, tokens: null, runs: 240 })),
+  by_workspace: [], stages: [], task_check_modes: [],
   second_opinion: { codex_after_claude: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] }, claude_after_codex: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] } },
   arms: [], arms_fix_session: [], arms_findings_checklist: [], simplify: { offered: 0, taken: 0, skipped: 0 },
   jobs: [
@@ -51,20 +54,28 @@ const PAYLOAD = {
 
 // Every read of the Stats answers PAYLOAD for the asked weeks, and the weekly delivery is that of the
 // page pictures (src/dashboard-fixture-stats.ts) unless a test gives its own; from 1100 px the top
-// bar's Stats opens the page, below it the page select.
-async function openStats(fx: Fixture, weekly = goalsAnswer(null)): Promise<void> {
+// bar's Stats opens the page, below it the page select. The tile of the cost is there from the start:
+// the second tile is the sign that the weeks have come. With hold they wait for it, and the page is
+// ready with its jobs alone.
+const WEEKS_CAME = '#stats .gl-tiles .st-tile:nth-child(2) .st-tile-value';
+async function openStats(fx: Fixture, weekly = goalsAnswer(null), hold: Promise<void> | null = null): Promise<void> {
   await fx.page.route(/\/api\/stats\?/, (route) => {
     const twelve = new URL(route.request().url()).searchParams.get('weeks') === '12';
     return route.fulfill({ json: twelve ? { ...PAYLOAD, weeks: 12, period: { ...PAYLOAD.period, from: '2026-09-21' } } : PAYLOAD });
   });
-  await fx.page.route(/\/api\/goals(\?|$)/, (route) => route.fulfill({ json: { ...weekly, generated_at: PAYLOAD.generated_at, local_date: PAYLOAD.period.to } }));
+  await fx.page.route(/\/api\/goals(\?|$)/, async (route) => {
+    await hold;
+    await route.fulfill({ json: { ...weekly, generated_at: PAYLOAD.generated_at, local_date: PAYLOAD.period.to } });
+  });
   await fx.open();
   if ((fx.page.viewportSize()?.width ?? 0) >= 1100) {
     await fx.page.getByRole('link', { name: 'Stats', exact: true }).click();
   } else {
     await fx.page.locator('#page-select').selectOption('stats');
   }
-  await fx.page.locator('#stats .gl-tiles .st-tile-value').first().waitFor();
+  if (hold === null) {
+    await fx.page.locator(WEEKS_CAME).waitFor();
+  }
   await fx.page.locator('#stats .st-jobtable').waitFor();
   assert.equal(new URL(fx.page.url()).hash, '#stats');
   assert.equal(await fx.page.locator('#topbar').isVisible(), true);
@@ -99,23 +110,46 @@ const crowded = (page: Page): Promise<string[]> => page.locator('#stats .gl-svg'
 
 const tileTops = (fx: Fixture): Promise<number[]> => fx.page.locator('#stats .gl-tiles .st-tile').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)));
 
-browserTest('stats page: the top bar\'s Stats opens it under the bar; at 1280 px the four tiles share a row and nothing overflows sideways', async (fx) => {
+browserTest('stats page: the top bar\'s Stats opens it under the bar; at 1280 px the five tiles share a row and nothing overflows sideways', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await openStats(fx);
   assert.equal(await fx.page.locator('#stats .st-title').innerText(), 'Stats');
   assert.equal(await fx.page.locator('#open-stats').getAttribute('aria-current'), 'page');
-  assert.equal(new Set(await tileTops(fx)).size, 1);
+  const tops = await tileTops(fx);
+  assert.deepEqual([tops.length, new Set(tops).size], [5, 1]);
   assert.equal(await fx.page.locator('#stats .st-card tbody tr').count(), 25);
   assert.deepEqual(await overflow(fx.page), { page: 0, content: 0 });
   assert.deepEqual(fx.problems, []);
 });
+
+for (const [width, rows] of [[1280, 1], [900, 3], [400, 5]] as const) {
+  browserTest(`stats page: at ${width} px the tile of the cost stands alone while the weeks wait and keeps its place when they come: five tiles in ${rows} ${rows === 1 ? 'row' : 'rows'}, and nothing overflows sideways`, async (fx) => {
+    await fx.page.setViewportSize({ width, height: 900 });
+    let release = (): void => undefined;
+    await openStats(fx, goalsAnswer(null), new Promise((done) => { release = done; }));
+    const first = fx.page.locator('#stats .gl-tiles .st-tile').first();
+    const place = (): Promise<number[]> => first.evaluate((node) => {
+      const { left, top, width: wide } = node.getBoundingClientRect();
+      return [left, top, wide].map(Math.round);
+    });
+    assert.deepEqual([(await tileTops(fx)).length, await first.locator('.st-tile-label').innerText(), await first.locator('.st-tile-value').innerText()], [1, 'Cost at API prices', '$4,037']);
+    assert.equal(await first.locator('.st-tile-sub').innerText(), 'Last 6 weeks, all workspaces: Implement $2,400, plan checks $981, reviews and own steps $602, other $55.20. Codex has no price and is not in it.');
+    const [before, narrow] = [await place(), await overflow(fx.page)];
+    release();
+    await fx.page.locator(WEEKS_CAME).waitFor();
+    const tops = await tileTops(fx);
+    assert.deepEqual([tops.length, new Set(tops).size, await place()], [5, rows, before]);
+    assert.deepEqual([narrow, await overflow(fx.page)], [{ page: 0, content: 0 }, { page: 0, content: 0 }]);
+    assert.deepEqual(fx.problems, []);
+  });
+}
 
 browserTest('stats page: below the tiles stand the line of the warnings, the three charts with their weeks oldest first, Warnings, Jobs and the closed disclosure; the line brings the Warnings heading into view with the focus', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await openStats(fx);
   const parts = await partsOf(fx.page);
   assert.deepEqual(parts.map(([name]) => name), [
-    'Stats', 'Weekly delivery, read throu', 'Landed Tasks2This week so f', '4 open warnings in this per', 'Landed Tasks per week', 'Your actions per landed Tas', 'Median hours from Start',
+    'Stats', 'Weekly delivery, read throu', 'Cost at API prices$4,037Las', '4 open warnings in this per', 'Landed Tasks per week', 'Your actions per landed Tas', 'Median hours from Start',
     'Jobs and warnings, read thr', 'Warnings 5', 'Jobs 30', 'Show the numbers as a table',
   ]);
   assert.deepEqual(await fx.page.locator('[data-chart="landed"] .gl-date').allTextContents(), ['2 Nov', '9 Nov', '16 Nov', '23 Nov', '30 Nov', '7 Dec']);
@@ -249,7 +283,7 @@ browserTest('stats page: at 390 x 844 the tiles stack and only the jobs table sc
   await fx.page.setViewportSize({ width: 390, height: 844 });
   await openStats(fx);
   const tops = await tileTops(fx);
-  assert.equal(new Set(tops).size, 4, `tile tops ${tops.join(', ')}`);
+  assert.equal(new Set(tops).size, 5, `tile tops ${tops.join(', ')}`);
   const { page, content } = await overflow(fx.page);
   assert.ok(page <= 0, `the page is ${page} px too wide`);
   assert.ok(content <= 0, `the content scrolls ${content} px sideways`);

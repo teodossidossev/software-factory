@@ -448,7 +448,9 @@ const HEADINGS: Readonly<Record<string, string>> = { stats: 'h2 Stats', digest: 
 const SETTINGS_HEADINGS: Readonly<Record<string, string>> = {
   'settings/workspaces': 'set-workspaces-title', workflows: 'h2 Workflows', workflow: 'BUTTON', 'settings/skills': 'set-skills-title', 'settings/digest': 'set-digest-title', 'settings/worklog': 'set-worklog-title',
 };
-const DRAWN: Readonly<Record<string, string>> = { stats: '#stats .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-table' };
+// What shows that a page has its data. On Stats the first tile stands before any answer, and the second
+// comes with the weeks.
+const DRAWN: Readonly<Record<string, string>> = { stats: '#stats .gl-tiles .st-tile:nth-child(2) .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-table' };
 const menuItem = (fx: Fixture, part: string) => fx.page.locator('#settings-menu').getByRole('menuitem', { name: part });
 async function openPart(fx: Fixture, part: string): Promise<void> {
   await fx.page.locator('#open-settings').click();
@@ -955,7 +957,7 @@ for (const width of [1280, 360] as const) {
     const week = fx.page.locator('.gl-panel');
     const openWeek = async (): Promise<void> => {
       // Both parts, so that no answer moves what is clicked.
-      await fx.page.locator('#stats .gl-tiles').waitFor();
+      await fx.page.locator(DRAWN.stats!).waitFor();
       await fx.page.locator('#stats .st-jobtable').waitFor();
       if (await fx.page.locator('.st-numbers').getAttribute('open') === null) {
         await fx.page.locator('.st-numbers > summary').click();
@@ -973,7 +975,7 @@ for (const width of [1280, 360] as const) {
         return [document.querySelectorAll('.gl-panel').length, top >= document.getElementById('topbar')!.getBoundingClientRect().bottom && top < 400];
       });
       assert.deepEqual(await shown(), [0, true]);
-      await fx.page.locator('#stats .gl-tiles').waitFor();
+      await fx.page.locator(DRAWN.stats!).waitFor();
       await fx.page.locator('#stats .st-jobtable').waitFor();
       assert.deepEqual([await shown(), await focus(fx)], [[0, true], HEADINGS.stats!]);
     };

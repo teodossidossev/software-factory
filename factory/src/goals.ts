@@ -39,8 +39,6 @@ export interface GoalsTicket {
   workspace: string;
   ticket: string;
   points: TaskPoints | null;
-  // Uses the first landing's run. A missing job.json label counts as 'classic'.
-  engine: GoalsEngine;
   // Counts runs created through the landing.
   runs: number;
   first_write: string | null;
@@ -132,14 +130,6 @@ export interface GoalsWeek {
   tickets: GoalsTicket[];
 }
 
-export type GoalsEngine = 'classic' | 'workflow';
-
-// Both groups use the same Mondays and their own denominators.
-export interface GoalsEngines {
-  classic: GoalsWeek[];
-  workflow: GoalsWeek[];
-}
-
 export interface GoalsTicketRef {
   workspace: string;
   ticket: string;
@@ -188,7 +178,6 @@ export interface GoalsPayload {
   // Empty when there are no dated landings.
   weeks: GoalsWeek[];
   overview: GoalsOverview;
-  engines: GoalsEngines;
   coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
   notes: GoalsNotes;
   // Null when all workspaces are selected.
@@ -443,10 +432,9 @@ export class Goals {
     const current = mondayOf(now);
     const mondays = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current);
     const weeks = mondays.map((week) => weekOf(week, byWeek.get(week) ?? [], delivery, now));
-    const cohort = (engine: GoalsEngine): GoalsWeek[] => mondays.map((week) => weekOf(week, (byWeek.get(week) ?? []).filter((ticket) => ticket.engine === engine), delivery, now));
     const overview = overviewOf(now, byWeek, (monday) => weeks.find((week) => week.week === monday) ?? weekOf(monday, [], delivery, now));
     return {
-      generated_at: now.toISOString(), local_date: dateOf(now), workspace, workspaces: await this.#jobs.workspaceNames(), weeks, overview, engines: { classic: cohort('classic'), workflow: cohort('workflow') },
+      generated_at: now.toISOString(), local_date: dateOf(now), workspace, workspaces: await this.#jobs.workspaceNames(), weeks, overview,
       coverage: { completed: tickets.length, pointed: tickets.filter((ticket) => ticket.points !== null).length, undated: undated.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`)) },
       notes, budget_calibration: budget,
     };
@@ -487,7 +475,7 @@ export class Goals {
       partial ||= !facts.user_actions || facts.actions_gap || users.legacy > 0 || facts.events !== 'read' || facts.malformed > 0;
     }
     return {
-      workspace, ticket, points: landing.facts.points, engine: landing.facts.engine ?? 'classic', runs: jobs.length, first_write: firstWrite, first_write_estimated: estimated, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
+      workspace, ticket, points: landing.facts.points, runs: jobs.length, first_write: firstWrite, first_write_estimated: estimated, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
       merged_at: landingMergeTime(landing, landing.facts.mr),
       to_merge_s: interval(firstWrite, landing.ts), to_ready_s: interval(firstWrite, firstReady),
       claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map(usdOf)),

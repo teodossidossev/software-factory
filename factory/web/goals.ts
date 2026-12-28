@@ -68,8 +68,6 @@ const glFirstWrite = (ticket: GoalsTicket): string =>
   (ticket.first_write !== null && ticket.first_write_estimated ? `${glTime(ticket.first_write)} (estimated: first Task check)` : glTime(ticket.first_write));
 const glApprovals = (ticket: GoalsTicket): string => (ticket.plan_approval_count === 0 ? '0' : `${ticket.plan_approval_count} (${ticket.plan_approval_times.map(glTime).join(', ')})`);
 
-const GL_ENGINES: Record<GoalsEngine, string> = { classic: 'Classic', workflow: 'Workflow' };
-
 // Leave room to the right of the plot for end labels, and above it for a value in a larger font.
 const [GL_X1, GL_Y0, GL_Y1] = [500, 26, 196];
 
@@ -280,9 +278,9 @@ const glNoneLanded = (data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): 
     : `No Tasks landed${where} in these ${glSpan(shown.length)} weeks${shown.length < data.overview.weeks.length && data.overview.weeks.some((week) => glTotal(week) > 0) ? ': the last twelve weeks have some' : ''}.`;
 };
 
-// A null value is not known: the tile stays, and its words say what supplies it.
-function glTile(label: string, value: string | null, unit: string, sub: Array<string | [string]>): HTMLElement {
-  const tile = stTile(label, value ?? 'Not known yet');
+// Without a value (null) the tile stays and says the words of `missing` in its place, muted.
+function glTile(label: string, value: string | null, unit: string, sub: ReadonlyArray<string | [string]>, missing = 'Not known yet'): HTMLElement {
+  const tile = stTile(label, value ?? missing);
   if (value === null) {
     tile.classList.add('gl-unknown');
   } else if (unit !== '') {
@@ -296,11 +294,11 @@ function glTile(label: string, value: string | null, unit: string, sub: Array<st
   return tile;
 }
 
-// The four tiles compare this week so far with the week before it, whatever the period.
-function glTiles(data: GoalsPayload): HTMLElement {
+// The four weekly tiles compare this week so far with the week before it, whatever the period.
+function glTiles(data: GoalsPayload): HTMLElement[] {
   const [current, last] = data.overview.weeks;
   if (current === undefined) {
-    return stTiles();
+    return [];
   }
   const total = glTotal(current);
   const before = (value: number | null | undefined, format: (value: number) => string): string[] =>
@@ -338,9 +336,7 @@ function glTiles(data: GoalsPayload): HTMLElement {
     ...before(last?.factory.median_start_to_landed_h, glHours),
   ]);
 
-  const grid = stTiles(landed, actions, cost, time);
-  grid.classList.add('gl-tiles');
-  return grid;
+  return [landed, actions, cost, time];
 }
 
 function glItem(name: string, text: string): HTMLElement {
@@ -463,12 +459,6 @@ function glList(title: string, items: HTMLElement[]): HTMLElement {
   return card;
 }
 
-const GL_NONE = 'No Tasks landed';
-const glWeekSeries = (week: GoalsWeek): Array<string | HTMLElement> => [
-  `${week.points} (${week.pointed} of ${week.completed} pointed)`, glSeries(week.to_merge, stDuration), glSeries(week.to_ready, stDuration),
-  glSeries(week.claude_usd, stMoney), glSeries(week.claude_tokens, stTokens), glSeries(week.codex_tokens, stTokens),
-];
-
 function glWeeks(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLElement {
   const section = stSection('Weekly delivery');
   if (shown.every((week) => glTotal(week) === 0)) {
@@ -479,7 +469,7 @@ function glWeeks(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLE
   section.append(stTable('weeks', head, shown.map(({ week: monday }) => {
     const week = data.weeks.find((row) => row.week === monday);
     if (week === undefined || week.completed === 0) {
-      return [monday, GL_NONE];
+      return [monday, 'No Tasks landed'];
     }
     const tasks = el('div', 'gl-tasks');
     const toggle = button('btn small', `Show ${counted(week.tickets.length, 'Task')}`, { st: `week-${week.week}` });
@@ -492,7 +482,8 @@ function glWeeks(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLE
       actions.append(el('div', 'muted fs12', `${week.actions_partial} with partial counts`));
     }
     return [
-      week.week, tasks, ...glWeekSeries(week),
+      week.week, tasks, `${week.points} (${week.pointed} of ${week.completed} pointed)`, glSeries(week.to_merge, stDuration), glSeries(week.to_ready, stDuration),
+      glSeries(week.claude_usd, stMoney), glSeries(week.claude_tokens, stTokens), glSeries(week.codex_tokens, stTokens),
       actions, glFindings(week.findings_at_accept, week.findings_unknown),
       glWeekAnswers(week.question_responses.implementer), glWeekAnswers(week.question_responses.coordinator), String(week.plan_approval_count),
       glHumanFindings(week), glLinkedBugs(week),
@@ -501,25 +492,9 @@ function glWeeks(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLE
   return section;
 }
 
-function glEngines(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLElement {
-  const section = stSection('By engine');
-  section.append(el('p', 'muted fs13', 'Each Task counts under the engine of the run that first landed it. A cohort\'s per-point values, coverage, findings and bugs are over its own Tasks only.'));
-  const head = ['Week', 'Engine', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Findings of human MR reviews', 'Recorded linked bugs'];
-  const rows: Array<Array<string | Node>> = [];
-  for (const { week: monday } of shown) {
-    for (const engine of ['classic', 'workflow'] as const) {
-      const week = data.engines[engine].find((row) => row.week === monday);
-      rows.push(week === undefined || week.completed === 0 ? [monday, GL_ENGINES[engine], GL_NONE]
-        : [week.week, GL_ENGINES[engine], String(week.completed), ...glWeekSeries(week), glHumanFindings(week), glLinkedBugs(week)]);
-    }
-  }
-  section.append(stTable('engines', head, rows));
-  return section;
-}
-
 function glTicketFields(ticket: GoalsTicket): Array<[string, string]> {
   return [
-    ['Engine', GL_ENGINES[ticket.engine]], ['Points', ticket.points === null ? 'no points' : String(ticket.points)], ['Runs', String(ticket.runs)],
+    ['Points', ticket.points === null ? 'no points' : String(ticket.points)], ['Runs', String(ticket.runs)],
     ['First Task write', glFirstWrite(ticket)], ['First Start', glTime(ticket.first_start)], ['First ready', glTime(ticket.first_ready)],
     ['Observed landing', `${glTime(ticket.landed_at)} (${ticket.landing === 'merge_request' ? 'merge request' : 'on the target'})`],
     // Preserve the host timestamp spelling, including its offset and precision.
@@ -620,7 +595,7 @@ function glCoverage(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HT
 function glDetails(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLElement[] {
   const { measured, calibrated, missing } = glMeasures(data, shown);
   return [
-    glWeeks(data, shown), glEngines(data, shown),
+    glWeeks(data, shown),
     ...(measured.length > 0 ? [glList('Measured over these weeks', measured)] : []),
     ...(calibrated.length > 0 ? [glList('Measured over the landings of the last 90 days (UTC)', calibrated)] : []),
     ...(missing.length > 0 ? [glList('Not measured yet', missing)] : []),

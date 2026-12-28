@@ -1232,8 +1232,6 @@ interface GoalsTicket {
   workspace: string;
   ticket: string;
   points: number | null;
-  // The cohort comes from the first landed run. Old runs with no engine are counted as classic.
-  engine: GoalsEngine;
   runs: number;
   // Without a write before the first Start, use the earliest stored Task check's start.
   first_write: string | null;
@@ -1332,14 +1330,6 @@ interface GoalsLinkedBugs {
   maturity: 'mature' | 'immature' | 'unknown';
 }
 
-type GoalsEngine = 'classic' | 'workflow';
-
-// Both cohorts cover the same weeks, with totals from their own Tasks.
-interface GoalsEngines {
-  classic: GoalsWeek[];
-  workflow: GoalsWeek[];
-}
-
 // A confirmed merge without a landing time.
 interface GoalsTicketRef {
   workspace: string;
@@ -1379,7 +1369,6 @@ interface GoalsPayload {
   workspaces: string[];
   weeks: GoalsWeek[];
   overview: GoalsOverview;
-  engines: GoalsEngines;
   coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
   notes: { truncated: number; unreadable: number; events_skipped: number };
   budget_calibration: BudgetCalibration | null;

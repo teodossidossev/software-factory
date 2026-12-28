@@ -6,6 +6,8 @@ import { readFile, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { writeFileAtomic } from './atomic.js';
 import { Changes } from './changes.js';
 import { changeFeed } from './dashboard-changes.js';
@@ -14,6 +16,7 @@ import { ToolCallCounter } from './dashboard-payloads.js';
 import { postHandlers } from './dashboard-posts.js';
 import { RETIRED_JOB_ACTIONS } from './dashboard-routes.js';
 import { readHandlers } from './dashboard-reads.js';
+import { type Compress, prepareDashboardAsset, type SendBody, sendDashboardBody, sendDashboardJson, type SendJson } from './dashboard-response.js';
 import { workflowFilePost } from './dashboard-own-workflow-editor.js';
 import { type WorkflowEditor, workflowOverlayPost } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
@@ -23,7 +26,7 @@ import type { Execution } from './execution.js';
 import type { HealthMonitor } from './health.js';
 import type { ImportedIssue } from './issue-import.js';
 import type { RunQueue } from './queue.js';
-import { listen, LOOPBACK_HOST, sameSecret, sendJson, statusOf } from './http.js';
+import { listen, LOOPBACK_HOST, sameSecret, statusOf } from './http.js';
 import type { Job, JobState, JobStore } from './jobs.js';
 import type { PlannerSession, ResultStart } from './planner-session.js';
 import { DIGEST_DEFAULTS } from './registry.js';
@@ -233,9 +236,11 @@ function printableLogin(login: string): string {
 // Pass normalized origins and lowercase logins from the dashboard config parsers.
 export async function startDashboard(
   port: number, stateDir: string, jobs: JobStore, actions: DashboardActions, setup: DashboardSetup = NO_SETUP,
-  { gate: gateOn = true, checks, autoChecks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, workflowEditor, preview, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
+  { gate: gateOn = true, checks, autoChecks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, workflowEditor, preview, compress = promisify(gzip), remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
     gate?: boolean; checks?: DashboardChecks; autoChecks?: DashboardAutoChecks; queue?: DashboardQueue; onWorkspacesChanged?: () => void; digests?: DashboardDigests; health?: DashboardHealth; planner?: DashboardPlanner;
     prototypes?: string; issues?: DashboardIssues; worklog?: DashboardWorklog; workflowEditor?: WorkflowEditor; preview?: DashboardPreview;
+    // Compresses the page's files at the start and every other answer of this dashboard that allows it.
+    compress?: Compress;
     remoteOrigins?: readonly string[]; remoteLogins?: readonly string[]; remotePort?: number;
   } = {},
 ): Promise<RunningDashboard> {
@@ -244,18 +249,19 @@ export async function startDashboard(
     dashboardRemoteLogins(remoteOrigins, { SF_DASHBOARD_REMOTE_LOGINS: remoteLogins.join(',') });
     checkDashboardPorts(port, remotePort);
   }
-  const files = new Map<string, { body: Buffer; type: string }>();
+  const loaded: Array<{ path: string; body: Buffer; type: string }> = [];
   for (const [path, { file, type }] of Object.entries(STATIC_FILES)) {
-    files.set(path, { body: await readFile(new URL(file, STATIC_DIR)), type });
+    loaded.push({ path, body: await readFile(new URL(file, STATIC_DIR)), type });
   }
   for (const { file, url } of dashboardScriptFiles()) {
-    files.set(file, { body: await readFile(url), type: 'text/javascript; charset=utf-8' });
+    loaded.push({ path: file, body: await readFile(url), type: 'text/javascript; charset=utf-8' });
   }
   // An install can omit the worklog guide without preventing dashboard startup.
   await readFile(new URL(`../${WORKLOG_GUIDE}`, PACKAGE_DIR)).then(
-    (guide) => files.set(WORKLOG_GUIDE, { body: guide, type: 'text/plain; charset=utf-8' }),
+    (guide) => loaded.push({ path: WORKLOG_GUIDE, body: guide, type: 'text/plain; charset=utf-8' }),
     (error: NodeJS.ErrnoException) => console.error(`warning: the dashboard serves no ${WORKLOG_GUIDE} (${error.code ?? 'unreadable'}).`),
   );
+  const files = new Map(await Promise.all(loaded.map(async ({ path, body, type }) => [path, { asset: await prepareDashboardAsset(body, compress), type }] as const)));
   // Reuse the token across restarts so bookmarks keep working.
   let tokenText = await readToken(stateDir).catch(() => undefined);
   if (tokenText === undefined) {
@@ -305,10 +311,9 @@ export async function startDashboard(
   const empty = (res: ServerResponse, status: number, headers: Record<string, string> = {}): void => {
     res.writeHead(status, headers).end();
   };
-  const body = (res: ServerResponse, type: string, data: string | Buffer): void => {
-    res.writeHead(200, { 'content-type': type }).end(data);
-  };
-  function refuseRead(res: ServerResponse, error: unknown): void {
+  const sendBody: SendBody = (res, status, headers, body) => sendDashboardBody(res, status, headers, body, compress);
+  const sendJson: SendJson = (res, status, value, headers) => sendDashboardJson(res, status, value, headers, compress);
+  async function refuseRead(res: ServerResponse, error: unknown): Promise<void> {
     if (!(error instanceof FactoryError)) {
       throw error;
     }
@@ -316,7 +321,7 @@ export async function startDashboard(
     if (status === 404) {
       empty(res, 404);
     } else {
-      sendJson(res, status, { ok: false, error: { code: error.code, message: error.message } });
+      await sendJson(res, status, { ok: false, error: { code: error.code, message: error.message } });
     }
   }
 
@@ -324,7 +329,7 @@ export async function startDashboard(
 
   const ctx: DashboardContext = {
     stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, autoChecks, queue, digests, health, planner, issues, worklog, prototypes, workflowEditor, preview, cookies, files, streams,
-    toolCalls, changes, history, stats, goals, send, empty, body, refuseRead, jobsOf, origin: '',
+    toolCalls, changes, history, stats, goals, send, empty, sendBody, sendJson, refuseRead, jobsOf, origin: '',
   };
   const feed = changeFeed(ctx);
   const reads = readHandlers(ctx);

@@ -2,9 +2,9 @@
 // Unexpected editor errors use a fixed reply and log line to protect private values.
 import type { ServerResponse } from 'node:http';
 import * as z from 'zod/v4';
-import type { Post, WorkflowOverlayWay } from './dashboard-context.js';
+import type { DashboardContext, Post, WorkflowOverlayWay } from './dashboard-context.js';
 import { FactoryError } from './errors.js';
-import { internalError, sendJson, statusOf } from './http.js';
+import { internalError, statusOf } from './http.js';
 import { WORKFLOW_VALUE_PATTERN } from './workflow-edit.js';
 import { ID_PATTERN } from './workflow-schema.js';
 import { SHA256 } from './workflow-snapshot.js';
@@ -43,17 +43,17 @@ function sanitized(error: unknown, what: 'read' | 'preview' | 'save'): FactoryEr
 }
 
 // A missing overlay returns starter text. A null check asks the page to retry Preview.
-export function workflowOverlayRead(editor: WorkflowEditor): (res: ServerResponse, workspace: string) => Promise<void> {
+export function workflowOverlayRead(editor: WorkflowEditor, sendJson: DashboardContext['sendJson']): (res: ServerResponse, workspace: string) => Promise<void> {
   return async (res, workspace) => {
     let found;
     try {
       found = await openWorkflowOverlay(workspace, editor);
     } catch (error) {
       const refused = sanitized(error, 'read');
-      sendJson(res, statusOf(refused.code), { ok: false, error: { code: refused.code, message: refused.message } });
+      await sendJson(res, statusOf(refused.code), { ok: false, error: { code: refused.code, message: refused.message } });
       return;
     }
-    sendJson(res, 200, found);
+    await sendJson(res, 200, found);
   };
 }
 

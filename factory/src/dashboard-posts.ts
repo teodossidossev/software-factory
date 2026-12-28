@@ -12,7 +12,7 @@ import { discussable, ticketEntry } from './dashboard-payloads.js';
 import { type JobKey, type JobRoute, openWhileUpdating, type PostRoute, type QueueRoute } from './dashboard-routes.js';
 import { FactoryError } from './errors.js';
 import { issueDecisionAuthority } from './execution/workflow-confirmation.js';
-import { internalError, sendJson, statusOf } from './http.js';
+import { internalError, statusOf } from './http.js';
 import { LAST_REVIEW_STATUS } from './last-review-choices.js';
 import type { ResultStart } from './planner-session.js';
 import { WAITING_STATES } from './planner.js';
@@ -117,7 +117,7 @@ type SetupRoute = keyof typeof BODIES;
 const setupBody = (route: SetupRoute): { route: SetupRoute; shape: string } => ({ route, shape: BODIES[route].shape });
 
 export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'changed' | 'jobChanged'>) {
-  const { stateDir, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, planner, issues, worklog, empty } = ctx;
+  const { stateDir, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, planner, issues, worklog, empty, sendJson } = ctx;
   // This authority is for batch decisions only. Individual resolutions require other authority.
   const batchAuthority = issueDecisionAuthority('dashboard_batch');
   const workspacesChanged = <T>(result: T): T => {
@@ -466,12 +466,10 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     res.once('close', () => {
       gone = true;
     });
-    const fail = (status: number, code: string, message: string, headers: Record<string, string> = {}): void => {
-      sendJson(res, status, { ok: false, error: { code, message } }, headers);
-    };
+    const fail = (status: number, code: string, message: string, headers: Record<string, string> = {}): Promise<void> => sendJson(res, status, { ok: false, error: { code, message } }, headers);
     // Require an allowed Origin even when a request has a valid session cookie.
     if (remote ? req.headers.origin === undefined || !remoteOrigins.includes(req.headers.origin) : req.headers.origin !== ctx.origin) {
-      fail(403, 'invalid_origin', `Actions need the Origin ${remote ? remoteOrigins.join(' or ') : ctx.origin}.`);
+      await fail(403, 'invalid_origin', `Actions need the Origin ${remote ? remoteOrigins.join(' or ') : ctx.origin}.`);
       return;
     }
     // Check the update marker before consuming the body.
@@ -480,12 +478,12 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         refuseWhileUpdating(stateDir);
       } catch (error) {
         const refusal = error as FactoryError;
-        fail(statusOf(refusal.code, 409), refusal.code, refusal.message);
+        await fail(statusOf(refusal.code, 409), refusal.code, refusal.message);
         return;
       }
     }
     if (post.bytes === true ? !isOctetStream(req.headers['content-type']) : !isJsonContentType(req.headers['content-type'])) {
-      fail(415, 'unsupported_media_type', post.bytes === true ? 'An image upload needs Content-Type: application/octet-stream.' : 'Actions need Content-Type: application/json.');
+      await fail(415, 'unsupported_media_type', post.bytes === true ? 'An image upload needs Content-Type: application/octet-stream.' : 'Actions need Content-Type: application/json.');
       return;
     }
     if (post.exists !== undefined && !(await post.exists())) {
@@ -499,9 +497,9 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     }
     if (raw === 'too_large') {
       if (post.bytes === true) {
-        fail(413, 'attachment_too_large', `An image must be at most ${limit} bytes (5 MB).`, { connection: 'close' });
+        await fail(413, 'attachment_too_large', `An image must be at most ${limit} bytes (5 MB).`, { connection: 'close' });
       } else {
-        fail(413, 'body_too_large', `The body must be at most ${limit} bytes.`, { connection: 'close' });
+        await fail(413, 'body_too_large', `The body must be at most ${limit} bytes.`, { connection: 'close' });
       }
       return;
     }
@@ -510,17 +508,17 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       try {
         data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
       } catch { // Answer malformed UTF-8 or JSON with invalid_json.
-        fail(400, 'invalid_json', 'The body must be UTF-8 JSON.');
+        await fail(400, 'invalid_json', 'The body must be UTF-8 JSON.');
         return;
       }
     }
     const run = post.call(data, remote);
     if (run === undefined) {
-      fail(400, 'invalid_body', post.invalidBodyMessage ?? `${post.route} expects ${post.shape}; no other keys, no null.`);
+      await fail(400, 'invalid_body', post.invalidBodyMessage ?? `${post.route} expects ${post.shape}; no other keys, no null.`);
       return;
     }
     if (remote && post.confirm !== undefined && (data as { confirm?: unknown }).confirm !== post.confirm) {
-      fail(409, 'confirm_required', `From another device, ${post.route} needs "confirm": ${post.confirmWhat ?? 'the job\'s ticket'} (${post.confirm}).`);
+      await fail(409, 'confirm_required', `From another device, ${post.route} needs "confirm": ${post.confirmWhat ?? 'the job\'s ticket'} (${post.confirm}).`);
       return;
     }
     let result: unknown;
@@ -531,12 +529,12 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         return;
       }
       if (error instanceof FactoryError) {
-        fail(post.statuses !== undefined && Object.hasOwn(post.statuses, error.code) ? post.statuses[error.code]! : statusOf(error.code), error.code, error.message);
+        await fail(post.statuses !== undefined && Object.hasOwn(post.statuses, error.code) ? post.statuses[error.code]! : statusOf(error.code), error.code, error.message);
         return;
       }
       console.error(error);
       const failure = internalError();
-      fail(500, failure.code, failure.message);
+      await fail(500, failure.code, failure.message);
       return;
     }
     if (post.refreshJob !== undefined) {
@@ -549,7 +547,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     if (gone) {
       return;
     }
-    sendJson(res, 200, { ok: true, result });
+    await sendJson(res, 200, { ok: true, result });
   }
 
   return { checkPost, routePost, taskPost, attachmentAddPost, attachmentRemovePost, plannerPost, setupPost, handlePost };

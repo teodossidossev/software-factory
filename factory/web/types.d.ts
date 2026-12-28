@@ -734,6 +734,8 @@ interface TicketEntry {
   job: JobState | null;
   lands_after: DependencyRow[];
   attachments: Array<{ name: string }>;
+  // The workflow that the Task names, null when it names none. Absent when its header is refused.
+  workflow?: string | null;
   // Copy the message if it is too long for a ChatGPT link or Claude Code owns the plan.
   conversation: { message: string; url: string | null };
   check?: CheckSummary | null;
@@ -1726,6 +1728,12 @@ type WorkflowFileCheck =
 interface WorkflowFileSaved {
   sha256: string;
   projection: Extract<WorkflowViewSelection, { state: 'ok' }>;
+}
+
+// The answer to a deletion and to its Undo, with the digest of the file's bytes.
+interface WorkflowFileMoved {
+  id: string;
+  sha256: string;
 }
 
 // Without a saved file, content and sha256 are null and starter supplies the draft.

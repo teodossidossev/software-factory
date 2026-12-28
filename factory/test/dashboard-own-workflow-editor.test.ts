@@ -1,8 +1,8 @@
-// The dashboard's two POST routes for a workspace's own workflow (src/dashboard-own-workflow-editor.ts),
+// The dashboard's four POST routes for a workspace's own workflow (src/dashboard-own-workflow-editor.ts),
 // through startDashboard: who may send them on each listener, POST as their only method, their exact
 // paths and bodies, the bounds of the request, of the text and of the ID, what each refusal answers,
-// and the envelope of a check and of a save. A refused request changes no file, and an unexpected
-// failure gives away neither the text nor a path.
+// and the envelope of a check, of a save, of a deletion and of its Undo. A refused request changes no
+// file, and an unexpected failure gives away neither the text nor a path.
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -28,6 +28,8 @@ const REMOTE = `https://${HOST}`;
 const LOGIN = { 'tailscale-user-login': 'alice@github' };
 const SAVE = 'api/workspaces/app/workflow-file';
 const VALIDATE = `${SAVE}/validate`;
+const DELETE = `${SAVE}/delete`;
+const RESTORE = `${SAVE}/restore`;
 
 const lookOf = (id: string): string => `schema_version: 1
 id: ${id}
@@ -98,8 +100,8 @@ test('a request without the right login, Origin, token or cookie is refused befo
   const at = await editor('own-guards');
   const errors = mock.method(console, 'error', () => undefined);
   try {
-    const both = [[SAVE, { id: 'look', content: LOOK, sha256: null }], [VALIDATE, { id: 'look', content: LOOK }]] as const;
-    for (const [path, body] of both) {
+    const all = [[SAVE, { id: 'look', content: LOOK, sha256: null }], [VALIDATE, { id: 'look', content: LOOK }], [DELETE, { id: 'look' }], [RESTORE, { id: 'look', sha256: sha(LOOK) }]] as const;
+    for (const [path, body] of all) {
       assert.deepEqual(refused(await at.near(path, body, { headers: { origin: 'http://localhost:3000' } })), [403, 'invalid_origin']);
       const bare = { method: 'POST', body: JSON.stringify(body) };
       assert.deepEqual(refused(await fetchRaw(new URL(path, at.base), { ...bare, headers: { 'content-type': 'application/json' } })), [403, 'invalid_origin']);
@@ -133,19 +135,19 @@ test('a request without the right login, Origin, token or cookie is refused befo
   }
 });
 
-test('the two exact paths take POST alone: another method is a 405 that names it; a query, a longer path and a dashboard without the editor are an empty 404', async () => {
+test('the four exact paths take POST alone: another method is a 405 that names it; a query, a longer path and a dashboard without the editor are an empty 404', async () => {
   const at = await editor('own-paths');
   const body = { id: 'look', content: LOOK, sha256: null };
   try {
     const send = [(path: string, method: string) => at.near(path, body, { method }), (path: string, method: string) => at.far(path, body, {}, { method })];
     for (const call of send) {
-      for (const path of [SAVE, VALIDATE]) {
+      for (const path of [SAVE, VALIDATE, DELETE, RESTORE]) {
         for (const method of ['GET', 'PUT', 'DELETE', 'PATCH', 'HEAD']) {
           const reply = await call(path, method);
           assert.deepEqual([reply.status, reply.body, reply.headers.allow, reply.headers['cache-control']], [405, '', 'POST', 'no-store'], `${method} ${path}`);
         }
       }
-      for (const path of [`${SAVE}?x=1`, `${SAVE}?x`,`${VALIDATE}?workspace=app`, `${SAVE}/x`, `${SAVE}/`, `${VALIDATE}/x`, `${VALIDATE}/`]) {
+      for (const path of [`${SAVE}?x=1`, `${SAVE}?x`,`${VALIDATE}?workspace=app`, `${SAVE}/x`, `${SAVE}/`, `${VALIDATE}/x`, `${VALIDATE}/`, `${DELETE}?x`, `${DELETE}/look`, `${RESTORE}?id=look`, `${RESTORE}/`]) {
         for (const method of ['POST', 'GET', 'PUT']) {
           const reply = await call(path, method);
           assert.deepEqual([reply.status, reply.body, reply.headers.allow], [404, '', undefined], `${method} ${path}`);
@@ -157,7 +159,7 @@ test('the two exact paths take POST alone: another method is a 405 that names it
     await at.dashboard.close();
   }
   await withDashboard('own-routes-off', fakeActions(), async (off) => {
-    for (const path of [SAVE, VALIDATE]) {
+    for (const path of [SAVE, VALIDATE, DELETE, RESTORE]) {
       for (const method of ['POST', 'GET']) {
         const reply = await act(off.url, path, body, { method });
         assert.deepEqual([reply.status, reply.body], [404, ''], `${method} ${path}`);
@@ -264,18 +266,113 @@ test('the refusals of what is saved: a conflict and an unsafe entry are a 409; a
   }
 });
 
+test('a deletion and its Undo on both listeners: the ID with the digest of the bytes, the file under its other name and back, and no job started', async () => {
+  const at = await editor('own-delete');
+  try {
+    await mkdir(dirname(at.file), { recursive: true });
+    await writeFile(at.file, LOOK);
+    const done = [200, { ok: true, result: { id: 'look', sha256: sha(LOOK) } }];
+    for (const [name, send] of [
+      ['local token', (path: string, body: unknown) => at.near(path, body)], ['local cookie', (path: string, body: unknown) => at.near(`/${path}`, body, { headers: at.localCookie })],
+      ['remote token', (path: string, body: unknown) => at.far(path, body)], ['remote cookie', (path: string, body: unknown) => at.far(`/${path}`, body, at.remoteCookie)],
+    ] as const) {
+      assert.deepEqual(answered(await send(DELETE, { id: 'look' })), done, name);
+      assert.deepEqual([await readdir(dirname(at.file)), await readFile(`${at.file}.deleted`, 'utf8')], [['look.yaml.deleted'], LOOK], name);
+      assert.deepEqual(answered(await send(RESTORE, { id: 'look', sha256: sha(LOOK) })), done, name);
+      assert.deepEqual([await readdir(dirname(at.file)), await at.saved()], [['look.yaml'], LOOK], name);
+    }
+    assert.deepEqual(at.actions.calls, []);
+  } finally {
+    await at.dashboard.close();
+  }
+});
+
+test('the bodies of a deletion and of its Undo are strict: the ID alone, and the ID with a digest; the ID has the rule of a save, and a kept ID and a workspace that is not registered have codes of their own', async () => {
+  const at = await editor('own-delete-bodies');
+  try {
+    const idShape = '<workflow ID, at most 100 characters>';
+    const sha256 = sha(LOOK);
+    const ids = ['', 'Look', '../look', 'look.yaml', 'look\n', '-look', 'a'.repeat(101), null, 1, ['look']];
+    for (const [path, good, faults, message] of [
+      [DELETE, { id: 'look' }, [{ id: 'look', sha256 }, { id: 'look', sha256: null }, { id: 'look', content: LOOK }, ...ids.map((id) => ({ id }))], `workflow-file-delete expects {"id": ${idShape}}; no other keys, no null.`],
+      [RESTORE, { id: 'look', sha256 }, [
+        { id: 'look' }, { sha256 }, { id: 'look', sha256, content: LOOK }, ...[null, '', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 1].map((digest) => ({ id: 'look', sha256: digest })), ...ids.map((id) => ({ id, sha256 })),
+      ], `workflow-file-restore expects {"id": ${idShape}, "sha256": <64 lowercase hexadecimal digits>}; no other keys, no null.`],
+    ] as const) {
+      for (const body of [null, [], 'look', {}, ...faults]) {
+        assert.deepEqual(answered(await at.near(path, body)), [400, { ok: false, error: { code: 'invalid_body', message } }], `${path} ${JSON.stringify(body)}`);
+      }
+      for (const id of ['classic', 'shared']) {
+        assert.deepEqual(answered(await at.near(path, { ...good, id })), [400, { ok: false, error: { code: 'workflow_id_unavailable', message: 'The factory uses this ID itself. Choose another.' } }], `${path} ${id}`);
+      }
+      for (const workspace of ['ghost', '_shared', 'App', 'constructor', 'a%2Fb']) {
+        assert.deepEqual(refused(await at.near(path.replace('/app/', `/${workspace}/`), good)), [400, 'workspace_invalid'], `${path} ${workspace}`);
+      }
+    }
+    assert.deepEqual(await readdir(at.root), ['workspaces.json']);
+    const id = 'a'.repeat(100);
+    await mkdir(dirname(at.file), { recursive: true });
+    await writeFile(join(dirname(at.file), `${id}.yaml`), LOOK);
+    assert.deepEqual(answered(await at.near(DELETE, { id })), [200, { ok: true, result: { id, sha256 } }]);
+    assert.deepEqual(answered(await at.near(RESTORE, { id, sha256 })), [200, { ok: true, result: { id, sha256 } }]);
+  } finally {
+    await at.dashboard.close();
+  }
+});
+
+test('the refusals of a deletion and of its Undo: a workflow that became the default between the question and the click, settings that cannot tell it, a conflict and an unsafe entry are a 409, a file over the limit is a 413; of two deletions one is a conflict', async () => {
+  const at = await editor('own-delete-refused');
+  try {
+    const remove = () => at.near(DELETE, { id: 'look' });
+    const restore = (sha256 = sha(LOOK)) => at.near(RESTORE, { id: 'look', sha256 });
+    const conflict = [409, { ok: false, error: { code: 'workflow_file_conflict', message: 'The workflow file is not the one that was read, or a file has this name already. Load it again.' } }];
+    assert.deepEqual([answered(await remove()), answered(await restore())], [conflict, conflict]);
+    await mkdir(dirname(at.file), { recursive: true });
+    await writeFile(at.file, LOOK);
+    const settings = join(at.root, 'workflows', 'app.yaml');
+    // The row had Delete when its question was opened. Another page makes it the default before the click.
+    const listed = JSON.parse((await fetchRaw(new URL('api/workflow-list', at.base))).body).workspaces[0].rows.find((row: { id: string }) => row.id === 'look');
+    assert.deepEqual([listed.source, listed.default], ['own', false]);
+    assert.equal((await at.near('api/workspaces/app/workflow-overlay/default', { id: 'look', sha256: null })).status, 200);
+    assert.deepEqual(answered(await remove()), [409, { ok: false, error: { code: 'workflow_is_default', message: 'This workflow is the default. Make another workflow the default first.' } }]);
+    await writeFile(settings, 'extends: [');
+    assert.deepEqual(answered(await remove()), [409, { ok: false, error: { code: 'workflow_default_unknown', message: 'The default cannot be told. Repair the workspace\'s settings first.' } }]);
+    await rm(settings);
+    assert.deepEqual([await readdir(dirname(at.file)), await at.saved()], [['look.yaml'], LOOK]);
+
+    const both = await Promise.all([remove(), remove()]);
+    assert.deepEqual(both.map(({ status }) => status).sort(), [200, 409]);
+    assert.deepEqual(answered(both.find(({ status }) => status === 409)!), conflict);
+    assert.deepEqual([answered(await restore(sha('other'))), await readdir(dirname(at.file))], [conflict, ['look.yaml.deleted']]);
+    await writeFile(at.file, 'theirs');
+    assert.deepEqual([answered(await restore()), await at.saved()], [conflict, 'theirs']);
+
+    await writeFile(at.file, 'x'.repeat(65_537));
+    assert.deepEqual(answered(await remove()), [413, { ok: false, error: { code: 'workflow_file_too_large', message: 'The workflow file must be at most 65536 bytes.' } }]);
+    await rm(at.file);
+    await symlink(`${at.file}.deleted`, at.file);
+    assert.deepEqual([refused(await remove()), refused(await restore())], [[409, 'workflow_file_unsafe'], [409, 'workflow_file_conflict']]);
+    await rm(at.file);
+    await rm(`${at.file}.deleted`);
+    await symlink(join(at.root, 'nowhere'), `${at.file}.deleted`);
+    assert.deepEqual(refused(await restore()), [409, 'workflow_file_unsafe']);
+  } finally {
+    await at.dashboard.close();
+  }
+});
+
 test('an unexpected failure is answered and logged in fixed words, without the text, the token or a path', async () => {
   const at = await editor('own-failure');
   const errors = mock.method(console, 'error', () => undefined);
   try {
     await writeFile(join(at.root, 'workspaces.json'), '{"SENTINEL');
     const content = `${LOOK}# SENTINEL\n`;
-    for (const reply of [await at.near(VALIDATE, { id: 'look', content }), await at.near(SAVE, { id: 'look', content, sha256: null })]) {
+    for (const reply of [
+      await at.near(VALIDATE, { id: 'look', content }), await at.near(SAVE, { id: 'look', content, sha256: null }), await at.near(DELETE, { id: 'look' }), await at.near(RESTORE, { id: 'look', sha256: sha(content) }),
+    ]) {
       assert.deepEqual(answered(reply), [500, { ok: false, error: { code: 'internal_error', message: 'The request failed inside the factory.' } }]);
     }
-    assert.deepEqual(errors.mock.calls.map((call) => call.arguments), [
-      ['dashboard: the workflow file\'s check failed inside the factory.'], ['dashboard: the workflow file\'s save failed inside the factory.'],
-    ]);
+    assert.deepEqual(errors.mock.calls.map((call) => call.arguments), ['check', 'save', 'deletion', 'restore'].map((what) => [`dashboard: the workflow file's ${what} failed inside the factory.`]));
   } finally {
     errors.mock.restore();
     await at.dashboard.close();

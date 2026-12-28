@@ -1,12 +1,13 @@
-// The POST routes that check and save one of a workspace's own workflows, and what the read of its file
-// says about them. A save changes only the file: no job, queue or plan check hears of it.
+// The POST routes that check, save and delete one of a workspace's own workflows and bring a deleted one
+// back, and what the read of its file says about a save. Each changes only the file: no job, queue or
+// plan check hears of it.
 // Unexpected errors use a fixed reply and log line to protect private values.
 import * as z from 'zod/v4';
-import type { Post } from './dashboard-context.js';
+import type { Post, WorkflowFileWay } from './dashboard-context.js';
 import type { WorkflowEditor } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
 import { internalError } from './http.js';
-import { admitted, checkWorkflowFile, saveWorkflowFile, type WORKFLOW_FILE_ERRORS } from './workflow-file-edit.js';
+import { admitted, checkWorkflowFile, deleteWorkflowFile, restoreWorkflowFile, saveWorkflowFile, type WORKFLOW_FILE_ERRORS } from './workflow-file-edit.js';
 import { MAX_OVERLAY_BYTES } from './workflow-overlay.js';
 import { ID_PATTERN } from './workflow-schema.js';
 import { SHA256 } from './workflow-snapshot.js';
@@ -16,7 +17,9 @@ export const WORKFLOW_FILE_BODY_BYTES = 6 * MAX_OVERLAY_BYTES + 2048;
 // A save writes a temporary file first, whose name is longer than the ID and must fit too.
 const MAX_WORKFLOW_ID = 100;
 
-const STATUSES = { workspace_invalid: 400, workflow_id_unavailable: 400, workflow_file_invalid: 400, workflow_file_too_large: 413, workflow_file_unsafe: 409, workflow_file_conflict: 409 } as const satisfies Record<keyof typeof WORKFLOW_FILE_ERRORS | 'workflow_file_invalid', number>;
+const STATUSES = {
+  workspace_invalid: 400, workflow_id_unavailable: 400, workflow_file_invalid: 400, workflow_file_too_large: 413, workflow_file_unsafe: 409, workflow_file_conflict: 409, workflow_is_default: 409, workflow_default_unknown: 409,
+} as const satisfies Record<keyof typeof WORKFLOW_FILE_ERRORS | 'workflow_file_invalid', number>;
 
 const DRAFT = {
   id: z.string().regex(ID_PATTERN).max(MAX_WORKFLOW_ID),
@@ -24,10 +27,16 @@ const DRAFT = {
   content: z.string().refine((value) => !/[\0\p{Cs}]/u.test(value)),
 };
 const CHECK_BODY = z.strictObject(DRAFT);
-const SAVE_BODY = z.strictObject({ ...DRAFT, sha256: z.string().regex(SHA256).nullable() });
+const sha256 = z.string().regex(SHA256);
+const SAVE_BODY = z.strictObject({ ...DRAFT, sha256: sha256.nullable() });
+const DELETE_BODY = z.strictObject({ id: DRAFT.id });
+const RESTORE_BODY = z.strictObject({ id: DRAFT.id, sha256 });
 const ID_SHAPE = `<workflow ID, at most ${MAX_WORKFLOW_ID} characters>`;
+const SHA256_SHAPE = '<64 lowercase hexadecimal digits>';
 const CHECK_SHAPE = `{"id": ${ID_SHAPE}, "content": string}`;
-const SAVE_SHAPE = `{"id": ${ID_SHAPE}, "content": string, "sha256": <64 lowercase hexadecimal digits> | null}`;
+const SAVE_SHAPE = `{"id": ${ID_SHAPE}, "content": string, "sha256": ${SHA256_SHAPE} | null}`;
+const DELETE_SHAPE = `{"id": ${ID_SHAPE}}`;
+const RESTORE_SHAPE = `{"id": ${ID_SHAPE}, "sha256": ${SHA256_SHAPE}}`;
 
 const BY_HAND = 'A workflow with this name is changed by hand in the settings folder.';
 const NOT_TEXT = `It must be UTF-8 text without NUL characters, at most ${MAX_OVERLAY_BYTES.toLocaleString('en-US')} bytes.`;
@@ -54,7 +63,7 @@ export async function workflowFileProblem(workspace: string, id: string, bytes: 
   return DRAFT.content.safeParse(content).success && Buffer.from(content, 'utf8').equals(bytes) ? null : NOT_TEXT;
 }
 
-async function guarded<T>(what: 'check' | 'save', work: () => Promise<T>): Promise<T> {
+async function guarded<T>(what: 'check' | 'save' | 'deletion' | 'restore', work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } catch (error) {
@@ -67,7 +76,26 @@ async function guarded<T>(what: 'check' | 'save', work: () => Promise<T>): Promi
   }
 }
 
-export function workflowFilePost(service: WorkflowEditor, workspace: string, validate: boolean): Post {
+export function workflowFilePost(service: WorkflowEditor, workspace: string, way: WorkflowFileWay): Post {
+  if (way === 'delete') {
+    return {
+      route: 'workflow-file-delete', shape: DELETE_SHAPE, statuses: STATUSES,
+      call: (data) => {
+        const parsed = DELETE_BODY.safeParse(data);
+        return parsed.success ? () => guarded('deletion', () => deleteWorkflowFile(workspace, parsed.data.id, service)) : undefined;
+      },
+    };
+  }
+  if (way === 'restore') {
+    return {
+      route: 'workflow-file-restore', shape: RESTORE_SHAPE, statuses: STATUSES,
+      call: (data) => {
+        const parsed = RESTORE_BODY.safeParse(data);
+        return parsed.success ? () => guarded('restore', () => restoreWorkflowFile(workspace, parsed.data, service)) : undefined;
+      },
+    };
+  }
+  const validate = way === 'validate';
   const [route, shape] = validate ? ['workflow-file-validate', CHECK_SHAPE] : ['workflow-file', SAVE_SHAPE];
   return {
     route, shape, bodyLimit: WORKFLOW_FILE_BODY_BYTES, statuses: STATUSES,

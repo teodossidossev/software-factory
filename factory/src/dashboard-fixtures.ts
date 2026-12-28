@@ -59,9 +59,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"] .judgement):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once.
   ['#board?q=garden', { selector: '#cols:has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
-  // The shared link, the sections of both workspaces and "Make default" of a usable workflow stand
-  // beside the workflow with a problem.
-  ['#workflows', { selector: `#workflows:has([data-wfl="shared"]):has([data-wfl="default ${WS} symphony"]):has([data-wfl="settings ${WS} classic"]):has([data-wfl="settings ${FACTORY_WORKSPACE} classic"]) .wfl-row .nt-err`, text: 'names a skill that is not installed' }],
+  // The shared link, the sections of both workspaces, "Make default" of a usable workflow and "Delete" of
+  // both own ones stand beside the workflow with a problem.
+  ['#workflows', { selector: `#workflows:has([data-wfl="shared"]):has([data-wfl="default ${WS} symphony"]):has([data-wfl="delete ${WS} symphony"]):has([data-wfl="delete ${WS} read-guide"]):has([data-wfl="settings ${WS} classic"]):has([data-wfl="settings ${FACTORY_WORKSPACE} classic"]) .wfl-row .nt-err`, text: 'names a skill that is not installed' }],
   ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
   ['#workflow/plan:task_check', { selector: '.wf-inspector:has([data-wfact="plan_security"]) .fm:has([data-wf^="fm:planning.task_check.executor="]) [data-wf="fm:planning.task_check.executor:back"]' }],
@@ -343,6 +343,7 @@ const PLANNED: TicketRow = {
   attachments: [], conversation: { message: 'Plan SF-4.', url: null },
   check: { state: 'ready', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, start_note: null },
   queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null, queue_queued_at: null,
+  workflow: null,
 };
 
 // The Task after the completed workflow: nothing it lands after is open, so it stands under Next.
@@ -351,8 +352,10 @@ const QUEUED: TicketRow = {
   conversation: { message: `Plan ${QUEUED_TICKET}.`, url: null }, queue_position: 1, queue_queued_at: at('10:50'),
 };
 
+// It names an own workflow, so the question that deletes Symphony lists it.
 const WAITING_PLAN: TicketRow = {
   ...PLANNED, ticket: 'SF-29', title: 'Plan a greeting for the garden', conversation: { message: 'Plan SF-29.', url: null }, check: null, planner_waiting_since: at('10:50'),
+  workflow: 'symphony',
 };
 
 const TICKETS: TicketsPayload = {

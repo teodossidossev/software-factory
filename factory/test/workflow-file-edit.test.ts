@@ -9,16 +9,20 @@
 // anew or became a link. A changed folder is told also when the check fails, before the fault. Check
 // never opens the saved file, and Save opens it only to compare a digest. Unsafe entries, the limits
 // and the names that the factory keeps are refused by both.
+// Delete renames the file to a copy beside it and Undo renames that copy back, whatever the bytes say.
+// Delete keeps the default and refuses when the settings cannot tell it; both take the locks of a save
+// and look at the folders and the names right before the rename, and a refusal leaves both names.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { projectWorkflowView, type WorkflowViewProjection } from '../src/dashboard-workflow.js';
+import { workflowList } from '../src/dashboard-workflow-catalog.js';
 import { FactoryError } from '../src/errors.js';
 import { claimHookProblem } from '../src/execution/workflow-hooks.js';
 import { shownChatGptList } from '../src/planning-skills.js';
@@ -28,7 +32,7 @@ import { skillMembers } from '../src/skills.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { loadWorkflow } from '../src/workflow.js';
 import { workflowCommand } from '../src/workflow-cli.js';
-import { checkWorkflowFile,saveWorkflowFile, WORKFLOW_FILE_ERRORS } from '../src/workflow-file-edit.js';
+import { checkWorkflowFile,deleteWorkflowFile, restoreWorkflowFile, saveWorkflowFile, WORKFLOW_FILE_ERRORS } from '../src/workflow-file-edit.js';
 import { type OverlayService, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { prepareClaim } from '../src/workflow-snapshot.js';
 import { newEnv, newRepo, temp } from './support/harness.js';
@@ -639,6 +643,301 @@ test('the size: 65,536 bytes are checked and saved and one more is refused; a sa
   assert.equal(await readFile(at.file, 'utf8'), over);
 });
 
+// ---------- Delete and Undo ----------
+
+const remove = (at: Site, id = 'look') => deleteWorkflowFile('app', id, at.service);
+const restore = (at: Site, sha256: string, id = 'look') => restoreWorkflowFile('app', { id, sha256 }, at.service);
+const copyOf = (at: Site): string => `${at.file}.deleted`;
+// What each name in the workspace's folder leads to: the target of a link, the bytes of a file.
+async function entriesOf(at: Site): Promise<Record<string, string>> {
+  const names = (await readdir(at.folder)).sort();
+  return Object.fromEntries(await Promise.all(names.map(async (name) => {
+    const path = join(at.folder, name);
+    const stats = await lstat(path);
+    return [name, stats.isSymbolicLink() ? `-> ${await readlink(path)}` : stats.isFile() ? await readFile(path, 'latin1') : 'no file'] as const;
+  })));
+}
+// Refused, with every name of the folder as it was.
+async function keeps(at: Site, work: () => Promise<unknown>, code: string, label = code): Promise<void> {
+  const before = await entriesOf(at);
+  await assert.rejects(work(), refusal(code), label);
+  assert.deepEqual(await entriesOf(at), before, label);
+  assert.deepEqual((await readdir(dirname(at.folder))).filter((name) => name.endsWith('.lock')), [], label);
+}
+// Run work, and once meanwhile, right after it opened the entry of this name or found none. The
+// settings are read between the two looks at the file.
+async function afterOpen<T>(name: string, meanwhile: () => Promise<unknown>, work: () => Promise<T>): Promise<T> {
+  const { open } = fs.promises;
+  let done = false;
+  fs.promises.open = (async (...args: Parameters<typeof open>) => {
+    const opened = await open(...args);
+    if (basename(String(args[0])) === name && !done) {
+      done = true;
+      await meanwhile();
+    }
+    return opened;
+  }) as typeof open;
+  syncBuiltinESMExports();
+  try {
+    return await work();
+  } finally {
+    fs.promises.open = open;
+    syncBuiltinESMExports();
+    assert.ok(done, `${name} was opened`);
+  }
+}
+
+test('Delete and Undo move a usable file, a faulty one and one that is no UTF-8, each byte for byte; other files stay and no list of workflows has the copy', async () => {
+  const at = await site('wf-file-delete', 'schema_version: 1\nextends: classic\n');
+  for (const bytes of [Buffer.from(LOOK), Buffer.from('flow: [\r\n'), Buffer.from([0xc3, 0x28, 0x00, 0xff, 0x0a]), Buffer.alloc(0)]) {
+    await put(at, bytes);
+    await chmod(at.file, 0o640);
+    await writeFile(join(at.folder, 'other.yaml'), LOOK.replace('id: look', 'id: other'));
+    const others = { 'other.yaml': LOOK.replace('id: look', 'id: other') };
+    const ids = async (): Promise<string[]> => (await workflowList(at.root)).workspaces.find(({ workspace }) => workspace === 'app')!.rows!.map(({ id }) => id);
+    assert.deepEqual(await ids(), ['classic', 'look', 'other']);
+    const moved = { id: 'look', sha256: sha(bytes) };
+    assert.deepEqual(await remove(at), moved);
+    assert.deepEqual(await entriesOf(at), { 'look.yaml.deleted': bytes.toString('latin1'), ...others });
+    assert.deepEqual(await ids(), ['classic', 'other']);
+    assert.deepEqual(await restore(at, moved.sha256), moved);
+    assert.deepEqual(await entriesOf(at), { 'look.yaml': bytes.toString('latin1'), ...others });
+    assert.equal((await stat(at.file)).mode & 0o777, 0o640);
+    assert.deepEqual((await readdir(dirname(at.folder))).sort(), ['app', 'app.yaml']);
+    // The Undo is used up, and the name is taken.
+    await keeps(at, () => restore(at, moved.sha256), 'workflow_file_conflict');
+  }
+  // A new workflow of the name leaves the copy, which then has no way back until the name is free.
+  await remove(at);
+  await put(at);
+  await keeps(at, () => restore(at, sha('')), 'workflow_file_conflict');
+  assert.equal((await stat(copyOf(at))).size, 0);
+});
+
+test('a second deletion under the same name takes the place of the first copy, and only its digest restores; so does one over a copy of more than the limit or with a second hard link', async () => {
+  const at = await site('wf-file-delete-twice');
+  const first = await put(at);
+  await remove(at);
+  const second = await put(at, `${LOOK}# second\n`);
+  assert.equal((await remove(at)).sha256, second);
+  assert.deepEqual(await entriesOf(at), { 'look.yaml.deleted': `${LOOK}# second\n` });
+  await keeps(at, () => restore(at, first), 'workflow_file_conflict');
+  await restore(at, second);
+  assert.deepEqual(await entriesOf(at), { 'look.yaml': `${LOOK}# second\n` });
+
+  await writeFile(copyOf(at), 'x'.repeat(65_537));
+  await remove(at);
+  assert.deepEqual(await entriesOf(at), { 'look.yaml.deleted': `${LOOK}# second\n` });
+  await put(at);
+  const twin = join(at.root, 'twin.yaml');
+  await link(copyOf(at), twin);
+  await remove(at);
+  assert.deepEqual([await entriesOf(at), await readFile(twin, 'utf8')], [{ 'look.yaml.deleted': LOOK }, `${LOOK}# second\n`]);
+});
+
+test('Delete refuses an absent file, a link, a second hard link and another kind of entry at the file\'s name, a link and another kind at the copy\'s, and a file over the limit; both names and the target of a link stay', async () => {
+  const bare = await site('wf-file-delete-bare');
+  await assert.rejects(remove(bare), refusal('workflow_file_conflict'));
+  await assert.rejects(restore(bare, sha(LOOK)), refusal('workflow_file_conflict'));
+  assert.equal(await exists(join(bare.root, 'workflows')), false);
+  await mkdir(join(bare.root, 'workflows'));
+  await assert.rejects(remove(bare), refusal('workflow_file_conflict'));
+  await assert.rejects(restore(bare, sha(LOOK)), refusal('workflow_file_conflict'));
+  assert.deepEqual(await readdir(join(bare.root, 'workflows')), []);
+
+  const at = await site('wf-file-delete-unsafe');
+  await mkdir(at.folder, { recursive: true });
+  await keeps(at, () => remove(at), 'workflow_file_conflict');
+  const target = join(at.root, 'target.yaml');
+  await writeFile(target, LOOK);
+  const entries = (path: string) => [
+    ['a link', () => symlink(target, path)], ['a dangling link', () => symlink(join(at.root, 'nowhere.yaml'), path)], ['a folder', () => mkdir(path)], ['a pipe', async () => void execFileSync('mkfifo', [path])],
+  ] as const;
+  for (const [name, make] of [...entries(at.file), ['a hard link', () => link(target, at.file)] as const]) {
+    await make();
+    await keeps(at, () => remove(at), 'workflow_file_unsafe', name);
+    await rm(at.file, { recursive: true });
+  }
+  await put(at);
+  for (const [name, make] of entries(copyOf(at))) {
+    await make();
+    await keeps(at, () => remove(at), 'workflow_file_unsafe', `${name} at the copy`);
+    await rm(copyOf(at), { recursive: true });
+  }
+  assert.equal(await readFile(target, 'utf8'), LOOK);
+  await put(at, 'x'.repeat(65_537));
+  await keeps(at, () => remove(at), 'workflow_file_too_large');
+  await put(at, 'x'.repeat(65_536));
+  assert.equal((await remove(at)).sha256, sha('x'.repeat(65_536)));
+});
+
+test('Undo refuses a missing copy, one over the limit, one of another digest and a taken name as a conflict, a dangling link too, and a copy that is a link, has a second hard link or is no file as unsafe', async () => {
+  const at = await site('wf-file-restore');
+  await mkdir(at.folder, { recursive: true });
+  const digest = sha(LOOK);
+  await keeps(at, () => restore(at, digest), 'workflow_file_conflict', 'no copy');
+  const large = 'x'.repeat(65_537);
+  await writeFile(copyOf(at), large);
+  await keeps(at, () => restore(at, sha(large)), 'workflow_file_conflict', 'too large');
+  await writeFile(copyOf(at), `${LOOK}# theirs\n`);
+  await keeps(at, () => restore(at, digest), 'workflow_file_conflict', 'another digest');
+  await writeFile(copyOf(at), LOOK);
+  for (const [name, make] of [
+    ['a file', () => writeFile(at.file, LOOK)], ['a dangling link', () => symlink(join(at.root, 'nowhere.yaml'), at.file)], ['a folder', () => mkdir(at.file)],
+  ] as const) {
+    await make();
+    await keeps(at, () => restore(at, digest), 'workflow_file_conflict', name);
+    await rm(at.file, { recursive: true });
+  }
+  const twin = join(at.root, 'twin.yaml');
+  await link(copyOf(at), twin);
+  await keeps(at, () => restore(at, digest), 'workflow_file_unsafe', 'a second hard link');
+  for (const [name, make] of [['a link', () => symlink(twin, copyOf(at))], ['a dangling link', () => symlink(join(at.root, 'nowhere.yaml'), copyOf(at))], ['a folder', () => mkdir(copyOf(at))]] as const) {
+    await rm(copyOf(at), { recursive: true });
+    await make();
+    await keeps(at, () => restore(at, digest), 'workflow_file_unsafe', name);
+  }
+  assert.equal(await readFile(twin, 'utf8'), LOOK);
+  await rm(copyOf(at), { recursive: true });
+  await writeFile(copyOf(at), LOOK);
+  assert.deepEqual([await restore(at, digest), await entriesOf(at)], [{ id: 'look', sha256: digest }, { 'look.yaml': LOOK }]);
+});
+
+test('Delete keeps the default that the settings name, also a faulty one that no row marks; settings that cannot tell it refuse every deletion, a fault elsewhere in them and no settings file do not', async () => {
+  const at = await site('wf-file-delete-default', DEFAULT);
+  const settings = join(at.root, 'workflows', 'app.yaml');
+  await put(at);
+  await keeps(at, () => remove(at), 'workflow_is_default');
+  await put(at, 'flow: [');
+  assert.deepEqual((await workflowList(at.root)).workspaces[0]!.rows!.filter((row) => row.default), []);
+  await keeps(at, () => remove(at), 'workflow_is_default');
+  await writeFile(settings, `﻿# é\n${DEFAULT}steps: 7\n`);
+  await keeps(at, () => remove(at), 'workflow_is_default', 'a fault elsewhere');
+
+  const unknown = async (name: string): Promise<void> => keeps(at, () => remove(at), 'workflow_default_unknown', name);
+  for (const text of ['extends: [\n', 'extends: other\nextends: other\n', 'schema_version: 1\n', 'extends:\n', 'extends: 7\n', 'extends: [other]\n', 'extends: ""\n', 'extends: Other\n', 'extends: other.yaml\n', '- extends: other\n', 'other\n', '', 'steps: {extends: other}\n', 'x'.repeat(65_537)]) {
+    await writeFile(settings, text);
+    await unknown(text.slice(0, 40));
+  }
+  await writeFile(settings, Buffer.concat([Buffer.from('extends: other # '), Buffer.from([0xc3, 0x28, 0x0a])]));
+  await unknown('no UTF-8');
+  await writeFile(settings, 'extends: other\n');
+  await chmod(settings, 0o000);
+  await unknown('not readable');
+  await chmod(settings, 0o600);
+  await link(settings, join(at.root, 'twin.yaml'));
+  await unknown('a second hard link');
+  for (const [name, make] of [['a link', () => symlink(join(at.root, 'twin.yaml'), settings)], ['a dangling link', () => symlink(join(at.root, 'nowhere.yaml'), settings)], ['a folder', () => mkdir(settings)]] as const) {
+    await rm(settings, { recursive: true });
+    await make();
+    await unknown(name);
+  }
+  await rm(settings, { recursive: true });
+
+  // nobody and shared are named and load nothing here.
+  for (const text of ['extends: classic\n', 'extends: shared\nsteps: 7\n', 'extends: nobody\nunknown: true\n', null]) {
+    await (text === null ? rm(settings) : writeFile(settings, text));
+    const { sha256 } = await remove(at);
+    assert.deepEqual(await entriesOf(at), { 'look.yaml.deleted': 'flow: [' }, String(text));
+    await restore(at, sha256);
+  }
+});
+
+test('Delete finds at its last look what another writer did after the first: a file that changed, went, grew, became a link or unreadable, a link at the copy\'s name, and folders that were renamed, made anew or became links; nothing is moved', async () => {
+  const theirs = `${LOOK}# theirs\n`;
+  for (const [name, meanwhile, code] of [
+    ['changed', (at: Site) => put(at, theirs), 'workflow_file_conflict'], ['went', (at: Site) => rm(at.file), 'workflow_file_conflict'], ['grew', (at: Site) => put(at, 'x'.repeat(65_537)), 'workflow_file_conflict'],
+    ['unreadable', (at: Site) => chmod(at.file, 0o000), 'workflow_file_conflict'],
+    ['link', async (at: Site) => {
+      await rename(at.file, join(at.root, 'elsewhere.yaml'));
+      await symlink(join(at.root, 'elsewhere.yaml'), at.file);
+    }, 'workflow_file_unsafe'],
+    ['copy', (at: Site) => symlink(join(at.root, 'elsewhere.yaml'), copyOf(at)), 'workflow_file_unsafe'],
+  ] as const) {
+    const at = await site(`wf-file-delete-look-${name}`, 'extends: classic\n');
+    await put(at);
+    let after: Array<[string, string]> = [];
+    const names = async (): Promise<Array<[string, string]>> => Promise.all((await readdir(at.folder)).sort().map(async (each) => {
+      const stats = await lstat(join(at.folder, each));
+      return [each, `${stats.ino} ${stats.size}`];
+    }));
+    await assert.rejects(afterOpen('app.yaml', async () => {
+      await meanwhile(at);
+      after = await names();
+    }, () => remove(at)), refusal(code), name);
+    assert.deepEqual(await names(), after, name);
+  }
+  for (const which of ['workflows', 'app'] as const) {
+    for (const how of ['anew', 'gone', 'link'] as const) {
+      const at = await site(`wf-file-delete-folder-${which}-${how}`, 'extends: classic\n');
+      const digest = await put(at);
+      const folder = which === 'app' ? at.folder : dirname(at.folder);
+      const aside = join(at.root, 'aside');
+      const swap = async (): Promise<void> => {
+        await rename(folder, aside);
+        await (how === 'link' ? symlink(aside, folder) : how === 'anew' ? put(at) : undefined);
+      };
+      const old = which === 'app' ? aside : join(aside, 'app');
+      const code = how === 'link' ? 'workflow_file_unsafe' : 'workflow_file_conflict';
+      await assert.rejects(afterOpen('app.yaml', swap, () => remove(at)), refusal(code), `${which} ${how}`);
+      assert.deepEqual([await readdir(old), await readFile(join(old, 'look.yaml'), 'utf8')], [['look.yaml'], LOOK], `${which} ${how}`);
+      if (how === 'anew') {
+        assert.deepEqual(await entriesOf(at), { 'look.yaml': LOOK });
+      }
+      // The same change right after Undo opened the workspace's folder.
+      await rm(folder, { recursive: true, force: true });
+      await rename(aside, folder);
+      await remove(at);
+      await assert.rejects(afterOpen('app', swap, () => restore(at, digest)), refusal(code), `Undo ${which} ${how}`);
+      assert.deepEqual([await readdir(old), await readFile(join(old, 'look.yaml.deleted'), 'utf8')], [['look.yaml.deleted'], LOOK], `Undo ${which} ${how}`);
+    }
+  }
+});
+
+test('Delete waits for the locks of a settings save and then sees the default that it wrote; of two deletions one is a conflict; a rename that fails keeps both names, frees the locks and is thrown as it is', async () => {
+  const at = await site('wf-file-delete-wait', 'extends: classic\n');
+  const folder = join(at.root, 'workflows');
+  const digest = await put(at);
+  for (const held of ['_shared', 'app']) {
+    await writeFile(join(folder, 'app.yaml'), 'extends: classic\n');
+    const lock = await tryLock(join(folder, `${held}.yaml.lock`));
+    assert.ok('held' in lock);
+    let ended = false;
+    const outcome = assert.rejects(remove(at).finally(() => { ended = true; }), refusal('workflow_is_default'));
+    await new Promise((resolve) => { setTimeout(resolve, 300); });
+    assert.equal(ended, false, held);
+    await writeFile(join(folder, 'app.yaml'), DEFAULT);
+    await lock.held.release();
+    await outcome;
+  }
+  await writeFile(join(folder, 'app.yaml'), 'extends: classic\n');
+
+  const { rename: moved } = fs.promises;
+  for (const [work, name] of [[() => remove(at), 'look.yaml'], [() => restore(at, digest), 'look.yaml.deleted']] as const) {
+    fs.promises.rename = async (from, to) => {
+      if (String(to).includes('look.yaml')) {
+        throw Object.assign(new Error('rename refused'), { code: 'EIO' });
+      }
+      return moved(from, to);
+    };
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(work(), { code: 'EIO' });
+    } finally {
+      fs.promises.rename = moved;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual([await entriesOf(at), (await readdir(folder)).sort()], [{ [name]: LOOK }, ['app', 'app.yaml']]);
+    if (name === 'look.yaml') {
+      const both = await Promise.allSettled([remove(at), remove(at)]);
+      assert.deepEqual(both.map(({ status }) => status).sort(), ['fulfilled', 'rejected']);
+      const lost = both.find((each) => each.status === 'rejected')!;
+      assert.ok(refusal('workflow_file_conflict')(lost.reason));
+      assert.deepEqual(await entriesOf(at), { 'look.yaml.deleted': LOOK });
+    }
+  }
+});
+
 test('the ID of an installed template is refused as the reserved ones are, by its file name alone; a workspace that is not registered under its own key is refused, the shared settings too', async () => {
   const at = await site('wf-file-names');
   const templates = await mkdtemp(join(temp, 'wf-file-templates-'));
@@ -646,14 +945,20 @@ test('the ID of an installed template is refused as the reserved ones are, by it
   const taken = refusal('workflow_id_unavailable');
   await assert.rejects(checkWorkflowFile('app', { id: 'look', content: LOOK }, at.service, templates), taken);
   await assert.rejects(saveWorkflowFile('app', { id: 'look', content: LOOK }, null, at.service, templates), taken);
+  await assert.rejects(deleteWorkflowFile('app', 'look', at.service, templates), taken);
+  await assert.rejects(restoreWorkflowFile('app', { id: 'look', sha256: sha(LOOK) }, at.service, templates), taken);
   for (const id of ['classic', 'shared', '../look', '']) {
     await assert.rejects(check(at, LOOK, id), taken, id);
     await assert.rejects(save(at, LOOK, null, id), taken, id);
+    await assert.rejects(remove(at, id), taken, id);
+    await assert.rejects(restore(at, sha(LOOK), id), taken, id);
   }
   const unknown = refusal('workspace_invalid');
   for (const workspace of ['_shared', 'ghost', 'constructor', '__proto__', '../app', 'App', '']) {
     await assert.rejects(checkWorkflowFile(workspace, { id: 'look', content: LOOK }, at.service), unknown, workspace);
     await assert.rejects(saveWorkflowFile(workspace, { id: 'look', content: LOOK }, null, at.service), unknown, workspace);
+    await assert.rejects(deleteWorkflowFile(workspace, 'look', at.service), unknown, workspace);
+    await assert.rejects(restoreWorkflowFile(workspace, { id: 'look', sha256: sha(LOOK) }, at.service), unknown, workspace);
   }
   assert.equal(await exists(join(at.root, 'workflows')), false);
   // With a folder that has no such template the same name is free.

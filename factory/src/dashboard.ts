@@ -385,7 +385,7 @@ export async function startDashboard(
         return;
       }
       if (what.kind === 'workflow-file') {
-        posts.handlePost(req, res, workflowFilePost(workflowEditor, what.name ?? '', what.validate), remote).catch(failed);
+        posts.handlePost(req, res, workflowFilePost(workflowEditor, what.name ?? '', what.way), remote).catch(failed);
         return;
       }
       (req.method === 'GET' ? reads.route(req, res, path, target.searchParams, remote) : posts.handlePost(req, res, workflowOverlayPost(workflowEditor, what.name ?? '', what.way), remote)).catch(failed);

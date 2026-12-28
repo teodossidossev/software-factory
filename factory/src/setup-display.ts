@@ -8,7 +8,9 @@ import {
 } from './registry.js';
 import type { NewTicketFields } from './setup-ticket-keys.js';
 import { isDraft, MAX_TASK_BYTES, parseFrontMatter } from './task-file.js';
+import { taskWorkflow } from './task-workflow.js';
 import type { PlanningSource } from './workflow-schema.js';
+import { WorkflowError } from './workflow-source.js';
 
 export interface WorkspaceRow extends NewTicketFields {
   name: string;
@@ -111,11 +113,25 @@ export interface TaskDisplay {
   fields: Map<string, string> | undefined;
   draft: boolean;
   bytes: number;
+  // The workflow that the header names, null when it names none. Absent for an oversize entry and for
+  // a header that no job can start from.
+  workflow?: string | null;
 }
 
 export function taskDisplay(text: string): TaskDisplay {
   const bytes = Buffer.byteLength(text);
-  return bytes > MAX_TASK_BYTES ? { fields: undefined, draft: false, bytes } : { fields: parseFrontMatter(text), draft: isDraft(text), bytes };
+  return bytes > MAX_TASK_BYTES ? { fields: undefined, draft: false, bytes } : { fields: parseFrontMatter(text), draft: isDraft(text), bytes, ...namedWorkflow(text) };
+}
+
+function namedWorkflow(text: string): Pick<TaskDisplay, 'workflow'> {
+  try {
+    return { workflow: taskWorkflow(text).workflow ?? null };
+  } catch (error) {
+    if (error instanceof WorkflowError) {
+      return {};
+    }
+    throw error;
+  }
 }
 
 // Each build retains workspace resolutions, including failures.

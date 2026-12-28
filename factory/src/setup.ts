@@ -77,6 +77,8 @@ export interface TicketRow {
   job: JobState | null;
   lands_after: DependencyRow[];
   attachments: Attachment[];
+  // The workflow that the Task names, null when it names none. Absent when its header is refused.
+  workflow?: string | null;
 }
 
 export interface ArchivedRow {
@@ -348,14 +350,14 @@ export class Setup {
   async tickets(reads?: SetupReads): Promise<TicketRow[]> {
     const states = this.#dependencyStates(false, reads);
     const rows: TicketRow[] = [];
-    for (const { name, workspace, ticket, fields, draft, job } of await this.#taskFiles(false, reads)) {
+    for (const { name, workspace, ticket, fields, draft, workflow, job } of await this.#taskFiles(false, reads)) {
       if (job !== undefined && !TERMINAL_STATES.includes(job.state)) {
         continue;
       }
       rows.push({
         workspace: name, ticket, title: fields.get('title')!, base: fields.get('base')!, draft, request: await this.#readRequest(name, ticket), owner: ownerOf(await this.#readRequest(name, ticket, 'owner')),
         planning_chat: storedChatUrl(await this.#readRequest(name, ticket, 'chat')), job: job?.state ?? null,
-        lands_after: await states(landsAfter(fields, name)), attachments: await attachmentsOf(workspace, ticket),
+        lands_after: await states(landsAfter(fields, name)), attachments: await attachmentsOf(workspace, ticket), ...(workflow === undefined ? {} : { workflow }),
       });
     }
     return rows;

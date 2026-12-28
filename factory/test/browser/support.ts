@@ -32,6 +32,7 @@ import type { PlannerSession, ResultStart } from '../../src/planner-session.js';
 import { MAX_RUNNING, MIN_RUNNING } from '../../src/queue.js';
 import { saveRegistry, type WorkspaceColor, workspaceColor } from '../../src/registry.js';
 import type { WorkspaceRow, WorkspaceSettings } from '../../src/setup.js';
+import { taskDisplay } from '../../src/setup-display.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule } from '../../src/mr-form.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../../src/rules.js';
 import { DRAFT_MARKER, isDraft, taskSha256 } from '../../src/task-file.js';
@@ -285,9 +286,10 @@ export class FakeSetup implements DashboardSetup {
       if (isLive(job)) {
         continue;
       }
+      const { workflow } = taskDisplay(entry.text);
       rows.push({
         workspace: WS, ticket, title: entry.title, base: 'main', draft: isDraft(entry.text), request: null, owner: 'chatgpt' as const, planning_chat: null,
-        job: job?.state ?? null, lands_after: await this.#landsAfter(entry), attachments: [],
+        job: job?.state ?? null, lands_after: await this.#landsAfter(entry), attachments: [], ...(workflow === undefined ? {} : { workflow }),
       });
     }
     return rows;

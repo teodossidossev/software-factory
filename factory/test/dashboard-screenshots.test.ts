@@ -140,6 +140,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ...LANDING_MR, ...PREVIEW_MR]],
     // The steps of a workflow without an Implementer: its jobs, and the Board, whose cards say the step.
     ['job-own-steps.ts', ['#board', RUNNING_STEP, COMPLETED, ...COMMANDS]],
+    // The files of the completed job's command.
+    ['step-files.ts', [COMPLETED]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
     ['workflow-confirmation.ts', [S5]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
@@ -1166,15 +1168,35 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   ]);
   assert.deepEqual(own.map((row) => typeof row.completion_note), ['undefined', 'string']);
   // The completed one has the last words of its last step, on the Board and on its page, which is
-  // ready once the Result, Archive and both steps of the Stream stand there. The others have the mark
-  // of a workflow without an Implementer on their page alone.
+  // ready once the Result, Archive and both steps of the Stream stand there, and the files of its
+  // command: the chart that has loaded, the player and the closed text. The others have the mark of a
+  // workflow without an Implementer on their page alone.
   const [compared] = (jsonOf('/api/jobs/fixture/SF-18/stream', 'from=0') as StreamPage).entries.flatMap((entry) => (entry.t === 'own_step' && entry.step === 'compare_greetings' ? [entry.summary] : []));
   assert.ok(compared);
   assert.deepEqual(own.map((row) => row.own_workflow), [undefined, { result: compared }]);
   assert.deepEqual(['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-23', 'SF-1'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).job.own_workflow), [{ result: null }, { result: compared }, { result: null }, { result: null }, { result: null }, undefined]);
   assert.deepEqual([Date.parse(own[1]!.updated_at) - Date.parse(own[1]!.created_at), PAGES.get(COMPLETED)], [2 * 3600_000, {
-    selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed',
+    selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"])'
+      + ':has([data-own-step="count_letters"] img[data-loaded]):has([data-own-step="count_letters"] audio):has([data-own-step="count_letters"] [aria-label="Read text of letters.csv"]) li.e',
+    text: 'Workflow completed',
   }]);
+  // Its command's files: the Stream, the result and step_files name one session, under which each file
+  // says what it is; the chart and the text open, and the text has the size that the row says. The
+  // sound's bytes and any other address have no reply.
+  const shown = jsonOf('/api/jobs/fixture/SF-18') as JobDetail;
+  const [counted] = (jsonOf('/api/jobs/fixture/SF-18/stream', 'from=0') as StreamPage).entries.flatMap((entry) => (entry.t === 'own_step' && entry.files !== undefined ? [entry] : []));
+  const saved = shown.review_results!.find((row) => row.step_id === 'count_letters')!;
+  assert.deepEqual([shown.step_files, saved.attempt, saved.own!.files!.map(({ path, bytes }) => ({ path, bytes }))], [{ latest: { count_letters: counted!.attempt } }, counted!.attempt, counted!.files]);
+  assert.equal((jsonOf('/api/jobs/fixture/SF-17') as JobDetail).step_files, undefined);
+  const fileReply = (path: string, view: string, changed: Record<string, string> = {}): ReturnType<typeof fixtureReply> =>
+    fixtureReply('/api/jobs/fixture/SF-18/step-file', new URLSearchParams({ run: shown.job.created_at, attempt: counted!.attempt!, iteration: '0', path, view, ...changed }));
+  assert.deepEqual(counted!.files!.map(({ path }) => [path, (fileReply(path, 'info')!.body as StepFileInfo).type]), [['charts/letters.png', 'image/png'], ['greetings.wav', 'audio/wav'], ['letters.csv', 'text/plain; charset=utf-8']]);
+  const [chart, tone, csv] = counted!.files!.map(({ path }) => fileReply(path, 'preview'));
+  assert.deepEqual([chart?.kind === 'text' && chart.contentType, tone, csv], ['image/svg+xml', undefined, { kind: 'text', body: 'greeting,letters\nformal,24\ncasual,5\nwith a name,11\n', contentType: 'text/plain; charset=utf-8' }]);
+  assert.equal(counted!.files![2]!.bytes, Buffer.byteLength(csv!.body as string));
+  for (const [name, value] of [['run', '2026-12-10T08:00:00.000Z'], ['attempt', 'x'], ['iteration', '1'], ['path', 'x'], ['view', 'x']] as const) {
+    assert.equal(fileReply('letters.csv', 'info', { [name]: value }), undefined, name);
+  }
   // The running one stands right after a judgement, which its card names. It has the cost of two sessions.
   assert.deepEqual(own.map((row) => row.own_step), [{ id: 'read_feedback', kind: 'skill', state: 'running', visits: 2, number: 1, total: 20 }, undefined]);
   assert.deepEqual([own[0]!.now, own[0]!.cost_usd], [{ who: 'check_tone', what: 'asks for 2 changes', ts: '2026-12-10T11:00:00.000Z' }, 0.8]);

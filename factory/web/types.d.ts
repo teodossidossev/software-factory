@@ -352,12 +352,21 @@ interface VisualFactsRow {
   }> | null;
 }
 
+// What the bytes of a file that a command left are.
+interface StepFileInfo {
+  kind: 'picture' | 'sound' | 'text' | 'download';
+  type: string;
+}
+
 type VisualVerdictRow = { kind: 'expected'; criterion: string; text: string } | { kind: 'unexpected'; reason: string };
 
 interface JobDetail {
   job: JobSummary;
   // Only for a workflow without an Implementer, also after its end.
   own_steps?: OwnStepsView;
+  // Only for a workflow where a command leaves files: from a step's ID to the session of its last
+  // visit, for the visits that left some.
+  step_files?: { latest: Record<string, string> };
   iterations: IterationRow[];
   mr: boolean;
   mr_title: string | null;
@@ -665,7 +674,7 @@ type StreamEntry = { k: string; ts: string | null; it: number; who: StreamWho } 
   | { t: 'changes'; files: number; paths: string[] }
   | { t: 'simplify'; suggestions: Suggestion[]; saves_lines: number }
   | { t: 'last_review'; comments: number; error: string | null }
-  | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; files?: Array<{ path: string; bytes: number }>; exit_code?: number | null; answer?: 'yes' | 'no'; changes_requested?: number; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
+  | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; files?: Array<{ path: string; bytes: number }>; attempt?: string; exit_code?: number | null; answer?: 'yes' | 'no'; changes_requested?: number; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
   // Missing check means the test command. A null failing count means the count is unknown.
   // A GitHub no_result means the factory runs the tests locally.
   | { t: 'tests'; run: string; command: string; check?: 'e2e'; github?: { url: string } }

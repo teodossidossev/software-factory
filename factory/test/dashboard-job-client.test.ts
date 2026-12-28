@@ -154,7 +154,8 @@ test('job client: the header for each state: the state in a word beside its dot 
     assert.deepEqual([page.$('jhead').querySelectorAll('[data-copy-branch]').length, page.document.getElementById('checkout-text') === null], [0, true], row.state);
   }
   // Since when: the job's latest change to its state; a running job with an estimate says when it is ready around.
-  const running = job('working', { iteration: 1, progress: { steps: [], phase: 'code', fix_round: 0, ready_from: '2026-11-01T10:40:00.000Z', ready_to: '2026-11-01T10:40:00.000Z' } });
+  // It is a run after the ones above: the page passes over the detail of an older run.
+  const running = job('working', { iteration: 1, created_at: minutesAgo(1), progress: { steps: [], phase: 'code', fix_round: 0, ready_from: '2026-11-01T10:40:00.000Z', ready_to: '2026-11-01T10:40:00.000Z' } });
   page.streams.at(-1)!.emit('jobs', { jobs: [running] });
   await show(page, detail(running, { history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }, { ts: '2026-11-01T10:20:00.000Z', from: 'awaiting_review', to: 'working' }] }));
   assert.deepEqual(facts(page).slice(0, 3), ['Working', 'Round 2, since 12:20', 'Ready around 12:40']);

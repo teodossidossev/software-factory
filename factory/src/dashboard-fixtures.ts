@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
+import { at, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
 import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer } from './dashboard-fixture-stats.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowFilePage, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
@@ -86,7 +86,10 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
   [RUNNING_STEP_PAGE, { selector: '#job:has(#stream [data-own-step="check_tone"] .findings > li:nth-child(2)) #job-own-steps [aria-current="step"]', text: 'Read feedback' }],
-  [COMPLETED_PAGE, { selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"]) li.e', text: 'Workflow completed' }],
+  // The files of its command are drawn after their reads, and the chart loads after that.
+  [COMPLETED_PAGE, { selector: `#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"])${[
+    'img[data-loaded]', 'audio', '[aria-label="Read text of letters.csv"]',
+  ].map((file) => `:has([data-own-step="count_letters"] ${file})`).join('')} li.e`, text: 'Workflow completed' }],
   [`${COMPLETED_PAGE}/changes`, { selector: '#scrChanges .dempty', text: 'There are no published changes. Workflow step results appear in the Stream.' }],
   [`${COMPLETED_PAGE}/mr`, { selector: '#scrMr .mr-none', text: 'This workflow ended without one. Its results are in the Stream.' }],
   [COMMAND_STOP_PAGES[0]!, { selector: '#stopblock', text: 'Workflow command failed' }],
@@ -121,7 +124,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE],
   'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
-  'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES],
+  'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'step-files.ts': [COMPLETED_PAGE],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
@@ -469,7 +472,7 @@ function detail(row: JobRow): JobDetail {
     job: steps === undefined ? row : { own_workflow: { result: null }, ...row }, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
     mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
-    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps), own_steps: OWN_STEPS[row.ticket]! }), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
+    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps), own_steps: OWN_STEPS[row.ticket]!, ...latestFiles(steps) }), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
     ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}), workflow_confirmation: stopped ? STOP_CONFIRMATION : null,
   };
 }
@@ -652,6 +655,10 @@ export const text = (body: string, contentType: string): FixtureReply => ({ kind
 
 // path excludes the query. Undefined makes the fixture server return 404.
 export function fixtureReply(path: string, query: URLSearchParams): FixtureReply | undefined {
+  if (path === `/api/jobs/${WS}/${COMPLETED.ticket}/step-file`) {
+    const file = query.get('run') === COMPLETED.created_at ? letterFile(query) : undefined;
+    return file === undefined ? undefined : 'info' in file ? json(file.info) : text(...file.preview);
+  }
   const found = jsonReply(path, query);
   return Object.hasOwn(REPORTS, path) ? text(REPORTS[path]!, 'text/markdown; charset=utf-8') : found === undefined ? undefined : json(found);
 }

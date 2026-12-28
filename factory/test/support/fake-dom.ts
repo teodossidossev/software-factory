@@ -97,6 +97,7 @@ export class FakeElement {
   accessor selectionHeld: { start: number; end: number; direction: string } = { start: 0, end: 0, direction: 'none' };
   accessor type = '';
   accessor href = '';
+  accessor download = '';
   accessor rel = '';
   accessor target = '';
   accessor name = '';
@@ -113,6 +114,12 @@ export class FakeElement {
   accessor width = 0;
   accessor height = 0;
   accessor drawn: unknown[] = [];
+  // A player's: whether it stands still, and how often it was told to load again. The test plays it by
+  // setting paused.
+  accessor controls = false;
+  accessor preload = '';
+  accessor paused = true;
+  accessor loads = 0;
   accessor children: FakeNode[] = [];
   accessor parentNode: FakeElement | null = null;
   accessor dataset: Record<string, string> = {};
@@ -141,6 +148,20 @@ export class FakeElement {
 
   get parentElement(): FakeElement | null {
     return this.parentNode;
+  }
+
+  get isConnected(): boolean {
+    return this.document.documentElement.contains(this);
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+
+  // As a browser does, this stops what plays.
+  load(): void {
+    this.paused = true;
+    this.loads += 1;
   }
 
   get value(): string {
@@ -708,9 +729,12 @@ export interface FetchRequest {
   // A text body; a Blob or File body (an image upload, SF-064) is in blob instead.
   body: string | undefined;
   blob: Blob | undefined;
+  // Says whether the page cancelled the request. The test can still answer it, as a reply that was
+  // already on its way does.
+  signal: AbortSignal | undefined;
   // Answers the request with a status and a body (an object is sent as JSON; a Blob as it is, its
-  // type the content type).
-  respond(status: number, body: unknown): void;
+  // type the content type), and the headers of the answer, their names in lower case.
+  respond(status: number, body: unknown, headers?: Readonly<Record<string, string>>): void;
   // Fails the request as a network error does.
   fail(message?: string): void;
   // The headers arrive with this status, then reading the body fails (a cut connection).
@@ -831,26 +855,27 @@ export async function loadPage(
   const document = new FakeDocument();
   parseHtml(document, html);
   const requests: FetchRequest[] = [];
-  const fetch = (path: string, init: { method?: string; headers?: Record<string, string>; body?: string | Blob } = {}): Promise<unknown> =>
+  const fetch = (path: string, init: { method?: string; headers?: Record<string, string>; body?: string | Blob; signal?: AbortSignal } = {}): Promise<unknown> =>
     new Promise((resolve, reject) => {
-      const answer = (status: number, body: unknown): void => {
+      const answer = (status: number, body: unknown, given: Readonly<Record<string, string>> = {}): void => {
+        const headers = { get: (name: string): string | null => given[name.toLowerCase()] ?? null };
         if (body instanceof Blob) {
-          resolve({ ok: status < 400, status, text: async () => body.text(), json: async () => JSON.parse(await body.text()), blob: async () => body });
+          resolve({ ok: status < 400, status, headers, text: async () => body.text(), json: async () => JSON.parse(await body.text()), blob: async () => body });
           return;
         }
         const text = typeof body === 'string' ? body : JSON.stringify(body);
-        resolve({ ok: status < 400, status, text: async () => text, json: async () => JSON.parse(text), blob: async () => new Blob([text]) });
+        resolve({ ok: status < 400, status, headers, text: async () => text, json: async () => JSON.parse(text), blob: async () => new Blob([text]) });
       };
       const request: FetchRequest = {
         path, method: init.method ?? 'GET', headers: init.headers ?? {},
-        body: typeof init.body === 'string' ? init.body : undefined, blob: init.body instanceof Blob ? init.body : undefined,
+        body: typeof init.body === 'string' ? init.body : undefined, blob: init.body instanceof Blob ? init.body : undefined, signal: init.signal,
         respond: answer,
         fail: (message = 'Failed to fetch') => reject(new TypeError(message)),
         failBody: (status, message = 'network error') => {
           const cut = async (): Promise<never> => {
             throw new TypeError(message);
           };
-          resolve({ ok: status < 400, status, text: cut, json: cut, blob: cut });
+          resolve({ ok: status < 400, status, headers: { get: () => null }, text: cut, json: cut, blob: cut });
         },
       };
       requests.push(request);
@@ -941,7 +966,7 @@ export async function loadPage(
   const createImageBitmap = async (blob: Blob): Promise<{ width: number; height: number; blob: Blob }> => ({ width: 4, height: 3, blob });
   const context = createContext({
     document, window, location, history, navigator, fetch, EventSource: FakeEventSource, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, URLSearchParams, console,
-    Blob, File, URL: objectUrl, ClipboardItem: FakeClipboardItem, createImageBitmap,
+    AbortController, Blob, File, URL: objectUrl, ClipboardItem: FakeClipboardItem, createImageBitmap,
     // An animation frame comes right after the page's pending work (flush lets it run).
     requestAnimationFrame: (callback: (time: number) => void): number => {
       setImmediate(() => callback(0));

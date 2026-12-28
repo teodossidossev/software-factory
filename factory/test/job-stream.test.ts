@@ -496,11 +496,14 @@ test('lineEntries (SF-528): a workspace\'s own step is one entry with its summar
   assert.deepEqual(await one({ ...bare, exit_code: null, error: 'Its time was up.' }), { ...plain, who: 'factory', exit_code: null, error: 'Its time was up.' });
   assert.deepEqual(await one({ ...bare, answer: 'yes' }), { ...plain, who: 'you', answer: 'yes' });
   assert.deepEqual(await one({ ...bare, answer: 'no', error: 'The answer is No.' }), { ...plain, who: 'you', answer: 'no', error: 'The answer is No.' });
-  // The files that a command left. An event without a saved result names none.
+  // The files that a command left, with the session that left them, which no other entry names. An
+  // event without a saved result names none.
   const files = [{ path: 'route.txt', bytes: 2048 }, { path: 'art/cover.png', bytes: 140 * 1024 }];
   const made = { ...bare, exit_code: 0, files };
   const told = (event: object) => formatEvent(JSON.stringify({ ts: TS, ...event })).slice(1).map((line) => line.trim());
-  assert.deepEqual(await one(made), { ...plain, who: 'factory', exit_code: 0, files });
+  assert.deepEqual(await one(made), { ...plain, who: 'factory', exit_code: 0, files, attempt: mine });
+  assert.deepEqual(await one({ ...made, files: [] }), { ...plain, who: 'factory', exit_code: 0 });
+  assert.deepEqual(await one({ ...made, exit_code: 3, error: 'It ended with exit code 3.' }), { ...plain, who: 'factory', exit_code: 3, error: 'It ended with exit code 3.' });
   assert.deepEqual(told(made), ['Files: route.txt (2 KB), art/cover.png (140 KB)']);
   assert.deepEqual(await one({ ...made, attempt: null }), { ...plain, who: 'factory', exit_code: 0 });
   assert.deepEqual(told({ ...made, attempt: null }), []);

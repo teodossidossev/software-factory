@@ -12,6 +12,7 @@ import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plan
 import { landingsOf } from './dashboard-landings.js';
 import { type MessageView, readMessageViews } from './dashboard-messages.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
+import { stepFileRead } from './dashboard-step-files.js';
 import { modelOrNull, plainOrNull, readWorkflowFile, readWorkflowView, type WorkflowFileAnswer, type WorkflowViewPayload } from './dashboard-workflow.js';
 import { exportedWorkflow, workflowList } from './dashboard-workflow-catalog.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
@@ -178,6 +179,7 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/jobs/*/*/iterations/*/report', handler: jobRead((get, job) => iterationFile(get, job, 'report')) },
     { pattern: 'api/jobs/*/*/iterations/*/patch', handler: jobRead((get, job) => iterationFile(get, job, 'patch')) },
     { pattern: 'api/jobs/*/*/evidence', handler: jobRead(evidenceRead) },
+    { pattern: 'api/jobs/*/*/step-file', handler: jobRead((get, job) => stepFileRead(jobs, get, job)) },
   ];
 
   async function visionRead(res: ServerResponse, workspace: string): Promise<void> {

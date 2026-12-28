@@ -10,7 +10,8 @@
 // e2e attempt's comparison with its frozen target as "Baseline comparison", its redacted text
 // served, a foreign one refused. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { link, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { jobDetail, jobsPayload, NOW_TAIL_BYTES, ToolCallCounter } from '../src/dashboard-payloads.js';
@@ -27,10 +28,10 @@ import { type CommandOutcome, commandResult, metricsOf, type ResultEvidence, typ
 import type { VisualCase } from '../src/visual-result.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
-import { type WorkflowSnapshotV1, workflowSnapshotDigest, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
-import { fakeActions, fakeSetup, fetchRaw, openStream, served, servedDetail } from './support/dashboard-client.js';
+import { SNAPSHOT_FILE, type WorkflowSnapshotV1, workflowSnapshotDigest, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { type CommandJob, commandJob, type CommandVisit, fakeActions, fakeSetup, fetchRaw, openStream, served, servedDetail, wav } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
-import { type FakeElement, loadPage, type Page } from './support/fake-dom.js';
+import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 process.env.TZ = 'Europe/Sofia';
@@ -260,8 +261,12 @@ const RESULTS = [
     { role: 'joint', cost_usd: 0.05, model: 'opus', model_version: 'claude-opus-x', effort: 'high' }),
 ];
 
-function detail(results?: unknown[]) {
-  const base = { job: job(), iterations: [], mr: false, gate: true, history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }], last_review: null };
+// latest: the last visit of each step that left files.
+function detail(results?: unknown[], latest?: Record<string, string>) {
+  const base = {
+    job: job(), iterations: [], mr: false, gate: true, history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }], last_review: null,
+    ...(latest === undefined ? {} : { step_files: { latest } }),
+  };
   return servedDetail(results === undefined ? base : { ...base, review_results: results });
 }
 
@@ -352,12 +357,12 @@ test('a workspace\'s own steps (SF-528): a group per step before the Claude revi
     own('human_review', '20261211T101600000Z-00000021', 1, [finding('major', 'src/a.ts', 3, '[change] Say why.', 'human_review'), finding('advice', null, null, '[question] Why?', 'human_review')]),
     { ...own('copy_check', '20261211T101700000Z-00000022', 1, []), own: { exit_code: 0, files: [{ path: 'route.txt', bytes: 2048 }, { path: 'art/cover.png', bytes: 140 * 1024 }] } },
     own('human_review', '20261211T102100000Z-00000023', 2, []),
-  ]));
+  ], { copy_check: '20261211T101700000Z-00000022' }));
   const blocks = page.$('review-results-body').children as FakeElement[];
   assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
     ['skill', 'Human review2 attempts'], ['skill', 'Copy check1 attempt'], ['claude_review', 'Claude review1 attempt'], ['codex_gate', 'Codex gate1 attempt'],
   ]);
-  assert.equal(blocks[1]!.querySelector('.expected')!.textContent, 'Files: route.txt (2 KB), art/cover.png (140 KB)');
+  assert.deepEqual(blocks[1]!.querySelectorAll('.step-file').map((row) => row.textContent), ['route.txt (2 KB)', 'art/cover.png (140 KB)']);
   const attempts = blocks[0]!.querySelector('ul.findings')!.children as FakeElement[];
   assert.deepEqual(attempts.map((item) => [item.dataset.attempt, item.querySelector('.verdict')!.textContent, item.querySelector('.fid')!.textContent]), [
     ['20261211T101600000Z-00000021', 'findings', 'iteration 1'], ['20261211T102100000Z-00000023', 'pass', 'iteration 2'],
@@ -377,15 +382,16 @@ test('a workflow step\'s result from before the first change says so in the plac
   ]);
 });
 
-test('the line of a command\'s files keeps every space of a name, in Review results and in the Stream', async () => {
+test('the rows of a command\'s files keep every space of a name, in Review results and in the Stream', async () => {
   const files = [{ path: 'a b.txt', bytes: 1 }, { path: 'a  b.txt', bytes: 2 }];
-  const page = await openJob(detail([{ ...result('skill', '20261211T101600000Z-00000021', 0, 'pass', [], { role: 'advisory' }), step_id: 'launch', own: { exit_code: 0, error: null, files } }]));
-  page.streams.at(-1)!.emit('entries', { line: 1, entries: [{ k: '0', t: 'own_step', step: 'launch', it: 0, who: 'factory', ts: START, summary: 'done', comments: 0, to_fix: 0, findings: [], exit_code: 0, error: null, files }] });
+  const attempt = '20261211T101600000Z-00000021';
+  const page = await openJob(detail([{ ...result('skill', attempt, 0, 'pass', [], { role: 'advisory' }), step_id: 'launch', own: { exit_code: 0, error: null, files } }], { launch: attempt }));
+  page.streams.at(-1)!.emit('entries', { line: 1, entries: [{ k: '0', t: 'own_step', step: 'launch', it: 0, who: 'factory', ts: START, summary: 'done', comments: 0, to_fix: 0, findings: [], exit_code: 0, error: null, files, attempt }] });
   await page.flush();
   for (const id of ['review-results-body', 'stream']) {
-    const line = page.$(id).querySelector('.expected')!;
-    assert.deepEqual([line.textContent, line.style.getPropertyValue('white-space'), line.style.getPropertyValue('overflow-wrap')], ['Files: a b.txt (1 B), a  b.txt (2 B)', 'pre-wrap', 'anywhere'], id);
+    assert.deepEqual(page.$(id).querySelectorAll('.step-file-path').map((path) => path.textContent), ['a b.txt (1 B)', 'a  b.txt (2 B)'], id);
   }
+  assert.match(await readFile(new URL('app.css', STATIC_DIR), 'utf8'), /^\.step-file-path \{[^}]*white-space: pre-wrap; overflow-wrap: anywhere;/mu);
 });
 
 test('a judgement asks for its changes in Review results and in the Stream, in place of a failure and its words, and keeps its comments, also without a summary', async () => {
@@ -987,4 +993,758 @@ test('Paired screenshots\' verdicts: No verdict on each current differing case u
   const lines = verdictLines(page);
   assert.deepEqual(lines.filter((line) => line[2] !== null), [[newer, '1', 'none', 'No verdict']]);
   assert.deepEqual(page.$('review-results-body').querySelectorAll('.expected').filter((line) => line.dataset.confirmation !== undefined).map((line) => [line.dataset.confirmation, line.closest('li')?.dataset.attempt]), [['open', newer]]);
+});
+
+// ---------- The files that commands left (src/dashboard-step-files.ts, web/step-files.ts) ----------
+
+const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox";
+const CHART = Buffer.concat([PNG_SIGNATURE, Buffer.alloc(300, 0x33)]);
+const NOTES = '# Three ways to greet\n';
+const stepFileUrl = (base: URL, { session, iteration }: Pick<CommandVisit, 'session' | 'iteration'>, path: string, view = 'info', more: Record<string, string> = {}, ticket = 'T-1'): URL =>
+  new URL(`api/jobs/app/${ticket}/step-file?${new URLSearchParams({ run: '2026-11-01T10:00:00.000Z', attempt: session, iteration: String(iteration), path, view, ...more })}`, base);
+
+// The dashboard over T-1, a job of the commands draw, which names a chart and notes, and tell, which
+// names nothing.
+async function withCommands(name: string, work: (base: URL, commands: CommandJob, jobs: JobStore) => Promise<void>, files: readonly string[] = ['art/chart.png', 'notes.md']): Promise<void> {
+  await withDashboard(name, fakeActions(), async (dashboard, { jobs, job: saved }) => work(dashboard.url, await commandJob(jobs, saved, { draw: files, tell: null }), jobs));
+}
+
+const statusOf = async (url: URL): Promise<number> => {
+  const reply = await fetchRaw(url);
+  assert.ok(reply.status === 200 || reply.body === '', `${reply.status} has no body`);
+  return reply.status;
+};
+const latestOf = async (base: URL): Promise<unknown> => (JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body) as { step_files?: { latest: unknown } }).step_files?.latest;
+
+test('the step-file GET: each visit has its own bytes under the same name, from the live gap before the binding on; the detail names the last visit alone, and a newer failure, an interruption or no result leaves no older files there', async () => {
+  await withCommands('dash-step-files', async (base, commands, jobs) => {
+    const body = async (visit: CommandVisit): Promise<string> => (await fetchRaw(stepFileUrl(base, visit, 'notes.md', 'download'))).body;
+    assert.deepEqual(await latestOf(base), {});
+    const files = (notes: string): Record<string, string | Buffer> => ({ 'art/chart.png': CHART, 'notes.md': notes });
+    const first = await commands.visit('draw', 'completed', files('one'));
+    assert.deepEqual(await latestOf(base), { draw: first.session });
+    const told = await commands.visit('tell', 'completed', {});
+    assert.deepEqual([await latestOf(base), await statusOf(stepFileUrl(base, told, 'notes.md'))], [{ draw: first.session }, 404]);
+
+    // The command ended and its result is saved, but the checkpoint is not bound to it yet.
+    const second = await commands.visit('draw', 'ended', files('two'), 1);
+    assert.deepEqual([await body(first), await body(second), await latestOf(base)], ['one', 'two', {}]);
+    const third = await commands.visit('draw', 'bound', files('three'), 1);
+    assert.deepEqual([await body(third), await latestOf(base)], ['three', { draw: third.session }]);
+    commands.checkpoint.attempts[third.visit]!.disposition = 'completed';
+    await commands.save();
+    assert.deepEqual([await body(third), await latestOf(base)], ['three', { draw: third.session }]);
+    // The live updates send the same detail as the read.
+    const stream = await openStream(new URL('api/stream?job=app/T-1', base));
+    try {
+      assert.deepEqual((await stream.next('job') as { step_files: unknown }).step_files, { latest: { draw: third.session } });
+    } finally {
+      stream.close();
+    }
+
+    const failed = await commands.visit('draw', 'completed');
+    assert.deepEqual([await latestOf(base), await statusOf(stepFileUrl(base, failed, 'notes.md')), await body(third)], [{}, 404, 'three']);
+    // A command that runs has nothing, also when it left the folder of its files without a result.
+    const orphan = await commands.visit('draw', 'running');
+    const folder = join(jobs.iterationDir('app', 'T-1', 0), `own-files-${orphan.session}`);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'notes.md'), 'four');
+    assert.deepEqual([await latestOf(base), await statusOf(stepFileUrl(base, orphan, 'notes.md'))], [{}, 404]);
+    // An interrupted visit is refused, although its session has a saved answer. So it is once it is bound.
+    commands.checkpoint.attempts[orphan.visit]!.disposition = 'interrupted';
+    const cut = await commands.visit('draw', 'interrupted', files('five'));
+    assert.equal(await statusOf(stepFileUrl(base, cut, 'notes.md')), 404);
+    const bound = await commands.visit('draw', 'bound', files('six'));
+    commands.checkpoint.attempts[bound.visit]!.disposition = 'interrupted';
+    await commands.save();
+    assert.deepEqual([await latestOf(base), await statusOf(stepFileUrl(base, bound, 'notes.md'))], [{}, 404]);
+    // A visit that ended has only what it is bound to.
+    const ended = await commands.visit('draw', 'ended', files('seven'));
+    assert.equal(await body(ended), 'seven');
+    commands.checkpoint.attempts[ended.visit]!.disposition = 'completed';
+    await commands.save();
+    assert.deepEqual([await latestOf(base), await statusOf(stepFileUrl(base, ended, 'notes.md'))], [{}, 404]);
+  });
+});
+
+test('the step-file GET refuses an invalid binding, although the visit\'s own answer can be read, a result that does not fit the frozen command, and one that is gone; without a verified workflow the detail has no step_files', async () => {
+  await withCommands('dash-step-files-binding', async (base, commands, jobs) => {
+    const files = { 'art/chart.png': CHART, 'notes.md': NOTES };
+    const visit = await commands.visit('draw', 'bound', files);
+    const url = stepFileUrl(base, visit, 'notes.md');
+    const record = commands.checkpoint.attempts[visit.visit]!;
+    const ref = record.resultRef!;
+    assert.deepEqual([await statusOf(url), await latestOf(base)], [200, { draw: visit.session }]);
+    const refused = async (why: string): Promise<void> => assert.deepEqual([await statusOf(url), await latestOf(base)], [404, {}], why);
+    record.resultRef = { ...ref, sha256: '0'.repeat(64) };
+    await commands.save();
+    await refused('another digest');
+    record.resultRef = ref;
+    record.judged = true;
+    await commands.save();
+    await refused('bound as a judgement');
+    delete record.judged;
+    await commands.save();
+    assert.equal(await statusOf(url), 200);
+
+    // The result names one file less than the command declares.
+    const path = join(commands.dir, ref.path);
+    const saved = await readFile(path, 'utf8');
+    const text = JSON.parse(saved) as ReviewResult;
+    const less = JSON.stringify({ ...text, own: { ...text.own!, files: text.own!.files!.slice(1) } });
+    await writeFile(path, less);
+    record.resultRef = { ...ref, sha256: createHash('sha256').update(less).digest('hex') };
+    await commands.save();
+    await refused('one file less');
+    record.resultRef = ref;
+    await commands.save();
+    await rm(path);
+    await refused('no result');
+    await writeFile(path, saved);
+    assert.equal(await statusOf(url), 200);
+
+    const checkpoint = join(commands.dir, CHECKPOINT_FILE);
+    await writeFile(checkpoint, '{');
+    await refused('no valid checkpoint');
+    await commands.save();
+    const snapshot = join(commands.dir, SNAPSHOT_FILE);
+    const kept = await readFile(snapshot, 'utf8');
+    await rm(snapshot);
+    assert.deepEqual([await statusOf(url), await latestOf(base)], [404, undefined]);
+    await writeFile(snapshot, kept);
+    assert.equal(await statusOf(url), 200);
+    await jobs.write({ ...commands.job, engine: 'classic' });
+    assert.deepEqual([await statusOf(url), await latestOf(base)], [404, undefined]);
+  });
+  // A workflow whose commands leave no files.
+  await withDashboard('dash-step-files-none', fakeActions(), async (dashboard, { jobs, job: saved }) => {
+    await (await commandJob(jobs, saved, { tell: null })).visit('tell', 'completed', {});
+    assert.equal(await latestOf(dashboard.url), undefined);
+  });
+});
+
+test('the step-file GET refuses a session and iteration that two visits claim, for a bound result and for a saved answer before its binding; the same session in another iteration is another visit', async () => {
+  for (const state of ['completed', 'ended'] as const) {
+    await withCommands(`dash-step-files-twice-${state}`, async (base, commands) => {
+      const visit = await commands.visit('draw', state, { 'art/chart.png': CHART, 'notes.md': NOTES });
+      const url = stepFileUrl(base, visit, 'notes.md');
+      assert.equal(await statusOf(url), 200);
+      const { attempts } = commands.checkpoint;
+      for (const stepId of ['draw', 'tell']) {
+        const claim = (iteration: number): void => {
+          attempts['20261211T101559000Z-00000059'] = { stepId, startedAt: '2026-12-11T10:15:59.000Z', usageKeys: [], disposition: 'completed', artifacts: [], own_launch: { session: visit.session, iteration } };
+        };
+        claim(visit.iteration);
+        await commands.save();
+        assert.equal(await statusOf(url), 404, `${state}, also claimed by ${stepId}`);
+        claim(visit.iteration + 1);
+        await commands.save();
+        assert.equal(await statusOf(url), 200, `${state}, another iteration of ${stepId}`);
+      }
+    });
+  }
+});
+
+test('the step-file GET takes each of its five parameters once and names one run, visit and listed file: anything else, another run of the ticket and a request without the token are an empty 404; a listed file that is linked, grew, went or was edited is 410', async () => {
+  await withCommands('dash-step-files-address', async (base, commands, jobs) => {
+    const visit = await commands.visit('draw', 'completed', { 'art/chart.png': CHART, 'notes.md': NOTES });
+    const url = (more: Record<string, string> = {}, path = 'notes.md'): URL => stepFileUrl(base, visit, path, 'preview', more);
+    assert.equal(await statusOf(url()), 200);
+    const without = (key: string): URL => {
+      const cut = url();
+      cut.searchParams.delete(key);
+      return cut;
+    };
+    const twice = (key: string): URL => new URL(`${url().href}&${key}=${encodeURIComponent(url().searchParams.get(key)!)}`);
+    for (const bad of [
+      ...['run', 'attempt', 'iteration', 'path', 'view'].flatMap((key) => [without(key), twice(key), url({ [key]: '' })]), url({ extra: '1' }),
+      url({ run: '2026-11-01T10:00:00.001Z' }), url({ run: '2026-11-01T10:00:00Z' }), url({ iteration: '1' }), url({ iteration: '00' }), url({ iteration: '-0' }), url({ iteration: '0.0' }), url({ attempt: visit.visit }), url({ attempt: '20261211T101501500Z-ffffffff' }),
+      url({ view: 'raw' }), url({}, 'art'), url({}, 'art/notes.md'), url({}, './notes.md'), url({}, 'art/../notes.md'), url({}, '/notes.md'), url({}, 'NOTES.md'), url({}, '../job.json'),
+      stepFileUrl(base, visit, 'notes.md', 'preview', {}, 'T-0'), stepFileUrl(base, visit, 'notes.md', 'preview', {}, 'T-9'), new URL(`/api/jobs/app/T-1/step-file${url().search}`, base),
+    ]) {
+      assert.equal(await statusOf(bad), 404, bad.href);
+    }
+
+    const folder = join(jobs.iterationDir('app', 'T-1', 0), `own-files-${visit.session}`);
+    await writeFile(join(folder, 'other.md'), 'not listed');
+    assert.equal(await statusOf(url({}, 'other.md')), 404);
+    const kept = join(folder, 'notes.md');
+    const outside = join(jobs.root, '..', 'outside.md');
+    await writeFile(outside, NOTES);
+    const gone = async (why: string): Promise<void> => {
+      for (const view of ['info', 'preview', 'download']) {
+        assert.equal(await statusOf(url({ view })), 410, `${why}: ${view}`);
+      }
+    };
+    await writeFile(kept, NOTES.toUpperCase());
+    await gone('edited to the same size');
+    await writeFile(kept, `${NOTES}x`);
+    await gone('more than its saved size');
+    await rm(kept);
+    await gone('missing');
+    await symlink(outside, kept);
+    await gone('a link');
+    await rm(kept);
+    await link(outside, kept);
+    await gone('a second name of another file');
+    await rm(kept);
+    await writeFile(kept, NOTES);
+    assert.equal(await statusOf(url()), 200);
+    const art = join(folder, 'art');
+    await rename(art, join(folder, 'moved'));
+    await symlink(join(folder, 'moved'), art);
+    assert.equal(await statusOf(url({}, 'art/chart.png')), 410, 'through a linked folder');
+
+    // The run goes to the archive, and another one takes the ticket.
+    await jobs.archive('app', 'T-1');
+    assert.equal(await statusOf(url()), 404);
+    await jobs.write({ ...commands.job, created_at: '2026-12-12T10:00:00.000Z' });
+    assert.deepEqual([await statusOf(url()), await statusOf(url({ run: '2026-12-12T10:00:00.000Z' }))], [404, 404]);
+  });
+});
+
+// A frame of MPEG 1 Layer III, 128 kbit/s at 44.1 kHz: 417 bytes.
+const FRAME = Buffer.concat([Buffer.from([0xff, 0xfb, 0x90, 0x00]), Buffer.alloc(413)]);
+const ID3 = Buffer.concat([Buffer.from('ID3\x04\x00\x00\x00\x00\x01\x00', 'latin1'), Buffer.alloc(128)]);
+const VORBIS = Buffer.from(`01${Buffer.from('vorbis').toString('hex')}00000000${'02'}44ac0000${'00'.repeat(12)}b801`, 'hex');
+const OPUS = Buffer.from(`${Buffer.from('OpusHead').toString('hex')}0102380180bb0000000000`, 'hex');
+const oggPage = (packet: Buffer, flags = 2): Buffer => {
+  const head = Buffer.alloc(28);
+  head.write('OggS', 0, 'latin1');
+  head[5] = flags;
+  head[26] = 1;
+  head[27] = packet.length;
+  return Buffer.concat([head, packet]);
+};
+const withByte = (data: Buffer, at: number, value: number): Buffer => {
+  const changed = Buffer.from(data);
+  changed[at] = value;
+  return changed;
+};
+
+test('the step-file info and preview: the kind and the fixed type come from the bytes, not from the name; what is not known has Download alone and no preview', async () => {
+  const png = CHART;
+  const invalidLater = Buffer.concat([Buffer.alloc(17 * 1024, 'a'), Buffer.from([0xff])]);
+  const extensible = Buffer.concat([wav(1).subarray(0, 12), Buffer.from('LIST\x03\x00\x00\x00abc\x00fmt \x28\x00\x00\x00\xfe\xff\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00\x16\x00\x08\x00\x04\x00\x00\x00', 'latin1'),
+    Buffer.from('0100000000001000800000aa00389b71', 'hex'), Buffer.from('data\x01\x00\x00\x00\x80', 'latin1')]);
+  const cases: Array<[name: string, data: Buffer | string, kind: string, type: string]> = [
+    ['chart.html', png, 'picture', 'image/png'], ['photo', Buffer.from([0xff, 0xd8, 0xff, 0xe0]), 'picture', 'image/jpeg'], ['move.txt', 'GIF89a', 'picture', 'image/gif'], ['small', 'RIFF\x04\x00\x00\x00WEBP', 'picture', 'image/webp'],
+    ['largest.png', Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024 - png.length)]), 'picture', 'image/png'],
+    ['larger.png', Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024 - png.length + 1)]), 'download', 'application/octet-stream'],
+    ['tone.wav', wav(1), 'sound', 'audio/wav'], ['odd.wav', extensible, 'sound', 'audio/wav'],
+    ['float.wav', withByte(wav(1), 20, 3), 'download', 'application/octet-stream'], ['headless.wav', wav(1).subarray(0, 40), 'download', 'application/octet-stream'], ['unnamed.wav', withByte(wav(1), 12, 0x46), 'download', 'application/octet-stream'],
+    ['song.mp3', Buffer.concat([FRAME, FRAME]), 'sound', 'audio/mpeg'], ['tagged.mp3', Buffer.concat([ID3, FRAME, FRAME]), 'sound', 'audio/mpeg'],
+    ['tag.mp3', ID3, 'download', 'application/octet-stream'], ['one.mp3', FRAME, 'download', 'application/octet-stream'], ['cut.mp3', Buffer.concat([FRAME, FRAME.subarray(0, 416)]), 'download', 'application/octet-stream'],
+    ['bitrate.mp3', Buffer.concat([FRAME, withByte(FRAME, 2, 0xf0)]), 'download', 'application/octet-stream'], ['layer.mp3', Buffer.concat([withByte(FRAME, 1, 0xfd), withByte(FRAME, 1, 0xfd)]), 'download', 'application/octet-stream'],
+    ['voice.ogg', oggPage(VORBIS), 'sound', 'audio/ogg'], ['call', oggPage(OPUS), 'sound', 'audio/ogg'],
+    ['film.ogg', oggPage(Buffer.concat([Buffer.from('\x80theora', 'latin1'), Buffer.alloc(30)])), 'download', 'application/octet-stream'], ['later.ogg', oggPage(VORBIS, 0), 'download', 'application/octet-stream'],
+  ];
+  const more: typeof cases = [
+    ['notes.MD', NOTES, 'text', 'text/plain; charset=utf-8'], ['a.txt', 'да', 'text', 'text/plain; charset=utf-8'], ['b.csv', 'a,b\n', 'text', 'text/plain; charset=utf-8'], ['c.json', '{}', 'text', 'text/plain; charset=utf-8'],
+    ['page.html', '<script>alert(1)</script>', 'text', 'text/plain; charset=utf-8'], ['drawing.SVG', '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>', 'text', 'text/plain; charset=utf-8'], ['empty.txt', '', 'text', 'text/plain; charset=utf-8'],
+    ['page.htm', '<p>', 'download', 'application/octet-stream'], ['txt', 'text', 'download', 'application/octet-stream'], ['latin.txt', Buffer.from([0x41, 0xe9]), 'download', 'application/octet-stream'], ['later.txt', invalidLater, 'download', 'application/octet-stream'],
+  ];
+  for (const [at, list] of [cases, more].entries()) {
+    // A step names 20 files at most.
+    for (let start = 0; start < list.length; start += 20) {
+      const some = list.slice(start, start + 20);
+      await withCommands(`dash-step-files-kinds-${at}-${start}`, async (base, commands) => {
+        const visit = await commands.visit('draw', 'completed', Object.fromEntries(some.map(([name, data]) => [name, typeof data === 'string' ? Buffer.from(data, name === 'small' ? 'latin1' : 'utf8') : data])));
+        for (const [name, data, kind, type] of some) {
+          const info = await fetchRaw(stepFileUrl(base, visit, name));
+          assert.deepEqual([info.status, info.headers['content-type'], JSON.parse(info.body)], [200, 'application/json; charset=utf-8', { kind, type }], name);
+          const shown = await fetchRaw(stepFileUrl(base, visit, name, 'preview'));
+          assert.deepEqual([shown.status, shown.headers['content-type'], shown.raw.equals(Buffer.from(data as string))], kind === 'download' ? [404, undefined, false] : [200, type, true], name);
+          for (const reply of [info, shown]) {
+            assert.deepEqual([reply.headers['x-content-type-options'], reply.headers['cache-control'], reply.headers['content-security-policy']], ['nosniff', 'no-store', FILE_CSP], name);
+          }
+        }
+      }, some.map(([name]) => name));
+    }
+  }
+});
+
+test('the step-file text preview ends after at most 16 KiB before a character that does not fit whole, and only then says so; a download has the whole file under its own name, which no quote or letter of it can break', async () => {
+  const limit = 16 * 1024;
+  const [whole, cut] = [`${'a'.repeat(limit - 2)}д`, `${'a'.repeat(limit - 1)}д and more`];
+  const names = ['whole.txt', 'cut.txt', 'a "b" \'c\' 100%; x=y.txt', 'поздрав 🎵.txt'];
+  await withCommands('dash-step-files-text', async (base, commands) => {
+    const visit = await commands.visit('draw', 'completed', Object.fromEntries(names.map((name, index) => [name, index === 0 ? whole : cut])));
+    const shown = async (name: string): Promise<unknown[]> => {
+      const reply = await fetchRaw(stepFileUrl(base, visit, name, 'preview'));
+      return [reply.body, reply.headers['x-sf-truncated'], reply.headers['content-length']];
+    };
+    assert.deepEqual(await shown('whole.txt'), [whole, undefined, String(limit)]);
+    assert.deepEqual(await shown('cut.txt'), ['a'.repeat(limit - 1), '1', String(limit - 1)]);
+    const headers = [];
+    for (const name of names) {
+      const reply = await fetchRaw(stepFileUrl(base, visit, name, 'download'));
+      assert.deepEqual([reply.status, reply.headers['content-type'], reply.headers['x-content-type-options'], reply.headers['cache-control'], reply.headers['content-security-policy'], reply.headers['x-sf-truncated'], reply.body],
+        [200, 'application/octet-stream', 'nosniff', 'no-store', FILE_CSP, undefined, name === 'whole.txt' ? whole : cut], name);
+      headers.push(reply.headers['content-disposition']);
+    }
+    assert.deepEqual(headers, [
+      'attachment; filename="whole.txt"; filename*=UTF-8\'\'whole.txt', 'attachment; filename="cut.txt"; filename*=UTF-8\'\'cut.txt',
+      'attachment; filename="a _b_ \'c\' 100_; x=y.txt"; filename*=UTF-8\'\'a%20%22b%22%20%27c%27%20100%25%3B%20x%3Dy.txt',
+      'attachment; filename="_______ _.txt"; filename*=UTF-8\'\'%D0%BF%D0%BE%D0%B7%D0%B4%D1%80%D0%B0%D0%B2%20%F0%9F%8E%B5.txt',
+    ]);
+  }, names);
+});
+
+test('a sound\'s preview gives one part of its bytes on a Range, and the whole for a header that is malformed, names several parts or another unit, or comes with If-Range; no other view knows ranges', async () => {
+  // Every part has bytes of its own.
+  const sound = wav(400);
+  for (let at = 44; at < sound.length; at += 1) {
+    sound[at] = (at * 7 + (at >> 8)) & 0xff;
+  }
+  const size = sound.length;
+  assert.ok(size > 3 * 1024 * 1024);
+  await withCommands('dash-step-files-ranges', async (base, commands) => {
+    const visit = await commands.visit('draw', 'completed', { 'tone.wav': sound, 'notes.md': NOTES });
+    const asked = async (headers: Record<string, string>, path = 'tone.wav', view = 'preview') => fetchRaw(stepFileUrl(base, visit, path, view), { headers });
+    for (const [range, start, end] of [
+      ['bytes=0-0', 0, 0], ['bytes=1000000-1999999', 1_000_000, 1_999_999], [`bytes=${size - 5}-`, size - 5, size - 1], ['bytes=0-', 0, size - 1], [`bytes=100-${size + 99}`, 100, size - 1], ['bytes=-7', size - 7, size - 1], [`bytes=-${size + 1}`, 0, size - 1],
+    ] as const) {
+      const reply = await asked({ range });
+      assert.deepEqual([reply.status, reply.headers['content-type'], reply.headers['accept-ranges'], reply.headers['content-range'], reply.headers['content-length'], reply.raw.equals(sound.subarray(start, end + 1))],
+        [206, 'audio/wav', 'bytes', `bytes ${start}-${end}/${size}`, String(end - start + 1), true], range);
+    }
+    for (const range of [`bytes=${size}-`, `bytes=${size}-${size + 5}`, 'bytes=-0']) {
+      const reply = await asked({ range });
+      assert.deepEqual([reply.status, reply.headers['content-range'], reply.headers['accept-ranges'], reply.raw.length], [416, `bytes */${size}`, 'bytes', 0], range);
+    }
+    for (const headers of [{}, { range: 'bytes=5-4' }, { range: 'bytes=-' }, { range: 'bytes=a-b' }, { range: 'bytes 0-5' }, { range: 'bytes=0-1,4-5' }, { range: 'items=0-5' }, { range: 'bytes=0-5', 'if-range': '"tag"' }] as Array<Record<string, string>>) {
+      const reply = await asked(headers);
+      assert.deepEqual([reply.status, reply.headers['accept-ranges'], reply.headers['content-range'], reply.headers['content-length'], reply.raw.equals(sound)], [200, 'bytes', undefined, String(size), true], JSON.stringify(headers));
+    }
+    for (const [path, view, length] of [['tone.wav', 'download', size], ['notes.md', 'preview', NOTES.length], ['notes.md', 'download', NOTES.length]] as const) {
+      const reply = await asked({ range: 'bytes=0-0' }, path, view);
+      assert.deepEqual([reply.status, reply.headers['accept-ranges'], reply.headers['content-range'], reply.raw.length], [200, undefined, undefined, length], `${path} ${view}`);
+    }
+    assert.deepEqual(JSON.parse((await asked({ range: 'bytes=0-0' }, 'tone.wav', 'info')).body), { kind: 'sound', type: 'audio/wav' });
+    // A part is cut from verified bytes alone.
+    await writeFile(join(commands.dir, 'iterations', '000', `own-files-${visit.session}`, 'tone.wav'), withByte(sound, size - 1, sound[size - 1]! ^ 1));
+    assert.equal((await asked({ range: 'bytes=0-0' })).status, 410);
+  }, ['tone.wav', 'notes.md']);
+});
+
+// The rows of the files on the page, over a page whose reads of a file the test answers itself.
+
+const RUN = '2026-12-11T10:00:00.000Z';
+const NEXT_RUN = '2026-12-11T12:00:00.000Z';
+// Two visits of the first run, and one of the next.
+const [FIRST, SECOND, NEXT] = ['20261211T101600000Z-00000021', '20261211T111600000Z-00000022', '20261211T121600000Z-00000023'] as const;
+type Named = ReadonlyArray<{ path: string; bytes: number }>;
+const [COVER, TONE, WORDS] = [{ path: 'art/cover.png', bytes: 140 * 1024 }, { path: 'tone.wav', bytes: 2048 }, { path: 'notes.txt', bytes: 12 }] as const;
+const PICTURE = { kind: 'picture', type: 'image/png' };
+const TONES = { kind: 'sound', type: 'audio/wav' };
+const TEXT = { kind: 'text', type: 'text/plain; charset=utf-8' };
+
+const drawn = (attempt: string, files: Named) => ({ ...result('skill', attempt, 0, 'pass', [], { role: 'advisory' }), step_id: 'draw', own: { exit_code: 0, error: null, files } });
+const drawnEntry = (k: string, attempt: string, files: Named) =>
+  ({ k, t: 'own_step', step: 'draw', it: 0, who: 'factory', ts: START, summary: 'Drawn.', comments: 0, to_fix: 0, findings: [], exit_code: 0, error: null, files, attempt });
+const wordsEntry = (k: string) => ({ k, t: 'text', it: 0, who: 'claude', ts: START, text: `Words ${k}.` });
+type FilesDetail = ReturnType<typeof filesDetail>;
+// The detail of a run whose step draw left files on its last visit. Without a visit it has no result.
+function filesDetail(run: string, visit: string | null, files: Named, more: { ticket?: string; state?: string; mr?: boolean } = {}) {
+  const { mr = false, ...fields } = more;
+  const shown = detail(visit === null ? undefined : [drawn(visit, files)], visit === null ? undefined : { draw: visit });
+  return { ...shown, mr, job: { ...shown.job, created_at: run, ...fields } };
+}
+
+interface FilesPage {
+  page: Page;
+  // What the server has: the Board's jobs and each ticket's detail. The next read gets it.
+  shown: Map<string, FilesDetail>;
+  // The tickets whose read of the detail the test answers itself.
+  held: Set<string>;
+  saved: FakeElement[];
+  entries(...list: unknown[]): Promise<void>;
+  board(...details: FilesDetail[]): Promise<void>;
+  go(hash: string): Promise<void>;
+  // The reads of the files so far, of one view and of one path.
+  reads(view: string, path?: string): FetchRequest[];
+  row(list: 'stream' | 'review-results-body', path: string): FakeElement;
+  both(path: string): [FakeElement, FakeElement];
+}
+
+async function openFiles(...details: FilesDetail[]): Promise<FilesPage> {
+  const shown = new Map(details.map((one) => [one.job.ticket, one]));
+  const held = new Set<string>();
+  const page = await loadPage(STATIC_DIR, (path) => {
+    const [ticket, rest] = /^api\/jobs\/app\/([^/]+)(?:\/(.*))?$/u.exec(path)?.slice(1) ?? [];
+    if (path === 'api/jobs') {
+      return { jobs: [...shown.values()].map((one) => one.job) };
+    }
+    return ticket === undefined || held.has(ticket) ? undefined : rest === undefined ? shown.get(ticket) : rest.startsWith('stream?') ? { entries: [], next: 0 } : undefined;
+  });
+  const saved: FakeElement[] = [];
+  const create = page.document.createElement.bind(page.document);
+  page.document.createElement = (tag) => {
+    const node = create(tag);
+    node.addEventListener('click', () => {
+      if (node.download !== '') {
+        saved.push(node);
+      }
+    });
+    return node;
+  };
+  page.location.hash = `#app/${details[0]!.job.ticket}`;
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  page.streams.at(-1)!.emit('open');
+  const files: FilesPage = {
+    page, shown, held, saved,
+    async entries(...list) {
+      page.streams.at(-1)!.emit('entries', { line: list.length, entries: list });
+      await page.flush();
+    },
+    async board(...rows) {
+      page.streams.at(-1)!.emit('jobs', { jobs: rows.map((one) => one.job) });
+      await page.flush();
+    },
+    async go(hash) {
+      page.location.hash = hash;
+      page.window.dispatch('hashchange');
+      await page.flush();
+    },
+    reads: (view, path) => page.requests.filter((request) => {
+      const query = new URL(request.path, 'http://page/').searchParams;
+      return request.path.includes('/step-file?') && query.get('view') === view && (path === undefined || query.get('path') === path);
+    }),
+    row: (list, path) => page.$(list).querySelectorAll('.step-file').find((row) => row.dataset.file === path)!,
+    both: (path) => [files.row('stream', path), files.row('review-results-body', path)],
+  };
+  await files.board(...details);
+  await emit(page, details[0]);
+  return files;
+}
+
+const words = (row: FakeElement): string => row.querySelector('.step-file-note')?.textContent ?? '';
+const control = (row: FakeElement, name: string): FakeElement | undefined => [...row.querySelectorAll('button'), ...row.querySelectorAll('a'), ...row.querySelectorAll('audio')].find((node) => node.getAttribute('aria-label') === name);
+const controls = (row: FakeElement): Array<string | null> => row.querySelectorAll('[aria-label]').map((node) => node.getAttribute('aria-label'));
+const player = (row: FakeElement): FakeElement => row.querySelector('audio')!;
+async function answer({ page }: FilesPage, request: FetchRequest, status: number, body: unknown, headers?: Record<string, string>): Promise<void> {
+  request.respond(status, body, headers);
+  await page.flush();
+}
+
+test('a file\'s row: name and size alone until its first read answers; then the picture in its link, the player, the closed text, or Download alone; a file that is gone says so; the fifth read waits', async () => {
+  const many = [COVER, TONE, WORDS, { path: 'a b/data&1.bin', bytes: 3 * 1024 * 1024 }, { path: 'lost.txt', bytes: 5 }];
+  const files = await openFiles(filesDetail(RUN, FIRST, many));
+  const row = (path: string): FakeElement => files.row('review-results-body', path);
+  assert.deepEqual(files.page.$('review-results-body').querySelectorAll('.step-file').map((one) => one.textContent), ['art/cover.png (140 KB)', 'tone.wav (2 KB)', 'notes.txt (12 B)', 'a b/data&1.bin (3.0 MB)', 'lost.txt (5 B)']);
+  assert.deepEqual(files.reads('info').map((request) => new URL(request.path, 'http://page/').searchParams.get('path')), many.slice(0, 4).map(({ path }) => path));
+  const { pathname, searchParams } = new URL(files.reads('info')[3]!.path, 'http://page/');
+  assert.deepEqual([pathname, Object.fromEntries(searchParams)], ['/api/jobs/app/T-1/step-file', { run: RUN, attempt: FIRST, iteration: '0', path: 'a b/data&1.bin', view: 'info' }]);
+
+  await answer(files, files.reads('info')[0]!, 200, PICTURE);
+  assert.equal(files.reads('info').length, 5, 'the fifth goes when one of the four is answered');
+  await answer(files, files.reads('info')[1]!, 200, TONES);
+  await answer(files, files.reads('info')[2]!, 200, TEXT);
+  await answer(files, files.reads('info')[3]!, 200, { kind: 'download', type: 'application/octet-stream' });
+  await answer(files, files.reads('info')[4]!, 404, '');
+  assert.deepEqual(many.map(({ path }) => controls(row(path))), [
+    ['Download cover.png', 'Open cover.png'], ['Download tone.wav', 'Listen to tone.wav'], ['Download notes.txt', 'Read text of notes.txt'], ['Download data&1.bin'], [],
+  ]);
+  assert.equal(row('lost.txt').textContent, 'lost.txt (5 B)File is unavailable.');
+  // The picture stands in a link to the whole one, in a new tab.
+  const link = control(row(COVER.path), 'Open cover.png')!;
+  const image = link.querySelector('img')!;
+  assert.deepEqual([link.tagName, link.target, link.rel, image.src, new URL(link.href, 'http://page/').searchParams.get('view'), image.dataset.loaded], ['A', '_blank', 'noopener noreferrer', link.href, 'preview', undefined]);
+  image.dispatch('load');
+  assert.equal(image.dataset.loaded, '');
+  const sound = player(row(TONE.path));
+  assert.deepEqual([sound.controls, sound.preload, new URL(sound.src, 'http://page/').searchParams.get('view')], [true, 'none', 'preview']);
+  // The text is closed: nothing read it.
+  assert.deepEqual([control(row(WORDS.path), 'Read text of notes.txt')!.textContent, files.reads('preview').length], ['Read text', 0]);
+});
+
+test('Read text shows the text as it is, with "More text was left out." only when the answer\'s header says so; a failed read keeps the button', async () => {
+  for (const [headers, more] of [[{ 'x-sf-truncated': '1' }, ['More text was left out.']], [{}, []]] as const) {
+    const files = await openFiles(filesDetail(RUN, FIRST, [WORDS]));
+    const row = files.row('review-results-body', WORDS.path);
+    await answer(files, files.reads('info')[0]!, 200, TEXT);
+    const open = control(row, 'Read text of notes.txt')!;
+    open.click();
+    open.click();
+    assert.equal(files.reads('preview').length, 1, 'one read at a time');
+    await answer(files, files.reads('preview')[0]!, 500, '');
+    assert.deepEqual([words(row), controls(row)], ['Could not read the file.', ['Download notes.txt', 'Read text of notes.txt']]);
+    open.focus();
+    open.click();
+    await answer(files, files.reads('preview')[1]!, 200, '<b>Hello</b> & more', headers);
+    const text = row.querySelector('pre')!;
+    assert.deepEqual([text.textContent, text.children.length, text.getAttribute('aria-label'), words(row), row.querySelectorAll('.muted').map((node) => node.textContent)], ['<b>Hello</b> & more', 1, 'Text of notes.txt', '', more]);
+    assert.equal(files.page.document.activeElement, text, 'the focus of the button goes to the text');
+  }
+});
+
+test('Review results show the files of the last visit alone: with the same results a new binding brings them, and a newer visit takes them away with their player', async () => {
+  const results = [drawn(FIRST, [TONE]), drawn(SECOND, [TONE])];
+  const at = (latest: Record<string, string>): FilesDetail => ({ ...filesDetail(RUN, null, []), review_results: results, step_files: { latest } }) as unknown as FilesDetail;
+  const files = await openFiles(at({}));
+  const where = (): Array<string | undefined> => files.page.$('review-results-body').querySelectorAll('.step-file').map((row) => row.closest('[data-attempt]')?.dataset.attempt);
+  assert.deepEqual(where(), []);
+  await emit(files.page, at({ draw: SECOND }));
+  assert.deepEqual(where(), [SECOND]);
+  await answer(files, files.reads('info')[0]!, 200, TONES);
+  const sound = player(files.row('review-results-body', TONE.path));
+  sound.paused = false;
+  await emit(files.page, at({}));
+  assert.deepEqual([where(), sound.paused], [[], true]);
+});
+
+test('both lists share the first read of a file, a waiting read whose row is gone never starts, and an error of the player or of the picture asks past the kept answer', async () => {
+  const many: Named = ['1', '2', '3', '4', '5'].map((name) => ({ path: `${name}.txt`, bytes: 1 }));
+  const files = await openFiles(filesDetail(RUN, FIRST, many));
+  assert.equal(files.reads('info').length, 4);
+  // The newer visit leaves other files. The fifth of the first visit waits and has no row any more.
+  await emit(files.page, filesDetail(RUN, SECOND, [COVER, TONE]));
+  await files.entries(drawnEntry('0', SECOND, [COVER, TONE]));
+  for (const request of files.reads('info').slice(0, 4)) {
+    await answer(files, request, 200, TEXT);
+  }
+  assert.deepEqual([files.reads('info', '5.txt').length, files.reads('info', COVER.path).length, files.reads('info', TONE.path).length], [0, 1, 1]);
+  await answer(files, files.reads('info', COVER.path)[0]!, 200, PICTURE);
+  await answer(files, files.reads('info', TONE.path)[0]!, 200, TONES);
+  for (const list of ['stream', 'review-results-body'] as const) {
+    assert.deepEqual([controls(files.row(list, COVER.path)), controls(files.row(list, TONE.path))], [['Download cover.png', 'Open cover.png'], ['Download tone.wav', 'Listen to tone.wav']], list);
+  }
+
+  // The file is there: this browser cannot show it. The other list's row stays.
+  const [sound, other] = files.both(TONE.path);
+  player(sound).dispatch('error');
+  await files.page.flush();
+  assert.equal(files.reads('info', TONE.path).length, 2);
+  await answer(files, files.reads('info', TONE.path)[1]!, 200, TONES);
+  assert.deepEqual([sound.querySelector('.step-file-view')!.textContent, controls(sound), controls(other)], ['This browser cannot play it.', ['Download tone.wav'], ['Download tone.wav', 'Listen to tone.wav']]);
+  // The check failed: the player stays, and may be tried again.
+  player(other).dispatch('error');
+  await files.page.flush();
+  await answer(files, files.reads('info', TONE.path)[2]!, 500, '');
+  assert.deepEqual([words(other), controls(other), player(other).loads, words(sound)], ['Could not read the file.', ['Download tone.wav', 'Listen to tone.wav'], 1, '']);
+  const [cover, twin] = files.both(COVER.path);
+  cover.querySelector('img')!.dispatch('error');
+  await files.page.flush();
+  await answer(files, files.reads('info', COVER.path)[1]!, 200, PICTURE);
+  assert.deepEqual([cover.querySelector('.step-file-view')!.textContent, controls(cover)], ['This picture cannot be shown.', ['Download cover.png']]);
+  // The file is gone: both rows say so.
+  twin.querySelector('img')!.dispatch('error');
+  await files.page.flush();
+  await answer(files, files.reads('info', COVER.path)[2]!, 410, '');
+  assert.deepEqual([cover, twin].map((row) => [words(row), controls(row)]), [['File is unavailable.', []], ['File is unavailable.', []]]);
+});
+
+test('a new entry of the Stream and a new result redraw the lists around the same rows: a sound plays on, opened text stays open, the focus stays, and a running download ends as it began', async () => {
+  const files = await openFiles(filesDetail(RUN, FIRST, [TONE, WORDS]));
+  await files.entries(drawnEntry('0', FIRST, [TONE, WORDS]));
+  await answer(files, files.reads('info')[0]!, 200, TONES);
+  await answer(files, files.reads('info')[1]!, 200, TEXT);
+  const [tones, texts] = [files.both(TONE.path), files.both(WORDS.path)];
+  const players = tones.map(player);
+  for (const [index, row] of texts.entries()) {
+    control(row, 'Read text of notes.txt')!.click();
+    await answer(files, files.reads('preview')[index]!, 200, 'Hello');
+    players[index]!.paused = false;
+  }
+  const download = control(tones[0], 'Download tone.wav')!;
+  download.focus();
+  download.click();
+  download.click();
+  assert.equal(files.reads('download').length, 1);
+
+  await files.entries(wordsEntry('1'));
+  const before = files.page.$('review-results-body').children[0];
+  const next = filesDetail(RUN, FIRST, [TONE, WORDS]);
+  await emit(files.page, { ...next, review_results: [...RESULTS.slice(1, 2), ...(next as unknown as { review_results: unknown[] }).review_results] });
+  assert.notEqual(files.page.$('review-results-body').children[0], before, 'the results were drawn again');
+  assert.deepEqual([files.both(TONE.path), files.both(WORDS.path)].map((pair, index) => pair.map((row, list) => row === [tones, texts][index]![list])), [[true, true], [true, true]]);
+  assert.deepEqual([tones.map(player).map((sound, index) => sound === players[index] && !sound.paused && sound.loads === 0), texts.map((row) => row.querySelector('pre')?.textContent)], [[true, true], ['Hello', 'Hello']]);
+  assert.equal(files.page.document.activeElement, download);
+  await answer(files, files.reads('download')[0]!, 200, new Blob(['RIFF'], { type: 'application/octet-stream' }));
+  assert.deepEqual(files.saved.map((link) => [link.download, link.href, files.page.objectUrls.has(link.href)]), [['tone.wav', 'blob:fake/1', true]]);
+  assert.deepEqual([files.page.revokedUrls, files.page.tick(10_000), files.page.revokedUrls], [files.page.revokedUrls, 1, ['blob:fake/1']]);
+});
+
+test('a download that finds the file gone changes the rows of both lists, also after a redraw, and saves nothing; after another failure only the row that asked says so and keeps its controls', async () => {
+  const files = await openFiles(filesDetail(RUN, FIRST, [TONE]));
+  await files.entries(drawnEntry('0', FIRST, [TONE]));
+  await answer(files, files.reads('info')[0]!, 200, TONES);
+  const [here, there] = files.both(TONE.path);
+  const download = async (row: FakeElement, status: number): Promise<void> => {
+    control(row, 'Download tone.wav')!.click();
+    await answer(files, files.reads('download').at(-1)!, status, '');
+  };
+  await download(here, 500);
+  assert.deepEqual([here, there].map((row) => [words(row), controls(row)]), [
+    ['Could not read the file.', ['Download tone.wav', 'Listen to tone.wav']], ['', ['Download tone.wav', 'Listen to tone.wav']],
+  ]);
+  const sound = player(there);
+  sound.paused = false;
+  await download(here, 410);
+  const gone = [['File is unavailable.', []], ['File is unavailable.', []]];
+  assert.deepEqual([[here, there].map((row) => [words(row), controls(row)]), sound.paused], [gone, true]);
+  await files.entries(wordsEntry('1'));
+  await emit(files.page, filesDetail(RUN, FIRST, [TONE, WORDS]));
+  assert.deepEqual(files.both(TONE.path).map((row) => [words(row), controls(row)]), gone);
+  assert.deepEqual([files.reads('info', TONE.path).length, files.saved.length], [1, 0]);
+});
+
+test('a first read that fails leaves Download and "Try again" in both lists, and one click brings both to life', async () => {
+  const files = await openFiles(filesDetail(RUN, FIRST, [COVER]));
+  await files.entries(drawnEntry('0', FIRST, [COVER]));
+  await answer(files, files.reads('info')[0]!, 500, '');
+  const failed = ['Could not read the file.', ['Download cover.png', 'Try again to read cover.png']];
+  assert.deepEqual(files.both(COVER.path).map((row) => [words(row), controls(row)]), [failed, failed]);
+  // A redraw asks nothing by itself.
+  await files.entries(wordsEntry('1'));
+  assert.equal(files.reads('info').length, 1);
+  control(files.both(COVER.path)[1], 'Try again to read cover.png')!.click();
+  await files.page.flush();
+  assert.equal(files.reads('info').length, 2);
+  await answer(files, files.reads('info')[1]!, 200, PICTURE);
+  assert.deepEqual(files.both(COVER.path).map((row) => [words(row), controls(row)]), [['', ['Download cover.png', 'Open cover.png']], ['', ['Download cover.png', 'Open cover.png']]]);
+});
+
+// The page of a run whose sound plays in both lists, with a download and the first read of the notes
+// still out.
+async function playing(more: Parameters<typeof filesDetail>[3] = {}, ...others: FilesDetail[]): Promise<{ files: FilesPage; sounds: FakeElement[]; late(): Promise<void> }> {
+  const files = await openFiles(filesDetail(RUN, FIRST, [TONE, WORDS], more), ...others);
+  await files.entries(drawnEntry('0', FIRST, [TONE, WORDS]));
+  await answer(files, files.reads('info', TONE.path)[0]!, 200, TONES);
+  const sounds = files.both(TONE.path).map(player);
+  sounds.forEach((sound) => {
+    sound.paused = false;
+  });
+  control(files.row('stream', TONE.path), 'Download tone.wav')!.click();
+  const [download, info] = [files.reads('download')[0]!, files.reads('info', WORDS.path)[0]!];
+  return {
+    files, sounds,
+    async late() {
+      await answer(files, download, 200, new Blob(['RIFF']));
+      await answer(files, info, 200, TEXT);
+      assert.equal(files.saved.length, 0, 'a late download is not saved');
+    },
+  };
+}
+const stopped = (sounds: FakeElement[]): boolean => sounds.every((sound) => sound.paused && sound.getAttribute('src') === null);
+
+test('with another job opened from this one, and after the page was left and opened again, no sound plays and no reply of the page before counts', async () => {
+  const other = filesDetail(RUN, FIRST, [TONE, WORDS], { ticket: 'T-2' });
+  const { files, sounds, late } = await playing({}, other);
+  await files.go('#app/T-2');
+  assert.equal(stopped(sounds), true);
+  await emit(files.page, other);
+  const asked = files.reads('info', WORDS.path).filter((request) => request.path.includes('/T-2/'));
+  assert.equal(asked.length, 1, 'the same visit and path of another job are another file');
+  await late();
+  assert.deepEqual(controls(files.row('review-results-body', WORDS.path)), []);
+  await answer(files, asked[0]!, 200, TEXT);
+  assert.deepEqual(controls(files.row('review-results-body', WORDS.path)), ['Download notes.txt', 'Read text of notes.txt']);
+
+  const again = await playing();
+  await again.files.go('#board');
+  assert.equal(stopped(again.sounds), true);
+  await again.files.go('#app/T-1');
+  await emit(again.files.page, again.files.shown.get('T-1'));
+  assert.equal(again.files.reads('info', TONE.path).length, 2, 'the kept answers went with the page');
+  await again.late();
+  assert.deepEqual([TONE, WORDS].map(({ path }) => controls(again.files.row('review-results-body', path))), [[], []]);
+});
+
+test('another job, a new run and the Board cancel the first reads that still run, so no more than four run at a time', async () => {
+  const many: Named = ['1', '2', '3', '4', '5'].map((name) => ({ path: `${name}.txt`, bytes: 1 }));
+  const other = filesDetail(RUN, FIRST, many, { ticket: 'T-2' });
+  const files = await openFiles(filesDetail(RUN, FIRST, many), other);
+  const running = (): Array<string | null> => files.reads('info').filter(({ signal }) => signal?.aborted !== true).map((request) => {
+    const { pathname, searchParams } = new URL(request.path, 'http://page/');
+    return `${pathname.split('/')[4]} ${searchParams.get('run')} ${searchParams.get('path')}`;
+  });
+  const four = (ticket: string, run: string): string[] => many.slice(0, 4).map(({ path }) => `${ticket} ${run} ${path}`);
+  assert.deepEqual(running(), four('T-1', RUN));
+  await emit(files.page, filesDetail(RUN, FIRST, many));
+  assert.deepEqual(running(), four('T-1', RUN), 'a new detail of the same run cancels nothing');
+  await emit(files.page, filesDetail(NEXT_RUN, NEXT, many));
+  assert.deepEqual(running(), four('T-1', NEXT_RUN));
+  await files.go('#app/T-2');
+  await emit(files.page, other);
+  assert.deepEqual(running(), four('T-2', RUN));
+  await files.go('#board');
+  assert.deepEqual([running(), files.reads('info').length], [[], 12]);
+});
+
+test('a new run of the ticket with the same steps and no new entry: its detail stops the sounds, the row left in the Stream says "File is unavailable.", and no reply of the run before counts', async () => {
+  for (const first of ['board', 'detail'] as const) {
+    const { files, sounds, late } = await playing();
+    const next = filesDetail(NEXT_RUN, NEXT, [TONE, WORDS]);
+    files.shown.set('T-1', next);
+    if (first === 'board') {
+      // The rows stay until the detail of the run comes, and a detail of the run before does not.
+      await files.board(next);
+      await emit(files.page, filesDetail(RUN, SECOND, [TONE]));
+      assert.deepEqual([sounds.every((sound) => !sound.paused), files.both(WORDS.path).every((row) => row !== undefined)], [true, true], first);
+    }
+    await emit(files.page, next);
+    assert.equal(stopped(sounds), true, first);
+    const standing = files.row('stream', TONE.path);
+    assert.deepEqual([words(standing), controls(standing)], ['File is unavailable.', []], first);
+    await late();
+    assert.deepEqual(controls(files.row('review-results-body', WORDS.path)), [], first);
+    const infos = files.reads('info').filter((request) => new URL(request.path, 'http://page/').searchParams.get('run') === NEXT_RUN);
+    assert.deepEqual(infos.map((request) => new URL(request.path, 'http://page/').searchParams.get('attempt')), [NEXT, NEXT], first);
+    await answer(files, infos[0]!, 200, TONES);
+    await answer(files, infos[1]!, 200, TEXT);
+    const sound = player(files.row('review-results-body', TONE.path));
+    sound.paused = false;
+    // A late detail of the run before brings nothing back.
+    await emit(files.page, filesDetail(RUN, FIRST, [TONE, WORDS]));
+    assert.deepEqual([player(files.row('review-results-body', TONE.path)) === sound, sound.paused, controls(files.row('review-results-body', WORDS.path))], [true, false, ['Download notes.txt', 'Read text of notes.txt']], first);
+  }
+});
+
+test('a late read of the job after a saved MR text, from the run before, changes no row and stops no player', async () => {
+  const ready = { state: 'ready_for_human_review', mr: true };
+  const files = await openFiles(filesDetail(RUN, FIRST, [TONE], ready));
+  const { page } = files;
+  await files.entries(drawnEntry('0', FIRST, [TONE]));
+  await files.go('#app/T-1/mr');
+  const text = { title: 'feat(T-1): Change it', body: '## What' };
+  const pattern = { source: '^x$', flags: 'u' };
+  await answer(files, page.requests.find((request) => request.path === 'api/jobs/app/T-1/mr-view')!, 200, {
+    ...text, factory: text, edited: false, edited_at: null, factory_new_at: null, branch: 'T-1-demo', base: 'main', branch_editable: true, branch_reason: null, base_editable: true, base_reason: null,
+    problems: [], pushed: false, pushed_at: null, editable: true, readonly_reason: null, target: { host: 'github', repository: 'acme/app' }, commit: text, commit_differs: false, push_commit: 'a'.repeat(40), notes: '',
+    rules: { title: { ...pattern, shown: 'x' }, commit_types: ['feat'], max_header_chars: 100, required_headings: [], exact_headings: false, manual_claim: pattern },
+  });
+  page.$('mrBody').focus();
+  page.$('mrBody').value = '## What\nMore.';
+  page.$('mrBody').dispatch('input');
+  // The read of the job that follows the save stays out while a new run of the ticket comes.
+  files.held.add('T-1');
+  const reads = (): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === 'api/jobs/app/T-1');
+  const before = reads().length;
+  page.$('mrSaveRow').querySelectorAll('button').find((node) => node.textContent.startsWith('Save'))!.click();
+  await page.flush();
+  await answer(files, page.requests.find((request) => request.path === 'api/jobs/app/T-1/mr-save')!, 200, { ok: true, result: { state: 'ready_for_human_review', branch: 'T-1-demo', base: 'main', edited: true, prepared_commit: 'b'.repeat(40) } });
+  assert.equal(reads().length, before + 1);
+
+  const next = filesDetail(NEXT_RUN, NEXT, [TONE], ready);
+  await files.board(next);
+  await emit(page, next);
+  await files.entries(drawnEntry('1', NEXT, [TONE]));
+  await answer(files, files.reads('info').at(-1)!, 200, TONES);
+  const rows = page.$('job').querySelectorAll('.step-file');
+  const sounds = page.$('job').querySelectorAll('audio');
+  assert.deepEqual([rows.length, sounds.length], [3, 2]);
+  sounds.forEach((sound) => {
+    sound.paused = false;
+  });
+  const shown = rows.map((row) => row.textContent);
+  await answer(files, reads().at(-1)!, 200, filesDetail(RUN, FIRST, [TONE], ready));
+  await files.board(next);
+  assert.deepEqual(page.$('job').querySelectorAll('.step-file').map((row, index) => row === rows[index] && row.textContent === shown[index]), [true, true, true]);
+  assert.deepEqual(sounds.map((sound) => [sound.paused, sound.loads]), [[false, 0], [false, 0]]);
+  // The live updates go on with the run that is there.
+  await emit(page, next);
+  assert.deepEqual(sounds.map((sound) => sound.paused), [false, false]);
 });

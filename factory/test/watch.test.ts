@@ -1,16 +1,24 @@
 // Unit tests of the live reviewer events (SF-045): the cut of an event above its bound, and the
 // lines sf watch and the dashboard's Event stream print for each kind of Codex event and Claude
-// review message.
+// review message; and the files and the comments behind the line of a workspace's own step.
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { cutEvent, MAX_LIVE_EVENT_BYTES } from '../src/jobs.js';
-import { describeEvent, formatEvent } from '../src/watch.js';
+import { cutEvent, type Job, JobStore, MAX_LIVE_EVENT_BYTES } from '../src/jobs.js';
+import { ownStepEvent, ownStepResult } from '../src/own-step-result.js';
+import { Redactor } from '../src/redact.js';
+import { recordLaunchedResult } from '../src/review-result-store.js';
+import { metricsOf } from '../src/review-results.js';
+import { describeEvent, formatEvent, watchEvents } from '../src/watch.js';
 import { NO_TEST_COMMAND_WARNING } from '../src/workflow-warnings.js';
 
 // The lines print local time (SF-049); UTC here keeps the stored and the printed time alike.
 process.env.TZ = 'UTC';
 
 const TS = '2026-11-04T10:11:12.000Z';
+const SESSION = '20261104T101000000Z-00000002';
 const gate = (event: unknown, extra: Record<string, unknown> = {}): string =>
   JSON.stringify({ ts: TS, iteration: 2, type: 'gate_event', reviewer: 'codex', event, ...extra });
 const review = (message: unknown, extra: Record<string, unknown> = {}): string =>
@@ -190,6 +198,53 @@ test('a workspace\'s own step (SF-528): its comments and how many go to a fix, i
   for (const [extra, line] of lines) {
     assert.deepEqual(own(extra), [`10:11:12 [2] ${line}`]);
     assert.deepEqual(own({ ...extra, ignored: true }), [`10:11:12 [2] ${line} (ignored: the job had moved on)`]);
+  }
+});
+
+test('the files of an own step stand on a second line: of a session that passed or asks for changes and of a command with exit code 0; none of a session that failed or timed out, of a command with another end, of an answer or without an attempt', () => {
+  const files = [{ path: 'report.md', bytes: 2048 }, { path: 'art/cover.png', bytes: 140 * 1024 }];
+  const own = (extra: Record<string, unknown>): string[] => formatEvent(JSON.stringify({ ts: TS, iteration: 0, type: 'own_step', step: 'draw', attempt: SESSION, summary: '', comments: 0, to_fix: 0, files, ...extra }));
+  for (const [extra, line, shown] of [
+    [{ comments: 2 }, 'draw: 2 comments', true],
+    [{ comments: 2, to_fix: 1 }, 'draw: 2 comments, 1 goes to a fix', true],
+    [{ comments: 2, changes_requested: 2 }, 'draw asks for 2 changes', true],
+    [{ exit_code: 0 }, 'draw: exit code 0', true],
+    [{ error: 'It gave no answer.' }, 'draw failed: It gave no answer.', false],
+    [{ error: 'Stopped after 30 min.', timed_out: true }, 'draw timed out', false],
+    [{ comments: 2, changes_requested: 2, error: 'Revise the copy.' }, 'draw asks for 2 changes', false],
+    [{ answer: 'yes' }, 'draw: the answer is Yes', false],
+    [{ answer: 'no', error: 'The answer is No.' }, 'draw: the answer is No', false],
+    [{ exit_code: 3, error: 'It ended with exit code 3.' }, 'draw failed: It ended with exit code 3.', false],
+    [{ exit_code: 0, error: 'It did not write report.md.' }, 'draw failed: It did not write report.md.', false],
+    [{ attempt: null }, 'draw: no comments', false],
+    [{ files: [] }, 'draw: no comments', false],
+  ] as const) {
+    assert.deepEqual(own(extra), [`10:11:12 [0] own step ${line}`, ...(shown ? ['  Files: report.md (2 KB), art/cover.png (140 KB)'] : [])], JSON.stringify(extra));
+  }
+});
+
+test('sf watch prints the files of a judgement right after what it asks for, and its comments behind them', async () => {
+  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), 'sf-watch-'));
+  try {
+    const jobs = new JobStore(dir);
+    const job = { workspace: 'app', ticket: 'T-1', iteration: 0, mr_attempts: 0, worktree: '/wt/T-1' } as Job;
+    await mkdir(jobs.iterationDir('app', 'T-1', 0), { recursive: true });
+    const said = { summary: '', comments: [{ path: 'README.md', line: 1, text: 'Name the audience.', kind: 'change' as const }, { path: 'src/a.ts', line: 3, text: 'Say it once.', kind: 'change' as const }] };
+    const scrub = new Redactor({ cwd: '/wt/T-1' });
+    const metrics = metricsOf({ startedAt: TS, endedAt: TS, role: 'advisory' }, scrub);
+    const ref = await recordLaunchedResult(jobs, job, 0, SESSION, () => ({
+      ...ownStepResult(0, 'draw', said, 'fail', metrics, scrub, SESSION),
+      own: { workflow_attempt: '20261104T101000000Z-00000001', started_at: TS, ended_at: TS, summary: '', error: 'It asks for 2 changes.', left_out: 0, routable: true, changes_requested: 2, files: [{ path: 'report.md', bytes: 2048, sha256: 'a'.repeat(64) }] },
+    }));
+    // The event as the runner writes it: a judgement has no error.
+    const event = { ts: TS, iteration: 0, ...ownStepEvent('draw', { ok: true, output: said, costUsd: null, usage: null, model: null, startedAt: TS, endedAt: TS }, 'fail', ref, scrub), files: [{ path: 'report.md', bytes: 2048 }] };
+    assert.equal(event.error, undefined);
+    await writeFile(jobs.eventsPath('app', 'T-1'), `${JSON.stringify(event)}\n`);
+    const lines: string[] = [];
+    await watchEvents(jobs.eventsPath('app', 'T-1'), false, (line) => void lines.push(line));
+    assert.deepEqual(lines, ['10:11:12 [0] own step draw asks for 2 changes', '  Files: report.md (2 KB)', '  README.md:1: [change] Name the audience.', '  src/a.ts:3: [change] Say it once.']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

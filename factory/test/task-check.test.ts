@@ -495,7 +495,7 @@ const putSettings = async (env: Env, ...lines: string[]): Promise<void> => {
 const LOOK = 'workflow: quick-look\n';
 const LOOK_BODY = '## Goal\n\nKnow whether README.md greets the reader.\n\n## Outcome\n\nThe first step says yes or no, with the line.';
 
-const NO_IMPLEMENTER = 'No Implementer works on this Task, and no file of the repository changes. Its workflow has these steps alone, in this order; a condition can leave one out, and an edge after a pass or a fail can lead to another one. Each session reads the whole Task file, and a command gets nothing of it. Each session, in its prompt, and each command, in the variable SF_STEP_RESULTS, gets the latest result of every step before it, at most 64 KB together: the newest steps take the room first, a text without room is missing, and so are the oldest steps when not even their status has room. A command also finds the files that the earlier steps left, as $SF_FILES/<step>/<path>, and one that names files writes them under $SF_OUT. Where the lines of this prompt speak of the Implementer, these steps are meant. The list gives the names of a session\'s skills and not their texts, and it gives the text of a command: what a step looks at or gives is a gap only when neither the goal nor the outcome tells it. `missing` is here what the goal or the outcome needs and the Task does not say, never a file, a test or an acceptance criterion; this replaces every other definition of `missing` that you get, in a list of the kinds and in the schema of the answer.';
+const NO_IMPLEMENTER = 'No Implementer works on this Task, and no file of the repository changes. Its workflow has these steps alone, in this order; a condition can leave one out, and an edge after a pass or a fail can lead to another one. Each session reads the whole Task file, and a command gets nothing of it. Each session, in its prompt, and each command, in the variable SF_STEP_RESULTS, gets the latest result of every step before it, at most 64 KB together: the newest steps take the room first, a text without room is missing, and so are the oldest steps when not even their status has room. Each session and each command also finds the files that the earlier steps left, as $SF_FILES/<step>/<path>. A step that names files writes them under $SF_OUT, a folder outside the repository. Where the lines of this prompt speak of the Implementer, these steps are meant. The list gives the names of a session\'s skills and not their texts, and it gives the text of a command: what a step looks at or gives is a gap only when neither the goal nor the outcome tells it. `missing` is here what the goal or the outcome needs and the Task does not say, never a file, a test or an acceptance criterion; this replaces every other definition of `missing` that you get, in a list of the kinds and in the schema of the answer.';
 const LOOK_STEPS = ['- first: a read-only session with the skills code-review', '- second: a read-only session with the skills tdd; it runs only when {"result":"first","status":"fail"}'];
 
 // The prompt that the same Task would get with an Implementer, with all that is different without one.
@@ -513,15 +513,21 @@ function outcomePrompt(withCode: string, steps: readonly string[] = LOOK_STEPS):
   return lines.join('\n');
 }
 
-test('the plan check\'s list of the enabled steps says of a judge that it fails when it asks for a change, before its condition', async () => {
+test('the plan check\'s list of the enabled steps says of a step with skills which files it writes, then of a judge that it fails when it asks for a change, then its condition; only a step without files is read-only', async () => {
   const env = await newEnv('check-judge-line');
-  await putWorkflow(env, quickLook().replace('skills: [tdd], when:', 'skills: [tdd], findings: fail, when:'));
   const previous = process.env.SF_SKILLS_DIR;
   process.env.SF_SKILLS_DIR = skillsSourceDir();
   try {
-    assert.deepEqual(await stepsWithoutImplementer('app', taskText('C-15', LOOK, LOOK_BODY), env.config, new Redactor({ cwd: env.home })), {
-      steps: [LOOK_STEPS[0]!.slice(2), LOOK_STEPS[1]!.slice(2).replace('; it runs', '; it fails when it asks for a change; it runs')],
-    });
+    for (const [keys, line] of [
+      ['findings: fail', 'second: a read-only session with the skills tdd; it fails when it asks for a change; it runs only when {"result":"first","status":"fail"}'],
+      ['files: [report.md, art/cover.png]', 'second: a session with the skills tdd; it writes report.md, art/cover.png; it runs only when {"result":"first","status":"fail"}'],
+      ['files: [report.md, art/cover.png], findings: fail', 'second: a session with the skills tdd; it writes report.md, art/cover.png; it fails when it asks for a change; it runs only when {"result":"first","status":"fail"}'],
+    ] as const) {
+      await putWorkflow(env, quickLook().replace('skills: [tdd], when:', `skills: [tdd], ${keys}, when:`));
+      assert.deepEqual(await stepsWithoutImplementer('app', taskText('C-15', LOOK, LOOK_BODY), env.config, new Redactor({ cwd: env.home })), {
+        steps: ['first: a read-only session with the skills code-review', line],
+      });
+    }
   } finally {
     if (previous === undefined) {
       delete process.env.SF_SKILLS_DIR;

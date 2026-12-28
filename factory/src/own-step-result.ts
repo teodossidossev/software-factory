@@ -84,6 +84,14 @@ export interface OwnStepShown {
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 const count = (value: unknown): number => (typeof value === 'number' ? value : 0);
 
+// The files that an own_step event shows, in the Stream and in sf watch: those of a session, also one
+// that asks for changes, or of a command with exit code 0, when the event names an attempt and has no
+// error.
+export function ownEventFiles(record: Record<string, unknown>): OwnFileName[] {
+  const session = record.exit_code === undefined && record.answer === undefined;
+  return typeof record.attempt === 'string' && typeof record.error !== 'string' && (session || record.exit_code === 0) ? readOwnFileNames(record.files) : [];
+}
+
 // The comments are those of the result that the event names, and only while both say the same about a
 // judgement: the same count, or none.
 export async function ownStepShown(record: Record<string, unknown>, iteration: number, results: () => Promise<readonly ReviewResult[]>): Promise<OwnStepShown> {
@@ -92,8 +100,7 @@ export async function ownStepShown(record: Record<string, unknown>, iteration: n
   const named = typeof record.attempt === 'string' && (error === null || changes !== undefined)
     ? (await results()).find((result) => result.step === 'skill' && result.step_id === record.step && result.iteration === iteration
       && result.attempt === record.attempt && result.own?.changes_requested === changes) : undefined;
-  const session = record.exit_code === undefined && record.answer === undefined;
-  const files = typeof record.attempt === 'string' && error === null && (session || record.exit_code === 0) ? readOwnFileNames(record.files) : [];
+  const files = ownEventFiles(record);
   return {
     step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files, attempt: String(record.attempt) }),
     ...(changes === undefined ? {} : { changes_requested: changes }),

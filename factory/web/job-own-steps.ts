@@ -32,11 +32,13 @@ function ownStepPosition(job: JobSummary): string | undefined {
 // What holds a running step while the job stands still.
 const HELD_WORDS: Readonly<Partial<Record<JobState, string>>> = { paused: 'paused', waiting_limit: 'waiting for limits', aborted: 'aborted', needs_human: 'stopped' };
 
+// A command can fail with exit code 0, when it did not write its file: the code is no reason then, and
+// Review results says why.
 function ownStepNote(step: OwnStepView, held: string | undefined): string {
   const said = step.answer === undefined ? undefined : `you said ${step.answer === 'yes' ? 'Yes' : 'No'}`;
   const notes: Readonly<Record<OwnStepView['state'], string>> = {
     waiting: 'not yet', running: held ?? 'running', asks: asksYou(step) ? 'your answer' : 'no result', passed: said ?? 'done',
-    failed: said ?? (step.changes === true ? 'asked for changes' : step.exit_code === undefined ? 'failed' : `failed, exit code ${step.exit_code}`), left_out: 'left out',
+    failed: said ?? (step.changes === true ? 'asked for changes' : step.exit_code === undefined || step.exit_code === 0 ? 'failed' : `failed, exit code ${step.exit_code}`), left_out: 'left out',
   };
   return `${notes[step.state]}${visitWords(step.visits)}`;
 }

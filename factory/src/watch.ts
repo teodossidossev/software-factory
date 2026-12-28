@@ -7,8 +7,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { FactoryError } from './errors.js';
 import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import { localTime } from './local-time.js';
-import { ownFilesLine, readOwnFileNames } from './own-files.js';
-import { judgementComments, judgementWords } from './own-step-result.js';
+import { ownFilesLine } from './own-files.js';
+import { judgementComments, judgementWords, ownEventFiles } from './own-step-result.js';
 import { isChangeCount } from './review-results.js';
 import { sandboxRestartLine } from './sandbox-restart.js';
 import { durationText, failureText } from './test-command.js';
@@ -339,8 +339,10 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (record.type === 'own_step') {
     const ignored = record.ignored === true ? ' (ignored: the job had moved on)' : '';
     const step = `${prefix} own step ${oneLine(String(record.step))}`;
+    const files = ownEventFiles(record);
+    const filesLines = files.length === 0 ? [] : [`  ${ownFilesLine(files)}`];
     if (isChangeCount(record.changes_requested)) {
-      return [`${step} ${judgementWords(record.changes_requested)}${ignored}`];
+      return [`${step} ${judgementWords(record.changes_requested)}${ignored}`, ...filesLines];
     }
     if (record.answer === 'yes' || record.answer === 'no') {
       const said = oneLine(String(record.summary ?? ''));
@@ -352,8 +354,7 @@ function recordLines(record: Record<string, unknown>): string[] {
     if (typeof record.error === 'string') {
       return [`${step} failed: ${oneLine(record.error)}${ignored}`];
     }
-    const files = typeof record.attempt === 'string' && record.exit_code === 0 ? readOwnFileNames(record.files) : [];
-    return [`${step}: ${typeof record.exit_code === 'number' ? `exit code ${record.exit_code}` : ownStepCounts(record)}${ignored}`, ...(files.length === 0 ? [] : [`  ${ownFilesLine(files)}`])];
+    return [`${step}: ${typeof record.exit_code === 'number' ? `exit code ${record.exit_code}` : ownStepCounts(record)}${ignored}`, ...filesLines];
   }
   if (record.type === 'visual_capture') {
     const cases = typeof record.cases === 'number' ? record.cases : 0;

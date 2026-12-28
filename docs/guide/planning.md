@@ -700,6 +700,23 @@ and **Retry** runs it again. These steps run with the reviews off too; `optional
 `enabled: false` switches one off. Workflow settings shows them, but you add and change them only in the
 file for now.
 
+A step there can also run a command or ask you something, written as in
+[a workflow of your own](#a-workflow-of-your-own):
+
+```yaml
+insert_before:
+  - before: implement
+    step: {id: old_theme, action: run, shell: "git grep -n legacyTheme -- src || true"}
+  - before: implement
+    step: {id: how_much, action: ask, text: "The step old_theme lists what is left. Change all of it in this ticket?"}
+```
+
+They run in the order of the file, together with the steps that read. The Implementer begins after exit
+code 0 and after your **Yes**. Its first prompt has the end of what the command printed, the question and
+your answer with your words. When a command fails, the job stops before the first change, and **Retry**
+runs it again. After a **No** the job keeps waiting at the question: answer **Yes** when the work may
+begin, or abort the job.
+
 #### A message after the merge
 
 A workspace can tell a chat of every change that is merged. Add the message to the workspace's own file;

@@ -1008,7 +1008,8 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   session and each command gets the latest saved result of every step before it, the oldest first: a
   skill as the block `<earlier_steps>` of its prompt, a command in the environment variable
   `SF_STEP_RESULTS`, `[]` when there is none. It is one JSON list of `step`, `status` (`pass` or
-  `fail`), `exit_code` of a command, `answer` (`yes` or `no`) of a person, `files` (`path`, `bytes`)
+  `fail`), `exit_code` of a command, the `question` that a person was asked and their `answer` (`yes` or
+  `no`), `files` (`path`, `bytes`)
   that a command left, `error`, `summary` and `comments` (`path`, `line`, `text`), redacted as it was
   saved. It has at most 64 KB: the newest
   results keep their texts first. An `error` that found no place is left out, such a `summary` is
@@ -1662,6 +1663,10 @@ begins at `running_step`, goes from there to `working`, and keeps in `carried-fi
 prompt says of the files that a restart carried over. An older factory refuses such a snapshot and
 cannot hand the job to the Implementer. Its migration from 42 changes nothing: no workflow had such a
 step.
+
+Version 44: a job's `workflow.snapshot.json` may hold commands and questions before Implement, beside the
+steps with skills. An older factory refuses such a snapshot. Its migration from 43 changes nothing: no
+workflow had such a step.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`

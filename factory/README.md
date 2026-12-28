@@ -7078,12 +7078,15 @@ it only reads but for one file it keeps beside each archived job's event log (se
 below). The payloads hold numbers, times, workspace names, tickets, job directory names, states,
 Task titles and the warnings' own sentences: never a review's text, a prompt, a message or a setting.
 
-From the top stand four tiles that compare this week so far with the week before (landed Tasks,
-actions per landed Task, dollars per story point, the factory's median from Start to landing); a
+At the top stands **Cost at API prices**, what the chosen period cost in the chosen workspace. It
+comes with the jobs: the sum of Claude's runs, then its parts by role (Implement, the plan checks, the
+reviews with the own steps, everything else), with "at least" where a run left no cost. Codex has no
+price and is not in it. Then come four tiles that compare this week so far with the week before (landed
+Tasks, actions per landed Task, dollars per story point, the factory's median from Start to landing); a
 line that counts the open warnings and leads to them; three charts, oldest week first (landed Tasks
 by group, actions per landed Task, median hours from Start to ready and to landed); the Warnings; the
-Jobs; and the closed **Show the numbers as a table** with Jobs in the period, Weekly delivery, By
-engine, the measures, Coverage and Budget calibration (its own 90 days, for one workspace).
+Jobs; and the closed **Show the numbers as a table** with Jobs in the period, Weekly delivery, the
+measures, Coverage and Budget calibration (its own 90 days, for one workspace).
 
 `api/stats` also takes `days=7|30|90`, a period of that many local days ending today. A day is the
 local day of each record's own time, not of its job's start. The page shows the Warnings, the Jobs

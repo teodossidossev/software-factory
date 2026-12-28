@@ -947,31 +947,31 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   sets it: a Task with `last_review:skills`, whatever its value, is refused at the claim with the same
   code: `Only the workflow files decide whether the last review runs; remove last_review:skills from
   the Task's overrides.` `last_review:enabled` is refused as any step's `enabled` is.
-- **A step of a workspace's own** (ADR 0006, amendment 2026-12-24; `src/execution/own-step.ts`). A
-  settings file inserts it with `insert_after` right after `implement`, with `executor: claude` or
-  `executor: codex`, `action: skill` and at least one skill: a read-only session, for Claude the
-  last review's in its tools, sandbox and answer, reads the version Implement ended with. `findings` says where its
-  comments of the kind `change` lead: `fix` (also when the field is absent) to one Fix before the
-  reviews, by the transition `<id>-fix` that the loader adds after the template's; `comments`
-  nowhere, they stay on the job's page. A third value, `fail`, stands only in a workflow of own
-  steps alone and before `implement` (below). Only such a step takes `findings`, and a workspace's file may change it on a
-  step the shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
+- **A step of a workspace's own that reads** (`src/execution/own-step-session.ts`). A step with
+  `action: skill` names at least one skill and reads in a Claude or Codex session. It can name
+  `executor: claude` or `executor: codex`, or use the executor bound to its action. Beside
+  Implement the session is read-only. Claude uses the last review's tools, sandbox and answer
+  format. After Implement, `findings: fix` (the default there) sends its comments of the kind
+  `change` to a Fix before the reviews. The loader adds a transition `<id>-fix` for each such step
+  after the template's transitions. With `findings: comments` the comments stay on the job's page.
+  `findings: fail` is available before Implement and in a workflow of own steps alone (below).
+  Only a step with skills takes `findings`, and a workspace's file may change it on a step the
+  shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
   `SF_REVIEW_EFFORT` and 10 minutes, for Codex to `SF_CODEX_MODEL` and `SF_CODEX_EFFORT`, then to
   Codex's own configuration. Codex reads the same prompt in the gate's read-only sandbox, without
   network: it may run read-only commands. Its result and its event name it with its tokens
-  (`metrics.executor`, `cost_usd: null`); they are in no cost of the job and in no total of Stats. The step has no `session`, `hooks`, `principles`, `escalate`,
-  `budget` or `floor`, and after `implement` stands at most one step with the action `skill` (those
-  with `after: task_check` read the plan: section Task check). It does not run with `SF_REVIEW=off`.
-  What it says is redacted, recorded per session (`skill.result-<attempt>.json`, an `own_step`
-  event) and, for a session that was cut, not used. Without a valid answer the job stops at
-  `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
-  comments that cannot start stops the job there too, and both then send that Fix; so does a failed
-  write of the checkpoint once the answer is recorded, and both then go on from that answer.
-- **Readers before Implement** (`src/workflow-readers.ts`, `src/execution/reader-start.ts`). A settings
+  (`metrics.executor`, `cost_usd: null`). Stats and the job's costs leave those tokens out. The
+  step takes no `session`, `hooks`, `principles`, `escalate`, `budget` or `floor`. Steps with
+  `after: task_check` read the plan (section Task check). `src/execution/own-step.ts` records the
+  redacted answer per session (`skill.result-<attempt>.json`, an `own_step` event) and leaves out
+  the answer of a session that was cut.
+- **Steps before Implement** (`src/workflow-readers.ts`, `src/execution/reader-start.ts`). A settings
   file or an own file of differences puts them into the flow with `insert_before`, each with
-  `before: implement` and a step with `action: skill`: one unbroken row right before `implement`, in
-  the order of the files and of their entries. `findings` is `comments` (also when the field is
-  absent) or `fail`; the step takes no `when` and no `files`, and no transition begins or ends at it.
+  `before: implement` and a step with `action: skill`, `run` or `ask`. They form one unbroken row
+  right before `implement`, in the order of the files and of their entries. A reader's `findings`
+  is `comments` (also when the field is absent) or `fail`. A step of the row takes no `when` or
+  `files`. The graph refuses transitions from the row and transitions into anything in front of
+  Implement or into the whole sequence.
   With one that is on, the job starts in `running_step` at iteration 0 and walks through the row as a
   workflow of own steps alone does, with its controls and stops; the reviews' switch does not count.
   At `implement` the walk begins that step's attempt, puts the saved Task and its pictures into the
@@ -979,47 +979,77 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   is sent again. That prompt has the results of the row as `<earlier_steps>`, each time it is made,
   and the paragraph about files that Restart carried over, which Start leaves in `carried-files.md`.
   Whatever else opens a fresh session at iteration 0 gets the block too. A Task or picture that cannot
-  be handed over stops the job at `own_step_failed`; no reader reads again for it. With the whole row
-  off the job starts as every other.
-- **A command of a workspace's own** (`src/execution/own-command.ts`). In a workflow of own steps
-  alone a step with `action: run` runs a shell command: its text stands in `shell`, which the loader
-  writes into `bindings.commands` under the step's ID, or it names a command of that list in
-  `command`. The text is all it takes: no `lock`, `ports`, credentials, `skills` or `findings`. It
-  runs in the sandbox of the hooks with the job's worktree read-only, without network and
-  credentials, for at most `timeout_ms` (10 minutes without it). Exit code 0 is a pass and any other
-  code a failure, which its transition for `fail` may lead on from; the last 40 lines of its output,
-  redacted and at most 2,000 characters, are its summary in both cases. Without an exit code (its
-  time limit, a pause, a runner that ended meanwhile), with the code of a signal (129 to 192), or
-  when a file that the sandbox protects changed or the result could not be saved, nobody knows what
-  it did: the job stops at `own_command_unknown` whatever its transitions say. The factory never
-  runs a command again by itself, not even where `limits.technical_failure_retries` allows it for a
-  session; only Retry does. When the sandbox refused it, the command never ran, and Retry runs it
-  for the first time.
-- **A question of a workspace's own** (`src/execution/own-step.ts`). In a workflow of own steps alone
-  a step with `action: ask` stops the job at `workflow_question` with its `text` (at most 500
-  characters), which is all it takes. Yes is a pass and No a failure, whose transition for `fail` may
-  lead on; without one the step asks again. A person's words are the step's summary, redacted. `sf
+  be handed over stops the job at `own_step_failed`. Retry tries the hand-over again from the same
+  attempt at Implement. With the whole row off the job starts as every other.
+- **Steps after Implement** (`src/workflow-readers.ts`, `src/workflow-graph.ts`). The loader places
+  `insert_after` entries with `after: implement` in the order of the files and of their entries.
+  Several readers, or any command or question, make a row, with disabled steps counted too. Only
+  that row may stand between `implement` and `fix`. The graph requires an enabled `fix` for an
+  enabled row and allows only the loader's transitions at its steps. The check of a settings file
+  reserves 100 bytes plus the length of each step's ID in a 64,000-byte allowance, so one Fix can
+  name every step that asks for a change. The form's edits in `src/workflow-overlay.ts` use the same
+  row to place readers. Commands and questions there are edited in YAML.
+  `startReview` in `src/execution/reviews.ts` runs the row in `awaiting_review` on the version
+  Implement ended with, and `SF_REVIEW=off` holds it back. `src/workflow-evaluator.ts` takes the
+  next enabled step whose `when` is met, with `fix_due` false inside the row, even after a reader
+  asks for a change. After the last step it goes to the reviews by way of one Fix if any step
+  asked for a change. A lone reader keeps its transition to Fix. None of the row's steps runs
+  again after the Fix. `src/execution/reader-fix.ts` gathers the findings, a failed command's exit
+  code and output, and a question with its No and the person's words, in row order. When a person says an
+  unknown command failed, the Fix has their words. The text is cut to fit, down to one line per
+  step if needed.
+  `src/stops.ts` offers Retry or an answer at `own_command_unknown`, and an answer at
+  `workflow_question`. Neither stop takes a message or Retry review. In
+  `src/execution/control.ts`, `retry_step` and `answer_step` take the job back to
+  `awaiting_review`. A reader without a valid answer or a command the sandbox refused can stop at
+  `review_failed`. A failed write of the checkpoint can also stop the job there after a result is
+  saved. Retry review retries the step or follows its saved result. A message ends the
+  row and takes what it has asked for to the Implementer before the person's words. If the row
+  already reached Fix and could not send it, Retry review sends it, and a message sends it before
+  opening a turn of its own. See Pause, Resume and Restart for how a cut row goes on.
+- **A command of a workspace's own** (`src/execution/own-command.ts`). A step with `action: run`
+  runs a shell command in a workflow of own steps alone or in either row beside Implement. Its
+  text stands in `shell`, which the loader writes into `bindings.commands` under the step's ID,
+  or it names a command of that list in `command`. It takes no `lock`, `ports`, credentials,
+  `skills` or `findings`. It runs in the sandbox of the hooks with the job's worktree read-only,
+  without network and credentials, for at most `timeout_ms` (10 minutes without it). Exit code 0
+  is a pass. An ordinary nonzero exit is a failure. In a workflow of own steps alone a transition
+  for `fail` may lead on. Before Implement it stops at `own_command_failed` for Retry. After
+  Implement it goes into the row's Fix and the row goes on. The last 40 lines of its output,
+  redacted and at most 2,000 characters, are its summary in both cases. Without an exit code
+  (its time limit, a pause, a runner that ended meanwhile), with the code of a signal (129 to 192),
+  or when a file that the sandbox protects changed or the result could not be saved, nobody knows
+  what it did. The job stops at `own_command_unknown` whatever its transitions say. Only a person's
+  Retry runs it again at this stop. `limits.technical_failure_retries` applies to sessions. When
+  the sandbox refused the launch, a retry of the step runs the command for the first time.
+- **A question of a workspace's own** (`src/execution/own-step.ts`). A step with `action: ask`
+  stops the job at `workflow_question` with its `text` (at most 500 characters), in a workflow of
+  own steps alone or in either row beside Implement. Yes is a pass and No a failure. In a workflow
+  of own steps alone a transition for `fail` may lead on, and without one the step asks again.
+  Before Implement a No is saved and the step asks again. After Implement it goes into the row's
+  Fix and the row goes on. A person's words are the step's summary, redacted. `sf
   answer`, and Yes and No on the page, answer the stop the job has: the page sends the time of the
   stop it showed, and the answer is refused when the job has moved on. The visit stays open until its
   answer is saved: when a runner ends in between, or the save fails, the step asks again and says so,
   and a runner that ends after it goes on from the saved answer. At `own_command_unknown` the same two
   answers say how the command ended, and the workflow follows them without running it.
-- **What the earlier steps left** (`src/execution/earlier-results.ts`). Before the first change each
-  session and each command gets the latest saved result of every step before it, the oldest first: a
-  skill as the block `<earlier_steps>` of its prompt, a command in the environment variable
-  `SF_STEP_RESULTS`, `[]` when there is none. It is one JSON list of `step`, `status` (`pass` or
-  `fail`), `exit_code` of a command, the `question` that a person was asked and their `answer` (`yes` or
-  `no`), `files` (`path`, `bytes`)
-  that a command left, `error`, `summary` and `comments` (`path`, `line`, `text`), redacted as it was
-  saved. It has at most 64 KB: the newest
-  results keep their texts first. An `error` that found no place is left out, such a `summary` is
-  null, and `comments_left_out` counts the comments. Where even the bare entries do not fit, the oldest
-  steps are left out.
-- **The files of a command** (`src/own-files.ts`). A step with `action: run` may name 1 to 20 `files`,
-  relative paths without `..`. Its command gets `SF_OUT`, an empty folder in the scratch folder of its
-  sandbox and beside `/tmp` the only place that it can write. After exit code 0 the runner reads each
-  named file through descriptors that follow no link, at most 10 MB each and 50 MB together, copies
-  them into `iterations/<NNN>/own-files-<session>/` in one rename and then saves the result with
+- **What the earlier steps left** (`src/execution/earlier-results.ts`). Each reader and command
+  gets the latest saved results of the steps before it, in visit order. After Implement,
+  `src/execution/own-step.ts` takes the results from before Implement and those left by preceding
+  steps in its row since Implement last ended. A skill reads the block `<earlier_steps>` in its
+  prompt. A command gets the same JSON list in `SF_STEP_RESULTS`, with `[]` when there is none.
+  An entry has `step`, `status` (`pass`, `fail` or `findings`), and what that step saved:
+  `exit_code`, `question` with its `answer` (`yes` or `no`), `files` (`path`, `bytes`), `error`,
+  `summary` and `comments` (`path`, `line`, `text`). The question and answer stay together.
+  The list has at most 64 KB, and the newest results keep their texts first. An `error` that found
+  no place is left out, such a `summary` is null, and `comments_left_out` counts the comments.
+  Where even the bare entries do not fit, the oldest steps are left out.
+- **The files of a command** (`src/own-files.ts`). In a workflow of own steps alone a step with
+  `action: run` may name 1 to 20 `files`, relative paths without `..`. Its command gets
+  `SF_OUT`, an empty folder in the scratch folder of its sandbox and beside `/tmp` the only place
+  that it can write. After exit code 0 the runner reads each named file through descriptors that
+  follow no link, at most 10 MB each and 50 MB together, copies them into
+  `iterations/<NNN>/own-files-<session>/` in one rename and then saves the result with
   `files` (`path`, `bytes`, `sha256`). A missing file, one that is no plain file and one that is too
   large fail the step with exit code 0 and an `error`. A later command gets `SF_FILES`, with a folder
   for each step whose latest result has files, copied from the job's folder and compared with their
@@ -2400,11 +2430,12 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
   left something (`start_failed`): `sf reset` and Archive of its job, and `sf abort --discard` while
   it starts, leave what stands there, and `sf restart` is refused (`restart_failed` for the worktree,
   `restart_refused` for the branch) until you take them away: with `git worktree remove` (a folder that Git does not list, by hand) and `git branch
-  -D`. The Task file is copied into the worktree (`.software-factory/<ticket>.md`, the directory
-  excluded through the shared `info/exclude`), and the first turn `/implement
-  .software-factory/<ticket>.md` runs with the worktree as cwd. A workflow of the workspace's own steps
-  alone gets no copy in the worktree: its steps read the one in the job's folder, and the job enters
-  `running_step`. A previous job of the ticket in `failed`, `aborted`, `pushed` or `completed` is
+  -D`. The first turn `/implement .software-factory/<ticket>.md` runs with the worktree as cwd.
+  The Task file is copied there first, into the directory excluded through the shared
+  `info/exclude`. A job with enabled steps before Implement enters `running_step` and makes the
+  copy when it reaches Implement (`src/execution/reader-start.ts`). A workflow of the workspace's
+  own steps alone stays with the copy in the job's folder and starts in `running_step` too.
+  A previous job of the ticket in `failed`, `aborted`, `pushed` or `completed` is
   archived first, a completed one only when it has no note about what its end left (`worktree_exists`
   otherwise: `sf reset` first); any other state refuses (`job_exists`). The record and the
   validation are under the job lock, the fetch and the worktree creation under the workspace's Git
@@ -2835,11 +2866,11 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
   schema. The JSONL on stdout gives the usage of `turn.completed` (`input_tokens`,
   `cached_input_tokens`, `output_tokens`) and the `error` events; stderr is kept, bounded, for the
   failure message.
-- The round (`startReview`): a workspace's own step after Implement that has not ended yet runs first,
-  in place of the round, which begins only when that step leads to it (`src/execution/own-step.ts`).
-  Else the gate level is decided and recorded first; then each reviewer of
-  the round without a kept verdict of the iteration starts (a kept failure counts as none), both
-  together, as one running review whose one abort cancels both; with both verdicts kept the
+- The round (`startReview`) begins once the workspace's own steps after Implement have led to it,
+  directly or by way of their Fix (`src/execution/own-step.ts`). The gate level is decided and
+  recorded first, then each reviewer of the round without a kept verdict of the iteration starts
+  (a kept failure counts as none), both together, as one running review whose one abort cancels
+  both; with both verdicts kept the
   outcome applies at once. The sessions run outside the lock. Each end writes its record and event
   (nothing for a usage limit) and waits for the other; the outcome then applies only while the job
   is still `awaiting_review` at the same iteration, by the same rule as Claude's (`decide`,
@@ -4029,20 +4060,22 @@ The dashboard's file list marks such a path "out of scope".
 
 SF-067. To change course without abort, reset and a branch deleted by hand.
 
-- **Pause** (`sf pause`, the job's *Pause*, no confirmation) takes a `working` or `awaiting_review`
-  job. It stops the job's runner the way abort does (the SDK abort, then SIGTERM and SIGKILL of
-  the runner's process group, so no Claude Code and no Codex is left) and the job goes to
-  `paused`. The worktree, the branch, the Implementer's `session_id`, the iterations, the ledger
-  and the events stay. `job.json` records `paused`: the state it was paused in (`from`), what was
+- **Pause** (`sf pause`, the job's *Pause*, no confirmation) takes a `working`, `running_step` or
+  `awaiting_review` job. It stops the job's runner the way abort does (the SDK abort, then SIGTERM
+  and SIGKILL of the runner's process group, so no Claude Code and no Codex is left) and the job
+  goes to `paused`. The worktree, the branch, the Implementer's `session_id`, the iterations,
+  the ledger and the events stay. `job.json` records `paused`: the state it was paused in (`from`), what was
   interrupted (`step`: `turn`, `review` while the Claude review has no kept verdict, `gate` once it
   has one in a joint round, `simplify`, or null when nothing ran, as while awaiting review with
   `SF_REVIEW=off`) and when. A review, gate or simplification session that ran is thrown away: no
   `review.json`, `gate.json` or `simplify.json` and no verdict event (a verdict of the joint round
   that already ended stays), only an
   `interrupted` event (`sf watch`: "review by claude interrupted by the pause"); an interrupted
-  simplification pass does not use up its run. A job in `preparing_mr` can pause where its
-  workflow can resume. Its running check or MR text turn is cut off without a result. No MR
-  attempt or Fix is counted, and `paused` has `from` set to `preparing_mr` and `step` null.
+  simplification pass does not use up its run. `src/execution/control.ts` records `workflow_step`
+  for a job in `running_step` or a running command in the row after Implement.
+  A job in `preparing_mr` can pause where its workflow can resume. Its running check or MR text
+  turn is cut off without a result. No MR attempt or Fix is counted, and `paused` has `from` set
+  to `preparing_mr` and `step` null.
   Elsewhere in preparation, Pause is refused (`invalid_state`).
   A step that ended on its own while the runner stopped leaves the job as it left it. The runner is
   another process, so the job is judged again once it stopped: one that by then had begun
@@ -4051,10 +4084,14 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
 - **Resume** (`sf resume [message...]`, the paused job's *Resume*, no confirmation) goes on where
   the job stopped. A paused turn: the job is `working` again and the same Implementer session is
   resumed with the message, or "Continue where you stopped." (a job whose first turn never reported
-  a session runs `/implement` again). A paused review round: the job is `awaiting_review` again and
-  that round runs again on the same iteration (of a joint round only the reviewer without a kept
-  verdict; or the simplification pass); a message is refused then (`invalid_content`: resume, then `sf say`). A paused MR preparation: the
-  job is `preparing_mr` again and goes on at the step that was cut off, as after a runner that died:
+  a session runs `/implement` again). A job paused in `awaiting_review` returns to that state on
+  the same iteration. It goes on at its saved place in the row after Implement, the review round
+  (only a reviewer without a kept verdict) or the simplification pass. A paused `running_step`
+  job goes back to `running_step`. Resume takes no message in these states. On Resume or after a
+  runner restart, `src/execution/own-step.ts` follows a saved result or answer from the checkpoint.
+  A cut reader without a result runs again, a question without a saved answer asks again, and a
+  launched command without a saved outcome stops at `own_command_unknown`. A paused MR preparation
+  goes back to `preparing_mr` at the step that was cut off, as after a runner that died:
   tests that passed do not run again, a cut test run and a cut MR text turn do. A message is refused
   (`invalid_content`), and the reply is the job as that left it (`needs_human` when it stopped again).
   Resume first looks at the job's worktree: while it is on another branch or
@@ -4090,7 +4127,8 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   It starts the ticket again from its current Task file (its base and title: the branch name may
   change) as a new job on a fresh worktree and branch from the Task's base, after the checks of
   `start` (`task_draft`, a new branch name that exists: `branch_exists`; no run limit, SF-071). The old job is retired as `sf reset` retires it (its runner stopped, its worktree
-  removed, its directory archived as `<ticket>.<timestamp>`; `archived` in the result). Its branch is
+  removed, its directory archived as `<ticket>.<timestamp>`; `archived` in the result). The new
+  job starts the steps beside Implement afresh from its own workflow and checkpoint. The old branch is
   deleted only when it has no commit beyond the job's base commit and was never pushed (checked
   before anything changes, and again in the Git lock that deletes it, once the runner has stopped): no merge
   request, no upstream, no remote-tracking branch of that name, on none of the checkout's

@@ -15,7 +15,7 @@ function ownStepSentence(job: JobSummary): string | undefined {
     : job.state === 'waiting_limit' ? `Waiting for limits at ${name}`
     : job.state === 'aborted' ? `Aborted at ${name}`
     : step.state === 'asks' ? (step.kind === 'question' ? `${name} waits for your answer` : `${name} has no result`)
-    : step.state === 'failed' ? `${name} failed`
+    : step.state === 'failed' ? judgedStop(job)?.reason ?? `${name} failed`
     : job.state === 'needs_human' ? `Stopped at ${name}`
     : `${name} is running`;
   return `${words}${visitWords(step.visits)}`;

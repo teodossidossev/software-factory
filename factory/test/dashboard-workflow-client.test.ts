@@ -5778,7 +5778,8 @@ test('workflow page: a Save of the settings of a workspace, or of all, that ends
   }
 });
 
-test('the settings of a workflow of own steps say nothing of the findings of a judge and offer no control for them, and none on a judge that they turn into a reader', async () => {
+test('the settings of a workflow of own steps say what a judge does and where that is set, also of a step that they make a judge or a reader, and offer no control for it; a step beside the factory\'s own and one that reads the plan keep their words and both choices', async (t) => {
+  await installTdd(t);
   const workflow = `schema_version: 1
 id: quick-look
 flow:
@@ -5786,32 +5787,52 @@ flow:
   kind: sequential
   children:
     - {id: reader, action: skill, skills: [tdd]}
-    - {id: judge, action: skill, skills: [tdd], findings: fail}
+    - id: verdict
+      kind: sequential
+      children:
+        - {id: judge, action: skill, skills: [tdd], findings: fail}
 `;
-  const settings = 'schema_version: 1\nextends: quick-look\n';
-  await withWorld({ 'app/quick-look': workflow, app: settings }, async (world) => {
-    const shown = async (rows: ReadonlyArray<readonly [id: string, words: string | undefined, choices: number]>): Promise<void> => {
-      const page = await openCompare(world, '#workflow?ws=app');
-      await pickView(page, 'steps');
-      for (const [id, words, choices] of rows) {
+  const planned = 'insert_after:\n  - after: task_check\n    step: {id: plan_words, executor: claude, action: skill, skills: [tdd]}\n';
+  const settings = `schema_version: 1\nextends: quick-look\n${planned}`;
+  const web = `${STARTER}${planned}  - after: implement\n    step: {id: look, executor: claude, action: skill, skills: [tdd]}\n`;
+  const FAILS = 'a comment asking for a change fails the step';
+  const JUDGES = 'Claude reads the repository by the skill tdd. A comment asking for a change fails the step.';
+  const READS = 'Claude reads the repository by the skill tdd. Its comments stay on the job\'s page.';
+  const PLAN = ['plan_words', 'Claude reads the plan by the skill tdd. A blocker or a major that it finds holds the start.', 'fixed before the start · the factory\'s own', ['Fixed before the start*', 'Stays as comments']] as const;
+  await withWorld({ 'app/quick-look': workflow, app: settings, web }, async (world) => {
+    const says = async (workspace: string, rows: ReadonlyArray<readonly [id: string, does: string, finds: string, choices: readonly string[]]>): Promise<void> => {
+      const page = await openCompare(world, `#workflow?ws=${workspace}`);
+      for (const [id, does, finds, choices] of rows) {
         stepButton(page, id).click();
         await world.settle(page);
-        assert.equal(settingRows(page)['What it finds']?.split(' · ')[0], words, id);
-        assert.equal(offered(page, `steps.${id}.findings`).length, choices, id);
+        // The rail and the details say the same.
+        const row = root(page).querySelectorAll('li').find((node) => node.dataset.wfrow === id)!;
+        assert.deepEqual([own(row, 'wp-does')[0]!.textContent, inspector(page).querySelector('.wf-purpose')!.textContent], [does, `Claude ${does}`], id);
+        const found = inspector(page).querySelectorAll('dd').find((node) => node.dataset.at === `steps.${id}.findings`)!;
+        assert.equal((found.querySelector('.wf-value') ?? found).textContent, finds, id);
+        assert.deepEqual([offered(page, `steps.${id}.findings`), found.querySelectorAll('button').length], [choices, choices.length], id);
       }
     };
-    await shown([['reader', 'stays as comments', 2], ['judge', undefined, 0]]);
-    // The workflow in force names the judge as text, also one that the settings make of a reader.
-    const judges = async (): Promise<number | undefined> => {
-      const { selection } = await world.view('app');
-      return selection?.state === 'ok' ? selection.yaml.split('findings: fail').length - 1 : undefined;
-    };
-    assert.equal(await judges(), 1);
-    await world.put('app', `${settings}steps:\n  reader: {findings: fail}\n`);
-    assert.equal(await judges(), 2);
-    // Taking the setting away would make a judge again, so no control stands there.
-    await world.put('app', `${settings}steps:\n  judge: {findings: comments}\n`);
-    assert.equal(await judges(), 0);
-    await shown([['reader', 'stays as comments', 2], ['judge', 'stays as comments', 0]]);
+    await says('app', [
+      ['reader', READS, 'stays as comments · the factory\'s own', []], ['judge', JUDGES, `${FAILS} · from the workflow's own file`, []], PLAN,
+    ]);
+    await says('web', [
+      ['look', 'Claude reads the change by the skill tdd. What it asks to change goes to a fix before the reviews.', 'goes to a fix · the factory\'s own', ['Goes to a fix*', 'Stays as comments']], PLAN,
+    ]);
+    // The comparison has a row for the findings only where a workspace can choose them.
+    const compared = await openCompare(world, '#workflow?ws=app&view=compare');
+    const rows = table(compared)!.querySelectorAll('tbody tr').flatMap((row) => (row.dataset.at?.endsWith('.findings') === true ? [row.dataset.at] : []));
+    assert.deepEqual(rows.sort(), ['steps.look.findings', 'steps.plan_words.findings']);
+    // Its own page says the same without where the value is set. The default of a workspace has no such page.
+    await world.put('app', STARTER);
+    const page = await openFileOf(world, 'quick-look');
+    fileStep(page, 'judge').click();
+    const cells = fileDetails(page).querySelectorAll('.wf-dl dt, .wf-dl dd').map((cell) => cell.textContent);
+    assert.deepEqual([fileDetails(page).querySelector('.wf-purpose')!.textContent, cells[cells.indexOf('What it finds') + 1]], [`Claude ${JUDGES}`, FAILS]);
+    // The settings make a judge of the reader and a reader of the judge.
+    await world.put('app', `${settings}steps:\n  reader: {findings: fail}\n  judge: {findings: comments}\n`);
+    await says('app', [
+      ['reader', JUDGES, `${FAILS} · set for this workspace`, []], ['judge', READS, 'stays as comments · set for this workspace', []], PLAN,
+    ]);
   });
 });

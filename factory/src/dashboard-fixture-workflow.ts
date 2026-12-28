@@ -139,7 +139,7 @@ export function workflowFilePage(workspace: string, names: readonly string[], { 
     const classic = parse(classicText()) as Template;
     const { workflow } = expandOwn(source.value as OwnWorkflow, classic);
     completeOwnFlow(workflow, classic);
-    return page({ ...buildWorkflow(id, stringify(workflow)), own: true, template: source.label });
+    return page({ ...buildWorkflow(id, stringify(workflow)), own: true, complete: true, template: source.label });
   };
   const edit = { saved_sha256: createHash('sha256').update(own.text).digest('hex'), edit_problem: null };
   return { workspaces: [...names], selection: selection(), can_edit_overlay: false, id, description, file: source.label, saved_text: own.text, ...edit };

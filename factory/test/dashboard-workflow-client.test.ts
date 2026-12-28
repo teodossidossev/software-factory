@@ -5710,21 +5710,28 @@ async function installTdd(t: TestContext): Promise<void> {
 }
 const openFileOf = async (world: World, id: string): Promise<Page> => openFile(`#workflows?ws=app&id=${id}`, { ...await world.file('app', id), codex_defaults: codexOf('gpt-6.3-astra', 'high', 'work') });
 
-test('workflow page: the details of a complete file, of a file of differences and of a template have no words for where a value comes from and nothing about the settings; a Codex step without a model says the same as in the settings', async (t) => {
+// The rows of each step of that page, which offers nothing to change in any of them.
+function rowsOfSteps(page: Page): Record<string, Record<string, string>> {
+  return Object.fromEntries(fileKeys(page).map((key) => {
+    fileStep(page, key).click();
+    const details = fileDetails(page);
+    assert.deepEqual([details.querySelector('.wf-origin'), details.querySelector('.wf-paths'), details.querySelectorAll('button, select, input, textarea').length], [null, null, 0], key);
+    const cells = details.querySelectorAll('.wf-dl dt, .wf-dl dd').map((cell) => cell.textContent);
+    return [key, Object.fromEntries(cells.flatMap((name, index) => (index % 2 === 0 ? [[name, cells[index + 1]!]] : [])))];
+  }));
+}
+
+test('workflow page: the details of a complete file and of a template have no words for where a value comes from and nothing about the settings, those of a file of differences only for the first; a Codex step without a model says where the value of its own files comes from on each', async (t) => {
   await installTdd(t);
   const careful = `${STARTER}steps:\n  implement: {effort: low, model: claude-opus-5-5}\n  simplify: {enabled: true}\ninsert_after:\n  - after: implement\n    step: {id: polish, executor: claude, action: skill, skills: [tdd], optional: true}\n`;
   await withWorld({ app: 'schema_version: 1\nextends: usual\n', 'app/usual': PIECE.replace('id: full', 'id: usual'), 'app/full': PIECE, 'app/careful': careful, _shared: `${STARTER}steps:\n  codex_gate: {timeout_ms: 600000}\n` }, async (world) => {
     const seen: Record<string, Record<string, Record<string, string>>> = {};
     for (const id of ['full', 'careful', 'classic']) {
       const page = await openFileOf(world, id);
-      const steps: Record<string, Record<string, string>> = {};
-      for (const key of fileKeys(page)) {
+      const steps = rowsOfSteps(page);
+      for (const key of id === 'careful' ? [] : fileKeys(page)) {
         fileStep(page, key).click();
-        const details = fileDetails(page);
-        assert.doesNotMatch(details.textContent.replaceAll(/ \(Codex's config\.toml[^)]*\)/g, ''), SOURCES, `${id}, ${key}`);
-        assert.deepEqual([details.querySelector('.wf-origin'), details.querySelector('.wf-paths'), details.querySelectorAll('button, select, input, textarea').length], [null, null, 0], `${id}, ${key}`);
-        const cells = details.querySelectorAll('.wf-dl dt, .wf-dl dd').map((cell) => cell.textContent);
-        steps[key] = Object.fromEntries(cells.flatMap((name, index) => (index % 2 === 0 ? [[name, cells[index + 1]!]] : [])));
+        assert.doesNotMatch(fileDetails(page).textContent.replaceAll(/ \(Codex's config\.toml[^)]*\)/g, ''), SOURCES, `${id}, ${key}`);
       }
       // The steps of this workflow alone: neither the planning nor what follows the merge.
       assert.deepEqual(filePage(page).querySelectorAll('.wp-band').map((band) => band.getAttribute('aria-label')), ['The job'], id);
@@ -5732,7 +5739,9 @@ test('workflow page: the details of a complete file, of a file of differences an
     }
     const { full, careful: differs, classic: template } = seen as Record<'full' | 'careful' | 'classic', Record<string, Record<string, string>>>;
     assert.deepEqual([Object.keys(full), full.idea!.Model, full.idea!.Effort, full.idea!['Time limit'], full.play!['Time limit'], full.look!.Optional], [['idea', 'look', 'like_it', 'play'], 'Opus 5.5', 'high', '2 min', '10 min', 'yes']);
-    assert.deepEqual([differs.implement!.Model, differs.implement!.Effort, differs.simplify!.Enabled, differs.polish!.Optional, template.implement!.Model], ['Opus 5.5', 'low', 'on', 'yes', 'Claude Code default']);
+    assert.deepEqual([differs.implement!.Model, differs.implement!.Effort, differs.simplify!.Enabled, differs.polish!.Skills, differs.polish!.Optional], [...['Opus 5.5', 'low', 'on', 'tdd'].map((value) => `${value} · set in this file`), 'yes']);
+    // A template has an optional step too, and its page says no more of it.
+    assert.deepEqual([template.implement!.Model, template.simplify!.Optional], ['Claude Code default', 'yes']);
     // web has the template as its default, so its settings show the same step.
     const settings = await openPage('#workflow?ws=web');
     reads(settings).at(-1)!.respond(200, { ...await world.view('web'), codex_defaults: codexOf('gpt-6.3-astra', 'high', 'work') });
@@ -5742,6 +5751,72 @@ test('workflow page: the details of a complete file, of a file of differences an
     assert.deepEqual([template.codex_gate!.Model, differs.codex_gate!.Model], [settingRows(settings).Model, settingRows(settings).Model]);
     // Without edit rights the settings show the values as text, as the page of the workflow does.
   }, { edits: false });
+});
+
+test('workflow page: each value of a file of differences says which file set it: this one, the settings, the own file under them by its name, the shared settings or none; the settings of that workspace keep their words', async (t) => {
+  await installTdd(t);
+  const reader = 'insert_after:\n  - after: implement\n    step: {id: reader, executor: claude, action: skill, skills: [tdd], model: claude-opus-5-5, effort: low, optional: true}\n';
+  const files = {
+    _shared: `${STARTER}limits: {stalled_gate_rounds: 4}\nreviews: {sensitive_paths: ["shared/**"]}\nsteps:\n  implement: {effort: low}\n${reader}`,
+    'app/careful-work': `${READS_SHARED}limits: {tool_stall_minutes: 8}\nreviews: {gate_level: full}\nsteps:\n  reader: {effort: medium}\n  fix: {effort: medium}\n`,
+    app: 'schema_version: 1\nextends: careful-work\nsteps:\n  reader: {skills: [tdd]}\n  codex_gate: {timeout_ms: 600000}\n',
+    'app/quick-check': 'schema_version: 1\nextends: default\nlimits: {implementer_max_turns: 90}\nreviews: {claude_review: ticket, gate_full_paths: ["src/**"]}\nsteps:\n  reader: {enabled: true}\n  implement: {effort: low, model: null}\n  fix: {effort: null}\n  last_review: {skills: []}\n',
+    'app/on-shared': `${READS_SHARED}steps:\n  reader: {effort: high}\n`, 'app/on-classic': `${STARTER}steps:\n  implement: {effort: high}\n`,
+  };
+  await withWorld(files, async (world) => {
+    const page = await openFileOf(world, 'quick-check');
+    const rows = rowsOfSteps(page);
+    const { Model, Effort, Skills, Optional, Enabled, 'What it finds': finds } = rows.reader!;
+    assert.deepEqual([Model, Effort, Skills, Enabled, finds, Optional], [
+      'Opus 5.5 · from the shared settings', 'medium · from Careful work', 'tdd · set for this workspace', 'on · set in this file', 'goes to a fix · the factory\'s own', 'yes',
+    ]);
+    // It repeats the effort of the shared settings, and lets go the model of Implement and the effort of Fix.
+    assert.deepEqual([rows.implement!.Effort, rows.implement!.Model, rows.fix!.Effort], ['low · set in this file', 'fable-5 · set for the whole factory (SF_MODEL)', 'Claude Code default']);
+    assert.equal(rows.last_review!.Skills, 'none · set in this file');
+    // The limits and the review rules, one of each file, of the environment and of the factory.
+    assert.deepEqual([rows.implement!['Turn limit'], rows.implement!['Hung command'], rows.codex_gate!['Rounds without progress'], rows.reader!['Turn limit'], rows.fix!['Rounds without progress']], [
+      '90 · set in this file', 'ended after 8 minutes with no process running · from Careful work', '4 · from the shared settings', '70 · set for the whole factory (SF_REVIEW_MAX_TURNS)', '3 · the factory\'s own (SF_MAX_ITERATIONS is not set)',
+    ]);
+    assert.deepEqual([rows.claude_review!['Which Tasks'], rows.codex_gate!['When it runs in full'], rows.codex_gate!['More paths that make it full'], rows.codex_gate!['More sensitive paths']], [
+      'only a Task that asks for it (review: claude) · set in this file', 'always · from Careful work', 'src/** · set in this file', 'shared/** · from the shared settings',
+    ]);
+    // The rows that name no file in the settings name none here.
+    assert.deepEqual([rows.codex_gate!['Time limit'], rows.implement!.Session], ['10 min (this step)', 'a fresh session']);
+
+    // The files over the shared settings and over Classic, which have nothing to do with these settings.
+    const shared = rowsOfSteps(await openFileOf(world, 'on-shared'));
+    assert.deepEqual([shared.reader!.Effort, shared.reader!.Model, shared.reader!.Skills, shared.implement!.Effort], ['high · set in this file', 'Opus 5.5 · from the shared settings', 'tdd · from the shared settings', 'low · from the shared settings']);
+    const classic = rowsOfSteps(await openFileOf(world, 'on-classic'));
+    assert.deepEqual([classic.implement!.Effort, classic.implement!.Model, classic.codex_gate!['When it runs in full'], Object.hasOwn(classic, 'reader')], ['high · set in this file', 'fable-5 · set for the whole factory (SF_MODEL)', 'by the risk of the change, and always where it reviews alone · set for the whole factory (SF_GATE_LEVEL)', false]);
+
+    // The own file under the settings has no name of its own in Workflow settings.
+    const settings = await openCompare(world, '#workflow?ws=app');
+    stepButton(settings, 'reader').click();
+    const { Effort: effort, Skills: skills, Optional: optional } = settingRows(settings);
+    assert.deepEqual([effort, skills, optional], ['medium · the factory\'s own', 'tdd · set for this workspace', 'yes: a workspace may turn it off']);
+    stepButton(settings, 'codex_gate').click();
+    assert.equal(settingRows(settings)['When it runs in full'], 'always · the factory\'s own (SF_GATE_LEVEL is not set)');
+    stepButton(settings, 'implement').click();
+    assert.equal(settingRows(settings)['Hung command'], 'ended after 8 minutes with no process running · set for this workspace');
+  }, { edits: false, env: { ...GATED, SF_MODEL: 'fable-5', SF_REVIEW_MAX_TURNS: '70', SF_GATE_LEVEL: 'auto' } });
+});
+
+test('workflow page: over settings that extend a complete file the values of that file have its name and what the factory filled into it has none; with the Codex gate off the review rule of a file says so without a source', async (t) => {
+  await installTdd(t);
+  const piece = PIECE.replace('id: full', 'id: whole-piece').replace('findings: comments', 'findings: fail').concat('limits: {review_max_turns: 12}\n');
+  const files = {
+    app: 'schema_version: 1\nextends: whole-piece\n', 'app/whole-piece': piece, 'app/quick-check': 'schema_version: 1\nextends: default\nsteps:\n  look: {effort: low}\n',
+    'app/on-classic': `${STARTER}reviews: {claude_review: ticket, gate_level: full}\n`,
+  };
+  await withWorld(files, async (world) => {
+    const { idea, look, play } = rowsOfSteps(await openFileOf(world, 'quick-check'));
+    assert.deepEqual([idea!.Model, idea!.Effort, idea!.Skills, idea!['Time limit'], idea!['Turn limit']], ['Opus 5.5 · from Whole piece', 'high · from Whole piece', 'tdd · from Whole piece', '2 min (this step)', '12 · from Whole piece']);
+    // idea leaves out what its comments do, and play its time limit.
+    assert.deepEqual([idea!['What it finds'], look!['What it finds'], look!.Effort, look!.Optional, look!.Enabled], ['stays as comments · the factory\'s own', 'a comment asking for a change fails the step · from Whole piece', 'low · set in this file', 'yes', 'on · the factory\'s own']);
+    assert.equal(play!['Time limit'], '10 min · the factory\'s own');
+    const reviews = rowsOfSteps(await openFileOf(world, 'on-classic'));
+    assert.deepEqual([reviews.claude_review!['Which Tasks'], reviews.codex_gate!['When it runs in full']], [EVERY, 'always · set in this file']);
+  }, { edits: false, env: { SF_GATE: 'off' } });
 });
 
 test('workflow page: a Save of the settings of a workspace, or of all, that ends while a workflow is open changes nothing on the page and is saved; an unsaved draft of another workspace, Show step IDs and the words of the settings are there on the way back', async (t) => {

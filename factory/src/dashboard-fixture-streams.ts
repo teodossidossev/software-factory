@@ -1,5 +1,6 @@
 // Recorded job streams for dashboard captures.
 /// <reference path="../web/types.d.ts" />
+import { judgementError, judgementStop } from './own-step-result.js';
 
 export const DAY = '2026-12-10';
 export const at = (time: string, day = DAY): string => `${day}T${time}:00.000Z`;
@@ -76,6 +77,18 @@ export const commandStream = ({ code, ended, message, step, exit_code, error, li
   { k: '2', ts: ended, it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code, msg: message, stop_code: code, stop_kind: 'error' },
 ];
 
+// The first step of the workflow symphony asks for changes, and no edge leads on.
+export const JUDGED_AT = at('10:36');
+export const JUDGED_MESSAGE = judgementStop('idea', 2, false);
+export const JUDGED_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('10:31'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  { k: '1', ts: JUDGED_AT, it: 0, who: 'claude', t: 'own_step', step: 'idea', summary: 'A short melody in C, eight bars long.', comments: 2, to_fix: 0, changes_requested: 2, error: judgementError(2), findings: [
+    { severity: 'advice', path: null, line: null, text: '[change] The melody has no end. Give it one.', source: 'idea' },
+    { severity: 'advice', path: null, line: null, text: '[change] The second bar repeats the first. Change one of them.', source: 'idea' },
+  ] },
+  { k: '2', ts: JUDGED_AT, it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code: 'own_step_failed', msg: JUDGED_MESSAGE, stop_code: 'own_step_failed', stop_kind: 'error' },
+];
+
 // The steps of these jobs' workflows, by ticket, as the streams above leave them.
 const ownStep = (id: string, kind: OwnStepView['kind'], state: OwnStepView['state'] = 'waiting', extra: Partial<OwnStepView> = {}): OwnStepView =>
   ({ id, kind, state, visits: state === 'waiting' || state === 'left_out' ? 0 : 1, edges: [], ...extra });
@@ -96,6 +109,7 @@ export const OWN_STEPS: Readonly<Record<string, OwnStepsView>> = {
   'SF-19': { current: 0, steps: [ownStep('count_letters', 'command', 'failed', { exit_code: 2 })] },
   'SF-20': { current: 0, steps: [ownStep('publish_page', 'command', 'asks')] },
   'SF-23': { current: 1, steps: [ownStep('compare_greetings', 'skill', 'passed'), ownStep('go_on', 'question', 'asks')] },
+  'SF-30': { current: 0, steps: [ownStep('idea', 'skill', 'failed', { changes: true }), ownStep('like_it', 'question'), ownStep('score', 'skill')] },
 };
 // The step in place, for the job's row.
 export function ownStepOf(ticket: string): Pick<JobRow, 'own_step'> {

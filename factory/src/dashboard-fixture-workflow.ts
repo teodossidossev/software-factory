@@ -88,6 +88,7 @@ flow:
       action: skill
       skills: [invent-melody]
       effort: high
+      findings: fail
     - id: like_it
       action: ask
       text: Do you like the melody?

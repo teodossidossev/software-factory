@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { preparationOf } from '../src/dashboard-preparation.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule } from '../src/mr-form.js';
+import { judgementStop } from '../src/own-step-result.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../src/rules.js';
 import { completedStays } from '../src/worktree.js';
 import { served, servedDetail } from './support/dashboard-client.js';
@@ -403,6 +404,69 @@ test('job client: the card of a running step names the step that runs and, on a 
   page.streams.at(-1)!.emit('jobs', { jobs: [at(null)] });
   await page.flush();
   assert.deepEqual(words(), ['Read feedback is running, 2nd time · step 1 of 2', undefined]);
+});
+
+// The job at a stop of its step read_aloud, and the entry of that stop in the Stream.
+const atStep = (message: string, visits: number, extra: Record<string, unknown> = {}): Job => job('needs_human', {
+  ...EARLY, error: { code: 'own_step_failed', message }, own_workflow: { result: null }, own_step: { id: 'read_aloud', kind: 'skill', state: 'failed', visits, number: 2, total: 3 }, ...extra,
+});
+const stopLine = (k: string, message: string): Record<string, unknown> =>
+  ({ k, ts: '2026-11-01T10:05:00.000Z', it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code: 'own_step_failed', msg: message, stop_code: 'own_step_failed', stop_kind: 'error' });
+const openStop = (row: Job, entries: Array<Record<string, unknown>>, extra: Record<string, unknown> = {}): Promise<Page> =>
+  openJob(detail(row, extra as Partial<Omit<Detail, 'job'>>), (path) => (/\/stream\?from=0$/.test(path) ? { entries, next: entries.length, end: true } : undefined));
+const cardSays = async (page: Page): Promise<string | undefined> => {
+  await goTo(page, '#board');
+  return page.document.querySelector('.card[data-open="app/T-1"] .say')?.textContent;
+};
+const NO_ANSWER = 'The step read_aloud failed. It gave no answer. Run sf retry to run it again.';
+
+test('job client: a job that stopped at a judgement says how many changes the step asks for and where the comments are, on its page and on its card, with Retry and without the message of the command line; a failed session keeps its words', async () => {
+  const RETRY = 'Retry to let it judge again.';
+  const said = (headline: string, sentence: string) => ({ headline, reason: headline, sentence });
+  const failed = (message: string) => ({ headline: 'Read aloud failed', reason: 'Workflow step failed', sentence: message });
+  // A failed session can quote a judgement.
+  const quoted = 'The step read_aloud failed. The step read_aloud asks for 2 changes. The comments are in Review results. Run sf retry to let it judge again.';
+  for (const [message, visits, { headline, reason, sentence }] of [
+    [judgementStop('read_aloud', 2, false), 1, said('Read aloud asks for 2 changes', `Read aloud asks for 2 changes. The comments are in Review results. ${RETRY}`)],
+    [judgementStop('read_aloud', 1, false), 1, said('Read aloud asks for 1 change', `Read aloud asks for 1 change. The comments are in Review results. ${RETRY}`)],
+    [judgementStop('read_aloud', 2, true), 1, said('Read aloud asks for 2 changes', `Read aloud asks for 2 changes, but the comments cannot be read. ${RETRY}`)],
+    [judgementStop('read_aloud', null, true), 1, said('Read aloud asks for changes', `Read aloud asks for changes, but the comments cannot be read. ${RETRY}`)],
+    [judgementStop('read_aloud', 12, false), 2, said('Read aloud asks for 12 changes', `Read aloud asks for 12 changes. The comments are in Review results. ${RETRY}`)],
+    [NO_ANSWER, 1, failed(NO_ANSWER)], [NO_ANSWER, 2, failed(NO_ANSWER)], [quoted, 1, failed(quoted)],
+  ] as const) {
+    const page = await openStop(atStep(message, visits), [stopLine('0', message)]);
+    const words = visits === 2 ? `${headline}, 2nd time` : headline;
+    assert.deepEqual([facts(page)[0], headTitle(page), texts(page.$('composer-sentence'))[0], actLabels(page), menuLabels(page)], [words, sentence.replace(/\.$/, ''), sentence, ['Retry', 'Abort…'], ['Abort…']], message);
+    // The block of the stop has nothing below its sentence.
+    assert.deepEqual(texts(page.$('stopblock')), [`Stopped${reason}own_step_failed`, sentence], message);
+    assert.equal(await cardSays(page), words, message);
+  }
+  // With an explanation the same words stand behind Details, again without that message.
+  const message = judgementStop('read_aloud', 2, false);
+  const row = atStep(message, 1);
+  const explanation = {
+    stop: { at: row.updated_at, code: 'own_step_failed' }, error: null, ended_at: row.updated_at, model: 'claude-opus-5-5', cost_usd: 0.1,
+    output: { headline: 'The melody needs an end', explanation: 'The step read the melody.', choices: [], recommendation: '' },
+  };
+  const page = await openStop(row, [stopLine('0', message)], { explanation });
+  page.$('stopblock').querySelectorAll('button').find((node) => node.textContent === 'Details')!.click();
+  assert.deepEqual(page.$('stopblock').querySelectorAll('.stop-details').map(texts), [[`Read aloud asks for 2 changes. The comments are in Review results. ${RETRY}`]]);
+  // Only a job that waits at the judgement has its words.
+  const aborted = await openStop(atStep(message, 1, { state: 'aborted' }), []);
+  assert.equal(facts(aborted)[0], 'Aborted at Read aloud');
+});
+
+test('job client: after Retry the earlier stop at a judgement keeps the reason of the stop table and its saved message in the Stream, beside the words of the stop where the job stands', async () => {
+  const [first, second] = [judgementStop('read_aloud', 2, false), judgementStop('read_aloud', 1, false)];
+  const again = { k: '1', ts: '2026-11-01T10:06:00.000Z', it: 0, who: 'factory', t: 'state', from: 'needs_human', to: 'running_step', code: null, msg: null };
+  const blocks = (page: Page): string[][] => page.$('stream').querySelectorAll('.stop').filter((node) => node.classList.contains('block')).map(texts);
+  const earlier = ['StoppedWorkflow step failedown_step_failed', first];
+  const stopped = await openStop(atStep(second, 2), [stopLine('0', first), again, stopLine('2', second)]);
+  const shown = blocks(stopped);
+  assert.deepEqual([shown.length, shown[0]!.slice(0, 2), shown[1]], [2, earlier, ['StoppedRead aloud asks for 1 changeown_step_failed', 'Read aloud asks for 1 change. The comments are in Review results. Retry to let it judge again.']]);
+  // While the step judges again, only the earlier stop is there.
+  const running = await openStop(job('running_step', { ...EARLY, own_step: { id: 'read_aloud', kind: 'skill', state: 'running', visits: 2, number: 2, total: 3 } }), [stopLine('0', first), again]);
+  assert.deepEqual([blocks(running).map((block) => block.slice(0, 2)), facts(running)[0]], [[earlier], 'Read aloud is running, 2nd time']);
 });
 
 test('job client: Retry, Pause and Resume of a workflow step say what they do to it, while the request is out, after it and in the question from another device; Restart and Abort name no Implementer there', async () => {

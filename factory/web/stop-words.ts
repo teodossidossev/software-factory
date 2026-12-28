@@ -295,6 +295,23 @@ function stopEntry(code: unknown, message?: unknown): StopWords {
   return isStopCode(code) ? STOPS[code] : STOPS.other;
 }
 
+// The three messages of judgementStop in src/own-step-result.ts. One of them has no count.
+const JUDGEMENT_STOP = /^The step ([a-z][a-z0-9_-]*) asks for (?:([1-9]\d*) changes?|changes)(?:\. The comments are in Review results|(, but the comments cannot be read))\. Run sf retry to let it judge again\.$/u;
+// The words of the judgement that a job stands at. Undefined for every other stop, also for another
+// failure of a step. An entry of an earlier stop does not ask for them.
+function judgedStop(job: JobSummary): StopWords | undefined {
+  const found = job.state === 'needs_human' && job.error?.code === 'own_step_failed' ? JUDGEMENT_STOP.exec(job.error.message) : null;
+  if (found === null) {
+    return undefined;
+  }
+  const [, step, count, gone] = found;
+  const reason = `${wpHuman(step!)} asks for ${count === undefined ? 'changes' : counted(Number(count), 'change')}`;
+  return {
+    reason, button: STOPS.own_step_failed.button,
+    sentence: () => `${reason}${gone ?? '. The comments are in Review results'}. Retry to let it judge again.`,
+  };
+}
+
 // Before the first published change there is no Implementer to tell what to do.
 const EARLY_STOP: StopWords = {
   reason: 'Workflow stopped', button: () => 'Open the job',
@@ -302,5 +319,6 @@ const EARLY_STOP: StopWords = {
 };
 const restartOnly = (job: JobRow): boolean => job.state === 'needs_human' && job.early_step === true && listedActions(job).some((shown) => shown.action === 'restart');
 // The words of the stop a job stands at. The server's actions tell where an early stop leads on only
-// by Restart, so the sentence that asks for it stands only where that button does.
-const jobStop = (job: JobRow): StopWords => (restartOnly(job) ? EARLY_STOP : stopEntry(job.stop_code, job.error?.message));
+// by Restart, so the sentence that asks for it stands only where that button does. A judgement always
+// has Retry.
+const jobStop = (job: JobRow): StopWords => judgedStop(job) ?? (restartOnly(job) ? EARLY_STOP : stopEntry(job.stop_code, job.error?.message));

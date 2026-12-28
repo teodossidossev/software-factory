@@ -192,7 +192,7 @@ function wpValueWords(codex: boolean, field: WpValue['field'], value: WpItem['va
     return value === null ? 'the default rule' : WP_CHECKERS[String(value)] ?? String(value);
   }
   if (field === 'findings' || field === 'plan_findings') {
-    return value === 'comments' ? 'stays as comments' : field === 'findings' ? 'goes to a fix' : 'fixed before the start';
+    return value === 'comments' ? 'stays as comments' : value === 'fail' ? 'a comment asking for a change fails the step' : field === 'findings' ? 'goes to a fix' : 'fixed before the start';
   }
   if (field === 'enabled' || field === 'rounds') {
     return value === null ? 'not set' : typeof value === 'boolean' ? (value ? 'on' : 'off') : String(value);
@@ -289,6 +289,8 @@ const wfFileWords = (file: 'shared' | 'overlay'): string => (wpAll() ? 'set for 
 const WF_FACTORY_SET = 'set for the whole factory';
 const WF_FACTORY_OWN = 'the factory\'s own';
 const WP_AS_CHECK = 'as the plan check';
+// The factory never sets fail, so a fail that no settings file sets stands in the workflow's own file.
+const wfFindingsSource = ({ findings, findings_in: file }: WorkflowViewStep): string => (file ? wfFileWords(file) : findings === 'fail' ? 'from the workflow\'s own file' : WF_FACTORY_OWN);
 
 const wfTakenText = (setting: WorkflowViewSetting, words: string): string => (setting.source === 'environment' ? wpSourced(words, ` · ${WF_FACTORY_SET} (${setting.name})`)
   : setting.source === 'default' ? wpSourced(words, ` · ${WF_FACTORY_OWN} (${setting.name} is not set)`) : wfSettingText(setting, '', () => words));
@@ -495,7 +497,7 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
     ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`, at('session')],
     ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate', at('escalate')],
     ['Skills', wfSkillsText(step), at('skills')],
-    [findings?.label ?? '', findings === null ? null : wpSourced(wpItemWords(false, findings.field, findings.item), ` · ${step.findings_in ? wfFileWords(step.findings_in) : WF_FACTORY_OWN}`), at('findings')],
+    [findings?.label ?? '', findings === null ? null : wpSourced(wpItemWords(false, findings.field, findings.item), ` · ${wfFindingsSource(step)}`), at('findings')],
     ['Principles', step.principles.length === 0 ? null : step.principles.join(', '), at('principles')],
     ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none', at('budget')],
     ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor, at('floor')],

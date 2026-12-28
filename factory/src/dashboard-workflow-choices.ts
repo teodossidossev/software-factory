@@ -9,7 +9,7 @@ import {
 import { MAX_REVISION_ROUNDS, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, planningExecutor, resolveWorkflowModel, takesModel } from './workflow-agent.js';
 import type { WorkflowValue } from './workflow-edit.js';
-import { isCodex, type Path, place } from './workflow-graph.js';
+import { isCodex, ownSequence, type Path, place } from './workflow-graph.js';
 import { FIX_OR_COMMENTS, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 import { differencesExtend, isCompleteDefinition, parseSource, readOverlay, readOwnWorkflow, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
@@ -139,6 +139,7 @@ export function choicesOf(
 ): Record<string, WorkflowViewChoice> {
   const steps = new Map(allSteps(under).map((step) => [step.id, step]));
   const check = shown.planning?.stages.find(({ id }) => id === TASK_CHECK_STAGE)?.policy?.claude;
+  const ownAlone = ownSequence(shown.workflow);
   const rows: Array<{ at: string; of: Pick<WorkflowViewChoice, 'agent' | 'values'>; below: WorkflowViewBelow; action?: ActionBinding | undefined }> = [];
   const chosen = (stage: string, field: keyof typeof VALUES, below: WorkflowViewBelow): void => void rows.push({ at: `${stage}.${field}`, of: { values: [...VALUES[field]] }, below });
   for (const step of allSteps(shown)) {
@@ -154,8 +155,8 @@ export function choicesOf(
     if (step.optional) {
       chosen(`steps.${step.id}`, 'enabled', switchBelow(step, steps.get(step.id)));
     }
-    // Null below is a judge, which has no words here. Taking the edited file's value away would bring it back.
-    if (step.findings !== null && steps.get(step.id)?.findings !== null) {
+    // Without the factory's steps nothing can go to a fix, and the workflow's file writes the value.
+    if (step.findings !== null && (step.parent === TASK_CHECK_STAGE || !ownAlone)) {
       chosen(`steps.${step.id}`, 'findings', findingsBelow(steps.get(step.id)));
     }
   }

@@ -1427,8 +1427,9 @@ interface WorkflowViewStep {
   enabled_in?: 'shared' | 'overlay' | null;
   // Simplify uses this setting when no file sets enabled.
   enabled_setting?: WorkflowViewSetting | null;
-  // Skill steps default to fix. Other steps have null findings.
-  findings?: 'fix' | 'comments' | null;
+  // Skill steps default to fix, or to comments in a workflow of the workspace's own steps alone, where
+  // fail stands too. Other steps have null findings.
+  findings?: 'fix' | 'comments' | 'fail' | null;
   findings_in?: 'shared' | 'overlay' | null;
   floor: 'tests' | 'e2e' | 'review' | 'evidence' | null;
   command: string | null;

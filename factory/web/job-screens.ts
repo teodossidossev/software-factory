@@ -1631,8 +1631,9 @@ function settle(id: string, decision: string): void {
   void run('settle', keyOf(job), { id, decision, note: cardText() });
 }
 
-// The sentence of some stops is the job's message itself, so the stop's block shows no message under it.
-const saysMessage = (job: JobRow, message: string): boolean => jobStop(job).sentence(job).trim() === message.trim();
+// The sentence of some stops is the job's message itself, and that of a judgement says all of it in the
+// page's own words, so the stop's block shows no message under it.
+const saysMessage = (job: JobRow, message: string): boolean => judgedStop(job) !== undefined || jobStop(job).sentence(job).trim() === message.trim();
 
 // With a stop explanation, keep actionable content visible and put full details behind the toggle.
 function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'controls' | 'text' = 'all'): HTMLElement[] {

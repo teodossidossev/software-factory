@@ -6351,8 +6351,12 @@ and goes on.
 description, source or last change, and any reason the workflow cannot be used.
 **Export** downloads a workspace's readable workflow file, even if it has errors.
 **New ticket** on a usable row opens the form with that workspace and workflow.
+**New workflow** (`#workflows?ws=<workspace>&mode=new`, with `&from=<id>` for one that comes with the
+factory) and **Import** (`&mode=import`) of a workspace ask for a name and for the start or a local
+YAML file, then open the editor. Its Save creates the file only when none has that name.
 Choose a name to open its page (`#workflows?ws=<workspace>&id=<id>`), to read: the steps, the details of
-the chosen step and the file itself. The name marked **default** opens **Workflow settings**
+the chosen step and the file itself. A workspace's own file has **Edit** there (`&mode=edit`), which
+checks and saves its text. The name marked **default** opens **Workflow settings**
 (`#workflow`) for that workspace.
 Under **All workspaces**, choose **Settings for all workspaces** for the shared settings.
 The **Workflows** breadcrumb returns to the list.

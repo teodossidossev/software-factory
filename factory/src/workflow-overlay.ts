@@ -17,7 +17,8 @@ import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace,
 import { skillMembers } from './skills.js';
 import { type BuiltWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { addWorkflowStep, changeWorkflowBase, changeWorkflowText, insertedAction, removeWorkflowStep, type WorkflowEdit, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from './workflow-edit.js';
-import { handlerIn, ownStep } from './workflow-graph.js';
+import { handlerIn } from './workflow-graph.js';
+import { readersAfter } from './workflow-readers.js';
 import { MESSAGE_HANDLER } from './workflow-schema.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { CLASSIC, type Diagnostic, hasOwnWorkflow, isOwnFile, openFolder, pinnedFolder, readForEdit, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE, UnsafeEntry } from './workflow-source.js';
@@ -201,7 +202,7 @@ export async function readWorkflowOverlay(workspace: string, configRoot: string)
 
 // The added step names action skill. A draft can bind it to a handler that cannot read the change.
 function checkAdded(name: string, { workflow }: BuiltWorkflow, added: string): void {
-  if (ownStep(workflow)?.step.id !== added) {
+  if (!readersAfter(workflow).readers.some(({ step }) => step.id === added)) {
     throw new WorkflowError([{ file: settingsLabel(name), path: 'bindings.actions.skill', message: OTHER_ACTION }]);
   }
 }

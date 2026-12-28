@@ -4,13 +4,14 @@ import { mrFormProblems } from './mr-form.js';
 import { ONLY_CLAUDE_FILES, ONLY_OWN_WRITER_FILES, sessionFileProblems } from './own-files.js';
 import { codexReads, stepExecutor, takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
-import { placeProblem, readerEdgeProblems, readerProblems, readersBefore, unboundAction } from './workflow-readers.js';
+import { placeProblem, readerEdgeProblems, readerProblems, readersAfter, type ReadersAfter, readersBefore, rowProblems, unboundAction } from './workflow-readers.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_JUDGE_ONLY, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export { isCodex } from './workflow-agent.js';
 export type Path = readonly (string | number)[];
-// Alternatives let diagnostics cite an overlay field that caused the same problem.
-export type Problem = { path: Path; message: string; alternatives?: Path[] };
+// Alternatives let diagnostics cite an overlay field that caused the same problem. byInsert says that
+// the place of the step is at fault, so where an entry of insert_after put it there, that entry is cited.
+export type Problem = { path: Path; message: string; alternatives?: Path[]; byInsert?: true };
 
 export type Placed = { node: Node; path: Path; ancestors: Node[]; entry: number; exit: number };
 
@@ -333,9 +334,8 @@ class Checker {
     } else if (siblingBranches(resumed, placed)) {
       this.#problem(at, 'The resumed step is in a sibling branch of a parallel group.');
     } else if (!this.#onEveryPath(resumed, placed)) {
-      // The findings of the workspace's own step decide whether a transition leads from it to Fix.
-      const own = ownStep(this.#workflow);
-      this.#problem(at, 'The resumed step does not run earlier on every path into this step.', own === undefined ? [] : [[...own.path, 'findings']]);
+      // The findings of a reader after Implement decide whether a transition leads from it to Fix.
+      this.#problem(at, 'The resumed step does not run earlier on every path into this step.', readersAfter(this.#workflow).readers.map(({ path }) => [...path, 'findings']));
     }
   }
 
@@ -523,11 +523,6 @@ const handlerOf = ({ bindings: { actions = {} } }: Pick<Template, 'bindings'>, n
   node === undefined || isGroup(node) || !Object.hasOwn(actions, node.action) ? undefined : actions[node.action]!.handler
 );
 
-function before(flow: Group, { ancestors, path }: Placed): { node: Node; path: Path } | undefined {
-  const index = Number(path.at(-1));
-  return ancestors.length === 2 && flow.kind === 'sequential' && index > 0 ? { node: flow.children[index - 1]!, path: ['flow', 'children', index - 1] } : undefined;
-}
-
 // The check of the reviews at Start, the costs and the pages know the factory's agent steps by these
 // IDs. design_review takes no skills, so SKILL_STEPS does not list it.
 const AGENT_STEPS: ReadonlySet<string> = new Set([...SKILL_STEPS.filter((id) => id !== OWN_STEP_HANDLER), 'design_review']);
@@ -539,14 +534,6 @@ export function ownSequence({ flow, bindings }: Pick<Template, 'flow' | 'binding
     ? node.kind === 'sequential' && node.children.length > 0 && node.children.every(own)
     : isOwnHandler(handlerIn(bindings.actions, node.action)));
   return own(flow);
-}
-
-// The one step right after Implement, whose findings lead to a Fix. A step of the row before Implement is
-// none, also behind an Implement that is off.
-export function ownStep(workflow: Pick<Template, 'flow' | 'bindings'>): { step: Step; path: Path } | undefined {
-  const readers = new Set<Node>(readersBefore(workflow).map(({ step }) => step));
-  const found = place(workflow.flow).find((placed) => !readers.has(placed.node) && handlerOf(workflow, placed.node) === OWN_STEP_HANDLER && handlerOf(workflow, before(workflow.flow, placed)?.node) === 'implement');
-  return found === undefined ? undefined : { step: found.node as Step, path: found.path };
 }
 
 // The longest delay that a timer takes.
@@ -601,11 +588,14 @@ const NOT_ON_OWN_STEP = {
 } as const satisfies Partial<Record<keyof Step, string>>;
 
 export function ownStepProblems(workflow: Template): Problem[] {
-  const standing = ownStep(workflow)?.step;
+  const after = readersAfter(workflow);
+  const standing = new Set(after.readers.map(({ step }) => step));
+  // rowProblems says of these where they belong.
+  const placedByRow = new Set(after.row ? after.apart.map(({ step }) => step) : []);
   const sequence = ownSequence(workflow);
   const readers = new Map(readersBefore(workflow).map((reader) => [reader.step, reader]));
-  const ended = [...readers.keys(), ...(standing === undefined ? [] : [standing])].filter((step) => handlerOf(workflow, step) === OWN_STEP_HANDLER).map(({ id }) => id);
-  return [...readerEdgeProblems(workflow), ...place(workflow.flow).flatMap((placed): Problem[] => {
+  const ended = [...readers.keys(), ...standing].filter((step) => handlerOf(workflow, step) === OWN_STEP_HANDLER).map(({ id }) => id);
+  return [...readerEdgeProblems(workflow), ...rowProblems(workflow), ...place(workflow.flow).flatMap((placed): Problem[] => {
     const step = placed.node;
     if (isGroup(step)) {
       return [];
@@ -626,7 +616,7 @@ export function ownStepProblems(workflow: Template): Problem[] {
     if (reader !== undefined) {
       problems.push(...readerProblems(reader, handler));
     }
-    const misplaced = sequence || step === standing || reader !== undefined || !isOwnHandler(handler) ? undefined : placeProblem(workflow, { step, path: placed.path });
+    const misplaced = sequence || standing.has(step) || placedByRow.has(step) || reader !== undefined || !isOwnHandler(handler) ? undefined : placeProblem(workflow, { step, path: placed.path });
     if (handler === OWN_COMMAND_HANDLER) {
       problems.push(...(misplaced === undefined ? [] : [misplaced]),
         ...commandProblems(workflow.bindings, step, placed.path),
@@ -665,13 +655,13 @@ export function ownStepProblems(workflow: Template): Problem[] {
         problems.push({ path: at(field), message: `A step with the action skill takes no ${field}: ${instead}.`, alternatives: [at('action')] });
       }
     }
-    return step === standing ? [...problems, ...fixProblems(workflow, step, at)] : problems;
+    return standing.has(step) ? [...problems, ...fixProblems(workflow, step, at, after)] : problems;
   })];
 }
 
 // Fix must be eligible with only fix_due set to true so it can take findings or a message.
-// After Implement and the own step pass, Fix must be ruled out so review can follow.
-function fixProblems(workflow: Template, step: Step, at: (field: string) => Path): Problem[] {
+// After Implement and all readers behind it that are on pass, Fix must be ruled out so review can follow.
+function fixProblems(workflow: Template, step: Step, at: (field: string) => Path, { implement, readers }: ReadersAfter): Problem[] {
   const nodes = place(workflow.flow);
   const fix = nodes.find(({ node }) => node.id === 'fix');
   if (step.enabled === false || fix === undefined || isGroup(fix.node)) {
@@ -684,8 +674,8 @@ function fixProblems(workflow: Template, step: Step, at: (field: string) => Path
     problems.push({ path: [...fix.path, 'action'], message: `${needs}, so that step must have the action fix: write action: fix.`, alternatives: [['bindings', 'actions', fix.node.action, 'handler'], at('action'), at('enabled')] });
   }
   const passed = { status: 'pass', findings: [] } as const;
-  const implement = before(workflow.flow, nodes.find(({ node }) => node === step)!)!.node.id;
-  const onPass = when === undefined || evaluatePredicate(when, { facts: { fix_due: false, simplify_due: false }, results: { [implement]: passed, [step.id]: passed } });
+  const results = Object.fromEntries([implement!, ...readers.filter((reader) => reader.step.enabled !== false).map((reader) => reader.step.id)].map((id) => [id, passed]));
+  const onPass = when === undefined || evaluatePredicate(when, { facts: { fix_due: false, simplify_due: false }, results });
   if (when !== undefined && evaluatePredicate(when, { facts: { fix_due: true }, results: {} }) !== true) {
     problems.push({ path: [...fix.path, 'when'], message: `${needs}, but this condition can skip it: write when: {fact: fix_due, equals: true}.`, alternatives: [at('action'), at('enabled')] });
   } else if (onPass !== false) {

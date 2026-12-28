@@ -14,6 +14,7 @@ import type { AttemptRecord, BoundResultRef, WorkflowCheckpointV1 } from '../wor
 import { isOwnHandler, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, type Step } from '../workflow-schema.js';
 import { discoverResult } from './workflow-dispatch-hooks.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { rowEnd } from './reader-fix.js';
 import type { ClassicPair, ClassicStop } from './workflow-dispatch.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks } from './workflow-command-adapters.js';
@@ -26,12 +27,13 @@ import type { StepOutcome, Boundary } from './workflow-dispatch-steps.js';
 
 // Require dashboard screenshots if the changed paths cannot be read.
 // A published quick fix skips the review steps and bypasses the manual review stop.
+// In a row of readers a change is due only behind the last one that runs, whichever reader asked for it.
 export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOutcome, boundary: Boundary, stop: ClassicStop, at?: { workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1 }): Promise<Record<string, boolean>> {
   const { config } = ports.settings;
   const workspace: Partial<Workspace> = (await ports.settings.resolve?.(job.workspace).catch(() => undefined)) ?? {};
   const screenshots = await dashboardEligiblePaths(ports.store.jobs, job, { name: job.workspace, product: workspace.product }).then((paths) => paths.length > 0, () => true);
   const small = job.quick_fix !== undefined;
-  return {
+  const facts: Record<string, boolean> = {
     dashboard_screenshots_required: screenshots,
     fix_due: ((boundary === 'review' || boundary === 'skill') && outcome.status === 'findings') || ((boundary === 'tests' || boundary === 'e2e') && outcome.status === 'fail'),
     claude_review_eligible: !small && config.review && claudeReviews(job),
@@ -43,6 +45,8 @@ export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOut
     last_review_configured: !small && (await lastReviewSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket), workspace.lastReviewSkill)) !== undefined,
     handover_due: stop.handoverDue === true, last_review_triage_due: at !== undefined && lastReviewTriageDue(at.workflow, at.checkpoint), ...(await designFacts(ports.store.jobs, job)),
   };
+  const row = at === undefined || boundary !== 'skill' ? undefined : rowEnd(at.workflow, at.checkpoint, at.checkpoint.position.stepId, { status: outcome.status, findings: outcome.findings ?? [] }, facts);
+  return row === undefined ? facts : { ...facts, fix_due: outcome.status !== 'fail' && row.left.length === 0 && row.asked.length > 0 };
 }
 
 // True allows routing, including for steps that publish no sidecar.

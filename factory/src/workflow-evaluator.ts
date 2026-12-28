@@ -4,8 +4,10 @@ import type { ResultFinding, ReviewResult } from './review-results.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { EffectiveWorkflow } from './workflow.js';
 import { type CapSource, effectiveCaps, type EffectiveCaps } from './workflow-budget.js';
+import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
 import { type Conditions, effectiveStatus, evaluatePredicate, isBlocking, own, type ResultStatus, SKIPPED, stepEligible } from './workflow-conditions.js';
 import { COMMAND_FACT_SET, COMMAND_FACTS, type CommandKind, isBackward, isCommandTransition, place, type Placed } from './workflow-graph.js';
+import { currentResults, insideRow, readersAfter, type ReadersAfter, restOfRow } from './workflow-readers.js';
 import { type CapSetting, isGroup, type Node } from './workflow-schema.js';
 
 export interface WorkflowPosition {
@@ -49,6 +51,9 @@ export interface WorkflowContext {
   providerLimit?: ProviderLimit;
   // Without a frozen budget, use the workflow's absolute caps.
   budget?: EffectiveCaps;
+  // The saved visits in the order in which they began, which tell an earlier walk through the readers
+  // after Implement from this one. Without them every result counts.
+  attempts?: WorkflowCheckpointV1['attempts'];
 }
 
 export type EdgeRef = { edgeId: string; edgeIndex: number };
@@ -96,16 +101,17 @@ const isPositiveInteger = (value: unknown): value is number => typeof value === 
 
 export const within = (node: Placed, ancestor: Placed): boolean => node.entry >= ancestor.entry && node.exit <= ancestor.exit;
 
-// A parallel group is returned whole, even if none of its children are eligible.
-export function resolveNode(node: Node, conditions: Conditions): Node | undefined {
+// A parallel group is returned whole, even if none of its children are eligible. row holds the readers
+// of a row after Implement, whose conditions see no change that is due.
+export function resolveNode(node: Node, conditions: Conditions, row?: ReadonlySet<Node>): Node | undefined {
   if (!isGroup(node)) {
-    return stepEligible(node, conditions) ? node : undefined;
+    return stepEligible(node, row?.has(node) === true ? insideRow(conditions) : conditions) ? node : undefined;
   }
   if (node.kind === 'parallel') {
     return node;
   }
   for (const child of node.children) {
-    const destination = resolveNode(child, conditions);
+    const destination = resolveNode(child, conditions, row);
     if (destination !== undefined) {
       return destination;
     }
@@ -129,19 +135,23 @@ export class WorkflowRouter {
   readonly #workflow: EffectiveWorkflow;
   readonly #position: WorkflowPosition;
   readonly #context: WorkflowContext;
-  readonly #conditions: Conditions;
+  readonly #conditions: { facts: WorkflowContext['facts']; results: WorkflowContext['results'] };
   readonly #byId = new Map<string, Placed>();
   readonly #boundary: Placed | undefined;
   readonly #commands: boolean;
   readonly #pastCap: number | undefined;
+  readonly #after: ReadersAfter;
+  readonly #row: ReadonlySet<Node>;
   readonly base: DecisionBase;
 
   // pastCap is the index of a failure edge whose used-up cap does not stop this one evaluation.
-  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, context: WorkflowContext, conditions: Conditions, findings: readonly ResultFinding[], boundary?: string, commands = false, pastCap?: number) {
+  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, context: WorkflowContext, { facts, results }: Pick<WorkflowContext, 'facts' | 'results'>, findings: readonly ResultFinding[], boundary?: string, commands = false, pastCap?: number) {
     this.#workflow = workflow;
     this.#position = position;
     this.#context = context;
-    this.#conditions = conditions;
+    this.#conditions = { facts, results: currentResults(workflow, results, context.attempts) };
+    this.#after = readersAfter(workflow);
+    this.#row = new Set(this.#after.row ? this.#after.readers.map(({ step }) => step) : []);
     this.#commands = commands;
     this.#pastCap = pastCap;
     for (const placed of place(workflow.flow)) {
@@ -160,7 +170,25 @@ export class WorkflowRouter {
   }
 
   resolve(node: Node): Node | undefined {
-    return resolveNode(node, this.#conditions);
+    return resolveNode(node, this.#conditions, this.#row);
+  }
+
+  inRow(node: Node): boolean {
+    return this.#row.has(node);
+  }
+
+  // The way on from a reader of the row: the next one that runs, then the one Fix with what the whole row
+  // asked for, or what stands behind that Fix.
+  alongRow(here: Placed, rule: DispatchRule): WorkflowDecision {
+    const { readers, fix } = this.#after;
+    const { left: [next], asked } = restOfRow(this.#after, readers.findIndex(({ step }) => step === here.node), this.#conditions);
+    if (next !== undefined) {
+      return this.arrive(next, rule);
+    }
+    if (fix === undefined || asked.length === 0) {
+      return this.arrive(this.successor(fix === undefined ? here : this.placed(fix.id)), rule);
+    }
+    return { ...this.arrive(fix, rule), findings: asked.flatMap(({ id }) => this.#conditions.results[id]!.findings.map((finding) => ({ ...finding }))) };
   }
 
   // The first eligible edge wins even if its cap stops the move.
@@ -321,6 +349,9 @@ class Evaluation {
     if (result === undefined) {
       // Group entry already froze the eligibility of a direct step branch.
       const planned = here === branch && !isGroup(here.node);
+      if (router.inRow(here.node) && router.resolve(here.node) === undefined) {
+        return router.alongRow(here, { kind: 'entry' });
+      }
       return router.arrive(planned ? here.node : router.resolve(here.node) ?? router.successor(here), { kind: 'entry' });
     }
     if (result.stepId !== this.#position.stepId || result.attempt !== this.#position.attempt) {
@@ -338,6 +369,9 @@ class Evaluation {
     // Handle a provider limit before matching any failure edge.
     if (result.status === 'fail' && limit !== undefined) {
       return this.#providerLimited(limit);
+    }
+    if (router.inRow(here.node) && result.status !== 'fail') {
+      return router.alongRow(here, { kind: 'sequential' });
     }
     const edge = router.selectEdge(this.#candidates(here, result));
     if (edge !== undefined) {

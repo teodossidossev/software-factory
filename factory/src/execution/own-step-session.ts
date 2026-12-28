@@ -35,8 +35,11 @@ type SessionPorts = WorkflowPorts & { settings: SettingsPort };
 
 // visit is the visit that launches the session. codex says that Codex reads, and beforeImplement that the
 // Implementer gets the answer with the first prompt: both come from the frozen workflow. left is what the
-// steps before this one left, and undefined after the first change, where a step gets no files.
-export interface OwnSessionInput { ports: SessionPorts; job: Job; step: Step; visit: string; codex: boolean; beforeImplement: boolean; signal: AbortSignal; left: readonly StepLeft[] | undefined }
+// steps before this one left. After the first change only its text counts.
+export interface OwnSessionInput { ports: SessionPorts; job: Job; step: Step; visit: string; codex: boolean; beforeImplement: boolean; signal: AbortSignal; left: readonly StepLeft[] }
+
+// Before the first change a step gets files and pictures, and has no patch to read.
+const isEarly = ({ iteration }: Pick<Job, 'iteration'>): boolean => iteration === 0;
 
 const timeLimit = (step: Pick<Step, 'timeout_ms'>): number => step.timeout_ms ?? LAST_REVIEW_TIMEOUT_MS;
 
@@ -84,7 +87,7 @@ export async function ownSession(input: OwnSessionInput): Promise<OwnStepEnd> {
     ({ outcome, ran: outcome.ok || outcome.hold?.code !== SANDBOX_UNAVAILABLE, limit: undefined, settings: reader.settings, redactor, ...more });
   try {
     try {
-      staged = left === undefined ? undefined : await stage(ports.store.jobs.dir(job.workspace, job.ticket), left, paths);
+      staged = !isEarly(job) ? undefined : await stage(ports.store.jobs.dir(job.workspace, job.ticket), left, paths);
     } catch (error) {
       if (error instanceof OwnFileInputError) {
         const message = redactor.text(ownStepUnstarted(step.id, error.message));
@@ -119,7 +122,7 @@ interface Reading { worktree: string; launch: AgentLaunch; prompt: string; image
 async function readingOf({ ports, job, step, beforeImplement, left }: OwnSessionInput, launch: AgentLaunch | undefined, staged: StagedFolder | undefined): Promise<Reading> {
   const { store, settings: { config } } = ports;
   const { workspace, ticket, iteration, worktree } = job;
-  const early = left !== undefined;
+  const early = isEarly(job);
   if (worktree === null || launch === undefined) {
     throw new Error('the job has no worktree');
   }
@@ -138,7 +141,7 @@ async function readingOf({ ports, job, step, beforeImplement, left }: OwnSession
   const folders = staged === undefined ? {} : { inputs: staged.files, ...(staged.out === undefined ? {} : { outputs: { folder: staged.out, paths: json(step.files) } }) };
   return {
     worktree, launch: { ...launch, staged }, fix, images: early ? imageRefs(ticket, store.jobs.attachmentsDir(workspace, ticket), job.attachments ?? [], task) : [],
-    prompt: ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix, judge: step.findings === 'fail', beforeImplement, earlier: left && stepResultsText(left), ...folders }),
+    prompt: ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix, judge: step.findings === 'fail', beforeImplement, earlier: stepResultsText(left), ...folders }),
   };
 }
 
@@ -189,7 +192,7 @@ async function claudeReader(input: OwnSessionInput, redactor: Redactor): Promise
     }
     const { worktree, launch: agentLaunch, prompt, images, fix } = await readingOf(input, launch, staged);
     const outcome = await runLastReview(prompt, {
-      ...(input.left === undefined ? {} : { images }),
+      ...(isEarly(job) ? { images } : {}),
       cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns, signal,
       pathDenials: async (sessionTmp) => pathDenials({ ...(await denialScope(settings, job, worktree)), sessionTmp, staged }), agentLaunch,
     }, { timeoutMs: timeLimit(step), noun: 'own step' });

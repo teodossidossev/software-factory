@@ -9,12 +9,13 @@ import type { ContinuationRecord, WorkflowCheckpointV1 } from '../workflow-check
 import { budgetOf } from '../workflow-checkpoint-budget.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import { evaluateSequential, isCommandEdge, type WorkflowDecision } from '../workflow-evaluator.js';
-import { ownStep } from '../workflow-graph.js';
+import { readersAfter } from '../workflow-readers.js';
 import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import { OWN_STEP_HANDLER } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { keptLedger, LEDGER_CHANGED } from './settled-round-evidence.js';
 import { journaledReset } from './continuation-journal.js';
+import { rowEnd } from './reader-fix.js';
 import { latestRound, stepHandler } from './workflow-dispatch-adapters.js';
 import { applyContinuation, attemptProved } from './workflow-continuations.js';
 import { contextOf, implementerStep, type WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -53,22 +54,34 @@ export async function limitUnproved(jobDir: string, checkpoint: WorkflowCheckpoi
   return (await attemptProved(jobDir, checkpoint)) ? undefined : 'a result of the review round changed or is missing';
 }
 
-// On re-entry to Fix, ignore the own step's findings if a completed Fix began at or after
-// that own step attempt. Otherwise the findings may still need sending.
-export function ownStepFixOf(workflow: EffectiveWorkflow, { position, decisions, results, attempts }: WorkflowCheckpointV1): { stepId: string; again: boolean } | undefined {
+// The readers after Implement whose changes Fix still has to send, by ID in their order. stepId is the
+// reader at which the way to Fix began, or one of them on re-entry.
+// On re-entry to Fix, ignore the findings if a completed Fix began at or after the reader's attempt.
+// Otherwise the findings may still need sending. A row sends once for all its readers, also where a
+// message led to Fix from a reader that failed.
+export function ownStepFixOf(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): { stepId: string; again: boolean; asked: string[] } | undefined {
+  const { position, decisions, results, attempts } = checkpoint;
   const decision = decisions.last?.decision;
   if (decision === undefined || !('to' in decision) || decision.to !== position.stepId || stepHandler(workflow, position.stepId) !== 'fix') {
     return undefined;
   }
   const again = (decision.kind === 'retry' || decision.kind === 'back') && decision.rule.kind === 'entry' && decision.source.stepId === position.stepId;
-  const stepId = again ? ownStep(workflow)?.step.id : decision.source.stepId;
+  const { readers } = readersAfter(workflow);
+  const stepId = again ? readers.at(-1)?.step.id : decision.source.stepId;
+  const row = stepId === undefined ? undefined : rowEnd(workflow, checkpoint, stepId);
+  if (row !== undefined) {
+    const visits = Object.values(attempts);
+    const read = visits.findLastIndex((visit) => readers.some(({ step }) => step.id === visit.stepId));
+    const sent = visits.slice(read + 1).some((visit) => visit.stepId === position.stepId && visit.disposition === 'completed');
+    return sent || row.asked.length === 0 ? undefined : { stepId: stepId!, again, asked: row.asked };
+  }
   const result = stepId === undefined || stepHandler(workflow, stepId) !== OWN_STEP_HANDLER ? undefined : results[stepId];
   const ran = result === undefined ? undefined : attempts[result.attempt];
   if (result?.status !== 'findings' || ran === undefined) {
     return undefined;
   }
   const unsent = again ? !Object.values(attempts).some((each) => each.stepId === position.stepId && each.disposition === 'completed' && each.startedAt >= ran.startedAt) : result.attempt === decision.source.attempt;
-  return unsent ? { stepId: stepId!, again } : undefined;
+  return unsent ? { stepId: stepId!, again, asked: [stepId!] } : undefined;
 }
 
 // Retry a failed workspace step or the Fix that still needs to send its findings.

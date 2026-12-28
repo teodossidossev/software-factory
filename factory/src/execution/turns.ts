@@ -43,12 +43,16 @@ import { recordBatchSettles } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 import { publishHold } from './agent-holds.js';
 import { CONFLICT_TITLE, markersLeft, mergedBaseline, moveOnto } from './onto-target.js';
-import { unsentFix } from './own-step.js';
+import { rowFix, unsentFix } from './own-step.js';
 import { settledBeforeStop } from './workflow-budget.js';
 import { iterationLimitMessage, judgeRound, stalledRoundsText } from './workflow-settled-round.js';
 import { UserTurns } from './user-turns.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
+
+// A Fix whose job is working. images are there only for a fresh session, and change is the paused edit
+// of the Task that a resumed one has not read.
+interface AppliedFix { job: Job; workspace: Workspace; text: string; images: ResolvedImage[] | undefined; change: { diff: string | undefined } | undefined }
 
 export { iterationLimitMessage };
 
@@ -110,7 +114,7 @@ export class TurnsPart {
     this.#stop = stop;
     this.#peers = peers;
     this.#history = new TicketHistory(settings.config.stateDir);
-    this.#user = new UserTurns(store, locks, sessions, settings, peers, { session: (job, workspace) => this.session(job, workspace), resumeFix: async (job) => (await this.resumeFix(job)) || this.#sendUnsent(job), reopen: (job, workspace) => this.#reopen(job, workspace), withChange: (prompt, ticket, change) => this.withChange(prompt, ticket, change), imagesLine: (job) => this.imagesLine(job) });
+    this.#user = new UserTurns(store, locks, sessions, settings, peers, { session: (job, workspace) => this.session(job, workspace), resumeFix: async (job) => (await this.resumeFix(job)) || this.#sendUnsent(job), rowFix: (job) => this.#rowFix(job), reopen: (job, workspace) => this.#reopen(job, workspace), withChange: (prompt, ticket, change) => this.withChange(prompt, ticket, change), imagesLine: (job) => this.imagesLine(job) });
   }
 
   // The change is relative to the Task copy the Implementer last received.
@@ -434,6 +438,16 @@ export class TurnsPart {
   // Call under the operation lock. A saved Fix uses its staged inputs and skips a new judgement.
   // Finish its saved worktree move before launching. The same iteration cannot apply a Fix twice.
   async fix(current: Job, content: string, options: FixOptions = {}, note?: DecisionNote): Promise<{ iteration: number; check_after_minutes: number }> {
+    const applied = await this.#applyFix(current, content, options, note);
+    const { workspace } = applied;
+    const { job, prompt, images } = await this.#fixPrompt(applied);
+    await journaledLaunch(job, 'fix', job.iteration, null, () => this.session(job, workspace).send(factoryPrompt(prompt, job.ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, images, 'factory', undefined, undefined, launchKey(job)));
+    return { iteration: job.iteration + 1, check_after_minutes: this.#settings.config.checkAfterFixMin };
+  }
+
+  // Everything of a Fix up to its state change. The caller sends the prompt. step names a Fix step that
+  // the workflow has yet to enter, whose turn a message starts: then the message proves the launch.
+  async #applyFix(current: Job, content: string, options: FixOptions, note?: DecisionNote, step?: string): Promise<AppliedFix> {
     let job = current;
     const { workspace: workspaceName, ticket } = job;
     const staged = await stagedFix(this.#store.jobs, job);
@@ -480,8 +494,8 @@ export class TurnsPart {
     // For Guard and Conflict, read whether the Fix needs a fresh session before it has an attempt.
     // Resolve images before reopening the worktree or saving the Fix.
     const enters = entersFixStep(staged === undefined ? title : headingTitle(((await this.#store.jobs.readFix(workspaceName, ticket, { kind: 'iteration', n: job.iteration })) ?? '').split('\n')[0]!));
-    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (enters ? await this.#settings.steps?.freshAt?.(job) : undefined) ?? (job.fix_session === 'fresh');
-    const images = fresh ? await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket)) : undefined;
+    const images = await this.#freshImages(job, workspace, enters || step !== undefined ? () => this.#settings.steps?.freshAt?.(job, step) : undefined);
+    const fresh = images !== undefined;
     if (job.state === 'ready_for_human_review') {
       job = await this.#reopen(job, workspace);
     }
@@ -509,24 +523,56 @@ export class TurnsPart {
     const marked = { ...job, ...applied.counts, last_applied_fix: { n: fix, visibility: appended.visibility }, prepared_commit: null };
     const counted = applied.action === 'tests' ? marked : { ...marked, fixes: job.fixes + 1 };
     // Stage the keyed launch before the transition so replay can send a missing Fix prompt.
-    await planLaunch(job, 'fix', job.iteration, null);
+    await (step === undefined ? planLaunch(job, 'fix', job.iteration, null) : undefined);
     job = fromLanding ? await applyRecoveryFix(this.#store, counted, applied.note)
       : (staged === undefined ? applied.action === 'tests' : job.state === 'preparing_mr')
         ? await this.#store.transition(counted, 'working', 'tests', undefined, undefined, applied.note)
         : await this.#store.transition(counted, 'working', 'fix', undefined, undefined, applied.note);
-    const command = implementCommand(ticket, (await (await import('../workflow-skills.js')).pinBearing(this.#store.jobs.dir(workspaceName, ticket))) ? [] : turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket)), 'fix'), fix);
+    return { job, workspace, text: appended.fullFix, images, change };
+  }
+
+  // The Task's pictures where the Fix gets a fresh session, otherwise undefined.
+  async #freshImages(job: Job, workspace: Workspace, ahead?: () => Promise<boolean | undefined> | undefined): Promise<ResolvedImage[] | undefined> {
+    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? (await ahead?.()) ?? (job.fix_session === 'fresh');
+    return fresh ? resolveTaskImages(workspace.workCheckout, job.ticket, await readTask(workspace, job.ticket)) : undefined;
+  }
+
+  async #fixPrompt({ job, text, images, change }: AppliedFix): Promise<{ job: Job; prompt: string; images?: ImageRef[] }> {
+    const { workspace: name, ticket, last_applied_fix: applied } = job;
+    const dir = this.#store.jobs.dir(name, ticket);
+    const command = implementCommand(ticket, (await (await import('../workflow-skills.js')).pinBearing(dir)) ? [] : turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(name, ticket)), 'fix'), applied!.n);
     // Include the full Fix in the prompt if the Task omits or cuts it.
-    const fixBlock = appended.visibility === 'full' ? '' : fixSectionBlock(fix, appended.fullFix);
-    let first = this.withChange(resumedFixPrompt(command, fixBlock), ticket, change);
-    let blocks: ImageRef[] | undefined;
-    if (fresh) {
-      // A fresh session reads the Task in full, so omit the paused-edit diff.
-      job = await this.#currentImages(await this.#endSessionForFix(job), images ?? []);
-      first = freshFixPrompt(command, await this.#fixPack(job), job.base_commit, await readJobFindings(this.#store.jobs.dir(workspaceName, ticket)), fixBlock);
-      blocks = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspaceName, ticket)) ?? '');
+    const fixBlock = applied!.visibility === 'full' ? '' : fixSectionBlock(applied!.n, text);
+    if (images === undefined) {
+      return { job, prompt: this.withChange(resumedFixPrompt(command, fixBlock), ticket, change) };
     }
-    await journaledLaunch(job, 'fix', job.iteration, null, () => this.session(job, workspace).send(factoryPrompt(first, ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, 'factory', undefined, undefined, launchKey(job)));
-    return { iteration: job.iteration + 1, check_after_minutes: this.#settings.config.checkAfterFixMin };
+    // A fresh session reads the Task in full, so omit the paused-edit diff.
+    const next = await this.#currentImages(await this.#endSessionForFix(job), images);
+    return {
+      job: next, prompt: freshFixPrompt(command, await this.#fixPack(next), next.base_commit, await readJobFindings(dir), fixBlock),
+      images: this.#peers.reviews.imageRefs(next, (await this.#store.jobs.readTaskCopy(name, ticket)) ?? ''),
+    };
+  }
+
+  // Call under the operation lock. A message that ends a row of readers starts one turn with what they
+  // asked for in front of its words. Undefined leaves the message to its own turn. When a replay finds
+  // the job working, the Fix stands and its prompt is made again.
+  async #rowFix(job: Job): Promise<{ job: Job; prompt: string; images?: ImageRef[] } | undefined> {
+    const row = await rowFix(this.#holdPorts(), job);
+    if (row === undefined || (job.state !== 'needs_human' && (job.state !== 'working' || job.last_applied_fix?.n !== job.iteration))) {
+      return undefined;
+    }
+    await worktreeOnDisk(job);
+    if (job.state === 'needs_human') {
+      return this.#fixPrompt(await this.#applyFix(job, row.content, { overLimit: true, fromStop: true }, { by: { command: 'say', actor: 'user' } }, row.fix));
+    }
+    const { workspace: name, ticket, iteration } = job;
+    const workspace = await this.#settings.resolve(name);
+    const text = await this.#store.jobs.readFix(name, ticket, { kind: 'iteration', n: iteration });
+    if (text === undefined) {
+      throw new FactoryError('job_invalid', `The Fix of iteration ${iteration} of ${name}/${ticket} is missing.`);
+    }
+    return this.#fixPrompt({ job, workspace, text, images: await this.#freshImages(job, workspace), change: undefined });
   }
 
   // Call under the operation lock. Replay the saved Fix before any other action.

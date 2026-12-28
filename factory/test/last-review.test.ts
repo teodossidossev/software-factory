@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
+import { MAX_STEP_RESULTS_BYTES, stepResultsText } from '../src/execution/earlier-results.js';
 import { messagesUpTo } from '../src/execution/review-attempt-input.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import {
@@ -256,6 +257,46 @@ test('ownStepPrompt: names the step, says that no reviewer has read the version 
   const from = (lines: string[]): string[] => lines.slice(lines.findIndex((line) => line.startsWith('- Do not spawn sub-agents')));
   assert.deepEqual([from(fix), from(comments)], [from(last), from(last)]);
   assert.ok(fix[1]!.includes('Your tools are Read, Grep and Glob; nothing else is available.') && !fix.join('\n').includes('reviewers found the change clean'));
+});
+
+test('ownStepPrompt: after Implement the results of the readers before it stand right before the patch, with what becomes of their changes only where one of them asked for some; without results the prompt is the same', () => {
+  const input = {
+    ticket: 'T-1', iteration: 1, task: '# T-1: Greet\n', patch: Buffer.from('diff --git a/a b/a\n+x\n'), patchTruncated: true, method: { text: 'M.', omitted: [] }, step: 'second',
+    userMessages: [{ iteration: 1, at: null, text: 'Keep it.' }],
+  };
+  const first = 'The latest results of the steps that read before you are in <earlier_steps>, the oldest first.';
+  const second = ' What a step with the status findings asks to change goes to the Implementer in any case: do not ask for it again.';
+  for (const fix of [true, false]) {
+    const none = ownStepPrompt({ ...input, fix });
+    assert.ok(!none.includes('earlier_steps') && none.includes('\n</user_decisions>\n\nNote: '), none);
+    assert.equal(ownStepPrompt({ ...input, fix, earlier: '[]' }), none);
+    for (const status of ['findings', 'pass']) {
+      const results = `[{"step":"zero","status":"pass"},{"step":"first","status":"${status}","summary":"No \\"status\\":\\"findings\\" here."}]`;
+      const block = `${first}${status === 'findings' ? second : ''}\n<earlier_steps>\n${results}\n</earlier_steps>\n\n`;
+      const told = ownStepPrompt({ ...input, fix, earlier: results });
+      assert.ok(told.includes(`\n</user_decisions>\n\n${block}Note: `), told);
+      // Nothing else differs, and the line on the tools stays the second one, where Codex gets its own.
+      assert.equal(told.replace(block, ''), none);
+      assert.equal(told.split('\n')[1], none.split('\n')[1]);
+    }
+  }
+});
+
+test('ownStepPrompt: when the only reader that asked for changes has no room among the earlier results, the prompt says nothing of its changes', () => {
+  const input = { ticket: 'T-1', iteration: 1, task: '# T-1: Greet\n', patch: Buffer.from('p'), patchTruncated: false, method: { text: 'M.', omitted: [] }, step: 'last', fix: true };
+  const told = 'What a step with the status findings asks to change';
+  // The newest results take the room first. A long name stands for many entries.
+  const prompt = (name: string): string => ownStepPrompt({ ...input, earlier: stepResultsText([
+    { step: 'first', status: 'findings', saved: undefined }, { step: 'second', status: 'pass', saved: undefined }, { step: name, status: 'pass', saved: undefined },
+  ]) });
+  const shown = (text: string): string[] => (JSON.parse(/\n<earlier_steps>\n(.*)\n<\/earlier_steps>\n/.exec(text)![1]!) as Array<{ step: string }>).map(({ step }) => step);
+  const roomy = prompt('third');
+  assert.deepEqual([shown(roomy), roomy.includes(told)], [['first', 'second', 'third'], true]);
+  // All three fill the room to its last byte, and with one byte more the oldest goes.
+  const full = 't'.repeat(MAX_STEP_RESULTS_BYTES - Buffer.byteLength(/\n<earlier_steps>\n(.*)\n<\/earlier_steps>\n/.exec(roomy)![1]!) + 'third'.length);
+  assert.deepEqual([shown(prompt(full)), prompt(full).includes(told)], [['first', 'second', full], true]);
+  const cut = prompt(`${full}t`);
+  assert.deepEqual([shown(cut), cut.includes(told), cut.includes('The latest results of the steps that read before you are in <earlier_steps>')], [['second', `${full}t`], false, true]);
 });
 
 const MESSAGES = [

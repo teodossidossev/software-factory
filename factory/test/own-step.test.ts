@@ -14,13 +14,18 @@ import { refusalProved, sandboxHold } from '../src/execution/agent-holds.js';
 import { AGENT_ROLES, type AgentRole, type SandboxRefusal } from '../src/execution/workflow-agent-launch.js';
 import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { ownStepFailed, type OwnStepShown } from '../src/own-step-result.js';
+import { jobUserMessages } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
-import { metricsOf, parseResult, type ReviewResult, skillResult } from '../src/review-results.js';
+import { metricsOf, parseResult, type ResultFinding, type ReviewResult, skillResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
+import { rowEnd } from '../src/execution/reader-fix.js';
+import { buildWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
 import { type AttemptRecord, CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
+import { evaluateSequential, type WorkflowContext, type WorkflowPosition, type WorkflowResult } from '../src/workflow-evaluator.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { killGroup } from './support/children.js';
 import { fetchRaw } from './support/dashboard-client.js';
 import { eventsOf, exists, gateEnv, mrText, worktreeOf } from './support/gate.js';
@@ -201,10 +206,11 @@ async function charged(w: World, results: number, cost: number, lost: readonly s
 }
 const spentIs = ({ usage }: WorkflowCheckpointV1, cost: number): void => assert.ok(Math.abs(usage.claude_usd.total - cost) < 1e-6, `${usage.claude_usd.total} is not ${cost}`);
 
-// The frozen run given a cost cap (null: none), as another claim would have frozen it, while no turn or runner writes it.
-async function capped(w: World, usd: number | null): Promise<void> {
+// The frozen run given a cost cap (null: none) or another change, as another claim would have frozen it, while no turn or runner writes it.
+const capped = (w: World, usd: number | null): Promise<void> => refrozen(w, ({ workflow }) => void (workflow.limits.cost_usd = usd));
+async function refrozen(w: World, change: (payload: WorkflowSnapshotV1) => void): Promise<void> {
   const { payload } = JSON.parse(await readFile(join(w.dir, SNAPSHOT_FILE), 'utf8')) as { payload: WorkflowSnapshotV1 };
-  payload.workflow.limits.cost_usd = usd;
+  change(payload);
   const digest = workflowSnapshotDigest(payload);
   const checkpoint = await checkpointOf(w);
   await writeFile(join(w.dir, SNAPSHOT_FILE), `${JSON.stringify({ digest, payload }, null, 2)}\n`);
@@ -400,6 +406,219 @@ describe('when the step runs and what it gets', { concurrency: 4 }, () => {
     await inState(w, 'awaiting_review');
     await pause(1_500);
     assert.deepEqual([await sessionsOf(w), (await jobOf(w)).state], [[], 'awaiting_review']);
+  }));
+});
+
+// ---------- A row: several readers after Implement ----------
+
+// The workflow file with a reader after Implement for each ID, in this order, each with more fields of it.
+const rowOf = (readers: Record<string, string[]>, more: string[] = []): string => [
+  'schema_version: 1', 'extends: classic', 'insert_after:',
+  ...Object.entries(readers).flatMap(([id, lines]) => ['  - after: implement', '    step:', `      id: ${id}`, ...(lines.some((line) => line.startsWith('executor:')) ? [] : ['      executor: claude']), '      action: skill', '      skills: [human-review]', ...lines.map((line) => `      ${line}`)]),
+  ...more, '',
+].join('\n');
+const THREE = rowOf({ first: [], second: [], third: ['findings: comments'] });
+const FIXES = rowOf({ first: [], second: [], third: [] });
+const asking = (text: string, more: Fields = {}): Fields => ({ ...answer(comment('change', text)), ...more });
+const asked = (stepId: string, text: string, iteration = 1): string => `The step ${stepId} read iteration ${iteration} and asks for these changes:\n- \`README.md:1\`: ${text}`;
+const fixText = (...blocks: string[]): string => `## Fix 1\n\n${blocks.join('\n\n')}\n`;
+// The Fix without the key that a command's own Fix carries.
+const sentFix = async (w: World, iteration = 1): Promise<string | undefined> => (await fixOf(w, iteration))?.replace(/<!-- continuation: \S+ -->\n\n/, '');
+const turnsOf = async (w: World): Promise<string[]> => (await fakeLog(w.env)).map(({ prompt }) => prompt);
+const nextOf = async (w: World): Promise<string> => (await jobOf(w)).error!.message.split('\n').at(-1)!;
+// The person's messages as the Stream shows them.
+async function wordsOf(w: World): Promise<string[]> {
+  const { body } = await fetchRaw(new URL(`api/jobs/app/${T}/stream?from=0`, w.served.dashboard));
+  return (JSON.parse(body) as { entries: Array<{ t: string; text: string }> }).entries.filter((entry) => entry.t === 'user').map(({ text }) => text);
+}
+// Every session of the row settled once, in the order of their visits. A command that follows a saved
+// answer leaves the next reader's visit without a session, and gives it one of its own.
+async function settledOnce(w: World, cost: number): Promise<void> {
+  const checkpoint = await checkpointOf(w);
+  const visits = Object.values(checkpoint.attempts).filter(({ stepId, disposition, admitted_at }) => ['first', 'second', 'third'].includes(stepId) && !(disposition === 'interrupted' && admitted_at === undefined));
+  assert.deepEqual(visits.map((each) => [each.disposition, each.settled_sessions]), (await resultsOf(w)).map(({ id }) => ['completed', [id]]));
+  spentIs(checkpoint, cost);
+}
+const WORDS = 'Be polite.';
+const FAILED = { noOutput: true };
+
+describe('several steps after Implement: a row', { concurrency: 4 }, () => {
+  test('three readers read the same change one after the other, and what two of them ask for goes to the Implementer in one Fix; the third only comments, the reviews read the new version, and no reader runs again', TIMEOUT, () => flow('row', {
+    turns: [FIRST, FIXED, FIXED_AGAIN, PREPARED], reviews: [asking('Name the reader.', { costTotal: 0.1 }), { ...answer(comment('question', 'Which reader?'), comment('change', 'Say hello.')), costTotal: 0.2 }, asking('Greet all.', { costTotal: 0.3 }), FIX, CLEAN], own: THREE, extra: { SF_MAX_ITERATIONS: '1' },
+  }, async (w) => {
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), (await jobOf(w)).iteration], [['first 1', 'second 1', 'third 1', 'review 2', 'review 3'], 3]);
+    assert.equal(await fixOf(w), fixText(asked('first', 'Name the reader.'), asked('second', 'Say hello.')));
+    // The readers' Fix has no ledger entry and counts for no cap: the round's own Fix still followed.
+    assert.deepEqual((await w.jobs.readLedger('app', T)).map(({ id, iteration }) => [id, iteration]), [['R1', 2]]);
+    const prompts = (await reviewLog(w.env)).slice(0, 3).map(({ prompt }) => prompt);
+    const patches = prompts.map((prompt) => /<patch>[\s\S]*<\/patch>/.exec(prompt)![0]);
+    assert.ok(patches[0]!.includes('+hello world'));
+    assert.deepEqual(patches.slice(1), [patches[0], patches[0]]);
+    assert.deepEqual((await ownEvents(w)).map((event) => [event.step, event.comments, event.to_fix, event.ignored]), [['first', 1, 1, undefined], ['second', 2, 1, undefined], ['third', 1, 0, undefined]]);
+    assert.deepEqual((await shownOf(w)).map((entry) => [entry.step, entry.to_fix, entry.findings.length]), [['first', 1, 1], ['second', 1, 2], ['third', 0, 1]]);
+    assert.deepEqual((await resultsOf(w)).map(({ result }) => [result.step_id, result.metrics.cost_usd]), [['first', 0.1], ['second', 0.2], ['third', 0.3]]);
+    await settledOnce(w, REST + 0.0456 + 0.6);
+    // Each has what the ones before it said, and the third is told what becomes of their changes too.
+    const told = 'What a step with the status findings asks to change goes to the Implementer in any case: do not ask for it again.';
+    assert.ok(!prompts[0]!.includes('earlier_steps'), prompts[0]);
+    assert.match(prompts[1]!, new RegExp(`\\nThe latest results of the steps that read before you are in <earlier_steps>, the oldest first\\. ${told}\\n<earlier_steps>\\n\\[\\{"step":"first".*Name the reader\\..*\\]\\n</earlier_steps>\\n\\n<patch>`));
+    assert.match(prompts[2]!, new RegExp(`${told}\\n<earlier_steps>\\n\\[\\{"step":"first".*"step":"second".*\\]\\n</earlier_steps>`));
+    assert.doesNotMatch(prompts[2]!, /"step":"implement"/);
+  }));
+
+  // later is a last reader that does not run, and one of another condition stands before it.
+  test('without a change there is no Fix; readers that are off or whose condition does not hold are passed by, also as the last one', TIMEOUT, () => flow('row-clean', {
+    turns: [FIRST, PREPARED], reviews: [answer(comment('question', 'Which reader?')), NOTHING, CLEAN],
+    own: rowOf({ first: [], off: ['optional: true', 'enabled: false'], second: [], later: ['when: {result: first, status: findings}'] }),
+  }, async (w) => {
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await fixOf(w), (await jobOf(w)).iteration], [['first 1', 'second 1', 'review 1'], undefined, 1]);
+    assert.deepEqual(Object.values((await checkpointOf(w)).attempts).map(({ stepId }) => stepId).slice(0, 4), ['implement', 'first', 'second', 'review_round']);
+  }));
+
+  test('a condition sees that the reader before it asked for a change and that no Fix is due yet; the last one is passed by, and the change is sent', TIMEOUT, () => flow('row-when', {
+    turns: [FIRST, FIXED, PREPARED], reviews: [asking('Name the reader.'), NOTHING, CLEAN],
+    own: rowOf({ first: [], passed: ['when: {result: first, status: pass}'], second: ['when: {result: first, status: findings}'], due: ['when: {fact: fix_due, equals: true}'] }),
+  }, async (w) => {
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await fixOf(w)], [['first 1', 'second 1', 'review 2'], fixText(asked('first', 'Name the reader.'))]);
+  }));
+
+  test('SF_REVIEW=off: no reader of the row runs', TIMEOUT, () => flow('row-off', { turns: [FIRST], reviews: [], own: THREE, extra: { SF_REVIEW: 'off' } }, async (w) => {
+    await inState(w, 'awaiting_review');
+    await pause(1_500);
+    assert.deepEqual([await sessionsOf(w), (await jobOf(w)).state], [[], 'awaiting_review']);
+  }));
+
+  // Only a template of the factory can hold such a transition, so the frozen workflow gets it here.
+  test('a transition from Implement on a pass leads past the row: no reader reads', TIMEOUT, () => flow('row-past', { turns: [{ ...FIRST, startFile: 'first', waitFile: 'go' }, PREPARED], reviews: [CLEAN], own: rowOf({ first: [], second: [] }) }, async (w) => {
+    await eventually('the first turn', w, () => exists(home(w, 'first')));
+    await refrozen(w, ({ workflow }) => {
+      workflow.transitions!.push({ id: 'past', from: { node: 'implement', status: 'pass' }, to: 'review_round' });
+      validateEffectiveWorkflow(workflow);
+    });
+    await writeFile(home(w, 'go'), '');
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await ownEvents(w), (await jobOf(w)).iteration], [['review 1'], [], 1]);
+  }));
+
+  // The second of three readers fails. passing: the third one's condition asks for the pass of the second.
+  for (const [what, first, blocks] of [['after a change of the first', asking('Name the reader.'), [asked('first', 'Name the reader.')]], ['without a change before it', NOTHING, []]] as const) {
+    const [before, key] = [blocks.length > 0 ? ' with what the readers before it asked for,' : '', `row-failed-${blocks.length}`];
+    test(`the second of three readers fails ${what}: Retry review runs it again, then the third`, TIMEOUT, () => flow(`${key}-review`, {
+      turns: [FIRST, FIXED, PREPARED], reviews: [first, FAILED, asking('Say hello.'), NOTHING, CLEAN], own: FIXES,
+    }, async (w) => {
+      await inState(w, 'needs_human', 'review_failed');
+      assert.match((await jobOf(w)).error!.message, /^The step second failed: /);
+      assert.equal(await nextOf(w), `Retry review runs it again. A message goes to the Implementer,${before} and the reviews follow without the step and the readers after it.`);
+      await done(w, 'review');
+      await ready(w);
+      assert.deepEqual([await sessionsOf(w), await sentFix(w), (await turnsOf(w)).length], [['first 1', 'second 1', 'second 1', 'third 1', 'review 2'], fixText(...blocks, asked('second', 'Say hello.')), 3]);
+    }));
+
+    for (const passing of [false, true]) {
+      test(`the second of three readers fails ${what}, a message instead${passing ? ', where the third runs only after its pass' : ''}: one turn has the change and the words, and the reviews follow without the third`, TIMEOUT, () => flow(`${key}-say-${passing}`, {
+        turns: [FIRST, FIXED, PREPARED], reviews: [first, FAILED, CLEAN], own: passing ? rowOf({ first: [], second: [], third: ['when: {result: second, status: pass}'] }) : FIXES,
+      }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        assert.equal(await nextOf(w), `Retry review runs it again. A message goes to the Implementer,${before} and the reviews follow without the step${passing ? '' : ' and the readers after it'}.`);
+        await done(w, 'say', WORDS);
+        await ready(w);
+        const turns = await turnsOf(w);
+        assert.deepEqual([await sessionsOf(w), await sentFix(w), turns.length, (await jobOf(w)).iteration, await wordsOf(w)], [['first 1', 'second 1', 'review 2'], blocks.length > 0 ? fixText(...blocks) : undefined, 3, 2, [WORDS]]);
+        assert.ok(turns[1]!.includes(WORDS), turns[1]);
+        assert.equal(/Fix 1/.test(turns[1]!), blocks.length > 0, turns[1]);
+        const { attempts, superseded } = await checkpointOf(w);
+        assert.deepEqual([superseded, Object.values(attempts).filter(({ stepId }) => ['implement', 'fix'].includes(stepId)).map(({ stepId }) => stepId)], [undefined, ['implement', 'fix']]);
+      }));
+    }
+  }
+
+  for (const [how, command, sessions] of [['Retry review runs it and sends one Fix', ['review'], ['first 1', 'second 1', 'third 1', 'third 1', 'review 2']], ['a message sends the changes and the words in one turn', ['say', WORDS], ['first 1', 'second 1', 'third 1', 'review 2']]] as const) {
+    test(`the last of three readers fails: ${how}`, TIMEOUT, () => flow(`row-last-${command[0]}`, {
+      turns: [FIRST, FIXED, PREPARED], reviews: [asking('Name the reader.'), asking('Say hello.'), FAILED, ...(command[0] === 'review' ? [NOTHING] : []), CLEAN], own: FIXES,
+    }, async (w) => {
+      await inState(w, 'needs_human', 'review_failed');
+      assert.equal(await nextOf(w), 'Retry review runs it again. A message goes to the Implementer, with what the readers before it asked for, and the reviews follow without the step.');
+      await done(w, ...command);
+      await ready(w);
+      const turns = await turnsOf(w);
+      assert.deepEqual([await sessionsOf(w), await sentFix(w), turns.length], [[...sessions], fixText(asked('first', 'Name the reader.'), asked('second', 'Say hello.')), 3]);
+      assert.deepEqual([/Fix 1/.test(turns[1]!), turns[1]!.includes(WORDS), await wordsOf(w)], [true, command[0] === 'say', command[0] === 'say' ? [WORDS] : []]);
+    }));
+  }
+
+  for (const [how, command, sessions] of [['Retry review runs it, and the reviews follow without a Fix', ['review'], ['first 1', 'second 1', 'third 1', 'third 1', 'review 1']], ['a message goes to the Implementer alone', ['say', WORDS], ['first 1', 'second 1', 'third 1', 'review 2']]] as const) {
+    test(`the last of three readers fails and no other asked for a change: ${how}`, TIMEOUT, () => flow(`row-last-none-${command[0]}`, {
+      turns: [FIRST, ...(command[0] === 'say' ? [FIXED] : []), PREPARED], reviews: [NOTHING, NOTHING, FAILED, ...(command[0] === 'review' ? [NOTHING] : []), CLEAN], own: FIXES,
+    }, async (w) => {
+      await inState(w, 'needs_human', 'review_failed');
+      assert.equal(await nextOf(w), 'Retry review runs it again. A message goes to the Implementer, and the reviews follow without the step.');
+      await done(w, ...command);
+      await ready(w);
+      assert.deepEqual([await sessionsOf(w), await fixOf(w), await wordsOf(w), (await turnsOf(w)).map((prompt) => prompt.includes(WORDS))], [[...sessions], undefined, command[0] === 'say' ? [WORDS] : [], command[0] === 'say' ? [false, true, false] : [false, false]]);
+    }));
+  }
+
+  // The first walk ends with the reviews' own failure, and the message there leads back to Implement.
+  test('a route back to Implement starts the row anew: all readers read the new version, and one that is skipped leaves nothing of its earlier result', TIMEOUT, () => flow('row-anew', {
+    turns: [FIRST, FIXED, { ...FIXED_AGAIN, text: 'Politer.' }, PREPARED],
+    reviews: [answer(comment('question', 'Who reads it?')), NOTHING, answer(comment('question', 'Which of them?')), NOTHING, NOTHING, CLEAN, asking('Name the reader.'), asking('Greet all.'), CLEAN],
+    gates: [{ error: 'The gate broke.' }, { error: 'The gate broke.' }],
+    own: rowOf({ first: [], second: ['when: {result: first, status: pass}'], third: ['when: {result: second, status: pass}'], fourth: [] }, ['insert_before:', '  - before: implement', '    step: {id: early, executor: claude, action: skill, skills: [human-review]}']),
+  }, async (w) => {
+    await inState(w, 'needs_human', 'gate_failed');
+    await codexScript(w.env, [CLEAN]);
+    await done(w, 'say', WORDS);
+    await ready(w);
+    // The session before Implement has no iteration in its prompt.
+    assert.deepEqual((await sessionsOf(w)).slice(1), ['first 1', 'second 1', 'third 1', 'fourth 1', 'review 1', 'first 2', 'fourth 2', 'review 3']);
+    assert.equal((await sentFix(w, 2))!.replace(/^## Fix \d+\n\n/, ''), `${asked('first', 'Name the reader.', 2)}\n\n${asked('fourth', 'Greet all.', 2)}\n`);
+    const readBefore = (await reviewLog(w.env)).map(({ prompt }) => {
+      const block = /\n<earlier_steps>\n(.*)\n<\/earlier_steps>/.exec(prompt)?.[1];
+      return block === undefined ? undefined : (JSON.parse(block) as Array<{ step: string; status: string }>).map(({ step, status }) => `${step} ${status}`);
+    });
+    assert.deepEqual(readBefore, [
+      undefined, ['early pass'], ['early pass', 'first pass'], ['early pass', 'first pass', 'second pass'], ['early pass', 'first pass', 'second pass', 'third pass'], undefined,
+      ['early pass'], ['early pass', 'first findings'], undefined,
+    ]);
+    assert.ok((await reviewLog(w.env)).slice(6, 8).every(({ prompt }) => prompt.includes('+hello reader')));
+  }));
+
+  test('the changes that a reader asked for before Implement ran again are no part of the row\'s Fix, in the live run and after a restart alike', () => {
+    const own = (id: string): Fields => ({ id, executor: 'claude', action: 'skill', skills: ['tdd'] });
+    const { workflow } = buildWorkflow('own', JSON.stringify({
+      schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+      bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: Object.fromEntries(['implement', 'fix', 'skill', 'simplify'].map((handler) => [handler, { executor: 'claude', handler }])) },
+      flow: { id: 'root', kind: 'sequential', children: [
+        { id: 'implement', executor: 'claude', action: 'implement' }, own('first'), { ...own('second'), when: { result: 'first', status: 'findings' } },
+        { id: 'fix', executor: 'claude', action: 'fix', when: { fact: 'fix_due', equals: true } }, { id: 'polish', executor: 'claude', action: 'simplify' },
+      ] },
+      transitions: [{ id: 'anew', from: { node: 'polish', status: 'fail' }, to: 'implement', cap: 1 }],
+    }));
+    const change = { fingerprint: 'f', severity: 'major', path: null, line: null, text: '[change] Say hello.' } as unknown as ResultFinding;
+    const visit = (stepId: string, status: 'pass' | 'findings', attempt: string): [string, WorkflowResult] => [stepId, { stepId, attempt, status, findings: status === 'findings' ? [change] : [] }];
+    const ran = ['implement', 'first', 'second', 'fix', 'polish', 'implement', 'first'].map((stepId, n) => [`a${n}`, { stepId, disposition: 'completed' }]);
+    const context = { facts: {}, results: Object.fromEntries([visit('second', 'findings', 'a2'), visit('implement', 'pass', 'a5'), visit('first', 'pass', 'a6')]), attempts: Object.fromEntries(ran), usage: { claude_usd: 0, codex_tokens: 0 }, edgeUses: {}, now: 0 } as unknown as WorkflowContext;
+    const decision = evaluateSequential(workflow, { stepId: 'first', attempt: 'a6', edgeUses: {} } as unknown as WorkflowPosition, context.results.first as WorkflowResult, context);
+    assert.deepEqual(['to' in decision && decision.to, decision.findings], ['polish', []]);
+    const row = rowEnd(workflow, { attempts: context.attempts!, results: context.results as WorkflowCheckpointV1['results'], context: { facts: {} } as WorkflowCheckpointV1['context'] }, 'first');
+    assert.deepEqual(row, { left: [], asked: [], changes: 0 });
+  });
+
+  // What a reader with findings: comments proposes can be asked for again. For Codex the second line of the prompt stays its own.
+  test('the prompt of a later reader says what becomes of the changes only after a reader that asked for some, not after one that only comments; Codex reads in the row with its own line on the tools', TIMEOUT, () => flow('row-prompts', {
+    turns: [FIRST, FIXED, PREPARED], reviews: [asking('Greet all.'), NOTHING, asking('Name the reader.'), CLEAN], gates: [NOTHING, CLEAN],
+    own: rowOf({ first: ['findings: comments'], second: [], third: [], fourth: ['executor: codex', 'findings: comments'] }),
+  }, async (w) => {
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await fixOf(w)], [['first 1', 'second 1', 'third 1', 'review 2'], fixText(asked('third', 'Name the reader.'))]);
+    const told = 'What a step with the status findings asks to change goes to the Implementer in any case';
+    const [, second, third] = (await reviewLog(w.env)).map(({ prompt }) => prompt);
+    const codex = (await codexLog(w.env))[0]!.prompt;
+    assert.deepEqual([second!, third!, codex].map((prompt) => [prompt.includes('\n<earlier_steps>\n'), prompt.includes(told), prompt.includes('Greet all.')]), [[true, false, true], [true, false, true], [true, true, true]]);
+    assert.match(codex.split('\n')[1]!, /^The current directory is the job's worktree: it holds the change, not committed\. .*You work read-only and have no network/);
   }));
 });
 
@@ -615,14 +834,14 @@ describe('an interruption while the step runs', { concurrency: 4 }, () => {
   }));
 
   // The runner killed right before it logs the step's event, once: its result is saved, nothing else of its end.
-  async function cutBeforeEvent(name: string): Promise<string> {
+  async function cutBeforeEvent(name: string, step = STEP): Promise<string> {
     const path = join(temp, `own-${name}-cut.mjs`);
     await writeFile(path, `import { existsSync, writeFileSync } from 'node:fs';
 import { JobStore } from ${JSON.stringify(new URL('../src/jobs.js', import.meta.url).href)};
 const mark = ${JSON.stringify(join(temp, `own-${name}-fired`))};
 const { appendEvent } = JobStore.prototype;
 JobStore.prototype.appendEvent = function (...args) {
-  if (args[2].type === 'own_step' && !existsSync(mark)) {
+  if (args[2].type === 'own_step' && args[2].step === ${JSON.stringify(step)} && !existsSync(mark)) {
     writeFileSync(mark, '');
     process.kill(process.pid, 'SIGKILL');
   }
@@ -639,12 +858,12 @@ JobStore.prototype.appendEvent = function (...args) {
     bound: ['bindResult', '(args, next) => next.attempts[args[0]].stepId === STEP'], completed: ['completeAttempt', '(args) => args[0].stepId === STEP'], applied: ['applyDecision', '(args, next) => next.decisions.last.decision.source.stepId === STEP'],
     marked: ['amend', '(args, next) => Object.values(next.attempts).some((each) => each.stepId === STEP && each.own_launch !== undefined && each.settled_sessions?.length === 1 && !each.settled_sessions.includes(each.own_launch.session))'],
   } as const;
-  async function cutAfter(name: string, write: keyof typeof WRITES): Promise<string> {
+  async function cutAfter(name: string, write: keyof typeof WRITES, step = STEP): Promise<string> {
     const [method, matches] = WRITES[write];
     const path = join(temp, `own-${name}-cut.mjs`);
     await writeFile(path, `import { existsSync, writeFileSync } from 'node:fs';
 import { WorkflowCheckpointStore } from ${JSON.stringify(new URL('../src/workflow-checkpoint.js', import.meta.url).href)};
-const STEP = ${JSON.stringify(STEP)};
+const STEP = ${JSON.stringify(step)};
 const matches = ${matches};
 const mark = ${JSON.stringify(join(temp, `own-${name}-fired`))};
 const { ${method}: original } = WorkflowCheckpointStore.prototype;
@@ -922,17 +1141,18 @@ WorkflowCheckpointStore.prototype.snapshot = async function () {
   // answer kept. Each entry: the write that fails, before it is made, and which call of it. readable: the
   // same write, once it succeeds, makes the event log readable again.
   const FAILS = {
-    bound: ['bindResult', '(args) => args[1].resultRef?.step === "skill"'], completed: ['completeAttempt', '(args) => args[0].stepId === STEP'], staged: ['stageDecision', '(args) => args[1].source.stepId === STEP && args[0].startsWith("result:")'],
+    bound: ['bindResult', '(args, now) => now.attempts[args[0]]?.stepId === STEP'], completed: ['completeAttempt', '(args) => args[0].stepId === STEP'], staged: ['stageDecision', '(args) => args[1].source.stepId === STEP && args[0].startsWith("result:")'],
     applied: ['applyDecision', '(args, now) => args[0].startsWith("result:") && now.decisions.pending?.decision.source.stepId === STEP'], begun: ['beginAttempt', '(args) => ["fix", "review_round"].includes(args[0].stepId)'],
+    joined: ['beginJoin', '() => true'],
   } as const;
-  async function failsAt(name: string, write: keyof typeof FAILS, readable = false): Promise<string> {
+  async function failsAt(name: string, write: keyof typeof FAILS, readable = false, step = STEP): Promise<string> {
     const [method, matches] = FAILS[write];
     const path = join(temp, `own-${name}-fails.mjs`);
     // A refusal of the store has a code of its own, any other failed write has none.
     await writeFile(path, `import { chmodSync, existsSync, writeFileSync } from 'node:fs';
 import { FactoryError } from ${JSON.stringify(new URL('../src/errors.js', import.meta.url).href)};
 import { WorkflowCheckpointStore } from ${JSON.stringify(new URL('../src/workflow-checkpoint.js', import.meta.url).href)};
-const STEP = ${JSON.stringify(STEP)};
+const STEP = ${JSON.stringify(step)};
 const matches = ${matches};
 const mark = ${JSON.stringify(join(temp, `own-${name}-fired`))};
 const { ${method}: original } = WorkflowCheckpointStore.prototype;
@@ -1196,6 +1416,295 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
     assert.match((await jobOf(w)).error!.message, /cost limit reached/);
     assert.deepEqual(await sessionsOf(w), [`${STEP} 1`]);
   }));
+
+  // ---------- In a row of readers ----------
+
+  const [NAME, HELLO, ALL] = ['Name the reader.', 'Say hello.', 'Greet all.'];
+  const RETRY = ['review'];
+  const SAY = ['say', WORDS];
+  const LEFT = (asking: boolean): string => `The answer of the step second is saved. Retry review goes on with the next reader. A message goes to the Implementer,${asking ? ' with what the readers asked for,' : ''} and the reviews follow without the readers that are left.`;
+  const unsent = (count: number): string => `The changes the readers asked for (${count}) were not sent to the Implementer. Retry review sends them, and so does a message, before your text.`;
+
+  for (const [write, asks] of [['bound', true], ['completed', true], ['applied', true], ['completed', false]] as const) {
+    const blocks = asks ? [asked('first', NAME), asked('second', HELLO)] : [];
+    const [first, second] = asks ? [asking(NAME), asking(HELLO)] : [NOTHING, NOTHING];
+    const what = `the write that has the second of three readers ${write} fails${asks ? '' : ', no change asked for'}`;
+    test(`${what}: Retry review follows its answer with the third reader`, TIMEOUT, async () => {
+      const name = `row-kept-${write}-${asks}-review`;
+      await flow(name, { turns: [FIRST, ...(asks ? [FIXED] : []), PREPARED], reviews: [first, second, NOTHING, CLEAN], own: FIXES, extra: { NODE_OPTIONS: await failsAt(name, write, false, 'second') } }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        assert.equal(await nextOf(w), LEFT(asks));
+        await done(w, ...RETRY);
+        await ready(w);
+        assert.deepEqual([await sessionsOf(w), await sentFix(w)], [['first 1', 'second 1', 'third 1', `review ${asks ? 2 : 1}`], asks ? fixText(...blocks) : undefined]);
+        await settledOnce(w, REST + 3 * 0.0456);
+      });
+    });
+
+    test(`${what}, a message instead: one turn has the changes of both and the words, and the reviews follow without the third`, TIMEOUT, async () => {
+      const name = `row-kept-${write}-${asks}-say`;
+      await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [first, second, CLEAN], own: FIXES, extra: { NODE_OPTIONS: await failsAt(name, write, false, 'second') } }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        await done(w, ...SAY);
+        await ready(w);
+        const turns = await turnsOf(w);
+        assert.deepEqual([await sessionsOf(w), await sentFix(w), turns.length, await wordsOf(w)], [['first 1', 'second 1', 'review 2'], asks ? fixText(...blocks) : undefined, 3, [WORDS]]);
+        assert.deepEqual([turns[1]!.includes(WORDS), /Fix 1/.test(turns[1]!)], [true, asks]);
+        await settledOnce(w, REST + 2 * 0.0456);
+      });
+    });
+  }
+
+  for (const [how, command, sessions] of [['Retry review starts the round', RETRY, ['first 1', 'second 1', 'review 1']], ['a message goes to the Implementer', SAY, ['first 1', 'second 1', 'review 2']]] as const) {
+    test(`the answer of the second reader is kept, the third is off and nothing was asked for: ${how}, as with a single reader`, TIMEOUT, async () => {
+      const name = `row-kept-off-${command[0]}`;
+      await flow(name, {
+        turns: [FIRST, ...(command === SAY ? [FIXED] : []), PREPARED], reviews: [NOTHING, NOTHING, CLEAN], own: rowOf({ first: [], second: [], third: ['optional: true', 'enabled: false'] }), extra: { NODE_OPTIONS: await failsAt(name, 'completed', false, 'second') },
+      }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        assert.equal(await nextOf(w), 'The step second has no change for the Implementer. Retry review goes on with the reviews. A message goes to the Implementer, and the reviews follow.');
+        await done(w, ...command);
+        await ready(w);
+        assert.deepEqual([await sessionsOf(w), await fixOf(w), await wordsOf(w)], [[...sessions], undefined, command === SAY ? [WORDS] : []]);
+      });
+    });
+  }
+
+  for (const write of ['completed', 'applied', 'begun'] as const) {
+    for (const command of [RETRY, SAY]) {
+      test(`the row has ended and its changes could not be sent (${write}): ${command === SAY ? 'a message sends the Fix first, then its words in a turn of its own' : 'Retry review sends them'}`, TIMEOUT, async () => {
+        const name = `row-unsent-${write}-${command[0]}`;
+        await flow(name, {
+          turns: [FIRST, FIXED, ...(command === SAY ? [FIXED_AGAIN] : []), PREPARED], reviews: [asking(NAME), answer(comment('change', HELLO), comment('change', ALL)), NOTHING, CLEAN], own: FIXES, extra: { NODE_OPTIONS: await failsAt(name, write, false, 'third') },
+        }, async (w) => {
+          await inState(w, 'needs_human', 'review_failed');
+          assert.equal(await nextOf(w), unsent(3));
+          await done(w, ...command);
+          await ready(w);
+          const turns = await turnsOf(w);
+          const { iteration } = await jobOf(w);
+          assert.deepEqual([await sessionsOf(w), await sentFix(w), turns.length], [['first 1', 'second 1', 'third 1', `review ${iteration}`], fixText(asked('first', NAME), `${asked('second', HELLO)}\n- \`README.md:1\`: ${ALL}`), command === SAY ? 4 : 3]);
+          assert.deepEqual([/Fix 1/.test(turns[1]!), turns.map((prompt) => prompt.includes(WORDS)), await wordsOf(w)], [true, command === SAY ? [false, false, true, false] : [false, false, false], command === SAY ? [WORDS] : []]);
+          await settledOnce(w, REST + 3 * 0.0456);
+        });
+      });
+    }
+  }
+
+  // Where the turn of a message at a reader that failed is cut: its choice of the way, the Fix it saves, the job's state, the entry into Fix, and its prompt.
+  // A prompt that is cut before the turn's first answer goes out again and still is one message. A turn that has begun is told to go on.
+  for (const [n, cut, sent, goesOn] of [
+    [0, 'intent:say', 1, 0], [1, 'apply:say', 1, 0], [2, 'fixbody', 1, 0], [3, 'task', 1, 0], [4, 'state:needs_human>working', 1, 0], [5, 'begun:fix', 1, 0], [6, 'prompt', 2, 0], [7, 'final', 1, 1],
+  ] as const) {
+    test(`a runner killed while a message at a failed reader begins its turn (${cut}): one turn has each block and the words once`, TIMEOUT, async () => {
+      const name = `row-say-${n}`;
+      await flow(name, { turns: [FIRST, FIXED, ...(goesOn > 0 ? [FIXED] : []), PREPARED], reviews: [asking(NAME), asking(HELLO), FAILED, CLEAN], own: FIXES, extra: cutAt(name, cut) }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        await runCli(w.env, ['say', 'app', T, WORDS]);
+        await servedAgain(w, name);
+        await eventually('the job to be ready', w, async () => (await jobOf(w)).state === 'ready_for_human_review');
+        const turns = (await turnsOf(w)).filter((prompt) => prompt.includes(WORDS));
+        assert.deepEqual([await sessionsOf(w), await sentFix(w), (await jobOf(w)).iteration, await wordsOf(w)], [['first 1', 'second 1', 'third 1', 'review 2'], fixText(asked('first', NAME), asked('second', HELLO)), 2, [WORDS]]);
+        // The log keeps each prompt that went out, and the reviewers get the person's decision once.
+        assert.equal((await eventsOf(w.env, T)).filter(({ by, prompt }) => by === 'user' && prompt !== undefined).length, sent);
+        assert.deepEqual((await jobUserMessages(w.jobs, 'app', T)).map(({ text }) => text), [WORDS]);
+        assert.equal((await reviewLog(w.env)).at(-1)!.prompt.split(WORDS).length, 2);
+        assert.deepEqual([turns.length, turns[0]!.split(WORDS).length, (await turnsOf(w)).length], [1, 2, 3 + goesOn]);
+        assert.match(turns[0]!, /Fix 1/);
+        const task = await readFile(join(worktreeOf(w.env, T), '.software-factory', `${T}.md`), 'utf8');
+        assert.deepEqual([task.split(NAME).length, task.split(HELLO).length], [2, 2]);
+      });
+    });
+  }
+
+  // Every cut of a walk with a change of each reader leaves the same one Fix, and no new session where an answer was saved.
+  for (const [at, step, write] of [
+    ['before the event of the first reader', 'first', 'event'], ['once the first reader was completed', 'first', 'completed'], ['once the decision after the first reader was applied', 'first', 'applied'],
+    ['before the event of the last reader', 'third', 'event'], ['once the last reader was bound', 'third', 'bound'], ['once the last reader was completed', 'third', 'completed'], ['once the decision to Fix was applied', 'third', 'applied'],
+  ] as const) {
+    test(`a runner killed ${at}: one Fix with the changes of the whole row, one charge for each session, and none runs again`, TIMEOUT, async () => {
+      const name = `row-cut-${step}-${write}`;
+      const fault = await (write === 'event' ? cutBeforeEvent(name, step) : cutAfter(name, write, step));
+      await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [asking(NAME, { costTotal: 0.1 }), asking(HELLO, { costTotal: 0.2 }), asking(ALL, { costTotal: 0.3 }), CLEAN], own: FIXES, extra: { NODE_OPTIONS: fault } }, async (w) => {
+        await servedAgain(w, name);
+        await ready(w);
+        assert.deepEqual([await sessionsOf(w), await fixOf(w), (await turnsOf(w)).length], [['first 1', 'second 1', 'third 1', 'review 2'], fixText(asked('first', NAME), asked('second', HELLO), asked('third', ALL)), 3]);
+        await settledOnce(w, REST + 0.6);
+      });
+    });
+  }
+
+  test('a runner killed before the row\'s Fix was saved, and again in its turn: the same one Fix, and no reader runs again', TIMEOUT, () => flow('row-cut-fix', {
+    turns: [FIRST, { ...FIXED, startFile: 'fixing', waitFile: 'never' }, FIXED, PREPARED], reviews: [asking(NAME), NOTHING, asking(ALL), CLEAN], own: FIXES, extra: cutAt('row-cut-fix', 'begun:fix'),
+  }, async (w) => {
+    await servedAgain(w, 'row-cut-fix');
+    await eventually('the turn of the Fix', w, () => exists(home(w, 'fixing')));
+    await killed(w);
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await fixOf(w), (await jobOf(w)).iteration], [['first 1', 'second 1', 'third 1', 'review 2'], fixText(asked('first', NAME), asked('third', ALL)), 2]);
+    const task = await readFile(join(worktreeOf(w.env, T), '.software-factory', `${T}.md`), 'utf8');
+    assert.deepEqual([task.split(NAME).length, task.split(ALL).length], [2, 2]);
+  }));
+
+  // A turn publishes its version before job.json names it. Both cuts stand between the two.
+  for (const [at, step, write] of [
+    ['the decision after Implement was applied', 'implement', 'applied'], ['the first reader had begun', 'implement', 'begun:first'], ['the decision after the Fix was applied', 'fix', 'applied'], ['the reviews had begun', 'fix', 'begun:review_round'],
+  ] as const) {
+    test(`a runner killed once ${at}, before the job was given to its readers: they read the version that the turn published, with no second Fix`, TIMEOUT, async () => {
+      const name = `row-new-${step}-${write.slice(0, 5)}`;
+      await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [asking(NAME), NOTHING, asking(ALL), CLEAN], own: FIXES, extra: write === 'applied' ? { NODE_OPTIONS: await cutAfter(name, write, step) } : cutAt(name, write) }, async (w) => {
+        await servedAgain(w, name);
+        await ready(w);
+        assert.deepEqual([await sessionsOf(w), await fixOf(w), (await jobOf(w)).iteration, (await turnsOf(w)).length], [['first 1', 'second 1', 'third 1', 'review 2'], fixText(asked('first', NAME), asked('third', ALL)), 2, 3]);
+        const prompts = (await reviewLog(w.env)).map(({ prompt }) => prompt);
+        assert.deepEqual(prompts.map((prompt) => ['+hello world', '+hello reader'].filter((line) => prompt.includes(line))), [['+hello world'], ['+hello world'], ['+hello world'], ['+hello reader']]);
+        assert.equal(Object.values((await checkpointOf(w)).attempts).filter(({ stepId }) => stepId === 'fix').length, 1);
+        await settledOnce(w, REST + 3 * 0.0456);
+      });
+    });
+  }
+
+  // The job awaits its review before the readers begin, so the state says nothing of a round whose reviewers have no attempts yet.
+  // With Pause the next runner finds the job paused, and Resume goes on.
+  for (const [what, ids] of [['a row', ['first', 'second', 'third']], ['a single reader', ['first']]] as const) {
+    for (const [at, begun, paused] of [['the reviews had begun', true, false], ['the reviews had begun', true, true], ['the decision for the reviews was applied', false, false], ['the decision for the reviews was applied', false, true]] as const) {
+      test(`a runner killed once ${at} after ${what} that asked for no change${paused ? ', then Pause and Resume' : ''}: the round's reviewer has one attempt with its charge, no reader runs again, and there is no Fix`, TIMEOUT, async () => {
+        const name = `clean-${ids.length}${begun ? '-b' : '-a'}${paused ? '-p' : ''}`;
+        const extra = begun ? cutAt(name, 'begun:review_round') : { NODE_OPTIONS: await cutAfter(name, 'applied', ids.at(-1)) };
+        await flow(name, { turns: [FIRST, PREPARED], reviews: [...ids.map(() => NOTHING), CLEAN], own: rowOf(Object.fromEntries(ids.map((id) => [id, []]))), extra }, async (w) => {
+          await eventually('the cut', w, () => exists(join(temp, `own-${name}-fired`)));
+          const cut = await checkpointOf(w);
+          assert.deepEqual([(await jobOf(w)).state, cut.position.stepId, cut.position.attempt !== null, Object.keys(cut.joins ?? {})], ['awaiting_review', 'review_round', begun, []]);
+          if (paused) {
+            await done(w, 'pause');
+            await inState(w, 'paused');
+            await done(w, 'resume');
+          } else {
+            await killed(w);
+          }
+          await ready(w);
+          assert.deepEqual([await sessionsOf(w), await fixOf(w), (await jobOf(w)).iteration, (await turnsOf(w)).length], [[...ids.map((id) => `${id} 1`), 'review 1'], undefined, 1, 2]);
+          const { attempts } = await checkpointOf(w);
+          const visits = Object.values(attempts).filter(({ stepId }) => ['fix', 'review_round', 'claude_review'].includes(stepId));
+          assert.deepEqual(visits.map(({ stepId, disposition, resultRef }) => [stepId, disposition, resultRef?.iteration]), [['review_round', 'completed', undefined], ['claude_review', 'completed', 1]]);
+          // The total has the reviewer's cost too.
+          await settledOnce(w, REST + ids.length * 0.0456);
+        });
+      });
+    }
+  }
+
+  for (const [at, step] of [['the first reader', 'first'], ['the last reader', 'third']] as const) {
+    test(`a runner killed once the decision after ${at} was applied, then Pause and Resume: one Fix with the changes of the whole row, one charge for each session, and none runs again`, TIMEOUT, async () => {
+      const name = `row-paused-${step}`;
+      await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [asking(NAME), asking(HELLO), asking(ALL), CLEAN], own: FIXES, extra: { NODE_OPTIONS: await cutAfter(name, 'applied', step) } }, async (w) => {
+        await eventually('the cut', w, () => exists(join(temp, `own-${name}-fired`)));
+        await done(w, 'pause');
+        await inState(w, 'paused');
+        await done(w, 'resume');
+        await ready(w);
+        assert.deepEqual([await sessionsOf(w), await fixOf(w), (await turnsOf(w)).length], [['first 1', 'second 1', 'third 1', 'review 2'], fixText(asked('first', NAME), asked('second', HELLO), asked('third', ALL)), 3]);
+        await settledOnce(w, REST + 3 * 0.0456);
+      });
+    });
+  }
+
+  test('the write that gives the round\'s reviewers their attempts fails after a row that asked for no change: Retry review starts the round, and its reviewer has an attempt with its charge', TIMEOUT, async () => {
+    const name = 'clean-join-fails';
+    await flow(name, { turns: [FIRST, PREPARED], reviews: [NOTHING, NOTHING, NOTHING, CLEAN], own: FIXES, extra: { NODE_OPTIONS: await failsAt(name, 'joined') } }, async (w) => {
+      await inState(w, 'needs_human', 'review_failed');
+      await done(w, ...RETRY);
+      await ready(w);
+      assert.deepEqual([await sessionsOf(w), await fixOf(w)], [['first 1', 'second 1', 'third 1', 'review 1'], undefined]);
+      assert.deepEqual(Object.values((await checkpointOf(w)).attempts).filter(({ stepId }) => stepId === 'claude_review').map(({ disposition, resultRef }) => [disposition, resultRef?.iteration]), [['completed', 1]]);
+      await settledOnce(w, REST + 3 * 0.0456);
+    });
+  });
+
+  test('a runner killed once the Fix had used up the budget, before the job was stopped: the stop names the version of the Fix', TIMEOUT, async () => {
+    const name = 'row-new-stop';
+    await flow(name, { turns: [FIRST, { ...FIXED, startFile: 'fixing', waitFile: 'go' }], reviews: [asking(NAME), NOTHING, NOTHING], own: FIXES, extra: { NODE_OPTIONS: await cutAfter(name, 'applied', 'fix') } }, async (w) => {
+      await eventually('the turn of the Fix', w, () => exists(home(w, 'fixing')));
+      await capped(w, 0.01);
+      await writeFile(home(w, 'go'), '');
+      await servedAgain(w, name);
+      await eventually('the stop', w, async () => (await jobOf(w)).state === 'needs_human');
+      const { error, iteration } = await jobOf(w);
+      assert.deepEqual([error?.code, iteration, await sessionsOf(w)], ['workflow_cost_cap', 2, ['first 1', 'second 1', 'third 1']]);
+    });
+  });
+
+  // The second reader does not end, and the job goes on there with what the first one said.
+  const atSecond = (name: string, second: Fields, stop: (w: World) => Promise<void>, { ran = true, first = {} }: { ran?: boolean; first?: Fields } = {}): Promise<void> => flow(`row-${name}`, {
+    turns: [FIRST, FIXED, PREPARED], reviews: [asking(NAME, first), ...(ran ? [second] : []), asking(HELLO), NOTHING, CLEAN], own: FIXES,
+  }, async (w) => {
+    await stop(w);
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await fixOf(w)], [['first 1', ...(ran ? ['second 1'] : []), 'second 1', 'third 1', 'review 2'], fixText(asked('first', NAME), asked('second', HELLO))]);
+    const again = (await reviewLog(w.env)).at(-3)!.prompt;
+    assert.match(again, /\n<earlier_steps>\n\[\{"step":"first".*Name the reader\..*\]\n<\/earlier_steps>\n/);
+    assert.deepEqual(Object.values((await checkpointOf(w)).attempts).map(({ stepId }) => stepId).slice(0, 5), ['implement', 'first', 'second', 'third', 'fix']);
+  });
+  test('a runner killed in the session of the second reader: it runs again, and the first one does not', TIMEOUT, () => atSecond('killed', CUT, async (w) => {
+    await answered(w);
+    await killed(w);
+  }));
+  test('Pause and Resume at the second reader', TIMEOUT, () => atSecond('pause', CUT, async (w) => {
+    await answered(w);
+    await done(w, 'pause');
+    await inState(w, 'paused');
+    await done(w, 'resume');
+  }));
+  test('a usage limit at the second reader and its reset', TIMEOUT, () => atSecond('limit', LIMIT, async (w) => {
+    await inState(w, 'waiting_limit');
+    await runnerGone(w);
+  }));
+  test('an expired sign-in at the second reader and Go on', TIMEOUT, () => atSecond('sign-in', SIGN_IN, async (w) => {
+    await inState(w, 'needs_human', 'workflow_auth_refresh_required');
+    await runnerGone(w);
+    await done(w, 'say', 'Go on.');
+  }));
+  // The first reader waits for its file "read" until the scratch of the second has what the sandbox refuses.
+  async function refusedSecond(w: World): Promise<void> {
+    await eventually('the first reader', w, () => exists(home(w, 'reading')));
+    const config = join(scratchRoot(w.dir), scratchKey('last_review', 'second'), 'config');
+    await mkdir(config, { recursive: true, mode: 0o700 });
+    await writeFile(join(config, '.claude.json'), '{}', { mode: 0o600 });
+    await link(join(config, '.claude.json'), home(w, 'other'));
+    await writeFile(home(w, 'read'), '');
+    await inState(w, 'needs_human', 'sandbox_unavailable');
+    await runnerGone(w);
+    const checkpoint = await checkpointOf(w);
+    assert.deepEqual([await sessionsOf(w), checkpoint.usage.claude_usd.complete], [['first 1'], true]);
+    spentIs(checkpoint, 0.0123 + 0.0456);
+    await unlink(home(w, 'other'));
+  }
+  test('a sandbox that does not start at the second reader and Retry: the refused launch costs nothing', TIMEOUT, () => atSecond('sandbox', {}, async (w) => {
+    await refusedSecond(w);
+    await done(w, 'retry');
+  }, { ran: false, first: { startFile: 'reading', waitFile: 'read' } }));
+
+  test('a sandbox that does not start at the second reader and a message: its turn has what the first reader asked for, and the reviews follow', TIMEOUT, () => flow('row-sandbox-say', {
+    turns: [FIRST, FIXED, PREPARED], reviews: [asking(NAME, { startFile: 'reading', waitFile: 'read' }), CLEAN], own: FIXES,
+  }, async (w) => {
+    await refusedSecond(w);
+    await done(w, ...SAY);
+    await ready(w);
+    const turns = await turnsOf(w);
+    assert.deepEqual([await sessionsOf(w), await sentFix(w), turns.length, /Fix 1/.test(turns[1]!), turns[1]!.includes(WORDS)], [['first 1', 'review 2'], fixText(asked('first', NAME)), 3, true, true]);
+  }));
+
+  // A job of the state format before the one that knows a row: its saved workflow has one reader.
+  test('a job with one reader whose Fix was under way before the state format rose: its saved workflow goes on, and the step does not run again', TIMEOUT, () => flow('older', { turns: [FIRST, { ...FIXED, startFile: 'fixing', waitFile: 'never' }, FIXED, PREPARED], reviews: [asking(NAME), CLEAN] }, async (w) => {
+    await eventually('the turn of the Fix', w, () => exists(home(w, 'fixing')));
+    const saved = await readFile(join(w.dir, SNAPSHOT_FILE), 'utf8');
+    await killed(w, () => writeFile(join(w.env.state, STATE_VERSION_FILE), '43\n'));
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), await fixOf(w), (await jobOf(w)).iteration, await readFile(join(w.dir, SNAPSHOT_FILE), 'utf8')], [[`${STEP} 1`, 'review 2'], fixText(asked(STEP, NAME)), 2, saved]);
+    assert.equal((await readFile(join(w.env.state, STATE_VERSION_FILE), 'utf8')).trim(), String(STATE_VERSION));
+  }));
+
+  // ---------- Read by Codex ----------
 
   // The same step read by Codex. gates: its sessions and those of the gate, in one order.
   const codexStep = (lines: string[] = [], more: string[] = []): string => overlay(lines, more).replace('executor: claude', 'executor: codex');

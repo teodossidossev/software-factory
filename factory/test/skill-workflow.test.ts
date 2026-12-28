@@ -762,7 +762,7 @@ test('the loader takes a sequence of own steps alone, and each step keeps its ru
     [[skill, { ...implement, optional: true, enabled: false }], place],
     [[skill, { ...implement, when: { result: 'read', status: 'pass' } }], place],
     [[group('more', skill), implement], place],
-    [[implement, skill, next], /Only one step with the action skill can stand after implement/],
+    [[implement, skill, next], /flow\.children\.2\.action: The step next needs the step fix, which stands in the job's sequence behind the readers\.$/m],
     [[{ ...skill, skills: [] }, next], /needs at least one skill/],
     [[{ ...skill, session: 'fresh' }, next], /takes no session/],
     [[{ ...skill, budget: { cost_usd: 1 } }, next], /takes no budget/],
@@ -771,6 +771,36 @@ test('the loader takes a sequence of own steps alone, and each step keeps its ru
   ];
   for (const [children, why] of refused) {
     assert.throws(() => built(children), why);
+  }
+});
+
+test('the loader takes several steps with skills after Implement in one row up to fix, by their handler, and refuses one outside it and another step in it', () => {
+  const step = (id: string, action: string, more: object = {}): object => ({ id, executor: 'claude', action, ...more });
+  const reader = (id: string, more: object = {}): object => step(id, 'skill', { skills: ['tdd'], ...more });
+  const [work, fix, polish] = [step('work', 'implement'), step('fix', 'fix', { when: { fact: 'fix_due', equals: true } }), step('polish', 'simplify')];
+  const [first, second] = [reader('first'), { ...reader('second', { findings: 'comments' }), action: 'study' }];
+  const built = (...children: unknown[]) => buildWorkflow('own', JSON.stringify({
+    schema_version: 1, id: 'own', facts: ['fix_due'], limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: {
+      executors: { claude: { kind: 'agent', handler: 'claude' } },
+      actions: Object.fromEntries(Object.entries({ skill: 'skill', study: 'skill', implement: 'implement', fix: 'fix', simplify: 'simplify' }).map(([name, handler]) => [name, { executor: 'claude', handler }])),
+    },
+    flow: { id: 'all', kind: 'sequential', children },
+  })).workflow;
+  const row = built(work, first, second, fix);
+  assert.deepEqual([row.flow.children.map(({ id }) => id), row.transitions], [['work', 'first', 'second', 'fix'], [{ id: 'first-fix', from: { node: 'first', status: 'findings' }, to: 'fix' }]]);
+  const oneRow = 'Put all the readers after implement in one row.';
+  const behind = 'Put this step behind fix: between implement and fix stand only the readers.';
+  const refused: Array<[children: unknown[], where: string, why: string]> = [
+    [[work, first, fix, second], '3.action', oneRow],
+    [[work, first, polish, second, fix], '2.action', behind],
+    [[work, polish, first, second, fix], '1.action', behind],
+    [[work, first, second, polish, fix], '3.action', behind],
+    [[work, first, second, { id: 'empty', kind: 'sequential', children: [] }, fix], '3.id', behind],
+    [[work, first, second], '2.action', "The step second needs the step fix, which stands in the job's sequence behind the readers."],
+  ];
+  for (const [children, where, why] of refused) {
+    assert.throws(() => built(...children), (error: Error) => error.message.split('\n').some((line) => line.endsWith(`: flow.children.${where}: ${why}`)), `${where} ${why}`);
   }
 });
 

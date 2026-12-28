@@ -1,25 +1,31 @@
-// The workspace's own steps before the first change (ADR 0006, Readers before Implement, and Commands
-// and questions before Implement): readers of the Task and the code, commands and questions. This module
-// says which steps of a flow they are, the rules that they alone have, whether a job is still with them,
-// and the words around their results. In its names a reader is any step of that row.
+// The workspace's own steps beside Implement (ADR 0006, Readers before Implement, Commands and questions
+// before Implement, and Several readers after Implement): in front of it readers of the Task and the
+// code, commands and questions, and behind it readers of the change. This module says which steps of a
+// flow they are, the rules that they alone have, where a settings file puts them, which of them follows on
+// another, whether a job is still with those before Implement, and the words around their results. In its
+// names a reader before Implement is any step of that row.
 // workflow-graph.ts asks this module, so nothing but types comes from there.
 import type { Job } from './jobs.js';
 import { sessionFileProblems } from './own-files.js';
 import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
-import { own } from './workflow-conditions.js';
+import { type ConditionResult, type Conditions, effectiveStatus, own, stepEligible } from './workflow-conditions.js';
 import type { Path, Problem } from './workflow-graph.js';
-import { type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Step, type Template, type WrittenStep } from './workflow-schema.js';
+import { goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Step, type Template, type WrittenStep } from './workflow-schema.js';
 
 type Flow = Pick<Template, 'flow' | 'bindings'>;
 export type Reader = { step: Step; path: Path };
 
 const IMPLEMENT = 'implement';
-// The handler that goes with each action of a step in the row. The kind of a step is its handler,
+const FIX = 'fix';
+// The handler that goes with each action of a step before Implement. The kind of a step is its handler,
 // whatever its action is called.
 const KINDS: Readonly<Record<string, string>> = { skill: OWN_STEP_HANDLER, run: OWN_COMMAND_HANDLER, ask: OWN_QUESTION_HANDLER };
 const actionOf = (handler: string): string | undefined => Object.keys(KINDS).find((action) => KINDS[action] === handler);
 
-const ONLY_ONE = 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.';
+const ONE_ROW = 'Put all the readers after implement in one row.';
+const BEHIND_FIX = 'Put this step behind fix: between implement and fix stand only the readers.';
+const NO_ROW_EDGE = 'No transition begins or ends at a reader of a row: remove it.';
+const INSERT_AFTER = 'Add another reader with insert_after and after: implement.';
 const PLACE = 'A step with the action skill stands right before or right after implement in the job\'s own sequence: insert it with before: implement or after: implement.';
 const elsewhere = (action: string): string => `A step with the action ${action} stands before implement, with insert_before, or in a workflow that has the workspace's own steps alone (workflows/<workspace>/<id>.yaml).`;
 const WHERE = 'Write before: implement over a template with Implement in its job sequence.';
@@ -30,7 +36,7 @@ const NO_WHEN = 'A step before implement takes no when: the steps before it have
 // Around their results in the Implementer's first prompt. job-stream.ts finds the block by these.
 export const EARLIER_OPEN = 'These are the results of the workflow steps before Implement.\n<earlier_steps>\n';
 export const EARLIER_CLOSE = '\n</earlier_steps>';
-export const INSERT_BEFORE = 'Add another step with insert_before and before: implement.';
+const INSERT_BEFORE = 'Add another step with insert_before and before: implement.';
 
 const boundTo = ({ bindings }: Flow, action: string): string | undefined => own(bindings.actions ?? {}, action)?.handler;
 const handlerOf = (workflow: Flow, node: Node | undefined): string | undefined => (node === undefined || isGroup(node) ? undefined : boundTo(workflow, node.action));
@@ -38,10 +44,10 @@ const handlerOf = (workflow: Flow, node: Node | undefined): string | undefined =
 const sequenceOf = ({ flow }: Flow): readonly Node[] => (flow.kind === 'sequential' ? flow.children : []);
 
 // Where the unbroken row of such steps right before this place begins.
-function rowStart(workflow: Flow, end: number, belongs: (handler: string | undefined) => boolean = isOwnHandler): number {
+function rowStart(workflow: Flow, end: number): number {
   const children = sequenceOf(workflow);
   let start = end;
-  while (start > 0 && belongs(handlerOf(workflow, children[start - 1]))) {
+  while (start > 0 && isOwnHandler(handlerOf(workflow, children[start - 1]))) {
     start -= 1;
   }
   return start;
@@ -128,12 +134,125 @@ export function readerEdgeProblems(workflow: Pick<Template, 'flow' | 'bindings' 
   ]);
 }
 
+// The readers after Implement. Two or more of them, also when some are off, make a row, which has rules
+// of its own. A single one is in readers only right behind an Implement. apart holds those that stand
+// elsewhere, between the other nodes from the Implement of the row to fix, and fix the step that the
+// row stands before.
+export type ReadersAfter = { row: boolean; implement?: string; readers: Reader[]; apart: Reader[]; between: Array<{ node: Node; path: Path }>; fix?: Step };
+
+function skillStepsIn(workflow: Flow, node: Node, path: Path): Reader[] {
+  return isGroup(node) ? node.children.flatMap((child, index) => skillStepsIn(workflow, child, [...path, 'children', index]))
+    : handlerOf(workflow, node) === OWN_STEP_HANDLER ? [{ step: node, path }] : [];
+}
+
+const placeOf = ({ path }: Reader): number => (path.length === 3 ? Number(path[2]) : -1);
+
+export function readersAfter(workflow: Flow): ReadersAfter {
+  const children = sequenceOf(workflow);
+  const first = children.findIndex((node) => isImplement(workflow, node));
+  const before = new Set(readersBefore(workflow).map(({ step }) => step));
+  const all = first < 0 ? [] : children.flatMap((node, index) => (index > first ? skillStepsIn(workflow, node, ['flow', 'children', index]) : [])).filter(({ step }) => !before.has(step));
+  const top = all.filter((reader) => placeOf(reader) >= 0);
+  if (all.length < 2) {
+    const behind = top.length === 0 ? undefined : children[placeOf(top[0]!) - 1]!;
+    return behind !== undefined && isImplement(workflow, behind) ? { row: false, implement: behind.id, readers: top, apart: [], between: [] } : { row: false, readers: [], apart: all, between: [] };
+  }
+  const isFix = (node: Node): node is Step => !isGroup(node) && node.id === FIX;
+  const regions = children.flatMap((node, start) => {
+    if (!isImplement(workflow, node)) {
+      return [];
+    }
+    const end = children.findIndex((other, index) => index > start && (isImplement(workflow, other) || isFix(other)));
+    const readers = top.filter((reader) => placeOf(reader) > start && (end < 0 || placeOf(reader) < end));
+    return readers.length === 0 ? [] : [{ start, readers }];
+  });
+  const [region] = regions;
+  if (region === undefined) {
+    return { row: true, readers: [], apart: all, between: [] };
+  }
+  const { start } = region;
+  const fixAt = children.findIndex((node, index) => index > start && isFix(node));
+  const [head] = region.readers;
+  // Without a fix the row ends where another node breaks it.
+  const readers = fixAt >= 0 ? region.readers : region.readers.filter((reader, index) => placeOf(reader) === placeOf(head!) + index);
+  const until = fixAt >= 0 ? fixAt : placeOf(readers.at(-1)!);
+  const inRow = new Set(readers.map(({ step }) => step));
+  return {
+    row: true, implement: children[start]!.id, readers, apart: all.filter(({ step }) => !inRow.has(step)),
+    between: children.flatMap((node, index) => (index > start && index < until && !top.some((reader) => placeOf(reader) === index) ? [{ node, path: ['flow', 'children', index] }] : [])),
+    ...(fixAt < 0 ? {} : { fix: children[fixAt] as Step }),
+  };
+}
+
+type Transition = NonNullable<Template['transitions']>[number];
+
+export const fixTransition = ({ id }: Pick<Step, 'id'>): Transition => ({ id: `${id}-fix`, from: { node: id, status: 'findings' }, to: FIX });
+
+// The rules of a row's place and of the transitions at it. Only the loader's own transition leads from a
+// reader, so nothing passes a reader by.
+export function rowProblems(workflow: Pick<Template, 'flow' | 'bindings' | 'transitions'>): Problem[] {
+  const { row, readers, apart, between, fix } = readersAfter(workflow);
+  if (!row) {
+    return [];
+  }
+  const byId = new Map(readers.map(({ step }) => [step.id, step]));
+  const generated = ({ id, from, to, when, cap }: Transition, step: Step): boolean => {
+    const made = fixTransition(step);
+    return goesToFix(step) && id === made.id && from.status === made.from.status && to === made.to && when === undefined && cap === undefined;
+  };
+  return [
+    ...apart.map(({ path }) => ({ path: [...path, 'action'], message: ONE_ROW })),
+    ...between.map(({ node, path }) => (isGroup(node) ? { path: [...path, 'id'], message: BEHIND_FIX } : { path: [...path, 'action'], message: BEHIND_FIX, byInsert: true })),
+    ...(fix !== undefined && fix.enabled !== false ? [] : readers.filter(({ step }) => step.enabled !== false)
+      .map(({ step, path }) => ({ path: [...path, 'action'], message: `The step ${step.id} needs the step fix, which stands in the job's sequence behind the readers.` }))),
+    ...(workflow.transitions ?? []).flatMap((transition, index): Problem[] => {
+      const from = byId.get(transition.from.node);
+      return [
+        ...(from === undefined || generated(transition, from) ? [] : [{ path: ['transitions', index, 'from', 'node'], message: NO_ROW_EDGE }]),
+        ...(byId.has(transition.to) ? [{ path: ['transitions', index, 'to'], message: NO_ROW_EDGE }] : []),
+      ];
+    }),
+  ];
+}
+
+// A route back to Implement starts the row anew when that turn ends, so what a reader said before is
+// left out. The attempts stand in the order in which they began.
+export function currentResults<R extends { attempt: string }>(workflow: Flow, results: Readonly<Record<string, R>>, attempts: WorkflowCheckpointV1['attempts'] | undefined): Readonly<Record<string, R>> {
+  const { row, implement, readers } = readersAfter(workflow);
+  if (!row || attempts === undefined) {
+    return results;
+  }
+  const visits = Object.keys(attempts);
+  const ended = visits.findLastIndex((visit) => attempts[visit]!.stepId === implement && attempts[visit]!.disposition === 'completed');
+  const old = new Set(readers.map(({ step }) => step.id).filter((id) => {
+    const result = own(results, id);
+    return result !== undefined && visits.indexOf(result.attempt) < ended;
+  }));
+  return old.size === 0 ? results : Object.fromEntries(Object.entries(results).filter(([id]) => !old.has(id)));
+}
+
+// No change is due inside the row, also behind a reader that asked for one.
+export const insideRow = ({ facts, results }: Conditions): Conditions => ({ facts: { ...facts, fix_due: false }, results });
+
+// How the row goes on behind the reader at this place: the readers that would run by these results, in
+// order, and those that asked for a change.
+export function restOfRow({ readers }: ReadersAfter, at: number, conditions: Conditions): { left: Step[]; asked: Step[] } {
+  const { results } = conditions;
+  const inside = insideRow(conditions);
+  const steps = readers.map(({ step }) => step);
+  const asks = (step: Step): boolean => {
+    const result: ConditionResult | undefined = own(results, step.id);
+    return goesToFix(step) && result !== undefined && effectiveStatus(result) === 'findings';
+  };
+  return { left: steps.slice(at + 1).filter((step) => stepEligible(step, inside)), asked: steps.filter(asks) };
+}
+
 // No template binds run and ask, so their names say more than that the action is unknown.
 export const unboundAction = (action: string): string => (action !== 'skill' && Object.hasOwn(KINDS, action) ? elsewhere(action) : 'Unknown action.');
 
-// Why such a step of a workflow with an Implementer stands in the wrong place. The step behind its row
-// can be at fault for that, and for a reader the one before it, so a file that changed one of them is
-// cited.
+// Why one of the workspace's own steps in a workflow with an Implementer stands in the wrong place. The
+// step behind its row can be at fault for that, and for a reader the one before it, so a file that
+// changed one of them is cited.
 export function placeProblem(workflow: Flow, { step, path }: Reader): Problem {
   const children = sequenceOf(workflow);
   const at: Path = [...path, 'action'];
@@ -147,9 +266,6 @@ export function placeProblem(workflow: Flow, { step, path }: Reader): Problem {
   const next = children.findIndex((node, place) => place > index && !isOwnHandler(handlerOf(workflow, node)));
   const [previous, behind] = [children[index - 1], children[next]];
   const byPrevious: Path[] = !reads || previous === undefined || isGroup(previous) ? [] : [['flow', 'children', index - 1, 'action']];
-  if (reads && handlerOf(workflow, children[rowStart(workflow, index, (each) => each === OWN_STEP_HANDLER) - 1]) === IMPLEMENT) {
-    return { path: at, message: ONLY_ONE, alternatives: byPrevious };
-  }
   return { path: at, message, alternatives: [
     ...byPrevious,
     ...(behind === undefined || isGroup(behind) ? [] : (handlerOf(workflow, behind) === IMPLEMENT ? ['enabled', 'when'] : ['action']).map((field) => ['flow', 'children', next, field])),
@@ -179,6 +295,42 @@ export function kindProblems(workflow: Flow, before: ReadonlyMap<Step, Bound>): 
     }
     return [{ path: step.action === was.action || Object.hasOwn(KINDS, step.action) ? binding : action, message: ONLY_KINDS }];
   });
+}
+
+// Why an entry of insert_after cannot name the step that it names: one before Implement takes nothing
+// behind it, and a reader comes in behind Implement by the name of Implement alone.
+export function insertRefusals(workflow: Flow): (insert: { after: string; step: Pick<Step, 'action'> }) => string | undefined {
+  const { readers, apart } = readersAfter(workflow);
+  const before = new Set(readersBefore(workflow).map(({ step }) => step.id));
+  const behind = new Set([...readers, ...apart].map(({ step }) => step.id));
+  const adds = ({ action }: Pick<Step, 'action'>): boolean => boundTo(workflow, action) === OWN_STEP_HANDLER;
+  return ({ after, step }) => (before.has(after) ? INSERT_BEFORE : behind.has(after) && adds(step) ? INSERT_AFTER : undefined);
+}
+
+// Puts what one file inserts behind the steps that it names, in the order of the file and each insert
+// with its own inserts behind it. following has the inserts of each step. A reader behind Implement goes
+// to the end of the row that the files under this one made. It returns what gives the new order of
+// some siblings, for the flow as it is before the first of them changes.
+export function placeInserts(workflow: Flow, following: ReadonlyMap<Step, readonly Step[]>): (siblings: readonly Node[]) => Node[] {
+  const { readers, apart } = readersAfter(workflow);
+  const standing = new Set<Node | undefined>([...readers, ...apart].map(({ step }) => step));
+  const withInserts = (step: Step): Step[] => [step, ...(following.get(step) ?? []).flatMap(withInserts)];
+  return (siblings) => {
+    const placed: Node[] = [];
+    let atEnd: Step[] = [];
+    siblings.forEach((child, index) => {
+      if (!standing.has(child)) {
+        placed.push(...atEnd);
+        atEnd = [];
+      }
+      placed.push(child);
+      const inserts = isGroup(child) ? [] : following.get(child) ?? [];
+      const toEnd = inserts.filter((step) => isImplement(workflow, child) && standing.has(siblings[index + 1]) && handlerOf(workflow, step) === OWN_STEP_HANDLER);
+      placed.push(...inserts.filter((step) => !toEnd.includes(step)).flatMap(withInserts));
+      atEnd.push(...toEnd.flatMap(withInserts));
+    });
+    return [...placed, ...atEnd];
+  };
 }
 
 export type InsertBefore = { before: string; step: WrittenStep };

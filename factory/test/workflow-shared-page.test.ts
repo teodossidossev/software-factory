@@ -5493,7 +5493,7 @@ test('a step of the shared file in a workspace: no "Add a step" and no "Remove t
   });
 });
 
-test('All workspaces: a step added, saved and removed again in the shared file alone; a removal is refused by the name of the workspace whose file names the step, an addition by the name of the one that has such a step of its own', async () => {
+test('All workspaces: a step added, saved and removed again in the shared file alone; a removal is refused by the name of the workspace whose file names the step, and one more is added also where a workspace has such a step of its own', async () => {
   await withSite(async (site) => {
     await site.put(HEAD);
     const form = await openForm(site, '#workflow?ws=_shared');
@@ -5514,11 +5514,15 @@ test('All workspaces: a step added, saved and removed again in the shared file a
     await clickNamed(form, 'save');
     assert.equal(await textIn(site, '_shared'), HEAD);
 
+    // Beside a reader of beta's own the shared file's is a second one, and it stands first there.
     await writeFile(site.path('beta'), withTdd(EXTENDS_SHARED));
     await addStep(form, 'grilling');
-    assert.equal(heading(page), 'New step');
-    assert.match(root(page).querySelector('.ws-new .fm-note')!.textContent, /^Not added\. beta would not pass its checks.*: Only one step with the action skill can stand after implement/);
-    assert.equal(await textIn(site, '_shared'), HEAD);
+    assert.deepEqual([heading(page), barLines(page)], ['Grilling', ['Added: Grilling']]);
+    await clickNamed(form, 'save');
+    const { selection, form: places } = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=beta', site.dashboard.url))).body) as { selection: Ok; form: { own_step_places: string[] } };
+    const beta = selection.nodes.map(({ id }) => id);
+    assert.deepEqual(beta.slice(beta.indexOf('implement'), beta.indexOf('fix') + 1), ['implement', 'grilling', 'tdd', 'fix']);
+    assert.deepEqual(places.own_step_places, ['implement'], 'one more reader can still stand after Implement');
   }, { others: ['beta'] });
 });
 

@@ -255,7 +255,7 @@ export function routedResult(result: WorkflowResult, attempts: WorkflowCheckpoin
 export function contextOf(checkpoint: WorkflowCheckpointV1, now: number, budget: EffectiveCaps | undefined): WorkflowContext {
   const { facts, edgeCapSettings, providerLimit } = checkpoint.context;
   const results = Object.fromEntries(Object.entries(checkpoint.results).map(([stepId, result]) => [stepId, routedResult(result, checkpoint.attempts)]));
-  return { facts, edgeCapSettings, results, usage: checkpoint.usage, now, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
+  return { facts, edgeCapSettings, results, usage: checkpoint.usage, now, attempts: checkpoint.attempts, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
 }
 
 export function sessionUsable(job: { session_id: string | null }, reference: string | null): boolean {

@@ -20,6 +20,7 @@ import { baselineRecovery, recoveredE2eStop, replaceUnfinished } from './e2e-bas
 import { type BatchRequest, confirmBatch, type Confirmed, replayAtStop, replayConfirmed } from './workflow-confirmation.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { isAncestor } from '../worktree.js';
 import { place } from '../workflow-graph.js';
 import { planParallel } from '../workflow-parallel.js';
 import { CAP_LIMITS, type CapSetting, factoryLimit, isGroup } from '../workflow-schema.js';
@@ -299,18 +300,20 @@ export class WorkflowRecovery implements WorkflowSide {
       await commits(current);
       return;
     }
-    if (outcome.kind === 'dispatch' && ['working', 'awaiting_review', 'preparing_mr'].includes(current.state)) {
+    // A paused review goes on from the step at the cursor or sends the Fix that is due there, and both ask
+    // for an attempt. Resume does not recover again, so begin it here, as for a job in awaiting_review.
+    const resumes = outcome.kind === 'dispatch' && current.paused?.from === 'awaiting_review' && !isDeliveryStep(workflow, outcome.stepId);
+    if (outcome.kind === 'dispatch' && (resumes || ['working', 'awaiting_review', 'preparing_mr'].includes(current.state))) {
       const at = new Date(now).toISOString();
-      const begun = await recovery.store.beginAttempt(positionOf(outcome.checkpoint), at, usageKeysOf(workflow, outcome.stepId));
-      const node = place(workflow.flow).find((placed) => placed.node.id === outcome.stepId)?.node;
-      if (node !== undefined && isGroup(node) && node.kind === 'parallel') {
-        await recovery.store.beginJoin(planParallel(workflow, { ...positionOf(begun), attempt: begun.position.attempt! }, contextOf(begun, now, budgetOf(recovery.snapshot))), at, (childId) => usageKeysOf(workflow, childId));
-      }
+      await openJoin(recovery, await recovery.store.beginAttempt(positionOf(outcome.checkpoint), at, usageKeysOf(workflow, outcome.stepId)), now);
       if (!manualReset) {
         await this.#replay(job, { ...recovery, checkpoint: await recovery.store.load() }, false);
       }
       return;
     }
+    // A review round can have begun before its join was open, whatever the job's state says: working behind a turn,
+    // awaiting_review behind a reader that asked for no change, or paused since.
+    await (outcome.kind === 'running' && phaseOf(workflow, outcome.stepId) === 'awaiting_review' ? openJoin(recovery, outcome.checkpoint, now) : undefined);
     const join = outcome.kind === 'running' ? outcome.checkpoint.joins?.[outcome.attempt] : undefined;
     if (outcome.kind === 'running' && current.state === 'working' && implementerStep(workflow, outcome.stepId) && this.#adapters.resend !== undefined) {
       // The job records a new session at init. The checkpoint gets it when the turn ends.
@@ -352,13 +355,13 @@ export class WorkflowRecovery implements WorkflowSide {
       await this.#adapters.replayCheckFix(current);
     } else if (outcome.kind === 'running' && current.state === 'working' && phaseOf(workflow, outcome.stepId) === 'awaiting_review' && this.#adapters.republishTurn !== undefined) {
       // The checkpoint entered review before the job's state was published.
-      await this.#adapters.republishTurn(current);
+      await this.#adapters.republishTurn(await publishedJob(this.#store.jobs, current, outcome.checkpoint));
     } else if (outcome.kind === 'delivery_interrupted') {
       return; // Delivery recovery stops an interrupted commit or repairs the hand-over.
     } else if (outcome.kind === 'needs_human' || outcome.kind === 'proof_lost') {
       await stopInvalidRecovery(this.#ports, current);
     } else if ((outcome.kind === 'human_stop' || outcome.kind === 'cost_stop') && last !== null) {
-      await this.publish(current, workflow, last.id, outcome.decision);
+      await this.publish(await publishedJob(this.#store.jobs, current, outcome.checkpoint), workflow, last.id, outcome.decision);
     } else if (last !== null && last.id.startsWith('command:')) {
       await this.publish(current, workflow, last.id, last.decision);
     }
@@ -607,6 +610,33 @@ export class WorkflowRecovery implements WorkflowSide {
       return (await this.#store.jobs.read(job.workspace, job.ticket))?.state === 'needs_human' ? 'failed' : 'resumed';
     });
   }
+}
+
+// Open the join of the parallel group at the cursor, unless it is open. Without one the round's reviewers
+// have no attempts of their own, and what they cost is lost.
+async function openJoin({ snapshot, store }: Pick<Recovery, 'snapshot' | 'store'>, checkpoint: WorkflowCheckpointV1, at: number): Promise<void> {
+  const { workflow } = snapshot.payload;
+  const { stepId, attempt } = checkpoint.position;
+  const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
+  if (attempt === null || node === undefined || !isGroup(node) || node.kind !== 'parallel' || checkpoint.joins?.[attempt] !== undefined) {
+    return;
+  }
+  await store.beginJoin(planParallel(workflow, { ...positionOf(checkpoint), attempt }, contextOf(checkpoint, at, budgetOf(snapshot))), new Date(at).toISOString(), (childId) => usageKeysOf(workflow, childId));
+}
+
+// A turn publishes its iteration before job.json names it. After a cut in between, give the job what the
+// turn's end would have saved. The result bound to the turn's attempt names the iteration: its gate binds
+// it only once the iteration is complete. One that cannot be read fails the recovery, because the readers
+// would otherwise get the version before the turn.
+async function publishedJob(jobs: Pick<JobStorePort['jobs'], 'readMeta'>, job: Job, { attempts, decisions }: Pick<WorkflowCheckpointV1, 'attempts' | 'decisions'>): Promise<Job> {
+  const turn = decisions.last?.decision.source.attempt ?? null;
+  const bound = turn === null ? undefined : attempts[turn]?.resultRef;
+  if (job.state !== 'working' || bound?.step !== 'implementer' || bound.iteration <= job.iteration) {
+    return job;
+  }
+  const { base_commit: base = job.base_commit } = await jobs.readMeta(job.workspace, job.ticket, bound.iteration);
+  const onTarget = job.worktree !== null && job.target_commit !== null && job.target_commit !== job.base_commit && (await isAncestor(job.worktree, job.target_commit, 'HEAD'));
+  return { ...job, iteration: bound.iteration, base_commit: base, ...(onTarget ? { mr_conflict_turn: false } : {}), ...(job.unpublished_cost_usd === undefined ? {} : { unpublished_cost_usd: 0 }) };
 }
 
 export function stopInvalidRecovery(ports: WorkflowPorts, job: Job): Promise<void> {

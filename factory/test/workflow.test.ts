@@ -3380,7 +3380,7 @@ const NO_SKILL = 'A step with the action skill needs at least one skill: name it
 const ONLY_READERS = 'Write executor: claude or executor: codex for a skill step.';
 const PLACE = 'A step with the action skill stands right before or right after implement in the job\'s own sequence: insert it with before: implement or after: implement.';
 
-test('an own step refused, each at its line in words that say what to write: no skill, another place, a second one, a field it does not take, another executor, and findings on any other step', async () => {
+test('an own step refused, each at its line in words that say what to write: no skill, another place, a second one behind the first, a field it does not take, another executor, and findings on any other step', async () => {
   // Each refusal is the only one of its file: [the file, the text it is cited at, the field, the message].
   const second = '  - {after: human_review, step: {id: second_look, executor: claude, action: skill, skills: [tdd]}}';
   const refusals: Array<[string, string, string, string]> = [
@@ -3388,7 +3388,7 @@ test('an own step refused, each at its line in words that say what to write: no 
     [ownStep({ skills: undefined }), 'step:', 'insert_after.0.step.skills', NO_SKILL],
     [ownStep({}, [], 'clean'), 'action', 'insert_after.0.step.action', PLACE],
     [ownStep({}, [], 'mr_text'), 'action', 'insert_after.0.step.action', PLACE],
-    [ownStep({}, [second]), 'action: skill, ', 'insert_after.1.step.action', 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.'],
+    [ownStep({}, [second]), 'after: human_review', 'insert_after.1.after', 'Add another reader with insert_after and after: implement.'],
     [ownStep({ session: 'fresh' }), 'session', 'insert_after.0.step.session', 'A step with the action skill takes no session: it always runs in a session of its own.'],
     [ownStep({ hooks: '{before: []}' }), 'hooks', 'insert_after.0.step.hooks', 'A step with the action skill takes no hooks: put them on the implement step.'],
     [ownStep({ principles: '[tdd]' }), 'principles', 'insert_after.0.step.principles', 'A step with the action skill takes no principles: write them into a skill the step names.'],
@@ -3531,16 +3531,195 @@ test('an own step in a template: refused in a parallel group and after another s
   assert.match(failureSync(() => buildWorkflow('own', template([write, look, always]))).join('\n'), /^own\.yaml:\d+:\d+: flow\.children\.2\.when: When the step look asks for no change, [^\n]+$/);
   // The place goes by the handler, not by the step's name.
   assert.deepEqual(buildWorkflow('own', template([write, look, fix])).workflow.transitions, [{ id: 'look-fix', from: { node: 'look', status: 'findings' }, to: 'fix' }]);
-  // Only one in a whole workflow, also when a second step of the handler implement stands in it.
-  const again = [{ ...write, id: 'rewrite' }, { ...look, id: 'relook' }];
-  assert.deepEqual(failureSync(() => buildWorkflow('own', template([write, look, ...again, fix]))).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, '')),
-    ['flow.children.3.action: Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.']);
   const messages = (children: unknown[], transitions?: unknown[]): string[] => failureSync(() => buildWorkflow('own', template(children, transitions))).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, ''));
   assert.deepEqual(messages([look, fix]), [`flow.children.0.action: ${PLACE}`]);
   assert.deepEqual(messages([write, fix, look]), [`flow.children.2.action: ${PLACE}`]);
   assert.deepEqual(messages([write, { id: 'both', kind: 'parallel', children: [look] }, fix]), [`flow.children.1.children.0.action: ${PLACE}`]);
   assert.deepEqual(messages([{ id: 'inner', kind: 'sequential', children: [write, look] }, fix]), [`flow.children.0.children.1.action: ${PLACE}`]);
   assert.deepEqual(messages([write, look, fix], [{ id: 'look-fix', from: { node: 'look', status: 'fail' }, to: 'fix' }]).map((line) => line.replace(/^\S+: /, '')), ['Duplicate transition ID.']);
+});
+
+// ---------- Several readers after Implement: a row ----------
+
+const ONE_ROW = 'Put all the readers after implement in one row.';
+const BEHIND_FIX = 'Put this step behind fix: between implement and fix stand only the readers.';
+const NAME_IMPLEMENT = 'Add another reader with insert_after and after: implement.';
+const NO_ROW_EDGE = 'No transition begins or ends at a reader of a row: remove it.';
+const needsFix = (id: string): string => `The step ${id} needs the step fix, which stands in the job's sequence behind the readers.`;
+const childIds = (workflow: Template): string[] => workflow.flow.children.map(({ id }) => id);
+const upToFix = (workflow: Template): string[] => childIds(workflow).slice(0, childIds(workflow).indexOf('fix') + 1);
+const toFix = (id: string): object => ({ id: `${id}-fix`, from: { node: id, status: 'findings' }, to: 'fix' });
+const later = (id: string, more = '', after = 'implement'): string => `  - {after: ${after}, step: {${readerStep(id, more)}}}`;
+const inserts = (...lines: string[]): string[] => ['insert_after:', ...lines];
+
+// A template of one job sequence. Its Implement is called write, and fix has the one condition of a Fix.
+const R = {
+  write: { id: 'write', executor: 'claude', action: 'write' },
+  look: { id: 'look', executor: 'claude', action: 'skill', skills: ['tdd'] },
+  again: { id: 'again', executor: 'claude', action: 'skill', skills: ['tdd'] },
+  check: { id: 'check', executor: 'command', action: 'tests', command: 'tests', lock: null, ports: [] },
+  fix: { id: 'fix', executor: 'claude', action: 'fix', when: { fact: 'fix_due', equals: true } },
+};
+const advising = (step: object): object => ({ ...step, findings: 'comments' });
+const rowTemplate = (children: unknown[], transitions: unknown[] = []): string => JSON.stringify({
+  schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+  bindings: {
+    executors: { claude: { kind: 'agent', handler: 'claude' }, command: { kind: 'command', handler: 'command' } },
+    actions: { write: { executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, skill: { executor: 'claude', handler: 'skill' }, tests: { executor: 'command', handler: 'tests' } },
+    commands: { tests: { setting: 'test_command' } },
+  },
+  flow: { id: 'root', kind: 'sequential', children }, transitions,
+});
+const rowOf = (children: unknown[], transitions?: unknown[]): Template => buildWorkflow('own', rowTemplate(children, transitions)).workflow;
+const rowRefusals = (children: unknown[], transitions?: unknown[]): string[] => failureSync(() => rowOf(children, transitions)).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, ''));
+
+test('a row of readers after Implement from the settings files: the shared file\'s first, then those of an own workflow and of the workspace over it, each file in its own order; a later file changes one by its ID; a reader with findings: comments gets no transition', async () => {
+  const root = await worldOf({
+    '_shared.yaml': differences('classic', ...inserts(later('shared_one', ', optional: true'),later('shared_two', ', findings: comments'))),
+    'demo.yaml': differences('shared', 'steps: {shared_one: {model: own-model, enabled: false}, shared_two: {findings: fix}}', ...inserts(later('mine_one'), later('mine_two', ', findings: comments'))),
+    'demo/quick.yaml': differences('default', 'steps: {mine_two: {effort: low}}', ...inserts(later('over'))),
+  });
+  const mine = await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers);
+  assert.deepEqual(upToFix(mine.workflow), ['implement', 'shared_one', 'shared_two', 'mine_one', 'mine_two', 'fix']);
+  const { transitions } = await effective(await settings());
+  assert.deepEqual(mine.workflow.transitions, [...transitions!, toFix('shared_one'), toFix('shared_two'), toFix('mine_one')]);
+  assert.deepEqual([saysAt(mine, 'shared_one', 'model'), saysAt(mine, 'shared_two', 'findings'), saysAt(mine, 'shared_two', 'skills')], [['own-model', DEMO_FILE], ['fix', DEMO_FILE], [['tdd'], 'workflows/_shared.yaml']]);
+  const quick = await loadChosen(root, QUICK);
+  assert.deepEqual(upToFix(quick.workflow), ['implement', 'shared_one', 'shared_two', 'mine_one', 'mine_two', 'over', 'fix']);
+  assert.deepEqual([saysAt(quick, 'mine_two', 'effort'), saysAt(quick, 'over', 'action')], [['low', QUICK_FILE], ['skill', QUICK_FILE]]);
+  // An own workflow under the workspace's settings comes between the shared file and them.
+  await writeFile(join(root, 'workflows', 'demo', 'careful.yaml'), differences('shared', ...inserts(later('own_one'))));
+  await writeFile(join(root, 'workflows', 'demo.yaml'), differences('careful', ...inserts(later('mine_one'))));
+  assert.deepEqual(upToFix((await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers)).workflow), ['implement', 'shared_one', 'shared_two', 'own_one', 'mine_one', 'fix']);
+});
+
+test('the readers of a row on the Workflow page: each is a step with its own values, their files and its choices, and each transition shows', async () => {
+  const root = await sharing(differences('classic', ...inserts(later('first', ', model: shared-model'))), differences('shared', 'steps: {first: {effort: low}}', ...inserts('  - {after: implement, step: {id: second, executor: codex, action: skill, skills: [tdd], findings: comments}}')));
+  const view = projectWorkflowView('demo', await loadWorkflow('demo', root), ENTRY, VIEW_CONFIG);
+  const steps = ['first', 'second'].map((id) => view.nodes.find((node) => node.id === id)!);
+  assert.deepEqual(steps.map((step) => step.type === 'step' && [step.added_in, step.executor_handler, step.model, step.model_in, step.effort, step.effort_in, step.findings, step.findings_in, step.skills, step.enabled]), [
+    ['shared', 'claude', 'shared-model', 'shared', 'low', 'overlay', 'fix', null, ['tdd'], true], ['overlay', 'codex', null, null, null, null, 'comments', 'overlay', ['tdd'], true],
+  ]);
+  assert.deepEqual(['first', 'second'].map((id) => view.choices?.[`steps.${id}.effort`]?.agent), ['claude', 'codex']);
+  assert.deepEqual(['first', 'second'].map((id) => view.choices?.[`steps.${id}.findings`]?.own), [false, true]);
+  assert.deepEqual(view.transitions.filter(({ id }) => ['first-fix', 'second-fix'].includes(id)).map(({ from, status, to, cap }) => [from, status, to, cap]), [['first', 'findings', 'fix', null]]);
+});
+
+test('a saved workflow with a row: it reads back with the transition of the reader that takes one, and any other transition at a reader is refused, also that form at a reader with findings: comments', async () => {
+  const saved = JSON.parse(JSON.stringify(await effective(await settings(differences('classic', ...inserts(later('asks'), later('advises', ', findings: comments'))))))) as Template;
+  assert.deepEqual(saved.transitions!.filter(({ from }) => ['asks', 'advises'].includes(from.node)), [toFix('asks')]);
+  assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(saved))), saved);
+  const refused = async (...more: object[]): Promise<string[]> => failure(() => validateEffectiveWorkflow({ ...saved, transitions: [...saved.transitions!.filter(({ id }) => id !== 'asks-fix'), ...more] }));
+  const index = saved.transitions!.length - 1;
+  const at = (field: string): string => `transitions.${index}.${field}: ${NO_ROW_EDGE}`;
+  // One that is missing is not looked for.
+  assert.doesNotThrow(() => validateEffectiveWorkflow({ ...saved, transitions: saved.transitions!.slice(0, -1) }));
+  for (const [edge, field] of [
+    [toFix('advises'), 'from.node'], [{ ...toFix('asks'), id: 'mine' }, 'from.node'], [{ ...toFix('asks'), when: { fact: 'fix_due', equals: true } }, 'from.node'], [{ ...toFix('asks'), cap: 3 }, 'from.node'],
+    [{ ...toFix('asks'), from: { node: 'asks', status: 'pass' } }, 'from.node'], [{ ...toFix('asks'), to: 'review_round' }, 'from.node'], [{ id: 'in', from: { node: 'implement', status: 'fail' }, to: 'advises' }, 'to'],
+  ] as const) {
+    const said = await refused(edge);
+    assert.ok(said.some((line) => line.endsWith(at(field))), `${JSON.stringify(edge)}\n${said.join('\n')}`);
+  }
+});
+
+test('a row in a template: the readers in one unbroken row behind the Implement that they read, each told its place, and only readers up to fix', () => {
+  const { write, look, again, check, fix } = R;
+  assert.deepEqual(rowOf([write, look, advising(again), fix]).transitions, [toFix('look')]);
+  assert.deepEqual(rowOf([write, look, again, fix]).transitions, [toFix('look'), toFix('again')]);
+  // The place of a second reader.
+  assert.deepEqual(rowRefusals([write, look, fix, again]), [`flow.children.3.action: ${ONE_ROW}`]);
+  assert.deepEqual(rowRefusals([write, look, fix, { id: 'inner', kind: 'sequential', children: [again] }]), [`flow.children.3.children.0.action: ${ONE_ROW}`]);
+  assert.deepEqual(rowRefusals([write, { id: 'both', kind: 'parallel', join: 'all_pass', children: [look, again] }, fix]), [`flow.children.1.children.0.action: ${ONE_ROW}`, `flow.children.1.children.1.action: ${ONE_ROW}`]);
+  // Between Implement and fix: before the row, in it and behind it, a step at its action and a group at its ID, also an empty one.
+  const inner = { id: 'inner', kind: 'sequential', children: [check] };
+  const empty = { id: 'empty', kind: 'sequential', children: [] };
+  for (const readers of [[look, again], [advising(look), advising(again)], [look, advising(again)]]) {
+    for (const [between, field] of [[check, 'action'], [inner, 'id'], [empty, 'id']] as const) {
+      for (const place of [0, 1, 2]) {
+        assert.deepEqual(rowRefusals([write, ...readers.toSpliced(place, 0, between), fix]), [`flow.children.${place + 1}.${field}: ${BEHIND_FIX}`], `${JSON.stringify(between)} ${place}`);
+      }
+    }
+  }
+  // Behind a single reader another step still stands, as before.
+  assert.deepEqual(childIds(rowOf([write, advising(look), check, fix])), ['write', 'look', 'check', 'fix']);
+});
+
+test('each reader of a row that is on needs the step fix behind it, with findings: comments too, and a condition of fix is held against every one of them; a row that is off needs none', () => {
+  const { write, look, again, fix } = R;
+  const off = { optional: true, enabled: false };
+  const both = (at: number): string[] => [`flow.children.${at}.action: ${needsFix('look')}`, `flow.children.${at + 1}.action: ${needsFix('again')}`];
+  assert.deepEqual(rowRefusals([write, advising(look), advising(again)]), both(1));
+  assert.deepEqual(rowRefusals([write, advising(look), { ...advising(again), ...off }]), both(1).slice(0, 1));
+  assert.deepEqual(rowRefusals([write, look, again, { ...fix, ...off }]), both(1));
+  assert.ok(both(1).every((line) => rowRefusals([write, look, again, { id: 'inner', kind: 'sequential', children: [fix] }]).includes(line)));
+  assert.ok(both(2).every((line) => rowRefusals([fix, write, look, again]).includes(line)));
+  assert.deepEqual(childIds(rowOf([write, { ...advising(look), ...off }, { ...advising(again), ...off }])), ['write', 'look', 'again']);
+  // A single reader with findings: comments needs none either, and the job goes on behind it.
+  const single = rowOf([write, advising(look), R.check]);
+  assert.deepEqual([childIds(single), single.transitions], [['write', 'look', 'check'], []]);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  const next = (stepId: string): unknown => {
+    const decision = evaluateSequential(single, { stepId, attempt: 'A1', iterations: 1, edgeUses: {} }, { stepId, attempt: 'A1', status: 'pass', findings: [] }, { facts: { fix_due: false }, results: {}, usage, now: 0, edgeCapSettings: {} });
+    return 'to' in decision ? decision.to : decision.kind;
+  };
+  assert.deepEqual([next('write'), next('look')], ['look', 'check']);
+  const { when: _when, ...always } = fix;
+  assert.deepEqual(rowRefusals([write, look, advising(again), always]).map((line) => line.replace(/ asks for no change.*/s, '')), ['flow.children.3.when: When the step look', 'flow.children.3.when: When the step again']);
+  // All of them have passed there, so a Fix that one's pass could start is refused.
+  assert.equal(rowRefusals([write, look, again, { ...fix, when: { any: [fix.when, { all: [{ result: 'look', status: 'pass' }, { result: 'again', status: 'pass' }] }] } }]).length, 2);
+});
+
+test('no transition begins or ends at a reader of a row but the loader\'s own, whose ID stays taken; one from Implement past the row holds, and a single reader keeps its transitions', () => {
+  const { write, look, again, fix } = R;
+  const row = [write, look, advising(again), fix];
+  const edge = (from: string, to: string, status = 'fail'): object => ({ id: 'edge', from: { node: from, status }, to, cap: 1 });
+  assert.deepEqual(rowRefusals(row, [edge('look', 'fix')]), [`transitions.0.from.node: ${NO_ROW_EDGE}`]);
+  assert.deepEqual(rowRefusals(row, [edge('fix', 'again')]), [`transitions.0.to: ${NO_ROW_EDGE}`]);
+  assert.deepEqual(rowRefusals(row, [edge('look', 'again')]), [`transitions.0.from.node: ${NO_ROW_EDGE}`, `transitions.0.to: ${NO_ROW_EDGE}`]);
+  assert.deepEqual(rowRefusals(row, [toFix('again')]), [`transitions.0.from.node: ${NO_ROW_EDGE}`]);
+  assert.ok(rowRefusals(row, [toFix('look')]).some((line) => line.endsWith(': Duplicate transition ID.')));
+  assert.deepEqual(rowOf([...row, R.check], [{ id: 'past', from: { node: 'write', status: 'pass' }, to: 'check' }]).transitions!.map(({ id }) => id), ['past', 'look-fix']);
+  assert.deepEqual(rowOf([write, look, fix], [edge('look', 'fix')]).transitions!.map(({ id }) => id), ['edge', 'look-fix']);
+});
+
+test('two Implement steps: a reader behind each makes no row, one between them is a single reader, and one behind an Implement that is off or has a condition reads before the second', () => {
+  const { write, look, again, fix } = R;
+  const rewrite = { ...write, id: 'rewrite' };
+  const said = rowRefusals([write, look, rewrite, again, fix]);
+  assert.ok(said.includes(`flow.children.3.action: ${ONE_ROW}`), said.join('\n'));
+  assert.deepEqual(rowOf([write, look, rewrite, fix]).transitions, [toFix('look')]);
+  for (const passed of [{ optional: true, enabled: false }, { when: { fact: 'fix_due', equals: true } }]) {
+    const workflow = rowOf([{ ...write, ...passed }, look, rewrite, again, fix]);
+    assert.deepEqual([workflow.flow.children.map((node) => (node as Step).findings), workflow.transitions], [[undefined, 'comments', undefined, undefined, undefined], [toFix('again')]]);
+    assert.deepEqual(rowOf([{ ...write, ...passed }, look, rewrite, again, { ...look, id: 'third' }, fix]).transitions, [toFix('again'), toFix('third')]);
+  }
+});
+
+test('an entry of insert_after beside a row is refused at after: one that adds a reader by the name of another, also of the same file and of a lower one, one that puts another step between implement and fix, by any name; a single reader keeps such a step behind it', async () => {
+  const simplify = (after: string, more = ''): string => `  - {after: ${after}, step: {id: polish, executor: claude, action: simplify${more}}}`;
+  const resumed = 'steps: {fix: {session: {resume: polish}}}';
+  const cases: Array<[text: string, needle: string, line: string]> = [
+    [differences('classic', ...inserts(later('one'), later('two', '', 'one'))), 'after: one', `insert_after.1.after: ${NAME_IMPLEMENT}`],
+    [differences('classic', ...inserts(later('one'), later('two'), later('three', '', 'two'))), 'after: two', `insert_after.2.after: ${NAME_IMPLEMENT}`],
+    [differences('classic', resumed, ...inserts(later('one', ', findings: comments'), later('two', ', findings: comments'), simplify('two'))), 'after: two', `insert_after.2.after: ${BEHIND_FIX}`],
+    [differences('classic', ...inserts(later('one'), later('two', ', findings: comments'), simplify('two'))), 'after: two', `insert_after.2.after: ${BEHIND_FIX}`],
+    [differences('classic', ...inserts(later('one'), later('two'), simplify('one'))), 'after: one', `insert_after.2.after: ${BEHIND_FIX}`],
+    [differences('classic', ...inserts(simplify('implement'), later('one'), later('two'))), 'after: implement', `insert_after.0.after: ${BEHIND_FIX}`],
+  ];
+  for (const [text, needle, line] of cases) {
+    assert.deepEqual(await failure(async () => effective(await settings(text))), [`${DEMO_FILE}:${at(text, needle)}: ${line}`], text);
+  }
+  const behind = differences('shared', ...inserts(later('two', '', 'one')));
+  assert.deepEqual(await failure(async () => effective(await sharing(differences('classic', ...inserts(later('one'))), behind))), [`${DEMO_FILE}:${at(behind, 'after: one')}: insert_after.0.after: ${NAME_IMPLEMENT}`]);
+  // The shared file puts its step behind its single reader. The workspace's second one makes the row, and the shared entry is the one in the way.
+  const shared = differences('classic', ...inserts(later('one'), simplify('one', ', optional: true, enabled: false')));
+  assert.deepEqual(await failure(async () => effective(await sharing(shared, differences('shared', ...inserts(later('two')))))), [`workflows/_shared.yaml:${at(shared, 'after: one')}: insert_after.1.after: ${BEHIND_FIX}`]);
+  // Behind a reader before Implement nothing is inserted, as before.
+  const early = differences('classic', ...readersOf(readerLine('early')), ...inserts(later('one'), later('two', '', 'early')));
+  assert.deepEqual(await failure(async () => effective(await settings(early))), [`${DEMO_FILE}:${at(early, 'after: early')}: insert_after.1.after: ${AFTER}`]);
+  const single = await effective(await settings(differences('classic', resumed, ...inserts(later('one', ', findings: comments'), simplify('one')))));
+  assert.deepEqual([upToFix(single), stepOf(single, 'fix').session], [['implement', 'one', 'polish', 'fix'], { resume: 'polish' }]);
 });
 
 test('an own step on the Workflow page: its YAML holds findings and the page shows the transition; no step of the template offers findings', async () => {
@@ -5104,14 +5283,13 @@ test('an own file over the default: what the merged workflow does not allow is r
     '  - after: merge', '    step: {id: tell_team, executor: builtin, action: message, to: SF_TEAM_SECRET, text: Merged}');
   const root = await worldOf({ '_shared.yaml': differences('classic'), 'demo.yaml': settingsText });
   const [PLANNED, LANDED] = ['Set planning in the workspace settings file.', 'Set landing in the workspace settings file.'];
-  const only = 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.';
   const cases: ReadonlyArray<readonly [text: string, ...told: Array<readonly [needle: string, line: string]>]> = [
     [differences('default', 'steps: {implement: {effort: turbo}}'), ['effort', 'steps.implement.effort: Effort must be one of low, medium, high, xhigh, max.']],
     [differences('default', 'steps: {reader: {skills: [absent]}}'), ['skills', 'steps.reader.skills: Skill 1 is not installed (sf skills lists the installed ones).']],
     [differences('default', 'steps: {reader: {enabled: false}}'), ['enabled', 'steps.reader.enabled: Only an optional step can be disabled.']],
-    // Beside the settings' own step, which had the place alone, and with its ID, or with one that the plan or the end has.
-    [differences('default', ...insertOf('implement', readerStep('mine'))), ['action', `insert_after.0.step.action: ${only}`]],
-    [differences('default', ...insertOf('clean', readerStep('tell_team', ', findings: comments'))), ['action', `insert_after.0.step.action: ${PLACE}`], ['id: tell_team', 'insert_after.0.step.id: Duplicate node ID.']],
+    // Behind the settings' own step, elsewhere, and with an ID that the end has.
+    [differences('default', ...insertOf('reader', readerStep('mine'))), ['after: reader', 'insert_after.0.after: Add another reader with insert_after and after: implement.']],
+    [differences('default', ...insertOf('clean', readerStep('tell_team', ', findings: comments'))), ['action', `insert_after.0.step.action: ${ONE_ROW}`], ['id: tell_team', 'insert_after.0.step.id: Duplicate node ID.']],
     [differences('default', 'steps: {plan_words: {model: m}, nowhere: {model: m}}'), ['plan_words', `steps.plan_words: ${PLANNED}`], ['nowhere', 'steps.nowhere: Unknown template step.']],
     [differences('default', ...insertOf('plan_words', readerStep('mine'))), ['after: plan', `insert_after.0.after: ${PLANNED}`]],
     [differences('default', ...insertOf('merge', readerStep('mine'))), ['after: merge', `insert_after.0.after: ${LANDED}`]],
@@ -5438,7 +5616,7 @@ test('readers before Implement in a template: a row right before the first one, 
   // Settings put a reader only before a step that is called implement.
   const over = differences('own', ...readersOf(readerLine('look_first')));
   assert.deepEqual(failureSync(() => buildWorkflow('own', template([write, fix]), { workspace: 'demo', text: over })), [`${DEMO_FILE}:${at(over, 'before: implement')}: insert_before.0.before: ${PLACED}`]);
-  assert.deepEqual(messages([write, look, again, { ...write, id: 'rewrite' }, fix]), ['flow.children.2.action: Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.']);
+  assert.deepEqual(messages([write, look, again, { ...write, id: 'rewrite' }, fix]), [`flow.children.3.action: ${BEHIND_FIX}`]);
   assert.deepEqual(messages([look, fix, write]), [`flow.children.0.action: ${PLACE}`]);
   assert.deepEqual(messages([{ ...look, findings: 'fail' }, { ...write, optional: true, enabled: false }, fix]).map((line) => line.split(':')[0]), ['flow.children.0.findings', 'flow.children.0.action']);
   assert.deepEqual(messages([{ ...look, id: 'mr_text' }, write, fix]), ['flow.children.0.id: The factory has a step of its own with the ID mr_text. Give this step another ID.']);
@@ -5658,6 +5836,24 @@ test('commands and questions before Implement: a shell text, a listed command, a
   }
   const printed = validateEffectiveWorkflow(parseYaml(workflowYaml(workflow)));
   assert.deepEqual([printed.flow, printed.bindings], [workflow.flow, workflow.bindings]);
+});
+
+test('a command and a question before Implement beside a row of readers after it: each row keeps its order and its rules, and a command or a question between Implement and fix is refused at after and at its action', async () => {
+  const rows = [...readersOf(entryOf(SETUP), entryOf(READY)), ...inserts(later('one'), later('two', ', findings: comments'))];
+  const { transitions } = await effective(await settings());
+  await inEachFile(async (_file, _text, load) => {
+    const workflow = await load();
+    assert.deepEqual([upToFix(workflow), workflow.transitions], [['setup', 'ready', 'implement', 'one', 'two', 'fix'], [...transitions!, toFix('one')]]);
+    assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(workflow))), workflow);
+  }, ...rows);
+  for (const [action, step] of [['run', 'id: launch, executor: command, action: run, command: setup, lock: null, ports: []'], ['ask', 'id: launch, executor: builtin, action: ask, text: Go?']] as const) {
+    for (const after of ['implement', 'one', 'two']) {
+      await inEachFile(async (file, text, load) => {
+        const place = at(text, `after: ${after}, step: {id: launch`);
+        assert.deepEqual(await failure(load), [`${file}:${place}: insert_after.2.after: ${BEHIND_FIX}`, `${file}:${at(text, `action: ${action}`, 2)}: insert_after.2.step.action: ${elsewhere(action)}`], `${action} ${after}`);
+      }, ...rows, `  - {after: ${after}, step: {${step}}}`);
+    }
+  }
 });
 
 test('the bindings of run and ask before Implement: each comes with an entry of its action alone and brings its executor; what a file or its base binds stays; without a command or a question the workflow is byte for byte the one without them', () => {

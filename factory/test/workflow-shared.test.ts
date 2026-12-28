@@ -880,7 +880,7 @@ test('settings that do not load refuse a Task that names a sound workflow; so do
   await putReaders(root, 'look', broken);
   await writeFile(join(root, OWN), file('look'));
   for (const lines of [[], ['workflow: readers']]) {
-    assert.deepEqual(await failure(() => loadWorkflow('app', root, taskOf(...lines))), [`${at('workflows/app/look.yaml', broken, 'action: tests')}: flow.children.1.action: Use the action skill, which reads, or run, which runs a command.`]);
+    assert.deepEqual(await failure(() => loadWorkflow('app', root, taskOf(...lines))), [`${at('workflows/app/look.yaml', broken, 'action: tests')}: flow.children.1.action: Use the action skill, which reads, run, which runs a command, or ask, which asks a person.`]);
   }
   await rm(join(root, OWN));
   assert.equal((await loadWorkflow('app', root, taskOf('workflow: readers'))).template, READERS);
@@ -890,20 +890,20 @@ test('the rules of an own file hold for what the settings make of it: a fault th
   const insert = (step: string, after = 'first'): string => file('readers', 'insert_after:', `  - after: ${after}`, `    step: {id: again, executor: claude, ${step}}`);
   const root = await settings();
   await putReaders(root);
-  const FIX = 'Use findings: comments. This workflow has no Fix step.';
-  const ACTION = 'Use the action skill, which reads, or run, which runs a command.';
+  const FIX = 'Use findings: comments or findings: fail. This workflow has no Fix step.';
+  const ACTION = 'Use the action skill, which reads, run, which runs a command, or ask, which asks a person.';
   const HANDLER = 'bindings: {actions: {skill: {executor: claude, handler: tests}}}';
   const cases: ReadonlyArray<readonly [own: string, ...told: Array<readonly [needle: string, rest: string]>]> = [
     [file('readers', 'steps: {first: {findings: fix}}'), ['findings: fix', `steps.first.findings: ${FIX}`]],
-    [insert('action: skill, skills: [tdd]'), ['step:', `insert_after.0.step: ${FIX}`]],
     [insert('action: skill, skills: [tdd], findings: fix'), ['findings: fix', `insert_after.0.step.findings: ${FIX}`]],
+    [insert('action: implement'), ['action: implement', `insert_after.0.step.action: ${ACTION}`]],
     // Both faults of the step are told at once.
-    [insert('action: implement'), ['action: implement', `insert_after.0.step.action: ${ACTION}`], ['step:', `insert_after.0.step: ${FIX}`]],
+    [insert('action: implement, findings: fix'), ['action: implement', `insert_after.0.step.action: ${ACTION}`], ['findings: fix', `insert_after.0.step.findings: ${FIX}`]],
     [insert('action: implement, findings: comments'), ['action: implement', `insert_after.0.step.action: ${ACTION}`]],
     // Both steps have this action. The one line is told once.
     [file('readers', HANDLER), ['handler', `bindings.actions.skill.handler: ${ACTION}`]],
     [insert('action: skill, skills: [tdd], findings: comments, when: {result: second, status: pass}'), ['result', 'insert_after.0.step.when.result: Use the result of an earlier step.']],
-    [insert('action: skill, skills: [tdd], findings: comments, when: {result: first, status: findings}'), ['status', 'insert_after.0.step.when.status: Write status: pass or status: fail. A step passes also when it has comments.']],
+    [insert('action: skill, skills: [tdd], findings: comments, when: {result: first, status: findings}'), ['status', 'insert_after.0.step.when.status: Write status: pass or status: fail.']],
   ];
   for (const [own, ...told] of cases) {
     await writeFile(join(root, OWN), own);
@@ -915,9 +915,20 @@ test('the rules of an own file hold for what the settings make of it: a fault th
   for (const line of await failure(() => loadWorkflow('app', root))) {
     assert.ok(line.startsWith(`${at(OWN, bound, 'executor')}: bindings.actions.skill.executor: `), line);
   }
-  // Sound changes make one flow: the inserted step runs, and a later condition reads it.
-  await writeFile(join(root, OWN), insert('action: skill, skills: [tdd], findings: comments, when: {result: second, status: fail}', 'second'));
-  assert.deepEqual(childIds((await loadWorkflow('app', root)).workflow), ['first', 'second', 'again']);
+  // Sound changes make one flow: the inserted step runs, and a later condition reads it. Without a
+  // word on its findings it has comments, as a step of the file has.
+  for (const [field, findings] of [['', 'comments'], [', findings: comments', 'comments'], [', findings: fail', 'fail']] as const) {
+    await writeFile(join(root, OWN), insert(`action: skill, skills: [tdd], when: {result: second, status: fail}${field}`, 'second'));
+    const { workflow } = await loadWorkflow('app', root);
+    assert.deepEqual([childIds(workflow), stepOf(workflow, 'again').findings], [['first', 'second', 'again'], findings], field);
+  }
+  // The settings make a judge of a step of the file, and the other steps stay as they are.
+  await writeFile(join(root, OWN), file('readers', 'steps: {first: {findings: fail}}'));
+  for (const text of [readers(), readers().replace('id: first, action: skill,', 'id: first, action: skill, findings: comments,')]) {
+    await putReaders(root, 'readers', text);
+    const { workflow } = await loadWorkflow('app', root);
+    assert.deepEqual(['first', 'second'].map((id) => stepOf(workflow, id).findings), ['fail', 'comments'], text);
+  }
 });
 
 test('a start whose settings extend an own file that breaks before the rules are collected stops with rules_failed and names the file; a restart after the correction runs it', { timeout: 300_000 }, async () => {

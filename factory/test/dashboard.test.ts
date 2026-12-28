@@ -26,6 +26,7 @@ import { Landings, LANDINGS_READ_MS } from '../src/dashboard-landings.js';
 import { landingId, type LandingRecord, type LandingStatus, listLandings, writeLanding } from '../src/execution/auto-land.js';
 import { archivedDelivery, type DeliveryView, deliveryView } from '../src/dashboard-delivery.js';
 import { projectOwnSteps } from '../src/own-steps-view.js';
+import { judgementStop } from '../src/own-step-result.js';
 import { commandClassic, readCommandAttempt, writeResultAt } from '../src/review-result-store.js';
 import { visualResult } from '../src/review-results.js';
 import { type VisualCase, visualFolder } from '../src/visual-result.js';
@@ -2554,7 +2555,7 @@ test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical ro
   });
 });
 
-test('dashboard (SF-423): home_user_only marks the stops only the user decides: a waiting decision, a question of the workflow, failed tests or e2e, the unmet quality floor, ledger entries to settle; no other stop or state', async () => {
+test('dashboard (SF-423): home_user_only marks the stops only the user decides: a waiting decision, a question of the workflow, failed tests or e2e, the unmet quality floor, a step that asks for changes, ledger entries to settle; no other stop or state', async () => {
   await withDashboard('dash-home-user-only', fakeActions(), async (dashboard, { jobs, job }) => {
     const base = dashboard.url;
     const at = '2026-11-01T10:06:00.000Z';
@@ -2572,6 +2573,11 @@ test('dashboard (SF-423): home_user_only marks the stops only the user decides: 
     for (const [code, userOnly] of cases) {
       await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code, message: 'Stopped.' } });
       assert.equal((await row()).home_user_only, userOnly, code);
+    }
+    // A step that asks for changes: the user's. The same step after a failed session: not.
+    for (const [message, userOnly] of [[judgementStop('read', 2, false), true], [judgementStop('read', null, true), true], ['The step read failed. It gave no answer. Run sf retry to run it again.', false]] as const) {
+      await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code: 'own_step_failed', message } });
+      assert.equal((await row()).home_user_only, userOnly, message);
     }
     // Ledger entries to settle on a row the user settles in: the user's; none to settle: not.
     await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code: 'review_disputed', message: 'Disputed.' } });

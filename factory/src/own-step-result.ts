@@ -1,10 +1,14 @@
 // An own step uses the last review's answer format for its result and Stream event.
+import { FactoryError } from './errors.js';
 import type { EventRecord } from './job-events.js';
+import type { Job } from './jobs.js';
 import { type LastReviewOutput, lastReviewComments } from './last-review.js';
 import { type OwnFileName, readOwnFileNames } from './own-files.js';
 import type { StructuredOutcome } from './review.js';
 import { readOwnStepResult, type ResultAttemptRef } from './review-result-store.js';
 import { commentFindings, isChangeCount, type ResultFinding, type ResultMetrics, type ReviewFailureReason, type ReviewResult, safeText, type Scrub, skillResult } from './review-results.js';
+import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
+import type { Step } from './workflow-schema.js';
 
 // What the command of an own step left. A null exit code means it ended without one, so what it
 // did is not known. The lines are the redacted end of its output.
@@ -22,26 +26,39 @@ export const endField = ({ command, answer }: OwnStepOutcome): { exit_code?: num
   ...(command === undefined ? {} : { exit_code: command.exitCode }), ...(answer === undefined ? {} : { answer: answer.yes ? 'yes' : 'no' }),
 });
 
-// Only change comments with fix enabled can send the job to Fix. Other comments are advice.
-export function ownStepResult(iteration: number, stepId: string, output: LastReviewOutput | undefined, fix: boolean, metrics: ResultMetrics, scrub: Scrub, attempt: string, reason?: Extract<ReviewFailureReason, 'cancelled'>): ReviewResult {
+export type OwnFindings = NonNullable<Step['findings']>;
+
+// How many changes a judge asks for, also those beyond the comments that are kept. 0 is a pass.
+export const changesRequested = (mode: OwnFindings, output: LastReviewOutput | undefined): number =>
+  (mode === 'fail' ? output?.comments.filter(({ kind }) => kind === 'change').length ?? 0 : 0);
+export const judgementError = (changes: number): string => `It ${judgementWords(changes)}.`;
+
+// Only change comments with the mode fix can send the job to Fix. Other comments are advice, also
+// those of a judge, whose changes fail the step.
+export function ownStepResult(iteration: number, stepId: string, output: LastReviewOutput | undefined, mode: OwnFindings, metrics: ResultMetrics, scrub: Scrub, attempt: string, reason?: Extract<ReviewFailureReason, 'cancelled'>): ReviewResult {
   if (output === undefined || reason !== undefined) {
     return skillResult(iteration, stepId, { status: 'fail', reason: reason ?? null, findings: [] }, metrics, attempt);
   }
-  const findings = commentFindings(output, stepId, scrub, (kind) => (fix && kind === 'change' ? 'major' : 'advice'));
-  return skillResult(iteration, stepId, { status: findings.some((finding) => finding.severity === 'major') ? 'findings' : 'pass', reason: null, findings }, metrics, attempt);
+  const findings = commentFindings(output, stepId, scrub, (kind) => (mode === 'fix' && kind === 'change' ? 'major' : 'advice'));
+  const status = changesRequested(mode, output) > 0 ? 'fail' : findings.some((finding) => finding.severity === 'major') ? 'findings' : 'pass';
+  return skillResult(iteration, stepId, { status, reason: null, findings }, metrics, attempt);
 }
 
 type OwnStepEvent = Extract<EventRecord, { type: 'own_step' }>;
 
-// If ref is absent, the event has no published result to show in the Stream.
-export function ownStepEvent(stepId: string, outcome: OwnStepOutcome, fix: boolean, ref: ResultAttemptRef | undefined, scrub: Scrub): Pick<OwnStepEvent, 'type' | 'step' | 'attempt' | 'summary' | 'comments' | 'to_fix' | 'exit_code' | 'answer' | 'error' | 'timed_out'> {
+// If ref is absent, the event has no published result to show in the Stream, and no judgement stands.
+export function ownStepEvent(stepId: string, outcome: OwnStepOutcome, mode: OwnFindings, ref: ResultAttemptRef | undefined, scrub: Scrub): Pick<OwnStepEvent, 'type' | 'step' | 'attempt' | 'summary' | 'comments' | 'to_fix' | 'exit_code' | 'answer' | 'changes_requested' | 'error' | 'timed_out'> {
   const base = { type: 'own_step' as const, step: stepId, attempt: ref?.id ?? null, ...endField(outcome) };
   if (!outcome.ok) {
     // A command's error says that it reached its time limit.
     return { ...base, summary: leftText(outcome, scrub), comments: 0, to_fix: 0, error: safeText(outcome.message, scrub), ...(outcome.timedOut === true && outcome.command === undefined ? { timed_out: true as const } : {}) };
   }
   const { summary, comments } = lastReviewComments({ ...outcome.output, summary: leftText(outcome, scrub) });
-  return { ...base, summary, comments: comments.length, to_fix: fix ? comments.filter((comment) => comment.kind === 'change').length : 0 };
+  const requested = ref === undefined ? 0 : changesRequested(mode, outcome.output);
+  return {
+    ...base, summary, comments: comments.length, to_fix: mode === 'fix' ? comments.filter((comment) => comment.kind === 'change').length : 0,
+    ...(requested === 0 ? {} : { changes_requested: requested }),
+  };
 }
 
 export interface OwnStepShown {
@@ -85,6 +102,25 @@ export async function ownStepShown(record: Record<string, unknown>, iteration: n
 
 // Keep these words in sync with ownJudgementWords in web/review-results.ts.
 export const judgementWords = (changes: number): string => `asks for ${changes} ${changes === 1 ? 'change' : 'changes'}`;
+
+// The stop of a judgement that no edge leads on. A null count is one whose saved result and event are
+// both gone. The comments stand in the result alone, so gone says that they cannot be read.
+export const judgementStop = (stepId: string, changes: number | null, gone: boolean): string =>
+  `The step ${stepId} ${changes === null ? 'asks for changes' : judgementWords(changes)}${gone ? ', but the comments cannot be read' : '. The comments are in Review results'}. Run sf retry to let it judge again.`;
+export const isJudgementStop = (error: { code: string; message: string } | undefined): boolean =>
+  error?.code === 'own_step_failed' && /^The step [a-z][a-z0-9_-]* asks for (?:[1-9]\d* )?changes?[.,]/u.test(error.message);
+
+// Whether a job has stopped at a judgement, also where the stop has other words because its own could
+// not be saved. The checkpoint tells it by the visit where the job stands, or else by the one whose
+// decision stopped it.
+export function atJudgement({ error }: Pick<Job, 'error'>, checkpoint: Pick<WorkflowCheckpointV1, 'position' | 'decisions' | 'attempts'> | undefined): boolean {
+  const last = checkpoint?.decisions.last?.decision;
+  const visit = checkpoint?.position.attempt ?? (last?.kind === 'needs_human' ? last.source.attempt : null);
+  return isJudgementStop(error) || (error?.code === 'own_step_failed' && visit !== null && checkpoint?.attempts[visit]?.judged === true);
+}
+
+export const judgeRetryRefused = (): FactoryError =>
+  new FactoryError('invalid_state', 'The factory does not let a step judge again by itself. The job has since stopped at a step that asks for changes, and only a person asks for that Retry.');
 
 // The kept comments of the judgement that an event names, one line each. There are none when its
 // saved result is gone or asks for another number of changes.

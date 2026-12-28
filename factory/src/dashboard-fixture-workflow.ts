@@ -11,7 +11,7 @@ import { buildWorkflow } from './workflow.js';
 import { EFFORT_LADDERS } from './workflow-agent.js';
 import { workflowPlaces } from './workflow-edit.js';
 import type { Path } from './workflow-graph.js';
-import { expandOwn } from './workflow-own.js';
+import { completeOwnFlow, expandOwn } from './workflow-own.js';
 import type { OwnWorkflow, Template } from './workflow-schema.js';
 import { diagnostic, parseOwnWorkflow, SHARED_FILE, WorkflowError } from './workflow-source.js';
 
@@ -123,6 +123,7 @@ export function workflowFilePage(workspace: string, names: readonly string[], { 
     }
     const classic = parse(readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8')) as Template;
     const { workflow } = expandOwn(source.value as OwnWorkflow, classic);
+    completeOwnFlow(workflow, classic);
     return projectWorkflowFile(workspace, { ...buildWorkflow(id, stringify(workflow)), own: true, template: source.label }, { read_checkout: '/fixture' }, loadConfig({}));
   };
   return { workspaces: [...names], selection: selection(), can_edit_overlay: false, id, description, file: source.label, saved_text: own.text };

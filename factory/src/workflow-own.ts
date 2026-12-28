@@ -50,7 +50,7 @@ function expandStep({ shell, ...step }: Exclude<OwnWorkflow['flow']['children'][
     if (shell !== undefined) {
       refuse('Only a step with the action run takes shell.');
     }
-    return { ...step, executor, ...(handler === OWN_QUESTION_HANDLER ? {} : { findings: step.findings ?? 'comments' }) };
+    return { ...step, executor };
   }
   if (shell === undefined && step.command === undefined) {
     refuse('Write the command in shell.');
@@ -81,7 +81,8 @@ const hasStep = (group: Group): boolean => group.children.some((child) => !isGro
 // What makes a workflow another kind than this one. The other rules would only explain it wrongly,
 // so they are asked of a workflow without these. Settings files put their steps after the stages of
 // the classic template by name, so no node takes one of these names.
-export function ownFlowProblems(workflow: Template, classic: Template): Problem[] {
+// A skill step without findings gets comments here, where a step that the settings insert is in too.
+export function completeOwnFlow(workflow: Template, classic: Template): Problem[] {
   const stages = new Set([...(classic.planning?.stages ?? []), ...(classic.landing?.stages ?? [])].map(({ id }) => id));
   const problems: Problem[] = (workflow.facts ?? []).length > 0 ? [{ path: ['facts'], message: 'Remove facts. A condition of this workflow reads the results of its steps.' }] : [];
   for (const { node, path } of place(workflow.flow)) {
@@ -104,18 +105,19 @@ export function ownFlowProblems(workflow: Template, classic: Template): Problem[
       continue;
     }
     if (handler !== OWN_STEP_HANDLER) {
-      problems.push({ path: [...path, 'action'], message: 'Use the action skill, which reads, or run, which runs a command.', alternatives: [['bindings', 'actions', node.action, 'handler']] });
+      problems.push({ path: [...path, 'action'], message: 'Use the action skill, which reads, run, which runs a command, or ask, which asks a person.', alternatives: [['bindings', 'actions', node.action, 'handler']] });
     }
-    // Only a step that the settings insert can leave findings out here. Left out they mean a Fix.
-    if (node.findings !== 'comments') {
-      problems.push({ path: node.findings === undefined ? path : [...path, 'findings'], message: 'Use findings: comments. This workflow has no Fix step.' });
+    if (node.findings === 'fix') {
+      problems.push({ path: [...path, 'findings'], message: 'Use findings: comments or findings: fail. This workflow has no Fix step.' });
+    } else if (handler === OWN_STEP_HANDLER) {
+      node.findings ??= 'comments';
     }
   }
   return problems;
 }
 
 const ends = (status: Status): boolean => status === 'pass' || status === 'fail';
-const OWN_STATUS = 'Write status: pass or status: fail. A step passes also when it has comments.';
+const OWN_STATUS = 'Write status: pass or status: fail.';
 
 // The conditions and the edges of a workflow of own steps. An ID that stands twice means its first
 // node, so a settings file whose step takes the ID of another can cause a fault here: the
@@ -207,10 +209,11 @@ const OWN_FAILURE: Readonly<Record<string, string>> = {
   [OWN_COMMAND_HANDLER]: `If this command fails, the job pauses for a person. ${ONWARD}`,
   [OWN_QUESTION_HANDLER]: `If the answer is No, the job asks again. ${ONWARD}`,
 };
+const JUDGE_FAILURE = 'If this step asks for changes, the job stops for you. Add a failure transition to send them back to another step.';
 
 // Start and Restart do not repeat these warnings, only the command that checks the file gives them.
 export function ownWarnings(workflow: Template, cite: (path: Path, message: string) => Diagnostic): Diagnostic[] {
   const handled = new Set((workflow.transitions ?? []).filter(({ from }) => from.status === 'fail').map(({ from }) => from.node));
   return place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) || node.enabled === false || handled.has(node.id) ? []
-    : [cite(path, OWN_FAILURE[handlerIn(workflow.bindings.actions, node.action) ?? ''] ?? OWN_FAILURE[OWN_STEP_HANDLER]!)]));
+    : [cite(path, node.findings === 'fail' ? JUDGE_FAILURE : OWN_FAILURE[handlerIn(workflow.bindings.actions, node.action) ?? ''] ?? OWN_FAILURE[OWN_STEP_HANDLER]!)]));
 }

@@ -105,11 +105,11 @@ function quoted(redacted: string): string {
   return JSON.stringify(shown.length > MAX_TEXT_CHARS ? `${shown.slice(0, MAX_TEXT_CHARS).join('')}…` : redacted);
 }
 
-function stepLine({ id, action, command, text, files, skills = [], when }: Step, bindings: Template['bindings'], redactor: Redactor): string {
+function stepLine({ id, action, command, text, files, findings, skills = [], when }: Step, bindings: Template['bindings'], redactor: Redactor): string {
   const does = handlerIn(bindings.actions, action) === OWN_QUESTION_HANDLER && typeof text === 'string' ? `the question ${quoted(questionLine(text, redactor))}, which a person answers with Yes or No`
     : command === undefined ? `a read-only session with the skills ${skills.join(', ')}`
     : `the command ${quoted(redactor.freeText(plainShell(bindings, command) ?? command))}, with a read-only tree and no network${files === undefined ? '' : `; it writes ${files.join(', ')}`}`;
-  return `${id}: ${does}${when === undefined ? '' : `; it runs only when ${JSON.stringify(when)}`}`;
+  return `${id}: ${does}${findings === 'fail' ? '; it fails when it asks for a change' : ''}${when === undefined ? '' : `; it runs only when ${JSON.stringify(when)}`}`;
 }
 
 export const workflowImplements = ({ flow, bindings }: Template): boolean =>

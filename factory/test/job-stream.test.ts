@@ -469,15 +469,15 @@ test('lineEntries (SF-528): a workspace\'s own step is one entry with its summar
   const metrics = metricsOf({ startedAt: TS, endedAt: TS, role: 'advisory' }, scrub);
   const [mine, other] = ['20261105T101100000Z-0000000a', '20261105T101100000Z-0000000b'];
   const output = { summary: 'Two things.', comments: [{ path: 'src/a.ts', line: 3, text: 'Say why.', kind: 'change' as const }, { path: 'README.md', line: 1, text: 'Why here?', kind: 'question' as const }] };
-  const stored = ownStepResult(2, 'human_review', output, true, metrics, scrub, mine);
+  const stored = ownStepResult(2, 'human_review', output, 'fix', metrics, scrub, mine);
   const record = { type: 'own_step', step: 'human_review', attempt: mine, summary: 'Two things.', comments: 2, to_fix: 1 };
   const entry = { t: 'own_step', who: 'claude', step: 'human_review', summary: 'Two things.', comments: 2, to_fix: 1, error: null, findings: stored.findings, k: '7', ts: TS, it: 2 };
   assert.equal(stored.findings.length, 2);
-  assert.deepEqual(await one(record, { results: { 2: [ownStepResult(2, 'copy_check', output, true, metrics, scrub, other), stored] } }), entry);
+  assert.deepEqual(await one(record, { results: { 2: [ownStepResult(2, 'copy_check', output, 'fix', metrics, scrub, other), stored] } }), entry);
   // A judgement: its comments come only from the result that asks for the same number of changes, and
   // the saved error does not hide them.
   const own = { workflow_attempt: other, started_at: TS, ended_at: TS, summary: '', error: 'Revise.', left_out: 0, routable: true, changes_requested: 1 };
-  const judged: ReviewResult = { ...ownStepResult(2, 'human_review', output, false, metrics, scrub, mine), status: 'fail', own };
+  const judged: ReviewResult = { ...ownStepResult(2, 'human_review', output, 'comments', metrics, scrub, mine), status: 'fail', own };
   const asked = { ...record, summary: '', to_fix: 0, changes_requested: 1 };
   const shown = { ...entry, summary: '', to_fix: 0, changes_requested: 1, findings: judged.findings };
   assert.deepEqual(await one(asked, { results: { 2: [judged] } }), shown);
@@ -513,8 +513,8 @@ test('lineEntries (SF-528): a workspace\'s own step is one entry with its summar
     ['gone', record, { results: {} }],
     ['a gap', { ...record, attempt: null }, { results: { 2: [stored] } }],
     ['another attempt', { ...record, attempt: other }, { results: { 2: [stored] } }],
-    ['another step', record, { results: { 2: [ownStepResult(2, 'copy_check', output, true, metrics, scrub, mine)] } }],
-    ['another iteration', record, { results: { 2: [ownStepResult(1, 'human_review', output, true, metrics, scrub, mine)] } }],
+    ['another step', record, { results: { 2: [ownStepResult(2, 'copy_check', output, 'fix', metrics, scrub, mine)] } }],
+    ['another iteration', record, { results: { 2: [ownStepResult(1, 'human_review', output, 'fix', metrics, scrub, mine)] } }],
     ['another kind', record, { results: { 2: [lastReviewResult(2, output, 'last_review', metrics, scrub, mine)] } }],
     ['no reader', record, {}],
   ];
@@ -533,9 +533,9 @@ test('streamContext (SF-528): the own step\'s comments come from the result reco
   const job = { workspace: 'app', ticket: 'T-1', iteration: 2 } as Job;
   await mkdir(jobs.iterationDir('app', 'T-1', 2), { recursive: true });
   const outcome = { ok: true as const, output: { summary: 'One.', comments: [{ path: 'src/a.ts', line: 3, text: 'Say why.', kind: 'change' as const }] }, usage: null, model: null, startedAt: TS, endedAt: TS };
-  const ref = await recordOwnStep(jobs, job, 2, 'human_review', outcome as never, true, { reviewModel: undefined, reviewEffort: undefined } as never);
+  const ref = await recordOwnStep(jobs, job, 2, 'human_review', outcome as never, 'fix', { reviewModel: undefined, reviewEffort: undefined } as never);
   assert.ok(ref !== undefined);
-  const event = ownStepEvent('human_review', outcome as never, true, ref, new Redactor({ cwd: '/wt' }));
+  const event = ownStepEvent('human_review', outcome as never, 'fix', ref, new Redactor({ cwd: '/wt' }));
   const [entry] = await lineEntries(JSON.stringify({ ts: TS, iteration: 2, ...event }), 7, streamContext(jobs, 'app', 'T-1'));
   assert.deepEqual(entry, {
     t: 'own_step', who: 'claude', step: 'human_review', summary: 'One.', comments: 1, to_fix: 1, error: null, k: '7', ts: TS, it: 2,

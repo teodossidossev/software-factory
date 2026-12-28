@@ -13,7 +13,7 @@ import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, modelProblems, ownStep, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblems, skillProblems } from './workflow-graph.js';
 import { checkDifferences, checkInput, checkOverlay, checkShared, isMapping, issueProblems, SET_IN_SETTINGS, stagesWith } from './workflow-input.js';
-import { expandOwn, ownFlowProblems, ownInputProblems, ownRouteProblems } from './workflow-own.js';
+import { completeOwnFlow, expandOwn, ownInputProblems, ownRouteProblems } from './workflow-own.js';
 import { type Container, insertPlace, isContainer, type Json, messageFieldProblem, messageProblems, OTHER_PLAN_FIELD, planStepProblems, valueAt } from './workflow-places.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, ownWorkflowSchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
@@ -144,7 +144,7 @@ function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowEr
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const foreign = classic === undefined ? [] : ownFlowProblems(parsed.data, classic);
+  const foreign = classic === undefined ? [] : completeOwnFlow(parsed.data, classic);
   if (foreign.length > 0) {
     throw cite(foreign);
   }

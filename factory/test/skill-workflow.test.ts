@@ -18,18 +18,20 @@ import { Execution } from '../src/execution.js';
 import { sandboxStopMessage } from '../src/execution/agent-holds.js';
 import { commandLimit } from '../src/execution/own-command.js';
 import { STEP_AUTH_INSTRUCTION } from '../src/execution/workflow-agent-launch.js';
+import { failedAttempts } from '../src/execution/workflow-agent-session.js';
 import { workflowStop } from '../src/execution/workflow-dispatch.js';
 import { STEP_CONTROLS } from '../src/execution/workflow-step-control.js';
 import type { Job } from '../src/jobs.js';
 import { liveOwner } from '../src/pid-lock.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
 import { resolveWorkspace } from '../src/registry.js';
+import { canonicalResultPath } from '../src/review-result-store.js';
 import { type OwnResultDetails, parseResult } from '../src/review-results.js';
 import { lockPath, runnerLauncher, type RunnerRequest, Runners } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
 import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { jobActions, NO_FACTS } from '../src/stops.js';
-import { retryCommand, technicalRetryLook } from '../src/technical-retry.js';
+import { RETRY_AFTER_MS, retriedNotifier, retryCommand, technicalRetryLook } from '../src/technical-retry.js';
 import { waitCommand } from '../src/wait-command.js';
 import { buildWorkflow, loadWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
 import { CHECKPOINT_FILE, parseCheckpoint, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
@@ -55,15 +57,18 @@ const NOT_FAILED = /Retry needs a workflow step that failed/;
 // with a link, and then the file beside it goes. The files of a command get the name of their folder
 // before that. The scratch folder of a command goes after its end. The functions run in the runner, so
 // they use nothing from here.
-type Write = WorkflowCheckpointV1 & Job & { own?: { answer?: string } };
+type Write = WorkflowCheckpointV1 & Job & { changes_requested?: number; own?: { answer?: string } };
 type Point = readonly [kind: 'checkpoint' | 'job' | 'event' | 'result' | 'beside' | 'scratch' | 'read' | 'files', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
 const POINTS = {
   entry: ['checkpoint', 'before', (_next, old) => old === undefined],
   opened: ['checkpoint', 'after', (_next, old) => old === undefined],
   staged: ['checkpoint', 'after', (next) => next.decisions.last === null && next.decisions.pending !== null],
+  judgeStaged: ['checkpoint', 'after', (next) => next.decisions.pending?.decision.source.stepId === 'first' && next.position.attempt !== null],
   entered: ['checkpoint', 'after', (next) => next.decisions.last?.id === 'entry:start' && next.position.attempt === null],
   filesKept: ['files', 'after', () => true],
   saved: ['event', 'before', () => true],
+  // The event of a judgement.
+  judged: ['event', 'before', (next) => next.changes_requested !== undefined],
   told: ['event', 'after', () => true],
   bound: ['checkpoint', 'after', (next) => next.attempts[next.position.attempt ?? '']?.resultRef !== undefined],
   settled: ['checkpoint', 'after', (next) => next.attempts[next.position.attempt ?? '']?.disposition === 'completed' && next.decisions.pending === null && !next.decisions.applied.includes(`result:${next.position.attempt}`)],
@@ -108,6 +113,7 @@ interface Options {
   refusing?: string; // The sandbox does not start while the file "refuse" stands in the home, after these shell commands.
   real?: true; // The commands run in the real bubblewrap, with a secret in the runner's environment.
   outer?: 'tmp' | 'state'; // The runner's temporary folder, or the state folder, lies outside /tmp.
+  judge?: 'first' | 'second'; // This step has findings: fail, and the factory may retry a stop once by itself.
 }
 
 // Where a test may write outside /tmp. A sandbox that runs the tests leaves only this checkout.
@@ -125,7 +131,7 @@ const SECRET = 'fake-secret-value-0123456789';
 const backEdge = (id: string, on: 'fail' | 'pass', cap: number): string => `{id: ${id}, from: {node: second, status: ${on}}, to: first, cap: ${cap}}`;
 
 // The file of the workspace, and with template: true the whole form that the factory's own have.
-function template(id: string, { condition = 'pass', none, edge, cost, loops, template: whole, steps, whole: written }: Options): string {
+function template(id: string, { condition = 'pass', none, edge, cost, loops, judge, template: whole, steps, whole: written }: Options): string {
   if (written !== undefined) {
     return `schema_version: 1\nid: ${id}\nfacts: []\nlimits: {iterations: null, cost_usd: null, codex_tokens: null}\n${written}\n`;
   }
@@ -142,13 +148,13 @@ ${whole === undefined ? '' : `  executors:
     skill: {executor: claude, handler: skill}
 `}  decisions:
     cap_reached: {category_handler: cap_reached, mode: human, rule_version: v1, actions: {stop: stop, accept: accept}}
-limits: {iterations: ${loops ?? null}, cost_usd: ${cost ?? null}${whole === undefined ? '' : ', codex_tokens: null'}}
+limits: {iterations: ${loops ?? null}, cost_usd: ${cost ?? null}${judge === undefined ? '' : ', technical_failure_retries: 1'}${whole === undefined ? '' : ', codex_tokens: null'}}
 flow:
   id: readers
   kind: sequential
   children:
-    - {id: first, ${whole === undefined ? '' : 'executor: claude, findings: fix, '}action: skill, skills: [code-review]${never ?? ''}}
-    - {id: second, ${whole === undefined ? '' : 'executor: claude, '}action: skill, skills: [tdd]${never ?? `, when: {result: first, status: ${condition}}`}}
+    - {id: first, ${whole === undefined ? '' : 'executor: claude, findings: fix, '}action: skill, skills: [code-review]${judge === 'first' ? ', findings: fail' : ''}${never ?? ''}}
+    - {id: second, ${whole === undefined ? '' : 'executor: claude, '}action: skill, skills: [tdd]${judge === 'second' ? ', findings: fail' : ''}${never ?? `, when: {result: first, status: ${condition}}`}}
 ${edge === undefined ? '' : `transitions: [${edge}]\n`}`;
 }
 
@@ -202,7 +208,7 @@ fs.rm = (path, ...rest) => {
   return kind === undefined ? rm(path, ...rest) : through(kind, {}, undefined, () => rm(path, ...rest));
 };
 fs.appendFile = (path, data, ...rest) => String(data).includes('"type":"own_step"')
-  ? through('event', {}, undefined, () => appendFile(path, data, ...rest)) : appendFile(path, data, ...rest);
+  ? through('event', JSON.parse(String(data)), undefined, () => appendFile(path, data, ...rest)) : appendFile(path, data, ...rest);
 fs.open = async (path, ...rest) => {
   let handle;
   const read = async () => { handle = await open(path, ...rest); };
@@ -434,6 +440,279 @@ async function completed(run: World, steps = ['first', 'second']): Promise<Job> 
 }
 
 const toldOf = async (run: World): Promise<unknown[]> => (await run.events('own_step')).map(({ step }) => step);
+
+// A step that judges
+
+const GOOD = { ...ANSWER, output: { summary: 'The draft is ready.', comments: [{ path: 'README.md', line: 1, text: 'Who is the audience?', kind: 'question' }] } };
+const JUDGED = { ...ANSWER, output: { ...ANSWER.output, summary: 'The draft needs an edit.' } };
+const REVISE: Options = { judge: 'second', edge: backEdge('revise', 'fail', 1) };
+const ASKS = 'The step first asks for 1 change. The comments are in Review results. Run sf retry to let it judge again.';
+const judgementsOf = async (run: World): Promise<Array<Record<string, unknown>>> => (await run.events('own_step')).filter((event) => event.changes_requested !== undefined);
+const marksOf = async (run: World): Promise<boolean[]> => Object.values((await run.checkpoint()).attempts).map(({ judged }) => judged === true);
+
+for (const cut of [undefined, 'judged'] as const) {
+  readers(cut === undefined ? 'a judge sends the writer back with its comments' : 'a pickup follows and charges a saved judgement once',
+    [ANSWER, JUDGED, waiting(ANSWER), GOOD], { ...REVISE, ...(cut === undefined ? {} : { cut }) }, async (run) => {
+      if (cut !== undefined) {
+        await run.cut();
+        assert.equal((await run.prompts()).length, 2);
+        await run.kill();
+        await run.pickUp();
+      }
+      await run.whileReading(async () => {
+        const checkpoint = await run.checkpoint();
+        assert.equal(checkpoint.results.second?.status, 'fail');
+        assert.equal(failedAttempts(checkpoint, 'second'), 0);
+        const judged = checkpoint.attempts[checkpoint.results.second!.attempt]!;
+        assert.equal(judged.judged, true);
+        assert.deepEqual(judged.settled_sessions, [judged.own_launch?.session]);
+        assert.deepEqual(checkpoint.usage.claude_usd, { total: 0.04, complete: true });
+        const saved = parseResult(JSON.parse(await readFile(join(run.dir, judged.resultRef!.path), 'utf8')));
+        assert.deepEqual([saved?.status, saved?.own?.error, saved?.own?.changes_requested, saved?.own?.routable], ['fail', 'It asks for 1 change.', 1, true]);
+        assert.deepEqual(await toldOf(run), ['first', 'second']);
+      });
+      await completed(run, ['first', 'second', 'first', 'second']);
+      const [write, judge, rewrite] = await run.prompts();
+      assert.doesNotMatch(write!, /fails this step/);
+      assert.match(judge!, /A comment of the kind change fails this step/);
+      const earlier = JSON.parse(/<earlier_steps>\n(.*)\n<\/earlier_steps>/.exec(rewrite!)![1]!);
+      assert.deepEqual(earlier.at(-1), {
+        step: 'second', status: 'fail', error: 'It asks for 1 change.', summary: JUDGED.output.summary,
+        comments: JUDGED.output.comments.map(({ path, line, text }) => ({ path, line, text: `[change] ${text}` })),
+      });
+      const checkpoint = await run.checkpoint();
+      assert.equal(checkpoint.results.second?.status, 'pass');
+      assert.equal(checkpoint.counters.edgeUses[0], 1);
+      assert.deepEqual(checkpoint.usage.claude_usd, { total: 0.08, complete: true });
+      assert.deepEqual((await judgementsOf(run)).map(({ step, summary, comments, to_fix, changes_requested }) =>
+        [step, summary, comments, to_fix, changes_requested]), [['second', JUDGED.output.summary, 1, 0, 1]]);
+    });
+}
+
+// What the factory does by itself with the stop: the notifier plans a Retry, and the look gives it.
+async function scanTechnicalRetries(run: World, job: Job): Promise<void> {
+  const config = loadConfig(processEnv(run.env));
+  const notify = async (): Promise<void> => {};
+  const { jobs, execution } = run;
+  const retries = retriedNotifier(notify, jobs, config);
+  await eventually(async () => readFile(join(run.dir, 'events.jsonl'), 'utf8'), (log) => log.includes('"to":"needs_human"'));
+  await retries.notify(job, 'running_step');
+  const look = technicalRetryLook({ jobs, config, execution, notify, refresh: () => undefined, clock: () => new Date(Date.now() + RETRY_AFTER_MS + 1000) });
+  try {
+    await look.look();
+  } finally {
+    await look.close();
+  }
+}
+
+// The factory looked at the technical stop for the last time and wrote that it tries again. Before its
+// request comes in, a person's Retry brings another stop. Gives the refusal of the factory's
+// request, or nothing when it was let in.
+async function lateFactoryRetry(run: World, stopped: (job: Job) => boolean): Promise<unknown[]> {
+  assert.equal((await run.stop()).code, 'own_step_failed');
+  const outcomes = async (): Promise<unknown[]> => (await run.events('technical_retry')).map(({ outcome }) => outcome);
+  await eventually(outcomes, (found) => found.length === 1); // The runner plans the attempt.
+  const refused: unknown[] = [];
+  const told: unknown[] = [];
+  const never = (): never => assert.fail('the factory gives another command');
+  const { look } = technicalRetryLook({
+    jobs: run.jobs, config: loadConfig(processEnv(run.env)), refresh: () => undefined, clock: () => new Date(Date.now() + 10 * 60_000),
+    notify: async (job) => void told.push(job.error?.code),
+    execution: {
+      say: never, retryReview: never,
+      retryMr: async (...asked) => {
+        assert.deepEqual(await outcomes(), ['planned', 'started']);
+        await run.retry();
+        await eventually(run.job, stopped);
+        return run.execution.retryMr(...asked).catch((error: unknown) => {
+          refused.push(error);
+          throw error;
+        });
+      },
+    },
+  });
+  await look();
+  assert.deepEqual([told, await outcomes()], [[], ['planned', 'started']]);
+  return refused;
+}
+
+// The factory plans no Retry of this stop and starts no session.
+async function leftToAPerson(run: World, job: Job, sessions: number): Promise<void> {
+  await scanTechnicalRetries(run, job);
+  assert.deepEqual([await run.events('technical_retry'), (await run.prompts()).length, (await run.job()).state], [[], sessions, 'needs_human']);
+}
+
+readers('a judgement that no edge leads on waits for a person, whose Retry lets the step judge again', [JUDGED, GOOD, ANSWER], { judge: 'first' }, async (run) => {
+  const job = await run.state('needs_human');
+  assert.deepEqual(job.error, { code: 'own_step_failed', message: ASKS });
+  assert.equal(failedAttempts(await run.checkpoint(), 'first'), 0);
+  await leftToAPerson(run, job, 1);
+  await run.retry();
+  await completed(run, ['first', 'first', 'second']);
+  const reviews = await reviewLog(run.env);
+  const effort = (index: number) => reviews[index]!.argv.filter((arg, position, argv) => arg.startsWith('--effort=') || arg === '--effort' || argv[position - 1] === '--effort');
+  assert.ok(effort(0).length > 0);
+  assert.deepEqual(effort(0), effort(1));
+});
+
+// The checkpoint alone still tells a judgement from a failed session.
+for (const [lost, says] of [
+  [['event'], '1 change. The comments are in Review results'], [['result'], '1 change, but the comments cannot be read'], [['result', 'event'], 'changes, but the comments cannot be read'],
+] as const) {
+  readers(['a runner killed before the stop of a judgement was saved', ...lost.map((record) => `its ${record} gone`)].join(', '), [JUDGED], { judge: 'first', cut: 'stopping' }, async (run) => {
+    await run.cut();
+    await run.kill();
+    const { attempts, results } = await run.checkpoint();
+    const [result, events] = [join(run.dir, attempts[results.first!.attempt]!.resultRef!.path), join(run.dir, 'events.jsonl')];
+    if (lost.some((record) => record === 'result')) {
+      await rm(result);
+    }
+    if (lost.some((record) => record === 'event')) {
+      await writeFile(events, (await readFile(events, 'utf8')).split('\n').filter((line) => !line.includes('"own_step"')).join('\n'));
+    }
+    await run.pickUp();
+    const job = await run.state('needs_human');
+    assert.deepEqual(job.error, { code: 'own_step_failed', message: `The step first asks for ${says}. Run sf retry to let it judge again.` });
+    await leftToAPerson(run, job, 1);
+  });
+}
+
+for (const cut of ['told', 'judgeStaged'] as const) {
+  readers(`a pickup at ${cut} cannot follow a pending judgement whose result is gone`, [JUDGED], { judge: 'first', cut }, async (run) => {
+    await run.cut();
+    await run.kill();
+    const { attempts, position } = await run.checkpoint();
+    const { iteration, session } = attempts[position.attempt!]!.own_launch!;
+    await rm(join(run.dir, canonicalResultPath('skill', iteration, session)!));
+    await run.pickUp();
+    assert.deepEqual(await run.stop(), { code: 'workflow_recovery_invalid', message: 'Workflow recovery data is missing or invalid.' });
+    assert.equal((await run.prompts()).length, 1);
+  });
+}
+
+readers('a judgement that cannot be saved is a failure without a judgement, and Retry lets the step judge again', [JUDGED, GOOD, ANSWER], { judge: 'first', fails: 'writing' }, async (run) => {
+  assert.deepEqual(await run.stop(), { code: 'own_step_failed', message: 'The step first failed. Its result could not be recorded. Run sf retry to run it again.' });
+  assert.deepEqual([await marksOf(run), await judgementsOf(run), (await run.events('own_step')).map(({ attempt }) => attempt)], [[false], [], [null]]);
+  await run.retry();
+  await completed(run, ['first', 'first', 'second']);
+});
+
+readers('a judgement that cannot be saved follows the failure edge as every result that cannot', [ANSWER, waiting(JUDGED), { ...ANSWER, startFile: 'again', waitFile: 'go' }, GOOD], REVISE, async (run) => {
+  // No result is written through a folder that is a link.
+  const folder = join(run.dir, 'iterations', '000');
+  await run.whileReading(async () => {
+    await rename(folder, `${folder}.real`);
+    await symlink(`${folder}.real`, folder);
+  });
+  await eventually(() => existsSync(join(run.env.home, 'again')), Boolean);
+  await unlink(folder);
+  await rename(`${folder}.real`, folder);
+  await writeFile(join(run.env.home, 'go'), '');
+  await completed(run, ['first', 'second', 'first', 'second']);
+  const { attempts, counters } = await run.checkpoint();
+  assert.deepEqual([Object.values(attempts).map(({ resultRef }) => resultRef !== undefined), counters.edgeUses[0]], [[true, false, true, true], 1]);
+  assert.deepEqual([await marksOf(run), await judgementsOf(run)], [[false, false, false, false], []]);
+  assert.deepEqual((await run.events('own_step')).map(({ attempt }) => attempt === null), [false, true, false, false]);
+  // The writer is not told of comments that nobody can read.
+  assert.doesNotMatch((await run.prompts())[2]!, /asks for 1 change/);
+});
+
+readers('a judge cannot follow its failure edge beyond the cap', [ANSWER, JUDGED, ANSWER, JUDGED], REVISE, async (run) => {
+  assert.deepEqual(await run.stop(), { code: 'workflow_edge_cap', message: 'Workflow edge revise reached limit 1.' });
+  await assert.rejects(run.retry(), NOT_FAILED);
+  const checkpoint = await run.checkpoint();
+  assert.equal(checkpoint.counters.edgeUses[0], 1);
+  assert.equal(failedAttempts(checkpoint, 'second'), 0);
+  assert.deepEqual(await toldOf(run), ['first', 'second', 'first', 'second']);
+});
+
+readers('a judgement whose event cannot be written right after its session is followed all the same', [ANSWER, JUDGED, ANSWER, GOOD], { ...REVISE, fails: 'judged' }, async (run) => {
+  await completed(run, ['first', 'second', 'first', 'second']);
+  assert.deepEqual([(await run.checkpoint()).counters.edgeUses[0], await toldOf(run)], [1, ['first', 'first', 'second']]);
+});
+
+readers('without an edge, a judgement whose event cannot be written right after its session stops with its own words', [JUDGED, GOOD, ANSWER], { judge: 'first', fails: 'judged' }, async (run) => {
+  const job = await run.state('needs_human');
+  assert.deepEqual([job.error, await toldOf(run), await marksOf(run)], [{ code: 'own_step_failed', message: ASKS }, [], [true]]);
+  await leftToAPerson(run, job, 1);
+  await run.retry();
+  await completed(run, ['first', 'first', 'second']);
+});
+
+// Only the checkpoint knows this stop: its words are those of a technical failure.
+readers('a judgement whose stop cannot be saved gets no automatic Retry', [JUDGED, GOOD, ANSWER], { judge: 'first', fails: 'unstopped' }, async (run) => {
+  const job = await run.state('needs_human');
+  assert.deepEqual([job.error, retryCommand(job, new Date()), await marksOf(run)], [{ code: 'own_step_failed', message: NO_SPACE }, 'retry', [true]]);
+  await leftToAPerson(run, job, 1);
+  await run.retry();
+  await completed(run, ['first', 'first', 'second']);
+});
+
+// With other words only the checkpoint says that the stop is a judgement.
+for (const [words, message] of [['its own words', ASKS], ['other words', NO_SPACE]] as const) {
+  readers(`the factory's own Retry that comes in after a person's brought a judgement with ${words} is refused`, [FAIL, JUDGED, GOOD, ANSWER], { judge: 'first' }, async (run) => {
+    await run.stop();
+    await (message === NO_SPACE ? run.points.arm('unstopped', 'fail') : undefined);
+    const refused = await lateFactoryRetry(run, ({ state, error }) => state === 'needs_human' && error?.message === message);
+    assert.deepEqual(refused.map((error) => (error as { code?: string }).code), ['invalid_state']);
+    assert.match(String(refused[0]), /The factory does not let a step judge again by itself/);
+    // One that was let in at the technical stop and waited until now.
+    const waited = { kind: 'retry', by_factory: true } as const;
+    await assert.rejects(run.send(waited), { code: 'invalid_state', message: /The factory does not let a step judge again by itself/ });
+    assert.deepEqual([(await run.job()).error?.message, (await run.prompts()).length, await marksOf(run)], [message, 2, [false, true]]);
+    await run.retry();
+    await completed(run, ['first', 'first', 'first', 'second']);
+  });
+}
+
+readers('a technical failure after a person let the step judge again gets the automatic Retry', [JUDGED, GOOD, ANSWER], { judge: 'first' }, async (run) => {
+  assert.equal((await run.stop()).message, ASKS);
+  await run.points.arm('binding', 'fail');
+  await run.retry();
+  const job = await eventually(run.job, ({ state, error }) => state === 'needs_human' && error?.message === NO_SPACE);
+  assert.deepEqual(await marksOf(run), [true, false]);
+  await scanTechnicalRetries(run, job);
+  // The saved answer of the second visit is followed, and the step does not judge a third time.
+  await completed(run, ['first', 'first', 'second']);
+  assert.equal((await run.prompts()).length, 3);
+});
+
+readers('a pickup of a judgement whose event cannot be written stops, and Retry follows the judgement once', [ANSWER, JUDGED, ANSWER, GOOD], { ...REVISE, cut: 'judged' }, async (run) => {
+  await run.cut();
+  await run.kill();
+  await run.points.arm('saved', 'fail');
+  await run.pickUp();
+  assert.deepEqual(await run.stop(), { code: 'own_step_failed', message: NO_SPACE });
+  await run.retry();
+  await completed(run, ['first', 'second', 'first', 'second']);
+  assert.deepEqual([(await run.checkpoint()).counters.edgeUses[0], await toldOf(run)], [1, ['first', 'second', 'first', 'second']]);
+});
+
+for (const end of ['Pause', 'Abort'] as const) {
+  readers(`${end} cuts a judge without a judgement`, [ANSWER, waiting(JUDGED), GOOD], REVISE, async (run) => {
+    await eventually(() => existsSync(join(run.env.home, 'reading')), Boolean);
+    await (end === 'Pause' ? run.pause() : run.execution.abort(APP, TICKET, true));
+    const { counters, results } = await run.checkpoint();
+    assert.deepEqual([results.second, counters.edgeUses[0] ?? 0, (await marksOf(run)).includes(true), await judgementsOf(run)], [undefined, 0, false, []]);
+    if (end === 'Pause') {
+      await run.resume();
+      const job = await run.state('completed');
+      assert.deepEqual([job.error, (await run.checkpoint()).results.second?.status], [undefined, 'pass']);
+    }
+  });
+}
+
+readers('a failed session of a judge is retried automatically', [FAIL, GOOD, ANSWER], { judge: 'first' }, async (run) => {
+  const job = await run.state('needs_human');
+  assert.match(job.error?.message ?? '', /^The step first failed\./);
+  assert.equal(failedAttempts(await run.checkpoint(), 'first'), 1);
+  await scanTechnicalRetries(run, job);
+  await completed(run, ['first', 'first', 'second']);
+  // The runner plans the retry too, and the two plans can meet.
+  assert.deepEqual([...new Set((await run.events('technical_retry')).map(({ outcome }) => outcome))], ['planned', 'started']);
+});
+
+// From Start to the end
 
 readers('two skills run one after the other and complete the job', [ANSWER, ANSWER], {}, async (run, started) => {
   assert.equal(started.state, 'running_step');
@@ -1393,36 +1672,12 @@ for (const code of [3, 143]) {
   });
 }
 
-// The factory looked at the stop for the last time and wrote that it tries again. Before its request
-// comes in, a person's Retry brings the stop of the command.
 for (const [code, stop] of [[3, 'own_command_failed'], [143, 'own_command_unknown']] as const) {
   readers(`the factory's own Retry that comes in after a person's brought the stop of exit code ${code} is refused`, [], { fails: 'unstopped', steps: [command('launch', `${COUNTED}; exit ${code}`)] }, async (run) => {
-    assert.equal((await run.stop()).code, 'own_step_failed');
-    const outcomes = async (): Promise<unknown[]> => (await run.events('technical_retry')).map(({ outcome }) => outcome);
-    await eventually(outcomes, (found) => found.length === 1); // The runner plans the attempt.
-    const refused: unknown[] = [];
-    const told: unknown[] = [];
-    const never = (): never => assert.fail('the factory gives another command');
-    const { look } = technicalRetryLook({
-      jobs: run.jobs, config: loadConfig(processEnv(run.env)), refresh: () => undefined, clock: () => new Date(Date.now() + 10 * 60_000),
-      notify: async (job) => void told.push(job.error?.code),
-      execution: {
-        say: never, retryReview: never,
-        retryMr: async (...asked) => {
-          assert.deepEqual(await outcomes(), ['planned', 'started']);
-          await run.retry();
-          await eventually(run.job, ({ error }) => error?.code === stop);
-          return run.execution.retryMr(...asked).catch((error: unknown) => {
-            refused.push(error);
-            throw error;
-          });
-        },
-      },
-    });
-    await look();
+    const refused = await lateFactoryRetry(run, ({ error }) => error?.code === stop);
     assert.deepEqual(refused.map((error) => (error as { code?: string }).code), ['invalid_state']);
     assert.match(String(refused[0]), /The factory does not run a command again by itself/);
-    assert.deepEqual([(await run.job()).error?.code, await runsOf(run), told, await outcomes()], [stop, 1, [], ['planned', 'started']]);
+    assert.deepEqual([(await run.job()).error?.code, await runsOf(run)], [stop, 1]);
     await run.retry();
     await eventually(() => runsOf(run), (found) => found === 2);
     await run.state('needs_human');

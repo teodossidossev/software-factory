@@ -29,6 +29,7 @@ import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
 import { atCommandStop, commandStop, factoryRetryRefused, mayRunAgain, OWN_COMMAND_UNKNOWN } from './own-command.js';
+import { atJudgement, judgeRetryRefused } from '../own-step-result.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { classicRunGone, refuseOldRun } from './workflow-dispatch.js';
 import { validateRecovery, workflowReplay } from './workflow-dispatch-recovery.js';
@@ -62,8 +63,9 @@ export interface ControlMr {
   settled(workspaceName: string, ticket: string): Promise<void>;
 }
 
-// The stop of a command at which a Retry was asked for, in the queued request.
-interface AskedAt { asked_at?: string | undefined }
+// The stop of a command at which a Retry was asked for, and whether the factory gave the Retry by
+// itself, in the queued request.
+interface AskedAt { asked_at?: string | undefined; by_factory?: true }
 
 const REVIEWERS: Partial<Record<PauseStep, string>> = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER };
 
@@ -549,7 +551,7 @@ export class ControlPart {
     // The lock of a request asks for a pending decision and a failed hook first. An answer's own
     // refusals come before those, so an old page hears that the job has moved on.
     await (request.kind === 'answer' ? this.#locks.locked(async () => checkStepRequest(this.#store.jobs, await this.#store.job(workspaceName, ticket), request)) : undefined);
-    const queued: typeof request & AskedAt = { ...request };
+    const queued: typeof request & AskedAt = { ...request, ...(byFactory ? { by_factory: true } : {}) };
     const check = async (job: Job): Promise<void> => {
       if (!(await checkStepRequest(this.#store.jobs, job, request))) {
         this.#check(job, request);
@@ -579,6 +581,8 @@ export class ControlPart {
         throw new FactoryError('invalid_state', `The job is not at a step before its first change; it is ${job.state}.`);
       }
       const { store, snapshot, checkpoint } = await this.#recovery(job);
+      // A person's Retry can bring a judgement before the factory's own one gets here.
+      if (request.by_factory === true && atJudgement(job, checkpoint)) throw judgeRetryRefused();
       const question = job.error?.code === WORKFLOW_QUESTION;
       const answer = request.kind === 'answer' ? stepAnswer(request, checkpoint, question) : undefined;
       const again = checkpoint !== undefined && (answer === undefined ? mayRunAgain(job, snapshot.payload.workflow, checkpoint, request.asked_at)

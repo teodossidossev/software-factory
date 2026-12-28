@@ -1077,7 +1077,7 @@ test('a fault in the workspace\'s own workflow that a draft extends: Preview and
   const draft = 'schema_version: 1\nextends: readers\n';
   for (const [text, message] of [
     [sound.replace('skills: [tdd]', 'skills: [missing]'), 'workflows/app/readers.yaml:7:43: Skill 1 is not installed (sf skills lists the installed ones).'],
-    [sound.replace('action: skill', 'action: message'), 'workflows/app/readers.yaml:7:19: Use the action skill, which reads, or run, which runs a command.'],
+    [sound.replace('action: skill', 'action: message'), 'workflows/app/readers.yaml:7:19: Use the action skill, which reads, run, which runs a command, or ask, which asks a person.'],
     [sound.replace('id: readers', 'id: other'), 'workflows/app/readers.yaml:2:1: Set id to match the file name without .yaml.'],
   ] as const) {
     await writeFile(own, text);
@@ -1092,7 +1092,27 @@ test('a fault in the workspace\'s own workflow that a draft extends: Preview and
   await rm(own, { recursive: true });
 
   await writeFile(own, sound);
-  assert.deepEqual(await previewWorkflowOverlay('app', `${draft}steps:\n  first: {findings: fix}\n`, service), refused('Use findings: comments. This workflow has no Fix step.', 4, 11));
+  assert.deepEqual(await previewWorkflowOverlay('app', `${draft}steps:\n  first: {findings: fix}\n`, service), refused('Use findings: comments or findings: fail. This workflow has no Fix step.', 4, 11));
   const saved = await saveWorkflowOverlay('app', draft, sha(STARTER), service);
   assert.deepEqual([saved.sha256, await textOf(root, 'app')], [sha(draft), draft]);
+});
+
+test('a judge beside the factory\'s steps or in the planning is refused at its findings, with what to write instead', async () => {
+  const { root } = await settings('mixed-judge');
+  for (const [after, instead] of [['implement', 'sends the comments to a Fix'], ['task_check', 'adds the comments to the findings of the plan check']] as const) {
+    const text = `schema_version: 1
+extends: classic
+insert_after:
+  - after: ${after}
+    step:
+      id: judge
+      executor: claude
+      action: skill
+      skills: [tdd]
+      findings: fail
+`;
+    await assert.rejects(loadWorkflow('app', root, undefined, { text }), (error: unknown) => String(error).includes(
+      `workflows/app.yaml:10:7: insert_after.0.step.findings: findings: fail stands only in a workflow that has the workspace's own steps alone. Here use findings: fix, which ${instead}.`,
+    ), after);
+  }
 });

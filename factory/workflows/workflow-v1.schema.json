@@ -1575,7 +1575,8 @@
                 "type": "string",
                 "enum": [
                   "fix",
-                  "comments"
+                  "comments",
+                  "fail"
                 ]
               },
               "title": {
@@ -1811,7 +1812,8 @@
                     "type": "string",
                     "enum": [
                       "fix",
-                      "comments"
+                      "comments",
+                      "fail"
                     ]
                   },
                   "title": {
@@ -2723,7 +2725,8 @@
               "type": "string",
               "enum": [
                 "fix",
-                "comments"
+                "comments",
+                "fail"
               ]
             },
             "title": {
@@ -3088,7 +3091,8 @@
               "type": "string",
               "enum": [
                 "fix",
-                "comments"
+                "comments",
+                "fail"
               ]
             },
             "title": {

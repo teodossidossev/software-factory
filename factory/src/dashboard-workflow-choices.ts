@@ -10,7 +10,7 @@ import { MAX_REVISION_ROUNDS, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, planningExecutor, resolveWorkflowModel, takesModel } from './workflow-agent.js';
 import type { WorkflowValue } from './workflow-edit.js';
 import { isCodex, type Path, place } from './workflow-graph.js';
-import { OWN_STEP_FINDINGS, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { FIX_OR_COMMENTS, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 import { differencesExtend, isCompleteDefinition, parseSource, readOverlay, readOwnWorkflow, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 export type WorkflowViewAgent = 'claude' | 'codex';
@@ -37,7 +37,7 @@ type Values = { nodes: readonly WorkflowViewNode[]; planning: WorkflowViewPlanni
 const FIELDS = ['model', 'effort'] as const;
 // The order sets the order of the form buttons.
 const VALUES = {
-  enabled: [true, false], executor: TASK_CHECK_EXECUTORS, rounds: Array.from({ length: MAX_REVISION_ROUNDS }, (_, index) => index + 1), findings: OWN_STEP_FINDINGS,
+  enabled: [true, false], executor: TASK_CHECK_EXECUTORS, rounds: Array.from({ length: MAX_REVISION_ROUNDS }, (_, index) => index + 1), findings: FIX_OR_COMMENTS,
 } as const satisfies Record<string, readonly WorkflowValue[]>;
 const agentOf = (handler: unknown): WorkflowViewAgent | undefined => (handler === 'claude' || handler === 'codex' ? handler : undefined);
 const stepsIn = (nodes: readonly WorkflowViewNode[]): WorkflowViewStep[] => nodes.filter((node) => node.type === 'step');
@@ -96,7 +96,7 @@ function switchBelow({ enabled_setting: setting }: WorkflowViewStep, under: Work
     : { value: under?.enabled ?? setting.value === 'on',from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name };
 }
 
-const findingsBelow = (under: WorkflowViewStep | undefined): WorkflowViewBelow => ({ value: under?.findings ?? OWN_STEP_FINDINGS[0], from: under?.findings_in ?? 'default', setting: null });
+const findingsBelow = (under: WorkflowViewStep | undefined): WorkflowViewBelow => ({ value: under?.findings ?? FIX_OR_COMMENTS[0], from: under?.findings_in ?? 'default', setting: null });
 
 // A null executor means the plan check uses its default rule.
 const checksBelow = ({ enabled, executor }: WorkflowViewCheckPolicy): Record<'enabled' | 'executor', WorkflowViewBelow> => ({
@@ -154,7 +154,8 @@ export function choicesOf(
     if (step.optional) {
       chosen(`steps.${step.id}`, 'enabled', switchBelow(step, steps.get(step.id)));
     }
-    if (step.findings !== null) {
+    // Null below is a judge, which has no words here. Taking the edited file's value away would bring it back.
+    if (step.findings !== null && steps.get(step.id)?.findings !== null) {
       chosen(`steps.${step.id}`, 'findings', findingsBelow(steps.get(step.id)));
     }
   }

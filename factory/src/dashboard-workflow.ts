@@ -23,7 +23,7 @@ import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } 
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
-  type Cap, type CapSetting, factoryLimit, type FLOORS, goesToFix, isGroup, type Node, type OWN_STEP_FINDINGS, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
+  type Cap, type CapSetting, factoryLimit, type FIX_OR_COMMENTS, type FLOORS, goesToFix, isGroup, type Node, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
 import { classifiedWorkflows, type TicketWorkflowChoice, ticketWorkflows } from './ticket-workflows.js';
@@ -75,7 +75,7 @@ export type WorkflowViewStep = {
   enabled: boolean;
   enabled_in: WorkflowViewFile | null;
   enabled_setting: WorkflowViewSetting | null;
-  findings: (typeof OWN_STEP_FINDINGS)[number] | null;
+  findings: (typeof FIX_OR_COMMENTS)[number] | null;
   findings_in: WorkflowViewFile | null;
   floor: (typeof FLOORS)[number] | null;
   command: string | null;
@@ -341,7 +341,8 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
     ...skillsOf(value, path, projected), principles: [...(value.principles ?? [])], timeout_ms: value.timeout_ms ?? null,
     budget: value.budget === undefined ? null : budgetCopy(value.budget),
     optional: value.optional ?? false, enabled: value.enabled ?? (setting === null || setting.value === 'on'), enabled_in: fileOf([...path, 'enabled']), enabled_setting: setting,
-    findings: !reads ? null : goesToFix(value) ? 'fix' : 'comments', findings_in: reads ? fileOf([...path, 'findings']) : null,
+    // The page has no words for a judge, and its two choices would change one.
+    findings: !reads || value.findings === 'fail' ? null : goesToFix(value) ? 'fix' : 'comments', findings_in: reads ? fileOf([...path, 'findings']) : null,
     floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null, ports: [...(value.ports ?? [])],
   };
 }

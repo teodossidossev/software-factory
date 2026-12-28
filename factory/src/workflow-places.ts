@@ -2,7 +2,7 @@
 // Diagnostics identify fields without quoting supplied values.
 import { planningExecutor } from './workflow-agent.js';
 import { handlerIn, isCodex, type Path, place, type Problem, runOnProblem } from './workflow-graph.js';
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup, MERGE_STAGE, MESSAGE_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Step, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup, MERGE_STAGE, MESSAGE_HANDLER, OWN_JUDGE_ONLY, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Step, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Container = Json[] | { [key: string]: Json };
@@ -176,6 +176,9 @@ export function planStepProblems(workflow: Template): Problem[] {
         refuse('executor', ONLY_READERS, [['bindings', 'executors', step.executor, 'handler'], ['bindings', 'executors', step.executor, 'kind']]);
       } else if (!codex && action.executor !== step.executor) {
         refuse('action', 'The action is bound to another executor.', [at('executor'), ['bindings', 'actions', step.action, 'executor']]);
+      }
+      if (step.findings === 'fail') {
+        refuse('findings', OWN_JUDGE_ONLY.plan);
       }
       if ((step.skills ?? []).length === 0) {
         refuse('skills', 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].', [at('action')]);

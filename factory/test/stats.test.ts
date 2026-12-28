@@ -311,7 +311,7 @@ test('a completed run is a finished job, no reference for an unusual one and nev
   await makeJob(jobs, 'few', 'C-2', [], { state: 'completed', updated_at: on('2026-11-05') });
   const early = await recordOwnStep(jobs, (await jobs.read('app', 'C-1'))!, 0, 'read', {
     ok: true, output: { summary: 'S.', comments: [] }, costUsd: 2, usage: { costUsd: 2, tokens: null }, model: null, startedAt: on('2026-11-06', '11:00'), endedAt: on('2026-11-06'),
-  }, false, { reviewModel: 'm', reviewEffort: 'high' }, false, { visit: '20261106T090000000Z-11111111', session: '20261106T090000001Z-22222222', routable: true });
+  }, 'comments', { reviewModel: 'm', reviewEffort: 'high' }, false, { visit: '20261106T090000000Z-11111111', session: '20261106T090000001Z-22222222', routable: true });
   assert.equal(early?.path, 'iterations/000/skill.result-20261106T090000001Z-22222222.json');
   const after = await stats(env.state, jobs).compute({ days: 7, workspace: null });
   assert.deepEqual([after.warnings, after.stages], [before.warnings, before.stages]);

@@ -17,6 +17,7 @@ import { frozenRun } from './execution/workflow-step-model.js';
 import { type EventRecord, tailLines } from './job-events.js';
 import type { Job, JobStore } from './jobs.js';
 import type { stateNotifier } from './notify.js';
+import { atJudgement, isJudgementStop } from './own-step-result.js';
 import { updateMarked } from './update.js';
 import { usageLimit } from './usage-limit.js';
 import { technicalRetryText } from './watch.js';
@@ -42,13 +43,13 @@ export const RETRIED_STOPS: Readonly<Record<string, RetryCommand>> = {
 type Stopped = Pick<Job, 'state'> & { error: NonNullable<Job['error']> };
 const isListed = (job: Pick<Job, 'state' | 'error'>): job is Stopped => job.state === 'needs_human' && job.error !== undefined && Object.hasOwn(RETRIED_STOPS, job.error.code);
 
-// Skip stops that need a user action, such as a new login or a missing test command.
+// Skip stops that need a user action, such as a new login, a missing test command or a step that asks for changes.
 export function retryCommand(job: Pick<Job, 'state' | 'error'>, now: Date): RetryCommand | undefined {
   if (!isListed(job)) {
     return undefined;
   }
   const { code, message } = job.error;
-  if (usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || isNoTestCommand(message)) {
+  if (isJudgementStop(job.error) || usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || isNoTestCommand(message)) {
     return undefined;
   }
   // A workflow step before the first change takes no message. Only its message tells this sign-in apart.
@@ -181,10 +182,13 @@ async function attemptsOf(path: string): Promise<(SeenStop & { used: number; las
   return at === undefined ? undefined : { ...at, used: count?.used ?? 0, lastAt: count?.lastAt };
 }
 
-// Old runs and unreadable workflow snapshots get zero attempts.
+// Old runs, unreadable workflow snapshots and a step that asks for changes get zero attempts.
 async function attemptsAllowed(jobs: JobStore, config: Config, job: Job): Promise<number> {
   const run = await frozenRun({ store: { jobs }, settings: { config } }, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the factory does not try again by itself:`, error));
-  return run === undefined ? 0 : technicalRetries(run.workflow.limits);
+  if (run === undefined) {
+    return 0;
+  }
+  return atJudgement(job, run.checkpoint) ? 0 : technicalRetries(run.workflow.limits);
 }
 
 async function appendRow(jobs: JobStore, job: Job, now: Date, row: RetryStep): Promise<void> {

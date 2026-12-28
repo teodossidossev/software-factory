@@ -21,12 +21,13 @@ import { jobCosts, keptJobCosts } from '../src/job-cost.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { type LastReviewOutput, lastReviewComments, MAX_COMMENT_CHARS, MAX_COMMENTS, MAX_SUMMARY_CHARS } from '../src/last-review.js';
-import { ownStepEvent, ownStepFailed, type OwnStepOutcome, ownStepResult } from '../src/own-step-result.js';
+import { judgementStop, type OwnFindings, ownStepEvent, ownStepFailed, type OwnStepOutcome, ownStepResult } from '../src/own-step-result.js';
 import { tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { canonicalResultPath, iterationResults, jobReviewResults, readBoundResult, recordLaunchedResult, resultGapLine } from '../src/review-result-store.js';
 import { lastReviewResult, metricsOf, parseResult, type ResultMetrics, type ReviewResult, verdictResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
+import { retryCommand } from '../src/technical-retry.js';
 import { watchEvents } from '../src/watch.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
@@ -58,7 +59,7 @@ async function withJobs(work: (jobs: JobStore, job: Job, iterationDir: string) =
 }
 
 test('ownStepResult: with a Fix each change is a major finding and the rest advice; without one every comment is advice and the step passes', () => {
-  const fixed = ownStepResult(2, 'human_review', THREE, true, metrics, scrub, ATTEMPT);
+  const fixed = ownStepResult(2, 'human_review', THREE, 'fix', metrics, scrub, ATTEMPT);
   assert.deepEqual(fixed, {
     schema_version: 1, step: 'skill', step_id: 'human_review', attempt: ATTEMPT, iteration: 2, status: 'findings', reason: null, classic_reason: null, reused_from: null,
     findings: [
@@ -68,13 +69,13 @@ test('ownStepResult: with a Fix each change is a major finding and the rest advi
     ],
     omissions: [], evidence: [], metrics,
   });
-  const advisory = ownStepResult(2, 'human_review', THREE, false, metrics, scrub, ATTEMPT);
+  const advisory = ownStepResult(2, 'human_review', THREE, 'comments', metrics, scrub, ATTEMPT);
   assert.deepEqual([advisory.status, advisory.findings], ['pass', fixed.findings.map((finding) => ({ ...finding, severity: 'advice' }))]);
   // No change among the comments, and no comments at all: pass, with a Fix too.
-  const asked = ownStepResult(2, 'human_review', { ...THREE, comments: THREE.comments.slice(1) }, true, metrics, scrub, ATTEMPT);
+  const asked = ownStepResult(2, 'human_review', { ...THREE, comments: THREE.comments.slice(1) }, 'fix', metrics, scrub, ATTEMPT);
   assert.deepEqual([asked.status, asked.findings.map((finding) => finding.severity)], ['pass', ['advice', 'advice']]);
-  for (const fix of [true, false]) {
-    const none = ownStepResult(2, 'human_review', { summary: '', comments: [] }, fix, metrics, scrub, ATTEMPT);
+  for (const mode of ['fix', 'comments', 'fail'] as const) {
+    const none = ownStepResult(2, 'human_review', { summary: '', comments: [] }, mode, metrics, scrub, ATTEMPT);
     assert.deepEqual([none.status, none.findings], ['pass', []]);
   }
   for (const each of [fixed, advisory, asked]) {
@@ -83,10 +84,10 @@ test('ownStepResult: with a Fix each change is a major finding and the rest advi
 });
 
 test('ownStepResult: no answer is fail without findings; a session cancelled once launched is fail with the reason cancelled, whatever its answer', () => {
-  const failed = ownStepResult(1, 'human_review', undefined, true, metrics, scrub, ATTEMPT);
+  const failed = ownStepResult(1, 'human_review', undefined, 'fix', metrics, scrub, ATTEMPT);
   assert.deepEqual([failed.status, failed.reason, failed.findings, failed.step_id], ['fail', null, [], 'human_review']);
   for (const output of [undefined, THREE]) {
-    const cancelled = ownStepResult(1, 'human_review', output, true, metrics, scrub, ATTEMPT, 'cancelled');
+    const cancelled = ownStepResult(1, 'human_review', output, 'fix', metrics, scrub, ATTEMPT, 'cancelled');
     assert.deepEqual([cancelled.status, cancelled.reason, cancelled.findings], ['fail', 'cancelled', []]);
     assert.deepEqual(parseResult(JSON.parse(JSON.stringify(cancelled))), cancelled);
   }
@@ -97,7 +98,7 @@ test('ownStepResult keeps, cuts and withholds as lastReviewResult: a secret reda
     comment('change', `It logs ${SECRET}.`), comment('change', 'Not here.', '/home/someone/c.ts', 7), comment('question', 'Nor here.', '../x.ts', 7), comment('change', `${'x'.repeat(MAX_COMMENT_CHARS + 50)} tail`, './src/b.ts'),
     ...Array.from({ length: MAX_COMMENTS }, () => comment('question', 'Short.')),
   ] };
-  const own = ownStepResult(1, 'human_review', output, true, metrics, scrub, ATTEMPT);
+  const own = ownStepResult(1, 'human_review', output, 'fix', metrics, scrub, ATTEMPT);
   const last = lastReviewResult(1, output, 'human_review', metrics, scrub, ATTEMPT);
   assert.deepEqual(own.findings.map((finding) => ({ ...finding, severity: 'advice' })), last.findings);
   assert.equal(own.findings.length, MAX_COMMENTS);
@@ -112,14 +113,14 @@ test('a secret the cut of a comment would fall into is redacted first, so no par
   const limit = '[change] '.length + MAX_COMMENT_CHARS;
   for (const [secret, start] of [[SECRET, SECRET.slice(0, 6)], [key, 'sk-']] as const) {
     const output: LastReviewOutput = { summary: 'S.', comments: [comment('change', across(secret))] };
-    for (const result of [ownStepResult(1, 'human_review', output, true, metrics, scrub, ATTEMPT), lastReviewResult(1, output, 'last_review', metrics, scrub, ATTEMPT)]) {
+    for (const result of [ownStepResult(1, 'human_review', output, 'fix', metrics, scrub, ATTEMPT), lastReviewResult(1, output, 'last_review', metrics, scrub, ATTEMPT)]) {
       const [found] = result.findings;
       assert.ok(found!.text.startsWith('[change] xxx') && !found!.text.includes(start), found!.text.slice(-30));
       assert.ok(found!.text.length <= limit);
     }
   }
   await withJobs(async (jobs, job, dir) => {
-    const ref = await recordOwnStep(jobs, job, 1, 'human_review', answered({ summary: 'S.', comments: [comment('change', across(key))] }), true, {} as ClaudeSettings);
+    const ref = await recordOwnStep(jobs, job, 1, 'human_review', answered({ summary: 'S.', comments: [comment('change', across(key))] }), 'fix', {} as ClaudeSettings);
     const stored = await readFile(join(dir, `skill.result-${ref!.id}.json`), 'utf8');
     assert.ok(stored.includes('[change] xxx') && !stored.includes('sk-'));
   });
@@ -127,26 +128,26 @@ test('a secret the cut of a comment would fall into is redacted first, so no par
 
 test('ownStepEvent: the result\'s attempt or null after a gap, the counts of the comments kept and of those that go to a Fix, the summary cut as the last review\'s', () => {
   const ref = { id: ATTEMPT, path: `iterations/001/skill.result-${ATTEMPT}.json` };
-  assert.deepEqual(ownStepEvent('human_review', answered(THREE), true, ref, scrub), { type: 'own_step', step: 'human_review', attempt: ATTEMPT, summary: 'Fine.', comments: 3, to_fix: 1 });
-  assert.deepEqual(ownStepEvent('human_review', answered(THREE), false, undefined, scrub), { type: 'own_step', step: 'human_review', attempt: null, summary: 'Fine.', comments: 3, to_fix: 0 });
+  assert.deepEqual(ownStepEvent('human_review', answered(THREE), 'fix', ref, scrub), { type: 'own_step', step: 'human_review', attempt: ATTEMPT, summary: 'Fine.', comments: 3, to_fix: 1 });
+  assert.deepEqual(ownStepEvent('human_review', answered(THREE), 'comments', undefined, scrub), { type: 'own_step', step: 'human_review', attempt: null, summary: 'Fine.', comments: 3, to_fix: 0 });
   const many: LastReviewOutput = { summary: 's'.repeat(MAX_SUMMARY_CHARS + 100), comments: Array.from({ length: MAX_COMMENTS + 5 }, () => comment('change', 'x')) };
-  const event = ownStepEvent('human_review', answered(many), true, ref, scrub);
+  const event = ownStepEvent('human_review', answered(many), 'fix', ref, scrub);
   assert.deepEqual([event.summary, event.comments, event.to_fix], [lastReviewComments(many).summary, MAX_COMMENTS, MAX_COMMENTS]);
   assert.ok(event.summary.length <= MAX_SUMMARY_CHARS);
 });
 
 test('ownStepEvent redacts a secret in the summary, at its cut too, and in the error; a time limit is timed_out', () => {
-  const told = ownStepEvent('human_review', answered({ summary: `It logs ${SECRET}.`, comments: [] }), true, undefined, scrub);
+  const told = ownStepEvent('human_review', answered({ summary: `It logs ${SECRET}.`, comments: [] }), 'fix', undefined, scrub);
   assert.deepEqual([told.summary, told.comments], [scrub.freeText(`It logs ${SECRET}.`), 0]);
   assert.ok(!told.summary.includes(SECRET));
   // A secret the cut would fall into: no part of it stays.
-  const cut = ownStepEvent('human_review', answered({ summary: `${'s'.repeat(MAX_SUMMARY_CHARS - 12)} ${SECRET}`, comments: [] }), true, undefined, scrub);
+  const cut = ownStepEvent('human_review', answered({ summary: `${'s'.repeat(MAX_SUMMARY_CHARS - 12)} ${SECRET}`, comments: [] }), 'fix', undefined, scrub);
   assert.ok(!cut.summary.includes(SECRET.slice(0, 6)), cut.summary.slice(-30));
   const failure = { ok: false as const, message: `Refused: ${SECRET}`, ...ended };
-  const failed = ownStepEvent('human_review', failure, true, { id: ATTEMPT, path: 'p' }, scrub);
+  const failed = ownStepEvent('human_review', failure, 'fix', { id: ATTEMPT, path: 'p' }, scrub);
   assert.deepEqual(failed, { type: 'own_step', step: 'human_review', attempt: ATTEMPT, summary: '', comments: 0, to_fix: 0, error: scrub.freeText(`Refused: ${SECRET}`) });
   assert.ok(!failed.error!.includes(SECRET));
-  assert.equal(ownStepEvent('human_review', { ...failure, timedOut: true }, true, undefined, scrub).timed_out, true);
+  assert.equal(ownStepEvent('human_review', { ...failure, timedOut: true }, 'fix', undefined, scrub).timed_out, true);
 });
 
 test('ownStepFailed: the step and its error on the first line, what to do on the second', () => {
@@ -159,9 +160,9 @@ test('recordOwnStep: each attempt a skill.result file of its own with the step\'
     const settings = { reviewModel: 'opus', reviewEffort: 'high' } as unknown as ClaudeSettings;
     const outcome: OwnStepOutcome = { ok: true, output: THREE, costUsd: 0.05, usage: { costUsd: 0.05, tokens: { input: 10, cached_input: 4, output: 2 } } as never, model: 'claude-opus-x', startedAt: START, endedAt: END };
     const refs = [
-      await recordOwnStep(jobs, job, 1, 'human_review', outcome, true, settings),
-      await recordOwnStep(jobs, job, 1, 'human_review', { ok: false, message: 'No answer.', ...ended }, true, settings),
-      await recordOwnStep(jobs, job, 1, 'copy_check', outcome, false, settings, true),
+      await recordOwnStep(jobs, job, 1, 'human_review', outcome, 'fix', settings),
+      await recordOwnStep(jobs, job, 1, 'human_review', { ok: false, message: 'No answer.', ...ended }, 'fix', settings),
+      await recordOwnStep(jobs, job, 1, 'copy_check', outcome, 'comments', settings, true),
     ];
     assert.deepEqual((await readdir(dir)).sort(), refs.map((ref) => `skill.result-${ref!.id}.json`).sort());
     const found = await iterationResults(jobs, 'app', 'T-1', 1);
@@ -187,13 +188,13 @@ test('recordOwnStep: a result that cannot be written is a gap, logged and never 
     await writeFile(dir, 'a file in the folder\'s place');
     const lines: unknown[] = [];
     t.mock.method(console, 'error', (line: unknown) => lines.push(line));
-    assert.equal(await recordOwnStep(jobs, job, 1, 'human_review', answered(THREE), true, {} as ClaudeSettings), undefined);
+    assert.equal(await recordOwnStep(jobs, job, 1, 'human_review', answered(THREE), 'fix', {} as ClaudeSettings), undefined);
     assert.deepEqual(lines, [resultGapLine(job, 'skill')]);
   });
 });
 
 test('parseResult and the iteration\'s scan: a skill result needs a valid step_id and no other kind may hold one; the valid files beside a refused one stay', async () => {
-  const skill = ownStepResult(1, 'human_review', THREE, true, metrics, scrub, ATTEMPT);
+  const skill = ownStepResult(1, 'human_review', THREE, 'fix', metrics, scrub, ATTEMPT);
   const review = verdictResult('claude_review', 1, { items: [] }, 'claude', metrics, scrub, ATTEMPT);
   const { step_id: _id, ...without } = skill;
   const refused: Array<[string, unknown]> = [
@@ -224,8 +225,8 @@ const SECOND = '20261224T101501123Z-22222222';
 const LAUNCH: OwnStepLaunch = { visit: VISIT, session: ATTEMPT, routable: true };
 const priced = (costUsd: number | null, output = THREE): OwnStepOutcome => ({ ...ended, ok: true, output, costUsd, usage: { tokens: null, costUsd } });
 const cut = (message: string, endedAt = END): OwnStepOutcome => ({ ok: false, message, ...ended, endedAt });
-const launched = (jobs: JobStore, job: Job, outcome: OwnStepOutcome, launch: Partial<OwnStepLaunch> = {}, cancelled = false, fix = false): ReturnType<typeof recordOwnStep> =>
-  recordOwnStep(jobs, job, job.iteration, 'read', outcome, fix, { reviewModel: undefined }, cancelled, { ...LAUNCH, ...launch });
+const launched = (jobs: JobStore, job: Job, outcome: OwnStepOutcome, launch: Partial<OwnStepLaunch> = {}, cancelled = false, mode: OwnFindings = 'comments'): ReturnType<typeof recordOwnStep> =>
+  recordOwnStep(jobs, job, job.iteration, 'read', outcome, mode, { reviewModel: undefined }, cancelled, { ...LAUNCH, ...launch });
 const initial = (job: Job): Job => ({ ...job, iteration: 0, mr_attempts: 0 });
 const marked = (session = ATTEMPT, iteration = 0) => ({ stepId: 'read', startedAt: START, usageKeys: ['claude' as const], own_launch: { session, iteration } });
 
@@ -252,7 +253,7 @@ test('a session before the first change: its result in iteration zero under the 
     const sha256 = createHash('sha256').update(await readFile(join(jobDir, ref!.path))).digest('hex');
     assert.deepEqual(await readBoundResult(jobDir, { path: ref!.path, attempt: ATTEMPT, step: 'skill', iteration: 0, sha256 }), result);
     assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: 0.05 }]);
-    const event = JSON.stringify({ ...ownStepEvent('read', priced(0.05, many), false, ref, scrub), iteration: 0, ts: END });
+    const event = JSON.stringify({ ...ownStepEvent('read', priced(0.05, many), 'comments', ref, scrub), iteration: 0, ts: END });
     const [entry] = await lineEntries(event, 1, streamContext(jobs, 'app', 'T-1'));
     assert.deepEqual([entry?.it, entry?.t, entry?.t === 'own_step' ? entry.findings : undefined], [0, 'own_step', result!.findings]);
     // Another kind's entry starts at one, whatever its line says.
@@ -291,17 +292,17 @@ test('a command\'s end and a person\'s answer: what the saved result and the eve
   for (const [outcome, routable, own, event] of ends) {
     await withJobs(async (jobs, saved) => {
       const job = initial(saved);
-      const ref = await recordOwnStep(jobs, job, 0, 'launch', outcome, false, SETTINGS, false, { ...LAUNCH, routable });
+      const ref = await recordOwnStep(jobs, job, 0, 'launch', outcome, 'comments', SETTINGS, false, { ...LAUNCH, routable });
       const [result] = await jobReviewResults(jobs, job);
       assert.deepEqual([result?.status, result?.reason, result?.own], [outcome.ok ? 'pass' : 'fail', null, { workflow_attempt: VISIT, started_at: START, ended_at: END, left_out: 0, routable, ...own }]);
       assert.deepEqual(result?.metrics, { seconds: 90.5, cost_usd: 0, tokens: null, model: null, model_version: null, effort: null, role: 'advisory' });
       assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: 0 }]);
-      assert.deepEqual(ownStepEvent('launch', outcome, false, ref, scrub), { type: 'own_step', step: 'launch', attempt: ref!.id, comments: 0, to_fix: 0, ...event });
-      await assert.rejects(recordOwnStep(jobs, job, 0, 'launch', outcome, false, SETTINGS), /needs its launch/);
+      assert.deepEqual(ownStepEvent('launch', outcome, 'comments', ref, scrub), { type: 'own_step', step: 'launch', attempt: ref!.id, comments: 0, to_fix: 0, ...event });
+      await assert.rejects(recordOwnStep(jobs, job, 0, 'launch', outcome, 'comments', SETTINGS), /needs its launch/);
       // Cancelled: only a command without a code can have been cut off.
       const logged: unknown[] = [];
       const log = t.mock.method(console, 'error', (line: unknown) => logged.push(line));
-      const cutOff = await recordOwnStep(jobs, job, 0, 'launch', outcome, false, SETTINGS, true, { visit: VISIT, session: SECOND, routable }).finally(() => log.mock.restore());
+      const cutOff = await recordOwnStep(jobs, job, 0, 'launch', outcome, 'comments', SETTINGS, true, { visit: VISIT, session: SECOND, routable }).finally(() => log.mock.restore());
       const later = (await jobReviewResults(jobs, job)).slice(1).map(({ attempt, status, reason, own: end }) => [attempt, status, reason, end?.exit_code]);
       if (outcome.command?.exitCode === null) {
         assert.deepEqual([cutOff?.id, logged, later], [SECOND, [], [[SECOND, 'fail', 'cancelled', null]]]);
@@ -327,7 +328,7 @@ test('recordOwnStep: the end of a command or an answer that contradicts itself i
   for (const [name, outcome, routable] of contradicting) {
     await withJobs(async (jobs, saved) => {
       const job = initial(saved);
-      assert.equal(await recordOwnStep(jobs, job, 0, 'launch', outcome, false, SETTINGS, false, { ...LAUNCH, routable }), undefined, name);
+      assert.equal(await recordOwnStep(jobs, job, 0, 'launch', outcome, 'comments', SETTINGS, false, { ...LAUNCH, routable }), undefined, name);
       assert.deepEqual([await jobReviewResults(jobs, job), lines.splice(0)], [[], [resultGapLine(job, 'skill')]], name);
     });
   }
@@ -346,7 +347,7 @@ test('a command\'s files: kept beside the result that names them; none after a c
       const dir = jobs.iterationDir('app', 'T-1', 0);
       await mkdir(dir, { recursive: true });
       await before?.(dir);
-      const ref = await recordOwnStep(jobs, job, 0, 'plan', routable ? outcome : cutOff(outcome), false, SETTINGS, cancelled, {
+      const ref = await recordOwnStep(jobs, job, 0, 'plan', routable ? outcome : cutOff(outcome), 'comments', SETTINGS, cancelled, {
         ...LAUNCH, routable, declared: [kept.path], collected: [{ ...kept, data }],
       });
       const [result] = await jobReviewResults(jobs, job);
@@ -453,7 +454,7 @@ test('a marked visit takes the usage of its own session\'s result alone; one tha
 
 test('a visit without a mark is accounted by time: a result without own and one of its own launches count, another visit\'s does not, and an admission that left nothing is unknown', async () => {
   await withJobs(async (jobs, job) => {
-    const legacy = await recordOwnStep(jobs, job, 1, 'read', priced(0.05), false, { reviewModel: undefined });
+    const legacy = await recordOwnStep(jobs, job, 1, 'read', priced(0.05), 'comments', { reviewModel: undefined });
     assert.ok(await launched(jobs, job, priced(0.07), { session: SECOND, routable: false }));
     assert.ok(await launched(jobs, job, priced(0.09), { visit: SECOND, session: '20261224T101502123Z-33333333' }));
     const { own_launch: _launch, ...unmarked } = marked();
@@ -471,9 +472,9 @@ test('markedAnswer: the routable result of the marked session that agrees with t
     const job = initial(saved);
     const dir = jobs.dir('app', 'T-1');
     const record = marked();
-    const answers: Array<[OwnStepOutcome, boolean, string]> = [[priced(0.05), true, 'findings'], [priced(0.05), false, 'pass'], [{ ...cut('No answer.'), usage: { tokens: null, costUsd: 0.05 } }, true, 'fail']];
-    for (const [outcome, fix, status] of answers) {
-      const ref = await launched(jobs, job, outcome, {}, false, fix);
+    const answers: Array<[OwnStepOutcome, OwnFindings, string]> = [[priced(0.05), 'fix', 'findings'], [priced(0.05), 'comments', 'pass'], [{ ...cut('No answer.'), usage: { tokens: null, costUsd: 0.05 } }, 'fix', 'fail']];
+    for (const [outcome, mode, status] of answers) {
+      const ref = await launched(jobs, job, outcome, {}, false, mode);
       const path = join(dir, ref!.path);
       const answer = (await markedAnswer(dir, record, VISIT))!;
       assert.deepEqual([answer.result.status, answer.resultRef.attempt, answer.resultRef.iteration, answer.own], [status, ATTEMPT, 0, answer.result.own]);
@@ -502,7 +503,7 @@ test('markedAnswer: the routable result of the marked session that agrees with t
 
 test('parseResult: own is whole or the file is no result, and only on a skill result, which alone may name iteration zero; one without own reads as before', () => {
   const own = { workflow_attempt: VISIT, started_at: START, ended_at: END, summary: '', error: null, left_out: 0, routable: true };
-  const skill = { ...ownStepResult(0, 'read', THREE, true, metrics, scrub, ATTEMPT), own };
+  const skill = { ...ownStepResult(0, 'read', THREE, 'fix', metrics, scrub, ATTEMPT), own };
   const read = (value: unknown): ReviewResult | undefined => parseResult(JSON.parse(JSON.stringify(value)));
   assert.deepEqual(read(skill), skill);
   assert.deepEqual(read({ ...skill, own: { ...own, ended_at: START, error: 'Cut.', left_out: 7, routable: false } })?.own, { ...own, ended_at: START, error: 'Cut.', left_out: 7, routable: false });
@@ -578,7 +579,7 @@ test('the checkpoint: a binding of a marked attempt agrees with the mark, and it
 const at = (minute: number): string => new Date(Date.UTC(2026, 11, 24, 10, minute)).toISOString();
 const left = (step: string, minute: number, own: Record<string, unknown>, output: LastReviewOutput = { summary: '', comments: [] }): StepLeft => ({
   step, status: own.error === undefined ? 'pass' : 'fail', saved: {
-    ...ownStepResult(0, step, output, true, metrics, scrub, ATTEMPT),
+    ...ownStepResult(0, step, output, 'fix', metrics, scrub, ATTEMPT),
     own: { workflow_attempt: VISIT, started_at: at(minute), ended_at: at(minute + 1), summary: output.summary, error: null, left_out: 0, routable: true, ...own },
   },
 });
@@ -677,11 +678,11 @@ test('stepResultsText: the latest result of each step, oldest first, with its ex
 
 // What a judging session saves: a fail with its error, the comments it kept as advice and the count.
 const judgementOf = (visit: string, session: string, changes: number, output = THREE): ReviewResult => ({
-  ...ownStepResult(0, 'read', output, false, metrics, scrub, session), status: 'fail',
+  ...ownStepResult(0, 'read', output, 'comments', metrics, scrub, session), status: 'fail',
   own: { workflow_attempt: visit, started_at: START, ended_at: END, summary: '', error: `It asks for ${changes} changes.`, left_out: 0, routable: true, changes_requested: changes },
 });
 const failureOf = (visit: string, session: string): ReviewResult => ({
-  ...ownStepResult(0, 'read', undefined, false, metrics, scrub, session),
+  ...ownStepResult(0, 'read', undefined, 'comments', metrics, scrub, session),
   own: { workflow_attempt: visit, started_at: START, ended_at: END, summary: '', error: 'It gave no answer.', left_out: 0, routable: true },
 });
 
@@ -816,4 +817,45 @@ test('failedAttempts: none after a judgement, and no judged visit among those th
     return failedAttempts({ attempts, results: { read: { stepId: 'read', attempt: `v${visits.length - 1}`, status: 'fail', findings: [] } } }, 'read');
   };
   assert.deepEqual([count([undefined, undefined]), count([undefined, true]), count([true, undefined, true, undefined]), count([true])], [2, 0, 2, 0]);
+});
+
+test('a judgement counts the changes beyond the kept comments, keeps the first of these as advice and answers its visit; only advice is a pass, and a cancelled judgement answers nothing', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const dir = jobs.dir('app', 'T-1');
+    const [change, question] = THREE.comments;
+    const outcome = priced(0.05, { ...THREE, comments: [...Array.from({ length: MAX_COMMENTS }, () => question!), change!, change!] });
+    const ref = await launched(jobs, job, outcome, {}, false, 'fail');
+    const answer = await markedAnswer(dir, marked(), VISIT);
+    assert.deepEqual([answer?.result.status, answer?.result.reason, answer?.result.findings.length], ['fail', null, MAX_COMMENTS]);
+    assert.ok(answer!.result.findings.every(({ severity, text }) => severity === 'advice' && text === '[question] Why here?'));
+    assert.deepEqual(answer!.own, { workflow_attempt: VISIT, started_at: START, ended_at: END, summary: 'Fine.', error: 'It asks for 2 changes.', left_out: 2, routable: true, changes_requested: 2 });
+    const event = { type: 'own_step', step: 'read', attempt: ATTEMPT, summary: 'Fine.', comments: MAX_COMMENTS, to_fix: 0 };
+    assert.deepEqual(ownStepEvent('read', outcome, 'fail', ref, scrub), { ...event, changes_requested: 2 });
+    // Without its result no judgement stands.
+    assert.deepEqual(ownStepEvent('read', outcome, 'fail', undefined, scrub), { ...event, attempt: null });
+    assert.equal(ownStepResult(0, 'read', { ...THREE, comments: THREE.comments.slice(1) }, 'fail', metrics, scrub, ATTEMPT).status, 'pass');
+
+    assert.ok(await launched(jobs, job, outcome, { session: SECOND, routable: false }, true, 'fail'));
+    assert.equal(await markedAnswer(dir, marked(SECOND), VISIT), undefined);
+    const cancelled = (await jobReviewResults(jobs, job)).find(({ attempt }) => attempt === SECOND);
+    assert.deepEqual([cancelled?.reason, cancelled?.own?.error, cancelled?.own?.changes_requested], ['cancelled', null, undefined]);
+    await assert.rejects(recordOwnStep(jobs, job, 0, 'read', outcome, 'fail', SETTINGS), /needs its launch/);
+  });
+});
+
+test('the stops of a judgement: with its comments, with its count alone and with neither; none has a Retry of the factory', () => {
+  const stops: Array<[number | null, boolean, string]> = [
+    [2, false, 'The step read asks for 2 changes. The comments are in Review results. Run sf retry to let it judge again.'],
+    [1, false, 'The step read asks for 1 change. The comments are in Review results. Run sf retry to let it judge again.'],
+    [2, true, 'The step read asks for 2 changes, but the comments cannot be read. Run sf retry to let it judge again.'],
+    [null, true, 'The step read asks for changes, but the comments cannot be read. Run sf retry to let it judge again.'],
+  ];
+  const command = (message: string) => retryCommand({ state: 'needs_human', error: { code: 'own_step_failed', message } }, new Date());
+  for (const [changes, gone, words] of stops) {
+    assert.equal(judgementStop('read', changes, gone), words);
+    assert.equal(command(words), undefined, words);
+  }
+  // The words of a failed session can quote the others.
+  assert.equal(command('The step read failed. The step read asks for 2 changes. Run sf retry to run it again.'), 'retry');
 });

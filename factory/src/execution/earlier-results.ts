@@ -12,10 +12,11 @@ import { answersVisit, type Declaration, ownEndFits } from './workflow-gate-read
 import { stepOf } from './workflow-hooks.js';
 
 // A binding proves an answer only as far as the same result would answer the visit unbound. Whether
-// it is a judgement, the binding's mark and the saved count must both say.
-export async function boundResult(jobs: JobStore, job: Job, visit: string, attempt: AttemptRecord): Promise<ReviewResult | undefined> {
+// it is a judgement, the binding's mark and the saved count must both say. The folder is another one
+// for an archived run.
+export async function boundResult(jobs: JobStore, job: Job, visit: string, attempt: AttemptRecord, folder: string = jobs.dir(job.workspace, job.ticket)): Promise<ReviewResult | undefined> {
   const { stepId, adapterAttempt, resultRef, own_launch: launch } = attempt;
-  const result = resultRef === undefined ? undefined : await readBoundResult(jobs.dir(job.workspace, job.ticket), resultRef);
+  const result = resultRef === undefined ? undefined : await readBoundResult(folder, resultRef);
   return result?.step === 'skill' && result.step_id === stepId && result.iteration === (launch?.iteration ?? job.iteration) && result.attempt === adapterAttempt
     && (result.own?.changes_requested !== undefined) === (attempt.judged === true) && answersVisit(result, attempt, visit) ? result : undefined;
 }

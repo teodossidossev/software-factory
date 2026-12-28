@@ -738,6 +738,33 @@ test('stats client: the tickets snapshot updates the archived keys; every live s
     states.map(([, label, tone]) => [label, `st-chip st-chip-${tone}`]));
 });
 
+test('stats client: each archived completed row has a real link to the results of its own run beside its ticket; no other row has one; it keeps the focus across a redraw and opens the page of that run', async () => {
+  const completed = (ticket: string, extra: Record<string, unknown>) => statsJob(ticket, { state: 'completed', archived: true, completed_at: '2026-11-06T22:40:00.000Z', ...extra });
+  const [newer, older] = ['2026-11-05T10:00:00.000Z', '2026-11-04T10:00:00.000Z'];
+  const page = await openStats(payload({
+    jobs: [
+      completed('C-1', { created_at: newer }), completed('C-1', { created_at: older }), completed('C-1', { workspace: 'web', created_at: older }), completed('D-1', { archived: false }),
+      statsJob('A-1', { archived: true, state: 'aborted' }), statsJob('P-1', { archived: true, state: 'pushed' }),
+    ],
+  }));
+  const links = (): FakeElement[] => jobRows(page).flatMap((row) => row.querySelectorAll('a').filter((link) => link.textContent === 'View results'));
+  const hash = (workspace: string, run: string): string => `#archive/${workspace}/C-1/${encodeURIComponent(run)}/mr`;
+  assert.deepEqual(links().map((link) => link.href).sort(), [hash('app', newer), hash('app', older), hash('web', older)].sort());
+  // The archived Task keeps its button beside the link.
+  const row = jobRows(page).find((each) => each.querySelectorAll('a').some((link) => link.href === hash('app', older)))!;
+  assert.deepEqual([row.querySelector('.st-tkey')!.tagName, row.querySelector('.st-tkey')!.dataset.task], ['BUTTON', 'app/C-1']);
+  const link = (): FakeElement => links().find((each) => each.href === hash('app', older))!;
+  link().focus();
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticketRow('P-1')], archived: [] });
+  await page.flush();
+  assert.equal(page.document.activeElement, link());
+
+  page.location.hash = link().href;
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([page.$('archived-mr').hidden, page.$('stats').hidden, page.requests.at(-1)!.path], [false, true, `api/jobs/app/C-1/archived-mr?run=${encodeURIComponent(older)}`]);
+});
+
 test('stats client: a run completed without a change says so with its end, active and archived; another row has no end', async () => {
   const completed = (ticket: string, extra: Record<string, unknown>) => statsJob(ticket, { state: 'completed', completed_at: '2026-11-06T22:40:00.000Z', ...extra });
   const page = await openStats(payload({ jobs: [completed('D-1', {}), completed('D-2', { archived: true }), statsJob('A-1', { archived: true, state: 'aborted' })] }));

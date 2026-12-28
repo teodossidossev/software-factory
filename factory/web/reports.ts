@@ -725,6 +725,13 @@ function stTicketCell(row: StatsJobRow, warned: boolean): HTMLElement {
     name = el('span', 'st-tkey', row.ticket);
   }
   line.append(name, el('span', 'st-jtitle', row.title ?? ''));
+  if (row.archived && row.state === 'completed') {
+    const results = el('a', 'st-link', 'View results');
+    results.href = `#${archivedHash({ workspace: row.workspace, ticket: row.ticket, run: row.created_at })}`;
+    results.setAttribute('aria-label', `View results of ${row.ticket}, started ${localTime(row.created_at).slice(0, 16)}`);
+    results.dataset.st = `results-${focus}`;
+    line.append(results);
+  }
   if (warned) {
     const dot = el('span', 'st-dot');
     dot.setAttribute('role', 'img');

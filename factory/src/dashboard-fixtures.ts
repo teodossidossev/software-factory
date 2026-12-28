@@ -4,6 +4,7 @@
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
 import { at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
+import { ARCHIVED_RESULTS, archivedFile, RESULTS_FILE_PATH, RESULTS_PAGE } from './dashboard-fixture-archive.js';
 import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer } from './dashboard-fixture-stats.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowFilePage, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
@@ -111,6 +112,10 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [CAP_PAGE, { selector: '#job:has(#msg:not([hidden])):has(#answer-yes-button.primary ~ #answer-no-button):has(#job-own-steps [aria-current="step"]) #stopblock', text: 'Is its result good enough to go on?' }],
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
   [ARCHIVED_PAGE, { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' }],
+  // The files of its command are drawn after their reads, as on the completed job's page.
+  [RESULTS_PAGE, { selector: `#archived-mr:has([data-own-step="read_greetings"] .findings)${[
+    'img[data-loaded]', 'audio', '[aria-label="Read text of letters.csv"]',
+  ].map((file) => `:has([data-own-step="count_letters"] ${file})`).join('')} [data-own-step="shorten"]`, text: 'Left out.' }],
   [`#${WS}/SF-11/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],
   [`#${WS}/SF-12/mr`, { selector: '[data-preview="ready"] .hint', text: 'Available on the factory machine' }],
   [`#${WS}/SF-13/mr`, { selector: '[data-preview="starting"] .hint', text: 'Starting preview…' }],
@@ -138,9 +143,9 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE],
-  'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
-  'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE],
-  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
+  'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, RESULTS_PAGE], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
+  'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
+  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
 
@@ -484,7 +489,7 @@ const ARCHIVED_MR: ArchivedMrView = {
   delivery: ARCHIVED_DELIVERY, messages: [sentMessage(LANDING.ticket, 'The factory lands its own ready jobs', 'https://example.invalid/software-factory/pull/405', at('11:01', '2026-12-09'))],
 };
 const MESSAGE_RUNS = messageRuns(WS, ARCHIVED_MR);
-const ARCHIVED_RUNS = [ARCHIVED_MR, ...MESSAGE_RUNS];
+const ARCHIVED_RUNS = [ARCHIVED_MR, ...MESSAGE_RUNS, ARCHIVED_RESULTS];
 const LANDINGS: LandingRow[] = [{ workspace: FACTORY_WORKSPACE, ticket: LANDING.ticket, title: 'The factory lands its own ready jobs', created_at: ARCHIVED_RUN, merged_at: at('11:00', '2026-12-09'), landing: null, archived_run: true }];
 
 // Match both workspace and ticket because the e2e and landing jobs share a ticket key.
@@ -684,8 +689,8 @@ export const text = (body: string, contentType: string): FixtureReply => ({ kind
 
 // path excludes the query. Undefined makes the fixture server return 404.
 export function fixtureReply(path: string, query: URLSearchParams): FixtureReply | undefined {
-  if (path === `/api/jobs/${WS}/${COMPLETED.ticket}/step-file`) {
-    const file = query.get('run') === COMPLETED.created_at ? letterFile(query) : undefined;
+  if ([`/api/jobs/${WS}/${COMPLETED.ticket}/step-file`, RESULTS_FILE_PATH].includes(path)) {
+    const file = path === RESULTS_FILE_PATH ? archivedFile(query) : query.get('run') === COMPLETED.created_at ? letterFile(query) : undefined;
     return file === undefined ? undefined : 'info' in file ? json(file.info) : text(...file.preview);
   }
   const found = jsonReply(path, query);

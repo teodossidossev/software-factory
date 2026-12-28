@@ -32,12 +32,16 @@ export interface StepFilesView {
   latest: Record<string, string>;
 }
 
-async function verifiedSnapshot(jobs: JobStore, job: Job): Promise<VerifiedSnapshot | undefined> {
-  return oldRun(job) ? undefined : readVerifiedSnapshot(jobs.dir(job.workspace, job.ticket), job.engine);
+const boardFolder = (jobs: JobStore, job: Job): string => jobs.dir(job.workspace, job.ticket);
+
+// The folder is where the run's files are: the job's own on the Board, or an archived one. The job
+// says whose they are, also in an archive.
+export async function verifiedSnapshot(jobs: JobStore, job: Job, folder: string = boardFolder(jobs, job)): Promise<VerifiedSnapshot | undefined> {
+  return oldRun(job) ? undefined : readVerifiedSnapshot(folder, job.engine);
 }
 
-async function verifiedCheckpoint(jobs: JobStore, job: Job, snapshot: VerifiedSnapshot): Promise<WorkflowCheckpointV1 | undefined> {
-  const checkpoint = await new WorkflowCheckpointStore(jobs.dir(job.workspace, job.ticket), job, READ_ONLY_SCRUB).load();
+export async function verifiedCheckpoint(jobs: JobStore, job: Job, snapshot: VerifiedSnapshot, folder: string = boardFolder(jobs, job)): Promise<WorkflowCheckpointV1 | undefined> {
+  const checkpoint = await new WorkflowCheckpointStore(folder, job, READ_ONLY_SCRUB).load();
   return checkpoint?.snapshot_digest === snapshot.digest ? checkpoint : undefined;
 }
 
@@ -45,16 +49,17 @@ type Left = { folder: string; session: string; files: readonly OwnFile[] };
 // A step that names files, and the handler that says how it leaves them.
 type Declared = { handler: string; step: Declaration };
 
-// What a visit left, by its bound result. A visit in place can have ended without a binding yet: then
-// the answer of its own launch counts. An interrupted visit left nothing, whatever stands beside it.
-async function leftBy(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, visit: string, attempt: AttemptRecord, { handler, step }: Declared): Promise<Left | undefined> {
+// What a visit left, by its bound result. On the Board a visit in place can have ended without a
+// binding yet: then the answer of its own launch counts. In an archive nothing binds it later, so
+// there it does not count. An interrupted visit left nothing, whatever stands beside it.
+async function leftBy(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, visit: string, attempt: AttemptRecord, { handler, step }: Declared, archive?: string): Promise<Left | undefined> {
   if (attempt.disposition === 'interrupted') {
     return undefined;
   }
   const bound = attempt.adapterAttempt !== undefined || attempt.resultRef !== undefined;
-  const waiting = !bound && attempt.disposition === 'active' && activeAttempts(checkpoint).has(visit);
-  const marked = waiting ? await markedAnswer(jobs.dir(job.workspace, job.ticket), attempt, visit) : undefined;
-  const result = bound ? await boundResult(jobs, job, visit, attempt) : marked?.result;
+  const waiting = archive === undefined && !bound && attempt.disposition === 'active' && activeAttempts(checkpoint).has(visit);
+  const marked = waiting ? await markedAnswer(boardFolder(jobs, job), attempt, visit) : undefined;
+  const result = bound ? await boundResult(jobs, job, visit, attempt, archive) : marked?.result;
   const path = bound ? attempt.resultRef?.path : marked?.resultRef.path;
   const end = result?.own;
   return result === undefined || path === undefined || end?.files === undefined || !ownEndFits(handler, step, end) ? undefined
@@ -112,15 +117,15 @@ function addressOf(query: URLSearchParams, job: Job): Address | undefined {
 
 // The entry of a visit's manifest, with where its bytes are. Undefined for anything that the verified
 // workflow, its checkpoint and the result do not name.
-async function listedFile(jobs: JobStore, job: Job, { attempt: session, iteration, path }: Address): Promise<{ left: Left; file: OwnFile } | undefined> {
+async function listedFile(jobs: JobStore, job: Job, { attempt: session, iteration, path }: Address, archive: string | undefined): Promise<{ left: Left; file: OwnFile } | undefined> {
   try {
-    const snapshot = await verifiedSnapshot(jobs, job);
-    const checkpoint = snapshot === undefined ? undefined : await verifiedCheckpoint(jobs, job, snapshot);
+    const snapshot = await verifiedSnapshot(jobs, job, archive);
+    const checkpoint = snapshot === undefined ? undefined : await verifiedCheckpoint(jobs, job, snapshot, archive);
     const visits = Object.entries(checkpoint?.attempts ?? {}).filter(([, { own_launch: launch }]) => launch?.session === session && launch.iteration === iteration);
     // The checkpoint does not promise that no two visits claim one launch. Then neither owns its files.
     const [visit, attempt] = visits.length === 1 ? visits[0]! : [];
     const declared = attempt === undefined ? undefined : declaredFiles(snapshot!, attempt.stepId);
-    const left = declared === undefined ? undefined : await leftBy(jobs, job, checkpoint!, visit!, attempt!, declared);
+    const left = declared === undefined ? undefined : await leftBy(jobs, job, checkpoint!, visit!, attempt!, declared, archive);
     const file = left?.files.find((entry) => entry.path === path);
     return left === undefined || file === undefined ? undefined : { left, file };
   } catch (error) {
@@ -171,17 +176,18 @@ function sendSound(req: IncomingMessage, res: ServerResponse, type: string, data
   }).end(part);
 }
 
-// The dashboard's own headers forbid sniffing and storing for every reply.
-export async function stepFileRead(jobs: JobStore, { req, res, query }: { req: IncomingMessage; res: ServerResponse; query: URLSearchParams }, job: Job): Promise<void> {
+// The dashboard's own headers forbid sniffing and storing for every reply. The archive is the folder
+// of an archived run, whose job.json gives the job.
+export async function stepFileRead(jobs: JobStore, { req, res, query }: { req: IncomingMessage; res: ServerResponse; query: URLSearchParams }, job: Job, archive?: string): Promise<void> {
   res.setHeader('content-security-policy', FILE_CSP);
   const empty = (status: number): void => void res.writeHead(status).end();
   const address = addressOf(query, job);
-  const listed = address === undefined ? undefined : await listedFile(jobs, job, address);
+  const listed = address === undefined ? undefined : await listedFile(jobs, job, address, archive);
   if (address === undefined || listed === undefined) {
     empty(404);
     return;
   }
-  const data = await readKeptFile(jobs.dir(job.workspace, job.ticket), listed.left, listed.file);
+  const data = await readKeptFile(archive ?? boardFolder(jobs, job), listed.left, listed.file);
   if (data === undefined) {
     empty(410);
     return;

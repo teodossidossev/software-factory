@@ -564,19 +564,21 @@ async function pollMrStatus(poll: MrPoll): Promise<void> {
   }, MR_POLL_MS);
 }
 
-// Archived merge requests.
+// The page of an archived run: its merge request, or the results of its steps (archived-results.js).
 
 interface ArchivedShown {
   workspace: string;
   ticket: string;
   run: string;
-  view: ArchivedMrView | null;
+  // The last answer. It stays while a later read fails.
+  view: ArchivedMrView | ArchivedResultsView | null;
   error: string | null;
   load: object | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
 let archived: ArchivedShown | null = null;
 
+const archivedMr = (view: ArchivedShown['view']): ArchivedMrView | null => (view === null || 'kind' in view ? null : view);
 const archivedHash = (shown: Pick<ArchivedShown, 'workspace' | 'ticket' | 'run'>): string => `archive/${encodeURIComponent(shown.workspace)}/${encodeURIComponent(shown.ticket)}/${encodeURIComponent(shown.run)}/mr`;
 
 // Return false for an unrelated hash or malformed URL escape.
@@ -613,8 +615,8 @@ function openArchivedMr(workspace: string, ticket: string, run: string): void {
   byId('job').hidden = true;
   byId('ticket').hidden = true;
   leavePages();
-  if (archived?.timer !== null && archived?.timer !== undefined) {
-    clearTimeout(archived.timer);
+  if (archived !== null) {
+    leaveArchived(archived);
   }
   archived = { workspace, ticket, run, view: null, error: null, load: null, timer: null };
   byId('archived-mr').hidden = false;
@@ -624,49 +626,81 @@ function openArchivedMr(workspace: string, ticket: string, run: string): void {
   void loadArchivedMr(archived);
 }
 
+function leaveArchived(shown: ArchivedShown): void {
+  if (shown.timer !== null) {
+    clearTimeout(shown.timer);
+  }
+  if (shown.view !== null && 'kind' in shown.view) {
+    leaveArchivedResults(shown);
+  }
+}
+
 function syncArchivedPage(): void {
   const page = $('archived-mr');
   if (page !== null) {
     page.hidden = ui.screen !== 'archive-mr';
   }
   if (ui.screen !== 'archive-mr' && archived !== null) {
-    if (archived.timer !== null) {
-      clearTimeout(archived.timer);
-    }
+    leaveArchived(archived);
     archived = null;
   }
 }
 
-// Only the latest read for the shown archive can redraw it or schedule another read.
+// Only the latest read for the shown archive counts, can redraw it or schedule another read.
 async function loadArchivedMr(shown: ArchivedShown): Promise<void> {
   const token = {};
   shown.load = token;
+  let view = shown.view;
+  let failure: string | null = null;
   try {
-    shown.view = payload<ArchivedMrView>(await getText(`api/jobs/${jobPath(`${shown.workspace}/${shown.ticket}`)}/archived-mr?run=${encodeURIComponent(shown.run)}`));
-    shown.error = null;
+    view = payload<ArchivedMrView | ArchivedResultsView>(await getText(`api/jobs/${jobPath(`${shown.workspace}/${shown.ticket}`)}/archived-mr?run=${encodeURIComponent(shown.run)}`));
   } catch (error) {
-    shown.error = errorMessage(error);
+    failure = errorMessage(error);
   }
   if (shown.load !== token || archived !== shown) {
     return;
   }
+  shown.view = view;
+  shown.error = failure;
   shown.load = null;
   renderArchivedMr();
   syncArchiveTimer();
 }
 
 // Skip the read if the archive timer fires in a hidden tab. Visibility can trigger a read.
+// Skip it also while a read runs, such as Retry's: that one sets the next timer when it ends.
+// An answer with nothing pending cancels the timer.
 function syncArchiveTimer(): void {
   const shown = archived;
-  if (shown === null || shown.timer !== null || ui.screen !== 'archive-mr' || document.visibilityState === 'hidden' || !archivePending(shown.view)) {
+  if (shown === null) {
+    return;
+  }
+  const pending = (): boolean => archivePending(archivedMr(shown.view));
+  if (shown.timer !== null && !pending()) {
+    clearTimeout(shown.timer);
+    shown.timer = null;
+  }
+  if (shown.timer !== null || ui.screen !== 'archive-mr' || document.visibilityState === 'hidden' || !pending()) {
     return;
   }
   shown.timer = setTimeout(() => {
     shown.timer = null;
-    if (archived === shown && ui.screen === 'archive-mr' && document.visibilityState !== 'hidden') {
+    if (archived === shown && shown.load === null && pending() && ui.screen === 'archive-mr' && document.visibilityState !== 'hidden') {
       void loadArchivedMr(shown);
     }
   }, LANDING_REFRESH_MS);
+}
+
+// The ID keeps the focus over a redraw. Two of these can stand on one page.
+function archivedRetry(id: string): HTMLButtonElement {
+  const retry = button('btn small', 'Retry');
+  retry.id = id;
+  retry.addEventListener('click', () => {
+    if (archived !== null && archived.load === null) {
+      void loadArchivedMr(archived);
+    }
+  });
+  return retry;
 }
 
 function renderArchivedMr(): void {
@@ -675,16 +709,34 @@ function renderArchivedMr(): void {
   if (shown === null || page === null) {
     return;
   }
+  const { view, error } = shown;
   const crumbs = el('nav', 'crumbs');
   crumbs.setAttribute('aria-label', 'Breadcrumb');
   crumbs.append(button('linkish back', 'Board', { back: '' }), el('span', 'muted', '›'), el('span', '', shown.ticket));
   const head = el('div', 'arc-head');
-  head.append(crumbs, el('h2', '', `${shown.ticket}: the merge request of an archived run`), el('p', 'lede', `The run started ${localTime(shown.run)} in ${shown.workspace}; the job is archived.`));
-  const view = shown.view;
-  if (view === null) {
-    page.replaceChildren(head, el('div', 'dempty', shown.error !== null ? `The archived run cannot be read: ${shown.error}. It may have been removed from the state folder.` : 'Reading the archived run…'));
-    return;
+  const what = view === null ? 'an archived run' : 'kind' in view ? 'results of an archived run' : 'the merge request of an archived run';
+  head.append(crumbs, el('h2', '', `${shown.ticket}: ${what}`), el('p', 'lede', `The run started ${localTime(shown.run)} in ${shown.workspace}; the job is archived.`));
+  const form = el('div', 'form2');
+  form.append(head);
+  if (view !== null) {
+    form.append('kind' in view ? archivedResultsBody(view, archivedRetry('arc-retry-results')) : archivedMrBody(view));
+  } else if (error === null) {
+    form.append(el('div', 'dempty', 'Reading the archived run…'));
   }
+  const focused = document.activeElement?.id ?? '';
+  redrawArchived(page, form);
+  // The other controls have their IDs by their place among each other, so this one comes after them.
+  if (error !== null) {
+    const why = el('p', 'err-text calm', `The archived run cannot be read: ${error}. It may have been removed from the state folder.`);
+    why.setAttribute('role', 'status');
+    head.append(archivedFailure(why, archivedRetry('arc-retry')));
+  }
+  if (focused.startsWith('arc-retry')) {
+    ($(focused) ?? form.querySelector<HTMLElement>('[data-back]'))?.focus();
+  }
+}
+
+function archivedMrBody(view: ArchivedMrView): HTMLElement {
   const left = el('div', 'stack');
   if (view.text === null) {
     left.append(mrCard('The merge request text', branchLine(view.branch, view.base), el('p', 'muted', 'The run kept no MR text: it ended before Clean wrote one.')));
@@ -704,14 +756,12 @@ function renderArchivedMr(): void {
   }
   const grid = el('div', 'grid');
   grid.append(left, side);
-  const form = el('div', 'form2');
-  form.append(head, grid);
-  redrawArchived(page, form);
+  return grid;
 }
 
 function onDeliveryVisibility(): void {
   syncDeliveryTimers();
-  if (document.visibilityState !== 'hidden' && archived !== null && archived.timer === null && archivePending(archived.view)) {
+  if (document.visibilityState !== 'hidden' && archived !== null && archived.timer === null && archivePending(archivedMr(archived.view))) {
     void loadArchivedMr(archived);
   }
 }

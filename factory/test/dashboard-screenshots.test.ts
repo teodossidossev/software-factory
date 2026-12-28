@@ -72,6 +72,8 @@ const S5 = '#fixture/SF-5';
 const S6 = '#fixture/SF-6';
 // The factory's landing job's Merge request screen and its archived run's, in PAGES order.
 const LANDING_MR = ['#software-factory/SF-6/mr', '#archive/software-factory/SF-6/2026-12-09T09%3A00%3A00.000Z/mr'];
+// The archived run of own steps, whose page shows their results.
+const RESULTS = '#archive/fixture/SF-36/2026-12-10T09%3A00%3A00.000Z/mr';
 // The jobs of a workspace's own steps, in PAGES order: the Stream of the running step, then the
 // completed workflow's Stream, Changes and Merge request view.
 const RUNNING_STEP = '#fixture/SF-17';
@@ -146,7 +148,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // screen: the ready job's, the landing job's and the archived run's.
     // The composer's also those of a workflow without an Implementer, which has its actions there: the
     // running step's, the completed job's, a command's two stops and the question's.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ...LANDING_MR]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS]],
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ...LANDING_MR]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, RESULTS]],
+    // What an archived run of own steps left, on the page that the script of the merge request opens.
+    ['archived-results.ts', [RESULTS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
@@ -155,13 +159,13 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ...LANDING_MR, ...PREVIEW_MR]],
     // The steps of a workflow without an Implementer: its jobs, and the Board, whose cards say the step.
     ['job-own-steps.ts', ['#board', RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED, CAPPED]],
-    // The files of the completed job's command.
-    ['step-files.ts', [COMPLETED]],
+    // The files of the completed job's command, and of the archived run's.
+    ['step-files.ts', [COMPLETED, RESULTS]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
     ['workflow-confirmation.ts', [S5]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
     ['test-entries.ts', [S6]],
-    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
+    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, RESULTS, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
     ['routing.ts', ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
   for (const [name, hashes] of cases) {
@@ -199,11 +203,11 @@ test('each file of factory/web/ shows its pages; every other file there and ever
 // The shared pages of a capture without labels, in the order of its pages: Goals was a page of its own.
 const LEGACY_SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board, no list of workflows and no page of one; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts, workflows.ts, workflow-default.ts, workflow-file.ts, workflow-file-editor.ts and workflow-file-start.ts the shared pages', () => {
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board, no list of workflows, no page of one and no results of an archived run; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts, workflows.ts, workflow-default.ts, workflow-file.ts, workflow-file-editor.ts, workflow-file-start.ts and archived-results.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
-  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/workflow-default.ts', 'factory/web/workflow-file.ts', 'factory/web/workflow-file-editor.ts', 'factory/web/workflow-file-start.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
+  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/workflow-default.ts', 'factory/web/workflow-file.ts', 'factory/web/workflow-file-editor.ts', 'factory/web/workflow-file-start.ts', 'factory/web/archived-results.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
     assert.deepEqual(legacyOf([path]), LEGACY_SHARED, path);
   }
   // The scripts that also draw the page of one workflow keep their pages of then.
@@ -214,6 +218,13 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   ] as const) {
     assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
   }
+  // So do those that also draw the results of an archived run.
+  for (const [name, hashes] of [
+    ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS]], ['step-files.ts', [COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, ...PREVIEW_MR]],
+  ] as const) {
+    assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
+  }
+  assert.deepEqual([LEGACY_MAPPING.PAGES.has(RESULTS), Object.hasOwn(LEGACY_MAPPING.WEB_PAGES, 'archived-results.ts')], [false, false]);
   assert.deepEqual([legacyOf(['factory/web/goals.ts']), legacyOf(['factory/web/reports.ts'])], [['#goals'], ['#digest', '#stats']]);
   for (const [name, hashes] of [
     ['board.ts', ['#board']], ['coordinator.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['home.ts', ['#board', '#home']],
@@ -223,7 +234,7 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   }
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, RESULTS].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
   assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
@@ -1338,6 +1349,26 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // Its message went out, and its page waits for that line and the fold of the text.
   assert.deepEqual((archived.messages as MessageView[]).map(({ step, status, attempts, text }) => [step, status, attempts, text]), [['tell_team', 'sent', 1, 'SF-6 is merged: The factory lands its own ready jobs https://example.invalid/software-factory/pull/405']]);
   assert.deepEqual(PAGES.get(LANDING_MR[1]!), { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' });
+  // The archived run of own steps: what each step left, by its created_at only, on a page that waits for
+  // the comment, the controls of the three files and the step that was left out. Its files answer for
+  // this run alone. Jobs has the same run, counted as completed.
+  const results = jsonOf('/api/jobs/fixture/SF-36/archived-mr', 'run=2026-12-10T09:00:00.000Z') as ArchivedResultsView;
+  assert.deepEqual([results.kind, results.steps!.map(({ step, state }) => [step, state])], ['results', [
+    ['read_greetings', 'saved'], ['count_letters', 'saved'], ['shorten', 'left_out'], ['go_on', 'saved'], ['compare_greetings', 'saved'],
+  ]]);
+  assert.equal(fixtureReply('/api/jobs/fixture/SF-36/archived-mr', new URLSearchParams('run=2026-12-09T09:00:00.000Z')), undefined);
+  assert.deepEqual(PAGES.get(RESULTS), {
+    selector: '#archived-mr:has([data-own-step="read_greetings"] .findings):has([data-own-step="count_letters"] img[data-loaded]):has([data-own-step="count_letters"] audio)'
+      + ':has([data-own-step="count_letters"] [aria-label="Read text of letters.csv"]) [data-own-step="shorten"]',
+    text: 'Left out.',
+  });
+  const left = results.steps![1]!.result!;
+  const archivedFile = (path: string, changed: Record<string, string> = {}): ReturnType<typeof fixtureReply> => fixtureReply('/api/jobs/fixture/SF-36/step-file', new URLSearchParams({ run: results.created_at, attempt: left.attempt, iteration: '0', path, view: 'info', ...changed }));
+  assert.deepEqual([left.exit_code, left.files!.map(({ path }) => (archivedFile(path)!.body as StepFileInfo).kind)], [0, ['picture', 'sound', 'text']]);
+  assert.deepEqual([archivedFile('letters.csv', { run: '2026-12-09T09:00:00.000Z' }), archivedFile('letters.csv', { attempt: results.steps![0]!.result!.attempt })], [undefined, undefined]);
+  const period = jsonOf('/api/stats', 'weeks=6&workspace=fixture') as StatsPayload;
+  assert.deepEqual(period.jobs.filter((job) => job.state === 'completed').map((job) => [job.ticket, job.archived, job.created_at, job.completed_at]), [['SF-36', true, results.created_at, '2026-12-10T09:25:00.000Z']]);
+  assert.deepEqual([period.totals.jobs_finished, period.completed_runs?.weeks.map(({ count }) => count), period.completed_runs?.median_elapsed_s], [{ total: 4, pushed: 3, aborted: 0, failed: 0, completed: 1 }, [1, 0, 0, 0, 0, 0], 1500]);
   assert.deepEqual((jsonOf('/api/jobs') as { landings: Array<{ ticket: string; archived_run: boolean }> }).landings.map((row) => [row.ticket, row.archived_run]), [['SF-6', true]]);
   assert.deepEqual(jsonOf('/api/jobs/fixture/SF-1/file', 'at=base&of=1&path=src%2Fgreeting.ts'), { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' });
   // The round's Report: Markdown text, as the real route sends it.

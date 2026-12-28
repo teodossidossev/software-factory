@@ -1,8 +1,8 @@
 // Dashboard GET routes. Reading a planner session can clear its ended record.
 // Reading a handed-over job can record a push check and advance the job.
-import { lstat } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { archivedDelivery, archivedRunDir, type DeliveryView } from './dashboard-delivery.js';
+import { archivedResults, type ArchivedRun, archivedRun } from './dashboard-archives.js';
+import { archivedDelivery, type DeliveryView } from './dashboard-delivery.js';
 import { listLandings } from './execution/auto-land.js';
 import { readJobFile } from './fix-history.js';
 import { mrNotes } from './mr-notes.js';
@@ -89,43 +89,33 @@ export interface ArchivedMrView {
   messages?: MessageView[] | 'broken';
 }
 
-// Recheck job.json through readJobFile so a linked file cannot stand in for the archive.
-// Match the landing by archive name and run.
 export async function archivedMrView(jobs: JobStore, stateDir: string, workspace: string, ticket: string, run: string): Promise<ArchivedMrView | undefined> {
-  const found = (await jobs.listAll()).find((dir) => dir.workspace === workspace && dir.archived && archivedRunDir(dir.name, ticket)
-    && dir.job?.workspace === workspace && dir.job.ticket === ticket && dir.job.created_at === run);
-  if (found?.job === undefined) {
-    return undefined;
-  }
-  const dir = jobs.dir(workspace, found.name);
-  const info = await lstat(dir).catch(() => undefined);
-  if (info === undefined || !info.isDirectory()) {
-    return undefined;
-  }
-  let own: unknown;
+  const found = await archivedRun(jobs, workspace, ticket, run);
+  return found === undefined ? undefined : mergeRequestOf(jobs, stateDir, found);
+}
+
+// Match the landing by archive name and run.
+async function mergeRequestOf(jobs: JobStore, stateDir: string, { name, dir, job }: ArchivedRun): Promise<ArchivedMrView | undefined> {
+  const { workspace, ticket, created_at: run } = job;
   let text: string | undefined;
   let events: string | undefined;
   try {
-    own = JSON.parse((await readJobFile(dir, 'job.json')) ?? 'null');
     text = await readJobFile(dir, 'mr.md');
     events = await readJobFile(dir, 'events.jsonl');
   } catch (error) {
-    // Treat a linked or non-regular archive path or malformed job.json as a missing run.
-    if (error instanceof FactoryError || error instanceof SyntaxError) {
+    // Treat a linked or non-regular file of the archive as a missing run.
+    if (error instanceof FactoryError) {
       return undefined;
     }
     throw error;
   }
-  if (typeof own !== 'object' || own === null || (own as Record<string, unknown>).created_at !== run || (own as Record<string, unknown>).ticket !== ticket) {
-    return undefined;
-  }
   // Use the archive directory name so mrNotes reads this run's files.
-  const archived: Job = { ...found.job, ticket: found.name };
+  const archived: Job = { ...job, ticket: name };
   const record = (await listLandings(stateDir)).records.find(({ record: { key, archive_dir } }) => key.workspace === workspace && key.ticket === ticket && key.created_at === run
-    && archive_dir !== null && archive_dir.split('/').at(-1) === found.name)?.record;
+    && archive_dir !== null && archive_dir.split('/').at(-1) === name)?.record;
   const messages = await readMessageViews(dir, run);
   return {
-    workspace, ticket, created_at: run, branch: found.job.branch, base: found.job.base, notes: await mrNotes(jobs, archived), text: text ?? null, mr: found.job.mr,
+    workspace, ticket, created_at: run, branch: job.branch, base: job.base, notes: await mrNotes(jobs, archived), text: text ?? null, mr: job.mr,
     delivery: await archivedDelivery(jobs, archived, { events: events ?? '', record, mrText: text !== undefined }), ...(messages === undefined ? {} : { messages }),
   };
 }
@@ -180,7 +170,7 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/jobs/*/*/iterations/*/report', handler: jobRead((get, job) => iterationFile(get, job, 'report')) },
     { pattern: 'api/jobs/*/*/iterations/*/patch', handler: jobRead((get, job) => iterationFile(get, job, 'patch')) },
     { pattern: 'api/jobs/*/*/evidence', handler: jobRead(evidenceRead) },
-    { pattern: 'api/jobs/*/*/step-file', handler: jobRead((get, job) => stepFileRead(jobs, get, job)) },
+    { pattern: 'api/jobs/*/*/step-file', handler: stepFileOf },
   ];
 
   async function visionRead(res: ServerResponse, workspace: string): Promise<void> {
@@ -277,12 +267,45 @@ export function readHandlers(ctx: DashboardContext) {
     const key = jobKey(params[0], params[1]);
     const keys = [...query.keys()];
     const run = query.get('run');
-    const view = key === undefined || keys.length !== 1 || keys[0] !== 'run' || !isIsoUtc(run) ? undefined : await archivedMrView(jobs, ctx.stateDir, ...key, run);
+    const found = key === undefined || keys.length !== 1 || keys[0] !== 'run' || !isIsoUtc(run) ? undefined : await archivedRun(jobs, ...key, run);
+    const view = found === undefined ? undefined : (await archivedResults(jobs, found)) ?? await mergeRequestOf(jobs, ctx.stateDir, found);
     if (view === undefined) {
       empty(res, 404);
       return;
     }
     sendJson(res, 200, view);
+  }
+
+  // The job on the Board when it is the run that the query names, else that run's archive. A job on the
+  // Board that cannot be read keeps no archived run from its files. Without an archive, a malformed one
+  // proves no run, and a read that failed says nothing about it and fails here too.
+  async function stepFileOf(get: GetRequest): Promise<void> {
+    const key = jobKey(get.params[0], get.params[1]);
+    const run = get.query.get('run');
+    if (key === undefined || run === null) {
+      empty(get.res, 404);
+      return;
+    }
+    let job: Job | undefined;
+    let failure: { error: unknown } | undefined;
+    try {
+      job = await jobs.read(...key);
+    } catch (error) {
+      failure = { error };
+    }
+    if (job?.created_at === run) {
+      await stepFileRead(jobs, get, job);
+      return;
+    }
+    const found = await archivedRun(jobs, ...key, run);
+    if (found === undefined && failure !== undefined && !(failure.error instanceof FactoryError)) {
+      throw failure.error;
+    }
+    if (found === undefined) {
+      empty(get.res, 404);
+      return;
+    }
+    await stepFileRead(jobs, get, found.job, found.dir);
   }
 
   async function streamView({ res, query }: GetRequest, _job: Job, key: [string, string]): Promise<void> {

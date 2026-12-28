@@ -227,13 +227,14 @@ const actionResult = (result: unknown): ActionResult => (result !== null && type
 
 // The note of a completed job says what of it stays. Without one nothing is added.
 const withNote = (text: string, note: string | undefined): string => (typeof note === 'string' && note.trim() !== '' ? `${text} ${note}` : text);
+const RESULTS_STAY = 'Its results stay in Stats, under Jobs.';
 
 // A successful HTTP response can report a failed job action.
 function describeOutcome(action: string, result: unknown, earlyStep: boolean): Outcome {
   const data = actionResult(result);
   const detail = data.error ? `${data.error.code}: ${data.error.message}` : '';
   if (action === 'archive' && data.completed === true) {
-    return { level: 'ok', text: withNote(`Archived the job's record in ${data.archived ?? 'the state directory'}.`, data.completion_note) };
+    return { level: 'ok', text: withNote(`Archived the job's record in ${data.archived ?? 'the state directory'}. ${RESULTS_STAY}`, data.completion_note) };
   }
   if (action === 'archive') {
     return { level: 'ok', text: `Archived: the job left the list (its history is in ${data.archived ?? 'the state directory'}); the branch ${data.branch ?? ''} is untouched.` };
@@ -358,7 +359,7 @@ const DONE_TEXT: Readonly<Record<string, string>> = {
 
 function doneText(action: string, result: unknown): string {
   const data = actionResult(result);
-  return action === 'archive' && data.completed === true ? withNote('Archived the job\'s record.', data.completion_note) : DONE_TEXT[action] ?? 'Done';
+  return action === 'archive' && data.completed === true ? withNote(`Archived the job's record. ${RESULTS_STAY}`, data.completion_note) : DONE_TEXT[action] ?? 'Done';
 }
 
 // The jobs payload's remote flag identifies which dashboard port served the page.

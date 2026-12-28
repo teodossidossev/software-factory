@@ -10,10 +10,12 @@
 // e2e attempt's comparison with its frozen target as "Baseline comparison", its redacted text
 // served, a foreign one refused. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { link, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, link, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { startDashboard } from '../src/dashboard.js';
 import { jobDetail, jobsPayload, NOW_TAIL_BYTES, ToolCallCounter } from '../src/dashboard-payloads.js';
 import { freezeApprovedAcceptance } from '../src/ready-to-test.js';
 import { taskSha256 } from '../src/task-file.js';
@@ -1306,12 +1308,404 @@ test('the step-file GET takes each of its five parameters once and names one run
     await symlink(join(folder, 'moved'), art);
     assert.equal(await statusOf(url({}, 'art/chart.png')), 410, 'through a linked folder');
 
-    // The run goes to the archive, and another one takes the ticket.
+    // The run goes to the archive with its files, and another one takes the ticket and has none of them.
     await jobs.archive('app', 'T-1');
-    assert.equal(await statusOf(url()), 404);
+    assert.equal(await statusOf(url()), 200);
     await jobs.write({ ...commands.job, created_at: '2026-12-12T10:00:00.000Z' });
-    assert.deepEqual([await statusOf(url()), await statusOf(url({ run: '2026-12-12T10:00:00.000Z' }))], [404, 404]);
+    assert.deepEqual([await statusOf(url()), await statusOf(url({ run: '2026-12-12T10:00:00.000Z' }))], [200, 404]);
+    for (const bad of [url({ run: '2026-11-01T10:00:00Z' }), url({ extra: '1' }), new URL(`${url().href}&run=${encodeURIComponent('2026-11-01T10:00:00.000Z')}`), url({ view: 'raw' }), url({}, 'other.md'), url({ iteration: '1' })]) {
+      assert.equal(await statusOf(bad), 404, bad.href);
+    }
   });
+});
+
+// ---------- The results of an archived run (src/dashboard-archives.ts) ----------
+
+const FIRST_RUN = '2026-11-01T10:00:00.000Z';
+const SECOND_RUN = '2026-11-02T10:00:00.000Z';
+const THIRD_RUN = '2026-11-03T10:00:00.000Z';
+const DRAWN = ['art/chart.png', 'notes.md'];
+
+interface OwnEnd {
+  // What a session or a command that passed said, with its comments. One that starts with "Change" asks for a change.
+  summary?: string;
+  comments?: string[];
+  // Only on a failure.
+  message?: string;
+  command?: OwnStepOutcome['command'];
+  answer?: OwnStepOutcome['answer'];
+}
+interface OwnRun extends CommandJob {
+  // Adds a visit of a step with the end that a session, a command or a person gave it, its result, its
+  // files and its event written as the engine writes them. unbound leaves it waiting for its binding.
+  end(step: string, end: OwnEnd, files?: Readonly<Record<string, string | Buffer>>, unbound?: true): Promise<CommandVisit>;
+  // Ends the job in this state and moves it to the archive, in a folder of this stamp.
+  archive(state: Job['state'], stamp: string, more?: Partial<Job>): Promise<string>;
+}
+
+const says = (summary: string, ...comments: string[]): OwnEnd => ({ summary, comments });
+
+// A job whose saved workflow has a step of each kind: theme reads and may ask for changes, like_it asks
+// a person, and on a No its edge leads past extra to draw, a command that leaves files. quiet runs only
+// after a failed draw, off is disabled, and tell is the last one.
+async function ownRun(jobs: JobStore, from: Job, created: string): Promise<OwnRun> {
+  const made = await commandJob(jobs, { ...from, created_at: created }, { draw: DRAWN });
+  const command = { executor: 'sh', action: 'run', command: 'go', lock: null, ports: [] };
+  const { workflow } = buildWorkflow('studio', JSON.stringify({
+    schema_version: 1, id: 'studio', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: {
+      executors: { sh: { kind: 'command', handler: 'command' }, claude: { kind: 'agent', handler: 'claude' }, me: { kind: 'builtin', handler: 'builtin' } },
+      actions: { run: { executor: 'sh', handler: 'run' }, study: { executor: 'claude', handler: 'skill' }, ask: { executor: 'me', handler: 'question' } }, commands: { go: { shell: 'true' } },
+    },
+    flow: {
+      id: 'root', kind: 'sequential',
+      children: [
+        { id: 'theme', executor: 'claude', action: 'study', skills: ['tdd'], findings: 'fail' }, { id: 'like_it', executor: 'me', action: 'ask', text: 'Do you like it?' },
+        { id: 'extra', ...command }, { id: 'draw', ...command }, { id: 'quiet', ...command, when: { result: 'draw', status: 'fail' } }, { id: 'off', ...command, optional: true, enabled: false }, { id: 'tell', ...command },
+      ],
+    },
+    transitions: [{ id: 'again', from: { node: 'theme', status: 'fail' }, to: 'theme', cap: 3 }, { id: 'past', from: { node: 'like_it', status: 'fail' }, to: 'draw' }, { id: 'redo', from: { node: 'tell', status: 'fail' }, to: 'draw', cap: 3 }],
+  }));
+  const declared: Readonly<Record<string, readonly string[]>> = { theme: ['notes.md'], draw: DRAWN };
+  const frozen = validateEffectiveWorkflow({
+    ...workflow, flow: { ...workflow.flow, children: workflow.flow.children.map((step) => ({ ...step, ...(declared[step.id] === undefined ? {} : { files: declared[step.id] }) })) },
+  });
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: frozen.id, workflow: frozen, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const digest = workflowSnapshotDigest(payload);
+  await writeWorkflowSnapshot(made.dir, Buffer.from(JSON.stringify({ digest, payload })));
+  made.checkpoint.snapshot_digest = digest;
+  made.checkpoint.position = { stepId: 'theme', attempt: null };
+  await made.save();
+  return {
+    ...made,
+    async end(step, { summary = '', comments = [], message, command: ended, answer }, files, unbound) {
+      const visit = await made.visit(step, 'running');
+      const record = made.checkpoint.attempts[visit.visit]!;
+      const collected = Object.entries(files ?? {}).map(([path, text]) => {
+        const data = Buffer.from(text);
+        return { path, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data };
+      });
+      const outcome = {
+        costUsd: 0, usage: null, model: null, startedAt: record.startedAt, endedAt: record.startedAt, ...(ended === undefined ? {} : { command: ended }), ...(answer === undefined ? {} : { answer }),
+        ...(message === undefined ? { ok: true, output: { summary, comments: comments.map((text) => ({ path: 'README.md', line: 1, text, kind: text.startsWith('Change') ? 'change' : 'follow_up' })) } } : { ok: false, message }),
+      } as OwnStepOutcome;
+      const names = declared[step];
+      const ref = await recordOwnStep(jobs, made.job, 0, step, outcome, step === 'theme' ? 'fail' : 'comments', { reviewModel: undefined }, false, {
+        visit: visit.visit, session: visit.session, routable: true, ...(names === undefined ? {} : { declared: names }), ...(collected.length === 0 ? {} : { collected }),
+      });
+      assert.ok(ref !== undefined);
+      await jobs.appendEvent('app', 'T-1', {
+        ts: record.startedAt, iteration: 0, ...ownStepEvent(step, outcome, step === 'theme' ? 'fail' : 'comments', ref, new Redactor({ cwd: '/wt' })), ...(collected.length === 0 ? {} : { files: fileNames(collected) }),
+      });
+      const judged = outcome.ok && comments.some((text) => step === 'theme' && text.startsWith('Change'));
+      if (unbound === undefined) {
+        const sha256 = createHash('sha256').update(await readFile(join(made.dir, ref.path))).digest('hex');
+        Object.assign(record, { disposition: 'completed', adapterAttempt: visit.session, resultRef: { attempt: visit.session, path: ref.path, step: 'skill', iteration: 0, sha256 }, ...(judged ? { judged: true } : {}) });
+        made.checkpoint.results[step] = { stepId: step, attempt: visit.visit, status: judged || !outcome.ok ? 'fail' : 'pass', findings: [] };
+        await made.save();
+      }
+      return visit;
+    },
+    async archive(state, stamp, more = {}) {
+      await jobs.write({ ...made.job, state, ...more });
+      const dir = join(jobs.root, 'app', `T-1.${stamp}`);
+      await rename(made.dir, dir);
+      return dir;
+    },
+  };
+}
+
+interface ArchiveReply { kind?: string; steps?: Array<{ step: string; state: string; result: Record<string, unknown> | null }> | null; branch?: string }
+const archiveUrl = (base: URL, run: string): URL => new URL(`api/jobs/app/T-1/archived-mr?run=${encodeURIComponent(run)}`, base);
+async function archiveOf(base: URL, run: string): Promise<ArchiveReply | number> {
+  const reply = await fetchRaw(archiveUrl(base, run));
+  assert.ok(reply.status === 200 || reply.body === '', `${reply.status} has no body`);
+  return reply.status === 200 ? JSON.parse(reply.body) as ArchiveReply : reply.status;
+}
+const statesOf = (reply: ArchiveReply | number): unknown => (typeof reply === 'number' ? reply : reply.steps?.map(({ step, state }) => `${step} ${state}`) ?? reply.steps);
+const resultAt = (reply: ArchiveReply | number, step: string): Record<string, unknown> | null | undefined => (typeof reply === 'number' ? undefined : reply.steps?.find((each) => each.step === step)?.result);
+const fileOfRun = (base: URL, run: string, visit: CommandVisit, path = 'notes.md', view = 'download'): URL => stepFileUrl(base, visit, path, view, { run });
+
+const drawFiles = (notes: string): Record<string, string | Buffer> => ({ 'art/chart.png': CHART, 'notes.md': notes });
+const command = (exitCode: number, lines: string): OwnEnd => (exitCode === 0
+  ? { command: { exitCode, lines } } : { message: `It ended with exit code ${exitCode}.`, command: { exitCode, lines } });
+
+// A run that went through every kind of end: a judgement, a second visit of the same step, a No that
+// leads past a step, a command that left files, one that its condition skipped and one that failed.
+async function wholeRun(jobs: JobStore, from: Job, created: string, words: string): Promise<{ run: OwnRun; visits: Record<string, CommandVisit> }> {
+  const run = await ownRun(jobs, from, created);
+  const judged = await run.end('theme', says(`${words} one`, 'Change the title.'), { 'notes.md': `${words} judged` });
+  const theme = await run.end('theme', says(`${words} two`, 'Change the title.', 'Change the end.', 'A nice start.'), { 'notes.md': `${words} theme` });
+  const liked = await run.end('like_it', { message: 'The answer is No.', answer: { yes: false, text: 'Too loud.' } });
+  const draw = await run.end('draw', command(0, `${words} drawn`), drawFiles(`${words} drawn`));
+  const tell = await run.end('tell', command(3, `${words} told`));
+  return { run, visits: { judged, theme, liked, draw, tell } };
+}
+
+test('the page of an archived run: two archives of one ticket and a newer run on the Board each give their own steps and files; a repeated step has its last visit, a skipped one and one that an edge passed are left out, a judgement keeps its files, an answer and an exit code are named', async () => {
+  await withDashboard('dash-archive-results', fakeActions(), async (dashboard, { jobs, job }) => {
+    const base = dashboard.url;
+    const first = await wholeRun(jobs, job, FIRST_RUN, 'First');
+    await first.run.archive('completed', '20261101T120000Z');
+    const second = await wholeRun(jobs, job, SECOND_RUN, 'Second');
+    const dir = await second.run.archive('completed', '20261102T120000Z');
+    const live = await wholeRun(jobs, job, THIRD_RUN, 'Third');
+    for (const [run, words, { visits }] of [[FIRST_RUN, 'First', first], [SECOND_RUN, 'Second', second]] as const) {
+      const reply = await archiveOf(base, run);
+      assert.deepEqual(reply, {
+        kind: 'results', workspace: 'app', ticket: 'T-1', created_at: run,
+        steps: [
+          { step: 'theme', state: 'saved', result: {
+            attempt: visits.theme!.session, iteration: 0, status: 'fail', summary: `${words} two`, error: 'It asks for 2 changes.', left_out: 0, changes_requested: 2, files: [{ path: 'notes.md', bytes: `${words} theme`.length }],
+            findings: ['[change] Change the title.', '[change] Change the end.', '[follow_up] A nice start.'].map((text) => ({ severity: 'advice', path: 'README.md', line: 1, text, source: 'theme' })),
+          } },
+          { step: 'like_it', state: 'saved', result: { attempt: visits.liked!.session, iteration: 0, status: 'fail', summary: 'Too loud.', error: 'The answer is No.', findings: [], left_out: 0, answer: 'no' } },
+          { step: 'extra', state: 'left_out', result: null },
+          { step: 'draw', state: 'saved', result: { attempt: visits.draw!.session, iteration: 0, status: 'pass', summary: `${words} drawn`, error: null, findings: [], left_out: 0, exit_code: 0, files: [{ path: 'art/chart.png', bytes: CHART.length }, { path: 'notes.md', bytes: `${words} drawn`.length }] } },
+          { step: 'quiet', state: 'left_out', result: null },
+          { step: 'tell', state: 'saved', result: { attempt: visits.tell!.session, iteration: 0, status: 'fail', summary: `${words} told`, error: 'It ended with exit code 3.', findings: [], left_out: 0, exit_code: 3 } },
+        ],
+      });
+      // The sessions have the same names in all three runs, and each address has the bytes of its own run.
+      for (const [visit, text] of [[visits.judged, 'judged'], [visits.theme, 'theme'], [visits.draw, 'drawn']] as const) {
+        assert.equal((await fetchRaw(fileOfRun(base, run, visit!))).body, `${words} ${text}`);
+      }
+      assert.equal((await fetchRaw(fileOfRun(base, run, visits.draw!, 'art/chart.png', 'preview'))).raw.equals(CHART), true);
+      assert.deepEqual(JSON.parse((await fetchRaw(fileOfRun(base, run, visits.draw!, 'art/chart.png', 'info'))).body), { kind: 'picture', type: 'image/png' });
+    }
+    assert.deepEqual([await archiveOf(base, THIRD_RUN), (await fetchRaw(fileOfRun(base, THIRD_RUN, live.visits.draw!))).body], [404, 'Third drawn']);
+    assert.deepEqual([await archiveOf(base, '2026-11-01T10:00:00.001Z'), await statusOf(fileOfRun(base, '2026-11-01T10:00:00.001Z', first.visits.draw!))], [404, 404]);
+
+    // A malformed job on the Board keeps no archived run from its page and its files, and proves no run:
+    // neither its own nor one that nobody has.
+    const record = join(live.run.dir, 'job.json');
+    const { state: _state, ...incomplete } = JSON.parse(await readFile(record, 'utf8')) as Job;
+    const nobodys = fileOfRun(base, '2026-11-01T10:00:00.001Z', first.visits.draw!);
+    for (const text of ['{', JSON.stringify(incomplete)]) {
+      await writeFile(record, text);
+      assert.deepEqual([(await fetchRaw(fileOfRun(base, FIRST_RUN, first.visits.draw!))).body, typeof await archiveOf(base, FIRST_RUN)], ['First drawn', 'object']);
+      assert.deepEqual([await statusOf(nobodys), await statusOf(fileOfRun(base, THIRD_RUN, live.visits.draw!))], [404, 404], text.slice(0, 40));
+    }
+    // A read that failed says nothing about the run, so it is no 404.
+    await rm(record);
+    await mkdir(record);
+    assert.deepEqual([(await fetchRaw(fileOfRun(base, FIRST_RUN, first.visits.draw!))).body, (await fetchRaw(nobodys)).status], ['First drawn', 500]);
+
+    // The events, the workspace's workflow and the worktree are not read: the second run's worktree never was there.
+    const before = await archiveOf(base, SECOND_RUN);
+    await rm(join(dir, 'events.jsonl'));
+    assert.deepEqual([await archiveOf(base, SECOND_RUN), (await fetchRaw(fileOfRun(base, SECOND_RUN, second.visits.draw!))).body], [before, 'Second drawn']);
+  });
+});
+
+test('the page of an archived run: two folders that claim the same run, and one that is linked, malformed, a pipe or gone, are an empty 404 for the page and for its files', async () => {
+  await withDashboard('dash-archive-folders', fakeActions(), async (dashboard, { jobs, job }) => {
+    const base = dashboard.url;
+    const { run, visits } = await wholeRun(jobs, job, FIRST_RUN, 'First');
+    const dir = await run.archive('completed', '20261101T120000Z');
+    const at = async (): Promise<unknown[]> => [typeof await archiveOf(base, FIRST_RUN) === 'number' ? await archiveOf(base, FIRST_RUN) : 200, await statusOf(fileOfRun(base, FIRST_RUN, visits.draw!))];
+    assert.deepEqual(await at(), [200, 200]);
+
+    const twin = join(jobs.root, 'app', 'T-1.20261101T130000Z');
+    await cp(dir, twin, { recursive: true });
+    assert.deepEqual(await at(), [404, 404]);
+    // A folder that names another run, or none that can be read, claims nothing.
+    const record = await readFile(join(dir, 'job.json'), 'utf8');
+    await writeFile(join(twin, 'job.json'), JSON.stringify({ ...JSON.parse(record) as Job, created_at: SECOND_RUN }));
+    assert.deepEqual(await at(), [200, 200]);
+    await writeFile(join(twin, 'job.json'), '{');
+    assert.deepEqual(await at(), [200, 200]);
+    await rm(twin, { recursive: true });
+
+    for (const changed of [{ workspace: 'other' }, { ticket: 'T-2' }, { created_at: '2026-11-01T10:00:00Z' }, { state: 'gone' }]) {
+      await writeFile(join(dir, 'job.json'), JSON.stringify({ ...JSON.parse(record) as Job, ...changed }));
+      assert.deepEqual(await at(), [404, 404], JSON.stringify(changed));
+    }
+    const outside = join(jobs.root, '..', 'outside.json');
+    await writeFile(outside, record);
+    await rm(join(dir, 'job.json'));
+    assert.deepEqual(await at(), [404, 404], 'no job.json');
+    await symlink(outside, join(dir, 'job.json'));
+    assert.deepEqual(await at(), [404, 404], 'a linked job.json');
+    await rm(join(dir, 'job.json'));
+    execFileSync('mkfifo', [join(dir, 'job.json')]);
+    assert.deepEqual(await at(), [404, 404], 'a pipe');
+    await rm(join(dir, 'job.json'));
+    await writeFile(join(dir, 'job.json'), record);
+    assert.deepEqual(await at(), [200, 200]);
+
+    const moved = join(jobs.root, '..', 'moved');
+    await rename(dir, moved);
+    assert.deepEqual(await at(), [404, 404], 'gone');
+    await symlink(moved, dir);
+    assert.deepEqual(await at(), [404, 404], 'a linked folder');
+    await rm(dir);
+    await rename(moved, join(jobs.root, 'app', 'T-1.old'));
+    assert.deepEqual(await at(), [404, 404], 'a folder with another name');
+  });
+});
+
+test('the page of an archived run that did not finish: a step it went past is left out and one it never reached did not run; the step that it went back to, and one whose answer was not bound, are unavailable, with no older result and no file', async () => {
+  await withDashboard('dash-archive-unfinished', fakeActions(), async (dashboard, { jobs, job }) => {
+    const base = dashboard.url;
+    // Cut before its first step was chosen.
+    const none = await ownRun(jobs, job, FIRST_RUN);
+    none.checkpoint.position = { stepId: 'root', attempt: null };
+    await none.save();
+    await none.archive('aborted', '20261101T110000Z');
+    const all = ['theme', 'like_it', 'extra', 'draw', 'quiet', 'tell'];
+    assert.deepEqual(statesOf(await archiveOf(base, FIRST_RUN)), all.map((step) => `${step} not_run`));
+
+    // The question sent the run past extra, and draw has not begun.
+    const passed = await ownRun(jobs, job, SECOND_RUN);
+    await passed.end('theme', says('Read.'), { 'notes.md': NOTES });
+    await passed.end('like_it', { message: 'The answer is No.', answer: { yes: false, text: '' } });
+    passed.checkpoint.position = { stepId: 'draw', attempt: null };
+    await passed.save();
+    await passed.archive('aborted', '20261102T110000Z');
+    assert.deepEqual(statesOf(await archiveOf(base, SECOND_RUN)), ['theme saved', 'like_it saved', 'extra left_out', 'draw not_run', 'quiet not_run', 'tell not_run']);
+
+    // tell failed and its edge led back to draw, whose next visit has not begun.
+    const { run, visits } = await wholeRun(jobs, job, THIRD_RUN, 'Third');
+    run.checkpoint.position = { stepId: 'draw', attempt: null };
+    await run.save();
+    await run.archive('aborted', '20261103T110000Z');
+    const back = await archiveOf(base, THIRD_RUN);
+    assert.deepEqual([statesOf(back), resultAt(back, 'draw')], [['theme saved', 'like_it saved', 'extra left_out', 'draw unavailable', 'quiet not_run', 'tell saved'], null]);
+    assert.equal(JSON.stringify(back).includes('Third drawn'), false);
+    assert.equal(visits.draw!.step, 'draw');
+
+    // draw ended and its answer is saved, but the checkpoint does not bind it: the Board reads its file.
+    const fourth = '2026-11-04T10:00:00.000Z';
+    const waiting = await ownRun(jobs, job, fourth);
+    await waiting.end('draw', command(0, 'Old'), drawFiles('old'));
+    const marked = await waiting.end('draw', command(0, 'New'), drawFiles('new'), true);
+    const url = fileOfRun(base, fourth, marked);
+    assert.equal((await fetchRaw(url)).body, 'new');
+    await waiting.archive('aborted', '20261104T110000Z');
+    const unbound = await archiveOf(base, fourth);
+    assert.deepEqual([(statesOf(unbound) as string[])[3], resultAt(unbound, 'draw'), await statusOf(url)], ['draw unavailable', null, 404]);
+
+    // An interrupted visit is unavailable too, although it has a result that its attempt is bound to.
+    const fifth = '2026-11-05T10:00:00.000Z';
+    const cut = await ownRun(jobs, job, fifth);
+    const visit = await cut.end('draw', command(0, 'Cut'), drawFiles('cut'));
+    cut.checkpoint.attempts[visit.visit]!.disposition = 'interrupted';
+    await cut.save();
+    await cut.archive('aborted', '20261105T110000Z');
+    assert.deepEqual([(statesOf(await archiveOf(base, fifth)) as string[])[3], await statusOf(fileOfRun(base, fifth, visit))], ['draw unavailable', 404]);
+  });
+});
+
+test('the page of an archived run whose records are damaged: the results are null when a completed run\'s workflow or checkpoint cannot be verified, an unfinished one without its workflow keeps the merge request view, and one lost result leaves the other steps', async () => {
+  await withDashboard('dash-archive-damaged', fakeActions(), async (dashboard, { jobs, job }) => {
+    const base = dashboard.url;
+    const { run, visits } = await wholeRun(jobs, job, FIRST_RUN, 'First');
+    const dir = await run.archive('completed', '20261101T120000Z');
+    const url = fileOfRun(base, FIRST_RUN, visits.draw!);
+    const results = async (): Promise<unknown[]> => {
+      const reply = await archiveOf(base, FIRST_RUN);
+      return typeof reply === 'number' ? [reply] : [reply.kind, reply.steps === null ? null : statesOf(reply), await statusOf(url)];
+    };
+    const whole = await results();
+    assert.deepEqual([whole[0], whole[2]], ['results', 200]);
+
+    // A run with a commit or a merge request keeps the merge request view, without a kind.
+    const record = JSON.parse(await readFile(join(dir, 'job.json'), 'utf8')) as Job;
+    const withJob = async (changed: Partial<Job>, check: () => Promise<void>): Promise<void> => {
+      await writeFile(join(dir, 'job.json'), JSON.stringify({ ...record, ...changed }));
+      await check();
+      await writeFile(join(dir, 'job.json'), JSON.stringify(record));
+    };
+    const mergeRequest = async (): Promise<void> => {
+      const reply = await archiveOf(base, FIRST_RUN) as ArchiveReply;
+      assert.deepEqual(['kind' in reply, 'steps' in reply, reply.branch], [false, false, 'T-1-demo']);
+    };
+    await withJob({ prepared_commit: 'a'.repeat(40) }, mergeRequest);
+    await withJob({ mr: { host: 'github', number: 4, url: 'https://github.com/o/r/pull/4', state: 'open' } }, mergeRequest);
+
+    const snapshot = join(dir, SNAPSHOT_FILE);
+    const checkpoint = join(dir, CHECKPOINT_FILE);
+    const damaged = async (path: string, text: string | null, check: () => Promise<void>): Promise<void> => {
+      const kept = await readFile(path, 'utf8');
+      await (text === null ? rm(path) : writeFile(path, text));
+      await check();
+      await writeFile(path, kept);
+      assert.deepEqual(await results(), whole);
+    };
+    const saved = JSON.parse(await readFile(checkpoint, 'utf8')) as Record<string, unknown>;
+    for (const text of ['{', null]) {
+      await damaged(snapshot, text, async () => {
+        assert.deepEqual(await results(), ['results', null, 404]);
+        await withJob({ state: 'aborted' }, async () => {
+          await mergeRequest();
+          assert.equal(await statusOf(url), 404);
+        });
+      });
+    }
+    // Another version is not migrated, and another run's or workflow's checkpoint is not this run's.
+    for (const text of ['{', null, JSON.stringify({ ...saved, schema_version: 0 }), JSON.stringify({ ...saved, created_at: SECOND_RUN }), JSON.stringify({ ...saved, ticket: 'T-1.20261101T120000Z' }), JSON.stringify({ ...saved, snapshot_digest: '0'.repeat(64) })]) {
+      await damaged(checkpoint, text, async () => {
+        assert.deepEqual(await results(), ['results', null, 404], String(text).slice(0, 40));
+        await withJob({ state: 'aborted' }, async () => assert.deepEqual(await results(), ['results', null, 404]));
+      });
+    }
+
+    // The latest result of theme is gone or was changed. The one of its visit before is there and stays out.
+    for (const change of [null, (text: string) => text.replace('First two', 'First 222')]) {
+      const path = join(dir, run.checkpoint.attempts[visits.theme!.visit]!.resultRef!.path);
+      await damaged(path, change === null ? null : change(await readFile(path, 'utf8')), async () => {
+        const reply = await archiveOf(base, FIRST_RUN);
+        assert.deepEqual(statesOf(reply), ['theme unavailable', ...(whole[1] as string[]).slice(1)]);
+        assert.equal(JSON.stringify(reply).includes('First one'), false);
+        assert.deepEqual([await statusOf(fileOfRun(base, FIRST_RUN, visits.theme!)), await statusOf(url)], [404, 200]);
+      });
+    }
+
+    // The file itself: the page names it, and its bytes are gone, linked or not the ones that were saved.
+    const file = join(dir, 'iterations', '000', `own-files-${visits.draw!.session}`, 'notes.md');
+    const outside = join(jobs.root, '..', 'outside.md');
+    await writeFile(outside, 'First drawn');
+    const states = whole[1];
+    await damaged(file, null, async () => assert.deepEqual(await results(), ['results', states, 410]));
+    await damaged(file, 'FIRST DRAWN', async () => assert.deepEqual(await results(), ['results', states, 410]));
+    await damaged(file, null, async () => {
+      await symlink(outside, file);
+      assert.deepEqual(await results(), ['results', states, 410]);
+      await rm(file);
+    });
+  });
+});
+
+test('the page of an archived run and its files answer on both listeners, and nothing without the token or from an unlisted login', async () => {
+  const store = await fixture('dash-archive-listeners');
+  const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), undefined, { remoteOrigins: ['https://pc.tail1234.ts.net'], remoteLogins: ['alice@github'], remotePort: 0 });
+  try {
+    const { run, visits } = await wholeRun(store.jobs, store.job, FIRST_RUN, 'First');
+    const dir = await run.archive('completed', '20261101T120000Z');
+    const near = dashboard.url;
+    const far = new URL(near.pathname, `http://127.0.0.1:${dashboard.remotePort}`);
+    const host = 'pc.tail1234.ts.net';
+    const alice = { 'tailscale-user-login': 'alice@github' };
+    const both = (base: URL): URL[] => [archiveUrl(base, FIRST_RUN), fileOfRun(base, FIRST_RUN, visits.draw!)];
+    const bodies: string[][] = [];
+    for (const [base, options] of [[near, {}], [far, { host, headers: alice }]] as const) {
+      const replies = await Promise.all(both(base).map((url) => fetchRaw(url, options)));
+      assert.deepEqual(replies.map(({ status }) => status), [200, 200], base.href);
+      bodies.push(replies.map(({ body }) => body));
+      const noToken = both(base).map((url) => new URL(`${url.pathname.replace(near.pathname, '/')}${url.search}`, base));
+      assert.deepEqual((await Promise.all(noToken.map((url) => fetchRaw(url, options)))).map(({ status, body }) => [status, body]), [[404, ''], [404, '']]);
+    }
+    assert.deepEqual(bodies[0], bodies[1]);
+    for (const headers of [{}, { 'tailscale-user-login': 'mallory@github' }] as Array<Record<string, string>>) {
+      const refused = await Promise.all(both(far).map((url) => fetchRaw(url, { host, headers })));
+      assert.deepEqual(refused.map(({ status, body }) => [status, body.includes('First')]), [[403, false], [403, false]]);
+    }
+    await writeFile(join(dir, 'iterations', '000', `own-files-${visits.draw!.session}`, 'notes.md'), 'FIRST DRAWN');
+    assert.deepEqual([await statusOf(both(near)[1]!), (await fetchRaw(both(far)[1]!, { host, headers: alice })).status], [410, 410]);
+  } finally {
+    await dashboard.close();
+  }
 });
 
 // A frame of MPEG 1 Layer III, 128 kbit/s at 44.1 kHz: 417 bytes.

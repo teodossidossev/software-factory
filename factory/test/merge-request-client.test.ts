@@ -1087,6 +1087,295 @@ test('mr page: the reading of an archived run with a pending message stops when 
   assert.deepEqual([await waiting.turn(), waiting.reads()], [0, 1]);
 });
 
+// ---------- The results of an archived run (web/archived-results.ts) ----------
+
+const NEXT_RUN = '2026-11-02T10:00:00.000Z';
+const VISIT = '20261101T101600000Z-00000021';
+const archiveHash = (run: string): string => `#archive/app/T-1/${encodeURIComponent(run)}/mr`;
+const archivePath = (run: string): string => `api/jobs/app/T-1/archived-mr?run=${encodeURIComponent(run)}`;
+const archivedMerge = (update = false): Record<string, unknown> => ({
+  workspace: 'app', ticket: 'T-1', created_at: RUN, branch: 'T-1-demo', base: 'main', notes: '', text: `${TITLE}\n\n${BODY}`, mr: { host: 'github', number: 7, url: URL_1, state: 'merged' }, delivery: delivery({ update_pending: update }),
+});
+const saved = (step: string, result: Record<string, unknown>): Record<string, unknown> =>
+  ({ step, state: 'saved', result: { attempt: VISIT, iteration: 0, status: 'pass', summary: '', error: null, findings: [], left_out: 0, ...result } });
+const gap = (step: string, how: string): Record<string, unknown> => ({ step, state: how, result: null });
+const resultsOf = (steps: unknown, run = RUN): Record<string, unknown> => ({ kind: 'results', workspace: 'app', ticket: 'T-1', created_at: run, steps });
+const drawing = (...paths: string[]): Record<string, unknown> => saved('draw', { summary: 'Drawn.', exit_code: 0, files: paths.map((path) => ({ path, bytes: 12 })) });
+const says = (text: string): Record<string, unknown> => ({ severity: 'advice', path: 'src/letter.ts', line: 3, text, source: 'theme' });
+
+interface ArchivePage {
+  page: Page;
+  shown: FakeElement;
+  // The reads of a run's page so far, and those of files, of one view.
+  asked(run?: string): FetchRequest[];
+  files(view?: string): URLSearchParams[];
+  fileReads(): FetchRequest[];
+  answer(request: FetchRequest, status: number, body: unknown): Promise<void>;
+  go(hash: string): Promise<void>;
+  retry(): FakeElement | undefined;
+}
+
+// The page at a run's address, whose reads the test answers itself.
+async function openArchive(run = RUN, hash = archiveHash(run)): Promise<ArchivePage> {
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [] } : undefined));
+  page.location.hash = hash;
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  const shown = page.$('archived-mr');
+  const fileReads = (): FetchRequest[] => page.requests.filter(({ path }) => path.includes('/step-file?'));
+  return {
+    page, shown, fileReads,
+    asked: (of = run) => gets(page, archivePath(of)),
+    files: (view = 'info') => fileReads().map(({ path }) => new URL(path, 'http://page/').searchParams).filter((query) => query.get('view') === view),
+    async answer(request, status, body) {
+      request.respond(status, body);
+      await page.flush();
+    },
+    async go(next) {
+      page.location.hash = next;
+      page.window.dispatch('hashchange');
+      await page.flush();
+    },
+    retry: () => shown.querySelectorAll('button').find((node) => node.textContent === 'Retry'),
+  };
+}
+const stepsShown = (shown: FakeElement): Array<[string, string]> => shown.querySelectorAll('.block').map((block) => [block.dataset.ownStep!, block.querySelector('.bh')!.textContent]);
+const failedWords = (run = RUN, status = 404): string => `The archived run cannot be read: ${archivePath(run)}: HTTP ${status}. It may have been removed from the state folder.`;
+
+test('archived run: the page of results shows each step open in its order, with its words, comments, judgement, answer, exit code and files, and says why a step has none; it has no merge request, no action and no message box', async () => {
+  const { page, shown, asked, files, answer, fileReads } = await openArchive();
+  assert.equal(shown.getAttribute('aria-label'), 'Archived run');
+  await answer(asked()[0]!, 200, resultsOf([
+    saved('theme', { summary: 'A **calm** letter.', status: 'fail', error: 'It asks for 2 changes.', changes_requested: 2, findings: [says('[change] Shorten it.'), says('[change] Name the place.')], left_out: 1, files: [{ path: 'letter.md', bytes: 12 }] }),
+    saved('read_it', { summary: 'Fine.', findings: [says('[question] Who reads it?')], left_out: 3 }), saved('like_it', { summary: 'Too loud.', status: 'fail', error: 'The answer is No.', answer: 'no' }), saved('send_it', { answer: 'yes' }),
+    gap('extra', 'left_out'), saved('draw', { summary: 'one\ntwo', exit_code: 0, files: [{ path: 'art/cover.png', bytes: 2048 }] }), saved('count', { summary: 'Not found.', status: 'fail', error: 'It ended with exit code 3.', exit_code: 3 }),
+    saved('stop_it', { status: 'fail', error: 'It was cut off.', exit_code: null }), gap('listen', 'unavailable'), gap('ending', 'not_run'),
+  ]));
+  assert.deepEqual([shown.querySelector('h2')!.textContent, shown.querySelector('.crumbs')!.textContent, /^The run started 2026-11-01 \d\d:\d\d.* in app; the job is archived\.$/u.test(shown.querySelector('.lede')!.textContent)], ['T-1: results of an archived run', 'Board›T-1', true]);
+  assert.deepEqual(stepsShown(shown), [
+    ['theme', 'Theme asks for 2 changes'], ['read_it', 'Read it 1 comment'], ['like_it', 'Like it You said No'], ['send_it', 'Send it You said Yes'], ['extra', 'Extra Left out.'], ['draw', 'Draw exit code 0'],
+    ['count', 'Count failed: It ended with exit code 3. · exit code 3'], ['stop_it', 'Stop it failed: It was cut off. · no exit code'], ['listen', 'Listen Result is unavailable.'], ['ending', 'Ending Did not run.'],
+  ]);
+  const block = (step: string): FakeElement => shown.querySelector(`[data-own-step="${step}"]`)!;
+  assert.deepEqual([block('theme').querySelector('.summary')!.textContent, block('like_it').querySelector('.summary')!.textContent, block('draw').querySelector('pre.raw')!.textContent, block('count').querySelector('pre.raw')!.textContent], ['A calm letter.', 'Too loud.', 'one\ntwo', 'Not found.']);
+  assert.deepEqual([block('theme').querySelectorAll('.findings .problem').map((node) => node.textContent), block('theme').querySelector('.path')!.textContent], [['[change] Shorten it.', '[change] Name the place.'], 'src/letter.ts:3']);
+  assert.deepEqual([block('theme'), block('read_it'), block('draw')].map((node) => /\d+ more .*$/u.exec(node.textContent)?.[0]), ['1 more comment was left out.', '3 more comments were left out.', undefined]);
+  // Each file is read of this run and this visit.
+  assert.deepEqual(files().map((query) => [query.get('run'), query.get('attempt'), query.get('iteration'), query.get('path')]), [[RUN, VISIT, '0', 'letter.md'], [RUN, VISIT, '0', 'art/cover.png']]);
+  await answer(fileReads()[1]!, 200, { kind: 'picture', type: 'image/png' });
+  await answer(fileReads()[0]!, 410, '');
+  assert.equal(block('theme').querySelector('.step-file-note')!.textContent, 'File is unavailable.');
+  assert.match(block('draw').querySelector('.step-file-picture img')!.src, /step-file\?.*view=preview/u);
+  // The way back and the files are all that it offers.
+  assert.deepEqual(shown.querySelectorAll('button').map((node) => node.textContent), ['Board', 'Download']);
+  assert.deepEqual([shown.querySelector('textarea'), shown.querySelector('#mrTitleShown'), page.tick(5_000)], [null, null, 0]);
+});
+
+test('archived run: a workflow without a step says so; results that cannot be read say it with Retry, which reads the address again, once at a time, and gives the focus back', async () => {
+  const none = await openArchive();
+  await none.answer(none.asked()[0]!, 200, resultsOf([]));
+  assert.deepEqual([none.shown.querySelector('.grid')!.textContent, none.retry()], ['No workflow steps to show.', undefined]);
+
+  const { page, shown, asked, answer, retry } = await openArchive();
+  await answer(asked()[0]!, 200, resultsOf(null));
+  assert.deepEqual([shown.querySelector('h2')!.textContent, shown.querySelector('.grid p')!.textContent], ['T-1: results of an archived run', 'The saved workflow results are unavailable.']);
+  retry()!.focus();
+  retry()!.click();
+  retry()!.click();
+  await page.flush();
+  assert.equal(asked().length, 2);
+  await answer(asked()[1]!, 200, resultsOf(null));
+  assert.equal(page.document.activeElement, retry());
+  // A read that fails keeps this answer, with its own sentence and Retry above it.
+  retry()!.click();
+  await page.flush();
+  await answer(asked()[2]!, 500, '');
+  assert.deepEqual([shown.querySelector('.err-text')!.textContent, shown.querySelectorAll('button').map((node) => node.textContent), shown.querySelector('.grid p')!.textContent], [failedWords(RUN, 500), ['Board', 'Retry', 'Retry'], 'The saved workflow results are unavailable.']);
+  retry()!.focus();
+  retry()!.click();
+  await page.flush();
+  await answer(asked()[3]!, 200, resultsOf([gap('draw', 'not_run')]));
+  assert.deepEqual([stepsShown(shown), retry(), shown.querySelector('.err-text')], [[['draw', 'Draw Did not run.']], undefined, null]);
+  assert.equal(page.document.activeElement, shown.querySelector('[data-back]'));
+});
+
+test('archived run: a read that failed says so with Retry on both kinds of page; Retry sends nothing while a read runs and then shows what the address has', async () => {
+  for (const [view, heading] of [[resultsOf([gap('draw', 'left_out')]), 'T-1: results of an archived run'], [archivedMerge(), 'T-1: the merge request of an archived run']] as const) {
+    const { page, shown, asked, answer, retry } = await openArchive();
+    assert.deepEqual([shown.querySelector('.dempty')!.textContent, retry(), page.document.activeElement], ['Reading the archived run…', undefined, shown.querySelector('[data-back]')]);
+    await answer(asked()[0]!, 404, '');
+    assert.deepEqual([shown.querySelector('.err-text')!.textContent, page.document.activeElement], [failedWords(), shown.querySelector('[data-back]')]);
+    assert.equal(page.tick(5_000), 0);
+    retry()!.focus();
+    retry()!.click();
+    retry()!.click();
+    await page.flush();
+    assert.deepEqual([asked().length, shown.querySelector('.err-text')!.textContent], [2, failedWords()]);
+    await answer(asked()[1]!, 404, '');
+    assert.equal(page.document.activeElement, retry());
+    retry()!.click();
+    await page.flush();
+    await answer(asked()[2]!, 200, view);
+    assert.deepEqual([shown.querySelector('h2')!.textContent, shown.querySelector('.err-text'), retry(), page.document.activeElement], [heading, null, undefined, shown.querySelector('[data-back]')]);
+  }
+});
+
+test('archived run: a refresh that fails behind a shown merge request leaves it with the sentence and Retry above, keeps the focus and goes on every five seconds; the next answer takes the sentence away', async () => {
+  const { page, shown, asked, answer, retry } = await openArchive();
+  await answer(asked()[0]!, 200, archivedMerge(true));
+  const link = (): FakeElement => shown.querySelector('a.mono')!;
+  link().focus();
+  assert.equal(page.tick(5_000), 1);
+  await answer(asked()[1]!, 503, '');
+  assert.deepEqual([shown.querySelector('.err-text')!.textContent, page.$('mrTitleShown').textContent, page.document.activeElement === link()], [failedWords(RUN, 503), TITLE, true]);
+  const head = shown.querySelector('.arc-head')!;
+  assert.deepEqual([head.contains(retry()!), head.contains(page.$('mrTitleShown'))], [true, false]);
+  // Retry reads at once, beside the timer, which keeps its time.
+  retry()!.click();
+  await page.flush();
+  assert.equal(asked().length, 3);
+  await answer(asked()[2]!, 503, '');
+  assert.equal(page.tick(5_000), 1);
+  await answer(asked()[3]!, 200, archivedMerge(true));
+  assert.deepEqual([shown.querySelector('.err-text'), retry(), page.document.activeElement === link()], [null, undefined, true]);
+  assert.equal(page.tick(5_000), 1);
+  await answer(asked()[4]!, 200, archivedMerge());
+  assert.deepEqual([page.tick(5_000), asked().length], [0, 5]);
+});
+
+test('archived run: the refresh of a pending landing sends nothing while Retry still reads when it is due, whose late answer counts and starts the next five seconds', async () => {
+  const { page, shown, asked, answer, retry } = await openArchive();
+  await answer(asked()[0]!, 200, archivedMerge(true));
+  assert.equal(page.tick(5_000), 1);
+  await answer(asked()[1]!, 503, '');
+  retry()!.click();
+  await page.flush();
+  assert.deepEqual([page.tick(5_000), asked().length], [1, 3]);
+  await page.flush();
+  // The timer that came due is not set again before the answer.
+  assert.deepEqual([page.tick(5_000), asked().length], [0, 3]);
+  await answer(asked()[2]!, 200, archivedMerge(true));
+  assert.deepEqual([shown.querySelector('.err-text'), retry()], [null, undefined]);
+  assert.deepEqual([page.tick(5_000), asked().length], [1, 4]);
+});
+
+test('archived run: a Retry that finds the landing done before the next refresh is due ends the refresh, also one that finds results', async () => {
+  for (const [view, heading] of [[archivedMerge(), 'T-1: the merge request of an archived run'], [resultsOf([gap('draw', 'left_out')]), 'T-1: results of an archived run']] as const) {
+    const { page, shown, asked, answer, retry } = await openArchive();
+    await answer(asked()[0]!, 200, archivedMerge(true));
+    assert.equal(page.tick(5_000), 1);
+    await answer(asked()[1]!, 503, '');
+    retry()!.click();
+    await page.flush();
+    await answer(asked()[2]!, 200, view);
+    assert.deepEqual([page.tick(5_000), asked().length], [0, 3]);
+    await page.flush();
+    assert.deepEqual([shown.querySelector('h2')!.textContent, shown.querySelector('.err-text')], [heading, null]);
+  }
+});
+
+test('archived run: a reply after the page was left, or for the archive that was shown before, changes nothing; each of two archives of one ticket reads its own files, and the reads of the one before stop', async () => {
+  const left = await openArchive();
+  left.shown.querySelector('[data-back]')!.click();
+  await left.page.flush();
+  await left.answer(left.asked()[0]!, 200, resultsOf([drawing('one.txt')]));
+  assert.deepEqual([left.shown.hidden, left.shown.querySelector('.block'), left.fileReads().length], [true, null, 0]);
+
+  const { page, shown, asked, files, fileReads, answer, go } = await openArchive();
+  await go(archiveHash(NEXT_RUN));
+  assert.equal(shown.querySelector('.dempty')!.textContent, 'Reading the archived run…');
+  await answer(asked(RUN)[0]!, 200, resultsOf([drawing('one.txt')]));
+  assert.deepEqual([shown.querySelector('.block'), fileReads().length], [null, 0]);
+  await answer(asked(NEXT_RUN)[0]!, 200, resultsOf([drawing('one.txt')], NEXT_RUN));
+  assert.deepEqual(files().map((query) => query.get('run')), [NEXT_RUN]);
+
+  // The other archive has a file of the same visit, whose read is its own.
+  await go(archiveHash(RUN));
+  assert.equal(fileReads()[0]!.signal!.aborted, true);
+  await answer(asked(RUN)[1]!, 200, resultsOf([drawing('one.txt')]));
+  assert.deepEqual(files().map((query) => query.get('run')), [NEXT_RUN, RUN]);
+  await answer(fileReads()[0]!, 410, '');
+  const row = (): FakeElement => shown.querySelector('.step-file')!;
+  assert.equal(row().querySelector('.step-file-note')!.textContent, '');
+  await answer(fileReads()[1]!, 200, { kind: 'text', type: 'text/plain; charset=utf-8' });
+  row().querySelectorAll('button').find((node) => node.textContent === 'Read text')!.click();
+
+  // Leaving takes the rows away and stops what they read. An answer that comes all the same is dropped.
+  await page.flush();
+  assert.equal(files('preview').length, 1);
+  shown.querySelector('[data-back]')!.click();
+  await page.flush();
+  assert.equal(fileReads()[2]!.signal!.aborted, true);
+  await answer(fileReads()[2]!, 200, 'Dear reader');
+  assert.deepEqual([shown.hidden, shown.querySelector('.step-file'), shown.textContent.includes('Dear reader'), fileReads().length], [true, null, false, 3]);
+  // Coming back reads the page and its file again.
+  await go(archiveHash(RUN));
+  await answer(asked(RUN)[2]!, 200, resultsOf([drawing('one.txt')]));
+  assert.equal(files().length, 3);
+});
+
+test('archived run: the files of a run that the job page showed before its Archive are read anew, although that page left their rows behind', async () => {
+  const row = job('T-1', 'completed', { iteration: 0, own_workflow: { result: 'Drawn.' } });
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [row] } : path === 'api/jobs/app/T-1' ? { job: row, iterations: [], mr: false, mr_title: null, gate: false, history: [], ledger: [], confirm_actions: [], delivery: delivery() } : undefined));
+  page.location.hash = '#app/T-1';
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  stream.emit('job', { job: row, iterations: [], mr: false, mr_title: null, gate: false, history: [], ledger: [], confirm_actions: [], delivery: delivery() });
+  stream.emit('entries', { line: 1, entries: [{ k: '1', t: 'own_step', step: 'draw', it: 0, who: 'factory', ts: RUN, summary: 'Drawn.', comments: 0, to_fix: 0, findings: [], exit_code: 0, error: null, files: [{ path: 'one.txt', bytes: 12 }], attempt: VISIT }] });
+  await page.flush();
+  const reads = (): FetchRequest[] => page.requests.filter(({ path }) => path.includes('/step-file?'));
+  assert.equal(reads().length, 1);
+  page.location.hash = archiveHash(RUN);
+  page.window.dispatch('hashchange');
+  await page.flush();
+  gets(page, archivePath(RUN))[0]!.respond(200, resultsOf([drawing('one.txt')]));
+  await page.flush();
+  assert.deepEqual([reads().length, page.$('archived-mr').querySelector('.step-file-note')!.textContent], [2, '']);
+  reads()[1]!.respond(200, { kind: 'text', type: 'text/plain; charset=utf-8' });
+  await page.flush();
+  const download = (): FakeElement => page.$('archived-mr').querySelectorAll('button').find((node) => node.textContent === 'Download')!;
+  assert.ok(download());
+});
+
+test('archived run: a menu that the job page left open closes over the page of results without touching its files, and a move straight to the job page takes their rows away', async () => {
+  const row = job('T-1', 'completed', { iteration: 0, own_workflow: { result: 'Drawn.' } });
+  const detail = { job: row, iterations: [], mr: false, mr_title: null, gate: false, history: [], ledger: [], confirm_actions: [], delivery: delivery() };
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [row] } : path === 'api/jobs/app/T-1' ? detail : undefined));
+  page.location.hash = '#app/T-1';
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  stream.emit('job', detail);
+  await page.flush();
+  page.$('jhead').querySelector('[data-jobmenu]')!.click();
+  assert.equal(page.$('jhead').querySelector('[data-jobmenu]')!.getAttribute('aria-expanded'), 'true');
+  const go = async (hash: string): Promise<void> => {
+    page.location.hash = hash;
+    page.window.dispatch('hashchange');
+    await page.flush();
+  };
+  await go(archiveHash(RUN));
+  gets(page, archivePath(RUN))[0]!.respond(200, resultsOf([drawing('one.txt')]));
+  await page.flush();
+  const reads = (): FetchRequest[] => page.requests.filter(({ path }) => path.includes('/step-file?'));
+  reads()[0]!.respond(200, { kind: 'text', type: 'text/plain; charset=utf-8' });
+  await page.flush();
+  const shown = page.$('archived-mr');
+  shown.querySelectorAll('button').find((node) => node.textContent === 'Read text')!.click();
+  await page.flush();
+  assert.equal(reads().length, 2);
+  assert.deepEqual([reads()[1]!.signal!.aborted, new URLSearchParams(reads()[1]!.path.split('?')[1]).get('run')], [false, RUN]);
+  reads()[1]!.respond(200, 'Dear reader');
+  await page.flush();
+  assert.equal(shown.textContent.includes('Dear reader'), true);
+
+  await go('#app/T-1');
+  assert.deepEqual([shown.hidden, shown.querySelector('.step-file')], [true, null]);
+});
+
 test('mr client: a landed card of an archived run opens its merge request; one without an archived run opens the archived Task', async () => {
   const landing = (ticket: string, archived: boolean) => ({ workspace: 'app', ticket, title: `Title of ${ticket}`, created_at: RUN, merged_at: new Date().toISOString(), landing: null, archived_run: archived });
   const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [], landings: [landing('T-1', true), landing('T-2', false)] } : undefined));

@@ -20,7 +20,7 @@ const AT_START = ['implement'];
 const AFTER: Readonly<Record<string, readonly string[]>> = {
   implement: ['skill', ...REVIEWS],
   fix: ['skill', ...REVIEWS],
-  skill: REVIEWS,
+  skill: ['skill', ...REVIEWS],
   claude_review: ['clean'],
   codex_gate: ['clean'],
   clean: AFTER_CLEAN,

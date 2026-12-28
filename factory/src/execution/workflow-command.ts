@@ -12,6 +12,7 @@ import { stepEligible } from '../workflow-conditions.js';
 import { type CommandKind, evaluateCommand, isCommandEdge, type WorkflowDecision } from '../workflow-evaluator.js';
 import { withdrawStateChanges } from '../workflow-continuation-journal.js';
 import { place } from '../workflow-graph.js';
+import { readersAfter } from '../workflow-readers.js';
 import { isGroup } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { checkLastReviewSend } from '../last-review-choices.js';
@@ -294,7 +295,12 @@ export async function moveGoesOn(ports: WorkflowPorts, job: Job): Promise<boolea
 
 // For step eligibility, treat the incoming message as a reason to run Fix.
 // Steps inside a parallel group cannot be entered directly.
+// A message at a reader of a row ends the row, so it enters the Fix that the row stands before.
 export function entryStep(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, published: boolean): string | undefined {
+  const { row, readers, fix } = readersAfter(workflow);
+  if (row && fix !== undefined && readers.some(({ step }) => step.id === checkpoint.position.stepId)) {
+    return fix.id;
+  }
   const { facts } = checkpoint.context;
   const steps = place(workflow.flow).filter(({ node, ancestors }) => !ancestors.some((each) => each !== node && isGroup(each) && each.kind === 'parallel'));
   for (const handler of published ? ['fix', 'implement'] : ['implement', 'fix']) {

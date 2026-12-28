@@ -178,6 +178,7 @@ export async function judgementComments(jobDir: string, record: Record<string, u
   });
 }
 
-// Keep the prefix in sync with OWN_STEP_STOP in web/stop-words.ts.
-export const ownStepFailed = (stepId: string, error: string): string =>
-  `The step ${stepId} failed: ${error.replace(/\s+/gu, ' ').trim()}\nRetry review runs it again. A message goes to the Implementer, and the reviews follow without the step.`;
+// Keep the prefix in sync with OWN_STEP_STOP in web/stop-words.ts. In a row of readers, asked says that
+// one before this one asked for a change, and left that one behind it would run.
+export const ownStepFailed = (stepId: string, error: string, { asked = false, left = false }: { asked?: boolean; left?: boolean } = {}): string =>
+  `The step ${stepId} failed: ${error.replace(/\s+/gu, ' ').trim()}\nRetry review runs it again. A message goes to the Implementer,${asked ? ' with what the readers before it asked for,' : ''} and the reviews follow without the step${left ? ' and the readers after it' : ''}.`;

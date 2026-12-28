@@ -33,7 +33,7 @@ import { stepHandler } from './workflow-dispatch-adapters.js';
 import { checkpointStore, validateRecovery } from './workflow-dispatch-recovery.js';
 import { attemptSessions, settleSessions } from './workflow-sessions.js';
 import { turnModel, type TurnSelection } from './workflow-step-model.js';
-import { messageAnswered, unpublishedTexts, waitingMessages } from './working-messages.js';
+import { messageAnswered, promptedBefore, unpublishedTexts, waitingMessages } from './working-messages.js';
 import { joinedTexts, type WaitingMessage } from '../turn-input.js';
 
 // Recheck the budget before a turn-limit continuation or stall resend. If admission or stop
@@ -345,7 +345,8 @@ class ImplementerAdapter {
       name: image.name, type: image.type,
       bytes: current?.attachments?.find((record) => record.name === image.name)?.bytes ?? (await stat(image.path).then((info) => info.size, () => 0)),
     })));
-    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(launch !== undefined ? { launch } : {}) });
+    const again = await promptedBefore(jobs.eventsPath(this.#name, this.#ticket), say);
+    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(again ? { again: true as const } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(launch !== undefined ? { launch } : {}) });
     // Treat a Say used as the prompt like a message delivered during the turn.
     this.#unanswered.clear();
     const own = sayRequestOf(say);

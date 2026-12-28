@@ -286,12 +286,17 @@ export function lastReviewPrompt(input: LastReviewInput): string {
   });
 }
 
-// earlier is the JSON text of what the steps before this one left, only before the first change. So
-// are the two folders: inputs with the files of those steps, and outputs for the ones that this step
-// names, which come as JSON text too. beforeImplement says that the step reads for the Implementer.
+// earlier is the JSON text of what the steps before this one left. The two folders stand only before the
+// first change: inputs with the files of those steps, and outputs for the ones that this step names,
+// which come as JSON text too. beforeImplement says that the step reads for the Implementer.
 export type OwnStepInput = LastReviewInput & {
   step: string; fix: boolean; judge?: boolean; beforeImplement?: boolean; method: { text: string; omitted: string[] }; earlier?: string; inputs?: string; outputs?: { folder: string; paths: string };
 };
+const NO_EARLIER = '[]';
+
+// Whether a result that the prompt shows has the status findings, which only a reader after Implement
+// gets. The text can leave out the oldest results for room, so it is the text that is asked.
+const showsFindings = (earlier: string): boolean => (JSON.parse(earlier) as Array<{ status?: string }>).some(({ status }) => status === 'findings');
 
 function outputLines({ folder, paths }: NonNullable<OwnStepInput['outputs']>, judge: boolean): string[] {
   return [
@@ -316,9 +321,9 @@ function answerLines({ judge = false, beforeImplement = false }: OwnStepInput): 
 
 // Iteration 0 is the tree before the first change: no patch, no message and no Fix for a comment.
 function earlyStepPrompt(input: OwnStepInput): string {
-  const { ticket, step, method, beforeImplement = false, earlier = '[]', inputs, outputs } = input;
+  const { ticket, step, method, beforeImplement = false, earlier = NO_EARLIER, inputs, outputs } = input;
   const bare = method.text === '' && method.omitted.length === 0;
-  const first = earlier === '[]';
+  const first = earlier === NO_EARLIER;
   return [
     `Step ${step} of ticket ${ticket}. No change has been made for this ticket. You read; you change nothing${outputs === undefined ? '' : ' outside the folder for your files'}.`,
     `The current directory is the job's worktree. Your tools are ${outputs === undefined ? 'Read, Grep and Glob' : 'Read, Grep, Glob, Write and Edit'}; nothing else is available.`,
@@ -345,7 +350,10 @@ export function ownStepPrompt(input: OwnStepInput): string {
   if (input.iteration === 0) {
     return earlyStepPrompt(input);
   }
+  const { earlier = NO_EARLIER } = input;
+  const said = `The latest results of the steps that read before you are in <earlier_steps>, the oldest first.${showsFindings(earlier) ? ' What a step with the status findings asks to change goes to the Implementer in any case: do not ask for it again.' : ''}`;
   return readingPrompt(input, {
+    earlier: earlier === NO_EARLIER ? [] : [said, '<earlier_steps>', earlier, '</earlier_steps>', ''],
     opening: `Step ${input.step} of ticket ${input.ticket}, iteration ${input.iteration}: the Implementer has just ended this version and no reviewer has read it yet. You read; you change nothing.`,
     moving: 'Take',
     advice: [
@@ -358,7 +366,7 @@ export function ownStepPrompt(input: OwnStepInput): string {
   });
 }
 
-function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { opening: string; moving: string; advice: string[] }): string {
+function readingPrompt(input: LastReviewInput, { opening, moving, advice, earlier = [] }: { opening: string; moving: string; advice: string[]; earlier?: string[] }): string {
   const { ticket } = input;
   const cut = input.patch.length > MAX_REVIEW_PATCH_BYTES;
   const notes: string[] = [];
@@ -394,6 +402,7 @@ function readingPrompt(input: LastReviewInput, { opening, moving, advice }: { op
     '</task_file>',
     '',
     ...(userMessages.length > 0 ? ['<user_decisions>', ...userDecisionLines(userMessages), '</user_decisions>', ''] : []),
+    ...earlier,
     ...notes.map((note) => `Note: ${note}`),
     '<patch>',
     (cut ? cutBuffer(input.patch, MAX_REVIEW_PATCH_BYTES) : input.patch.toString('utf8')).trimEnd(),

@@ -26,7 +26,8 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // Log image metadata without the image data. MR conflict turns count toward iteration time.
   // Only `by: 'user'` marks a user message. `said` keeps their words under a factory prefix.
   // `say` identifies the queued Say request. `launch` proves the continuation sent this prompt.
-  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }>; mr_conflict?: true; by?: 'user' | 'factory'; said?: string; say?: string; attempt?: string; launch?: string }
+  // `again` marks the prompt of a Say that an earlier record holds already: the message counts there.
+  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }>; mr_conflict?: true; by?: 'user' | 'factory'; said?: string; say?: string; again?: true; attempt?: string; launch?: string }
   | { state: { from: JobState | null; to: JobState; error?: { code: string; message: string } } }
   | { type: 'notify_failed'; channel: string; message: string }
   | { type: 'placeholders_removed'; paths: string[] }

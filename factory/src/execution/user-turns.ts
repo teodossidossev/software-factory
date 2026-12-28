@@ -1,5 +1,6 @@
 // User messages, quick fixes, and last-review choices.
 // The runner rechecks messages and quick fixes before sending them.
+import type { ImageRef } from '../attachments.js';
 import { FactoryError } from '../errors.js';
 import { checkBranchFree } from '../handoff.js';
 import { type Job, type JobState, now, statesWith } from '../jobs.js';
@@ -59,6 +60,7 @@ function reopenedLedger(ledger: LedgerEntry[], { id, note }: Reopens, iteration:
 export interface UserTurnsHost {
   session(job: Job, workspace: Workspace): ImplementerSession;
   resumeFix(job: Job): Promise<boolean>;
+  rowFix(job: Job): Promise<{ job: Job; prompt: string; images?: ImageRef[] } | undefined>;
   reopen(job: Job, workspace: Workspace): Promise<Job>;
   withChange(prompt: string, ticket: string, change: { diff: string | undefined } | undefined): string;
   imagesLine(job: Job): { dir: string; names: string[] } | undefined;
@@ -193,9 +195,15 @@ export class UserTurns {
         await checkFree();
         if (abortsLeft && worktree !== null && (await exists(worktree)) && (await abortLeftRebase(worktree))) await checkFree();
       });
-      // Start a saved Fix first so this message queues behind it.
-      // Clear the quick-fix record with the Fix's state change so a replay sees it cleared.
-      if (!quick && (await this.#host.resumeFix(withoutQuickFix(job)))) {
+      let said: string | undefined;
+      // What a row of readers asked for opens this message's own turn.
+      const row = quick ? undefined : await this.#host.rowFix(withoutQuickFix(job));
+      if (row !== undefined) {
+        said = job.state === 'working' ? undefined : row.job.updated_at;
+        job = row.job;
+      } else if (!quick && (await this.#host.resumeFix(withoutQuickFix(job)))) {
+        // Start a saved Fix first so this message queues behind it.
+        // Clear the quick-fix record with the Fix's state change so a replay sees it cleared.
         job = await this.#store.job(workspaceName, ticket);
         if (restarts) {
           job = { ...job, ...restart };
@@ -218,7 +226,6 @@ export class UserTurns {
       const change = job.task_sha256 === undefined ? undefined : await this.#peers.control.taskChange(workspace, job);
       job = await this.#peers.start.syncTask(workspace, job);
       let text = note === '' ? message : `${message}\n\n${note}`;
-      let said: string | undefined;
       if (record !== undefined) {
         const { iteration } = job;
         if (job.state !== 'working') {
@@ -238,7 +245,7 @@ export class UserTurns {
         await this.#store.jobs.write(job);
       }
       // Give a fresh session the full Fix if the Task file did not show it in full.
-      const fixBlock = await pendingFixBlock(this.#store.jobs, job);
+      const fixBlock = row === undefined ? await pendingFixBlock(this.#store.jobs, job) : row.prompt;
       // A fresh session at iteration 0 gets what the steps before Implement left. A turn at work has it.
       const earlier = job.session_id === null && !queued ? await readersBlock(this.#store.jobs, job) : '';
       const before = [fixBlock ?? '', earlier].filter((block) => block !== '');
@@ -249,7 +256,7 @@ export class UserTurns {
       // and the findings they are sending, without the factory's Fix or the earlier results.
       // Stage the Say record before sending so replay can record that same action.
       if (!quick) await planSay(workspaceName, ticket, job.iteration, said, free);
-      session.send(factoryPrompt(this.#host.withChange(withBlocks, ticket, change), ticket, job.iteration + 1, this.#host.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', before.length === 0 ? undefined : text, sayEvidence());
+      session.send(factoryPrompt(this.#host.withChange(withBlocks, ticket, change), ticket, job.iteration + 1, this.#host.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, row?.images, 'user', before.length === 0 ? undefined : text, sayEvidence());
       if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };
     });

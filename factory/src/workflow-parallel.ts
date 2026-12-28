@@ -7,6 +7,7 @@ import {
   type EdgeCandidate, resolveNode, type WorkflowContext, type WorkflowDecision, type WorkflowPosition, type WorkflowResult, WorkflowRouter, within,
 } from './workflow-evaluator.js';
 import { place, type Placed } from './workflow-graph.js';
+import { currentResults } from './workflow-readers.js';
 import { type Group, isGroup, type Status } from './workflow-schema.js';
 
 export type ParallelPosition = WorkflowPosition & { attempt: string };
@@ -69,7 +70,7 @@ function parallelGroup(byId: ReadonlyMap<string, Placed>, position: ParallelPosi
 
 export function planParallel(workflow: EffectiveWorkflow, position: ParallelPosition, context: WorkflowContext): ParallelPlan {
   const group = parallelGroup(placeAll(workflow), position);
-  const conditions = { facts: context.facts, results: context.results };
+  const conditions = { facts: context.facts, results: currentResults(workflow, context.results, context.attempts) };
   const childIds = group.node.children.filter((child) => resolveNode(child, conditions) !== undefined).map((child) => child.id);
   return { groupId: group.node.id, groupAttempt: position.attempt, childIds };
 }

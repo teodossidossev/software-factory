@@ -799,12 +799,33 @@ test('a step added to a draft and removed again: the text that was checked with 
   assert.ok(Object.keys(plain.projection.choices!).every((at) => !at.endsWith('.findings')));
 });
 
-test('an addition and a removal that the checks refuse, each with the message: a second step that reads the change, a skill that is not installed, an ID that is there, a step that another one needs, brackets', async () => {
+test('a second step that reads the change joins the row of the draft, and over the shared file\'s it comes last; each has its values, sources and choices, and each of the two is removed alone', async () => {
+  const { service, root } = await sharing('ov-step-row', { app: {}, web: {} }, { _shared: STARTER });
+  const add = { after: 'implement', id: 'grilling', skill: 'grilling' };
+  const row = (preview: Passed): string[] => preview.projection.nodes.map(({ id }) => id).filter((id) => ['implement', 'tdd', 'grilling', 'fix'].includes(id));
+  for (const workspace of ['app', '_shared']) {
+    const draft = `${STARTER}insert_after:\n${readsBy()}`;
+    const both = passed(await previewWorkflowOverlay(workspace, draft, service, { add }));
+    // The new entry stands first in its file, and the entries of a file keep their order.
+    const second = readsBy('grilling').replace('[tdd]', '[grilling]');
+    assert.deepEqual([both.content, row(both)], [`${STARTER}insert_after:\n${second}${readsBy()}`, ['implement', 'grilling', 'tdd', 'fix']]);
+    assert.deepEqual(both.projection.transitions.filter(({ to, from }) => to === 'fix' && ['tdd', 'grilling'].includes(from)).map(({ id }) => id), ['grilling-fix', 'tdd-fix']);
+    assert.equal(passed(await previewWorkflowOverlay(workspace, both.content!, service, { remove: 'grilling' })).content, draft);
+    assert.equal(passed(await previewWorkflowOverlay(workspace, both.content!, service, { remove: 'tdd' })).content, `${STARTER}insert_after:\n${second}`);
+  }
+  await writeFile(overlay(root, '_shared'), `${STARTER}insert_after:\n${readsBy()}`);
+  const over = passed(await previewWorkflowOverlay('app', `${EXTENDS_SHARED}steps:\n  tdd: { findings: comments }\n`, service, { add }));
+  assert.deepEqual(row(over), ['implement', 'tdd', 'grilling', 'fix']);
+  assert.deepEqual(['tdd', 'grilling'].map((id) => stepOf(over, id)!).map((step) => [step.added_in, step.skills, step.findings, step.findings_in]), [['shared', ['tdd'], 'comments', 'overlay'], ['overlay', ['grilling'], 'fix', null]]);
+  assert.deepEqual(['tdd', 'grilling'].map((id) => over.projection.choices?.[`steps.${id}.findings`]), [
+    { values: ['fix', 'comments'], own: true, below: { value: 'fix', from: 'default', setting: null } }, { values: ['fix', 'comments'], own: false, below: { value: 'fix', from: 'default', setting: null } },
+  ]);
+});
+
+test('an addition and a removal that the checks refuse, each with the message: a skill that is not installed, an ID that is there, a step that another one needs, brackets', async () => {
   const { service, root } = await sharing('ov-step-refused', { app: {}, web: {} });
   const draft = `${STARTER}insert_after:\n${readsBy()}`;
   const add = { after: 'implement', id: 'grilling', skill: 'grilling' };
-  const second = await previewWorkflowOverlay('app', draft, service, { add });
-  assert.deepEqual([second.valid, !second.valid && second.diagnostic.message], [false, 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.']);
   const absent = await previewWorkflowOverlay('app', STARTER, service, { add: { ...add, id: 'absent', skill: 'absent' } });
   assert.deepEqual([absent.valid, !absent.valid && absent.diagnostic.message], [false, 'Skill 1 is not installed (sf skills lists the installed ones).']);
   const taken = await previewWorkflowOverlay('app', STARTER, service, { add: { ...add, id: 'clean' } });
@@ -829,9 +850,13 @@ test('an addition and a removal that the checks refuse, each with the message: a
     assert.equal(passed(await previewWorkflowOverlay('_shared', draft, service, { remove: 'tdd' })).content, STARTER, String(own));
   }
   await writeFile(overlay(root, '_shared'), STARTER);
-  await writeFile(overlay(root, 'web'), `${EXTENDS_SHARED}insert_after:\n${readsBy('mine')}`);
+  // A step of web's own behind Implement does not hold a second reader up, but one behind web's reader does.
+  const mine = `${EXTENDS_SHARED}insert_after:\n${readsBy('mine')}`;
+  await writeFile(overlay(root, 'web'), mine);
+  passed(await previewWorkflowOverlay('_shared', STARTER, service, { add }));
+  await writeFile(overlay(root, 'web'), `${mine}  - after: mine\n    step: { id: polish, executor: claude, action: simplify, optional: true, enabled: false }\n`);
   const both = await previewWorkflowOverlay('_shared', STARTER, service, { add });
-  assert.match(both.valid ? '' : both.diagnostic.message, /^web would not pass its checks.*: Only one step with the action skill can stand after implement/);
+  assert.match(both.valid ? '' : both.diagnostic.message, /^web would not pass its checks.*: Put this step behind fix: between implement and fix stand only the readers\./);
 });
 
 test('a step is not added where the settings bind the action skill to something else than reading the change: in the draft, in the shared file under it, and in the file of a workspace that reads the shared draft, by its name', async () => {

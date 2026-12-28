@@ -555,7 +555,8 @@ async function gateAgainEntry(record: Record<string, unknown>, it: number, ctx: 
 
 async function drafts(raw: string, record: Record<string, unknown>, it: number, ctx: StreamContext): Promise<Draft[]> {
   if (typeof record.prompt === 'string') {
-    return [await promptEntry(record.prompt, ctx, record.images, record.by, record.said)];
+    // The message stands where it was first sent.
+    return record.again === true ? [] : [await promptEntry(record.prompt, ctx, record.images, record.by, record.said)];
   }
   if (record.state !== undefined) {
     const state = asRecord(record.state);

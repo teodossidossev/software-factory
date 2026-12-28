@@ -53,7 +53,7 @@ async function implemented(run: World, steps: string[], turns = 1): Promise<void
 // From the readers to the first prompt
 
 for (const reviewed of [false, true]) {
-  readers(`readers of the three files run in their order, one read by Codex, and the first prompt has what all of them left; a step after Implement works as before, with the reviews ${reviewed ? 'on' : 'off'}`, [ANSWER, GOOD, ANSWER], {
+  readers(`readers of the three files run in their order, one read by Codex, and the first prompt has what all of them left, as does a step after Implement beside its patch, with the reviews ${reviewed ? 'on' : 'off'}`, [ANSWER, GOOD, ANSWER], {
     code: {
       shared: insertBefore(reader('look_first')), own: insertBefore(reader('codex_look', '', 'codex')),
       settings: `${insertBefore(reader('last_look'))}insert_after:\n  - {after: implement, step: {id: look_back, executor: claude, action: skill, skills: [tdd], findings: comments}}\n`,
@@ -67,7 +67,7 @@ for (const reviewed of [false, true]) {
     assert.deepEqual(Object.values((await run.checkpoint()).attempts).map(({ stepId }) => stepId).slice(0, reviewed ? 5 : 4), ['look_first', 'codex_look', 'last_look', 'implement', ...(reviewed ? ['look_back'] : [])]);
     const [first, ...more] = await run.turns();
     assert.deepEqual([opening(first), more], [[COMMAND, block(left('look_first'), left('codex_look'), left('last_look', GOOD.output.summary, '[question] Who is the audience?'))], []]);
-    // Each reader gets what those before it left, without a change. The step after Implement gets its Patch as ever.
+    // Each reader gets what those before it left, without a change.
     const [one, three, after] = await run.prompts();
     assert.doesNotMatch(one!, /<earlier_steps>|<patch>/);
     assert.match(three!, /<earlier_steps>\n\[\{"step":"look_first".*"step":"codex_look"/);
@@ -76,8 +76,9 @@ for (const reviewed of [false, true]) {
       assert.deepEqual([(await run.state('awaiting_review')).iteration, after], [1, undefined]); // Without reviews nothing reads the change.
       return;
     }
-    assert.match(after!, /<patch/);
-    assert.doesNotMatch(after!, /<earlier_steps>|before Implement/);
+    // Beside the patch it has what all of them left. None of them asked the Implementer for a change.
+    assert.match(after!, /\nThe latest results of the steps that read before you are in <earlier_steps>, the oldest first\.\n<earlier_steps>\n\[\{"step":"look_first".*"step":"codex_look".*"step":"last_look".*\]\n<\/earlier_steps>\n\n<patch>\n/);
+    assert.doesNotMatch(after!, /"step":"implement"|What a step with the status findings|before Implement/);
     const lines = after!.split('\n');
     assert.equal(lines[lines.indexOf(KEPT_LINE) - 1], 'Every comment, of each kind, stays on the job\'s page for the user; none goes to the change\'s author and none holds the change back.');
     assert.ok(lines.includes('- summary: one note on the whole change. No comment is a good answer when nothing stands out.'));
@@ -553,6 +554,22 @@ for (const reviewed of [false, true]) {
     }
   });
 }
+
+readers('two readers after Implement get what a command and a question before it left, and the second one the result of the first too', [ANSWER, GOOD], {
+  code: {
+    settings: `${insertBefore(command('launch', 'echo pad A'), ask('go'))}insert_after:\n${['one', 'two'].map((id) => `  - {after: implement, step: ${reader(id, ', findings: comments')}}\n`).join('')}`,
+    turns: [REPORT],
+  }, extra: { SF_REVIEW: 'on' },
+}, async (run) => {
+  await heldQuestion(run);
+  await answered(run, 'yes', 'Clear skies.');
+  await eventually(async () => (await run.events('own_step')).map(({ step }) => step), (steps) => steps.length === 4);
+  assert.deepEqual(Object.values((await run.checkpoint()).attempts).map(({ stepId }) => stepId).slice(0, 5), ['launch', 'go', 'implement', 'one', 'two']);
+  const before = [ran('launch', 'pad A'), agreed('go', GO, 'Clear skies.')];
+  const [one, two] = await run.prompts();
+  assert.deepEqual([earlierIn(one), earlierIn(two)], [before, [...before, left('one')]]);
+  assert.ok([one!, two!].every((prompt) => prompt.includes('\nThe latest results of the steps that read before you are in <earlier_steps>, the oldest first.\n') && prompt.includes('<patch>')));
+});
 
 readers('an action called run that has the handler skill reads before Implement', [ANSWER], {
   code: { settings: `bindings: {actions: {run: {executor: claude, handler: skill}}}\n${insertBefore('{id: look, action: run, skills: [tdd]}')}`, turns: [REPORT] },

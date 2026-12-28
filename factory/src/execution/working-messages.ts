@@ -67,6 +67,22 @@ export async function messageAnswered(jobDir: string, id: string): Promise<void>
   await rm(messagePath(jobDir, id), { force: true });
 }
 
+// Whether the log already holds the prompt of this continuation's Say. A cut before the turn's first
+// answer makes the replay send the same prompt again. Messages that wait for a working job have no
+// continuation and are not looked for. A log that cannot be read rejects.
+export async function promptedBefore(path: string, say: string | undefined): Promise<boolean> {
+  if (sayRequestOf(say)?.continuation === undefined) {
+    return false;
+  }
+  const log = await readFile(path, 'utf8').catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+    return '';
+  });
+  return log.split('\n').map(recordOf).some((record) => typeof record?.prompt === 'string' && record.say === say);
+}
+
 // Start with the first successful result that had a Say waiting or was followed by a Say.
 // Include later answers so revisions survive. Return newest first and skip MR preparation.
 // Pass undefined for left when waiting message IDs could not be read.

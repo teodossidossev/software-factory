@@ -215,9 +215,8 @@ Label example:
   no link that the factory accepts, the card says "Answer in the chat where the coordinator asked." and
   Enter does nothing.
 - Stats shows first how the weeks went, in tiles and three charts, then the warnings and the jobs.
-  Four tiles compare this week so far with the week before. From SF-690 on another stands before
-  them, "Cost at API prices". It is about the chosen period and workspace instead, which it says in
-  words: the sum, then what Implement, the plan checks, the reviews with the own steps, and
+  Four tiles compare this week so far with the week before. Another stands before them, "Cost at API
+  prices". It is about the chosen period and workspace instead, which it says in words: the sum, then what Implement, the plan checks, the reviews with the own steps, and
   everything else cost. A sum in which a cost is missing begins with "At least". What Codex did has
   no price, and the tile says that it is not in the sum. This tile belongs to the jobs and is always
   there, so nothing moves when they come: until then it says that they are read, or that they could

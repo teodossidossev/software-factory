@@ -260,6 +260,9 @@ Label example:
 - A run of own steps alone has the heading “<ticket>: results of an archived run”. Its latest step
   results are open in workflow order, with the job page's file controls. The page offers reading and
   downloading; it has no job actions and no message box.
+- The row of steps names the exit code of a command that failed. Exit code 0 is no reason for a
+  failure: a command that did not write its file says only that it failed there, and Review results
+  says why.
 - After Archive of a completed job the message says that its results stay in Stats, under Jobs. The
   page of results does not open by itself.
 - A failed read of an archived run's page offers “Retry”. Leaving the page drops late reads and the

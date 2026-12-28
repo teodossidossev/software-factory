@@ -604,9 +604,9 @@ Workflow settings shows each of these lists and where it comes from.
 
 Claude or Codex can read by a skill of your choice at two places: every change right after Implement,
 before the reviews, and the Task with the code
-[before the Implementer begins](#before-the-implementer-begins). For a step after Implement choose
-"Add a step" there in **Steps** in Workflow settings and pick a skill. For all workspaces that use the
-shared settings, choose "All workspaces" first.
+[before the Implementer begins](#before-the-implementer-begins). For either one choose "Add a step"
+right before or right after Implement in **Steps** in Workflow settings and pick a skill. For all
+workspaces that use the shared settings, choose "All workspaces" first.
 
 Or add the step to a workspace's file, or to the shared file for all workspaces:
 
@@ -651,9 +651,9 @@ version one after the other, in the order of the file, and each sees what the on
 of them ask to change goes to the Implementer in **one** Fix after the last of them, and then the reviews
 begin. So a second step costs its own reading and no second turn of the Implementer. When one of them
 fails, **Retry review** runs it again and the rest follow. A message goes to the Implementer together with
-what the steps before it asked for, and the reviews follow without the step and those after it. The form adds one
-such step; write a second one in the file for now. With several of them no other step may stand between
-Implement and Fix.
+what the steps before it asked for, and the reviews follow without the step and those after it. With
+several of them no other step may stand between Implement and Fix. The form adds each one behind the last,
+and offers no second one where such another step stands.
 
 A workspace that uses the shared file can change the step for itself:
 
@@ -705,8 +705,8 @@ of its comments:
 The job shows these steps by their names until the Implementer begins. Until then you can pause, resume,
 abort and restart it, and a message has to wait. When a step fails, the job stops at `own_step_failed`,
 and **Retry** runs it again. These steps run with the reviews off too; `optional: true` with
-`enabled: false` switches one off. Workflow settings shows them, but you add and change them only in the
-file for now.
+`enabled: false` switches one off. Workflow settings adds a step that reads, as the last one before
+Implement, and changes and removes it there. A command and a question you write and change in the file.
 
 A step there can also run a command or ask you something, written as in
 [a workflow of your own](#a-workflow-of-your-own):

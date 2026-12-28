@@ -4,12 +4,12 @@
 // failing and read again apart, the older part read once more when the two are of different weeks, a
 // workspace removed while it shows, Escape, the reads a new landing causes (seeded, deduplicated, at
 // most one of each per 60 seconds with one at their end, dropped on leaving), the order of the page,
-// the numbers of the jobs, the warnings (open first, newest first, the ones about archived jobs
-// folded, labels and links), and the jobs table (state chips with the landing proof, redrawn when
-// the landings change, the archive's keys, the warning dots, every sort, 25 rows then all), and the
-// focus kept across redraws. The tiles, the charts and the tables of the weekly delivery:
-// dashboard-goals-client.test.ts. Script checks, not browser acceptance: the layout is
-// test/browser/stats-page.test.ts.
+// the tile of the cost with its parts and its states, the numbers of the jobs, the warnings (open
+// first, newest first, the ones about archived jobs folded, labels and links), and the jobs table
+// (state chips with the landing proof, redrawn when the landings change, the archive's keys, the
+// warning dots, every sort, 25 rows then all), and the focus kept across redraws. The tiles, the
+// charts and the tables of the weekly delivery: dashboard-goals-client.test.ts. Script checks, not
+// browser acceptance: the layout is test/browser/stats-page.test.ts.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -114,7 +114,7 @@ function delivery(landed: number, day = '2026-11-07', extra: Record<string, unkn
         actions: none, actions_partial: 0, actions_per_task: count(index) === 0 ? null : 0, claude_usd: NO_SERIES, to_ready: NO_SERIES, to_merge: NO_SERIES,
       })),
     },
-    engines: { classic: [], workflow: [] }, coverage: { completed: landed + 11, pointed: 0, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 }, budget_calibration: null, ...extra,
+    coverage: { completed: landed + 11, pointed: 0, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 }, budget_calibration: null, ...extra,
   };
 }
 
@@ -187,9 +187,16 @@ const periodButton = (page: Page, weeks: number): FakeElement => find(page, `wee
 const standing = (page: Page, part: 'delivery' | 'jobs'): string => view(page).querySelectorAll('.st-status, .st-failed').find((node) => node.dataset.part === part)!.textContent;
 const cards = (page: Page): FakeElement[] => body(page).querySelectorAll('.st-card');
 const card = (page: Page, title: string): FakeElement => cards(page).find((one) => one.querySelector('h3')!.textContent.startsWith(title))!;
-// The tiles of a section of the disclosure, and the first headline tile (null while it waits).
+// The tiles of a section of the disclosure, and the first weekly tile (null while the weeks wait): the
+// tile of the cost stands before it.
 const tilesOf = (page: Page, title: string): string[] => body(page).querySelectorAll('.st-numbers-body section').find((section) => section.querySelector('h3')!.textContent === title)!.querySelectorAll('.st-tile').map((tile) => tile.textContent);
-const landedTile = (page: Page): string | null => body(page).querySelector('.gl-tiles .st-tile-value')?.textContent ?? null;
+const landedTile = (page: Page): string | null => body(page).querySelectorAll('.gl-tiles .st-tile-value')[1]?.textContent ?? null;
+// The first tile of the top grid: its label, its value, the line below and whether it is muted.
+const costTile = (page: Page): [string, string, string, boolean] => {
+  const tile = body(page).querySelector('.gl-tiles')!.children[0] as FakeElement;
+  const [label, value, line] = ['.st-tile-label', '.st-tile-value', '.st-tile-sub'].map((part) => tile.querySelector(part)!.textContent) as [string, string, string];
+  return [label, value, line, tile.classList.contains('gl-unknown')];
+};
 const jobRows = (page: Page): FakeElement[] => card(page, 'Jobs').querySelectorAll('tbody tr');
 const tickets = (page: Page): string[] => jobRows(page).map((row) => row.querySelector('.st-tkey')!.textContent);
 const sortButton = (page: Page, key: string): FakeElement => view(page).querySelector(`[data-st="sort-${key}"]`)!;
@@ -451,7 +458,7 @@ test('stats client: the chosen workspace is removed while Stats shows it: the ba
     await filterTo(open, 'web');
     const week = (delivery(1) as { weeks: Array<Record<string, unknown>> }).weeks;
     week[0]!.tickets = [{
-      workspace: 'web', ticket: 'W-1', points: null, engine: 'classic', runs: 1, first_write: null, first_write_estimated: false, first_start: '2026-11-05T08:00:00.000Z', first_ready: null, landed_at: '2026-11-06T08:00:00.000Z', landing: 'merge_request', merged_at: null,
+      workspace: 'web', ticket: 'W-1', points: null, runs: 1, first_write: null, first_write_estimated: false, first_start: '2026-11-05T08:00:00.000Z', first_ready: null, landed_at: '2026-11-06T08:00:00.000Z', landing: 'merge_request', merged_at: null,
       to_merge_s: null, to_ready_s: null, claude_usd: { value: null, known: 0, unknown: 1 }, claude_tokens: { value: null, known: 0, unknown: 1 }, codex_tokens: { value: null, known: 0, unknown: 1 }, actions: { say: 0, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: false,
       findings_at_accept: 0, findings_unknown: 0, question_responses: { implementer: { answered: 0, duration: { value: null, known: 0, unknown: 0 } }, coordinator: { answered: 0, duration: { value: null, known: 0, unknown: 0 } } }, plan_approval_count: 0, plan_approval_times: [],
     }];
@@ -621,20 +628,102 @@ test('stats client: the order of the page: the tiles, the line that counts the o
   }
 });
 
-test('stats client: "Jobs in the period" begins the disclosure with its exact lines (the Codex gate in input and output tokens, no run counts); a median without a job and an empty period say so in words', async () => {
+// The roles of an answer: each that costs has a cost of its own, unless costs gives another.
+const COSTS = { implementer: 5258.4, claude_review: 1200, simplify: 30, last_review: 99, task_check: 2055.4, digest: 20.12, explanation: 5 };
+const rolesOf = (costs: Partial<typeof COSTS> = COSTS, incomplete: readonly string[] = []) => [
+  ...Object.entries(costs).map(([role, usd]) => ({ role, cost_usd: usd, complete: !incomplete.includes(role), tokens: null, runs: 3 })),
+  { role: 'codex_gate', cost_usd: null, complete: true, tokens: { input: 1000, cached_input: 500, output: 100 }, runs: 12 },
+];
+const totalsOf = (cost: number) => ({ ...payload().totals, cost_usd: cost });
+const PARTS = 'Last 6 weeks, all workspaces: Implement $5,258, plan checks $2,055, reviews and own steps $1,299, other $55.12. Codex has no price and is not in it.';
+
+test('stats client: the tile of the cost: the sum and its four parts, each of its own roles, with grouped thousands and cents under $100; an incomplete role says "at least" at the sum and at its own part alone; a role without a row counts as nothing', async () => {
+  const label = 'Cost at API prices';
+  const page = await openStats(payload({ totals: totalsOf(8667.92), roles: rolesOf() }));
+  assert.deepEqual(costTile(page), [label, '$8,668', PARTS, false]);
+  assert.deepEqual(body(page).querySelectorAll('.gl-tiles b').map((node) => node.textContent), ['$5,258', '$2,055', '$1,299', '$55.12']);
+
+  // Each role alone, whole and incomplete, in its part.
+  for (const [role, part] of [['implementer', 0], ['task_check', 1], ['claude_review', 2], ['last_review', 2], ['simplify', 3], ['digest', 3], ['explanation', 3]] as const) {
+    const amounts = (word: string): string => ['Implement', 'plan checks', 'reviews and own steps', 'other'].map((name, index) => `${name} ${index === part ? `${word}$55.00` : '$0.00'}`).join(', ');
+    const line = (word: string): string => `Last 6 weeks, all workspaces: ${amounts(word)}. Codex has no price and is not in it.`;
+    const alone = payload({ totals: totalsOf(55), roles: rolesOf({ [role]: 55 }) });
+    assert.deepEqual(costTile(await openStats(alone)), [label, '$55.00', line(''), false], role);
+    const partial = payload({ totals: totalsOf(55), roles: rolesOf({ [role]: 55 }, [role]) });
+    assert.deepEqual(costTile(await openStats(partial)), [label, 'At least $55.00', line('at least '), false], role);
+  }
+  // What the gate left out is no price.
+  const gate = rolesOf().map((row) => (row.role === 'codex_gate' ? { ...row, complete: false } : row));
+  assert.deepEqual(costTile(await openStats(payload({ totals: totalsOf(8667.92), roles: gate }))), [label, '$8,668', PARTS, false]);
+
+  // No job in the period, but plan checks.
+  const none = { cost_usd: 12.4, codex_tokens: { input: 0, cached_input: 0, output: 0 }, jobs_started: 0, jobs_finished: { total: 0, pushed: 0, aborted: 0, failed: 0 }, median_time_to_ready_s: null, median_iterations: null };
+  const planned = await openStats(payload({ jobs: [], warnings: [], totals: none, roles: rolesOf({ task_check: 12.4 }) }));
+  assert.deepEqual(costTile(planned), [label, '$12.40', 'Last 6 weeks, all workspaces: Implement $0.00, plan checks $12.40, reviews and own steps $0.00, other $0.00. Codex has no price and is not in it.', false]);
+  assert.match(body(planned).querySelector('.st-numbers-body')!.textContent, /No jobs in this period: their tokens and times show once one has run\./);
+});
+
+test('stats client: the tile of the cost stands first in every state: before either answer, with the jobs first and with the weeks first; "Not read" after a failed first read until its Retry; a later read, also a failed one, keeps the amount; another period or workspace takes it away at once', async () => {
+  const label = 'Cost at API prices';
+  const all = 'Last 6 weeks, all workspaces';
+  const [reading, amount] = [[label, 'Reading…', all, true], [label, '$8,668', PARTS, false]];
+  const answered = (extra: Record<string, unknown> = {}) => payload({ totals: totalsOf(8667.92), roles: rolesOf(), ...extra });
+  const count = (page: Page): number => body(page).querySelectorAll('.gl-tiles .st-tile').length;
+
+  const jobsFirst = await openPage('#stats');
+  assert.deepEqual([costTile(jobsFirst), count(jobsFirst)], [reading, 1]);
+  await answer(jobsFirst, 'jobs', answered());
+  assert.deepEqual([costTile(jobsFirst), count(jobsFirst)], [amount, 1]);
+  await answer(jobsFirst, 'delivery', delivery(4));
+  assert.deepEqual([costTile(jobsFirst), count(jobsFirst), landedTile(jobsFirst)], [amount, 5, '4']);
+
+  const page = await openPage('#stats');
+  await answer(page, 'delivery', delivery(4));
+  assert.deepEqual([costTile(page), count(page), landedTile(page)], [reading, 5, '4']);
+  await answer(page, 'jobs', '', 500);
+  assert.deepEqual([costTile(page), landedTile(page)], [[label, 'Not read', all, true], '4']);
+  find(page, 'retry-jobs').click();
+  assert.deepEqual(costTile(page), reading);
+  await answer(page, 'jobs', answered());
+  assert.deepEqual(costTile(page), amount);
+
+  // A later read that waits, and one that fails.
+  find(page, 'refresh').click();
+  assert.deepEqual(costTile(page), amount);
+  await answer(page, 'jobs', '', 500);
+  assert.match(standing(page, 'jobs'), /could not be read/);
+  assert.deepEqual(costTile(page), amount);
+
+  // Another period, another workspace: the new choice in words, and the old amount gone, also when its answer comes late.
+  periodButton(page, 12).click();
+  assert.deepEqual(costTile(page), [label, 'Reading…', 'Last 12 weeks, all workspaces', true]);
+  await answer(page, 'jobs', answered({ weeks: 12 }));
+  assert.deepEqual(costTile(page), [label, '$8,668', PARTS.replace('6 weeks', '12 weeks'), false]);
+  await filterTo(page, 'web');
+  assert.deepEqual([costTile(page), landedTile(page)], [[label, 'Reading…', 'Last 12 weeks, web', true], null]);
+  const late = statsReads(page).at(-1)!;
+  await filterTo(page, 'app');
+  late.respond(200, answered({ weeks: 12 }));
+  await page.flush();
+  assert.deepEqual(costTile(page), [label, 'Reading…', 'Last 12 weeks, app', true]);
+  await answer(page, 'jobs', answered({ weeks: 12, totals: totalsOf(1234.5), roles: rolesOf({ implementer: 1234.5 }) }));
+  assert.deepEqual(costTile(page), [label, '$1,235', 'Last 12 weeks, app: Implement $1,235, plan checks $0.00, reviews and own steps $0.00, other $0.00. Codex has no price and is not in it.', false]);
+});
+
+test('stats client: "Jobs in the period" begins the disclosure with its exact lines (the Codex gate in input and output tokens, no run counts, no cost, which stands at the top); a median without a job and an empty period say so in words', async () => {
   const page = await openStats();
   assert.deepEqual(tilesOf(page, 'Jobs in the period'), [
-    'Cost$4037As Claude\'s runs report it', 'Codex gate tokens2.1MInput and output', 'Jobs started242', 'Jobs finished228217 pushed, 4 aborted, 7 failed',
+    'Codex gate tokens2.1MInput and output', 'Jobs started242', 'Jobs finished228217 pushed, 4 aborted, 7 failed',
     'Median time to ready1.6hFrom start to ready', 'Median review rounds2Of the pushed jobs',
   ]);
   await answer(page, 'delivery', delivery(4));
   assert.equal(body(page).querySelector('.st-numbers-body')!.querySelector('h3')!.textContent, 'Jobs in the period');
   const early = await openStats(payload({ totals: { ...payload().totals, median_time_to_ready_s: null, median_iterations: null } }));
-  assert.deepEqual(tilesOf(early, 'Jobs in the period').slice(4), ['Median time to readyNone yetNo job became ready in this period', 'Median review roundsNone yetNo job was pushed in this period']);
+  assert.deepEqual(tilesOf(early, 'Jobs in the period').slice(3), ['Median time to readyNone yetNo job became ready in this period', 'Median review roundsNone yetNo job was pushed in this period']);
 
   const none = { cost_usd: 0, codex_tokens: { input: 0, cached_input: 0, output: 0 }, jobs_started: 0, jobs_finished: { total: 0, pushed: 0, aborted: 0, failed: 0 }, median_time_to_ready_s: null, median_iterations: null };
   const empty = await openStats(payload({ jobs: [], warnings: [], totals: none }));
-  assert.match(body(empty).querySelector('.st-numbers-body')!.textContent, /No jobs in this period: their cost, tokens and times show once one has run\./);
+  assert.match(body(empty).querySelector('.st-numbers-body')!.textContent, /No jobs in this period: their tokens and times show once one has run\./);
   assert.equal(card(empty, 'Jobs').querySelectorAll('p').at(-1)!.textContent, 'No jobs in this period.');
 });
 
@@ -782,7 +871,7 @@ test('stats client: the runs completed without a change stand in Jobs finished a
   // The delivery's read is still out.
   const page = await openStats(payload({ totals: totals(2), completed_runs: runs }));
   assert.deepEqual(sections(page), ['Jobs in the period', 'Completed without a change']);
-  assert.equal(tilesOf(page, 'Jobs in the period')[3], 'Jobs finished230217 pushed, 4 aborted, 7 failed, 2 completed without a change');
+  assert.equal(tilesOf(page, 'Jobs in the period')[2], 'Jobs finished230217 pushed, 4 aborted, 7 failed, 2 completed without a change');
   assert.equal(section(page).querySelector('p')!.textContent, '2 runs completed without a change. Median time from Start to completion was 1.6h. Measured cost was $3.50.');
   assert.deepEqual(section(page).querySelectorAll('thead th').map((node) => node.textContent), ['Week starting', 'Completed runs']);
   assert.deepEqual(section(page).querySelectorAll('tbody tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent)), [['2026-11-02', '2'], ['2026-10-26', '0']]);
@@ -799,7 +888,7 @@ test('stats client: the runs completed without a change stand in Jobs finished a
 
   for (const weeks of [6, 12]) {
     const none = await openStats(payload({ weeks, totals: totals() }));
-    assert.deepEqual([sections(none), tilesOf(none, 'Jobs in the period')[3]], [['Jobs in the period'], 'Jobs finished230217 pushed, 4 aborted, 7 failed']);
+    assert.deepEqual([sections(none), tilesOf(none, 'Jobs in the period')[2]], [['Jobs in the period'], 'Jobs finished230217 pushed, 4 aborted, 7 failed']);
   }
 });
 

@@ -1426,6 +1426,36 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.deepEqual([...new Set(warnings.map(({ target }) => target?.kind === 'job' && target.archived))].sort(), [false, true]);
   }
   assert.equal(stats('weeks=12&workspace=fixture').jobs.every((job) => job.workspace === 'fixture'), true);
+  // The plan checks, $0.40 for each started job, stand beside the jobs' own cost, which is split four to
+  // one: in the roles, the total, the days, the workspaces and the row of their mode.
+  const close = (got: number | null | undefined, wanted: number, name: string): void => assert.ok(typeof got === 'number' && Math.abs(got - wanted) < 1e-9, `${name}: ${got}, not ${wanted}`);
+  for (const [query, startedJobs, usd] of [
+    ['weeks=6', 9, 52.45], ['weeks=6&workspace=fixture', 5, 26.6], ['weeks=6&workspace=software-factory', 4, 25.85],
+    ['weeks=12', 12, 89.25], ['weeks=12&workspace=fixture', 5, 26.6], ['weeks=12&workspace=software-factory', 7, 62.65],
+  ] as const) {
+    const { roles, totals, days_rows: days, by_workspace: own, task_check_modes: modes } = stats(query);
+    const checks = 0.4 * startedJobs;
+    const add = (amounts: readonly number[]): number => amounts.reduce((total, amount) => total + amount, 0);
+    const role = (name: string) => roles.find((row) => row.role === name);
+    assert.deepEqual([totals.jobs_started, role('task_check')?.runs, modes.map(({ mode, runs }) => [mode, runs])], [startedJobs, startedJobs, [['full', startedJobs]]], query);
+    close(role('implementer')?.cost_usd, usd * 0.8, `${query}: Implement`);
+    close(role('claude_review')?.cost_usd, usd * 0.2, `${query}: the review`);
+    close(totals.cost_usd, usd + checks, `${query}: the total`);
+    close(add(roles.map((row) => row.cost_usd ?? 0)), totals.cost_usd, `${query}: the roles`);
+    close(add(days.flatMap((row) => Object.values(row.cost))), totals.cost_usd, `${query}: the days`);
+    close(add(own.map((row) => row.total_usd)), totals.cost_usd, `${query}: the workspaces`);
+    for (const row of own) {
+      close(add(Object.values(row.cost)), row.total_usd, `${query}: ${row.workspace}`);
+      close(row.cost.task_check, 0.4 * row.jobs_started, `${query}: the plan checks of ${row.workspace}`);
+    }
+    for (const row of days) {
+      close(row.cost.task_check, 0.4 * row.started, `${query}: the plan checks of ${row.day}`);
+    }
+    close(role('task_check')?.cost_usd, checks, `${query}: the plan checks`);
+    close(modes[0]!.cost_usd, checks, `${query}: the mode`);
+    close(modes[0]!.usd_per_run, 0.4, `${query}: a plan check`);
+  }
+  assert.doesNotMatch(JSON.stringify(goals), /"engines?":/);
   const workflow = jsonOf('/api/workflows') as WorkflowViewPayload;
   assert.ok(workflow.selection?.state === 'ok');
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);

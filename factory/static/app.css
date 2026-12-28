@@ -1413,9 +1413,10 @@ pre.raw.doc .heading { font-weight: 700; }
 .st-notes p { margin: 0; }
 .st-link { color: var(--accent); }
 /* The Stats page: the title with the dates, the period and Refresh; how the weekly delivery was read,
-   its tiles (four in a row from 1000 px, two below, one under 520 px), the line that counts the open
-   warnings and the charts; then the same for the jobs, the warnings and the jobs in cards, and the
-   numbers behind a disclosure. A table scrolls sideways inside its .st-scroll, the page never. */
+   the tile of the period's cost and the weekly ones (.gl-tiles, five in a row from 1000 px, two below,
+   one under 520 px), the line that counts the open warnings and the charts; then the same for the jobs,
+   the warnings and the jobs in cards, and the numbers behind a disclosure, whose tiles stand four in a
+   row from 1000 px. A table scrolls sideways inside its .st-scroll, the page never. */
 .st-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #stats .form2 { overflow-x: hidden; }
 #stats .st-body { max-width: 1240px; gap: 14px; grid-template-columns: minmax(0, 1fr); }
@@ -1431,6 +1432,7 @@ pre.raw.doc .heading { font-weight: 700; }
 .st-failed { justify-items: start; }
 .st-failed p { margin: 0; overflow-wrap: anywhere; }
 #stats .st-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+#stats .gl-tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 @media (max-width: 999px) { #stats .st-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 519px) { #stats .st-tiles { grid-template-columns: minmax(0, 1fr); } }
 #stats .st-tile { padding: 12px 16px; display: grid; gap: 2px; align-content: start; }

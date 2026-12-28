@@ -49,7 +49,8 @@ export interface JobFacts {
   created_at: string;
   // Use the points frozen in job.json at claim time. Null means no saved estimate.
   points: TaskPoints | null;
-  // The stored engine label (ADR 0006). Missing counts as 'classic' in Goals.
+  // The stored engine label (ADR 0006), 'classic' when job.json has none. No number is computed
+  // from it. It stays part of the facts, so the saved ones of archived jobs still count.
   engine?: 'classic' | 'workflow';
   mr_merged: boolean;
   // From job.json when the MR is marked merged.

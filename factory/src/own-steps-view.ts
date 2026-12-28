@@ -1,5 +1,6 @@
-// The steps of a workflow that has only the workspace's own steps, as the pages show them. They are
-// read from the saved workflow and its checkpoint. The states and visits are those of ADR 0006.
+// The steps of a workflow that has only the workspace's own steps, or its own steps before Implement
+// while they have the job, as the pages show them. They are read from the saved workflow and its
+// checkpoint. The states and visits are those of ADR 0006.
 import { latestResults } from './execution/earlier-results.js';
 import { type Job, type JobState, type JobStore, oldRun } from './jobs.js';
 import type { ReviewResult } from './review-results.js';
@@ -8,6 +9,7 @@ import { READ_ONLY_SCRUB } from './workflow-checkpoint-budget.js';
 import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
 import { effectiveStatus, own } from './workflow-conditions.js';
 import { handlerIn, isBackward, ownSequence, place, type Placed } from './workflow-graph.js';
+import { handedOver, type Reader, runningReaders } from './workflow-readers.js';
 import { isGroup, type Predicate, type Step, type Template } from './workflow-schema.js';
 import { readVerifiedSnapshot } from './workflow-snapshot.js';
 
@@ -86,13 +88,14 @@ function endOf(kind: OwnStepView['kind'], result: WorkflowCheckpointV1['results'
 }
 
 export function projectOwnSteps(workflow: Template, checkpoint: SavedPlace, job: Pick<Job, 'state' | 'error'>, saved: ReadonlyMap<string, ReviewResult> = new Map()): OwnStepsView | undefined {
-  if (!ownSequence(workflow)) {
+  const readers = new Set(runningReaders(workflow).map(({ step }) => step.id));
+  if (readers.size === 0 && !ownSequence(workflow)) {
     return undefined;
   }
   const placed = place(workflow.flow);
   const steps = placed.flatMap((at): StepAt[] => {
     const { node } = at;
-    const kind = isGroup(node) || node.enabled === false ? undefined : own(KINDS, handlerIn(workflow.bindings.actions, node.action) ?? '');
+    const kind = isGroup(node) || node.enabled === false || (readers.size > 0 && !readers.has(node.id)) ? undefined : own(KINDS, handlerIn(workflow.bindings.actions, node.action) ?? '');
     return isGroup(node) || kind === undefined ? [] : [{ ...at, node, kind }];
   });
   const { position, attempts, results, context } = checkpoint;
@@ -166,12 +169,34 @@ export function lastWords(results: ReadonlyMap<string, ReviewResult>): string | 
   return null;
 }
 
-// The mark of a job whose verified workflow has the workspace's own steps alone. Its result is null
-// before the workflow has completed and when no step said anything.
+// The mark of a job whose verified workflow has the workspace's own steps alone, or whose own steps
+// before Implement still have it. Its result is null before the workflow has completed and when no step
+// said anything.
 export interface OwnWorkflowView { result: string | null }
 
 // Without a view the job's list of steps cannot be shown.
 export interface OwnWorkflow { view?: OwnStepsView; own_workflow: OwnWorkflowView }
+
+// Whether the enabled steps before Implement still have the job. An aborted one stays with them only where it
+// ended at one of them, or before the first.
+function withReaders(job: Job, readers: readonly Reader[], checkpoint: WorkflowCheckpointV1 | undefined, root: string): boolean {
+  switch (job.state) {
+    case 'starting':
+    case 'running_step':
+    case 'failed':
+      return true;
+    case 'paused':
+    case 'waiting_limit':
+      return job.paused?.from === 'running_step';
+    case 'needs_human':
+      return !handedOver(job, readers, checkpoint);
+    case 'aborted':
+      return checkpoint === undefined ? job.workflow_decision === undefined
+        : checkpoint.position.stepId === root || readers.some(({ step }) => step.id === checkpoint.position.stepId);
+    default:
+      return false;
+  }
+}
 
 // Never throws. Undefined leaves the pages as they are for a workflow with an Implementer. The saved
 // results are read for the job's detail and for a completed job, and only the detail shows a job that
@@ -188,17 +213,30 @@ export async function readOwnSteps(jobs: JobStore, job: Job, detail = false): Pr
   } catch { // The saved workflow cannot be read or is invalid: nothing says that its steps are own ones.
     return undefined;
   }
-  if (snapshot === undefined || !ownSequence(snapshot.payload.workflow)) {
+  if (snapshot === undefined) {
+    return undefined;
+  }
+  const { workflow } = snapshot.payload;
+  const readers = runningReaders(workflow);
+  if (readers.length === 0 && !ownSequence(workflow)) {
+    return undefined;
+  }
+  let checkpoint: WorkflowCheckpointV1 | undefined;
+  try {
+    const read = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
+    checkpoint = read?.snapshot_digest === snapshot.digest ? read : undefined;
+  } catch { // The checkpoint cannot be read or is invalid: the job has no list and no result.
+  }
+  if (readers.length > 0 && !withReaders(job, readers, checkpoint, workflow.flow.id)) {
     return undefined;
   }
   try {
-    const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
-    if (checkpoint !== undefined && checkpoint.snapshot_digest === snapshot.digest) {
+    if (checkpoint !== undefined) {
       const saved = detail || completed ? await latestResults(jobs, job, checkpoint) : undefined;
-      const view = projectOwnSteps(snapshot.payload.workflow, checkpoint, job, saved);
+      const view = projectOwnSteps(workflow, checkpoint, job, saved);
       return { ...(view === undefined ? {} : { view }), own_workflow: { result: completed && saved !== undefined ? lastWords(saved) : null } };
     }
-  } catch { // The checkpoint cannot be read or is invalid: the job has no list and no result.
+  } catch { // A saved result cannot be read: the job has no list and no result.
   }
   return { own_workflow: { result: null } };
 }

@@ -28,12 +28,13 @@ import { readCheckNotes } from './check-notes.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
+import { readCarriedFiles } from './reader-start.js';
 import { atCommandStop, commandStop, factoryRetryRefused } from './own-command.js';
 import { atJudgement, judgeRetryRefused } from '../own-step-result.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { classicRunGone, refuseOldRun } from './workflow-dispatch.js';
 import { validateRecovery, workflowReplay } from './workflow-dispatch-recovery.js';
-import { answerEdgeQuestion, answerUnsaved, atEarlyOwnStep, checkStepRequest, checkStepWorktree, type StepAnswer, takeStepRequest, WORKFLOW_EDGE_QUESTION, workflowOver } from './workflow-step-control.js';
+import { answerEdgeQuestion, answerUnsaved, atEarlyOwnStep, checkStepRequest, checkStepWorktree, readersBlock, type StepAnswer, takeStepRequest, WORKFLOW_EDGE_QUESTION, workflowOver } from './workflow-step-control.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { checkMrWorktree } from './mr-limit.js';
 import { refuseDesignHold } from './workflow-design-proof.js';
@@ -411,21 +412,22 @@ export class ControlPart {
     });
   }
 
-  // Give a fresh Implementer session the saved Fix when the Task cut it short or omitted it.
+  // Give a fresh Implementer session the saved Fix when the Task cut it short or omitted it, and at
+  // iteration 0 what the steps before Implement left.
   async resumePrompt(job: Job, message: string): Promise<string> {
     const text = message.trim() !== '' ? message : (await mergeConflictTurn(job)) ?? 'Continue where you stopped.';
     if (job.session_id !== null) {
       return text;
     }
     const dir = this.#store.jobs.dir(job.workspace, job.ticket);
-    const [findings, notes] = await Promise.all([readJobFindings(dir), job.iteration === 0 ? readCheckNotes(dir) : '']);
+    const [findings, notes, earlier] = await Promise.all([readJobFindings(dir), job.iteration === 0 ? readCheckNotes(dir) : '', readersBlock(this.#store.jobs, job)]);
     if (message.trim() === '' && job.iteration === 0) {
       // Skip recorded turn skills and the /implement hint when the snapshot has skill pins.
       const skills = (await (await import('../workflow-skills.js')).pinBearing(dir)) ? [] : turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(job.workspace, job.ticket)), 'implement');
-      return firstPrompt(job.ticket, [], skills, findings, undefined, notes);
+      return [firstPrompt(job.ticket, [], skills, findings, undefined, notes), await readCarriedFiles(dir), earlier].filter((part) => part !== '').join('\n\n');
     }
     const block = job.state === 'working' ? await pendingFixBlock(this.#store.jobs, job) : undefined;
-    return [...sessionBlocks(findings, notes), ...(block === undefined || block === text ? [] : [block]), text].join('\n\n');
+    return [...sessionBlocks(findings, notes), ...(block === undefined || block === text ? [] : [block]), ...(earlier === '' ? [] : [earlier]), text].join('\n\n');
   }
 
   // Compare with the last Task given to the Implementer. A saved hash can prove a change

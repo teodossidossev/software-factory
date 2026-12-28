@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkArgs, COMMANDS, type Serve } from '../../src/commands.js';
 import { loadConfig } from '../../src/config.js';
+import { jobDetail, jobsPayload, ToolCallCounter } from '../../src/dashboard-payloads.js';
 import { Execution } from '../../src/execution.js';
 import { sandboxStopMessage } from '../../src/execution/agent-holds.js';
 import type { Job } from '../../src/jobs.js';
@@ -21,8 +22,9 @@ import { lockPath, runnerLauncher, type RunnerRequest, Runners } from '../../src
 import { jobActions, NO_FACTS } from '../../src/stops.js';
 import { RETRY_AFTER_MS, retriedNotifier, retryCommand, technicalRetryLook } from '../../src/technical-retry.js';
 import { CHECKPOINT_FILE, parseCheckpoint, type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
+import { fakeActions, fakeSetup } from './dashboard-client.js';
 import {
-  bubblewrapStarts, BWRAP_CANNOT_START, codexScript, type Env, FAKE, FAKE_SKILLS, fakeCodex, git, newEnv, newRepo, processEnv, putTask, reviewLog, reviewScript, skillsSourceDir,
+  bubblewrapStarts, BWRAP_CANNOT_START, codexScript, type Env, FAKE, FAKE_SKILLS, fakeCodex, fakeLog, git, newEnv, newRepo, processEnv, putTask, reviewLog, reviewScript, script, skillsSourceDir,
 } from './harness.js';
 
 export const APP = 'app';
@@ -44,7 +46,7 @@ export const NOT_FAILED = /Retry needs a workflow step that failed/;
 // before that. The scratch folder of a command goes after its end. The functions run in the runner, so
 // they use nothing from here.
 type Write = WorkflowCheckpointV1 & Job & { changes_requested?: number; own?: { answer?: string } };
-type Point = readonly [kind: 'checkpoint' | 'job' | 'event' | 'result' | 'beside' | 'scratch' | 'read' | 'files', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
+type Point = readonly [kind: 'checkpoint' | 'job' | 'event' | 'result' | 'beside' | 'scratch' | 'read' | 'files' | 'copy' | 'prompt' | 'state', side: 'before' | 'after', matches: (next: Write, old: Write | undefined) => boolean];
 const POINTS = {
   entry: ['checkpoint', 'before', (_next, old) => old === undefined],
   opened: ['checkpoint', 'after', (_next, old) => old === undefined],
@@ -87,6 +89,16 @@ const POINTS = {
   capApplied: ['checkpoint', 'after', (next) => next.decisions.last?.id.startsWith('cap:') === true],
   // A read of the saved result of an answer.
   reading: ['read', 'before', (next) => next?.own?.answer !== undefined],
+  // The hand-over at Implement: the walk stands there, its attempt has begun, its Task goes into the worktree, the job is the
+  // Implementer's, and the prompt stands in the log and has not reached a session.
+  arrived: ['checkpoint', 'after', (next) => next.position.stepId === 'implement' && next.position.attempt === null],
+  begun: ['checkpoint', 'after', (next, old) => next.position.stepId === 'implement' && next.position.attempt !== null && old?.position.attempt === null],
+  copying: ['copy', 'before', () => true],
+  handing: ['job', 'before', (next, old) => old?.state === 'running_step' && next.state === 'working'],
+  handed: ['job', 'after', (next, old) => old?.state === 'running_step' && next.state === 'working'],
+  prompted: ['prompt', 'after', () => true],
+  // The event of the change to the Implementer, after the job was saved.
+  moved: ['state', 'before', (next) => (next.state as unknown as { from?: string }).from === 'running_step' && (next.state as unknown as { to?: string }).to === 'working'],
 } satisfies Record<string, Point>;
 export type Cut = keyof typeof POINTS;
 
@@ -97,6 +109,9 @@ interface Options {
   edge?: string; // The one transition. The template's run gives two, with a comma between them.
   cost?: number; loops?: number;
   settings?: string; // The workspace's settings file extends the workflow, with these lines. The Task names none.
+  // The factory's workflow classic with an Implementer, which takes these turns. The lines stand in the
+  // workspace's settings, in an own file of differences and in the shared settings. The Task names none.
+  code?: { settings?: string; own?: string; shared?: string; turns?: unknown[] };
   template?: true; // The Task names a template of the factory. The workspace runs classic.
   review?: 'claude' | 'codex';
   reviewed?: true; // The Claude review reads each iteration of a change.
@@ -157,6 +172,21 @@ flow:
 ${edge === undefined ? '' : `transitions: [${edge}]\n`}`;
 }
 
+// The files of a workflow with an Implementer. Each extends the one under it.
+function codeFiles({ settings = '', own, shared }: NonNullable<Options['code']>): Array<[path: string, text: string]> {
+  const [base, last] = [shared === undefined ? 'classic' : 'shared', own === undefined ? undefined : 'careful'];
+  const differences = (id: string, lines: string): string => `schema_version: 1\nextends: ${id}\n${lines}`;
+  return [
+    ...(shared === undefined ? [] : [['_shared.yaml', differences('classic', shared)] as [string, string]]),
+    ...(own === undefined ? [] : [[`${APP}/careful.yaml`, differences(base, own)] as [string, string]]),
+    [`${APP}.yaml`, differences(last ?? base, settings)],
+  ];
+}
+
+// Steps before Implement, as the lines of one of these files.
+export const insertBefore = (...steps: string[]): string => `insert_before:\n${steps.map((step) => `  - {before: implement, step: ${step}}\n`).join('')}`;
+export const reader = (id: string, more = '', executor: 'claude' | 'codex' = 'claude'): string => `{id: ${id}, executor: ${executor}, action: skill, skills: [tdd]${more}}`;
+
 // The loader finds this template in the factory's folder until the function that comes back is called.
 function plantTemplate(id: string, text: string): () => void {
   const path = fileURLToPath(new URL(`../../../workflows/${id}.yaml`, import.meta.url));
@@ -206,8 +236,11 @@ fs.rm = (path, ...rest) => {
   const kind = String(path).includes('/iterations/') ? 'beside' : basename(String(path)).startsWith('sf-command-') ? 'scratch' : undefined;
   return kind === undefined ? rm(path, ...rest) : through(kind, {}, undefined, () => rm(path, ...rest));
 };
-fs.appendFile = (path, data, ...rest) => String(data).includes('"type":"own_step"')
-  ? through('event', JSON.parse(String(data)), undefined, () => appendFile(path, data, ...rest)) : appendFile(path, data, ...rest);
+fs.appendFile = (path, data, ...rest) => {
+  const kind = String(data).includes('"type":"own_step"') ? 'event' : /^\\{"ts":[^,]*,"iteration":\\\d+,"prompt":/.test(String(data)) ? 'prompt'
+    : /^\\{"ts":[^,]*,"iteration":\\d+,"state":/.test(String(data)) ? 'state' : undefined;
+  return kind === undefined ? appendFile(path, data, ...rest) : through(kind, JSON.parse(String(data)), undefined, () => appendFile(path, data, ...rest));
+};
 fs.open = async (path, ...rest) => {
   let handle;
   const read = async () => { handle = await open(path, ...rest); };
@@ -216,6 +249,7 @@ fs.open = async (path, ...rest) => {
 };
 fs.rename = async (from, to) => {
   if (basename(String(to)).startsWith('own-files-')) return through('files', {}, undefined, () => rename(from, to));
+  if (String(to).endsWith(${JSON.stringify(`/.software-factory/${TICKET}.md`)})) return through('copy', {}, undefined, () => rename(from, to));
   const kind = { [${JSON.stringify(CHECKPOINT_FILE)}]: 'checkpoint', 'job.json': 'job' }[basename(String(to))];
   return kind === undefined ? rename(from, to) : through(kind, await parsed(from), await parsed(to), () => rename(from, to));
 };
@@ -324,11 +358,15 @@ export async function world(answers: unknown[], options: Options) {
   }
   const repo = await newRepo(env, name, false);
   const id = options.template === undefined ? 'readers' : `${name}-${process.pid}`;
-  const named = options.settings === undefined ? id : undefined;
+  const named = options.settings === undefined && options.code === undefined ? id : undefined;
   const file = join(env.config, 'workflows', APP, `${id}.yaml`);
   const uproot = options.template === undefined ? undefined : plantTemplate(id, template(id, options));
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-  await (uproot === undefined ? writeFile(file, template(id, options)) : undefined);
+  await (uproot === undefined && options.code === undefined ? writeFile(file, template(id, options)) : undefined);
+  for (const [path, text] of options.code === undefined ? [] : codeFiles(options.code)) {
+    await writeFile(join(env.config, 'workflows', path), text);
+  }
+  await script(env, options.code?.turns ?? []);
   await (options.settings === undefined ? undefined : writeFile(join(env.config, 'workflows', `${APP}.yaml`), `schema_version: 1\nextends: ${id}\n${options.settings}`));
   await putPlan(env, repo, FIRST_TITLE, '1.png', named);
   await (options.review === undefined ? undefined : editTask(repo, '\nbase: ', `\nreview: ${options.review}\nbase: `));
@@ -389,6 +427,17 @@ export async function world(answers: unknown[], options: Options) {
     replan: () => putPlan(env, repo, NEW_TITLE, '2.png', named),
     // The prompts of the sessions so far, in order.
     prompts: async (): Promise<string[]> => (existsSync(join(env.home, 'fake-review.log')) ? (await reviewLog(env)).map(({ prompt }) => prompt) : []),
+    // Those of the Implementer.
+    turns: async (): Promise<string[]> => (existsSync(join(env.home, 'fake-claude.log')) ? (await fakeLog(env)).map(({ prompt }) => prompt) : []),
+    restart: (keepFiles = false) => execution.restart(APP, TICKET, keepFiles),
+    say: (words: string) => execution.say(APP, TICKET, words),
+    abort: () => execution.abort(APP, TICKET, false),
+    // What the job's page gets of the workspace's own steps, and its row on the Board.
+    async shown() {
+      const detail = await jobDetail(jobs, await run.job(), true, fakeActions(), fakeSetup());
+      const row = (await jobsPayload(jobs, fakeSetup(), fakeActions(), new ToolCallCounter())).jobs.find(({ ticket }) => ticket === TICKET)!;
+      return { steps: detail.own_steps?.steps.map(({ id, state }) => [id, state]), workflow: detail.job.own_workflow, row: Object.hasOwn(row, 'own_step') };
+    },
     // The events that can be read. A line that a dead runner tore stays in the log and is none.
     events: async (type: string): Promise<Array<Record<string, unknown>>> => (await readFile(join(dir, 'events.jsonl'), 'utf8')).split('\n').filter((line) => line.includes(`"type":"${type}"`)).flatMap((line) => {
       try {

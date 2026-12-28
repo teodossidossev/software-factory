@@ -133,6 +133,8 @@ const leftOutAt = (end: { dropped: number } | undefined): string => (end === und
 
 // Before the first change there is no Implementer to send a message to, and Retry runs the step.
 const early = (job: Job): boolean => job.state === 'running_step';
+// What can come after a step then: another one of these, or the Implementer.
+const EARLY_NEXT: readonly string[] = [...OWN_HANDLERS, 'implement'];
 
 function failedStop(job: Job, stepId: string, why: string): { code: string; message: string } {
   if (!early(job)) {
@@ -688,7 +690,7 @@ export class OwnStep {
     const { ref, failed } = answer;
     const note = ref === undefined ? {} : { results: [ref.path] };
     if (failed !== undefined) {
-      const gated = await this.#gate(job, stepId, { status: 'fail', ...(ref === undefined ? { unpublished: true as const } : { attempt: ref.id }) }, { classic: failed, note, ...(early(job) ? { expect: OWN_HANDLERS } : {}) });
+      const gated = await this.#gate(job, stepId, { status: 'fail', ...(ref === undefined ? { unpublished: true as const } : { attempt: ref.id }) }, { classic: failed, note, ...(early(job) ? { expect: EARLY_NEXT } : {}) });
       if (gated.go && early(job)) {
         await this.#peers.startReview(gated.job); // An edge leads on to another of the workspace's own steps.
         return;
@@ -701,7 +703,7 @@ export class OwnStep {
       await this.#toFix(job, stepId, findings, left, { attempt }, note);
       return;
     }
-    const gated = await this.#gate(job, stepId, { status: 'pass', attempt }, { note, expect: early(job) ? OWN_HANDLERS : ['claude_review', 'codex_gate'] });
+    const gated = await this.#gate(job, stepId, { status: 'pass', attempt }, { note, expect: early(job) ? EARLY_NEXT : ['claude_review', 'codex_gate'] });
     if (gated.go) {
       await this.#peers.startReview(gated.job);
     }

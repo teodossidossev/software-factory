@@ -32,7 +32,6 @@ import { claimWriteGrant } from '../protected-paths.js';
 import { rulesBudget } from '../task-check-settings.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, taskFixSession, taskImportant, taskPoints, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import { type EffectiveWorkflow, WorkflowError } from '../workflow.js';
-import { ownSequence } from '../workflow-graph.js';
 import { claimsDesign, DesignFreeze, touchesDesign } from '../workflow-principles.js';
 import { designSnapshotBytes, parseSnapshot, prepareWorkflowSnapshot, reviewsOff, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { publishStartWarnings } from '../workflow-warnings.js';
@@ -44,6 +43,7 @@ import { archiveWithFindings } from './archive.js';
 import { storeCheckNotes } from './check-notes.js';
 import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
+import { keepCarriedFiles, startsReading } from './reader-start.js';
 import { branchName, lstatOrMissing, ownTaskDir, restartableBranch } from './shared.js';
 import { verifyClaimHooks } from './workflow-hooks.js';
 import { discardRestartHold, retireAndClaim } from './restart-retirement.js';
@@ -455,14 +455,16 @@ export class StartPart {
       job = { ...job, findings_checklist: findings === '' ? null : createHash('sha256').update(findings, 'utf8').digest('hex') };
       // Retirement saves files only when it has a base commit, so kept implies earlierBase.
       carried = kept === undefined ? undefined : await carryKept(kept, worktree, { from: earlierBase!, to: baseCommit, tmpRoot: join(this.#settings.config.stateDir, 'tmp') }, `${workspace.name}/${ticket}`);
-      // The workspace's own steps only read, and their worktree stays clean for the end.
-      const reading = ownSequence(claimed.workflow);
+      // The workspace's own steps only read, so the Task and its images stay out of the worktree until an
+      // Implementer comes. The files that the restart carried over are in it already.
+      const reading = startsReading(claimed.workflow);
       job = await this.storeImages(job, claimed.images, !reading);
       // In advisory mode, use the admitted text if a checkout edit adds a design claim
       // that the frozen snapshot does not cover.
       const text = claimed.approved ?? (await readFile(join(workspace.workCheckout, TASK_DIR, `${ticket}.md`), 'utf8').then((now) => (touchesDesign(now) ? claimed.admitted : now)));
       const notes = text === undefined ? '' : await storeCheckNotes(this.#store.jobs, this.#settings.config.stateDir, workspace, job, text);
       if (reading) {
+        await keepCarriedFiles(this.#store.jobs.dir(workspace.name, ticket), claimed.workflow, ticket, carried).catch(fail);
         job = await this.#store.transition(await this.syncTask(workspace, job, text, false), 'running_step', 'launch');
         await this.#runner.serveRunners().ensure(workspace.name, ticket); // Its pickup enters the workflow.
         return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };

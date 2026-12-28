@@ -75,13 +75,14 @@ export const OWN_HANDLERS: readonly string[] = [OWN_STEP_HANDLER, OWN_COMMAND_HA
 export const isOwnHandler = (handler: string | undefined): boolean => handler !== undefined && OWN_HANDLERS.includes(handler);
 // These are action handlers. The step IDs may differ.
 export const SKILL_STEPS = ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review', OWN_STEP_HANDLER] as const;
-// Missing findings means fix, and comments in a workflow of the workspace's own steps alone.
+// Missing findings means fix, and comments before Implement and in a workflow of the workspace's own
+// steps alone.
 // Job findings can trigger a Fix before review. For a plan step, fix adds findings to the plan check.
 // Comments mode records findings without triggering a Fix or changing the plan check verdict.
 export const FIX_OR_COMMENTS = ['fix', 'comments'] as const;
 // With fail the step judges: a comment of the kind change fails it.
 export const OWN_STEP_FINDINGS = [...FIX_OR_COMMENTS, 'fail'] as const;
-const OWN_JUDGE_PLACE = 'findings: fail stands only in a workflow that has the workspace\'s own steps alone. Here use findings: fix, which';
+const OWN_JUDGE_PLACE = 'findings: fail stands only before implement and in a workflow that has the workspace\'s own steps alone. Here use findings: fix, which';
 export const OWN_JUDGE_ONLY = { job: `${OWN_JUDGE_PLACE} sends the comments to a Fix.`, plan: `${OWN_JUDGE_PLACE} adds the comments to the findings of the plan check.` } as const;
 
 export const MESSAGE_HANDLER = 'message';
@@ -532,6 +533,8 @@ export const overlaySchema = z.strictObject({
     planner_session: plannerSessionPolicySchema.optional(),
   }).optional(),
   steps: z.record(id, patch).optional(),
+  // Reads the Task and the code before the first change. before is always implement.
+  insert_before: z.array(z.strictObject({ before: id, step: fileStepSchema })).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: fileStepSchema })).optional(),
   reviews: reviews.optional(),
   limits: z.strictObject({ calibrated_budget: z.boolean().optional(), ...limitFields('overlay'), technical_failure_retries: technicalFailureRetries })

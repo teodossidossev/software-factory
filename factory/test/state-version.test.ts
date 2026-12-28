@@ -33,7 +33,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 42);
+    assert.equal(STATE_VERSION, 43);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -914,7 +914,7 @@ test('the migration 34 → 35 keeps an unmarked own attempt and its binding', as
   }
 });
 
-test('the migrations 35 → 42 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
+test('the migrations 35 → 43 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
   const dir = await stateDir();
   try {
     const at = '2026-12-26T10:00:00.000Z';
@@ -936,11 +936,11 @@ test('the migrations 35 → 42 rewrite nothing: the saved answer of a workflow s
     assert.deepEqual([answer?.result.status, answer?.own.summary, answer?.own.exit_code, answer?.own.answer, answer?.own.changes_requested], ['pass', 'Clear.', undefined, undefined, undefined]);
     // Older runners refuse the state: they cannot load a command (35), take an answer (36), load a
     // question (37), hand off a command's files (38), follow a judgement (39), hand off a skill's files
-    // (40) or read an answer at a used-up edge (41).
-    for (const current of [35, 36, 37, 38, 39, 40, 41]) {
+    // (40), read an answer at a used-up edge (41) or hand a job from its readers to the Implementer (42).
+    for (const current of [35, 36, 37, 38, 39, 40, 41, 42]) {
       await assert.rejects(checkStateVersion(dir, { current }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new', String(current));
     }
-    assert.equal(await versionIn(dir), '42');
+    assert.equal(await versionIn(dir), '43');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1006,6 +1006,22 @@ test('the migration 38 → 39 changes only the version, and a runner that cannot
     assert.equal(await readFile(snapshot, 'utf8'), old);
     await assert.rejects(checkStateVersion(dir, { current: 38 }), { code: 'state_too_new' });
     assert.equal(await versionIn(dir), '39');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 42 → 43 changes only the version, and a runner that cannot hand a job to the Implementer refuses the new state', async () => {
+  const dir = await stateDir();
+  try {
+    const snapshot = join(dir, 'workflow.snapshot.json');
+    const old = '{"flow":{"id":"root","kind":"sequential","children":[{"id":"implement"}]}}\n';
+    await writeFile(snapshot, old);
+    await writeFile(join(dir, STATE_VERSION_FILE), '42\n');
+    assert.deepEqual(await checkStateVersion(dir, { current: 43 }), { found: 42, version: 43, migrated: [42] });
+    assert.equal(await readFile(snapshot, 'utf8'), old);
+    await assert.rejects(checkStateVersion(dir, { current: 42 }), { code: 'state_too_new' });
+    assert.equal(await versionIn(dir), '43');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

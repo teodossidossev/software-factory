@@ -23,6 +23,7 @@ import { STALL_LEAD } from './tool-stall.js';
 import { CONTINUE_PROMPT } from './turn-limit.js';
 import { describeEvent, limitStateText, shortInput } from './watch.js';
 import { budgetStreamText } from './workflow-budget.js';
+import { EARLIER_CLOSE, EARLIER_OPEN } from './workflow-readers.js';
 
 // Tool details are capped in UTF-16 units.
 export const DETAIL_CHARS = 16384;
@@ -341,6 +342,18 @@ function withoutFixPack(text: string): string {
   return text;
 }
 
+// The results of the steps before Implement stand at the end of the first prompt, or before a person's
+// words. No text among them can hold the closing tag.
+function withoutEarlierSteps(text: string): string {
+  const open = text.indexOf(EARLIER_OPEN);
+  const close = open < 0 || (open > 0 && !text.startsWith('\n\n', open - 2)) ? -1 : text.indexOf(EARLIER_CLOSE, open + EARLIER_OPEN.length);
+  const end = close + EARLIER_CLOSE.length;
+  if (close < 0 || (end < text.length && !text.startsWith('\n\n', end))) {
+    return text;
+  }
+  return end === text.length ? text.slice(0, Math.max(0, open - 2)) : `${text.slice(0, open)}${text.slice(end + 2)}`;
+}
+
 // Use the recorded sender when present. For saved prompts without it, infer the kind from text.
 async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by: unknown, said: unknown): Promise<Draft> {
   // Check for a stall note before stripping the rules because the retry appends it after them.
@@ -362,7 +375,7 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
     text = text.slice(0, note);
   }
   text = withoutQuickFixNote(text);
-  text = withoutLeadingBlocks(text);
+  text = withoutLeadingBlocks(by === 'factory' ? withoutEarlierSteps(text) : text);
   const names = Array.isArray(sent) ? sent.map((image) => asRecord(image).name).filter((name): name is string => typeof name === 'string') : [];
   const images = names.length > 0 ? { images: names } : {};
   // Display `said` verbatim. Look for a Task change note only after those words.
@@ -659,8 +672,9 @@ function lineRecord(raw: string): Record<string, unknown> | undefined {
 
 async function recordEntries(raw: string, record: Record<string, unknown>, line: number, ctx: StreamContext): Promise<StreamEntry[]> {
   // Only an own step can run before the first change, so only its entries can belong to iteration 0.
+  // The change from the last of them to the Implementer begins round 1.
   const { from, to } = asRecord(record.state);
-  const ownStep = record.type === 'own_step' || from === 'running_step' || to === 'running_step' || (record.type === 'interrupted' && record.step === 'workflow_step');
+  const ownStep = record.type === 'own_step' || (from === 'running_step' && to !== 'working') || to === 'running_step' || (record.type === 'interrupted' && record.step === 'workflow_step');
   const it = Math.max(ownStep ? 0 : 1, typeof record.iteration === 'number' ? record.iteration : 1);
   const ts = typeof record.ts === 'string' ? record.ts : null;
   const entries = await drafts(raw, record, it, ctx);

@@ -29,6 +29,7 @@ import { skillMembers } from './skills.js';
 import { classifiedWorkflows, type TicketWorkflowChoice, ticketWorkflows } from './ticket-workflows.js';
 import { digest } from './workflow-overlay.js';
 import { questionLine } from './workflow-own.js';
+import { readersBefore } from './workflow-readers.js';
 import { CLASSIC, isOwnFile, isOwnId, ownFileLabel, readOwnFile, readTemplate, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply } from './workspace-engine.js';
 
@@ -291,9 +292,14 @@ type PatchField = (typeof PATCH_FIELDS)[number];
 const NOT_AGENT_ONLY: Readonly<Partial<Record<PatchField, string>>> = { model: 'null', effort: 'null', session: 'fresh', escalate: 'false' };
 const asks = (step: Step, handler: string | undefined): step is Step & { text: string } => handler === OWN_QUESTION_HANDLER && typeof step.text === 'string';
 
-function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean, handler: string | undefined): string[] {
+function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean, handler: string | undefined, reader: boolean): string[] {
   if (asks(step, handler)) {
     return [`steps.${step.id}.when`, ...(step.optional === true ? [`steps.${step.id}.enabled`] : [])];
+  }
+  // Every reader before Implement has the one place, also one of the template: the page has no form for
+  // its fields.
+  if (reader) {
+    return ['insert_before[].step'];
   }
   if (origin === 'inserted') {
     return ['insert_after[].step'];
@@ -340,8 +346,10 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   const reads = action?.handler === OWN_STEP_HANDLER;
   // Codex takes its own settings and none of the action's binding, which may be Claude's.
   const codexReads = reads && isCodex(executor);
+  // The page has no form for a step before Implement and no sentence about its file, so neither is named.
+  const reader = readersBefore(workflow).some(({ step }) => step === value);
   return {
-    type: 'step', id: value.id, parent, origin, added_in: settingsFile(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler),
+    type: 'step', id: value.id, parent, origin, added_in: reader ? null : settingsFile(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler, reader),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     question: asks(value, action?.handler) ? questionLine(value.text,new Redactor({ cwd: '' })) : null,
@@ -573,8 +581,9 @@ export function projectWorkflowView(
   const values = valuesOf(projected);
   const under = layers.findLast(({ layer }) => below.includes(layer));
   const underFile = settingsFileOf(loaded, under?.setIn);
+  const readers = new Set(readersBefore(workflow).map(({ step }) => step.id));
   const choices = under === undefined ? undefined : choicesOf(
-    { ...values, workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: underFile, settingsFile: underFile }), workflow: under.workflow },
+    { ...values, nodes: values.nodes.filter(({ id }) => !readers.has(id)), workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: underFile, settingsFile: underFile }), workflow: under.workflow },
     (path) => settingsFile(path) === changed, (name) => settingOf(name, entry, config), config,
   );
   const landing = landingOf(workflow.landing, entry, settingsFile);

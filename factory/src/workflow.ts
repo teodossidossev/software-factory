@@ -16,6 +16,7 @@ import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, modelProbl
 import { checkDifferences, checkInput, checkOverlay, checkShared, isMapping, issueProblems, SET_IN_SETTINGS, stagesWith } from './workflow-input.js';
 import { completeOwnFlow, expandOwn, ownInputProblems, ownRouteProblems } from './workflow-own.js';
 import { type Container, insertPlace, isContainer, type Json, messageFieldProblem, messageProblems, OTHER_PLAN_FIELD, planStepProblems, valueAt } from './workflow-places.js';
+import { completeReaders, INSERT_BEFORE, insertedProblems, insertReaders, readersBefore } from './workflow-readers.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, ownWorkflowSchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, templateSchema,
@@ -163,7 +164,8 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
     const { source } = originOf(root, path, provenance);
     return patches.includes(source) || (source.own !== undefined && path[0] === 'flow');
   };
-  const workflow = checkTemplate(root, cite, registered, false, (checked) => [...modelProblems(checked), ...skillProblems(checked, byPerson), ...runOnProblems(checked)], byPerson, own?.classic);
+  const fromInsertBefore = (path: Path): boolean => originOf(root, path, provenance).path[0] === 'insert_before';
+  const workflow = checkTemplate(root, cite, registered, false, (checked) => [...insertedProblems(checked, fromInsertBefore), ...modelProblems(checked), ...skillProblems(checked, byPerson), ...runOnProblems(checked)], byPerson, own?.classic);
   dropUnusedLists(workflow, byPerson);
   return workflow;
 }
@@ -180,6 +182,7 @@ function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowEr
   if (foreign.length > 0) {
     throw cite(foreign);
   }
+  completeReaders(parsed.data);
   const problems = [...checkWorkflow(parsed.data, registered, !legacy, byPerson, classic !== undefined), ...(classic === undefined ? [] : ownRouteProblems(parsed.data)), ...planningSkillProblems(parsed.data, registered, byPerson), ...hookProblems(parsed.data), ...ownStepProblems(parsed.data), ...messageProblems(parsed.data), ...planStepProblems(parsed.data), ...checkDecisionBindings(parsed.data), ...launches(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
@@ -325,10 +328,18 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       }
     }
   }
+  problems.push(...insertReaders(root, value.insert_before ?? [], (step, index) => adopt(step, { source: overlay, path: ['insert_before', index, 'step'] }, provenance) as unknown as Step).map(({ path, message }) => diagnostic({ source: overlay, path: ['insert_before', ...path] }, message)));
+  const readerIds = (): ReadonlySet<string> => new Set(readersBefore(root).map(({ step }) => step.id));
+  const behindReader = (index: number): Diagnostic => diagnostic({ source: overlay, path: ['insert_after', index, 'after'] }, INSERT_BEFORE);
+  const readers = readerIds();
   // Keep inserts at each anchor in file order, with each insert followed by its own inserts.
   const following = new Map<Step, Step[]>();
   const touched = new Set<Node[]>();
   (value.insert_after ?? []).forEach((insert, index) => {
+    if (readers.has(insert.after)) {
+      problems.push(behindReader(index));
+      return;
+    }
     const anchor = anchors.get(insert.after);
     const inJob = anchor !== undefined || steps.has(insert.after) || groups.has(insert.after);
     const outside = jobAlone && !inJob ? stagesWith(root, insert.after) : undefined;
@@ -370,6 +381,12 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
   const expand = (step: Step): Node[] => (following.get(step) ?? []).flatMap((inserted) => [inserted, ...expand(inserted)]);
   for (const siblings of touched) {
     siblings.splice(0, siblings.length, ...siblings.flatMap((child) => (isGroup(child) ? [child] : [child, ...expand(child)])));
+  }
+  // An insert behind an Implement that is passed by can be a reader itself, and another one can name it.
+  const made = readerIds();
+  const refused = (value.insert_after ?? []).flatMap(({ after }, index) => (made.has(after) ? [behindReader(index)] : []));
+  if (refused.length > 0) {
+    throw new WorkflowError(refused);
   }
 }
 

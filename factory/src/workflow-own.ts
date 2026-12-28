@@ -4,6 +4,7 @@
 // could never follow.
 import type { Scrub } from './result-text.js';
 import { CAP_REQUIRED, commandProblems, handlerIn, isBackward, type Path, place, type Placed, type Problem, questionProblems, UNCAPPED } from './workflow-graph.js';
+import { placedBefore } from './workflow-readers.js';
 import { type Group, isGroup, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type OwnWorkflow, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
 import type { Diagnostic, Source } from './workflow-source.js';
 
@@ -211,9 +212,10 @@ const OWN_FAILURE: Readonly<Record<string, string>> = {
 };
 const JUDGE_FAILURE = 'If this step asks for changes, the job stops for you. Add a failure transition to send them back to another step.';
 
-// Start and Restart do not repeat these warnings, only the command that checks the file gives them.
+// Start and Restart do not repeat these warnings, only the command that checks the file gives them. A
+// step before Implement gets none: no file can write a failure transition for it.
 export function ownWarnings(workflow: Template, cite: (path: Path, message: string) => Diagnostic): Diagnostic[] {
-  const handled = new Set((workflow.transitions ?? []).filter(({ from }) => from.status === 'fail').map(({ from }) => from.node));
+  const handled = new Set([...(workflow.transitions ?? []).filter(({ from }) => from.status === 'fail').map(({ from }) => from.node), ...placedBefore(workflow).map(({ step }) => step.id)]);
   return place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) || node.enabled === false || handled.has(node.id) ? []
     : [cite(path, node.findings === 'fail' ? JUDGE_FAILURE : OWN_FAILURE[handlerIn(workflow.bindings.actions, node.action) ?? ''] ?? OWN_FAILURE[OWN_STEP_HANDLER]!)]));
 }

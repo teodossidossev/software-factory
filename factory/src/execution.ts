@@ -166,6 +166,7 @@ export class Execution implements RunnerWork {
       const message = waiting.find(({ text }) => text === refused);
       turns.session(current, workspace).send(prompt, DENIED_TOOLS, blocks, message === undefined ? 'factory' : 'user', undefined, message?.say, launch);
     };
+    core.steps.bindHandOver({ syncTask: (workspace, job, text) => start.syncTask(workspace, job, text), resend, stopping: () => core.isStopping() });
     // For a Yes batch's last action outside the workflow, run its checks without applying it.
     const admit: Admit = async (job, request) => {
       await (request.kind === 'go_on' ? turns.admitGoOn(job, request.ledger) : request.kind === 'triage_fix' ? turns.admitFix(job, request.step) : request.kind === 'retry' ? mr.admitRetry(job) : request.kind === 'accept' ? reviews.admitAccept(job) : control.checkRequest(job, request));

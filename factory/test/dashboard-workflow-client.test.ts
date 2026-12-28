@@ -5777,3 +5777,41 @@ test('workflow page: a Save of the settings of a workspace, or of all, that ends
     });
   }
 });
+
+test('the settings of a workflow of own steps say nothing of the findings of a judge and offer no control for them, and none on a judge that they turn into a reader', async () => {
+  const workflow = `schema_version: 1
+id: quick-look
+flow:
+  id: readers
+  kind: sequential
+  children:
+    - {id: reader, action: skill, skills: [tdd]}
+    - {id: judge, action: skill, skills: [tdd], findings: fail}
+`;
+  const settings = 'schema_version: 1\nextends: quick-look\n';
+  await withWorld({ 'app/quick-look': workflow, app: settings }, async (world) => {
+    const shown = async (rows: ReadonlyArray<readonly [id: string, words: string | undefined, choices: number]>): Promise<void> => {
+      const page = await openCompare(world, '#workflow?ws=app');
+      await pickView(page, 'steps');
+      for (const [id, words, choices] of rows) {
+        stepButton(page, id).click();
+        await world.settle(page);
+        assert.equal(settingRows(page)['What it finds']?.split(' · ')[0], words, id);
+        assert.equal(offered(page, `steps.${id}.findings`).length, choices, id);
+      }
+    };
+    await shown([['reader', 'stays as comments', 2], ['judge', undefined, 0]]);
+    // The workflow in force names the judge as text, also one that the settings make of a reader.
+    const judges = async (): Promise<number | undefined> => {
+      const { selection } = await world.view('app');
+      return selection?.state === 'ok' ? selection.yaml.split('findings: fail').length - 1 : undefined;
+    };
+    assert.equal(await judges(), 1);
+    await world.put('app', `${settings}steps:\n  reader: {findings: fail}\n`);
+    assert.equal(await judges(), 2);
+    // Taking the setting away would make a judge again, so no control stands there.
+    await world.put('app', `${settings}steps:\n  judge: {findings: comments}\n`);
+    assert.equal(await judges(), 0);
+    await shown([['reader', 'stays as comments', 2], ['judge', 'stays as comments', 0]]);
+  });
+});

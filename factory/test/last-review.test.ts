@@ -230,7 +230,10 @@ test('ownStepPrompt: before the first change a step reads what the earlier ones 
     '- Answer only with the output schema.',
     '', '<review_method>', 'Method.', '</review_method>', '', '<task_file path=".software-factory/F-1.md">', '# Task', '</task_file>',
   ].join('\n'));
-  assert.equal(ownStepPrompt({ ...input, earlier: '[]' }), none);
+  assert.equal(ownStepPrompt({ ...input, earlier: '[]', judge: false }), none);
+  // A judge is told what its changes do, and nothing else differs.
+  const reminder = 'A comment of the kind change fails this step. Write one only for what must change before the work is good enough.';
+  assert.equal(ownStepPrompt({ ...input, judge: true }), none.replace('Every comment,', `${reminder}\nEvery comment,`));
   assert.ok(!none.includes('earlier_steps'), none);
   const lines = ownStepPrompt({ ...input, earlier: '[{"step":"route"}]' }).split('\n');
   const at = lines.indexOf('<earlier_steps>');

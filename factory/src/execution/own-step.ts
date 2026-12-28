@@ -13,11 +13,11 @@ import { GATE_REVIEWER } from '../gate.js';
 import { claudeReviews, type Job, type JobStore, now } from '../jobs.js';
 import { LAST_REVIEW_TIMEOUT_MS, type LastReviewInput, type LastReviewOutput, lastReviewComments, MAX_COMMENTS, MAX_SUMMARY_CHARS, ownStepPrompt, runLastReview, skillsMethod } from '../last-review.js';
 import { fileNames } from '../own-files.js';
-import { ownStepEvent, ownStepFailed, type OwnStepOutcome } from '../own-step-result.js';
+import { judgementStop, type OwnFindings, ownStepEvent, ownStepFailed, type OwnStepOutcome } from '../own-step-result.js';
 import { Redactor } from '../redact.js';
 import { oneLine, REVIEWER } from '../review.js';
 import { canonicalResultPath, type ResultAttemptRef } from '../review-result-store.js';
-import { attemptId, commentFindings, type OwnResultDetails, parseResult, type ResultFinding, type ReviewResult, safeText } from '../review-results.js';
+import { attemptId, commentFindings, isChangeCount, type OwnResultDetails, parseResult, type ResultFinding, type ReviewResult, safeText } from '../review-results.js';
 import { USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { jobSkills } from '../skills.js';
 import { TASK_DIR } from '../task-file.js';
@@ -101,25 +101,31 @@ async function recoveryOf(ports: WorkflowPorts, job: Job): Promise<Recovery | un
   });
 }
 
-interface SavedEnd { error: string | undefined; dropped: number; lines: string }
+// changes stands only on a judgement, and is null when nothing says how many it asks for. gone says
+// that its saved result cannot be read, and so its comments cannot.
+interface SavedEnd { error: string | undefined; dropped: number; lines: string; changes?: number | null; gone?: true }
 
 // A person's words are not the last lines of a command.
-const savedEnd = (own: OwnResultDetails): SavedEnd => ({ error: own.error ?? undefined, dropped: own.left_out, lines: own.answer === undefined ? own.summary : '' });
+const savedEnd = (own: OwnResultDetails): SavedEnd => ({ error: own.error ?? undefined, dropped: own.left_out, lines: own.answer === undefined ? own.summary : '', changes: own.changes_requested });
 
-// The failure and the dropped-comment count stand in the bound result, or else in the event.
-// Without either, both are unknown.
+// The failure, the dropped-comment count and the changes that a judge asks for stand in the bound
+// result, or else in the event. Without either, only the visit's mark still tells a judgement.
 async function endOf(jobs: JobStore, job: Job, visit: string, attempt: AttemptRecord): Promise<SavedEnd | undefined> {
   const own = (await boundResult(jobs, job, visit, attempt))?.own;
   if (own !== undefined) {
     return savedEnd(own);
   }
-  const ends = await endsOf(jobs, job, attempt).catch((error: unknown) => (console.error(error), []));
-  // A null event attempt means no result was published for that session.
+  // A null event attempt means no result was published for that session. Only its time tells whose it is.
+  const ends = await endsOf(jobs, job, attempt, attempt.adapterAttempt === undefined ? attempt.startedAt : '').catch((error: unknown) => (console.error(error), []));
   const found = ends.findLast((event) => event.attempt === (attempt.adapterAttempt ?? null));
+  if (attempt.judged === true) {
+    return { error: undefined, dropped: 0, lines: '', changes: isChangeCount(found?.changes_requested) ? found.changes_requested : null, gone: true };
+  }
   return found === undefined ? undefined : { error: typeof found.error === 'string' ? found.error : undefined, dropped: typeof found.left_out === 'number' ? found.left_out : 0, lines: found.answer === undefined && typeof found.summary === 'string' ? found.summary : '' };
 }
 
-async function endsOf(jobs: JobStore, job: Job, { stepId, startedAt }: AttemptRecord): Promise<Array<Record<string, unknown>>> {
+// The step's events of this iteration, from the given time on.
+async function endsOf(jobs: JobStore, job: Job, { stepId }: AttemptRecord, since = ''): Promise<Array<Record<string, unknown>>> {
   const log = await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8');
   return log.split('\n').flatMap((line): Array<Record<string, unknown>> => {
     try {
@@ -127,7 +133,7 @@ async function endsOf(jobs: JobStore, job: Job, { stepId, startedAt }: AttemptRe
     } catch { // Malformed JSON, including a partial write. Skip the line.
       return [];
     }
-  }).filter((event) => event.type === 'own_step' && event.step === stepId && event.iteration === job.iteration && event.ignored !== true && typeof event.ts === 'string' && event.ts >= startedAt);
+  }).filter((event) => event.type === 'own_step' && event.step === stepId && event.iteration === job.iteration && event.ignored !== true && typeof event.ts === 'string' && event.ts >= since);
 }
 
 const changesIn = (result: ReviewResult): ResultFinding[] => result.findings.filter((finding) => finding.severity === 'major');
@@ -146,6 +152,9 @@ function failedStop(job: Job, stepId: string, why: string): { code: string; mess
 }
 const NOT_RECORDED = 'Its result could not be recorded.';
 function failedAt(job: Job, stepId: string, end: SavedEnd | undefined, command = false, question?: string): { code: string; message: string } {
+  if (end?.changes !== undefined) {
+    return { code: 'own_step_failed', message: judgementStop(stepId, end.changes, end.gone === true) };
+  }
   if (question !== undefined) {
     return questionAsked(stepId, question, NO_TRANSITION_FOR_NO);
   }
@@ -334,11 +343,13 @@ export class OwnStep {
     if (recovery === undefined) {
       return stopInvalidRecovery(this.#ports, job);
     }
-    // An answer that the workflow took but did not follow yet still needs its event.
+    // An answer that the workflow took but did not follow yet still needs its event, a judgement also
+    // where the decision on it is saved.
     const { position, attempts, decisions } = recovery.checkpoint ?? {};
     const visit = position?.attempt ?? '';
     const attempt = attempts?.[visit];
-    if (attempt?.disposition === 'completed' && attempt.resultRef !== undefined && decisions!.pending === null && !decisions!.applied.includes(`result:${visit}`)) {
+    const open = decisions?.pending === null || (attempt?.judged === true && decisions?.pending.id === `result:${visit}`);
+    if (attempt?.disposition === 'completed' && attempt.resultRef !== undefined && open && !decisions!.applied.includes(`result:${visit}`)) {
       const result = await boundResult(this.#ports.store.jobs, job, visit, attempt);
       if (result === undefined) {
         return stopInvalidRecovery(this.#ports, job);
@@ -376,6 +387,13 @@ export class OwnStep {
         await this.#tell(job, attempt, result);
         await this.#follow(job, own.step.id, savedAnswer(job, own, result, { id: resultRef.attempt, path: resultRef.path }, savedEnd(saved.own)));
       });
+      return true;
+    }
+    // The event of a judgement proves that its result was saved. That result is gone here, and only a
+    // person may let the step judge again.
+    const session = own.step.findings === 'fail' ? attempt.own_launch?.session : undefined;
+    if (session !== undefined && (await endsOf(this.#ports.store.jobs, job, attempt)).some((event) => event.attempt === session && isChangeCount(event.changes_requested))) {
+      await stopInvalidRecovery(this.#ports, job);
       return true;
     }
     if (question !== undefined) {
@@ -463,14 +481,14 @@ export class OwnStep {
   async #tell(job: Job, attempt: AttemptRecord, { attempt: answered, findings, own }: ReviewResult): Promise<void> {
     const { jobs } = this.#ports.store;
     // The launch that an event names decides here, not its time: the clock may have been set back.
-    if (!early(job) || own === undefined || (await endsOf(jobs, job, { ...attempt, startedAt: '' })).some((event) => event.attempt === answered)) {
+    if (!early(job) || own === undefined || (await endsOf(jobs, job, attempt)).some((event) => event.attempt === answered)) {
       return;
     }
     await jobs.appendEvent(job.workspace, job.ticket, {
       ts: now(), iteration: job.iteration, type: 'own_step', step: attempt.stepId, attempt: answered, summary: own.summary, comments: findings.length, to_fix: 0,
       ...(own.exit_code === undefined ? {} : { exit_code: own.exit_code }), ...(own.answer === undefined ? {} : { answer: own.answer }),
       ...(own.files === undefined ? {} : { files: fileNames(own.files) }),
-      ...(own.error !== null ? { error: own.error } : {}), ...(own.left_out > 0 ? { left_out: own.left_out } : {}),
+      ...(own.changes_requested !== undefined ? { changes_requested: own.changes_requested } : own.error !== null ? { error: own.error } : {}), ...(own.left_out > 0 ? { left_out: own.left_out } : {}),
     });
   }
 
@@ -491,7 +509,7 @@ export class OwnStep {
         return true;
       });
       marked = attempts[visit]!;
-      answer.saved = (await recordOwnStep(jobs, job, job.iteration, answer.stepId, answerOutcome({ yes: answer.yes, text }, at, question), false, { reviewModel: undefined }, false, { visit, session: launch.session, routable: true })) !== undefined;
+      answer.saved = (await recordOwnStep(jobs, job, job.iteration, answer.stepId, answerOutcome({ yes: answer.yes, text }, at, question), 'comments', { reviewModel: undefined }, false, { visit, session: launch.session, routable: true })) !== undefined;
     } catch (error) {
       console.error(error);
       return undefined;
@@ -580,7 +598,7 @@ export class OwnStep {
       const read = early(job) ? { patch: Buffer.alloc(0), patchTruncated: false } : await change();
       const method = await skillsMethod(skills.folder, (Object.hasOwn(skills.steps, step.id) ? skills.steps[step.id] : step.skills) ?? []);
       const fix = !early(job) && goesToFix(step);
-      outcome = await runLastReview(ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix, earlier }), {
+      outcome = await runLastReview(ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix, judge: step.findings === 'fail', earlier }), {
         ...(early(job) ? { images: imageRefs(ticket, store.jobs.attachmentsDir(workspace, ticket), job.attachments ?? [], task) } : {}),
         cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model, effort, maxTurns, signal: running.controller.signal,
         pathDenials: (sessionTmp) => sessionDenials(settings, job, worktree, sessionTmp), ...launch,
@@ -614,11 +632,11 @@ export class OwnStep {
     if (job === undefined || job.created_at !== started.created_at) {
       return;
     }
-    const fix = !early(started) && goesToFix(step);
+    const mode: OwnFindings = step.findings === 'fail' ? 'fail' : !early(started) && goesToFix(step) ? 'fix' : 'comments';
     const hold = ended.ok ? undefined : ended.hold;
     const used = counts && hold === undefined && this.#current(started, job);
-    // The code of a command stands only when the job is still at this launch.
-    const cancelled = !counts || hold !== undefined || (ended.command !== undefined && !used);
+    // The code of a command and a judgement stand only when the job is still at this launch.
+    const cancelled = !counts || hold !== undefined || (!used && (ended.command !== undefined || mode === 'fail'));
     const outcome = cancelled ? cutOff(ended) : ended;
     // The mark stays while a person has to look at a protected file, also after a Pause.
     if (!ran && changed !== true) {
@@ -630,17 +648,18 @@ export class OwnStep {
     const unknown = outcome.command?.exitCode === null;
     const routable = used && limit === undefined && !unknown;
     // Recovery follows this result if the gate is interrupted.
-    const ref = cameBack ? await recordOwnStep(jobs, job, started.iteration, step.id, outcome, fix, settings, cancelled, { ...launch, routable, declared: step.files, collected }) : undefined;
+    const ref = cameBack ? await recordOwnStep(jobs, job, started.iteration, step.id, outcome, mode, settings, cancelled, { ...launch, routable, declared: step.files, collected }) : undefined;
     // Only a result that the job follows keeps the files of its command.
     const files = outcome.ok && routable && ref !== undefined ? collected : undefined;
     const dropped = outcome.ok ? lastReviewComments(outcome.output).dropped : 0;
+    const event = ownStepEvent(step.id, outcome, cancelled && mode === 'fail' ? 'comments' : mode, ref, redactor);
     // The saved end of a command waits for its event: the job stops, and Retry writes the event before
     // it follows that end. One that could not be saved leaves nothing to write the event from.
     let untold: unknown;
     // Only usage shows that a cancelled session said anything for the Stream.
     if (cameBack && (!cancelled || outcome.usage !== undefined)) {
       await jobs.appendEvent(job.workspace, job.ticket, {
-        ts: now(), iteration: started.iteration, ...ownStepEvent(step.id, outcome, fix, ref, redactor), ...(files === undefined ? {} : { files: fileNames(files) }), ...(dropped > 0 ? { left_out: dropped } : {}), ...(used ? {} : { ignored: true as const }),
+        ts: now(), iteration: started.iteration, ...event, ...(files === undefined ? {} : { files: fileNames(files) }), ...(dropped > 0 ? { left_out: dropped } : {}), ...(used ? {} : { ignored: true as const }),
       }).catch((error: unknown) => {
         console.error(error);
         untold = outcome.command !== undefined && ref !== undefined ? error : undefined;
@@ -667,9 +686,9 @@ export class OwnStep {
         await this.#peers.control().park(job, early(job) ? 'workflow_step' : claudeReviews(job) ? 'review' : 'gate', limit);
       } else {
         // The workflow needs a published result to route a successful answer.
-        const end = { error: outcome.ok ? undefined : outcome.message, dropped, lines: outcome.command?.lines ?? '' };
-        await this.#follow(job, step.id, !outcome.ok || ref === undefined ? { ref, failed: failedAt(job, step.id, end, outcome.command !== undefined) }
-          : { ref, findings: fix ? changesOf(step.id, outcome.output, redactor) : [], left: leftOut(dropped) });
+        const end = { error: outcome.ok ? undefined : outcome.message, dropped, lines: outcome.command?.lines ?? '', changes: event.changes_requested };
+        await this.#follow(job, step.id, !outcome.ok || ref === undefined || end.changes !== undefined ? { ref, failed: failedAt(job, step.id, end, outcome.command !== undefined) }
+          : { ref, findings: mode === 'fix' ? changesOf(step.id, outcome.output, redactor) : [], left: leftOut(dropped) });
       }
     });
   }

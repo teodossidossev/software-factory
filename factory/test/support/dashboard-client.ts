@@ -517,12 +517,12 @@ export async function commandJob(jobs: JobStore, from: Job, steps: Readonly<Reco
         ...(files === undefined ? { ok: false, message: 'It ended with exit code 3.', command: { exitCode: 3, lines: '' } } : { ok: true, output: { summary: 'Done.', comments: [] }, costUsd: 0, command: { exitCode: 0, lines: 'Done.' } }),
       };
       const declared = steps[step] ?? undefined;
-      const ref = await recordOwnStep(jobs, job, iteration, step, outcome, false, { reviewModel: undefined }, false, {
+      const ref = await recordOwnStep(jobs, job, iteration, step, outcome, 'comments', { reviewModel: undefined }, false, {
         visit: id, session, routable: true, ...(declared === undefined ? {} : { declared }), ...(collected.length === 0 ? {} : { collected }),
       });
       assert.ok(ref !== undefined, 'the result of the visit is saved');
       await jobs.appendEvent(job.workspace, job.ticket, {
-        ts: at, iteration, ...ownStepEvent(step, outcome, false, ref, new Redactor({ cwd: '/wt' })), ...(collected.length === 0 ? {} : { files: fileNames(collected) }),
+        ts: at, iteration, ...ownStepEvent(step, outcome, 'comments', ref, new Redactor({ cwd: '/wt' })), ...(collected.length === 0 ? {} : { files: fileNames(collected) }),
       });
       if (state === 'bound' || state === 'completed') {
         const sha256 = createHash('sha256').update(await readFile(join(dir, ref.path))).digest('hex');

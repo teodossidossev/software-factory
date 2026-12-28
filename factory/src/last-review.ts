@@ -287,7 +287,7 @@ export function lastReviewPrompt(input: LastReviewInput): string {
 }
 
 // earlier is the JSON text of what the steps before this one left, only before the first change.
-export type OwnStepInput = LastReviewInput & { step: string; fix: boolean; method: { text: string; omitted: string[] }; earlier?: string };
+export type OwnStepInput = LastReviewInput & { step: string; fix: boolean; judge?: boolean; method: { text: string; omitted: string[] }; earlier?: string };
 
 // Iteration 0 is the tree before the first change: no patch, no message and nobody to fix a comment.
 function earlyStepPrompt(input: OwnStepInput): string {
@@ -299,6 +299,7 @@ function earlyStepPrompt(input: OwnStepInput): string {
     'The current directory is the job\'s worktree. Your tools are Read, Grep and Glob; nothing else is available.',
     bare ? 'Read what the Task below asks for and report what you find.' : 'Do for the Task below what the method below says: each <skill> block is one skill of this step.',
     ...(first ? [] : ['What the steps before this one left is in <earlier_steps> as JSON, the latest result of each, the oldest first. Use what this step needs of it. An answer is a person\'s, and their words are its summary. A summary that is null was left out for room or is lost.']),
+    ...(input.judge === true ? ['A comment of the kind change fails this step. Write one only for what must change before the work is good enough.'] : []),
     'Every comment, of each kind, stays on the job\'s page for the user.',
     `At most ${MAX_COMMENTS} comments are kept: write the most important first.`,
     `- Do not spawn sub-agents and ask nothing.${bare ? '' : ' Where the method says to run a command or to read a diff, read the files instead.'}`,

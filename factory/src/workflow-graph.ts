@@ -4,7 +4,7 @@ import { mrFormProblems } from './mr-form.js';
 import { ONLY_RUN_FILES } from './own-files.js';
 import { type ExecutorBinding, planningExecutor, takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_JUDGE_ONLY, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
 // Alternatives let diagnostics cite an overlay field that caused the same problem.
@@ -631,6 +631,9 @@ export function ownStepProblems(workflow: Template): Problem[] {
         ...(step.findings === undefined ? [] : [{ path: at('findings'), message: 'Only a step with the action skill takes findings: remove it here.', alternatives: byAction }]),
         ...(resumes ? [{ path: [...at('session'), 'resume'], message: `No step goes on in the session of ${standing.id}, which ends with that step: resume implement instead.` }] : []),
       ];
+    }
+    if (!sequence && step.findings === 'fail') {
+      problems.push({ path: at('findings'), message: OWN_JUDGE_ONLY.job });
     }
     if ((step.skills ?? []).length === 0) {
       problems.push({ path: at('skills'), message: 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].', alternatives: [at('action')] });

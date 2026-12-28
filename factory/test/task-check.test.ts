@@ -30,10 +30,11 @@ import { Redactor } from '../src/redact.js';
 import { resolveWorkspace, type Workspace } from '../src/registry.js';
 import { resolveTaskCheckPolicy } from '../src/task-check-settings.js';
 import { codexCheckPrompt } from '../src/task-check-codex.js';
+import { stepsWithoutImplementer } from '../src/task-check-flow.js';
 import { writeTask } from '../src/task-file.js';
 import { act, fetchRaw } from './support/dashboard-client.js';
 import {
-  assertPathDenials, codexLog, codexScript, type Env, fakeCodex, git, holdOpen, newEnv, newRepo, probeLog, processEnv, putRules, reviewLog, reviewScript, runCli, serve, stop, temp,
+  assertPathDenials, codexLog, codexScript, type Env, fakeCodex, git, holdOpen, newEnv, newRepo, probeLog, processEnv, putRules, reviewLog, reviewScript, runCli, serve, skillsSourceDir, stop, temp,
 } from './support/harness.js';
 
 const finding = (severity: CheckFinding['severity'], kind: CheckFinding['kind'] = 'decision', where = '## Behaviour'): CheckFinding =>
@@ -512,14 +513,32 @@ function outcomePrompt(withCode: string, steps: readonly string[] = LOOK_STEPS):
   return lines.join('\n');
 }
 
+test('the plan check\'s list of the enabled steps says of a judge that it fails when it asks for a change, before its condition', async () => {
+  const env = await newEnv('check-judge-line');
+  await putWorkflow(env, quickLook().replace('skills: [tdd], when:', 'skills: [tdd], findings: fail, when:'));
+  const previous = process.env.SF_SKILLS_DIR;
+  process.env.SF_SKILLS_DIR = skillsSourceDir();
+  try {
+    assert.deepEqual(await stepsWithoutImplementer('app', taskText('C-15', LOOK, LOOK_BODY), env.config, new Redactor({ cwd: env.home })), {
+      steps: [LOOK_STEPS[0]!.slice(2), LOOK_STEPS[1]!.slice(2).replace('; it runs', '; it fails when it asks for a change; it runs')],
+    });
+  } finally {
+    if (previous === undefined) {
+      delete process.env.SF_SKILLS_DIR;
+    } else {
+      process.env.SF_SKILLS_DIR = previous;
+    }
+  }
+});
+
 test('a Task whose workflow has no Implementer: the prompt names the enabled steps and asks for the goal and the outcome, every other line as for a Task with code; a Task of the same workspace with the usual workflow keeps its prompt', async () => {
   const content = taskText('C-15', `${LOOK}overrides: first:skills=tdd+code-review\n${POINTS}`, LOOK_BODY);
   const { env, repo } = await checkEnv('check-steps', 'C-15', content);
-  await putWorkflow(env, quickLook());
+  await putWorkflow(env, quickLook().replace('skills: [code-review]', 'skills: [code-review], findings: fail'));
   await reviewScript(env, [{ output: { ...OUTPUT, findings: [], files: [] } }, { output: OUTPUT }]);
   const run = await runCli(env, ['check-task', 'app', 'C-15']);
   assert.equal(run.code, 0, run.stdout);
-  assert.equal((await reviewLog(env)).at(-1)!.prompt, outcomePrompt(checkPrompt('C-15', content), ['- first: a read-only session with the skills tdd, code-review', LOOK_STEPS[1]!]));
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, outcomePrompt(checkPrompt('C-15', content), ['- first: a read-only session with the skills tdd, code-review; it fails when it asks for a change', LOOK_STEPS[1]!]));
   assert.ok(run.stdout.includes('Files:\n  none') && run.stdout.includes('Verdict: ready (0 blocker, 0 major, 0 nit)'), run.stdout);
 
   // A skill that a step of a workflow with an Implementer lacks is told by the start.

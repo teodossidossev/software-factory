@@ -48,7 +48,7 @@ import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview, taskWriteF
 import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { ownSequence } from '../src/workflow-graph.js';
-import { questionLine } from '../src/workflow-own.js';
+import { ownWarnings, questionLine } from '../src/workflow-own.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { changeWorkflowText } from '../src/workflow-edit.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
@@ -3637,7 +3637,7 @@ test('a message after the merge refused, each at its line and without the value:
     [messageStep({ text: undefined }), 'step:', `${of}.text`, TEXT_LENGTH],
     ...['""', `"${'x'.repeat(2001)}"`, '12', 'null', '[SENTINEL]', '{ticket}'].map((text): [string, string, string, string] => [messageStep({ text }), 'text: ', `${of}.text`, TEXT_LENGTH]),
     ...['{author}', '{Ticket}', '{ticket}{SENTINEL-1}', '{größe}'].map((text): [string, string, string, string] => [messageStep({ text: `"${text}"` }), 'text: ', `${of}.text`, TEXT_WORDS]),
-    ...['model: SENTINEL', 'when: {fact: fix_due, equals: true}', 'enabled: false', 'optional: true', 'hooks: {before: []}', 'skills: [tdd]', 'timeout_ms: SENTINEL', 'title: "{summary}"', 'template: "## SENTINEL"', 'color: SENTINEL', 'files: [route.txt]'].map((line): [string, string, string, string] => {
+    ...['model: SENTINEL', 'when: {fact: fix_due, equals: true}', 'enabled: false', 'optional: true', 'hooks: {before: []}', 'skills: [tdd]', 'timeout_ms: SENTINEL', 'title: "{summary}"', 'template: "## SENTINEL"', 'color: SENTINEL', 'files: [route.txt]', 'findings: fail'].map((line): [string, string, string, string] => {
       const field = line.split(':')[0]!;
       return [messageStep({ [field]: line.slice(field.length + 2) }), `${field}: `, `${of}.${field}`, MESSAGE_TAKES];
     }),
@@ -3735,7 +3735,7 @@ transitions:
 const LOOK_FILE = 'workflows/demo/quick-look.yaml';
 const lookTask = taskText('workflow: quick-look');
 const lookMembers = async (): Promise<ReadonlySet<string>> => new Set(['code-review', 'tdd']);
-const STATUS_WORDS = 'Write status: pass or status: fail. A step passes also when it has comments.';
+const STATUS_WORDS = 'Write status: pass or status: fail.';
 const FORWARD_WORDS = 'After a pass the workflow only goes forward. Name a later step, or go back on status: fail.';
 const PAUSE_WORDS = 'If this step still fails after the automatic tries, the job pauses for a person. Add a failure transition to send it to another step.';
 const NAME_WORDS = 'Begin the name with a small letter and use small letters, digits, _ and -. The names classic and shared are taken.';
@@ -3894,9 +3894,9 @@ test('an own workflow: each refusal names the file, the line, the column and the
     [LOOK.replace('kind: sequential', 'kind: parallel'), 'flow', 'flow', 'Write a sequence with at least one step.'],
     [LOOK.replace(/children:\n[^]*$/, 'children: []\n'), 'flow', 'flow', 'Write a sequence with at least one step.'],
     [LOOK.concat('    - {id: empty, kind: sequential, children: []}\n'), '{id: empty', 'flow.children.2', 'Write a sequence with at least one step.'],
-    [LOOK.replace('second, action: skill', 'second, action: nobody'), 'action: nobody', 'flow.children.1.action', 'Use the action skill, which reads, or run, which runs a command.'],
-    [LOOK.replace('second, action: skill', 'second, action: message'), 'action: message', 'flow.children.1.action', 'Use the action skill, which reads, or run, which runs a command.'],
-    [LOOK.replace('second, action: skill', 'second, findings: fix, action: skill'), 'findings', 'flow.children.1.findings', 'Use findings: comments. This workflow has no Fix step.'],
+    [LOOK.replace('second, action: skill', 'second, action: nobody'), 'action: nobody', 'flow.children.1.action', 'Use the action skill, which reads, run, which runs a command, or ask, which asks a person.'],
+    [LOOK.replace('second, action: skill', 'second, action: message'), 'action: message', 'flow.children.1.action', 'Use the action skill, which reads, run, which runs a command, or ask, which asks a person.'],
+    [LOOK.replace('second, action: skill', 'second, findings: fix, action: skill'), 'findings', 'flow.children.1.findings', 'Use findings: comments or findings: fail. This workflow has no Fix step.'],
     // Rules of the templates that hold here too.
     [LOOK.replace(', skills: [tdd]', ''), '{id: second', 'flow.children.1.skills', 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].'],
     [LOOK.replace('second, action: skill', 'second, executor: codex, action: skill'), 'executor: codex', 'flow.children.1.executor', CODEX_PLAN_ONLY],
@@ -4096,6 +4096,32 @@ test('a template may bind the handler run for an action that no step uses, and r
   const said = failureSync(() => buildWorkflow('mini', text));
   assert.ok(said.some((line) => line.startsWith(`mini.yaml:${at(text, 'action: run')}: `) && line.includes('stands only in a workflow that has the workspace\'s own steps alone')), said.join('\n'));
   assert.ok(said.some((line) => line.endsWith(`bindings.commands.check.credentials: ${PLAIN_WORDS}`)), said.join('\n'));
+});
+
+test('an own workflow: the printed form of a reader and of a judge reads back; a judge without a failure edge has a warning of its own, and a command or a question takes no findings', async () => {
+  const root = await settings();
+  const text = LOOK.replace('skills: [code-review]', 'skills: [code-review], findings: comments').replace('skills: [tdd]', 'skills: [tdd], findings: fail');
+  await putOwn(root, text);
+  const loaded = await loadLook(root);
+  const { workflow } = loaded;
+  const warnings = (of: typeof loaded): string[] => ownWarnings(of.workflow, of.layers().at(-1)!.cite).map(formatDiagnostic);
+  const [reader, judge] = [
+    `${LOOK_FILE}:7:7: flow.children.0: ${PAUSE_WORDS}`,
+    `${LOOK_FILE}:8:7: flow.children.1: If this step asks for changes, the job stops for you. Add a failure transition to send them back to another step.`,
+  ];
+  assert.deepEqual(warnings(loaded), [reader, judge]);
+  const printed = workflowYaml(workflow);
+  assert.match(printed, /findings: comments/);
+  assert.match(printed, /findings: fail/);
+  await putOwn(root, printed);
+  assert.deepEqual((await loadLook(root)).workflow, workflow);
+  await putOwn(root, `${text}transitions: [{id: revise, from: {node: second, status: fail}, to: first, cap: 2}]\n`);
+  assert.deepEqual(warnings(await loadLook(root)), [reader]);
+  for (const [step, more] of [['action: run, shell: ls', []], ['action: ask, text: Ready?', ['A step with the action ask takes no findings.']]] as const) {
+    const invalid = LOOK.replace('action: skill, skills: [code-review]', `${step}, findings: fail`);
+    await putOwn(root, invalid);
+    assert.deepEqual(await failure(() => loadLook(root)), [...more, 'Only a step with the action skill takes findings: remove it here.'].map((line) => `${LOOK_FILE}:${at(invalid, 'findings')}: flow.children.0.findings: ${line}`), step);
+  }
 });
 
 test('an own workflow: a question takes its text alone, and stands in no workflow with an Implementer', async () => {

@@ -15,7 +15,7 @@ import { mergedOnTarget } from './digest-jobs.js';
 import { lastReviewCount, pendingReviewComments, shownLastReview } from './last-review-choices.js';
 import { jobLead } from './lead-time.js';
 import { nowText, toolWords } from './now-words.js';
-import { judgementWords } from './own-step-result.js';
+import { isJudgementStop, judgementWords } from './own-step-result.js';
 import { waits } from './planner.js';
 import { historyOf, type HistoryReads, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
 import { LIMIT_RESET_HOLD_REASON } from './queue.js';
@@ -143,13 +143,13 @@ export function withoutSimplify({ actions, availability }: JobActions) {
 
 // The Board keeps user-only stops in Decide even while a coordinator owns the workspace's stops.
 // ADR 0006, Standing delegation, reserves risk and proved quality-floor failures for the user. A
-// question of the workflow is for a person.
+// question of the workflow is for a person, and only a person lets a step judge again.
 const USER_ONLY_STOPS: readonly StopCode[] = ['decision_requested', 'workflow_question', 'tests_failed', 'e2e_failed'];
 function homeUserOnly(job: Job, code: StopCode | null, facts: JobFacts, now: Date): boolean {
   if (job.state !== 'needs_human') {
     return false;
   }
-  return (code !== null && USER_ONLY_STOPS.includes(code)) || job.error?.code === 'workflow_floor_unmet' || settleEntries(job, facts.ledger, now).length > 0;
+  return (code !== null && USER_ONLY_STOPS.includes(code)) || job.error?.code === 'workflow_floor_unmet' || isJudgementStop(job.error) || settleEntries(job, facts.ledger, now).length > 0;
 }
 
 // The first duration lookup can share the board build's store and current jobs.

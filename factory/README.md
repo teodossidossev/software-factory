@@ -1005,6 +1005,17 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   for each step whose latest result has files, copied from the job's folder and compared with their
   hashes before the launch. A difference, or a step with `files` whose result is lost, stops the job at
   `own_command_failed` before the command starts; Retry compares them again.
+- **The files of a step with skills** (`src/execution/own-step-session.ts`). In a workflow of own
+  steps alone a step with `action: skill` may name `files` by the same rules, but no `.env`, no
+  `.env.*` and no path that ends in white space, because its session is denied them. Its session
+  gets the tools Write and Edit for its `SF_OUT` alone, a fresh folder outside the worktree, the
+  job's folder and the scratch folder, and loads no settings source, so it does not read the
+  repository's `CLAUDE.md`. After a valid answer the files are collected, checked and saved as a
+  command's are, also with a judgement that asks for changes. A missing file or one that is too
+  large fails the step. Every step with skills there reads the checked copies at `SF_FILES`, also
+  one that writes nothing. When a file of an earlier step is lost or changed, the step does not
+  start and the job stops at `own_step_failed`; the factory makes no attempt of its own, and Retry
+  looks again.
 - **A judge of a workspace's own** (`src/own-step-result.ts`). In a workflow of own steps alone a
   step with `action: skill` may say `findings: fail`; without the line it is `comments`. Its answer
   then fails the step when it holds a comment of the kind `change`: the result has the status
@@ -1605,6 +1616,14 @@ Version 39: a job's `workflow.snapshot.json` may hold a command with `files`, th
 saved result and its `own_step` event may hold them too, and such a result may have exit code 0 with
 an `error`. An older factory's check refuses such a snapshot. Its migration from 38 changes nothing:
 no command left files.
+
+Version 40: a step with skills may say `findings: fail`. Its saved result may then be a failure with
+`changes_requested`, and its attempt in the checkpoint may be marked `judged`. An older factory may
+refuse the result or follow it as a failed session. Its migration from 39 changes nothing.
+
+Version 41: a step with skills may have `files`, also in its saved result and its `own_step` event. An
+older factory refuses such a result. It can also take the step up as one that only reads, or start one
+without the files of the steps before it. Its migration from 40 changes nothing.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`

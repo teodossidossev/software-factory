@@ -503,6 +503,20 @@ the folder `$SF_OUT`, and a later one reads them in `$SF_FILES`, in a folder wit
   sound (WAV, MP3 or Ogg) and the beginning of a text, each under its step, and **Download** beside
   every file. A click on the picture opens it in a new tab.
 
+A step with skills can leave files too, for example a report. Name them in `files`, as for a command:
+
+```yaml
+    - {id: report, action: skill, skills: [code-review], files: [report.md]}
+```
+
+- **How it writes them.** The factory tells the step where they go. The step has the tools Write and
+  Edit for that folder alone; it has no command line and changes nothing in the repository.
+- **What it reads.** It reads the files that the steps before it left, also when it writes none itself.
+  A step that writes does not read the `CLAUDE.md` of the repository.
+- **What it cannot leave.** A file called `.env`, or one whose name begins with `.env.`.
+- **The rest is as for a command:** how many and how large, where they stay and how you see them. When
+  one is missing, the step has failed.
+
 A step with skills can also judge what stands before it and send the work back until it is good
 enough. With `findings: fail` it fails when it asks for a change, and a transition leads back:
 

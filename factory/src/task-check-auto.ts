@@ -1,6 +1,6 @@
 // Schedules and runs automatic Task checks for sf serve.
 // File changes can leave a schedule or attempt to resume after restart.
-// Plan revision re-checks take priority and are always full.
+// Plan revision re-checks take priority. They are full, or a follow-up where the revision allows one.
 import { type FSWatcher, watch as fsWatch } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -65,8 +65,18 @@ export interface AutoChecksOptions {
   watch?: WatchFolder;
   // During an update, record deferred checks for catch-up after restart.
   update?: { updating(): boolean; skipped(workspace: string, ticket: string): Promise<void> };
-  // While a revision re-check is awaited, every check of the ticket must be full.
+  // The note of a revision stands: the ticket can be checked although its Task needs no check, and
+  // every check of it is full unless followUpAllowed says that a follow-up can answer the note.
   fullDue?: (workspace: string, ticket: string) => Promise<boolean>;
+  followUpAllowed?: (workspace: string, ticket: string) => Promise<boolean>;
+  // A note stands and still waits for a completed or failed check of the current text. A due check then
+  // comes before ordinary ones and runs although the text has a record. Otherwise the record stands,
+  // also against a re-check of a revision: the sweep retries a failed one. Without this option a
+  // re-check of a revision replaces any record.
+  unanswered?: (workspace: string, ticket: string, record: CheckRecord | undefined) => Promise<boolean>;
+  // A pending start, which held the plan, ended without a check: the record of the text stands, or the
+  // automatic checks are off or their settings invalid.
+  onDropped?: () => void;
   // The plan revision handles not_ready results for managed tickets.
   managed?: (workspace: string, ticket: string) => Promise<boolean>;
   // Runs start for a due check, or holds it (later: it stays pending; drop: it ends). judged is the digest
@@ -110,6 +120,9 @@ export class AutoChecks {
   readonly #watch: WatchFolder;
   readonly #update: AutoChecksOptions['update'];
   readonly #fullDue: NonNullable<AutoChecksOptions['fullDue']>;
+  readonly #followUpAllowed: NonNullable<AutoChecksOptions['followUpAllowed']>;
+  readonly #unanswered: AutoChecksOptions['unanswered'];
+  readonly #onDropped: NonNullable<AutoChecksOptions['onDropped']>;
   readonly #managed: NonNullable<AutoChecksOptions['managed']>;
   readonly #startGate: NonNullable<AutoChecksOptions['startGate']>;
   readonly #onTaskChanged: NonNullable<AutoChecksOptions['onTaskChanged']>;
@@ -149,6 +162,9 @@ export class AutoChecks {
     this.#watch = options.watch ?? watchFolder;
     this.#update = options.update;
     this.#fullDue = options.fullDue ?? (() => Promise.resolve(false));
+    this.#followUpAllowed = options.followUpAllowed ?? (() => Promise.resolve(false));
+    this.#unanswered = options.unanswered;
+    this.#onDropped = options.onDropped ?? (() => {});
     this.#managed = options.managed ?? (() => Promise.resolve(false));
     this.#startGate = options.startGate ?? ((_workspace, _ticket, start) => start().then(() => 'started'));
     this.#onTaskChanged = options.onTaskChanged ?? (() => {});
@@ -323,17 +339,44 @@ export class AutoChecks {
     }
   }
 
-  // A ticket waiting for its own running check must not block other due tickets.
+  // The due tickets that can start. One waiting for its own running check must not block the others.
+  #startable(): Entry[] {
+    return this.#due.map((key) => this.#entries.get(key)).filter((entry) => entry !== undefined && !this.#checks.isRunning(entry.workspace, entry.ticket)) as Entry[];
+  }
+
+  // The first due ticket with a re-check of a revision or a note that awaits its check, else the first
+  // one. The notes are read here, because one can come, or count again with the settings, after an
+  // ordinary start was scheduled.
+  async #nextDue(): Promise<string | undefined> {
+    const entries = this.#startable();
+    let awaited: Entry | undefined;
+    for (const entry of entries.length > 1 ? entries : []) {
+      // A ticket whose reads fail keeps its ordinary place. Its start reads again and handles the failure.
+      if (priorityRecheck(entry.recheck) || (await this.#awaits(entry.workspace, entry.ticket).catch(() => false))) {
+        awaited = entry;
+        break;
+      }
+    }
+    // The reads take time, so the choice is among what is due after them.
+    const now = this.#startable();
+    const next = now.find((entry) => entry === awaited || priorityRecheck(entry.recheck)) ?? now[0];
+    return next === undefined ? undefined : keyOf(next.workspace, next.ticket);
+  }
+
+  async #awaits(workspace: string, ticket: string): Promise<boolean> {
+    if (this.#unanswered === undefined || !(await this.#fullDue(workspace, ticket))) return false;
+    const resolved = await this.#resolve(workspace);
+    return this.#unanswered(workspace, ticket, await this.#checks.store.read(workspace, ticket, await currentCheckSha256(resolved, ticket, await readTask(resolved, ticket))));
+  }
+
   async #startDue(): Promise<void> {
     for (;;) {
       if (this.#closed || this.#checks.runningCount() >= this.#parallel) return;
-      const key = this.#due.find((other) => {
-        const entry = this.#entries.get(other);
-        return entry !== undefined && !this.#checks.isRunning(entry.workspace, entry.ticket);
-      });
-      if (key === undefined) return;
+      const key = await this.#nextDue();
+      if (key === undefined || this.#checks.runningCount() >= this.#parallel) return;
+      const entry = this.#entries.get(key);
+      if (entry?.phase !== 'due') continue; // Cancelled or scheduled anew since the choice.
       this.#due = this.#due.filter((other) => other !== key);
-      const entry = this.#entries.get(key)!;
       const gen = entry.gen;
       const controller = new AbortController();
       entry.phase = 'starting';
@@ -360,6 +403,7 @@ export class AutoChecks {
     if (entry.gen !== gen) return;
     if (typeof run !== 'string') {
       this.#forget(key, entry, run === false);
+      if (run === null) this.#onDropped();
       return;
     }
     // Remove the saved check only after the update catch-up list records it.
@@ -375,7 +419,7 @@ export class AutoChecks {
       backToHead();
       return;
     }
-    const full = priorityRecheck(recheck) || (await this.#fullDue(entry.workspace, entry.ticket).catch((error: unknown) => { console.error(error); return true; }));
+    const full = await this.#mustBeFull(entry.workspace, entry.ticket, recheck).catch((error: unknown) => { console.error(error); return true; });
     if (entry.gen !== gen) return;
     if (this.#checks.runningCount() >= this.#parallel || this.#checks.isRunning(entry.workspace, entry.ticket)) {
       backToHead();
@@ -418,6 +462,12 @@ export class AutoChecks {
     });
   }
 
+  // Asked at the launch, because the note and the settings can change after the start was scheduled.
+  // Without a note that allows a follow-up, a re-check of a revision is full.
+  async #mustBeFull(workspace: string, ticket: string, recheck: Recheck | undefined): Promise<boolean> {
+    return !(await this.#followUpAllowed(workspace, ticket)) && (priorityRecheck(recheck) || (await this.#fullDue(workspace, ticket)));
+  }
+
   // Skip notices for checks that failed if a retry follows. Skip not_ready notices from
   // moved re-checks or tickets managed by plan revision.
   async #notifies(record: CheckRecord, recheck: Recheck | undefined): Promise<boolean> {
@@ -427,8 +477,9 @@ export class AutoChecks {
     return recheck !== 'moved' && !(await this.#managed(record.workspace, record.ticket));
   }
 
-  async #shouldRun(workspace: string, ticket: string, recheck: Recheck | undefined, of: RecheckOf | undefined, expect: string | undefined): Promise<string | undefined> {
-    if (!(await this.automatic(workspace))) return undefined;
+  // The digest of the text to check. null: no check, for a reason of onDropped. undefined: no check for another reason.
+  async #shouldRun(workspace: string, ticket: string, recheck: Recheck | undefined, of: RecheckOf | undefined, expect: string | undefined): Promise<string | null | undefined> {
+    if (!(await this.automatic(workspace))) return null;
     let task: string;
     let resolved: Workspace;
     try {
@@ -441,10 +492,13 @@ export class AutoChecks {
     if (expect !== undefined && taskSha256(task) !== expect) throw new FactoryError('task_changed', `The Task file of ${workspace}/${ticket} changed.`);
     if (isDraft(task) || (!priorityRecheck(recheck) && !checkNeed(task, workspace).needed && !(await this.#fullDue(workspace, ticket)))) return undefined;
     const record = await this.#checks.store.read(workspace, ticket, await currentCheckSha256(resolved, ticket, task));
-    if (record !== undefined && !recheckApplies(recheck, record)) return undefined;
+    // The check that a note awaits runs whatever the start was scheduled for. The record can answer the
+    // note of a pending re-check by now, when the settings changed or the answered note is gone.
+    const awaited = await (this.#unanswered?.(workspace, ticket, record) ?? priorityRecheck(recheck));
+    if (!awaited && record !== undefined && !recheckApplies(recheck, record)) return null;
     // Drop a moved re-check if a newer record replaced its target. Re-checking a record
     // that still counts against a prepared builds_on commit would read the same commit.
-    if (recheck === 'moved' && (record === undefined || record.builds_on?.[0]?.how === 'prepared' || (of !== undefined && !sameRecord(record, of)))) return undefined;
+    if (!awaited && recheck === 'moved' && (record === undefined || record.builds_on?.[0]?.how === 'prepared' || (of !== undefined && !sameRecord(record, of)))) return record === undefined ? undefined : null;
     const job = await this.#jobs.read(workspace, ticket);
     return job === undefined || !usesTaskFile(job) ? taskSha256(task) : undefined;
   }

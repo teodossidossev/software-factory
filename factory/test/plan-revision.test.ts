@@ -20,10 +20,11 @@ import type { Execution } from '../src/execution.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
 import { droppedProtected, protectedLines } from '../src/plan-protection.js';
 import { type PlanRevisionOptions, PlanRevisions, prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
-import { boundaryAnswer } from '../src/plan-revision-admission.js';
+import { allowsFollowUp, boundaryAnswer } from '../src/plan-revision-admission.js';
+import { type RevisionStance, revisionStance } from '../src/plan-revision-settings.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
 import { revisionReason } from '../src/queue-plan.js';
-import { REVISION_DIR, RevisionFiles } from '../src/queue-store.js';
+import { type RecheckBoundary, REVISION_DIR, RevisionFiles } from '../src/queue-store.js';
 import { saveRegistry, type Workspace } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
 import { SKILL_BLOCKS_LINE } from '../src/skills.js';
@@ -36,6 +37,7 @@ import { TASK_DIR } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { newMarker, removeMarker, updateMarked, writeMarker } from '../src/update.js';
 import { renderJiraPlan, SNAPSHOT_CLOSE, SNAPSHOT_OPEN } from '../src/jira-plan.js';
+import type { PlanRevisionPatch } from '../src/workflow-schema.js';
 
 let temp: string;
 
@@ -401,19 +403,46 @@ test('SF-412: the revision keeps the gate\'s Codex settings whatever the workspa
   assert.deepEqual([partial.codex?.model, partial.codex?.effort, partial.codex?.overlay, partial.model, partial.effort], ['gpt-overlay', 'low', { model: true }, config.reviewModel, config.reviewEffort]);
 });
 
-test('SF-412: only a completed full check with status checked that started after a boundary answers it: an earlier check, a failed one and a follow-up do not (a failed one is a result: failed_after); a manual check, always full, does', () => {
-  const boundary = { text_sha256: taskSha256(TASK), at: '2026-12-13T10:00:00.000Z', reason: 'after_revision' as const };
-  const at = (startedAt: string, fields: Partial<CheckRecord> = {}): CheckRecord => ({ ...record(), started_at: startedAt, mode: 'full', ...fields });
-  assert.equal(boundaryAnswer(undefined, boundary), 'awaited');
-  assert.equal(boundaryAnswer(at('2026-12-13T09:59:59.999Z'), boundary), 'awaited');
-  assert.equal(boundaryAnswer(at('2026-12-13T10:00:00.000Z'), boundary), 'awaited');
-  assert.equal(boundaryAnswer(at('2026-12-13T10:00:00.001Z', { status: 'failed', output: null }), boundary), 'failed_after');
-  assert.equal(boundaryAnswer(at('2026-12-13T10:00:00.001Z', { mode: 'follow_up' }), boundary), 'awaited');
-  assert.equal(boundaryAnswer(at('2026-12-13T10:00:00.001Z'), boundary), 'answered');
-  // A record without mode counts as full; a Codex primary's check answers like Claude's.
-  const { mode: _mode, ...legacy } = at('2026-12-13T10:00:01.000Z');
-  assert.equal(boundaryAnswer(legacy, { ...boundary, reason: 'after_landing' }), 'answered');
-  assert.equal(boundaryAnswer(at('2026-12-13T10:00:01.000Z', { executor: 'codex', codex_tokens: { input: 1, cached_input: 0, output: 1 } }), boundary), 'answered');
+// The stance of a workspace with revisions of two rounds, whose overlay gives the patch.
+const stanceOf = (patch: PlanRevisionPatch = {}, { enabled = true, kind = 'on' as 'on' | 'off' } = {}): RevisionStance => revisionStance(enabled, {
+  ...(kind === 'on' ? { kind } : { kind, reason: 'off' }), policy: { ...DEFAULT_TASK_CHECK_POLICY, revisionPatch: patch },
+}, { planRevision: { rounds: 2, forceMajors: false } });
+
+const NOTE: RecheckBoundary = { text_sha256: taskSha256(TASK), at: '2026-12-13T10:00:00.000Z', reason: 'after_revision' };
+const startedAt = (at: string, fields: Partial<CheckRecord> = {}): CheckRecord => ({ ...record(), started_at: at, mode: 'full', ...fields });
+
+test('SF-412: only a completed check with status checked that started after a boundary answers it: an earlier check, a failed one and a follow-up do not (a failed one is a result: failed_after); a manual check, always full, does', () => {
+  // A note without the field needs a full check also while targeted revisions act.
+  for (const stance of [stanceOf(), stanceOf({ targeted: true })]) {
+    const answer = (found: CheckRecord | undefined, note = NOTE): string => boundaryAnswer(found, note, stance);
+    assert.equal(answer(undefined), 'awaited');
+    assert.equal(answer(startedAt('2026-12-13T09:59:59.999Z')), 'awaited');
+    assert.equal(answer(startedAt('2026-12-13T10:00:00.000Z')), 'awaited');
+    assert.equal(answer(startedAt('2026-12-13T10:00:00.001Z', { status: 'failed', output: null })), 'failed_after');
+    assert.equal(answer(startedAt('2026-12-13T10:00:00.001Z', { mode: 'follow_up' })), 'awaited');
+    assert.equal(answer(startedAt('2026-12-13T10:00:00.001Z')), 'answered');
+    // A record without mode counts as full; a Codex primary's check answers like Claude's.
+    const { mode: _mode, ...legacy } = startedAt('2026-12-13T10:00:01.000Z');
+    assert.equal(answer(legacy, { ...NOTE, reason: 'after_landing' }), 'answered');
+    assert.equal(answer(startedAt('2026-12-13T10:00:01.000Z', { executor: 'codex', codex_tokens: { input: 1, cached_input: 0, output: 1 } })), 'answered');
+  }
+});
+
+test('a completed follow-up that started after the note of a targeted revision answers it while targeted revisions act: not at the note\'s time or before, not when it failed, not after a landing, and with the mode, the revisions or the automatic checks off only a full check does', () => {
+  const note: RecheckBoundary = { ...NOTE, allow_follow_up: true };
+  const followUp = (at: string, fields: Partial<CheckRecord> = {}): CheckRecord => startedAt(at, { mode: 'follow_up', ...fields });
+  const on = stanceOf({ targeted: true });
+  assert.equal(allowsFollowUp(note, on), true);
+  assert.equal(boundaryAnswer(followUp('2026-12-13T10:00:00.001Z'), note, on), 'answered');
+  assert.equal(boundaryAnswer(followUp('2026-12-13T10:00:00.000Z'), note, on), 'awaited');
+  assert.equal(boundaryAnswer(followUp('2026-12-13T09:59:59.999Z'), note, on), 'awaited');
+  assert.equal(boundaryAnswer(followUp('2026-12-13T10:00:00.001Z', { status: 'failed', output: null }), note, on), 'failed_after');
+  assert.equal(boundaryAnswer(followUp('2026-12-13T10:00:00.001Z'), { ...note, reason: 'after_landing' }, on), 'awaited');
+  for (const off of [stanceOf(), stanceOf({ targeted: false }), stanceOf({ targeted: true, enabled: false }), stanceOf({ targeted: true }, { enabled: false }), stanceOf({ targeted: true }, { kind: 'off' }), revisionStance(true, { kind: 'invalid', reason: 'r' }, {})]) {
+    assert.equal(allowsFollowUp(note, off), false);
+    assert.equal(boundaryAnswer(followUp('2026-12-13T10:00:00.001Z'), note, off), 'awaited');
+    assert.equal(boundaryAnswer(startedAt('2026-12-13T10:00:00.001Z'), note, off), 'answered');
+  }
 });
 
 test('prepareRevision makes the checkout at the record\'s exact commit (not the base\'s tip) and its removal takes it away; a commit the checkout lacks or that is none is commit_not_found', async () => {

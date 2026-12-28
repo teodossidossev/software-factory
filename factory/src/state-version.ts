@@ -8,7 +8,7 @@ import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
-export const STATE_VERSION = 47;
+export const STATE_VERSION = 48;
 
 export interface Migration {
   from: number; // The step migrates from this version to the next.
@@ -76,6 +76,9 @@ export const MIGRATIONS: readonly Migration[] = [
   // A runner at 46 refuses a queue whose entry names the text it asked about. It also takes the note
   // of a revision that waits for a decision for none, and would check or revise that text.
   { from: 46, run: async () => undefined },
+  // A runner at 47 takes the note of a targeted revision that allows a follow-up for none, and could
+  // start a Task that needs no ordinary check before the check that the note awaits.
+  { from: 47, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

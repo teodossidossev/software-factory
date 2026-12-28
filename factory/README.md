@@ -954,7 +954,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   comments of the kind `change` lead: `fix` (also when the field is absent) to one Fix before the
   reviews, by the transition `<id>-fix` that the loader adds after the template's; `comments`
   nowhere, they stay on the job's page. A third value, `fail`, stands only in a workflow of own
-  steps alone (below). Only such a step takes `findings`, and a workspace's file may change it on a
+  steps alone and before `implement` (below). Only such a step takes `findings`, and a workspace's file may change it on a
   step the shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
   `SF_REVIEW_EFFORT` and 10 minutes, for Codex to `SF_CODEX_MODEL` and `SF_CODEX_EFFORT`, then to
   Codex's own configuration. Codex reads the same prompt in the gate's read-only sandbox, without
@@ -967,6 +967,20 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   `review_failed`: Retry review runs the step again, a message begins a Fix instead. A Fix of its
   comments that cannot start stops the job there too, and both then send that Fix; so does a failed
   write of the checkpoint once the answer is recorded, and both then go on from that answer.
+- **Readers before Implement** (`src/workflow-readers.ts`, `src/execution/reader-start.ts`). A settings
+  file or an own file of differences puts them into the flow with `insert_before`, each with
+  `before: implement` and a step with `action: skill`: one unbroken row right before `implement`, in
+  the order of the files and of their entries. `findings` is `comments` (also when the field is
+  absent) or `fail`; the step takes no `when` and no `files`, and no transition begins or ends at it.
+  With one that is on, the job starts in `running_step` at iteration 0 and walks through the row as a
+  workflow of own steps alone does, with its controls and stops; the reviews' switch does not count.
+  At `implement` the walk begins that step's attempt, puts the saved Task and its pictures into the
+  worktree, moves the job to `working` by `launch` and sends the first prompt the way a cut first turn
+  is sent again. That prompt has the results of the row as `<earlier_steps>`, each time it is made,
+  and the paragraph about files that Restart carried over, which Start leaves in `carried-files.md`.
+  Whatever else opens a fresh session at iteration 0 gets the block too. A Task or picture that cannot
+  be handed over stops the job at `own_step_failed`; no reader reads again for it. With the whole row
+  off the job starts as every other.
 - **A command of a workspace's own** (`src/execution/own-command.ts`). In a workflow of own steps
   alone a step with `action: run` runs a shell command: its text stands in `shell`, which the loader
   writes into `bindings.commands` under the step's ID, or it names a command of that list in
@@ -1021,8 +1035,9 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   one that writes nothing. When a file of an earlier step is lost or changed, the step does not
   start and the job stops at `own_step_failed`; the factory makes no attempt of its own, and Retry
   looks again.
-- **A judge of a workspace's own** (`src/own-step-result.ts`). In a workflow of own steps alone a
-  step with `action: skill` may say `findings: fail`; without the line it is `comments`. Its answer
+- **A judge of a workspace's own** (`src/own-step-result.ts`). In a workflow of own steps alone and
+  before `implement` a step with `action: skill` may say `findings: fail`; without the line it is
+  `comments`. Its answer
   then fails the step when it holds a comment of the kind `change`: the result has the status
   `fail`, `own.changes_requested` with the number of them, also of those over the 30 that are kept,
   and `error` “It asks for 2 changes.”; its comments stand there as advice. The transition for

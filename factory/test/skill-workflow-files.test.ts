@@ -17,6 +17,7 @@ import {
 
 // ---------- What the earlier steps left ----------
 
+const QUESTION = 'The route is ready. Do we fly?';
 const shortly = (steps: Array<Record<string, unknown>>): unknown[] => steps.map(({ step, status, exit_code: code }) => [step, status, code]);
 
 readers('each step reads what the steps before it left, a skill in its prompt and a command in SF_STEP_RESULTS', [{ output: { summary: 'By the Moon.', comments: [] }, costTotal: 0.02 }, ANSWER], {
@@ -25,7 +26,7 @@ readers('each step reads what the steps before it left, a skill in its prompt an
   await heldQuestion(run);
   await answered(run, 'yes', 'Clear skies.');
   await completed(run, ['route', 'go', 'launch', 'tell']);
-  const left = [{ step: 'route', status: 'pass', summary: 'By the Moon.', comments: [] }, { step: 'go', status: 'pass', answer: 'yes', summary: 'Clear skies.', comments: [] }];
+  const left = [{ step: 'route', status: 'pass', summary: 'By the Moon.', comments: [] }, { step: 'go', status: 'pass', question: QUESTION, answer: 'yes', summary: 'Clear skies.', comments: [] }];
   assert.deepEqual(await leftOf(run, 'launch'), [left]);
   const [first, last] = await run.prompts();
   assert.ok(!first!.includes('earlier_steps'), first);
@@ -73,7 +74,19 @@ readers('a first command has no earlier results, and a step whose result is gone
   await answered(run, 'yes');
   await completed(run, ['route', 'go', 'launch']);
   assert.deepEqual(await leftOf(run, 'route'), [[]]);
-  assert.deepEqual(await leftOf(run, 'launch'), [[{ step: 'route', status: 'pass', summary: null, comments: [] }, { step: 'go', status: 'pass', answer: 'yes', summary: '', comments: [] }]]);
+  assert.deepEqual(await leftOf(run, 'launch'), [[{ step: 'route', status: 'pass', summary: null, comments: [] }, { step: 'go', status: 'pass', question: QUESTION, answer: 'yes', summary: '', comments: [] }]]);
+});
+
+readers('an answer that cannot be read leaves the name and the status of its step, without the question', [], { steps: [ask('go'), command('launch', `${COUNTED}; [ -e "$HOME/release" ]`), command('land', LEFT)] }, async (run) => {
+  await heldQuestion(run);
+  await answered(run, 'yes', 'Clear skies.');
+  await heldCommand(run, /^The step launch failed\./);
+  const [saved] = await savedEnds(run);
+  await writeFile(saved!.path, '{');
+  await writeFile(join(run.env.home, 'release'), '');
+  await run.retry();
+  await completed(run, ['go', 'launch', 'launch', 'land']);
+  assert.deepEqual((await leftOf(run, 'land'))[0]![0], { step: 'go', status: 'pass', summary: null, comments: [] });
 });
 
 // ---------- Files that commands left ----------

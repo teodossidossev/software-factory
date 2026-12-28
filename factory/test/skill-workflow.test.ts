@@ -774,7 +774,7 @@ test('the loader takes a sequence of own steps alone, and each step keeps its ru
   }
 });
 
-test('a command stands among own steps alone, whichever file they come from: in a template, and in a frozen workflow, which no longer names its file', () => {
+test('a command stands among own steps alone or right before Implement, whichever file they come from: in a template, and in a frozen workflow, which no longer names its file', () => {
   const launch = { id: 'launch', executor: 'sh', action: 'run', command: 'go', lock: null, ports: [] };
   const work = { id: 'work', executor: 'claude', action: 'implement' };
   const sealed = { shell: 'true', credentials: { TOKEN: { env: 'SF_TOKEN' } } };
@@ -790,9 +790,13 @@ test('a command stands among own steps alone, whichever file they come from: in 
   const alone = built([launch, { id: 'read', executor: 'claude', action: 'skill', skills: ['tdd'] }]);
   const frozen = (children: unknown[], go: unknown = { shell: 'true' }) => validateEffectiveWorkflow({ ...alone, bindings: { ...alone.bindings, commands: { go } }, flow: { ...alone.flow, children } });
   assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(alone))), alone);
+  for (const beside of [built([launch, work]), frozen([launch, work])]) {
+    assert.deepEqual(beside.flow.children, [launch, work], 'right before Implement it stands too');
+  }
   const without = (field: string, more: Record<string, unknown> = {}): Record<string, unknown> => ({ ...Object.fromEntries(Object.entries(launch).filter(([name]) => name !== field)), ...more });
   const refused: Array<[children: unknown[], why: RegExp, go?: unknown]> = [
-    [[launch, work], /A step with the action run stands only in a workflow that has the workspace's own steps alone/],
+    [[work, launch], /A step with the action run stands before implement, with insert_before, or in a workflow that has the workspace's own steps alone \(workflows\/<workspace>\/<id>\.yaml\)\./],
+    [[launch, { ...work, id: 'other', action: 'nowhere' }, work], /A step with the action run stands before implement, with insert_before, or /],
     [[{ ...launch, lock: 'e2e' }], /Remove lock\. A step with the action run takes none\./],
     [[{ ...launch, ports: [4200] }], /Remove ports\. A step with the action run takes none\./],
     [[launch], /A step with the action run takes a shell command without credentials\./, sealed],

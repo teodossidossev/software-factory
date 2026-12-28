@@ -295,13 +295,13 @@ const NOT_AGENT_ONLY: Readonly<Partial<Record<PatchField, string>>> = { model: '
 const asks = (step: Step, handler: string | undefined): step is Step & { text: string } => handler === OWN_QUESTION_HANDLER && typeof step.text === 'string';
 
 function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean, handler: string | undefined, reader: boolean): string[] {
-  if (asks(step, handler)) {
-    return [`steps.${step.id}.when`, ...(step.optional === true ? [`steps.${step.id}.enabled`] : [])];
-  }
-  // Every reader before Implement has the one place, also one of the template: the page has no form for
+  // Every step before Implement has the one place, also one of the template: the page has no form for
   // its fields.
   if (reader) {
     return ['insert_before[].step'];
+  }
+  if (asks(step, handler)) {
+    return [`steps.${step.id}.when`, ...(step.optional === true ? [`steps.${step.id}.enabled`] : [])];
   }
   if (origin === 'inserted') {
     return ['insert_after[].step'];

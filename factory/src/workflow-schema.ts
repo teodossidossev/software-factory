@@ -64,12 +64,13 @@ const predicateSchema:z.ZodType<Predicate> = z.xor([
 const session = z.xor([z.literal('fresh'), z.strictObject({ resume: id })]);
 const budget = z.strictObject({ cost_usd: z.number().optional(), codex_tokens: z.int().optional() });
 const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must be distinct.').register(definitions, { uniqueItems: true });
-// A job's skill step runs right after Implement. A planning skill step runs with the plan check.
+// A job's skill step runs right before or right after Implement. A planning skill step runs with the
+// plan check.
 export const OWN_STEP_HANDLER = 'skill';
-// A shell command in a workspace's own workflow.
+// A shell command before Implement or in a workflow of the workspace's own steps alone.
 export const OWN_COMMAND_HANDLER = 'run';
-// A question to a person in a workspace's own workflow, whose action is ask. A template's handler ask
-// is something else, which no job runs.
+// A question to a person in the same places, whose action is ask. A template's handler ask is
+// something else, which no job runs.
 export const OWN_QUESTION_HANDLER = 'question';
 export const OWN_HANDLERS: readonly string[] = [OWN_STEP_HANDLER, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER];
 export const isOwnHandler = (handler: string | undefined): boolean => handler !== undefined && OWN_HANDLERS.includes(handler);
@@ -214,7 +215,10 @@ function flowSchemas<S>(step: z.ZodType<S, unknown>) {
 }
 const { sequential: sequentialSchema, parallel: parallelSchema, group: groupSchema, node: nodeSchema } = flowSchemas(stepSchema);
 const effectiveGroupSchema = flowSchemas(effectiveStepSchema).group;
-const ownFlow = flowSchemas(fileStepSchema.partial({ executor: true }).extend({ shell: text.optional() }));
+// A step as a workspace writes it. workflow-own.ts fills in what it leaves out.
+const writtenStepSchema = fileStepSchema.partial({ executor: true }).extend({ shell: text.optional() });
+export type WrittenStep = z.output<typeof writtenStepSchema>;
+const ownFlow = flowSchemas(writtenStepSchema);
 
 predicateSchema.register(definitions, { id: 'predicate' });
 sequentialSchema.register(definitions, { id: 'sequential_group' });
@@ -533,8 +537,9 @@ export const overlaySchema = z.strictObject({
     planner_session: plannerSessionPolicySchema.optional(),
   }).optional(),
   steps: z.record(id, patch).optional(),
-  // Reads the Task and the code before the first change. before is always implement.
-  insert_before: z.array(z.strictObject({ before: id, step: fileStepSchema })).optional(),
+  // Reads the Task and the code, runs a command or asks a person before the first change. before is
+  // always implement.
+  insert_before: z.array(z.strictObject({ before: id, step: writtenStepSchema })).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: fileStepSchema })).optional(),
   reviews: reviews.optional(),
   limits: z.strictObject({ calibrated_budget: z.boolean().optional(), ...limitFields('overlay'), technical_failure_retries: technicalFailureRetries })

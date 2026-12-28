@@ -1838,11 +1838,14 @@
                       "maxLength": 200
                     },
                     "uniqueItems": true
+                  },
+                  "shell": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 },
                 "required": [
                   "id",
-                  "executor",
                   "action"
                 ],
                 "additionalProperties": false

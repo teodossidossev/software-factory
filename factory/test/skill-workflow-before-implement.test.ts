@@ -8,12 +8,15 @@ import fs, { mkdir, readdir, readFile, rm, symlink, unlink, writeFile } from 'no
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
+import { jobsPayload, ToolCallCounter } from '../src/dashboard-payloads.js';
 import { GO_ON_MESSAGE } from '../src/execution/agent-holds.js';
 import { STEP_CONTROLS } from '../src/execution/workflow-step-control.js';
+import { handedOver } from '../src/workflow-readers.js';
+import { fakeActions, fakeSetup } from './support/dashboard-client.js';
 import { codexLog, git } from './support/harness.js';
 import {
-  ANSWER, APP, type Cut, eventually, FAIL, FIRST_TITLE, GOOD, insertBefore, JUDGE, JUDGED, leftToAPerson, NEW_TITLE, reader, readers, savedEnds, scanTechnicalRetries, SUMMARY, TICKET, TIMEOUT, waiting,
-  world, type World,
+  ANSWER, answered, APP, ask, ASKED, command, COUNTED, type Cut, CUT_OFF, earlierIn, eventually, FAIL, FIRST_TITLE, GOOD, heldCommand, heldQuestion, insertBefore, JUDGE, JUDGED, LEFT, leftOf, leftToAPerson, NEW_TITLE,
+  reader, readers, release, runsOf, saidOf, savedEnds, scanTechnicalRetries, skill, SUMMARY, TICKET, TIMEOUT, waiting, world, type World,
 } from './support/own-workflow.js';
 
 const OPEN = 'These are the results of the workflow steps before Implement.\n<earlier_steps>\n';
@@ -503,11 +506,200 @@ readers('a reader\'s saved result with other bytes leaves its name and its end',
   assert.deepEqual(opening((await run.turns())[0]), [COMMAND, block(left('first'), gone('second'))]);
 });
 
-// Readers that are off
+// Commands and questions in the row
 
-test('with every reader off the job has the events, the first prompt and the saved files of an ordinary one', TIMEOUT, async () => {
+const TOKEN = `ghp_${'a'.repeat(36)}`;
+const GO = 'The route is ready. Do we fly?';
+const ran = (step: string, summary = '') => ({ step, status: 'pass', exit_code: 0, summary, comments: [] });
+const agreed = (step: string, question = GO, summary = '') => ({ step, status: 'pass', question, answer: 'yes', summary, comments: [] });
+const NO_AGAIN = `${ASKED}\nThe last answer was No, and this workflow has no transition for it.`;
+// What the job's page offers now, from the saved job.
+const offered = async (run: World): Promise<string[]> => {
+  const { jobs } = await jobsPayload(run.jobs, fakeSetup(), fakeActions(), new ToolCallCounter());
+  return jobs.find(({ ticket }) => ticket === TICKET)!.actions.map(({ action }) => action);
+};
+// A stop in the row: it stays on the job's page, offers these and takes no message.
+async function inRow(run: World, actions: string[], ...steps: Array<[id: string, state: string]>): Promise<void> {
+  assert.deepEqual([await run.shown(), await offered(run), await run.turns()], [reading(...steps), actions, []]);
+  await assert.rejects(run.say('Go on.'), { code: 'invalid_state', message: STEP_CONTROLS });
+}
+const [AT_QUESTION, AT_FAILURE, AT_UNKNOWN] = [['answer-yes', 'answer-no', 'abort'], ['retry', 'abort'], ['retry', 'answer-yes', 'answer-no', 'abort']];
+
+for (const reviewed of [false, true]) {
+  readers(`commands, a reader and questions of the three files run in their order, each with what those before it left, and the first prompt has all of it without a secret, with the reviews ${reviewed ? 'on' : 'off'}`, [ANSWER, GOOD, ANSWER], {
+    code: {
+      shared: insertBefore(command('setup', `echo "ready ${TOKEN}"`), reader('look')), own: `bindings: {commands: {count: {shell: ${JSON.stringify(LEFT)}}}}\n${insertBefore('{id: listed, action: run, command: count}', ask('go', 'Is API_TOKEN="abc123\n  def456" right?'))}`,
+      settings: insertBefore(skill('judge', JUDGE), command('last', LEFT)), turns: [REPORT],
+    }, extra: { SF_REVIEW: reviewed ? 'on' : 'off' },
+  }, async (run) => {
+    const asked = 'Is API_TOKEN=[redacted] right?';
+    await heldQuestion(run, `The step go asks: ${asked}`);
+    await inRow(run, AT_QUESTION, ['setup', 'passed'], ['look', 'passed'], ['listed', 'passed'], ['go', 'asks'], ['judge', 'waiting'], ['last', 'waiting']);
+    await answered(run, 'yes', `It is ${TOKEN}.`);
+    await eventually(run.turns, (turns) => turns.length > 0);
+    assert.deepEqual(Object.values((await run.checkpoint()).attempts).map(({ stepId }) => stepId).slice(0, 7), ['setup', 'look', 'listed', 'go', 'judge', 'last', 'implement']);
+    // What each step got is what those before it left.
+    const before = [ran('setup', 'ready [redacted]\n'), left('look')].map((each) => ({ ...each, summary: String(each.summary).trim() }));
+    const listed = ran('listed', JSON.stringify(before));
+    const four = [...before, listed, agreed('go', asked, 'It is [redacted].')];
+    const five = [...four, left('judge', GOOD.output.summary, '[question] Who is the audience?')];
+    assert.deepEqual([await leftOf(run, 'listed'), await leftOf(run, 'last')], [[before], [five]]);
+    const [look, judge] = await run.prompts();
+    assert.deepEqual([earlierIn(look), earlierIn(judge)], [[before[0]], four]);
+    const [first, ...more] = await run.turns();
+    assert.deepEqual([opening(first), more], [[COMMAND, block(...five, ran('last', JSON.stringify(five)))], []]);
+    for (const path of [join(run.dir, 'events.jsonl'), join(run.dir, 'job.json'), join(run.dir, 'workflow.checkpoint.json'), ...(await savedEnds(run)).map((each) => each.path)]) {
+      assert.doesNotMatch(await readFile(path, 'utf8'), /ghp_a|abc123|def456/, path);
+    }
+  });
+}
+
+readers('an action called run that has the handler skill reads before Implement', [ANSWER], {
+  code: { settings: `bindings: {actions: {run: {executor: claude, handler: skill}}}\n${insertBefore('{id: look, action: run, skills: [tdd]}')}`, turns: [REPORT] },
+}, async (run) => {
+  await implemented(run, ['look']);
+  assert.deepEqual(opening((await run.turns())[0]), [COMMAND, block(left('look'))]);
+});
+
+readers('a failed command before Implement stops the job, and Retry runs it again before the hand-over', [], { code: { settings: insertBefore(ask('go'), command('launch', `${COUNTED}; echo pad A; [ -e "$HOME/release" ] || exit 3`)), turns: [REPORT] } }, async (run) => {
+  await heldQuestion(run);
+  await answered(run, 'yes');
+  await heldCommand(run, /^The step launch failed\. It ended with exit code 3\. Its last lines: “pad A”\. Run sf retry to run its command again\.$/);
+  await inRow(run, AT_FAILURE, ['go', 'passed'], ['launch', 'failed']);
+  await release(run);
+  await run.retry();
+  await implemented(run, ['go', 'launch', 'launch']);
+  assert.deepEqual([await runsOf(run), opening((await run.turns())[0])], [2, [COMMAND, block(agreed('go'), ran('launch', 'pad A'))]]);
+});
+
+readers('No to a question before Implement is saved and brings it back, and Yes with words leads on', [], { code: { settings: insertBefore(ask('go')), turns: [REPORT] } }, async (run) => {
+  await heldQuestion(run);
+  await inRow(run, AT_QUESTION, ['go', 'asks']);
+  await assert.rejects(run.retry(), { code: 'invalid_state' });
+  await answered(run, 'no', 'Too much wind.');
+  await heldQuestion(run, NO_AGAIN);
+  await inRow(run, AT_QUESTION, ['go', 'asks']);
+  await answered(run, 'yes', 'Clear skies.');
+  await implemented(run, ['go', 'go']);
+  assert.deepEqual((await saidOf(run)).map((said) => (said as unknown[]).slice(2, 4)), [['no', 'Too much wind.'], ['yes', 'Clear skies.']]);
+  assert.deepEqual(opening((await run.turns())[0]), [COMMAND, block(agreed('go', GO, 'Clear skies.'))]);
+});
+
+const HANGS = `${COUNTED}; until [ -e "$HOME/release" ]; do sleep 0.05; done`;
+readers('a command before Implement at its time limit, and one that a signal ended, wait for a person, who says how each ended; its entry has no question', [], {
+  code: { settings: insertBefore(command('launch', HANGS, ', timeout_ms: 2000'), command('land', `${COUNTED}; exit 143`)), turns: [REPORT] },
+}, async (run) => {
+  await heldCommand(run, /^The step launch has no result\. It reached its time limit of 2 seconds\. What its command did is not known\./);
+  await inRow(run, AT_UNKNOWN, ['launch', 'asks'], ['land', 'waiting']);
+  await answered(run, 'yes', 'It flew.');
+  await eventually(run.job, ({ error }) => error?.message.startsWith('The step land has no result. It ended with exit code 143') === true);
+  await inRow(run, AT_UNKNOWN, ['launch', 'passed'], ['land', 'asks']);
+  await answered(run, 'yes');
+  await implemented(run, ['launch', 'land']);
+  const said = (step: string, summary: string): object => ({ step, status: 'pass', answer: 'yes', summary, comments: [] });
+  assert.deepEqual([await runsOf(run), opening((await run.turns())[0])], [2, [COMMAND, block(said('launch', 'It flew.'), said('land', ''))]]);
+});
+
+readers('a question after a reader that passed keeps the row, also over a new factory, and a command whose sandbox refuses it after a reader has the Retry before Implement', [{ ...ANSWER, startFile: 'refuse' }], {
+  refusing: '', code: { settings: insertBefore(reader('look'), command('launch', COUNTED), ask('go')), turns: [REPORT] },
+}, async (run) => {
+  await run.state('needs_human'); // The first reader is refused too, because the sandbox starts nothing yet.
+  await unlink(join(run.env.home, 'refuse'));
+  await run.retry();
+  await eventually(run.job, ({ state, workflow_decision: named }) => state === 'needs_human' && named !== undefined);
+  assert.equal((await run.job()).error?.code, 'sandbox_unavailable');
+  assert.deepEqual([Object.values((await run.checkpoint()).attempts).map(({ stepId }) => stepId), await runsOf(run)], [['look', 'launch'], 0]);
+  await inRow(run, AT_FAILURE, ['look', 'passed'], ['launch', 'running'], ['go', 'waiting']);
+  await unlink(join(run.env.home, 'refuse'));
+  await run.retry();
+  await heldQuestion(run);
+  await inRow(run, AT_QUESTION, ['look', 'passed'], ['launch', 'passed'], ['go', 'asks']);
+  await run.pickUp();
+  await inRow(run, AT_QUESTION, ['look', 'passed'], ['launch', 'passed'], ['go', 'asks']);
+  await answered(run, 'yes');
+  await implemented(run, ['look', 'launch', 'go']);
+  assert.deepEqual([(await run.prompts()).length, await runsOf(run)], [1, 1]);
+});
+
+test('a job is the Implementer\'s by the decision that it names: a passing visit of the last step that is on, or one behind the row; a stop at a used-up budget counts as the decision before it', () => {
+  const visits = { a: 'look', b: 'launch', c: 'launch', d: 'implement' };
+  const attempts = Object.fromEntries(Object.entries(visits).map(([visit, stepId]) => [visit, { stepId }]));
+  const results = { look: { attempt: 'a', status: 'pass' }, launch: { attempt: 'c', status: 'pass' } };
+  const row = ['look', 'launch'].map((id, index) => ({ step: { id }, path: ['flow', 'children', index] }));
+  const handed = (named: string | undefined, saved: object | undefined = { attempts, results }): boolean => handedOver({ state: 'needs_human', ...(named === undefined ? {} : { workflow_decision: named }) }, row as never, saved as never);
+  for (const [named, theirs] of [[undefined, false], ['start', false], ['entry:start', false], ['result:a', false], ['result:b', false], ['result:c', true], ['result:d', true], ['review_fix:1', true]] as const) {
+    assert.equal(handed(named), theirs, String(named));
+    assert.equal(named === undefined ? false : handed(`budget:after:${named}`), theirs, `budget ${named}`);
+  }
+  assert.equal(handed('result:c', { attempts, results: { launch: { attempt: 'c', status: 'fail' } } }), false);
+});
+
+// The first prompt cannot be sent, so the job stops at iteration 0 as the Implementer's.
+const OFF = command('off', 'exit 3', ', optional: true, enabled: false');
+const LAST: ReadonlyArray<readonly [kind: string, steps: string[], visits: string[]]> = [
+  ['a command', [reader('look'), command('launch', 'true')], ['look', 'launch']], ['a question', [reader('look'), ask('go')], ['look', 'go']],
+  ['a reader', [command('launch', 'true'), reader('look')], ['launch', 'look']], ['a command before one that is off', [ask('go'), command('launch', 'true'), OFF], ['go', 'launch']],
+  ['a question before a command that is off', [command('launch', 'true'), ask('go'), OFF], ['launch', 'go']],
+];
+for (const [kind, steps, visits] of LAST) {
+  readers(`after the hand-over from ${kind} the row and its controls are gone, and a message reaches the Implementer`, [ANSWER], { fails: 'moved', code: { settings: insertBefore(...steps), turns: [REPORT] } }, async (run) => {
+    if (visits.includes('go')) {
+      await heldQuestion(run);
+      await answered(run, 'yes');
+    }
+    const { iteration } = await eventually(run.job, ({ state, error }) => state === 'needs_human' && error?.code === 'workflow_recovery_failed');
+    assert.deepEqual([iteration, await run.shown(), (await offered(run)).includes('say'), await run.turns()], [0, NO_MARK, true, []]);
+    await run.say('Mind the tests.');
+    await implemented(run, visits);
+    assert.match(opening((await run.turns())[0])[0]!, /^These are the results of the workflow steps before Implement\./);
+  });
+}
+
+for (const cut of ['arrived', 'begun', 'handing', 'handed', 'prompted'] as const) {
+  readers(`a runner killed at the point ${cut} after a command and a question sends the same results to one Implementer`, [], { code: { settings: insertBefore(command('launch', `${COUNTED}; echo pad A`), ask('go'), command('land', COUNTED)), turns: [REPORT] } }, async (run) => {
+    await heldQuestion(run);
+    await run.points.arm(cut, 'hold');
+    const sent = answered(run, 'yes', 'Clear skies.').catch(() => undefined);
+    await run.cut();
+    await run.kill();
+    assert.deepEqual(await run.shown(), ['handed', 'prompted'].includes(cut) ? NO_MARK : HANDING);
+    await run.pickUp();
+    await sent;
+    await implemented(run, ['launch', 'go', 'land']);
+    assert.deepEqual([await runsOf(run), (await run.turns()).map(opening)], [2, [[COMMAND, block(ran('launch', 'pad A'), agreed('go', GO, 'Clear skies.'), ran('land'))]]]);
+  });
+}
+
+for (const cut of ['saved', 'told', 'bound', 'settled'] as const) {
+  readers(`a runner killed at the point ${cut} follows the saved result of a command before Implement once`, [], { cut, code: { settings: insertBefore(command('launch', COUNTED), command('land', COUNTED)), turns: [REPORT] } }, async (run) => {
+    await run.cut();
+    await run.kill();
+    assert.equal(await runsOf(run), 1);
+    await run.pickUp();
+    await implemented(run, ['launch', 'land']);
+    assert.deepEqual([await runsOf(run), (await saidOf(run)).map((said) => (said as unknown[])[0]), (await savedEnds(run)).length], [2, ['launch', 'land'], 2]);
+  });
+}
+
+readers('a runner killed while a command before Implement runs starts nothing again by itself: the row stays, and a person\'s Retry runs it once more', [ANSWER], { code: { settings: insertBefore(reader('look'), command('launch', HANGS)), turns: [REPORT] } }, async (run) => {
+  await eventually(() => runsOf(run), (runs) => runs === 1);
+  await run.kill();
+  await run.pickUp();
+  await heldCommand(run, CUT_OFF);
+  await inRow(run, AT_UNKNOWN, ['look', 'passed'], ['launch', 'asks']);
+  assert.equal(await runsOf(run), 1);
+  await release(run);
+  await run.retry();
+  await implemented(run, ['look', 'launch']);
+  assert.deepEqual([await runsOf(run), (await run.prompts()).length], [2, 1]);
+});
+
+// A row that is off
+
+test('with every step of the row off the job has the events, the first prompt and the saved files of an ordinary one', TIMEOUT, async () => {
   const seen = [];
-  for (const settings of ['', insertBefore(reader('first', ', optional: true, enabled: false'), reader('second', ', optional: true, enabled: false, findings: fail'))]) {
+  const off = ', optional: true, enabled: false';
+  for (const settings of ['', insertBefore(reader('first', off), reader('second', `${off}, findings: fail`)), insertBefore(command('setup', 'exit 3', off), reader('first', off), ask('go').replace('}', `${off}}`))]) {
     const run = await world([], { code: { settings, turns: [REPORT] } });
     try {
       assert.equal((await run.start()).state, 'working');
@@ -522,7 +714,7 @@ test('with every reader off the job has the events, the first prompt and the sav
       await run.cleanup();
     }
   }
-  assert.deepEqual(seen[1], seen[0]);
+  assert.deepEqual(seen.slice(1), [seen[0], seen[0]]);
   assert.deepEqual([seen[0]!.readings, seen[0]!.shown, seen[0]!.files.includes('carried-files.md')], [[], NO_MARK, false]);
 });
 

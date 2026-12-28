@@ -4,7 +4,7 @@ import { mrFormProblems } from './mr-form.js';
 import { ONLY_CLAUDE_FILES, ONLY_OWN_WRITER_FILES, sessionFileProblems } from './own-files.js';
 import { codexReads, stepExecutor, takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
-import { placeProblem, readerEdgeProblems, readerProblems, readersBefore } from './workflow-readers.js';
+import { placeProblem, readerEdgeProblems, readerProblems, readersBefore, unboundAction } from './workflow-readers.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_JUDGE_ONLY, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export { isCodex } from './workflow-agent.js';
@@ -241,7 +241,7 @@ class Checker {
       this.#problem(at('executor'), action?.handler === OWN_STEP_HANDLER ? ONLY_READERS : 'Unknown executor.');
     }
     if (action === undefined) {
-      this.#problem(at('action'), 'Unknown action.');
+      this.#problem(at('action'), unboundAction(step.action));
     } else if (executor !== undefined && !codexSkill && action.executor !== step.executor) {
       this.#problem(at('action'), 'The action is bound to another executor.', [at('executor'), ['bindings', 'actions', step.action, 'executor']]);
     }
@@ -541,8 +541,8 @@ export function ownSequence({ flow, bindings }: Pick<Template, 'flow' | 'binding
   return own(flow);
 }
 
-// The one step right after Implement, whose findings lead to a Fix. A reader before Implement is none,
-// also behind an Implement that is off.
+// The one step right after Implement, whose findings lead to a Fix. A step of the row before Implement is
+// none, also behind an Implement that is off.
 export function ownStep(workflow: Pick<Template, 'flow' | 'bindings'>): { step: Step; path: Path } | undefined {
   const readers = new Set<Node>(readersBefore(workflow).map(({ step }) => step));
   const found = place(workflow.flow).find((placed) => !readers.has(placed.node) && handlerOf(workflow, placed.node) === OWN_STEP_HANDLER && handlerOf(workflow, before(workflow.flow, placed)?.node) === 'implement');
@@ -604,7 +604,7 @@ export function ownStepProblems(workflow: Template): Problem[] {
   const standing = ownStep(workflow)?.step;
   const sequence = ownSequence(workflow);
   const readers = new Map(readersBefore(workflow).map((reader) => [reader.step, reader]));
-  const ended = [...readers.keys(), ...(standing === undefined ? [] : [standing])].map(({ id }) => id);
+  const ended = [...readers.keys(), ...(standing === undefined ? [] : [standing])].filter((step) => handlerOf(workflow, step) === OWN_STEP_HANDLER).map(({ id }) => id);
   return [...readerEdgeProblems(workflow), ...place(workflow.flow).flatMap((placed): Problem[] => {
     const step = placed.node;
     if (isGroup(step)) {
@@ -623,13 +623,17 @@ export function ownStepProblems(workflow: Template): Problem[] {
     if ((sequence || reader !== undefined) && AGENT_STEPS.has(step.id)) {
       problems.push({ path: at('id'), message: `The factory has a step of its own with the ID ${step.id}. Give this step another ID.` });
     }
+    if (reader !== undefined) {
+      problems.push(...readerProblems(reader, handler));
+    }
+    const misplaced = sequence || step === standing || reader !== undefined || !isOwnHandler(handler) ? undefined : placeProblem(workflow, { step, path: placed.path });
     if (handler === OWN_COMMAND_HANDLER) {
-      problems.push(...(sequence ? [] : [{ path: at('action'), message: 'A step with the action run stands only in a workflow that has the workspace\'s own steps alone (workflows/<workspace>/<id>.yaml).' }]),
+      problems.push(...(misplaced === undefined ? [] : [misplaced]),
         ...commandProblems(workflow.bindings, step, placed.path),
         ...Object.keys(NOT_ON_OWN_STEP).filter((field) => Object.hasOwn(step, field)).map((field) => ({ path: at(field), message: `A step with the action run takes no ${field}.`, alternatives: byAction })));
     }
     if (handler === OWN_QUESTION_HANDLER) {
-      problems.push(...(sequence ? [] : [{ path: at('action'), message: 'A step with the action ask stands only in a workflow that has the workspace\'s own steps alone (workflows/<workspace>/<id>.yaml).' }]),
+      problems.push(...(misplaced === undefined ? [] : [misplaced]),
         ...questionProblems(workflow.bindings, step, placed.path),
         // files has its own sentence above.
         ...Object.keys(step).filter((field) => field !== 'files' && !QUESTION_FIELDS.has(field)).map((field) => ({ path: at(field), message: `A step with the action ask takes no ${field}.`, alternatives: byAction })));
@@ -642,10 +646,7 @@ export function ownStepProblems(workflow: Template): Problem[] {
         ...(resumed !== undefined ? [{ path: [...at('session'), 'resume'], message: `No step goes on in the session of ${resumed}, which ends with that step: resume implement instead.` }] : []),
       ];
     }
-    const misplaced = sequence || step === standing || reader !== undefined ? undefined : placeProblem(workflow, { step, path: placed.path });
-    if (reader !== undefined) {
-      problems.push(...readerProblems(reader));
-    } else if (!sequence && step.findings === 'fail') {
+    if (reader === undefined && !sequence && step.findings === 'fail') {
       // A field that puts the step in the wrong place can be at fault for this too.
       problems.push({ path: at('findings'), message: OWN_JUDGE_ONLY.job, ...(misplaced?.alternatives === undefined ? {} : { alternatives: misplaced.alternatives }) });
     }

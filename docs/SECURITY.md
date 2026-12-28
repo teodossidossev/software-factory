@@ -463,6 +463,13 @@ refused), and the factory's test command passed in a sandbox without network on 
   Implement (`action: skill` in its workflow file) runs with the same rights: it reads with the same
   tools and denials and changes nothing, its answer is redacted, and only its comments that ask for a
   change go to the Implementer, as a Fix.
+- **A step of your own that leaves files writes in one folder.** In a workflow without code a step
+  with skills that names `files` also has Write and Edit, for a fresh folder of its own alone: the
+  sandbox gives it no other place to write, and a guard refuses every other path and every link out
+  of the folder. It has no command line and no web, and it loads no settings of the repository,
+  whose rules could widen its rights. The factory reads the named files through descriptors that
+  follow no link and keeps their bytes as they are, with their hashes: nothing in such a file is
+  masked, as in the files of a command. A later step gets checked copies that it can only read.
 - **The factory writes into the worktree through no link.** The Task file it copies into the
   worktree's `.software-factory/`, and the ticket's images there, are written by a rename into a
   folder of its own: a link the Implementer put at `.software-factory/`, at the Task file or at

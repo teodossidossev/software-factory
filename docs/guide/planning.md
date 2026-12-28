@@ -418,13 +418,18 @@ steps:
   claude_review: {enabled: false}
 ```
 
-`extends` names a workflow that comes with the factory, or `shared` for the settings of all
-workspaces. The rest is written as in the workspace's settings file. Only `planning` and `landing`
-stay there, because they are the same for every workflow of the workspace.
+`extends` names a workflow that comes with the factory, `shared` for the settings of all
+workspaces, or `default` for what a Task of this workspace gets when it names no workflow. The rest is
+written as in the workspace's settings file. Only `planning` and `landing` stay there, because they are
+the same for every workflow of the workspace.
+
+With `extends: default` the workspace's own settings hold too: its limits, its models and the steps it
+added. When you change them, the file follows at its next start. This is the first choice of **New
+workflow**. Such a file cannot become the default, because it would then start from itself.
 
 For work without code, write all the steps yourself: each reads with your skills, runs a command or
 asks you, and nothing is changed or committed. Save this one as `quick-look.yaml`. The name of the file
-is the `id` in it; `classic` and `shared` are taken. Both skills must be installed, and the second step
+is the `id` in it; `classic`, `shared` and `default` are taken. Both skills must be installed, and the second step
 runs only when the first passes.
 
 ```yaml
@@ -1009,6 +1014,8 @@ A check belongs to the Task file, its images, the Task files it builds on and an
 it reads. A change to any of these makes the check **stale** ("· stale" on the card). So does a new
 prepared commit to build on. If the Task runs a workspace's own workflow, the check also belongs to
 that workflow file, any workspace settings that extend it and the shared settings if it extends `shared`.
+One that extends `default` adds every file that makes the default: the workspace's settings, the
+workflow they extend and the shared settings where they count.
 Any edit to those files makes the check stale, even a comment. So does a missing or unreadable file. After a
 workflow change, an automatic check reads the whole plan. Approval belongs to the saved Task text.
 

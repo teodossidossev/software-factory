@@ -742,8 +742,17 @@ function tkFinding(item: CheckFinding & { checkers: string[] }, number: number |
 
 // Match PLAN_APPROVAL_HOLD in src/queue-plan.ts.
 const TK_APPROVAL_HOLD = 'plan approval required';
+// Match the reasons of revisionReason in src/queue-plan.ts and of waitsOf in src/plan-revision-wait.ts.
+const TK_NEEDS_YOU = 'plan needs you: ';
 
-// Required approval gates manual and queued starts. A stale check cannot make the queue ready.
+// The rest of a queued plan's reason that begins with TK_NEEDS_YOU, or null for any other reason.
+function tkNeedsYou(key: string): string | null {
+  const reason = tkQueue(key).row?.queue_reason ?? '';
+  return reason.startsWith(TK_NEEDS_YOU) ? reason.slice(TK_NEEDS_YOU.length) : null;
+}
+
+// Required approval gates manual and queued starts. No automatic check comes for a plan that needs a
+// person. A stale check cannot make the queue ready.
 function tkStartGuidance(key: string, check: NonNullable<ReturnType<typeof tkCheckState>>): string | null {
   const queuedRow = tkQueue(key).row;
   const queued = queuedRow !== null;
@@ -751,7 +760,14 @@ function tkStartGuidance(key: string, check: NonNullable<ReturnType<typeof tkChe
     const checkToo = check.state === 'ready' || check.state === 'not_needed' ? '' : ' The queue also waits for a ready check of the current plan.';
     return `Its workspace requires your approval of the saved revision: approve it (Approve plan) before it can start, from the queue or with Start now.${checkToo}`;
   }
-  if (check.state === 'not_needed' || check.state === 'draft' || check.state === 'checking') {
+  if (check.state === 'draft' || check.state === 'checking') {
+    return null;
+  }
+  const needs = tkNeedsYou(key);
+  if (needs !== null) {
+    return `The plan needs you: ${needs}${/[.!?…]$/.test(needs) ? '' : '.'} Change its text, or start it anyway with Start now. An answer to the coordinator's question alone does not move it.`;
+  }
+  if (check.state === 'not_needed') {
     return null;
   }
   if (check.stale) {
@@ -826,7 +842,7 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
   if (phase === 'checking') {
     card.append(el('p', 'fs13', 'Checking… a read-only session reads the plan and the code.'));
   } else if (phase === 'not_needed') {
-    card.append(el('p', 'fs13', `Not needed: ${row.check?.check_reason ?? ''}. It starts from the queue without a check; Check again runs one anyway.`));
+    card.append(el('p', 'fs13', `Not needed: ${row.check?.check_reason ?? ''}. ${tkNeedsYou(key) === null ? 'It starts from the queue without a check; ' : ''}Check again runs one anyway.`));
   } else if (phase === 'none' || phase === 'draft') {
     card.append(el('p', 'fs13', row.draft ? 'Not checked yet. The plan is checked once the Context owner has written it.' : 'Not checked yet.'));
   } else if (phase === 'failed' && record !== null) {

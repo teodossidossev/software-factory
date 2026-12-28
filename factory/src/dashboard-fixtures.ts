@@ -371,6 +371,12 @@ const PLANNED: TicketRow = {
   workflow: null,
 };
 
+// Its plan waits for a person, and its last check is stale: the ticket's page shows both.
+const NEEDS_YOU: TicketRow = {
+  ...PLANNED, check: { state: 'not_ready', check_reason: null, stale: true, running: false, blockers: 0, majors: 1, start_note: 'stale' },
+  queue_position: 2, queue_queued_at: at('10:55'), queue_reason: 'plan needs you: [major] Decision 1: a decision is missing: whether the greeting names the reader',
+};
+
 // The Task after the completed workflow: nothing it lands after is open, so it stands under Next.
 const QUEUED: TicketRow = {
   ...PLANNED, ticket: QUEUED_TICKET, title: 'Use the greeting that compared best', lands_after: [{ workspace: WS, ticket: COMPLETED.ticket, state: 'completed' }],
@@ -384,8 +390,8 @@ const WAITING_PLAN: TicketRow = {
 };
 
 const TICKETS: TicketsPayload = {
-  tickets: [PLANNED, QUEUED, WAITING_PLAN], archived: [], job_lands_after: [], chains: [],
-  queue: { max_running: 3, running: 1, queued_total: 1, held: false, hold_reason: null, next: { workspace: WS, ticket: QUEUED.ticket }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
+  tickets: [NEEDS_YOU, QUEUED, WAITING_PLAN], archived: [], job_lands_after: [], chains: [],
+  queue: { max_running: 3, running: 1, queued_total: 2, held: false, hold_reason: null, next: { workspace: WS, ticket: QUEUED.ticket }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
 };
 
 const HEALTH: HealthCheck[] = [{ label: 'Runners', status: 'ok', detail: 'Every runner answers.', since: at('08:00') }];
@@ -578,13 +584,14 @@ const FILE_BEFORE: FileVersion = { kind: 'text', text: '// The greeting.\nexport
 const FILE_AFTER: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello, whole world";\n' };
 
 const TICKET_PAGE: TicketPage = {
-  ticket: PLANNED, task: { text: TASK_TEXT, sha256: 'f'.repeat(64), mtime: at('08:00'), jira_source: null }, check_automatic: true,
+  ticket: NEEDS_YOU, task: { text: TASK_TEXT, sha256: 'f'.repeat(64), mtime: at('08:00'), jira_source: null }, check_automatic: true,
   plan: { starts_from: 'main', files: [{ path: 'src/greeting.ts', sensitive: false }], scoped: true, waits_for: [], size: 'small', kind: 'change', points: 2 },
-  check: { check: { status: 'checked', output: { paraphrase: 'The planned ticket of the fixture.', findings: [], files: [{ path: 'src/greeting.ts', action: 'modify' }], verdict: 'ready' }, error: null, model: null, cost_usd: 0.4, ended_at: at('08:30'),
-    own_steps: [{ id: 'plan_security', findings: 'fix', output: { summary: 'Read the plan and the greeting it changes.', findings: [] } }] }, stale: false, running: false, check_reason: null,
+  check: { check: { status: 'checked', output: { paraphrase: 'The planned ticket of the fixture.', files: [{ path: 'src/greeting.ts', action: 'modify' }], verdict: 'not_ready',
+    findings: [{ kind: 'decision', severity: 'major', where: 'Decision 1', problem: 'The plan does not say whether the greeting names the reader.', expected: 'A decision on the name in the greeting.' }] }, error: null, model: null, cost_usd: 0.4, ended_at: at('08:30'),
+    own_steps: [{ id: 'plan_security', findings: 'fix', output: { summary: 'Read the plan and the greeting it changes.', findings: [] } }] }, stale: true, running: false, check_reason: null,
     step_lines: [{ text: 'Plan security (Codex) read this plan and found nothing. Read the plan and the greeting it changes. 48200 tokens.', failed: false, run: { model: 'gpt-5.6-codex', cost_usd: null, ms: 125_000 } }] },
-  check_rounds: 1, check_usd: 0.4, check_usd_complete: true, check_round_list: [{ ended_at: at('08:30'), mode: 'full', verdict: 'ready', cost_usd: 0.4 }],
-  history: [{ ts: at('08:30'), kind: 'checked', by: 'factory', text: 'Checked: ready' }, { ts: at('08:00'), kind: 'created', by: 'context_owner', text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
+  check_rounds: 1, check_usd: 0.4, check_usd_complete: true, check_round_list: [{ ended_at: at('08:30'), mode: 'full', verdict: 'not_ready', cost_usd: 0.4 }],
+  history: [{ ts: at('08:30'), kind: 'checked', by: 'factory', text: 'Checked: not ready' }, { ts: at('08:00'), kind: 'created', by: 'context_owner', text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
 };
 
 const en = (text: string): { text: string; en: string } => ({ text, en: text });

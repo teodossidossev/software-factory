@@ -1407,12 +1407,23 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const end = entries.find((entry) => entry.t === 'state' && entry.to === 'completed')!.ts;
   assert.deepEqual(completed.map(({ workspace, ticket, title, at }) => [workspace, ticket, title, at]), [['fixture', 'SF-18', 'Compare three ways to greet', end]]);
   assert.ok(completed.every(({ at }) => at > digest.daily_days!.today.from && at <= digest.daily_days!.today.to));
-  // The board's queued Task lands after the completed workflow, and is the next one to start.
+  // The board's first queued Task lands after the completed workflow, and is the next one to start. The
+  // second one waits for a person. The third plan is outside the queue.
   const tickets = streamEvents(null).find(({ event }) => event === 'tickets')!.data as TicketsPayload;
-  assert.deepEqual(tickets.tickets.filter((row) => row.queue_position !== null).map((row) => [row.ticket, row.queue_position, row.lands_after]), [['SF-24', 1, [{ workspace: 'fixture', ticket: 'SF-18', state: 'completed' }]]]);
-  assert.deepEqual([tickets.queue?.queued_total, tickets.queue?.next], [1, { workspace: 'fixture', ticket: 'SF-24' }]);
-  // The planned ticket's check: the step that read the plan beside it, with what its session took.
-  assert.deepEqual((jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage).check?.step_lines, [
+  const needsYou = 'plan needs you: [major] Decision 1: a decision is missing: whether the greeting names the reader';
+  assert.deepEqual(tickets.tickets.map((row) => [row.ticket, row.queue_position, row.queue_reason, row.lands_after]), [
+    ['SF-4', 2, needsYou, []], ['SF-24', 1, null, [{ workspace: 'fixture', ticket: 'SF-18', state: 'completed' }]], ['SF-29', null, null, []],
+  ]);
+  assert.deepEqual([tickets.queue?.queued_total, tickets.queue?.next], [2, { workspace: 'fixture', ticket: 'SF-24' }]);
+  // Its page has the same row. The row and the check are stale and not ready with one major finding; the round and the history say not ready.
+  const waiting = jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage;
+  assert.deepEqual(waiting.ticket, tickets.tickets[0]);
+  const { state, stale, blockers, majors } = waiting.ticket.check!;
+  assert.deepEqual([state, stale, blockers, majors], ['not_ready', true, 0, 1]);
+  assert.deepEqual([waiting.check?.stale, waiting.check?.check?.output?.verdict, waiting.check?.check?.output?.findings.map(({ severity, where }) => [severity, where])], [true, 'not_ready', [['major', 'Decision 1']]]);
+  assert.deepEqual([waiting.check_round_list?.map(({ verdict }) => verdict), waiting.history[0]?.text], [['not_ready'], 'Checked: not ready']);
+  // The step that read the plan beside it, with what its session took.
+  assert.deepEqual(waiting.check?.step_lines, [
     { text: 'Plan security (Codex) read this plan and found nothing. Read the plan and the greeting it changes. 48200 tokens.', failed: false, run: { model: 'gpt-5.6-codex', cost_usd: null, ms: 125_000 } },
   ]);
   // Settings: the fixture workspace's row and the software-factory one.

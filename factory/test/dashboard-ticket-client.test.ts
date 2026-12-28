@@ -616,6 +616,58 @@ test('ticket client: a queued ticket held for its workspace\'s required plan app
   assert.equal(guidance(checkPage), 'It starts on its own once the check says ready. Start now starts it anyway.');
 });
 
+test('ticket client: a queued plan that only a person can move on says what it needs and how it moves on, before a check that is not needed, a stale check and all others, and after a required approval, a draft and a running check', async () => {
+  const output = (verdict: string, findings: unknown[] = []) => ({ paraphrase: 'p', verdict, files: [], findings });
+  const NOT_READY = VIEW(output('not_ready', FINDINGS));
+  const NONE = { check: null, stale: false, running: false, current_sha256: SHA };
+  const how = 'Change its text, or start it anyway with Start now. An answer to the coordinator\'s question alone does not move it.';
+  const waits = (reason: string, extra: Record<string, unknown> = {}) => ticket('T-1', { ...queued(1), queue_reason: reason, ...extra });
+  const cardFor = async (row: ReturnType<typeof ticket>, check: unknown): Promise<FakeElement> => cardOf(await openTicketPage([row], payload(row, { check }), [], undefined, QUEUE(1)), /^Plan check/);
+  const guidance = (box: FakeElement): string | undefined => box.querySelector('.tk-acts .muted')?.textContent;
+
+  // The whole reason once, its markup as text.
+  const reason = '[major] Decision 3: the line "- Use <b>one</b> file" would have to change: it was agreed (and 1 more)';
+  const box = await cardFor(waits(`plan needs you: ${reason}`), NOT_READY);
+  assert.equal(guidance(box), `The plan needs you: ${reason}. ${how}`);
+  assert.equal(box.textContent.split(reason).length, 2);
+  assert.equal(box.querySelectorAll('b').length, 0);
+
+  // A full stop after the reason, unless it already ends a sentence.
+  for (const [rest, sentence] of [['2 blockers', '2 blockers.'], ['it was agreed.', 'it was agreed.'], ['it was agr…', 'it was agr…'], ['who reads it?', 'who reads it?'], ['keep it!', 'keep it!']]) {
+    assert.equal(guidance(await cardFor(waits(`plan needs you: ${rest}`), NOT_READY)), `The plan needs you: ${sentence} ${how}`);
+  }
+
+  // Whatever the check says: in place of the sentence on a stale one, whose own line stays.
+  const needs = `The plan needs you: 2 blockers. ${how}`;
+  const row = waits('plan needs you: 2 blockers');
+  for (const view of [VIEW(output('ready')), VIEW(null), NONE]) {
+    assert.equal(guidance(await cardFor(row, view)), needs);
+  }
+  const stale = await cardFor(row, VIEW(output('not_ready', FINDINGS), { stale: true }));
+  assert.equal(guidance(stale), needs);
+  assert.deepEqual(stale.querySelectorAll('p.err-text').map((node) => node.textContent), ['This check is stale. Check again.']);
+  assert.doesNotMatch(stale.textContent, /starts on its own/);
+
+  // A check that is not needed promises no start while the plan waits, and its own paragraph without a wait.
+  const why = 'small: 2 scope entries, 310 words';
+  const notNeeded = { check: summary({ state: 'not_needed', check_reason: why, start_note: null }) };
+  const unneeded = await cardFor(waits('plan needs you: 2 blockers', notNeeded), { ...NONE, check_reason: why });
+  assert.deepEqual(unneeded.querySelectorAll('p').map((node) => node.textContent), [`Not needed: ${why}. Check again runs one anyway.`]);
+  assert.equal(guidance(unneeded), needs);
+  assert.doesNotMatch(unneeded.textContent, /starts from the queue|starts on its own/);
+  const free = await cardFor(ticket('T-1', { ...queued(1), ...notNeeded }), { ...NONE, check_reason: why });
+  assert.deepEqual(free.querySelectorAll('p').map((node) => node.textContent), [`Not needed: ${why}. It starts from the queue without a check; Check again runs one anyway.`]);
+  assert.equal(guidance(free), undefined);
+
+  // A draft and a running check have no sentence.
+  assert.equal(guidance(await cardFor(waits('plan needs you: 2 blockers', { draft: true }), NONE)), undefined);
+  assert.equal(guidance(await cardFor(row, { ...NOT_READY, running: true })), undefined);
+  // Other reasons and a ticket outside the queue keep theirs.
+  assert.match(guidance(await cardFor(waits('plan approval required'), NOT_READY))!, /^Its workspace requires your approval of the saved revision/);
+  assert.equal(guidance(await cardFor(waits('plan not ready: 2 blockers, 1 major'), NOT_READY)), 'It starts on its own once the check says ready. Start now starts it anyway.');
+  assert.equal(guidance(await cardFor(ticket('T-1'), NOT_READY)), 'The check only advises: Start now starts it anyway.');
+});
+
 test('ticket client (SF-130): a Task that needs no check: the header line and the card say why; the card shows the rounds and their cost, "at least" with an unknown cost, "no rounds yet" without one', async () => {
   const reason = 'small: 2 scope entries, 310 words';
   const row = ticket('T-1', { check: summary({ state: 'not_needed', check_reason: reason, start_note: null }) });

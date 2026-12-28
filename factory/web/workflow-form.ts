@@ -286,6 +286,7 @@ function fmDraw(): void {
   renderWorkflow();
   scrollBack();
   yamlReveal();
+  wfRevealCompared();
 }
 
 type FmChecked = { content: string } & Pick<Extract<EdCheck, { valid: true }>, 'projection' | 'places'>;
@@ -293,7 +294,7 @@ type FmChecked = { content: string } & Pick<Extract<EdCheck, { valid: true }>, '
 type FmChanged = { draft: EdDraft; fresh: boolean; back: boolean; answer: FmChecked | null };
 
 // The validator accepts at most one edit per request.
-type FmEdit = { change?: { at: string; value: WpItem['value'] }; add?: { after: string; id: string; skill: string }; remove?: string };
+type FmEdit = { change?: { at: string; value: WpItem['value'] }; add?: ({ before: string } | { after: string }) & { id: string; skill: string }; remove?: string };
 
 // Return validation and request failures as text so the caller can keep the draft.
 async function fmAsk(workspace: string, body: { content: string } & FmEdit): Promise<FmChecked | string> {

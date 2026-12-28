@@ -18,6 +18,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, cp, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -31,7 +33,7 @@ import {
 import { captureDashboard } from '../src/dashboard-capture-host.js';
 import { pageScripts, readinessScript } from '../src/dashboard-capture.js';
 import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
-import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
+import { fixtureReply, streamEvents, THEMES } from '../src/dashboard-fixtures.js';
 import { FIRST_FILE } from '../src/dashboard-fixture-workflow.js';
 import { chatLink } from '../src/coordinator.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
@@ -65,6 +67,9 @@ const realChrome = await chromePath({}).catch(() => undefined);
 const socketFits = join(realpathSync(tmpdir()), 'sfd-XXXXXX', 'sf-dashboard-XXXXXX', 'driver', 'tmp', 'com.google.Chrome.XXXXXX', 'SingletonSocket').length <= 107;
 const browserSkip = (): string | false => (realChrome === undefined ? 'no Chrome or Chromium is installed here'
   : !socketFits ? 'the temporary folder\'s path is too long for Chrome\'s socket (set a shorter TMPDIR)' : false);
+// The same for a Chrome that a test starts itself, whose folder stands right under the temporary one.
+const pageSkip = realChrome === undefined ? 'no Chrome or Chromium is installed here'
+  : join(tmpdir(), 'com.google.Chrome.XXXXXX', 'SingletonSocket').length > 107 ? 'the temporary folder\'s path is too long for Chrome\'s socket (set a shorter TMPDIR)' : false;
 const J = '#fixture/SF-1';
 // The Board with a search that leaves a card in each group of Needs you and one with the coordinator.
 const GARDEN = '#board?q=garden';
@@ -104,6 +109,8 @@ const IMPORT_WORKFLOW = '#workflows?ws=fixture&mode=import';
 const CODEX_STEP = '#workflow/software-factory:change_wording';
 // Its step that reads the Task before the Implementer begins.
 const READER = '#workflow/software-factory:read_task';
+// The comparison at that step's rows.
+const COMPARE_READER = `${READER}?view=compare`;
 // The pages of Settings, in the order of its menu. Workflows, its other page, is #workflows.
 const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'];
 const FACTORY = { name: 'software-factory' };
@@ -123,20 +130,20 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflow-file.ts', [SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW]],
     ['workflow-file-editor.ts', [SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW]],
     ['workflow-file-start.ts', [NEW_WORKFLOW, IMPORT_WORKFLOW]],
-    // The page's head with the button of the third view, and that view.
-    ['workflow-view.ts', ['#workflow', '#workflow?view=compare', SYMPHONY]], ['workflow-compare.ts', ['#workflow?view=compare']], ['workflow-graph.ts', ['#workflow']],
+    // The page's head with the button of the third view, and that view, from its top and at one step.
+    ['workflow-view.ts', ['#workflow', '#workflow?view=compare', COMPARE_READER, SYMPHONY]], ['workflow-compare.ts', ['#workflow?view=compare', COMPARE_READER]], ['workflow-graph.ts', ['#workflow']],
     // The planning rows, and a model in words, which the planned ticket's page writes too.
     ['workflow-planning.ts', ['#workflow', READER, SYMPHONY, '#fixture/SF-4/ticket']],
     // The workspace's file as the page's second view: what keeps it, and what draws it.
     ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT]], ['workflow-yaml.ts', ['#workflow?view=yaml', READ_GUIDE, SYMPHONY_EDIT]],
     // "Add a step", a row of the rail.
-    ['workflow-step.ts', ['#workflow']],
+    ['workflow-step.ts', ['#workflow', READER]],
     // The rows of the form's values and their controls: the pages of one step, of the plan check and of
     // that step's values for all workspaces; the rows alone also of the Codex gate, whose lists have no control.
     // The part after the job, and a message's details, which the details' own script opens too.
     ['workflow-landing.ts', ['#workflow', '#workflow/tell_team']],
     // The comparison has the words of the rows, and a panel of the details once a cell is open.
-    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', READER, '#workflow?view=compare', SYMPHONY]], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP, READER, '#workflow?view=compare', SYMPHONY, QUICK_CHECK]], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
+    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', READER, '#workflow?view=compare', COMPARE_READER, SYMPHONY]], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP, READER, '#workflow?view=compare', COMPARE_READER, SYMPHONY, QUICK_CHECK]], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', READER]],
     // The page of Stats, and what it draws of the weekly delivery; its warnings and jobs share a script with the Digest.
     ['stats-page.ts', ['#stats']], ['goals.ts', ['#stats']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the controls of Digest settings share one script; the
@@ -240,7 +247,7 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   }
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, CODEX_STEP, READER, RESULTS].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, CODEX_STEP, READER, COMPARE_READER, RESULTS].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
   assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
@@ -701,7 +708,7 @@ test('a capture with the factory\'s installation and the browser under hidden pa
   await writeFile(join(folder, 'locales', 'credentials.txt'), 'secret');
   // The installation (factory/ of this checkout) under a hidden parent: the checkout's own folder.
   const factory = realpathSync(fileURLToPath(PACKAGE_ROOT));
-  const hashes = ['#workflow', '#workflow?view=compare', SYMPHONY];
+  const hashes = ['#workflow', '#workflow?view=compare', COMPARE_READER, SYMPHONY];
   const captured = await captureDashboard({ worktree: await worktree('wt-hidden'), paths: ['factory/web/workflow-view.ts'], hidden: [dirname(factory), chromeHome], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: chrome.path }, tmp, bwrap });
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
   assert.deepEqual(await scratchLeft(tmp), []);
@@ -867,6 +874,68 @@ test('with the real browser (through a pass-through bwrap): every page of this c
   assert.deepEqual([...taken].sort(), dashboardLabels(ALL.filter((hash) => hash !== '#settings')).sort());
 });
 
+// The capture takes what stands in 1280 × 900 px once the page is ready, without scrolling. The same page
+// and replies here, so that the test can ask where a row stands and what covers it.
+test('with the real browser: once the comparison at the step before Implement is ready, what that step finds stands whole in the picture\'s 1280 × 900 px in both themes, with the workspace that has the step, and nothing scrolls sideways', { skip: pageSkip, timeout: 120_000 }, async (t) => {
+  const factory = fileURLToPath(PACKAGE_ROOT);
+  const server = createServer((request, response) => {
+    void (async () => {
+      const url = new URL(request.url!, 'http://127.0.0.1');
+      const say = (type: string, body: string | Buffer): unknown => response.writeHead(200, { 'content-type': type }).end(body);
+      if (url.pathname === '/api/stream') {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.write(streamEvents(url.searchParams.get('job')).map(({ event, data }) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(''));
+      } else if (url.pathname.startsWith('/api/')) {
+        const reply = fixtureReply(url.pathname, url.searchParams);
+        assert.ok(reply !== undefined, url.pathname);
+        say(reply.kind === 'json' ? 'application/json' : reply.contentType, reply.kind === 'json' ? JSON.stringify(reply.body) : reply.body);
+      } else if (url.pathname.endsWith('.js')) {
+        say('text/javascript', await readFile(join(factory, 'dist', 'web', url.pathname)));
+      } else {
+        const name = url.pathname === '/' ? 'dashboard.html' : url.pathname;
+        say(name.endsWith('.css') ? 'text/css' : name.endsWith('.svg') ? 'image/svg+xml' : 'text/html; charset=utf-8', await readFile(join(factory, 'static', name)));
+      }
+    })().catch((error: unknown) => response.writeHead(500).end(String(error)));
+  });
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const { port } = server.address() as AddressInfo;
+  // Chrome ends at once where it cannot write its settings folder: a home of its own.
+  const home = join(root, 'compare-chrome');
+  await mkdir(home);
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ executablePath: realChrome!, args: ['--no-proxy-server'], env: { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache') } });
+  t.after(() => browser.close());
+  for (const colorScheme of THEMES) {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, colorScheme });
+    await page.goto(`http://127.0.0.1:${port}/${COMPARE_READER}`);
+    await page.waitForFunction(readinessScript(PAGES.get(COMPARE_READER)!));
+    // Run in the page as text, because the types of the tests have no document. A part counts as seen
+    // when the middle of each of its sides, 2 px inside, shows it or what it holds.
+    const seen = await page.evaluate(`(() => {
+      const shows = (node) => {
+        const { left, right, top, bottom } = node.getBoundingClientRect();
+        const [x, y] = [(left + right) / 2, (top + bottom) / 2];
+        return [[left + 2, y], [right - 2, y], [x, top + 2], [x, bottom - 2]].every(([across, down]) => node.contains(document.elementFromPoint(across, down)));
+      };
+      const row = document.querySelector('.cw tr[data-at="steps.read_task.findings"]');
+      return {
+        words: row.innerText.split(/\\s*[\\n\\t]\\s*/).filter((part) => part !== ''),
+        cells: [...row.children].map(shows),
+        columns: [...document.querySelectorAll('.cw thead th')].map((head) => [head.innerText.split('\\n')[0], shows(head)]),
+        sideways: [document.documentElement, ...document.querySelectorAll('#workflow, #workflow *:not(.sr-only)')].filter((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflowX !== 'visible').map((node) => node.tagName + '.' + node.className),
+      };
+    })()`);
+    assert.deepEqual(seen, {
+      words: ['What it finds', 'no such step', 'no such step', 'a comment asking for a change stops the job only here'],
+      cells: [true, true, true, true],
+      columns: [['Value', true], ['All workspaces', true], ['fixture', true], ['software-factory', true]],
+      sideways: [],
+    }, colorScheme);
+    await page.close();
+  }
+});
+
 // A test-only page script: api/workflows answered as an older projection, its step nodes without
 // action_settings and launch_settings (loaded before the dashboard's own scripts).
 const OLDER_WORKFLOWS = `(() => {
@@ -904,7 +973,7 @@ test('with the real browser (through a pass-through bwrap): an older api/workflo
   // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
-  const hashes = ['#workflow', '#workflow?view=compare', SYMPHONY];
+  const hashes = ['#workflow', '#workflow?view=compare', COMPARE_READER, SYMPHONY];
   const { shots } = await captureDashboard({ worktree: tree, paths: ['factory/web/workflow-view.ts'], hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
   for (const shot of shots) {
@@ -942,7 +1011,7 @@ test('in the real bubblewrap with the real browser: #workflow is captured in bot
   }
   await seedFixturePackage(tree);
   await writeFile(join(tree, 'probe.mjs'), 'import { readFileSync } from \'node:fs\';\nconst seen = {};\nfor (const path of process.argv.slice(2)) {\n  try {\n    readFileSync(path);\n    seen[path] = \'read\';\n  } catch (error) {\n    seen[path] = error.code;\n  }\n}\nprocess.stdout.write(JSON.stringify(seen));\n');
-  const hashes = ['#workflow', '#workflow?view=compare', SYMPHONY];
+  const hashes = ['#workflow', '#workflow?view=compare', COMPARE_READER, SYMPHONY];
   const { shots } = await captureDashboard({ worktree: tree, paths: ['factory/web/workflow-view.ts'], hidden: [checkout, home], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: join(folder, basename(real)) }, tmp, bwrap });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
   for (const shot of shots) {
@@ -1488,7 +1557,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual(PAGES.get(READ_GUIDE), { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' });
   // The third for the source of the value that it changes, at the step that is open first.
   assert.deepEqual(PAGES.get(QUICK_CHECK), { selector: '#workflow-file:has([data-wfstep="implement"][aria-pressed="true"]) .wf-inspector .wf-dl dd', text: 'low · set in this file' });
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow?view=compare'), ALL.indexOf('#digest') + 1), ['#workflow?view=compare', SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, '#digest']);
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow?view=compare'), ALL.indexOf('#digest') + 1), ['#workflow?view=compare', COMPARE_READER, SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, '#digest']);
   // The editor waits for the numbered text, its two buttons and the words beside Save.
   assert.deepEqual(PAGES.get(SYMPHONY_EDIT), { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' });
   // The setups wait for the list of the workflows, which has the names in use: New for its name, its
@@ -1507,8 +1576,10 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([all.workspaces, all.selection.workspace, all.selection.shared, all.selection.overlay, all.can_edit_overlay], [workflow.workspaces, '_shared', true, false, true]);
   assert.deepEqual(all.selection.choices?.['steps.implement.effort'], { agent: 'claude', own: true, below: { value: null, from: 'default', setting: null } });
   assert.deepEqual(all.form?.reach, [{ workspace: 'fixture', reads: true, own: [] }, { workspace: 'software-factory', reads: true, own:['steps.implement.effort'] }]);
-  // Both offer "Add a step" after Implement.
-  assert.deepEqual([workflow, all].map(({ form }) => [form?.own_step, form?.own_step_places]), Array(2).fill(['runs', ['implement']]));
+  // Both offer "Add a step" before and after Implement.
+  const places = (side: string, row = 'implement'): object => ({ side, anchor: 'implement', row });
+  assert.deepEqual([workflow.selection, all.selection].map(({ own_step_places: stands }) => stands), Array(2).fill([places('before'), places('after')]));
+  assert.deepEqual([workflow, all].map(({ form }) => form?.own_step), ['runs', 'runs']);
   // The workspace's file, as the YAML view reads it: with a comment and a line longer than the page
   // is wide, of the workflow the page shows, its check among it; a file of its own, not the shared one's.
   const file = jsonOf('/api/workspaces/fixture/workflow-overlay') as OpenedOverlay;
@@ -1530,17 +1601,21 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.ok(Object.values(reviews).every(({ from }) => from === 'default'));
   }
   assert.equal((PAGES.get('#workflow?view=yaml') as { text: string }).text, String(lines.length));
-  // The second workspace has another effort for Implement, a step before it that judges the Task, whose
-  // place no file is named for, and one more step after it, whose findings are comments, so the comparison has a value and a step to tell apart; it is ready with that effort in all three columns.
+  // The second workspace has another effort for Implement, a step before it that judges the Task, and one
+  // more step after it, whose findings are comments, so the comparison has a value and two steps to tell
+  // apart; it is ready with the effort in all three columns, and at the first step with what that finds too.
+  assert.deepEqual(second.selection.own_step_places, [places('before'), places('after', 'change_wording')]);
   const stepsOf = ({ selection }: WorkflowViewPayload) => (selection?.state === 'ok' ? selection.nodes.flatMap((node) => (node.type === 'step' ? [node] : [])) : []);
   assert.deepEqual([all, workflow, second].map((answer) => stepsOf(answer).find(({ id }) => id === 'implement')?.effort), ['medium', 'medium', 'max']);
-  assert.deepEqual([all, workflow, second].map((answer) => stepsOf(answer).filter(({ origin }) => origin === 'inserted').map(({ id, findings, added_in: file }) => [id, findings, file])), [[], [], [['read_task', 'fail', null], ['change_wording', 'comments', 'overlay']]]);
+  assert.deepEqual([all, workflow, second].map((answer) => stepsOf(answer).filter(({ origin }) => origin === 'inserted').map(({ id, findings, added_in: file }) => [id, findings, file])), [[], [], [['read_task', 'fail', 'overlay'], ['change_wording', 'comments', 'overlay']]]);
   // Its page stands right behind the one of the step after Implement, and waits for the step pressed on
-  // the rail and both sentences of its details.
+  // the rail, "Add a step" right before Implement, the choice of what it finds and both sentences of its
+  // details.
+  assert.deepEqual(second.selection.choices?.['steps.read_task.findings'], { values: ['comments', 'fail'], own: true, below: { value: 'comments', from: 'default', setting: null } });
   assert.deepEqual(stepsOf(second).filter(({ id }) => id === 'read_task').map(({ executor_handler, skills, optional, enabled, before_implement: early }) => [executor_handler, skills, optional, enabled, early]), [['claude', ['codebase-design'], true, true, true]]);
   assert.equal(ALL.indexOf(READER), ALL.indexOf(CODEX_STEP) + 1);
   assert.deepEqual(PAGES.get(READER), {
-    selector: '#workflow:has([data-wfstep="read_task"][aria-pressed="true"]) .wf-inspector .wf-purpose', text: 'Claude reads the Task and the code by the skill codebase-design. A comment asking for a change stops the job before the first change.',
+    selector: '#workflow:has([data-wfstep="read_task"][aria-pressed="true"]):has(.ws-add > [data-wf="step:add-before:implement"]):has(.ws-add + [data-wfrow="implement"]) .wf-inspector:has([data-wf^="fm:steps.read_task.findings="]) .wf-purpose', text: 'Claude reads the Task and the code by the skill codebase-design. A comment asking for a change stops the job before the first change.',
   });
   // Codex reads for that step, with the factory's Codex settings. Its page waits for the tag, on the
   // rail and in the details.
@@ -1550,6 +1625,10 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   });
   assert.deepEqual(PAGES.get('#workflow?view=compare'), {
     selector: '.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:fixture:"]) [data-wf^="cell:software-factory:"]', text: 'max',
+  });
+  assert.deepEqual(PAGES.get(COMPARE_READER), {
+    selector: '.cw:has(tr[data-at="steps.implement.effort"] [data-wf^="cell:_shared:"]):has(tr[data-at="steps.implement.effort"] [data-wf^="cell:fixture:"]) tr[data-at="steps.read_task.findings"] [data-wf^="cell:software-factory:"]',
+    text: 'a comment asking for a change stops the job',
   });
   // Its step that reads the plan, on and with a switch, without which the rail and the plan check's
   // details do not count as drawn.

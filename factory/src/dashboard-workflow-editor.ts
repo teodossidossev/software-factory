@@ -23,13 +23,13 @@ const text = z.string().refine((value) => !/\p{Cs}/u.test(value));
 const id = z.string().regex(ID_PATTERN);
 const VALIDATE_BODY = z.strictObject({
   content: text, change: z.strictObject({ at: z.string().regex(WORKFLOW_VALUE_PATTERN), value: z.union([text, z.number(), z.boolean()]).nullable() }).optional(),
-  add: z.strictObject({ after: id, id, skill: id }).optional(), remove: id.optional(),
+  add: z.union([z.strictObject({ after: id, id, skill: id }), z.strictObject({ before: z.literal('implement'), id, skill: id })]).optional(), remove: id.optional(),
 }).refine(({ change, add, remove }) => [change, add, remove].filter((edit) => edit !== undefined).length <= 1);
 const sha256 = z.string().regex(SHA256).nullable();
 const SAVE_BODY = z.strictObject({ content: text, sha256 });
 // A row names a workflow and never the shared settings, which only a former value of extends can be.
 const DEFAULT_BODY = z.union([z.strictObject({ id: id.refine((value) => value !== SHARED_BASE), sha256 }), z.strictObject({ extends: id, sha256 })]);
-const VALIDATE_SHAPE = '{"content": string} with at most one of "change": {"at": <the place of a value of the form>, "value": string | number | boolean | null}, "add": {"after": <step ID>, "id": <step ID>, "skill": <skill name>} and "remove": <step ID>';
+const VALIDATE_SHAPE = '{"content": string} with at most one of "change": {"at": <the place of a value of the form>, "value": string | number | boolean | null}, "add": {"after": <step ID> or "before": "implement", "id": <step ID>, "skill": <skill name>} and "remove": <step ID>';
 const SAVE_SHAPE = '{"content": string, "sha256": <64 lowercase hexadecimal digits> | null}';
 const DEFAULT_SHAPE = 'either {"id": <workflow ID, not shared>, "sha256": <64 lowercase hexadecimal digits> | null} or {"extends": <workflow ID> | "shared", "sha256": <64 lowercase hexadecimal digits> | null}';
 

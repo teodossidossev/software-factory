@@ -35,9 +35,8 @@ import { attachCommandResult, recordCommandRun } from '../src/execution/test-res
 import { commandProved } from '../src/execution/auto-land-evidence.js';
 import type { Workspace } from '../src/registry.js';
 import { OutputTail } from '../src/result-evidence.js';
-import { NOT_SHOWN, projectWorkflowView, readWorkflowView, type WorkflowFilePayload } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, projectWorkflowView, readWorkflowView, type WorkflowFilePayload, type WorkflowViewPayload } from '../src/dashboard-workflow.js';
 import type { WorkflowListPayload } from '../src/dashboard-workflow-catalog.js';
-import { formOf } from '../src/dashboard-workflow-choices.js';
 import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, freezeApprovedAcceptance, READY_FILE } from '../src/ready-to-test.js';
 import { taskSha256 } from '../src/task-file.js';
@@ -1606,6 +1605,59 @@ test('dashboard: api/workflows answers the same whatever the engine file of the 
   });
 });
 
+test('dashboard: the models of the steps before Implement are among the names that the form offers, each under the executor that the step names or, without one, under the one bound to its action in the workflow of its file; one whose file does not load is left out; a workspace\'s own value of such a step counts as its own', async () => {
+  await withConfigDir('dash-workflows-readers', async (config) => {
+    await saveRegistry({ workspaces: Object.fromEntries(['app', 'broken', 'bound', 'web'].map((name) => [name, { read_checkout: join(temp, `${name}-repo`) }])) }, config);
+    await mkdir(join(config, 'workflows'));
+    const put = (name: string, ...lines: string[]): Promise<void> => writeFile(join(config, 'workflows', `${name}.yaml`), ['schema_version: 1', ...lines, ''].join('\n'));
+    const reads = (id: string, more: string): string => `  - {before: implement, step: {id: ${id}, action: skill, skills: [tdd], ${more}}}`;
+    await put('_shared', 'extends: classic', 'insert_before:', reads('look', 'model: shared-look'));
+    await put('app', 'extends: shared', 'steps: {look: {effort: low}}', 'insert_before:', reads('codex_look', 'executor: codex, model: gpt-look'));
+    await put('bound', 'extends: classic', 'bindings: {actions: {skill: {executor: codex, handler: skill}}}', 'insert_before:', reads('look', 'model: gpt-bound'));
+    // The entry names a step that no template has, so nothing says who runs the action of the other one.
+    await put('broken', 'extends: classic', 'steps: {nowhere: {effort: low}}', 'insert_before:', reads('look', 'model: lost-look'), reads('named', 'executor: claude, model: named-look'));
+    const settings = loadConfig({ HOME: temp, SF_STATE_DIR: join(temp, 'dash-workflows-readers-state') });
+    for (const name of ['web', 'app', '_shared']) {
+      assert.deepEqual((await readWorkflowView(name, config, true, settings))!.form?.models, { claude: ['named-look', 'shared-look'], codex: ['gpt-bound', 'gpt-look'] }, name);
+    }
+    const shared = (await readWorkflowView('_shared', config, true, settings))!;
+    assert.deepEqual(shared.form?.reach?.map(({ workspace, own }) => [workspace, own.filter((at) => at.startsWith('steps.look.'))]), [
+      ['app', ['steps.look.effort']], ['bound', ['steps.look.model']], ['broken', ['steps.look.model']], ['web', []],
+    ]);
+  });
+});
+
+test('dashboard: a model counts for the executor that its step names as the workflow of its own file binds it, whichever workspace is shown: an alias from the shared settings, the same one bound otherwise, and in a file that does not load a name that it or what it extends binds; an alias that nothing binds leaves its model out', async () => {
+  await withConfigDir('dash-workflows-aliases', async (config) => {
+    const names = ['aliased', 'broken', 'other', 'plain', 'unknown'];
+    await saveRegistry({ workspaces: Object.fromEntries(names.map((name) => [name, { read_checkout: join(temp, `${name}-repo`) }])) }, config);
+    await mkdir(join(config, 'workflows'));
+    const put = (name: string, ...lines: string[]): Promise<void> => writeFile(join(config, 'workflows', `${name}.yaml`), ['schema_version: 1', ...lines, ''].join('\n'));
+    const reads = (id: string, executor: string, model: string, place = 'before'): string => `  - {${place}: implement, step: {id: ${id}, executor: ${executor}, action: skill, skills: [tdd], model: ${model}}}`;
+    const binds = (name: string, handler: string, more = ''): string => `bindings: {executors: {${name}: {kind: agent, handler: ${handler}}}${more}}`;
+    await put('_shared', 'extends: classic', binds('thinker', 'codex'));
+    await put('aliased', 'extends: shared', 'insert_before:', reads('look', 'thinker', 'gpt-inherited'), reads('second', 'claude', 'claude-plain'), 'insert_after:', reads('look_back', 'thinker', 'gpt-behind', 'after'));
+    // The same alias for the other agent, to which the action is then bound.
+    await put('other', 'extends: classic', binds('thinker', 'claude', ', actions: {skill: {executor: thinker, handler: skill}}'), 'insert_before:', reads('look', 'thinker', 'claude-other'));
+    // Two files that do not load: one names a step that is nowhere, the other extends no workflow.
+    await put('broken', 'extends: shared', binds('here', 'claude'), 'steps: {nowhere: {effort: low, model: lost-step}, codex_gate: {model: gpt-gate}}', 'insert_before:', reads('look', 'thinker', 'gpt-broken'), reads('second', 'here', 'claude-here'), reads('third', 'nobody', 'lost-alias'));
+    await put('unknown', 'extends: gone', binds('here', 'codex'), 'insert_before:', reads('look', 'here', 'gpt-here'), reads('second', 'thinker', 'lost-base'));
+    const settings = loadConfig({ HOME: temp, SF_STATE_DIR: join(temp, 'dash-workflows-aliases-state') });
+    const same = async (names: string[]): Promise<void> => {
+      for (const name of names) {
+        const view = (await readWorkflowView(name, config, true, settings))!;
+        assert.equal(view.selection?.state, 'ok', name);
+        assert.deepEqual(view.form?.models, { claude: ['claude-here', 'claude-other', 'claude-plain'], codex: ['gpt-behind', 'gpt-broken', 'gpt-gate', 'gpt-here', 'gpt-inherited'] }, name);
+      }
+    };
+    await same(['plain', 'other', 'aliased', '_shared']);
+    // A fault in the shared file takes none of them from the workspace that has a workflow without it.
+    await put('_shared', 'extends: classic', binds('thinker', 'codex'), 'steps: {nowhere: {effort: low}}');
+    assert.equal((await readWorkflowView('aliased', config, true, settings))!.selection?.state, 'invalid');
+    await same(['other']);
+  });
+});
+
 test('dashboard: what the Workflow page\'s form offers: the efforts and the model names in use, each once under the agent that runs it, none of a broken file or of one that may be a path; choices: each model and effort a workspace can choose, with what holds without its own file, none without layers', async () => {
   await withConfigDir('dash-workflows-form', async (config) => {
     await saveRegistry({ workspaces: Object.fromEntries(['app', 'bad', 'web'].map((name) => [name, { read_checkout: join(temp, `${name}-repo`) }])) }, config);
@@ -1623,20 +1675,15 @@ test('dashboard: what the Workflow page\'s form offers: the efforts and the mode
     const efforts = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh'] };
     const models = { claude: ['app-check', 'app-fix', 'app-polish', 'claude-opus-5-5', 'claude-sonnet-5-1', 'shared-fix', 'web-gate'], codex: ['gpt-check', 'gpt-factory', 'gpt-revise', 'gpt-shared', 'gpt-web'] };
     const app = await view();
-    assert.deepEqual(app.form, { models, efforts, own_step: 'runs', own_step_places: ['implement'] });
-    // Whether a step of the user's own runs, and after which steps one can stand: one that is there already
-    // takes no place away, and a step that implements inside a group gives none.
+    assert.deepEqual(app.form, { models, efforts, own_step: 'runs' });
+    // Whether a step of the user's own that reads the change runs, and the places where one more can stand:
+    // with the reviews off the one before Implement alone.
+    const placesIn = ({ selection }: WorkflowViewPayload): unknown => (selection?.state === 'ok' ? selection.own_step_places?.map(({ side, anchor, row }) => `${side} ${anchor} at ${row}`) : undefined);
     const off = (await readWorkflowView('app', config, true, loadConfig({ HOME: temp, SF_STATE_DIR: stateRoot, SF_REVIEW: 'off' })))!;
-    assert.deepEqual([off.form?.own_step, off.form?.own_step_places], ['reviews_off', ['implement']]);
-    const shared = (await readWorkflowView('_shared', config, true, settings))!;
-    assert.deepEqual([shared.form?.own_step, shared.form?.own_step_places], ['runs', ['implement']]);
-    assert.ok(app.selection?.state === 'ok');
-    const { nodes } = app.selection;
-    const implement = nodes.find((node) => node.id === 'implement')! as Extract<(typeof nodes)[number], { type: 'step' }>;
-    const root = nodes.find((node) => node.parent === null)!;
-    const inside = nodes.find((node) => node.type === 'group' && node.parent === root.id)!;
-    const more = [...nodes, { ...implement, id: 'second', parent: root.id }, { ...implement, id: 'reads', parent: root.id, action_handler: 'skill' }, { ...implement, id: 'third', parent: inside.id }];
-    assert.deepEqual((await formOf('app', { nodes: more }, ['app'], config, settings)).own_step_places, ['implement', 'second']);
+    assert.deepEqual([off.form?.own_step, placesIn(off)], ['reviews_off', ['before implement at implement']]);
+    for (const read of [app, (await readWorkflowView('_shared', config, true, settings))!]) {
+      assert.deepEqual([read.form?.own_step, placesIn(read)], ['runs', ['before implement at implement', 'after implement at implement']]);
+    }
     const invalid = await view('bad');
     // An invalid file has no form.
     assert.deepEqual([invalid.selection!.state, Object.hasOwn(invalid, 'form')], ['invalid', false]);
@@ -2207,14 +2254,15 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     const [change, add] = ['"change":{"at":"steps.fix.model","value":"x"}', '"add":{"after":"implement","id":"tdd","skill":"tdd"}'];
     const steps = [
       ...['null', '[]', '"tdd"', '{}', '{"after":"implement","id":"tdd"}', '{"after":"implement","id":"tdd","skill":"tdd","extra":1}', '{"after":"implement","id":"tdd","skill":["tdd"]}',
-        '{"after":"implement","id":"Tdd","skill":"tdd"}', '{"after":"implement","id":"tdd","skill":"../tdd"}', '{"after":"implement\\n","id":"tdd","skill":"tdd"}', '{"after":"","id":"tdd","skill":"tdd"}'].map((value) => `"add":${value}`),
+        '{"after":"implement","id":"Tdd","skill":"tdd"}', '{"after":"implement","id":"tdd","skill":"../tdd"}', '{"after":"implement\\n","id":"tdd","skill":"tdd"}', '{"after":"","id":"tdd","skill":"tdd"}', '{"before":"implement","after":"implement","id":"tdd","skill":"tdd"}',
+        '{"before":"implement","id":"tdd"}', '{"before":"implement","id":"tdd","skill":"tdd","extra":1}', '{"before":"fix","id":"tdd","skill":"tdd"}', '{"before":"","id":"tdd","skill":"tdd"}', '{"id":"tdd","skill":"tdd"}'].map((value) => `"add":${value}`),
       ...['null', '1', '["tdd"]', '""', '"Tdd"', '"steps.tdd"', '"tdd "'].map((value) => `"remove":${value}`),
       `${change},${add}`, `${change},"remove":"tdd"`, `${add},"remove":"tdd"`, `${change},${add},"remove":"tdd"`,
     ].map((keys) => `{"content":"x",${keys}}`);
     for (const body of ['{}', '{"content":1}', '{"content":null}', '{"content":"x","sha256":null}', '[]', 'null', '"x"', '{"content":"\\ud800"}', `{${change}}`, `{${add}}`, '{"remove":"tdd"}', ...changes, ...steps]) {
       const reply = await sent(validate, undefined, { body });
       assert.deepEqual([reply.status, JSON.parse(reply.body).error], [400, {
-        code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string} with at most one of "change": {"at": <the place of a value of the form>, "value": string | number | boolean | null}, "add": {"after": <step ID>, "id": <step ID>, "skill": <skill name>} and "remove": <step ID>; no other keys, and the strings must be well-formed.',
+        code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string} with at most one of "change": {"at": <the place of a value of the form>, "value": string | number | boolean | null}, "add": {"after": <step ID> or "before": "implement", "id": <step ID>, "skill": <skill name>} and "remove": <step ID>; no other keys, and the strings must be well-formed.',
       }], body);
     }
     for (const body of ['{"content":"x"}', '{"content":"x","sha256":"ABC"}', `{"content":"x","sha256":"${'A'.repeat(64)}"}`, `{"content":"x","sha256":"${'a'.repeat(63)}"}`, '{"content":null,"sha256":null}',
@@ -2258,6 +2306,12 @@ test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every ac
     assert.deepEqual(changed, { ok: true, result: { ...plain.result, content: commented.replace('low', 'max') } });
     const back = JSON.parse((await sent(validate, { content: commented, change: { at: 'steps.fix.effort', value: null } })).body);
     assert.equal(back.result.content, `${STARTER}    # kept\n`);
+    // With add: a step on either side of Implement, and the places of the draft that has it.
+    for (const [side, list, row] of [['before', 'insert_before', 'implement'], ['after', 'insert_after', 'tdd']] as const) {
+      const added = JSON.parse((await sent(validate, { content: commented, add: { [side]: 'implement', id: 'tdd', skill: 'tdd' } })).body);
+      assert.equal(added.result.content, `${commented}${list}:\n  - ${side}: implement\n    step:\n      id: tdd\n      executor: claude\n      action: skill\n      skills: [tdd]\n      optional: true\n`, JSON.stringify(added));
+      assert.deepEqual(added.result.projection.own_step_places, [{ side: 'before', anchor: 'implement', row: 'implement' }, { side: 'after', anchor: 'implement', row: side === 'after' ? row : 'implement' }]);
+    }
     for (const [at, value, lines] of [
       ['steps.simplify.enabled', false, '  simplify:\n    enabled: false\n'], ['planning.task_check.enabled', false, 'planning:\n  task_check:\n    enabled: false\n'],
       ['planning.task_check.executor', 'claude', 'planning:\n  task_check:\n    executor: claude\n'], ['planning.plan_revision.rounds', 2, 'planning:\n  plan_revision:\n    rounds: 2\n'],

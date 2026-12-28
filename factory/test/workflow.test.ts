@@ -5704,7 +5704,7 @@ test('the settings over a template with two Implement steps: insert_before goes 
 // The nodes of a view that have the mark of a reader before Implement.
 const earlyIn = ({ nodes }: Pick<ReturnType<typeof projectWorkflowView>, 'nodes'>): unknown[] => nodes.flatMap((node) => (Object.hasOwn(node, 'before_implement') ? [[node.id, (node as { before_implement?: unknown }).before_implement]] : []));
 
-test('a reader before Implement on the Workflow page: its place and its mark, no file and no choices, also in the shared settings; its values are those of its file', async () => {
+test('a reader before Implement on the Workflow page: its place and its mark, its file and its choices as after Implement, also in the shared settings; its values are those of its file, and where a file changes them is said', async () => {
   const text = differences('classic', ...readersOf(readerLine('look_first', ', model: claude-sonnet-5, optional: true')), ...insertOf('implement', 'id: look_back, executor: claude, action: skill, skills: [tdd]'));
   const views = [
     projectWorkflowView('demo', await loadWorkflow('demo', await settings(text)), ENTRY, VIEW_CONFIG), projectWorkflowView('_shared', await loadWorkflow(undefined, await sharing(text)), undefined, VIEW_CONFIG),
@@ -5713,12 +5713,29 @@ test('a reader before Implement on the Workflow page: its place and its mark, no
   for (const [index, view] of views.entries()) {
     const [reader, after] = [view.nodes.find(({ id }) => id === 'look_first')!, view.nodes.find(({ id }) => id === 'look_back')!];
     assert.ok(reader.type === 'step' && after.type === 'step');
-    assert.deepEqual([reader.origin, reader.added_in, reader.overlay_paths, reader.findings, reader.model, reader.skills, reader.optional], ['inserted', null, ['insert_before[].step'], 'comments', 'claude-sonnet-5', ['tdd'], true]);
-    assert.deepEqual([after.added_in, after.overlay_paths], [['overlay', 'shared', null][index], ['insert_after[].step']]);
+    const file = ['overlay', 'shared', null][index];
+    assert.deepEqual([reader.origin, reader.added_in, reader.overlay_paths, reader.findings, reader.model, reader.skills, reader.optional], ['inserted', file, ['insert_before[].step'], 'comments', 'claude-sonnet-5', ['tdd'], true]);
+    assert.deepEqual([after.added_in, after.overlay_paths], [file, ['insert_after[].step']]);
     const of = (id: string): string[] => Object.keys(view.choices!).filter((key) => key.startsWith(`steps.${id}.`));
-    assert.deepEqual([of('look_first'), of('look_back')], [[], ['steps.look_back.model', 'steps.look_back.effort', 'steps.look_back.findings']]);
+    assert.deepEqual([of('look_first'), of('look_back')], [['model', 'effort', 'enabled', 'findings'].map((field) => `steps.look_first.${field}`), ['steps.look_back.model', 'steps.look_back.effort', 'steps.look_back.findings']]);
+    assert.deepEqual([view.choices!['steps.look_first.findings'], view.choices!['steps.look_back.findings']!.values], [{ values: ['comments', 'fail'], own: false, below: { value: 'comments', from: 'default', setting: null } }, ['fix', 'comments']]);
     assert.ok(view.lines.look_first !== undefined);
     assert.deepEqual(earlyIn(view), [['look_first', true]]);
+  }
+  // An entry of insert_after that puts a reader in front of the Implement that runs: its place is there.
+  const behindOff = JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { implement: { executor: 'claude', handler: 'implement' }, skill: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'write', executor: 'claude', action: 'implement', optional: true, enabled: false }, { id: 'implement', executor: 'claude', action: 'implement' }] },
+  });
+  for (const [workspace, entry, file] of [['demo', ENTRY, 'overlay'], ['_shared', undefined, 'shared']] as const) {
+    for (const more of ['', ', optional: true']) {
+      const view = projectWorkflowView(workspace, buildWorkflow('own', behindOff, { workspace, text: differences('own', ...insertOf('write', `id: look, executor: claude, action: skill, skills: [tdd]${more}`)) }), entry, VIEW_CONFIG);
+      const look = view.nodes.find(({ id }) => id === 'look')!;
+      assert.ok(look.type === 'step');
+      assert.deepEqual([earlyIn(view), look.added_in, look.overlay_paths, view.choices!['steps.look.findings']?.values], [[['look', true]], file, ['insert_after[].step'], ['comments', 'fail']]);
+      assert.equal(Object.hasOwn(view.choices!, 'steps.look.enabled'), more !== '');
+    }
   }
   // The template writes the first reader itself, and the settings patch it and add another behind it.
   const template = JSON.stringify({
@@ -5726,15 +5743,23 @@ test('a reader before Implement on the Workflow page: its place and its mark, no
     bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { implement: { executor: 'claude', handler: 'implement' }, skill: { executor: 'claude', handler: 'skill' } } },
     flow: { id: 'root', kind: 'sequential', children: [{ id: 'look', executor: 'claude', action: 'skill', skills: ['tdd'], optional: true }, { id: 'implement', executor: 'claude', action: 'implement' }] },
   });
+  const fields = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'findings'];
   for (const [workspace, entry] of [['demo', ENTRY], ['_shared', undefined]] as const) {
-    const built = buildWorkflow('own', template, { workspace, text: differences('own', 'steps: {look: {model: claude-sonnet-5, enabled: false}}', ...readersOf(readerLine('look_next'))) });
+    const built = buildWorkflow('own', template, { workspace, text: differences('own', 'steps: {look: {model: claude-sonnet-5, enabled: false, findings: fail}}', ...readersOf(readerLine('look_next'))) });
     const view = projectWorkflowView(workspace, built, entry, VIEW_CONFIG);
     const steps = view.nodes.filter((node) => node.type === 'step');
     assert.deepEqual(steps.slice(0, 2).map(({ id, origin, added_in, overlay_paths, findings, model, enabled }) => [id, origin, added_in, overlay_paths, findings, model, enabled]), [
-      ['look', 'template', null, ['insert_before[].step'], 'comments', 'claude-sonnet-5', false], ['look_next', 'inserted', null, ['insert_before[].step'], 'comments', null, true],
+      ['look', 'template', null, [...fields, 'enabled'].map((field) => `steps.look.${field}`), 'fail', 'claude-sonnet-5', false],
+      ['look_next', 'inserted', workspace === 'demo' ? 'overlay' : 'shared', ['insert_before[].step'], 'comments', null, true],
     ]);
     assert.ok(steps[2]!.overlay_paths.includes('steps.implement.model'));
-    assert.deepEqual(Object.keys(view.choices!).filter((key) => key.startsWith('steps.')), ['steps.implement.model', 'steps.implement.effort']);
+    assert.deepEqual(Object.keys(view.choices!).filter((key) => key.startsWith('steps.')), [
+      ...['model', 'effort', 'enabled', 'findings'].map((field) => `steps.look.${field}`), ...['model', 'effort', 'findings'].map((field) => `steps.look_next.${field}`), 'steps.implement.model', 'steps.implement.effort',
+    ]);
+    assert.deepEqual(view.choices!['steps.look.findings'], { values: ['comments', 'fail'], own: true, below: { value: 'comments', from: 'default', setting: null } });
+    // One that is not optional cannot be switched off.
+    const always = projectWorkflowView(workspace, buildWorkflow('own', template.replace(',"optional":true', ''), { workspace, text: differences('own') }), entry, VIEW_CONFIG);
+    assert.deepEqual([(always.nodes.find(({ id }) => id === 'look') as { overlay_paths: string[] }).overlay_paths, Object.hasOwn(always.choices!, 'steps.look.enabled')], [fields.map((field) => `steps.look.${field}`), false]);
     // One of the template that is off has the mark too.
     assert.deepEqual(earlyIn(view), [['look', true], ['look_next', true]]);
   }
@@ -5743,6 +5768,75 @@ test('a reader before Implement on the Workflow page: its place and its mark, no
   await putOwn(root);
   const alone = projectWorkflowView('demo', await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers), ENTRY, VIEW_CONFIG);
   assert.deepEqual([alone.nodes.map(({ id }) => id), earlyIn(alone)], [['readers', 'first', 'second'], []]);
+});
+
+test('the places for a step more: before Implement where the settings insert, also with the reviews off; after each Implement that surely runs while no step stands there, otherwise behind the last one of the row alone, and only when Fix follows and no file wrote a transition there', async () => {
+  const claude = (id: string, action: string, more: object = {}): object => ({ id, executor: 'claude', action, ...more });
+  const reader = (id: string, more: object = {}): object => claude(id, 'skill', { skills: ['tdd'], ...more });
+  const when = { when: { fact: 'fix_due', equals: true } };
+  const off = { optional: true, enabled: false };
+  const [implement, write, tidy, fix] = [claude('implement', 'implement'), claude('write', 'implement'), claude('tidy', 'simplify'), claude('fix', 'fix', when)];
+  const loaded = (children: object[], transitions?: object[]): BuiltWorkflow => buildWorkflow('own', JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: Object.fromEntries(['implement', 'fix', 'skill', 'simplify'].map((action) => [action, { executor: 'claude', handler: action }])) },
+    flow: { id: 'root', kind: 'sequential', children }, ...(transitions === undefined ? {} : { transitions }),
+  }), { workspace: 'demo', text: differences('own') });
+  const placesOn = (built: BuiltWorkflow, review = true): unknown => projectWorkflowView('demo', built, ENTRY, { ...VIEW_CONFIG, review }).own_step_places;
+  const before = { side: 'before', anchor: 'implement', row: 'implement' };
+  const after = (anchor: string, row = anchor): object => ({ side: 'after', anchor, row });
+  const comments = { findings: 'comments' };
+  const cases: Array<[children: object[], places: object[], transitions?: object[]]> = [
+    [[implement, fix], [before, after('implement')]],
+    [[reader('look'), reader('more', off), implement, fix], [before, after('implement')]],
+    [[implement, reader('one'), fix], [before, after('implement', 'one')]],
+    [[reader('look'), implement, reader('one'), reader('two'), fix], [before, after('implement', 'two')]],
+    // One that is off is a step of the row, at its end and alone.
+    [[implement, reader('one'), reader('two', off), fix], [before, after('implement', 'two')]],
+    [[implement, reader('one', off), fix], [before, after('implement', 'one')]],
+    // Two Implement steps: each, or the one with steps behind it.
+    [[implement, write, fix], [before, after('implement'), after('write')]],
+    [[implement, write, reader('one'), fix], [before, after('write', 'one')]],
+    // An Implement that is off or has a condition takes none, on either side.
+    [[claude('implement', 'implement', off), fix], []],
+    [[claude('implement', 'implement', when), fix], []],
+    [[claude('implement', 'implement', off), write, fix], [after('write')]],
+    [[implement, claude('write', 'implement', when), fix], [before, after('implement')]],
+    // Another step between the reader and Fix, also a second Implement.
+    [[implement, reader('one'), tidy, fix], [before]],
+    [[implement, reader('one'), write, fix], [before]],
+    // Without Fix, or with one that is off: none behind a reader, and the first one all the same.
+    [[implement, reader('one', comments)], [before]],
+    [[implement, reader('one', comments), claude('fix', 'fix', { ...when, ...off })], [before]],
+    [[implement], [before, after('implement')]],
+    [[implement, claude('fix', 'fix', { ...when, ...off })], [before, after('implement')]],
+    // A transition that a file wrote from the reader or to it.
+    [[implement, reader('one', comments), fix], [before], [{ id: 'mine', from: { node: 'one', status: 'fail' }, to: 'fix' }]],
+    [[implement, reader('one', comments), fix], [before], [{ id: 'mine', from: { node: 'implement', status: 'fail' }, to: 'one' }]],
+    [[implement, reader('one'), fix], [before, after('implement', 'one')], [{ id: 'mine', from: { node: 'implement', status: 'fail' }, to: 'fix' }]],
+    // No Implement.
+    [[tidy, fix], []],
+  ];
+  for (const [children, places, transitions] of cases) {
+    const built = loaded(children, transitions);
+    const name = JSON.stringify([children, transitions]);
+    assert.deepEqual(placesOn(built), places, name);
+    assert.deepEqual(placesOn(built, false), places.filter((place) => place === before), name);
+  }
+  // Where a row has no place after it, a second reader that a file inserts all the same is refused by the
+  // settings, which the check of a draft shows. Only a template of the factory can be such a workflow.
+  const joining = (children: object[], transitions?: object[]): string[] => failureSync(() => buildWorkflow('own', JSON.stringify({ ...loaded([implement, fix]).workflow, flow: { id: 'root', kind: 'sequential', children }, ...(transitions === undefined ? {} : { transitions }) }), {
+    workspace: 'demo', text: differences('own', ...insertOf('implement', 'id: late, executor: claude, action: skill, skills: [tdd]')),
+  }));
+  const [between, noFix, written] = ['Put this step behind fix: between implement and fix stand only the readers.', 'The step late needs the step fix, which stands in the job\'s sequence behind the readers.', 'No transition begins or ends at a reader of a row: remove it.'];
+  const without = cases.filter(([children, places]) => places.length === 1 && children.some((node) => (node as Step).id === 'one'));
+  assert.deepEqual(without.map(([children, , transitions]) => joining(children, transitions).at(-1)!.replace(/^\S+ \S+: /, '')), [between, between, noFix, noFix, written, written]);
+  // Commands and questions before Implement are no places after it, and the page of one workflow has none.
+  const classic = await loadWorkflow('demo', await settings(differences('classic', ...readersOf(entryOf(SETUP), entryOf(READY)))));
+  assert.deepEqual([placesOn(classic), placesOn(await loadWorkflow(undefined, await sharing(differences('classic'))))], [[before, after('implement')], [before, after('implement')]]);
+  assert.equal(Object.hasOwn(pageOf(await loadChosen(await worldOf({ 'demo/careful.yaml': differences('classic') }))), 'own_step_places'), false);
+  const { root } = await ownWorld(differences('quick-look'));
+  await putOwn(root);
+  assert.deepEqual(placesOn(await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers)), []);
 });
 
 test('sf workflow validate has no warning for a reader before Implement, judging or not, in an own file of differences and in the settings over it; the step after Implement keeps its own', async () => {
@@ -5766,8 +5860,8 @@ test('readers before Implement and an own file over the default: its readers sta
   assert.deepEqual(loaded.workflow.flow.children.slice(0, 4).map(({ id }) => id), ['look_first', 'judge', 'mine', 'implement']);
   assert.deepEqual([validate('quick').status, validate('quick').lines], [0, []]);
   const page = pageOf(loaded);
-  assert.deepEqual(kindsOf(page, 'look_first'), { model: ['opus', 'own'], effort: ['low', 'shared'], skills: [['tdd'], 'shared'], enabled: [true, null], findings: ['comments', null], added_in: null });
-  assert.deepEqual(kindsOf(page, 'judge'), { model: [null, null], effort: ['high', 'own'], skills: [['tdd'], 'overlay'], enabled: [true, null], findings: ['fail', 'overlay'], added_in: null });
+  assert.deepEqual(kindsOf(page, 'look_first'), { model: ['opus', 'own'], effort: ['low', 'shared'], skills: [['tdd'], 'shared'], enabled: [true, null], findings: ['comments', null], added_in: 'shared' });
+  assert.deepEqual(kindsOf(page, 'judge'), { model: [null, null], effort: ['high', 'own'], skills: [['tdd'], 'overlay'], enabled: [true, null], findings: ['fail', 'overlay'], added_in: 'overlay' });
   assert.deepEqual(kindsOf(page, 'mine'), { model: [null, null], effort: [null, null], skills: [['tdd'], 'own'], enabled: [true, null], findings: ['fail', 'own'], added_in: null });
   const steps = page.nodes.filter((node) => node.type === 'step').slice(0, 3);
   assert.deepEqual(steps.map(({ overlay_paths: paths }) => paths), steps.map(() => ['insert_before[].step']));

@@ -232,8 +232,8 @@ test('a step named as what every object inherits is a step like any other: chang
   assert.deepEqual([Object.hasOwn(Object, 'model'), Object.hasOwn(Object, 'effort'), ({} as { model?: unknown }).model], [false, false, undefined]);
 });
 
-const addedTo = (content: string, step: WorkflowNewStep = HUMAN): string => {
-  const result = addWorkflowStep(content, step);
+const addedTo = (content: string, step: WorkflowNewStep = HUMAN, row: readonly string[] = []): string => {
+  const result = addWorkflowStep(content, step, row);
   assert.ok('content' in result, `not added: ${JSON.stringify(result)}`);
   return result.content;
 };
@@ -308,6 +308,80 @@ test('a step added and removed again leaves the text byte for byte', () => {
       assert.equal(removedFrom(addedTo(form), 'human-review'), form, JSON.stringify(form));
     }
   }
+});
+
+// The step before Implement, its entry and the block with it alone.
+const EARLY: WorkflowNewStep = { before: 'implement', id: 'human-review', skill: 'human-review' };
+const EARLY_ENTRY = ENTRY.replace('after:', 'before:');
+const EARLY_BLOCK = BLOCK.replaceAll('after:', 'before:');
+
+test('a step added before Implement: the block at the end of the file where the list is missing, otherwise the last entry of the list, behind the comments that stand in the entry before it; a comment above, below and between the entries stays where it was, and removing gives the text back', () => {
+  for (const [text, next] of [
+    ['', EARLY_BLOCK], [HEAD, `${HEAD}${EARLY_BLOCK}`], [HEAD.slice(0, -1), `${HEAD}${EARLY_BLOCK.slice(0, -1)}`], [`${HEAD}...\n# after\n`, `${HEAD}${EARLY_BLOCK}...\n# after\n`],
+    [`${HEAD}${BLOCK.replaceAll('human-review', 'tidy')}`, `${HEAD}${BLOCK.replaceAll('human-review', 'tidy')}${EARLY_BLOCK}`],
+    [`${HEAD}insert_before: # none yet\nlimits:\n  cost_usd: 5\n`, `${HEAD}insert_before: # none yet\n${EARLY_ENTRY}limits:\n  cost_usd: 5\n`],
+  ] as const) {
+    assert.equal(addedTo(text, EARLY), next, JSON.stringify(text));
+    assert.equal(addedTo(crlf(text), EARLY), text.includes('\n') ? crlf(next) : next, `CRLF ${JSON.stringify(text)}`);
+  }
+  const [head, tail] = [`${HEAD}insert_before: # ours\n  # the first\n  - {before: implement, step: {id: one}} # in brackets\n  # the second\n  - before: implement\n    step:\n      id: two # its name\n      # inside it\n`, '  # below\n\nlimits:\n  cost_usd: 5\n'];
+  assert.equal(addedTo(`${head}${tail}`, EARLY), `${head}${EARLY_ENTRY}${tail}`);
+  assert.equal(addedTo(crlf(`${head}${tail}`), EARLY), crlf(`${head}${EARLY_ENTRY}${tail}`));
+  // A comment of the entry stays in it over a blank line too, and the blank line above another one stays there.
+  const spaced = `${head}\n      # effort: low\n\n\n    # its end\n`;
+  assert.equal(addedTo(`${spaced}\n${tail}`, EARLY), `${spaced}${EARLY_ENTRY}\n${tail}`);
+  assert.equal(addedTo(crlf(`${spaced}\n${tail}`), EARLY), crlf(`${spaced}${EARLY_ENTRY}\n${tail}`));
+  for (const text of [HEAD, `${head}${tail}`, `${spaced}\n${tail}`, spaced, `${head}${tail}`.trimEnd(), head, head.slice(0, -1), `${HEAD}${BLOCK.replaceAll('human-review', 'tidy')}`]) {
+    for (const form of [text, crlf(text)]) {
+      assert.equal(removedFrom(addedTo(form, EARLY), 'human-review'), form, JSON.stringify(form));
+    }
+  }
+  assert.deepEqual(loaded(addedTo(`${HEAD}insert_before:\n  - {before: implement, step: {id: look, executor: claude, action: skill, skills: [tdd]}}\n`, EARLY)).flow.children.slice(0, 3).map((node) => [node.id, (node as { findings?: string }).findings]),
+    [['look', 'comments'], ['human-review', 'comments'], ['implement', undefined]]);
+});
+
+test('a step added after Implement goes behind the last entry of the file that puts a step of the row there, and to the front of the list where none does; each comment stays with its entry', () => {
+  const [tidy, look, other] = [
+    '  # makes it small\n  - after: implement\n    step:\n      id: tidy\n      action: simplify\n', '  # reads it\n  - after: implement\n    step:\n      id: look\n      # in it\n      action: skill\n        # deep\n', '  # last\n  - after: clean\n    step: {id: other}\n',
+  ];
+  const file = (...entries: string[]): string => `${HEAD}insert_after: # ours\n${entries.join('')}# end\n`;
+  // Beside an entry with another action at the same Implement: behind the reader, and in front without one.
+  for (const [entries, row, next] of [
+    [[tidy, look, other], ['look'], [tidy, look, ENTRY, other]], [[look, tidy], ['look'], [look, ENTRY, tidy]], [[tidy, other], [], [ENTRY, tidy, other]],
+    [[look, tidy, look.replace('id: look', 'id: more')], ['look', 'more'], [look, tidy, look.replace('id: look', 'id: more'), ENTRY]],
+    // A reader of a file below has no entry here, and a name that no entry has moves nothing.
+    [[tidy, look], ['shared_look', 'look'], [tidy, look, ENTRY]], [[tidy, other], ['shared_look'], [ENTRY, tidy, other]],
+  ] as const) {
+    assert.equal(addedTo(file(...entries), HUMAN, row), file(...next), JSON.stringify(row));
+    assert.equal(addedTo(crlf(file(...entries)), HUMAN, row), crlf(file(...next)), `CRLF ${JSON.stringify(row)}`);
+    assert.equal(removedFrom(file(...next), 'human-review'), file(...entries));
+  }
+});
+
+test('a step before Implement is changed, given back and removed in its own entry, and one that both lists have is refused', () => {
+  const [one, two] = ['one', 'two'].map((id) => `  # ${id}\n  - before: implement\n    step:\n      id: ${id}\n      action: skill # reads\n      skills: [tdd]\n`) as [string, string];
+  const file = `${HEAD}insert_before: # ours\n${one}${two}  # below\n${BLOCK}`;
+  for (const [field, value] of [['model', 'opus'], ['effort', 'low'], ['findings', 'fail'], ['enabled', false]] as const) {
+    const next = changed(file, `steps.two.${field}`, value);
+    assert.equal(next, file.replace(two, `${two}      ${field}: ${String(value)}\n`));
+    assert.equal(changed(next, `steps.two.${field}`, null), file);
+  }
+  assert.equal(changed(file, 'steps.fix.effort', 'low'), `${file}steps:\n  fix:\n    effort: low\n`);
+  assert.equal(removedFrom(file, 'one'), file.replace(one.replace('  # one\n', ''), ''));
+  assert.equal(removedFrom(file, 'two'), file.replace(two.replace('  # two\n', ''), ''));
+  assert.equal(removedFrom(`${HEAD}insert_before: # ours\n${one}`, 'one'), `${HEAD}# ours\n  # one\n`);
+  const twice = `${file}${BLOCK.replace('insert_after:\n', '').replace('human-review', 'one')}`;
+  assert.deepEqual(removeWorkflowStep(twice, 'one'), { refused: 'Change it in the YAML: this step cannot be changed alone here.' });
+  assert.equal(refused(twice, 'steps.one.model', 'opus'), 'Change it in the YAML: this value cannot be changed alone here.');
+  const flow = `${HEAD}insert_before:\n  - {before: implement, step: {id: one, action: skill}}\n`;
+  assert.equal(refused(flow, 'steps.one.model', 'opus'), 'Change it in the YAML: line 4 holds several values at once.');
+  assert.deepEqual(removeWorkflowStep(flow, 'one'), { refused: 'Change it in the YAML: this step cannot be changed alone here.' });
+  assert.deepEqual(addWorkflowStep(`${HEAD}insert_before: []\n`, EARLY), { refused: 'Change it in the YAML: this step cannot be changed alone here.' });
+});
+
+test('the lines of an entry of insert_before have the places of its step, as those of insert_after', () => {
+  assert.deepEqual(workflowPlaces('insert_before:\n  # reads\n  - before: implement\n    step:\n      id: look\n      model: opus\n  - {before: implement, step: {id: more}}\ninsert_after:\n  - after: implement\n    step: {id: look_back}\n'),
+    ['insert_before', 'insert_before', 'steps.look', 'steps.look', 'steps.look.id', 'steps.look.model', 'steps.more', 'insert_after', 'steps.look_back', 'steps.look_back', 'steps.look_back']);
 });
 
 test('a step is neither added nor removed where the file has brackets, an anchor, an alias or a tag on the way, nor removed where its ID is there twice or not at all', () => {

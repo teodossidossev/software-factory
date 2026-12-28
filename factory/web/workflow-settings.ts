@@ -208,7 +208,7 @@ const wpItemWords = (codex: boolean, field: WpValue['field'], { value, from }: P
 
 function wpPickWords(field: WpValue['field'], value: string | number | boolean): string {
   const words = wpValueWords(false, field, value);
-  return typeof value === 'boolean' ? (value ? 'On' : 'Off') : field === 'findings' || field === 'plan_findings' ? `${words.charAt(0).toUpperCase()}${words.slice(1)}` : words;
+  return typeof value === 'boolean' ? (value ? 'On' : 'Off') : field === 'findings' || field === 'plan_findings' || field === 'early_findings' ? `${words.charAt(0).toUpperCase()}${words.slice(1)}` : words;
 }
 
 function wpFactOf(shown: WfShown, at: string, { label, field, codex, item }: WpValue): WpFact {

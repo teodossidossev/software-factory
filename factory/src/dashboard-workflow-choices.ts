@@ -1,6 +1,7 @@
 // Build choices for the Workflow form and show which workspaces inherit shared settings.
 // Use opaque marks when the page cannot show model names.
 import { createHmac, randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Config } from './config.js';
 import {
   modelOrNull, NOT_SHOWN, type WorkflowViewCheckPolicy, type WorkflowViewFrom, type WorkflowViewNode, type WorkflowViewPlanning, type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy, type WorkflowViewSetting,
@@ -8,9 +9,11 @@ import {
 } from './dashboard-workflow.js';
 import { MAX_REVISION_ROUNDS, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, planningExecutor, resolveWorkflowModel, stepExecutor, takesModel } from './workflow-agent.js';
+import { loadWorkflow, type SuppliedSources } from './workflow.js';
 import type { WorkflowValue } from './workflow-edit.js';
-import { isCodex, ownSequence, type Path, place } from './workflow-graph.js';
-import { FIX_OR_COMMENTS, OWN_STEP_HANDLER, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { handlerIn, isCodex, ownSequence, type Path, place } from './workflow-graph.js';
+import { fixTransition, readersAfter } from './workflow-readers.js';
+import { FIX_OR_COMMENTS, goesToFix, isGroup, OWN_STEP_HANDLER, PLAN_REVISION_STAGE, type Step, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 import { differencesExtend, isCompleteDefinition, parseSource, readOverlay, readOwnWorkflow, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 export type WorkflowViewAgent = 'claude' | 'codex';
@@ -25,12 +28,15 @@ export type WorkflowViewChoice = { agent?: WorkflowViewAgent; values?: WorkflowV
 // that it extends, including nulls.
 export type WorkflowViewReach = { workspace: string; reads: boolean | null; own: string[] };
 // own_step reflects the review switch alone: the steps of a workflow without an Implementer run with
-// the reviews off too. own_step_places lists candidate insertion points.
+// the reviews off too.
 // reach is present only for the shared settings view.
 export type WorkflowViewForm = {
   models: Record<WorkflowViewAgent, string[]>; efforts: Record<WorkflowViewAgent, string[]>;
-  own_step: 'runs' | 'reviews_off'; own_step_places: string[]; reach?: WorkflowViewReach[];
+  own_step: 'runs' | 'reviews_off'; reach?: WorkflowViewReach[];
 };
+// One place where a step can be added: anchor is the Implement that the request names, row the step at
+// which "Add a step" stands, right in front of it for before and right behind it for after.
+export type WorkflowViewPlace = { side: 'before' | 'after'; anchor: string; row: string };
 
 type Values = { nodes: readonly WorkflowViewNode[]; planning: WorkflowViewPlanning | null; workflow: Template };
 
@@ -39,6 +45,9 @@ const FIELDS = ['model', 'effort'] as const;
 const VALUES = {
   enabled: [true, false], executor: TASK_CHECK_EXECUTORS, rounds: Array.from({ length: MAX_REVISION_ROUNDS }, (_, index) => index + 1), findings: FIX_OR_COMMENTS,
 } as const satisfies Record<string, readonly WorkflowValue[]>;
+// Before Implement there is no change to fix. The first of each is what a missing value means there.
+const EARLY_FINDINGS = ['comments', 'fail'] as const;
+const findingsOf = (step: WorkflowViewStep): readonly WorkflowValue[] => (step.before_implement === true ? EARLY_FINDINGS : VALUES.findings);
 const agentOf = (handler: unknown): WorkflowViewAgent | undefined => (handler === 'claude' || handler === 'codex' ? handler : undefined);
 const stepsIn = (nodes: readonly WorkflowViewNode[]): WorkflowViewStep[] => nodes.filter((node) => node.type === 'step');
 const allSteps = ({ planning, nodes }: Pick<Values, 'nodes'> & Partial<Values>): WorkflowViewStep[] => [...planning?.steps ?? [], ...stepsIn(nodes)];
@@ -68,14 +77,15 @@ export function launchSettingsOf(action: ActionBinding): WorkflowViewLaunchSetti
 }
 
 // A Claude step beside the plan check falls back to the shown check's Claude settings, a Codex step to
-// the factory's Codex settings.
+// the factory's Codex settings. A group of the job can have the plan check's ID, so planning says
+// whether the step is one of the planning.
 function stepBelow(
-  step: WorkflowViewStep, under: WorkflowViewStep | undefined, field: (typeof FIELDS)[number], setting: (name: string) => WorkflowViewSetting | undefined, check: WorkflowViewCheckPolicy['claude'] | undefined,
+  step: WorkflowViewStep, planning: boolean, under: WorkflowViewStep | undefined, field: (typeof FIELDS)[number], setting: (name: string) => WorkflowViewSetting | undefined, check: WorkflowViewCheckPolicy['claude'] | undefined,
 ): WorkflowViewBelow {
   if (under?.[`${field}_from`] === 'step') {
     return { value: under[field], from: under[`${field}_in`] ?? 'default', setting: null };
   }
-  if (step.parent === TASK_CHECK_STAGE && step.executor_handler === 'claude') {
+  if (planning && step.executor_handler === 'claude') {
     return { value: check?.[field].value ?? null, from: 'task_check', setting: null };
   }
   const name = step.launch_settings?.[field] ?? null;
@@ -97,7 +107,13 @@ function switchBelow({ enabled_setting: setting }: WorkflowViewStep, under: Work
     : { value: under?.enabled ?? setting.value === 'on',from: setting.source === 'environment' ? 'setting' : 'default', setting: setting.name };
 }
 
-const findingsBelow = (under: WorkflowViewStep | undefined): WorkflowViewBelow => ({ value: under?.findings ?? FIX_OR_COMMENTS[0], from: under?.findings_in ?? 'default', setting: null });
+// The step can stand on the other side of Implement in the files below. What a missing value means there
+// is then not what it means here.
+function findingsBelow(step: WorkflowViewStep, under: WorkflowViewStep | undefined): WorkflowViewBelow {
+  const missing = findingsOf(step)[0]!;
+  const written = under !== undefined && (under.findings_in !== null || under.findings !== findingsOf(under)[0]);
+  return { value: written ? under.findings ?? missing : missing, from: under?.findings_in ?? 'default', setting: null };
+}
 
 // A null executor means the plan check uses its default rule.
 const checksBelow = ({ enabled, executor }: WorkflowViewCheckPolicy): Record<'enabled' | 'executor', WorkflowViewBelow> => ({
@@ -142,25 +158,26 @@ export function choicesOf(
   const check = shown.planning?.stages.find(({ id }) => id === TASK_CHECK_STAGE)?.policy?.claude;
   const ownAlone = ownSequence(shown.workflow);
   const rows: Array<{ at: string; of: Pick<WorkflowViewChoice, 'agent' | 'values'>; below: WorkflowViewBelow; action?: ActionBinding | undefined }> = [];
-  const chosen = (stage: string, field: keyof typeof VALUES, below: WorkflowViewBelow): void => void rows.push({ at: `${stage}.${field}`, of: { values: [...VALUES[field]] }, below });
+  const chosen = (stage: string, field: keyof typeof VALUES, below: WorkflowViewBelow, values: readonly WorkflowValue[] = VALUES[field]): void => void rows.push({ at: `${stage}.${field}`, of: { values: [...values] }, below });
+  const readsPlan = new Set(shown.planning?.steps);
   for (const step of allSteps(shown)) {
     const agent = step.executor_kind === 'agent' ? agentOf(step.executor_handler) : undefined;
+    const planning = readsPlan.has(step);
     if (agent !== undefined) {
-      const planning = step.parent === TASK_CHECK_STAGE;
       const { action, modelled } = launchOf(shown.workflow, step, planning);
       // Codex takes nothing of the action that a step with skills runs.
       const reads = agent === 'codex' && (planning || action?.handler === OWN_STEP_HANDLER);
       const launched = reads ? PLANNING_ACTIONS.codex : planning ? undefined : action;
       rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({
-        at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting, check), action: launched,
+        at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, planning, steps.get(step.id), field, setting, check), action: launched,
       })));
     }
     if (step.optional) {
       chosen(`steps.${step.id}`, 'enabled', switchBelow(step, steps.get(step.id)));
     }
     // Without the factory's steps nothing can go to a fix, and the workflow's file writes the value.
-    if (step.findings !== null && (step.parent === TASK_CHECK_STAGE || !ownAlone)) {
-      chosen(`steps.${step.id}`, 'findings', findingsBelow(steps.get(step.id)));
+    if (step.findings !== null && (planning || !ownAlone)) {
+      chosen(`steps.${step.id}`, 'findings', findingsBelow(step, steps.get(step.id)), findingsOf(step));
     }
   }
   const stages = new Map((under.planning?.stages ?? []).map((stage) => [stage.id, stage]));
@@ -223,7 +240,7 @@ export const workspaceNames = (workspaces: object): string[] => Object.keys(work
 
 export const readsShared = async (configRoot: string, workspace: string): Promise<boolean | null> => (await settingsFile(configRoot, workspace)).reads;
 
-const insertedIn = (root: Json): Json[] => (Array.isArray(root.insert_after) ? root.insert_after : []).map((entry) => mapping(mapping(entry).step));
+const insertedIn = (root: Json): Json[] => [root.insert_before, root.insert_after].flatMap((list) => (Array.isArray(list) ? list : [])).map((entry) => mapping(mapping(entry).step));
 
 function statesValue(root: Json, at: string): boolean {
   const keys = at.split('.');
@@ -244,37 +261,91 @@ export async function reachOf(
   }));
 }
 
-function namesIn({ root }: SettingsFile, steps: readonly WorkflowViewStep[]): Array<[WorkflowViewAgent | undefined, unknown]> {
-  const bound = mapping(mapping(root.bindings).executors);
-  const agent = (executor: unknown): WorkflowViewAgent | undefined => (typeof executor !== 'string' ? undefined
-    : agentOf(Object.hasOwn(bound, executor) ? mapping(bound[executor]).handler : steps.find((step) => step.executor === executor)?.executor_handler));
-  const patched = Object.entries(mapping(root.steps)).map(([id, patch]) => {
-    const own = mapping(patch);
-    return { executor: steps.find((step) => step.id === id)?.executor, ...own };
-  });
+type ModelName = [WorkflowViewAgent | undefined, unknown];
+
+// Who runs a step of this file that has a model, read from the workflow that the file itself makes: the
+// same executor name can mean another agent in another workspace. A file whose workflow does not load
+// still says it for a name that it binds, that a file of settings under it binds, or that the workflow
+// under them binds. It says nothing for an entry without an executor. Undefined leaves the model out.
+async function agentsOf(file: string, { root, own, reads }: SettingsFile, configRoot: string): Promise<(step: Json, inserted: boolean) => WorkflowViewAgent | undefined> {
+  const load = (supplied?: SuppliedSources): Promise<Template | undefined> => loadWorkflow(file === SHARED_FILE ? undefined : file, configRoot, undefined, supplied).then(({ workflow }) => workflow, () => undefined); // A fault in a file.
+  const stepIn = (workflow: Template | undefined, id: unknown): Step | undefined => (workflow === undefined ? undefined
+    : [...place(workflow.flow).flatMap(({ node }) => (isGroup(node) ? [] : [node])), ...workflow.planning?.steps ?? []].find((item) => item.id === id));
+  const whole = await load();
+  if (whole !== undefined) {
+    return ({ id }) => {
+      const step = stepIn(whole, id);
+      return step === undefined ? undefined : agentOf(stepExecutor(whole.bindings, step)?.handler);
+    };
+  }
+  const shared = reads === true && file !== SHARED_FILE ? [(await settingsFile(configRoot, SHARED_FILE)).root] : [];
+  const layers = [root, ...(own === undefined ? [] : [own]), ...shared];
+  // The workflow under this file, or, where a file of settings under it has the fault, the one under all.
+  let under: Template | undefined;
+  for (const base of new Set(layers.map((layer) => layer.extends))) {
+    const alone = JSON.stringify({ schema_version: 1, extends: base });
+    under ??= typeof base === 'string' ? await load(file === SHARED_FILE ? { shared: alone } : { text: alone }) : undefined;
+  }
+  const bound = Object.assign({}, ...layers.map((layer) => mapping(mapping(layer.bindings).executors)).reverse()) as Json;
+  return ({ id, executor }, inserted) => {
+    const name = executor === undefined && !inserted ? stepIn(under, id)?.executor : executor;
+    return typeof name !== 'string' ? undefined
+      : agentOf(Object.hasOwn(bound, name) ? mapping(bound[name]).handler : under === undefined ? undefined : planningExecutor(under.bindings, { executor: name })?.handler);
+  };
+}
+
+async function namesIn(file: string, settings: SettingsFile, configRoot: string): Promise<ModelName[]> {
+  const { root } = settings;
+  const patched = Object.entries(mapping(root.steps)).map(([id, patch]): Json => ({ ...mapping(patch), id }));
+  const written = [...insertedIn(root).map((step) => ({ step, inserted: true })), ...patched.map((step) => ({ step, inserted: false }))].filter(({ step }) => typeof step.model === 'string');
+  const agent = written.length === 0 ? undefined : await agentsOf(file, settings, configRoot);
   const { task_check: check, plan_revision: revision } = mapping(root.planning);
   return [
-    ...[...insertedIn(root), ...patched].map((step): [WorkflowViewAgent | undefined, unknown] => [agent(step.executor), (step as Json).model]),
+    ...written.map(({ step, inserted }): ModelName => [agent?.(step, inserted), step.model]),
     ['claude', mapping(mapping(check).claude).model], ['codex', mapping(mapping(check).codex).model], ['codex', mapping(revision).model],
   ];
 }
 
-function placesOf(nodes: readonly WorkflowViewNode[]): string[] {
-  const root = nodes.find((node) => node.parent === null);
-  return root?.type !== 'group' || root.kind !== 'sequential' ? [] : stepsIn(nodes).filter((step) => step.parent === root.id && step.action_handler === 'implement').map((step) => step.id);
+const IMPLEMENT = 'implement';
+
+// The places at which the page offers a step more, with the reviews on or off. The settings insert with
+// before: implement only where the first Implement that surely runs has that name. After Implement a
+// first step can come behind each one that surely runs. A row that is there takes another at its end
+// alone, and only while it leads straight into a Fix that is on and no file wrote a transition from or
+// to one of its steps. Whatever else a step breaks there the check of the draft refuses.
+export function placesOf(workflow: Template, reviews: boolean): WorkflowViewPlace[] {
+  const { flow, bindings, transitions = [] } = workflow;
+  const children = flow.kind === 'sequential' ? flow.children : [];
+  const runs = children.flatMap((node) => (!isGroup(node) && handlerIn(bindings.actions, node.action) === IMPLEMENT && node.enabled !== false && node.when === undefined ? [node.id] : []));
+  const before: WorkflowViewPlace[] = runs[0] === IMPLEMENT ? [{ side: 'before', anchor: IMPLEMENT, row: IMPLEMENT }] : [];
+  if (!reviews) {
+    return before;
+  }
+  const { implement, readers, apart } = readersAfter(workflow);
+  const last = readers.at(-1)?.step;
+  if (last === undefined) {
+    // One that stands elsewhere, which no second one can join.
+    return apart.length > 0 ? before : [...before, ...runs.map((id): WorkflowViewPlace => ({ side: 'after', anchor: id, row: id }))];
+  }
+  const next = children[children.findIndex(({ id }) => id === last.id) + 1];
+  const made = readers.filter(({ step }) => goesToFix(step)).map(({ step }) => fixTransition(step));
+  const written = transitions.some((edge) => readers.some(({ step }) => step.id === edge.from.node || step.id === edge.to) && !made.some((own) => isDeepStrictEqual(own, edge)));
+  const free = implement !== undefined && runs.includes(implement) && next !== undefined && !isGroup(next) && next.id === 'fix' && next.enabled !== false && !written;
+  return free ? [...before, { side: 'after', anchor: implement, row: last.id }] : before;
 }
 
 export async function formOf(
-  workspace: string, view: Pick<Values, 'nodes'> & Partial<Pick<Values, 'planning'>> & { choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string,
+  workspace: string, view: { choices?: Record<string, WorkflowViewChoice> }, workspaces: readonly string[], configRoot: string,
   config: ModelSettings & Partial<Pick<Config, 'review'>>,
 ): Promise<WorkflowViewForm> {
-  const steps = allSteps(view);
-  const [common, ...files] = await Promise.all([SHARED_FILE, ...workspaces].map((file) => settingsFile(configRoot, file)));
-  const reach = workspace !== SHARED_FILE ? undefined : await reachOf(view, workspaces, configRoot, files);
-  const named: Array<[WorkflowViewAgent | undefined, unknown]> = [['claude', config.model], ['claude', config.reviewModel], ['codex', config.codexModel], ...[common!, ...files].flatMap((file) => namesIn(file, steps))];
+  const names = [SHARED_FILE, ...workspaces];
+  const files = await Promise.all(names.map((file) => settingsFile(configRoot, file)));
+  const reach = workspace !== SHARED_FILE ? undefined : await reachOf(view, workspaces, configRoot, files.slice(1));
+  const inFiles = await Promise.all(files.map((file, index) => namesIn(names[index]!, file, configRoot)));
+  const named: ModelName[] = [['claude', config.model], ['claude', config.reviewModel], ['codex', config.codexModel], ...inFiles.flat()];
   const models = (agent: WorkflowViewAgent): string[] => [...new Set(named.flatMap(([of, name]) => (of === agent && typeof name === 'string' && modelOrNull(name) !== NOT_SHOWN ? [name] : [])))].sort();
   return {
     models: { claude: models('claude'), codex: models('codex') }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] },
-    own_step: config.review === false ? 'reviews_off' : 'runs', own_step_places: placesOf(view.nodes), ...(reach === undefined ? {} : { reach }),
+    own_step: config.review === false ? 'reviews_off' : 'runs', ...(reach === undefined ? {} : { reach }),
   };
 }

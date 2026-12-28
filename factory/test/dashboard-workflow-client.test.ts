@@ -3534,14 +3534,19 @@ test('workflow text: after a Save without an answer the text from before it, typ
 
 // ---------- A step of the user's own (workflow-step.js) ----------
 
-const OWN = { ...FORM, own_step: 'runs', own_step_places: ['implement'] };
+const OWN = { ...FORM, own_step: 'runs' };
+const [ADD_BEFORE, ADD_AFTER] = ['step:add-before:implement', 'step:add:implement'];
+const [BEFORE, AFTER] = ['Add a step before Implement', 'Add a step after Implement'];
+// The offers of a workflow with one Implement; row: the last step behind it.
+const beforeIt = { side: 'before', anchor: 'implement', row: 'implement' };
+const afterIt = (anchor = 'implement', row = anchor) => ({ side: 'after', anchor, row });
 // The lines of a file that adds a step by which Claude reads the change; more: more of the step.
 const readsBy = (...more: string[]): string[] => ['insert_after:', '  - after: implement', '    step:', ...['id: human-review', 'executor: claude', 'action: skill', 'skills: [human-review]', 'optional: true', ...more].map((line) => `      ${line}`)];
 // The workflow of app with a file of these lines, whichever skills are installed here; group: the ID of
 // the template's group around the job's steps.
-async function withFile(lines: string[] = [], group = 'job'): Promise<Classic> {
+async function withFile(lines: string[] = [], group = 'job', env: Record<string, string> = {}): Promise<Classic> {
   const template = (await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8')).replace('\nflow:\n  id: job\n', `\nflow:\n  id: ${group}\n`);
-  return projectWorkflowView('app', buildWorkflow('classic', template, { workspace: 'app', text: `${STARTER}${lines.map((line) => `${line}\n`).join('')}` }), { read_checkout: '/srv/app' }, loadConfig({ HOME: '/srv/home' }));
+  return projectWorkflowView('app', buildWorkflow('classic', template, { workspace: 'app', text: `${STARTER}${lines.map((line) => `${line}\n`).join('')}` }), { read_checkout: '/srv/app' }, loadConfig({ HOME: '/srv/home', ...env }));
 }
 async function openSteps(selection: unknown, given: Record<string, unknown> = {}, hash = '#workflow'): Promise<Page> {
   const page = await openPage(hash);
@@ -3563,19 +3568,32 @@ function searchFor(page: Page, text: string): string[] {
   return listed(page);
 }
 // "New step" opened by its button, the skills read.
-async function openNew(page: Page, skills = SKILLS): Promise<void> {
-  await press(page, 'step:add:implement');
+async function openNew(page: Page, skills = SKILLS, add = ADD_AFTER): Promise<void> {
+  await press(page, add);
   skillReads(page).at(-1)!.respond(200, { skills });
   await page.flush();
 }
 
-test('workflow step: "Add a step" is a row right after each step that the answer names, passed by the routes beside the rail; none without the fields, while the reviews are off, for whoever cannot edit, while the controls are off, or where the workflow has a step with the action skill, one turned off and one of the shared file too', async () => {
+// The rows of the job in their order, "+" for "Add a step".
+const railOrder = (page: Page): string[] => rowsOf(page, 'The job').map((row) => (row.classList.contains('ws-add') ? '+' : row.dataset.wfrow!));
+// A workflow with two Implement steps, called Implement and Write.
+function twoImplements(behind: object[] = []): Classic {
+  const claude = (id: string, action: string, more: object = {}): object => ({ id, executor: 'claude', action, ...more });
+  const template = JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: Object.fromEntries(['implement', 'fix', 'skill'].map((action) => [action, { executor: 'claude', handler: action }])) },
+    flow: { id: 'root', kind: 'sequential', children: [claude('implement', 'implement'), claude('write', 'implement'), ...behind, claude('fix', 'fix', { when: { fact: 'fix_due', equals: true } })] },
+  });
+  return projectWorkflowView('app', buildWorkflow('own', template, { workspace: 'app', text: 'schema_version: 1\nextends: own\n' }), { read_checkout: '/srv/app' }, loadConfig({ HOME: '/srv/home' }));
+}
+
+test('workflow step: "Add a step" is a row at each place that the answer names, right in front of its step or right behind it, passed by the routes beside the rail; none without the places, for whoever cannot edit and while the controls are off', async () => {
   const selection = await classic();
+  assert.deepEqual(selection.own_step_places, [beforeIt, afterIt()]);
   const page = await openSteps(selection);
-  assert.deepEqual(adders(page), ['Add a step after Implement']);
+  assert.deepEqual([adders(page), railOrder(page).slice(0, 4)], [[BEFORE, AFTER], ['+', 'implement', '+', 'review_round']]);
   const rows = rowsOf(page, 'The job');
-  const at = rows.findIndex((row) => row.classList.contains('ws-add'));
-  assert.deepEqual([rows[at - 1]!.dataset.wfrow, rows[at + 1]!.dataset.wfrow], ['implement', 'review_round']);
+  const at = rows.findLastIndex((row) => row.classList.contains('ws-add'));
   // Each route through the row above and the row below passes this one, on its own lane.
   const lanes = (row: FakeElement): string[] => own(row, 'wp-br').map((piece) => `${piece.dataset.wfroute} ${piece.style.getPropertyValue('--lane')}`);
   const through = lanes(rows[at - 1]!).filter((lane) => lanes(rows[at + 1]!).includes(lane));
@@ -3587,25 +3605,33 @@ test('workflow step: "Add a step" is a row right after each step that the answer
   page.key('Home');
   assert.equal(root(page).querySelectorAll('.ws-add button[data-wfstep]').length, 0);
 
-  // After each place that the answer names, in the flow's order, and one it does not show is none.
-  const two = await openSteps(selection, { form: { ...OWN, own_step_places: ['implement', 'commit', 'nowhere'] } });
-  assert.deepEqual(adders(two), ['Add a step after Implement', 'Add a step after Commit']);
-  const order = rowsOf(two, 'The job').map((row) => (row.classList.contains('ws-add') ? '+' : row.dataset.wfrow!));
-  assert.deepEqual([order.slice(order.indexOf('implement'), order.indexOf('implement') + 2), order.slice(order.indexOf('commit'), order.indexOf('commit') + 2)], [['implement', '+'], ['commit', '+']]);
+  // With readers on both sides, one of them off: in front of Implement behind those there, and behind the
+  // last one. A place whose step the page does not show is none.
+  const second = readsBy('enabled: false').slice(1).map((line) => line.replace('id: human-review', 'id: again'));
+  const between = await withFile([...readsBefore('id: early, executor: claude, skills: [tdd]', 'id: off, executor: claude, skills: [tdd], optional: true, enabled: false'), ...readsBy(), ...second]);
+  for (const own_step of ['runs', 'reviews_off']) {
+    const both = await openSteps({ ...between, own_step_places: [...between.own_step_places!, afterIt('implement', 'nowhere')] }, { form: { ...OWN, own_step } });
+    assert.deepEqual([between.own_step_places, adders(both), railOrder(both).slice(0, 7)], [[beforeIt, afterIt('implement', 'again')], [BEFORE, AFTER], ['early', 'off', '+', 'implement', 'human-review', 'again', '+']]);
+  }
   // The routes still go between the same steps, by the same words.
-  assert.deepEqual(labels(two), labels(await openSteps(selection, { form: FORM })));
+  assert.deepEqual(labels(page), labels(await openSteps({ ...selection, own_step_places: undefined })));
+
+  // Each of two Implement steps by its name, and with a reader behind the second one that one alone.
+  const two = await openSteps(twoImplements());
+  assert.deepEqual([adders(two), railOrder(two).slice(0, 5)], [[BEFORE, AFTER, 'Add a step after Write'], ['+', 'implement', '+', 'write', '+']]);
+  const joined = await openSteps(twoImplements([{ id: 'look', executor: 'claude', action: 'skill', skills: ['look'] }]));
+  assert.deepEqual([adders(joined), railOrder(joined).slice(0, 5)], [[BEFORE, 'Add a step after Write'], ['+', 'implement', 'write', 'look', '+']]);
 
   const reading = await withFile(readsBy());
-  const turnedOff = await withFile(readsBy('enabled: false'));
   const shared = { ...reading, nodes: reading.nodes.map((node) => (node.type === 'step' && node.id === 'human-review' ? { ...node, added_in: 'shared' } : node)) };
   for (const [name, of, given] of [
-    ['no fields', selection, { form: FORM }], ['no places', selection, { form: { ...OWN, own_step_places: [] } }], ['places alone', selection, { form: { ...FORM, own_step_places: ['implement'] } }],
-    ['reviews off', selection, { form: { ...OWN, own_step: 'reviews_off' } }], ['no edit', selection, { can_edit_overlay: false }], ['no form', selection, { form: undefined }],
-    ['one there', reading, {}], ['one turned off', turnedOff, {}], ['one of the shared file', shared, {}],
+    ['no field', { ...selection, own_step_places: undefined }, {}], ['no places', { ...selection, own_step_places: [] }, {}],
+    ['no edit', selection, { can_edit_overlay: false }], ['no form', selection, { form: undefined }],
   ] as const) {
     assert.deepEqual(adders(await openSteps(of, given)), [], name);
   }
-  assert.deepEqual(adders(await openSteps({ ...selection, workspace: '_shared' }, { workspaces: ['app'] })), ['Add a step after Implement']);
+  assert.deepEqual(adders(await openSteps({ ...selection, own_step_places: [beforeIt] })), [BEFORE]);
+  assert.deepEqual(adders(await openSteps({ ...selection, workspace: '_shared' }, { workspaces: ['app'] })), [BEFORE, AFTER]);
   // Where one of the shared file is removed is said to whoever cannot edit too.
   for (const canEdit of [true, false]) {
     const reader = await openSteps(shared, { can_edit_overlay: canEdit });
@@ -3613,13 +3639,28 @@ test('workflow step: "Add a step" is a row right after each step that the answer
     assert.deepEqual([inspector(reader).textContent.endsWith('This step comes from workflows/_shared.yaml, so it is removed there.'), control(reader, 'step:remove:human-review')], [true, undefined], String(canEdit));
   }
 
-  // While a choice is under way the controls are off, and so is this one.
+  // While a choice is under way the controls are off, and so are these.
   stepButton(page, 'implement').click();
   await press(page, 'fm:steps.implement.effort=high');
   assert.deepEqual(adders(page), []);
   overlayReads(page).at(-1)!.fail('cut');
   await page.flush();
-  assert.deepEqual(adders(page), ['Add a step after Implement']);
+  assert.deepEqual(adders(page), [BEFORE, AFTER]);
+});
+
+test('workflow step: "Add a step" that had the focus when the controls went off gets it back with them, on either side of Implement', async () => {
+  await withWorld({ app: STARTER }, async (world) => {
+    for (const [add, level] of [[ADD_BEFORE, 'low'], [ADD_AFTER, 'max']] as const) {
+      const page = await openCompare(world, '#workflow?ws=app');
+      stepButton(page, 'implement').click();
+      await clicked(world, page, `fm:steps.implement.effort=${level}`);
+      control(page, add)!.focus();
+      assert.equal(await ctrlS(page), true);
+      assert.deepEqual([world.waiting(page), adders(page)], [['save app'], []], add);
+      await world.settle(page);
+      assert.deepEqual([adders(page), page.document.activeElement === control(page, add), await world.text('app')], [[BEFORE, AFTER], true, `${STARTER}steps:\n  implement:\n    effort: ${level}\n`], add);
+    }
+  });
 });
 
 test('workflow step: "Enabled" says of a step that is on and does not run that the reviews are off, to whoever cannot edit too; nothing of one that is off, while the reviews are on, and in an answer without the field', async () => {
@@ -3663,26 +3704,38 @@ test('workflow step: "New step" reads the skills, says so, why they could not be
     await openNew(page, skills);
     assert.deepEqual([search(page).value, underSearch(page), search(page).getAttribute('placeholder')], ['', 'No skills installed: npx skills add <source> installs one.', null]);
   }
-  // At another place, its step's name and nothing of the reviews; one skill is no plural.
-  const other = await openSteps(selection, { form: { ...OWN, own_step_places: ['commit'] } });
-  await press(other, 'step:add:commit');
-  skillReads(other).at(-1)!.respond(200, { skills: [skillRow('look')] });
-  await other.flush();
-  assert.deepEqual([sentence(other), search(other).getAttribute('placeholder')], ['Claude reads the change by the skill you choose: once, right after Commit. It changes nothing itself.', 'Search the 1 installed skill…']);
+  // One skill is no plural. Each place has its own sentence: before Implement, behind the steps that are
+  // there, and behind an Implement with another name.
+  const CHANGES = 'It changes nothing itself.';
+  const joins = await withFile(readsBy());
+  for (const [of, add, expected] of [
+    [selection, ADD_BEFORE, `Claude reads the Task and the code by the skill you choose: once, before the Implementer begins. ${CHANGES}`],
+    [joins, ADD_BEFORE, `Claude reads the Task and the code by the skill you choose: once, before the Implementer begins. ${CHANGES}`],
+    [joins, ADD_AFTER, `Claude reads the change by the skill you choose: once, after the other steps there and before the reviews. ${CHANGES}`],
+    [twoImplements(), 'step:add:write', `Claude reads the change by the skill you choose: once, right after Write. ${CHANGES}`],
+  ] as const) {
+    const other = await openSteps(of);
+    await openNew(other, [skillRow('look')], add);
+    assert.deepEqual([sentence(other), search(other).getAttribute('placeholder')], [expected, 'Search the 1 installed skill…']);
+  }
 });
 
 test('workflow step: "Cancel" and Escape lead back to "Add a step", and drop an addition under way; an answer of the skills after the panel was closed, or for another workspace, changes nothing; another step and the YAML view close it', async () => {
   const selection = await classic();
   const page = await openSteps(selection);
   const closed = (): unknown[] => [detailsTitle(page), focusOn(page), page.location.hash];
-  for (const leave of [() => control(page, 'step:cancel')!.click(), () => page.key('Escape'), () => {
-    control(page, 'step:skill:look')!.focus();
-    page.key('Escape');
-  }]) {
-    await openNew(page);
-    leave();
-    await page.flush();
-    assert.deepEqual(closed(), ['Where you act', 'step:add:implement', '#workflow']);
+  for (const add of [ADD_BEFORE, ADD_AFTER]) {
+    for (const leave of [() => control(page, 'step:cancel')!.click(), () => page.key('Escape'), () => {
+      control(page, 'step:skill:look')!.focus();
+      page.key('Escape');
+    }]) {
+      control(page, add)!.focus();
+      await openNew(page, SKILLS, add);
+      assert.equal(focusOn(page), 'step:search');
+      leave();
+      await page.flush();
+      assert.deepEqual(closed(), ['Where you act', add, '#workflow']);
+    }
   }
   await press(page, 'step:add:implement');
   page.key('Escape');
@@ -3804,11 +3857,12 @@ test('workflow step: a skill clicked adds the step, numbered on where the workfl
   };
   const changes = (): string[] => root(page).querySelectorAll('.fm-bar .fm-changes li').map((node) => node.textContent);
   await add();
-  assert.deepEqual([detailsTitle(page), focusOn(page), changes(), adders(page)], ['Human review', 'fm:steps.human-review.findings=fix', ['Added: Human review'], []]);
+  // The place goes with the row of the draft: behind the step that was added.
+  assert.deepEqual([detailsTitle(page), focusOn(page), changes(), railOrder(page).slice(0, 5)], ['Human review', 'fm:steps.human-review.findings=fix', ['Added: Human review'], ['+', 'implement', 'human-review', '+', 'fix']]);
   assert.ok(stepButton(page, 'human-review').getAttribute('aria-pressed') === 'true');
-  // "Undo all" takes it away again, and the place is free.
+  // "Undo all" takes it away again, and the place is right behind Implement.
   await press(page, 'undo');
-  assert.deepEqual([railKeys(page).includes('human-review'), adders(page).length], [false, 1]);
+  assert.deepEqual([railKeys(page).includes('human-review'), railOrder(page).slice(0, 4)], [false, ['+', 'implement', '+', 'review_round']]);
   await openNew(page);
   await add(() => {
     stepButton(page, 'commit').click();
@@ -3856,6 +3910,8 @@ test('workflow step: what a step with the action skill says, with one skill and 
   assert.equal(settingRows(other)['What it finds'], undefined);
 });
 
+// A value of the open step, without its controls.
+const valueAt = (page: Page, at: string): string => inspector(page).querySelectorAll('dd').find((node) => node.dataset.wf === `row:${at}`)!.querySelector('.wf-value')!.textContent;
 // The lines of a file that adds steps with the action skill before Implement.
 const readsBefore = (...steps: string[]): string[] => ['insert_before:', ...steps.map((step) => `  - {before: implement, step: {action: skill, ${step}}}`)];
 
@@ -3875,17 +3931,20 @@ test('workflow step: a reader before Implement says that it reads the Task and t
   for (const given of [{}, { form: { ...OWN, own_step: 'reviews_off' } }, { can_edit_overlay: false }]) {
     const page = await openSteps(selection, given);
     // They stand on the job's rail in their order, right before Implement.
-    const order = rowsOf(page, 'The job').map((row) => row.dataset.wfrow);
-    assert.deepEqual(order.slice(0, readers.length + 1), [...readers.map(([id]) => id), 'implement']);
+    const canEdit = !('can_edit_overlay' in given);
+    const order = railOrder(page);
+    assert.deepEqual(order.slice(0, order.indexOf('implement') + 1), [...readers.map(([id]) => id), ...(canEdit ? ['+'] : []), 'implement']);
     for (const [id, , who, skills, then, finds] of readers) {
       const does = `${who} reads the Task and the code by the ${skills}. ${then}`;
       const row = rowOf(page, id);
       assert.deepEqual([own(row, 'wp-title')[0]!.querySelector('.wp-when')!.textContent, own(row, 'wp-does')[0]!.textContent], ['before the Implementer begins', does], id);
       stepButton(page, id).click();
       assert.deepEqual([inspector(page).querySelector('.wf-purpose')!.textContent, inspector(page).querySelector('.wf-when')!.textContent], [`${who} ${does}`, 'Runs before the Implementer begins.'], id);
-      assert.deepEqual([settingRows(page)['What it finds'], offered(page, `steps.${id}.findings`)], [finds, []], id);
+      // Whoever can edit has both values as buttons under it, and a way to take the step out.
+      const choices = [`Goes to the first prompt${finds.startsWith(FIRST) ? '*' : ''}`, `A comment asking for a change stops the job${finds.startsWith(HOLDS) ? '*' : ''}`];
+      assert.deepEqual([valueAt(page, `steps.${id}.findings`), offered(page, `steps.${id}.findings`), control(page, `step:remove:${id}`) !== undefined], [finds, canEdit ? choices : [], canEdit], id);
       assert.doesNotMatch(inspector(page).textContent, /It does not run|reads the change|SF_REVIEW=off/, id);
-      assert.match(inspector(page).textContent, /insert_before\[\]\.step/, id);
+      assert.match(inspector(page).textContent, /insert_before\[\]\.step \(the entry whose step\.id is this step's ID\)/, id);
     }
     // The reader after Implement keeps its words, also the one on the reviews.
     stepButton(page, 'human-review').click();
@@ -3900,6 +3959,15 @@ test('workflow step: a reader before Implement says that it reads the Task and t
   assert.deepEqual(['plain', 'told'].map((id) => [own(rowOf(others, id), 'wp-title')[0]!.querySelector('.wp-when')!.textContent, own(rowOf(others, id), 'wp-does')[0]!.textContent]), [
     ['before the Implementer begins', 'The factory runs this step\'s command. Exit code 0 is a pass.'], ['before the Implementer begins', 'The job stops and asks you: “Do we fly?” Yes is a pass, No is a fail.'],
   ]);
+  // A command and a question of the file itself: no choice, no way to take one out, and the place in the
+  // file without the words about its entry.
+  const typed = await openSteps(await withFile(['insert_before:', '  - {before: implement, step: {id: setup, action: run, shell: ./setup.sh, optional: true}}', '  - {before: implement, step: {id: ready, action: ask, text: Do we fly?, optional: true}}']));
+  assert.deepEqual(railOrder(typed).slice(0, 4), ['setup', 'ready', '+', 'implement']);
+  for (const id of ['setup', 'ready']) {
+    stepButton(typed, id).click();
+    assert.deepEqual([inspector(typed).querySelectorAll('dd button').length, root(typed).querySelector('.ws-remove')], [0, null], id);
+    assert.match(inspector(typed).textContent, /insert_before\[\]\.step(?! \(the entry)/, id);
+  }
 });
 
 test('workflow step: in a template whose group of the job\'s steps has the ID of the plan check, a reader before Implement keeps its words on the rail, in the details and at "What it finds"; a step that reads the plan keeps its own beside such a reader', async () => {
@@ -3911,7 +3979,7 @@ test('workflow step: in a template whose group of the job\'s steps has the ID of
   const said = (page: Page, id: string, row: FakeElement): unknown[] => {
     stepButton(page, id).click();
     const details = inspector(page);
-    return [own(row, 'wp-title')[0]!.querySelector('.wp-when')!.textContent, own(row, 'wp-does')[0]!.textContent, details.querySelector('.wf-purpose')!.textContent, details.querySelector('.wf-when')!.textContent, settingRows(page)['What it finds']];
+    return [own(row, 'wp-title')[0]!.querySelector('.wp-when')!.textContent, own(row, 'wp-does')[0]!.textContent, details.querySelector('.wf-purpose')!.textContent, details.querySelector('.wf-when')!.textContent, valueAt(page, `steps.${id}.findings`)];
   };
   // Settings add a step that reads the plan only where no group has that ID.
   const planned = await withFile([...readers, 'insert_after:', '  - {after: task_check, step: {id: plan_look, executor: claude, action: skill, skills: [look]}}']);
@@ -3925,6 +3993,29 @@ test('workflow step: in a template whose group of the job\'s steps has the ID of
     }
   }
   assert.deepEqual(said(usual, 'plan_look', subOf(usual, 'plan_look')), ['beside the plan check', PLAN, `Claude ${PLAN}`, RUNS_PLAN, 'fixed before the start · the factory\'s own']);
+});
+
+test('workflow step: in such a template the way back from a model and an effort of a reader, before Implement or after it, leads to what the reviews use, not to the plan check\'s values; a step that reads the plan goes back to those', async () => {
+  const CHECK = ['planning:', '  task_check: {claude: {model: claude-sonnet-5-1, effort: low}}'];
+  const env = { SF_REVIEW_MODEL: 'claude-opus-5-5', SF_REVIEW_EFFORT: 'medium' };
+  const own = 'executor: claude, skills: [look], model: claude-haiku-5-1, effort: high';
+  const readers = [...readsBefore(`id: told, ${own}`), 'insert_after:', `  - {after: implement, step: {id: back, action: skill, ${own}}}`];
+  const ways = (page: Page, id: string): Array<string | undefined> => {
+    stepButton(page, id).click();
+    return ['model', 'effort'].map((field) => control(page, `fm:steps.${id}.${field}:back`)?.textContent);
+  };
+  const below = (selection: Classic, id: string): unknown[] => ['model', 'effort'].map((field) => selection.choices![`steps.${id}.${field}`]!.below);
+  const REVIEWS = [{ value: 'claude-opus-5-5', from: 'setting', setting: 'SF_REVIEW_MODEL' }, { value: 'medium', from: 'setting', setting: 'SF_REVIEW_EFFORT' }];
+  for (const group of ['task_check', 'job']) {
+    const selection = await withFile([...CHECK, ...readers], group, env);
+    const page = await openSteps(selection);
+    for (const id of ['told', 'back']) {
+      assert.deepEqual([below(selection, id), ways(page, id)], [REVIEWS, ['Use the factory\'s value: Opus 5.5', 'Use the factory\'s value: medium']], `${group}, ${id}`);
+    }
+  }
+  const planned = await withFile([...CHECK, ...readers, `  - {after: task_check, step: {id: plan_look, action: skill, ${own}}}`], 'job', env);
+  assert.deepEqual(below(planned, 'plan_look'), [{ value: 'claude-sonnet-5-1', from: 'task_check', setting: null }, { value: 'low', from: 'task_check', setting: null }]);
+  assert.deepEqual(ways(await openSteps(planned), 'plan_look'), ['Use the plan check\'s value: Sonnet 5.1', 'Use the plan check\'s value: low']);
 });
 
 test('workflow step: an address of a reader before Implement brings its whole row into view, and before that the row of Implement; one of the step after Implement the name alone', async (t) => {
@@ -5134,6 +5225,61 @@ test('workflow comparison: a workspace whose saved file has an error has no colu
   }, { names: ['app', 'web', 'zeta'] });
 });
 
+test('workflow comparison: #workflow/<workspace>:<step>?view=compare opens it at that step\'s rows, and after each column that arrives they are in view again, until a value is chosen, the user scrolls, another view shows or every column is read; the address then names no step; a workspace that is not registered takes the step with it, and with one workspace Steps opens the step', async (t) => {
+  const reader = `insert_before:\n${readsBefore('id: read_task, executor: claude, skills: [tdd], findings: fail').slice(1).join('\n')}\n`;
+  const scrolled: string[] = [];
+  t.mock.method(FakeElement.prototype, 'scrollIntoView', function (this: FakeElement) {
+    scrolled.push(this.dataset.at ?? this.dataset.wfstep ?? this.dataset.wf ?? '');
+  });
+  const since = (): string[] => scrolled.splice(0);
+  const ROWS = ['steps.read_task.findings', 'steps.read_task.model'];
+  const HASH = '#workflow/web:read_task?view=compare';
+  await withWorld({ web: `${STARTER}${reader}` }, async (world) => {
+    const { page, entries } = await openWithHistory(HASH, { localStorage: storageOf(new Map([['sf-workflow-workspace', 'app']])) });
+    const reading = [await world.next(page), since(), await world.next(page), since(), await world.next(page), since()];
+    assert.deepEqual(reading, ['GET web', ROWS, 'GET _shared', ROWS, 'GET app', ROWS]);
+    assert.deepEqual([world.waiting(page), entries(), viewShown(page), inspector(page).textContent], [[], ['> #workflow?ws=web&view=compare'], 'compare', hint]);
+    assert.deepEqual(valuesAt(page, ROWS[0]!), ['no such step', 'no such step', 'a comment asking for a change stops the job only here']);
+    // Every column is read, so a later draw leaves the page where it is.
+    control(page, 'compare:only')!.dispatch('change');
+    assert.deepEqual(since(), []);
+
+    // A value chosen while a column is read: its panel's row alone is brought into view.
+    const chosen = await openPage(HASH);
+    await world.next(chosen);
+    since();
+    control(chosen, `cell:web:${EFFORT}`)!.click();
+    await world.settle(chosen);
+    assert.deepEqual([since().filter((at) => ROWS.includes(at)), detailsTitle(chosen)], [[], 'web: Implement']);
+
+    // Nor once the user scrolls, or after another view.
+    const read = await openPage(HASH);
+    await world.next(read);
+    root(read).querySelector('.form2')!.scrollTop = 200;
+    since();
+    await world.settle(read);
+    assert.deepEqual([since(), root(read).querySelector('.form2')!.scrollTop], [[], 200]);
+    const turned = await openPage(HASH);
+    await world.next(turned);
+    control(turned, 'steps')!.click();
+    control(turned, 'compare')!.click();
+    since();
+    await world.settle(turned);
+    assert.deepEqual([since(), viewShown(turned)], [[], 'compare']);
+
+    // A workspace that is not registered is dropped with its step.
+    const gone = await openPage('#workflow/gone:implement?view=compare');
+    world.take(gone).respond(404, '');
+    await world.settle(gone);
+    assert.deepEqual([since(), viewShown(gone), gone.location.hash], [[], 'compare', '#workflow?view=compare']);
+  });
+  await withWorld({ web: `${STARTER}${reader}` }, async (world) => {
+    const page = await openPage(HASH);
+    await world.settle(page);
+    assert.deepEqual([viewShown(page), detailsTitle(page), page.location.hash], ['steps', 'Read task', '#workflow?ws=web']);
+  }, { names: ['web'] });
+});
+
 test('workflow comparison: a cell opens its value in the panel for the workspace of its column, without a read, with the focus on its row; Close and Escape lead back to it; "Change it for" goes to the cell of the other column; no step is removed here', async () => {
   await withWorld({ _shared: FOR_ALL, app: FOR_APP }, async (world) => {
     const stored = new Map<string, string>();
@@ -6102,27 +6248,68 @@ test('the page of an own file says of a reader before Implement what the setting
   }, { edits: false, env: { SF_REVIEW: 'off' } });
 });
 
-test('"Add a step" after Implement is offered and works where readers stand only before Implement, one that is off too; with one after Implement it is not', async (t) => {
+test('"Add a step" on either side of Implement joins the steps that stand there, one that is off too: the focus is on "What it finds", the next place is behind the step added, and Save writes each entry behind its own', async (t) => {
   await installTdd(t);
   const readers = 'insert_before:\n  - {before: implement, step: {id: early, executor: claude, action: skill, skills: [tdd]}}\n  - {before: implement, step: {id: off, executor: claude, action: skill, skills: [tdd], optional: true, enabled: false}}\n';
+  const entry = (side: string, id: string): string => `  - ${side}: implement\n    step:\n      id: ${id}\n      executor: claude\n      action: skill\n      skills: [tdd]\n      optional: true\n`;
   await withWorld({ app: `${STARTER}${readers}` }, async (world) => {
     const page = await openCompare(world, '#workflow?ws=app');
-    assert.deepEqual(adders(page), ['Add a step after Implement']);
-    const order = (): string[] => rowsOf(page, 'The job').map((row) => (row.classList.contains('ws-add') ? '+' : row.dataset.wfrow!)).slice(0, 4);
-    assert.deepEqual(order(), ['early', 'off', 'implement', '+']);
-    control(page, 'step:add:implement')!.click();
-    skillReads(page).at(-1)!.respond(200, { skills: [skillRow('tdd')] });
-    await page.flush();
-    await clicked(world, page, 'step:skill:tdd');
-    assert.deepEqual([detailsTitle(page), order(), adders(page)], ['Tdd', ['early', 'off', 'implement', 'tdd'], []]);
+    const order = (): string[] => railOrder(page).slice(0, railOrder(page).lastIndexOf('+') + 1);
+    assert.deepEqual([adders(page), order()], [[BEFORE, AFTER], ['early', 'off', '+', 'implement', '+']]);
+    const added = async (add: string): Promise<unknown[]> => {
+      await openNew(page, [skillRow('tdd')], add);
+      await clicked(world, page, 'step:skill:tdd');
+      return [detailsTitle(page), focusOn(page), order()];
+    };
+    assert.deepEqual(await added(ADD_AFTER), ['Tdd', 'fm:steps.tdd.findings=fix', ['early', 'off', '+', 'implement', 'tdd', '+']]);
+    assert.deepEqual(await added(ADD_AFTER), ['Tdd 2', 'fm:steps.tdd-2.findings=fix', ['early', 'off', '+', 'implement', 'tdd', 'tdd-2', '+']]);
+    assert.deepEqual(await added(ADD_BEFORE), ['Tdd 3', 'fm:steps.tdd-3.findings=comments', ['early', 'off', 'tdd-3', '+', 'implement', 'tdd', 'tdd-2', '+']]);
+    // Changed and given back, and taken out and brought back, as the ones after Implement.
+    await clicked(world, page, 'fm:steps.tdd-3.findings=fail');
+    assert.equal(valueAt(page, 'steps.tdd-3.findings'), 'a comment asking for a change stops the job · set for this workspace');
+    await clicked(world, page, 'fm:steps.tdd-3.findings:back');
+    assert.equal(valueAt(page, 'steps.tdd-3.findings'), 'goes to the first prompt · the factory\'s own');
+    await clicked(world, page, 'step:remove:tdd-3');
+    assert.deepEqual(order(), ['early', 'off', '+', 'implement', 'tdd', 'tdd-2', '+']);
+    await clicked(world, page, 'step:back');
+    assert.deepEqual(order(), ['early', 'off', 'tdd-3', '+', 'implement', 'tdd', 'tdd-2', '+']);
     await clicked(world, page, 'save');
-    const saved = await world.text('app');
-    assert.ok(saved!.startsWith(`${STARTER}${readers}`) && saved!.includes('insert_after:'), saved!);
-    const view = await world.view('app');
-    assert.ok(view.selection?.state === 'ok');
-    assert.deepEqual(view.selection.nodes.flatMap((node) => (node.type === 'step' ? [[node.id, node.before_implement]] : [])).slice(0, 4), [['early', true], ['off', true], ['implement', undefined], ['tdd', undefined]]);
-    // Read again, the place is taken.
-    assert.deepEqual(adders(await openCompare(world, '#workflow?ws=app')), []);
+    assert.equal(await world.text('app'), `${STARTER}${readers}${entry('before', 'tdd-3')}insert_after:\n${entry('after', 'tdd')}${entry('after', 'tdd-2')}`);
+    // Read again, each place is where it was.
+    assert.deepEqual(railOrder(await openCompare(world, '#workflow?ws=app')).slice(0, 8), ['early', 'off', 'tdd-3', '+', 'implement', 'tdd', 'tdd-2', '+']);
+  });
+});
+
+test('a reader before Implement in the YAML and in the comparison: its details lead to its lines and its lines to it, a fault marks the line of its entry, and a choice in a cell changes the text of that column alone', async (t) => {
+  await installTdd(t);
+  const reader = (more = ''): string => `insert_before:\n  - before: implement\n    step:\n      id: early\n      executor: claude\n      action: skill\n      skills: [tdd]\n${more}`;
+  const FINDS = 'steps.early.findings';
+  await withWorld({ app: `${STARTER}${reader('      findings: fail\n')}`, web: `${STARTER}${reader()}` }, async (world) => {
+    const page = await openCompare(world, '#workflow?ws=app');
+    stepButton(page, 'early').click();
+    await page.flush();
+    assert.equal(addedIn(page).textContent, 'workflows/app.yaml');
+    await pickView(page, 'yaml');
+    await world.settle(page);
+    assert.deepEqual([panel(page), layerMarks(page)], ['Early', ['cursor 4']]);
+    // The cursor at another step's line and back at each field of the reader.
+    for (const [line, name] of [[4, 'Early'], [6, 'Early'], [10, 'Early']] as const) {
+      cursorTo(page, line);
+      assert.deepEqual([panel(page), layerMarks(page)], [name, [`cursor ${line}`]]);
+    }
+    await typeInto(page, `${STARTER}${reader('      findings: fix\n')}`);
+    page.tick(300);
+    await world.settle(page);
+    assert.equal(layerMarks(page)[0], 'error 10: There is no change to fix before implement. Write findings: comments or findings: fail.');
+
+    const compared = await openCompare(world);
+    assert.deepEqual(valuesAt(compared, FINDS), ['no such step', 'a comment asking for a change stops the job only here', 'goes to the first prompt']);
+    await clicked(world, compared, `cell:web:${FINDS}`);
+    assert.deepEqual([detailsTitle(compared), offered(compared, FINDS)], ['web: Early', ['Goes to the first prompt*', 'A comment asking for a change stops the job']]);
+    await clicked(world, compared, `fm:${FINDS}=fail`);
+    assert.deepEqual([columnsOf(compared), valuesAt(compared, FINDS)[2]], [['Value', 'All workspaces', 'app', 'web · not saved'], 'a comment asking for a change stops the job only here, not saved']);
+    await clicked(world, compared, 'save');
+    assert.deepEqual([await world.text('web'), await world.text('app')], [`${STARTER}${reader('      findings: fail\n')}`, `${STARTER}${reader('      findings: fail\n')}`]);
   });
 });
 

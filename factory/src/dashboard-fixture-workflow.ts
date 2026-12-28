@@ -69,7 +69,7 @@ export function workflowView(workspace: string, names: [string, string], last: N
     ...(workspace === names[0] ? { addresses: ADDRESSES, last_messages: last } : {}),
     form: {
       models: { claude: ['claude-opus-5-5', 'claude-opus-5-6[1m]'], codex: ['gpt-5.6-codex'] }, efforts: { claude: [...EFFORT_LADDERS.claude!], codex: [...EFFORT_LADDERS.codex!] },
-      own_step: 'runs', own_step_places: ['implement'],
+      own_step: 'runs',
       ...(workspace === SHARED_FILE ? { reach: names.map((name, index) => ({ workspace: name, reads: true, own: index === 0 ? [] : [EFFORT] })) } : {}),
     },
   };

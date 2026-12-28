@@ -1602,6 +1602,14 @@ interface WorkflowViewLanding {
   messages: Array<{ id: string; to: string; text: string; sample: string; added_in: WorkflowViewSettingsFile }>;
 }
 
+// anchor is the Implement that the request names. "Add a step" stands right in front of the step row for
+// before and right behind it for after.
+interface WorkflowViewPlace {
+  side: 'before' | 'after';
+  anchor: string;
+  row: string;
+}
+
 // The _shared selection uses the shared settings alone.
 type WorkflowViewSelection =
   | {
@@ -1614,8 +1622,9 @@ type WorkflowViewSelection =
     // One line for people, as the workflow's file has it.
     description?: string;
     planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
-    // Nodes are in depth-first order with the root group first.
-    nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
+    // Nodes are in depth-first order with the root group first. own_step_places lists where a step can
+    // be added, and is missing on the page of one workflow.
+    nodes: WorkflowViewNode[]; own_step_places?: WorkflowViewPlace[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     // These are the next job's settings. Unknown entries can be omitted.
     job_limits?: Record<
       | 'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget'
@@ -1678,8 +1687,7 @@ interface WorkflowViewPayload {
     models: { claude: string[]; codex: string[] }; efforts: { claude: string[]; codex: string[] };
     // Turning reviews off also disables workspace steps that read the change, except where the
     // selection has no Implementer.
-    // own_step_places lists the step IDs a workspace step can follow, in workflow order.
-    own_step?: 'runs' | 'reviews_off'; own_step_places?: string[];
+    own_step?: 'runs' | 'reviews_off';
     // reads says whether the workspace inherits shared settings. A missing file inherits them.
     // Null means the file is unreadable or has no extends.
     // own lists choice paths explicitly set in the workspace's file or in the own workflow that it

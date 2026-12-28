@@ -352,6 +352,7 @@ export interface Checks {
   WorkflowViewPolicyValue: Copy<WorkflowViewPolicyValue, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['policy']>['enabled']>;
   WorkflowViewRevisionSource: Same<WorkflowViewRevisionSource, DashboardWorkflow.WorkflowViewRevisionSource>;
   WorkflowViewRevisionPolicy: Copy<WorkflowViewRevisionPolicy, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['revision_policy']>>;
+  WorkflowViewPlace: Copy<WorkflowViewPlace, NonNullable<ServerWorkflowOk['own_step_places']>[number]>;
   WorkflowViewDiagnostic: Copy<WorkflowViewDiagnostic, Extract<ServerWorkflowSelection, { state: 'invalid' }>['diagnostic']>;
   WorkflowViewSelection: Copy<WorkflowViewSelection, ServerWorkflowSelection>;
   TicketWorkflowChoice: Copy<TicketWorkflowChoice, NonNullable<ServerWorkflowView['ticket_workflows']>[number]>;

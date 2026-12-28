@@ -502,6 +502,24 @@ the folder `$SF_OUT`, and a later one reads them in `$SF_FILES`, in a folder wit
   sound (WAV, MP3 or Ogg) and the beginning of a text, each under its step, and **Download** beside
   every file. A click on the picture opens it in a new tab.
 
+A step with skills can also judge what stands before it and send the work back until it is good
+enough. With `findings: fail` it fails when it asks for a change, and a transition leads back:
+
+```yaml
+    - {id: report, action: skill, skills: [code-review]}
+    - {id: judge, action: skill, skills: [tdd], findings: fail}
+transitions:
+  - {id: once_more, from: {node: judge, status: fail}, to: report, cap: 3}
+```
+
+- **What counts.** Every comment of the judge that asks for a change. Its other comments are advice:
+  they stand on the job's page and send nothing back.
+- **What the next round gets.** The step that runs again reads the judge's comments, as it reads
+  what every step before it left.
+- **When it ends.** `cap` says how often the work may go back. After that the job stops, and you
+  restart or abort it. When no transition leads back, the job waits for you after the first judgement,
+  and **Retry** lets the step judge again.
+
 For any workflow of your own:
 
 - **Check it** with `sf workflow validate <workspace> quick-look`. Each error names its line and what

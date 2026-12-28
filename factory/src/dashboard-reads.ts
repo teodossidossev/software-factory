@@ -19,7 +19,7 @@ import { exportedWorkflow, workflowList } from './dashboard-workflow-catalog.js'
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
 import { type CodexSettingSource, codexRunSettings } from './gate.js';
-import { sendJson, statusOf } from './http.js';
+import { statusOf } from './http.js';
 import { lineEntries, type StreamEntry, streamContext } from './job-stream.js';
 import type { Job, JobStore } from './jobs.js';
 import { evidenceBytes } from './result-evidence.js';
@@ -125,11 +125,11 @@ export async function coordinatorView(stateDir: string): Promise<CoordinatorCard
 }
 
 export function readHandlers(ctx: DashboardContext) {
-  const { jobs, actions, setup, checks, autoChecks, queue, digests, worklog, health, planner, prototypes, workflowEditor, preview, gateOn, files, changes, history, stats, goals, empty, body, refuseRead, jobsOf } = ctx;
-  const overlayRead = workflowEditor === undefined ? undefined : workflowOverlayRead(workflowEditor);
+  const { jobs, actions, setup, checks, autoChecks, queue, digests, worklog, health, planner, prototypes, workflowEditor, preview, gateOn, files, changes, history, stats, goals, empty, sendBody, sendJson, refuseRead, jobsOf } = ctx;
+  const overlayRead = workflowEditor === undefined ? undefined : workflowOverlayRead(workflowEditor, sendJson);
 
   const getRoutes: GetRoute[] = [
-    ...[...files].map(([pattern, file]): GetRoute => ({ pattern, handler: ({ res }) => body(res, file.type, file.body) })),
+    ...[...files].map(([pattern, file]): GetRoute => ({ pattern, handler: ({ res }) => sendBody(res, 200, { 'content-type': file.type }, file.asset) })),
     { pattern: 'api/jobs', handler: async ({ res, remote }) => sendJson(res, 200, await jobsOf(remote)) },
     { pattern: 'api/landings', handler: ({ res, query }) => landingsSearch(res, query) },
     { pattern: 'api/workspaces', handler: async ({ res }) => sendJson(res, 200, await workspacesPayload(setup, ctx.stateDir)) },
@@ -179,7 +179,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': VISION_PAGE_CSP }).end(page);
+    await sendBody(res, 200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': VISION_PAGE_CSP }, page);
   }
 
   async function prototypePageRead(res: ServerResponse, [workspace, ticket, name]: string[]): Promise<void> {
@@ -187,7 +187,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': PROTOTYPE_PAGE_CSP }).end(prototypePage(workspace!, ticket!, name!));
+    await sendBody(res, 200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': PROTOTYPE_PAGE_CSP }, prototypePage(workspace!, ticket!, name!));
   }
 
   async function prototypeFrameRead(req: IncomingMessage, res: ServerResponse, [workspace, ticket, name]: string[]): Promise<void> {
@@ -196,14 +196,14 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': PROTOTYPE_FRAME_CSP }).end(bytes);
+    await sendBody(res, 200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': PROTOTYPE_FRAME_CSP }, bytes);
   }
 
   async function hostRead(res: ServerResponse, found: Promise<unknown>): Promise<void> {
     try {
       await sendFound(res, found);
     } catch (error) {
-      refuseRead(res, error);
+      await refuseRead(res, error);
     }
   }
 
@@ -236,7 +236,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, data);
+    await sendJson(res, 200, data);
   }
 
   async function digestRecord(res: ServerResponse, id: string): Promise<void> {
@@ -246,12 +246,12 @@ export function readHandlers(ctx: DashboardContext) {
   // Send the worklog's error message even for a missing day.
   async function worklogDay(res: ServerResponse, date: string): Promise<void> {
     try {
-      sendJson(res, 200, await worklog!.show(date));
+      await sendJson(res, 200, await worklog!.show(date));
     } catch (error) {
       if (!(error instanceof FactoryError)) {
         throw error;
       }
-      sendJson(res, statusOf(error.code), { ok: false, error: { code: error.code, message: error.message } });
+      await sendJson(res, statusOf(error.code), { ok: false, error: { code: error.code, message: error.message } });
     }
   }
 
@@ -260,7 +260,7 @@ export function readHandlers(ctx: DashboardContext) {
     if (job.state === 'handed_over') {
       void actions.checkHandedOver(job.workspace, job.ticket, PUSH_CHECK_INTERVAL_MS).catch((error: unknown) => console.error(error));
     }
-    sendJson(res, 200, withPreview(await jobDetail(jobs, job, gateOn, actions, setup), preview?.statusFor(job), remote));
+    await sendJson(res, 200, withPreview(await jobDetail(jobs, job, gateOn, actions, setup), preview?.statusFor(job), remote));
   }
 
   async function archivedMrRead({ res, query, params }: GetRequest): Promise<void> {
@@ -273,7 +273,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, view);
+    await sendJson(res, 200, view);
   }
 
   // The job on the Board when it is the run that the query names, else that run's archive. A job on the
@@ -294,7 +294,7 @@ export function readHandlers(ctx: DashboardContext) {
       failure = { error };
     }
     if (job?.created_at === run) {
-      await stepFileRead(jobs, get, job);
+      await stepFileRead(jobs, get, job, { sendBody, sendJson });
       return;
     }
     const found = await archivedRun(jobs, ...key, run);
@@ -305,7 +305,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(get.res, 404);
       return;
     }
-    await stepFileRead(jobs, get, found.job, found.dir);
+    await stepFileRead(jobs, get, found.job, { sendBody, sendJson }, found.dir);
   }
 
   async function streamView({ res, query }: GetRequest, _job: Job, key: [string, string]): Promise<void> {
@@ -314,7 +314,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, await streamPage(...key, Number(from)));
+    await sendJson(res, 200, await streamPage(...key, Number(from)));
   }
 
   async function mrText({ res }: GetRequest, _job: Job, key: [string, string]): Promise<void> {
@@ -323,7 +323,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    body(res, 'text/markdown; charset=utf-8', text);
+    await sendBody(res, 200, { 'content-type': 'text/markdown; charset=utf-8' }, text);
   }
 
   async function mrView({ res }: GetRequest, _job: Job, key: [string, string]): Promise<void> {
@@ -331,14 +331,14 @@ export function readHandlers(ctx: DashboardContext) {
     try {
       view = await actions.mergeRequestView(...key);
     } catch (error) {
-      refuseRead(res, error);
+      await refuseRead(res, error);
       return;
     }
     if (view === undefined) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, view);
+    await sendJson(res, 200, view);
   }
 
   async function iterationFile({ res, params }: GetRequest, job: Job, which: 'report' | 'patch'): Promise<void> {
@@ -349,9 +349,9 @@ export function readHandlers(ctx: DashboardContext) {
     }
     const iteration = await jobs.readIteration(job.workspace, job.ticket, number);
     if (which === 'report') {
-      body(res, 'text/markdown; charset=utf-8', iteration.report);
+      await sendBody(res, 200, { 'content-type': 'text/markdown; charset=utf-8' }, iteration.report);
     } else {
-      body(res, 'text/x-diff; charset=utf-8', iteration.patch);
+      await sendBody(res, 200, { 'content-type': 'text/x-diff; charset=utf-8' }, iteration.patch);
     }
   }
 
@@ -373,7 +373,7 @@ export function readHandlers(ctx: DashboardContext) {
     }
     // Use the same entry as evidenceBytes so the type matches the size limit.
     const kind = result!.evidence.find((entry) => entry.path === path)!.kind;
-    body(res, kind === 'screenshot' ? 'image/png' : 'text/plain; charset=utf-8', bytes);
+    await sendBody(res, 200, { 'content-type': kind === 'screenshot' ? 'image/png' : 'text/plain; charset=utf-8' }, bytes);
   }
 
   async function statsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
@@ -387,17 +387,17 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, await stats.compute({ ...period, workspace }));
+    await sendJson(res, 200, await stats.compute({ ...period, workspace }));
   }
 
   async function landingsSearch(res: ServerResponse, query: URLSearchParams): Promise<void> {
     const keys = [...query.keys()];
     const ws = query.get('ws') ?? '';
     if (new Set(keys).size !== keys.length || keys.some((key) => key !== 'ws' && key !== 'q') || (ws !== '' && !WORKSPACE_NAME_PATTERN.test(ws))) {
-      sendJson(res, 400, { ok: false, error: { code: 'invalid_request', message: 'api/landings takes at most one ws (a workspace name) and one q.' } });
+      await sendJson(res, 400, { ok: false, error: { code: 'invalid_request', message: 'api/landings takes at most one ws (a workspace name) and one q.' } });
       return;
     }
-    sendJson(res, 200, await landingsOf(jobs).search(setup, ws === '' ? null : ws, query.get('q') ?? ''));
+    await sendJson(res, 200, await landingsOf(jobs).search(setup, ws === '' ? null : ws, query.get('q') ?? ''));
   }
 
   async function goalsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
@@ -407,7 +407,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, await goals.compute({ workspace }));
+    await sendJson(res, 200, await goals.compute({ workspace }));
   }
 
   // Expose only the Codex defaults and their profile names, through the page's name filters.
@@ -464,14 +464,14 @@ export function readHandlers(ctx: DashboardContext) {
     try {
       bytes = await exportedWorkflow(workspace, id, workflowEditor?.configRoot);
     } catch (error) {
-      refuseRead(res, error);
+      await refuseRead(res, error);
       return;
     }
     if (bytes === undefined) {
       empty(res, 404);
       return;
     }
-    res.writeHead(200, { 'content-type': 'application/yaml', 'content-disposition': `attachment; filename="${id}.yaml"`, 'x-content-type-options': 'nosniff' }).end(bytes);
+    await sendBody(res, 200, { 'content-type': 'application/yaml', 'content-disposition': `attachment; filename="${id}.yaml"`, 'x-content-type-options': 'nosniff' }, bytes);
   }
 
   // Compare the iteration named by to against its base or the immediately preceding iteration.
@@ -548,7 +548,7 @@ export function readHandlers(ctx: DashboardContext) {
     try {
       file = await setup.taskFile(...key);
     } catch (error) {
-      refuseRead(res, error);
+      await refuseRead(res, error);
       return;
     }
     let check = null;
@@ -577,7 +577,7 @@ export function readHandlers(ctx: DashboardContext) {
         console.error(error);
       }
     }
-    sendJson(res, 200, {
+    await sendJson(res, 200, {
       ticket: await ticketEntry(row, checks),
       task: { text: file.text, sha256: file.sha256, mtime: file.mtime, jira_source: jiraSourceOf(file.text) },
       check_automatic: checkAutomatic,
@@ -605,7 +605,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, {
+    await sendJson(res, 200, {
       session: plannerSessionView(await planner!.session(...key)),
       prototypes: await prototypesOf(key),
     });
@@ -622,10 +622,10 @@ export function readHandlers(ctx: DashboardContext) {
     try {
       text = await setup.taskText(...key, archived === '1');
     } catch (error) {
-      refuseRead(res, error);
+      await refuseRead(res, error);
       return;
     }
-    body(res, 'text/markdown; charset=utf-8', text);
+    await sendBody(res, 200, { 'content-type': 'text/markdown; charset=utf-8' }, text);
   }
 
   async function attachmentFile(res: ServerResponse, [workspace, ticket, name]: string[], query: URLSearchParams): Promise<void> {
@@ -642,7 +642,7 @@ export function readHandlers(ctx: DashboardContext) {
         empty(res, 404);
         return;
       }
-      refuseRead(res, error);
+      await refuseRead(res, error);
       return;
     }
     res.writeHead(200, { 'content-type': image.type, 'x-content-type-options': 'nosniff' }).end(image.data);
@@ -668,7 +668,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    sendJson(res, 200, view);
+    await sendJson(res, 200, view);
   }
 
   return { route, checkView };

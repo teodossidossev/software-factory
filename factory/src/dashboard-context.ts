@@ -4,6 +4,7 @@ import type { Changes } from './changes.js';
 import type { DashboardActions, DashboardAutoChecks, DashboardChecks, DashboardDigests, DashboardHealth, DashboardIssues, DashboardPlanner, DashboardPreview, DashboardQueue, DashboardSetup, DashboardWorklog } from './dashboard.js';
 import type { jobsPayload, ToolCallCounter } from './dashboard-payloads.js';
 import type { WorkflowEditor } from './dashboard-workflow-editor.js';
+import type { DashboardAsset, SendBody, SendJson } from './dashboard-response.js';
 import { type JobKey, type JobRoute, postRoute, type QueueRoute } from './dashboard-routes.js';
 import { sameSecret } from './http.js';
 import type { JobStore } from './jobs.js';
@@ -41,7 +42,7 @@ export interface DashboardContext {
   readonly preview: DashboardPreview | undefined;
   // The local cookie name is set after the listener has its port.
   readonly cookies: { local: DashboardCookie; remote: DashboardCookie };
-  readonly files: ReadonlyMap<string, { body: Buffer; type: string }>;
+  readonly files: ReadonlyMap<string, { asset: DashboardAsset; type: string }>;
   readonly streams: Set<Stream>;
   readonly toolCalls: ToolCallCounter;
   readonly changes: Changes;
@@ -50,8 +51,10 @@ export interface DashboardContext {
   readonly goals: Goals;
   readonly send: (stream: Stream, event: string, data: unknown) => void;
   readonly empty: (res: ServerResponse, status: number, headers?: Record<string, string>) => void;
-  readonly body: (res: ServerResponse, type: string, data: string | Buffer) => void;
-  readonly refuseRead: (res: ServerResponse, error: unknown) => void;
+  // Both are bound to this dashboard's compressor. Await them so a failure reaches the request's handler.
+  readonly sendBody: SendBody;
+  readonly sendJson: SendJson;
+  readonly refuseRead: (res: ServerResponse, error: unknown) => Promise<void>;
   readonly jobsOf: (remote: boolean) => Promise<Awaited<ReturnType<typeof jobsPayload>> & { remote: boolean }>;
   // Read at request time because the port is assigned after the context is built.
   origin: string;

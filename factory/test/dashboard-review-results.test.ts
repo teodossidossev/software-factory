@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { cp, link, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { startDashboard } from '../src/dashboard.js';
 import { jobDetail, jobsPayload, NOW_TAIL_BYTES, ToolCallCounter } from '../src/dashboard-payloads.js';
 import { freezeApprovedAcceptance } from '../src/ready-to-test.js';
@@ -35,7 +36,7 @@ import { ownStepEvent, type OwnStepOutcome } from '../src/own-step-result.js';
 import { buildWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE, type WorkflowSnapshotV1, workflowSnapshotDigest, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
-import { type CommandJob, commandJob, type CommandVisit, fakeActions, fakeSetup, fetchRaw, openStream, served, servedDetail, wav } from './support/dashboard-client.js';
+import { type CommandJob, commandJob, type CommandVisit, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, served, servedDetail, wav } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
@@ -1833,6 +1834,51 @@ test('the step-file text preview ends after at most 16 KiB before a character th
       'attachment; filename="_______ _.txt"; filename*=UTF-8\'\'%D0%BF%D0%BE%D0%B7%D0%B4%D1%80%D0%B0%D0%B2%20%F0%9F%8E%B5.txt',
     ]);
   }, names);
+});
+
+test('with gzip allowed: the text preview of a step\'s file goes out compressed, with the length of what it sends and its mark of a cut; a picture, a sound, a part of it and a download stay plain with their lengths', async () => {
+  const gzip = { 'accept-encoding': 'gzip' };
+  const text = 'Три начина да поздравиш. '.repeat(1000);
+  const [picture, sound] = [Buffer.concat([CHART, Buffer.alloc(3000)]), wav(1)];
+  await withCommands('dash-step-files-gzip', async (base, commands) => {
+    const visit = await commands.visit('draw', 'completed', { 'long.txt': text, 'short.txt': text.slice(0, 600), 'chart.png': picture, 'tone.wav': sound });
+    const both = async (path: string, view: string) => {
+      const url = stepFileUrl(base, visit, path, view);
+      return [await fetchRaw(url), await fetchRaw(url, { headers: gzip })] as const;
+    };
+    const rest = ({ headers: { date: _date, 'content-encoding': _coding, 'content-length': _length, ...others } }: Reply) => others;
+    for (const [name, cut] of [['long.txt', '1'], ['short.txt', undefined]] as const) {
+      const [plain, packed] = await both(name, 'preview');
+      assert.deepEqual([plain, packed].map(({ status, headers }) => [status, headers['content-encoding'], headers.vary, headers['x-sf-truncated'], headers['content-security-policy']]),
+        [[200, undefined, 'Accept-Encoding', cut, FILE_CSP], [200, 'gzip', 'Accept-Encoding', cut, FILE_CSP]], name);
+      assert.deepEqual([plain, packed].map(({ headers, raw }) => headers['content-length'] === String(raw.length)), [true, true], name);
+      assert.ok(plain.raw.length >= 1024 && packed.raw.length < plain.raw.length && gunzipSync(packed.raw).equals(plain.raw), name);
+      assert.deepEqual(rest(packed), rest(plain), name);
+    }
+    for (const [name, view, bytes] of [['chart.png', 'preview', picture], ['tone.wav', 'preview', sound], ['long.txt', 'download', Buffer.from(text)], ['chart.png', 'download', picture]] as const) {
+      const [plain, asked] = await both(name, view);
+      assert.deepEqual([asked.status, asked.headers['content-encoding'], asked.headers.vary, asked.headers['content-length'], asked.raw.equals(bytes)], [200, undefined, undefined, String(bytes.length), true], `${name} ${view}`);
+      assert.deepEqual(rest(asked), rest(plain), `${name} ${view}`);
+    }
+    const part = await fetchRaw(stepFileUrl(base, visit, 'tone.wav', 'preview'), { headers: { ...gzip, range: 'bytes=100-1999' } });
+    assert.deepEqual([part.status, part.headers['content-encoding'], part.headers.vary, part.headers['content-length'], part.headers['content-range'], part.raw.equals(sound.subarray(100, 2000))],
+      [206, undefined, undefined, '1900', `bytes 100-1999/${sound.length}`, true]);
+    const ranged = await fetchRaw(stepFileUrl(base, visit, 'long.txt', 'preview'), { headers: { ...gzip, range: 'bytes=0-9' } });
+    assert.deepEqual([ranged.status, ranged.headers['content-encoding'], ranged.headers['content-length'], ranged.body], [200, undefined, String(ranged.raw.length), (await both('long.txt', 'preview'))[0].body]);
+  }, ['long.txt', 'short.txt', 'chart.png', 'tone.wav']);
+});
+
+test('with gzip allowed: a text of the evidence goes out compressed and a screenshot plain', async () => {
+  await withDashboard('dash-evidence-gzip', fakeActions(), async (dashboard, { jobs }) => {
+    const [summary, pixels] = ['3 passing, 1 failing\n'.repeat(100), png(4096, 0x80)];
+    const result = await e2eAttempt(jobs, { summary, screenshots: [{ index: 1, spec: 'login.cy.ts', png: pixels }], exclusions: [], omissions: [] });
+    const [, text, shot] = result.evidence;
+    const asked = (path: string) => fetchRaw(evidenceUrl(dashboard.url, result, path), { headers: { 'accept-encoding': 'gzip' } });
+    const [words, screen] = [await asked(text!.path), await asked(shot!.path)];
+    assert.deepEqual([words.status, words.headers['content-type'], words.headers['content-encoding'], words.headers.vary], [200, 'text/plain; charset=utf-8', 'gzip', 'Accept-Encoding']);
+    assert.equal(gunzipSync(words.raw).toString(), summary);
+    assert.deepEqual([screen.status, screen.headers['content-type'], screen.headers['content-encoding'], screen.headers.vary, screen.raw.equals(pixels)], [200, 'image/png', undefined, undefined, true]);
+  });
 });
 
 test('a sound\'s preview gives one part of its bytes on a Range, and the whole for a header that is malformed, names several parts or another unit, or comes with If-Range; no other view knows ranges', async () => {

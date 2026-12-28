@@ -3,12 +3,12 @@
 // result of its visit, with the same checks as for the steps that run later.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, dirname } from 'node:path';
+import type { DashboardContext } from './dashboard-context.js';
 import { boundResult } from './execution/earlier-results.js';
 import { type Declaration, markedAnswer, ownEndFits } from './execution/workflow-gate-reads.js';
 import { stepHandler } from './execution/workflow-dispatch-adapters.js';
 import { stepOf } from './execution/workflow-hooks.js';
 import { FactoryError } from './errors.js';
-import { sendJson } from './http.js';
 import { type Job, type JobStore, oldRun } from './jobs.js';
 import { type OwnFile, ownPath, readKeptFile } from './own-files.js';
 import { ATTEMPT_ID } from './review-results.js';
@@ -178,7 +178,7 @@ function sendSound(req: IncomingMessage, res: ServerResponse, type: string, data
 
 // The dashboard's own headers forbid sniffing and storing for every reply. The archive is the folder
 // of an archived run, whose job.json gives the job.
-export async function stepFileRead(jobs: JobStore, { req, res, query }: { req: IncomingMessage; res: ServerResponse; query: URLSearchParams }, job: Job, archive?: string): Promise<void> {
+export async function stepFileRead(jobs: JobStore, { req, res, query }: { req: IncomingMessage; res: ServerResponse; query: URLSearchParams }, job: Job, { sendBody, sendJson }: Pick<DashboardContext, 'sendBody' | 'sendJson'>, archive?: string): Promise<void> {
   res.setHeader('content-security-policy', FILE_CSP);
   const empty = (status: number): void => void res.writeHead(status).end();
   const address = addressOf(query, job);
@@ -199,14 +199,14 @@ export async function stepFileRead(jobs: JobStore, { req, res, query }: { req: I
   }
   const info = stepFileInfo(name, data);
   if (address.view === 'info') {
-    sendJson(res, 200, info);
+    await sendJson(res, 200, info);
   } else if (info.kind === 'sound') {
     sendSound(req, res, info.type, data);
   } else if (info.kind === 'picture') {
     res.writeHead(200, { 'content-type': info.type, 'content-length': data.length }).end(data);
   } else if (info.kind === 'text') {
     const text = cutUtf8(data, MAX_TEXT_PREVIEW_BYTES);
-    res.writeHead(200, { 'content-type': TEXT_TYPE, 'content-length': text.length, ...(text.length < data.length ? { 'x-sf-truncated': '1' } : {}) }).end(text);
+    await sendBody(res, 200, { 'content-type': TEXT_TYPE, 'content-length': text.length, ...(text.length < data.length ? { 'x-sf-truncated': '1' } : {}) }, text);
   } else {
     empty(404);
   }

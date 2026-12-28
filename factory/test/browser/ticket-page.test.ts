@@ -92,7 +92,9 @@ browserTest('New ticket: the form of a workflow without an Implementer fits at b
   await fx.page.route('**/api/workflows*', async (route) => {
     const response = await route.fetch();
     const view = await response.json() as Record<string, unknown>;
-    await route.fulfill({ response, json: { ...view, ticket_workflows: [choice('classic', true), choice('ux-audit', false), choice('read-guide', false, 'This workflow names a skill that is not installed.')] } });
+    // The body below is another one, and it is not compressed.
+    const { 'content-encoding': _coding, 'content-length': _length, ...headers } = response.headers();
+    await route.fulfill({ response, headers, json: { ...view, ticket_workflows: [choice('classic', true), choice('ux-audit', false), choice('read-guide', false, 'This workflow names a skill that is not installed.')] } });
   });
   await fx.open('new-ticket');
   const rows = fx.page.locator('#ticket-workflows input');

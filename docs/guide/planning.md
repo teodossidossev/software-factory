@@ -1171,8 +1171,12 @@ planning:
   lines added.
 - A technical choice that is missing, and that the code or a recorded rule answers, goes into that list with
   its reason.
+- A file that a finding names as missing goes into `scope`, when it is an exact path and not a sensitive one.
+  An entry that a finding calls unneeded goes out, but never the last one from before. The list has to stand
+  on one line, `scope: [a, b]`, and a Task that no planner wrote with `write_task` keeps its list.
 - A finding waits when its answer would change what you see or do, or would split the Task. It also waits when
-  it needs a change of a protected line or of the front matter, or a choice that nothing settles. If it is a
+  it needs a change of a protected line or of another line of the front matter, or a choice that nothing
+  settles. If it is a
   blocker or a major, the plan waits with it: no revision and no automatic check of
   that text starts. The queue says what is to decide ("plan needs you: [major] …"), and one question about it
   is asked.

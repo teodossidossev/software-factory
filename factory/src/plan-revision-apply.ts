@@ -143,9 +143,10 @@ async function published(w: RevisionWrites, entry: QueueEntry, written: string, 
 }
 
 // Write the boundary before saving the round so the queue waits for a new check. It carries what the
-// attempt says is waiting for a decision. A failure on the way leaves the intent on disk, and
-// recovery ends the round: it keeps a note that this write published already. The stage goes after
-// the saved round, because it names the attempt that recovery makes the note from.
+// attempt says is waiting for a decision, and whether that check may be a follow-up. A failure on the
+// way leaves the intent on disk, and recovery ends the round: it keeps a note that this write published
+// already. The stage goes after the saved round, because it names the attempt that recovery makes the
+// note from.
 async function finalize(w: RevisionWrites, entry: QueueEntry, save: () => Promise<void>, written: string, attemptName: string | undefined): Promise<void> {
   const state = entry.revision!;
   const since = Date.parse(state.apply?.at ?? '') || 0;
@@ -155,8 +156,12 @@ async function finalize(w: RevisionWrites, entry: QueueEntry, save: () => Promis
   }
   if (!(await published(w, entry, written, since))) {
     // Without a readable attempt the note is an ordinary one, whose full check finds the plan's state.
-    const waits = attemptName === undefined ? undefined : (await w.files.attempt(entry, attemptName).catch(() => undefined))?.waits;
-    await w.files.writeBoundary(entry, { text_sha256: written, at: w.now(), reason: 'after_revision', ...(waits === undefined ? {} : { waits }) });
+    // Saved answers, also an empty list, say that the revision was targeted.
+    const attempt = attemptName === undefined ? undefined : await w.files.attempt(entry, attemptName).catch(() => undefined);
+    await w.files.writeBoundary(entry, {
+      text_sha256: written, at: w.now(), reason: 'after_revision', ...(attempt?.waits === undefined ? {} : { waits: attempt.waits }),
+      ...(Array.isArray(attempt?.answers) ? { allow_follow_up: true as const } : {}),
+    });
   }
   await markAttempt(w, entry, attemptName, { saved_sha256: written });
   entry.revision = { ...state, text_sha256: written, rounds: state.rounds + 1, failures: 0, retry_at: null, forced: null, apply: null };
@@ -191,7 +196,7 @@ export async function resetRevision(w: RevisionWrites, ref: TicketRef): Promise<
 const locked = (w: RevisionWrites, ref: TicketRef, work: (current: QueueEntry | undefined) => Promise<void>): Promise<void> =>
   w.queue.withTicket(ref.workspace, ref.ticket, async () => work((await w.entries()).find((entry) => keyOf(entry) === keyOf(ref))));
 
-// Remove the note that a full check answered, and no later one.
+// Remove the note that a check answered, and no later one.
 export const removeAnswered = (w: RevisionWrites, ref: TicketRef, note: RecheckBoundary): Promise<void> => locked(w, ref, async (current) => {
   const now = await w.files.boundary(ref);
   if (current?.revision?.apply == null && now?.text_sha256 === note.text_sha256 && now.at === note.at) {

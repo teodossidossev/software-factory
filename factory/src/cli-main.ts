@@ -201,6 +201,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
       dashboard?.refreshSetup();
       dashboard?.coordinatorChanged();
     },
+    onAnswered: () => void runQueue.schedule(),
   });
   if (config.taskCheckAuto) {
     autoChecks = new AutoChecks({
@@ -213,8 +214,14 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
         void notifyTaskCheck(record, notifyConfig(), workspaceNotifyMode);
       },
       onReady: queueByItself,
-      // A pending revision recheck requires a full check. Suppress managed not-ready notices.
-      fullDue: (workspace, ticket) => revisions.boundaryPending(workspace, ticket), managed: (workspace, ticket) => revisions.managed(workspace, ticket),
+      // The pending start held the plan. Without its check no result brings the next look.
+      onDropped: () => {
+        dashboard?.refreshSetup();
+        void runQueue.schedule();
+        void revisions.wake();
+      },
+      // The note of a revision awaits a check, full unless it allows a follow-up. Suppress managed not-ready notices.
+      fullDue: revisions.boundaryPending, followUpAllowed: revisions.followUpAllowed, unanswered: revisions.unanswered, managed: (workspace, ticket) => revisions.managed(workspace, ticket),
       startGate: (workspace, ticket, start) => revisions.startGate(workspace, ticket, start),
       onTaskChanged: () => void revisions.wake(), gate: gateReader(configDir()),
       // Save skipped checks so catch-up can schedule them when the update ends.

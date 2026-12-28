@@ -136,7 +136,8 @@ export function queuedIndex(queue: QueueFile, workspace: string, ticket: string)
 // Sidecars live in <state>/plan-revision/<workspace>/<ticket>/.
 export const REVISION_DIR = 'plan-revision';
 // Staging ties the intended write to the exact check it revises, even if the text is unchanged.
-// A recheck boundary needs a full check of text_sha256 started after at.
+// A recheck boundary needs a check of text_sha256 started after at: a full one, or a follow-up where
+// allow_follow_up stands and targeted revisions act.
 // The question ID is null until the coordinator returns it.
 const stagedSchema = z.strictObject({ intent_sha256: z.string(), new_sha256: z.string(), attempt: z.string(), check_sha256: z.string(), check_started_at: z.string() });
 // The findings of a targeted revision that need a decision: how many, the queue row and the question.
@@ -144,8 +145,11 @@ const stagedSchema = z.strictObject({ intent_sha256: z.string(), new_sha256: z.s
 // a restart words them the same.
 const waitsSchema = z.strictObject({ blockers: count, majors: count, row: z.string(), question: z.string() });
 export type RevisionWaits = z.infer<typeof waitsSchema>;
-// waits stands only on the note of an after_revision boundary.
-const boundarySchema = z.strictObject({ text_sha256: z.string(), at: timestamp, reason: z.enum(['after_revision', 'after_landing']), waits: waitsSchema.optional() });
+// waits and allow_follow_up stand only on the note of an after_revision boundary, the second one when
+// the revision was targeted.
+const boundarySchema = z.strictObject({
+  text_sha256: z.string(), at: timestamp, reason: z.enum(['after_revision', 'after_landing']), waits: waitsSchema.optional(), allow_follow_up: z.literal(true).optional(),
+});
 const questionSchema = z.strictObject({ text_sha256: z.string(), asked_at: timestamp, reason: z.string(), id: z.string().nullable() });
 export type StagedRevision = z.infer<typeof stagedSchema>;
 export type RecheckBoundary = z.infer<typeof boundarySchema>;

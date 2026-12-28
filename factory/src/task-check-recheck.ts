@@ -17,11 +17,13 @@ export const MAX_RETRIES = 3;
 
 export type Recheck = 'retry' | 'moved' | 'after_revision' | 'after_landing';
 
-// Plan revision re-checks take precedence, run full and can replace a record of any verdict.
+// Plan revision re-checks take precedence and can replace a record of any verdict while the note of the
+// revision awaits its check. One is full unless, at its launch, the note and the settings allow a follow-up.
 export const priorityRecheck = (recheck: Recheck | undefined): boolean => recheck === 'after_revision' || recheck === 'after_landing';
 
+// Whether a sweep's re-check replaces the record. For a re-check of a revision, its note decides.
 export const recheckApplies = (recheck: Recheck | undefined, record: CheckRecord): boolean =>
-  priorityRecheck(recheck) || (recheck === 'retry' && recordVerdict(record) === 'failed') || (recheck === 'moved' && recordVerdict(record) === 'not_ready');
+  (recheck === 'retry' && recordVerdict(record) === 'failed') || (recheck === 'moved' && recordVerdict(record) === 'not_ready');
 
 export type RecheckOf = Pick<CheckRecord, 'sha256' | 'started_at' | 'ended_at'>;
 
@@ -43,7 +45,8 @@ export interface RecheckOptions {
   // A moved re-check carries its original record so a newer check can supersede it.
   trigger: (workspace: string, ticket: string, recheck: Recheck, of?: RecheckOf) => void;
   now: () => number;
-  // An awaited revision check can retry even when the Task needs no ordinary check.
+  // A note of a plan revision stands: its check, full or a follow-up, can retry even when the Task
+  // needs no ordinary check.
   fullDue?: (workspace: string, ticket: string) => Promise<boolean>;
   // With no callback, allow automatic checks. If the callback throws, skip them.
   allowed?: (workspace: string) => Promise<boolean>;

@@ -1,5 +1,6 @@
 // Revise queued Tasks with not_ready checks, one at a time across workspaces.
-// Each counted round, even with unchanged text, requires a fresh full check.
+// Each counted round, even with unchanged text, requires a fresh check. It is full, or a follow-up
+// after a targeted revision while targeted revisions act.
 // Keep serving existing watches and recheck boundaries while revisions are off and checks run.
 import { FactoryError } from './errors.js';
 import { type JobStore, TERMINAL_STATES } from './jobs.js';
@@ -10,7 +11,7 @@ import { type LookReads, lookTask, QueueReads } from './queue-reads.js';
 import { shared } from './setup-reads.js';
 import { type RecheckBoundary, type RevisionAttempt, RevisionFiles, type RevisionState } from './queue-store.js';
 import type { Workspace } from './registry.js';
-import { activeWait, boundaryAnswer, CHECKING, type CheckGate, gateOrOn, heldPlanCheck, holdable, revisionHold } from './plan-revision-admission.js';
+import { activeWait, allowsFollowUp, boundaryAnswer, CHECKING, type CheckGate, gateOrOn, heldPlanCheck, holdable, keepsReason, revisionHold, standingNote } from './plan-revision-admission.js';
 import { applyRevision, defers, recoverRevision, removeAnswered, removeDeparted, resetRevision, type RevisionWrites, writable } from './plan-revision-apply.js';
 import { belowCap, revisionCodexSettings, type RevisionStance, revisionStance } from './plan-revision-settings.js';
 import { askedAbout, asksDecision, saveAsked, savedAnswers, type WaitNote, waitReason, waitsOf, waitView } from './plan-revision-wait.js';
@@ -81,6 +82,8 @@ export interface PlanRevisionOptions {
   updating?: () => boolean;
   // Observer errors are logged and cannot fail a revision.
   onChange?: () => void;
+  // A note that held the plan is answered and gone. The settings can bring that without a check that ends.
+  onAnswered?: () => void;
   clock?: () => number;
   timers?: AutoTimers;
 }
@@ -91,7 +94,7 @@ type Decision =
   | { kind: 'none'; again?: true }
   | { kind: 'reset' | 'recover' }
   | { kind: 'watch_ended'; ended: EndedWatches; textSha: string }
-  | { kind: 'await_check'; reason: RecheckBoundary['reason']; trigger: boolean; again?: true }
+  | { kind: 'await_check'; reason: RecheckBoundary['reason']; trigger: boolean }
   | { kind: 'defer'; watch: TicketRef[]; textSha: string }
   | { kind: 'retry_wait'; at: number }
   | { kind: 'ask'; reason: QuestionReason; textSha: string }
@@ -211,15 +214,21 @@ export class PlanRevisions {
     this.#timers.clearTimeout(this.#watchTimer);
   }
 
-  // A matching boundary makes automatic checks run in full.
-  async boundaryPending(workspace: string, ticket: string): Promise<boolean> {
-    try {
-      const boundary = await this.files.boundary({ workspace, ticket });
-      return boundary !== undefined && boundary.text_sha256 === taskSha256(await readTask(await this.#o.resolve(workspace), ticket));
-    } catch { // no Task file or workspace: nothing is awaited
-      return false;
-    }
+  // Without a Task file or a workspace to read no note stands.
+  #standing(name: string, ticket: string): Promise<{ note: RecheckBoundary; stance: RevisionStance } | undefined> {
+    return readable(async () => {
+      const { workspace, stance } = await this.#stance(name);
+      const note = await standingNote(this.files, workspace, ticket);
+      return note === undefined ? undefined : { note, stance };
+    });
   }
+
+  // A matching boundary makes automatic checks run in full, unless followUpAllowed.
+  boundaryPending = async (workspace: string, ticket: string): Promise<boolean> => (await this.#standing(workspace, ticket)) !== undefined;
+  followUpAllowed = (workspace: string, ticket: string): Promise<boolean> => this.#standing(workspace, ticket).then((found) => found !== undefined && allowsFollowUp(found.note, found.stance));
+  // record is the one of the ticket's current text.
+  unanswered = (workspace: string, ticket: string, record: CheckRecord | undefined): Promise<boolean> =>
+    this.#standing(workspace, ticket).then((found) => found !== undefined && boundaryAnswer(record, found.note, found.stance) === 'awaited');
 
   // Runs a due automatic start under the ticket lock that publishes a revision's note, so that the
   // start and the note see each other. later: an unfinished write decides first, and the next look
@@ -278,7 +287,7 @@ export class PlanRevisions {
     try {
       const { workspace: resolved, stance } = await shared(reads, `stance:${workspace}`, () => this.#stance(workspace));
       if (!stance.acts) {
-        return stance.checks === 'invalid' ? base : await heldPlanCheck(base, async () => revisionHold(this.files, this.#o.checks.store, holdable(resolved), entry, reads));
+        return keepsReason(base, stance.checks) ? base : await heldPlanCheck(base, async () => revisionHold(this.files, this.#o.checks.store, holdable(resolved), stance, entry, reads));
       }
       const view = await this.#view(entry, base, resolved, stance);
       return view === undefined ? base : view === 'checking' ? CHECKING : { ...base, revision: view };
@@ -310,7 +319,7 @@ export class PlanRevisions {
     }
     const record = await this.#o.checks.store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task));
     const boundary = await this.files.boundary(entry);
-    const answer = boundary?.text_sha256 === textSha ? boundaryAnswer(record, boundary) : 'answered';
+    const answer = boundary?.text_sha256 === textSha ? boundaryAnswer(record, boundary, stance) : 'answered';
     if (answer === 'awaited') {
       return rounds > 0 && boundary?.reason === 'after_revision' ? { state: 'revised', rounds, max: settings.rounds } : 'checking';
     }
@@ -357,7 +366,9 @@ export class PlanRevisions {
       }
       try {
         const decision = await this.#look(entry);
-        watching ||= (entry.revision?.recheck_after.length ?? 0) > 0 || (decision.kind === 'defer' && decision.watch.length > 0) || ((decision.kind === 'none' || decision.kind === 'await_check') && decision.again === true);
+        // Look again later while a landing is watched, a note awaits its check or the look asks for it: the
+        // settings can drop the due check of a note, or let the checks count again, without an event.
+        watching ||= (entry.revision?.recheck_after.length ?? 0) > 0 || (decision.kind === 'defer' && decision.watch.length > 0) || decision.kind === 'await_check' || (decision.kind === 'none' && decision.again === true);
         if (decision.kind === 'retry_wait') {
           retryAt = Math.min(retryAt, decision.at);
         } else if (decision.kind === 'await_check' && decision.trigger) {
@@ -368,7 +379,8 @@ export class PlanRevisions {
           await this.#act(entry, decision);
         }
       } catch (error) {
-        watching ||= entry.revision?.apply != null; // The write is still to be finished.
+        // The look failed, so look again later while a write is unfinished or a note stands or cannot be read.
+        watching ||= entry.revision?.apply != null || (await this.files.boundary(entry).then((note) => note !== undefined, () => true));
         if (!(error instanceof FactoryError)) {
           console.error(error);
         }
@@ -421,10 +433,10 @@ export class PlanRevisions {
     }
     if (task === undefined || stance.checks !== 'on') {
       if (stance.checks === 'off' && task !== undefined && boundary?.waits !== undefined) {
-        await this.#dropAnswered(entry, workspace, task, boundary);
+        await this.#dropAnswered(entry, workspace, task, boundary, stance);
       }
       // Retry the look in case the workspace's checks are enabled again.
-      const revisable = state !== null || stance.policy?.enabled === true || workspace.planRevision !== undefined;
+      const revisable = state !== null || boundary !== undefined || stance.policy?.enabled === true || workspace.planRevision !== undefined;
       return this.#o.enabled && revisable ? { kind: 'none', again: true } : { kind: 'none' };
     }
     if (isDraft(task) || (await this.#liveJob(entry))) {
@@ -444,12 +456,16 @@ export class PlanRevisions {
     const busy = this.#o.checks.isRunning(entry.workspace, entry.ticket) || this.#o.auto()?.isPending(entry.workspace, entry.ticket) === true;
     const record = await this.#o.checks.store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task));
     if (boundary !== undefined) {
-      const answer = boundaryAnswer(record, boundary);
+      const answer = boundaryAnswer(record, boundary, stance);
       if (answer !== 'answered') {
-        // The settings can drop the due check of a note with a wait and later want it again, without an event.
-        return { kind: 'await_check', reason: boundary.reason, trigger: answer === 'awaited' && !busy, ...(boundary.waits === undefined ? {} : { again: true }) };
+        return { kind: 'await_check', reason: boundary.reason, trigger: answer === 'awaited' && !busy };
+      }
+      // A check that runs can replace the record that answers. Its failure is retried by the note.
+      if (this.#o.checks.isRunning(entry.workspace, entry.ticket)) {
+        return { kind: 'none' };
       }
       await removeAnswered(this.#writes, entry, boundary);
+      this.#o.onAnswered?.();
     }
     if (!stance.acts || busy || record === undefined || recordVerdict(record) !== 'not_ready') {
       return { kind: 'none' };
@@ -491,8 +507,8 @@ export class PlanRevisions {
 
   // While automatic checks are off, a full check by the user answers the note of a wait as any other
   // note, so that switching on again does not bring the wait back.
-  async #dropAnswered(entry: QueueEntry, workspace: Workspace, task: string, note: RecheckBoundary): Promise<void> {
-    if (boundaryAnswer(await this.#o.checks.store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task)), note) === 'answered') {
+  async #dropAnswered(entry: QueueEntry, workspace: Workspace, task: string, note: RecheckBoundary, stance: RevisionStance): Promise<void> {
+    if (boundaryAnswer(await this.#o.checks.store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task)), note, stance) === 'answered') {
       await removeAnswered(this.#writes, entry, note);
     }
   }

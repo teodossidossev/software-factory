@@ -8,6 +8,7 @@
 // fake Claude: write_task, the watcher and the run queue trigger one check each, and the board shows
 // the verdict.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
@@ -31,18 +32,18 @@ import type { QueueReads } from '../src/queue-reads.js';
 import { type RecheckBoundary, RevisionFiles, type RevisionState } from '../src/queue-store.js';
 import { type NotifyMode, resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
-import { type CheckRecord, CheckStore, currentCheckSha256, TaskChecks, type TaskChecksOptions, taskSha256 } from '../src/task-check.js';
+import { type CheckMode, type CheckRecord, checkSettings, CheckStore, currentCheckSha256, TaskChecks, type TaskChecksOptions, taskSha256 } from '../src/task-check.js';
 import { type CheckGate, CHECKS_OFF_REASON, gateReader, manualCheckSettings, POLICY_INVALID, type TaskCheckPolicy } from '../src/task-check-settings.js';
 import { AutoChecks, planCheck, type WatchFolder } from '../src/task-check-auto.js';
 import { type CodexCheckSettings, type RevisionOutcome, runRevision } from '../src/task-check-codex.js';
 import type { PlanRevisionPatch } from '../src/workflow-schema.js';
 import { Rechecks, RETRY_AFTER_MS } from '../src/task-check-recheck.js';
-import { appendFix, observedTaskVersion, readTask, taskWriteLockPath, writeTask } from '../src/task-file.js';
+import { appendFix, checkNeed, observedTaskVersion, readTask, taskWriteLockPath, writeTask } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { queuePlanApproval } from '../src/workflow-principles.js';
 import { FakeClock, FakeRunner } from './support/auto-checks.js';
 import { act, fetchRaw } from './support/dashboard-client.js';
-import { type Env, newEnv, newRepo, reviewLog, reviewScript, runCli, serve, stop, task, temp } from './support/harness.js';
+import { type Env, newEnv, newRepo, processEnv, reviewLog, reviewScript, runCli, serve, stop, task, temp } from './support/harness.js';
 
 const MINUTE = 60_000;
 
@@ -2036,7 +2037,7 @@ interface RevisionRig {
   registry(planRevision: { rounds: number; force_majors?: boolean } | undefined): Promise<void>;
   now(): string;
   put(ticket: string, body?: string, extra?: string): Promise<string>;
-  check(ticket: string, severities: Array<'blocker' | 'major' | 'nit'>, options?: { failed?: boolean }): Promise<CheckRecord>;
+  check(ticket: string, severities: Array<'blocker' | 'major' | 'nit'>, options?: { failed?: boolean; mode?: CheckMode }): Promise<CheckRecord>;
   entry(ticket: string): Promise<QueueEntry | undefined>;
   row(ticket: string): Promise<string | null | undefined>;
   settle(): Promise<void>;
@@ -2048,7 +2049,7 @@ interface RevisionRig {
 
 // Workspace app with plan_revision (none when undefined), a queue of one slot, fake checks and a fake
 // revision on a fake clock (from T0), questions kept in memory; patch: the overlay's plan_revision.
-async function revisionRig(name: string, planRevision: { rounds: number; force_majors?: boolean } | undefined, options: { enabled?: boolean; patch?: PlanRevisionPatch; queue?: (rig: RevisionRig) => ConstructorParameters<typeof PlanRevisions>[0]['queue'] } = {}): Promise<RevisionRig> {
+async function revisionRig(name: string, planRevision: { rounds: number; force_majors?: boolean } | undefined, options: { enabled?: boolean; parallel?: number; patch?: PlanRevisionPatch; queue?: (rig: RevisionRig) => ConstructorParameters<typeof PlanRevisions>[0]['queue'] } = {}): Promise<RevisionRig> {
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, false);
   const register = (settings: { rounds: number; force_majors?: boolean } | undefined): Promise<void> =>
@@ -2076,9 +2077,14 @@ async function revisionRig(name: string, planRevision: { rounds: number; force_m
   rig.readGate = gate;
   rig.queue = new RunQueue(store, execution, setup, jobs, { resolve, planCheck: (workspace, ticket, entry) => rig.revisions.planCheck(workspace, ticket, entry), onQueueChanged: () => void rig.revisions.wake() });
   const makeAuto = (): AutoChecks => new AutoChecks({
-    checks: runner, jobs, resolve, workspaces: async () => [], parallel: 2, timers: clock, delayMs: 1_000, gate,
-    onCheckEnded: (record) => rig.ended.push(record), fullDue: (workspace, ticket) => rig.revisions.boundaryPending(workspace, ticket), managed: (workspace, ticket) => rig.revisions.managed(workspace, ticket),
+    checks: runner, jobs, resolve, workspaces: async () => [], parallel: options.parallel ?? 2, timers: clock, delayMs: 1_000, gate,
+    onCheckEnded: (record) => rig.ended.push(record), fullDue: (workspace, ticket) => rig.revisions.boundaryPending(workspace, ticket),
+    followUpAllowed: (workspace, ticket) => rig.revisions.followUpAllowed(workspace, ticket), unanswered: (workspace, ticket, record) => rig.revisions.unanswered(workspace, ticket, record), managed: (workspace, ticket) => rig.revisions.managed(workspace, ticket),
     startGate: (workspace, ticket, start) => rig.revisions.startGate(workspace, ticket, start),
+    onDropped: () => {
+      void rig.queue.schedule();
+      void rig.revisions.wake();
+    },
     queued: async () => (await store.read()).entries.map((entry) => ({ ...entry, force: entry.force === true })), now,
   });
   rig.auto = makeAuto();
@@ -2094,7 +2100,7 @@ async function revisionRig(name: string, planRevision: { rounds: number; force_m
       rig.revises.push({ target, settings, signal });
       return rig.outcome !== undefined ? rig.outcome(target) : { ok: true, task: target.task.replace(/\n$/, `\nRevised ${rig.revises.length}.\n`), tokens: REVISION_TOKENS };
     },
-    sandboxMissing: () => rig.sandbox,
+    sandboxMissing: () => rig.sandbox, onAnswered: () => void rig.queue.schedule(),
     questions: {
       ask: async (text, at, about) => {
         if (rig.refuseAsk) {
@@ -2128,7 +2134,7 @@ async function revisionRig(name: string, planRevision: { rounds: number; force_m
     const record: CheckRecord = {
       workspace: 'app', ticket, sha256: taskSha256(text), commit: 'c'.repeat(40), status: flags.failed === true ? 'failed' : 'checked',
       output: flags.failed === true ? null : { paraphrase: 'p', findings, files: [], verdict: findings.some((item) => item.severity !== 'nit') ? 'not_ready' : 'ready' },
-      error: flags.failed === true ? 'The check ended with error_max_turns.' : null, model: null, cost_usd: null, started_at: at, ended_at: at, mode: 'full',
+      error: flags.failed === true ? 'The check ended with error_max_turns.' : null, model: null, cost_usd: null, started_at: at, ended_at: at, mode: flags.mode ?? 'full',
     };
     if (runner.isRunning('app', ticket)) {
       await runner.end('app', ticket, record);
@@ -3979,7 +3985,7 @@ async function writes(rig: RevisionRig, by: 'context_owner' | 'you', text: strin
   await writeTask(await resolveWorkspace('app', rig.env.config), 'W-1', text, rig.jobs, { record: (sha256) => rig.history.append('app', 'W-1', { kind: by === 'you' ? 'edited' : 'written', by, sha256 }) });
   return text;
 }
-const planned = (rig: RevisionRig, body?: string): Promise<string> => writes(rig, 'context_owner', planText('W-1', body));
+const planned = (rig: RevisionRig, body?: string, extra?: string): Promise<string> => writes(rig, 'context_owner', planText('W-1', body, extra));
 
 const taskOf = async (rig: RevisionRig, ticket = 'W-1'): Promise<string> => readTask(await resolveWorkspace('app', rig.env.config), ticket);
 const savedChecks = async (rig: RevisionRig): Promise<string[]> => readdir(join(rig.env.state, 'auto-checks', 'app')).catch(() => []);
@@ -4204,7 +4210,7 @@ test('a stop between the write of the revised Task and its event, in both modes:
   }
 });
 
-test('targeted revision: a nit that waits and a finding that is dropped hold nothing: the round counts, also with an unchanged text, and gets its full check', async () => {
+test('targeted revision: a nit that waits and a finding that is dropped hold nothing: the round counts, also with an unchanged text, and its check can be a follow-up', async () => {
   for (const [name, severities, results, edited] of [['nit', ['major', 'nit'], ['fixed', 'waits'], true], ['dropped', ['blocker', 'major'], ['dropped', 'dropped'], false]] as const) {
     const rig = await revisionRig(`targeted-${name}`, { rounds: 3 }, { patch: TARGETED });
     rig.outcome = answersWith(edited, [...results]);
@@ -4215,10 +4221,10 @@ test('targeted revision: a nit that waits and a finding that is dropped hold not
     await rig.settle();
     assert.equal((await taskOf(rig)) === text, !edited, name);
     const [attempt] = await rig.revisions.files.attempts(W1);
-    assert.deepEqual([attempt!.answers!.map((item) => item.result), 'waits' in attempt!, 'waits' in (await noteOf(rig))!], [results, false, false], name);
+    assert.deepEqual([attempt!.answers!.map((item) => item.result), 'waits' in attempt!, 'waits' in (await noteOf(rig))!, (await noteOf(rig))!.allow_follow_up], [results, false, false, true], name);
     assert.deepEqual([await roundsOf(rig), await rig.row('W-1'), rig.asked], [[1, null], 'plan revised 1/3', []], name);
     await delayPasses(rig);
-    assert.deepEqual(rig.runner.fulls, [true], name);
+    assert.deepEqual(rig.runner.fulls, [false], name);
   }
 });
 
@@ -4446,7 +4452,7 @@ test('targeted revision: a look that began before a revision was published takes
       files.writeBoundary = writeBoundary;
       await rig.settle();
       await delayPasses(rig);
-      assert.deepEqual([await rig.row('W-1'), await roundsOf(rig), rig.asked.length, rig.revises.length, rig.runner.fulls, rig.auto.isPending('app', 'W-1')], [WAIT_ROW, [2, null], 1, 2, [true], false], what);
+      assert.deepEqual([await rig.row('W-1'), await roundsOf(rig), rig.asked.length, rig.revises.length, rig.runner.fulls, rig.auto.isPending('app', 'W-1')], [WAIT_ROW, [2, null], 1, 2, [false], false], what);
     }
   }
 });
@@ -4479,17 +4485,477 @@ test('targeted revision: an edit that the service saw ends the wait for good, al
   }
 });
 
-test('targeted revision: a check of the same text that was pending as the mode went off,and is dropped because the text has its record, does not take the full check with it: the timer asks for it', async () => {
-  const rig = await waitingRig('targeted-off-pending', { edited: false });
-  await rig.auto.changed('app', 'W-1');
+test('targeted revision: an ordinary check that is pending when a note stands runs in its turn although the text has a record, because that record does not answer the note: in full with the mode off, without the timer, and as a follow-up can be where the note allows one', async () => {
+  // A start of the sweep, whose record is another one by now, too.
+  for (const kind of [undefined, 'moved', 'retry'] as const) {
+    const off = await waitingRig(`targeted-off-pending-${kind}`, { edited: false });
+    if (kind === undefined) {
+      await off.auto.changed('app', 'W-1');
+    } else {
+      off.auto.trigger('app', 'W-1', kind, { sha256: 'a'.repeat(64), started_at: off.now(), ended_at: off.now() });
+    }
+    off.patch = { targeted: false };
+    await off.settle();
+    await delayPasses(off);
+    assert.deepEqual([off.runner.starts, off.runner.fulls, off.auto.isPending('app', 'W-1')], [['auto app/W-1'], [true], false], String(kind));
+  }
+
+  // The ticket left the queue and came back, so its wait does not count: its note asks for a check.
+  const on = await waitingRig('targeted-on-pending', { edited: false });
+  await on.auto.changed('app', 'W-1');
+  await on.store.write({ ...(await on.store.read()), entries: [{ ...W1, queued_at: on.now() }] });
+  await delayPasses(on);
+  assert.deepEqual([on.runner.starts, on.runner.fulls, on.auto.isPending('app', 'W-1')], [['auto app/W-1'], [false], false]);
+  // The follow-up answers the note, so an ordinary check of the same text has nothing to do.
+  await on.check('W-1', [], { mode: 'follow_up' });
+  await on.auto.idle();
+  assert.notEqual(await noteOf(on), undefined);
+  await on.auto.changed('app', 'W-1');
+  await delayPasses(on);
+  assert.deepEqual([on.runner.starts.length, on.auto.isPending('app', 'W-1')], [1, false]);
+  // A failed one leaves the retry to the sweep.
+  on.clock.advance(5);
+  await on.check('W-1', [], { failed: true, mode: 'follow_up' });
+  await on.auto.changed('app', 'W-1');
+  await delayPasses(on);
+  assert.deepEqual([on.runner.starts.length, on.auto.isPending('app', 'W-1')], [1, false]);
+});
+
+test('targeted revision: an ordinary check that was pending before the note is published gives its place to the awaited one: the text with its record gets one start, as a follow-up can be with the mode on and in full with it off', async () => {
+  for (const on of [true, false]) {
+    const rig = await revisionRig(`targeted-pending-first-${on}`, { rounds: 3 }, { patch: TARGETED });
+    const { release } = heldRevision(rig);
+    await takeSlot(rig);
+    await planned(rig);
+    await rig.queue.add('app', 'W-1');
+    await rig.check('W-1', ['blocker']);
+    await revisionsStarted(rig, 1);
+    await rig.auto.changed('app', 'W-1');
+    release(await answersWith(false, ['dropped'])(rig.revises[0]!.target));
+    await rig.revisions.idle();
+    assert.deepEqual([(await noteOf(rig))?.allow_follow_up, rig.runner.starts, rig.auto.isPending('app', 'W-1')], [true, [], true]);
+    rig.patch = { targeted: on };
+    await delayPasses(rig);
+    await rig.settle();
+    await delayPasses(rig);
+    assert.deepEqual([rig.runner.starts, rig.runner.fulls, rig.auto.isPending('app', 'W-1')], [['auto app/W-1'], [!on], false], String(on));
+  }
+});
+
+// W-1 queued with a blocker, whose first targeted revision fixed it in the text.
+async function fixedRig(name: string, { extra = '', ...options }: { extra?: string } & NonNullable<Parameters<typeof revisionRig>[2]> = {}): Promise<RevisionRig> {
+  const rig = await revisionRig(name, { rounds: 3 }, { patch: TARGETED, ...options });
+  rig.outcome = answersWith(true, ['fixed']);
+  await takeSlot(rig);
+  await planned(rig, undefined, extra);
+  await rig.queue.add('app', 'W-1');
+  await rig.check('W-1', ['blocker']);
+  await rig.settle();
+  assert.deepEqual([await noteOf(rig), await rig.row('W-1'), rig.auto.isPending('app', 'W-1')], [{ text_sha256: taskSha256(await taskOf(rig)), at: rig.now(), reason: 'after_revision', allow_follow_up: true }, 'plan revised 1/3', true]);
+  return rig;
+}
+
+test('targeted revision: the settings at the launch decide whether the awaited check can be a follow-up, and those at its end whether a follow-up answers the note', async () => {
+  for (const back of [true, false]) {
+    const rig = await fixedRig(`targeted-launch-${back}`);
+    const note = await noteOf(rig);
+    rig.patch = { targeted: false };
+    await rig.settle();
+    rig.patch = { targeted: back };
+    await rig.settle();
+    assert.deepEqual([await noteOf(rig), rig.auto.isPending('app', 'W-1')], [note, true]);
+    await delayPasses(rig);
+    assert.deepEqual(rig.runner.fulls, [!back], String(back));
+  }
+
+  // Off while the follow-up runs: its result leaves the note, which gets one full check.
+  const rig = await fixedRig('targeted-off-running');
+  const note = await noteOf(rig);
+  await delayPasses(rig);
   rig.patch = { targeted: false };
+  rig.clock.advance(5);
+  await rig.check('W-1', [], { mode: 'follow_up' });
+  await rig.settle();
+  assert.deepEqual([await noteOf(rig), await rig.row('W-1'), rig.auto.isPending('app', 'W-1')], [note, 'plan revised 1/3', true]);
+  await delayPasses(rig);
+  assert.deepEqual(rig.runner.fulls, [false, true]);
+  await rig.check('W-1', []);
   await rig.settle();
   await delayPasses(rig);
-  assert.deepEqual([rig.runner.starts, rig.auto.isPending('app', 'W-1')], [[], false]);
-  rig.clock.advance(REVISION_WATCH_MS);
-  await rig.revisions.idle();
+  assert.deepEqual([await noteOf(rig), await rig.row('W-1'), rig.runner.fulls.length], [undefined, null, 2]);
+});
+
+test('targeted revision: the result of the follow-up goes on as that of a full check: ready lets the plan start, not ready gets the next revision', async () => {
+  const ready = await fixedRig('targeted-follow-up-ready');
+  await delayPasses(ready);
+  ready.clock.advance(5);
+  await ready.check('W-1', [], { mode: 'follow_up' });
+  await ready.jobs.write(jobOf('app', 'BUSY-1', TERMINAL_STATES[0]!));
+  await ready.settle();
+  assert.deepEqual([await noteOf(ready), ready.starts, ready.revises.length], [undefined, ['app/W-1'], 1]);
+
+  const again = await fixedRig('targeted-follow-up-not-ready');
+  await delayPasses(again);
+  again.clock.advance(5);
+  await again.check('W-1', ['blocker'], { mode: 'follow_up' });
+  await again.settle();
+  assert.deepEqual([again.revises.length, await roundsOf(again), await again.row('W-1'), again.auto.isPending('app', 'W-1')], [2, [2, null], 'plan revised 2/3', true]);
+});
+
+test('targeted revision: with one slot the awaited check starts before an ordinary one that was due earlier, as a follow-up can be, also for a Task that needs no ordinary check', async () => {
+  const rig = await revisionRig('targeted-priority', { rounds: 3 }, { patch: TARGETED, parallel: 1 });
+  rig.outcome = answersWith(true, ['fixed']);
+  await takeSlot(rig);
+  const text = await planned(rig, undefined, 'scope: [README.md]\n');
+  assert.equal(checkNeed(text, 'app').needed, false);
+  await rig.queue.add('app', 'W-1');
+  await rig.check('W-1', ['blocker']);
+  await rig.put('O-1');
+  rig.runner.manual('app', 'M-1');
+  rig.auto.trigger('app', 'O-1');
   await delayPasses(rig);
-  assert.deepEqual(rig.runner.fulls, [true]);
+  await rig.settle();
+  await delayPasses(rig);
+  assert.deepEqual([rig.runner.starts, rig.auto.isPending('app', 'O-1'), rig.auto.isPending('app', 'W-1')], [['manual app/M-1'], true, true]);
+  await rig.runner.end('app', 'M-1');
+  await rig.auto.idle();
+  assert.deepEqual([rig.runner.starts, rig.runner.fulls], [['manual app/M-1', 'auto app/W-1'], [false]]);
+  await rig.check('W-1', [], { mode: 'follow_up' });
+  await rig.auto.idle();
+  assert.deepEqual(rig.runner.starts, ['manual app/M-1', 'auto app/W-1', 'auto app/O-1']);
+});
+
+test('targeted revision: with one slot an ordinary start that was pending already comes before an ordinary one that was due earlier once a note awaits its check: after a wait that ended with the mode, in full, and where the note allows a follow-up', async () => {
+  for (const mode of ['off', 'on'] as const) {
+    const rig = await waitingRig(`targeted-promoted-${mode}`, { edited: false, parallel: 1 });
+    await rig.put('O-1');
+    rig.runner.manual('app', 'M-1');
+    rig.auto.trigger('app', 'O-1');
+    await delayPasses(rig);
+    // The start of W-1 is due behind O-1 while the wait holds its text.
+    await rig.auto.changed('app', 'W-1');
+    await delayPasses(rig);
+    assert.deepEqual([rig.runner.starts, rig.auto.isPending('app', 'O-1'), rig.auto.isPending('app', 'W-1')], [['manual app/M-1'], true, true], mode);
+    if (mode === 'off') {
+      rig.patch = { targeted: false };
+    } else {
+      // The ticket left the queue and came back, so its wait does not count.
+      await rig.store.write({ ...(await rig.store.read()), entries: [{ ...W1, queued_at: rig.now() }] });
+    }
+    await rig.runner.end('app', 'M-1');
+    await rig.auto.idle();
+    assert.deepEqual([rig.runner.starts, rig.runner.fulls, rig.auto.isPending('app', 'O-1')], [['manual app/M-1', 'auto app/W-1'], [mode === 'off'], true], mode);
+    rig.clock.advance(5);
+    await rig.check('W-1', [], { mode: mode === 'off' ? 'full' : 'follow_up' });
+    await rig.auto.idle();
+    assert.deepEqual(rig.runner.starts, ['manual app/M-1', 'auto app/W-1', 'auto app/O-1'], mode);
+  }
+});
+
+test('targeted revision: off while a follow-up runs and on again before its replacement starts: the replacement is dropped, whether or not a look has removed the answered note by then, and the plan goes on with the follow-up', async () => {
+  for (const looked of [false, true]) {
+    for (const verdict of ['ready', 'not ready'] as const) {
+      const what = `${verdict}, ${looked ? 'the note is gone' : 'the note stands'}`;
+      const rig = await fixedRig(`targeted-back-on-${verdict.replace(' ', '-')}-${looked}`);
+      const note = await noteOf(rig);
+      await delayPasses(rig);
+      rig.patch = { targeted: false };
+      rig.clock.advance(5);
+      const followUp = await rig.check('W-1', verdict === 'ready' ? [] : ['blocker'], { mode: 'follow_up' });
+      await rig.settle();
+      assert.deepEqual([await noteOf(rig), rig.auto.isPending('app', 'W-1')], [note, true], what);
+      await rig.jobs.write(jobOf('app', 'BUSY-1', TERMINAL_STATES[0]!));
+      rig.patch = TARGETED;
+      if (looked) {
+        await rig.settle();
+      }
+      assert.deepEqual([await noteOf(rig), rig.auto.isPending('app', 'W-1'), rig.starts, rig.revises.length], [looked ? undefined : note, true, [], 1], what);
+      // Nothing but the drop itself brings the next look of the queue and of the revisions.
+      await delayPasses(rig);
+      await rig.queue.idle();
+      await rig.revisions.idle();
+      assert.deepEqual([rig.runner.fulls, rig.starts, rig.revises.length], [[false], verdict === 'ready' ? ['app/W-1'] : [], verdict === 'ready' ? 1 : 2], what);
+      assert.deepEqual(await rig.runner.store.read('app', 'W-1', followUp.sha256), followUp, what);
+      if (verdict === 'ready') {
+        assert.deepEqual([rig.auto.isPending('app', 'W-1'), await noteOf(rig)], [false, undefined], what);
+      } else {
+        assert.deepEqual([await roundsOf(rig), await rig.row('W-1')], [[2, null], 'plan revised 2/3'], what);
+      }
+    }
+  }
+});
+
+test('targeted revision: a pending replacement that is dropped because the checks are off or their settings invalid, after a look has removed the note that the ready follow-up answered, lets the plan start', async () => {
+  for (const kind of ['off', 'invalid'] as const) {
+    const rig = await fixedRig(`targeted-gone-${kind}`);
+    await delayPasses(rig);
+    rig.patch = { targeted: false };
+    rig.clock.advance(5);
+    await rig.check('W-1', [], { mode: 'follow_up' });
+    await rig.settle();
+    await rig.jobs.write(jobOf('app', 'BUSY-1', TERMINAL_STATES[0]!));
+    rig.patch = TARGETED;
+    await rig.settle();
+    assert.deepEqual([await noteOf(rig), rig.auto.isPending('app', 'W-1'), rig.starts], [undefined, true, []], kind);
+    rig.gate = kind;
+    // Nothing but the drop itself brings the next look of the queue.
+    await delayPasses(rig);
+    await rig.queue.idle();
+    assert.deepEqual([rig.starts, rig.runner.fulls, rig.auto.isPending('app', 'W-1')], [['app/W-1'], [false], false], kind);
+  }
+});
+
+test('targeted revision: on again while the full replacement of a follow-up runs: the note stays until that check ends, so its failure is retried also for a Task that needs no ordinary check', async () => {
+  const rig = await fixedRig('targeted-back-on-running', { extra: 'scope: [README.md]\n' });
+  assert.equal(checkNeed(await taskOf(rig), 'app').needed, false);
+  const note = await noteOf(rig);
+  await delayPasses(rig);
+  rig.patch = { targeted: false };
+  rig.clock.advance(5);
+  await rig.check('W-1', [], { mode: 'follow_up' });
+  await rig.settle();
+  await delayPasses(rig);
+  rig.patch = TARGETED;
+  await rig.settle();
+  assert.deepEqual([rig.runner.fulls, await noteOf(rig)], [[false, true], note]);
+  rig.clock.advance(5);
+  await rig.check('W-1', [], { failed: true });
+  await rig.settle();
+  assert.deepEqual([await noteOf(rig), rig.auto.isPending('app', 'W-1')], [note, false]);
+  void rig.auto.start();
+  for (let sweep = 0; sweep < 5 && rig.runner.fulls.length < 3; sweep += 1) {
+    rig.clock.advance(RETRY_AFTER_MS);
+    await rig.auto.idle();
+    await delayPasses(rig);
+  }
+  assert.equal(rig.runner.fulls.length, 3);
+  rig.clock.advance(5);
+  await rig.check('W-1', []);
+  await rig.settle();
+  assert.deepEqual([await noteOf(rig), await rig.row('W-1')], [undefined, null]);
+  await rig.auto.close();
+});
+
+test('targeted revision: a due check that is cancelled while the scheduler reads the notes does not start, and the other due check does', async () => {
+  const rig = await waitingRig('targeted-cancel-choosing', { edited: false, parallel: 1 });
+  await rig.put('O-1');
+  rig.runner.manual('app', 'M-1');
+  rig.auto.trigger('app', 'W-1');
+  rig.auto.trigger('app', 'O-1');
+  await delayPasses(rig);
+  rig.patch = { targeted: false };
+  const { unanswered } = rig.revisions;
+  rig.revisions.unanswered = async (...args) => {
+    const awaited = await unanswered(...args);
+    if (args[1] === 'W-1') {
+      queueMicrotask(() => rig.auto.cancel('app', 'W-1'));
+    }
+    return awaited;
+  };
+  await rig.runner.end('app', 'M-1');
+  await rig.auto.idle();
+  assert.deepEqual([rig.runner.starts, rig.auto.isPending('app', 'W-1'), rig.auto.isPending('app', 'O-1')], [['manual app/M-1', 'auto app/O-1'], false, false]);
+});
+
+test('targeted revision: a restart between the write of the Task and its note: a readable attempt with answers allows a follow-up, without one or with answers that are no list the check is full; a note that is there keeps its time', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  for (const [what, lose, full] of [
+    ['kept', undefined, false], ['no answers in it', { answers: [] }, false], ['answers that are no list', { answers: { 0: 'fixed' } }, true], ['without answers', { answers: undefined }, true], ['unreadable', { at: 7 }, true], ['gone', 'gone', true],
+  ] as const) {
+    const rig = await revisionRig(`targeted-note-lost-${what.replaceAll(' ', '-')}`, { rounds: 3 }, { patch: TARGETED });
+    rig.outcome = answersWith(true, ['fixed']);
+    await takeSlot(rig);
+    await planned(rig);
+    await rig.queue.add('app', 'W-1');
+    await rig.check('W-1', ['blocker']);
+    rig.revisions.files.writeBoundary =() => Promise.reject(new Error('The note cannot be written.'));
+    await rig.settle();
+    const path = join(rig.env.state, 'checks', 'app', 'W-1', (await rig.revisions.files.staged(W1))!.meta.attempt);
+    assert.equal(await noteOf(rig), undefined, what);
+    if (lose === 'gone') {
+      await rm(path);
+    } else if (lose !== undefined) {
+      await writeFile(path, JSON.stringify({ ...(JSON.parse(await readFile(path, 'utf8')) as object), ...lose }));
+    }
+    rig.clock.advance(100);
+    const at = rig.now();
+    rig.restart();
+    await rig.restartAuto();
+    await rig.settle();
+    const note = { text_sha256: taskSha256(await taskOf(rig)), at, reason: 'after_revision', ...(full ? {} : { allow_follow_up: true }) };
+    assert.deepEqual([await noteOf(rig), await roundsOf(rig), rig.revises.length], [note, [1, null], 1], what);
+    // The next restart comes after the note.
+    rig.clock.advance(100);
+    rig.restart();
+    await rig.restartAuto();
+    await rig.settle();
+    assert.deepEqual([await noteOf(rig), await roundsOf(rig)], [note, [1, null]], what);
+    await delayPasses(rig);
+    assert.deepEqual(rig.runner.fulls, [full], what);
+  }
+  // The note is there and the round is not saved: recovery keeps the note as it stands.
+  let failing = true;
+  const rig = await revisionRig('targeted-note-kept', { rounds: 3 }, { patch: TARGETED, queue: failingSaves((revision) => failing && revision?.apply === null && revision.rounds === 1) });
+  rig.outcome = answersWith(true, ['fixed']);
+  await takeSlot(rig);
+  await planned(rig);
+  await rig.queue.add('app', 'W-1');
+  await rig.check('W-1', ['blocker']);
+  await rig.settle();
+  const note = await noteOf(rig);
+  assert.deepEqual([note?.allow_follow_up,(await roundsOf(rig))[0]], [true, 0]);
+  failing = false;
+  rig.clock.advance(5_000);
+  rig.restart();
+  await rig.restartAuto();
+  await rig.settle();
+  assert.deepEqual([await noteOf(rig), await roundsOf(rig)], [note, [1, null]]);
+  await delayPasses(rig);
+  assert.deepEqual(rig.runner.fulls, [false]);
+});
+
+// The rig's clock stands an hour behind the real one, which dates the checks that really run.
+interface RealChecks {
+  rig: RevisionRig;
+  checks: TaskChecks;
+  // The delay of the scheduled check passes; the fake Claude gives it the output. Returns its record.
+  next(output: unknown): Promise<CheckRecord | undefined>;
+}
+
+const OWN_ENV = (['HOME', 'PATH', 'TMPDIR'] as const).map((key) => [key, process.env[key]] as const);
+const LINES = Array.from({ length: 92 }, (_item, index) => `line ${index + 1}`);
+const FULL_OUTPUT = { paraphrase: 'p', findings: [], files: [], verdict: 'ready' };
+const followUpOutput = (status: 'resolved' | 'open'): Record<string, unknown> => ({ ...FULL_OUTPUT, previous: [{ id: 'F1', status, note: 'Looked at again.' }] });
+
+// W-1 of a hundred lines with the not ready check of the same reader at the base, revised once: a
+// targeted revision through its real run, or an ordinary one, changes the first lines. The automatic
+// checks are those of TaskChecks, with the fake Claude as their reader.
+async function realFollowUps(t: TestContext, name: string, options: { changes?: number; targeted?: boolean; extra?: Record<string, string>; previous?: Partial<CheckRecord>; before?: Partial<CheckRecord> } = {}): Promise<RealChecks> {
+  const { changes = 5, targeted = true, extra = {}, previous = {}, before } = options;
+  const rig = await revisionRig(name, { rounds: 3 }, { patch: { targeted } });
+  rig.clock.now = Date.now() - 60 * MINUTE - T0;
+  const given: NodeJS.ProcessEnv = { ...processEnv(rig.env), SF_REVIEW_MODEL: 'fake-checker', ...extra };
+  const edited = LINES.slice(0, changes);
+  rig.outcome = realRun(t, rig, (target) => (target.targeted !== true ? { task: edited.reduce((task, line) => task.replace(`\n${line}\n`, `\nchanged ${line}\n`), target.task) } : {
+    edits: edited.map((line) => ({ findings: [1], old: line, new: `changed ${line}` })),
+    answers: [{ finding: 1, result: changes === 0 ? 'dropped' : 'fixed', reason: 'It says which.', line: null }],
+  }));
+  // The sessions of this process are those of the rig.
+  t.after(() => {
+    for (const [key, value] of OWN_ENV) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  });
+  for (const [key] of OWN_ENV) {
+    process.env[key] = given[key];
+  }
+  const checks = new TaskChecks({ ...checkSettings(loadConfig(given), rig.env.config), resolve: (workspace) => resolveWorkspace(workspace, rig.env.config) });
+  let ended: Promise<CheckRecord | undefined> | undefined;
+  // The rig's automatic checks observe its own runner.
+  checks.observe({ manualStart: (workspace, ticket) => rig.auto.cancel(workspace, ticket) });
+  rig.runner.isRunning = (workspace, ticket) => checks.isRunning(workspace, ticket);
+  rig.runner.runningCount = () => checks.runningCount();
+  rig.runner.startAuto = async (...args) => {
+    rig.runner.fulls.push(args[3]?.full === true);
+    const started = await checks.startAuto(...args);
+    ended = started.ended;
+    return started;
+  };
+  await takeSlot(rig);
+  const text = await planned(rig, LINES.join('\n'));
+  const record = { ...(await rig.check('W-1', ['major'])), commit: execFileSync('git', ['rev-parse', 'main'], { cwd: rig.repo, encoding: 'utf8' }).trim(), ...previous };
+  await rig.runner.store.write(record, text);
+  if (before !== undefined) {
+    const older = `${text}older\n`;
+    const at = new Date(Date.parse(record.ended_at) - MINUTE).toISOString();
+    await rig.runner.store.write({ ...record, sha256: taskSha256(older), started_at: at, ended_at: at, ...before }, older);
+  }
+  await rig.queue.add('app', 'W-1');
+  await rig.settle();
+  assert.deepEqual([rig.revises.length, (await rig.revisions.files.attempts(W1))[0]?.error, (await taskOf(rig)) === text, await rig.row('W-1')], [1, null, changes === 0, 'plan revised 1/3'], name);
+  return {
+    rig, checks,
+    next: async (output) => {
+      await reviewScript(rig.env, [output]);
+      ended = undefined;
+      await delayPasses(rig);
+      const done = await ended;
+      await rig.auto.idle();
+      return done;
+    },
+  };
+}
+
+test('targeted revision, with real checks: a tenth of the lines changed after the same reader\'s own not ready finding gives a follow-up; ready releases the hold, not ready brings the next revision', async (t) => {
+  const ready = await realFollowUps(t, 'follow-up-real-ready');
+  const first = await ready.next({ output: followUpOutput('resolved') });
+  assert.deepEqual([first?.status, first?.mode, first?.output?.verdict, ready.rig.runner.fulls], ['checked', 'follow_up', 'ready', [false]], first?.error ?? undefined);
+  await ready.rig.settle();
+  assert.deepEqual([await noteOf(ready.rig), await ready.rig.row('W-1'), ready.rig.revises.length], [undefined, null, 1]);
+
+  const again = await realFollowUps(t, 'follow-up-real-not-ready');
+  const open = await again.next({ output: followUpOutput('open') });
+  assert.deepEqual([open?.mode, open?.output?.verdict, open?.output?.findings.length], ['follow_up', 'not_ready', 1], open?.error ?? undefined);
+  again.rig.outcome = answersWith(true, ['fixed']);
+  await again.rig.settle();
+  assert.deepEqual([again.rig.revises.length, await roundsOf(again.rig), await again.rig.row('W-1')], [2, [2, null], 'plan revised 2/3']);
+});
+
+test('the check after a revision, with real checks, is full after more than 40% of changes, after two follow-ups in a row, with SF_TASK_CHECK_FOLLOW_UP off, after another reader\'s check, with an unchanged text, after an ordinary revision and with the targeted mode off; it answers the note', async (t) => {
+  const cases: Array<[name: string, options: Parameters<typeof realFollowUps>[2], forced: boolean, prepare?: (rig: RevisionRig) => void]> = [
+    ['many-changes', { changes: 21 }, false],
+    ['two-follow-ups', { previous: { mode: 'follow_up' }, before: { mode: 'follow_up' } }, false],
+    ['follow-up-switch-off', { extra: { SF_TASK_CHECK_FOLLOW_UP: 'off' } }, false],
+    ['other-reader', { previous: { executor: 'codex' } }, false],
+    ['unchanged', { changes: 0 }, false],
+    ['ordinary', { targeted: false }, true],
+    ['ordinary-mode-on', { targeted: false }, true, (rig) => (rig.patch = TARGETED)],
+    ['mode-off', {}, true, (rig) => (rig.patch = { targeted: false })],
+  ];
+  for (const [name, options, forced, prepare] of cases) {
+    const { rig, next } = await realFollowUps(t, `follow-up-real-${name}`, options);
+    prepare?.(rig);
+    const record = await next({ output: FULL_OUTPUT });
+    assert.deepEqual([record?.status, record?.mode, record?.output?.verdict, rig.runner.fulls], ['checked', 'full', 'ready', [forced]], `${name}: ${record?.error}`);
+    await rig.settle();
+    assert.deepEqual([await noteOf(rig), await rig.row('W-1')], [undefined, null], name);
+  }
+});
+
+test('targeted revision, with real checks: a follow-up that fails is retried by the sweep in full, and the user\'s own Check is full', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const { rig, checks, next } = await realFollowUps(t, 'follow-up-real-retry');
+  const note = await noteOf(rig);
+  const failed = await next({ subtype: 'error_max_turns', errors: ['turn limit reached'] });
+  assert.deepEqual([failed?.status, failed?.mode], ['failed', 'follow_up']);
+  await rig.settle();
+  assert.deepEqual([await noteOf(rig), rig.auto.isPending('app', 'W-1'), rig.revises.length], [note, false, 1]);
+  // The clock of the rig passes the real end of the check, and with it the time of a retry.
+  void rig.auto.start();
+  for (let sweep = 0; sweep < 5 && !rig.auto.isPending('app', 'W-1'); sweep += 1) {
+    rig.clock.advance(30 * MINUTE);
+    await rig.auto.idle();
+  }
+  assert.equal(rig.auto.isPending('app', 'W-1'), true);
+  const retried = await next({ output: FULL_OUTPUT });
+  assert.deepEqual([retried?.status, retried?.mode, retried?.output?.verdict], ['checked', 'full', 'ready'], retried?.error ?? undefined);
+  await rig.settle();
+  assert.deepEqual([await noteOf(rig), await rig.row('W-1')], [undefined, null]);
+  await rig.auto.close();
+
+  const own = await realFollowUps(t, 'follow-up-real-own');
+  await reviewScript(own.rig.env, [{ output: FULL_OUTPUT }]);
+  await own.checks.start('app', 'W-1');
+  await until(() => !own.checks.isRunning('app', 'W-1'));
+  const manual = await own.checks.store.read('app', 'W-1', taskSha256(await taskOf(own.rig)));
+  assert.deepEqual([manual?.status, manual?.mode, manual?.output?.verdict], ['checked', 'full', 'ready'], manual?.error ?? undefined);
+  await own.rig.settle();
+  assert.deepEqual([await noteOf(own.rig), await own.rig.row('W-1')], [undefined, null]);
+  assert.equal(checks.runningCount(), 0);
 });
 
 test('targeted revision: an earlier ready check, one that started with the note, a failed and a not ready one leave the wait; a ready full check after it, an edit, Start anyway and leaving the queue end it and close its question', async (t) => {
@@ -4661,7 +5127,7 @@ test('targeted revision: one question for a text: a restart between the ask and 
   assert.deepEqual([await rig.row('W-1'), rig.asked.length, rig.auto.isPending('app', 'W-1')], [WAIT_ROW, 3, false]);
 });
 
-test('targeted revision: a ticket that left the queue and came back with the same text, before the next look or over a restart, is not held by the old wait: its question is closed, its full check runs, and a later wait asks again', async () => {
+test('targeted revision: a ticket that left the queue and came back with the same text, before the next look or over a restart, is not held by the old wait: its question is closed, its check runs, a follow-up where that is allowed, and a later wait asks again', async () => {
   for (const restarted of [false, true]) {
     const rig = await waitingRig(`targeted-again-${restarted}`, { edited: false });
     const queue = await rig.store.read();
@@ -4675,9 +5141,9 @@ test('targeted revision: a ticket that left the queue and came back with the sam
     await rig.settle();
     assert.deepEqual([rig.answered, await rig.revisions.files.question(W1), (await rig.entry('W-1'))?.revision ?? null, rig.auto.isPending('app', 'W-1')], [['q1'], undefined, null, true]);
     await delayPasses(rig);
-    assert.deepEqual(rig.runner.fulls, [true]);
+    assert.deepEqual(rig.runner.fulls, [false]);
     rig.clock.advance(5);
-    await rig.check('W-1', ['blocker']);
+    await rig.check('W-1', ['blocker'], { mode: 'follow_up' });
     await rig.settle();
     assert.deepEqual([rig.revises.length, await rig.row('W-1'), rig.asked.map((item) => item.text), rig.answered], [2, WAIT_ROW, [WAIT_QUESTION, WAIT_QUESTION], ['q1']]);
   }
@@ -4811,7 +5277,7 @@ test('targeted revision: with the new text on disk, a changed and an unchanged o
         rig.restart();
         await rig.settle();
         await rig.settle();
-        const kept = published === 'since' ? note : { text_sha256: taskSha256(text), at: rig.now(), reason: 'after_revision', ...(lost === 'nothing' ? { waits } : {}) };
+        const kept = published === 'since' ? note : { text_sha256: taskSha256(text), at: rig.now(), reason: 'after_revision', ...(lost === 'nothing' ? { waits, allow_follow_up: true } : {}) };
         assert.deepEqual([await roundsOf(rig), await noteOf(rig), rig.revises.length, await files.staged(W1), await taskOf(rig)], [[1, null], kept, 0, undefined, text], what);
         const held = published === 'since' || lost === 'nothing';
         assert.deepEqual([await rig.row('W-1'), rig.asked.map((item) => item.text)], held ? [kept.waits!.row, [kept.waits!.question]] : ['plan revised 1/3', []], what);
@@ -4900,6 +5366,186 @@ test('targeted revision: the read-only queue (sf health) says the same wait with
   await rig.check('W-1', []);
   assert.equal(await row(), null);
   assert.equal(await readFile(rig.store.path, 'utf8'), before);
+});
+
+test('targeted revision: a completed follow-up that started after the note is accepted by the runner and the read-only queue while the workspace\'s settings say targeted, and both hold for a full check once they do not; one that started with the note holds in both', async () => {
+  const rig = await fixedRig('targeted-both-queues');
+  const resolve = (name: string): Promise<Workspace> => resolveWorkspace(name, rig.env.config);
+  const read = gateReader(rig.env.config);
+  await mkdir(join(rig.env.config, 'workflows'), { recursive: true });
+  const digest = async (): Promise<string> => currentCheckSha256(await resolve('app'), 'W-1', await taskOf(rig));
+  const checks = new TaskChecks({ stateDir: rig.env.state, resolve } as unknown as TaskChecksOptions);
+  // The settings of the file, for the runner's gate too. The Task runs on a template, so its check stays current.
+  const set = async (planRevision: string): Promise<void> => {
+    await writeFile(join(rig.env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nplanning:\n  plan_revision: ${planRevision}\n`);
+    const gate = await read('app');
+    rig.patch = gate.kind === 'on' ? gate.policy.revisionPatch : assert.fail(gate.kind);
+  };
+  const rows = async (): Promise<Array<string | null | undefined>> => {
+    const queue = new RunQueue(rig.store, {} as Execution, rig.setup, rig.jobs, {
+      resolve, planCheck: readOnlyPlanCheck(rig.env.state, checks.store, resolve, read, (name, ticket, reads) => planCheck(checks, undefined, name, ticket, read, reads), true),
+    });
+    return [await rig.row('W-1'), (await queue.view()).entries.find((entry) => entry.ticket === 'W-1')?.plan_reason];
+  };
+  await set('{targeted: true}');
+  const before = await digest();
+  await delayPasses(rig);
+  const followUp = await rig.check('W-1', [], { mode: 'follow_up' });
+  await rig.auto.idle();
+  await rig.runner.store.write({ ...followUp, started_at: (await noteOf(rig))!.at });
+  assert.deepEqual(await rows(), ['plan revised 1/3', 'plan being checked']);
+  await rig.runner.store.write(followUp);
+  assert.deepEqual(await rows(), [null, null]);
+  for (const [settings, runner] of [['{targeted: false}', 'plan revised 1/3'], ['{targeted: true, enabled: false}', 'plan being checked']] as const) {
+    await set(settings);
+    assert.deepEqual([await digest(), await rows()], [before, [runner, 'plan being checked']], settings);
+    await set('{targeted: true}');
+    assert.deepEqual(await rows(), [null, null], settings);
+  }
+  // A full one is accepted either way.
+  await set('{targeted: false}');
+  await rig.check('W-1', []);
+  assert.deepEqual(await rows(), [null, null]);
+});
+
+test('targeted revision: while the workspace\'s settings are invalid, the runner and the read-only queue hold a ready follow-up that started after the note, until the settings say targeted again or a full check is there; a plan without a record and one that is not ready keep their own reason', async () => {
+  const rig = await fixedRig('targeted-invalid');
+  const resolve = (name: string): Promise<Workspace> => resolveWorkspace(name, rig.env.config);
+  const read = gateReader(rig.env.config);
+  await mkdir(join(rig.env.config, 'workflows'), { recursive: true });
+  const checks = new TaskChecks({ stateDir: rig.env.state, resolve } as unknown as TaskChecksOptions);
+  const digest = async (): Promise<string> => currentCheckSha256(await resolve('app'), 'W-1', await taskOf(rig));
+  const set = async (kind: 'on' | 'invalid'): Promise<void> => {
+    await writeFile(join(rig.env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nplanning: ${kind === 'on' ? '{plan_revision: {targeted: true}}' : 'nothing'}\n`);
+    assert.equal((await read('app')).kind, kind);
+    rig.gate = kind;
+  };
+  const rows = async (): Promise<Array<string | null | undefined>> => {
+    const queue = new RunQueue(rig.store, {} as Execution, rig.setup, rig.jobs, {
+      resolve, planCheck: readOnlyPlanCheck(rig.env.state, checks.store, resolve, read, (name, ticket, reads) => planCheck(checks, undefined, name, ticket, read, reads), true),
+    });
+    return [await rig.row('W-1'), (await queue.view()).entries.find((entry) => entry.ticket === 'W-1')?.plan_reason];
+  };
+  await set('on');
+  const note = await noteOf(rig);
+  const before = await digest();
+  await delayPasses(rig);
+  const followUp = await rig.check('W-1', [], { mode: 'follow_up' });
+  await rig.auto.idle();
+  assert.deepEqual(await rows(), [null, null]);
+  await set('invalid');
+  assert.deepEqual([await digest(), await rows()], [before, ['plan being checked', 'plan being checked']]);
+  await rig.settle();
+  assert.deepEqual([await noteOf(rig), await rows()], [note, ['plan being checked', 'plan being checked']]);
+  await set('on');
+  assert.deepEqual(await rows(), [null, null]);
+  await set('invalid');
+  await rig.check('W-1', ['blocker'], { mode: 'follow_up' });
+  assert.deepEqual(await rows(), ['plan not ready: 1 blocker, 0 major', 'plan not ready: 1 blocker, 0 major']);
+  await rig.runner.store.write({ ...followUp, mode: 'full' });
+  assert.deepEqual(await rows(), [null, null]);
+  await rm(join(rig.env.state, 'checks', 'app', 'W-1'), { recursive: true });
+  assert.deepEqual([await noteOf(rig), await rows()], [note, ['plan check failed', 'plan check failed']]);
+});
+
+test('targeted revision: a ready follow-up that ended while the settings were invalid or the checks off starts its plan by itself once they count again', async () => {
+  for (const kind of ['invalid', 'off'] as const) {
+    const rig = await fixedRig(`targeted-usable-again-${kind}`);
+    await delayPasses(rig);
+    rig.gate = kind;
+    await rig.check('W-1', [], { mode: 'follow_up' });
+    await rig.jobs.write(jobOf('app', 'BUSY-1', 'completed'));
+    await rig.settle();
+    assert.deepEqual([rig.starts, await rig.row('W-1'), (await noteOf(rig)) !== undefined], [[], 'plan being checked', true], kind);
+    rig.gate = 'on';
+    // No other event: the revisions' own later look finds the answer.
+    rig.clock.advance(REVISION_WATCH_MS);
+    await rig.revisions.idle();
+    await rig.queue.idle();
+    assert.deepEqual([rig.starts, await noteOf(rig), rig.runner.fulls], [['app/W-1'], undefined, [false]], kind);
+  }
+});
+
+test('targeted revision: a scheduled full check that is dropped because the checks are off, their settings invalid or the workspace not registered at its launch starts by itself once they count again, also for a ticket that was queued anew', async () => {
+  for (const kind of ['off', 'invalid', 'unregistered'] as const) {
+    for (const queuedAnew of [false, true]) {
+      const what = `${kind}${queuedAnew ? ', queued anew' : ''}`;
+      const rig = await fixedRig(`targeted-dropped-${kind}-${queuedAnew}`);
+      await delayPasses(rig);
+      if (queuedAnew) {
+        // Only the note says that a revision was there: no round on the entry, no revisions in the settings.
+        await rig.store.write({ ...(await rig.store.read()), entries: [{ ...W1, queued_at: rig.now() }] });
+        await rig.registry(undefined);
+      }
+      rig.patch = { targeted: false };
+      rig.clock.advance(5);
+      await rig.check('W-1', [], { mode: 'follow_up' });
+      await rig.settle();
+      const note = await noteOf(rig);
+      assert.deepEqual([note !== undefined, rig.auto.isPending('app', 'W-1'), rig.runner.fulls], [true, true, [false]], what);
+      await (kind === 'unregistered' ? saveRegistry({ workspaces: {} }, rig.env.config) : (rig.gate = kind));
+      await delayPasses(rig);
+      assert.deepEqual([await noteOf(rig), rig.auto.isPending('app', 'W-1'), rig.runner.fulls], [note, false, [false]], what);
+      // No event from here on: only the revisions' own timer looks again, first while the checks do not count.
+      for (const back of [false, true]) {
+        if (back) {
+          rig.gate = 'on';
+          await rig.registry(queuedAnew ? undefined : { rounds: 3 });
+        }
+        rig.clock.advance(REVISION_WATCH_MS);
+        await rig.revisions.idle();
+        assert.equal(rig.auto.isPending('app', 'W-1'), back, `${what}: ${back}`);
+      }
+      await delayPasses(rig);
+      assert.deepEqual(rig.runner.fulls, [false, true], what);
+      await rig.check('W-1', []);
+      await rig.settle();
+      assert.deepEqual([await noteOf(rig), await rig.row('W-1')], [undefined, null], what);
+    }
+  }
+});
+
+test('sf serve and sf health: the check that the note of a targeted revision awaits runs as a follow-up after a start of the service and releases the plan; sf health takes it while the settings say targeted', { timeout: 120_000 }, async () => {
+  const { env, repo } = await autoEnv('targeted-serve-follow-up');
+  await reviewScript(env, [{ output: followUpOutput('resolved') }]);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, plan_revision: { rounds: 2 } } } }, env.config);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  const set = (targeted: boolean): Promise<void> => writeFile(join(env.config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nplanning:\n  plan_revision: {targeted: ${targeted}}\n`);
+  await set(true);
+  const [old, content] = [planText('W-1', LINES.join('\n')), planText('W-1', LINES.join('\n').replace('line 1\n', 'changed 1\n'))];
+  await writeFile(join(repo, '.software-factory', 'W-1.md'), content);
+  const at = new Date(Date.now() - MINUTE).toISOString();
+  const checks = new CheckStore(env.state);
+  const source = checkRecord('app', 'W-1', old, 'not_ready');
+  await checks.write({ ...source, output: { ...source.output!, findings: source.output!.findings.slice(0, 1) }, commit: execFileSync('git', ['rev-parse', 'main'], { cwd: repo, encoding: 'utf8' }).trim(), started_at: at, ended_at: at }, old);
+  const store = new QueueStore(env.state, 1);
+  await store.write({ ...(await store.read()), held: true, entries: [{ ...W1, queued_at: at, revision: { text_sha256: taskSha256(content), rounds: 1, failures: 0, retry_at: null, recheck_after: [], question_id: null, forced: null, apply: null } }] });
+  const files = new RevisionFiles(env.state);
+  const note: RecheckBoundary = { text_sha256: taskSha256(content), at, reason: 'after_revision', allow_follow_up: true };
+  await files.writeBoundary(W1, note);
+  const served = await serve(env);
+  let record: CheckRecord | undefined;
+  try {
+    const deadline = Date.now() + 30_000;
+    while (record === undefined || (await files.boundary(W1)) !== undefined) {
+      assert.ok(Date.now() < deadline, `the follow-up did not answer the note: ${JSON.stringify(record)}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      record = await checks.read('app', 'W-1', taskSha256(content));
+    }
+    assert.deepEqual([record.status, record.mode, record.follow_up_of, record.output?.verdict, (await reviewLog(env)).length], ['checked', 'follow_up', taskSha256(old), 'ready', 1], record.error ?? undefined);
+    assert.ok((await runCli(env, ['queue', 'list'])).stdout.includes('1. app/W-1\n'));
+  } finally {
+    await stop(served);
+  }
+  // The note again, as before the service took it: sf health reads the settings of now.
+  await files.writeBoundary(W1, note);
+  await store.write({ ...(await store.read()), held: false });
+  const health = async (): Promise<string | undefined> => (JSON.parse((await runCli(env, ['health', '--json'])).stdout) as Array<{ id: string; detail: string }>).find((check) => check.id === 'queue')?.detail;
+  const accepted = await health();
+  await set(false);
+  const held = await health();
+  assert.ok(accepted !== undefined && !accepted.includes('plan'), accepted);
+  assert.equal(held, '1 queued; the head app/W-1: plan being checked');
 });
 
 test('sf serve and sf health: a queued Task whose saved revision waits for a decision gets no automatic check when its file is written, asks once, and the queue and sf health say the wait; with SF_TASK_CHECK_AUTO off sf health has none', { timeout: 120_000 }, async () => {

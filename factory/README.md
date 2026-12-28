@@ -6250,7 +6250,7 @@ words of each row, keyed by `stop_code`:
 | `command_unavailable` | error | A command could not run | Retry |
 | `max_turns` | decision | Turn limit reached | Tell it to go on |
 | `gate_failed` | error | Codex gate gave no verdict | Decide |
-| `review_failed` | error | Claude review could not run | Retry review |
+| `review_failed` | error | Claude review could not run; at a step after Implement, by its message, "*Step* could not run", "The answer of *Step* is saved" or "2 changes were not sent" | Retry review |
 | `serve_restarted` | error | Interrupted by a restart | Tell it to go on |
 | `mr_serve_restarted`, `mr_interrupted` | error | MR preparation interrupted | Retry (Tell it to go on after an unreviewed change) |
 | `session_failed` with the usage-limit message (a job stopped before SF-072) | error | Usage limit reached | Tell it to go on |
@@ -6293,7 +6293,7 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 | `e2e_unavailable` | the whole message | Retry (the e2e step again; no Retry after an unreviewed change), Send, Abort… |
 | `max_turns` | nothing | Tell it to go on, Abort… |
 | `gate_failed` | the gate's error | Accept and prepare MR (with a clean Claude review), Tell it to go on, Abort… |
-| `review_failed` | the review's error | Retry review, Send, Abort… |
+| `review_failed` | the review's error; at a step after Implement what its message says before its last line, which stands as the sentence instead | Retry review, Send, Abort… |
 | `serve_restarted` | nothing | Tell it to go on, Restart…, Abort… |
 | `mr_serve_restarted`, `mr_interrupted` | nothing | Retry (MR preparation again without a new review, SF-087), Tell it to go on (the iteration is reviewed again), Abort…; after an unreviewed change (`mr_conflict_turn`) no Retry |
 | `publish_failed` | nothing | Tell it to go on, Abort… |

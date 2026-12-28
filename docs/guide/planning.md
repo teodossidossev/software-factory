@@ -1146,6 +1146,32 @@ The entry then starts whatever its check says, for any later version of the Task
 it leaves the queue. Start by hand (*Start now…* on its Waiting row, `sf start`) is never held by
 the check; its confirmation only says "Task check: not ready …".
 
+**How a returned plan is revised.** Where the plan revision is on (`planning.plan_revision` in a settings
+file, or **Plan revision** in Workflow settings), a queued ticket whose check says `not_ready` is revised by
+Codex, and the new text is checked again, for as many rounds as `rounds` says. A plan that you approved is
+never revised. The lines of a decisions section stay as they are, and so does each list item or paragraph
+that holds a quotation or a word of approval. Blockers and majors left after the last round come to you as a
+question; with `force_majors` in the workspace's `plan_revision` in `workspaces.json`, a plan that has only
+majors left starts anyway.
+
+Codex returns the whole Task file. A workspace, or the shared settings, can choose that it changes only what
+a finding names:
+
+```yaml
+planning:
+  plan_revision:
+    targeted: true
+```
+
+- Each change then names the findings it answers, and each finding gets an answer: fixed, dropped because it
+  does not hold, or waiting for a person. All other lines stay as they are.
+- A finding waits when it needs a change of a protected line or of the front matter, or a choice that the Task
+  does not make. If it is a blocker or a major, the plan waits with it: no revision and no automatic check of
+  that text starts. The queue says what is to decide ("plan needs you: [major] …"), and one question about it
+  is asked.
+- The plan goes on when its text changes, when you press Start anyway, or when a check that you start finds
+  the same text ready. An answer to the question alone does not move it.
+
 The details: [Task check](../../factory/README.md#task-check) and
 [Ticket images](../../factory/README.md#ticket-images).
 

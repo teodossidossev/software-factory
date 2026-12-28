@@ -1705,6 +1705,13 @@ one.
 Version 46: a job's `workflow.snapshot.json` may hold commands and questions between Implement and Fix. An
 older factory refuses such a snapshot. Its migration from 45 changes nothing: no workflow had such a step.
 
+Version 47 (SF-704): after a targeted plan revision (`planning.plan_revision.targeted`) the note
+`plan-revision/<workspace>/<ticket>/boundary.json` may hold `waits`, what a person has to decide before the
+plan goes on. The `revision` of a `queue.json` entry may hold `asked_text_sha256`, the text that this was
+asked about, and the record of the revision `answers` and `waits`. An older factory reads such a note as
+none, and could check, revise or start a plan that waits. Its migration from 46 changes nothing: no revision
+had such an answer.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix

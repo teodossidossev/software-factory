@@ -1663,10 +1663,39 @@ interface WorkflowFilePayload extends WorkflowViewPayload {
   file: string;
   // The file as it is saved, null when it cannot be read.
   saved_text: string | null;
+  // Only an own file has these two, both null when it cannot be read: the digest of the bytes that
+  // saved_text comes from, and why the file cannot be saved from here.
+  saved_sha256?: string | null;
+  edit_problem?: string | null;
 }
 
-// The workspace's default is shown on its settings page alone.
-type WorkflowFileAnswer = { default: true } | WorkflowFilePayload;
+// The workspace's default is shown on its settings page alone. An own file has what the editor needs.
+interface WorkflowFileDefault {
+  default: true;
+  file: string;
+  description: string;
+  saved_text: string | null;
+  saved_sha256: string | null;
+  edit_problem: string | null;
+}
+type WorkflowFileAnswer = { default: true } | WorkflowFileDefault | WorkflowFilePayload;
+
+// file is the label of the file at fault, which can be another one than the draft's. Coordinates are
+// one-based.
+interface WorkflowFileDiagnostic {
+  code: 'workflow_file_invalid';
+  file: string;
+  line: number | null;
+  column: number | null;
+  message: string;
+}
+type WorkflowFileCheck =
+  | { valid: true; projection: Extract<WorkflowViewSelection, { state: 'ok' }> }
+  | { valid: false; diagnostic: WorkflowFileDiagnostic };
+interface WorkflowFileSaved {
+  sha256: string;
+  projection: Extract<WorkflowViewSelection, { state: 'ok' }>;
+}
 
 // Without a saved file, content and sha256 are null and starter supplies the draft.
 // A null check means Preview could not run, such as when a checkout is unavailable.

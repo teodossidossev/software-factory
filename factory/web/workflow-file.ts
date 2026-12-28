@@ -1,5 +1,6 @@
 // workflow-file.js, the page of one workflow of the list at #workflows?ws=<workspace>&id=<id>: its steps
-// with the details of the selected one, and its file as it is saved. The page changes nothing. The
+// with the details of the selected one, and its file as it is saved. The page changes nothing; with
+// mode=edit the same section holds the editor of an own file (workflow-file-editor.ts). The
 // workspace's default has the page Workflow settings instead (workflow-view.ts).
 // It draws with that page's helpers, which read the globals of the settings: wpWithWorkspace lends them
 // this page's values while they draw. What the page keeps stands in wff alone.
@@ -7,30 +8,34 @@
 
 // data: 'gone' when the workspace has no such workflow. step: null until the rail was drawn once.
 // reads numbers the reads, so that a reply is dropped once another read began or the page was left.
-const wff: { workspace: string; id: string; view: 'steps' | 'yaml'; data: WorkflowFilePayload | 'reading' | 'failed' | 'gone'; step: string | null; reads: number } = {
-  workspace: '', id: '', view: 'steps', data: 'reading', step: null, reads: 0,
+// edit: the section holds the editor, which keeps what it shows in wfe.
+const wff: { workspace: string; id: string; view: 'steps' | 'yaml'; edit: boolean; data: WorkflowFilePayload | 'reading' | 'failed' | 'gone'; step: string | null; reads: number } = {
+  workspace: '', id: '', view: 'steps', edit: false, data: 'reading', step: null, reads: 0,
 };
 
-const workflowFileName = (): string => workflowName(wff);
+const workflowFileName = (): string => `${wff.edit ? 'Edit ' : ''}${workflowName(wff)}`;
 const wffPage = (): HTMLElement => byId('workflow-file');
 
 function workflowFileHash(): string {
-  return `workflows?${new URLSearchParams({ ws: wff.workspace, id: wff.id, ...(wff.view === 'yaml' ? { view: 'yaml' } : {}) }).toString()}`;
+  return wff.edit ? wfeHash(wff.workspace, wff.id) : `workflows?${new URLSearchParams({ ws: wff.workspace, id: wff.id, ...(wff.view === 'yaml' ? { view: 'yaml' } : {}) }).toString()}`;
 }
 
-// The query of #workflows, which opens the list or one workflow of it. The page writes its address in
-// its own form into the same history entry.
+// The query of #workflows, which opens the list, one workflow of it or that one's editor. The page
+// writes its address in its own form into the same history entry.
 function readWorkflowsQuery(query: string): void {
   const params = new URLSearchParams(query);
   const [workspace, id] = [params.get('ws') ?? '', params.get('id') ?? ''];
   const view = params.get('view') === 'yaml' ? 'yaml' : 'steps';
+  const edit = params.get('mode') === 'edit';
   ui.pending = false;
   if (workspace !== '' && id !== '') {
-    if (ui.screen !== 'workflow-file' || workspace !== wff.workspace || id !== wff.id) {
-      openWorkflowFile(workspace, id, view);
+    if (ui.screen !== 'workflow-file' || workspace !== wff.workspace || id !== wff.id || edit !== wff.edit) {
+      openWorkflowFile(workspace, id, view, edit);
       return;
     }
-    wffShow(view);
+    if (!edit) {
+      wffShow(view);
+    }
   } else if (ui.screen !== 'workflows') {
     openWorkflows(true);
     return;
@@ -38,7 +43,7 @@ function readWorkflowsQuery(query: string): void {
   setHash(true);
 }
 
-function openWorkflowFile(workspace: string, id: string, view: typeof wff.view): void {
+function openWorkflowFile(workspace: string, id: string, view: typeof wff.view, edit = false): void {
   if (ui.job !== null) {
     leaveJob();
   }
@@ -53,16 +58,23 @@ function openWorkflowFile(workspace: string, id: string, view: typeof wff.view):
   byId('job').hidden = true;
   byId('ticket').hidden = true;
   leavePages();
-  Object.assign(wff, { workspace, id, view, step: null } satisfies Partial<typeof wff>);
+  Object.assign(wff, { workspace, id, view, edit, step: null } satisfies Partial<typeof wff>);
   wffPage().hidden = false;
-  void readWorkflowFile();
+  if (edit) {
+    wfeOpen();
+  } else {
+    void readWorkflowFile();
+  }
   setHash(true);
   focusHeading('workflow-file');
+  wfeEnter();
 }
 
 // A reply under way is dropped.
 function leaveWorkflowFile(): void {
   wff.reads += 1;
+  wfeLeave(wff.edit);
+  wff.edit = false;
 }
 
 async function readWorkflowFile(): Promise<void> {
@@ -89,6 +101,7 @@ async function readWorkflowFile(): Promise<void> {
     setHash(true);
   }
   drawWorkflowFile();
+  wfeReturned();
 }
 
 // An answer for another workflow, or one that cannot be drawn, is no answer.
@@ -204,8 +217,8 @@ function wffBody(): HTMLElement[] {
   return wff.view === 'yaml' ? wffText(data) : wffSteps(data);
 }
 
-function wffHead(): HTMLElement {
-  const { workspace, view, data } = wff;
+// The head of the page and of the editor. tools stand beside the title.
+function wffHead(description: string, tools: readonly HTMLElement[]): HTMLElement {
   const name = workflowFileName();
   const crumbs = el('nav', 'crumbs');
   crumbs.setAttribute('aria-label', 'Breadcrumb');
@@ -217,15 +230,21 @@ function wffHead(): HTMLElement {
   title.setAttribute('tabindex', '-1');
   t1.append(title);
   const t2 = el('div', 't2');
-  t2.append(el('span', '', workspace));
+  t2.append(el('span', '', wff.workspace), ...(description === '' ? [] : [el('span', '', description)]));
   const head = el('header', 'jhead');
-  head.append(crumbs, t1, t2);
-  if (typeof data !== 'object') {
-    return head;
+  head.append(crumbs, t1);
+  if (tools.length > 0) {
+    const row = el('div', 'tools');
+    row.append(...tools);
+    head.append(row);
   }
-  if (data.description !== '') {
-    t2.append(el('span', '', data.description));
-  }
+  head.append(t2);
+  return head;
+}
+
+// Steps and YAML, and the way to the editor for an own file whose text is there.
+function wffTools({ saved_text: text, saved_sha256: sha256 }: WorkflowFilePayload): HTMLElement[] {
+  const { workspace, id, view } = wff;
   const views = el('div', 'seg2');
   views.setAttribute('role', 'group');
   views.setAttribute('aria-label', 'View');
@@ -236,14 +255,17 @@ function wffHead(): HTMLElement {
     turn.addEventListener('click', () => wffShow(each, true));
     views.append(turn);
   }
-  const tools = el('div', 'tools');
-  tools.append(views);
-  t2.before(tools);
-  return head;
+  if (text === null || typeof sha256 !== 'string') {
+    return [views];
+  }
+  const edit = wfeLink('btn linkbtn', 'Edit');
+  edit.dataset.wff = 'edit';
+  wfeAim(edit, workspace, id);
+  return [views, edit];
 }
 
-// A button that had the focus keeps it when it is still there. Else the first crumb takes the focus
-// that was on the page.
+// A button or the link Edit that had the focus keeps it when it is still there. Else the first crumb
+// takes the focus that was on the page.
 function drawWorkflowFile(): void {
   const page = wffPage();
   const active = document.activeElement;
@@ -253,7 +275,7 @@ function drawWorkflowFile(): void {
   body.append(...wffBody());
   const wrap = el('div', 'form2');
   wrap.append(body);
-  page.replaceChildren(wffHead(), wrap);
+  page.replaceChildren(typeof wff.data === 'object' ? wffHead(wff.data.description, wffTools(wff.data)) : wffHead('', []), wrap);
   const steps = [...page.querySelectorAll<HTMLElement>('button[data-wfstep]')].map((node) => node.dataset.wfstep!);
   const step = steps.find((key) => key === wff.step) ?? steps[0];
   if (step !== undefined) {
@@ -261,7 +283,7 @@ function drawWorkflowFile(): void {
   }
   page.querySelector('.wf-yaml li.hl')?.scrollIntoView({ block: 'nearest' });
   if (held !== null) {
-    const same = [...page.querySelectorAll<HTMLElement>('button')].find(({ dataset }) => dataset.wff === held.wff && dataset.wf === held.wf && dataset.wfstep === held.wfstep);
+    const same = [...page.querySelectorAll<HTMLElement>('button, a[data-wff]')].find(({ dataset }) => dataset.wff === held.wff && dataset.wf === held.wf && dataset.wfstep === held.wfstep);
     (same ?? page.querySelector<HTMLElement>('.crumbs .back'))?.focus({ preventScroll: true });
   }
 }

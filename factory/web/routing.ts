@@ -614,7 +614,7 @@ function onKey(event: KeyboardEvent): void {
     workflowSave();
     return;
   }
-  if (event.key === 'Escape' && !event.isComposing && workflowEscape(target)) {
+  if (event.key === 'Escape' && !event.isComposing && (workflowEscape(target) || wfeEscape())) {
     event.preventDefault();
     return;
   }

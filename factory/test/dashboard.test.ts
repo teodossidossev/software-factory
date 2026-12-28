@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { appendFile, chmod, link, mkdir, readdir, readFile, readlink, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { after, mock, test } from 'node:test';
 import {
   checkDashboardPorts, DASHBOARD_SCRIPTS, dashboardRemoteLogins, dashboardScriptFiles, dashboardRemoteOrigins, jobDetail, MAX_STREAMS, remoteDashboardUrls, removeToken,
@@ -172,13 +172,14 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // its settings in words, workflow-settings.js, right before workflow-view.js, and
     // its form, workflow-form.js, right after workflow-editor.js, then the settings file's view,
     // workflow-yaml.js, a step of the user's own on it, workflow-step.js, and the comparison of the
-    // workspaces, workflow-compare.js, then the list of the workflows that leads to it, workflows.js; the Stream's test runs,
+    // workspaces, workflow-compare.js, then the list of the workflows that leads to it, workflows.js, one
+    // workflow of it, workflow-file.js, and the editor of an own one, workflow-file-editor.js; the Stream's test runs,
     // test-entries.js, right after job-screens.js; the words of the messages after the merge,
     // landing-messages.js, right before job-delivery.js; the row of a workflow's own steps,
     // job-own-steps.js, right after job-rounds.js; SF-654: the page of Stats, stats-page.js,
     // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows; what the page
     // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-file.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-file.js', 'workflow-file-editor.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -1006,6 +1007,10 @@ const CAREFUL_FILE = '# Only what differs.\nschema_version: 1\nextends: classic\
 const SKILLED_FILE = 'schema_version: 1\nid: skilled\ndescription: Needs a skill.\nflow:\n  id: read\n  kind: sequential\n  children:\n    - {id: first, action: ask, text: "Go on?"}\n    - {id: second, action: skill, skills: [nobody-has-this-skill]} # missing\n';
 const UNLOADED = 'This workflow could not be loaded. Run sf workflow validate for details.';
 const NO_SKILL = 'This workflow names a skill that is not installed.';
+const NO_EDITOR = 'This dashboard cannot save workflow files.';
+const BY_HAND = 'A workflow with this name is changed by hand in the settings folder.';
+const NOT_TEXT = 'It must be UTF-8 text without NUL characters, at most 65,536 bytes.';
+const digestOf = (bytes: string | Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
 async function pageFolders(config: string): Promise<void> {
   await workflowFolders(config);
@@ -1031,7 +1036,9 @@ test('dashboard: GET api/workflow: a workflow of the list with its steps, its de
         ['quiet', 'workflows/app/quiet.yaml', QUIET_FILE, 'like_it'], ['careful', 'workflows/app/careful.yaml', CAREFUL_FILE, 'implement'], ['classic', 'classic.yaml', classic, 'implement'],
       ] as const) {
         const answer = await read('app', id);
-        assert.deepEqual(Object.keys(answer).sort(), ['can_edit_overlay', 'codex_defaults', 'description', 'file', 'id', 'saved_text', 'selection', 'workspaces'], id);
+        const [edit, digest] = id === 'classic' ? [[], []] : [['edit_problem'], ['saved_sha256']];
+        assert.deepEqual(Object.keys(answer).sort(), ['can_edit_overlay', 'codex_defaults', 'description', ...edit, 'file', 'id', ...digest, 'saved_text', 'selection', 'workspaces'], id);
+        assert.deepEqual([answer.saved_sha256, answer.edit_problem], id === 'classic' ? [undefined, undefined] : [digestOf(text), NO_EDITOR], id);
         assert.deepEqual([answer.workspaces, answer.can_edit_overlay, answer.id, answer.file, answer.description], [['app', 'bare', 'shut', 'web'], false, id, file, listed(id).description], id);
         assert.equal(answer.saved_text, text, id);
         const { selection } = answer;
@@ -1044,11 +1051,14 @@ test('dashboard: GET api/workflow: a workflow of the list with its steps, its de
       const settings = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=bare', dashboard.url))).body).selection;
       assert.ok(settings.planning.stages.length > 0 && settings.landing.stages.length > 0);
 
-      // Either order of the two keys. The default: an own file, a template, and one whose folder cannot be listed.
+      // Either order of the two keys. The default: a template, one whose folder cannot be listed, and an own file.
       assert.equal(JSON.parse((await get('id=quiet&workspace=app')).body).id, 'quiet');
-      for (const [workspace, id] of [['app', 'notes'], ['bare', 'classic'], ['shut', 'classic']] as const) {
+      for (const [workspace, id] of [['bare', 'classic'], ['shut', 'classic']] as const) {
         assert.deepEqual(await read(workspace, id), { default: true }, workspace);
       }
+      assert.deepEqual(await read('app', 'notes'), {
+        default: true, file: 'workflows/app/notes.yaml', description: listed('notes').description, saved_text: NOTES_FILE.toString('utf8'), saved_sha256: digestOf(NOTES_FILE), edit_problem: NO_EDITOR,
+      });
     });
   });
 });
@@ -1074,9 +1084,79 @@ test('dashboard: GET api/workflow of a workflow that cannot be used: the reason 
         assert.equal(diagnostic.message, workspaces.find((each) => each.workspace === workspace)!.rows!.find((row) => row.id === id)!.problem, id);
         assert.deepEqual([answer.id, answer.file, Object.hasOwn(answer, 'codex_defaults')], [id, id === 'classic' ? 'classic.yaml' : `workflows/${workspace}/${id}.yaml`, false], id);
         assert.ok(!reply.body.includes(temp) && !reply.body.includes('outside'), id);
+        // A file that is not read has no digest and no problem. A template has neither field. The
+        // digest is that of the bytes: those of the broken file are no UTF-8.
+        const bytes = saved === null || id === 'classic' ? null : await readFile(join(config, file.includes(id) ? file : `workflows/${workspace}/${id}.yaml`));
+        assert.deepEqual([answer.saved_sha256, answer.edit_problem], id === 'classic' ? [undefined, undefined] : bytes === null ? [null, null] : [digestOf(bytes), NO_EDITOR], id);
       }
     });
   });
+});
+
+test('dashboard: GET api/workflow of an own file has the digest of the bytes on disk and says why a save would refuse the file: an ID over 100 characters before a text that is no UTF-8, has a NUL or is too large; without the editor every readable file has the one problem', async () => {
+  const { configRoot, dashboard } = await editorDashboard('dash-workflow-edit-problem');
+  try {
+    const folder = join(configRoot, 'workflows', 'app');
+    await mkdir(folder);
+    const long = 'w'.repeat(101);
+    const marked = `${String.fromCharCode(0xfeff)}id: marked\r\nflow: [\r\n`;
+    const files: Array<[id: string, bytes: Buffer, problem: string | null]> = [
+      ['quiet', Buffer.from(QUIET_FILE), null],
+      ['marked', Buffer.from(marked), null],
+      ['latin', Buffer.from([0x23, 0x20, 0xe9, 0x0a]), NOT_TEXT],
+      ['nul', Buffer.from('# a\0b\n'), NOT_TEXT],
+      ['full', Buffer.from(`#${'x'.repeat(65_534)}\n`), null],
+      ['large', Buffer.from(`#${'x'.repeat(65_535)}\n`), NOT_TEXT],
+      ['w'.repeat(100), Buffer.from(QUIET_FILE), null],
+      [long, Buffer.from([0xe9]), BY_HAND],
+    ];
+    for (const [id, bytes] of files) {
+      await writeFile(join(folder, `${id}.yaml`), bytes);
+    }
+    const read = async (at: URL, id: string): Promise<WorkflowFilePayload> => JSON.parse((await fetchRaw(new URL(`api/workflow?workspace=app&id=${id}`, at))).body);
+    for (const [id, bytes, problem] of files) {
+      const answer = await read(dashboard.url, id);
+      assert.deepEqual([answer.saved_text, answer.saved_sha256, answer.edit_problem], [bytes.toString('utf8'), digestOf(bytes), problem], id.slice(0, 10));
+    }
+    assert.equal((await read(dashboard.url, 'marked')).saved_text, marked);
+    // The page can send the digest that it read; the ID of 101 characters is refused as a request.
+    const save = (id: string, content: string, sha256: string) => act(dashboard.url, 'api/workspaces/app/workflow-file', { id, content, sha256 });
+    const saved = await save('quiet', `${QUIET_FILE}# more\n`, digestOf(QUIET_FILE));
+    assert.deepEqual([saved.status, JSON.parse(saved.body).result.sha256], [200, digestOf(`${QUIET_FILE}# more\n`)]);
+    const refused = await save(long, QUIET_FILE, digestOf(Buffer.from([0xe9])));
+    assert.deepEqual([refused.status, JSON.parse(refused.body).error.code], [400, 'invalid_body']);
+    assert.ok((await readFile(join(folder, `${long}.yaml`))).equals(Buffer.from([0xe9])));
+
+    await withConfigDir(relative(temp, configRoot), () => withDashboard('dash-workflow-edit-problem-state', fakeActions(), async (without) => {
+      for (const [id, bytes] of files) {
+        const answer = await read(without.url, id);
+        assert.deepEqual([answer.saved_sha256, answer.edit_problem], [digestOf(id === 'quiet' ? `${QUIET_FILE}# more\n` : bytes), NO_EDITOR], id.slice(0, 10));
+      }
+    }));
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test('dashboard: GET api/workflow of a default that is a file of differences has its text, digest and description under the ID of the file; the template under it keeps its ordinary answer', async () => {
+  const { configRoot, dashboard } = await editorDashboard('dash-workflow-own-default');
+  try {
+    await mkdir(join(configRoot, 'workflows', 'app'));
+    await writeFile(join(configRoot, 'workflows', 'app', 'careful.yaml'), CAREFUL_FILE);
+    await writeFile(join(configRoot, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: careful\n');
+    const read = async (id: string) => JSON.parse((await fetchRaw(new URL(`api/workflow?workspace=app&id=${id}`, dashboard.url))).body);
+    const { workspaces } = JSON.parse((await fetchRaw(new URL('api/workflow-list', dashboard.url))).body) as WorkflowListPayload;
+    const row = workspaces.find(({ workspace }) => workspace === 'app')!.rows!.find(({ id }) => id === 'careful')!;
+    assert.deepEqual([row.default, row.description !== ''], [true, true]);
+    assert.deepEqual(await read('careful'), {
+      default: true, file: 'workflows/app/careful.yaml', description: row.description, saved_text: CAREFUL_FILE, saved_sha256: digestOf(CAREFUL_FILE), edit_problem: null,
+    });
+    const classic = await read('classic');
+    assert.deepEqual([classic.id, classic.file, classic.selection.state], ['classic', 'classic.yaml', 'ok']);
+    assert.ok(!('default' in classic || 'saved_sha256' in classic || 'edit_problem' in classic));
+  } finally {
+    await dashboard.close();
+  }
 });
 
 test('dashboard: GET api/workflow is an empty 404 for a query that is not both keys once, a workspace that is not registered, _shared and an ID that the list does not have or no workflow can have; a folder that cannot be listed fails', async () => {

@@ -27,6 +27,7 @@ import {
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
 import { classifiedWorkflows, type TicketWorkflowChoice, ticketWorkflows } from './ticket-workflows.js';
+import { digest } from './workflow-overlay.js';
 import { questionLine } from './workflow-own.js';
 import { CLASSIC, isOwnFile, isOwnId, ownFileLabel, readOwnFile, readTemplate, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply } from './workspace-engine.js';
@@ -610,9 +611,18 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
 }
 
 // file: the label that a diagnostic of this file has. saved_text: null when the file cannot be read.
-export type WorkflowFilePayload = WorkflowViewPayload & { id: string; description: string; file: string; saved_text: string | null };
-// The settings page shows the workspace's default.
-export type WorkflowFileAnswer = { default: true } | WorkflowFilePayload;
+// Only an own file has the last two, both null when it cannot be read. saved_sha256: the digest of the
+// bytes that saved_text comes from. edit_problem: why the file cannot be saved from here.
+export type WorkflowFilePayload = WorkflowViewPayload & { id: string; description: string; file: string; saved_text: string | null; saved_sha256?: string | null; edit_problem?: string | null };
+// The settings page shows the workspace's default. An own file has what the editor needs of it.
+export type WorkflowFileDefault = { default: true; file: string; description: string } & OwnText;
+export type WorkflowFileAnswer = { default: true } | WorkflowFileDefault | WorkflowFilePayload;
+
+type OwnText = Required<Pick<WorkflowFilePayload, 'saved_text' | 'saved_sha256' | 'edit_problem'>>;
+// Why a save would refuse the ID or the text, or null. dashboard-own-workflow-editor.ts asks it.
+export type WorkflowFileProblem = (workspace: string, id: string, bytes: Buffer, configRoot: string) => Promise<string | null>;
+const NO_EDITOR = 'This dashboard cannot save workflow files.';
+const UNREAD: OwnText = { saved_text: null, saved_sha256: null, edit_problem: null };
 
 const fileChanged = (): FactoryError => new FactoryError('workflow_changed', 'The workflow changed while it was read. Try again.');
 
@@ -629,8 +639,8 @@ export const refusedWorkflowFile = (workspace: string, error: unknown, problem: 
 // One workflow of the workspace's list. Undefined means that the list has none with this ID. It
 // rejects when the folder of the workspace's own workflows cannot be listed, unless the ID is that of
 // the default, and when the file changed between the list and this load or, usable in the list, cannot
-// be read after it. The read takes no lock.
-export async function readWorkflowFile(workspace: string, id: string, configRoot: string = configDir(), config?: WorkflowViewConfig): Promise<WorkflowFileAnswer | undefined> {
+// be read after it. The read takes no lock. problemOf is left out where the server cannot save.
+export async function readWorkflowFile(workspace: string, id: string, configRoot: string = configDir(), config?: WorkflowViewConfig, problemOf?: WorkflowFileProblem): Promise<WorkflowFileAnswer | undefined> {
   if (id !== CLASSIC && !isOwnId(id)) {
     return undefined;
   }
@@ -641,24 +651,40 @@ export async function readWorkflowFile(workspace: string, id: string, configRoot
   }
   const installed = (): ReturnType<typeof skillMembers> => skillMembers();
   const home = await loadWorkflow(workspace, configRoot, undefined, undefined, undefined, installed).catch(() => undefined); // Settings that do not load have no default, as in the list.
+  const failed = (error: unknown): { error: unknown } => ({ error });
+  // The bytes are read once, so that the text and its digest are of the same ones.
+  const readOwn = async (): Promise<OwnText | { error: unknown }> => {
+    const file = await readOwnFile(configRoot, workspace, id).catch(failed);
+    if (file === undefined) {
+      throw fileChanged();
+    }
+    return 'error' in file ? file : {
+      saved_text: file.bytes.toString('utf8'), saved_sha256: digest(file.bytes),
+      edit_problem: problemOf === undefined ? NO_EDITOR : await problemOf(workspace, id, file.bytes, configRoot),
+    };
+  };
+  const ownDefault = async (description: string): Promise<WorkflowFileDefault> => {
+    const saved = await readOwn();
+    return { default: true, file: ownFileLabel(workspace, id), description, ...('error' in saved ? UNREAD : saved) };
+  };
   if (home?.id === id) {
-    return { default: true };
+    if (home.own !== true) {
+      return { default: true };
+    }
+    const rows = await classifiedWorkflows(workspace, configRoot).catch(() => []); // The folder cannot be listed; the default answers all the same.
+    return await ownDefault(rows.find(({ choice }) => choice.default && choice.id === id)?.choice.description ?? home.workflow.description ?? '');
   }
   const row = (await classifiedWorkflows(workspace, configRoot)).find(({ choice, source }) => choice.id === id && source !== 'invalid-name');
   if (row === undefined) {
     return undefined;
   }
   const { choice, source } = row;
-  if (choice.default) {
-    return { default: true };
-  }
   const own = source === 'own';
-  const failed = (error: unknown): { error: unknown } => ({ error });
-  const saved = await (own ? readOwnFile(configRoot, workspace, id).then((file) => file?.bytes.toString('utf8')) : readTemplate(id)).then((text) => ({ text }), failed);
-  if (own && 'text' in saved && saved.text === undefined) {
-    throw fileChanged();
+  if (choice.default) {
+    return own ? await ownDefault(choice.description) : { default: true };
   }
-  const text = 'text' in saved ? saved.text ?? null : null;
+  const saved = await (own ? readOwn() : readTemplate(id).then((template) => ({ saved_text: template ?? null }), failed));
+  const text = 'error' in saved ? null : saved.saved_text;
   // A file that could not be read is not loaded: the loader would open it again, and its steps could
   // then stand without their text.
   const loaded = 'error' in saved ? saved
@@ -668,5 +694,5 @@ export async function readWorkflowFile(workspace: string, id: string, configRoot
     throw fileChanged();
   }
   const view = 'error' in loaded ? refusedWorkflowFile(workspace, loaded.error, choice.problem!) : projectWorkflowFile(workspace, loaded, workspaces[workspace]!, config ?? loadConfig());
-  return { workspaces: names, selection: view, can_edit_overlay: false, id, description: choice.description, file: own ? ownFileLabel(workspace, id) : `${id}.yaml`, saved_text: text };
+  return { workspaces: names, selection: view, can_edit_overlay: false, id, description: choice.description, file: own ? ownFileLabel(workspace, id) : `${id}.yaml`, saved_text: text, ...(own ? 'error' in saved ? UNREAD : saved : {}) };
 }

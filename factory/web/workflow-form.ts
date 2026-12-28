@@ -560,11 +560,16 @@ function fmReturn(): void {
     }
   }
   fm.returning = false;
+  wfeReturned();
 }
 
+const FM_RELOAD = 'Reload';
+const FM_DISCARD = 'Click again to discard';
+const FM_RELOAD_TITLE = 'Discards your changes and reads the saved file again. Click twice.';
+
 function fmReloadButton(draft: EdDraft): HTMLButtonElement {
-  const node = button(`btn${draft.conflict || ed.armed ? ' primary' : ''}`, ed.armed ? 'Click again to discard' : 'Reload', { wf: 'reload' });
-  node.setAttribute('title', 'Discards your changes and reads the saved file again. Click twice.');
+  const node = button(`btn${draft.conflict || ed.armed ? ' primary' : ''}`, ed.armed ? FM_DISCARD : FM_RELOAD, { wf: 'reload' });
+  node.setAttribute('title', FM_RELOAD_TITLE);
   node.disabled = draft.saving;
   node.addEventListener('click', () => {
     if (edReload()) {

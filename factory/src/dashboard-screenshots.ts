@@ -35,7 +35,7 @@ const LEGACY_SHARED: readonly string[] = SHARED.flatMap((hash) => (hash === '#st
 const LEGACY_HOME: readonly string[] = ['board-cards.ts', 'home.ts', 'stop-words.ts', 'job-own-steps.ts'];
 const isWorkflowPage = (hash: string): boolean => hash.startsWith('#workflows?');
 const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts', 'workflows.ts', 'workflow-file.ts'].includes(name))
+  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts', 'workflows.ts', 'workflow-file.ts', 'workflow-file-editor.ts'].includes(name))
     .map(([name, hashes]) => [name, [...hashes.filter((hash) => hash !== '#board?q=garden' && !isWorkflowPage(hash)), ...(LEGACY_HOME.includes(name) ? ['#home'] : [])]])),
   'setup.ts': ['#new-ticket'], 'skills.ts': ['#skills'], 'worklog.ts': ['#worklog'], 'digest-brief.ts': ['#digest'],
   'goals.ts': ['#goals'], 'routing.ts': LEGACY_SHARED,

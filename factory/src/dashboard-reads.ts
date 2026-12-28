@@ -12,6 +12,7 @@ import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plan
 import { landingsOf } from './dashboard-landings.js';
 import { type MessageView, readMessageViews } from './dashboard-messages.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
+import { workflowFileProblem } from './dashboard-own-workflow-editor.js';
 import { stepFileRead } from './dashboard-step-files.js';
 import { modelOrNull, plainOrNull, readWorkflowFile, readWorkflowView, type WorkflowFileAnswer, type WorkflowViewPayload } from './dashboard-workflow.js';
 import { exportedWorkflow, workflowList } from './dashboard-workflow-catalog.js';
@@ -424,7 +425,7 @@ export function readHandlers(ctx: DashboardContext) {
 
   async function workflowFileRead(res: ServerResponse, query: URLSearchParams): Promise<void> {
     const asked = workflowQuery(query);
-    await hostRead(res, asked === undefined ? Promise.resolve(undefined) : withCodexDefaults(readWorkflowFile(...asked, workflowEditor?.configRoot, workflowEditor?.config)));
+    await hostRead(res, asked === undefined ? Promise.resolve(undefined) : withCodexDefaults(readWorkflowFile(...asked, workflowEditor?.configRoot, workflowEditor?.config, workflowEditor && workflowFileProblem)));
   }
 
   // Send an own workflow file as it is stored. Its ID follows the pattern of a workflow ID, so it can

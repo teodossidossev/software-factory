@@ -127,7 +127,8 @@ export function workflowFilePage(workspace: string, names: readonly string[], { 
     completeOwnFlow(workflow, classic);
     return projectWorkflowFile(workspace, { ...buildWorkflow(id, stringify(workflow)), own: true, template: source.label }, { read_checkout: '/fixture' }, loadConfig({}));
   };
-  return { workspaces: [...names], selection: selection(), can_edit_overlay: false, id, description, file: source.label, saved_text: own.text };
+  const edit = { saved_sha256: createHash('sha256').update(own.text).digest('hex'), edit_problem: null };
+  return { workspaces: [...names], selection: selection(), can_edit_overlay: false, id, description, file: source.label, saved_text: own.text, ...edit };
 }
 
 export function workflowFile(workspace: string): WorkflowOverlaySource {

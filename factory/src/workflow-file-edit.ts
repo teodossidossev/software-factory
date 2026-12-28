@@ -44,7 +44,8 @@ async function registered(workspace: string, configRoot: string): Promise<Worksp
 }
 
 // Refuse what no check of the workflow has to see. templates is the folder of the installed ones.
-async function admitted(workspace: string, { id, content }: WorkflowFileDraft, configRoot: string, templates: string | undefined): Promise<Buffer> {
+// The read of an own file asks it too, so that the page says before a save what the save would refuse.
+export async function admitted(workspace: string, { id, content }: WorkflowFileDraft, configRoot: string, templates: string | undefined): Promise<Buffer> {
   await registered(workspace, configRoot);
   if (!isOwnId(id) || await hasTemplate(id, templates)) {
     throw refusal('workflow_id_unavailable');

@@ -91,7 +91,9 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   // from its snapshot and stops for the user.
   ...rows('repair_handover', JOB_STATES.filter((state) => !['starting', 'failed', 'pushed', 'completed'].includes(state)), ['needs_human']),
   ...rows('repair_handover', ['needs_human', 'ready_for_human_review', 'preparing_mr', 'aborted'], ['ready_for_human_review']),
-  // Before the first change the workspace's own steps run in running_step until the workflow is over.
+  // Before the first change the workspace's own steps run in running_step until the workflow is over,
+  // or until the last of those that stand before Implement hands the job to the Implementer.
+  ...rows('launch', ['running_step'], ['working']),
   ...rows('stop_step', ['running_step'], ['needs_human']),
   ...rows('retry_step', ['needs_human'], ['running_step']),
   ...rows('answer_step', ['needs_human'], ['running_step']),

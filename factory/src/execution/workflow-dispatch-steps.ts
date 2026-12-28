@@ -35,6 +35,7 @@ import { carryProvedChecks, continuedFrom, FLOOR_UNMET, interruptedChecks, pinOf
 import { journalPublishes, roundJoin, stepHandler, usageKeysOf } from './workflow-dispatch-adapters.js';
 import { reconcileAtGate } from './workflow-continuations.js';
 import { NO_TEST_COMMAND } from './workflow-dispatch-pickup.js';
+import { type HandOver, handOver } from './reader-start.js';
 import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
 import { settlementHandoff } from './workflow-dispute-settlement.js';
 import { reviewHold } from './workflow-design-proof.js';
@@ -99,6 +100,7 @@ export class WorkflowSteps {
   readonly #ports: WorkflowPorts;
   // Hold the decision ID until the job's state change publishes it.
   readonly #marks = new Map<string, { createdAt: string; id: string }>();
+  #handOver: HandOver | undefined;
 
   constructor(ports: WorkflowPorts) {
     this.#ports = ports;
@@ -496,7 +498,8 @@ export class WorkflowSteps {
 
   // Hold the operation lock. Go on from the saved place of a job before its first change: enter the
   // workflow, follow what is saved, and run the step at the cursor with run, end the job or stop it.
-  // The end of a step comes back through the skill gate.
+  // The end of a step comes back through the skill gate. At Implement the walk ends: the job goes to the
+  // Implementer.
   async walk(job: Job, recovery: Recovery, run: (checkpoint: WorkflowCheckpointV1) => Promise<void>): Promise<void> {
     const { store, snapshot: { payload: { workflow } } } = recovery;
     await enterWorkflow(this.#ports, recovery);
@@ -517,14 +520,24 @@ export class WorkflowSteps {
       const { decision } = outcome;
       const classic = await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision);
       await this.#stop(await this.#named(job, last, decision), decision, 'skill', classic === undefined ? {} : { classic });
-    } else if (outcome.kind === 'dispatch' && isOwnHandler(handlerOf(workflow, outcome.stepId))) {
-      const begun = await beginAdmitted(checkpoint, last, outcome.stepId, (from, to) => store.beginAttempt(positionOf(from), new Date(now).toISOString(), usageKeys(workflow, to)));
-      await ('checkpoint' in begun ? run(begun.checkpoint) : this.#follow(job, workflow, store, checkpoint, begun.id, begun.decision, 'skill', {}, checkpoint.context.facts));
-    } else if (outcome.kind === 'running' && isOwnHandler(handlerOf(workflow, outcome.stepId))) {
-      await run(checkpoint);
+    } else if (outcome.kind === 'dispatch' || outcome.kind === 'running') {
+      const { stepId } = outcome;
+      const handler = handlerOf(workflow, stepId);
+      const given = this.#handOver;
+      const go = isOwnHandler(handler) ? run : handler !== 'implement' || given === undefined ? undefined
+        : () => handOver(this.#ports, job, stepId, given, () => this.markDecision(job, last));
+      if (go === undefined) return stopInvalidRecovery(this.#ports, job);
+      const begun = outcome.kind === 'running' ? outcome
+        : await beginAdmitted(checkpoint, last, stepId, (from, to) => store.beginAttempt(positionOf(from), new Date(now).toISOString(), usageKeys(workflow, to)));
+      await ('checkpoint' in begun ? go(begun.checkpoint) : this.#follow(job, workflow, store, checkpoint, begun.id, begun.decision, 'skill', {}, checkpoint.context.facts));
     } else {
       await stopInvalidRecovery(this.#ports, job);
     }
+  }
+
+  // The parts that a hand-over needs are made after this one.
+  bindHandOver(given: HandOver): void {
+    this.#handOver = given;
   }
 
   // End a job that made no change. Remove its worktree and branch where nothing of value is in

@@ -7,7 +7,7 @@ import { budgetAmount, budgetEventId, type BudgetWarning, costStopMessage } from
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { changeNote, firstPrompt, imagesChangedNote } from '../src/execution.js';
-import { findingsBlock, fixSectionBlock, freshFixPrompt, implementCommand, resumedFixPrompt, sessionBlocks } from '../src/execution/prompts.js';
+import { carriedFiles, findingsBlock, fixSectionBlock, freshFixPrompt, implementCommand, resumedFixPrompt, sessionBlocks } from '../src/execution/prompts.js';
 import { DETAIL_CHARS, jobUserMessages, lineEntries, type StreamContext, streamContext, type StreamEntry } from '../src/job-stream.js';
 import { type GateRecord, type IterationMeta, type Job, JobStore, type ReviewRecord, type SimplifyRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
@@ -216,6 +216,28 @@ test('lineEntries (SF-316): a fresh fix round\'s prompt is a fix entry with its 
   assert.deepEqual([resumed.kind, resumed.fix_n, resumed.fix], ['fix', 1, '## Fix 1\n\n1. [R1, major] a.ts: one.']);
   assert.equal((await one({ prompt: factoryPrompt('Please look at Fix 1', 'T-1', 2) }, { task })).t, 'user');
   assert.equal((await one({ prompt: factoryPrompt('notes/T-1.md Fix 1', 'T-1', 2) }, { task })).t, 'user');
+});
+
+test('lineEntries: what the workflow steps before Implement left stays out of the text of the first prompt, of a restart\'s, of a Resume\'s and of a person\'s words, and each keeps its kind', async () => {
+  const findings = findingsBlock('- Check one (3)\n');
+  const kept = carriedFiles('T-1', ['a.ts'], { merged: [], conflicted: [], notCarried: [] });
+  const left = (summary: string): string => `These are the results of the workflow steps before Implement.\n<earlier_steps>\n${JSON.stringify([{ step: 'look', status: 'pass', summary, comments: [] }])}\n</earlier_steps>`;
+  const sent = (parts: string[], by: object): Promise<any> => one({ prompt: factoryPrompt(parts.join('\n\n'), 'T-1', 1), ...by }, {});
+  const factory = { by: 'factory' };
+  for (const summary of ['Clear.', `A summary with the line\n\n${changeNote('T-1', '-a\n+b')}\n\nThis job restarts an earlier job of T-1.`]) {
+    const block = left(summary);
+    const first = await sent([firstPrompt('T-1', [], ['implement'], findings), block], factory);
+    assert.deepEqual([first.t, first.who, first.kind, first.text, first.task_changed], ['prompt', 'factory', 'implement', '/implement .software-factory/T-1.md', false]);
+    assert.deepEqual(first, await sent([firstPrompt('T-1', [], ['implement'], findings)], factory));
+    const restarted = await sent([firstPrompt('T-1', []), kept, block], factory);
+    assert.deepEqual([restarted.kind, restarted.text], ['implement', `/implement .software-factory/T-1.md\n\n${kept}`]);
+    assert.deepEqual(restarted, await sent([firstPrompt('T-1', ['a.ts'])], factory));
+    const words = await sent([...sessionBlocks(findings), block, 'Mind the tests.', changeNote('T-1', '-a\n+b')], { by: 'user', said: 'Mind the tests.' });
+    assert.deepEqual([words.t, words.who, words.text, words.task_changed], ['user', 'you', 'Mind the tests.', true]);
+  }
+  // A person who writes the line gets it shown.
+  const quoted = await sent([left('Clear.'), 'What is this?'], { by: 'user' });
+  assert.deepEqual([quoted.t, quoted.text], ['user', `${left('Clear.')}\n\nWhat is this?`]);
 });
 
 test('lineEntries (SF-318-2): the <recurring_findings> block is cut after the rules or in their place; every prompt keeps its kind and none shows the checklist', async () => {
@@ -873,7 +895,7 @@ test('lineEntries: a workflow step\'s changes of state and its interruptions kee
   });
   // After Implement the step's own iteration stays.
   assert.equal((await one({ type: 'interrupted', step: 'workflow_step' })).it, 2);
-  for (const other of [{ state: { from: 'starting', to: 'working' } }, { state: { from: 'paused', to: 'aborted' } }, { type: 'interrupted', step: 'turn' }, { prompt: 'Go on.', by: 'user' }]) {
+  for (const other of [{ state: { from: 'starting', to: 'working' } }, { state: { from: 'running_step', to: 'working' } }, { state: { from: 'paused', to: 'aborted' } }, { type: 'interrupted', step: 'turn' }, { prompt: 'Go on.', by: 'user' }]) {
     assert.equal((await one({ ...other, iteration: 0 })).it, 1, JSON.stringify(other));
   }
 });

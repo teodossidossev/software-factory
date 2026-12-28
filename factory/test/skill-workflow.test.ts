@@ -753,13 +753,15 @@ test('the loader takes a sequence of own steps alone, and each step keeps its ru
   const group = (id: string, ...children: unknown[]): unknown => ({ id, kind: 'sequential', children });
   assert.equal(built([skill, group('more', next)]).flow.id, 'all');
   assert.equal(built([{ ...skill, action: 'study' }, next]).flow.id, 'all', 'the handler counts, not the name of the action');
-  const place = /stands right after implement/;
-  assert.throws(() => built([{ ...skill, action: 'study' }, next], { ...handlers, skill: 'implement' }), place);
+  assert.equal(built([{ ...skill, action: 'study' }, next], { ...handlers, skill: 'implement' }).flow.children.length, 2, 'right before Implement, by the handlers of both');
+  assert.deepEqual(built([skill, implement]).flow.children[0], { ...skill, findings: 'comments' });
+  const place = /flow\.children\.0(?:\.children\.0)?\.action: A step with the action skill stands right before or right after implement in the job's own sequence: insert it with before: implement or after: implement\.$/m;
   const refused: Array<[children: unknown[], why: RegExp]> = [
     [[{ id: 'both', kind: 'parallel', join: 'all_pass', children: [skill, next] }], place],
     [[skill, group('empty')], place],
-    [[skill, implement], place],
-    [[skill, { ...implement, enabled: false }], place],
+    [[skill, { ...implement, optional: true, enabled: false }], place],
+    [[skill, { ...implement, when: { result: 'read', status: 'pass' } }], place],
+    [[group('more', skill), implement], place],
     [[implement, skill, next], /Only one step with the action skill can stand after implement/],
     [[{ ...skill, skills: [] }, next], /needs at least one skill/],
     [[{ ...skill, session: 'fresh' }, next], /takes no session/],

@@ -138,10 +138,11 @@ export function freshFixPrompt(command: string, pack: FixPack, base: string | nu
   ].join('\n');
 }
 
+const NO_GROUPS: KeptGroups = { merged: [], conflicted: [], notCarried: [] };
+
+// What the first prompt says of the files that a restart carried over, or did not. Empty without any.
 // Include every file the restart wrote in kept, including merges and conflicts.
-export function firstPrompt(ticket: string, kept: string[], skills: readonly string[] = ['implement'], findings = '', groups: KeptGroups = { merged: [], conflicted: [], notCarried: [] }, notes = ''): string {
-  const command = [implementCommand(ticket, skills), ...sessionBlocks(findings, notes).flatMap((block) => ['', block])].join('\n');
-  const { merged, conflicted, notCarried } = groups;
+export function carriedFiles(ticket: string, kept: readonly string[], { merged, conflicted, notCarried }: KeptGroups = NO_GROUPS): string {
   const sentences = [
     ...(kept.length > 0 ? [`The files that job had changed or added were copied into this worktree before this turn, uncommitted: ${namedPaths(kept)}. They may predate the current Task file: keep what fits it, change or remove the rest.`] : []),
     ...(merged.length > 0 ? [`The base changed these files too, and both changes were merged: ${namedPaths(merged)}. Check that they fit together.`] : []),
@@ -149,5 +150,10 @@ export function firstPrompt(ticket: string, kept: string[], skills: readonly str
     ...(notCarried.length > 0 ? [`These files of the earlier job were not carried over, because the base changed or removed them: ${namedPaths(notCarried)}. Make the change again where the Task still asks for it.`] : []),
   ];
   // job-stream.ts recognizes the opening sentence.
-  return sentences.length === 0 ? command : [command, '', [`This job restarts an earlier job of ${ticket}.`, ...sentences].join(' ')].join('\n');
+  return sentences.length === 0 ? '' : [`This job restarts an earlier job of ${ticket}.`, ...sentences].join(' ');
+}
+
+export function firstPrompt(ticket: string, kept: string[], skills: readonly string[] = ['implement'], findings = '', groups: KeptGroups = NO_GROUPS, notes = ''): string {
+  const carried = carriedFiles(ticket, kept, groups);
+  return [implementCommand(ticket, skills), ...sessionBlocks(findings, notes), ...(carried === '' ? [] : [carried])].join('\n\n');
 }

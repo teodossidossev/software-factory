@@ -19,6 +19,7 @@ import { exists } from './shared.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
 import { quickFixLimits } from './workflow-step-model.js';
+import { readersBlock } from './workflow-step-control.js';
 import { sayEvidence } from './continuation-effects.js';
 import { journaledEvent, journaledJobWrite, journaledLedger, journalOf } from './continuation-journal.js';
 import { planSay, recordSay, recordSettle } from '../user-actions.js';
@@ -238,14 +239,17 @@ export class UserTurns {
       }
       // Give a fresh session the full Fix if the Task file did not show it in full.
       const fixBlock = await pendingFixBlock(this.#store.jobs, job);
-      const withFix = fixBlock === undefined ? text : `${fixBlock}\n\n${text}`;
+      // A fresh session at iteration 0 gets what the steps before Implement left. A turn at work has it.
+      const earlier = job.session_id === null && !queued ? await readersBlock(this.#store.jobs, job) : '';
+      const before = [fixBlock ?? '', earlier].filter((block) => block !== '');
+      const withBlocks = [...before, text].join('\n\n');
       // Save the reopened risk before sending the message that asks the Implementer to fix it.
       if (reopens !== undefined) await this.#writeReopened(job, reopens);
-      // Pass the message separately when prepending a Fix so the Stream shows the user's text
-      // and the findings they are sending, without the factory's Fix block.
+      // Pass the message separately when prepending a block so the Stream shows the user's text
+      // and the findings they are sending, without the factory's Fix or the earlier results.
       // Stage the Say record before sending so replay can record that same action.
       if (!quick) await planSay(workspaceName, ticket, job.iteration, said, free);
-      session.send(factoryPrompt(this.#host.withChange(withFix, ticket, change), ticket, job.iteration + 1, this.#host.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', fixBlock === undefined ? undefined : text, sayEvidence());
+      session.send(factoryPrompt(this.#host.withChange(withBlocks, ticket, change), ticket, job.iteration + 1, this.#host.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', before.length === 0 ? undefined : text, sayEvidence());
       if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };
     });

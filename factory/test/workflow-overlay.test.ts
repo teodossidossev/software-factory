@@ -1112,7 +1112,7 @@ insert_after:
       findings: fail
 `;
     await assert.rejects(loadWorkflow('app', root, undefined, { text }), (error: unknown) => String(error).includes(
-      `workflows/app.yaml:10:7: insert_after.0.step.findings: findings: fail stands only in a workflow that has the workspace's own steps alone. Here use findings: fix, which ${instead}.`,
+      `workflows/app.yaml:10:7: insert_after.0.step.findings: findings: fail stands only before implement and in a workflow that has the workspace's own steps alone. Here use findings: fix, which ${instead}.`,
     ), after);
   }
 });

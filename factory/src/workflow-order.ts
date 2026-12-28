@@ -3,6 +3,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { type Conditions, evaluatePredicate, own, type Truth } from './workflow-conditions.js';
 import { ownSequence, type Path } from './workflow-graph.js';
+import { readersBefore } from './workflow-readers.js';
 import { isGroup, type Node, type Step, type Template } from './workflow-schema.js';
 
 // Messages identify the step without quoting setting values.
@@ -127,8 +128,14 @@ export function orderProblems(layers: readonly Template[], facts: ReadonlyMap<st
   const whenAtFault = (placed: Placed, group: boolean): Placed | undefined =>
     skipped.find(({ handler }) => after(handler).includes(placed.handler)) ?? (!group && otherWhen(placed) ? placed : skipped[0]);
 
+  // The way from the entry to Implement leads through its readers, so they change nothing for the rest.
+  const readers = new Set(readersBefore(workflow).map(({ step }) => step));
+
   for (const { group, steps } of places) {
     const [first] = steps as [Placed, ...Placed[]];
+    if (readers.has(first.step)) {
+      continue;
+    }
     const truth = group || runs(first.step);
     if (truth === false) {
       if (first.step.enabled !== false && otherWhen(first)) {

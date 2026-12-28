@@ -24,6 +24,7 @@
 // And what a workflow says of itself (description): its limits, where it shows, its absence from the snapshot.
 // Last, the own files that hold only differences from a template or the shared settings: which layer
 // has the last word, what each refusal names, their claim and the documents and warnings of the command.
+// And the workspace's own steps before Implement (insert_before): the same of them.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
@@ -360,7 +361,7 @@ test('the JSON Schema file is the runtime schema\'s, byte for byte: Draft 2020-1
     }
   };
   walk(schema);
-  assert.equal(portsLists.length, 4, 'a template step\'s, a patch\'s, an inserted step\'s and an own workflow\'s step\'s ports');
+  assert.equal(portsLists.length, 5, 'a template step\'s, a patch\'s, the two inserted steps\' and an own workflow\'s step\'s ports');
   for (const ports of portsLists) {
     assert.equal((ports as { uniqueItems?: boolean }).uniqueItems, true);
   }
@@ -2589,7 +2590,7 @@ const loadSkills = async (root: string, task?: string, members = installed): Pro
 test('skills: the schema shares one ordered, unique ID list between steps and overlay patches, and the JSON Schema says so', () => {
   const schema = JSON.stringify(workflowJsonSchema());
   const lists = schema.match(/"skills":\{"type":"array","items":\{"type":"string","pattern":"\^\[a-z\]\[a-z0-9_-\]\*\$"\},"uniqueItems":true\}/g) ?? [];
-  assert.equal(lists.length, 11, 'a template step\'s skills and the three of a template\'s planning stage, an overlay patch\'s, an inserted step\'s, the overlay\'s four lists of the planning and an own workflow\'s step\'s');
+  assert.equal(lists.length, 12, 'a template step\'s skills and the three of a template\'s planning stage, an overlay patch\'s, the two inserted steps\', the overlay\'s four lists of the planning and an own workflow\'s step\'s');
   assert.ok(PATCH_FIELDS.includes('skills'));
 });
 
@@ -3318,8 +3319,8 @@ test('the form of the merge request outside the loader: sf workflow validate giv
   const offered = view.nodes.flatMap((node) => (node.type === 'step' ? node.overlay_paths : [])).filter((path) => /\.(?:title|template)$/.test(path));
   assert.deepEqual(offered, ['steps.mr_text.title', 'steps.mr_text.template']);
 
-  // A template's step, a settings file's change of one, the step it inserts and an own workflow's step.
-  assert.equal(JSON.stringify(workflowJsonSchema()).split('"title":{"type":"string"},"template":{"type":"string"}').length - 1, 4);
+  // A template's step, a settings file's change of one, the two steps it inserts and an own workflow's step.
+  assert.equal(JSON.stringify(workflowJsonSchema()).split('"title":{"type":"string"},"template":{"type":"string"}').length - 1, 5);
 });
 
 // ---------- A workspace's own step after Implement (the action skill) ----------
@@ -3377,7 +3378,7 @@ test('an own step: a workspace turns the shared step\'s findings, model and skil
 
 const NO_SKILL = 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].';
 const ONLY_READERS = 'Write executor: claude or executor: codex for a skill step.';
-const PLACE = 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.';
+const PLACE = 'A step with the action skill stands right before or right after implement in the job\'s own sequence: insert it with before: implement or after: implement.';
 
 test('an own step refused, each at its line in words that say what to write: no skill, another place, a second one, a field it does not take, another executor, and findings on any other step', async () => {
   // Each refusal is the only one of its file: [the file, the text it is cited at, the field, the message].
@@ -5110,7 +5111,7 @@ test('an own file over the default: what the merged workflow does not allow is r
     [differences('default', 'steps: {reader: {enabled: false}}'), ['enabled', 'steps.reader.enabled: Only an optional step can be disabled.']],
     // Beside the settings' own step, which had the place alone, and with its ID, or with one that the plan or the end has.
     [differences('default', ...insertOf('implement', readerStep('mine'))), ['action', `insert_after.0.step.action: ${only}`]],
-    [differences('default', ...insertOf('clean', readerStep('tell_team', ', findings: comments'))), ['action', 'insert_after.0.step.action: A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.'], ['id: tell_team', 'insert_after.0.step.id: Duplicate node ID.']],
+    [differences('default', ...insertOf('clean', readerStep('tell_team', ', findings: comments'))), ['action', `insert_after.0.step.action: ${PLACE}`], ['id: tell_team', 'insert_after.0.step.id: Duplicate node ID.']],
     [differences('default', 'steps: {plan_words: {model: m}, nowhere: {model: m}}'), ['plan_words', `steps.plan_words: ${PLANNED}`], ['nowhere', 'steps.nowhere: Unknown template step.']],
     [differences('default', ...insertOf('plan_words', readerStep('mine'))), ['after: plan', `insert_after.0.after: ${PLANNED}`]],
     [differences('default', ...insertOf('merge', readerStep('mine'))), ['after: merge', `insert_after.0.after: ${LANDED}`]],
@@ -5285,4 +5286,313 @@ test('sf workflow validate of a file over the default warns of the steps that th
   await putOwn(root, differences('classic'), 'default');
   const named = `workflows/demo/default.yaml: (root): ${NAME_WORDS}`;
   assert.deepEqual([validate('default').lines, validate().lines], [[named], [named]]);
+});
+
+// ---------- A workspace's own steps before Implement (insert_before) ----------
+
+const readerLine = (id: string, more = '', before = 'implement'): string => `  - {before: ${before}, step: {id: ${id}, executor: claude, action: skill, skills: [tdd]${more}}}`;
+const readersOf = (...lines: string[]): string[] => ['insert_before:', ...lines];
+const PLACED = 'Write before: implement over a template with Implement in its job sequence.';
+const AFTER = 'Add another reader with insert_before and before: implement.';
+const NO_EDGE = 'No transition begins or ends at a step before implement: the job goes through them in their order.';
+
+test('readers before Implement: those of the shared settings, of the own file and of the workspace\'s settings in that order, each list in its own; a later file patches one by its ID; the rest, the step after Implement and the printed YAML', async () => {
+  const root = await worldOf({
+    '_shared.yaml': differences('classic', ...readersOf(readerLine('look_first'), readerLine('look_next', ', optional: true'))),
+    'demo/careful.yaml': differences('shared', 'steps: {look_first: {model: own-model}}', ...readersOf('  - {before: implement, step: {id: codex_look, executor: codex, action: skill, skills: [code-review]}}'), ...insertOf('implement', 'id: look_back, executor: claude, action: skill, skills: [tdd]')),
+    'demo.yaml': differences('careful', 'steps: {look_first: {effort: low}, look_next: {enabled: false}, codex_look: {findings: fail}}', ...readersOf(readerLine('last_look', ', timeout_ms: 60000'))),
+  });
+  const classic = (await loadWorkflow('demo', await settings(), undefined, undefined, undefined, lookMembers)).workflow;
+  for (const loaded of [await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers), await loadChosen(root)]) {
+    const { workflow } = loaded;
+    assert.deepEqual(workflow.flow.children.slice(0, 6), [
+      { id: 'look_first', executor: 'claude', action: 'skill', skills: ['tdd'], model: 'own-model', effort: 'low', findings: 'comments' },
+      { id: 'look_next', executor: 'claude', action: 'skill', skills: ['tdd'], optional: true, enabled: false, findings: 'comments' },
+      { id: 'codex_look', executor: 'codex', action: 'skill', skills: ['code-review'], findings: 'fail' },
+      { id: 'last_look', executor: 'claude', action: 'skill', skills: ['tdd'], timeout_ms: 60_000, findings: 'comments' },
+      classic.flow.children[0], { id: 'look_back', executor: 'claude', action: 'skill', skills: ['tdd'] },
+    ]);
+    assert.deepEqual(workflow.flow.children.slice(6), classic.flow.children.slice(1));
+    // Only the step after Implement has its edge to a Fix.
+    assert.deepEqual(workflow.transitions, [...classic.transitions!, { id: 'look_back-fix', from: { node: 'look_back', status: 'findings' }, to: 'fix' }]);
+    const from = (index: number, field?: string): string | undefined => loaded.setIn(['flow', 'children', index, ...(field === undefined ? [] : [field])]);
+    assert.deepEqual([from(0), from(0, 'model'), from(0, 'effort'), from(0, 'findings'), from(2), from(2, 'findings'), from(3)], [SHARED_FILE, CAREFUL_FILE, DEMO_FILE, undefined, CAREFUL_FILE, DEMO_FILE, DEMO_FILE]);
+  }
+  const printed = parseYaml(workflowYaml((await loadChosen(root)).workflow)) as Template;
+  assert.deepEqual(printed.flow.children.slice(0, 4).map((node) => [node.id, (node as Step).findings]), [['look_first', 'comments'], ['look_next', 'comments'], ['codex_look', 'fail'], ['last_look', 'comments']]);
+  // The claim takes the order, with the reviews on and off, and its snapshot reads back.
+  for (const config of [BOTH, { ...BOTH, review: false } as Config]) {
+    const { payload } = parseSnapshot(await claimText(root, config), 'workflow');
+    assert.deepEqual(payload.workflow.flow.children.slice(0, 5).map(({ id }) => id), ['look_first', 'look_next', 'codex_look', 'last_look', 'implement']);
+    assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(payload.workflow))), payload.workflow);
+  }
+});
+
+test('a reader before Implement refused, each at its line with what to write: another place, another action, a Fix, a condition, files, an ID of the factory or one that is taken, a second file\'s insert after it, and a session that goes on in it', async () => {
+  const own = (id: string): string => `The factory has a step of its own with the ID ${id}. Give this step another ID.`;
+  // [the reader's line, the text that is cited, the field, the message].
+  const refusals: Array<[string, string, string, string]> = [
+    [readerLine('look_first', '', 'fix'), 'before: fix', 'before', PLACED],
+    [readerLine('look_first', '', 'delivery'), 'before: delivery', 'before', PLACED],
+    [readerLine('look_first').replace('action: skill', 'action: claude_review'), 'action', 'step.action', 'Write action: skill for a step before implement.'],
+    [readerLine('look_first').replace('action: skill', 'action: message'), 'action', 'step.action', 'Write action: skill for a step before implement.'],
+    [readerLine('look_first', ', findings: fix'), 'findings', 'step.findings', 'There is no change to fix before implement. Write findings: comments or findings: fail.'],
+    [readerLine('look_first', ', when: {fact: simplify_due, equals: true}'), 'when', 'step.when', 'A step before implement takes no when: the steps before it have passed by then.'],
+    [readerLine('look_first', ', files: [report.md]'), 'files', 'step.files', 'files stands only in a workflow that has the workspace\'s own steps alone.'],
+    [readerLine('look_first', ', session: fresh'), 'session', 'step.session', 'A step with the action skill takes no session: it always runs in a session of its own.'],
+    [readerLine('look_first').replace('skills: [tdd]', 'skills: []'), 'skills', 'step.skills', NO_SKILL],
+    [readerLine('look_first').replace('executor: claude', 'executor: builtin'), 'executor: builtin', 'step.executor', ONLY_READERS],
+    [readerLine('clean'), 'id: clean', 'step.id', 'Duplicate node ID.'],
+  ];
+  for (const [line, needle, field, message] of refusals) {
+    for (const file of [DEMO_FILE, SHARED_FILE, CAREFUL_FILE]) {
+      const text = differences('classic', ...readersOf(line));
+      const root = await worldOf({ [file.slice('workflows/'.length)]: text, ...(file === SHARED_FILE ? { 'demo.yaml': differences('shared') } : {}) });
+      const said = await failure(() => (file === CAREFUL_FILE ? loadChosen(root) : effective(root)));
+      const cited = `${file}:${at(text, needle)}: insert_before.0.${field}: ${message}`;
+      assert.ok(said.includes(cited), `${cited}\n${said.join('\n')}`);
+      assert.ok(field !== 'before' || said.length === 1, said.join('\n'));
+    }
+  }
+  // One of the factory's IDs, by itself and beside the step that has it.
+  for (const id of ['implement', 'fix', 'mr_text', 'claude_review', 'codex_gate', 'simplify', 'last_review', 'design_review']) {
+    const text = differences('classic', ...readersOf(readerLine(id)));
+    assert.ok((await failure(async () => effective(await settings(text)))).includes(`${DEMO_FILE}:${at(text, `id: ${id}`)}: insert_before.0.step.id: ${own(id)}`), id);
+  }
+  // A step after it, of the same file and of a later one.
+  const both = differences('classic', ...readersOf(readerLine('look_first')), ...insertOf('look_first', 'id: more, executor: claude, action: skill, skills: [tdd]'));
+  assert.deepEqual(await failure(async () => effective(await settings(both))), [`${DEMO_FILE}:${at(both, 'after: look')}: insert_after.0.after: ${AFTER}`]);
+  const late = differences('shared', ...insertOf('look_first', 'id: more, executor: claude, action: skill, skills: [tdd]'));
+  assert.deepEqual(await failure(async () => effective(await sharing(differences('classic', ...readersOf(readerLine('look_first'))), late))), [`${DEMO_FILE}:${at(late, 'after: look')}: insert_after.0.after: ${AFTER}`]);
+  const resumed = differences('classic', ...readersOf(readerLine('look_first')), 'steps:', '  mr_text: {session: {resume: look_first}}');
+  assert.deepEqual(await failure(async () => effective(await settings(resumed))), [`${DEMO_FILE}:${at(resumed, 'resume')}: steps.mr_text.session.resume: No step goes on in the session of look_first, which ends with that step: resume implement instead.`]);
+  // A later file that takes Implement out of the way is the one that is cited.
+  const conditional = differences('shared', 'steps: {implement: {when: {fact: fix_due, equals: false}}}');
+  assert.ok((await failure(async () => effective(await sharing(differences('classic', ...readersOf(readerLine('look_first'))), conditional)))).includes(`${DEMO_FILE}:${at(conditional, 'when')}: steps.implement.when: ${PLACE}`));
+  // Without Implement: over a complete definition of the workspace.
+  const root = await worldOf({ 'demo/quick-look.yaml': LOOK, 'demo.yaml': differences('quick-look', ...readersOf(readerLine('look_first'))) });
+  assert.deepEqual(await failure(() => effective(root)), [`${DEMO_FILE}:4:6: insert_before.0.before: ${PLACED}`]);
+});
+
+test('a reader before Implement keeps the handler skill under every later file: another action or another binding of its action is refused where that file writes it, also at a reader that is off; another name for the handler is taken', async () => {
+  const ONLY_SKILL = 'Write action: skill for a step before implement.';
+  const shared = differences('classic', ...readersOf(readerLine('look_first', ', optional: true'), readerLine('look_next', ', optional: true')));
+  // The files of a workspace whose reader comes from the shared settings, and of one whose reader comes from its own file.
+  const under: Array<[later: string, base: string, files: Record<string, string>]> = [
+    [DEMO_FILE, 'shared', { '_shared.yaml': shared }],
+    [CAREFUL_FILE, 'shared', { '_shared.yaml': shared }],
+    [DEMO_FILE, 'careful', { 'demo/careful.yaml': shared }],
+  ];
+  const later = async (index: number, ...lines: string[]): Promise<{ file: string; text: string; load: () => Promise<Template> }> => {
+    const [file, base, files] = under[index]!;
+    const text = differences(base, ...lines);
+    const root = await worldOf({ ...files, [file.slice('workflows/'.length)]: text });
+    return { file, text, load: async () => (file === CAREFUL_FILE ? await loadChosen(root) : await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers)).workflow };
+  };
+  for (const index of under.keys()) {
+    for (const id of ['look_first', 'look_next']) {
+      for (const [patch, needle] of [['action: claude_review, enabled: false', 'action'], ['action: claude_review', 'action'], ['action: clean, executor: builtin, enabled: false', 'action'], ['action: nowhere, enabled: false', 'action']] as const) {
+        const { file, text, load } = await later(index, `steps: {${id}: {${patch}}}`);
+        const said = await failure(load);
+        assert.ok(said.includes(`${file}:${at(text, needle)}: steps.${id}.action: ${ONLY_SKILL}`), `${id} ${patch}\n${said.join('\n')}`);
+        // The reader before it stands in the wrong place then, and the later file is at fault for that too.
+        assert.ok(said.every((line) => !line.endsWith(PLACE) || line.includes(`: steps.${id}.action: `)), said.join('\n'));
+        assert.ok(id === 'look_first' || said.some((line) => line.endsWith(PLACE)), said.join('\n'));
+      }
+    }
+    // The action keeps its name and gets another handler.
+    const bound = await later(index, 'steps: {look_first: {enabled: false}, look_next: {enabled: false}}', 'bindings: {actions: {skill: {executor: claude, handler: claude_review}}}');
+    const said = await failure(bound.load);
+    assert.ok(said.includes(`${bound.file}:${at(bound.text, 'handler')}: bindings.actions.skill.handler: ${ONLY_SKILL}`), said.join('\n'));
+    const renamed = await (await later(index, 'steps: {look_first: {action: study, enabled: false}}', 'bindings: {actions: {study: {executor: claude, handler: skill}}}')).load();
+    assert.deepEqual(renamed.flow.children.slice(0, 3).map((node) => [node.id, (node as Step).action]), [['look_first', 'study'], ['look_next', 'skill'], ['implement', 'implement']]);
+  }
+  // One file inserts the reader and binds its action to another handler.
+  const both = differences('classic', 'bindings: {actions: {skill: {executor: claude, handler: claude_review}}}', ...readersOf(readerLine('look_first', ', optional: true, enabled: false')));
+  assert.deepEqual(await failure(async () => effective(await settings(both))), [`${DEMO_FILE}:${at(both, 'handler')}: bindings.actions.skill.handler: ${ONLY_SKILL}`]);
+});
+
+test('readers before Implement in a template: a row right before the first one, the role of a step between two, no transition from or to a reader, and none of the factory\'s IDs', () => {
+  const template = (children: unknown[], transitions: unknown[] = []): string => JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { write: { executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, study: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children }, transitions,
+  });
+  const write = { id: 'write', executor: 'claude', action: 'write' };
+  const look = { id: 'look', executor: 'claude', action: 'study', skills: ['tdd'] };
+  const again = { ...look, id: 'again' };
+  const fix = { id: 'fix', executor: 'claude', action: 'fix', when: { fact: 'fix_due', equals: true } };
+  const messages = (children: unknown[], transitions?: unknown[]): string[] => failureSync(() => buildWorkflow('own', template(children, transitions))).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, ''));
+  const { workflow } = buildWorkflow('own', template([look, again, write, fix]));
+  assert.deepEqual([workflow.flow.children.slice(0, 2), workflow.transitions], [[{ ...look, findings: 'comments' }, { ...again, findings: 'comments' }], []]);
+  // A step between two Implement steps keeps its default and its edge, beside a reader before the first.
+  const between = buildWorkflow('own', template([look, write, again, { ...write, id: 'rewrite' }, fix])).workflow;
+  assert.deepEqual([(between.flow.children[2] as Step).findings, between.transitions], [undefined, [{ id: 'again-fix', from: { node: 'again', status: 'findings' }, to: 'fix' }]]);
+  // The walk can pass by a first Implement that is off or has a condition, so it stands before the second then.
+  for (const passed of [{ optional: true, enabled: false }, { when: { fact: 'fix_due', equals: true } }]) {
+    const { flow, transitions } = buildWorkflow('own', template([{ ...write, ...passed }, look, { ...write, id: 'rewrite' }, fix])).workflow;
+    assert.deepEqual([(flow.children[1] as Step).findings, transitions], ['comments', []]);
+  }
+  // Settings put a reader only before a step that is called implement.
+  const over = differences('own', ...readersOf(readerLine('look_first')));
+  assert.deepEqual(failureSync(() => buildWorkflow('own', template([write, fix]), { workspace: 'demo', text: over })), [`${DEMO_FILE}:${at(over, 'before: implement')}: insert_before.0.before: ${PLACED}`]);
+  assert.deepEqual(messages([write, look, again, { ...write, id: 'rewrite' }, fix]), ['flow.children.2.action: Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.']);
+  assert.deepEqual(messages([look, fix, write]), [`flow.children.0.action: ${PLACE}`]);
+  assert.deepEqual(messages([{ ...look, findings: 'fail' }, { ...write, optional: true, enabled: false }, fix]).map((line) => line.split(':')[0]), ['flow.children.0.findings', 'flow.children.0.action']);
+  assert.deepEqual(messages([{ ...look, id: 'mr_text' }, write, fix]), ['flow.children.0.id: The factory has a step of its own with the ID mr_text. Give this step another ID.']);
+  const edge = (from: string, to: string): unknown[] => [{ id: 'edge', from: { node: from, status: 'fail' }, to, cap: 1 }];
+  assert.deepEqual(messages([look, write, fix], edge('look', 'fix')), [`transitions.0.from.node: ${NO_EDGE}`]);
+  assert.deepEqual(messages([look, write, fix], edge('fix', 'look')), [`transitions.0.to: ${NO_EDGE}`]);
+  assert.deepEqual(messages([look, write, fix], edge('fix', 'root')), [`transitions.0.to: ${NO_EDGE}`]);
+  assert.equal(buildWorkflow('own', template([look, write, fix], edge('fix', 'write'))).workflow.transitions!.length, 1);
+});
+
+test('no transition ends in front of an Implement that has a reader before it: neither at the whole sequence nor at a step or a group there, whether that is on, off or has a condition; without a reader each is taken', () => {
+  const claude = (id: string, action: string, more: object = {}): object => ({ id, executor: 'claude', action, ...more });
+  const template = (children: object[], from: string, to: string): string => JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { implement: { executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, skill: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children: [...children, claude('implement', 'implement'), claude('fix', 'fix', { when: { fact: 'fix_due', equals: true } })] },
+    transitions: [{ id: 'edge', from: { node: from, status: 'fail' }, to, cap: 1 }],
+  });
+  const look = claude('look', 'skill', { skills: ['tdd'] });
+  const [off, conditional] = [{ optional: true, enabled: false }, { when: { fact: 'fix_due', equals: true } }].map((passed) => claude('write', 'implement', passed)) as [object, object];
+  const taken = (text: string): void => assert.deepEqual(buildWorkflow('own', text).workflow.transitions, (JSON.parse(text) as Template).transitions);
+  const cases: Array<[before: object[], targets: string[]]> = [
+    [[off], ['root', 'write']],
+    [[conditional], ['root', 'write']],
+    // A step that always runs, and groups with all that is in them.
+    [[claude('first', 'fix'), off], ['root', 'first', 'write']],
+    [[{ id: 'outer', kind: 'sequential', children: [{ id: 'inner', kind: 'sequential', children: [conditional] }] }], ['root', 'outer', 'inner', 'write']],
+    [[{ id: 'both', kind: 'parallel', children: [off, claude('first', 'fix')] }], ['root', 'both', 'write', 'first']],
+  ];
+  for (const [before, targets] of cases) {
+    for (const to of targets) {
+      const text = template([...before, look], 'fix', to);
+      assert.deepEqual(failureSync(() => buildWorkflow('own', text)).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, '')), [`transitions.0.to: ${NO_EDGE}`], `${JSON.stringify(before)} ${to}`);
+      taken(template(before, 'fix', to));
+    }
+    taken(template([...before, look], 'fix', 'implement'));
+  }
+  // Only a reader is refused as the source.
+  taken(template([conditional, look], 'write', 'implement'));
+});
+
+test('the settings over a template with two Implement steps: insert_before goes to the first one that is on and has no condition, and insert_after names no reader of that one', () => {
+  const claude = (id: string, action: string, more: object = {}): object => ({ id, executor: 'claude', action, ...more });
+  const reader = (id: string): object => claude(id, 'skill', { skills: ['tdd'] });
+  const template = (...children: object[]): string => JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, facts: ['fix_due'],
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { implement: { executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, skill: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children: [...children, claude('fix', 'fix', { when: { fact: 'fix_due', equals: true } })] },
+  });
+  const [implement, after] = [claude('implement', 'implement'), insertOf('look', 'id: more, executor: claude, action: skill, skills: [tdd]')];
+  for (const [workspace, file] of [['demo', DEMO_FILE], ['_shared', SHARED_FILE]] as const) {
+    const over = (base: string, ...lines: string[]): { text: string; load: () => Template } => {
+      const text = differences('own', ...lines);
+      return { text, load: () => buildWorkflow('own', base, { workspace, text }).workflow };
+    };
+    for (const passed of [{ optional: true, enabled: false }, { when: { fact: 'fix_due', equals: true } }]) {
+      const write = claude('write', 'implement', passed);
+      // Behind the template's own reader and without one, in the order of the file.
+      for (const own of [[reader('look')], []]) {
+        const { flow, transitions } = over(template(write, ...own, implement), ...readersOf(readerLine('look_first'), readerLine('look_next'))).load();
+        const ids = [...own.map(() => 'look'), 'look_first', 'look_next'];
+        assert.deepEqual([flow.children.map(({ id }) => id), transitions], [['write', ...ids, 'implement', 'fix'], undefined]);
+        assert.deepEqual(flow.children.slice(1, 1 + ids.length).map((node) => (node as Step).findings), ids.map(() => 'comments'));
+      }
+      const behind = over(template(write, reader('look'), implement), ...after);
+      assert.deepEqual(failureSync(behind.load), [`${file}:${at(behind.text, 'after: look')}: insert_after.0.after: ${AFTER}`]);
+      // Behind a reader that the same file inserts.
+      const inserted = over(template(write, implement), ...readersOf(readerLine('look')), ...after);
+      assert.deepEqual(failureSync(inserted.load), [`${file}:${at(inserted.text, 'after: look')}: insert_after.0.after: ${AFTER}`]);
+      // A step inserted behind the Implement that is passed by is a reader too, and none goes behind it.
+      const chained = ['insert_after:', ...['write', 'look'].map((anchor, index) => `  - {after: ${anchor}, step: {id: ${['look', 'more'][index]}, executor: claude, action: skill, skills: [tdd]}}`)];
+      assert.deepEqual(over(template(write, implement), ...chained.slice(0, 2)).load().flow.children.map((node) => [node.id, (node as Step).findings]), [['write', undefined], ['look', 'comments'], ['implement', undefined], ['fix', undefined]]);
+      const chain = over(template(write, implement), ...chained);
+      assert.deepEqual(failureSync(chain.load), [`${file}:${at(chain.text, 'after: look')}: insert_after.1.after: ${AFTER}`]);
+      // The step called implement is the one that the walk can pass by, so the Implement that counts has another ID.
+      const other = over(template(claude('implement', 'implement', passed), claude('write', 'implement')), ...readersOf(readerLine('look')));
+      assert.deepEqual(failureSync(other.load), [`${file}:${at(other.text, 'before: implement')}: insert_before.0.before: ${PLACED}`]);
+    }
+  }
+  // The file that puts a condition on the first Implement decides before its own readers find their place.
+  const both = differences('own', 'steps: {write: {when: {fact: fix_due, equals: true}}}', ...readersOf(readerLine('look')));
+  assert.deepEqual(buildWorkflow('own', template(claude('write', 'implement'), implement), { workspace: 'demo', text: both }).workflow.flow.children.map(({ id }) => id), ['write', 'look', 'implement', 'fix']);
+});
+
+test('a reader before Implement on the Workflow page: its place, no file and no choices, also in the shared settings; its values are those of its file', async () => {
+  const text = differences('classic', ...readersOf(readerLine('look_first', ', model: claude-sonnet-5, optional: true')), ...insertOf('implement', 'id: look_back, executor: claude, action: skill, skills: [tdd]'));
+  const views = [
+    projectWorkflowView('demo', await loadWorkflow('demo', await settings(text)), ENTRY, VIEW_CONFIG), projectWorkflowView('_shared', await loadWorkflow(undefined, await sharing(text)), undefined, VIEW_CONFIG),
+    projectWorkflowView('demo', await loadChosen(await worldOf({ 'demo/careful.yaml': text })), ENTRY, VIEW_CONFIG),
+  ];
+  for (const [index, view] of views.entries()) {
+    const [reader, after] = [view.nodes.find(({ id }) => id === 'look_first')!, view.nodes.find(({ id }) => id === 'look_back')!];
+    assert.ok(reader.type === 'step' && after.type === 'step');
+    assert.deepEqual([reader.origin, reader.added_in, reader.overlay_paths, reader.findings, reader.model, reader.skills, reader.optional], ['inserted', null, ['insert_before[].step'], 'comments', 'claude-sonnet-5', ['tdd'], true]);
+    assert.deepEqual([after.added_in, after.overlay_paths], [['overlay', 'shared', null][index], ['insert_after[].step']]);
+    const of = (id: string): string[] => Object.keys(view.choices!).filter((key) => key.startsWith(`steps.${id}.`));
+    assert.deepEqual([of('look_first'), of('look_back')], [[], ['steps.look_back.model', 'steps.look_back.effort', 'steps.look_back.findings']]);
+    assert.ok(view.lines.look_first !== undefined);
+  }
+  // The template writes the first reader itself, and the settings patch it and add another behind it.
+  const template = JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { implement: { executor: 'claude', handler: 'implement' }, skill: { executor: 'claude', handler: 'skill' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'look', executor: 'claude', action: 'skill', skills: ['tdd'], optional: true }, { id: 'implement', executor: 'claude', action: 'implement' }] },
+  });
+  for (const [workspace, entry] of [['demo', ENTRY], ['_shared', undefined]] as const) {
+    const built = buildWorkflow('own', template, { workspace, text: differences('own', 'steps: {look: {model: claude-sonnet-5, enabled: false}}', ...readersOf(readerLine('look_next'))) });
+    const view = projectWorkflowView(workspace, built, entry, VIEW_CONFIG);
+    const steps = view.nodes.filter((node) => node.type === 'step');
+    assert.deepEqual(steps.slice(0, 2).map(({ id, origin, added_in, overlay_paths, findings, model, enabled }) => [id, origin, added_in, overlay_paths, findings, model, enabled]), [
+      ['look', 'template', null, ['insert_before[].step'], 'comments', 'claude-sonnet-5', false], ['look_next', 'inserted', null, ['insert_before[].step'], 'comments', null, true],
+    ]);
+    assert.ok(steps[2]!.overlay_paths.includes('steps.implement.model'));
+    assert.deepEqual(Object.keys(view.choices!).filter((key) => key.startsWith('steps.')), ['steps.implement.model', 'steps.implement.effort']);
+  }
+});
+
+test('sf workflow validate has no warning for a reader before Implement, judging or not, in an own file of differences and in the settings over it; the step after Implement keeps its own', async () => {
+  const { root, validate } = await ownWorld(undefined, { test_command: 'npm test' });
+  const careful = differences('classic', ...readersOf(readerLine('look_first'), readerLine('judge', ', findings: fail')), ...insertOf('implement', 'id: look_back, executor: claude, action: skill, skills: [tdd]'));
+  await putOwn(root, careful, 'careful');
+  const warning = `warning: ${CAREFUL_FILE}:${at(careful, 'step: {id: look_back').split(':')[0]}:5: insert_after.0.step: ${PAUSE_WORDS}`;
+  const named = validate('careful');
+  assert.deepEqual([named.status, named.lines], [0, [warning]]);
+  assert.deepEqual((parseYaml(named.stdout) as Template).flow.children.slice(0, 4).map(({ id }) => id), ['look_first', 'judge', 'implement', 'look_back']);
+  await writeFile(join(root, DEMO_FILE), differences('careful', ...readersOf(readerLine('late_judge', ', findings: fail'))));
+  assert.deepEqual([validate().status, validate().lines], [0, [warning]]);
+});
+
+test('readers before Implement and an own file over the default: its readers stand behind those of the default and get no warning; it patches those by their ID; its page names the file of each value; a fault is told at its difference', async () => {
+  const { root, validate } = await ownWorld(undefined, { test_command: 'npm test' });
+  await writeFile(join(root, SHARED_FILE), differences('classic', ...readersOf(readerLine('look_first', ', effort: low'))));
+  await writeFile(join(root, DEMO_FILE), differences('shared', ...readersOf(readerLine('judge', ', findings: fail'))));
+  await putOwn(root, differences('default', 'steps: {look_first: {model: opus}, judge: {effort: high}}', ...readersOf(readerLine('mine', ', findings: fail'))), 'quick');
+  const loaded = await loadChosen(root, QUICK);
+  assert.deepEqual(loaded.workflow.flow.children.slice(0, 4).map(({ id }) => id), ['look_first', 'judge', 'mine', 'implement']);
+  assert.deepEqual([validate('quick').status, validate('quick').lines], [0, []]);
+  const page = pageOf(loaded);
+  assert.deepEqual(kindsOf(page, 'look_first'), { model: ['opus', 'own'], effort: ['low', 'shared'], skills: [['tdd'], 'shared'], enabled: [true, null], findings: ['comments', null], added_in: null });
+  assert.deepEqual(kindsOf(page, 'judge'), { model: [null, null], effort: ['high', 'own'], skills: [['tdd'], 'overlay'], enabled: [true, null], findings: ['fail', 'overlay'], added_in: null });
+  assert.deepEqual(kindsOf(page, 'mine'), { model: [null, null], effort: [null, null], skills: [['tdd'], 'own'], enabled: [true, null], findings: ['fail', 'own'], added_in: null });
+  const steps = page.nodes.filter((node) => node.type === 'step').slice(0, 3);
+  assert.deepEqual(steps.map(({ overlay_paths: paths }) => paths), steps.map(() => ['insert_before[].step']));
+
+  // [the line of the own file, the text that is cited, the field, the messages at it].
+  const JUDGES = 'findings: fail stands only before implement and in a workflow that has the workspace\'s own steps alone. Here use findings: fix, which sends the comments to a Fix.';
+  const cases: ReadonlyArray<readonly [line: string, needle: string, field: string, ...messages: string[]]> = [
+    ['steps: {look_first: {findings: fix}}', 'findings', 'steps.look_first.findings', 'There is no change to fix before implement. Write findings: comments or findings: fail.'],
+    ['steps: {mr_text: {session: {resume: judge}}}', 'resume', 'steps.mr_text.session.resume', 'No step goes on in the session of judge, which ends with that step: resume implement instead.'],
+    [insertOf('judge', readerStep('late')).join('\n'), 'after: judge', 'insert_after.0.after', AFTER],
+    // Without its Implement the readers of the default stand in the wrong place.
+    ['steps: {implement: {action: simplify}}', 'action', 'steps.implement.action', PLACE, JUDGES],
+  ];
+  for (const [line, needle, field, ...messages] of cases) {
+    const text = differences('default', line);
+    await putOwn(root, text, 'quick');
+    assert.deepEqual((await failure(() => loadChosen(root, QUICK))).toSorted(), messages.map((message) => `${QUICK_FILE}:${at(text, needle)}: ${field}: ${message}`).toSorted(), line);
+  }
 });

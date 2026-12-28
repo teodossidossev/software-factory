@@ -16,10 +16,13 @@ import { evaluateSequential, resolveNode, type WorkflowDecision, type WorkflowRe
 import { ownSequence, place } from '../workflow-graph.js';
 import { contextOf, routedResult } from '../workflow-recovery.js';
 import { OWN_STEP_HANDLER } from '../workflow-schema.js';
+import { EARLIER_CLOSE, EARLIER_OPEN, handedOver, runningReaders } from '../workflow-readers.js';
 import { canonical, readVerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { earlierSteps, stepResultsText } from './earlier-results.js';
 import { mayRunAgain, OWN_COMMAND_UNKNOWN } from './own-command.js';
 import type { SettingsPort } from './ports.js';
+import { startsReading } from './reader-start.js';
 import { reviewRedactor } from './review-denials.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
 import { type Recovery, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
@@ -41,23 +44,52 @@ export async function atEarlyOwnStep(jobs: Pick<JobStore, 'dir'>, job: Job): Pro
   const dir = jobs.dir(job.workspace, job.ticket);
   try {
     const workflow = (await readVerifiedSnapshot(dir, 'workflow'))?.payload.workflow;
-    if (workflow === undefined || ownSequence(workflow)) {
-      // Where every step is an own one, the saved place adds nothing and may be unreadable.
+    const readers = workflow === undefined ? [] : runningReaders(workflow);
+    if (workflow === undefined || ownSequence(workflow) || (readers.length > 0 && job.workflow_decision === undefined)) {
+      // Where every step is an own one, or no Implementer has the job yet, the saved place adds nothing
+      // and may be unreadable.
       return workflow !== undefined;
     }
     // The first Implementer turn also stands in iteration 0, at a step with another handler.
     const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
-    return checkpoint !== undefined && stepHandler(workflow, checkpoint.position.stepId) === OWN_STEP_HANDLER;
+    return readers.length > 0 ? !handedOver(job, readers, checkpoint) : checkpoint !== undefined && stepHandler(workflow, checkpoint.position.stepId) === OWN_STEP_HANDLER;
   } catch { // unreadable, malformed or mismatched checkpoint or snapshot: the stop keeps its row, and a command meets its own checks
     return false;
   }
 }
 
-// The checkpoint is written before the first launch and never removed. A job of own steps without
-// one has not entered its workflow, unless it names a saved decision: then the checkpoint is lost.
+// The checkpoint is written before the first launch and never removed. A job that begins at an own step
+// and has none has not entered its workflow, unless it names a saved decision: then the checkpoint is
+// lost.
 export function awaitsEntry(job: Job, workflow: EffectiveWorkflow): boolean {
-  return job.workflow_decision === undefined && job.iteration === 0 && ownSequence(workflow)
+  return job.workflow_decision === undefined && job.iteration === 0 && startsReading(workflow)
     && (job.state === 'running_step' || job.state === 'needs_human' || job.paused?.from === 'running_step');
+}
+
+// What those steps left for the Implementer, in a block for every prompt that opens a fresh session at
+// iteration 0. The bound visits give it, so it is the same each time while their results can be read.
+// Empty without such results, and where the records cannot be read: the prompt then says less.
+export async function readersBlock(jobs: JobStore, job: Job): Promise<string> {
+  if (job.iteration !== 0 || oldRun(job)) {
+    return '';
+  }
+  const dir = jobs.dir(job.workspace, job.ticket);
+  try {
+    const snapshot = await readVerifiedSnapshot(dir, 'workflow');
+    const readers = new Set(snapshot === undefined ? [] : runningReaders(snapshot.payload.workflow).map(({ step }) => step.id));
+    if (snapshot === undefined || readers.size === 0) {
+      return '';
+    }
+    const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
+    if (checkpoint?.snapshot_digest !== snapshot.digest) {
+      return '';
+    }
+    const left = (await earlierSteps(jobs, job, snapshot.payload.workflow, checkpoint)).filter(({ step }) => readers.has(step));
+    return left.length === 0 ? '' : `${EARLIER_OPEN}${stepResultsText(left)}${EARLIER_CLOSE}`;
+  } catch (error) {
+    console.error(error);
+    return '';
+  }
 }
 
 // After the decision that ends the workflow only the cleanup and the job's last state are left.

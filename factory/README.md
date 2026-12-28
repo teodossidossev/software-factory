@@ -1642,6 +1642,12 @@ Version 42: a job may stop at `workflow_edge_question`, and its attempt in the c
 answer to it (`cap_answer`). An older factory treats the stop as an ordinary one and cannot follow a
 saved answer. Its migration from 41 changes nothing: no job was asked.
 
+Version 43: a job's `workflow.snapshot.json` may hold steps with skills before Implement. Such a job
+begins at `running_step`, goes from there to `working`, and keeps in `carried-files.md` what its first
+prompt says of the files that a restart carried over. An older factory refuses such a snapshot and
+cannot hand the job to the Implementer. Its migration from 42 changes nothing: no workflow had such a
+step.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix
@@ -3833,6 +3839,7 @@ any other is refused with `illegal_transition`.
 | `working` | `paused` | `pause` |
 | `working` | `waiting_limit` | `park` |
 | `working` | `aborted` | `abort` |
+| `running_step` | `working` | `launch` |
 | `running_step` | `needs_human` | `recover` |
 | `running_step` | `needs_human` | `repair_handover` |
 | `running_step` | `needs_human` | `stop_step` |

@@ -4,6 +4,7 @@ import { mrFormProblems } from './mr-form.js';
 import { ONLY_CLAUDE_FILES, ONLY_OWN_WRITER_FILES, sessionFileProblems } from './own-files.js';
 import { codexReads, stepExecutor, takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
+import { placeProblem, readerEdgeProblems, readerProblems, readersBefore } from './workflow-readers.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_JUDGE_ONLY, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export { isCodex } from './workflow-agent.js';
@@ -540,8 +541,11 @@ export function ownSequence({ flow, bindings }: Pick<Template, 'flow' | 'binding
   return own(flow);
 }
 
+// The one step right after Implement, whose findings lead to a Fix. A reader before Implement is none,
+// also behind an Implement that is off.
 export function ownStep(workflow: Pick<Template, 'flow' | 'bindings'>): { step: Step; path: Path } | undefined {
-  const found = place(workflow.flow).find((placed) => handlerOf(workflow, placed.node) === OWN_STEP_HANDLER && handlerOf(workflow, before(workflow.flow, placed)?.node) === 'implement');
+  const readers = new Set<Node>(readersBefore(workflow).map(({ step }) => step));
+  const found = place(workflow.flow).find((placed) => !readers.has(placed.node) && handlerOf(workflow, placed.node) === OWN_STEP_HANDLER && handlerOf(workflow, before(workflow.flow, placed)?.node) === 'implement');
   return found === undefined ? undefined : { step: found.node as Step, path: found.path };
 }
 
@@ -599,7 +603,9 @@ const NOT_ON_OWN_STEP = {
 export function ownStepProblems(workflow: Template): Problem[] {
   const standing = ownStep(workflow)?.step;
   const sequence = ownSequence(workflow);
-  return place(workflow.flow).flatMap((placed): Problem[] => {
+  const readers = new Map(readersBefore(workflow).map((reader) => [reader.step, reader]));
+  const ended = [...readers.keys(), ...(standing === undefined ? [] : [standing])].map(({ id }) => id);
+  return [...readerEdgeProblems(workflow), ...place(workflow.flow).flatMap((placed): Problem[] => {
     const step = placed.node;
     if (isGroup(step)) {
       return [];
@@ -613,7 +619,8 @@ export function ownStepProblems(workflow: Template): Problem[] {
     } else if (step.files !== undefined && handler !== OWN_COMMAND_HANDLER) {
       problems.push({ path: at('files'), message: ONLY_OWN_WRITER_FILES, alternatives: byAction });
     }
-    if (sequence && AGENT_STEPS.has(step.id)) {
+    const reader = readers.get(step);
+    if ((sequence || reader !== undefined) && AGENT_STEPS.has(step.id)) {
       problems.push({ path: at('id'), message: `The factory has a step of its own with the ID ${step.id}. Give this step another ID.` });
     }
     if (handler === OWN_COMMAND_HANDLER) {
@@ -628,26 +635,25 @@ export function ownStepProblems(workflow: Template): Problem[] {
         ...Object.keys(step).filter((field) => field !== 'files' && !QUESTION_FIELDS.has(field)).map((field) => ({ path: at(field), message: `A step with the action ask takes no ${field}.`, alternatives: byAction })));
     }
     if (handler !== OWN_STEP_HANDLER) {
-      const resumes = standing !== undefined && typeof step.session === 'object' && step.session.resume === standing.id;
+      const resumed = typeof step.session === 'object' && ended.includes(step.session.resume) ? step.session.resume : undefined;
       return [
         ...problems,
         ...(step.findings === undefined ? [] : [{ path: at('findings'), message: 'Only a step with the action skill takes findings: remove it here.', alternatives: byAction }]),
-        ...(resumes ? [{ path: [...at('session'), 'resume'], message: `No step goes on in the session of ${standing.id}, which ends with that step: resume implement instead.` }] : []),
+        ...(resumed !== undefined ? [{ path: [...at('session'), 'resume'], message: `No step goes on in the session of ${resumed}, which ends with that step: resume implement instead.` }] : []),
       ];
     }
-    if (!sequence && step.findings === 'fail') {
-      problems.push({ path: at('findings'), message: OWN_JUDGE_ONLY.job });
+    const misplaced = sequence || step === standing || reader !== undefined ? undefined : placeProblem(workflow, { step, path: placed.path });
+    if (reader !== undefined) {
+      problems.push(...readerProblems(reader));
+    } else if (!sequence && step.findings === 'fail') {
+      // A field that puts the step in the wrong place can be at fault for this too.
+      problems.push({ path: at('findings'), message: OWN_JUDGE_ONLY.job, ...(misplaced?.alternatives === undefined ? {} : { alternatives: misplaced.alternatives }) });
     }
     if ((step.skills ?? []).length === 0) {
       problems.push({ path: at('skills'), message: 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].', alternatives: [at('action')] });
     }
-    if (!sequence && step !== standing) {
-      const previous = before(workflow.flow, placed);
-      const after = handlerOf(workflow, previous?.node);
-      const message = after === OWN_STEP_HANDLER || after === 'implement'
-        ? 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.'
-        : 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.';
-      problems.push({ path: at('action'), message, ...(previous === undefined ? {} : { alternatives: [[...previous.path, 'action']] }) });
+    if (misplaced !== undefined) {
+      problems.push(misplaced);
     }
     const executor = stepExecutor(workflow.bindings, step);
     if (executor !== undefined && (executor.kind !== 'agent' || !SKILL_HANDLERS.includes(executor.handler))) {
@@ -659,7 +665,7 @@ export function ownStepProblems(workflow: Template): Problem[] {
       }
     }
     return step === standing ? [...problems, ...fixProblems(workflow, step, at)] : problems;
-  });
+  })];
 }
 
 // Fix must be eligible with only fix_due set to true so it can take findings or a message.

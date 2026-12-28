@@ -285,8 +285,8 @@ The queue never stops a job, but a queued ticket may wait. Its card says why:
 
 | The card or `sf queue list` says | What to do |
 | --- | --- |
-| plan not ready: N blocker, M major | Fix the Task file (it is checked again after the save), or *Start anyway* (`sf queue force`). It is also checked again by itself when the base changes a file in its scope. |
-| plan needs you: [severity] where: what is missing | The plan revision left a finding that only a person can decide ([how a returned plan is revised](planning.md#the-task-check)). Change the Task file, or *Start anyway*. An answer to the question alone does not move it. |
+| plan not ready: N blocker, M major | Fix the Task file (it is checked again after the save), or start it anyway (*Start now…* or `sf queue force`). It is also checked again by itself when the base changes a file in its scope. |
+| plan needs you: [severity] where: what is missing | The plan revision left a finding that only a person can decide ([how a returned plan is revised](planning.md#the-task-check)). Change the Task file, or start it anyway (*Start now…* or `sf queue force`). An answer to the question alone does not move it. |
 | plan check failed | It is tried again by itself up to 3 times, 15 minutes apart; after that (the notification), read the error and press Check again. |
 | plan being checked | Wait. |
 | plan not checked | It is checked by itself once nothing else holds it (the tickets it waits for are done). To check it now, press Check (`sf check-task`), or force it. With `SF_TASK_CHECK_AUTO=off` every ticket says this until checked. |

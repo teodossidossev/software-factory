@@ -1712,6 +1712,11 @@ asked about, and the record of the revision `answers` and `waits`. An older fact
 none, and could check, revise or start a plan that waits. Its migration from 46 changes nothing: no revision
 had such an answer.
 
+Version 48 (SF-707): the same note may hold `allow_follow_up`, after a targeted revision: while that mode is
+on, a check that reads only what changed answers it too. An older factory reads such a note as none and could
+start the plan before its check. Its migration from 47 changes nothing: a note without the field needs a check
+of the whole plan.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix

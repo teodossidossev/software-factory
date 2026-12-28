@@ -18,6 +18,7 @@ import { FactoryError } from '../src/errors.js';
 import { type CodexTask, GATE_SANDBOX_UNAVAILABLE, type GateOptions, runCodex } from '../src/gate.js';
 import type { Execution } from '../src/execution.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
+import { droppedProtected, protectedLines } from '../src/plan-protection.js';
 import { type PlanRevisionOptions, PlanRevisions, prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
 import { boundaryAnswer } from '../src/plan-revision-admission.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
@@ -28,7 +29,7 @@ import { Setup } from '../src/setup.js';
 import { SKILL_BLOCKS_LINE } from '../src/skills.js';
 import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, TaskChecks, type TaskChecksOptions, taskSha256, withPolicy } from '../src/task-check.js';
 import {
-  capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, droppedProtected, protectedLines, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
+  capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
 } from '../src/task-check-codex.js';
 import { DEFAULT_TASK_CHECK_POLICY } from '../src/task-check-settings.js';
 import { TASK_DIR } from '../src/task-file.js';
@@ -299,6 +300,30 @@ test('protected lines: a decisions section, quotations, approvals, waivers and g
   const kept = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: added })) });
   assert.deepEqual(kept, { ok: true, task: added, tokens });
   assert.equal(r.removed(), 2);
+});
+
+test('runRevision in both modes: the case of the text frees the planner\'s own items only in the targeted mode, which without a case only adds; the ordinary mode keeps its prompt and its protection whatever the case is', async () => {
+  const task = '---\nticket: R-1\ntitle: Revise me\nbase: main\n---\n\n# R-1\n\n## Decisions taken without asking\n\n- One module.\n\n## Files\n\n- src/a.ts\n';
+  const edits = (old: string, next: string) => ({ edits: [{ findings: [1], old, new: next }], answers: [{ finding: 1, result: 'fixed', reason: 'Done.', line: null }] });
+  const [choice, added] = [edits('- One module.', '- Two modules.'), edits('- src/a.ts', '- src/a.ts\n- src/b.ts')];
+  const findings = revisionFindings(record()).slice(0, 1);
+  const r = await rig('cases', { task, findings });
+  const targeted = (output: unknown, extra: Partial<RevisionRun>) => runRevision({ ...r.run, targeted: true, ...extra }, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered(output)) });
+  const saved = await targeted(choice, { lastWord: 'planner' });
+  assert.equal(saved.ok && saved.task, task.replace('One module', 'Two modules'));
+  for (const extra of [{ lastWord: 'other' }, { lastWord: 'unknown' }, {}] as const) {
+    const refused = await targeted(choice, extra);
+    assert.match(!refused.ok ? refused.error : '', /^The revision's answer cannot be used: edit 1 drops, changes or moves a protected line of the Task/);
+    const kept = await targeted(added, extra);
+    assert.equal(kept.ok && kept.task, task.replace('- src/a.ts', '- src/a.ts\n- src/b.ts'));
+  }
+  const changed = await targeted(edits('- src/a.ts', '- src/b.ts'), {});
+  assert.match(!changed.ok ? changed.error : '', /a protected line of the Task \(every line, because no planner is known to have written it\)/);
+  // The ordinary mode, also with a case.
+  r.calls.length = 0;
+  const ordinary = await runRevision({ ...r.run, lastWord: 'planner' }, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: task.replace('One module', 'Two modules') })) });
+  assert.deepEqual(ordinary, { ok: false, kind: 'failed', error: 'The revision drops or changes 1 protected line of the Task (a decision, a quotation, an approval, a waiver or a grant); it is not used.', tokens });
+  assert.equal(r.calls[0]!.prompt, revisionPrompt('R-1', task, findings));
 });
 
 test('runRevision keeps a Jira plan\'s snapshot intact: a revision that changes the copied issue, drops a delimiter or the estimate\'s points is not staged; one that edits only the local notes is', async () => {
@@ -687,6 +712,7 @@ test('a targeted revision through Codex\'s run and the real coordinator: its edi
   });
   const services = [first];
   try {
+    await new TicketHistory(state).append('app', 'R-1', { kind: 'written', by: 'context_owner', sha256: taskSha256(first.task) });
     await first.put('D-1', 'completed');
     await first.revisions.wake();
     await first.revisions.idle();

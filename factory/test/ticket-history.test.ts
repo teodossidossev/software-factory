@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { CheckStore, type CheckRecord } from '../src/task-check.js';
-import { OLDER_NOTE, TicketHistory } from '../src/ticket-history.js';
+import { type HistoryEvent, lastWord, type LastWord, OLDER_NOTE, TicketHistory } from '../src/ticket-history.js';
 import { temp } from './support/harness.js';
 
 const sha = (char: string): string => char.repeat(64);
@@ -206,6 +206,47 @@ test('ticket history: an approval of the plan is shown, by you, and is never the
   // approvedAt: the first approval of that sha256 only.
   assert.equal(await history.approvedAt('app', 'T-1', sha('b')), '2026-11-02T11:00:00.000Z');
   assert.equal(await history.approvedAt('app', 'T-1', sha('a')), undefined);
+});
+
+test('lastWord: whose text the saved one is: the planner\'s after its own write and after a revision that continues it, another\'s after any other write or with another digest, unknown while no planner\'s write is recorded', async () => {
+  const history = new TicketHistory(join(temp, 'history-last-word'));
+  let made = 0;
+  // The events go through the file, so the field is read back as it was written.
+  const word = async (saved: string, ...events: Array<Omit<HistoryEvent, 'ts'>>): Promise<LastWord> => {
+    const ticket = `L-${made += 1}`;
+    for (const event of events) {
+      await history.append('app', ticket, event);
+    }
+    return lastWord(await history.read('app', ticket), saved);
+  };
+  const [a, b, c] = [sha('a'), sha('b'), sha('c')];
+  const planner = { kind: 'written', by: 'context_owner', sha256: a } as const;
+  const revised = { kind: 'revised', by: 'factory', sha256: b, planner: true } as const;
+  const plain = { kind: 'revised', by: 'factory', sha256: b } as const;
+  assert.equal(await word(a, planner), 'planner');
+  assert.equal(await word(a, { kind: 'created', by: 'you', sha256: c }, { kind: 'edited', by: 'you', sha256: b }, planner), 'planner');
+  assert.equal(await word(b, planner, revised), 'planner');
+  assert.equal(await word(c, planner, revised, { ...revised, sha256: c }), 'planner');
+  // An approval and the queue write no text.
+  assert.equal(await word(a, planner, { kind: 'plan_approved', by: 'you', sha256: a }, { kind: 'queued_by_itself', by: 'factory', sha256: a }), 'planner');
+
+  for (const event of [
+    { kind: 'edited', by: 'you', sha256: b }, { kind: 'edited', by: 'file', sha256: b }, { kind: 'fix_added', by: 'factory', sha256: b, fix: 1 }, { kind: 'written', by: 'file', sha256: b }, { kind: 'created', by: 'you', sha256: b }, plain,
+  ] as const) {
+    assert.equal(await word(b, planner, event), 'other', `${event.kind} by ${event.by}`);
+    // The planner's text saved again by another is the other's; a revision after it does not lead back.
+    assert.equal(await word(a, planner, event, { ...event, sha256: a }), 'other', `${event.kind} by ${event.by}, back`);
+  }
+  assert.equal(await word(c, planner), 'other');
+  // The last event decides, not an earlier one with the digest of the saved text.
+  assert.equal(await word(a, planner, revised), 'other');
+  assert.equal(await word(b, planner, plain, planner), 'other');
+  assert.equal(await word(a, planner, plain, planner), 'planner');
+
+  assert.equal(await word(a), 'unknown');
+  assert.equal(await word(b, { kind: 'created', by: 'you', sha256: a }, { kind: 'edited', by: 'you', sha256: b }), 'unknown');
+  assert.equal(await word(a, { kind: 'written', by: 'file', sha256: a }), 'unknown');
+  assert.equal(await word(b, { kind: 'edited', by: 'you', sha256: a }, revised), 'unknown');
 });
 
 test('ticket history: a ticket whose only record is an approval is older than the recording (the note), and its file not outside', async () => {

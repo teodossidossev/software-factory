@@ -3,9 +3,11 @@
 // except for the ending of the last line where the end of the Task changes.
 import * as z from 'zod/v4';
 import type { CodexTask } from './gate.js';
+import { keptIndexes, PROTECTED_KINDS, staysProtected } from './plan-protection.js';
 import { issues } from './review.js';
 import { SKILL_BLOCKS_LINE } from './skills.js';
 import { TASK_DIR } from './task-file.js';
+import type { LastWord } from './ticket-history.js';
 
 export const ANSWER_RESULTS = ['fixed', 'dropped', 'waits'] as const;
 
@@ -33,8 +35,30 @@ export const targetedTask = (schemaFile: string, outputFile: string): CodexTask<
   },
 });
 
+const HELD = 'When old holds a protected line, new holds it too, word for word and in the same order.';
+const DECIDED = 'every line of a decisions section, its heading included, and every list item or paragraph that holds a quotation or names an approval, a waiver or a grant.';
+const OWN_LIST = 'list under a heading whose whole text is “Decisions taken without asking” (case and a final colon do not count)';
+
+// What the edits may change, in the case of the text's last word.
+const MAY_CHANGE: Record<LastWord, readonly string[]> = {
+  planner: [
+    `- The planner had the last word on this text. So where a finding needs it, you may correct the planner's own technical choices: the items of the ${OWN_LIST}. An item is all that stands under its marker, nested items and indented paragraphs included. One that holds a quotation or a word of approval, waiver or grant anywhere in it is protected as a whole.`,
+    `- The protected lines may not change. Apart from those items they are ${DECIDED} The list's heading and the text before and after the list are protected too. ${HELD}`,
+    '- Take no other decision back and reword none.',
+  ],
+  other: [
+    `- The protected lines may not change: ${DECIDED} ${HELD}`,
+    `- The planner did not have the last word on this text. So the items of the ${OWN_LIST} are protected too.`,
+    '- Take no decision back and reword none.',
+  ],
+  unknown: [
+    `- You may only add lines. No planner is known to have written this text, so every line below the front matter is protected, blank ones too. ${HELD}`,
+    '- Take no decision back, also not by a line that you add.',
+  ],
+};
+
 // The caller supplies the sentence about the tools and the numbered findings, which both modes share.
-export function targetedPrompt(ticket: string, task: string, { tools, findings, skills = '' }: { tools: string; findings: readonly string[]; skills?: string | undefined }): string {
+export function targetedPrompt(ticket: string, task: string, { lastWord, tools, findings, skills = '' }: { lastWord: LastWord; tools: string; findings: readonly string[]; skills?: string | undefined }): string {
   return [
     `You revise the Task file of ticket ${ticket}: you answer each finding of its plan check below (the Claude check and the Codex check), and you change only what a finding names. An Implementer, or the steps of its workflow where it has none, carries the Task out afterwards without a design decision of their own.`,
     tools,
@@ -49,13 +73,18 @@ export function targetedPrompt(ticket: string, task: string, { tools, findings, 
     'Answers: give every finding exactly one, with its number, a result, a reason of one line, and a line.',
     '- fixed: your edits resolve it. At least one edit names it. No edit names a finding with another result.',
     '- dropped: the finding does not hold. What it misses stands in the Task already, or the code shows otherwise. The reason says where. Never drop a finding that holds.',
-    '- waits: the finding holds, and it needs a change to a protected line or to the front matter, or a choice that the Task does not make. A person decides it; the reason says what is to decide.',
-    '- line is null, except for a finding that waits because of a protected line or a line of the front matter: then it is that line, word for word.',
+    '- waits: the finding holds, and a person decides it. That is so when its answer would change what the user sees or does, would split the Task, or needs a change to a protected line or to the front matter. It is also so when a choice is missing that neither the code nor a recorded rule settles, also where you could guess it, and when you cannot tell whose a decision is. The reason says what is to decide.',
+    `- line is null, except for a finding that waits because of a protected line or a line of the front matter: then it is that line, word for word.${lastWord === 'unknown' ? ' For a blank line it is the nearest line of the body above it that is not blank, or below it where none stands above.' : ''}`,
     '',
-    'What you may not change:',
-    '- The front matter (the leading block between the --- lines).',
-    '- The protected lines: every line of a decisions section, its heading included, and every list item or paragraph that holds a quotation or names an approval, a waiver or a grant. When old holds a protected line, new holds it too, word for word and in the same order.',
-    '- The decisions. Add no decision, take none back and reword none. Where a choice is missing, the finding waits, also where you could guess the choice.',
+    'What you may change:',
+    '- The front matter (the leading block between the --- lines) may not change.',
+    ...MAY_CHANGE[lastWord],
+    '- After the edits every protected line still stands where it is protected. So add no heading, list marker or blank line that takes one out of its section, its paragraph or its item.',
+    '',
+    'A missing technical choice, when the code or a recorded rule gives the answer:',
+    `- Write the choice and its reason as a new item of the first ${OWN_LIST}: directly under the last line of its last item, before any blank line that follows, and indented as the first item is.`,
+    '- Without such a list, add the heading ## Decisions taken without asking with the item under it at the end of the Task.',
+    '- The finding is then fixed. Add no other decision.',
     '',
     'Also:',
     '- Refer to the repository\'s files by repository-relative paths only, never by an absolute path or a path outside the repository.',
@@ -194,7 +223,7 @@ function place(lines: readonly Line[], from: number, edit: Edit, number: number)
 
 // Protected lines take their places first. The ordinary lines then reuse the bytes of an equal
 // original, each original once. What is left is fresh text, redacted run by run.
-function replaced(lines: readonly Line[], guarded: ReadonlySet<number>, { edit, number, start, end }: Placed, redact: (text: string) => string): Line[] {
+function replaced(lines: readonly Line[], guarded: ReadonlySet<number>, what: string, { edit, number, start, end }: Placed, redact: (text: string) => string): Line[] {
   const texts = edit.new === '' ? [] : edit.new.split('\n');
   const reused = new Map<number, Line>();
   const ordinary: Line[] = [];
@@ -207,7 +236,7 @@ function replaced(lines: readonly Line[], guarded: ReadonlySet<number>, { edit, 
     }
     const at = texts.findIndex((text, place) => place >= from && text.trim() === line.text.trim());
     if (at < 0) {
-      refuse(`edit ${number} drops, changes or moves a protected line of the Task (a decision, a quotation, an approval, a waiver or a grant).`);
+      refuse(`edit ${number} drops, changes or moves a protected line of the Task (${what}).`);
     }
     reused.set(at, line);
     from = at + 1;
@@ -240,11 +269,13 @@ export interface TargetedRevision {
   answers: RevisionAnswer[];
 }
 
-// guarded holds the indexes of the protected lines in the Task's lines. Throws UnusableAnswer on
-// the first fault. Redaction comes after matching, so an edit can name a line that redaction changes.
-export function applyTargeted(task: string, guarded: readonly number[], output: TargetedOutput, count: number, redact: (text: string) => string): TargetedRevision {
+// lastWord picks the protected lines, before the edits and after them. Throws UnusableAnswer on the
+// first fault. Redaction comes after matching, so an edit can name a line that redaction changes.
+export function applyTargeted(task: string, lastWord: LastWord, output: TargetedOutput, count: number, redact: (text: string) => string): TargetedRevision {
   const lines = linesOf(task);
   const from = bodyStart(lines);
+  const guarded = keptIndexes(task, lastWord);
+  const what = lastWord === 'unknown' ? 'every line, because no planner is known to have written it' : PROTECTED_KINDS;
   const mayWaitOn = new Set([...lines.slice(1, Math.max(1, from - 1)), ...guarded.map((index) => lines[index]!)].map((line) => line.text.trim()).filter((text) => text !== ''));
   checkAnswers(output, count, mayWaitOn);
   const placed = output.edits.map((edit, index) => place(lines, from, edit, index + 1)).sort((a, b) => a.start - b.start);
@@ -256,7 +287,7 @@ export function applyTargeted(task: string, guarded: readonly number[], output: 
     if (before !== undefined && item.start < before.end) {
       refuse(`edits ${Math.min(before.number, item.number)} and ${Math.max(before.number, item.number)} overlap.`);
     }
-    result.push(...lines.slice(next, item.start), ...replaced(lines, kept, item, redact));
+    result.push(...lines.slice(next, item.start), ...replaced(lines, kept, what, item, redact));
     next = item.end;
   }
   result.push(...lines.slice(next));
@@ -265,8 +296,12 @@ export function applyTargeted(task: string, guarded: readonly number[], output: 
   // The Task ends as before: with an ending, or without one when its last line had none.
   const last = ended.at(-1)!;
   ended[ended.length - 1] = { ...last, eol: lines.at(-1)!.eol === '' ? '' : last.eol };
+  const revised = ended.map((line) => line.text + line.eol).join('');
+  if (!staysProtected(task, revised, lastWord)) {
+    refuse('a protected line of the Task is free after the edits.');
+  }
   return {
-    task: ended.map((line) => line.text + line.eol).join(''),
+    task: revised,
     answers: output.answers.map((answer) => ({ ...answer, reason: redact(answer.reason.trim()), line: answer.line === null ? null : redact(answer.line.trim()) })),
   };
 }

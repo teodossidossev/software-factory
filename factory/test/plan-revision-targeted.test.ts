@@ -10,8 +10,10 @@ import type { CodexTask, runCodex } from '../src/gate.js';
 import { renderJiraPlan } from '../src/jira-plan.js';
 import { type RevisionAnswer, TARGETED_SCHEMA } from '../src/plan-revision-targeted.js';
 import type { Workspace } from '../src/registry.js';
-import { type CodexCheckSettings, protectedIndexes, protectedLines, REVISION_SCHEMA, revisionPrompt, type RevisionFinding, type RevisionOutcome, runRevision } from '../src/task-check-codex.js';
+import { protectedIndexes, protectedLines } from '../src/plan-protection.js';
+import { type CodexCheckSettings, REVISION_SCHEMA, revisionPrompt, type RevisionFinding, type RevisionOutcome, runRevision } from '../src/task-check-codex.js';
 import { TASK_DIR } from '../src/task-file.js';
+import type { LastWord } from '../src/ticket-history.js';
 
 let temp: string;
 let home: string | undefined;
@@ -42,7 +44,8 @@ const FIXED = [answer(1, 'fixed')];
 
 interface Ran { outcome: RevisionOutcome; prompt: string; schema: Record<string, unknown> }
 let runs = 0;
-async function revise(task: string, output: unknown, { count = 1, targeted = true, token }: { count?: number; targeted?: boolean; token?: string } = {}): Promise<Ran> {
+// The text is a planner's, unless the test says whose; null gives the run no case.
+async function revise(task: string, output: unknown, { count = 1, targeted = true, token, word = 'planner' }: { count?: number; targeted?: boolean; token?: string; word?: LastWord | null } = {}): Promise<Ran> {
   const dir = join(temp, `run-${runs += 1}`);
   const [work, root, stateDir] = [join(dir, 'work'), join(dir, 'check', 'repo'), join(dir, 'state')];
   for (const path of [join(work, TASK_DIR), join(root, TASK_DIR), stateDir]) {
@@ -60,21 +63,21 @@ async function revise(task: string, output: unknown, { count = 1, targeted = tru
     return parsed.ok ? { ok: true, output: parsed.output, tokens: TOKENS, startedAt: 'a', endedAt: 'b' } : { ok: false, message: parsed.message, tokens: TOKENS, startedAt: 'a', endedAt: 'b' };
   }) as unknown as typeof runCodex;
   const outcome = await runRevision({
-    workspace, ticket: 'R-1', task, findings: findingsOf(count), ...(targeted ? { targeted } : {}), stateDir, worktreeRoot: join(dir, 'worktrees'), configDir: join(dir, 'config'), sandbox: true, signal: new AbortController().signal,
+    workspace, ticket: 'R-1', task, findings: findingsOf(count), ...(targeted ? { targeted } : {}), ...(word === null ? {} : { lastWord: word }), stateDir, worktreeRoot: join(dir, 'worktrees'), configDir: join(dir, 'config'), sandbox: true, signal: new AbortController().signal,
     prepare: async () => ({ root, images: [], remove: async () => undefined }),
   }, settings, { findBwrap: () => '/usr/bin/bwrap', runCodex: codex });
   return { outcome, ...seen };
 }
 
-async function revised(task: string, edits: Edit[], options: { answers?: RevisionAnswer[]; token?: string } = {}): Promise<string> {
+async function revised(task: string, edits: Edit[], options: { answers?: RevisionAnswer[]; token?: string; word?: LastWord | null } = {}): Promise<string> {
   const answers = options.answers ?? FIXED;
   const { outcome } = await revise(task, { edits, answers }, { ...options, count: answers.length });
   assert.ok(outcome.ok, JSON.stringify(outcome));
   return outcome.task;
 }
 
-async function refusal(task: string, output: unknown, count = 1): Promise<string> {
-  const { outcome } = await revise(task, output, { count });
+async function refusal(task: string, output: unknown, count = 1, word: LastWord | null = 'planner'): Promise<string> {
+  const { outcome } = await revise(task, output, { count, word });
   assert.ok(!outcome.ok, JSON.stringify(outcome));
   assert.deepEqual([outcome.kind, outcome.tokens], ['failed', TOKENS]);
   return outcome.error;
@@ -89,8 +92,7 @@ test('the mode picks the prompt and the schema: without targeted the prompt, the
   const dropped = prompt.split('\n').find((line) => line.startsWith('- dropped: '))!;
   assert.match(dropped, /does not hold.*stands in the Task already, or the code shows otherwise.*reason says where/);
   const waits = prompt.split('\n').find((line) => line.startsWith('- waits: '))!;
-  assert.match(waits, /finding holds.*protected line.*front matter.*choice that the Task does not make/);
-  assert.match(prompt, /Add no decision, take none back/);
+  assert.match(waits, /finding holds.*change what the user sees or does, would split the Task, or needs a change to a protected line or to the front matter.*a choice is missing that neither the code nor a recorded rule settles/);
   assert.ok(prompt.includes('\n1. [major] [missing] ## Part 1: Problem 1. Expected: Say which. (found by the Claude check)\n'));
   assert.ok(prompt.endsWith(`<task>\n${task}\n</task>`));
   // The other mode's answer is refused by the mode of the launch.
@@ -200,6 +202,92 @@ test('protection belongs to the lines that the scanner picks, by their place: an
   for (const line of ['title: Revise me', '- Two rounds.', '## Decisions']) {
     assert.deepEqual((await revise(task, { edits: [], answers: [answer(1, 'waits', { line })] })).outcome, { ok: true, task, answers: [answer(1, 'waits', { line })], tokens: TOKENS });
   }
+});
+
+test('the prompt says what may change in each of the three cases, where a missing technical choice goes and what waits; a run without a case has the one that only adds', async () => {
+  const task = `${HEAD}\n# R-1\n\nChange the README.\n`;
+  const promptOf = async (word: LastWord | null): Promise<string[]> => (await revise(task, { edits: [], answers: [answer(1, 'dropped')] }, { word })).prompt.split('\n');
+  const [planner, other, unknown] = [await promptOf('planner'), await promptOf('other'), await promptOf('unknown')];
+  const says = (prompt: string[], words: RegExp): boolean => prompt.some((line) => words.test(line));
+  assert.ok(says(planner, /planner had the last word.*may correct.*items of the list under a heading whose whole text is “Decisions taken without asking”.*word of approval, waiver or grant anywhere in it is protected as a whole/));
+  assert.ok(says(planner, /protected lines may not change\. Apart from those items .*every line of a decisions section.*text before and after the list are protected too/));
+  assert.ok(says(other, /protected lines may not change: every line of a decisions section/));
+  assert.ok(says(other, /planner did not have the last word.*items of the list under .*“Decisions taken without asking”.* are protected too/));
+  assert.ok(says(unknown, /only add lines.*every line below the front matter is protected, blank ones too/));
+  assert.deepEqual([planner, other, unknown].map((prompt) => [says(prompt, /may correct/), says(prompt, /only add lines/), says(prompt, /For a blank line it is the nearest line of the body above it that is not blank, or below it/)]), [[true, false, false], [false, false, false], [false, true, true]]);
+  for (const prompt of [planner, other, unknown]) {
+    assert.ok(says(prompt, /^- The front matter .* may not change/));
+    assert.ok(says(prompt, /choice and its reason as a new item of the first list under .*“Decisions taken without asking”.*directly under the last line of its last item, before any blank line/));
+    assert.ok(says(prompt, /Without such a list, add the heading ## Decisions taken without asking with the item under it at the end of the Task/));
+    assert.ok(says(prompt, /^- The finding is then fixed/));
+    assert.ok(says(prompt, /^- waits: .*cannot tell whose a decision is/));
+  }
+  assert.deepEqual(await promptOf(null), unknown);
+});
+
+const GONE = 'The revision\'s answer cannot be used: edit 1 drops, changes or moves a protected line of the Task (a decision, a quotation, an approval, a waiver or a grant).';
+const FREED = 'The revision\'s answer cannot be used: a protected line of the Task is free after the edits.';
+const LIST = '## Decisions taken without asking';
+const listed = `${HEAD}\n# R-1\n\n## Decisions\n\n- Two rounds.\n\n${LIST}\n\nThe planner decided:\n\n- One module.\n  It is small.\n- A map, as “the user said”.\n- One test.\n  - It is waived on CI.\n\nFor every workspace.\n\n## Files\n\n- src/a.ts\n`;
+
+test('the planner\'s own choices: after the planner\'s last word an edit of a free item saves, also of its continuation; an item with a quotation or a word of approval, the heading, the text around the list and another decision are refused; after another\'s last word every item is', async () => {
+  for (const [old, next] of [['- One module.', '- Two modules.'], ['  It is small.', '  It is small, as the others are.'], ['- One module.\n  It is small.', '']] as const) {
+    assert.equal(await revised(listed, [edit(old, next)]), next === '' ? listed.replace(`${old}\n`, '') : listed.replace(old, next));
+    assert.equal(await refusal(listed, { edits: [edit(old, next)], answers: FIXED }, 1, 'other'), GONE);
+  }
+  for (const old of ['- A map, as “the user said”.', '- One test.', '  - It is waived on CI.', LIST, 'The planner decided:', 'For every workspace.', '- Two rounds.', '## Decisions']) {
+    assert.equal(await refusal(listed, { edits: [edit(old, `${old} Changed.`)], answers: FIXED }), GONE, old);
+    assert.deepEqual((await revise(listed, { edits: [], answers: [answer(1, 'waits', { line: old.trim() })] })).outcome.ok, true, old);
+  }
+  // A free item is no line that a finding waits for; in the other cases it is.
+  const waits = { edits: [], answers: [answer(1, 'waits', { line: '- One module.' })] };
+  assert.match(await refusal(listed, waits), /neither a protected line nor one of the front matter/);
+  assert.equal((await revise(listed, waits, { word: 'other' })).outcome.ok, true);
+});
+
+test('no planner is known: a new line saves and every line that is there stays, blank ones too; so it is for a run without a case', async () => {
+  for (const word of ['unknown', null] as const) {
+    assert.equal(await revised(listed, [edit('- src/a.ts', '- src/a.ts\n- src/b.ts')], { word }), listed.replace('- src/a.ts', '- src/a.ts\n- src/b.ts'));
+    assert.equal(await revised(listed, [edit('# R-1\n\n## Decisions', '# R-1\n\nNew.\n\n## Decisions')], { word }), listed.replace('# R-1\n', '# R-1\n\nNew.\n'));
+    const said = 'The revision\'s answer cannot be used: edit 1 drops, changes or moves a protected line of the Task (every line, because no planner is known to have written it).';
+    for (const [old, next] of [['- src/a.ts', '- src/b.ts'], ['- src/a.ts', ''], ['## Files\n\n- src/a.ts', '## Files\n- src/a.ts'], ['- One module.', '- Two modules.']] as const) {
+      assert.equal(await refusal(listed, { edits: [edit(old, next)], answers: FIXED }, 1, word), said);
+    }
+    assert.equal((await revise(listed, { edits: [], answers: [answer(1, 'waits', { line: '- src/a.ts' })] }, { word })).outcome.ok, true);
+  }
+});
+
+test('every protected line still stands protected after the edits: an edit that frees one by a heading or a blank line is refused, one that repeats a decision is not', async () => {
+  const task = `${HEAD}\n# R-1\n\n## Decisions\n\n- Two rounds.\n- One card.\n\n## Notes\n\nThe approval of 12 December\nholds for both.\n\nChange it.\n`;
+  const frees = (old: string, next: string, word: LastWord = 'planner'): Promise<string> => refusal(task, { edits: [edit(old, next)], answers: FIXED }, 1, word);
+  assert.equal(await frees('- Two rounds.', `#${LIST}\n\n- Two rounds.`), FREED);
+  assert.equal(await frees('- Two rounds.', `${LIST}\n\n- Two rounds.`), FREED);
+  for (const word of ['planner', 'other'] as const) {
+    assert.equal(await frees('- One card.', '## More\n\n- One card.', word), FREED);
+    assert.equal(await frees('The approval of 12 December\nholds for both.', 'The approval of 12 December\n\nholds for both.', word), FREED);
+    // The decision itself stands; its copy is a line like any other.
+    assert.equal(await revised(task, [edit('Change it.', 'Change it.\n- Two rounds.')], { word }), task.replace('Change it.', 'Change it.\n- Two rounds.'));
+  }
+  const twice = `${HEAD}\n# R-1\n\n## Decisions\n\n- Same.\n- Same.\n- Last.\n`;
+  assert.equal(await refusal(twice, { edits: [edit('- Same.\n- Same.', '- Same.')], answers: FIXED }), GONE);
+  assert.equal(await refusal(twice, { edits: [edit('- Same.\n- Last.', '- Last.\n- Same.')], answers: FIXED }), GONE);
+});
+
+test('an added choice saves in each of the three cases: under the last item of the first list with all that belongs to it, also before protected prose, and without a list under the new heading at the end', async () => {
+  const end = '- One.\n  - Nested.\n\n  A paragraph of one.';
+  for (const word of ['planner', 'other', 'unknown'] as const) {
+    for (const after of ['', '\nFor every workspace, as approved.\n', '\n## Files\n\n- src/a.ts\n']) {
+      const task = `${HEAD}\n# R-1\n\n${LIST}\n\n${end}\n${after}`;
+      assert.equal(await revised(task, [edit('  A paragraph of one.', '  A paragraph of one.\n- A map, because the code has one.')], { word }), `${HEAD}\n# R-1\n\n${LIST}\n\n${end}\n- A map, because the code has one.\n${after}`, `${word}: ${after}`);
+    }
+    // The last item may be a protected one.
+    assert.equal(await revised(listed, [edit('  - It is waived on CI.', '  - It is waived on CI.\n- A map.')], { word }), listed.replace('waived on CI.\n', 'waived on CI.\n- A map.\n'));
+    const none = `${HEAD}\n# R-1\n\n## Decisions\n\n- Two rounds.`;
+    assert.equal(await revised(none, [edit('- Two rounds.', `- Two rounds.\n\n${LIST}\n\n- A map.`)], { word }), `${none}\n\n${LIST}\n\n- A map.`);
+  }
+  // Below the blank line the new item would take in the prose that is protected.
+  const task = `${HEAD}\n# R-1\n\n${LIST}\n\n- One.\n\nFor every workspace.\n`;
+  assert.equal(await refusal(task, { edits: [edit('For every workspace.', '- Two.\nFor every workspace.')], answers: FIXED }), FREED);
 });
 
 test('bytes: lines that stay keep theirs, each repeated line its own; a new line takes the ending of the first old line, or the one before it; the Task ends as it ended', async () => {

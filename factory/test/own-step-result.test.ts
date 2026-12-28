@@ -714,6 +714,9 @@ test('stepResultsText: what fills the room to its last byte stays, and with one 
   const cases: Array<[what: string, steps: (name: string) => StepLeft[], less: (all: Entries) => Entries]> = [
     ['the only entry', (name) => [{ step: name, status: 'pass', saved: undefined }], () => []],
     ['the oldest entry', (name) => [{ step: 'old', status: 'pass', saved: undefined }, left(name, 1, { exit_code: 0 })], ([, newest]) => [newest!]],
+    // A question takes its room with its answer, and neither goes alone.
+    ['the oldest entry, with a question', (name) => [{ ...left('go', 0, { answer: 'yes' }), question: 'Do <we> fly?' }, left(name, 1, { exit_code: 0 })], ([, newest]) => [newest!]],
+    ['the only entry, with a question and words', (name) => [{ ...left(name, 1, { answer: 'no', error: 'The answer is No.', summary: '' }), question: 'Do we fly?' }], ([all]) => [Object.fromEntries(Object.entries(all!).filter(([field]) => field !== 'error'))]],
     // Such a summary is shorter than the null in its place.
     ...['', 'x'].map((summary): (typeof cases)[number] => [`an error beside the summary "${summary}"`, (name) => [left(name, 1, { error: 'It broke.', summary })], ([all]) => [Object.fromEntries(Object.entries(all!).filter(([field]) => field !== 'error'))]]),
     ['a summary', (name) => [left(name, 1, {}, said())], ([all]) => [{ ...all, summary: null }]],
@@ -737,14 +740,15 @@ test('stepResultsText: the latest result of each step, oldest first, with its ex
   assert.equal(stepResultsText([]), '[]');
   const route = left('route', 5, {}, { summary: 'By the Moon.', comments: [{ kind: 'question', path: 'a.ts', line: 3, text: 'Why?' }] });
   assert.deepEqual(read([
-    { step: 'fuel', status: 'fail', saved: undefined }, left('go', 3, { answer: 'no', error: 'The answer is No.', summary: 'Too much wind.' }),
+    { step: 'fuel', status: 'fail', saved: undefined }, { ...left('go', 3, { answer: 'no', error: 'The answer is No.', summary: 'Too much wind.' }), question: 'Do we fly?' },
     left('launch', 4, { exit_code: 3, error: 'It ended with exit code 3.', summary: 'pad A' }), route,
   ]), [
     { step: 'fuel', status: 'fail', summary: null, comments: [] },
-    { step: 'go', status: 'fail', answer: 'no', error: 'The answer is No.', summary: 'Too much wind.', comments: [] },
+    { step: 'go', status: 'fail', question: 'Do we fly?', answer: 'no', error: 'The answer is No.', summary: 'Too much wind.', comments: [] },
     { step: 'launch', status: 'fail', exit_code: 3, error: 'It ended with exit code 3.', summary: 'pad A', comments: [] },
     { step: 'route', status: 'pass', summary: 'By the Moon.', comments: route.saved!.findings.map(({ path, line, text }) => ({ path, line, text })) },
   ]);
+  assert.match(stepResultsText([{ ...left('go', 3, { answer: 'yes' }), question: 'Do we fly?' }]), /^\[\{"step":"go","status":"pass","question":"Do we fly\?","answer":"yes",/);
   // A result that an older factory saved has no summary of its own, and keeps its comments.
   const { own: _own, ...older } = route.saved!;
   assert.deepEqual(read([{ step: 'route', status: 'pass', saved: older }]), [{ step: 'route', status: 'pass', summary: null, comments: route.saved!.findings.map(({ path, line, text }) => ({ path, line, text })) }]);

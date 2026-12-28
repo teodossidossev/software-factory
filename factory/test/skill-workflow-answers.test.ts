@@ -463,7 +463,7 @@ readers('a No to a question follows its edge until the cap, and then the workflo
   await completed(run, ['route', 'go', 'route', 'go', 'land']);
   // The answer to the question stays the step's result. The answer at the cap is beside it.
   assert.deepEqual((await leftOf(run, 'land'))[0]!.at(-1), {
-    step: 'go', status: 'fail', answer: 'no', error: 'The answer is No.', summary: 'It still blows.', cap_answer: { answer: 'yes', text: 'We fly all the same.' }, comments: [],
+    step: 'go', status: 'fail', question: 'The route is ready. Do we fly?', answer: 'no', error: 'The answer is No.', summary: 'It still blows.', cap_answer: { answer: 'yes', text: 'We fly all the same.' }, comments: [],
   });
   assert.equal((await saidOf(run)).length, 5);
 });

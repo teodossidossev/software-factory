@@ -1,25 +1,43 @@
 // A workspace's own workflow (ADR 0006, A workspace can write its own workflow): what its file may
 // leave out, and the rules, texts and warnings that templates do not have.
 // Such a workflow holds only sequences of the workspace's own steps, so a rule refuses what its run
-// could never follow.
+// could never follow. A step before Implement may leave out the same, so its bindings and its fields
+// are filled in here too.
 import type { Scrub } from './result-text.js';
 import { CAP_REQUIRED, commandProblems, handlerIn, isBackward, type Path, place, type Placed, type Problem, questionProblems, UNCAPPED } from './workflow-graph.js';
 import { placedBefore } from './workflow-readers.js';
-import { type Group, isGroup, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type OwnWorkflow, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
+import { type Group, isGroup, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type OwnWorkflow, type Predicate, type Status, type Step, type Template, type WrittenStep } from './workflow-schema.js';
 import type { Diagnostic, Source } from './workflow-source.js';
 
 type Bindings = Template['bindings'];
 type Commands = NonNullable<Bindings['commands']>;
-// named: the commands that the file lists itself.
-interface Expansion { actions: NonNullable<Bindings['actions']>; commands: Commands; named: Commands; problems: Problem[] }
+// named: the commands that a file lists itself.
+interface Expansion { actions: NonNullable<Bindings['actions']>; commands: Commands; named: Readonly<Record<string, unknown>>; problems: Problem[] }
 
-// The classic template gives the bindings that own steps and messages need. No template holds a
-// command of a workspace, so the action run is bound here. A name that the file binds replaces that
-// one binding whole. The problems are of the fields that only such a file has.
+// No template holds a command of a workspace or a question to a person, so these two are bound here.
+const OWN_ACTIONS = { run: { executor: 'command', handler: OWN_COMMAND_HANDLER }, ask: { executor: 'builtin', handler: OWN_QUESTION_HANDLER } } as const;
+
+// What a step before Implement with the action run or ask adds to the bindings that stand: the action
+// and its usual executor, each where it is missing. An action that has another handler is none of the
+// two, so it adds nothing.
+export function missingBindings({ actions = {}, executors = {} }: Bindings, action: string): Pick<Bindings, 'actions' | 'executors'> {
+  if (action !== 'run' && action !== 'ask') {
+    return {};
+  }
+  const { executor, handler } = OWN_ACTIONS[action];
+  const bound = handlerIn(actions, action);
+  return {
+    ...(bound === undefined ? { actions: { [action]: { executor, handler } } } : {}),
+    ...((bound ?? handler) === handler && !Object.hasOwn(executors, executor) ? { executors: { [executor]: { kind: executor, handler: executor } } } : {}),
+  };
+}
+
+// The classic template gives the bindings that own steps and messages need. A name that the file binds
+// replaces that one binding whole. The problems are those of shell, which no saved workflow has.
 export function expandOwn(written: OwnWorkflow, classic: Template): { workflow: Template; problems: Problem[] } {
   const { executors, actions } = classic.bindings;
   const into: Expansion = {
-    actions: { skill: actions!.skill!, run: { executor: 'command', handler: OWN_COMMAND_HANDLER }, ask: { executor: 'builtin', handler: OWN_QUESTION_HANDLER }, message: actions!.message!, ...written.bindings?.actions },
+    actions: { skill: actions!.skill!, ...OWN_ACTIONS, message: actions!.message!, ...written.bindings?.actions },
     commands: { ...written.bindings?.commands }, named: written.bindings?.commands ?? {}, problems: [],
   };
   const flow = expandGroup(written.flow, ['flow'], into);
@@ -43,7 +61,7 @@ function expandGroup(group: OwnWorkflow['flow'], path: Path, into: Expansion): G
 
 // An action that nobody has bound leaves the executor to claude, so that the refusal names the action.
 // The text of a command goes into the list of the bindings, under the name of its step.
-function expandStep({ shell, ...step }: Exclude<OwnWorkflow['flow']['children'][number], { kind: string }>, path: Path, { actions, commands, named, problems }: Expansion): Step {
+export function expandStep({ shell, ...step }: WrittenStep, path: Path, { actions, commands, named, problems }: Expansion): Step {
   const executor = step.executor ?? (Object.hasOwn(actions, step.action) ? actions[step.action]!.executor : 'claude');
   const refuse = (message: string): void => void problems.push({ path: [...path, 'shell'], message });
   const handler = handlerIn(actions, step.action);

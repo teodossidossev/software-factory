@@ -4133,7 +4133,7 @@ insert_after:
 `;
   await writeFile(join(root, 'workflows', 'demo.yaml'), beside);
   const said = await failure(() => loadWorkflow('demo', root));
-  assert.ok(said.includes(`workflows/demo.yaml:${at(beside, 'action: run')}: insert_after.0.step.action: A step with the action run stands only in a workflow that has the workspace's own steps alone (workflows/<workspace>/<id>.yaml).`), said.join('\n'));
+  assert.ok(said.includes(`workflows/demo.yaml:${at(beside, 'action: run')}: insert_after.0.step.action: ${elsewhere('run')}`), said.join('\n'));
 });
 
 test('a template may bind the handler run for an action that no step uses, and refuses a step with it beside other steps', () => {
@@ -4141,7 +4141,7 @@ test('a template may bind the handler run for an action that no step uses, and r
   assert.equal(buildWorkflow('mini', bound([A])).workflow.bindings.actions!.run!.handler, 'run');
   const text = bound([A, '- {id: go, executor: sh, action: run, command: check, lock: null, ports: []}']);
   const said = failureSync(() => buildWorkflow('mini', text));
-  assert.ok(said.some((line) => line.startsWith(`mini.yaml:${at(text, 'action: run')}: `) && line.includes('stands only in a workflow that has the workspace\'s own steps alone')), said.join('\n'));
+  assert.ok(said.some((line) => line.startsWith(`mini.yaml:${at(text, 'action: run')}: `) && line.endsWith(elsewhere('run'))), said.join('\n'));
   assert.ok(said.some((line) => line.endsWith(`bindings.commands.check.credentials: ${PLAIN_WORDS}`)), said.join('\n'));
 });
 
@@ -4246,7 +4246,7 @@ insert_after:
     step: {id: go, action: ask, executor: builtin, text: Do we fly?}
 `);
   const mixed = await failure(() => loadWorkflow('demo', root));
-  assert.ok(mixed.some((line) => line.startsWith('workflows/demo.yaml:7:') && line.endsWith('A step with the action ask stands only in a workflow that has the workspace\'s own steps alone (workflows/<workspace>/<id>.yaml).')), mixed.join('\n'));
+  assert.ok(mixed.some((line) => line.startsWith('workflows/demo.yaml:7:') && line.endsWith(elsewhere('ask'))), mixed.join('\n'));
 });
 
 test('a question is shown on one line without a secret that a line break splits, or that has one itself', () => {
@@ -5293,7 +5293,10 @@ test('sf workflow validate of a file over the default warns of the steps that th
 const readerLine = (id: string, more = '', before = 'implement'): string => `  - {before: ${before}, step: {id: ${id}, executor: claude, action: skill, skills: [tdd]${more}}}`;
 const readersOf = (...lines: string[]): string[] => ['insert_before:', ...lines];
 const PLACED = 'Write before: implement over a template with Implement in its job sequence.';
-const AFTER = 'Add another reader with insert_before and before: implement.';
+const AFTER = 'Add another step with insert_before and before: implement.';
+const ONLY_KINDS = 'Write action: skill, run or ask for a step before implement.';
+const elsewhere = (action: string): string => `A step with the action ${action} stands before implement, with insert_before, or in a workflow that has the workspace's own steps alone (workflows/<workspace>/<id>.yaml).`;
+const staysA = (id: string, action: string): string => `The step ${id} stays a step with the action ${action}: insert another one with insert_before.`;
 const NO_EDGE = 'No transition begins or ends at a step before implement: the job goes through them in their order.';
 
 test('readers before Implement: those of the shared settings, of the own file and of the workspace\'s settings in that order, each list in its own; a later file patches one by its ID; the rest, the step after Implement and the printed YAML', async () => {
@@ -5334,8 +5337,8 @@ test('a reader before Implement refused, each at its line with what to write: an
   const refusals: Array<[string, string, string, string]> = [
     [readerLine('look_first', '', 'fix'), 'before: fix', 'before', PLACED],
     [readerLine('look_first', '', 'delivery'), 'before: delivery', 'before', PLACED],
-    [readerLine('look_first').replace('action: skill', 'action: claude_review'), 'action', 'step.action', 'Write action: skill for a step before implement.'],
-    [readerLine('look_first').replace('action: skill', 'action: message'), 'action', 'step.action', 'Write action: skill for a step before implement.'],
+    [readerLine('look_first').replace('action: skill', 'action: claude_review'), 'action', 'step.action', ONLY_KINDS],
+    [readerLine('look_first').replace('action: skill', 'action: message'), 'action', 'step.action', ONLY_KINDS],
     [readerLine('look_first', ', findings: fix'), 'findings', 'step.findings', 'There is no change to fix before implement. Write findings: comments or findings: fail.'],
     [readerLine('look_first', ', when: {fact: simplify_due, equals: true}'), 'when', 'step.when', 'A step before implement takes no when: the steps before it have passed by then.'],
     [readerLine('look_first', ', files: [report.md]'), 'files', 'step.files', 'files stands only in a workflow that has the workspace\'s own steps alone.'],
@@ -5375,7 +5378,6 @@ test('a reader before Implement refused, each at its line with what to write: an
 });
 
 test('a reader before Implement keeps the handler skill under every later file: another action or another binding of its action is refused where that file writes it, also at a reader that is off; another name for the handler is taken', async () => {
-  const ONLY_SKILL = 'Write action: skill for a step before implement.';
   const shared = differences('classic', ...readersOf(readerLine('look_first', ', optional: true'), readerLine('look_next', ', optional: true')));
   // The files of a workspace whose reader comes from the shared settings, and of one whose reader comes from its own file.
   const under: Array<[later: string, base: string, files: Record<string, string>]> = [
@@ -5394,7 +5396,7 @@ test('a reader before Implement keeps the handler skill under every later file: 
       for (const [patch, needle] of [['action: claude_review, enabled: false', 'action'], ['action: claude_review', 'action'], ['action: clean, executor: builtin, enabled: false', 'action'], ['action: nowhere, enabled: false', 'action']] as const) {
         const { file, text, load } = await later(index, `steps: {${id}: {${patch}}}`);
         const said = await failure(load);
-        assert.ok(said.includes(`${file}:${at(text, needle)}: steps.${id}.action: ${ONLY_SKILL}`), `${id} ${patch}\n${said.join('\n')}`);
+        assert.ok(said.includes(`${file}:${at(text, needle)}: steps.${id}.action: ${ONLY_KINDS}`), `${id} ${patch}\n${said.join('\n')}`);
         // The reader before it stands in the wrong place then, and the later file is at fault for that too.
         assert.ok(said.every((line) => !line.endsWith(PLACE) || line.includes(`: steps.${id}.action: `)), said.join('\n'));
         assert.ok(id === 'look_first' || said.some((line) => line.endsWith(PLACE)), said.join('\n'));
@@ -5403,13 +5405,13 @@ test('a reader before Implement keeps the handler skill under every later file: 
     // The action keeps its name and gets another handler.
     const bound = await later(index, 'steps: {look_first: {enabled: false}, look_next: {enabled: false}}', 'bindings: {actions: {skill: {executor: claude, handler: claude_review}}}');
     const said = await failure(bound.load);
-    assert.ok(said.includes(`${bound.file}:${at(bound.text, 'handler')}: bindings.actions.skill.handler: ${ONLY_SKILL}`), said.join('\n'));
+    assert.ok(said.includes(`${bound.file}:${at(bound.text, 'handler')}: bindings.actions.skill.handler: ${ONLY_KINDS}`), said.join('\n'));
     const renamed = await (await later(index, 'steps: {look_first: {action: study, enabled: false}}', 'bindings: {actions: {study: {executor: claude, handler: skill}}}')).load();
     assert.deepEqual(renamed.flow.children.slice(0, 3).map((node) => [node.id, (node as Step).action]), [['look_first', 'study'], ['look_next', 'skill'], ['implement', 'implement']]);
   }
   // One file inserts the reader and binds its action to another handler.
   const both = differences('classic', 'bindings: {actions: {skill: {executor: claude, handler: claude_review}}}', ...readersOf(readerLine('look_first', ', optional: true, enabled: false')));
-  assert.deepEqual(await failure(async () => effective(await settings(both))), [`${DEMO_FILE}:${at(both, 'handler')}: bindings.actions.skill.handler: ${ONLY_SKILL}`]);
+  assert.deepEqual(await failure(async () => effective(await settings(both))), [`${DEMO_FILE}:${at(both, 'handler')}: bindings.actions.skill.handler: ${ONLY_KINDS}`]);
 });
 
 test('readers before Implement in a template: a row right before the first one, the role of a step between two, no transition from or to a reader, and none of the factory\'s IDs', () => {
@@ -5607,4 +5609,335 @@ test('readers before Implement and an own file over the default: its readers sta
     await putOwn(root, text, 'quick');
     assert.deepEqual((await failure(() => loadChosen(root, QUICK))).toSorted(), messages.map((message) => `${QUICK_FILE}:${at(text, needle)}: ${field}: ${message}`).toSorted(), line);
   }
+});
+
+// Commands and questions in the same row
+
+const entryOf = (step: string): string => `  - {before: implement, step: {${step}}}`;
+const SETUP = 'id: setup, action: run, shell: ./setup.sh';
+const READY = 'id: ready, action: ask, text: Are we ready?';
+const READS = 'id: look, action: skill, skills: [tdd]';
+const COMMAND_STEP = { action: 'run', executor: 'command', lock: null, ports: [] };
+const RUN_BINDING = { executor: 'command', handler: 'run' };
+const ASK_BINDING = { executor: 'builtin', handler: 'question' };
+
+// The three places of a file that can put steps before Implement, each over the classic template.
+const inEachFile = async (check: (file: string, text: string, load: () => Promise<Template>) => Promise<void>, ...lines: string[]): Promise<void> => {
+  for (const file of [DEMO_FILE, SHARED_FILE, CAREFUL_FILE]) {
+    const text = differences('classic', ...lines);
+    const root = await worldOf({ [file.slice('workflows/'.length)]: text, ...(file === SHARED_FILE ? { 'demo.yaml': differences('shared') } : {}) });
+    await check(file, text, async () => (file === CAREFUL_FILE ? (await loadChosen(root)).workflow : effective(root)));
+  }
+};
+
+test('commands and questions before Implement: a shell text, a listed command, a reader and a question of the three files stand in one row with what they leave out filled in; each value names its file, and the claim and the printed YAML read back', async () => {
+  const root = await worldOf({
+    '_shared.yaml': differences('classic', ...readersOf(entryOf(SETUP), entryOf(READS))),
+    'demo/careful.yaml': differences('shared', 'bindings: {commands: {go: {shell: ./go.sh}}}', ...readersOf(entryOf('id: listed, action: run, command: go, optional: true'))),
+    'demo.yaml': differences('careful', 'steps: {setup: {timeout_ms: 60000}, listed: {enabled: false}}', ...readersOf(entryOf(READY))),
+  });
+  const classic = await effective(await settings());
+  const loaded = await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers);
+  const { workflow } = loaded;
+  assert.deepEqual(workflow.flow.children, [
+    { id: 'setup', ...COMMAND_STEP, command: 'setup', timeout_ms: 60_000 },
+    { id: 'look', action: 'skill', executor: 'claude', skills: ['tdd'], findings: 'comments' },
+    { id: 'listed', ...COMMAND_STEP, command: 'go', optional: true, enabled: false },
+    { id: 'ready', action: 'ask', executor: 'builtin', text: 'Are we ready?' },
+    ...classic.flow.children,
+  ]);
+  assert.deepEqual([workflow.bindings.actions!.run, workflow.bindings.actions!.ask, workflow.bindings.commands], [RUN_BINDING, ASK_BINDING, { ...classic.bindings.commands, setup: { shell: './setup.sh' }, go: { shell: './go.sh' } }]);
+  assert.deepEqual([workflow.bindings.executors, workflow.transitions], [classic.bindings.executors, classic.transitions]);
+  const from = (...path: (string | number)[]): string | undefined => loaded.setIn(path);
+  assert.deepEqual([from('flow', 'children', 0), from('flow', 'children', 0, 'timeout_ms'), from('flow', 'children', 0, 'lock'), from('bindings', 'commands', 'setup', 'shell'), from('flow', 'children', 2), from('bindings', 'commands', 'go', 'shell'), from('flow', 'children', 3, 'text')],
+    [SHARED_FILE, DEMO_FILE, undefined, SHARED_FILE, CAREFUL_FILE, CAREFUL_FILE, DEMO_FILE]);
+  for (const config of [BOTH, { ...BOTH, review: false } as Config]) {
+    const { payload } = parseSnapshot(await claimText(root, config), 'workflow');
+    assert.deepEqual(payload.workflow.flow.children.slice(0, 5).map(({ id }) => id), ['setup', 'look', 'listed', 'ready', 'implement']);
+    assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(payload.workflow))), payload.workflow);
+  }
+  const printed = validateEffectiveWorkflow(parseYaml(workflowYaml(workflow)));
+  assert.deepEqual([printed.flow, printed.bindings], [workflow.flow, workflow.bindings]);
+});
+
+test('the bindings of run and ask before Implement: each comes with an entry of its action alone and brings its executor; what a file or its base binds stays; without a command or a question the workflow is byte for byte the one without them', () => {
+  const template = (bindings: { executors?: object; actions?: object } = {}, ...before: object[]): string => JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' }, ...bindings.executors }, actions: { implement: { executor: 'claude', handler: 'implement' }, skill: { executor: 'claude', handler: 'skill' }, ...bindings.actions } },
+    flow: { id: 'root', kind: 'sequential', children: [...before, { id: 'implement', executor: 'claude', action: 'implement' }] },
+  });
+  const over = (base: string, ...lines: string[]): Template => buildWorkflow('own', base, { workspace: 'demo', text: differences('own', ...lines) }).workflow;
+  const [command, builtin] = [{ kind: 'command', handler: 'command' }, { kind: 'builtin', handler: 'builtin' }];
+  const names = ({ bindings: { executors, actions } }: Template): string[][] => [Object.keys(executors!), Object.keys(actions!)];
+  const [run, ask] = [over(template(), ...readersOf(entryOf(SETUP))), over(template(), ...readersOf(entryOf(READY)))];
+  assert.deepEqual([names(run), run.bindings.executors!.command, run.bindings.actions!.run], [[['claude', 'command'], ['implement', 'skill', 'run']], command, RUN_BINDING]);
+  assert.deepEqual([names(ask), ask.bindings.executors!.builtin, ask.bindings.actions!.ask, ask.bindings.commands], [[['claude', 'builtin'], ['implement', 'skill', 'ask']], builtin, ASK_BINDING, undefined]);
+  const both = over(template(), ...readersOf(entryOf(READY), entryOf(SETUP), entryOf(SETUP.replace('id: setup', 'id: again'))));
+  assert.deepEqual([names(both).map((each) => each.toSorted()), Object.keys(both.bindings.commands!)], [[['builtin', 'claude', 'command'], ['ask', 'implement', 'run', 'skill']], ['setup', 'again']]);
+  // What the file binds itself, and what the template binds.
+  const mine = { executors: { shell: { kind: 'command', handler: 'other' }, command: { kind: 'command', handler: 'mine' } }, actions: { run: { executor: 'shell', handler: 'run', settings: { note: 'kept' } } } };
+  for (const kept of [over(template(), `bindings: ${JSON.stringify(mine)}`, ...readersOf(entryOf(SETUP))), over(template(mine), ...readersOf(entryOf(SETUP)))]) {
+    assert.deepEqual([kept.bindings.actions!.run, kept.bindings.executors!.command, kept.bindings.executors!.shell, (kept.flow.children[0] as Step).executor], [mine.actions.run, mine.executors.command, mine.executors.shell, 'shell']);
+  }
+  // Another name for the handler gets no binding of the usual one.
+  const named = over(template({ executors: { command } }), 'bindings: {actions: {launch: {executor: command, handler: run}}}', ...readersOf(entryOf('id: setup, action: launch, shell: ./setup.sh')));
+  assert.deepEqual([names(named)[1], named.flow.children[0]], [['implement', 'skill', 'launch'], { id: 'setup', ...COMMAND_STEP, action: 'launch', command: 'setup' }]);
+  // A row of readers alone and no row: the same as a template that writes them itself.
+  const look = { id: 'look', executor: 'claude', action: 'skill', skills: ['tdd'] };
+  const written = (base: string): string => JSON.stringify(buildWorkflow('own', base).workflow);
+  assert.equal(JSON.stringify(over(template(), ...readersOf(readerLine('look')))), written(template({}, look)));
+  assert.equal(JSON.stringify(over(template())), written(template()));
+  // An action called run that reads is a reader, so nothing is bound for a command.
+  for (const action of ['run', 'ask']) {
+    const reading = { actions: { [action]: { executor: 'claude', handler: 'skill' } } };
+    assert.equal(JSON.stringify(over(template(reading), ...readersOf(entryOf(`id: look, action: ${action}, skills: [tdd]`)))), written(template(reading, { ...look, action })));
+    // So it is in a workflow that was saved with its executor written out.
+    const saved = JSON.parse(written(template(reading, { ...look, action }))) as Template;
+    assert.deepEqual([validateEffectiveWorkflow(saved), (saved.flow.children[0] as Step).findings], [saved, 'comments']);
+  }
+});
+
+test('a command or a question before Implement refused at its line in each file: the forms of its text, another executor, credentials, a lock, ports, a condition, files, findings, and the ID of a listed command', async () => {
+  const WHEN = 'A step before implement takes no when: the steps before it have passed by then.';
+  const NO_FINDINGS = 'Only a step with the action skill takes findings: remove it here.';
+  const QUESTION = 'Write the question in text, in at most 500 characters.';
+  const LISTED = 'bindings.commands has a command with this step\'s name. Rename the step, or name that command in command.';
+  const commands = (binding: string): string => `bindings: {commands: {go: ${binding}}}`;
+  // [the step, the text that is cited, the field under step or the whole path, the message, other lines of the file].
+  const cases: ReadonlyArray<readonly [step: string, needle: string, field: string, message: string, more?: string]> = [
+    ['id: setup, action: run', 'step: {id: setup', 'shell', 'Write the command in shell.'],
+    [`${SETUP}, command: go`, 'shell: ./setup', 'shell', 'Write shell or command, not both.', commands('{shell: ./go.sh}')],
+    ['id: go, action: run, shell: ./setup.sh', 'shell: ./setup', 'shell', LISTED, commands('{shell: ./go.sh}')],
+    [`${SETUP}, executor: claude`, 'action: run', 'action', 'Bind the action run to an executor of the kind command.'],
+    ['id: setup, action: run, command: go', 'credentials', 'bindings.commands.go.credentials', PLAIN_WORDS, commands('{shell: ./go.sh, credentials: {TOKEN: {env: SF_TOKEN}}}')],
+    ['id: setup, action: run, command: go', 'setting', 'bindings.commands.go.setting', PLAIN_WORDS, commands('{setting: test_command}')],
+    ['id: setup, action: run, command: nowhere', 'command: nowhere', 'command', 'Unknown command.'],
+    [`${SETUP}, lock: tests`, 'lock', 'lock', 'Remove lock. A step with the action run takes none.'],
+    [`${SETUP}, ports: [4000]`, 'ports', 'ports', 'Remove ports. A step with the action run takes none.'],
+    [`${SETUP}, when: {fact: fix_due, equals: true}`, 'when', 'when', WHEN],
+    [`${SETUP}, files: [out.txt]`, 'files', 'files', 'files stands only in a workflow that has the workspace\'s own steps alone.'],
+    [`${SETUP}, findings: comments`, 'findings', 'findings', NO_FINDINGS],
+    [`${SETUP}, session: fresh`, 'session', 'session', 'A step with the action run takes no session.'],
+    ['id: ready, action: ask', 'step: {id: ready', 'text', QUESTION],
+    ['id: ready, action: ask, text: " "', 'text', 'text', QUESTION],
+    [`id: ready, action: ask, text: ${'a'.repeat(501)}`, 'text', 'text', QUESTION],
+    [`${READY}, executor: claude`, 'action: ask', 'action', 'Bind the action ask to an executor of the kind builtin.'],
+    [`${READY}, shell: ls`, 'shell', 'shell', 'Only a step with the action run takes shell.'],
+    [`${READY}, when: {fact: fix_due, equals: true}`, 'when', 'when', WHEN],
+    [`${READY}, files: [out.txt]`, 'files', 'files', 'Only a step with the action run or skill takes files.'],
+    [`${READY}, findings: comments`, 'findings', 'findings', NO_FINDINGS],
+    [`${READY}, timeout_ms: 5000`, 'timeout_ms', 'timeout_ms', 'A step with the action ask takes no timeout_ms.'],
+    [`${READS}, shell: ls`, 'shell', 'shell', 'Only a step with the action run takes shell.'],
+    ['id: fix, action: run, shell: ls', 'id: fix', 'id', 'The factory has a step of its own with the ID fix. Give this step another ID.'],
+  ];
+  for (const [step, needle, field, message, more] of cases) {
+    await inEachFile(async (file, text, load) => {
+      const said = await failure(load);
+      const cited = `${file}:${at(text, needle)}: ${field.startsWith('bindings') ? field : `insert_before.0.step.${field}`}: ${message}`;
+      assert.ok(said.includes(cited), `${cited}\n${said.join('\n')}`);
+    }, ...(more === undefined ? [] : [more]), ...readersOf(entryOf(step)));
+  }
+  // The place comes before the action, and a refused text beside it.
+  await inEachFile(async (file, text, load) => assert.deepEqual(await failure(load), [
+    `${file}:${at(text, 'before: fix')}: insert_before.0.before: ${PLACED}`, `${file}:${at(text, 'step: {id: setup')}: insert_before.1.step.shell: Write the command in shell.`,
+  ]), ...readersOf(entryOf('id: odd, action: message').replace('before: implement', 'before: fix'), entryOf('id: setup, action: run')));
+  // The command that has the name of the step can be listed in a file below. The text of a step below is none.
+  const late = differences('shared', ...readersOf(entryOf('id: go, action: run, shell: ./setup.sh')));
+  assert.deepEqual(await failure(async () => effective(await sharing(differences('classic', commands('{shell: ./go.sh}')), late))), [`${DEMO_FILE}:${at(late, 'shell')}: insert_before.0.step.shell: ${LISTED}`]);
+  const twice = differences('shared', ...readersOf(entryOf(SETUP)));
+  assert.deepEqual(await failure(async () => effective(await sharing(differences('classic', ...readersOf(entryOf(SETUP))), twice))), [`${DEMO_FILE}:${at(twice, 'id: setup')}: insert_before.0.step.id: Duplicate node ID.`]);
+});
+
+test('a command and a question in another place of a workflow with an Implementer, bound or not, and an insert behind a step of the row: each file is told where they stand', async () => {
+  const steps = { run: 'id: extra, executor: command, action: run, command: test_command, lock: null, ports: []', ask: 'id: extra, executor: builtin, action: ask, text: Are we ready?' };
+  for (const [action, step] of Object.entries(steps)) {
+    const bound = `bindings: {actions: {${action}: ${JSON.stringify(action === 'run' ? RUN_BINDING : ASK_BINDING)}}}`;
+    for (const lines of [[], [bound]]) {
+      for (const after of ['implement', 'simplify']) {
+        await inEachFile(async (file, text, load) => {
+          const said = await failure(load);
+          assert.ok(said.includes(`${file}:${at(text, `action: ${action},`)}: insert_after.0.step.action: ${elsewhere(action)}`), said.join('\n'));
+          assert.ok(!said.some((line) => line.endsWith('Unknown action.')), said.join('\n'));
+        }, ...lines, ...insertOf(after, step));
+      }
+    }
+  }
+  for (const [id, step] of [['setup', SETUP], ['ready', READY], ['look', READS]] as const) {
+    await inEachFile(async (file, text, load) => assert.deepEqual(await failure(load), [`${file}:${at(text, `after: ${id}`)}: insert_after.0.after: ${AFTER}`]), ...readersOf(entryOf(step)), ...insertOf(id, 'id: more, executor: claude, action: skill, skills: [tdd]'));
+  }
+  // A later file that takes Implement out of the way is the one that is cited, for each kind.
+  const conditional = differences('shared', 'steps: {implement: {when: {fact: fix_due, equals: false}}}');
+  const said = await failure(async () => effective(await sharing(differences('classic', ...readersOf(entryOf(SETUP), entryOf(READY))), conditional)));
+  for (const action of ['run', 'ask']) {
+    assert.ok(said.includes(`${DEMO_FILE}:${at(conditional, 'when')}: steps.implement.when: ${elsewhere(action)}`), said.join('\n'));
+  }
+});
+
+test('no transition begins or ends at a command or a question before Implement, and a step right before Implement in a template belongs to the row, whatever its kind', () => {
+  const claude = (id: string, action: string, more: object = {}): object => ({ id, executor: 'claude', action, ...more });
+  const row = [{ id: 'setup', ...COMMAND_STEP, command: 'go' }, claude('look', 'skill', { skills: ['tdd'] }), { id: 'ready', executor: 'builtin', action: 'ask', text: 'Are we ready?' }];
+  const template = (children: object[], from?: string, to?: string): string => JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: {
+      executors: { claude: { kind: 'agent', handler: 'claude' }, command: { kind: 'command', handler: 'command' }, builtin: { kind: 'builtin', handler: 'builtin' } }, commands: { go: { shell: './go.sh' } },
+      actions: { implement: { executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, skill: { executor: 'claude', handler: 'skill' }, run: RUN_BINDING, ask: ASK_BINDING },
+    },
+    flow: { id: 'root', kind: 'sequential', children }, ...(from === undefined ? {} : { transitions: [{ id: 'edge', from: { node: from, status: 'fail' }, to, cap: 1 }] }),
+  });
+  const said = (text: string): string[] => failureSync(() => buildWorkflow('own', text)).map((line) => line.replace(/^own\.yaml:\d+:\d+: /, ''));
+  const whole = [...row, claude('implement', 'implement'), claude('fix', 'fix')];
+  const { workflow } = buildWorkflow('own', template(whole));
+  // Only the reader gets the default of a missing findings.
+  assert.deepEqual(workflow.flow.children.map((node) => (node as Step).findings), [undefined, 'comments', undefined, undefined, undefined]);
+  for (const id of ['setup', 'look', 'ready']) {
+    assert.deepEqual(said(template(whole, id, 'fix')), [`transitions.0.from.node: ${NO_EDGE}`]);
+    assert.deepEqual(said(template(whole, 'fix', id)), [`transitions.0.to: ${NO_EDGE}`]);
+  }
+  // One other step in between parts the row from the steps in front of it.
+  assert.deepEqual(said(template([row[0]!, claude('first', 'fix'), row[2]!, claude('implement', 'implement')])), [`flow.children.0.action: ${elsewhere('run')}`]);
+  assert.deepEqual(said(template([claude('implement', 'implement'), row[0]!, row[2]!])), [`flow.children.1.action: ${elsewhere('run')}`, `flow.children.2.action: ${elsewhere('ask')}`]);
+});
+
+test('an action before Implement with another handler: refused at the binding of skill, run and ask, in the file that writes it, be it the inserting one, one below or a later one, and at the step for another name', async () => {
+  const outside = { skill: '{executor: claude, handler: claude_review}', run: '{executor: command, handler: tests}', ask: '{executor: human, handler: ask}' };
+  const steps = { skill: READS, run: SETUP, ask: READY };
+  for (const action of ['skill', 'run', 'ask'] as const) {
+    const [binds, inserts] = [`bindings: {actions: {${action}: ${outside[action]}}}`, readersOf(entryOf(`${steps[action]}, optional: true`))];
+    await inEachFile(async (file, text, load) => assert.deepEqual(await failure(load), [`${file}:${at(text, 'handler')}: bindings.actions.${action}.handler: ${ONLY_KINDS}`]), binds, ...inserts);
+    const [below, above] = [differences('classic', binds), differences('shared', ...inserts)];
+    assert.deepEqual(await failure(async () => effective(await sharing(below, above))), [`${SHARED_FILE}:${at(below, 'handler')}: bindings.actions.${action}.handler: ${ONLY_KINDS}`]);
+    // The later file binds it, also when the step is off.
+    for (const off of [[], [`steps: {${steps[action].split(',')[0]!.slice('id: '.length)}: {enabled: false}}`]]) {
+      const later = differences('shared', binds, ...off);
+      const said = await failure(async () => effective(await sharing(differences('classic', ...inserts), later)));
+      assert.ok(said.includes(`${DEMO_FILE}:${at(later, 'handler')}: bindings.actions.${action}.handler: ${ONLY_KINDS}`), said.join('\n'));
+    }
+  }
+  // A later file gives the step the action run, which a file below has bound to another handler.
+  const [below, later] = [differences('classic', `bindings: {actions: {run: ${outside.run}}}`, ...readersOf(entryOf(READS))), differences('shared', 'steps: {look: {action: run}}')];
+  const taken = await failure(async () => effective(await sharing(below, later)));
+  assert.ok(taken.includes(`${SHARED_FILE}:${at(below, 'handler')}: bindings.actions.run.handler: ${ONLY_KINDS}`), taken.join('\n'));
+  for (const more of [[], ['bindings: {actions: {study: {executor: claude, handler: claude_review}}}']]) {
+    await inEachFile(async (file, text, load) => assert.deepEqual(await failure(load), [`${file}:${at(text, 'action: study')}: insert_before.0.step.action: ${ONLY_KINDS}`]), ...more, ...readersOf(entryOf(READS.replace('action: skill', 'action: study'))));
+  }
+  // No file and no template binds skill: there is no binding to cite.
+  const bare = JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { implement: { executor: 'claude', handler: 'implement' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'implement', executor: 'claude', action: 'implement' }] },
+  });
+  const text = differences('own', ...readersOf(entryOf(READS)));
+  assert.deepEqual(failureSync(() => buildWorkflow('own', bare, { workspace: 'demo', text })), [`${DEMO_FILE}:${at(text, 'action: skill')}: insert_before.0.step.action: ${ONLY_KINDS}`]);
+});
+
+test('a later file changes a step before Implement by its ID, but none makes it another kind, by its action or by its binding, also when it is off and beside other faults', async () => {
+  const kinds = {
+    skill: { step: `${READS}, optional: true`, id: 'look', binding: '{executor: claude, handler: skill}' },
+    run: { step: `${SETUP}, optional: true`, id: 'setup', binding: '{executor: command, handler: run}' },
+    ask: { step: `${READY}, optional: true`, id: 'ready', binding: '{executor: builtin, handler: question}' },
+  };
+  const names = ['skill', 'run', 'ask'] as const;
+  const row = differences('classic', ...readersOf(...names.map((name) => entryOf(kinds[name].step))));
+  // The later file is the workspace's over the shared settings or over its own file, or that own file.
+  const under: Array<[later: string, base: string, files: Record<string, string>]> = [
+    [DEMO_FILE, 'shared', { '_shared.yaml': row }], [CAREFUL_FILE, 'shared', { '_shared.yaml': row }], [DEMO_FILE, 'careful', { 'demo/careful.yaml': row }],
+  ];
+  for (const [file, base, files] of under) {
+    const load = async (text: string): Promise<Template> => {
+      const root = await worldOf({ ...files, [file.slice('workflows/'.length)]: text });
+      return file === CAREFUL_FILE ? (await loadChosen(root)).workflow : effective(root);
+    };
+    const refused = async (needle: string, field: string, message: string, ...lines: string[]): Promise<string[]> => {
+      const text = differences(base, ...lines);
+      const said = await failure(() => load(text));
+      const cited = `${file}:${at(text, needle)}: ${field}: ${message}`;
+      assert.ok(said.includes(cited), `${cited}\n${said.join('\n')}`);
+      return said;
+    };
+    for (const name of names) {
+      const { id } = kinds[name];
+      for (const other of names.filter((each) => each !== name)) {
+        for (const off of ['', ', enabled: false']) {
+          await refused('action', `steps.${id}.action`, staysA(id, name), `steps: {${id}: {action: ${other}${off}}}`);
+          await refused('handler', `bindings.actions.${name}.handler`, staysA(id, name), `bindings: {actions: {${name}: ${kinds[other].binding}}}`, ...(off === '' ? [] : [`steps: {${id}: {enabled: false}}`]));
+        }
+      }
+      // Beside a fault of the merge, and beside one that the result has.
+      const another = name === 'run' ? 'ask' : 'run';
+      const merged = await refused('action', `steps.${id}.action`, staysA(id, name), `steps: {${id}: {action: ${another}}, nowhere: {effort: low}}`);
+      assert.ok(merged.some((line) => line.endsWith('steps.nowhere: Unknown template step.')), merged.join('\n'));
+      const result = await refused('action', `steps.${id}.action`, staysA(id, name), `steps: {${id}: {action: ${another}}, mr_text: {when: {fact: nowhere, equals: true}}}`);
+      assert.ok(result.some((line) => line.endsWith('Undeclared fact.')), result.join('\n'));
+    }
+    // The fields of the other kind may even fit.
+    await refused('action', 'steps.setup.action', staysA('setup', 'run'), 'steps: {setup: {action: skill, executor: claude, skills: [tdd]}}');
+    // Another name for the same handler is no other kind, by a new binding or by the action.
+    const renamed = await load(differences(base, 'bindings: {actions: {launch: {executor: command, handler: run}, query: {executor: builtin, handler: question}}}', 'steps: {setup: {action: launch, timeout_ms: 1000}, ready: {action: query}}'));
+    assert.deepEqual(renamed.flow.children.slice(0, 4).map((node) => [node.id, (node as Step).action, (node as Step).timeout_ms]), [['look', 'skill', undefined], ['setup', 'launch', 1000], ['ready', 'query', undefined], ['implement', 'implement', undefined]]);
+    const off = await load(differences(base, 'steps: {look: {enabled: false}, setup: {enabled: false}, ready: {enabled: false}}'));
+    assert.deepEqual(off.flow.children.slice(0, 4).map((node) => [node.id, (node as Step).enabled]), [['look', false], ['setup', false], ['ready', false], ['implement', undefined]]);
+  }
+  const always = differences('classic', ...readersOf(entryOf(SETUP)));
+  const text = differences('shared', 'steps: {setup: {enabled: false}}');
+  assert.deepEqual(await failure(async () => effective(await sharing(always, text))), [`${DEMO_FILE}:${at(text, 'enabled')}: steps.setup.enabled: Only an optional step can be disabled.`]);
+});
+
+test('a later file that gives a step before Implement an action that no file and no template binds is refused at that action, by its name alone it is no other kind, also when it is off', async () => {
+  const steps = { run: [SETUP, 'setup'], ask: [READY, 'ready'], skill: [READS, 'look'] } as const;
+  const check = (said: string[], file: string, text: string, id: string): void => {
+    assert.ok(said.includes(`${file}:${at(text, 'action')}: steps.${id}.action: ${ONLY_KINDS}`), said.join('\n'));
+    assert.ok(!said.some((line) => line.includes('stays a step with the action')), said.join('\n'));
+  };
+  // The classic template binds skill, and a row of one kind leaves run or ask unbound.
+  for (const [name, other] of [['run', 'ask'], ['ask', 'run'], ['skill', 'run'], ['skill', 'ask'], ['run', 'nowhere']] as const) {
+    const [step, id] = steps[name];
+    const row = differences('classic', ...readersOf(entryOf(`${step}, optional: true`)));
+    for (const off of ['', ', enabled: false']) {
+      for (const [file, base, files] of [[DEMO_FILE, 'shared', { '_shared.yaml': row }], [CAREFUL_FILE, 'shared', { '_shared.yaml': row }], [DEMO_FILE, 'careful', { 'demo/careful.yaml': row }]] as const) {
+        const text = differences(base, `steps: {${id}: {action: ${other}${off}}}`);
+        const root = await worldOf({ ...files, [file.slice('workflows/'.length)]: text });
+        check(await failure(async () => (file === CAREFUL_FILE ? (await loadChosen(root)).workflow : effective(root))), file, text, id);
+      }
+    }
+  }
+  // A template without skill. The own file that changes the step stands over the settings that insert it.
+  const bare = JSON.stringify({
+    schema_version: 1, id: 'own', limits: { iterations: null, cost_usd: null, codex_tokens: null }, bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { implement: { executor: 'claude', handler: 'implement' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'implement', executor: 'claude', action: 'implement' }] },
+  });
+  for (const name of ['run', 'ask'] as const) {
+    const [step, id] = steps[name];
+    for (const off of ['', ', enabled: false']) {
+      const text = differences('default', `steps: {${id}: {action: skill${off}}}`);
+      const inserting = { workspace: 'demo', text: differences('own', ...readersOf(entryOf(`${step}, optional: true`))) };
+      check(failureSync(() => buildWorkflow('own', bare, inserting, undefined, { workspace: 'demo', id: 'careful', text })), CAREFUL_FILE, text, id);
+    }
+  }
+});
+
+test('a command and a question before Implement on the Workflow page:their place, no file and no choices, and the question as it is asked', async () => {
+  const text = differences('classic', ...readersOf(entryOf(`${SETUP}, optional: true`), entryOf(`${READY}, optional: true`)));
+  for (const view of [
+    projectWorkflowView('demo', await loadWorkflow('demo', await settings(text)), ENTRY, VIEW_CONFIG), projectWorkflowView('_shared', await loadWorkflow(undefined, await sharing(text)), undefined, VIEW_CONFIG),
+    projectWorkflowView('demo', await loadChosen(await worldOf({ 'demo/careful.yaml': text })), ENTRY, VIEW_CONFIG),
+  ]) {
+    const steps = view.nodes.filter((node) => node.type === 'step').slice(0, 2);
+    assert.deepEqual(steps.map(({ id, origin, added_in, overlay_paths, question, action_handler, executor_kind, findings }) => [id, origin, added_in, overlay_paths, question, action_handler, executor_kind, findings]), [
+      ['setup', 'inserted', null, ['insert_before[].step'], null, 'run', 'command', null], ['ready', 'inserted', null, ['insert_before[].step'], 'Are we ready?', 'question', 'builtin', null],
+    ]);
+    assert.deepEqual(Object.keys(view.choices!).filter((key) => /^steps\.(?:setup|ready)\./.test(key)), []);
+  }
+});
+
+test('sf workflow validate prints the filled-in steps before Implement without a warning for them, and the quality floor counts neither a command nor a question', async () => {
+  const { root, validate } = await ownWorld(undefined, { test_command: 'npm test' });
+  const lines = readersOf(entryOf(SETUP), entryOf(READY));
+  await putOwn(root, differences('classic', ...lines), 'careful');
+  await writeFile(join(root, DEMO_FILE), differences('classic', ...lines));
+  for (const { status, lines: warnings, stdout } of [validate('careful'), validate()]) {
+    assert.deepEqual([status, warnings], [0, []]);
+    for (const printed of stdout.split(/^---$/mu)) {
+      assert.deepEqual((parseYaml(printed) as Template).flow.children.slice(0, 2), [{ id: 'setup', ...COMMAND_STEP, command: 'setup' }, { id: 'ready', action: 'ask', executor: 'builtin', text: 'Are we ready?' }]);
+    }
+  }
+  assert.deepEqual(await floorAt(extendingClassic(...REVIEWERS_OFF, ...lines)), await floorAt(extendingClassic(...REVIEWERS_OFF)));
 });

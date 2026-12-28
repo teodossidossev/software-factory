@@ -263,6 +263,10 @@ Label example:
 - The board stays a kanban.
 - A check of older inputs is stale. The Board and the ticket use this one word for it from their next
   read on, and the ticket offers Check again.
+- A queued plan that only a person can move on (its reason begins with “plan needs you: ”) says so in the
+  ticket's Plan check card, from SF-708 on: “The plan needs you: …” with that reason, then how it moves on,
+  by a changed text or Start now, and not by an answer alone. The sentence takes the place of the one on
+  the plan's start. A required approval, a draft and a running check go before it, a stale check after it.
 - The job view stays full width with one chronological Stream. A step's files stand under its own
   visit in the Stream and under its latest visit in Review results, also when that visit asks for
   changes.

@@ -402,8 +402,9 @@ stderr that begins `warning: `: a workspace without a `test_command`, for exampl
 
 ### A workflow of your own
 
-A workspace can have several workflows. Each is a file that you write by hand,
-`workflows/<workspace>/<id>.yaml` in the settings folder, and **New ticket** offers them all.
+A workspace can have several workflows. Each is a file, `workflows/<workspace>/<id>.yaml` in the
+settings folder. Make it with **New workflow** on the page Workflows, or by hand. **New ticket** offers
+them all.
 
 For a second workflow with code, write only what is different. This one, `quick.yaml`, gives the
 Implementer a low effort and leaves the Claude review out:

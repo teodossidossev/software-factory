@@ -517,8 +517,20 @@ default, **Edit this workflow** stands in the YAML view of Workflow settings.
 - Running jobs keep the workflow they started with. A Task that uses the workflow and has a plan check
   is checked again after a change.
 
-A file that is not UTF-8 or larger than 65,536 bytes is changed in the settings folder. A new workflow
-is a file that you make there.
+A file that is not UTF-8 or larger than 65,536 bytes is changed in the settings folder.
+
+**New workflow** and **Import** stand at each workspace. Both open the same editor, and both only
+create: a name in use is refused, also when its file appears before you save. **Change name** then
+keeps your text.
+
+- **New workflow** asks for a name and what to start from. **Classic with code** has the factory's
+  usual steps, and you write only what differs. **Own steps without code** has one step that asks you
+  a question. **Copy a workflow** takes one of this workspace and leaves it as it is.
+- **New workflow from this**, on the page of a workflow that comes with the factory, starts from it.
+- **Import** takes a `.yaml` file from your computer and suggests its name. The text stays in the
+  browser until you choose **Check** or **Save**.
+- An unsaved text stays while this browser tab is open, one of each kind for a workspace.
+  **Start over**, clicked twice, discards it.
 
 **Workspaces** lists each workspace with its checkout, what happens when a job is ready and
 its live jobs. **Add a workspace** registers one (its name, an absolute path, "When a

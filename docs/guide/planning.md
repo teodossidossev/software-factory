@@ -1165,8 +1165,15 @@ planning:
 
 - Each change then names the findings it answers, and each finding gets an answer: fixed, dropped because it
   does not hold, or waiting for a person. All other lines stay as they are.
-- A finding waits when it needs a change of a protected line or of the front matter, or a choice that the Task
-  does not make. If it is a blocker or a major, the plan waits with it: no revision and no automatic check of
+- The planner's own technical choices can change: the items of the list "Decisions taken without asking" that
+  hold no quotation and no word of approval, while the last word on the text is the planner's. After your own
+  save on the ticket's page the list stays as it is. A Task that no planner wrote with `write_task` only gets
+  lines added.
+- A technical choice that is missing, and that the code or a recorded rule answers, goes into that list with
+  its reason.
+- A finding waits when its answer would change what you see or do, or would split the Task. It also waits when
+  it needs a change of a protected line or of the front matter, or a choice that nothing settles. If it is a
+  blocker or a major, the plan waits with it: no revision and no automatic check of
   that text starts. The queue says what is to decide ("plan needs you: [major] …"), and one question about it
   is asked.
 - The plan goes on when its text changes, when you press Start anyway, or when a check that you start finds

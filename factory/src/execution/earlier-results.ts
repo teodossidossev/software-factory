@@ -4,7 +4,7 @@ import type { Job, JobStore } from '../jobs.js';
 import { fileNames, OwnFileInputError, type OwnFileName, type OwnFileSource } from '../own-files.js';
 import { readBoundResult } from '../review-result-store.js';
 import type { ReviewResult } from '../review-results.js';
-import type { AttemptRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import type { AttemptRecord, CapAnswer, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { own } from '../workflow-conditions.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
@@ -41,8 +41,9 @@ export const MAX_STEP_RESULTS_BYTES = 64 * 1024;
 
 // The latest result of a step in the checkpoint, with what its visit saved. Where nothing was saved,
 // or its file cannot be read any more, the step's name and status are left. writes says that the
-// workflow names files for the step, and judged that its visit asked for changes.
-export interface StepLeft { step: string; status: ReviewResult['status']; saved: ReviewResult | undefined; resultPath?: string; writes?: boolean; judged?: boolean }
+// workflow names files for the step, and judged that its visit asked for changes. capAnswer is what a
+// person answered when that visit had used up its failure edge. It changes nothing of the result.
+export interface StepLeft { step: string; status: ReviewResult['status']; saved: ReviewResult | undefined; resultPath?: string; writes?: boolean; judged?: boolean; capAnswer?: CapAnswer }
 
 // Retry takes away the result of the step that runs again. A visit that was skipped leaves it.
 export async function earlierSteps(jobs: JobStore, job: Job, workflow: EffectiveWorkflow, { attempts, results }: Pick<WorkflowCheckpointV1, 'attempts' | 'results'>): Promise<StepLeft[]> {
@@ -54,7 +55,7 @@ export async function earlierSteps(jobs: JobStore, job: Job, workflow: Effective
     const declaration: Declaration = stepOf(workflow, step) ?? {};
     const saved = await boundResult(jobs, job, visit, attempt);
     const fits = ownEndFits(stepHandler(workflow, step), declaration, saved?.own);
-    left.push({ step, status: result.status, saved: fits ? saved : undefined, resultPath: attempt.resultRef?.path, writes: declaration.files !== undefined, judged: attempt.judged === true });
+    left.push({ step, status: result.status, saved: fits ? saved : undefined, resultPath: attempt.resultRef?.path, writes: declaration.files !== undefined, judged: attempt.judged === true, ...(attempt.cap_answer === undefined ? {} : { capAnswer: attempt.cap_answer }) });
   }
   return left;
 }
@@ -81,6 +82,8 @@ interface EarlierStep {
   files?: OwnFileName[];
   // null when it found no place, or is lost.
   summary: string | null;
+  // The text is absent when it found no place.
+  cap_answer?: { answer: CapAnswer['answer']; text?: string };
   comments: Comment[];
   comments_left_out?: number;
 }
@@ -90,23 +93,23 @@ export const json = (value: unknown): string => JSON.stringify(value).replaceAll
 
 const bytes = (value: unknown): number => Buffer.byteLength(json(value));
 
-type Texts = Pick<EarlierStep, 'error' | 'summary' | 'comments'>;
+type Texts = Pick<EarlierStep, 'error' | 'summary' | 'cap_answer' | 'comments'>;
 
 // The entry with these of its texts; the comments that are not among them are counted.
-function entryOf({ step, status, saved }: StepLeft, { error, summary, comments }: Texts): EarlierStep {
+function entryOf({ step, status, saved }: StepLeft, { error, summary, cap_answer: capAnswer, comments }: Texts): EarlierStep {
   const { exit_code: code, answer, files, left_out: dropped = 0 } = saved?.own ?? {};
   const out = dropped + (saved?.findings.length ?? 0) - comments.length;
   return {
     step, status, ...(code === undefined ? {} : { exit_code: code }), ...(answer === undefined ? {} : { answer }),
-    ...(files === undefined ? {} : { files: fileNames(files) }), ...(error === undefined ? {} : { error }), summary, comments, ...(out === 0 ? {} : { comments_left_out: out }),
+    ...(files === undefined ? {} : { files: fileNames(files) }), ...(error === undefined ? {} : { error }), summary, ...(capAnswer === undefined ? {} : { cap_answer: capAnswer }), comments, ...(out === 0 ? {} : { comments_left_out: out }),
   };
 }
 
 // The entry before its texts. A summary that is no longer than the null in its place, such as an
-// empty one, needs no room and stands from the start.
+// empty one, needs no room and stands from the start. So does what a person chose at the step's cap.
 function bare(left: StepLeft): EarlierStep {
   const summary = left.saved?.own?.summary ?? null;
-  return entryOf(left, { summary: bytes(summary) <= bytes(null) ? summary : null, comments: [] });
+  return entryOf(left, { summary: bytes(summary) <= bytes(null) ? summary : null, ...(left.capAnswer === undefined ? {} : { cap_answer: { answer: left.capAnswer.answer } }), comments: [] });
 }
 
 // The steps come oldest first. The newest ones take the room first, all for their entries and then
@@ -138,6 +141,9 @@ export function stepResultsText(steps: readonly StepLeft[]): string {
       add({ error });
     }
     add({ summary });
+    if (left.capAnswer !== undefined) {
+      add({ cap_answer: { answer: left.capAnswer.answer, text: left.capAnswer.text } });
+    }
     // The first comment without room ends them, so none is missing in between.
     for (const { path, line, text } of left.saved?.findings ?? []) {
       if (!add({ comments: [...entry.comments, { path, line, text }] })) {

@@ -8,7 +8,7 @@ import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
-export const STATE_VERSION = 41;
+export const STATE_VERSION = 42;
 
 export interface Migration {
   from: number; // The step migrates from this version to the next.
@@ -61,6 +61,9 @@ export const MIGRATIONS: readonly Migration[] = [
   // A runner at 40 refuses the saved result of a step with skills that names files. It can also take
   // such a step up as one that only reads, or start one without the files of the steps before it.
   { from: 40, run: async () => undefined },
+  // A runner at 41 takes the question at a used-up edge cap for an ordinary stop, and refuses a
+  // checkpoint with a saved answer to it.
+  { from: 41, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

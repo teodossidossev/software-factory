@@ -133,14 +133,17 @@ export class WorkflowRouter {
   readonly #byId = new Map<string, Placed>();
   readonly #boundary: Placed | undefined;
   readonly #commands: boolean;
+  readonly #pastCap: number | undefined;
   readonly base: DecisionBase;
 
-  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, context: WorkflowContext, conditions: Conditions, findings: readonly ResultFinding[], boundary?: string, commands = false) {
+  // pastCap is the index of a failure edge whose used-up cap does not stop this one evaluation.
+  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, context: WorkflowContext, conditions: Conditions, findings: readonly ResultFinding[], boundary?: string, commands = false, pastCap?: number) {
     this.#workflow = workflow;
     this.#position = position;
     this.#context = context;
     this.#conditions = conditions;
     this.#commands = commands;
+    this.#pastCap = pastCap;
     for (const placed of place(workflow.flow)) {
       this.#byId.set(placed.node.id, placed);
     }
@@ -190,7 +193,7 @@ export class WorkflowRouter {
         return this.dispatch({ ...this.base, kind: transition.to === transition.from.node ? 'retry' : 'back', to: destination.id, rule: { kind: 'edge', ...edge } });
       }
       const cap = this.capStop(transition, edgeIndex, backward);
-      if (cap !== undefined) {
+      if (cap !== undefined && !(cap.code === 'edge_cap' && edgeIndex === this.#pastCap && transition.from.status === 'fail')) {
         return this.stop(cap);
       }
       if (!backward) {
@@ -288,7 +291,7 @@ class Evaluation {
   readonly #router: WorkflowRouter;
   readonly #branch: Placed | undefined;
 
-  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, result: WorkflowResult | undefined, context: WorkflowContext, branchId: string | undefined) {
+  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, result: WorkflowResult | undefined, context: WorkflowContext, branchId: string | undefined, pastCap: number | undefined) {
     this.#workflow = workflow;
     this.#position = position;
     this.#result = result;
@@ -297,7 +300,7 @@ class Evaluation {
     if (result !== undefined) {
       results[result.stepId] = result;
     }
-    this.#router = new WorkflowRouter(workflow, position, context, { facts: context.facts, results }, result?.findings ?? [], branchId);
+    this.#router = new WorkflowRouter(workflow, position, context, { facts: context.facts, results }, result?.findings ?? [], branchId, false, pastCap);
     this.#branch = branchId === undefined ? undefined : this.#router.placed(branchId);
   }
 
@@ -376,9 +379,10 @@ class Evaluation {
 }
 
 // An undefined result enters the position. A branch must be a direct child of a parallel group
-// and contain the position, or evaluation throws.
-export function evaluateSequential(workflow: EffectiveWorkflow, position: WorkflowPosition, result: WorkflowResult | undefined, context: WorkflowContext, branchId?: string): WorkflowDecision {
-  return new Evaluation(workflow, position, result, context, branchId).decide();
+// and contain the position, or evaluation throws. pastCap lets the failure edge of that index lead on
+// once although its uses are spent. It counts as usual, and the round and cost limits still hold.
+export function evaluateSequential(workflow: EffectiveWorkflow, position: WorkflowPosition, result: WorkflowResult | undefined, context: WorkflowContext, branchId?: string, pastCap?: number): WorkflowDecision {
+  return new Evaluation(workflow, position, result, context, branchId, pastCap).decide();
 }
 
 // Require a stored result for the current attempt, even if the stop represents an earlier step.

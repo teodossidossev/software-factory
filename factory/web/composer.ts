@@ -71,7 +71,7 @@ function renderComposer(): void {
   }
   const earlyStep = job.early_step === true;
   // At a stop that a person answers, the box holds the words that go with the answer.
-  const answers = listedActions(job).some(({ action }) => action === 'answer-yes');
+  const answers = takesAnswer(job);
   if (earlyStep && !answers) {
     cs.push(el('span', 'muted', 'A workflow step takes no messages.'));
   }
@@ -111,9 +111,10 @@ const PAUSE_NOTES: Readonly<Partial<Record<OwnStepView['kind'], string>>> = {
 };
 
 // All that is offered on a workflow without an Implementer, in the server's order but for two things:
-// what leads on from a stop comes first, and Abort last. No session is there to read a message.
+// what leads on from a stop comes first, and Abort last. Restart gives way to the answers of a stop,
+// which lead on without starting again. No session is there to read a message.
 function ownWorkflowActs(job: JobSummary, offered: readonly ShownAction[], answers: boolean): HTMLElement[] {
-  const rank = ({ action }: ShownAction): number => (action === 'abort' ? 2 : job.state === 'needs_human' && (action === 'retry' || action === 'restart') ? 0 : 1);
+  const rank = ({ action }: ShownAction): number => (action === 'abort' ? 2 : job.state === 'needs_human' && (action === 'retry' || (action === 'restart' && !answers)) ? 0 : 1);
   const shown = offered.filter(({ action }) => answers || (action !== 'goon' && !MESSAGE_ACTIONS.includes(action))).sort((a, b) => rank(a) - rank(b));
   const lead = shown.find(({ danger }) => !danger);
   const note = job.state === 'running_step' && job.own_step !== undefined ? PAUSE_NOTES[job.own_step.kind] : undefined;

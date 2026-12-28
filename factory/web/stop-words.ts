@@ -154,6 +154,10 @@ const STOPS = {
     reason: 'Question', button: () => 'Answer',
     sentence: (job: JobRow) => job.error?.message || 'A workflow step asks a question.',
   },
+  workflow_edge_question: {
+    reason: 'Question', button: () => 'Answer',
+    sentence: (job: JobRow) => job.error?.message || 'A workflow step has used up its rounds. Is its result good enough to go on?',
+  },
   workflow_auth_refresh_required: {
     reason: 'Agent sign-in required', button: (job: JobRow) => (job.early_step === true ? 'Retry' : 'Tell it to go on'),
     sentence: (job: JobRow) => (job.early_step === true ? 'Sign in to the agent on this machine, then retry the step.' : 'Sign in to the agent on this machine, then tell it to go on.'),
@@ -317,7 +321,9 @@ const EARLY_STOP: StopWords = {
   reason: 'Workflow stopped', button: () => 'Open the job',
   sentence: (job: JobRow) => `The workflow stopped${said(job)}. Restart it from the beginning, or abort.`,
 };
-const restartOnly = (job: JobRow): boolean => job.state === 'needs_human' && job.early_step === true && listedActions(job).some((shown) => shown.action === 'restart');
+// A stop that takes an answer has words of its own, also where it offers Restart beside it.
+const takesAnswer = (job: JobSummary): boolean => listedActions(job).some((shown) => shown.action === 'answer-yes');
+const restartOnly = (job: JobRow): boolean => job.state === 'needs_human' && job.early_step === true && !takesAnswer(job) && listedActions(job).some((shown) => shown.action === 'restart');
 // The words of the stop a job stands at. The server's actions tell where an early stop leads on only
 // by Restart, so the sentence that asks for it stands only where that button does. A judgement always
 // has Retry.

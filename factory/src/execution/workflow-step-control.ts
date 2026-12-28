@@ -4,17 +4,25 @@
 import { access, constants, readdir } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobStore, oldRun } from '../jobs.js';
+import { MAX_SUMMARY_CHARS } from '../last-review.js';
 import type { OwnAnswer, OwnStepOutcome } from '../own-step-result.js';
+import { safeText } from '../review-results.js';
 import type { RunnerRequest } from '../runner.js';
 import { ANSWERED_STOPS, EARLY_RETRY_STOPS, OWN_STEP_STOPS } from '../stops.js';
-import { checkpointRedactor, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
-import { READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
+import { checkpointRedactor, positionOf, samePosition, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
+import { budgetOf, READ_ONLY_SCRUB } from '../workflow-checkpoint-budget.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
-import { ownSequence } from '../workflow-graph.js';
+import { evaluateSequential, resolveNode, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
+import { ownSequence, place } from '../workflow-graph.js';
+import { contextOf, routedResult } from '../workflow-recovery.js';
 import { OWN_STEP_HANDLER } from '../workflow-schema.js';
-import { readVerifiedSnapshot } from '../workflow-snapshot.js';
+import { canonical, readVerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { mayRunAgain, OWN_COMMAND_UNKNOWN } from './own-command.js';
+import type { SettingsPort } from './ports.js';
+import { reviewRedactor } from './review-denials.js';
 import { stepHandler } from './workflow-dispatch-adapters.js';
+import { type Recovery, RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 
 export async function atEarlyOwnStep(jobs: Pick<JobStore, 'dir'>, job: Job): Promise<boolean> {
   if (job.state === 'running_step' || job.paused?.from === 'running_step') {
@@ -138,6 +146,129 @@ export const NO_TRANSITION_FOR_NO = 'The last answer was No, and this workflow h
 export const questionAsked = (stepId: string, question: string, last?: string): { code: string; message: string } => ({
   code: WORKFLOW_QUESTION, message: `The step ${stepId} asks: ${question}${last === undefined ? '' : `\n${last}`}`,
 });
+
+// What a Retry or an answer takes away in the checkpoint before the job leaves its stop. A result
+// whose decision led nowhere gets a new visit of its step, and after an unhandled No the next answer
+// opens a visit of the same question. An answer to a command keeps its launch mark until the step
+// marks the answer in its place.
+export async function takeStepRequest(job: Job, { store, snapshot, checkpoint }: Recovery, request: AnswerRequest | { kind: 'retry'; asked_at?: string | undefined }): Promise<StepAnswer | undefined> {
+  const question = job.error?.code === WORKFLOW_QUESTION;
+  const answer = request.kind === 'answer' ? stepAnswer(request, checkpoint, question) : undefined;
+  const again = checkpoint !== undefined && (request.kind === 'retry' ? mayRunAgain(job, snapshot.payload.workflow, checkpoint, request.asked_at)
+    : question && checkpoint.attempts[checkpoint.position.attempt ?? '']?.disposition === 'completed');
+  if (!again) {
+    return answer;
+  }
+  try {
+    await store.amend((next) => {
+      const { position, decisions: { last } } = next;
+      if (position.attempt !== null && job.error?.code === OWN_COMMAND_UNKNOWN) {
+        // Without the mark of its launch the command runs again in the same visit.
+        delete next.attempts[position.attempt]?.own_launch;
+        delete next.attempts[position.attempt]?.admitted_at;
+        return true;
+      }
+      if (position.attempt === null || last?.decision.kind !== 'needs_human' || last.decision.reason.code !== 'unhandled_result' || last.decision.source.attempt !== position.attempt) return false;
+      position.attempt = null;
+      delete next.results[position.stepId];
+      return true;
+    });
+  } catch (error) {
+    if (!question) {
+      throw error;
+    }
+    console.error(error);
+    throw answerUnsaved();
+  }
+  return answer;
+}
+
+// The stop at which a person says whether the result of a step is good enough, because the failure
+// edge that it selects has used its cap. See ADR 0006, When the rounds run out.
+export const WORKFLOW_EDGE_QUESTION = 'workflow_edge_question';
+
+interface UsedCap { attempt: string; edgeIndex: number; result: WorkflowResult; question: string }
+
+// Undefined unless the decision is the stop of the completed failure at the cursor, in a workflow of
+// own steps alone, and that failure still selects the same used-up edge and stops at the same step.
+function usedCap(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, decision: WorkflowDecision | undefined): UsedCap | undefined {
+  const position = positionOf(checkpoint);
+  const { stepId, attempt } = position;
+  const result = checkpoint.results[stepId];
+  if (!ownSequence(workflow) || decision?.kind !== 'needs_human' || decision.reason.code !== 'edge_cap' || !samePosition(decision.source, position)
+    || attempt === null || checkpoint.attempts[attempt]?.disposition !== 'completed' || result?.attempt !== attempt || result.status !== 'fail') {
+    return undefined;
+  }
+  const { edgeIndex, cap } = decision.reason;
+  const context = contextOf(checkpoint, Date.now(), undefined);
+  const selected = evaluateSequential(workflow, position, result, context);
+  const edge = workflow.transitions?.[edgeIndex];
+  const target = place(workflow.flow).find(({ node }) => node.id === edge?.to)?.node;
+  const to = target === undefined ? undefined : resolveNode(target, context);
+  if (selected.kind !== 'needs_human' || selected.at !== decision.at || canonical(selected.reason) !== canonical(decision.reason) || to === undefined) {
+    return undefined;
+  }
+  return {
+    attempt, edgeIndex, result,
+    question: `The step ${stepId} sent the work back to ${to.id} ${cap} ${cap === 1 ? 'time' : 'times'}, the most this workflow allows. Is its result good enough to go on?`,
+  };
+}
+
+const edgeQuestion = ({ question }: UsedCap, last?: string): { code: string; message: string } => ({ code: WORKFLOW_EDGE_QUESTION, message: `${question}${last === undefined ? '' : `\n${last}`}` });
+
+// The question in place of the stop that the decision has elsewhere. Undefined keeps that stop.
+export async function edgeQuestionAt(ports: WorkflowPorts, job: Job, decision: WorkflowDecision): Promise<{ code: string; message: string } | undefined> {
+  if (job.state !== 'running_step' || decision.kind !== 'needs_human' || decision.reason.code !== 'edge_cap') {
+    return undefined;
+  }
+  const { snapshot, checkpoint } = await validateRecovery(ports, job);
+  const used = checkpoint === undefined ? undefined : usedCap(snapshot.payload.workflow, checkpoint, decision);
+  return used === undefined ? undefined : edgeQuestion(used);
+}
+
+// The ID of the route that an answer chose, which is not the ID of the stop on the same visit.
+const capRouteId = (attempt: string): string => `cap:${attempt}`;
+
+// The cap that the job asks about: the applied decision that its stop published, not yet answered.
+// The ID of that decision names the visit, so an answer cannot land on another visit of the step.
+// A visit that already has an answer, or the applied route of one, takes no other.
+function askedCap(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1 | undefined): UsedCap {
+  const { pending = null, last = null, applied = [] } = checkpoint?.decisions ?? {};
+  const used = checkpoint === undefined || pending !== null || last === null || last.id !== job.workflow_decision || !applied.includes(last.id) ? undefined : usedCap(workflow, checkpoint, last.decision);
+  if (used === undefined || last?.id !== `result:${used.attempt}` || applied.includes(capRouteId(used.attempt)) || checkpoint?.attempts[used.attempt]?.cap_answer !== undefined) {
+    throw new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
+  }
+  return used;
+}
+
+// Take the answer at a used-up cap. One write saves it on the visit together with the route that it
+// chose, and recovery applies that route once. Before that write the job still asks, also after a
+// restart. Yes routes the visit as a pass. No follows the failure edge once more. Whether the job may
+// start another step is asked of its round and cost limits as always.
+export async function answerEdgeQuestion(ports: Pick<WorkflowPorts, 'store'> & { settings: SettingsPort }, job: Job, { store, snapshot, checkpoint }: Recovery, { answer, text }: AnswerRequest): Promise<Job> {
+  const { workflow } = snapshot.payload;
+  const asked = askedCap(job, workflow, checkpoint);
+  // Keep the core.transition call form so the transitions test can find it.
+  const core = ports.store;
+  const next = await core.transition(job, 'running_step', 'answer_step');
+  try {
+    // Redact before the cut, which could leave part of a secret visible.
+    const words = safeText(text, await reviewRedactor(ports.settings, job)).slice(0, MAX_SUMMARY_CHARS);
+    await store.amend((saved) => {
+      const { attempt, edgeIndex, result } = askedCap(job, workflow, saved);
+      saved.attempts[attempt]!.cap_answer = { answer, text: words };
+      const context = contextOf(saved, Date.now(), budgetOf(snapshot));
+      const decision = evaluateSequential(workflow, positionOf(saved), routedResult(result, saved.attempts), context, undefined, answer === 'no' ? edgeIndex : undefined);
+      saved.decisions.pending = { id: capRouteId(attempt), decision };
+      return true;
+    });
+  } catch (error) {
+    console.error(error);
+    await core.transition(next, 'needs_human', 'stop_step', edgeQuestion(asked, ANSWER_UNSAVED));
+    throw answerUnsaved();
+  }
+  return next;
+}
 
 // Yes is a pass with the words as the summary, and No is a failure. The text is redacted.
 export function answerOutcome({ yes, text }: OwnAnswer, at: string, question = false): OwnStepOutcome {

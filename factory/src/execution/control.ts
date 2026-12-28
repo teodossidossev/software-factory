@@ -28,12 +28,12 @@ import { readCheckNotes } from './check-notes.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
-import { atCommandStop, commandStop, factoryRetryRefused, mayRunAgain, OWN_COMMAND_UNKNOWN } from './own-command.js';
+import { atCommandStop, commandStop, factoryRetryRefused } from './own-command.js';
 import { atJudgement, judgeRetryRefused } from '../own-step-result.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { classicRunGone, refuseOldRun } from './workflow-dispatch.js';
 import { validateRecovery, workflowReplay } from './workflow-dispatch-recovery.js';
-import { answerUnsaved, atEarlyOwnStep, checkStepRequest, checkStepWorktree, type StepAnswer, stepAnswer, WORKFLOW_QUESTION, workflowOver } from './workflow-step-control.js';
+import { answerEdgeQuestion, answerUnsaved, atEarlyOwnStep, checkStepRequest, checkStepWorktree, type StepAnswer, takeStepRequest, WORKFLOW_EDGE_QUESTION, workflowOver } from './workflow-step-control.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { checkMrWorktree } from './mr-limit.js';
 import { refuseDesignHold } from './workflow-design-proof.js';
@@ -568,39 +568,23 @@ export class ControlPart {
     return validateRecovery({ store: this.#store, locks: this.#locks, settings: this.#settings }, job);
   }
 
-  // Retry before the first change. A result whose decision led nowhere gets a new visit of its
-  // step, which the checkpoint has before the job leaves its stop. Any other saved result is
+  // Retry before the first change, and a person's answer there. A saved result that led somewhere is
   // followed, and a session without one runs again. A shell command runs again only where its own
   // two stops asked for it. An edge of the template for a command of the user is not asked.
-  // An answer to a command keeps its launch mark until the step marks the answer in its place.
-  // After an unhandled No the next answer opens a visit of the same question.
+  // An answer at a used-up edge cap is saved with its route here, and the walk applies that route.
   #enterStep(workspace: string, ticket: string, request: Extract<RunnerRequest, { kind: 'retry' | 'answer' }> & AskedAt): Promise<{ state: JobState; iteration: number; branch: string }> {
     return lockedJob(this.#locks, { workspace, ticket }, async () => {
       const job = await this.#store.job(workspace, ticket);
       if (!(await checkStepRequest(this.#store.jobs, job, request))) {
         throw new FactoryError('invalid_state', `The job is not at a step before its first change; it is ${job.state}.`);
       }
-      const { store, snapshot, checkpoint } = await this.#recovery(job);
+      const recovery = await this.#recovery(job);
       // A person's Retry can bring a judgement before the factory's own one gets here.
-      if (request.by_factory === true && atJudgement(job, checkpoint)) throw judgeRetryRefused();
-      const question = job.error?.code === WORKFLOW_QUESTION;
-      const answer = request.kind === 'answer' ? stepAnswer(request, checkpoint, question) : undefined;
-      const again = checkpoint !== undefined && (answer === undefined ? mayRunAgain(job, snapshot.payload.workflow, checkpoint, request.asked_at)
-        : question && checkpoint.attempts[checkpoint.position.attempt ?? '']?.disposition === 'completed');
-      await (!again ? undefined : store.amend((next) => {
-        const { position, decisions: { last } } = next;
-        if (position.attempt !== null && job.error?.code === OWN_COMMAND_UNKNOWN) {
-          // Without the mark of its launch the command runs again in the same visit.
-          delete next.attempts[position.attempt]?.own_launch;
-          delete next.attempts[position.attempt]?.admitted_at;
-          return true;
-        }
-        if (position.attempt === null || last?.decision.kind !== 'needs_human' || last.decision.reason.code !== 'unhandled_result' || last.decision.source.attempt !== position.attempt) return false;
-        position.attempt = null;
-        delete next.results[position.stepId];
-        return true;
-      }).catch((error: unknown) => { throw question ? (console.error(error), answerUnsaved()) : error; }));
-      const next = answer === undefined ? await this.#store.transition(job, 'running_step', 'retry_step') : await this.#store.transition(job, 'running_step', 'answer_step');
+      if (request.by_factory === true && atJudgement(job, recovery.checkpoint)) throw judgeRetryRefused();
+      const atCap = request.kind === 'answer' && job.error?.code === WORKFLOW_EDGE_QUESTION;
+      const answer = atCap ? undefined : await takeStepRequest(job, recovery, request);
+      const next = atCap ? await answerEdgeQuestion({ store: this.#store, settings: this.#settings }, job, recovery, request)
+        : request.kind === 'retry' ? await this.#store.transition(job, 'running_step', 'retry_step') : await this.#store.transition(job, 'running_step', 'answer_step');
       await this.#peers.reviews.startReview(next, answer);
       if (answer?.saved === false) {
         throw answerUnsaved();

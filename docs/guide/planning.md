@@ -548,8 +548,9 @@ For any workflow of your own:
   start** after you fill in the goal and outcome. For a Task you write by hand, put
   `workflow: quick-look` in its header. The steps then run as the file says. What the settings
   files change in the workspace's default workflow does not reach it.
-- **Use it for the whole workspace** with `extends: quick-look` in `workflows/<workspace>.yaml`. That
-  file can then change its steps, as it changes those of the classic workflow.
+- **Use it for the whole workspace** with **Make default** on the page **Workflows**, or by hand with
+  `extends: quick-look` in `workflows/<workspace>.yaml`. That file can then change its steps, as it
+  changes those of the classic workflow.
 
 The plan check, the plan's approval and the messages after a landing always follow the workspace's
 settings, so while those have an error no job starts. A job keeps the workflow it started with; a

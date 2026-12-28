@@ -336,6 +336,9 @@ export interface Checks {
   BudgetCalibrationRow: Copy<BudgetCalibrationRow, NonNullable<ServerGoals['budget_calibration']>['rows'][number]>;
   BudgetCalibration: Copy<BudgetCalibration, NonNullable<ServerGoals['budget_calibration']>>;
   WorkflowViewSource: Same<WorkflowViewSource, DashboardWorkflow.WorkflowViewSource>;
+  WorkflowViewSettingsFile: Same<WorkflowViewSettingsFile, DashboardWorkflow.WorkflowViewSettingsFile>;
+  WorkflowViewFile: Same<WorkflowViewFile, DashboardWorkflow.WorkflowViewFile>;
+  WorkflowViewFrom: Same<WorkflowViewFrom, DashboardWorkflow.WorkflowViewFrom>;
   WorkflowViewStep: Copy<WorkflowViewStep, Extract<ServerWorkflowOk['nodes'][number], { type: 'step' }>>;
   WorkflowViewGroup: Copy<WorkflowViewGroup, Extract<ServerWorkflowOk['nodes'][number], { type: 'group' }>>;
   WorkflowViewNode: Copy<WorkflowViewNode, ServerWorkflowOk['nodes'][number]>;

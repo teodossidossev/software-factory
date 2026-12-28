@@ -3,7 +3,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import type { Config } from './config.js';
 import {
-  modelOrNull, NOT_SHOWN, type WorkflowViewCheckPolicy, type WorkflowViewNode, type WorkflowViewPlanning, type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy, type WorkflowViewSetting,
+  modelOrNull, NOT_SHOWN, type WorkflowViewCheckPolicy, type WorkflowViewFrom, type WorkflowViewNode, type WorkflowViewPlanning, type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy, type WorkflowViewSetting,
   type WorkflowViewStep,
 } from './dashboard-workflow.js';
 import { MAX_REVISION_ROUNDS, WORKSPACE_NAME_PATTERN } from './registry.js';
@@ -16,7 +16,7 @@ import { differencesExtend, isCompleteDefinition, parseSource, readOverlay, read
 export type WorkflowViewAgent = 'claude' | 'codex';
 // The value without the edited file. With workspaces.json as the source, null leaves the choice
 // to each workspace. Null can also mean the agent or policy default applies, or no rounds are set.
-export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json' | 'task_check'; setting: string | null };
+export type WorkflowViewBelow = { value: WorkflowValue | null; from: WorkflowViewFrom | 'workspaces.json' | 'task_check'; setting: string | null };
 // own is true for explicit nulls too. A null step value falls back to the value below that file, which
 // counts the differences of the workspace's own file.
 // Marks identify model names the page cannot show.

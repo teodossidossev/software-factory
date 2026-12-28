@@ -39,6 +39,8 @@ const QUEUED_TICKET = 'SF-24';
 // The pages of two workflows of the list: one that can be used, and one that names a missing skill.
 const SYMPHONY_PAGE = `#workflows?ws=${WS}&id=symphony`;
 const READ_GUIDE_PAGE = `#workflows?ws=${WS}&id=read-guide`;
+// The page of one that starts from the workspace's default, whose values say where they come from.
+const QUICK_CHECK_PAGE = `#workflows?ws=${WS}&id=quick-check`;
 // The editor of the first one's file.
 const SYMPHONY_EDIT_PAGE = `${SYMPHONY_PAGE}&mode=edit`;
 // The setups of a new workflow.
@@ -75,6 +77,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow?view=compare', { selector: `.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:${WS}:"]) [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'max' }],
   [SYMPHONY_PAGE, { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' }],
   [READ_GUIDE_PAGE, { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' }],
+  [QUICK_CHECK_PAGE, { selector: '#workflow-file:has([data-wfstep="implement"][aria-pressed="true"]) .wf-inspector .wf-dl dd', text: 'low · set in this file' }],
   [SYMPHONY_EDIT_PAGE, { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' }],
   [NEW_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 4 }],
   [IMPORT_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' }],
@@ -135,10 +138,10 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board', '#board?q=garden'], 'board-cards.ts': ['#board', '#board?q=garden'], 'coordinator.ts': ['#board', '#board?q=garden'],
   // A change that deletes the script still asks for its pages.
   'home.ts': ['#board'],
-  'workflows.ts': ['#workflows', ...START_PAGES, '#new-ticket'], 'workflow-default.ts': ['#workflows'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE, ...START_PAGES],
+  'workflows.ts': ['#workflows', ...START_PAGES, '#new-ticket'], 'workflow-default.ts': ['#workflows'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE, QUICK_CHECK_PAGE, SYMPHONY_EDIT_PAGE, ...START_PAGES],
   'workflow-file-editor.ts': [SYMPHONY_EDIT_PAGE, ...START_PAGES], 'workflow-file-start.ts': START_PAGES,
   'workflow-view.ts': ['#workflow', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', SYMPHONY_PAGE, `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT_PAGE], 'workflow-yaml.ts': ['#workflow?view=yaml', READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE], 'workflow-step.ts': ['#workflow'],
-  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP_PAGE, '#workflow?view=compare', SYMPHONY_PAGE],
+  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP_PAGE, '#workflow?view=compare', SYMPHONY_PAGE, QUICK_CHECK_PAGE],
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings/digest'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings/workspaces', '#settings/digest'], 'planning-source.ts': ['#new-ticket', `#${WS}/SF-4/ticket`],

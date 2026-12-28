@@ -1407,14 +1407,21 @@ interface BudgetCalibration {
 
 type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared' | 'task_check';
 
+type WorkflowViewSettingsFile = 'shared' | 'overlay';
+// Only the page of an own file of differences has the last two: own is that file, base the own file
+// that the workspace's settings under it extend.
+type WorkflowViewFile = WorkflowViewSettingsFile | 'own' | 'base';
+// Where a value comes from: a file, a setting of the environment or the factory.
+type WorkflowViewFrom = WorkflowViewFile | 'setting' | 'default';
+
 // when is the effective condition. template_when is the template's condition.
-// The *_in fields name the settings file that supplied a value. Null means no settings file.
+// The *_in fields name the file that supplied a value. Null means none of these files.
 interface WorkflowViewStep {
   type: 'step';
   id: string;
   parent: string;
   origin: 'template' | 'inserted';
-  added_in?: 'shared' | 'overlay' | null;
+  added_in?: WorkflowViewSettingsFile | null;
   overlay_paths: string[];
   template_when: string | null;
   executor: string;
@@ -1431,29 +1438,29 @@ interface WorkflowViewStep {
   launch_settings?: { model: string | null; effort: string | null } | null;
   model: string | null;
   model_from: WorkflowViewSource;
-  model_in: 'shared' | 'overlay' | null;
+  model_in: WorkflowViewFile | null;
   effort: string | null;
   effort_from: WorkflowViewSource;
-  effort_in: 'shared' | 'overlay' | null;
+  effort_in: WorkflowViewFile | null;
   when: string | null;
   session: 'fresh' | { resume: string } | null;
   escalate: boolean | null;
   skills: string[];
   // Null means the step supplies no skill list or its launch cannot use one.
   skills_from?: 'step' | null;
-  skills_in?: 'shared' | 'overlay' | null;
+  skills_in?: WorkflowViewFile | null;
   principles: string[];
   timeout_ms: number | null;
   budget: { cost_usd: number | null; codex_tokens: number | null } | null;
   optional: boolean;
   enabled: boolean;
-  enabled_in?: 'shared' | 'overlay' | null;
+  enabled_in?: WorkflowViewFile | null;
   // Simplify uses this setting when no file sets enabled.
   enabled_setting?: WorkflowViewSetting | null;
   // Skill steps default to fix, or to comments in a workflow of the workspace's own steps alone, where
   // fail stands too. Other steps have null findings.
   findings?: 'fix' | 'comments' | 'fail' | null;
-  findings_in?: 'shared' | 'overlay' | null;
+  findings_in?: WorkflowViewFile | null;
   floor: 'tests' | 'e2e' | 'review' | 'evidence' | null;
   command: string | null;
   lock: string | null;
@@ -1544,10 +1551,10 @@ interface WorkflowViewPlanningStage {
   // Only the request stage has this source.
   planning_source: WorkflowViewPolicyValue | null;
   // The planner session lists ChatGPT skills separately only if they differ from Claude's list.
-  skills?: Array<{ agent: 'claude' | 'codex' | 'chatgpt'; skills: string[]; skills_from: 'step' | null; skills_in: 'shared' | 'overlay' | null }>;
+  skills?: Array<{ agent: 'claude' | 'codex' | 'chatgpt'; skills: string[]; skills_from: 'step' | null; skills_in: WorkflowViewSettingsFile | null }>;
 }
 
-type WorkflowViewRevisionSource = 'overlay' | 'shared' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
+type WorkflowViewRevisionSource = WorkflowViewSettingsFile | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
 
 // Null model or effort leaves the choice to Codex. Null rounds means the cap is unknown.
 // A null from workspaces.json in the shared view means each workspace can have its own value.
@@ -1563,7 +1570,7 @@ interface WorkflowViewRevisionPolicy {
 // A null value can mean the executor chooses its own default or the value is unknown.
 interface WorkflowViewPolicyValue {
   value: string | null;
-  from: 'overlay' | 'shared' | 'setting' | 'default';
+  from: WorkflowViewSettingsFile | 'setting' | 'default';
   setting: string | null;
 }
 
@@ -1590,7 +1597,7 @@ interface WorkflowViewPlanning {
 interface WorkflowViewLanding {
   note: string;
   stages: WorkflowViewPlanningStage[];
-  messages: Array<{ id: string; to: string; text: string; sample: string; added_in: 'shared' | 'overlay' }>;
+  messages: Array<{ id: string; to: string; text: string; sample: string; added_in: WorkflowViewSettingsFile }>;
 }
 
 // The _shared selection uses the shared settings alone.
@@ -1599,6 +1606,9 @@ type WorkflowViewSelection =
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean;
     // Present when the workspace's settings extend a workflow of its own: that file's label.
     own_file?: string;
+    // Only on the page of one workflow: its file holds only differences, and the ID of the own file
+    // that the settings under it extend.
+    differences?: true; base_id?: string;
     // One line for people, as the workflow's file has it.
     description?: string;
     planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
@@ -1608,12 +1618,12 @@ type WorkflowViewSelection =
     job_limits?: Record<
       | 'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget'
       | 'quick_fix_max_lines' | 'quick_fix_max_files' | 'tool_stall_minutes',
-      { value: number | { tokens_per_block: number; changed_lines_per_block: number }; from: 'overlay' | 'shared' | 'setting' | 'default'; setting: string }
+      { value: number | { tokens_per_block: number; changed_lines_per_block: number }; from: WorkflowViewFrom; setting: string }
     >;
     // A job with Claude review set to every skips the Codex gate.
     job_reviews?: Record<
       'claude_review' | 'gate_level' | 'gate_full_paths' | 'sensitive_paths',
-      { value: string | string[]; from: 'overlay' | 'shared' | 'setting' | 'default'; setting: string }
+      { value: string | string[]; from: WorkflowViewFrom; setting: string }
     >;
     settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
@@ -1621,7 +1631,7 @@ type WorkflowViewSelection =
       // own means this settings file explicitly sets the choice, even to null.
       // below is the value that would apply if this file left the choice unset.
       agent?: 'claude' | 'codex'; values?: Array<string | number | boolean>; own: boolean;
-      below: { value: string | number | boolean | null; from: 'overlay' | 'shared' | 'setting' | 'default' | 'workspaces.json' | 'task_check'; setting: string | null };
+      below: { value: string | number | boolean | null; from: WorkflowViewFrom | 'workspaces.json' | 'task_check'; setting: string | null };
       // The marks distinguish model names withheld from the response.
       mark?: string; below_mark?: string;
     }>;

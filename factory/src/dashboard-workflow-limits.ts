@@ -1,6 +1,6 @@
 // Limits and transition caps for the Workflow page. Use claimLimits so the page agrees
 // with the values a new job would freeze.
-import type { WorkflowViewConfig, WorkflowViewPolicyValue } from './dashboard-workflow.js';
+import type { WorkflowViewConfig, WorkflowViewFileOf, WorkflowViewFrom } from './dashboard-workflow.js';
 import type { LoadedWorkflow } from './workflow.js';
 import { type Cap, CAP_LIMITS, type LimitName, type Limits, limitSetting, technicalRetries } from './workflow-schema.js';
 import { claimLimits, type LimitSource } from './workflow-snapshot.js';
@@ -25,7 +25,7 @@ export type WorkflowViewLimits = {
 };
 
 // The setting name is present even when a file supplies the value.
-export type WorkflowViewJobLimits = Record<LimitName, { value: number | Budget; from: WorkflowViewPolicyValue['from']; setting: string }>;
+export type WorkflowViewJobLimits = Record<LimitName, { value: number | Budget; from: WorkflowViewFrom; setting: string }>;
 
 export function limitsOf(value: Limits): WorkflowViewLimits {
   return {
@@ -39,10 +39,13 @@ export function limitsOf(value: Limits): WorkflowViewLimits {
   };
 }
 
-const FROM: Readonly<Record<LimitSource, WorkflowViewPolicyValue['from']>> = { overlay: 'overlay', shared: 'shared', environment: 'setting', template: 'default', default: 'default' };
+const FROM: Readonly<Record<LimitSource, WorkflowViewFrom>> = { overlay: 'overlay', shared: 'shared', environment: 'setting', template: 'default', default: 'default' };
 
-export const jobLimitsOf = (loaded: LoadedWorkflow, config: WorkflowViewConfig): WorkflowViewJobLimits =>
-  Object.fromEntries(claimLimits(loaded, loaded.workflow.limits, config).map(({ field, value, source }) => [field, { value, from: FROM[source], setting: limitSetting(field) }])) as WorkflowViewJobLimits;
+// A claim counts the workspace's own files as its overlay. fileOf tells them apart where it names them.
+export const jobLimitsOf = (loaded: LoadedWorkflow, config: WorkflowViewConfig, fileOf: WorkflowViewFileOf): WorkflowViewJobLimits =>
+  Object.fromEntries(claimLimits(loaded, loaded.workflow.limits, config).map(({ field, value, source }) => [
+    field, { value, from: (source === 'overlay' ? fileOf(['limits', field]) : null) ?? FROM[source], setting: limitSetting(field) },
+  ])) as WorkflowViewJobLimits;
 
 // Resolve named caps against the job's stalled-round limits, as edgeCapSettings does.
 export function resolvedCap(cap: Cap | null | undefined, limits: WorkflowViewJobLimits): number | null {

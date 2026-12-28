@@ -95,6 +95,7 @@ const SHARED = ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/cha
 // The pages of two workflows of the list: one that can be used, and one that names a missing skill.
 const SYMPHONY = '#workflows?ws=fixture&id=symphony';
 const READ_GUIDE = '#workflows?ws=fixture&id=read-guide';
+const QUICK_CHECK = '#workflows?ws=fixture&id=quick-check';
 const SYMPHONY_EDIT = '#workflows?ws=fixture&id=symphony&mode=edit';
 // The setups of New workflow and Import workflow.
 const NEW_WORKFLOW = '#workflows?ws=fixture&mode=new';
@@ -115,9 +116,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflows.ts', ['#workflows', NEW_WORKFLOW, IMPORT_WORKFLOW, '#new-ticket']],
     // "Make default" in its rows.
     ['workflow-default.ts', ['#workflows']],
-    // The page of one of them: its steps, which the scripts of the settings draw, and a file with a problem.
-    // The editor and the two setups are modes of it.
-    ['workflow-file.ts', [SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW]],
+    // The page of one of them: its steps, which the scripts of the settings draw, a file with a problem and
+    // a file of differences, whose values have their sources. The editor and the two setups are modes of it.
+    ['workflow-file.ts', [SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW]],
     ['workflow-file-editor.ts', [SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW]],
     ['workflow-file-start.ts', [NEW_WORKFLOW, IMPORT_WORKFLOW]],
     // The page's head with the button of the third view, and that view.
@@ -133,7 +134,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The part after the job, and a message's details, which the details' own script opens too.
     ['workflow-landing.ts', ['#workflow', '#workflow/tell_team']],
     // The comparison has the words of the rows, and a panel of the details once a cell is open.
-    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY]], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP, '#workflow?view=compare', SYMPHONY]], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
+    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY]], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP, '#workflow?view=compare', SYMPHONY, QUICK_CHECK]], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     // The page of Stats, and what it draws of the weekly delivery; its warnings and jobs share a script with the Digest.
     ['stats-page.ts', ['#stats']], ['goals.ts', ['#stats']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the controls of Digest settings share one script; the
@@ -237,7 +238,7 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   }
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, CODEX_STEP, RESULTS].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, CODEX_STEP, RESULTS].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
   assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
@@ -1483,7 +1484,9 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // rail, the second for the reason over the file and the line of the skill. The default is only named.
   assert.deepEqual(PAGES.get(SYMPHONY), { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' });
   assert.deepEqual(PAGES.get(READ_GUIDE), { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' });
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow?view=compare'), ALL.indexOf('#digest') + 1), ['#workflow?view=compare', SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, '#digest']);
+  // The third for the source of the value that it changes, at the step that is open first.
+  assert.deepEqual(PAGES.get(QUICK_CHECK), { selector: '#workflow-file:has([data-wfstep="implement"][aria-pressed="true"]) .wf-inspector .wf-dl dd', text: 'low · set in this file' });
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow?view=compare'), ALL.indexOf('#digest') + 1), ['#workflow?view=compare', SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, '#digest']);
   // The editor waits for the numbered text, its two buttons and the words beside Save.
   assert.deepEqual(PAGES.get(SYMPHONY_EDIT), { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' });
   // The setups wait for the list of the workflows, which has the names in use: New for its name, its
@@ -1602,6 +1605,8 @@ test('the fixture\'s three workflow files are answered as the dashboard answers 
     assert.equal(steps(usual).find(([id]) => id === 'implement')![1], 'medium');
     assert.deepEqual(quick.job_reviews, usual.job_reviews);
     assert.ok(symphony?.state === 'ok' && guide?.state === 'invalid');
+    // Only the third holds differences, and the settings of the demo extend no own file.
+    assert.deepEqual([symphony.differences, quick.differences, quick.base_id], [undefined, true, undefined]);
     assert.deepEqual(symphony.nodes.flatMap((node) => (node.type === 'step' ? [node.id] : [])), ['idea', 'like_it', 'score']);
     assert.deepEqual([guide.diagnostic.message, answers[1]!.saved_text!.split('\n')[guide.diagnostic.line! - 1]], ['This workflow names a skill that is not installed.', '      skills: [new-reader] # not installed on every machine']);
   } finally {

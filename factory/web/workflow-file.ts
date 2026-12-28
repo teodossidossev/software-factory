@@ -147,7 +147,8 @@ function wffShow(view: typeof wff.view, pressed = false): void {
   }
 }
 
-// Lends the workflow to the helpers without what would let them change it.
+// Lends the workflow to the helpers without what would let them change it. A value says where it comes
+// from only where the file holds differences. Any other page gives each value alone.
 function wffDraw<T>(data: WorkflowFilePayload, ids: boolean, draw: (shown: WfShown | null) => T): T {
   const { selection, codex_defaults: codex } = data;
   let shown: WfShown | null = null;
@@ -155,7 +156,7 @@ function wffDraw<T>(data: WorkflowFilePayload, ids: boolean, draw: (shown: WfSho
     const { choices: _choices, ...alone } = selection;
     shown = alone;
   }
-  return wpWithWorkspace({ workspaces: data.workspaces, selection: shown ?? selection, can_edit_overlay: false, ...(codex === undefined ? {} : { codex_defaults: codex }) }, () => draw(shown), { ids, sources: false });
+  return wpWithWorkspace({ workspaces: data.workspaces, selection: shown ?? selection, can_edit_overlay: false, ...(codex === undefined ? {} : { codex_defaults: codex }) }, () => draw(shown), { ids, sources: shown?.differences === true });
 }
 
 function wffSelect(key: string, focus = false): void {

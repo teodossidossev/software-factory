@@ -16,7 +16,7 @@ function wpEntryName(workspace: string): string {
   const draft = workspace === wf.workspace ? undefined : ed.drafts.get(workspace);
   return `${workspace === WP_ALL ? 'All workspaces' : workspace}${draft !== undefined && edDirty(draft) ? ' · not saved' : ''}`;
 }
-// Whether a value says where it comes from. Only the page of one workflow leaves that out.
+// Whether a value says where it comes from. Only the page of a complete workflow leaves that out.
 const wpSay = { sources: true };
 const wpSourced = (value: string, source: string): string => (wpSay.sources ? `${value}${source}` : value);
 
@@ -124,7 +124,7 @@ function wpPair(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
 }
 
 type WpChosen = 'enabled' | 'executor' | 'rounds' | 'findings' | 'plan_findings';
-interface WpItem { value: string | number | boolean | null; from: WorkflowViewPolicyValue['from'] | 'workspaces.json' | 'task_check'; setting: string | null }
+interface WpItem { value: string | number | boolean | null; from: WorkflowViewFrom | 'workspaces.json' | 'task_check'; setting: string | null }
 interface WpValue { label: string; field: WpField | WpChosen; codex: boolean; item: WpItem }
 
 const wpSetting = (shown: WfShown, name: string): WorkflowViewSetting | undefined => shown.settings.find((setting) => setting.name === name);
@@ -285,7 +285,17 @@ const WF_FIELDS: Readonly<Record<string, string>> = {
 };
 const WF_FLOORS: Readonly<Record<string, string>> = { tests: 'the tests must pass', e2e: 'the end-to-end specs must pass', review: 'a review must pass', evidence: 'the evidence must be there' };
 
-const wfFileWords = (file: 'shared' | 'overlay'): string => (wpAll() ? 'set for all workspaces' : file === 'shared' ? 'from the shared settings' : 'set for this workspace');
+// The projection that is drawn has the ID of the own file under the settings.
+function wfFileWords(file: WorkflowViewFile): string {
+  if (file === 'own') {
+    return 'set in this file';
+  }
+  if (file === 'base') {
+    const id = wf.selection?.state === 'ok' ? wf.selection.base_id : undefined;
+    return `from ${id === undefined ? 'the workflow under the settings' : workflowName({ id })}`;
+  }
+  return wpAll() ? 'set for all workspaces' : file === 'shared' ? 'from the shared settings' : 'set for this workspace';
+}
 const WF_FACTORY_SET = 'set for the whole factory';
 const WF_FACTORY_OWN = 'the factory\'s own';
 const WP_AS_CHECK = 'as the plan check';
@@ -494,6 +504,7 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
     return found?.kind === 'step' ? wpStepWords(found.step).name : wpHuman(id);
   };
   const findings = wpStepFindings(step);
+  // What a workspace may do with an optional step is no source, so only the settings say it.
   const extra: Array<WfSettingRow | [name: string, text: null, at?: string]> = [
     ['Time limit', step.timeout_ms !== null ? wpSourced(wfDuration(step.timeout_ms), ' (this step)') : step.action_handler === 'run' ? wpSourced('10 min', ` · ${WF_FACTORY_OWN}`) : null, at('timeout_ms')],
     ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`, at('session')],
@@ -503,7 +514,7 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] 
     ['Principles', step.principles.length === 0 ? null : step.principles.join(', '), at('principles')],
     ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none', at('budget')],
     ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor, at('floor')],
-    ['Optional', step.optional ? wpSourced('yes', ': a workspace may turn it off') : null, at('optional')],
+    ['Optional', !step.optional ? null : shown.differences === true ? 'yes' : wpSourced('yes', ': a workspace may turn it off'), at('optional')],
     ['Enabled', step.optional || step.origin === 'inserted' ? wfEnabledText(step) : null, at('enabled')],
     ['Command', step.command, at('command')],
     ['Lock', step.command === null ? null : step.lock ?? 'none', at('lock')],
@@ -561,9 +572,10 @@ const WP_EXECUTORS: Readonly<Record<string, string>> = {
   default: 'Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket\'s planner is Claude Code or the Task\'s text was not last written by ChatGPT (the default rule)',
 };
 
-function wpPolicyText(item: WorkflowViewPolicyValue, unset: string, words: (value: string) => string = (value) => value): string {
+type WpPolicyItem = Pick<WorkflowViewPolicyValue, 'value' | 'setting'> & { from: WorkflowViewFrom };
+function wpPolicyText(item: WpPolicyItem, unset: string, words: (value: string) => string = (value) => value): string {
   const value = item.value === null ? unset : words(item.value);
-  if (item.from === 'overlay' || item.from === 'shared') {
+  if (item.from !== 'setting' && item.from !== 'default') {
     return wpSourced(value, ` · ${wfFileWords(item.from)}`);
   }
   if (item.from === 'setting') {

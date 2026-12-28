@@ -1,8 +1,8 @@
 // Project planning and landing for the Workflow page. Declared policy fields go in YAML.
 // Effective policy values carry their source.
 import {
-  modelOrNull, plainOrNull, type WorkflowCheckSettings, type WorkflowViewCheckPolicy, type WorkflowViewFile, type WorkflowViewLanding, type WorkflowViewPlanning, type WorkflowViewPlanningStage,
-  type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy,
+  modelOrNull, plainOrNull, type WorkflowCheckSettings, type WorkflowViewCheckPolicy, type WorkflowViewFileOf, type WorkflowViewLanding, type WorkflowViewPlanning, type WorkflowViewPlanningStage,
+  type WorkflowViewPolicyValue, type WorkflowViewRevisionPolicy, type WorkflowViewSettingsFile,
 } from './dashboard-workflow.js';
 import { finishedText } from './landing-message-parts.js';
 import { sourcedRevisionPolicy } from './plan-revision-settings.js';
@@ -16,10 +16,10 @@ import {
 } from './workflow-schema.js';
 
 type Definition = Record<string, unknown>;
-type StatedIn = (...field: string[]) => WorkflowViewFile;
+type StatedIn = (...field: string[]) => WorkflowViewSettingsFile;
 
 // An omitted rule-file budget inherits SF_RULES_MAX_BYTES.
-function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings, statedIn: StatedIn, budget: { bytes: number; from: WorkflowViewFile } | undefined): WorkflowViewCheckPolicy {
+function policyOf(stage: EffectivePlanningStage, settings: WorkflowCheckSettings, statedIn: StatedIn, budget: { bytes: number; from: WorkflowViewSettingsFile } | undefined): WorkflowViewCheckPolicy {
   const stated = (value: string, ...field: string[]): WorkflowViewPolicyValue => ({ value, from: statedIn(...field), setting: null });
   const inherited = (setting: string, value: string | null | undefined, set: boolean): WorkflowViewPolicyValue => ({ value: value ?? null, from: set ? 'setting' : 'default', setting });
   const switchOf = (setting: string, value: { value: string; set: boolean }): WorkflowViewPolicyValue => inherited(setting, value.value, value.set);
@@ -82,8 +82,8 @@ type SkillsRow = StageSkills[number];
 
 // ChatGPT reads the shared or template list. Add its row only if the names or order differ.
 // In the shared view, null shows the same list for both planners, even for an unsaved draft.
-function stageSkillsOf(stage: EffectivePlanningStage, chatGpt: SkillList | undefined | null, fileOf: (...field: string[]) => WorkflowViewFile | null): StageSkills {
-  const row = (agent: SkillsRow['agent'], list: readonly string[] | undefined, file: WorkflowViewFile | null): SkillsRow => (
+function stageSkillsOf(stage: EffectivePlanningStage, chatGpt: SkillList | undefined | null, fileOf: (...field: string[]) => WorkflowViewSettingsFile | null): StageSkills {
+  const row = (agent: SkillsRow['agent'], list: readonly string[] | undefined, file: WorkflowViewSettingsFile | null): SkillsRow => (
     { agent, skills: [...(list ?? [])], ...(list === undefined ? { skills_from: null, skills_in: null } : { skills_from: 'step', skills_in: file }) });
   if (stage.id === TASK_CHECK_STAGE) {
     return (['claude', 'codex'] as const).map((agent) => row(agent, stage[agent]?.skills, fileOf(agent, 'skills')));
@@ -140,9 +140,9 @@ const stageOf = (
 
 // Keep the revision round limit visible even when revision is off.
 export function planningOf(
-  planning: Planning, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings, fileOf: (path: Path) => WorkflowViewFile | null, chatGpt?: SkillList,
+  planning: Planning, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings, fileOf: WorkflowViewFileOf<WorkflowViewSettingsFile>, chatGpt?: SkillList,
 ): WorkflowViewPlanning {
-  const statingFile = (...path: Path): WorkflowViewFile => (fileOf(['planning', ...path]) === 'shared' ? 'shared' : 'overlay');
+  const statingFile = (...path: Path): WorkflowViewSettingsFile => (fileOf(['planning', ...path]) === 'shared' ? 'shared' : 'overlay');
   const statedAt = (index: number): StatedIn => (...field) => statingFile('stages', index, ...field);
   const bytes = planning.rules_max_bytes;
   const budget = bytes === undefined ? undefined : { bytes, from: statingFile('rules_max_bytes') };
@@ -176,7 +176,7 @@ export function planningOf(
 const SAMPLE = { ticket: 'APP-12', title: 'Greet the whole world', link: 'https://git.example/app/12' };
 
 // Send the address setting name only. The sample substitutes ticket, title and link.
-export function landingOf(landing: EffectiveWorkflow['landing'], entry: WorkspaceEntry | undefined, fileOf: (path: Path) => WorkflowViewFile | null): WorkflowViewLanding | undefined {
+export function landingOf(landing: EffectiveWorkflow['landing'], entry: WorkspaceEntry | undefined, fileOf: WorkflowViewFileOf<WorkflowViewSettingsFile>): WorkflowViewLanding | undefined {
   if (landing === undefined) {
     return undefined;
   }

@@ -37,7 +37,7 @@ import { createHash } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
 import { socketCommand } from '../src/commands.js';
 import { type Config, settingSources } from '../src/config.js';
-import { NOT_SHOWN, projectWorkflowView, readWorkflowView, workflowCheckSettings, type WorkflowViewConfig } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, projectWorkflowFile, projectWorkflowView, readWorkflowView, workflowCheckSettings, type WorkflowViewConfig, type WorkflowViewSelection } from '../src/dashboard-workflow.js';
 import { loadEnvFile } from '../src/env-file.js';
 import type { SkillList } from '../src/planning-skills.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
@@ -4962,6 +4962,108 @@ test('an own file over the default without a settings file: over Classic, and ov
   assert.deepEqual(over.layers().map(({ layer }) => layer), ['template', 'shared', 'over_default', 'task']);
   await writeFile(join(root, SHARED_FILE), differences('nowhere'));
   assert.deepEqual(await failure(() => loadChosen(root, QUICK)), [`${SHARED_FILE}:2:1: extends: Unknown template.`]);
+});
+
+// What the page of the workflow quick says of a step's values: each with the kind of file that set it.
+const PAGE_CONFIG = { ...VIEW_CONFIG, maxTurns: 40, sources: { ...settingSources({}), SF_MAX_TURNS: 'environment' as const } };
+type Shown = Extract<WorkflowViewSelection, { state: 'ok' }>;
+function pageOf(loaded: BuiltWorkflow): Shown {
+  const view = projectWorkflowFile('demo', loaded, ENTRY, PAGE_CONFIG);
+  return view.state === 'ok' ? view : assert.fail('no view');
+}
+function kindsOf({ nodes }: Shown, id: string): Record<string, unknown> {
+  const step = nodes.find((node) => node.type === 'step' && node.id === id);
+  assert.ok(step?.type === 'step', id);
+  const { model, model_in, effort, effort_in, skills, skills_in, enabled, enabled_in, findings, findings_in, added_in } = step;
+  return { model: [model, model_in], effort: [effort, effort_in], skills: [skills, skills_in], enabled: [enabled, enabled_in], findings: [findings, findings_in], added_in };
+}
+
+test('the page of an own file of differences gives each value the kind of its file: this one, the settings, the own file under them and the shared settings; so do a limit and a review rule; the settings under it keep their two kinds', async () => {
+  const root = await worldOf({
+    '_shared.yaml': differences('classic', 'limits: {stalled_gate_rounds: 4, quick_fix_max_files: 2}', 'reviews: {sensitive_paths: ["shared/**"]}', 'steps:', '  implement: {model: shared-model, effort: high}', '  fix: {model: shared-fix}',
+      ...insertOf('implement', readerStep('reader', ', model: shared-model, effort: low, optional: true'))),
+    'demo/careful.yaml': differences('shared', 'limits: {tool_stall_minutes: 8, quick_fix_max_files: 3, review_max_turns: 30}', 'reviews: {gate_level: full, gate_full_paths: ["careful/**"]}', 'steps:', '  reader: {effort: medium, skills: [code-review]}', '  fix: {effort: medium}'),
+    'demo.yaml': differences('careful', 'limits: {review_max_turns: 25}', 'planning: {task_check: {executor: claude, claude: {skills: [tdd]}}}', 'steps:', '  reader: {skills: [tdd], enabled: false}', '  fix: {model: settings-fix}'),
+    'demo/quick.yaml': differences('default', 'limits: {quick_fix_max_files: 5}', 'reviews: {claude_review: always, gate_full_paths: ["quick/**"]}', 'steps:', '  reader: {enabled: true}', '  implement: {model: null, effort: high}', '  fix: {effort: null}', '  last_review: {skills: []}'),
+  });
+  const loaded = await loadChosen(root, QUICK);
+  const page = pageOf(loaded);
+  assert.deepEqual([page.differences, page.base_id, page.own_file, page.planning], [true, 'careful', QUICK_FILE, null]);
+  // One step with a value of each of the four files, and one that no file wrote.
+  assert.deepEqual(kindsOf(page, 'reader'), { model: ['shared-model', 'shared'], effort: ['medium', 'base'], skills: [['tdd'], 'overlay'], enabled: [true, 'own'], findings: ['fix', null], added_in: 'shared' });
+  // The value that the file repeats is its own. One that it sets to null has no file, whoever set it below.
+  const { model, effort } = kindsOf(page, 'implement');
+  assert.deepEqual([model, effort], [[null, null], ['high', 'own']]);
+  const fix = kindsOf(page, 'fix');
+  assert.deepEqual([fix.model, fix.effort], [['settings-fix', 'overlay'], [null, null]]);
+  assert.deepEqual(kindsOf(page, 'last_review').skills, [[], 'own']);
+  const from = ({ job_limits: limits, job_reviews: reviews }: Shown): unknown[] => [
+    Object.fromEntries((['quick_fix_max_files', 'tool_stall_minutes', 'review_max_turns', 'stalled_gate_rounds', 'implementer_max_turns', 'quick_fix_max_lines'] as const).map((name) => [name, [limits[name].value, limits[name].from]])),
+    Object.fromEntries(Object.entries(reviews).map(([name, rule]) => [name, rule.from])),
+  ];
+  assert.deepEqual(from(page), [
+    { quick_fix_max_files: [5, 'own'], tool_stall_minutes: [8, 'base'], review_max_turns: [25, 'overlay'], stalled_gate_rounds: [4, 'shared'], implementer_max_turns: [40, 'setting'], quick_fix_max_lines: [30, 'default'] },
+    { claude_review: 'own', gate_level: 'base', gate_full_paths: 'own', sensitive_paths: 'shared' },
+  ]);
+
+  // The settings of the workspace, whose default is that own file.
+  const home = projectWorkflowView('demo', await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers), ENTRY, PAGE_CONFIG);
+  assert.ok(!Object.hasOwn(home, 'differences') && !Object.hasOwn(home, 'base_id'));
+  assert.deepEqual(kindsOf(home, 'reader'), { model: ['shared-model', 'shared'], effort: ['medium', null], skills: [['tdd'], 'overlay'], enabled: [false, 'overlay'], findings: ['fix', null], added_in: 'shared' });
+  assert.deepEqual(from(home), [
+    { quick_fix_max_files: [3, 'overlay'], tool_stall_minutes: [8, 'overlay'], review_max_turns: [25, 'overlay'], stalled_gate_rounds: [4, 'shared'], implementer_max_turns: [40, 'setting'], quick_fix_max_lines: [30, 'default'] },
+    { claude_review: 'default', gate_level: 'default', gate_full_paths: 'default', sensitive_paths: 'shared' },
+  ]);
+  assert.deepEqual(home.choices!['steps.reader.enabled']!.below, { value: true, from: 'default', setting: null });
+  assert.deepEqual(home.choices!['steps.reader.effort'], { agent: 'claude', own: false, below: { value: 'medium', from: 'default', setting: null } });
+  // Their planning names the settings files alone, and the factory's lists as before.
+  const check = home.planning!.stages.find(({ id }) => id === 'task_check')!;
+  assert.deepEqual([check.policy!.executor, check.skills.map(({ agent, skills_in: file }) => [agent, file])], [{ value: 'claude', from: 'overlay', setting: null }, [['claude', 'overlay'], ['codex', null]]]);
+  assert.deepEqual(home.planning!.stages.find(({ id }) => id === 'planner_session')!.skills.map(({ skills_in: file }) => file), [null, null]);
+
+  // Its own page, asked for by name, has no file under the settings.
+  for (const base of ['shared', 'classic']) {
+    await putOwn(root, differences(base, 'limits: {quick_fix_max_files: 6}', 'steps: {implement: {effort: low}}'), 'quick');
+    const alone = pageOf(await loadChosen(root, QUICK));
+    assert.deepEqual([alone.differences, Object.hasOwn(alone, 'base_id'), alone.job_limits.quick_fix_max_files.from, alone.job_limits.stalled_gate_rounds.from], [true, false, 'own', base === 'shared' ? 'shared' : 'default']);
+    const step = kindsOf(alone, 'implement');
+    assert.deepEqual([step.model, step.effort], [base === 'shared' ? ['shared-model', 'shared'] : [null, null], ['low', 'own']]);
+  }
+});
+
+test('the page of an own file over settings that extend a complete own file: a value that this one wrote is of the file under the settings, one that the factory filled into it is of no file; a complete definition and a template have no such kinds', async () => {
+  const complete = `schema_version: 1
+id: quick-look
+limits: {review_max_turns: 12, tool_stall_minutes: 8}
+flow:
+  id: readers
+  kind: sequential
+  children:
+    - {id: first, action: skill, skills: [tdd], effort: high}
+    - {id: judge, action: skill, skills: [tdd], findings: fail}
+`;
+  const root = await worldOf({
+    'demo/quick-look.yaml': complete, 'demo.yaml': differences('quick-look', 'steps: {judge: {effort: medium}}'),
+    'demo/quick.yaml': differences('default', 'limits: {review_max_turns: 9}', 'steps: {first: {model: opus}}', ...insertOf('first', readerStep('second', ', effort: low'))),
+  });
+  const loaded = await loadChosen(root, QUICK);
+  const page = pageOf(loaded);
+  assert.deepEqual([loaded.complete, page.differences, page.base_id, loaded.base?.id, loaded.base?.label], [true, true, 'quick-look', 'quick-look', LOOK_FILE]);
+  assert.deepEqual(kindsOf(page, 'first'), { model: ['opus', 'own'], effort: ['high', 'base'], skills: [['tdd'], 'base'], enabled: [true, null], findings: ['comments', null], added_in: null });
+  assert.deepEqual(kindsOf(page, 'second'), { model: [null, null], effort: ['low', 'own'], skills: [['tdd'], 'own'], enabled: [true, null], findings: ['comments', null], added_in: null });
+  assert.deepEqual([kindsOf(page, 'judge').findings, kindsOf(page, 'judge').effort], [['fail', 'base'], ['medium', 'overlay']]);
+  assert.deepEqual([page.job_limits.review_max_turns.from, page.job_limits.tool_stall_minutes.from, page.job_limits.quick_fix_max_files.from], ['own', 'base', 'default']);
+  // The executor of a step that names none comes from the factory, although its label is the file's. The
+  // steps after an insert stand elsewhere than in the file.
+  const { path } = place(loaded.workflow.flow).find(({ node }) => node.id === 'judge')!;
+  assert.deepEqual([loaded.setIn([...path, 'executor']), loaded.base!.wrote([...path, 'executor']), loaded.base!.wrote([...path, 'findings']), loaded.base!.wrote([...path, 'effort'])], [LOOK_FILE, false, true, false]);
+
+  await writeFile(join(root, DEMO_FILE), differences('classic'));
+  for (const id of ['quick-look', 'classic']) {
+    const alone = pageOf(await loadChosen(root, chosenBy(`workflow: ${id}`)));
+    assert.ok(!Object.hasOwn(alone, 'differences') && !Object.hasOwn(alone, 'base_id'), id);
+    assert.ok(alone.nodes.every((node) => node.type !== 'step' || [node.model_in, node.effort_in, node.skills_in, node.enabled_in, node.findings_in, node.added_in].every((file) => file === null)), id);
+  }
 });
 
 test('an own file over a default that is a complete definition: it changes those steps and has the rules of one, so a claim asks for no reviewer; its own step stands where the file says', async () => {

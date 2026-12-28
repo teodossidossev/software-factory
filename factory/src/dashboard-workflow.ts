@@ -38,14 +38,20 @@ export type WorkflowViewGroup = { type: 'group'; id: string; kind: 'sequential' 
 // A planning step inherits the plan check's Claude settings for null or omitted values.
 export type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared' | 'task_check';
 
-export type WorkflowViewFile = 'shared' | 'overlay';
+export type WorkflowViewSettingsFile = 'shared' | 'overlay';
+// The page of an own file of differences has two more: own is that file, base the own file that the
+// workspace's settings under it extend.
+export type WorkflowViewFile = WorkflowViewSettingsFile | 'own' | 'base';
+// Where a value comes from: a file, a setting of the environment or the factory.
+export type WorkflowViewFrom = WorkflowViewFile | 'setting' | 'default';
+export type WorkflowViewFileOf<File = WorkflowViewFile> = (path: Path) => File | null;
 
 export type WorkflowViewStep = {
   type: 'step';
   id: string;
   parent: string;
   origin: 'template' | 'inserted';
-  added_in: WorkflowViewFile | null;
+  added_in: WorkflowViewSettingsFile | null;
   overlay_paths: string[];
   template_when: string | null;
   executor: string;
@@ -129,10 +135,10 @@ export type WorkflowViewPlanningStage = {
   // Set only on request. Its setting is always null.
   planning_source: WorkflowViewPolicyValue | null;
   // The planner lists ChatGPT only when its skills differ from Claude's.
-  skills: Array<{ agent: 'claude' | 'codex' | 'chatgpt' } & Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'>>;
+  skills: Array<{ agent: 'claude' | 'codex' | 'chatgpt'; skills_in: WorkflowViewSettingsFile | null } & Pick<WorkflowViewStep, 'skills' | 'skills_from'>>;
 };
 
-export type WorkflowViewRevisionSource = WorkflowViewFile | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
+export type WorkflowViewRevisionSource = WorkflowViewSettingsFile | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
 // A null model or effort leaves the choice to Codex.
 // A null value from workspaces.json means each workspace decides.
 export type WorkflowViewRevisionPolicy = {
@@ -147,10 +153,10 @@ export type WorkflowViewRevisionPolicy = {
 export type WorkflowViewPlanning = { note: string; stages: WorkflowViewPlanningStage[]; steps?: WorkflowViewStep[] };
 
 // A message's to field names the environment file variable that holds its address.
-export type WorkflowViewLanding = { note: string; stages: WorkflowViewPlanningStage[]; messages: Array<{ id: string; to: string; text: string; sample: string; added_in: WorkflowViewFile }> };
+export type WorkflowViewLanding = { note: string; stages: WorkflowViewPlanningStage[]; messages: Array<{ id: string; to: string; text: string; sample: string; added_in: WorkflowViewSettingsFile }> };
 
 // A null model or effort leaves the choice to the executor.
-export type WorkflowViewPolicyValue = { value: string | null; from: WorkflowViewFile | 'setting' | 'default'; setting: string | null };
+export type WorkflowViewPolicyValue = { value: string | null; from: WorkflowViewSettingsFile | 'setting' | 'default'; setting: string | null };
 // Numeric policy values are strings.
 export type WorkflowViewCheckPolicy = {
   enabled: WorkflowViewPolicyValue;
@@ -195,9 +201,11 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 // Check and Save return the workspaces affected by a shared draft in selection.reach.
 // The page's GET returns the reach of saved shared settings in form.reach.
 // own_file is the label of the workspace's own workflow when its settings extend one.
+// Only the page of one workflow has the next two: differences when its file holds only differences, and
+// base_id, the ID of the own file that the settings under it extend.
 export type WorkflowViewSelection =
   | {
-    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean; own_file?: string; description?: string;
+    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean; own_file?: string; differences?: true; base_id?: string; description?: string;
     planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits; job_limits: WorkflowViewJobLimits;
     job_reviews: WorkflowViewJobReviews; settings: WorkflowViewSetting[];
@@ -311,15 +319,16 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
   return into;
 }
 
-// Without a template layer, treat every step as part of the template.
-type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: (path: Path) => WorkflowViewFile | null; simplify: WorkflowViewSetting };
+// Without a template layer, treat every step as part of the template. fileOf gives the file of a step's
+// value, settingsFile that of a step itself and of the planning, which name the settings files alone.
+type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: WorkflowViewFileOf; settingsFile: WorkflowViewFileOf<WorkflowViewSettingsFile>; simplify: WorkflowViewSetting };
 
 // Every planning step reads by its skills, also one of Codex without a binding.
 const skillsOf = (value: Step, path: Path, { workflow, fileOf }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> => (
   value.skills === undefined || (path[0] !== 'planning' && !takesSkills(workflow, value)) ? { skills: [], skills_from: null, skills_in: null } : { skills: [...value.skills], skills_from: 'step', skills_in: fileOf([...path, 'skills']) });
 
 function stepView(value: Step, path: Path, parent: string, projected: Projected): WorkflowViewStep {
-  const { workflow, template, fileOf } = projected;
+  const { workflow, template, fileOf, settingsFile } = projected;
   const ownIn = (field: 'model' | 'effort'): WorkflowViewFile | null => (typeof value[field] === 'string' ? fileOf([...path, field]) : null);
   const { executor, action, modelled } = launchOf(workflow, value, path[0] === 'planning');
   const kind = executor?.kind ?? null;
@@ -332,7 +341,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   // Codex takes its own settings and none of the action's binding, which may be Claude's.
   const codexReads = reads && isCodex(executor);
   return {
-    type: 'step', id: value.id, parent, origin, added_in: fileOf(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler),
+    type: 'step', id: value.id, parent, origin, added_in: settingsFile(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     question: asks(value, action?.handler) ? questionLine(value.text,new Redactor({ cwd: '' })) : null,
@@ -508,10 +517,22 @@ function diagnosticOf(error: unknown, workspace: string): WorkflowViewDiagnostic
 
 export type WorkflowViewProjection = Extract<WorkflowViewSelection, { state: 'ok' }>;
 
-export const settingsFileOf = (loaded: LoadedWorkflow, setIn = loaded.setIn) => (path: Path): WorkflowViewFile | null => {
+const settingsFileOf = (loaded: LoadedWorkflow, setIn = loaded.setIn): WorkflowViewFileOf<WorkflowViewSettingsFile> => (path) => {
   const label = setIn?.(path);
   return label === undefined ? null : label === loaded.shared ? 'shared' : label === loaded.overlay ? 'overlay' : null;
 };
+
+// The files of the page of an own file of differences.
+function pageFileOf(loaded: LoadedWorkflow): WorkflowViewFileOf {
+  const { template: own, base } = loaded;
+  const settingsFile = settingsFileOf(loaded);
+  return (path) => {
+    const label = loaded.setIn?.(path);
+    return label === own ? 'own' : base !== undefined && label === base.label ? (base.wrote(path) ? 'base' : null) : settingsFile(path);
+  };
+}
+// complete is true too for a file that starts from a default that is a complete definition.
+const holdsDifferences = ({ own, complete, base }: LoadedWorkflow): boolean => own === true && (complete !== true || base !== undefined);
 
 // Filter capture nodes after projection so the remaining nodes keep their settings paths.
 // YAML and settings can use the pruned workflow directly.
@@ -524,38 +545,42 @@ function withoutCapture(workflow: Template): Template {
   return { ...workflow, flow: pruned(workflow.flow), bindings: { ...workflow.bindings, actions } };
 }
 
-const changedIn = (workspace: string): { changed: WorkflowViewFile; below: readonly Layer[] } => (workspace === SHARED_FILE ? { changed: 'shared', below: ['template'] } : { changed: 'overlay', below: ['template', 'shared', 'own'] });
+const changedIn = (workspace: string): { changed: WorkflowViewSettingsFile; below: readonly Layer[] } => (workspace === SHARED_FILE ? { changed: 'shared', below: ['template'] } : { changed: 'overlay', below: ['template', 'shared', 'own'] });
 
 // Pass no registry entry for the shared view. For workspace views, pass ChatGPT's planner skills
 // from the shared view, falling back to classic.yaml if the shared view fails to load.
+// fileOf is only for the page of one workflow.
 export function projectWorkflowView(
-  workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry | undefined, config: WorkflowViewConfig, chatGpt?: SkillList,
+  workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry | undefined, config: WorkflowViewConfig, chatGpt?: SkillList, fileOf?: WorkflowViewFileOf,
 ): WorkflowViewProjection {
   const { workflow } = loaded;
+  const settingsFile = settingsFileOf(loaded);
+  const valueFile = fileOf ?? settingsFile;
   const captures = screenshotsApply({ name: workspace, ...(entry?.product === undefined ? {} : { product: entry.product }) });
   const drawn = captures ? workflow : withoutCapture(workflow);
   const { changed, below } = changedIn(workspace);
   const layers = loaded.layers();
   const templateLayer = layers.find((layer) => layer.layer === 'template');
-  const jobLimits = jobLimitsOf(loaded, config);
+  const jobLimits = jobLimitsOf(loaded, config, valueFile);
   const edges = transitionsOf(workflow, jobLimits);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(drawn, edges, shownLimits), { indent: 2, lineWidth: 0 });
-  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: settingsFileOf(loaded), simplify: settingOf('SF_SIMPLIFY', entry, config)! };
+  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: valueFile, settingsFile, simplify: settingOf('SF_SIMPLIFY', entry, config)! };
   const valuesOf = (of: Projected): Pick<WorkflowViewProjection, 'nodes' | 'planning'> => ({
-    planning: of.workflow.planning === undefined ? null : planningWithSteps(planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.fileOf, chatGpt), of),
+    planning: of.workflow.planning === undefined ? null : planningWithSteps(planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.settingsFile, chatGpt), of),
     nodes: nodesOf(of.workflow.flow, ['flow'], null, of).filter((node) => captures || !isCapture(node)),
   });
   const values = valuesOf(projected);
   const under = layers.findLast(({ layer }) => below.includes(layer));
+  const underFile = settingsFileOf(loaded, under?.setIn);
   const choices = under === undefined ? undefined : choicesOf(
-    { ...values, workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: settingsFileOf(loaded, under.setIn) }), workflow: under.workflow },
-    (path) => projected.fileOf(path) === changed, (name) => settingOf(name, entry, config), config,
+    { ...values, workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: underFile, settingsFile: underFile }), workflow: under.workflow },
+    (path) => settingsFile(path) === changed, (name) => settingOf(name, entry, config), config,
   );
-  const landing = landingOf(workflow.landing, entry, projected.fileOf);
+  const landing = landingOf(workflow.landing, entry, settingsFile);
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined, ...(loaded.own === true ? { own_file: loaded.template } : {}), ...(workflow.description === undefined ? {} : { description: workflow.description }),
-    ...values, ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config), settings: settingsOf(drawn, [...values.nodes, ...values.planning?.steps ?? []], entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
+    ...values, ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config, valueFile), settings: settingsOf(drawn, [...values.nodes, ...values.planning?.steps ?? []], entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }
 
@@ -630,8 +655,9 @@ const fileChanged = (): FactoryError => new FactoryError('workflow_changed', 'Th
 
 // The workflow alone: the planning and the messages after the merge belong to the workspace's settings.
 export function projectWorkflowFile(workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig): WorkflowViewSelection {
-  const { landing: _landing, ...view } = projectWorkflowView(workspace, loaded, entry, config);
-  return { ...view, planning: null };
+  const differs = holdsDifferences(loaded);
+  const { landing: _landing, ...view } = projectWorkflowView(workspace, loaded, entry, config, undefined, differs ? pageFileOf(loaded) : undefined);
+  return { ...view, planning: null, ...(differs ? { differences: true as const } : {}), ...(loaded.base === undefined ? {} : { base_id: loaded.base.id }) };
 }
 
 // problem: the reason that the list gives.

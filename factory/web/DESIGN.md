@@ -216,6 +216,8 @@ Label example:
   the page could not learn what the file is, it offers Download and Try again. When the page draws
   them again while the job runs, a sound plays on, opened text stays open and a download goes on.
   All of it ends when another job, another run of the ticket or another page is opened.
+- The Stream and Review results name Codex on a step that it read, and show the tokens it reported,
+  also after a failure. Tokens that it did not report and dollars are left out.
 - The steps of a workflow without an Implementer stand in one row above the Stream, by the owner's
   decision of 2026-12-27: the rule for the vertical rail holds for the Workflow screen. The row
   holds 7 cells from 1160 px on, 5 from 768 px, otherwise 3. A longer workflow is folded around the

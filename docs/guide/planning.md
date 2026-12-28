@@ -519,6 +519,8 @@ transitions:
 - **When it ends.** `cap` says how often the work may go back. After that the job stops, and you
   restart or abort it. When no transition leads back, the job waits for you after the first judgement,
   and **Retry** lets the step judge again.
+- **Where you see it.** The page of the workflow says at the step that a comment asking for a change
+  fails it. The value stands in the file alone; the settings have no control for it.
 
 For any workflow of your own:
 

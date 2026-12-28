@@ -207,8 +207,15 @@ Label example:
   chat where the coordinator asked, in a new tab, so that the Board stays where it was. Where there is
   no link that the factory accepts, the card says "Answer in the chat where the coordinator asked." and
   Enter does nothing.
-- Stats shows first how the weeks went, in four tiles and three charts, then the warnings and the jobs.
-  Every other number stands in its table, which is closed at first; there the runs that completed
+- Stats shows first how the weeks went, in tiles and three charts, then the warnings and the jobs.
+  Four tiles compare this week so far with the week before. From SF-690 on a fifth, "Cost at API
+  prices", stands after "Landed Tasks" and is about the chosen period and workspace instead, which it
+  says in words: the sum, then what Implement, the plan checks, the reviews with the own steps, and
+  everything else cost. A sum in which a cost is missing begins with "At least". What Codex did has
+  no price, and the tile says that it is not in the sum. This tile belongs to the jobs: it comes with
+  them, keeps its place until then, and says when they could not be read; the Retry stands with the
+  jobs.
+- Every other number stands in its table, which is closed at first; there the runs that completed
   without a change have a part of their own: their number, median time and cost over the period, and a
   table with the number of each week. The weeks and the jobs are read apart: each part shows when it
   comes, says the day through which it was read and has a Retry of its own. A part that could not be

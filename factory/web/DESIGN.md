@@ -287,10 +287,10 @@ Label example:
   state of its files.
 - Stats → Jobs has a “View results” link on each archived completed row, for that row's run. A saved
   address opens the run also after its row has left the period.
-- At a stop of a step after Implement the job's page and its card say the last line of the server's
-  message, which tells what Retry review and a message do there, and the button reads “Retry review”.
-  The headline says what happened: “<Name> could not run”, “The answer of <Name> is saved” or “<n>
-  changes were not sent”.
+- At a stop of a step after Implement the line of the job says the last line of the server's message,
+  which tells what Retry review and a message do there. The headline, on the card and in the Stream,
+  says what happened: “<Name> could not run”, “The answer of <Name> is saved” or “<n> changes were not
+  sent”.
 - The Stream and Review results name Codex on a step that it read, and show the tokens it reported,
   also after a failure. Tokens that it did not report and dollars are left out.
 - The steps of a workflow without an Implementer stand in one row above the Stream, also after its

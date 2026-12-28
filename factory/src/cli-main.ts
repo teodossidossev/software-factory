@@ -23,7 +23,7 @@ import type { VisualStepOptions } from './execution/workflow-visual.js';
 import { startFindingsRefresh } from './findings-checklist.js';
 import { checkForgeToken, chooseForge, forgeSettings } from './forge.js';
 import { findBwrap, gateInfoRow, warnCodexUpgrade } from './gate.js';
-import { holdable, PlanRevisions, prepareRevision } from './plan-revision.js';
+import { PlanRevisions, prepareRevision } from './plan-revision.js';
 import { checkTerms, commitsToCheck, type CommitSpec, type GuardHit, hitReport, installHook, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from './guard.js';
 import { existsSync } from 'node:fs';
 import { writeFileAtomic } from './atomic.js';
@@ -215,6 +215,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
       onReady: queueByItself,
       // A pending revision recheck requires a full check. Suppress managed not-ready notices.
       fullDue: (workspace, ticket) => revisions.boundaryPending(workspace, ticket), managed: (workspace, ticket) => revisions.managed(workspace, ticket),
+      startGate: (workspace, ticket, start) => revisions.startGate(workspace, ticket, start),
       onTaskChanged: () => void revisions.wake(), gate: gateReader(configDir()),
       // Save skipped checks so catch-up can schedule them when the update ends.
       update: { updating: () => updateMarked(config.stateDir), skipped: (workspace, ticket) => recordSkippedCheck(config.stateDir, { workspace, ticket }) },
@@ -890,7 +891,7 @@ async function localQueueFacts(config: Config): Promise<QueueFacts> {
   const setup = new Setup({ configDir: configDir(), jobs, exclusive: refused });
   const checks = new TaskChecks({ ...checkSettings(config, configDir()), resolve: (name) => resolveWorkspace(name) });
   const queue = new RunQueue(store, { start: refused, fetchBase: refused, limitReset: refused }, setup, jobs, {
-    planCheck: readOnlyPlanCheck(config.stateDir, checks.store, (name) => resolveWorkspace(name).then(holdable), gateReader(configDir()), (workspace, ticket, reads) => planCheck(checks, undefined, workspace, ticket, gateReader(configDir()), reads)),
+    planCheck: readOnlyPlanCheck(config.stateDir, checks.store, (name) => resolveWorkspace(name), gateReader(configDir()), (workspace, ticket, reads) => planCheck(checks, undefined, workspace, ticket, gateReader(configDir()), reads), config.taskCheckAuto),
     planApproval: queuePlanApproval(new TicketHistory(config.stateDir)),
   });
   return { view: await queue.view(), lastStart: (await store.read()).last_start, newestJob: newestJob(await jobs.list()) };

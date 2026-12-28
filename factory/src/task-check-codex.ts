@@ -11,6 +11,7 @@ import { FactoryError } from './errors.js';
 import { plural } from './queue-plan.js';
 import { type CodexRunSettings, codexRunSettings, type CodexTask, findBwrap, GATE_SANDBOX_UNAVAILABLE, noTokens, redactedGateOutcome, runCodex } from './gate.js';
 import type { GateTokens } from './jobs.js';
+import { applyTargeted, hasBody, type RevisionAnswer, type TargetedOutput, targetedPrompt, targetedTask, UnusableAnswer } from './plan-revision-targeted.js';
 import { listSkills, type SkillBlocks, type SkillList } from './planning-skills.js';
 import { Redactor } from './redact.js';
 import type { Workspace } from './registry.js';
@@ -229,6 +230,10 @@ export function combinedCounts(record: Pick<CheckRecord, 'output' | 'codex'> & P
 const CHECKER_NAMES: Record<Checker, string> = { claude: 'the Claude check', codex: 'the Codex check' };
 export const REVISION_TOOLS_SENTENCE = 'You work read-only: you may run read-only commands inside this directory, the repository at the commit the check read (`rg`, `git log`, `git show`, reading files); do not leave it, and do not read credentials (`.env*` files, keys, `~/.ssh`, `~/.config`).';
 
+// A targeted answer names a finding by its number here.
+const promptFindings = (findings: readonly RevisionFinding[]): string[] => (findings.length === 0 ? ['(none)'] : findings.map((item, index) =>
+  `${index + 1}. [${item.severity}] [${item.kind}] ${item.where}: ${item.problem} Expected: ${item.expected} (found by ${item.checkers.map((name) => CHECKER_NAMES[name]).join(' and ')})`));
+
 export function revisionPrompt(ticket: string, task: string, findings: readonly RevisionFinding[], skills = ''): string {
   return [
     `You revise the Task file of ticket ${ticket} so that an Implementer, or the steps of its workflow where it has none, can carry it out without a design decision of their own: the findings below come from its plan check (the Claude check and the Codex check).`,
@@ -244,8 +249,7 @@ export function revisionPrompt(ticket: string, task: string, findings: readonly 
     '',
     ...(skills === '' ? [] : [SKILL_BLOCKS_LINE, skills, '']),
     'Findings:',
-    ...(findings.length === 0 ? ['(none)'] : findings.map((item, index) =>
-      `${index + 1}. [${item.severity}] [${item.kind}] ${item.where}: ${item.problem} Expected: ${item.expected} (found by ${item.checkers.map((name) => CHECKER_NAMES[name]).join(' and ')})`)),
+    ...promptFindings(findings),
     '',
     `The Task file (${TASK_DIR}/${ticket}.md):`,
     '<task>',
@@ -261,6 +265,13 @@ const PERMISSION = /\b(?:approv|waiv|grant)\w*/i;
 const HEADING = /^(#{1,6})\s/;
 const LIST_ITEM = /^(?:[-*+]|\d+[.)])\s/;
 export function protectedLines(task: string): string[] {
+  const lines = task.split(/\r?\n/);
+  return protectedIndexes(task).map((index) => lines[index]!.trim());
+}
+
+// The zero-based places of those lines among all lines of the Task. Another line with the same text
+// is not protected.
+export function protectedIndexes(task: string): number[] {
   const all = task.split(/\r?\n/);
   const close = all[0] === '---' ? all.indexOf('---', 1) : -1;
   const lines = all.slice(close + 1).map((line) => line.trim());
@@ -298,7 +309,7 @@ export function protectedLines(task: string): string[] {
     }
   }
   flush();
-  return lines.filter((_, index) => kept.has(index));
+  return [...kept].sort((a, b) => a - b).map((index) => index + close + 1);
 }
 
 // Match trimmed lines anywhere in the output. Order and repetition do not matter.
@@ -331,6 +342,8 @@ export interface RevisionRun {
   ticket: string;
   task: string;
   findings: RevisionFinding[];
+  // Codex returns edits and answers in place of the whole Task. Set at the launch.
+  targeted?: boolean;
   stateDir: string;
   worktreeRoot: string;
   configDir: string;
@@ -340,9 +353,9 @@ export interface RevisionRun {
 }
 
 // Sandbox failures and cancellations do not count as revision rounds.
-// Skill names can be recorded even if Codex did not spawn.
+// Skill names can be recorded even if Codex did not spawn. A targeted revision has redacted answers.
 export type RevisionOutcome = { names?: SkillNames } & (
-  | { ok: true; task: string; tokens: GateTokens }
+  | { ok: true; task: string; answers?: RevisionAnswer[]; tokens: GateTokens }
   | { ok: false; kind: 'failed' | 'sandbox' | 'cancelled'; error: string; tokens: GateTokens }
 );
 
@@ -403,10 +416,12 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     if (run.signal.aborted) {
       return cancelled();
     }
-    const outcome = await (deps.runCodex ?? runCodex)(revisionPrompt(run.ticket, run.task, run.findings, skills?.text), {
+    const prompt = run.targeted === true ? targetedPrompt(run.ticket, run.task, { tools: REVISION_TOOLS_SENTENCE, findings: promptFindings(run.findings), skills: skills?.text })
+      : revisionPrompt(run.ticket, run.task, run.findings, skills?.text);
+    const outcome = await (deps.runCodex ?? runCodex)<{ task: string } | TargetedOutput>(prompt, {
       codexPath: settings.gate.codexPath, cwd: checkout.root, dir, model: settings.model, effort: settings.effort, timeoutMs: settings.timeoutMs,
       signal: run.signal, images: checkout.images, wrapper, bwrapPath,
-    }, REVISION_TASK);
+    }, run.targeted === true ? targetedTask(REVISION_SCHEMA_FILE, REVISION_OUTPUT_FILE) : REVISION_TASK);
     if (skills !== undefined && (outcome.ok || outcome.code !== GATE_SANDBOX_UNAVAILABLE)) {
       sent = { names: skills.names };
     }
@@ -422,19 +437,27 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
       return fail('failed', `Codex used ${used} tokens, over SF_GATE_MAX_TOKENS (${settings.maxTokens}); its revision is not used.`, outcome.tokens);
     }
     let text: string;
+    let answers: RevisionAnswer[] | undefined;
     try {
-      text = withFrontMatterOf(redactor.freeText(outcome.output.task), run.task);
+      if ('edits' in outcome.output) {
+        ({ task: text, answers } = applyTargeted(run.task, protectedIndexes(run.task), outcome.output, run.findings.length, (value) => redactor.freeText(value)));
+        if (!hasBody(text)) {
+          throw new FactoryError('invalid_content', 'nothing is left below its front matter.');
+        }
+      } else {
+        text = withFrontMatterOf(redactor.freeText(outcome.output.task), run.task);
+      }
       // Keep the imported Jira snapshot intact. See ADR 0006, Jira plan protection.
       guardJiraWrite(run.task, text, run.ticket);
       checkTaskContent(run.ticket, text);
     } catch (error) {
-      return fail('failed', `The revision is not a usable Task file: ${errorText(error)}`, outcome.tokens);
+      return fail('failed', error instanceof UnusableAnswer ? error.message : `The revision is not a usable Task file: ${errorText(error)}`, outcome.tokens);
     }
     const dropped = droppedProtected(run.task, text);
     if (dropped.length > 0) {
       return fail('failed', `The revision drops or changes ${plural(dropped.length, 'protected line')} of the Task (a decision, a quotation, an approval, a waiver or a grant); it is not used.`, outcome.tokens);
     }
-    return { ok: true, task: text, tokens: outcome.tokens, ...sent };
+    return { ok: true, task: text, ...(answers === undefined ? {} : { answers }), tokens: outcome.tokens, ...sent };
   } catch (error) {
     return fail('failed', quiet.failure(`The plan revision failed: ${errorText(error)}`));
   } finally {
@@ -446,7 +469,9 @@ export type QuestionReason =
   | { kind: 'blockers' | 'majors'; rounds: number; findings: readonly RevisionFinding[] }
   | { kind: 'approved'; findings: readonly RevisionFinding[] }
   | { kind: 'failed'; error: string | null }
-  | { kind: 'sandbox'; detail: string };
+  | { kind: 'sandbox'; detail: string }
+  // The finished question of a targeted revision whose findings wait for a decision.
+  | { kind: 'waits'; question: string };
 
 // The question limit counts Unicode code points.
 export function capQuestion(text: string): string {
@@ -471,6 +496,8 @@ export function revisionQuestion(workspace: string, ticket: string, reason: Ques
       return capQuestion(`${head}two plan revisions failed${reason.error === null ? '' : `; the last: ${reason.error}`}. Revise the plan by hand, or fix the cause and edit it to try again.`);
     case 'sandbox':
       return capQuestion(`${head}plan revision needs the sandbox: ${reason.detail} Turn the sandbox on (SF_SANDBOX, bubblewrap), or revise the plan by hand.`);
+    case 'waits':
+      return reason.question;
   }
 }
 

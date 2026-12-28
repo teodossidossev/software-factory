@@ -6,6 +6,7 @@ import * as z from 'zod/v4';
 import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 import { type GateTokens, now } from './jobs.js';
+import type { RevisionAnswer } from './plan-revision-targeted.js';
 import { sameTicket } from './queue-by-itself.js';
 import { WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { SkillNames } from './skills.js';
@@ -27,6 +28,7 @@ const count = z.number().int().min(0);
 // An outside Task edit resets this state. forced binds to the text, major count and check start.
 // recheck_after tracks the lands_after dependencies whose landing requires a new check.
 // Save apply before writing the Task so recovery can tell if the new text reached disk.
+// asked_text_sha256 names the last text whose waiting findings were asked about.
 const revisionSchema = z.strictObject({
   text_sha256: z.string(),
   rounds: count,
@@ -34,6 +36,7 @@ const revisionSchema = z.strictObject({
   retry_at: timestamp.nullable(),
   recheck_after: z.array(z.strictObject({ workspace: workspaceName, ticket: ticketKey })),
   question_id: z.string().nullable(),
+  asked_text_sha256: z.string().optional(),
   forced: z.strictObject({ text_sha256: z.string(), majors: count, at: timestamp }).nullable(),
   apply: z.strictObject({ intent_sha256: z.string(), new_sha256: z.string(), at: timestamp }).nullable(),
 });
@@ -136,7 +139,13 @@ export const REVISION_DIR = 'plan-revision';
 // A recheck boundary needs a full check of text_sha256 started after at.
 // The question ID is null until the coordinator returns it.
 const stagedSchema = z.strictObject({ intent_sha256: z.string(), new_sha256: z.string(), attempt: z.string(), check_sha256: z.string(), check_started_at: z.string() });
-const boundarySchema = z.strictObject({ text_sha256: z.string(), at: timestamp, reason: z.enum(['after_revision', 'after_landing']) });
+// The findings of a targeted revision that need a decision: how many, the queue row and the question.
+// While they count, only a ready check answers the boundary. Both texts are finished and redacted, so
+// a restart words them the same.
+const waitsSchema = z.strictObject({ blockers: count, majors: count, row: z.string(), question: z.string() });
+export type RevisionWaits = z.infer<typeof waitsSchema>;
+// waits stands only on the note of an after_revision boundary.
+const boundarySchema = z.strictObject({ text_sha256: z.string(), at: timestamp, reason: z.enum(['after_revision', 'after_landing']), waits: waitsSchema.optional() });
 const questionSchema = z.strictObject({ text_sha256: z.string(), asked_at: timestamp, reason: z.string(), id: z.string().nullable() });
 export type StagedRevision = z.infer<typeof stagedSchema>;
 export type RecheckBoundary = z.infer<typeof boundarySchema>;
@@ -144,6 +153,7 @@ export type QuestionIntent = z.infer<typeof questionSchema>;
 
 // round is one-based. saved_sha256 is null if no text was saved, or the input digest if kept.
 // error is redacted. A session with a skill list records both lists, even when either is empty.
+// A targeted revision that Codex answered has answers, and waits when a blocker or a major waits.
 export interface RevisionAttempt extends SkillNames {
   at: string;
   round: number;
@@ -152,6 +162,8 @@ export interface RevisionAttempt extends SkillNames {
   input_sha256: string;
   saved_sha256: string | null;
   error: string | null;
+  answers?: RevisionAnswer[];
+  waits?: RevisionWaits;
 }
 
 const ATTEMPT_NAME = /^[0-9a-f]{16}\.revision-[1-9]\d*-[0-9a-f]{8}\.json$/;
@@ -249,11 +261,12 @@ export class RevisionFiles {
     await writeFileAtomic(path, Buffer.from(`${JSON.stringify(attempt, null, 2)}\n`));
   }
 
+  // The note of a revision takes waits as it stands here, so malformed waits make the attempt unreadable.
   async attempt(ref: TicketRef, name: string): Promise<RevisionAttempt | undefined> {
     const text = await readRegular(this.#attemptPath(ref, name));
     try {
       const value = text === undefined ? undefined : (JSON.parse(text) as Partial<RevisionAttempt> | null);
-      return typeof value?.at === 'string' && Number.isInteger(value.round) && typeof value.input_sha256 === 'string' ? (value as RevisionAttempt) : undefined;
+      return typeof value?.at === 'string' && Number.isInteger(value.round) && typeof value.input_sha256 === 'string' && waitsSchema.optional().safeParse(value.waits).success ? (value as RevisionAttempt) : undefined;
     } catch { // Invalid JSON counts as an absent attempt.
       return undefined;
     }

@@ -11,7 +11,7 @@ import { INPUTS_DIR, readInput, saveInput } from '../src/continuation-inputs.js'
 import { FactoryError } from '../src/errors.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { QueueStore } from '../src/queue.js';
-import type { RevisionState } from '../src/queue-store.js';
+import { type RecheckBoundary, type RevisionAttempt, RevisionFiles, type RevisionState } from '../src/queue-store.js';
 import { readReviewerResult } from '../src/review-result-store.js';
 import { parseResult } from '../src/review-results.js';
 import { markedAnswer } from '../src/execution/workflow-gate-reads.js';
@@ -34,7 +34,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 46);
+    assert.equal(STATE_VERSION, 47);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -915,7 +915,7 @@ test('the migration 34 → 35 keeps an unmarked own attempt and its binding', as
   }
 });
 
-test('the migrations 35 → 46 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
+test('the migrations 35 → 47 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
   const dir = await stateDir();
   try {
     const at = '2026-12-26T10:00:00.000Z';
@@ -938,12 +938,12 @@ test('the migrations 35 → 46 rewrite nothing: the saved answer of a workflow s
     // Older runners refuse the state: they cannot load a command (35), take an answer (36), load a
     // question (37), hand off a command's files (38), follow a judgement (39), hand off a skill's files
     // (40), read an answer at a used-up edge (41), hand a job from its readers to the Implementer (42),
-    // load a command or a question before Implement (43), go through a row of readers after it (44) or
-    // run a command and ask a question there (45).
-    for (const current of [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45]) {
+    // load a command or a question before Implement (43), go through a row of readers after it (44),
+    // run a command and ask a question there (45) or hold a plan that waits for a decision (46).
+    for (const current of [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46]) {
       await assert.rejects(checkStateVersion(dir, { current }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new', String(current));
     }
-    assert.equal(await versionIn(dir), '46');
+    assert.equal(await versionIn(dir), '47');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1053,10 +1053,47 @@ test('the migration 45 → 46 changes only the version, and a runner that cannot
     const old = '{"flow":{"id":"root","kind":"sequential","children":[{"id":"implement"},{"id":"read"},{"id":"again"},{"id":"fix"}]}}\n';
     await writeFile(snapshot, old);
     await writeFile(join(dir, STATE_VERSION_FILE), '45\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 45, version: 46, migrated: [45] });
+    assert.deepEqual(await checkStateVersion(dir, { current: 46 }), { found: 45, version: 46, migrated: [45] });
     assert.deepEqual([await readFile(snapshot, 'utf8'), (await readdir(dir)).toSorted()], [old, [STATE_VERSION_FILE, 'workflow.snapshot.json'].toSorted()]);
     await assert.rejects(checkStateVersion(dir, { current: 45 }), { code: 'state_too_new' });
     assert.equal(await versionIn(dir), '46');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 46 → 47 rewrites nothing: a queue entry\'s revision, the note after a revision and its attempt read as before, without a wait; the new fields read back, malformed ones are none; a runner that knows no such wait refuses the new state', async () => {
+  const dir = await stateDir();
+  try {
+    const at = '2026-12-28T10:00:00.000Z';
+    const [ref, text, check] = [{ workspace: 'app', ticket: 'W-1' }, 'a'.repeat(64), 'b'.repeat(64)];
+    const [queue, files] = [new QueueStore(dir, 3), new RevisionFiles(dir)];
+    const revision: RevisionState = { text_sha256: text, rounds: 1, failures: 0, retry_at: null, recheck_after: [], question_id: null, forced: null, apply: null };
+    const note: RecheckBoundary = { text_sha256: text, at, reason: 'after_revision' };
+    const attempt = { at, round: 1, tokens: { input: 1, cached_input: 0, output: 1 }, check: { text_sha256: check, at }, input_sha256: check, saved_sha256: text, error: null } as unknown as RevisionAttempt;
+    const name = RevisionFiles.attemptName(check, 1);
+    await queue.write({ ...(await queue.read()), entries: [{ ...ref, queued_at: at, revision }] });
+    await files.writeBoundary(ref, note);
+    await files.writeAttempt(ref, name, attempt);
+    const paths = [join(dir, 'queue.json'), join(files.dir('app', 'W-1'), 'boundary.json'), join(dir, 'checks', 'app', 'W-1', name)];
+    const read = (): Promise<string[]> => Promise.all(paths.map((path) => readFile(path, 'utf8')));
+    const old = await read();
+    await writeFile(join(dir, STATE_VERSION_FILE), '46\n');
+    assert.deepEqual(await checkStateVersion(dir), { found: 46, version: 47, migrated: [46] });
+    assert.deepEqual(await read(), old);
+    assert.deepEqual([(await queue.read()).entries[0]!.revision, await files.boundary(ref), await files.attempt(ref, name)], [revision, note, attempt]);
+    // What version 47 adds.
+    const waits = { blockers: 1, majors: 2, row: 'plan needs you: [blocker] ## Behaviour: a decision is missing: Which?', question: 'app/W-1: 3 findings' };
+    const answers = [{ finding: 1, result: 'waits' as const, reason: 'Which?', line: null }];
+    await queue.write({ ...(await queue.read()), entries: [{ ...ref, queued_at: at, revision: { ...revision, asked_text_sha256: text } }] });
+    await files.writeBoundary(ref, { ...note, waits });
+    await files.writeAttempt(ref, name, { ...attempt, answers, waits });
+    assert.deepEqual([(await queue.read()).entries[0]!.revision, await files.boundary(ref), await files.attempt(ref, name)], [{ ...revision, asked_text_sha256: text }, { ...note, waits }, { ...attempt, answers, waits }]);
+    await files.writeAttempt(ref, name, { ...attempt, waits: { ...waits, blockers: 'one' as unknown as number } });
+    await writeFile(paths[1]!, JSON.stringify({ ...note, waits: { ...waits, more: 1 } }));
+    assert.deepEqual([await files.boundary(ref), await files.attempt(ref, name)], [undefined, undefined]);
+    await assert.rejects(checkStateVersion(dir, { current: 46 }), { code: 'state_too_new' });
+    assert.equal(await versionIn(dir), '47');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

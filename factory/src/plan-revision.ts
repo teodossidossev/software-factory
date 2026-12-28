@@ -6,13 +6,16 @@ import { type JobStore, TERMINAL_STATES } from './jobs.js';
 import { DEPENDENCY_RECHECK_MS, type QueueEntry, type RunQueue } from './queue.js';
 import { dependenciesMerged, type DependencyLookup } from './queue-dependencies.js';
 import type { PlanCheck, RevisionView } from './queue-plan.js';
-import type { LookReads } from './queue-reads.js';
+import { type LookReads, lookTask, QueueReads } from './queue-reads.js';
 import { shared } from './setup-reads.js';
 import { type RecheckBoundary, type RevisionAttempt, RevisionFiles, type RevisionState } from './queue-store.js';
 import type { Workspace } from './registry.js';
-import { boundaryAnswer, CHECKING, type CheckGate, gateOrOn, heldPlanCheck, revisionHold } from './plan-revision-admission.js';
-import { applyRevision, defers, recoverRevision, type RevisionWrites, writable } from './plan-revision-apply.js';
-import { belowCap, type RevisionPolicy, revisionCodexSettings, type RevisionStance, revisionStance } from './plan-revision-settings.js';
+import { activeWait, boundaryAnswer, CHECKING, type CheckGate, gateOrOn, heldPlanCheck, holdable, revisionHold } from './plan-revision-admission.js';
+import { applyRevision, defers, recoverRevision, removeAnswered, removeDeparted, resetRevision, type RevisionWrites, writable } from './plan-revision-apply.js';
+import { belowCap, revisionCodexSettings, type RevisionStance, revisionStance } from './plan-revision-settings.js';
+import { askedAbout, asksDecision, saveAsked, savedAnswers, type WaitNote, waitReason, waitsOf, waitView } from './plan-revision-wait.js';
+import { Redactor } from './redact.js';
+import { factoryTokens } from './secrets.js';
 import { type CheckRecord, checkoutAtCommit, currentCheckSha256, placeImages, recordVerdict, type TaskChecks, taskImages } from './task-check.js';
 import { type AutoChecks, type AutoTimers, planCheck } from './task-check-auto.js';
 import {
@@ -34,6 +37,8 @@ export interface RevisionTarget {
   record: CheckRecord;
   findings: RevisionFinding[];
   rounds: number;
+  // Codex returns edits and answers. Set at the launch, and kept whatever the settings say later.
+  targeted?: true;
 }
 
 // Use the exact commit the check read.
@@ -84,7 +89,7 @@ type Decision =
   | { kind: 'none'; again?: true }
   | { kind: 'reset' | 'recover' }
   | { kind: 'watch_ended'; ended: EndedWatches; textSha: string }
-  | { kind: 'await_check'; reason: RecheckBoundary['reason']; trigger: boolean }
+  | { kind: 'await_check'; reason: RecheckBoundary['reason']; trigger: boolean; again?: true }
   | { kind: 'defer'; watch: TicketRef[]; textSha: string }
   | { kind: 'retry_wait'; at: number }
   | { kind: 'ask'; reason: QuestionReason; textSha: string }
@@ -94,8 +99,14 @@ type Decision =
 const keyOf = (ref: TicketRef): string => `${ref.workspace}/${ref.ticket}`;
 const refOf = (ref: TicketRef): TicketRef => ({ workspace: ref.workspace, ticket: ref.ticket });
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-// Apply queue holds even if the overlay enabled revisions without workspaces.json plan_revision.
-export const holdable = (workspace: Workspace): Workspace => (workspace.planRevision !== undefined ? workspace : { ...workspace, planRevision: { rounds: 1, forceMajors: false } });
+
+// Undefined where the factory refuses the read, for example without a Task file. Any other error stays one.
+const readable = <T>(read: () => Promise<T>): Promise<T | undefined> => read().catch((error: unknown) => {
+  if (error instanceof FactoryError) {
+    return undefined;
+  }
+  throw error;
+});
 
 // Confirm merged states with a fresh read before triggering the recheck. The completed state comes
 // from job records, which every read takes anew.
@@ -143,7 +154,7 @@ export class PlanRevisions {
     this.#clock = options.clock ?? Date.now;
     this.#timers = options.timers ?? REAL_TIMERS;
     this.#writes = {
-      files: this.files, queue: options.queue, jobs: options.jobs, history: options.history, store: options.checks.store, resolve: options.resolve, now: () => this.#now(),
+      files: this.files, queue: options.queue, entries: options.entries, jobs: options.jobs, history: options.history, store: options.checks.store, resolve: options.resolve, now: () => this.#now(),
       liveJob: (ref) => this.#liveJob(ref), stance: async (workspace) => (await this.#stance(workspace)).stance,
     };
   }
@@ -208,6 +219,45 @@ export class PlanRevisions {
     }
   }
 
+  // Runs a due automatic start under the ticket lock that publishes a revision's note, so that the
+  // start and the note see each other. later: an unfinished write decides first, and the next look
+  // ends it. drop: the text waits for a decision. A queue that cannot be read holds only a ticket
+  // that a revision has left files of. The file can change without the lock, so the start of a queued
+  // ticket is for the text that was judged here. Without an entry no text can wait.
+  startGate(workspace: string, ticket: string, start: (judged?: string | null) => Promise<void>): Promise<'started' | 'later' | 'drop'> {
+    return this.#o.queue.withTicket(workspace, ticket, async () => {
+      const entries = await this.#o.entries().catch(async (error: unknown) => {
+        if ((await this.files.tickets()).some((ref) => ref.workspace === workspace && ref.ticket === ticket)) {
+          throw error;
+        }
+        return [];
+      });
+      const entry = entries.find((other) => other.workspace === workspace && other.ticket === ticket && other.force !== true);
+      if (entry?.revision?.apply != null) {
+        void this.wake();
+        return 'later';
+      }
+      if (entry === undefined) {
+        await start();
+        return 'started';
+      }
+      const reads = new QueueReads(); // One read of the Task for the wait and the digest.
+      if ((await this.#waitOf(entry, undefined, reads)) !== undefined) {
+        return 'drop';
+      }
+      await start((await readable(async () => taskSha256(await lookTask(reads, await this.#o.resolve(workspace), ticket)))) ?? null);
+      return 'started';
+    });
+  }
+
+  // Without a Task file or a workspace to read there is no text that waits.
+  #waitOf(entry: QueueEntry, found?: { workspace: Workspace; stance: RevisionStance }, reads?: LookReads): Promise<WaitNote | undefined> {
+    return readable(async () => {
+      const { workspace, stance } = found ?? (await this.#stance(entry.workspace));
+      return activeWait(this.files, this.#o.checks.store, workspace, stance, entry, reads);
+    });
+  }
+
   // Suppress not_ready notices for tickets the revision service handles.
   async managed(workspace: string, ticket: string): Promise<boolean> {
     try {
@@ -228,7 +278,7 @@ export class PlanRevisions {
       if (!stance.acts) {
         return stance.checks === 'invalid' ? base : await heldPlanCheck(base, async () => revisionHold(this.files, this.#o.checks.store, holdable(resolved), entry, reads));
       }
-      const view = await this.#view(entry, base, resolved, stance.policy!);
+      const view = await this.#view(entry, base, resolved, stance);
       return view === undefined ? base : view === 'checking' ? CHECKING : { ...base, revision: view };
     } catch (error) {
       if (!(error instanceof FactoryError)) {
@@ -238,10 +288,15 @@ export class PlanRevisions {
     }
   }
 
-  async #view(entry: QueueEntry, base: PlanCheck, workspace: Workspace, policy: RevisionPolicy): Promise<RevisionView | 'checking' | undefined> {
+  async #view(entry: QueueEntry, base: PlanCheck, workspace: Workspace, stance: RevisionStance): Promise<RevisionView | 'checking' | undefined> {
+    const policy = stance.policy!;
     const settings = { rounds: policy.rounds!, forceMajors: policy.forceMajors };
     if (this.#running?.key === keyOf(entry) || (entry.revision?.apply ?? null) !== null) {
       return { state: 'revising' };
+    }
+    const wait = await activeWait(this.files, this.#o.checks.store, workspace, stance, entry);
+    if (wait !== undefined) {
+      return waitView(wait.waits);
     }
     const task = await readTask(workspace, entry.ticket);
     const textSha = taskSha256(task);
@@ -300,7 +355,7 @@ export class PlanRevisions {
       }
       try {
         const decision = await this.#look(entry);
-        watching ||= (entry.revision?.recheck_after.length ?? 0) > 0 || (decision.kind === 'defer' && decision.watch.length > 0) || (decision.kind === 'none' && decision.again === true);
+        watching ||= (entry.revision?.recheck_after.length ?? 0) > 0 || (decision.kind === 'defer' && decision.watch.length > 0) || ((decision.kind === 'none' || decision.kind === 'await_check') && decision.again === true);
         if (decision.kind === 'retry_wait') {
           retryAt = Math.min(retryAt, decision.at);
         } else if (decision.kind === 'await_check' && decision.trigger) {
@@ -311,6 +366,7 @@ export class PlanRevisions {
           await this.#act(entry, decision);
         }
       } catch (error) {
+        watching ||= entry.revision?.apply != null; // The write is still to be finished.
         if (!(error instanceof FactoryError)) {
           console.error(error);
         }
@@ -342,19 +398,40 @@ export class PlanRevisions {
       return { kind: 'recover' };
     }
     const { workspace, stance } = await this.#stance(entry.workspace);
-    if (stance.checks !== 'on') {
+    const reads = new QueueReads(); // The wait and the rest of the look judge one read of the Task.
+    const wait = await this.#waitOf(entry, { workspace, stance }, reads);
+    // Settings that cannot be read say nothing about the wait, so its question stays open.
+    if (wait === undefined && stance.checks !== 'invalid') {
+      await this.#closeDecision(entry);
+    }
+    // An edit ends what stands for the older text, whatever the settings say and for a draft too, so
+    // that the same text written again later finds nothing of it.
+    const task = await lookTask(reads, workspace, entry.ticket).catch((error: unknown) => {
+      if (stance.checks === 'on') {
+        throw error;
+      }
+      return undefined;
+    });
+    const textSha = task === undefined ? '' : taskSha256(task);
+    const boundary = await this.files.boundary(entry);
+    if (task !== undefined && [state, await this.files.question(entry), boundary].some((about) => about != null && about.text_sha256 !== textSha)) {
+      return { kind: 'reset' };
+    }
+    if (task === undefined || stance.checks !== 'on') {
+      if (stance.checks === 'off' && task !== undefined && boundary?.waits !== undefined) {
+        await this.#dropAnswered(entry, workspace, task, boundary);
+      }
       // Retry the look in case the workspace's checks are enabled again.
       const revisable = state !== null || stance.policy?.enabled === true || workspace.planRevision !== undefined;
       return this.#o.enabled && revisable ? { kind: 'none', again: true } : { kind: 'none' };
     }
-    const task = await readTask(workspace, entry.ticket);
     if (isDraft(task) || (await this.#liveJob(entry))) {
       return { kind: 'none' };
     }
-    const textSha = taskSha256(task);
-    const intent = await this.files.question(entry);
-    if ((state !== null && state.text_sha256 !== textSha) || (intent !== undefined && intent.text_sha256 !== textSha)) {
-      return { kind: 'reset' };
+    // Look again later: the settings can end the wait without an event. A watched landing is taken up
+    // after the wait and then gets its full check.
+    if (wait !== undefined) {
+      return askedAbout(entry, textSha) ? { kind: 'none', again: true } : { kind: 'ask', reason: waitReason(wait), textSha };
     }
     if (state !== null && state.recheck_after.length > 0) {
       const ended = await endedOf(this.#o.queue.dependencyLookup, state.recheck_after);
@@ -364,13 +441,13 @@ export class PlanRevisions {
     }
     const busy = this.#o.checks.isRunning(entry.workspace, entry.ticket) || this.#o.auto()?.isPending(entry.workspace, entry.ticket) === true;
     const record = await this.#o.checks.store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task));
-    const boundary = await this.files.boundary(entry);
     if (boundary !== undefined) {
-      const answer = boundary.text_sha256 === textSha ? boundaryAnswer(record, boundary) : 'answered';
+      const answer = boundaryAnswer(record, boundary);
       if (answer !== 'answered') {
-        return { kind: 'await_check', reason: boundary.reason, trigger: answer === 'awaited' && !busy };
+        // The settings can drop the due check of a note with a wait and later want it again, without an event.
+        return { kind: 'await_check', reason: boundary.reason, trigger: answer === 'awaited' && !busy, ...(boundary.waits === undefined ? {} : { again: true }) };
       }
-      await this.files.removeBoundary(entry);
+      await removeAnswered(this.#writes, entry, boundary);
     }
     if (!stance.acts || busy || record === undefined || recordVerdict(record) !== 'not_ready') {
       return { kind: 'none' };
@@ -410,6 +487,14 @@ export class PlanRevisions {
     return { kind: 'revise', target: { workspace, ticket: entry.ticket, task, textSha, record, findings, rounds } };
   }
 
+  // While automatic checks are off, a full check by the user answers the note of a wait as any other
+  // note, so that switching on again does not bring the wait back.
+  async #dropAnswered(entry: QueueEntry, workspace: Workspace, task: string, note: RecheckBoundary): Promise<void> {
+    if (boundaryAnswer(await this.#o.checks.store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task)), note) === 'answered') {
+      await removeAnswered(this.#writes, entry, note);
+    }
+  }
+
   async #liveJob(ref: TicketRef): Promise<boolean> {
     const job = await this.#o.jobs.read(ref.workspace, ref.ticket);
     return job !== undefined && !TERMINAL_STATES.includes(job.state);
@@ -420,7 +505,7 @@ export class PlanRevisions {
     for (const ref of (await this.files.tickets()).filter((other) => !kept.has(keyOf(other)))) {
       try {
         await this.#closeQuestion(ref);
-        await this.files.removeAll(ref);
+        await removeDeparted(this.#writes, ref);
       } catch (error) {
         console.error(error);
       }
@@ -455,29 +540,34 @@ export class PlanRevisions {
     await this.files.removeQuestion(ref);
   }
 
+  // Close the question about a wait that ended or no longer counts. The text stays asked about, also
+  // when the service stopped before saving the question's ID.
+  async #closeDecision(entry: QueueEntry): Promise<void> {
+    const intent = await this.files.question(entry);
+    if (intent === undefined || !asksDecision(intent)) {
+      return;
+    }
+    const id = intent.id ?? (await this.#o.questions.recover(refOf(entry), intent.asked_at));
+    if (id !== undefined) {
+      await saveAsked(this.#o.queue, entry, intent.text_sha256, id);
+    }
+    await this.#closeQuestion(entry);
+  }
+
   // An old question can outlive a saved revision. Keep the recheck required for the saved text.
   async #reset(entry: QueueEntry): Promise<void> {
     await this.#closeQuestion(entry);
-    const onDisk = async (): Promise<string> => taskSha256(await readTask(await this.#o.resolve(entry.workspace), entry.ticket));
-    await this.#o.queue.reviseEntry(entry.workspace, entry.ticket, async (current) => {
-      if (current?.revision != null && current.revision.apply === null && current.revision.text_sha256 !== (await onDisk())) {
-        current.revision = null;
-      }
-    });
-    await this.files.unstage(entry);
-    const boundary = await this.files.boundary(entry);
-    if (boundary !== undefined && boundary.text_sha256 !== (await onDisk())) {
-      await this.files.removeBoundary(entry);
-    }
+    await resetRevision(this.#writes, entry);
   }
 
   // Write the recheck boundary before clearing the watch so the queue keeps holding the ticket.
   // Only a landing needs the recheck: a completed ticket left main as it was.
+  // A text that waits for a decision keeps its note and its watch until the wait ends.
   async #endWatches(entry: QueueEntry, { landed, completed }: EndedWatches, textSha: string): Promise<void> {
     const endedKeys = new Set([...landed, ...completed].map(keyOf));
     const changed = await this.#o.queue.reviseEntry(entry.workspace, entry.ticket, async (current) => {
       const state = writable(current, textSha);
-      if (current === undefined || state === undefined) {
+      if (current === undefined || state === undefined || (await this.#waitOf(current)) !== undefined) {
         return false;
       }
       if (landed.length > 0) {
@@ -532,14 +622,18 @@ export class PlanRevisions {
   // Restore the prior intent if a fresh policy check rules out the question.
   async #ask(entry: QueueEntry, reason: QuestionReason, textSha: string): Promise<void> {
     const about = refOf(entry);
-    const intent = await this.files.question(entry);
+    let intent = await this.files.question(entry);
+    if (intent !== undefined && reason.kind === 'waits' && !asksDecision(intent)) {
+      await this.#closeQuestion(entry);
+      intent = undefined;
+    }
     if (intent?.text_sha256 === textSha) {
       const id = intent.id ?? (await this.#o.questions.recover(about, intent.asked_at));
       if (id !== undefined) {
         if (intent.id === null) {
           await this.files.writeQuestion(entry, { ...intent, id });
         }
-        return this.#keepQuestionId(entry, textSha, id);
+        return this.#keepQuestionId(entry, textSha, id, reason);
       }
     }
     const at = new Date(this.#clock());
@@ -566,10 +660,13 @@ export class PlanRevisions {
     }
     await this.files.writeQuestion(entry, { ...next, id });
     this.#changed();
-    return this.#keepQuestionId(entry, textSha, id);
+    return this.#keepQuestionId(entry, textSha, id, reason);
   }
 
   async #stillAsks(entry: QueueEntry, reason: QuestionReason): Promise<boolean> {
+    if (reason.kind === 'waits') {
+      return (await this.#waitNow(entry)) !== undefined;
+    }
     const { stance } = await this.#stance(entry.workspace);
     if (reason.kind !== 'blockers' && reason.kind !== 'majors') {
       return stance.acts;
@@ -577,7 +674,10 @@ export class PlanRevisions {
     return stance.acts && !belowCap(stance, reason.rounds) && (reason.kind === 'blockers' || !stance.policy!.forceMajors);
   }
 
-  async #keepQuestionId(entry: QueueEntry, textSha: string, id: string): Promise<void> {
+  async #keepQuestionId(entry: QueueEntry, textSha: string, id: string, reason: QuestionReason): Promise<void> {
+    if (reason.kind === 'waits') {
+      return saveAsked(this.#o.queue, entry, textSha, id);
+    }
     if (entry.revision?.question_id === id) {
       return;
     }
@@ -602,7 +702,7 @@ export class PlanRevisions {
       }
       const { stance } = await this.#stance(ws);
       if (belowCap(stance, target.rounds) && this.#o.updating?.() !== true) {
-        this.#launch(target, revisionCodexSettings(this.#o.codex, stance.policy!));
+        this.#launch({ ...target, ...(stance.policy!.targeted ? { targeted: true } : {}) }, revisionCodexSettings(this.#o.codex, stance.policy!));
       }
     });
   }
@@ -626,9 +726,13 @@ export class PlanRevisions {
     const at = this.#now();
     const outcome = await this.#o.revise(target, settings, signal);
     const cancelled = signal.aborted || (!outcome.ok && outcome.kind === 'cancelled');
+    const answers = outcome.ok ? outcome.answers : undefined;
+    const redactor = answers === undefined ? undefined : new Redactor({ cwd: target.workspace.workCheckout, secrets: await factoryTokens({ stateDir: this.#o.stateDir }) });
+    const waits = answers === undefined ? undefined : waitsOf(ref, target.findings, answers, (text) => redactor!.freeText(text));
     const attempt: RevisionAttempt = {
       at, round: target.rounds + 1, findings: target.findings, tokens: outcome.tokens, input_sha256: target.textSha, saved_sha256: null,
       error: outcome.ok ? (cancelled ? 'The plan revision was cancelled.' : null) : outcome.error, ...outcome.names,
+      ...(answers === undefined ? {} : { answers: savedAnswers(answers) }), ...(waits === undefined ? {} : { waits }),
     };
     await this.files.writeAttempt(ref, name, attempt);
     if (cancelled || this.#closed) {
@@ -648,14 +752,25 @@ export class PlanRevisions {
         }
       });
     } else if (applied === 'saved') {
-      this.#o.auto()?.trigger(ref.workspace, ref.ticket, 'after_revision');
+      await this.#checkRevised(ref);
     }
   }
 
   async #recover(entry: QueueEntry): Promise<void> {
     if (await recoverRevision(this.#writes, entry)) {
-      this.#o.auto()?.trigger(entry.workspace, entry.ticket, 'after_revision');
+      await this.#checkRevised(entry);
       this.#changed();
     }
+  }
+
+  async #checkRevised(ref: TicketRef): Promise<void> {
+    if ((await this.#waitNow(ref)) === undefined) {
+      this.#o.auto()?.trigger(ref.workspace, ref.ticket, 'after_revision');
+    }
+  }
+
+  async #waitNow(ref: TicketRef): Promise<WaitNote | undefined> {
+    const entry = (await this.#o.entries()).find((other) => keyOf(other) === keyOf(ref));
+    return entry === undefined ? undefined : this.#waitOf(entry);
   }
 }

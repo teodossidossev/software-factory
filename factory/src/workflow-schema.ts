@@ -420,6 +420,7 @@ export type TaskCheckPolicyInput = z.output<typeof taskCheckPolicySchema>;
 // When enabled is omitted, the presence of plan_revision in workspaces.json decides.
 // Rounds default to that entry's rounds. Only workspaces.json sets force_majors.
 // Model and effort default to Codex settings. An empty skills list clears inherited skills.
+// targeted, off by default, asks for edits tied to findings in place of the whole Task.
 export const PLAN_REVISION_STAGE = 'plan_revision';
 export const PLAN_REVISION_EXECUTORS = ['codex'] as const;
 const planRevisionPolicyFields = {
@@ -428,6 +429,7 @@ const planRevisionPolicyFields = {
   model: z.string().regex(MODEL_PATTERN).optional(),
   effort: z.enum(CODEX_EFFORTS).optional(),
   rounds: z.int().min(1).max(MAX_REVISION_ROUNDS).optional(),
+  targeted: z.boolean().optional(),
   skills: skills.optional(),
 };
 export const PLAN_REVISION_POLICY_FIELDS = Object.keys(planRevisionPolicyFields) as ReadonlyArray<keyof typeof planRevisionPolicyFields>;
@@ -477,7 +479,7 @@ const checkerSkills = z.strictObject({ skills: skills.optional() }).optional();
 const templateStageSchema = stageSchema.extend({ skills: skills.optional(), claude: checkerSkills, codex: checkerSkills }).superRefine(unknownPolicyFields);
 
 const effectiveStageSchema = stageSchema.extend({
-  ...taskCheckPolicyFields, model: planRevisionPolicyFields.model, effort: planRevisionPolicyFields.effort, rounds: planRevisionPolicyFields.rounds, mode: approvalPolicyFields.mode,
+  ...taskCheckPolicyFields, model: planRevisionPolicyFields.model, effort: planRevisionPolicyFields.effort, rounds: planRevisionPolicyFields.rounds, targeted: planRevisionPolicyFields.targeted, mode: approvalPolicyFields.mode,
   planning_source: requestPolicyFields.planning_source, skills: plannerSessionPolicyFields.skills,
 })
   .superRefine((value, context) => {

@@ -4,7 +4,7 @@
 import { FactoryError } from './errors.js';
 import type { JobStore } from './jobs.js';
 import type { QueueEntry, RunQueue } from './queue.js';
-import { type RevisionAttempt, type RevisionFiles, type RevisionState, type StagedRevision } from './queue-store.js';
+import { type RecheckBoundary, type RevisionAttempt,type RevisionFiles, type RevisionState, type StagedRevision } from './queue-store.js';
 import { Redactor } from './redact.js';
 import type { Workspace } from './registry.js';
 import { belowCap, type RevisionStance } from './plan-revision-settings.js';
@@ -30,7 +30,8 @@ export const defers = (state: string, blockers: boolean): boolean => state === '
 
 export interface RevisionWrites {
   files: RevisionFiles;
-  queue: Pick<RunQueue, 'reviseEntry' | 'revisionWaits'>;
+  queue: Pick<RunQueue, 'reviseEntry' | 'revisionWaits' | 'withTicket'>;
+  entries: () => Promise<QueueEntry[]>;
   jobs: JobStore;
   history: TicketHistory;
   store: Pick<CheckStore, 'read'>;
@@ -117,25 +118,80 @@ export async function applyRevision(w: RevisionWrites, target: WriteTarget, text
       await markAttempt(w, ref, attemptName, { error: new Redactor({ cwd: workspace.workCheckout }).failure(`The revised Task file could not be written: ${errorText(error)}`.slice(0, 1000)) });
       return 'failed';
     }
-    await finalize(w, entry, written, attemptName);
+    await finalize(w, entry, save, written, attemptName);
     return 'saved';
   });
 }
 
-// Write the boundary before saving the round so the queue waits for a new check.
-// Deleting staged text before the queue save is safe once the proposed Task text is on disk.
-async function finalize(w: RevisionWrites, entry: QueueEntry, written: string, attemptName: string | undefined): Promise<void> {
+// The note of this very write: for the text on disk, at or after the intent.
+async function published(w: RevisionWrites, entry: QueueEntry, written: string, since: number): Promise<boolean> {
+  const note = await w.files.boundary(entry);
+  return note !== undefined && note.reason === 'after_revision' && note.text_sha256 === written && Date.parse(note.at) >= since;
+}
+
+// Write the boundary before saving the round so the queue waits for a new check. It carries what the
+// attempt says is waiting for a decision. A failure on the way leaves the intent on disk, and
+// recovery ends the round: it keeps a note that this write published already. The stage goes after
+// the saved round, because it names the attempt that recovery makes the note from.
+async function finalize(w: RevisionWrites, entry: QueueEntry, save: () => Promise<void>, written: string, attemptName: string | undefined): Promise<void> {
   const state = entry.revision!;
   const since = Date.parse(state.apply?.at ?? '') || 0;
   const unchanged = state.apply?.intent_sha256 === state.apply?.new_sha256;
   if (!unchanged && !(await w.history.read(entry.workspace, entry.ticket)).some((event) => event.kind === 'revised' && event.sha256 === written && Date.parse(event.ts) >= since)) {
     await recordOf(w, entry)(written);
   }
-  await w.files.writeBoundary(entry, { text_sha256: written, at: w.now(), reason: 'after_revision' });
+  if (!(await published(w, entry, written, since))) {
+    // Without a readable attempt the note is an ordinary one, whose full check finds the plan's state.
+    const waits = attemptName === undefined ? undefined : (await w.files.attempt(entry, attemptName).catch(() => undefined))?.waits;
+    await w.files.writeBoundary(entry, { text_sha256: written, at: w.now(), reason: 'after_revision', ...(waits === undefined ? {} : { waits }) });
+  }
   await markAttempt(w, entry, attemptName, { saved_sha256: written });
   entry.revision = { ...state, text_sha256: written, rounds: state.rounds + 1, failures: 0, retry_at: null, forced: null, apply: null };
+  await save();
   await w.files.unstage(entry);
 }
+
+// An edit of the Task ends what stands for the text before it. An unfinished write keeps its stage and
+// its note, because recovery makes the round from them. The caller can have seen an older entry or
+// text, so both are read again here. The state goes first: after a stop on the way the next look still
+// finds the older note.
+export async function resetRevision(w: RevisionWrites, ref: TicketRef): Promise<void> {
+  await w.queue.reviseEntry(ref.workspace, ref.ticket, async (current, save) => {
+    if (current?.revision?.apply != null) {
+      return;
+    }
+    const onDisk = taskSha256(await readTask(await w.resolve(ref.workspace), ref.ticket));
+    if (current?.revision != null && current.revision.text_sha256 !== onDisk) {
+      current.revision = null;
+      await save();
+    }
+    await w.files.unstage(ref);
+    const note = await w.files.boundary(ref);
+    if (note !== undefined && note.text_sha256 !== onDisk) {
+      await w.files.removeBoundary(ref);
+    }
+  });
+}
+
+// The entry as saved, under the ticket lock and without a change of the queue: a revision saves its
+// intent before it gives the lock back.
+const locked = (w: RevisionWrites, ref: TicketRef, work: (current: QueueEntry | undefined) => Promise<void>): Promise<void> =>
+  w.queue.withTicket(ref.workspace, ref.ticket, async () => work((await w.entries()).find((entry) => keyOf(entry) === keyOf(ref))));
+
+// Remove the note that a full check answered, and no later one.
+export const removeAnswered = (w: RevisionWrites, ref: TicketRef, note: RecheckBoundary): Promise<void> => locked(w, ref, async (current) => {
+  const now = await w.files.boundary(ref);
+  if (current?.revision?.apply == null && now?.text_sha256 === note.text_sha256 && now.at === note.at) {
+    await w.files.removeBoundary(ref);
+  }
+});
+
+// Remove everything of a ticket that left the queue, or that the user started anyway.
+export const removeDeparted = (w: RevisionWrites, ref: TicketRef): Promise<void> => locked(w, ref, async (current) => {
+  if (current === undefined || current.force === true) {
+    await w.files.removeAll(ref);
+  }
+});
 
 async function replayable(w: RevisionWrites, entry: QueueEntry, workspace: Workspace, task: string, source: StagedRevision): Promise<boolean> {
   const record = await w.store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task));
@@ -159,18 +215,19 @@ export async function recoverRevision(w: RevisionWrites, entry: QueueEntry): Pro
     const staged = await w.files.staged(entry);
     const attemptName = staged?.meta.new_sha256 === apply.new_sha256 ? staged.meta.attempt : undefined;
     if (onDisk === apply.new_sha256) {
-      await finalize(w, current, apply.new_sha256, attemptName);
+      await finalize(w, current, save, apply.new_sha256, attemptName);
       return true;
     }
     if (onDisk === apply.intent_sha256 && current.force !== true && !(await w.liveJob(current)) && (await w.history.approvedAt(entry.workspace, entry.ticket, apply.intent_sha256)) === undefined
       && staged?.meta.intent_sha256 === apply.intent_sha256 && taskSha256(staged.text) === apply.new_sha256 && (await replayable(w, current, workspace, task!, staged.meta))
       && belowCap(await w.stance(entry.workspace), state.rounds)) {
-      try {
-        const written = (await writeTask(workspace, entry.ticket, staged.text, w.jobs, { expectedSha256: apply.intent_sha256, preserveFrontMatter: true, record: recordOf(w, entry) })).sha256;
-        await finalize(w, current, written, attemptName);
-        return true;
-      } catch (error) {
+      const written = await writeTask(workspace, entry.ticket, staged.text, w.jobs, { expectedSha256: apply.intent_sha256, preserveFrontMatter: true, record: recordOf(w, entry) }).then((result) => result.sha256, (error: unknown) => {
         console.error(`warning: the plan revision of ${keyOf(entry)} could not be written again after a restart (${errorText(error)}); it is dropped.`);
+        return undefined;
+      });
+      if (written !== undefined) {
+        await finalize(w, current, save, written, attemptName);
+        return true;
       }
     }
     current.revision = onDisk === apply.intent_sha256 ? { ...state, apply: null } : null;

@@ -1306,7 +1306,7 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
     'planning.task_check.enabled', 'planning.task_check.executor', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.claude.max_turns', 'planning.task_check.claude.skills',
     'planning.task_check.codex.model', 'planning.task_check.codex.effort', 'planning.task_check.codex.skills', 'planning.rules_max_bytes',
   ]], ['plan_revision', [
-    'planning.plan_revision.enabled', 'planning.plan_revision.executor', 'planning.plan_revision.model', 'planning.plan_revision.effort', 'planning.plan_revision.rounds', 'planning.plan_revision.skills',
+    'planning.plan_revision.enabled', 'planning.plan_revision.executor', 'planning.plan_revision.model', 'planning.plan_revision.effort', 'planning.plan_revision.rounds', 'planning.plan_revision.targeted', 'planning.plan_revision.skills',
   ]], ['approval', ['planning.approval.mode']]]);
   assert.deepEqual(view.stages.find((stage) => stage.id === 'planner_session')!.settings.map(({ name }) => name), ['auto_planner', 'SF_PLANNING_DIR']);
   // Without plan_revision in the registry the cap is null.
@@ -1592,6 +1592,45 @@ test('the plan revision\'s patch: wrong types, unknown fields, an executor other
   ]);
 });
 
+test('the plan revision\'s targeted: off without a word and with an explicit false; the shared file\'s true is inherited and the workspace\'s own value wins; it turns no revision on; a wrong type and a wrong stage are refused; the page lists its path and shows it in the YAML alone', async () => {
+  const lines = (base: string, ...fields: string[]): string => revisionOverlay(fields, base);
+  const entry = { rounds: 2, forceMajors: false };
+  const resolved = async (root: string, registered = true) => {
+    const { enabled, rounds, targeted } = revisionPolicy((await resolveTaskCheckPolicy('demo', root)).revisionPatch, registered ? entry : undefined);
+    return { enabled, rounds, targeted };
+  };
+  const on = lines('classic', 'targeted: true');
+  assert.deepEqual(await resolved(await settings()), { enabled: true, rounds: 2, targeted: false });
+  assert.deepEqual(await resolved(await settings(lines('classic', 'targeted: false'))), { enabled: true, rounds: 2, targeted: false });
+  assert.deepEqual(await resolved(await settings(on)), { enabled: true, rounds: 2, targeted: true });
+  // The shared file: read by a workspace without a file and by one that extends it, whose own value wins.
+  assert.deepEqual(await resolved(await sharing(on)), { enabled: true, rounds: 2, targeted: true });
+  assert.deepEqual(await resolved(await sharing(on, lines('shared', 'rounds: 4'))), { enabled: true, rounds: 4, targeted: true });
+  assert.deepEqual(await resolved(await sharing(on, lines('shared', 'targeted: false'))), { enabled: true, rounds: 2, targeted: false });
+  assert.deepEqual(await resolved(await sharing(lines('classic', 'targeted: false'), lines('shared', 'targeted: true'))), { enabled: true, rounds: 2, targeted: true });
+  // Enablement stays with enabled and the registry's plan_revision.
+  assert.deepEqual(await resolved(await settings(on), false), { enabled: false, rounds: undefined, targeted: true });
+  assert.deepEqual(await resolved(await settings(lines('classic', 'enabled: false', 'targeted: true'))), { enabled: false, rounds: 2, targeted: true });
+  for (const value of ['"yes"', '1', 'null']) {
+    const bad = lines('classic', `targeted: ${value}`);
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(bad))), [`workflows/demo.yaml:${at(bad, 'targeted')}: planning.plan_revision.targeted: Expected boolean.`], value);
+  }
+  const elsewhere = 'schema_version: 1\nextends: classic\nplanning:\n  task_check: {targeted: true}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(elsewhere))), [`workflows/demo.yaml:${at(elsewhere, 'targeted')}: planning.task_check.targeted: Unknown field.`]);
+  const value = JSON.parse(JSON.stringify((await loadWorkflow('demo', await settings(on))).workflow)) as Template;
+  assert.equal(validateEffectiveWorkflow(value).planning!.stages[PLANNING_STAGES.indexOf('plan_revision')]!.targeted, true);
+  value.planning!.stages[PLANNING_STAGES.indexOf('approval')]!.targeted = true;
+  assert.deepEqual(failureSync(() => validateEffectiveWorkflow(value)), [`workflow: planning.stages.${PLANNING_STAGES.indexOf('approval')}.targeted: Unknown field.`]);
+  // The Workflow page: declared values stand in its YAML; the stage's policy has no row for it.
+  for (const [text, declared] of [[undefined, undefined], [on, { targeted: true }], [lines('classic', 'targeted: false', 'rounds: 3'), { rounds: 3, targeted: false }]] as const) {
+    const view = projectWorkflowView('demo', await loadWorkflow('demo', await settings(text)), ENTRY, VIEW_CONFIG);
+    assert.deepEqual((parseYaml(view.yaml) as { planning: Record<string, unknown> }).planning.plan_revision, declared);
+    const stage = view.planning!.stages.find((each) => each.id === 'plan_revision')!;
+    assert.ok(stage.overlay_paths.includes('planning.plan_revision.targeted'));
+    assert.deepEqual(Object.keys(stage.revision_policy!).toSorted(), ['effort', 'enabled', 'executor', 'force_majors', 'model', 'rounds']);
+  }
+});
+
 test('the plan revision\'s cap (loadWorkflow\'s caps): an explicit enabled without rounds takes workspaces.json\'s plan_revision.rounds, read only then; without one, or with a registry that cannot be read, refused at planning.plan_revision.rounds where plan_revision stands; structural loads and job snapshots never look', async () => {
   const enabledOnly = revisionOverlay(['enabled: true']);
   const where = at(enabledOnly, 'plan_revision');
@@ -1799,7 +1838,7 @@ test('the plan source: an invalid value, an unknown key and a template without t
 
 test('the plan revision\'s policy (src/plan-revision-settings.ts): the overlay\'s rounds win and an explicit disablement keeps them; enablement inherits the entry\'s plan_revision, rounds alone too; force_majors from the entry alone; model and effort each the overlay\'s, else their setting\'s', () => {
   const entry = { rounds: 4, forceMajors: true };
-  const policy = (enabled: boolean, rounds: number | undefined, forceMajors = false, model?: string, effort?: string) => ({ enabled, rounds, forceMajors, model, effort });
+  const policy = (enabled: boolean, rounds: number | undefined, forceMajors = false, model?: string, effort?: string) => ({ enabled, rounds, forceMajors, model, effort, targeted: false });
   assert.deepEqual(revisionPolicy(undefined, undefined), policy(false, undefined));
   assert.deepEqual(revisionPolicy(undefined, entry), policy(true, 4, true));
   assert.deepEqual(revisionPolicy({ rounds: 2 }, undefined), policy(false, 2));

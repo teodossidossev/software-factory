@@ -1347,6 +1347,9 @@
                   "minimum": 1,
                   "maximum": 5
                 },
+                "targeted": {
+                  "type": "boolean"
+                },
                 "skills": {
                   "type": "array",
                   "items": {

@@ -18,9 +18,10 @@ import { FactoryError } from '../src/errors.js';
 import { type CodexTask, GATE_SANDBOX_UNAVAILABLE, type GateOptions, runCodex } from '../src/gate.js';
 import type { Execution } from '../src/execution.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
-import { PlanRevisions, prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
+import { type PlanRevisionOptions, PlanRevisions, prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
 import { boundaryAnswer } from '../src/plan-revision-admission.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
+import { revisionReason } from '../src/queue-plan.js';
 import { REVISION_DIR, RevisionFiles } from '../src/queue-store.js';
 import { saveRegistry, type Workspace } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
@@ -29,6 +30,7 @@ import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, TaskC
 import {
   capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, droppedProtected, protectedLines, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
 } from '../src/task-check-codex.js';
+import { DEFAULT_TASK_CHECK_POLICY } from '../src/task-check-settings.js';
 import { TASK_DIR } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { newMarker, removeMarker, updateMarked, writeMarker } from '../src/update.js';
@@ -529,6 +531,8 @@ test('an updating marker written after a pass began: no revision starts; the nex
 
 interface AfterRig {
   revisions: PlanRevisions;
+  store: QueueStore;
+  checks: TaskChecks;
   task: string;
   // The Task file as it is on disk.
   text: () => Promise<string>;
@@ -545,7 +549,7 @@ interface AfterRig {
 }
 
 // The queued R-1, not ready, that lands after the tickets of after, over a real queue, job store and dependency check.
-async function afterRig(name: string, after: string[], check: Pick<CheckRecord, 'codex' | 'output'>): Promise<AfterRig> {
+async function afterRig(name: string, after: string[], check: Pick<CheckRecord, 'codex' | 'output'>, overrides: Partial<PlanRevisionOptions> = {}): Promise<AfterRig> {
   const dir = join(temp, name);
   const [work, state, config] = [join(dir, 'work'), join(dir, 'state'), join(dir, 'config')];
   const file = join(work, TASK_DIR, 'R-1.md');
@@ -582,10 +586,10 @@ async function afterRig(name: string, after: string[], check: Pick<CheckRecord, 
       end = () => settled({ ok: true, task: `${target.task}Revised.\r\n`, tokens });
     }),
     sandboxMissing: () => undefined,
-    questions: { ask: async () => assert.fail('nothing is asked'), answer: async () => undefined, recover: async () => undefined },
+    questions: { ask: async () => assert.fail('nothing is asked'), answer: async () => undefined, recover: async () => undefined }, ...overrides,
   });
   return {
-    revisions, task, put, asked, fetches, text: () => readFile(file, 'utf8'), revised: () => revised, end: () => end(),
+    revisions, store, checks, task, put, asked, fetches, text: () => readFile(file, 'utf8'), revised: () => revised, end: () => end(),
     watched: async () => (await store.read()).entries[0]!.revision?.recheck_after.map((ref) => ref.ticket),
     close: () => {
       revisions.close();
@@ -655,6 +659,70 @@ test('a kept watch ends without a new check when its ticket completes without a 
     } finally {
       both.close();
     }
+  }
+});
+
+test('a targeted revision through Codex\'s run and the real coordinator: its edit is saved and its blocker waits for the user; a stop between the ask and its saved number recovers the one question; the user\'s answer releases nothing and nothing is asked again; a ready check ends the wait', async () => {
+  const codex = await rig('targeted-coordinator-codex');
+  const dir = join(temp, 'targeted-coordinator');
+  const [state, config] = [join(dir, 'state'), join(dir, 'config')];
+  const coordinator = coordinatorQuestions(state, config);
+  const both: Pick<CheckRecord, 'output'> = { output: { paraphrase: 'p', files: [], verdict: 'not_ready', findings: [finding('major', '# R-1', 'Which README.'), finding('blocker', 'the title', 'It names nothing.')] } };
+  const checked: string[] = [];
+  const overrides: Partial<PlanRevisionOptions> = {
+    gate: async () => ({ kind: 'on', policy: { ...DEFAULT_TASK_CHECK_POLICY, revisionPatch: { targeted: true } } }),
+    revise: (target, _settings, signal) => runRevision({ ...codex.run, ...target, signal }, codex.settings, { findBwrap: bwrap, runCodex: fakeCodex(codex, () => answered({
+      edits: [{ findings: [1], old: 'Change the README.', new: 'Change README.md.' }],
+      answers: [{ finding: 1, result: 'fixed', reason: 'There is one README.', line: null }, { finding: 2, result: 'waits', reason: 'Only you name the ticket.', line: 'title: Revise me' }],
+    })) }),
+    auto: () => ({ isPending: () => false, trigger: (_workspace, _ticket, reason) => void checked.push(String(reason)) }),
+  };
+  // The service stops right after the coordinator took the question.
+  const first = await afterRig('targeted-coordinator', ['D-1'], both, {
+    ...overrides, questions: { ...coordinator, ask: async (text, at, about) => {
+      await coordinator.ask(text, at, about);
+      first.revisions.close();
+      throw new Error('stopped');
+    } },
+  });
+  const services = [first];
+  try {
+    await first.put('D-1', 'completed');
+    await first.revisions.wake();
+    await first.revisions.idle();
+    const saved = first.task.replace('Change the README.', 'Change README.md.');
+    assert.deepEqual([await first.text(), codex.calls.length, codex.removed()], [saved, 1, 1]);
+    assert.match(codex.calls[0]!.prompt, /^1\. \[major\] \[decision\] # R-1: Which README\..*\n2\. \[blocker\] /m);
+    const open = async (): Promise<string[]> => (await readCoordinator(state)).questions.map((entry) => entry.text);
+    const question = 'app/R-1: 1 finding of the plan check needs a decision of yours. Change the plan, or start it anyway; an answer alone does not move it.\n'
+      + '- [blocker] the title: It names nothing. The line "title: Revise me" would have to change. Why: Only you name the ticket.';
+    assert.deepEqual([await open(), (await first.revisions.files.question(R1))?.id, (await first.store.read()).entries[0]!.revision?.asked_text_sha256], [[question], null, undefined]);
+    // The next services: over the same state, each with the coordinator as it is.
+    const next = async (): Promise<AfterRig> => {
+      const { entries } = await first.store.read();
+      const again = await afterRig('targeted-coordinator', ['D-1'], both, { ...overrides, questions: coordinator });
+      await writeFile(join(dir, 'work', TASK_DIR, 'R-1.md'), saved);
+      await again.store.write({ ...(await again.store.read()), entries });
+      services.push(again);
+      await again.revisions.wake();
+      await again.revisions.idle();
+      return again;
+    };
+    const row = async (service: AfterRig): Promise<string> => revisionReason((await service.revisions.planCheck('app', 'R-1', (await service.store.read()).entries[0]!)).revision!);
+    const second = await next();
+    const id = (await second.revisions.files.question(R1))!.id!;
+    assert.deepEqual([await open(), (await readCoordinator(state)).questions[0]!.id, (await second.store.read()).entries[0]!.revision?.asked_text_sha256], [[question], id, taskSha256(saved)]);
+    await answerQuestion(state, id);
+    await second.revisions.wake();
+    const third = await next();
+    assert.deepEqual([await open(), codex.calls.length, checked, await row(third)], [[], 1, [], 'plan needs you: [blocker] the title: the line "title: Revise me" would have to change: Only you name the ticket.']);
+    // A ready full check of the text after the note.
+    const { codex: _codex, ...rest } = record();
+    await third.checks.store.write({ ...rest, sha256: taskSha256(saved), mode: 'full', started_at: new Date(Date.now() + 1_000).toISOString(), output: { paraphrase: 'p', files: [], verdict: 'ready', findings: [] } });
+    await third.revisions.wake();
+    assert.deepEqual([await third.revisions.files.boundary(R1), await third.revisions.files.question(R1), await open(), checked], [undefined, undefined, [], []]);
+  } finally {
+    services.forEach((service) => service.close());
   }
 });
 

@@ -1,5 +1,8 @@
-// Keep an unfinished revision or recheck from admitting a queued ticket while revisions are off.
+// Keep an unfinished revision or recheck from admitting a queued ticket while revisions are off,
+// and say when the findings of a targeted revision hold it for a decision.
 import { type QueueEntry, type RecheckBoundary, RevisionFiles } from './queue-store.js';
+import { type RevisionStance, revisionStance } from './plan-revision-settings.js';
+import { endsWait, namesWait, type WaitNote, waitsAct, waitView } from './plan-revision-wait.js';
 import type { PlanCheck, PlanCheckOf } from './queue-plan.js';
 import { type LookReads, lookTask } from './queue-reads.js';
 import type { Workspace } from './registry.js';
@@ -56,6 +59,27 @@ export async function revisionHold(files: Pick<RevisionFiles, 'boundary'>, store
   return boundaryAnswer(record, boundary) === 'awaited' ? 'checking' : undefined;
 }
 
+// The registry's own workspace decides whether revisions act. These holds apply without its plan_revision too.
+export const holdable = (workspace: Workspace): Workspace => (workspace.planRevision !== undefined ? workspace : { ...workspace, planRevision: { rounds: 1, forceMajors: false } });
+
+// Takes the workspace as registered, before holdable completes it.
+export async function activeWait(files: Pick<RevisionFiles, 'boundary'>, store: Pick<CheckStore, 'readShared'>, workspace: Workspace, stance: RevisionStance, entry: QueueEntry, reads?: LookReads): Promise<WaitNote | undefined> {
+  if (!waitsAct(stance)) {
+    return undefined;
+  }
+  const note = await files.boundary(entry);
+  if (note?.waits === undefined) {
+    return undefined;
+  }
+  const task = await lookTask(reads, workspace, entry.ticket);
+  if (!namesWait(note, entry, taskSha256(task))) {
+    return undefined;
+  }
+  // A check that cannot be read has not ended the wait.
+  const record = await sharedCheckSha256(reads, workspace, entry.ticket, task).then((digest) => store.readShared(entry.workspace, entry.ticket, digest, reads)).catch((error: unknown) => void console.error(error));
+  return record !== undefined && endsWait(record, note) ? undefined : note;
+}
+
 export const CHECKING: PlanCheck = { state: 'checking', blockers: 0, majors: 0 };
 
 export async function heldPlanCheck(base: PlanCheck, hold: () => Promise<'checking' | undefined>): Promise<PlanCheck> {
@@ -66,14 +90,18 @@ export async function heldPlanCheck(base: PlanCheck, hold: () => Promise<'checki
   }
 }
 
+// enabled is SF_TASK_CHECK_AUTO. resolve gives the workspace as registered.
 export function readOnlyPlanCheck(stateDir: string, store: Pick<CheckStore, 'readShared'>, resolve: (name: string) => Promise<Workspace>, gate: (workspace: string) => Promise<CheckGate>,
-  base: (workspace: string, ticket: string, reads?: LookReads) => Promise<PlanCheck>): PlanCheckOf {
+  base: (workspace: string, ticket: string, reads?: LookReads) => Promise<PlanCheck>, enabled: boolean): PlanCheckOf {
   const files = new RevisionFiles(stateDir);
   return async (workspace, ticket, entry, reads) => {
     const plan = await base(workspace, ticket, reads);
-    if (entry === undefined || entry.force === true || (await gateOrOn(gate, workspace)).kind === 'invalid') {
+    const policy = entry === undefined || entry.force === true ? undefined : await gateOrOn(gate, workspace);
+    if (entry === undefined || policy === undefined || policy.kind === 'invalid') {
       return plan;
     }
-    return heldPlanCheck(plan, async () => revisionHold(files, store, await shared(reads, `holdable:${workspace}`, () => resolve(workspace)), entry, reads));
+    const registered = (): Promise<Workspace> => shared(reads, `registered:${workspace}`, () => resolve(workspace));
+    const wait = await registered().then((found) => activeWait(files, store, found, revisionStance(enabled, policy, found), entry, reads)).catch(() => undefined);
+    return wait !== undefined ? { ...plan, revision: waitView(wait.waits) } : heldPlanCheck(plan, async () => revisionHold(files, store, holdable(await registered()), entry, reads));
   };
 }

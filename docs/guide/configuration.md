@@ -510,13 +510,25 @@ Use **Export** to download a workspace's workflow file or **New ticket** to use 
 
 - **New ticket** then opens with that workflow chosen, and the workspace's settings apply to it.
 - Tasks that name no workflow and have not started use it, after a new plan check where they need one.
+  The question names them.
 - Running jobs keep their steps.
 
 It changes one line, `extends`, in `workflows/<workspace>.yaml`, and makes the file when there is
 none. The settings have to pass before the change and after it. When they change a step that the
 chosen workflow does not have, nothing is written and the page says why. **Classic** goes back to the
 settings for all workspaces where they build on it. **Undo** puts the former default back; it stays
-until you use it, change a default again or close this browser tab.
+until you use it, change a default again, delete a workflow or close this browser tab.
+
+**Delete** stands at every workflow of your own that is not the default, also at one with a fault. To
+delete the default, make another workflow the default first. It asks first, and names the Tasks that
+use the workflow and have not started: they cannot start until they name another one. Running jobs
+keep their steps. The factory's own workflows have no Delete.
+
+- The file is not thrown away. It stays in the settings folder, in `workflows/<workspace>/`, as
+  `<name>.yaml.deleted`, until you delete a workflow of that name again.
+- **Undo** brings it back as it was. It stays as long as the one of Make default; there is one Undo,
+  for the newest change.
+- After that you bring it back by hand: rename the file to `<name>.yaml`.
 
 The page of a workflow of your own has **Edit**, which opens its file as text. For the workspace's
 default, **Edit this workflow** stands in the YAML view of Workflow settings.

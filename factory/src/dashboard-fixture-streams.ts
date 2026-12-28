@@ -15,11 +15,47 @@ export const RUNNING_STEP_STREAM: StreamEntry[] = [
     { severity: 'advice', path: 'docs/feedback.md', line: 21, text: '[change] Say how many readers liked the short greeting.', source: 'check_tone' },
   ] },
 ];
+// The files of the completed job's command: what each one is, and what opens of it. A capture reply is
+// text alone, so the chart opens as a drawing. The sound has no preview: its player loads nothing by itself.
+const LETTERS: ReadonlyArray<readonly [greeting: string, letters: number]> = [['formal', 24], ['casual', 5], ['with a name', 11]];
+const LETTERS_CSV = ['greeting,letters', ...LETTERS.map((row) => row.join(','))].join('\n').concat('\n');
+const LETTERS_CHART = [
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 360" font-family="sans-serif" font-size="30" fill="#1f2937">',
+  '<rect width="480" height="360" fill="#ffffff"/><text x="24" y="48" font-weight="bold">Letters</text>',
+  ...LETTERS.map(([greeting, letters], index) =>
+    `<text x="24" y="${108 + index * 92}">${greeting}</text><rect x="24" y="${120 + index * 92}" width="${letters * 15}" height="36" rx="4" fill="#2563eb"/><text x="${36 + letters * 15}" y="${149 + index * 92}">${letters}</text>`),
+  '</svg>',
+].join('');
+interface StepFileFixture { path: string; bytes: number; info: StepFileInfo; preview?: readonly [body: string, contentType: string] }
+const LETTER_FILES: readonly StepFileFixture[] = [
+  { path: 'charts/letters.png', bytes: 18_452, info: { kind: 'picture', type: 'image/png' }, preview: [LETTERS_CHART, 'image/svg+xml'] },
+  // Three seconds of 16 bits at 16 kHz.
+  { path: 'greetings.wav', bytes: 96_044, info: { kind: 'sound', type: 'audio/wav' } },
+  { path: 'letters.csv', bytes: Buffer.byteLength(LETTERS_CSV), info: { kind: 'text', type: 'text/plain; charset=utf-8' }, preview: [LETTERS_CSV, 'text/plain; charset=utf-8'] },
+];
+const LETTERS_SESSION = '20261210T104800000Z-00000002';
+// The last visit of each step that left files, for the detail of the job with this Stream.
+export const latestFiles = (stream: readonly StreamEntry[]): Pick<JobDetail, 'step_files'> => {
+  const visits = stream.flatMap((entry) => (entry.t === 'own_step' && entry.attempt !== undefined ? [[entry.step, entry.attempt]] : []));
+  return visits.length === 0 ? {} : { step_files: { latest: Object.fromEntries(visits) } };
+};
+// A read of one of these files. The run is the job's own, which the caller compares.
+export function letterFile(query: URLSearchParams): { info: StepFileInfo } | { preview: readonly [body: string, contentType: string] } | undefined {
+  const file = query.get('attempt') === LETTERS_SESSION && query.get('iteration') === '0' ? LETTER_FILES.find(({ path }) => path === query.get('path')) : undefined;
+  return file === undefined ? undefined : query.get('view') === 'info' ? { info: file.info } : query.get('view') === 'preview' && file.preview !== undefined ? { preview: file.preview } : undefined;
+}
+
+// The Stream opens at its end, before the files' rows have grown to their full height. So many lines
+// after them leave all three of them in sight at 1280 by 900.
+const GO_ON_WORDS = [
+  'Look at the shortest one first. Then say for each one:', '- who would greet a reader like this', '- whether it sounds warm', '- whether it fits a letter', '- whether it fits the front page',
+  '- what it says when the name is missing', '- how it reads on a phone', '- how it sounds read aloud', 'The chart is clear, so leave the numbers out.', 'Keep the answer to one sentence.', 'The other two stay in the list for later.',
+].join('\n');
 export const COMPLETED_STREAM: StreamEntry[] = [
   { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
   { k: '1', ts: at('10:48'), it: 0, who: 'claude', t: 'own_step', step: 'read_greetings', summary: 'The three greetings are a formal one, a casual one and one with the reader’s name.', comments: 0, to_fix: 0, error: null, findings: [] },
-  { k: '2', ts: at('10:49'), it: 0, who: 'factory', t: 'own_step', step: 'count_letters', summary: 'formal 24\ncasual 5\nwith a name 11', comments: 0, to_fix: 0, files: [{ path: 'letters.csv', bytes: 96 }, { path: 'charts/letters.png', bytes: 48_213 }], exit_code: 0, error: null, findings: [] },
-  { k: '3', ts: at('10:52'), it: 0, who: 'you', t: 'own_step', step: 'go_on', summary: 'Look at the shortest one first.', comments: 0, to_fix: 0, answer: 'yes', error: null, findings: [] },
+  { k: '2', ts: at('10:49'), it: 0, who: 'factory', t: 'own_step', step: 'count_letters', summary: LETTERS.map((row) => row.join(' ')).join('\n'), comments: 0, to_fix: 0, files: LETTER_FILES.map(({ path, bytes }) => ({ path, bytes })), attempt: LETTERS_SESSION, exit_code: 0, error: null, findings: [] },
+  { k: '3', ts: at('10:52'), it: 0, who: 'you', t: 'own_step', step: 'go_on', summary: GO_ON_WORDS, comments: 0, to_fix: 0, answer: 'yes', error: null, findings: [] },
   { k: '4', ts: at('10:59'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 0, to_fix: 0, error: null, findings: [] },
   { k: '5', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'completed', code: null, msg: null },
 ];
@@ -79,7 +115,7 @@ export function ownResults(stream: readonly StreamEntry[]): NonNullable<JobDetai
     const id = (suffix: string): string => `${started.replace(/[-:.]/gu, '')}-${suffix}000000${entry.k}`;
     const session = entry.exit_code === undefined && entry.answer === undefined;
     return [{
-      schema_version: 1 as const, step: 'skill' as const, step_id: entry.step, attempt: id('0'), iteration: 0, status: entry.error === null ? 'pass' as const : 'fail' as const,
+      schema_version: 1 as const, step: 'skill' as const, step_id: entry.step, attempt: entry.attempt ?? id('0'), iteration: 0, status: entry.error === null ? 'pass' as const : 'fail' as const,
       reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [], findings: entry.findings,
       own: {
         workflow_attempt: id('1'), started_at: started, ended_at: ended, summary: entry.summary, error: entry.error, left_out: 0, routable: entry.exit_code !== null,

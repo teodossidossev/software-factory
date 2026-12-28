@@ -2,25 +2,36 @@
 // and body (fetchRaw), an action POST as the page sends it (act), a server-sent event stream
 // (openStream), a fake DashboardActions that records every call (fakeActions), a fake
 // DashboardSetup with settable workspaces, tickets and Task files that records every change
-// (fakeSetup), and the server's rules on a test's own job and detail payloads (served,
+// (fakeSetup), a job of commands that left files, as the engine writes it (commandJob), with a sound
+// for them (wav), and the server's rules on a test's own job and detail payloads (served,
 // servedDetail).
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
 import { get, request, type IncomingMessage } from 'node:http';
+import { join } from 'node:path';
 import type { ChainRow } from '../../src/chains.js';
 import type { TicketOwner } from '../../src/conversation.js';
 import type { DashboardActions, DashboardSetup } from '../../src/dashboard.js';
 import { withoutSimplify } from '../../src/dashboard-payloads.js';
 import { FactoryError } from '../../src/errors.js';
 import type { MrInput } from '../../src/execution.js';
-import type { Job } from '../../src/jobs.js';
+import { recordOwnStep } from '../../src/execution/review-result-hooks.js';
+import type { Job, JobStore } from '../../src/jobs.js';
 import type { LedgerEntry } from '../../src/ledger.js';
+import { fileNames } from '../../src/own-files.js';
+import { type OwnStepOutcome, ownStepEvent } from '../../src/own-step-result.js';
+import { Redactor } from '../../src/redact.js';
 import { type JobFacts, jobActions, settleEntries, stopFields } from '../../src/stops.js';
 import { type StopBatch, stopFindings } from '../../src/stop-findings.js';
 import type { AddWorkspaceOptions, ArchivedRow, JobDependencies, TicketInput, TicketRow, WorkspaceRow } from '../../src/setup.js';
 import { type WorkspaceEdit, workspaceColor } from '../../src/registry.js';
 import { taskSha256 } from '../../src/task-file.js';
+import { buildWorkflow, validateEffectiveWorkflow } from '../../src/workflow.js';
+import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
+import { type WorkflowSnapshotV1, workflowSnapshotDigest, writeWorkflowSnapshot } from '../../src/workflow-snapshot.js';
 
-export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'";
+export const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self'; frame-ancestors 'none'";
 
 export interface Reply {
   status: number;
@@ -439,6 +450,112 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
     return value;
   }
   return fake;
+}
+
+// A visit of a command: running (launched, nothing saved), ended (its result saved, not bound yet),
+// bound, completed, or interrupted with its result saved beside it.
+export type VisitState = 'running' | 'ended' | 'bound' | 'completed' | 'interrupted';
+export interface CommandVisit { visit: string; session: string; iteration: number; step: string }
+export interface CommandJob {
+  job: Job;
+  dir: string;
+  // Changes count after save().
+  checkpoint: WorkflowCheckpointV1;
+  save(): Promise<void>;
+  // Adds a visit after the ones before it, its result and files written as the engine writes them, its
+  // own_step event in the log and the checkpoint saved. Without files the command failed with code 3.
+  visit(step: string, state: VisitState, files?: Readonly<Record<string, string | Buffer>>, iteration?: number): Promise<CommandVisit>;
+}
+
+// A job whose workflow is commands alone, each with the files that it names (none for a command
+// without files), as the engine leaves it on disk before the first visit.
+export async function commandJob(jobs: JobStore, from: Job, steps: Readonly<Record<string, readonly string[] | null>>): Promise<CommandJob> {
+  const job: Job = { ...from, engine: 'workflow', state: 'running_step', iteration: 0 };
+  await jobs.write(job);
+  const template = buildWorkflow('drawing', JSON.stringify({
+    schema_version: 1, id: 'drawing', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { sh: { kind: 'command', handler: 'command' } }, actions: { run: { executor: 'sh', handler: 'run' } }, commands: { go: { shell: 'true' } } },
+    flow: {
+      id: 'root', kind: 'sequential',
+      children: Object.keys(steps).map((id) => ({ id, executor: 'sh', action: 'run', command: 'go', lock: null, ports: [] })),
+    },
+  })).workflow;
+  // Only a workspace's own file can name the files of a step, so the frozen workflow gets them here.
+  const workflow = validateEffectiveWorkflow({
+    ...template, flow: { ...template.flow, children: template.flow.children.map((step) => ({ ...step, ...(steps[step.id] === null ? {} : { files: steps[step.id] }) })) },
+  });
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const digest = workflowSnapshotDigest(payload);
+  const dir = jobs.dir(job.workspace, job.ticket);
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
+  const checkpoint: WorkflowCheckpointV1 = {
+    schema_version: 1, workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, snapshot_digest: digest, position: { stepId: Object.keys(steps)[0]!, attempt: null }, attempts: {}, results: {},
+    counters: { iterations: 0, edgeUses: {} }, context: { facts: {}, edgeCapSettings: {} }, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } },
+    decisions: { pending: null, last: null, applied: [] }, effects: {}, sessions: {},
+  };
+  const save = (): Promise<void> => writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(checkpoint));
+  await save();
+  let made = 0;
+  const visit: CommandJob['visit'] = async (step, state, files, iteration = 0) => {
+    made += 1;
+    const seconds = String(made).padStart(2, '0');
+    const [id, session] = [`20261211T1015${seconds}000Z-000000${seconds}`, `20261211T1015${seconds}500Z-000001${seconds}`];
+    const at = `2026-12-11T10:15:${seconds}.500Z`;
+    // One visit is in place at a time.
+    for (const before of Object.values(checkpoint.attempts).filter(({ disposition }) => disposition === 'active')) {
+      before.disposition = 'completed';
+    }
+    checkpoint.attempts[id] = { stepId: step, startedAt: at, usageKeys: [], disposition: state === 'interrupted' || state === 'completed' ? state : 'active', artifacts: [], own_launch: { session, iteration } };
+    checkpoint.position = { stepId: step, attempt: id };
+    if (state !== 'running') {
+      const collected = Object.entries(files ?? {}).map(([path, text]) => {
+        const data = Buffer.from(text);
+        return { path, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data };
+      });
+      const outcome: OwnStepOutcome = {
+        usage: null, model: null, startedAt: at, endedAt: at,
+        ...(files === undefined ? { ok: false, message: 'It ended with exit code 3.', command: { exitCode: 3, lines: '' } } : { ok: true, output: { summary: 'Done.', comments: [] }, costUsd: 0, command: { exitCode: 0, lines: 'Done.' } }),
+      };
+      const declared = steps[step] ?? undefined;
+      const ref = await recordOwnStep(jobs, job, iteration, step, outcome, false, { reviewModel: undefined }, false, {
+        visit: id, session, routable: true, ...(declared === undefined ? {} : { declared }), ...(collected.length === 0 ? {} : { collected }),
+      });
+      assert.ok(ref !== undefined, 'the result of the visit is saved');
+      await jobs.appendEvent(job.workspace, job.ticket, {
+        ts: at, iteration, ...ownStepEvent(step, outcome, false, ref, new Redactor({ cwd: '/wt' })), ...(collected.length === 0 ? {} : { files: fileNames(collected) }),
+      });
+      if (state === 'bound' || state === 'completed') {
+        const sha256 = createHash('sha256').update(await readFile(join(dir, ref.path))).digest('hex');
+        Object.assign(checkpoint.attempts[id]!, { adapterAttempt: session, resultRef: { attempt: session, path: ref.path, step: 'skill', iteration, sha256 } });
+      }
+      if (state === 'completed') {
+        checkpoint.results[step] = { stepId: step, attempt: id, status: files === undefined ? 'fail' : 'pass', findings: [] };
+      }
+    }
+    await save();
+    return { visit: id, session, iteration, step };
+  };
+  return { job, dir, checkpoint, save, visit };
+}
+
+// A PCM WAV of silence, mono and 8 bits at 8 kHz, of so many seconds.
+export function wav(seconds: number): Buffer {
+  const rate = 8000;
+  const data = Buffer.alloc(seconds * rate, 0x80);
+  const head = Buffer.alloc(44);
+  head.write('RIFF', 0, 'latin1');
+  head.writeUInt32LE(36 + data.length, 4);
+  head.write('WAVEfmt ', 8, 'latin1');
+  head.writeUInt32LE(16, 16);
+  head.writeUInt16LE(1, 20);
+  head.writeUInt16LE(1, 22);
+  head.writeUInt32LE(rate, 24);
+  head.writeUInt32LE(rate, 28);
+  head.writeUInt16LE(1, 32);
+  head.writeUInt16LE(8, 34);
+  head.write('data', 36, 'latin1');
+  head.writeUInt32LE(data.length, 40);
+  return Buffer.concat([head, data]);
 }
 
 // A job of a test's payload as the server sends it (SF-129): with its stop's canonical row

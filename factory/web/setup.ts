@@ -41,6 +41,7 @@ function closeDrawer(): void {
 // Reopen the event stream without the selected job. Drafts and outcomes belong to the job key.
 function leaveJob(): void {
   closeConfirm();
+  leaveStepFiles();
   state.key = null;
   state.detail = null;
   state.wantConfirm = null;

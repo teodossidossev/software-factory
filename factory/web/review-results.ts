@@ -303,18 +303,12 @@ function ownEnd({ exit_code: code, answer }: { exit_code?: number | null; answer
   return code === undefined ? undefined : code === null ? 'no exit code' : `exit code ${code}`;
 }
 
-// The files that a command left. Keep the words and the sizes in sync with ownFilesLine of
-// src/own-files.ts.
-function ownFilesShown(files: ReadonlyArray<{ path: string; bytes: number }> | undefined): HTMLElement[] {
-  if (files === undefined || files.length === 0) {
-    return [];
-  }
-  const size = (bytes: number): string => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
-  const line = el('div', 'expected muted fs12', `Files: ${files.map(({ path, bytes }) => `${path} (${size(bytes)})`).join(', ')}`);
-  // A command finds its file by the name, so every space of it shows.
-  line.style.setProperty('white-space', 'pre-wrap');
-  line.style.setProperty('overflow-wrap', 'anywhere');
-  return [line];
+// In Review results the files stand on the last visit of their step alone, which the detail names. An
+// earlier visit keeps its result and shows none.
+function latestFileRows(result: ReviewResultRow): HTMLElement[] {
+  const latest = shownDetail()?.step_files?.latest ?? {};
+  const id = result.step_id ?? '';
+  return Object.hasOwn(latest, id) && latest[id] === result.attempt ? stepFileRows('results', result.attempt, result.iteration, result.own?.files) : [];
 }
 
 function rrAttempt(result: ReviewResultRow): HTMLElement {
@@ -332,7 +326,7 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
     // Without a session there is no model to name and there are no comments to count. Exit code 0 does
     // not say why a command failed, so its sentence stands beside it.
     const why = result.own?.exit_code === 0 && result.status === 'fail' && result.own.error !== null ? [result.own.error] : [];
-    node.append(el('span', 'muted', [end, ...why, ...(result.metrics.seconds === null ? [] : [rrSeconds(result.metrics.seconds)])].join(' · ')), ...ownFilesShown(result.own?.files));
+    node.append(el('span', 'muted', [end, ...why, ...(result.metrics.seconds === null ? [] : [rrSeconds(result.metrics.seconds)])].join(' · ')), ...latestFileRows(result));
     return node;
   }
   node.append(el('span', 'muted', rrCounts(result.findings)));
@@ -410,7 +404,7 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElemen
     summary.append(...prose(entry.summary));
     block.append(summary);
   }
-  block.append(...ownFilesShown(entry.files));
+  block.append(...stepFileRows('stream', entry.attempt, entry.it, entry.files));
   if (entry.findings.length > 0) {
     const list = el('ul', 'findings');
     list.append(...entry.findings.map((finding) => rrFinding(finding, entry.it, false)));
@@ -420,18 +414,26 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>): HTMLElemen
 }
 
 // Skip redraws when the Review results content is unchanged to preserve its open state and scroll.
+// Every draw first says which job and run the page shows, for the files of its steps. A detail can come
+// late from a run before the shown one, by any way that sets it: that draw changes nothing.
 function renderReviewResults(): void {
   const panel = byId('review-results');
-  const results = reviewResultsShown();
   const detail = shownDetail();
+  const run = detail?.job.created_at ?? null;
+  if (olderStepFilesRun(ui.job, run)) {
+    return;
+  }
+  const another = showStepFilesOf(ui.job, run);
+  const results = reviewResultsShown();
   const confirmation = detail?.visual_confirmation ?? null;
   const pending = detail !== null && state.pending.has(pendingId('screenshots-confirm', keyOf(detail.job)));
   const judgement = detail?.visual_judgement ?? null;
-  const signature = results.length === 0 ? '' : JSON.stringify([ui.job, results, confirmation, judgement, pending]);
-  if (signature === rrDrawn) {
+  const signature = results.length === 0 ? '' : JSON.stringify([ui.job, run, results, detail?.step_files ?? null, confirmation, judgement, pending]);
+  if (!another && signature === rrDrawn) {
     return;
   }
   rrDrawn = signature;
+  settleStepFiles();
   const body = byId('review-results-body');
   if (results.length === 0) {
     panel.hidden = true;

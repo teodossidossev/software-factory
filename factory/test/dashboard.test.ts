@@ -50,7 +50,7 @@ import type { ReviewResult } from '../src/review-results.js';
 import type { TestsRecord } from '../src/test-command.js';
 import { putVision, VISION_PAGE_CSP } from '../src/vision.js';
 import { PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, prototypePage } from '../src/prototypes.js';
-import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Stream, ticketRow, workspaceRow } from './support/dashboard-client.js';
+import { act, commandJob, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Stream, ticketRow, wav, workspaceRow } from './support/dashboard-client.js';
 import type { DashboardDigests, DashboardPlanner } from '../src/dashboard.js';
 import type { PlannerSession } from '../src/planner-session.js';
 import { type Config, loadConfig } from '../src/config.js';
@@ -177,7 +177,7 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // job-own-steps.js, right after job-rounds.js; SF-654: the page of Stats, stats-page.js,
     // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows; what the page
     // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-file.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-file.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -3507,6 +3507,37 @@ async function remoteDashboard(name: string, fake = fakeActions()) {
   assert.ok(dashboard.remotePort !== undefined && dashboard.remotePort !== 0 && dashboard.remotePort !== Number(dashboard.url.port));
   return { store, dashboard, token, remote: new URL(`http://127.0.0.1:${dashboard.remotePort}/d/${token}/`) };
 }
+
+test('dashboard: a file that a command left is read on both listeners with the token or that listener\'s cookie, also a part of a sound; without either, with the other cookie, from another login or by a POST nothing of it is', async () => {
+  const { store, dashboard, token, remote } = await remoteDashboard('dash-step-file-listeners');
+  try {
+    const sound = wav(1);
+    const visit = await (await commandJob(store.jobs, store.job, { draw: ['tone.wav'] })).visit('draw', 'completed', { 'tone.wav': sound });
+    const path = `api/jobs/app/T-1/step-file?${new URLSearchParams({ run: store.job.created_at, attempt: visit.session, iteration: '0', path: 'tone.wav', view: 'preview' })}`;
+    const [near, host] = [dashboard.url, 'pc.tail1234.ts.net'];
+    const cookies = { near: `sf_dashboard_${near.port}=${cookieValue(token, 'local')}`, far: `__Host-sf_dashboard=${cookieValue(token, 'remote')}` };
+    for (const [url, options] of [
+      [new URL(path, near), {}], [new URL(`/${path}`, near), { headers: { cookie: cookies.near } }],
+      [new URL(path, remote), { host, headers: LOGIN }], [new URL(`/${path}`, remote), { host, headers: { ...LOGIN, cookie: cookies.far } }],
+    ] as Array<[URL, { host?: string; headers?: Record<string, string> }]>) {
+      const whole = await fetchRaw(url, options);
+      assert.deepEqual([whole.status, whole.headers['content-type'], whole.raw.equals(sound)], [200, 'audio/wav', true], url.href);
+      const part = await fetchRaw(url, { ...options, headers: { ...options.headers, range: 'bytes=0-3' } });
+      assert.deepEqual([part.status, part.body], [206, 'RIFF'], url.href);
+    }
+    for (const [url, options, status] of [
+      [new URL(`/${path}`, near), {}, 404], [new URL(`/${path}`, near), { headers: { cookie: cookies.far } }, 404],
+      [new URL(`/${path}`, remote), { host, headers: LOGIN }, 404], [new URL(`/${path}`, remote), { host, headers: { ...LOGIN, cookie: cookies.near } }, 404],
+      [new URL(path, remote), { host, headers: { 'tailscale-user-login': 'mallory@github' } }, 403], [new URL(path, remote), { host }, 403],
+      [new URL(path, near), { method: 'POST' }, 405],
+    ] as Array<[URL, { host?: string; method?: string; headers?: Record<string, string> }, number]>) {
+      const reply = await fetchRaw(url, { ...options, headers: { ...options.headers, range: 'bytes=0-3' } });
+      assert.deepEqual([reply.status, reply.raw.length], [status, 0], `${url.href} ${JSON.stringify(options)}`);
+    }
+  } finally {
+    await dashboard.close();
+  }
+});
 
 test('dashboard: a ticket\'s prototype is a page of the factory\'s under its own policy, and the file goes only to its frame, through either cookie; without the folder both are an empty 404', async () => {
   const store = await fixture('dash-prototypes');

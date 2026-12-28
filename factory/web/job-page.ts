@@ -110,7 +110,17 @@ function renderHead(): void {
 
 const mrAvailable = (): boolean => shownDetail()?.mr === true;
 
+// A detail that comes late can be of the run before the one that the page or the Board shows already.
+const ofOlderRun = ({ job }: JobDetail): boolean => {
+  const key = keyOf(job);
+  const shown = shownDetail()?.job;
+  return [shown !== undefined && keyOf(shown) === key ? shown : null, jobByKey(key)].some((known) => known !== null && job.created_at < known.created_at);
+};
+
 function renderDetail(detail: JobDetail): void {
+  if (ofOlderRun(detail)) {
+    return;
+  }
   const before = shownDetail();
   state.detail = detail;
   renderHead();

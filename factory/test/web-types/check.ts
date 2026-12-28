@@ -32,6 +32,7 @@ import type * as ReadyToTest from '../../src/ready-to-test.js';
 import type * as SkillUses from '../../src/skill-uses.js';
 import type * as Skills from '../../src/skills.js';
 import type * as Stats from '../../src/stats.js';
+import type * as StepFileKinds from '../../src/step-file-kinds.js';
 import type * as TicketHistory from '../../src/ticket-history.js';
 import type * as WorkflowConfirmation from '../../src/workflow-confirmation.js';
 import type * as WorkflowOverlay from '../../src/workflow-overlay.js';
@@ -226,6 +227,7 @@ export interface Checks {
   LastReviewComment: Copy<LastReviewComment, NonNullable<ServerDetail['last_review']>['comments'][number]>;
   ReviewResultStep: Same<ReviewResultStep, NonNullable<ServerDetail['review_results']>[number]['step']>;
   VisualFactsRow: Copy<VisualFactsRow, NonNullable<NonNullable<ServerDetail['review_results']>[number]['visual']>>;
+  StepFileInfo: Copy<StepFileInfo, StepFileKinds.StepFileInfo>;
   VisualVerdictRow: Copy<VisualVerdictRow, NonNullable<ServerDetail['visual_judgement']>['verdicts'][string]>;
   MergeRequestStatus: Copy<MergeRequestStatus, NonNullable<Awaited<ReturnType<ServerActions['mergeRequestStatus']>>['status']>>;
   CheckOutput: Copy<CheckOutput, NonNullable<NonNullable<ServerCheckView['check']>['output']>>;

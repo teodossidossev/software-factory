@@ -38,6 +38,7 @@ import { visualConfirmation } from './execution/visual-confirm.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
 import { atEarlyOwnStep } from './execution/workflow-step-control.js';
 import { type OwnStepSummary, ownStepSummary, readOwnSteps } from './own-steps-view.js';
+import { stepFiles } from './dashboard-step-files.js';
 import { stepsFacts } from './dashboard-strip.js';
 import { type Preparation, preparationFields, preparationOf, readPreparation } from './dashboard-preparation.js';
 import { visionPages } from './vision.js';
@@ -649,6 +650,7 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
   const progress = await progressFor(jobs, job);
   const preparation = job.state === 'preparing_mr' ? preparationOf(job, events, Date.now()) : undefined;
   const own = await readOwnSteps(jobs, job, true);
+  const files = await stepFiles(jobs, job);
   return {
     job: {
       ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress, await technicalRetryNote(jobs, job), ownStepSummary(own?.view)),
@@ -674,6 +676,8 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
     last_review: await shownLastReview(jobs, job),
     // Reading results never throws. It includes Task checks from every version of the Task file.
     ...(results.length > 0 ? { review_results: results } : {}),
+    // Review results keep every attempt, but show files on the last visit of a step alone.
+    ...(files === undefined ? {} : { step_files: files }),
     // Bind confirmation to the result's SHA-256 so an older approval cannot cover new differences.
     visual_confirmation: await visualConfirmation(jobs, job),
     // Codex's verdicts are advisory and tied to the current capture.

@@ -55,6 +55,8 @@ export interface OwnStepShown {
   exit_code?: number | null;
   // Only on a command that left files, in the order in which its step names them.
   files?: OwnFileName[];
+  // Only with files: the session that left them, by which the pages ask for one.
+  attempt?: string;
   // Only where a person answered.
   answer?: 'yes' | 'no';
   error: string | null;
@@ -74,7 +76,7 @@ export async function ownStepShown(record: Record<string, unknown>, iteration: n
       && result.attempt === record.attempt && result.own?.changes_requested === changes) : undefined;
   const files = typeof record.attempt === 'string' && error === null && record.exit_code === 0 ? readOwnFileNames(record.files) : [];
   return {
-    step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files }),
+    step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files, attempt: String(record.attempt) }),
     ...(changes === undefined ? {} : { changes_requested: changes }),
     ...(record.exit_code === undefined ? {} : { exit_code: typeof record.exit_code === 'number' ? record.exit_code : null }),
     ...(record.answer === 'yes' || record.answer === 'no' ? { answer: record.answer } : {}), error, findings: named?.findings ?? [],

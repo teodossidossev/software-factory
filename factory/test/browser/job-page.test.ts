@@ -11,6 +11,7 @@ import { skillResult } from '../../src/review-results.js';
 import { CHECKPOINT_FILE,type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
 import type { Predicate, Step, Template } from '../../src/workflow-schema.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../../src/workflow-snapshot.js';
+import { commandJob, wav } from '../support/dashboard-client.js';
 import { browserTest, eventually, type Fixture, FILES, JOBS, MR_BODY, MR_TEXT, MR_TITLE, WS } from './support.js';
 
 // The Stream as the user reads it: each line of its open rounds, its kind and its text, without the time.
@@ -509,6 +510,51 @@ browserTest('job page: a completed workflow of 20 steps shows its Result above t
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), where);
     await card.getByRole('button', { name: 'Open the results' }).waitFor();
   }
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: a sound that a command left plays on, and its time advances, after a new entry draws the Stream again; leaving for the Board stops it. A picture opens whole in a new tab, and a download has its own name', async (fx) => {
+  const { page } = fx;
+  const from = (await fx.jobs.read(WS, JOBS.working))!;
+  const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const commands = await commandJob(fx.jobs, { ...from, ticket: 'SF-T41', worktree: null }, { draw: ['art/cover.png', 'tone.wav'], tell: null });
+  await commands.visit('draw', 'bound', { 'art/cover.png': picture, 'tone.wav': wav(60) });
+  await fx.open(`${WS}/SF-T41`);
+  const row = (name: string) => page.locator('#stream .step-file', { hasText: name });
+  await row('cover.png').locator('img[data-loaded]').waitFor();
+
+  const sound = row('tone.wav').getByLabel('Listen to tone.wav');
+  await sound.focus();
+  await page.keyboard.press('Space');
+  const audio = (await sound.elementHandle())!;
+  const state = (): Promise<{ paused: boolean; time: number; connected: boolean; focused: boolean }> => audio.evaluate((node) => {
+    const player = node as HTMLAudioElement;
+    return { paused: player.paused, time: player.currentTime, connected: player.isConnected, focused: document.activeElement === player };
+  });
+  await eventually(async () => (await state()).time > 0, true);
+  const before = await state();
+  const entry = await page.locator('#stream [data-own-step="draw"]').elementHandle();
+  await commands.visit('tell', 'bound', {});
+  await page.locator('#stream [data-own-step="tell"]').waitFor();
+  assert.equal(await entry!.evaluate((node) => node.isConnected), false, 'the entry was drawn again');
+  await eventually(async () => (await state()).time > before.time + 0.5, true);
+  assert.deepEqual({ ...await state(), time: 0 }, { paused: false, time: 0, connected: true, focused: true });
+
+  const opened = page.waitForEvent('popup');
+  await row('cover.png').getByRole('link', { name: 'Open cover.png' }).click();
+  const tab = await opened;
+  await tab.waitForLoadState();
+  assert.equal(await tab.evaluate(() => document.images[0]?.naturalWidth), 1);
+  await tab.close();
+  const saved = page.waitForEvent('download');
+  await row('cover.png').getByRole('button', { name: 'Download cover.png' }).click();
+  const download = await saved;
+  assert.deepEqual([download.suggestedFilename(), await readFile(await download.path())], ['cover.png', picture]);
+
+  assert.equal((await state()).paused, false);
+  await page.locator('#jhead .crumbs').getByRole('button', { name: 'Board' }).click();
+  await page.locator('#board').waitFor();
+  assert.deepEqual(await audio.evaluate((node) => [(node as HTMLAudioElement).paused, node.getAttribute('src')]), [true, null]);
   assert.deepEqual(fx.problems, []);
 });
 

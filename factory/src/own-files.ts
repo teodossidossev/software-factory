@@ -172,6 +172,13 @@ export async function publishOwnFiles(iterationDir: string, session: string, fil
 
 export interface OwnFileSource { step: string; folder: string; session: string; files: readonly OwnFile[] }
 
+// A file as its step left it: the size and the hash are those of its manifest. Undefined means that it
+// is missing, was changed or cannot be read.
+export async function readKeptFile(jobDir: string, { folder, session }: Pick<OwnFileSource, 'folder' | 'session'>, { path, bytes, sha256 }: OwnFile): Promise<Buffer | undefined> {
+  const read = await readFileBelow(jobDir, [...folder.split('/'), folderName(session), ...path.split('/')], bytes);
+  return 'data' in read && read.data.length === bytes && sha(read.data) === sha256 ? read.data : undefined;
+}
+
 // What an earlier step left cannot be handed on, so the command that would read it does not start.
 export class OwnFileInputError extends Error {}
 
@@ -179,13 +186,13 @@ export class OwnFileInputError extends Error {}
 export async function stageOwnFiles(scratch: string, jobDir: string, sources: readonly OwnFileSource[], paths: readonly string[]): Promise<{ mounts: string[]; extraEnv: Record<string, string> }> {
   const input = join(scratch, 'files');
   await mkdir(input, { mode: 0o700 });
-  for (const { step, folder, session, files } of sources) {
-    for (const { path, bytes, sha256 } of files) {
-      const read = await readFileBelow(jobDir, [...folder.split('/'), folderName(session), ...path.split('/')], bytes);
-      if (!('data' in read) || read.data.length !== bytes || sha(read.data) !== sha256) {
-        throw new OwnFileInputError(`The file ${path} that the step ${step} left is missing or was changed.`);
+  for (const source of sources) {
+    for (const file of source.files) {
+      const data = await readKeptFile(jobDir, source, file);
+      if (data === undefined) {
+        throw new OwnFileInputError(`The file ${file.path} that the step ${source.step} left is missing or was changed.`);
       }
-      await copy(join(input, step, path), read.data);
+      await copy(join(input, source.step, file.path), data);
     }
   }
   const mounts = ['--ro-bind', input, input];

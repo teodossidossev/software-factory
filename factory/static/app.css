@@ -279,6 +279,18 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .finding.compact { grid-template-columns: auto auto auto minmax(0, 1fr); }
 .finding.compact .problem { grid-column: 4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .finding .expected { font-size: 12px; color: var(--muted); }
+/* The files that a command left (step-files.js): each with its path and Download, then what it shows. */
+.step-files { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; font-size: 12px; color: var(--muted); }
+.step-file { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.step-file-line { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; }
+.step-file-path { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.step-file-note:not(:empty) { color: var(--warn); }
+.step-file-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; justify-items: start; }
+.step-file-view:empty { display: none; }
+.step-file-picture { display: block; border-radius: var(--radius-sm); }
+.step-file-picture img { display: block; width: 96px; height: 72px; object-fit: cover; border-radius: var(--radius-sm); border: 1px solid var(--border); }
+.step-file audio { display: block; width: 320px; max-width: 100%; height: 40px; }
+.step-file pre.raw { width: 100%; max-height: 40vh; overflow-y: auto; color: var(--fg); }
 .finding .decide { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
 .finding .decided { font-size: 12px; font-weight: 600; }
 /* The last review's panel, above the Stream: it scrolls inside itself, so the Stream keeps room. */
@@ -1665,6 +1677,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .switch button, .seg2 button { display: inline-flex; align-items: center; min-height: 44px; }
   .st-warnline, .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
+  .step-file .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"] { min-height: 44px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }

@@ -28,6 +28,9 @@ change against them; a screen that breaks one is a finding.
 
 - Draw a sequence on one vertical rail, one step under the other. Do not repeat the steps in a
   second list below the graph.
+- On Workflows, the job's own readers before Implement stand on the same rail; their details show
+  the values and the settings path. From SF-674 on they say that they read the Task and the code,
+  and the form edits them.
 - Put loop labels and limits in words next to the step they belong to, never floating apart from
   it.
 - Show details in a side panel instead of adding columns.
@@ -265,13 +268,15 @@ Label example:
   address opens the run also after its row has left the period.
 - The Stream and Review results name Codex on a step that it read, and show the tokens it reported,
   also after a failure. Tokens that it did not report and dollars are left out.
-- The steps of a workflow without an Implementer stand in one row above the Stream, by the owner's
-  decision of 2026-12-27: the rule for the vertical rail holds for the Workflow screen. The row
-  holds 7 cells from 1160 px on, 5 from 768 px, otherwise 3. A longer workflow is folded around the
-  step in place, or after its end around the last step with a visit, the first when none had one.
-  What is hidden at an end takes one cell that counts it (“2 earlier”, “14 more”). The middle step
-  always shows, then the one before it, then up to three after it, as many as fit; a cell that
-  stays free stays free. A button shows every step and folds them again.
+- The steps of a workflow without an Implementer stand in one row above the Stream, also after its
+  end, and the own steps before Implement stand there until the hand-over, by the owner's decision
+  of 2026-12-27: the rule for the vertical rail holds for the Workflow screen. After the hand-over
+  their results stay in “Workflow steps” above Round 1. The row holds 7 cells from 1160 px on, 5
+  from 768 px, otherwise 3. A longer workflow is folded around the step in place, or after its end
+  around the last step with a visit, the first when none had one. What is hidden at an end takes one
+  cell that counts it (“2 earlier”, “14 more”). The middle step always shows, then the one before
+  it, then up to three after it, as many as fit; a cell that stays free stays free. A button shows
+  every step and folds them again.
 - A job's tabs (Stream, Changes, Merge request) show at every width, from 360 px in one row. The line
   under the active tab lies on the header's lower edge.
 

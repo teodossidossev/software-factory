@@ -913,7 +913,9 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
 
 - **The routing.** A Task's `workflow:` names the workflow its job runs: one of the workspace's own
   (`workflows/<workspace>/<id>.yaml` in the settings folder), which comes first, or a template. An own
-  file defines its own steps or uses `extends` to hold differences from an installed template or `shared`. A
+  file defines its own steps or uses `extends` to hold differences from an installed template, from
+  `shared`, or from `default`: what a Task without `workflow:` gets in this workspace, its settings
+  included. The settings cannot extend a file that says `extends: default`. A
   claim (`src/workspace-engine.ts`) keeps that workflow's routing: a Task whose `overrides:` change a
   step's `executor` or `enabled` is refused (`workflow_routing_variant`); `model`, `effort` and
   `skills` overrides are allowed (a step's skills never change the routing, but the last review's).
@@ -6385,8 +6387,8 @@ and goes on.
 description, source or last change, and any reason the workflow cannot be used.
 **Export** downloads a workspace's readable workflow file, even if it has errors.
 **New ticket** on a usable row opens the form with that workspace and workflow. **Make default** on a
-usable row that is not the default asks in place and then changes `extends` in the workspace's
-settings file; **Undo** in the line that confirms it puts the former value back. **Delete** on a
+usable row that neither is the default nor starts from it asks in place, names the waiting Tasks that
+change with it, and then changes `extends` in the workspace's settings file; **Undo** in the line that confirms it puts the former value back. **Delete** on a
 workspace's own row that is not the default asks in place, names the waiting Tasks that use the
 workflow, and renames `<id>.yaml` to `<id>.yaml.deleted` in the same folder; its **Undo** renames it back.
 **New workflow** (`#workflows?ws=<workspace>&mode=new`, with `&from=<id>` for one that comes with the

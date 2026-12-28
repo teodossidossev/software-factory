@@ -506,11 +506,13 @@ Leaving a form with changes on Workspaces, Digest settings or Worklog settings a
 **Workflow settings** (`#workflow`). For shared settings, choose **Settings for all workspaces** under **All workspaces**.
 Use **Export** to download a workspace's workflow file or **New ticket** to use a workflow.
 
-**Make default** stands at every other workflow of the workspace that can be used. It asks first:
+**Make default** stands at every other workflow of the workspace that can be used, but not at one that
+starts from the default. It asks first:
 
 - **New ticket** then opens with that workflow chosen, and the workspace's settings apply to it.
 - Tasks that name no workflow and have not started use it, after a new plan check where they need one.
-  The question names them.
+  The question names them, and with them the waiting Tasks on a workflow that starts from the default,
+  because that workflow changes too.
 - Running jobs keep their steps.
 
 It changes one line, `extends`, in `workflows/<workspace>.yaml`, and makes the file when there is
@@ -547,8 +549,9 @@ A file that is not UTF-8 or larger than 65,536 bytes is changed in the settings 
 create: a name in use is refused, also when its file appears before you save. **Change name** then
 keeps your text.
 
-- **New workflow** asks for a name and what to start from. **Classic with code** has the factory's
-  usual steps, and you write only what differs. **Own steps without code** has one step that asks you
+- **New workflow** asks for a name and what to start from. **The default, with your settings** runs as
+  this workspace usually does, and **Classic with code** as the factory does without the workspace's
+  settings. In both you write only what differs. **Own steps without code** has one step that asks you
   a question. **Copy a workflow** takes one of this workspace and leaves it as it is.
 - **New workflow from this**, on the page of a workflow that comes with the factory, starts from it.
 - **Import** takes a `.yaml` file from your computer and suggests its name. The text stays in the

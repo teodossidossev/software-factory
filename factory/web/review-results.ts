@@ -330,7 +330,9 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
     return node;
   }
   node.append(el('span', 'muted', rrCounts(result.findings)));
-  const facts = el('div', 'expected', rrMetricsLine(result.metrics, result.step === 'task_check' ? (result.metrics.executor === 'codex' ? 'Codex: ' : 'Claude: ') : ''));
+  // A workflow step names its reader only where Codex read.
+  const reader = result.metrics.executor === 'codex' ? 'Codex: ' : result.step === 'task_check' ? 'Claude: ' : '';
+  const facts = el('div', 'expected', rrMetricsLine(result.metrics, reader));
   node.append(facts);
   if (result.metrics.codex !== undefined) {
     node.append(el('div', 'expected', rrMetricsLine(result.metrics.codex, 'Codex: ')));
@@ -382,7 +384,8 @@ const ownJudgementWords = (changes: number | undefined): string | undefined =>
 
 // A judgement takes the place of the failure's words and always has its block, for the comments. A
 // workflow without an Implementer makes no change to the code and no fix, so its entries name no
-// iteration and no fix, and an answer there is what the reader said.
+// iteration and no fix, and an answer there is what the reader said. The tokens that Codex told stand
+// behind how the step ended.
 // The page of an archived run has no job: such a workflow is the only one it shows. Every step has its
 // block there, a failed command says its exit code too, and no comment leads to a job's changes. Its
 // files stand in the list of the results, because rows of the list 'stream' outlive a change of the run.
@@ -394,13 +397,14 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>, { inArchive
   const why = typeof entry.error === 'string' ? `failed: ${firstLine(entry.error)}` : undefined;
   const failed = why !== undefined && end !== undefined && inArchive ? `${why} · ${end}` : why;
   const judgement = ownJudgementWords(entry.changes_requested);
+  const used = entry.tokens === undefined ? '' : ` · ${(entry.tokens.input + entry.tokens.output).toLocaleString('en-US')} tokens`;
   if (!inArchive && judgement === undefined && entry.summary === '' && (said ?? failed) !== undefined) {
-    return el('div', 'line', said === undefined ? `${name} ${failed}` : `${name}: ${said}`);
+    return el('div', 'line', said === undefined ? `${name} ${failed}${used}` : `${name}: ${said}`);
   }
   const block = el('div', 'block');
   block.dataset.ownStep = entry.step;
   const head = el('div', 'bh', alone ? `${name} ` : `${name} · ${rrIteration(entry.it)} `);
-  head.append(el('span', 'muted light', judgement ?? said ?? failed ?? end ?? ownStepCounts(entry.comments, alone ? 0 : entry.to_fix)));
+  head.append(el('span', 'muted light', `${judgement ?? said ?? failed ?? end ?? ownStepCounts(entry.comments, alone ? 0 : entry.to_fix)}${used}`));
   block.append(head);
   if (entry.exit_code !== undefined && entry.summary !== '') {
     block.append(el('pre', 'raw', entry.summary));

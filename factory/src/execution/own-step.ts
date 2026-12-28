@@ -12,11 +12,12 @@ import { GATE_REVIEWER } from '../gate.js';
 import { claudeReviews, type Job, type JobStore, now } from '../jobs.js';
 import { type LastReviewOutput, lastReviewComments, MAX_COMMENTS, MAX_SUMMARY_CHARS } from '../last-review.js';
 import { fileNames } from '../own-files.js';
-import { judgementStop, type OwnFindings, ownStepEvent, ownStepFailed } from '../own-step-result.js';
+import { codexFields, judgementStop, type OwnFindings, ownStepEvent, ownStepFailed } from '../own-step-result.js';
 import { Redactor } from '../redact.js';
 import { oneLine, REVIEWER } from '../review.js';
 import { canonicalResultPath, type ResultAttemptRef } from '../review-result-store.js';
 import { attemptId, commentFindings, isChangeCount, type OwnResultDetails, parseResult, type ResultFinding, type ReviewResult, safeText } from '../review-results.js';
+import { codexReads } from '../workflow-agent.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import type { AttemptRecord } from '../workflow-checkpoint-schema.js';
 import type { WorkflowDecision } from '../workflow-evaluator.js';
@@ -63,8 +64,8 @@ export interface OwnStepPeers {
 }
 
 // Only the handler run has a shell command, and only the handler question a question, which is
-// redacted and on one line.
-interface OwnAt { step: Step; handler: string | undefined; shell: string | undefined; question: string | undefined }
+// redacted and on one line. codex says that Codex reads a step with skills.
+interface OwnAt { step: Step; handler: string | undefined; shell: string | undefined; question: string | undefined; codex: boolean }
 
 type OwnStepAnswer =
   | { ref: ResultAttemptRef | undefined; failed: { code: string; message: string } }
@@ -162,9 +163,10 @@ function ownAt(job: Job, workflow: EffectiveWorkflow, stepId: string): OwnAt | u
     return undefined;
   }
   if (handler === OWN_QUESTION_HANDLER) {
-    return typeof step.text === 'string' ? { step, handler, shell: undefined, question: questionLine(step.text, new Redactor({ cwd: job.worktree ?? '' })) } : undefined;
+    return typeof step.text === 'string' ? { step, handler, shell: undefined, question: questionLine(step.text, new Redactor({ cwd: job.worktree ?? '' })), codex: false } : undefined;
   }
-  return { step, handler, shell: handler === OWN_COMMAND_HANDLER && step.command !== undefined ? plainShell(workflow.bindings, step.command) : undefined, question: undefined };
+  const shell = handler === OWN_COMMAND_HANDLER && step.command !== undefined ? plainShell(workflow.bindings, step.command) : undefined;
+  return { step, handler, shell, question: undefined, codex: codexReads(workflow.bindings, step) };
 }
 
 // Only a person's answer answers a question. A command's saved end answers with an exit code or with
@@ -433,8 +435,8 @@ export class OwnStep {
     await (own.shell === undefined ? undefined : nameEntry(this.#ports, job, checkpoint));
     const { reviews } = this.#ports.sessions;
     reviews.get(keyOf(job))?.controller.abort();
-    // Show the own step as a running review in the dashboard. Claude reads it. Before the first
-    // change the Task's choice of reviewers stands for nothing.
+    // Show the own step as a running review in the dashboard. The name says nothing of who reads the
+    // step. Before the first change the Task's choice of reviewers stands for nothing.
     const running: RunningReview = { reviewer: early(job) || claudeReviews(job) ? REVIEWER : GATE_REVIEWER, iteration: job.iteration, controller: new AbortController() };
     reviews.set(keyOf(job), running);
     await journaledLaunch(job, 'review', job.iteration, null, () => {
@@ -484,7 +486,7 @@ export class OwnStep {
 
   // The Stream shows an answer by its event. Before the first change, write the event that a dead
   // runner left out, once. A failure here stops the job before the answer is followed.
-  async #tell(job: Job, attempt: AttemptRecord, { attempt: answered, findings, own }: ReviewResult): Promise<void> {
+  async #tell(job: Job, attempt: AttemptRecord, { attempt: answered, findings, own, metrics }: ReviewResult): Promise<void> {
     const { jobs } = this.#ports.store;
     // The launch that an event names decides here, not its time: the clock may have been set back.
     if (!early(job) || own === undefined || (await endsOf(jobs, job, attempt)).some((event) => event.attempt === answered)) {
@@ -495,6 +497,7 @@ export class OwnStep {
       ...(own.exit_code === undefined ? {} : { exit_code: own.exit_code }), ...(own.answer === undefined ? {} : { answer: own.answer }),
       ...(own.files === undefined ? {} : { files: fileNames(own.files) }),
       ...(own.changes_requested !== undefined ? { changes_requested: own.changes_requested } : own.error !== null ? { error: own.error } : {}), ...(own.left_out > 0 ? { left_out: own.left_out } : {}),
+      ...codexFields(metrics.executor === 'codex' ? metrics : undefined),
     });
   }
 
@@ -525,7 +528,7 @@ export class OwnStep {
     return saved;
   }
 
-  async #run(job: Job, running: RunningReview, { step, shell }: OwnAt, visit: string): Promise<void> {
+  async #run(job: Job, running: RunningReview, { step, shell, codex }: OwnAt, visit: string): Promise<void> {
     const left = job.state === 'running_step' ? await this.#earlier(job) : undefined;
     const session = attemptId(now());
     if (!(await admittedLaunch(this.#ports, job, OWN_HANDLERS, { visit, session, iteration: job.iteration }))) {
@@ -533,7 +536,7 @@ export class OwnStep {
       return;
     }
     const { signal } = running.controller;
-    const ended = await (shell === undefined ? ownSession({ ports: this.#ports, job, step, signal, left }) : runOwnCommand(this.#ports, job, step, shell, signal, left));
+    const ended = await (shell === undefined ? ownSession({ ports: this.#ports, job, step, visit, codex, signal, left }) : runOwnCommand(this.#ports, job, step, shell, signal, left));
     await this.#ports.sessions.afterSession(job).catch((error: unknown) => console.error(error));
     await this.#ports.locks.locked(() => this.#ended(job, running, step, ended, { visit, session }));
   }

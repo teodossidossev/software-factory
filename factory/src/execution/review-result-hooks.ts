@@ -16,7 +16,7 @@ import { type CollectedOwnFile, publishOwnFiles } from '../own-files.js';
 import { changesRequested, endField, judgementError, leftText, type OwnFindings, type OwnStepOutcome, ownStepResult } from '../own-step-result.js';
 import { type RecordedSkills, REVIEWER, type ReviewOutcome, type ReviewOutput, type StructuredOutcome, type Verdict } from '../review.js';
 import { readReviewerResult, recordLaunchedResult, recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
-import { bySignal, lastReviewResult, metricsOf, parseResult, type ResultRole, type ReviewResult, safeText, type Scrub, simplifyResult, verdictResult } from '../review-results.js';
+import { bySignal, lastReviewResult, metricsOf, parseResult, type ResultMetrics, type ResultRole, type ReviewResult, safeText, type Scrub, simplifyResult, verdictResult } from '../review-results.js';
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
 import type { EventRecord } from '../job-events.js';
 import type { TestsRecord } from '../test-command.js';
@@ -227,11 +227,19 @@ export interface OwnStepLaunch {
 // With a launch, the result keeps the session's ID and what recovery needs without the event log.
 export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number, stepId: string, outcome: OwnStepOutcome, mode: OwnFindings, settings: ClaudeSettings, cancelled = false, launch?: OwnStepLaunch): Promise<ResultAttemptRef | undefined> {
   const session = outcome.command === undefined && outcome.answer === undefined;
-  const make = (scrub: Scrub, attempt: string): ReviewResult => ownStepResult(iteration, stepId, outcome.ok ? outcome.output : undefined, mode, metricsOf({
-    startedAt: outcome.startedAt, endedAt: outcome.endedAt, role: 'advisory',
-    // A command and a person's answer have no model and are free. A null cost would make the job's unknown.
-    ...(session ? { costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null, model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort } : { costUsd: 0 }),
-  }, scrub), scrub, attempt, cancelled ? 'cancelled' : undefined);
+  const { codex } = outcome;
+  const measured = (scrub: Scrub): ResultMetrics => ({
+    ...metricsOf({
+      startedAt: outcome.startedAt, endedAt: outcome.endedAt, role: 'advisory',
+      // A command and a person's answer have no model and are free. A null cost would make the job's
+      // unknown. That of a reading by Codex does not, because its metrics name the reader.
+      ...(!session ? { costUsd: 0 } : codex !== undefined ? { costUsd: null, ...codex }
+        : { costUsd: outcome.usage?.costUsd ?? null, tokens: outcome.usage?.tokens ?? null, model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort }),
+    }, scrub),
+    ...(codex === undefined ? {} : { executor: 'codex' as const }),
+  });
+  const make = (scrub: Scrub, attempt: string): ReviewResult =>
+    ownStepResult(iteration, stepId, outcome.ok ? outcome.output : undefined, mode, measured(scrub), scrub, attempt, cancelled ? 'cancelled' : undefined);
   if (launch === undefined) {
     if (!session || mode === 'fail') {
       throw new Error('A command, an answer or a judgement needs its launch: only with one is its end saved.');

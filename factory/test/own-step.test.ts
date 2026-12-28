@@ -5,11 +5,14 @@
 // used, each session charged once. Every job that is not aborted, over its budget or without reviews ends ready.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, link, mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, link, mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { scratchKey, scratchRoot } from '../src/agent-scratch.js';
+import { refusalProved, sandboxHold } from '../src/execution/agent-holds.js';
+import { AGENT_ROLES, type AgentRole, type SandboxRefusal } from '../src/execution/workflow-agent-launch.js';
+import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { ownStepFailed, type OwnStepShown } from '../src/own-step-result.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
@@ -22,7 +25,7 @@ import { killGroup } from './support/children.js';
 import { fetchRaw } from './support/dashboard-client.js';
 import { eventsOf, exists, gateEnv, mrText, worktreeOf } from './support/gate.js';
 import {
-  assertPathDenials, call, codexLog, codexScript, type Env, FAKE, FAKE_SKILLS, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, skillsSourceDir, stop, temp,
+  assertPathDenials, call, codexLog, codexScript, type Env, FAKE, FAKE_SKILLS, fakeBwrapBin, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, skillsSourceDir, stop, temp,
 } from './support/harness.js';
 
 const TIMEOUT = { timeout: 240_000 };
@@ -52,8 +55,9 @@ const overlay = (lines: string[] = [], more: string[] = []): string => [
 
 interface World { env: Env; repo: string; jobs: JobStore; dir: string; served: Served }
 // turns, reviews (the own step's sessions and the Claude reviews in one order) and gates (none: the gate
-// is off): the scripts. own: the workflow file. alone: the gate is the Task's only reviewer.
-interface Setup { turns: Fields[]; reviews: Fields[]; gates?: Fields[]; own?: string; extra?: Record<string, string>; alone?: boolean }
+// is off): the scripts. own: the workflow file. alone: the gate is the Task's only reviewer. task: a line at
+// the end of the Task.
+interface Setup { turns: Fields[]; reviews: Fields[]; gates?: Fields[]; own?: string; extra?: Record<string, string>; alone?: boolean; task?: string }
 
 // The skills human-review, a whole folder, and tone in the source every job's copy is made from, written
 // once for the flows that run beside each other.
@@ -70,8 +74,8 @@ async function writeSkills(): Promise<void> {
 }
 
 // A started job in workspace app after sf serve stops.
-async function flow(name: string, { turns, reviews, gates, own = overlay(), extra, alone }: Setup, work: (w: World) => Promise<void>): Promise<void> {
-  const env = await newEnv(`own-${name}`, { SF_REVIEW: 'on', ...(gates === undefined ? {} : gateEnv()), SF_CLAUDE: await signInClaude(name), ...extra });
+async function flow(name: string, { turns, reviews, gates, own = overlay(), extra, alone, task }: Setup, work: (w: World) => Promise<void>): Promise<void> {
+  const env = await newEnv(`own-${name}`, { SF_REVIEW: 'on', ...(gates === undefined ? {} : gateEnv({ SF_CODEX: await listingCodex(name) })), SF_CLAUDE: await signInClaude(name), ...extra });
   const repo = await newRepo(env, `own-${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
   await mkdir(join(env.config, 'workflows'), { recursive: true, mode: 0o700 });
@@ -79,6 +83,7 @@ async function flow(name: string, { turns, reviews, gates, own = overlay(), extr
   await (written ??= writeSkills());
   // The Task's front matter ends with its base, so a line more names its reviewer.
   await putTask(env, repo, T, 'Greet the reader', alone === true ? 'main\nreview: codex' : 'main');
+  await (task === undefined ? undefined : appendFile(join(repo, '.software-factory', `${T}.md`), `\n${task}\n`));
   await script(env, turns);
   await reviewScript(env, reviews);
   await codexScript(env, gates ?? []);
@@ -110,6 +115,14 @@ process.stdout.write = (chunk, ...rest) => {
 };
 await import(${JSON.stringify(pathToFileURL(FAKE).href)});
 `, { mode: 0o755 });
+  return path;
+}
+
+// The fake Codex that also lists its MCP servers: none. While the file "refuse" stands in the home the
+// list fails.
+async function listingCodex(name: string): Promise<string> {
+  const path = join(temp, `own-${name}-codex`);
+  await writeFile(path, `#!/bin/sh\nif [ "$1" = mcp ]; then [ -e "$HOME/refuse" ] && exit 1; echo '[]'; exit; fi\nexec '${fakeCodex}' "$@"\n`, { mode: 0o755 });
   return path;
 }
 
@@ -1183,4 +1196,188 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
     assert.match((await jobOf(w)).error!.message, /cost limit reached/);
     assert.deepEqual(await sessionsOf(w), [`${STEP} 1`]);
   }));
+
+  // The same step read by Codex. gates: its sessions and those of the gate, in one order.
+  const codexStep = (lines: string[] = [], more: string[] = []): string => overlay(lines, more).replace('executor: claude', 'executor: codex');
+  const readBy = (name: string, gates: Fields[], work: (w: World) => Promise<void>, more: Partial<Setup> = {}): Promise<void> => flow(`codex-${name}`, { turns: [FIRST, PREPARED], reviews: [CLEAN], gates, own: codexStep(), ...more }, work);
+  const readings = async (w: World) => (await codexLog(w.env).catch(() => [])).filter(({ prompt }) => prompt.startsWith(`Step ${STEP} of ticket`));
+  const TOLD = { input: 1000, cached_input: 200, output: 100 };
+  // The Codex tokens of the run: 1,100 of each session that told them, the gate's too.
+  const tokensOf = async (w: World) => (await checkpointOf(w)).usage.codex_tokens;
+  const toldIn = async (w: World): Promise<unknown[]> => (await ownEvents(w)).map((event) => [event.executor, event.tokens, event.ignored]);
+  const BROKEN = { ...answer(CHANGE), exitCode: 3 };
+
+  test('Codex reads after Implement: the patch and its own tools sentence in the prompt, one Fix, then the round; the gate stays as it is', TIMEOUT, () => readBy('fix', [answer(CHANGE), CLEAN], async (w) => {
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), (await jobOf(w)).iteration], [['review 2'], 2]);
+    assert.equal(await fixOf(w), `## Fix 1\n\nThe step ${STEP} read iteration 1 and asks for these changes:\n- \`README.md:1\`: Greet the reader by name.\n`);
+    const [reading, gate, ...more] = await codexLog(w.env);
+    assert.deepEqual([more, reading!.cwd, reading!.images], [[], worktreeOf(w.env, T), []]);
+    const [opening, tools, ...rest] = reading!.prompt.split('\n');
+    assert.match(opening!, new RegExp(`^Step ${STEP} of ticket ${T}, iteration 1: the Implementer has just ended this version`));
+    // There is no folder of earlier files here.
+    assert.equal(tools, "The current directory is the job's worktree: it holds the change, not committed. Take each line number from the Patch below (its + side), not from the files. You work read-only and have no network: you may run read-only commands (`rg`, `git log`, `git show`, reading files) in this directory. Read nothing else, and no credentials (`.env*` files, keys, `~/.ssh`, `~/.config`).");
+    assert.equal(rest.filter((line) => line.includes('Your tools are Read, Grep and Glob; nothing else is available.')).length, 1, 'the Task keeps the sentence that it quotes');
+    assert.match(reading!.prompt, /<skill name="human-review">[\s\S]*<patch>[\s\S]*\+hello world[\s\S]*<\/patch>/);
+    assert.ok(!reading!.env.includes('SF_FILES'), reading!.env.join(' '));
+    assert.deepEqual([reading!, gate!].map(({ argv }) => [argv.includes('--ignore-rules'), argv.includes('web_search="disabled"')]), [[true, true], [false, false]]);
+    // The gate counts its own session alone. The run counts both, each once, and no dollars for them.
+    assert.deepEqual([(await jobOf(w)).gate_tokens, await tokensOf(w)], [1100, { total: 2200, complete: true }]);
+    await charged(w, 1, REST);
+    const { result } = (await resultsOf(w))[0]!;
+    assert.deepEqual([result.metrics.executor, result.metrics.cost_usd, result.metrics.tokens], ['codex', null, TOLD]);
+    assert.deepEqual(await toldIn(w), [['codex', TOLD, undefined]]);
+    assert.deepEqual((await shownOf(w) as Array<OwnStepShown & { who?: string }>).map(({ who, executor, tokens }) => [who, executor, tokens]), [['codex', 'codex', TOLD]]);
+  }, { turns: [FIRST, FIXED, PREPARED], task: 'Your tools are Read, Grep and Glob; nothing else is available.' }));
+
+  test('Codex reads with findings: comments where the workflow switches its own gate off: the comments stay on the page, and the round follows', TIMEOUT, () => readBy('comments', [answer(CHANGE)], async (w) => {
+    await ready(w);
+    assert.deepEqual([(await readings(w)).length, (await codexLog(w.env)).length, await sessionsOf(w), await fixOf(w)], [1, 1, ['review 1'], undefined]);
+    assert.deepEqual((await shownOf(w)).map(({ to_fix, findings }) => [to_fix, findings.map(({ text }) => text)]), [[0, ['[change] Greet the reader by name.']]]);
+  }, { own: codexStep(['findings: comments'], ['steps:', '  codex_gate: {enabled: false}']) }));
+
+  test('a Codex session that fails stops the job with its tokens told, and Retry review reads again in a new attempt', TIMEOUT, () => readBy('failed', [BROKEN, NOTHING, CLEAN], async (w) => {
+    await inState(w, 'needs_human', 'review_failed');
+    assert.match((await jobOf(w)).error!.message, new RegExp(`^The step ${STEP} failed: [\\s\\S]*\\nRetry review runs it again\\.`));
+    assert.deepEqual([await toldIn(w), await tokensOf(w), await fixOf(w)], [[['codex', TOLD, undefined]], { total: 1100, complete: true }, undefined]);
+    await done(w, 'review');
+    await ready(w);
+    assert.deepEqual([(await readings(w)).length, await sessionsOf(w)], [2, ['review 1']]);
+    assert.deepEqual(attemptsOf(await checkpointOf(w)).map((each) => [each.disposition, each.settled_sessions?.length]), [['completed', 1], ['completed', 1]]);
+    assert.deepEqual(await tokensOf(w), { total: 3300, complete: true });
+  }));
+
+  test('SF_GATE=off: the Codex step fails with that reason and starts nothing', TIMEOUT, () => readBy('off', [], async (w) => {
+    await inState(w, 'needs_human', 'review_failed');
+    assert.match((await jobOf(w)).error!.message, /The session could not start: Codex is not available \(SF_GATE=/);
+    assert.deepEqual([await readings(w), await sessionsOf(w)], [[], []]);
+  }, { extra: { SF_GATE: 'off' } }));
+
+  // A bubblewrap that starts nothing while the file "refuse" stands in the home.
+  async function refusing(name: string): Promise<Record<string, string>> {
+    const bin = join(temp, `own-${name}-bwrap`);
+    await mkdir(bin);
+    await writeFile(join(bin, 'bwrap'), `#!/bin/sh\n[ -e "$HOME/refuse" ] && exit 1\nexec '${join(fakeBwrapBin, 'bwrap')}' "$@"\n`, { mode: 0o755 });
+    return { PATH: `${bin}:${fakeBwrapBin}:${process.env.PATH ?? ''}` };
+  }
+  const INFRA = ['bindings:', '  decisions:', '    infra: { category_handler: infrastructure_error, mode: human, rule_version: v1, actions: { retry: retry, stop: stop } }'];
+
+  // The refusal of the held step stands for its reader alone. With any other role or vendor in its place
+  // it holds nothing, and the saved proof of the request, whose digest fits, proves nothing.
+  async function onlyItsReader(w: World, bound: boolean, vendor: 'claude' | 'codex'): Promise<void> {
+    const [name] = await readdir(join(w.dir, 'agent-refusals'));
+    const path = join(w.dir, 'agent-refusals', name!);
+    const saved = await readFile(path, 'utf8');
+    const { schema_version: _version, reason, launch_id, refused_at, ...context } = JSON.parse(saved) as SandboxRefusal['context'] & Omit<SandboxRefusal, 'context'> & { schema_version: 1 };
+    assert.deepEqual([context.step_id, context.executor, context.role], [STEP, { handler: 'skill', vendor }, 'last_review']);
+    const job = await jobOf(w);
+    const ports = { store: { jobs: w.jobs }, settings: { config: { stateDir: w.env.state } } } as unknown as WorkflowPorts;
+    const checkpoint = await checkpointOf(w);
+    const request = bound ? Object.values(checkpoint.decision_requests!)[0]!.request : undefined;
+    const accepts = async (role: AgentRole, by: 'claude' | 'codex' | undefined): Promise<boolean> => {
+      const refused = { ...context, executor: { handler: 'skill', vendor: by }, role };
+      if (request === undefined) {
+        return (await sandboxHold(ports, job, { kind: 'needs_human', code: 'sandbox_unavailable', message: 'refused', refusal: { reason, launch_id, refused_at, context: refused as SandboxRefusal['context'] } })) !== undefined;
+      }
+      const bytes = JSON.stringify({ schema_version: 1, reason, launch_id, refused_at, ...refused });
+      await writeFile(path, bytes);
+      return refusalProved(w.dir, { ...request, evidence: request.evidence.map((item) => ({ ...item, sha256: createHash('sha256').update(bytes).digest('hex') })) });
+    };
+    const accepted: unknown[] = [];
+    for (const role of AGENT_ROLES) {
+      for (const by of ['claude', 'codex', undefined] as const) {
+        accepted.push(...(await accepts(role, by) ? [[role, by]] : []));
+      }
+    }
+    await writeFile(path, saved);
+    assert.deepEqual(accepted, [['last_review', vendor]]);
+  }
+
+  for (const bound of [false, true]) {
+    test(`the refusal of a step that Claude reads stands for that reader alone, ${bound ? 'as a saved proof' : 'as a live hold'}`, TIMEOUT, async () => {
+      const name = `refused-claude-${bound}`;
+      await flow(name, { turns: [{ ...FIRST, startFile: 'refuse' }], reviews: [], own: overlay([], bound ? INFRA : []), extra: await refusing(name) }, async (w) => {
+        await inState(w, 'needs_human', bound ? 'decision_requested' : 'sandbox_unavailable');
+        await runnerGone(w);
+        await onlyItsReader(w, bound, 'claude');
+      });
+    });
+  }
+
+  for (const [what, bound] of [['sandbox', false], ['sandbox', true], ['list', false], ['list', true]] as const) {
+    test(`${what === 'sandbox' ? 'a sandbox that refuses Codex' : 'a failed list of the MCP servers of Codex'} after Implement: ${bound ? 'the request that the workflow binds' : 'the factory\'s own stop'}, no result and no usage, and Retry reads`, TIMEOUT, async () => {
+      const name = `refused-${what}-${bound}`;
+      await readBy(name, [NOTHING, CLEAN], async (w) => {
+        await inState(w, 'needs_human', bound ? 'decision_requested' : 'sandbox_unavailable');
+        await runnerGone(w);
+        assert.deepEqual([await readings(w), await resultsOf(w), await ownEvents(w), await tokensOf(w)], [[], [], [], { total: 0, complete: true }]);
+        const checkpoint = await checkpointOf(w);
+        assert.deepEqual(attemptsOf(checkpoint).map((each) => [each.disposition, each.own_launch, each.settled_sessions ?? []]), [['active', undefined, []]]);
+        await onlyItsReader(w, bound, 'codex');
+        await unlink(home(w, 'refuse'));
+        if (bound) {
+          const [request, { request: asked }] = Object.entries(checkpoint.decision_requests!)[0]!;
+          assert.deepEqual([asked.stop_code, asked.origin.step_id], ['sandbox_unavailable', STEP]);
+          const { code, stderr } = await runCli(w.env, ['decision', 'resolve', 'app', T, request, 'none', 'retry', 'none', 'Again.']);
+          assert.equal(code, 0, stderr);
+        } else {
+          await done(w, 'retry');
+        }
+        await eventually('the job to be ready', w, async () => (await jobOf(w)).state === 'ready_for_human_review');
+        assert.deepEqual([(await readings(w)).length, await sessionsOf(w), await tokensOf(w)], [1, ['review 1'], { total: 2200, complete: true }]);
+      }, { turns: [{ ...FIRST, startFile: 'refuse' }, PREPARED], own: codexStep([], bound ? INFRA : []), ...(what === 'sandbox' ? { extra: await refusing(name) } : {}) });
+    });
+  }
+
+  test('an expired sign-in of Codex and Go on', TIMEOUT, () => readBy('sign-in', [{ error: 'unexpected status 401 Unauthorized', noOutput: true, exitCode: 1 }, NOTHING, CLEAN], async (w) => {
+    await inState(w, 'needs_human', 'workflow_auth_refresh_required');
+    await runnerGone(w);
+    await done(w, 'say', 'Go on.');
+    await ready(w);
+    assert.deepEqual([(await readings(w)).length, await sessionsOf(w)], [2, ['review 1']]);
+  }));
+
+  test('a usage limit of Codex and Resume', TIMEOUT, () => readBy('limit', [{ error: "You've hit your usage limit. Try again in 40 minutes.", noOutput: true, exitCode: 1 }, NOTHING, CLEAN], async (w) => {
+    await inState(w, 'waiting_limit');
+    await runnerGone(w);
+    assert.equal((await jobOf(w)).limit?.provider, 'codex');
+    await done(w, 'resume');
+    await ready(w);
+    assert.deepEqual([(await readings(w)).length, await tokensOf(w)], [2, { total: 3300, complete: true }]);
+  }));
+
+  test('Pause cuts Codex, whose answer decides nothing, and Resume reads again', TIMEOUT, () => readBy('pause', [{ ...answer(CHANGE), startFile: 'step', waitFile: 'never' }, NOTHING, CLEAN], async (w) => {
+    await eventually('the step', w, () => exists(home(w, 'step')));
+    await done(w, 'pause');
+    await inState(w, 'paused');
+    await done(w, 'resume');
+    await ready(w);
+    assert.deepEqual([(await readings(w)).length, await fixOf(w), await sessionsOf(w)], [2, undefined, ['review 1']]);
+    // Nobody measured the session that was cut.
+    assert.deepEqual([await toldIn(w), await tokensOf(w)], [[['codex', undefined, true], ['codex', TOLD, undefined]], { total: 2200, complete: false }]);
+  }));
+
+  test('a runner killed while Codex reads: that session has unknown usage, and the step reads again', TIMEOUT, () => readBy('killed', [{ ...answer(CHANGE), startFile: 'step', waitFile: 'never' }, NOTHING, CLEAN], async (w) => {
+    await eventually('the step', w, () => exists(home(w, 'step')));
+    const session = await markOf(w);
+    await killed(w);
+    await ready(w);
+    assert.deepEqual([(await readings(w)).length, await fixOf(w), await tokensOf(w)], [2, undefined, { total: 2200, complete: false }]);
+    await charged(w, 1, REST, [session]);
+  }));
+
+  // After Implement no event is written again. The checkpoint counts the saved answer once.
+  for (const write of ['event', 'bound', 'completed', 'applied'] as const) {
+    test(`a runner killed ${write === 'event' ? 'before the event' : `once the attempt was ${write}`} of a step that Codex read: the saved answer is followed and counted once`, TIMEOUT, async () => {
+      const name = `codex-cut-${write}`;
+      await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN], gates: [answer(CHANGE), CLEAN], own: codexStep(), extra: { NODE_OPTIONS: await (write === 'event' ? cutBeforeEvent(name) : cutAfter(name, write)) } }, async (w) => {
+        await servedAgain(w, name);
+        await ready(w);
+        assert.deepEqual([(await readings(w)).length, (await jobOf(w)).iteration, await tokensOf(w)], [1, 2, { total: 2200, complete: true }]);
+        assert.match((await fixOf(w))!, /Greet the reader by name\./);
+        await charged(w, 1, REST);
+        assert.deepEqual(await toldIn(w), write === 'event' ? [] : [['codex', TOLD, undefined]]);
+      });
+    });
+  }
 });

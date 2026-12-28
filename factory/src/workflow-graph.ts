@@ -2,10 +2,11 @@
 // Every cycle needs a capped edge or a user's command. Only command edges may say cap: null.
 import { mrFormProblems } from './mr-form.js';
 import { ONLY_CLAUDE_FILES, ONLY_OWN_WRITER_FILES, sessionFileProblems } from './own-files.js';
-import { type ExecutorBinding, planningExecutor, takesModel } from './workflow-agent.js';
+import { codexReads, stepExecutor, takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_JUDGE_ONLY, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
+export { isCodex } from './workflow-agent.js';
 export type Path = readonly (string | number)[];
 // Alternatives let diagnostics cite an overlay field that caused the same problem.
 export type Problem = { path: Path; message: string; alternatives?: Path[] };
@@ -109,9 +110,7 @@ const everyList: ByPerson = () => true;
 
 export const UNCAPPED = 'Only a command edge may be uncapped (cap: null).';
 export const CAP_REQUIRED = 'A backward or self transition requires a cap.';
-
-const CODEX_BESIDE_CHECK = 'In a job only Claude runs a step with the action skill: write executor: claude. Codex can run one beside the plan check (after: task_check).';
-export const isCodex = (executor: ExecutorBinding | undefined): boolean => executor?.kind === 'agent' && executor.handler === 'codex';
+const ONLY_READERS = 'Write executor: claude or executor: codex for a skill step.';
 
 class Checker {
   readonly problems: Problem[] = [];
@@ -215,9 +214,9 @@ class Checker {
   }
 
   #actions(): void {
-    const executors = this.#workflow.bindings.executors ?? {};
-    for (const [name, action] of Object.entries(this.#workflow.bindings.actions ?? {})) {
-      const executor = Object.hasOwn(executors, action.executor) ? executors[action.executor] : undefined;
+    const { bindings } = this.#workflow;
+    for (const [name, action] of Object.entries(bindings.actions ?? {})) {
+      const executor = stepExecutor(bindings, { executor: action.executor, action: name });
       if (executor === undefined) {
         this.#problem(['bindings', 'actions', name, 'executor'], 'Unknown executor.');
       } else if (executor.kind !== 'agent' && action.settings !== undefined && Object.hasOwn(action.settings, 'effort')) {
@@ -230,14 +229,15 @@ class Checker {
     const step = placed.node as Step;
     const at = (field: string): Path => [...placed.path, field];
     const byExecutor = [at('executor'), ['bindings', 'executors', step.executor, 'kind']];
-    const { executors = {}, actions = {}, commands = {} } = this.#workflow.bindings;
-    const executor = Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined;
+    const { actions = {}, commands = {} } = this.#workflow.bindings;
+    const executor = stepExecutor(this.#workflow.bindings, step);
     const action = Object.hasOwn(actions, step.action) ? actions[step.action] : undefined;
-    const codexSkill = action?.handler === OWN_STEP_HANDLER && isCodex(planningExecutor(this.#workflow.bindings, step));
-    if (codexSkill) {
-      this.#problem(at('executor'), step.files === undefined ? CODEX_BESIDE_CHECK : ONLY_CLAUDE_FILES, [['bindings', 'executors', step.executor, 'handler']]);
+    // The action of a step that Codex reads may keep its binding to Claude.
+    const codexSkill = codexReads(this.#workflow.bindings, step);
+    if (codexSkill && step.files !== undefined) {
+      this.#problem(at('executor'), ONLY_CLAUDE_FILES, [['bindings', 'executors', step.executor, 'handler']]);
     } else if (executor === undefined) {
-      this.#problem(at('executor'), 'Unknown executor.');
+      this.#problem(at('executor'), action?.handler === OWN_STEP_HANDLER ? ONLY_READERS : 'Unknown executor.');
     }
     if (action === undefined) {
       this.#problem(at('action'), 'Unknown action.');
@@ -445,9 +445,9 @@ export function planningSkillProblems(workflow: Template, registered?: ReadonlyS
 
 export const handlerIn = (bindings: Readonly<Record<string, { handler: string }>> | undefined, name: string): string | undefined => (bindings !== undefined && Object.hasOwn(bindings, name) ? bindings[name]!.handler : undefined);
 
-export function takesSkills({ bindings: { executors, actions } }: Pick<Template, 'bindings'>, step: Step): boolean {
-  return Object.hasOwn(executors ?? {}, step.executor) && executors![step.executor]!.kind === 'agent' && SKILL_HANDLERS.includes(handlerIn(executors, step.executor)!)
-    && (SKILL_STEPS as readonly unknown[]).includes(handlerIn(actions, step.action));
+export function takesSkills({ bindings }: Pick<Template, 'bindings'>, step: Step): boolean {
+  const executor = stepExecutor(bindings, step);
+  return executor?.kind === 'agent' && SKILL_HANDLERS.includes(executor.handler) && (SKILL_STEPS as readonly unknown[]).includes(handlerIn(bindings.actions, step.action));
 }
 
 export function skillProblems(workflow: Template, byPerson: ByPerson = everyList): Problem[] {
@@ -482,15 +482,13 @@ export function runOnProblem(name: string | number, handler: unknown, runOn: unk
 // Parallel siblings with the same handler need one model because launches cannot tell them apart.
 // Absent and null models compare equal.
 export function modelProblems(workflow: Template): Problem[] {
-  const { executors = {}, actions = {} } = workflow.bindings;
+  const { actions = {} } = workflow.bindings;
   const problems: Problem[] = [];
   const actionOf = (step: Step): (typeof actions)[string] | undefined => (Object.hasOwn(actions, step.action) ? actions[step.action] : undefined);
   for (const { node, path } of place(workflow.flow)) {
     if (!isGroup(node)) {
-      const executor = Object.hasOwn(executors, node.executor) ? executors[node.executor] : undefined;
-      // A skill step of Codex is refused at its executor, whatever its model.
-      const refused = isCodex(executor) && actionOf(node)?.handler === OWN_STEP_HANDLER;
-      if (typeof node.model === 'string' && executor?.kind === 'agent' && !takesModel(executor, actionOf(node)) && !refused) {
+      const executor = stepExecutor(workflow.bindings, node);
+      if (typeof node.model === 'string' && executor?.kind === 'agent' && !takesModel(executor, actionOf(node))) {
         problems.push({ path: [...path, 'model'], message: 'This step\'s launch takes no model.' });
       }
       continue;
@@ -595,7 +593,6 @@ const NOT_ON_OWN_STEP = {
 } as const satisfies Partial<Record<keyof Step, string>>;
 
 export function ownStepProblems(workflow: Template): Problem[] {
-  const { executors = {} } = workflow.bindings;
   const standing = ownStep(workflow)?.step;
   const sequence = ownSequence(workflow);
   return place(workflow.flow).flatMap((placed): Problem[] => {
@@ -647,10 +644,9 @@ export function ownStepProblems(workflow: Template): Problem[] {
         ? { path: at('action'), message: 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.' }
         : { path: at('action'), message: 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.', ...(previous === undefined ? {} : { alternatives: [[...previous.path, 'action']] }) });
     }
-    const executor = Object.hasOwn(executors, step.executor) ? executors[step.executor]! : undefined;
-    // Checker refuses Codex here, in words of its own.
-    if (executor !== undefined && !isCodex(executor) && (executor.kind !== 'agent' || executor.handler !== 'claude')) {
-      problems.push({ path: at('executor'), message: 'Only Claude runs a step with the action skill: write executor: claude and action: skill.', alternatives: [['bindings', 'executors', step.executor, 'handler'], ['bindings', 'executors', step.executor, 'kind'], at('action')] });
+    const executor = stepExecutor(workflow.bindings, step);
+    if (executor !== undefined && (executor.kind !== 'agent' || !SKILL_HANDLERS.includes(executor.handler))) {
+      problems.push({ path: at('executor'), message: ONLY_READERS, alternatives: [['bindings', 'executors', step.executor, 'handler'], ['bindings', 'executors', step.executor, 'kind'], at('action')] });
     }
     for (const [field, instead] of Object.entries(NOT_ON_OWN_STEP)) {
       if (Object.hasOwn(step, field)) {

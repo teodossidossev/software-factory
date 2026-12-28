@@ -424,7 +424,8 @@ function wpLimitText(name: WpLimitName, { value, from, setting }: WpLimit): stri
 }
 
 // Replace action settings with their effective session limits where possible to avoid duplicates.
-// Steps beside the plan check use the plan check’s turns instead of job limits.
+// Steps beside the plan check use the plan check’s turns instead of job limits. The turn limit of a
+// step with skills is Claude's: Codex has none.
 function wpActionRows(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
   // Show the effective review policy in place of its raw action settings.
   const reviews = Object.values(shown.job_reviews ?? {}).map((review) => review.setting);
@@ -438,7 +439,8 @@ function wpActionRows(shown: WfShown, step: WorkflowViewStep): WfSettingRow[] {
   });
   const limits: WpLimits | undefined = shown.job_limits;
   const handler = step.action_handler;
-  if (limits === undefined || handler === null || wpReadsPlan(step) || !Object.hasOwn(WP_LIMITS, handler)) {
+  const codexReads = handler === 'skill' && step.executor_handler === 'codex';
+  if (limits === undefined || handler === null || wpReadsPlan(step) || codexReads || !Object.hasOwn(WP_LIMITS, handler)) {
     return bound.map(({ row }) => row);
   }
   const taken = WP_LIMITS[handler]!.flatMap((name) => {

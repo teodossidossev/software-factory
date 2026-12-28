@@ -2,15 +2,18 @@
 // accepts the mount acknowledgement for the current attempt and approves its nonce.
 import type { SpawnedProcess, SpawnOptions as SdkSpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { Writable } from 'node:stream';
-import { type CodexOutcome, type CodexTask, gateArgs, gateEnvironment, type GateOptions, noTokens, runCodex } from '../gate.js';
-import { GuardRefusal } from '../protected-paths.js';
+import { codexHome, type CodexOutcome, type CodexTask, gateArgs, gateEnvironment, type GateOptions, noTokens, runCodex } from '../gate.js';
+import { makeSessionTmp, missing, removeSessionTmp } from '../host-tmp.js';
+import { bindableFile, GuardRefusal } from '../protected-paths.js';
 import { type ReviewOptions, runStructuredSession, type StructuredOutcome, type StructuredSession, writerAllowedTools } from '../review.js';
-import { guardsWritesTo } from '../sandbox-denials.js';
-import { logSandboxRestart, SANDBOX_RESTARTS, sandboxRestart, vanishedEntry } from '../sandbox-restart.js';
+import { guardsWritesTo, mountPoint } from '../sandbox-denials.js';
+import { logSandboxRestart, SANDBOX_RESTARTS, sandboxRestart, StartLine, startedCommand, vanishedEntry } from '../sandbox-restart.js';
+import { spawnSeccomped } from '../seccomp.js';
 import { claudeExecutable, SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { TurnError } from '../turn-failure.js';
 import type { ArbiterVendor } from '../workflow-decision-records.js';
@@ -265,15 +268,125 @@ export async function runGuardedStructured<T>(prompt: string, options: ReviewOpt
   }
 }
 
+// The read-only sandbox of Codex keeps commands off the network. These settings close the other ways
+// out: a command that an approval or a rule lets run outside that sandbox, the web search, the tools
+// of apps and plugins, and the MCP servers that a skill asks for or that the file of a subagent's role
+// brings, which no list names. Codex reads no config of a project that it does not trust, and without
+// markers the worktree alone is the project, so no folder above it counts either.
+const offlineSettings = (worktree: string): string[] => [
+  'approval_policy="never"', 'web_search="disabled"', 'features.apps=false', 'features.plugins=false',
+  'features.skill_mcp_dependency_install=false', 'features.multi_agent=false', 'features.multi_agent_v2=false', 'project_root_markers=[]',
+  // A JSON string is a TOML string too.
+  `projects={${[...new Set([worktree, mountPoint(worktree)])].map((path) => `${JSON.stringify(path)}={trust_level="untrusted"}`).join(',')}}`,
+].flatMap((setting) => ['-c', setting]);
+
+// The machine's own config of Codex.
+const CODEX_SYSTEM = '/etc/codex';
+const SYSTEM_FILES = ['config.toml', 'managed_config.toml', 'requirements.toml'];
+// Codex takes the first of these that is there.
+const PROJECT_INSTRUCTIONS = ['AGENTS.override.md', 'AGENTS.md'];
+
+export interface FrozenCodexConfig { mounts: string[]; current(): boolean; dispose(): Promise<void> }
+
+// What the list of the MCP servers says holds for the session only if both read the same config. So
+// both get one private copy of the user's and of the machine's, in the place of the files that can
+// change between them. A config that is not there gets an empty copy. Where the machine has no folder
+// for one, nothing can be mounted: current says whether that is still so.
+export async function frozenCodexConfig({ env }: Pick<AgentLaunch, 'env'>, config: string, system = CODEX_SYSTEM): Promise<FrozenCodexConfig> {
+  const folder = await makeSessionTmp();
+  try {
+    const user = join(folder, 'config.toml');
+    const source = join(resolve(codexHome(env)), 'config.toml');
+    await writeFile(user, bindableFile(source) ? await readFile(source, { flag: constants.O_RDONLY | constants.O_NOFOLLOW }) : '', { mode: 0o600 });
+    const mounts = ['--ro-bind', user, join(config, 'config.toml')];
+    const absent = await missing(system);
+    if (!absent) {
+      const copy = join(folder, 'system');
+      await mkdir(copy, { mode: 0o700 });
+      for (const name of SYSTEM_FILES) {
+        const bytes = await readFile(join(system, name)).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
+        await (bytes === undefined ? undefined : writeFile(join(copy, name), bytes, { mode: 0o600 }));
+      }
+      mounts.push('--ro-bind', copy, mountPoint(system));
+    }
+    return { mounts, current: () => !absent || !existsSync(system), dispose: () => removeSessionTmp(folder) };
+  } catch (error) {
+    await removeSessionTmp(folder);
+    throw error;
+  }
+}
+
+// Codex does not load the instructions of a project that it does not trust, so its private config
+// folder leads to them. The links open inside the sandbox, where its denials hold for them.
+async function linkInstructions(worktree: string, config: string): Promise<void> {
+  for (const name of PROJECT_INSTRUCTIONS) {
+    await rm(join(config, name), { recursive: true, force: true });
+    await symlink(join(worktree, name), join(config, name));
+  }
+}
+
+const SERVER_LIST_MS = 30_000;
+const MAX_SERVER_LIST_CHARS = 4 * 1024 * 1024;
+
+function serverNames(text: string): string[] | undefined {
+  let listed: unknown;
+  try {
+    listed = JSON.parse(text);
+  } catch { // Cut off or no list. The caller refuses the launch then.
+    return undefined;
+  }
+  const names = Array.isArray(listed) ? listed.map((server: unknown) => (server as { name?: unknown } | null)?.name) : [undefined];
+  return names.every((name) => typeof name === 'string') ? names : undefined;
+}
+
+// Codex joins the tables of its config files with those of its command line, so an empty mcp_servers
+// there takes no server away: each one has to be switched off by its name. Codex itself names them,
+// because it knows how it reads its config. To list them it asks their addresses for a sign-in, so it
+// runs in the sandbox of the session, wrapper, and without a network. A list can hold credentials:
+// nothing of it is logged. failed is what bwrap said when the sandbox did not start, and names is
+// missing when no whole list came.
+async function mcpServers(prepared: GuardedLaunch, wrapper: string[], launch: AgentLaunch, codexPath: string, signal: AbortSignal): Promise<{ failed: string } | { names: string[] | undefined }> {
+  const line = new StartLine();
+  const child = spawnSeccomped(launch.bwrapPath!, ['--unshare-net', ...wrapper], startedCommand(line.nonce, [codexPath, 'mcp', 'list', '--json', ...offlineSettings(launch.worktree)]), {
+    cwd: launch.worktree, env: { ...gateEnvironment(launch.env), ...prepared.env }, stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.any([signal, AbortSignal.timeout(SERVER_LIST_MS)]), killSignal: 'SIGKILL',
+  });
+  let [text, early] = ['', ''];
+  child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+    text += chunk;
+    if (text.length > MAX_SERVER_LIST_CHARS) {
+      child.kill('SIGKILL');
+    }
+  });
+  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
+    early = (early + line.chunk(chunk)).slice(0, EARLY_KEPT);
+  });
+  const code = await new Promise<number | null>((settle) => {
+    child.once('close', settle);
+    // A child that was aborted still closes. One that never started may not.
+    child.once('error', () => child.pid === undefined && settle(null));
+  });
+  early += line.end();
+  return line.started ? { names: code === 0 ? serverNames(text) : undefined } : { failed: early };
+}
+
+const offlineArgs = (worktree: string, servers: readonly string[]): string[] =>
+  ['--ignore-rules', ...offlineSettings(worktree), ...(servers.length === 0 ? [] : ['-c', `mcp_servers={${servers.map((name) => `${JSON.stringify(name)}={enabled=false}`).join(',')}}`])];
+
+// toolsOffline takes the network from the tools of the session. Codex itself keeps the connection to
+// its provider. limit is the time limit of the caller: it ends a session that has started, and one
+// that has not is refused then. The signal of the options cancels, which is no refusal.
+interface OwnReading { toolsOffline?: boolean | undefined; limit?: AbortSignal | undefined }
+export type GuardedCodexOptions = GateOptions & { agentLaunch: AgentLaunch } & OwnReading;
+
 // Retry only a mount failure before Codex starts, when a denied path vanished.
 // Rebuild the denials and prepare a fresh scratch lease and acknowledgement for each retry.
-export async function runGuardedCodex<T>(prompt: string, options: GateOptions & { agentLaunch: AgentLaunch }, task: CodexTask<T>): Promise<CodexOutcome<T>> {
-  const { agentLaunch, rewrap: _rewrap, listed: _listed, ...classic } = options;
+export async function runGuardedCodex<T>(prompt: string, options: GuardedCodexOptions, task: CodexTask<T>): Promise<CodexOutcome<T>> {
+  const { agentLaunch, rewrap: _rewrap, listed: _listed, toolsOffline, limit, ...classic } = options;
   let launch = agentLaunch;
   for (let restarts = 0; ; restarts += 1) {
     const startedAt = new Date().toISOString();
-    const { outcome, vanished } = await guardedCodexAttempt(prompt, launch, classic, task);
-    if (vanished === undefined || restarts >= SANDBOX_RESTARTS || launch.denialsAgain === undefined || options.signal.aborted) {
+    const { outcome, vanished } = await guardedCodexAttempt(prompt, launch, classic, task, { toolsOffline, limit });
+    if (vanished === undefined || restarts >= SANDBOX_RESTARTS || launch.denialsAgain === undefined || options.signal.aborted || limit?.aborted === true) {
       return outcome;
     }
     let denials: AgentLaunch['denials'];
@@ -291,25 +404,54 @@ export async function runGuardedCodex<T>(prompt: string, options: GateOptions & 
   }
 }
 
-async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, classic: GateOptions, task: CodexTask<T>): Promise<{ outcome: CodexOutcome<T>; vanished?: string }> {
+async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, classic: GateOptions, task: CodexTask<T>, { toolsOffline, limit }: OwnReading): Promise<{ outcome: CodexOutcome<T>; vanished?: string }> {
   const { signal } = classic;
+  const limits = limit === undefined ? [] : [limit];
   const startedAt = new Date().toISOString();
   const held = (hold: AgentHold): { outcome: CodexOutcome<T> } => ({ outcome: { ok: false, message: hold.message, tokens: noTokens(), startedAt, endedAt: new Date().toISOString(), hold } });
   const refused = (reason: SandboxRefusalReason, id?: string): { outcome: CodexOutcome<T> } => held(refusalHold(launch, reason, id));
+  const cancelled = (): { outcome: CodexOutcome<T> } => ({ outcome: { ok: false, message: 'The run was cancelled before it started.', tokens: noTokens(), startedAt, endedAt: new Date().toISOString() } });
   const before = await hooksBefore(launch, signal);
   if (before !== undefined) {
-    return before === null ? { outcome: { ok: false, message: 'The run was cancelled before it started.', tokens: noTokens(), startedAt, endedAt: new Date().toISOString() } } : held(before);
+    return before === null ? cancelled() : held(before);
   }
   const prepared = await prepareGuardedLaunch(launch, [], classic.images ?? []);
   if (!('scratch' in prepared)) {
     return held(prelaunchHold(launch, prepared));
   }
+  let frozen: FrozenCodexConfig | undefined;
   try {
     let wrapper: string[];
     try {
       wrapper = prepared.wrapper(classic.codexPath);
+      if (toolsOffline) {
+        frozen = await frozenCodexConfig(launch, prepared.scratch.config);
+        await linkInstructions(launch.worktree, prepared.scratch.config);
+        wrapper = [...wrapper, ...frozen.mounts];
+      }
     } catch (error) {
       return refused(error instanceof GuardRefusal ? error.reason : 'mount_unsafe', prepared.nonce);
+    }
+    let args = gateArgs({ ...classic, dir: prepared.out }, task);
+    if (toolsOffline) {
+      const servers = await mcpServers(prepared, wrapper, launch, classic.codexPath, AbortSignal.any([signal, ...limits])).catch((error: unknown) => {
+        console.error(error);
+        return { names: undefined };
+      });
+      if (signal.aborted) {
+        return cancelled();
+      }
+      if ('failed' in servers) {
+        const vanished = vanishedEntry(servers.failed, prepared.listed);
+        return { ...refused('startup_failed', prepared.nonce), ...(vanished === undefined ? {} : { vanished }) };
+      }
+      if (servers.names === undefined) {
+        // The refusal has only a code for its reason, so the log says what it was.
+        console.error(`The ${task.noun} did not start: the MCP servers of Codex could not be listed, so they could not be switched off.`);
+        return refused('startup_failed', prepared.nonce);
+      }
+      const [exec, ...rest] = args;
+      args = [exec!, ...offlineArgs(launch.worktree, servers.names), ...rest];
     }
     const stop = new AbortController();
     let approve: Writable | undefined;
@@ -317,7 +459,7 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
       approve?.end();
       stop.abort();
     };
-    const ack = new Acknowledgement(prepared.nonce, () => !signal.aborted, refuse, () => {
+    const ack = new Acknowledgement(prepared.nonce, () => !signal.aborted && limit?.aborted !== true && frozen?.current() !== false, refuse, () => {
       approve?.end(`${prepared.nonce}\n`);
       void launch.hooks?.onStarted();
     }, prepared.prototype);
@@ -325,11 +467,11 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
     const stderr = new EarlyStderr(ack);
     const timer = setTimeout(() => ack.expire(), AGENT_ACK_MS);
     let authFailed = false;
-    const [shell, ...argv] = prepared.command(classic.codexPath, gateArgs({ ...classic, dir: prepared.out }, task));
+    const [shell, ...argv] = prepared.command(classic.codexPath, args);
     // Keep privateOutput enabled so the answer must be a bounded regular file with one link.
     const outcome = await runCodex(withSkills(prompt, prepared.skills), {
       ...classic, codexPath: shell!, argv, dir: prepared.out, wrapper, env: { ...gateEnvironment(launch.env), ...prepared.env }, privateOutput: true,
-      signal: AbortSignal.any([signal, stop.signal]),
+      signal: AbortSignal.any([signal, stop.signal, ...limits]),
       approval: (stream) => {
         approve = stream;
         stream.on('error', () => undefined);
@@ -362,8 +504,9 @@ async function guardedCodexAttempt<T>(prompt: string, launch: AgentLaunch, class
       const vanished = stderr.vanished(prepared.listed);
       return { ...refused('startup_failed', prepared.nonce), ...(vanished === undefined ? {} : { vanished }) };
     }
-    return { outcome: authFailed ? { ...outcome, message: AUTH_REFRESH_INSTRUCTION, hold: authHold('codex') } : outcome };
+    return { outcome: authFailed && limit?.aborted !== true ? { ...outcome, message: AUTH_REFRESH_INSTRUCTION, hold: authHold('codex') } : outcome };
   } finally {
+    await frozen?.dispose();
     await prepared.dispose();
   }
 }

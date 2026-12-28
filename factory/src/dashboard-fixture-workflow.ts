@@ -30,7 +30,7 @@ const messageStep = (id: string, to: string, text: string): string => `  - after
 const MESSAGES = messageStep('tell_boss', 'SF_BOSS_SECRET', '{ticket} is merged.') + messageStep('tell_team', 'SF_TEAM_SECRET', '{ticket} is merged: {title} {link}');
 const ADDRESSES = { SF_TEAM_SECRET: true, SF_BOSS_SECRET: false };
 const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}${PLAN_STEP}${MESSAGES}`;
-const SECOND_FILE = `${OWN_FILE.replace('effort: medium', 'effort: max')}insert_after:\n  - after: implement\n    step:\n      id: change_wording\n      executor: claude\n      action: skill\n      skills: [code-review]\n      findings: comments\n      optional: true\n`;
+const SECOND_FILE = `${OWN_FILE.replace('effort: medium', 'effort: max')}insert_after:\n  - after: implement\n    step:\n      id: change_wording\n      executor: codex\n      action: skill\n      skills: [code-review]\n      findings: comments\n      optional: true\n`;
 
 // In a capture, PACKAGE_ROOT points to the staged package with the worktree's workflows.
 function shown(workspace: string, text: string): ReturnType<typeof projectWorkflowView> {

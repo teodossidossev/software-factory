@@ -25,7 +25,7 @@ import { RECOVERY_INVALID, type Recovery, validateRecovery, type WorkflowPorts }
 import { DECISION_REQUESTED, decisionRequestFor } from './workflow-decisions.js';
 import { SKILL_HELD_REFUSAL, SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE } from './workflow-skill-launch.js';
 import {
-  AGENT_ROLES, type AgentHold, type AgentRole, AUTH_REFRESH_INSTRUCTION, launchCurrent, SANDBOX_UNAVAILABLE, type SandboxRefusal, type SandboxRefusalReason, STEP_AUTH_INSTRUCTION, VENDOR_OF,
+  AGENT_ROLES, type AgentHold, type AgentRole, AUTH_REFRESH_INSTRUCTION, launchCurrent, launchesAt, SANDBOX_UNAVAILABLE, type SandboxRefusal, type SandboxRefusalReason, STEP_AUTH_INSTRUCTION,
   WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP,
 } from './workflow-agent-launch.js';
 
@@ -127,7 +127,7 @@ export async function sandboxHold(ports: WorkflowPorts, job: Job, hold: Extract<
   // unbound launch, which may have read a different snapshot or none for its handler.
   const current = run.snapshot_digest === snapshot.digest && launchCurrent(checkpoint, run)
     && (run.attempt !== null || run.iterations === checkpoint.counters.iterations) && (hold.unbound === true || (stepHandler(snapshot.payload.workflow, run.step_id) ?? '') === run.executor.handler)
-    && (AGENT_ROLES as readonly string[]).includes(run.role) && run.executor.vendor === VENDOR_OF[run.role];
+    && (AGENT_ROLES as readonly string[]).includes(run.role) && launchesAt(snapshot.payload.workflow, run.step_id, run.role, run.executor.vendor);
   if (!current || !LAUNCH_ID.test(refusal.launch_id)) {
     return undefined;
   }
@@ -166,7 +166,7 @@ export async function refusalProved(jobDir: string, request: WorkflowDecisionReq
   const executor = record.executor as { handler?: unknown; vendor?: unknown } | undefined;
   const role = record.role as AgentRole;
   const frozen = snapshot !== undefined && snapshot.digest === request.snapshot_digest && (AGENT_ROLES as readonly unknown[]).includes(role)
-    && executor?.handler === (stepHandler(snapshot.payload.workflow, request.origin.step_id) ?? '') && executor.vendor === VENDOR_OF[role];
+    && executor?.handler === (stepHandler(snapshot.payload.workflow, request.origin.step_id) ?? '') && launchesAt(snapshot.payload.workflow, request.origin.step_id, role, executor.vendor);
   const { origin } = request;
   return frozen && record.schema_version === 1 && record.launch_id === launchId && record.workspace === request.workspace && record.ticket === request.ticket && record.created_at === request.created_at
     && record.snapshot_digest === request.snapshot_digest && record.step_id === origin.step_id && record.attempt === origin.attempt && record.iterations === origin.iterations && record.reason === cause.reason;

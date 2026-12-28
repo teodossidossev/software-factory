@@ -646,6 +646,15 @@ With either, a workflow file that gives the step `fix` a condition of its own is
 condition could skip a Fix that is due, or could start one although the step asks for no change. The
 first matters with `findings: comments` too: your message after a failure of the step begins a Fix.
 
+Several steps can stand there, each as an entry of its own with `after: implement`. They read the same
+version one after the other, in the order of the file, and each sees what the ones before it said. What all
+of them ask to change goes to the Implementer in **one** Fix after the last of them, and then the reviews
+begin. So a second step costs its own reading and no second turn of the Implementer. When one of them
+fails, **Retry review** runs it again and the rest follow. A message goes to the Implementer together with
+what the steps before it asked for, and the reviews follow without the step and those after it. The form adds one
+such step; write a second one in the file for now. With several of them no other step may stand between
+Implement and Fix.
+
 A workspace that uses the shared file can change the step for itself:
 
 ```yaml
@@ -660,8 +669,7 @@ The step runs while the reviews are on (`SF_REVIEW=off` skips it). It comes in a
 reviews and replaces none of them. If it fails, the job stops at
 `review_failed` ([When a job stops](when-a-job-stops.md#errors-of-the-reviewers)).
 
-Not possible yet: a second step after Implement (name both skills in one step instead); a step at another
-place than before or after Implement or, for the plan, with the plan check
+Not possible yet: a step at another place than before or after Implement or, for the plan, with the plan check
 ([A step that reads the plan](#a-step-that-reads-the-plan)); one that changes the code or the plan; a
 command as the reader; one that asks you what to do with its comments; and another step after the job
 than the message below. A file that asks for one is refused when it is checked, and the message says what to

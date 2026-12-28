@@ -1668,6 +1668,10 @@ Version 44: a job's `workflow.snapshot.json` may hold commands and questions bef
 steps with skills. An older factory refuses such a snapshot. Its migration from 43 changes nothing: no
 workflow had such a step.
 
+Version 45: a job's `workflow.snapshot.json` may hold several steps with skills between Implement and Fix.
+An older factory refuses such a snapshot. Its migration from 44 changes nothing: no workflow had a second
+one.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix

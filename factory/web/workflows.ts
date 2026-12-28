@@ -7,8 +7,9 @@
 // reads numbers the reads, so that a reply is dropped once another read began or the page was left.
 // registered: the registered names that the last read goes with, null while the page did not know them.
 // filter: the workspace choice that the page shows.
-const wfl: { data: WorkflowListPayload | 'reading' | 'failed'; reads: number; registered: string | null; filter: string } = {
-  data: 'reading', reads: 0, registered: null, filter: '',
+// kept: a read is under way behind the rows of the last one. asked: a person asked for the read under way.
+const wfl: { data: WorkflowListPayload | 'reading' | 'failed'; reads: number; registered: string | null; filter: string; kept: boolean; asked: boolean } = {
+  data: 'reading', reads: 0, registered: null, filter: '', kept: false, asked: false,
 };
 
 const wflNames = (names: readonly string[]): string => [...names].sort().join('\n');
@@ -53,30 +54,43 @@ function openWorkflows(replace = false): void {
 // A reply under way is dropped.
 function leaveWorkflows(): void {
   wfl.reads += 1;
+  wfl.kept = false;
+  wfl.asked = false;
+  wfdLeave();
 }
 
-async function readWorkflowList(): Promise<void> {
+// keep leaves the rows that are there until the answer comes. asked: a person asked for this read; one
+// that takes its place counts as asked for too. Every read waits for a bounded time: until it ends, the
+// page can hide what a change of a default left to say or to reload.
+async function readWorkflowList({ keep = false, asked = false } = {}): Promise<void> {
   wfl.reads += 1;
   const read = wfl.reads;
-  wfl.data = 'reading';
+  wfl.kept = keep && typeof wfl.data === 'object';
+  wfl.asked ||= asked;
+  if (!wfl.kept) {
+    wfl.data = 'reading';
+  }
   wfl.registered = wflRegistered();
   drawWorkflowList();
-  const data = await wflFetch(getJson('api/workflow-list'));
+  const data = await wflFetch();
   if (read !== wfl.reads) {
     return;
   }
   wfl.data = data;
+  wfl.kept = false;
   if (wflOutdated()) {
     void readWorkflowList();
     return;
   }
+  wfdListRead(wfl.asked);
+  wfl.asked = false;
   drawWorkflowList();
   wfeReturned();
 }
 
-async function wflFetch(request: Promise<unknown>): Promise<WorkflowListPayload | 'failed'> {
+async function wflFetch(): Promise<WorkflowListPayload | 'failed'> {
   try {
-    const payload = await request;
+    const payload = await edAnswer(getJson('api/workflow-list'));
     return Array.isArray(fieldOf(payload, 'workspaces')) ? payload as WorkflowListPayload : 'failed';
   } catch { // A fetch or JSON error, or no answer in time: the page says that the read failed and offers another one.
     return 'failed';
@@ -85,7 +99,7 @@ async function wflFetch(request: Promise<unknown>): Promise<WorkflowListPayload 
 
 // The names in use in one workspace, for a new workflow (workflow-file-start.ts).
 async function wflRows(workspace: string): Promise<WorkflowListRow[] | 'failed' | 'unregistered'> {
-  const data = await wflFetch(edAnswer(getJson('api/workflow-list')));
+  const data = await wflFetch();
   if (data === 'failed') {
     return data;
   }
@@ -111,37 +125,50 @@ function followWorkflows(): void {
   }
 }
 
-// What had the focus keeps it when it is still there. Else the page's heading takes it.
+// What had the focus keeps it when it is still there.
 function drawWorkflowList(): void {
   const { data } = wfl;
   wfl.filter = state.filter;
+  wfdFollow();
   const status = byId('workflows-status');
-  setText(status, data === 'reading' ? 'Reading workflows…' : data === 'failed' ? 'Workflows could not be read.' : '');
-  status.hidden = typeof data === 'object';
+  setText(status, data === 'reading' || (wfl.kept && wfl.asked) ? 'Reading workflows…' : data === 'failed' ? 'Workflows could not be read.' : '');
+  status.hidden = status.textContent === '';
   status.className = data === 'failed' ? 'err-text fs13' : 'muted fs13';
   const list = byId('workflows-list');
   const active = document.activeElement;
   const held = active !== null && list.contains(active) && hasDataset(active) ? active.dataset.wfl ?? '' : null;
-  list.replaceChildren(...(typeof data === 'object' ? wflSections(data) : data === 'failed' ? [wflRetry()] : []));
+  list.replaceChildren(...(typeof data === 'object' ? wflSections(data) : data === 'failed' ? [...wfdLoose(() => true), wflRetry()] : []));
   if (held !== null) {
-    const same = [...list.querySelectorAll<HTMLElement>('[data-wfl]')].find((node) => node.dataset.wfl === held);
-    (same ?? byId('workflows').querySelector<HTMLElement>('h2'))?.focus({ preventScroll: true });
+    wflFocus(held);
+  }
+}
+
+// Focuses what has this key, else the name of the workflow in the same row, else the page's heading.
+// A new default moves to the top of its list, so its name is scrolled into view.
+function wflFocus(key: string): void {
+  const keyed = [...byId('workflows-list').querySelectorAll<HTMLElement>('[data-wfl]')];
+  const find = (wanted: string): HTMLElement | undefined => keyed.find((node) => node.dataset.wfl === wanted);
+  const row = key.slice(key.indexOf(' '));
+  const same = find(key);
+  if (same !== undefined) {
+    same.focus({ preventScroll: true });
+  } else {
+    (find(`settings${row}`) ?? find(`open${row}`) ?? byId('workflows').querySelector<HTMLElement>('h2'))?.focus();
   }
 }
 
 function wflRetry(): HTMLElement {
   const again = button('btn', 'Try again', { wfl: 'again' });
-  again.addEventListener('click', () => void readWorkflowList());
+  again.addEventListener('click', () => void readWorkflowList({ asked: true }));
   return again;
 }
 
 function wflSections({ workspaces }: WorkflowListPayload): HTMLElement[] {
-  if (workspaces.length === 0) {
-    return [el('p', '', 'No workspace is registered: add one under Workspaces.')];
-  }
   const { filter } = wfl;
-  if (filter === '') {
-    return [wflShared(), ...workspaces.map(wflSection)];
+  if (filter === '' || workspaces.length === 0) {
+    // What a change of a default left to say or to reload stays there when its workspace is not in the answer.
+    const omitted = wfdLoose((place) => !workspaces.some(({ workspace }) => workspace === place.workspace));
+    return [...omitted, ...(workspaces.length === 0 ? [el('p', '', 'No workspace is registered: add one under Workspaces.')] : [wflShared(), ...workspaces.map(wflSection)])];
   }
   // An answer without the chosen workspace says nothing about its workflows.
   return [wflSection(workspaces.find(({ workspace }) => workspace === filter) ?? { workspace: filter, rows: null })];
@@ -179,12 +206,12 @@ function wflSection({ workspace, rows }: WorkflowListPayload['workspaces'][numbe
   head.append(title, ways);
   section.append(head);
   if (rows === null) {
-    section.append(el('p', 'err-text', 'This workspace\'s workflows could not be read.'));
+    section.append(el('p', 'err-text', 'This workspace\'s workflows could not be read.'), ...wfdLoose((place) => place.workspace === workspace));
     return section;
   }
   const list = el('ul', 'wfl-rows');
-  list.append(...rows.map((row) => wflRow(workspace, row)));
-  section.append(list);
+  list.append(...rows.flatMap((row) => [wflRow(workspace, row), ...wfdUnder((place) => wfdAt(place, { workspace, id: row.id }))]));
+  section.append(...wfdLoose((place) => place.workspace === workspace && !rows.some(({ id }) => id === place.id)), list);
   return section;
 }
 
@@ -219,7 +246,7 @@ function wflRow(workspace: string, row: WorkflowListRow): HTMLElement {
     const create = button('btn small', 'New ticket', { wfl: key('ticket') });
     create.setAttribute('aria-label', `New ticket with ${name} in ${workspace}`);
     create.addEventListener('click', () => openNewTicket({ workspace, id: row.id }));
-    actions.append(create);
+    actions.append(create, ...wfdAction(workspace, row));
   }
   if (row.exportable) {
     const link = el('a', 'btn small', 'Export');

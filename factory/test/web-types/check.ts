@@ -363,6 +363,7 @@ export interface Checks {
   WorkflowOverlayDiagnostic: Copy<WorkflowOverlayDiagnostic, WorkflowOverlay.OverlayDiagnostic>;
   WorkflowOverlayPreview: Copy<WorkflowOverlayPreview, Awaited<ReturnType<typeof WorkflowOverlay.previewWorkflowOverlay>>>;
   WorkflowOverlaySaved: Copy<WorkflowOverlaySaved, Awaited<ReturnType<typeof WorkflowOverlay.saveWorkflowOverlay>>>;
+  WorkflowDefaultSaved: Copy<WorkflowDefaultSaved, Awaited<ReturnType<typeof WorkflowOverlay.setWorkflowDefault>>>;
   HealthStatus: Same<HealthStatus, ReturnType<Dashboard.DashboardHealth['list']>[number]['status']>;
   HealthCheck: Copy<HealthCheck, ReturnType<Dashboard.DashboardHealth['list']>[number]>;
   SkillRow: Copy<SkillRow, Skills.InstalledSkill>;

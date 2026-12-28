@@ -57,8 +57,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"] .judgement):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once.
   ['#board?q=garden', { selector: '#cols:has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
-  // The shared link and the sections of both workspaces stand beside the workflow with a problem.
-  ['#workflows', { selector: `#workflows:has([data-wfl="shared"]):has([data-wfl="settings ${WS} classic"]):has([data-wfl="settings ${FACTORY_WORKSPACE} classic"]) .wfl-row .nt-err`, text: 'names a skill that is not installed' }],
+  // The shared link, the sections of both workspaces and "Make default" of a usable workflow stand
+  // beside the workflow with a problem.
+  ['#workflows', { selector: `#workflows:has([data-wfl="shared"]):has([data-wfl="default ${WS} symphony"]):has([data-wfl="settings ${WS} classic"]):has([data-wfl="settings ${FACTORY_WORKSPACE} classic"]) .wfl-row .nt-err`, text: 'names a skill that is not installed' }],
   ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
   ['#workflow/plan:task_check', { selector: '.wf-inspector:has([data-wfact="plan_security"]) .fm:has([data-wf^="fm:planning.task_check.executor="]) [data-wf="fm:planning.task_check.executor:back"]' }],
@@ -124,7 +125,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board', '#board?q=garden'], 'board-cards.ts': ['#board', '#board?q=garden'], 'coordinator.ts': ['#board', '#board?q=garden'],
   // A change that deletes the script still asks for its pages.
   'home.ts': ['#board'],
-  'workflows.ts': ['#workflows', ...START_PAGES, '#new-ticket'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE, ...START_PAGES],
+  'workflows.ts': ['#workflows', ...START_PAGES, '#new-ticket'], 'workflow-default.ts': ['#workflows'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE, ...START_PAGES],
   'workflow-file-editor.ts': [SYMPHONY_EDIT_PAGE, ...START_PAGES], 'workflow-file-start.ts': START_PAGES,
   'workflow-view.ts': ['#workflow', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', SYMPHONY_PAGE, `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT_PAGE], 'workflow-yaml.ts': ['#workflow?view=yaml', READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE], 'workflow-step.ts': ['#workflow'],
   'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare', SYMPHONY_PAGE],
@@ -630,12 +631,12 @@ const WORKLOG_DAY: WorklogDay = {
 };
 
 // The workflows of both workspaces, for the list and for New ticket.
-const CLASSIC_ROW: WorkflowListRow = { id: 'classic', description: 'Implement, Review round, Prepare merge request', code: true, default: true, problem: null, source: 'template', changed_at: null, exportable: false };
+const CLASSIC_ROW: WorkflowListRow = { id: 'classic', description: 'Implement, Review round, Prepare merge request', code: true, default: true, problem: null, source: 'template', changed_at: null, exportable: false, follows_shared: true };
 const WORKFLOW_ROWS: Readonly<Record<string, WorkflowListRow[]>> = {
   [WS]: [
     CLASSIC_ROW,
-    { id: 'symphony', description: 'Idea, Like it, Score', code: false, default: false, problem: null, source: 'own', changed_at: at('09:20', '2026-12-04'), exportable: true },
-    { id: 'read-guide', description: 'Read guide', code: false, default: false, problem: 'This workflow names a skill that is not installed.', source: 'own', changed_at: at('10:05', '2026-12-08'), exportable: true },
+    { id: 'symphony', description: 'Idea, Like it, Score', code: false, default: false, problem: null, source: 'own', changed_at: at('09:20', '2026-12-04'), exportable: true, follows_shared: false },
+    { id: 'read-guide', description: 'Read guide', code: false, default: false, problem: 'This workflow names a skill that is not installed.', source: 'own', changed_at: at('10:05', '2026-12-08'), exportable: true, follows_shared: false },
   ],
   [FACTORY_WORKSPACE]: [CLASSIC_ROW],
 };
@@ -710,7 +711,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/stats': () => statsAnswer(query.get('weeks') === '12' ? 12 : 6, query.get('workspace')),
     '/api/workflows': () => ({
       ...workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE], lastMessages(MESSAGE_RUNS)),
-      ticket_workflows: WORKFLOW_ROWS[query.get('workspace') ?? WS]?.map(({ source: _source, changed_at: _changed, exportable: _exportable, ...choice }) => choice),
+      ticket_workflows: WORKFLOW_ROWS[query.get('workspace') ?? WS]?.map(({ source: _source, changed_at: _changed, exportable: _exportable, follows_shared: _follows, ...choice }) => choice),
     }),
     '/api/workflow': () => workflowRead(query.get('workspace') ?? '', query.get('id') ?? ''),
     '/api/workflow-list': () => ({ workspaces: Object.entries(WORKFLOW_ROWS).map(([workspace, rows]) => ({ workspace, rows })) } satisfies WorkflowListPayload),

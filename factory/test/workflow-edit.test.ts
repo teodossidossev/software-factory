@@ -1,13 +1,13 @@
 // One value of a workspace's workflow file changed in its text (src/workflow-edit.ts): a model, an
 // effort, a switch, who checks or the rounds replaced, added at its place or given back, every other
 // byte kept (comments, order, line ends, a missing final newline), and each refusal with its sentence
-// and its line. A whole step added and removed, the comments of its neighbours kept. And the place each
-// line of such a text belongs to.
+// and its line. The base at the root changed alone, or refused with its line. A whole step added and
+// removed, the comments of its neighbours kept. And the place each line of such a text belongs to.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { buildWorkflow, type EffectiveWorkflow } from '../src/workflow.js';
-import { addWorkflowStep, changeWorkflowText, removeWorkflowStep, WORKFLOW_VALUE_PATTERN, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from '../src/workflow-edit.js';
+import { addWorkflowStep, changeWorkflowBase, changeWorkflowText, removeWorkflowStep, WORKFLOW_VALUE_PATTERN, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from '../src/workflow-edit.js';
 
 const TEMPLATE = readFileSync(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
 const HEAD = 'schema_version: 1\nextends: classic\n';
@@ -402,6 +402,44 @@ test('several keys on one line are the first one\'s, quoted keys their names, an
   assert.deepEqual(workflowPlaces(''), [null]);
   assert.deepEqual(workflowPlaces('\n# nothing\n'), [null, null, null]);
   assert.deepEqual(workflowPlaces('steps: [\n  a: 1\n'), [null, null, null]);
+});
+
+test('the base at the root is changed and no other byte: a plain and a quoted value, in a block and in brackets, with a comment, a byte order mark, CRLF and no final newline; a name that YAML reads as another type gets quotes; the former value comes back', () => {
+  const based = (content: string, base: string): { content: string; previous: string } => {
+    const result = changeWorkflowBase(content, base);
+    assert.ok('content' in result, `not changed: ${JSON.stringify(result)}`);
+    return result;
+  };
+  // The text before the value, the value as it is written, and the text after it.
+  for (const [before, value, after] of [
+    ['schema_version: 1\nextends: ', 'classic', ' # ours, not extends: classic\nsteps:\n  fix:\n    effort: low\n# end\n'],
+    ['# first\nextends:   ', '"classic"', '   # quoted\nschema_version: 1\n'], ['"extends": ', "'classic'", '\n\n\nschema_version: 1'],
+    ['---\nschema_version: 1\nextends:\n  ', 'classic', '\n...\n# after\n'], ['steps:\n  extends:\n    effort: low\nextends: ', 'classic', '\n'],
+    ['{ schema_version: 1, extends: ', 'classic', ', steps: { fix: { effort: low } } } # flow\n'], ['{"extends":', '"classic"', ',"schema_version":1}'],
+  ] as const) {
+    for (const [form, of] of [['LF', (text: string) => text], ['CRLF', crlf], ['a byte order mark', (text: string) => text]] as const) {
+      const mark = form === 'a byte order mark' ? '﻿' : '';
+      const written = (as: string): string => `${mark}${of(before)}${as}${of(after)}`;
+      for (const [base, as] of [['mine', 'mine'], ['shared', 'shared'], ['true', '"true"'], ['null', '"null"'], ['yes', 'yes'], ['a_b-1', 'a_b-1']] as const) {
+        assert.deepEqual(based(written(value), base), { content: written(as), previous: 'classic' }, `${form}: ${before}`);
+      }
+      assert.deepEqual(based(written('"true"'), 'classic'), { content: written('classic'), previous: 'true' }, form);
+    }
+  }
+});
+
+test('a base that stands in another form is refused with its line, for a person to change: a block scalar, an anchor, an alias, a tag, no text, none at all, and a text that cannot be read', () => {
+  for (const [text, line] of [
+    ['schema_version: 1\nextends: >-\n  classic\n', 2], ['schema_version: 1\nextends: |\n  classic\n', 2], ['schema_version: 1\nextends: &base classic\n', 2], ['schema_version: 1\nextends: &base\n  classic\n', 2],
+    ['schema_version: 1\nother: &base classic\nextends: *base\n', 3], ['schema_version: 1\n\nextends: !!str classic\n', 3], ['extends: 5\n', 1], ['schema_version: 1\nextends:\n', 2], ['schema_version: 1\nextends: [classic]\n', 2], ['# none\nschema_version: 1\n', 2], ['', 1], ['- extends: classic\n', 1],
+    ['{ schema_version: 1,\n  extends }\n', 2], ['schema_version: 1\nextends: classic\nextends: mine\n', 3], ['schema_version: 1\nsteps:\n  extends: classic\n', 1],
+  ] as const) {
+    for (const [form, given] of [['LF', text], ['CRLF', crlf(text)]] as const) {
+      assert.deepEqual(changeWorkflowBase(given, 'mine'), { refused: 'Change extends in this file by hand.', line }, `${form}: ${text}`);
+    }
+  }
+  // It is no value of the form.
+  assert.equal(refused(HEAD, 'extends', 'mine'), 'Change it in the YAML: this value cannot be changed alone here.');
 });
 
 test('the places of the values are one pattern', () => {

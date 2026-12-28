@@ -99,8 +99,8 @@ export type Target =
   | { kind: 'action'; name: string; route: JobRoute; workspace: string | undefined; ticket: string | undefined }
   | { kind: 'workspace-remove'; name: string | undefined }
   | { kind: 'workspace-edit'; name: string | undefined }
-  // The overlay accepts GET and POST. Draft validation is POST only.
-  | { kind: 'workflow-overlay'; name: string | undefined; validate: boolean }
+  // The overlay accepts GET and POST. Draft validation and the change of the default are POST only.
+  | { kind: 'workflow-overlay'; name: string | undefined; way: WorkflowOverlayWay }
   // Check and Save of one of the workspace's own workflows are POST only.
   | { kind: 'workflow-file'; name: string | undefined; validate: boolean }
   | { kind: 'digest-settings' }
@@ -125,6 +125,7 @@ export type Target =
   | { kind: 'worklog'; action: WorklogAction; date: string }
   | { kind: 'read' };
 
+export type WorkflowOverlayWay = 'save' | 'validate' | 'default';
 export type WorklogAction = 'settings' | 'run' | 'rows' | 'approve' | 'dismiss';
 
 export function targetOf(path: string[]): Target {
@@ -145,8 +146,9 @@ export function targetOf(path: string[]): Target {
   if (kind === 'workspaces' && path.length === 4 && b === 'edit') {
     return { kind: 'workspace-edit', name: a };
   }
-  if (kind === 'workspaces' && b === 'workflow-overlay' && (path.length === 4 || (path.length === 5 && c === 'validate'))) {
-    return { kind: 'workflow-overlay', name: a, validate: path.length === 5 };
+  const way = path.length === 4 ? 'save' : path.length === 5 && (c === 'validate' || c === 'default') ? c : undefined;
+  if (kind === 'workspaces' && b === 'workflow-overlay' && way !== undefined) {
+    return { kind: 'workflow-overlay', name: a, way };
   }
   if (kind === 'workspaces' && b === 'workflow-file' && (path.length === 4 || (path.length === 5 && c === 'validate'))) {
     return { kind: 'workflow-file', name: a, validate: path.length === 5 };

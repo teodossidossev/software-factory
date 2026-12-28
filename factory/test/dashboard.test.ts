@@ -44,7 +44,8 @@ import { taskSha256 } from '../src/task-file.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { localTime } from '../src/local-time.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
-import { saveRegistry } from '../src/registry.js';
+import { resolveWorkspace, saveRegistry } from '../src/registry.js';
+import { currentCheckSha256 } from '../src/task-check.js';
 import { skillsSource } from '../src/skills.js';
 import { stepsFacts } from '../src/dashboard-strip.js';
 import type { ReviewResult } from '../src/review-results.js';
@@ -179,8 +180,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // landing-messages.js, right before job-delivery.js; the row of a workflow's own steps,
     // job-own-steps.js, right after job-rounds.js; SF-654: the page of Stats, stats-page.js,
     // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows; what the page
-    // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js;
+    // the change of a workspace's default from its row, workflow-default.js, right after workflows.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -954,7 +956,10 @@ test('dashboard: GET api/workflow-list: every registered workspace with the choi
       ]);
       // The choices are those of New ticket, whose answer has no field more.
       for (const name of ['app', 'bare', 'web']) {
-        const choices = rowsOf(name)!.map(({ source: _source, changed_at: _changed, exportable: _exportable, ...choice }) => choice);
+        const choices = rowsOf(name)!.map(({ source: _source, changed_at: _changed, exportable: _exportable, follows_shared: follows, ...choice }) => {
+          assert.equal(follows, false, `${name} ${choice.id}: there are no shared settings`);
+          return choice;
+        });
         assert.deepEqual(choices, await ticketWorkflows(name, config), name);
         assert.deepEqual(JSON.parse((await fetchRaw(new URL(`api/workflows?workspace=${name}`, dashboard.url))).body).ticket_workflows, choices, name);
       }
@@ -1313,6 +1318,8 @@ test('dashboard: with a template and own files of one ID, the list and the downl
           const { default: usual, problem, source, exportable, changed_at: changed, description } = row!;
           assert.deepEqual([usual, problem === null, source, exportable, description], expected[workspace], workspace);
           assert.deepEqual([changed !== null, more.length], [exportable, 0], workspace);
+          // The shared settings extend the template of this name and not the own file.
+          assert.equal(row!.follows_shared, source === 'template', workspace);
           const reply = await fetchRaw(new URL(`api/workflow-export?workspace=${workspace}&id=notes`, dashboard.url));
           assert.equal(reply.status, exportable ? 200 : 404, workspace);
           assert.ok(reply.raw.equals(exportable ? own[workspace as keyof typeof own] : Buffer.alloc(0)), workspace);
@@ -5421,5 +5428,373 @@ test('dashboard: the job\'s managed preview, local and remote at once: the local
     local.close();
     far.close();
     await dashboard.close();
+  }
+});
+
+// Making another workflow a workspace's default, over the route and the files of a settings folder:
+// app has notes, a complete definition, and careful, differences from classic.
+const BOM = '﻿';
+const settingsOf = (base: string): string => `schema_version: 1\nextends: ${base}\n`;
+const CHANGED = 'The workflow file changed since it was read: Reload it.';
+type DefaultBody = { id?: string; extends?: string; sha256?: string | null };
+
+async function defaultWorld(name: string) {
+  const { env, repo, configRoot, store, dashboard, remote } = await editorDashboard(name);
+  const path = (file: string): string => join(configRoot, 'workflows', `${file}.yaml`);
+  await mkdir(join(configRoot, 'workflows', 'app'));
+  await writeFile(path('app/notes'), NOTES_FILE);
+  await writeFile(path('app/careful'), CAREFUL_FILE);
+  const read = (file = 'app'): Promise<string | null> => readFile(path(file), 'utf8').catch((error: NodeJS.ErrnoException) => {
+    assert.equal(error.code, 'ENOENT');
+    return null;
+  });
+  const now = async (): Promise<string | null> => {
+    const text = await read();
+    return text === null ? null : digestOf(text);
+  };
+  const ask = (body: unknown, workspace = 'app') => act(dashboard.url, `api/workspaces/${workspace}/workflow-overlay/default`, body);
+  const rows = async () => (JSON.parse((await fetchRaw(new URL('api/workflow-list', dashboard.url))).body) as WorkflowListPayload).workspaces.find(({ workspace }) => workspace === 'app')!.rows!;
+  return {
+    env, repo, configRoot, store, dashboard, remote, path, read, now, ask, rows,
+    put: (file: string, text: string | Buffer) => writeFile(path(file), text),
+    drop: (file: string) => rm(path(file), { force: true }),
+    // Changes the default over the file as it is, and gives what the answer says. The file has to be
+    // the one that the answer names.
+    change: async (body: DefaultBody): Promise<{ id: string; sha256: string; previous_extends: string }> => {
+      const reply = await ask({ sha256: await now(), ...body });
+      assert.equal(reply.status, 200, reply.body);
+      const { ok, result, ...more } = JSON.parse(reply.body);
+      assert.deepEqual([ok, more, Object.keys(result), result.sha256], [true, {}, ['id', 'sha256', 'previous_extends'], await now()]);
+      assert.equal((await rows()).find((row) => row.default)?.id, result.id);
+      return result;
+    },
+    // A refusal, which leaves the file as it is.
+    refuse: async (body: DefaultBody, status: number, code: string, message: string | RegExp, what = JSON.stringify(body)): Promise<void> => {
+      const kept = await read();
+      const reply = await ask({ sha256: await now(), ...body });
+      const { ok, error } = JSON.parse(reply.body);
+      assert.deepEqual([reply.status, ok, error.code], [status, false, code], `${what}: ${reply.body}`);
+      if (typeof message === 'string') {
+        assert.equal(error.message, message, what);
+      } else {
+        assert.match(error.message, message, what);
+      }
+      assert.ok(!reply.body.includes(configRoot) && !reply.body.includes('/proc/'), reply.body);
+      assert.equal(await read(), kept, what);
+    },
+  };
+}
+
+test('dashboard: the default of a workspace changes over POST only, on both listeners, behind the session, Origin, update and JSON checks; the body is strict, shared is no workflow of a row, and the shared settings and an unregistered workspace have no default', async () => {
+  const world = await defaultWorld('dash-default-boundary');
+  const { dashboard, remote, store } = world;
+  const path = 'api/workspaces/app/workflow-overlay/default';
+  const farHeaders = { ...LOGIN, origin: REMOTE, 'content-type': 'application/json' };
+  const host = 'pc.tail1234.ts.net';
+  const body = { id: 'notes', sha256: null };
+  try {
+    for (const [base, options] of [[dashboard.url, {}], [remote, { host, headers: farHeaders }]] as const) {
+      for (const method of ['GET', 'HEAD', 'PUT', 'DELETE', 'PATCH']) {
+        const reply = await fetchRaw(new URL(path, base), { method, ...options });
+        assert.deepEqual([reply.status, reply.body, reply.headers.allow], [405, '', 'POST'], `${method} on ${base.port}`);
+      }
+      for (const other of [`${path}?x=1`, `${path}/x`, `${path}/`]) {
+        const reply = await act(base, other, body, options);
+        assert.deepEqual([reply.status, reply.body, reply.headers.allow], [404, '', undefined], other);
+      }
+      assert.equal((await act(base, `/${path}`, body, options)).status, 404, 'without the token');
+    }
+    assert.equal((await act(dashboard.url, path, body, { headers: { origin: 'https://evil.example' } })).status, 403);
+    assert.equal((await act(dashboard.url, path, body, { headers: { 'content-type': 'text/plain' } })).status, 415);
+    assert.equal(JSON.parse((await act(dashboard.url, path, undefined, { body: '{"id":' })).body).error.code, 'invalid_json');
+    await writeFile(markerPath(store.state), '{}');
+    assert.equal(JSON.parse((await world.ask(body)).body).error.code, 'update_in_progress');
+    await rm(markerPath(store.state));
+
+    const hex = 'a'.repeat(64);
+    for (const bad of [
+      null, [], 'notes', {}, { id: 'notes' }, { sha256: null }, { id: 'notes', extends: 'notes', sha256: null }, { ...body, force: true }, { ...body, confirm: 'app' },
+      { id: 'shared', sha256: null }, { id: 'Bad Name', sha256: null }, { id: '', sha256: null }, { id: '../web', sha256: null }, { id: 'notes\n', sha256: null }, { id: 1, sha256: null }, { id: null, sha256: null },
+      { extends: 'Bad Name', sha256: null }, { extends: '_shared', sha256: null }, { extends: null, sha256: null },
+      { id: 'notes', sha256: '' }, { id: 'notes', sha256: hex.toUpperCase() }, { id: 'notes', sha256: hex.slice(1) }, { id: 'notes', sha256: `${hex}a` }, { id: 'notes', sha256: 1 },
+    ]) {
+      const reply = await world.ask(bad);
+      const { error } = JSON.parse(reply.body);
+      assert.deepEqual([reply.status, error.code, error.message.startsWith('workflow-overlay-default expects either {"id": ')], [400, 'invalid_body', true], JSON.stringify(bad));
+    }
+    for (const workspace of ['_shared', 'nope', 'constructor']) {
+      const reply = await world.ask(body, workspace);
+      assert.deepEqual([reply.status, JSON.parse(reply.body).error], [400, { code: 'workspace_invalid', message: 'The workspace is not a registered workspace.' }], workspace);
+    }
+    assert.deepEqual([await world.read(), await world.read('_shared')], [null, null]);
+    // The far listener writes as the near one does, without a second confirmation.
+    const far = await act(remote, path, body, { host, headers: farHeaders });
+    assert.deepEqual([far.status, JSON.parse(far.body)], [200, { ok: true, result: { id: 'notes', sha256: digestOf(settingsOf('notes')), previous_extends: 'classic' } }]);
+    assert.equal(await world.read(), settingsOf('notes'));
+  } finally {
+    await dashboard.close();
+  }
+  await withDashboard('dash-default-off', fakeActions(), async (off) => {
+    for (const method of ['GET', 'POST']) {
+      assert.equal((await act(off.url, path, body, { method })).status, 404, `${method} without the editor`);
+    }
+  });
+});
+
+test('dashboard: a changed default replaces the value of extends alone, and Undo brings the former value back in the same bytes around it; the answer names the workflow by its own ID, also of a file of differences', async () => {
+  const world = await defaultWorld('dash-default-bytes');
+  try {
+    const settings = (value: string, mark = '', eol = '\n'): string => `${mark}${['# Ours.', 'schema_version: 1', `extends: ${value}  # the usual one`, '', 'limits:', '  technical_failure_retries: 2'].join(eol)}`;
+    // The quotes belong to the value: a name that needs none is written without.
+    for (const [before, after, restored = before] of [
+      [settings('classic'), settings('notes')], [settings('classic', BOM, '\r\n'), settings('notes', BOM, '\r\n')],
+      [settings('"classic"'), settings('notes'), settings('classic')], ['{extends: classic, schema_version: 1}', '{extends: notes, schema_version: 1}'],
+    ]) {
+      await world.put('app', before!);
+      const saved = await world.change({ id: 'notes' });
+      assert.deepEqual([saved.id, saved.previous_extends, await world.read()], ['notes', 'classic', after]);
+      const back = await world.change({ extends: saved.previous_extends, sha256: saved.sha256 });
+      assert.deepEqual([back.id, back.previous_extends, await world.read()], ['classic', 'notes', restored]);
+    }
+    // A file of differences and a complete definition: the ID of the file, not that of its template.
+    await world.put('app', settingsOf('classic'));
+    assert.equal((await world.change({ id: 'careful' })).id, 'careful');
+    assert.deepEqual(await world.change({ id: 'notes' }), { id: 'notes', sha256: digestOf(settingsOf('notes')), previous_extends: 'careful' });
+    // A name that YAML reads as another type is quoted.
+    await world.put('app/null', CAREFUL_FILE);
+    assert.equal((await world.change({ id: 'null' })).id, 'null');
+    assert.match((await world.read())!, /^extends: (["'])null\1$/m);
+  } finally {
+    await world.dashboard.close();
+  }
+});
+
+test('dashboard: a default changed without a settings file makes a minimal one, and Undo leaves the former choice in it; the workflow that the shared settings extend is written as shared, whenever they came, and an explicit classic beside them comes back as it was', async () => {
+  const world = await defaultWorld('dash-default-shared');
+  const follows = async (): Promise<string[]> => (await world.rows()).filter((row) => row.follows_shared).map(({ id }) => id);
+  try {
+    // Without shared settings.
+    assert.deepEqual(await follows(), []);
+    let saved = await world.change({ id: 'notes' });
+    assert.deepEqual([saved.previous_extends, await world.read()], ['classic', settingsOf('notes')]);
+    await world.change({ extends: saved.previous_extends, sha256: saved.sha256 });
+    assert.equal(await world.read(), settingsOf('classic'));
+    await world.change({ id: 'notes' });
+    await world.change({ id: 'classic' });
+    assert.equal(await world.read(), settingsOf('classic'));
+
+    // With them, from an absent file: by Undo and by the row.
+    await world.put('_shared', `${settingsOf('classic')}limits:\n  technical_failure_retries: 2\n`);
+    await world.drop('app');
+    assert.deepEqual(await follows(), ['classic']);
+    saved = await world.change({ id: 'notes' });
+    assert.deepEqual([saved.previous_extends, await world.read()], ['shared', settingsOf('notes')]);
+    const back = await world.change({ extends: 'shared', sha256: saved.sha256 });
+    assert.deepEqual([back.id, await world.read()], ['classic', settingsOf('shared')]);
+    await world.change({ id: 'notes' });
+    assert.deepEqual([(await world.change({ id: 'classic' })).id, await world.read()], ['classic', settingsOf('shared')]);
+
+    // An explicit classic beside them is no shared one, and Undo keeps the difference.
+    await world.put('app', settingsOf('classic'));
+    saved = await world.change({ id: 'careful' });
+    assert.equal(saved.previous_extends, 'classic');
+    await world.change({ extends: 'classic', sha256: saved.sha256 });
+    assert.equal(await world.read(), settingsOf('classic'));
+
+    // The list was read without them: the save sees them all the same.
+    await world.drop('_shared');
+    await world.put('app', settingsOf('notes'));
+    assert.deepEqual(await follows(), []);
+    await world.put('_shared', settingsOf('classic'));
+    await world.change({ id: 'classic' });
+    assert.equal(await world.read(), settingsOf('shared'));
+    // An own workflow's row never says that it follows them.
+    assert.deepEqual((await world.rows()).map((row) => [row.id, row.follows_shared]), [['classic', true], ['careful', false], ['notes', false]]);
+  } finally {
+    await world.dashboard.close();
+  }
+});
+
+test('dashboard: a default is not changed over settings that another form of extends or a fault keeps from it: each refusal names the file and its line and leaves the file', async () => {
+  const world = await defaultWorld('dash-default-refused');
+  try {
+    const byHand = (line: number): string => `workflows/app.yaml:${line}: Change extends in this file by hand.`;
+    for (const [text, line] of [
+      ['schema_version: 1\nextends: |-\n  classic\n', 2], ['schema_version: 1\nextends: &base classic\n', 2], ['schema_version: 1\nextends: !!str classic\n', 2],
+    ] as const) {
+      await world.put('app', text);
+      await world.refuse({ id: 'notes' }, 400, 'overlay_invalid', byHand(line), text);
+      await world.refuse({ extends: 'notes' }, 400, 'overlay_invalid', byHand(line), text);
+    }
+    // No extends at all: the settings themselves do not pass.
+    await world.put('app', 'schema_version: 1\n');
+    await world.refuse({ id: 'notes' }, 400, 'overlay_invalid', 'workflows/app.yaml:1:1: Required field is missing.');
+    // An override of a step that the new default does not have.
+    await world.put('app', `${settingsOf('classic')}steps:\n  codex_gate: {effort: low}\n`);
+    await world.refuse({ id: 'notes' }, 400, 'overlay_invalid', 'workflows/app.yaml:4:3: Unknown template step.');
+    // A workflow that is not there, or whose own file has a fault.
+    await world.put('app', settingsOf('classic'));
+    await world.refuse({ id: 'nope' }, 400, 'overlay_invalid', /^workflows\/app\.yaml:2:\d+: Unknown template/);
+    await world.put('app/faulty', NOTES_FILE.toString('utf8').replace('id: notes', 'id: faulty').replace('kind: sequential', 'kind: nothing'));
+    await world.refuse({ id: 'faulty' }, 400, 'overlay_invalid', /^workflows\/app\/faulty\.yaml:7:\d+: /);
+
+    // Bytes that no edit can keep, an entry that is no file of its own, and one that is too large.
+    await world.put('app', Buffer.concat([Buffer.from(settingsOf('classic')), Buffer.from([0x23, 0xff])]));
+    const bytes = await readFile(world.path('app'));
+    const reply = await world.ask({ id: 'notes', sha256: digestOf(bytes) });
+    assert.deepEqual([reply.status, JSON.parse(reply.body).error, (await readFile(world.path('app'))).equals(bytes)], [400, { code: 'overlay_invalid', message: 'The workflow file is not valid UTF-8.' }, true]);
+    await world.put('app', `${settingsOf('classic')}#${'x'.repeat(65_536)}\n`);
+    await world.refuse({ id: 'notes' }, 413, 'overlay_too_large', 'The workflow file must be at most 65536 bytes.');
+    await world.drop('app');
+    await world.put('elsewhere', settingsOf('classic'));
+    await symlink(world.path('elsewhere'), world.path('app'));
+    await world.refuse({ id: 'notes' }, 409, 'overlay_unsafe', /symbolic link/);
+    assert.equal(await world.read('elsewhere'), settingsOf('classic'));
+  } finally {
+    await world.dashboard.close();
+  }
+});
+
+test('dashboard: when the present default stops passing after the settings were read, a row and Undo are both refused with its first fault, though the file has the same bytes and the new default would pass', async () => {
+  const world = await defaultWorld('dash-default-present');
+  try {
+    await world.put('app', settingsOf('careful'));
+    await world.put('app/careful', CAREFUL_FILE.replace('effort: low', 'effort: nothing'));
+    for (const body of [{ id: 'notes' }, { extends: 'notes' }]) {
+      await world.refuse(body, 400, 'overlay_invalid', /^workflows\/app\/careful\.yaml:5:\d+: /);
+    }
+    await world.put('app/careful', CAREFUL_FILE);
+    assert.equal((await world.change({ id: 'notes' })).id, 'notes');
+    // The same for what a workspace without a file inherits.
+    await world.drop('app');
+    await world.put('_shared', `${settingsOf('classic')}steps:\n  nowhere: {effort: low}\n`);
+    for (const body of [{ id: 'notes' }, { extends: 'notes' }]) {
+      await world.refuse(body, 400, 'overlay_invalid', 'workflows/_shared.yaml:4:3: Unknown template step.');
+    }
+    assert.equal(await world.read(), null);
+  } finally {
+    await world.dashboard.close();
+  }
+});
+
+test('dashboard: with shared settings whose template cannot be told the list stays as usable, Classic is refused with that file and an own workflow can still be made the default', async () => {
+  const world = await defaultWorld('dash-default-shared-broken');
+  try {
+    await world.put('app', settingsOf('careful'));
+    const before = await world.rows();
+    assert.deepEqual(before.map(({ id, problem }) => [id, problem]), [['careful', null], ['classic', null], ['notes', null]]);
+    await world.put('elsewhere', settingsOf('classic'));
+    const broken: ReadonlyArray<readonly [() => Promise<void>, RegExp]> = [
+      [() => world.put('_shared', 'schema_version: 1\nextends: [classic\n'), /^workflows\/_shared\.yaml:\d+:\d+: /],
+      [() => world.put('_shared', 'schema_version: 1\nextends: nowhere\n'), /^workflows\/_shared\.yaml:2:\d+: Unknown template\.$/],
+      [() => world.put('_shared', 'schema_version: 1\n'), /^workflows\/_shared\.yaml(:\d+){0,2}: /],
+      [() => symlink(world.path('elsewhere'), world.path('_shared')), /^workflows\/_shared\.yaml: .*symbolic link/],
+    ];
+    for (const [damage, message] of broken) {
+      await world.drop('_shared');
+      await damage();
+      await world.put('app', settingsOf('careful'));
+      assert.deepEqual(await world.rows(), before);
+      await world.refuse({ id: 'classic' }, 400, 'overlay_invalid', message);
+      assert.equal((await world.change({ id: 'notes' })).id, 'notes');
+    }
+  } finally {
+    await world.dashboard.close();
+  }
+});
+
+test('dashboard: of two changes over the same settings one is refused, and so are an Undo and a change over an absent file after another writer: the winner\'s bytes stay', async () => {
+  const world = await defaultWorld('dash-default-writers');
+  try {
+    for (const start of [settingsOf('classic'), null]) {
+      await (start === null ? world.drop('app') : world.put('app', start));
+      const sha256 = start === null ? null : digestOf(start);
+      const replies = await Promise.all([world.ask({ id: 'notes', sha256 }), world.ask({ id: 'careful', sha256 })]);
+      assert.deepEqual(replies.map(({ status }) => status).sort(), [200, 409]);
+      const [won, lost] = replies.map(({ body }) => JSON.parse(body)).sort((a, b) => Number(b.ok) - Number(a.ok));
+      assert.deepEqual([lost.error, await world.read()], [{ code: 'overlay_changed', message: CHANGED }, settingsOf(won.result.id)]);
+    }
+    // Undo after another writer.
+    const saved = await world.change({ id: 'classic' });
+    const theirs = `${settingsOf('classic')}# theirs\n`;
+    await world.put('app', theirs);
+    await world.refuse({ extends: saved.previous_extends, sha256: saved.sha256 }, 409, 'overlay_changed', CHANGED);
+    // The file came after a client read none, and went after a client read one.
+    await world.refuse({ id: 'notes', sha256: null }, 409, 'overlay_changed', CHANGED);
+    await world.drop('app');
+    await world.refuse({ id: 'notes', sha256: digestOf(theirs) }, 409, 'overlay_changed', CHANGED);
+    assert.equal(await world.read(), null);
+  } finally {
+    await world.dashboard.close();
+  }
+});
+
+test('dashboard: settings that another writer changes, makes or removes while the new ones are being checked are not replaced', async () => {
+  const world = await defaultWorld('dash-default-race');
+  // The new default is read by the check of the new settings only, which is after the first comparison.
+  let during: (() => Promise<void>) | null = null;
+  const open = fs.promises.open;
+  const mocked = mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
+    if (during !== null && String(args[0]).endsWith('/notes.yaml')) {
+      const work = during;
+      during = null;
+      await work();
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const theirs = `${settingsOf('classic')}# theirs\n`;
+    for (const [start, work, left] of [
+      [settingsOf('classic'), () => world.put('app', theirs), theirs], [null, () => world.put('app', theirs), theirs], [settingsOf('classic'), () => world.drop('app'), null],
+      [settingsOf('classic'), () => world.put('app', `${theirs}#${'x'.repeat(65_536)}`), `${theirs}#${'x'.repeat(65_536)}`],
+    ] as const) {
+      await (start === null ? world.drop('app') : world.put('app', start));
+      during = work;
+      const reply = await world.ask({ id: 'notes', sha256: start === null ? null : digestOf(start) });
+      assert.deepEqual([reply.status, JSON.parse(reply.body).error, during, await world.read()], [409, { code: 'overlay_changed', message: CHANGED }, null, left]);
+    }
+    // A link in its place is another writer's too, and is not followed.
+    await world.put('app', settingsOf('classic'));
+    await world.put('elsewhere', settingsOf('classic'));
+    during = async () => {
+      await world.drop('app');
+      await symlink(world.path('elsewhere'), world.path('app'));
+    };
+    const reply = await world.ask({ id: 'notes', sha256: digestOf(settingsOf('classic')) });
+    assert.deepEqual([reply.status, JSON.parse(reply.body).error.code, during, await readlink(world.path('app')), await world.read('elsewhere')], [409, 'overlay_changed', null, world.path('elsewhere'), settingsOf('classic')]);
+    assert.deepEqual((await readdir(join(world.configRoot, 'workflows'))).filter((name) => name.startsWith('app')), ['app', 'app.yaml']);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+    await world.dashboard.close();
+  }
+});
+
+test('dashboard: a changed default gives a waiting Task that names no workflow another check key, and Undo gives the old one back; the Task, a Task that names its workflow and the frozen workflow of a job stay', async () => {
+  const world = await defaultWorld('dash-default-key');
+  const { env, repo, store } = world;
+  try {
+    await putTask(env, repo, 'T-9', 'Waits for its turn');
+    const file = join(repo, '.software-factory', 'T-9.md');
+    const task = await readFile(file, 'utf8');
+    const snapshot = join(store.jobs.dir('app', 'T-1'), SNAPSHOT_FILE);
+    const { workflow } = await loadWorkflow('app', world.configRoot);
+    const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'classic', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+    await writeWorkflowSnapshot(store.jobs.dir('app', 'T-1'), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+    const untouched = async () => Promise.all([file, snapshot].map(async (path) => [(await readFile(path)).toString('base64'), (await stat(path)).mtimeMs]));
+    const kept = await untouched();
+    const keyOf = async (text: string): Promise<string> => currentCheckSha256(await resolveWorkspace('app', world.configRoot), 'T-9', text);
+    const named = task.replace(/^---\n/, '---\nworkflow: careful\n');
+    assert.notEqual(named, task);
+    const before = [await keyOf(task), await keyOf(named)];
+    const saved = await world.change({ id: 'notes' });
+    const after = [await keyOf(task), await keyOf(named)];
+    assert.deepEqual([after[0] === before[0], after[1] === before[1]], [false, true]);
+    await world.change({ extends: saved.previous_extends, sha256: saved.sha256 });
+    assert.equal(await keyOf(task), before[0]);
+    assert.deepEqual(await untouched(), kept);
+  } finally {
+    await world.dashboard.close();
   }
 });

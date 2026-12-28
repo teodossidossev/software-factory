@@ -3,14 +3,18 @@
 import { workspaceNames } from './dashboard-workflow-choices.js';
 import { configDir, loadRegistry } from './registry.js';
 import { classifiedWorkflows, type TicketWorkflowChoice, type WorkflowSourceKind } from './ticket-workflows.js';
-import { type OwnFile, readOwnFile } from './workflow-source.js';
+import { loadWorkflow } from './workflow.js';
+import { ID_PATTERN } from './workflow-schema.js';
+import { hasTemplate, type OwnFile, parseSource, readOverlay, readOwnFile, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 // changed_at: when the own file changed, null when it cannot be read or there is none.
 // exportable: the own file can be downloaded, also when it is no usable workflow.
+// follows_shared: made the default from its row, this workflow has the shared settings under it.
 export interface WorkflowListRow extends TicketWorkflowChoice {
   source: WorkflowSourceKind;
   changed_at: string | null;
   exportable: boolean;
+  follows_shared: boolean;
 }
 
 // rows is null when the folder of the workspace's own workflows could not be listed.
@@ -24,10 +28,27 @@ async function definitionFile(root: string, workspace: string, id: string, sourc
   return source === 'own' ? readOwnFile(root, workspace, id).catch(() => undefined) : undefined; // Refused or unreadable: it has no download.
 }
 
+// Whether this workflow is the factory's template that the shared settings extend, while those settings
+// exist. The settings that make it the default then extend them and not the template. own says that the
+// ID is a file of the workspace, whatever template has its name. When the shared settings are there and
+// their template cannot be told, it throws a WorkflowError with the loader's reason for a template.
+export async function followsShared(root: string, id: string, own: boolean): Promise<boolean> {
+  const text = own ? undefined : await readOverlay(root, SHARED_FILE);
+  if (text === undefined) {
+    return false;
+  }
+  const { extends: base } = (parseSource(settingsLabel(SHARED_FILE), text).value ?? {}) as { extends?: unknown };
+  const known = typeof base === 'string' && base !== SHARED_BASE && ID_PATTERN.test(base) && await hasTemplate(base);
+  return id === (known ? base : (await loadWorkflow(undefined, root, undefined, { shared: text })).id);
+}
+
 async function rowsOf(root: string, workspace: string): Promise<WorkflowListRow[]> {
   return Promise.all((await classifiedWorkflows(workspace, root)).map(async ({ choice, source }) => {
     const file = await definitionFile(root, workspace, choice.id, source);
-    return { ...choice, source, changed_at: file?.changed.toISOString() ?? null, exportable: file !== undefined };
+    return {
+      ...choice, source, changed_at: file?.changed.toISOString() ?? null, exportable: file !== undefined,
+      follows_shared: await followsShared(root, choice.id, source !== 'template').catch(() => false), // Shared settings without a template that can be told: the row is as usable as without them.
+    };
   }));
 }
 

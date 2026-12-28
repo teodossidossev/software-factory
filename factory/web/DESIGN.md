@@ -132,15 +132,21 @@ Label example:
   Save stays in the editor and says what happens to running jobs and plan checks.
 - In Workflows a usable row other than the default offers “Make default”. The settings for all
   workspaces have no such action.
-- One question opens in place under its row. It says what changes. From SF-688 on it also names the
-  waiting Tasks known to take the default, from what the browser already has.
-- Focus the question. Cancel and Escape close it and return focus to its button. Leaving the list
-  closes it. A save already sent runs to its result.
-- Focus stays in its row when the list is read again, on the workflow’s name when the button is gone.
-  A confirmed change says what became the default and offers Undo. A tab has one Undo, for its last
-  change in whatever workspace; its use takes it away, whatever the answer is.
-- A refusal shows the server’s reason; a fault in the settings links to Workflow settings in the YAML
-  view. After a conflict or an unknown save the list is read again before another attempt.
+- From SF-688 on the row of a workflow of your own that is not the default offers “Delete”, also
+  with a fault. The page of one workflow and the shared settings have none.
+- One question, of either kind, opens in place under its row. It says what changes and that running
+  jobs keep their steps. From SF-688 on it also names the waiting Tasks it concerns, from what the
+  browser already has: up to five by ticket and title, then “and <n> more”. Drafts, Tasks with a job
+  and Tasks whose workflow is unknown are left out.
+- Focus the question. Cancel, “Keep it” and Escape close it and return focus to its button. Leaving
+  the list closes it. A write already sent runs to its result.
+- Focus stays in its row when the list is read again, on the workflow’s name when the button is
+  gone, and on the section’s heading when the row is gone. A confirmed change says what happened and
+  offers Undo. A tab has one Undo, for its last change of either kind in whatever workspace; its use
+  takes it away, whatever the answer is.
+- A refusal shows the server’s reason; a fault in the settings links to Workflow settings in the
+  YAML view. After a conflict or an unknown outcome the list is read again before another change of
+  either kind.
 - Each workspace section in Workflows has “New workflow” and “Import”. A factory workflow offers
   “New workflow from this” on its page or, for a factory default, on Workflow settings.
 - `#workflows?ws=<ws>&mode=new` opens “New workflow” and can carry `&from=<id>` for a factory

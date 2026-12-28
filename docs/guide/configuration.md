@@ -506,6 +506,18 @@ Leaving a form with changes on Workspaces, Digest settings or Worklog settings a
 **Workflow settings** (`#workflow`). For shared settings, choose **Settings for all workspaces** under **All workspaces**.
 Use **Export** to download a workspace's workflow file or **New ticket** to use a workflow.
 
+**Make default** stands at every other workflow of the workspace that can be used. It asks first:
+
+- **New ticket** then opens with that workflow chosen, and the workspace's settings apply to it.
+- Tasks that name no workflow and have not started use it, after a new plan check where they need one.
+- Running jobs keep their steps.
+
+It changes one line, `extends`, in `workflows/<workspace>.yaml`, and makes the file when there is
+none. The settings have to pass before the change and after it. When they change a step that the
+chosen workflow does not have, nothing is written and the page says why. **Classic** goes back to the
+settings for all workspaces where they build on it. **Undo** puts the former default back; it stays
+until you use it, change a default again or close this browser tab.
+
 The page of a workflow of your own has **Edit**, which opens its file as text. For the workspace's
 default, **Edit this workflow** stands in the YAML view of Workflow settings.
 

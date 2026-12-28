@@ -8,7 +8,8 @@ import { isAbsolute, resolve } from 'node:path';
 import { Writable } from 'node:stream';
 import { type CodexOutcome, type CodexTask, gateArgs, gateEnvironment, type GateOptions, noTokens, runCodex } from '../gate.js';
 import { GuardRefusal } from '../protected-paths.js';
-import { type ReviewOptions, runStructuredSession, type StructuredOutcome, type StructuredSession } from '../review.js';
+import { type ReviewOptions, runStructuredSession, type StructuredOutcome, type StructuredSession, writerAllowedTools } from '../review.js';
+import { guardsWritesTo } from '../sandbox-denials.js';
 import { logSandboxRestart, SANDBOX_RESTARTS, sandboxRestart, vanishedEntry } from '../sandbox-restart.js';
 import { claudeExecutable, SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { TurnError } from '../turn-failure.js';
@@ -201,6 +202,27 @@ export async function guardedTurn(launch: AgentLaunch, denyRead: readonly string
 
 const prelaunchHold = (launch: AgentLaunch, failed: { refusal: SandboxRefusalReason } | { hold: AgentHold }): AgentHold => ('hold' in failed ? failed.hold : refusalHold(launch, failed.refusal));
 
+// A session writes only where the permission rules can name its folder whole and the file-tool guard
+// holds each call to that same folder. The guard is built with the session's temporary folder, so it
+// is looked at then. Undefined refuses the launch.
+function writerDenials(folder: string, { pathDenials }: Pick<ReviewOptions, 'pathDenials'>): Pick<ReviewOptions, 'pathDenials'> | undefined {
+  try {
+    writerAllowedTools(folder);
+  } catch { // the folder's path cannot stand in a rule, so its session is refused
+    return undefined;
+  }
+  return pathDenials === undefined ? undefined : {
+    pathDenials: async (sessionTmp) => {
+      const denials = await pathDenials(sessionTmp);
+      if (!guardsWritesTo(denials.hooks, folder)) {
+        throw new GuardRefusal('mount_unsafe', 'The file-tool guard of the session does not hold it to the folder for its files.');
+      }
+      return denials;
+    },
+  };
+}
+
+// The returned outcome comes after the provider's process has closed, so what it wrote is complete.
 export async function runGuardedStructured<T>(prompt: string, options: ReviewOptions & { agentLaunch: AgentLaunch }, session: StructuredSession<T>): Promise<StructuredOutcome<T>> {
   const { agentLaunch: launch, ...classic } = options;
   const startedAt = new Date().toISOString();
@@ -209,15 +231,17 @@ export async function runGuardedStructured<T>(prompt: string, options: ReviewOpt
     const hold = before ?? undefined;
     return { ok: false, message: hold?.message ?? 'The session was cancelled before it started.', usage: null, model: null, startedAt, endedAt: new Date().toISOString(), ...(hold !== undefined ? { hold } : {}) };
   }
-  const prepared = await prepareGuardedLaunch(launch);
+  const refused = (hold: AgentHold): StructuredOutcome<T> => ({ ok: false, message: hold.message, usage: null, model: null, startedAt, endedAt: new Date().toISOString(), hold });
+  const writes = launch.staged?.out;
+  const denials = writes === undefined ? {} : writerDenials(writes, classic);
+  const prepared = denials === undefined ? { refusal: 'mount_unsafe' as const } : await prepareGuardedLaunch(launch);
   if (!('scratch' in prepared)) {
-    const hold = prelaunchHold(launch, prepared);
-    return { ok: false, message: hold.message, usage: null, model: null, startedAt, endedAt: new Date().toISOString(), hold };
+    return refused(prelaunchHold(launch, prepared));
   }
   const guarded = new GuardedClaudeSpawn(launch, prepared, () => !options.signal.aborted);
   try {
     const outcome = await runStructuredSession(guarded.prompt(prompt), {
-      ...classic, spawnClaudeCodeProcess: guarded.spawn,
+      ...classic, ...denials, writes, spawnClaudeCodeProcess: guarded.spawn,
       onMessage: async (message) => {
         guarded.observe(message);
         await classic.onMessage?.(message);
@@ -231,6 +255,11 @@ export async function runGuardedStructured<T>(prompt: string, options: ReviewOpt
     }
     const hold = outcome.ok ? undefined : await guarded.hold(options.signal.aborted);
     return hold === undefined || outcome.ok ? outcome : { ...outcome, message: hold.message, hold, ...(hold.code === SANDBOX_UNAVAILABLE ? { usage: null } : {}) };
+  } catch (error) {
+    if (!(error instanceof GuardRefusal)) {
+      throw error;
+    }
+    return refused(refusalHold(launch, error.reason, prepared.nonce));
   } finally {
     await guarded.dispose();
   }

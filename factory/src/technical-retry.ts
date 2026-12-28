@@ -17,7 +17,7 @@ import { frozenRun } from './execution/workflow-step-model.js';
 import { type EventRecord, tailLines } from './job-events.js';
 import type { Job, JobStore } from './jobs.js';
 import type { stateNotifier } from './notify.js';
-import { atJudgement, isJudgementStop } from './own-step-result.js';
+import { atJudgement, isJudgementStop, isUnstartedStop } from './own-step-result.js';
 import { updateMarked } from './update.js';
 import { usageLimit } from './usage-limit.js';
 import { technicalRetryText } from './watch.js';
@@ -43,13 +43,14 @@ export const RETRIED_STOPS: Readonly<Record<string, RetryCommand>> = {
 type Stopped = Pick<Job, 'state'> & { error: NonNullable<Job['error']> };
 const isListed = (job: Pick<Job, 'state' | 'error'>): job is Stopped => job.state === 'needs_human' && job.error !== undefined && Object.hasOwn(RETRIED_STOPS, job.error.code);
 
-// Skip stops that need a user action, such as a new login, a missing test command or a step that asks for changes.
+// Skip stops that need a user action, such as a new login, a missing test command, a step that asks for
+// changes or one whose inputs are lost.
 export function retryCommand(job: Pick<Job, 'state' | 'error'>, now: Date): RetryCommand | undefined {
   if (!isListed(job)) {
     return undefined;
   }
   const { code, message } = job.error;
-  if (isJudgementStop(job.error) || usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || isNoTestCommand(message)) {
+  if (isJudgementStop(job.error) || isUnstartedStop(job.error) || usageLimit(message, now, 'claude') !== undefined || message === LOGIN_EXHAUSTED_MESSAGE || isNoTestCommand(message)) {
     return undefined;
   }
   // A workflow step before the first change takes no message. Only its message tells this sign-in apart.

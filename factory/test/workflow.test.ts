@@ -4461,11 +4461,9 @@ test('own workflow files are validated at their declaration and survive printing
     const lines = await failure(() => loadLook(root));
     assert.ok(lines.some((line) => line.startsWith(`${LOOK_FILE}:7:`) && line.endsWith(`flow.children.0.${field}: ${reason}`)), lines.join('\n'));
   }
-  for (const [step, fields] of [['skill', ', skills: [tdd]'], ['ask', ', text: Do we go?']] as const) {
-    await putOwn(root, LAUNCH.replace('action: skill, skills: [tdd]', `action: ${step}${fields}, files: [other.txt]`));
-    const lines = await failure(() => loadLook(root));
-    assert.deepEqual(lines.map((line) => line.replace(/:8:\d+: /u, ':8: ')), [`${LOOK_FILE}:8: flow.children.1.files: Only a step with the action run takes files.`]);
-  }
+  await putOwn(root, LAUNCH.replace('action: skill, skills: [tdd]', 'action: ask, text: Do we go?, files: [other.txt]'));
+  const asks = await failure(() => loadLook(root));
+  assert.deepEqual(asks.map((line) => line.replace(/:8:\d+: /u, ':8: ')), [`${LOOK_FILE}:8: flow.children.1.files: Only a step with the action run or skill takes files.`]);
   const beside = await settings(ownStep({ id: 'plan_security', skills: '[tdd]', files: '[route.txt]' }, [], 'task_check'));
   assert.deepEqual(await failure(() => effective(beside)), ['workflows/demo.yaml:13:7: insert_after.0.step.files: With the plan check a step takes only id, executor, action, skills, model, effort, timeout_ms, findings, optional and enabled: remove it here.']);
   await putOwn(root, withFiles('[route.txt, art/cover.png]'));
@@ -4485,6 +4483,81 @@ insert_after:
   await appendFile(overlay, 'steps: {launch: {files: [different.txt]}}\n');
   const lines = await failure(() => loadLook(root));
   assert.ok(lines.some((line) => line.startsWith('workflows/demo.yaml:7:') && line.endsWith('steps.launch.files: Unknown field.')), lines.join('\n'));
+});
+
+test('the files of a step with skills: they survive printing and a settings insert, also under another name of the action or the executor; the rules of their paths are those of a command', async () => {
+  const root = await settings();
+  const withFiles = (files: string, more = ''): string => LAUNCH.replace('skills: [tdd]}', `skills: [tdd], files: ${files}${more}}`);
+  const filesOf = async () => (await loadLook(root)).workflow.flow.children.map((step) => ('action' in step ? [step.id, step.files] : []));
+  const DRAWN = ['report.md', 'art/cover.png'];
+  await putOwn(root, withFiles('[report.md, art/cover.png]', ', findings: fail'));
+  await putOwn(root, workflowYaml((await loadLook(root)).workflow));
+  assert.deepEqual(await filesOf(), [['launch', undefined], ['tell', DRAWN]]);
+  // The step has the files with an action of another name, and with an executor that only has Codex's name.
+  const bindings = 'bindings:\n  executors: {codex: {kind: agent, handler: claude}}\n  actions: {study: {executor: codex, handler: skill}}\n';
+  const alias = withFiles('[report.md, art/cover.png]').replace('action: skill', 'executor: codex, action: study').concat(bindings);
+  await putOwn(root, alias);
+  await putOwn(root, workflowYaml((await loadLook(root)).workflow));
+  assert.deepEqual(await filesOf(), [['launch', undefined], ['tell', DRAWN]]);
+
+  const overlay = join(root, 'workflows', 'demo.yaml');
+  await writeFile(overlay, `schema_version: 1
+extends: quick-look
+insert_after:
+  - after: tell
+    step: {id: more, action: study, executor: codex, skills: [code-review], files: [other.txt]}
+`);
+  assert.deepEqual(await filesOf(), [['launch', undefined], ['tell', DRAWN], ['more', ['other.txt']]]);
+  await rm(overlay);
+
+  for (const [files, field, reason] of [
+    ['[]', 'files', 'Write files as a list of 1 to 20 relative paths.'], ['[../report.md]', 'files.0', 'Write a relative path of at most 200 bytes, with no empty, . or .. part, backslash or control character.'],
+    ['[a.md, a.md]', 'files.1', 'Write each file path only once.'], ['[art, art/cover.png]', 'files.1', 'Write file paths where none is a folder of another.'],
+  ] as const) {
+    await putOwn(root, withFiles(files));
+    const lines = await failure(() => loadLook(root));
+    assert.ok(lines.some((line) => line.startsWith(`${LOOK_FILE}:8:`) && line.endsWith(`flow.children.1.${field}: ${reason}`)), lines.join('\n'));
+  }
+  // The tools of a session cannot write these names. A command can leave each of them.
+  for (const path of ['.env', '.env.local', 'notes/.env', 'notes/.env.example', 'report.md ', 'report.md ', 'report.md　']) {
+    const files = JSON.stringify(['first.md', path]);
+    await putOwn(root, withFiles(files));
+    assert.deepEqual((await failure(() => loadLook(root))).map((line) => line.replace(/:8:\d+: /u, ':8: ')), [`${LOOK_FILE}:8: flow.children.1.files.1: A step with skills cannot write this file.`], JSON.stringify(path));
+    await putOwn(root, LAUNCH.replace('launch.sh}', `launch.sh, files: ${files}}`));
+    assert.deepEqual((await filesOf())[0], ['launch', ['first.md', path]]);
+  }
+  await putOwn(root, withFiles('[env.md, .envrc, notes/.environment, "a .env", " report.md"]'));
+  assert.equal((await filesOf())[1]![1]!.length, 5);
+});
+
+test('files on a step with skills are refused where the workflow has other steps than the workspace\'s own, and where Codex would read', async () => {
+  const mixed = ownStep({ files: '[report.md]' });
+  assert.deepEqual(await failure(async () => effective(await settings(mixed))), [`workflows/demo.yaml:${at(mixed, 'files')}: insert_after.0.step.files: files stands only in a workflow that has the workspace's own steps alone.`]);
+  // Beside the plan check, the older refusal stays, whoever reads.
+  for (const executor of ['claude', 'codex']) {
+    const beside = ownStep({ executor, files: '[report.md]' }, [], 'task_check');
+    const lines = await failure(async () => effective(await settings(beside)));
+    assert.deepEqual(lines, [`workflows/demo.yaml:${at(beside, 'files')}: insert_after.0.step.files: With the plan check a step takes only id, executor, action, skills, model, effort, timeout_ms, findings, optional and enabled: remove it here.`]);
+  }
+
+  const root = await settings();
+  const ONLY_CLAUDE = 'Only a Claude step can write files.';
+  const files = 'skills: [tdd], files: [report.md]';
+  const codexed = LAUNCH.replace('action: skill, skills: [tdd]', `executor: codex, action: skill, ${files}`);
+  const alias = LAUNCH.replace('action: skill, skills: [tdd]', `executor: reader, action: study, ${files}`).concat('bindings:\n  executors: {reader: {kind: agent, handler: codex}}\n  actions: {study: {executor: reader, handler: skill}}\n');
+  for (const [text, needle] of [[codexed, 'executor: codex'], [alias, 'executor: reader']] as const) {
+    await putOwn(root, text);
+    assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}:${at(text, needle)}: flow.children.1.executor: ${ONLY_CLAUDE}`], text);
+    // Without files the words are the ones for every step that Codex cannot read.
+    const bare = text.replace(', files: [report.md]', '');
+    await putOwn(root, bare);
+    assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}:${at(bare, needle)}: flow.children.1.executor: ${CODEX_PLAN_ONLY}`], bare);
+  }
+  // Where the step leaves out its executor, the fault stands at the binding that makes it Codex.
+  const bound = LAUNCH.replace('skills: [tdd]', files).concat('bindings: {executors: {claude: {kind: agent, handler: codex}}}\n');
+  await putOwn(root, bound);
+  const lines = await failure(() => loadLook(root));
+  assert.ok(lines.includes(`${LOOK_FILE}:${at(bound, 'handler: codex')}: bindings.executors.claude.handler: ${ONLY_CLAUDE}`), lines.join('\n'));
 });
 
 // ---------- An own file of differences (workflows/<workspace>/<id>.yaml with extends) ----------

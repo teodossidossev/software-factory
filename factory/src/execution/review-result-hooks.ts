@@ -20,6 +20,7 @@ import { bySignal, lastReviewResult, metricsOf, parseResult, type ResultRole, ty
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
 import type { EventRecord } from '../job-events.js';
 import type { TestsRecord } from '../test-command.js';
+import { sessionEndFits } from './workflow-gate-reads.js';
 
 export type ClaudeSettings = Pick<Config, 'reviewModel' | 'reviewEffort'>;
 
@@ -213,8 +214,8 @@ export async function recordLastReview(jobs: JobStore, job: Job, iteration: numb
 }
 
 // The visit of the step that launched the session, the session's ID chosen before the launch, and
-// whether the workflow may follow what it says. A command also has the files that its step names and
-// the ones it wrote.
+// whether the workflow may follow what it says. Where the step names files, they stand here with the
+// ones that were written.
 export interface OwnStepLaunch {
   visit: string;
   session: string;
@@ -238,7 +239,8 @@ export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number,
     return recordPublishedResult(jobs, job, 'skill', iteration, outcome.startedAt, make);
   }
   return recordLaunchedResult(jobs, job, iteration, launch.session, async (scrub, attempt, dir) => {
-    const collected = outcome.ok && outcome.command?.exitCode === 0 && launch.routable && !cancelled ? launch.collected : undefined;
+    // An answer that asks for changes keeps its files too.
+    const collected = outcome.ok && (session || outcome.command?.exitCode === 0) && launch.routable && !cancelled ? launch.collected : undefined;
     const files = collected === undefined ? undefined : await publishOwnFiles(dir, attempt, collected);
     // Redact before the cut, which could leave part of a secret visible.
     const kept = outcome.ok ? lastReviewComments({ ...outcome.output, summary: leftText(outcome, scrub) }) : undefined;
@@ -253,6 +255,11 @@ export async function recordOwnStep(jobs: JobStore, job: Job, iteration: number,
     const code = outcome.command?.exitCode;
     if (!session && (parseResult(result) === undefined || (code !== undefined && bySignal(code)) || (code === 0 && !outcome.ok && launch.declared === undefined))) {
       throw new Error('The end of this command or this answer contradicts itself.');
+    }
+    // The same holds for a session whose files are not the ones that its step names, or that has some
+    // where its step names none.
+    if (session && (parseResult(result) === undefined || !sessionEndFits({ files: launch.declared, findings: mode }, result.own))) {
+      throw new Error('The end of this session contradicts itself, or its files are not the ones that its step names.');
     }
     return result;
   });

@@ -1,14 +1,16 @@
-// Builds the Claude review prompt and runs read-only structured sessions.
+// Builds the Claude review prompt and runs structured sessions, which only read, but for one folder
+// that a guarded launch may give them to write in.
 // Keep personal instructions and auto-memory out of the review.
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { McpServerConfig, Options, SandboxSettings, SDKMessage, SDKResultMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
 import { type PromptImage, promptInput } from './attachments.js';
 import { type ClaudeAttemptUsage, claudeUsage } from './claude-usage.js';
 import type { ReviewEffort } from './config.js';
 import { type DecisionDocs, reviewDecisionLines } from './decisions.js';
+import { FactoryError } from './errors.js';
 import type { AgentHold, AgentLaunch } from './execution/workflow-agent-launch.js';
 import { type ClaudeTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js';
 import type { UserMessage } from './job-stream.js';
@@ -17,7 +19,7 @@ import { type FixItem, fixItemLine, LEDGER_REF, type LedgerEntry, SCOPE_PROBLEM,
 import { handbookSection, USER_DECISIONS_RULE, userDecisionLines } from './prompts.js';
 import { acceptedLines, type DeltaMaterial, deltaLines, OUTSIDE_DELTA, OUTSIDE_DELTA_DESCRIPTION } from './review-delta.js';
 import { ENV_FILE_RULES } from './rules.js';
-import { type PathDenials, type SandboxDenials, withSandboxDenials } from './sandbox-denials.js';
+import { absoluteRule, cliRuleList, guardsWritesTo, PATH_DENIAL_UNREPRESENTABLE, type PathDenials, type SandboxDenials, withSandboxDenials } from './sandbox-denials.js';
 import { jobSessionSettings, sessionEnvironment, withSandboxEnvDenials } from './session.js';
 import { SKILL_BLOCKS_LINE, skillBlocksOf, type SkillNames } from './skills.js';
 import { TASK_DIR } from './task-file.js';
@@ -27,6 +29,17 @@ export const MAX_REVIEW_PATCH_BYTES = 256 * 1024;
 export const REVIEW_TOOLS = ['Read', 'Grep', 'Glob'];
 // The tool allowlist covers built-ins. Block MCP tools too unless servers are supplied.
 export const REVIEW_DENIED_TOOLS = ['Bash', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Task', 'Agent', 'mcp__*', ...ENV_FILE_RULES];
+const WRITER_TOOLS = ['Write', 'Edit'];
+
+// What a session that leaves files may do unasked: read, as the guard allows it, answer, and write
+// below its own folder. Every other call is denied.
+export function writerAllowedTools(folder: string): string[] {
+  const allowed = [...REVIEW_TOOLS, 'StructuredOutput', ...WRITER_TOOLS.map((tool) => `${tool}(${absoluteRule(folder)}/**)`)];
+  if (!isAbsolute(folder) || cliRuleList(allowed).join('\n') !== allowed.join('\n')) {
+    throw new FactoryError(PATH_DENIAL_UNREPRESENTABLE, `The folder for a session's files cannot be written as a permission rule Claude Code reads whole, so no session starts: ${JSON.stringify(folder)}.`);
+  }
+  return allowed;
+}
 
 export const SEVERITIES = ['blocker', 'major', 'nit'] as const;
 export type Severity = (typeof SEVERITIES)[number];
@@ -272,6 +285,8 @@ export interface ReviewOptions {
   mcp?: { servers: Record<string, McpServerConfig>; allowedTools: string[] } | undefined;
   spawnClaudeCodeProcess?: Options['spawnClaudeCodeProcess'];
   agentLaunch?: AgentLaunch | undefined;
+  // The one folder where the session may write. A guarded launch sets it from what it mounts.
+  writes?: string | undefined;
 }
 
 // Project instructions can load from the worktree's ancestor directories too.
@@ -296,6 +311,7 @@ export function reviewSessionOptions(options: Omit<ReviewOptions, 'onMessage' | 
 // Use strict MCP config so only explicit servers load.
 // Exclude ancestor instructions. The CLI loads auto-memory regardless of settingSources.
 // Disable hooks from settings files. The session can supply its own guards.
+// A session that writes files loads no settings: a rule in them could widen what it may write.
 export function readOnlySessionOptions(
   options: Omit<ReviewOptions, 'onMessage' | 'signal' | 'pathDenials'>, abortController: AbortController, schema: Record<string, unknown>, deny: readonly string[] = [],
   sessionHooks?: Options['hooks'],
@@ -304,17 +320,19 @@ export function readOnlySessionOptions(
   const environment = sessionEnvironment();
   const sandbox = withSandboxEnvDenials(withSandboxDenials(options.sandbox, options.filesystem, options.claudeTmp), environment);
   const hooks = mergeHooks(sessionHooks, options.hooks);
+  const allowedTools = options.writes === undefined ? options.mcp?.allowedTools : writerAllowedTools(options.writes);
+  const granted = options.writes !== undefined ? WRITER_TOOLS : options.mcp !== undefined ? ['mcp__*'] : [];
   return {
     abortController,
     cwd: options.cwd,
-    permissionMode: options.mcp !== undefined ? 'dontAsk' : 'auto',
-    settingSources: options.settingSources ?? ['project'],
+    permissionMode: allowedTools !== undefined ? 'dontAsk' : 'auto',
+    settingSources: options.writes !== undefined ? [] : options.settingSources ?? ['project'],
     settings: { claudeMdExcludes: outsideInstructionFiles(options.cwd), ...jobSessionSettings(environment) },
-    tools: options.tools ?? REVIEW_TOOLS,
-    disallowedTools: [...(options.mcp !== undefined ? REVIEW_DENIED_TOOLS.filter((rule) => rule !== 'mcp__*') : REVIEW_DENIED_TOOLS), ...deny, ...(options.deny ?? [])],
+    tools: options.writes !== undefined ? [...REVIEW_TOOLS, ...WRITER_TOOLS] : options.tools ?? REVIEW_TOOLS,
+    disallowedTools: [...REVIEW_DENIED_TOOLS.filter((rule) => !granted.includes(rule)), ...deny, ...(options.deny ?? [])],
     strictMcpConfig: true,
     mcpServers: options.mcp?.servers ?? {},
-    ...(options.mcp !== undefined ? { allowedTools: options.mcp.allowedTools } : {}),
+    ...(allowedTools !== undefined ? { allowedTools } : {}),
     outputFormat: { type: 'json_schema', schema },
     maxTurns: options.maxTurns,
     // Ask the CLI to return startup failures as result messages.
@@ -365,7 +383,8 @@ export type StructuredOutcome<T> =
   | { ok: true; output: T; costUsd: number | null; usage?: ClaudeAttemptUsage | null; model: string | null; startedAt: string; endedAt: string }
   | { ok: false; message: string; usage?: ClaudeAttemptUsage | null; model: string | null; startedAt: string; endedAt: string; hold?: AgentHold };
 
-// Local launch and session failures return a failed outcome. Path denial errors propagate.
+// Local launch and session failures return a failed outcome. Path denial errors propagate, and so does
+// the refusal of a session that writes files without its mounts or its guard.
 // Attempt to remove the temporary folder even when building path denials fails.
 // Guarded launches can also propagate cleanup errors.
 export async function runStructuredSession<T>(prompt: string, options: ReviewOptions, session: StructuredSession<T>): Promise<StructuredOutcome<T>> {
@@ -384,6 +403,9 @@ export async function runStructuredSession<T>(prompt: string, options: ReviewOpt
   }
   try {
     const denials = await options.pathDenials?.(sessionTmp);
+    if (options.writes !== undefined && (options.spawnClaudeCodeProcess === undefined || !guardsWritesTo(denials?.hooks, options.writes))) {
+      throw new Error(`the ${session.noun} session writes files, and its mounts or the file-tool guard of its folder are missing`);
+    }
     const built: ReviewOptions = denials === undefined ? { ...options, sessionTmp } : {
       ...options, sessionTmp, deny: [...(options.deny ?? []), ...denials.tools], filesystem: denials.sandbox, claudeTmp: denials.claudeTmp, hooks: mergeHooks(options.hooks, denials.hooks),
     };

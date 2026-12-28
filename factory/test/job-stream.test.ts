@@ -507,6 +507,14 @@ test('lineEntries (SF-528): a workspace\'s own step is one entry with its summar
   assert.deepEqual(told(made), ['Files: route.txt (2 KB), art/cover.png (140 KB)']);
   assert.deepEqual(await one({ ...made, attempt: null }), { ...plain, who: 'factory', exit_code: 0 });
   assert.deepEqual(told({ ...made, attempt: null }), []);
+  // So it names the files of a session that passed or judged, and none of one that failed or was asked
+  // of a person.
+  const session = { ...bare, files };
+  assert.deepEqual(await one(session), { ...plain, files, attempt: mine });
+  assert.deepEqual(await one({ ...asked, files }, { results: { 2: [judged] } }), { ...shown, files, attempt: mine });
+  assert.deepEqual(await one({ ...session, error: 'It did not write route.txt.' }), { ...plain, error: 'It did not write route.txt.' });
+  assert.deepEqual(await one({ ...session, attempt: null }), plain);
+  assert.deepEqual(await one({ ...session, answer: 'yes' }), { ...plain, who: 'you', answer: 'yes' });
   // The result is gone, a gap, another attempt, step, iteration or kind, or the context has no reader: no comments.
   const alone = { ...entry, findings: [] };
   const elsewhere: Array<[string, Record<string, unknown>, Files]> = [

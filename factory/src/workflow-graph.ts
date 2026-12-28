@@ -1,7 +1,7 @@
 // Check workflow bindings and graph constraints after schema validation.
 // Every cycle needs a capped edge or a user's command. Only command edges may say cap: null.
 import { mrFormProblems } from './mr-form.js';
-import { ONLY_RUN_FILES } from './own-files.js';
+import { ONLY_CLAUDE_FILES, ONLY_OWN_WRITER_FILES, sessionFileProblems } from './own-files.js';
 import { type ExecutorBinding, planningExecutor, takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_JUDGE_ONLY, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
@@ -235,7 +235,7 @@ class Checker {
     const action = Object.hasOwn(actions, step.action) ? actions[step.action] : undefined;
     const codexSkill = action?.handler === OWN_STEP_HANDLER && isCodex(planningExecutor(this.#workflow.bindings, step));
     if (codexSkill) {
-      this.#problem(at('executor'), CODEX_BESIDE_CHECK, [['bindings', 'executors', step.executor, 'handler']]);
+      this.#problem(at('executor'), step.files === undefined ? CODEX_BESIDE_CHECK : ONLY_CLAUDE_FILES, [['bindings', 'executors', step.executor, 'handler']]);
     } else if (executor === undefined) {
       this.#problem(at('executor'), 'Unknown executor.');
     }
@@ -607,8 +607,10 @@ export function ownStepProblems(workflow: Template): Problem[] {
     const byAction: Path[] = [at('action'), ['bindings', 'actions', step.action, 'handler']];
     const handler = handlerOf(workflow, step);
     const problems: Problem[] = mrFormProblems(step, handler === 'mr_text').map(({ field, message }) => ({ path: at(field), message, alternatives: byAction }));
-    if (step.files !== undefined && handler !== OWN_COMMAND_HANDLER) {
-      problems.push({ path: at('files'), message: ONLY_RUN_FILES, alternatives: byAction });
+    if (step.files !== undefined && handler === OWN_STEP_HANDLER) {
+      problems.push(...sessionFileProblems(step.files, sequence).map(({ at: entry, message }) => ({ path: [...at('files'), ...entry], message, alternatives: byAction })));
+    } else if (step.files !== undefined && handler !== OWN_COMMAND_HANDLER) {
+      problems.push({ path: at('files'), message: ONLY_OWN_WRITER_FILES, alternatives: byAction });
     }
     if (sequence && AGENT_STEPS.has(step.id)) {
       problems.push({ path: at('id'), message: `The factory has a step of its own with the ID ${step.id}. Give this step another ID.` });

@@ -70,7 +70,8 @@ export interface OwnStepShown {
   changes_requested?: number;
   // Only on a command. Null when it ended without an exit code.
   exit_code?: number | null;
-  // Only on a command that left files, in the order in which its step names them.
+  // Only on a command that left files, or on a session that passed or judged and did, in the order in
+  // which the step names them.
   files?: OwnFileName[];
   // Only with files: the session that left them, by which the pages ask for one.
   attempt?: string;
@@ -91,7 +92,8 @@ export async function ownStepShown(record: Record<string, unknown>, iteration: n
   const named = typeof record.attempt === 'string' && (error === null || changes !== undefined)
     ? (await results()).find((result) => result.step === 'skill' && result.step_id === record.step && result.iteration === iteration
       && result.attempt === record.attempt && result.own?.changes_requested === changes) : undefined;
-  const files = typeof record.attempt === 'string' && error === null && record.exit_code === 0 ? readOwnFileNames(record.files) : [];
+  const session = record.exit_code === undefined && record.answer === undefined;
+  const files = typeof record.attempt === 'string' && error === null && (session || record.exit_code === 0) ? readOwnFileNames(record.files) : [];
   return {
     step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files, attempt: String(record.attempt) }),
     ...(changes === undefined ? {} : { changes_requested: changes }),
@@ -109,6 +111,13 @@ export const judgementStop = (stepId: string, changes: number | null, gone: bool
   `The step ${stepId} ${changes === null ? 'asks for changes' : judgementWords(changes)}${gone ? ', but the comments cannot be read' : '. The comments are in Review results'}. Run sf retry to let it judge again.`;
 export const isJudgementStop = (error: { code: string; message: string } | undefined): boolean =>
   error?.code === 'own_step_failed' && /^The step [a-z][a-z0-9_-]* asks for (?:[1-9]\d* )?changes?[.,]/u.test(error.message);
+
+// The stop of a step with skills whose inputs could not be handed on, so its session never started.
+// Only a person can say what became of them, so the factory makes no attempt of its own here.
+export const ownStepUnstarted = (stepId: string, reason: string): string =>
+  `The step ${stepId} did not start. ${reason} Run sf retry to look again, or sf restart to begin with the first step.`;
+export const isUnstartedStop = (error: { code: string; message: string } | undefined): boolean =>
+  error?.code === 'own_step_failed' && /^The step [a-z][a-z0-9_-]* did not start\. /u.test(error.message);
 
 // Whether a job has stopped at a judgement, also where the stop has other words because its own could
 // not be saved. The checkpoint tells it by the visit where the job stands, or else by the one whose

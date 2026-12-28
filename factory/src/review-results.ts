@@ -104,7 +104,8 @@ export interface OwnResultDetails {
   left_out: number;
   // Only on a command. Null when it ended without an exit code.
   exit_code?: number | null;
-  // Only on a command that passed and whose step names files, in the order of the step.
+  // Only where the step names files, in its order: on a command that passed, and on a session that
+  // passed or judged.
   files?: OwnFile[];
   // Only where a person answered.
   answer?: 'yes' | 'no';
@@ -514,9 +515,10 @@ function readOmission(value: unknown): ResultOmission | undefined {
 export const bySignal = (code: number | null): boolean => code !== null && code > 128 && code <= 192;
 
 // A command's exit code and a person's answer agree with the error beside them, but a command can end
-// with 0 and still fail over the files that its step names. Only a pass has files. Nothing follows an
-// end without a code. A code that reports a signal proves nothing, so its writer saves none. Only a
-// session asks for changes, so their count stands with neither a code, an answer nor files.
+// with 0 and still fail over the files that its step names. Only what the workflow may follow has
+// files: the pass of a command or a session, or a judgement. Nothing follows an end without a code. A
+// code that reports a signal proves nothing, so its writer saves none. Only a session asks for
+// changes, so their count stands with neither a code nor an answer.
 function readOwnDetails(value: unknown): OwnResultDetails | undefined {
   if (!isObject(value)) {
     return undefined;
@@ -526,9 +528,9 @@ function readOwnDetails(value: unknown): OwnResultDetails | undefined {
   if (typeof visit !== 'string' || !ATTEMPT_ID.test(visit) || !isIsoUtc(startedAt) || !isIsoUtc(endedAt) || !utcInOrder(startedAt, endedAt)
     || typeof summary !== 'string' || !nullableString(error) || !count(leftOut) || typeof routable !== 'boolean' || !(exitCode === undefined || exitCode === null || count(exitCode)) || !(answer === undefined || answer === 'yes' || answer === 'no')
     || (exitCode !== undefined && (answer !== undefined || (exitCode !== 0 && error === null) || (exitCode === null) === routable || bySignal(exitCode)))
-    || (value.files !== undefined && (files === undefined || exitCode !== 0 || error !== null || !routable))
+    || (value.files !== undefined && (files === undefined || answer !== undefined || !routable || !(exitCode === undefined || exitCode === 0) || (error !== null && changes === undefined)))
     || (answer !== undefined && (answer === 'yes') !== (error === null))
-    || !(changes === undefined || (isChangeCount(changes) && error !== null && exitCode === undefined && answer === undefined && value.files === undefined))) {
+    || !(changes === undefined || (isChangeCount(changes) && error !== null && exitCode === undefined && answer === undefined))) {
     return undefined;
   }
   return { workflow_attempt: visit, started_at: startedAt, ended_at: endedAt, summary, error, left_out: leftOut, routable, ...(files === undefined ? {} : { files }), ...(exitCode === undefined ? {} : { exit_code: exitCode }), ...(answer === undefined ? {} : { answer }), ...(changes === undefined ? {} : { changes_requested: changes }) };
@@ -615,6 +617,10 @@ export function parseResult(value: unknown, delivery?: readonly DeliveryStep[]):
     return undefined;
   }
   if (own?.changes_requested !== undefined && (value.status !== 'fail' || !(findings as ResultFinding[]).every(({ severity }) => severity === 'advice'))) {
+    return undefined;
+  }
+  // A session that was cut off, or that sends its findings to a Fix, keeps no files.
+  if (own?.files !== undefined && (reason !== null || value.status !== (own.changes_requested === undefined ? 'pass' : 'fail'))) {
     return undefined;
   }
   return result(value.step as ResultStep, iteration as number | null, value.status as ResultStatus, findings as ResultFinding[], metrics, value.attempt, { ...beyond, visual });

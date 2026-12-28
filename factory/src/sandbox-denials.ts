@@ -41,6 +41,8 @@ export interface DenialScope {
   wrappedSkills?: boolean | undefined;
   // Exact paths mounted read-only inside the wrapper.
   mounted?: readonly string[] | undefined;
+  // The folders of an own step: checked copies that it may read, and the only place it may write to.
+  staged?: { files: string; out?: string | undefined } | undefined;
   checkFolder?: string | undefined;
   stateDir: string;
   worktreeRoot: string;
@@ -454,10 +456,12 @@ export async function pathDenials(scope: DenialScope): Promise<PathDenials> {
   const projects = join(claudeConfigDir(env, home), 'projects');
   const ownProjects = scope.worktree === undefined ? [] : (await spellingsOf(scope.worktree)).map((path) => join(projects, claudeProjectName(path)));
   const skills = scope.wrappedSkills === true ? [resolve(claudeConfigDir(env, home), 'skills')] : [];
+  const out = scope.staged?.out === undefined ? undefined : await realTarget(resolve(scope.staged.out));
+  const staged = scope.staged === undefined ? [] : [await realTarget(resolve(scope.staged.files)), ...(out === undefined ? [] : [out])];
   const guard = await fileGuard({
     worktree: scope.worktree, roots, stateRoots: [...new Set(await Promise.all(stateRoots.map(async (path) => (await realOrUndefined(path)) ?? path)))],
-    own: await Promise.all([scope.worktree, scope.sessionTmp, scope.checkFolder].filter((path) => path !== undefined).map((path) => realTarget(resolve(path)))), tmpRoots: claudeTmp.denyRead,
-    kept: [...new Set([...kept, ...tmpRead.allowRead])], projects: ownProjects, skills, mounted,
+    own: [...(await Promise.all([scope.worktree, scope.sessionTmp, scope.checkFolder].filter((path) => path !== undefined).map((path) => realTarget(resolve(path))))), ...staged], tmpRoots: claudeTmp.denyRead,
+    kept: [...new Set([...kept, ...tmpRead.allowRead, ...staged])], projects: ownProjects, skills, mounted, out,
   });
   return { tools: [...tools], sandbox, claudeTmp, kept, hooks: guardHooksOf(guard) };
 }
@@ -481,6 +485,8 @@ interface FileGuard {
   projects: string[];
   skills: string[];
   mounted?: string[] | undefined;
+  // With it a session writes only below this real folder, and nowhere in the worktree.
+  out?: string | undefined;
 }
 
 async function fileGuard(given: FileGuard): Promise<FileGuard> {
@@ -666,7 +672,11 @@ export async function fileGuardReason(guard: FileGuard, tool: string, input: unk
     const checked = (path: string): boolean => WRITE_TOOLS.has(tool) || !(guard.skills.some((dir) => within(path, dir)) || (guard.mounted ?? []).includes(path));
     for (const path of found.paths.filter(checked)) {
       const real = await realTarget(path);
-      if (WRITE_TOOLS.has(tool)) {
+      if (WRITE_TOOLS.has(tool) && guard.out !== undefined) {
+        if (real === guard.out || !within(real, guard.out)) {
+          return `${FILE_GUARD} refuses this ${tool}: ${path} is outside the folder for this step's files, ${guard.out}.`;
+        }
+      } else if (WRITE_TOOLS.has(tool)) {
         if (guard.worktree === undefined || !within(real, guard.worktree) || within(real, join(guard.worktree, '.git'))) {
           return `${FILE_GUARD} refuses this ${tool}: ${path} ${readDenied(guard, real) === 'tmp' ? `is in a temporary root; ${TMP_REFUSAL}` : `is outside the job's worktree${guard.worktree === undefined ? '' : ` ${guard.worktree}`}, or in its .git`}.`;
         }
@@ -699,6 +709,11 @@ export async function fileGuardReason(guard: FileGuard, tool: string, input: unk
   }
 }
 
+// The real folder that each writer's guard holds its session to. Only a guard built here is in it, so
+// neither other hooks nor a guard for the worktree can pass for one.
+const writerGuards = new WeakMap<object, string>();
+export const guardsWritesTo = (hooks: Options['hooks'], folder: string): boolean => hooks !== undefined && writerGuards.get(hooks) === folder;
+
 // PreToolUse runs in all permission modes, including auto and dontAsk.
 function guardHooksOf(guard: FileGuard): { PreToolUse: Array<{ hooks: HookCallback[] }> } {
   const hook: HookCallback = async (input) => {
@@ -708,7 +723,11 @@ function guardHooksOf(guard: FileGuard): { PreToolUse: Array<{ hooks: HookCallba
     const reason = await fileGuardReason(guard, input.tool_name, input.tool_input, typeof input.cwd === 'string' && isAbsolute(input.cwd) ? input.cwd : undefined);
     return reason === undefined ? {} : { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
   };
-  return { PreToolUse: [{ hooks: [hook] }] };
+  const hooks = { PreToolUse: [{ hooks: [hook] }] };
+  if (guard.out !== undefined) {
+    writerGuards.set(hooks, guard.out);
+  }
+  return hooks;
 }
 
 export const USER_SETTINGS_WEAKEN_SANDBOX = 'user_settings_weaken_sandbox';

@@ -11,27 +11,28 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } fro
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { boundResult, earlierFileSources, MAX_STEP_RESULTS_BYTES, type StepLeft, stepResultsText } from '../src/execution/earlier-results.js';
+import { boundResult, earlierFileSources, earlierSteps, MAX_STEP_RESULTS_BYTES, type StepLeft, stepResultsText } from '../src/execution/earlier-results.js';
 import { cutOff } from '../src/execution/own-command.js';
 import { type ClaudeSettings, type OwnStepLaunch, recordOwnStep } from '../src/execution/review-result-hooks.js';
 import { failedAttempts } from '../src/execution/workflow-agent-session.js';
-import { bindStep, markedAnswer } from '../src/execution/workflow-gate-reads.js';
+import { bindStep, markedAnswer, markedResult, ownEndFits, sessionCutShort } from '../src/execution/workflow-gate-reads.js';
 import { attemptSessions, unsettled } from '../src/execution/workflow-sessions.js';
 import { jobCosts, keptJobCosts } from '../src/job-cost.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { type LastReviewOutput, lastReviewComments, MAX_COMMENT_CHARS, MAX_COMMENTS, MAX_SUMMARY_CHARS } from '../src/last-review.js';
+import type { OwnFile } from '../src/own-files.js';
 import { judgementStop, type OwnFindings, ownStepEvent, ownStepFailed, type OwnStepOutcome, ownStepResult } from '../src/own-step-result.js';
 import { tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { canonicalResultPath, iterationResults, jobReviewResults, readBoundResult, recordLaunchedResult, resultGapLine } from '../src/review-result-store.js';
-import { lastReviewResult, metricsOf, parseResult, type ResultMetrics, type ReviewResult, verdictResult } from '../src/review-results.js';
+import { lastReviewResult, metricsOf, type OwnResultDetails, parseResult, type ResultMetrics, type ReviewResult, verdictResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
 import { retryCommand } from '../src/technical-retry.js';
 import { watchEvents } from '../src/watch.js';
-import { buildWorkflow } from '../src/workflow.js';
+import { buildWorkflow, type EffectiveWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
 import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
-import { type AttemptRecord, parseCheckpoint } from '../src/workflow-checkpoint-schema.js';
+import { type AttemptRecord, parseCheckpoint, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { type WorkflowSnapshotV1, workflowSnapshotDigest, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 
 const SECRET = 'fake-secret-value-0123456789';
@@ -366,6 +367,66 @@ test('a command\'s files: kept beside the result that names them; none after a c
   assert.equal(lines.length, 2);
 });
 
+test('a session\'s files: kept for a pass and for a judgement; none for a session that nothing follows; other files than the step names, a copy or a result that cannot be written is a gap', async (t) => {
+  const collected = ['north', 'sky'].map((text, index) => {
+    const data = Buffer.from(text);
+    return { path: ['route.txt', 'art/cover.png'][index]!, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data };
+  });
+  const files = collected.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 }));
+  const declared = files.map(({ path }) => path);
+  const lines: unknown[] = [];
+  t.mock.method(console, 'error', (line: unknown) => lines.push(line));
+  type Asked = { mode?: OwnFindings; outcome?: OwnStepOutcome; cancelled?: boolean; launch?: Partial<OwnStepLaunch>; before?: (dir: string) => Promise<unknown> };
+  const record = async ({ mode = 'comments', outcome = answered(THREE), cancelled = false, launch = {}, before }: Asked) => {
+    let seen: { saved: boolean; result: ReviewResult | undefined; folders: string[] } | undefined;
+    await withJobs(async (jobs, saved) => {
+      const job = initial(saved);
+      const dir = jobs.iterationDir('app', 'T-1', 0);
+      await mkdir(dir, { recursive: true });
+      await before?.(dir);
+      const ref = await recordOwnStep(jobs, job, 0, 'plan', outcome, mode, SETTINGS, cancelled, { ...LAUNCH, routable: true, declared, collected, ...launch });
+      const [result] = await jobReviewResults(jobs, job);
+      seen = { saved: ref !== undefined, result, folders: (await readdir(dir)).filter((name) => name.includes('own-files-')) };
+      for (const { path, data } of result?.own?.files === undefined ? [] : collected) {
+        assert.deepEqual(await readFile(join(dir, `own-files-${ATTEMPT}`, path)), data);
+      }
+    });
+    return seen!;
+  };
+  for (const [mode, status, changes] of [['comments', 'pass', undefined], ['fail', 'fail', 1]] as const) {
+    const { saved, result, folders } = await record({ mode });
+    assert.deepEqual([saved, result?.status, result?.own?.changes_requested, result?.own?.files, folders], [true, status, changes, files, [`own-files-${ATTEMPT}`]]);
+    // Nothing follows a session that was cut off or that met a limit, and it keeps none.
+    for (const more of [{ cancelled: true, launch: { routable: false } }, { launch: { routable: false } }]) {
+      const cut = await record({ mode, ...more });
+      assert.deepEqual([cut.saved, cut.result?.own?.files, cut.folders], [true, undefined, []], JSON.stringify(more));
+    }
+    const failed = await record({ mode, outcome: { ok: false, message: 'It gave no answer.', ...ended } });
+    assert.deepEqual([failed.saved, failed.result?.own?.error, failed.result?.own?.files, failed.folders], [true, 'It gave no answer.', undefined, []]);
+    assert.deepEqual(lines.splice(0), []);
+    // An answer whose files are not the ones of its step is not saved.
+    const { collected: _none, ...without } = { ...LAUNCH, collected };
+    for (const [why, launch] of [
+      ['no files', { ...without, collected: undefined }], ['one less', { collected: collected.slice(1) }], ['another order', { collected: collected.toReversed() }], ['another name', { declared: ['route.txt', 'cover.png'] }],
+    ] as const) {
+      const odd = await record({ mode, launch: launch as Partial<OwnStepLaunch> });
+      assert.deepEqual([odd.saved, odd.result], [false, undefined], why);
+    }
+    assert.equal(lines.splice(0).length, 4);
+    // Nor is one with files whose step names none. Without files the same answer is saved.
+    const undeclared = await record({ mode, launch: { declared: undefined } as unknown as Partial<OwnStepLaunch> });
+    assert.deepEqual([undeclared.saved, undeclared.result, lines.splice(0).length], [false, undefined, 1]);
+    const plainly = await record({ mode, launch: { declared: undefined, collected: undefined } as unknown as Partial<OwnStepLaunch> });
+    assert.deepEqual([plainly.saved, plainly.result?.status, plainly.result?.own?.files, plainly.folders, lines.splice(0)], [true, status, undefined, [], []]);
+    // The folder cannot take its name, and the result cannot take its own.
+    const uncopied = await record({ mode, before: (dir) => writeFile(join(dir, `own-files-${ATTEMPT}`), '') });
+    assert.deepEqual([uncopied.saved, uncopied.result], [false, undefined]);
+    const unsaved = await record({ mode, before: (dir) => mkdir(join(dir, `skill.result-${ATTEMPT}.json`)) });
+    assert.deepEqual([unsaved.saved, unsaved.result, unsaved.folders], [false, undefined, [`own-files-${ATTEMPT}`]]);
+    assert.equal(lines.splice(0).length, 2);
+  }
+});
+
 test('a second write under a session\'s ID is a gap and leaves the first file as it was', async (t) => {
   await withJobs(async (jobs, saved) => {
     const job = initial(saved);
@@ -633,7 +694,7 @@ test('stepResultsText: the latest result of each step, oldest first, with its ex
   for (const bad of [[{ ...files[0], path: 'art/../cover.png' }], [{ ...files[0], sha256: 'wrong' }], [...files, ...files], []]) {
     assert.equal(parseResult({ ...output.saved, own: { ...output.saved?.own, files: bad } }), undefined);
   }
-  // Only a pass with an exit code has files.
+  // Of a command and a person's answer only a pass with exit code 0 has files.
   for (const [status, end] of [['fail', { error: 'It did not write art/cover.png.' }], ['fail', { exit_code: 3, error: 'It ended with exit code 3.' }], ['pass', { exit_code: undefined, answer: 'yes' }]] as const) {
     assert.equal(parseResult({ ...output.saved, status, own: { ...output.saved?.own, ...end } }), undefined, JSON.stringify(end));
   }
@@ -649,6 +710,12 @@ test('stepResultsText: the latest result of each step, oldest first, with its ex
   const lost = (status: 'pass' | 'fail', writes: boolean): StepLeft => ({ step: 'route', status, saved: undefined, writes });
   assert.throws(() => earlierFileSources([lost('pass', true)]), { message: 'The result of the step route, which lists its files, is missing or was changed.' });
   assert.deepEqual(earlierFileSources([lost('fail', true), lost('pass', false)]), []);
+  // A judgement may have left some as well.
+  assert.throws(() => earlierFileSources([{ ...lost('fail', true), judged: true }]), { message: 'The result of the step route, which lists its files, is missing or was changed.' });
+  assert.deepEqual(earlierFileSources([{ ...lost('fail', false), judged: true }]), []);
+  const judged = left('judge', 8, { error: 'It asks for 1 change.', changes_requested: 1, files });
+  assert.deepEqual(earlierFileSources([{ ...judged, resultPath: 'iterations/000/result.json', writes: true, judged: true }]).map(({ step, files: named }) => [step, named]), [['judge', files]]);
+  assert.deepEqual([read([judged])[0]?.status, read([judged])[0]?.files], ['fail', [{ path: 'art/cover.png', bytes: 42 }]]);
   // A person's answer brings no files, and the later commands start.
   assert.deepEqual(earlierFileSources([{ ...left('launch', 8, { answer: 'yes' }), resultPath: 'iterations/000/result.json', writes: true }]), []);
   // Too much text: the newest keep theirs first, what is left out is counted, and each step stays named.
@@ -687,14 +754,16 @@ const failureOf = (visit: string, session: string): ReviewResult => ({
 });
 
 // Publishes what the marked visit of the step read left, binds it with bindStep and completes the
-// visit. The binding is then read back from the saved checkpoint.
-async function boundVisit(jobs: JobStore, job: Job, resultOf: (visit: string) => ReviewResult): Promise<{ dir: string; visit: string; bound: AttemptRecord; result: ReviewResult; path: string }> {
+// visit. The binding is then read back from the saved checkpoint. The step judges unless told otherwise.
+async function boundVisit(jobs: JobStore, job: Job, resultOf: (visit: string) => ReviewResult, files?: readonly string[], findings: OwnFindings = 'fail'): Promise<{ dir: string; visit: string; bound: AttemptRecord; result: ReviewResult; path: string; workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1 }> {
   const dir = jobs.dir(job.workspace, job.ticket);
-  const { workflow } = buildWorkflow('reading', JSON.stringify({
+  const { workflow: built } = buildWorkflow('reading', JSON.stringify({
     schema_version: 1, id: 'reading', limits: { iterations: null, cost_usd: null, codex_tokens: null },
     bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { skill: { executor: 'claude', handler: 'skill' } } },
-    flow: { id: 'root', kind: 'sequential', children: [{ id: 'read', executor: 'claude', action: 'skill', skills: ['feedback'], findings: 'comments' }] },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'read', executor: 'claude', action: 'skill', skills: ['feedback'], findings }] },
   }));
+  // Only a workspace's own file can name the files of a step, so the frozen workflow gets them here.
+  const workflow = files === undefined ? built : validateEffectiveWorkflow({ ...built, flow: { ...built.flow, children: built.flow.children.map((step) => ({ ...step, files: [...files] })) } });
   const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
   await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
   const lock = await tryLock(lockPath(dir));
@@ -713,9 +782,10 @@ async function boundVisit(jobs: JobStore, job: Job, resultOf: (visit: string) =>
     assert.ok(ref);
     assert.equal(await bindStep({ store: { jobs } }, job, store, checkpoint, visit, 'read', ref.id), true);
     await store.completeAttempt({ stepId: 'read', attempt: visit, status: 'fail', findings: [] }, { claude: null });
-    const bound = (await store.load())!.attempts[visit]!;
+    const completed = (await store.load())!;
+    const bound = completed.attempts[visit]!;
     assert.equal(bound.resultRef!.sha256, createHash('sha256').update(await readFile(join(dir, ref.path))).digest('hex'));
-    return { dir, visit, bound, result, path: join(dir, ref.path) };
+    return { dir, visit, bound, result, path: join(dir, ref.path), workflow, checkpoint: completed };
   } finally {
     await lock.held.release();
   }
@@ -756,7 +826,7 @@ test('markedAnswer takes a judgement only at its own visit, when it can be follo
   });
 });
 
-test('parseResult: the count of a judgement is a positive whole number on a failed skill result with an error, without a command\'s end, a person\'s answer or files', () => {
+test('parseResult: the count of a judgement is a positive whole number on a failed skill result with an error, without a command\'s end or a person\'s answer', () => {
   const judged = judgementOf(VISIT, ATTEMPT, 1);
   const parsed = (patch: Record<string, unknown>, own: Record<string, unknown> = {}): ReviewResult | undefined => parseResult(JSON.parse(JSON.stringify({ ...judged, ...patch, own: { ...judged.own, ...own } })));
   assert.deepEqual(parsed({}), judged);
@@ -767,13 +837,142 @@ test('parseResult: the count of a judgement is a positive whole number on a fail
   for (const patch of [{ status: 'pass' }, { status: 'findings' }, { status: 'needs_human' }, { findings: [{ ...judged.findings[0], severity: 'major' }] }, { step: 'last_review' }]) {
     assert.equal(parsed(patch), undefined, JSON.stringify(patch));
   }
-  for (const own of [{ error: null }, { exit_code: 3 }, { exit_code: null, routable: false }, { answer: 'no' }, { files: [] }]) {
+  for (const own of [{ error: null }, { exit_code: 3 }, { exit_code: null, routable: false }, { answer: 'no' }]) {
     assert.equal(parsed({}, own), undefined, JSON.stringify(own));
   }
   // A result from before the count reads as it was saved.
   const failure = failureOf(VISIT, ATTEMPT);
   assert.deepEqual(parseResult(JSON.parse(JSON.stringify(failure))), failure);
   assert.equal(Object.hasOwn(failure.own!, 'changes_requested'), false);
+});
+
+test('parseResult: a session has files only on a pass or a judgement that can be followed; the declaration of its step decides which ones fit', () => {
+  const files = [{ path: 'route.txt', bytes: 4, sha256: 'a'.repeat(64) }, { path: 'art/cover.png', bytes: 3, sha256: 'b'.repeat(64) }];
+  const declared = files.map(({ path }) => path);
+  const failure = failureOf(VISIT, ATTEMPT);
+  const pass: ReviewResult = { ...failure, status: 'pass', own: { ...failure.own!, error: null, files } };
+  const judged = judgementOf(VISIT, ATTEMPT, 2);
+  const judgement: ReviewResult = { ...judged, own: { ...judged.own!, files } };
+  const parsed = (value: object): ReviewResult | undefined => parseResult(JSON.parse(JSON.stringify(value)));
+  for (const kept of [pass, judgement]) {
+    const own = kept.own!;
+    assert.deepEqual(parsed(kept), kept);
+    for (const refused of [{ ...kept, own: { ...own, files: [] } }, { ...kept, own: { ...own, routable: false } }, { ...kept, reason: 'cancelled' }, { ...kept, own: { ...own, answer: own.error === null ? 'yes' : 'no' } }, { ...kept, step: 'last_review' }]) {
+      assert.equal(parsed(refused), undefined, JSON.stringify(refused));
+    }
+    const { files: _files, ...bare } = own;
+    assert.ok(parsed({ ...kept, own: bare }), 'a step that names no files');
+    // A judging step may also pass. A step that does not judge has no judgement.
+    for (const findings of ['fail', 'comments', 'fix', undefined] as const) {
+      const fits = kept === pass || findings === 'fail';
+      assert.deepEqual([ownEndFits('skill', { files: declared, findings }, own), ownEndFits('skill', { findings }, bare)], [fits, fits], `${kept.status} ${findings}`);
+    }
+    // The same details with the files of another step, in another order, or without any, do not fit.
+    for (const [names, end] of [[declared.toReversed(), own], [declared.slice(1), own], [['route.txt', 'cover.png'], own], [undefined, own], [declared, bare], [declared, undefined]] as const) {
+      assert.equal(ownEndFits('skill', { files: names, findings: 'fail' }, end), false, JSON.stringify([names, end]));
+    }
+    // Each kind of step has its own form.
+    assert.deepEqual([ownEndFits('run', { files: declared }, own), ownEndFits('question', { files: declared }, own), ownEndFits('question', {}, bare)], [false, false, false]);
+  }
+  // An exit code and a person's answer are no end of a session, whether its step names files or not.
+  for (const [end, handlers] of [
+    [{ ...failure.own!, error: null, answer: 'yes' }, ['run', 'question']], [{ ...failure.own!, answer: 'no' }, ['run', 'question']],
+    [{ ...failure.own!, error: null, exit_code: 0 }, ['run']], [{ ...failure.own!, exit_code: 3 }, ['run']], [{ ...failure.own!, exit_code: null, routable: false }, []],
+  ] as const) {
+    assert.ok(parsed({ ...failure, status: end.error === null ? 'pass' : 'fail', own: end }), 'it is a result of its own kind');
+    assert.deepEqual(['run', 'question', 'skill'].filter((handler) => ownEndFits(handler, {}, end)), handlers, JSON.stringify(end));
+    assert.equal(ownEndFits('skill', { files: declared }, end), false);
+  }
+  assert.equal(parsed({ ...pass, status: 'fail' }), undefined);
+  assert.equal(parsed({ ...pass, status: 'findings', findings: judged.findings.map((found) => ({ ...found, severity: 'major' })) }), undefined);
+  // An ordinary failure has none, whether its step names files or not.
+  assert.equal(parsed({ ...failure, own: { ...failure.own!, files } }), undefined);
+  assert.deepEqual([ownEndFits('skill', { files: declared }, failure.own), ownEndFits('skill', {}, failure.own), ownEndFits('skill', { files: declared }, { ...failure.own!, files })], [true, true, false]);
+  assert.equal(ownEndFits('skill', { files: declared }, { ...pass.own!, exit_code: 0 }), false);
+});
+
+test('sessionCutShort: the results of a cut and of a limit, as recordOwnStep saves them; none that can be followed, asks for something, or is the end of a command or a person\'s answer', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const id = (n: number): string => `20261224T101500123Z-0000000${n}`;
+    const taken = async (outcome: OwnStepOutcome, session: string, cancelled: boolean, mode: OwnFindings = 'comments') => {
+      await launched(jobs, job, outcome, { session, routable: false }, cancelled, mode);
+      const left = await markedResult(jobs.dir('app', 'T-1'), marked(session), VISIT);
+      assert.equal(sessionCutShort(left!), true, session);
+      return left!;
+    };
+    const limit = await taken(cut('You\'ve hit your limit.'), ATTEMPT, false);
+    await taken(cut('The session was cut.'), SECOND, true);
+    // The session had answered before the cut.
+    const late = await taken(priced(0.05), id(6), true);
+    await taken(priced(0.05), id(7), true, 'fail');
+    const advice = { severity: 'advice', path: null, line: null, text: 'x', source: 'read' } as const;
+    for (const left of [limit, late]) {
+      for (const [result, own] of [
+        [{}, { routable: true }], [{ status: 'pass' }, {}], [{ status: 'findings' }, {}], [{ findings: [advice] }, {}], [{ reason: 'commit failed' }, {}], [{ reason: null }, { error: null }],
+        [{}, { exit_code: null }], [{}, { exit_code: 0 }], [{}, { answer: 'no' }], [{}, { changes_requested: 1 }], [{}, { files: [] }],
+      ] as Array<[Partial<ReviewResult>, Partial<OwnResultDetails>]>) {
+        const other = { ...left.result, ...result, own: { ...left.own, ...own } };
+        assert.equal(sessionCutShort({ ...left, result: other, own: other.own }), false, JSON.stringify([result, own]));
+      }
+    }
+  });
+});
+
+test('the binding of a visit takes the files that its step names and no others, and a judgement only where its step judges',async (t) => {
+  const file = { path: 'route.txt', bytes: 4, sha256: 'a'.repeat(64) };
+  const withFiles = (base: (visit: string) => ReviewResult, files: OwnFile[] | undefined) => (visit: string): ReviewResult => {
+    const result = base(visit);
+    return files === undefined ? result : { ...result, own: { ...result.own!, files } };
+  };
+  t.mock.method(console, 'error', () => undefined);
+  for (const [files, declared, fits] of [
+    [[file], ['route.txt'], true], [[file], ['other.txt'], false], [[file], ['route.txt', 'other.txt'], false], [undefined, ['route.txt'], false], [[file], undefined, false],
+  ] as const) {
+    await withJobs(async (jobs, saved) => {
+      const job = initial({ ...saved, created_at: START });
+      const binding = boundVisit(jobs, job, withFiles((visit) => judgementOf(visit, ATTEMPT, 2), files === undefined ? undefined : [...files]), declared);
+      if (fits) {
+        const { visit, bound, result } = await binding;
+        assert.deepEqual(await boundResult(jobs, job, visit, bound), result);
+      } else {
+        await assert.rejects(binding, { name: 'AssertionError' }, JSON.stringify([files, declared]));
+      }
+    });
+  }
+  // A judgement is bound only at a step that judges, and later steps read it only from one.
+  for (const files of [[file], undefined]) {
+    const declared = files?.map(({ path }) => path);
+    const judgement = withFiles((visit) => judgementOf(visit, ATTEMPT, 2), files);
+    await withJobs(async (jobs, saved) => {
+      const job = initial({ ...saved, created_at: START });
+      const { workflow, checkpoint, result } = await boundVisit(jobs, job, judgement, declared);
+      const [left] = await earlierSteps(jobs, job, workflow, checkpoint);
+      assert.deepEqual([left!.saved, earlierFileSources([left!]).map((source) => source.files)], [result, files === undefined ? [] : [files]]);
+      const commenting: EffectiveWorkflow = { ...workflow, flow: { ...workflow.flow, children: workflow.flow.children.map((step) => ({ ...step, findings: 'comments' as const })) } };
+      const [odd] = await earlierSteps(jobs, job, commenting, checkpoint);
+      assert.equal(odd!.saved, undefined);
+      if (files !== undefined) {
+        assert.throws(() => earlierFileSources([odd!]), { message: 'The result of the step read, which lists its files, is missing or was changed.' });
+      }
+    });
+    for (const findings of ['comments', 'fix'] as const) {
+      await withJobs(async (jobs, saved) => {
+        await assert.rejects(boundVisit(jobs, initial({ ...saved, created_at: START }), judgement, declared, findings), { name: 'AssertionError' }, JSON.stringify([declared, findings]));
+      });
+    }
+  }
+  // A person's answer or a command's end in its place is not bound, with files named or without.
+  for (const own of [{ error: null, answer: 'yes' }, { answer: 'no' }, { error: null, exit_code: 0 }, { exit_code: 3 }] as const) {
+    for (const declared of [['route.txt'], undefined]) {
+      await withJobs(async (jobs, saved) => {
+        const job = initial({ ...saved, created_at: START });
+        const base = (visit: string): ReviewResult => ({ ...failureOf(visit, ATTEMPT), status: 'error' in own ? 'pass' : 'fail', own: { ...failureOf(visit, ATTEMPT).own!, ...own } });
+        assert.ok(parseResult(base(VISIT)));
+        await assert.rejects(boundVisit(jobs, job, base, declared), { name: 'AssertionError' }, JSON.stringify([own, declared]));
+      });
+    }
+  }
 });
 
 test('sf watch prints what a judgement asks for and then the comments of the result it names, before the next event; without that result, or with another count there, the count alone', async () => {

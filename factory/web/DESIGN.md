@@ -132,8 +132,8 @@ Label example:
   Save stays in the editor and says what happens to running jobs and plan checks.
 - In Workflows a usable row other than the default offers “Make default”. The settings for all
   workspaces have no such action.
-- One question opens in place under its row. It says what changes and names the waiting Tasks known
-  to take the default, from what the browser already has.
+- One question opens in place under its row. It says what changes. From SF-688 on it also names the
+  waiting Tasks known to take the default, from what the browser already has.
 - Focus the question. Cancel and Escape close it and return focus to its button. Leaving the list
   closes it. A save already sent runs to its result.
 - Focus stays in its row when the list is read again, on the workflow’s name when the button is gone.

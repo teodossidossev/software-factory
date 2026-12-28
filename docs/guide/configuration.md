@@ -506,6 +506,20 @@ Leaving a form with changes on Workspaces, Digest settings or Worklog settings a
 **Workflow settings** (`#workflow`). For shared settings, choose **Settings for all workspaces** under **All workspaces**.
 Use **Export** to download a workspace's workflow file or **New ticket** to use a workflow.
 
+The page of a workflow of your own has **Edit**, which opens its file as text. For the workspace's
+default, **Edit this workflow** stands in the YAML view of Workflow settings.
+
+- **Check** says whether the text passes, and marks the line of a fault. It writes nothing.
+- **Save** checks the text again and writes the file. A text that does not pass is not saved.
+- When the file changed since you opened it, Save refuses and your text stays. **Reload**, clicked
+  twice, reads the file again and discards your text.
+- A text that you have not saved stays while this browser tab is open, also when you go to another page.
+- Running jobs keep the workflow they started with. A Task that uses the workflow and has a plan check
+  is checked again after a change.
+
+A file that is not UTF-8 or larger than 65,536 bytes is changed in the settings folder. A new workflow
+is a file that you make there.
+
 **Workspaces** lists each workspace with its checkout, what happens when a job is ready and
 its live jobs. **Add a workspace** registers one (its name, an absolute path, "When a
 job is ready", the description, the colour, the app and the two digest switches). **Edit** below a

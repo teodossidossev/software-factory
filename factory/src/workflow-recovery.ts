@@ -3,7 +3,7 @@
 // or staged decisions so recovery cannot repeat a write whose receipt is missing.
 import { FactoryError } from './errors.js';
 import type { LimitProvider } from './usage-limit.js';
-import { dispatchBudgetStop, evaluateSequential, type WorkflowContext, type WorkflowDecision, type WorkflowPosition } from './workflow-evaluator.js';
+import { dispatchBudgetStop, evaluateSequential, type WorkflowContext, type WorkflowDecision, type WorkflowPosition, type WorkflowResult } from './workflow-evaluator.js';
 import { place } from './workflow-graph.js';
 import { evaluateParallel } from './workflow-parallel.js';
 import { type BaselineInput, routeE2eBaseline } from './workflow-e2e-baseline.js';
@@ -244,10 +244,18 @@ async function interruptDelivery(store: WorkflowCheckpointStore, start: Workflow
   return { kind: 'delivery_interrupted', checkpoint, stepId: checkpoint.attempts[attempt]!.stepId, attempt };
 }
 
+// How routing reads a result after a person's Yes at its edge cap: as a pass with no findings. The
+// saved result stays a failure. A later visit of the step has a result of its own.
+export function routedResult(result: WorkflowResult, attempts: WorkflowCheckpointV1['attempts']): WorkflowResult {
+  const answer = Object.hasOwn(attempts, result.attempt) ? attempts[result.attempt]!.cap_answer?.answer : undefined;
+  return answer === 'yes' ? { stepId: result.stepId, attempt: result.attempt, status: 'pass', findings: [] } : result;
+}
+
 // Pass epoch milliseconds and any caps from the verified snapshot.
 export function contextOf(checkpoint: WorkflowCheckpointV1, now: number, budget: EffectiveCaps | undefined): WorkflowContext {
   const { facts, edgeCapSettings, providerLimit } = checkpoint.context;
-  return { facts, edgeCapSettings, results: checkpoint.results, usage: checkpoint.usage, now, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
+  const results = Object.fromEntries(Object.entries(checkpoint.results).map(([stepId, result]) => [stepId, routedResult(result, checkpoint.attempts)]));
+  return { facts, edgeCapSettings, results, usage: checkpoint.usage, now, ...(providerLimit !== undefined ? { providerLimit } : {}), ...(budget !== undefined ? { budget } : {}) };
 }
 
 export function sessionUsable(job: { session_id: string | null }, reference: string | null): boolean {

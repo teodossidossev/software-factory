@@ -347,9 +347,33 @@ test('job client: a question of a workflow step has Yes, No and then Abort, and 
   assert.match(page.$('action-status').textContent, /Answered\. The workflow goes on\./);
 });
 
+const AT_CAP = 'The step listen sent the work back to score 3 times, the most this workflow allows. Is its result good enough to go on?';
+const capStop = (extra: Record<string, unknown> = {}): Job => job('needs_human', { ...EARLY, own_workflow: { result: null }, error: { code: 'workflow_edge_question', message: AT_CAP }, ...extra });
+
+test('job client: a used-up edge asks in its own words, with the message box open for the answer\'s words and Yes, No, Restart and Abort below it; the words go with the one answer, and an unsaved one keeps them', async () => {
+  const stopped = capStop();
+  const page = await openJob(detail(stopped));
+  const BUTTONS = [['Yes', 'btn primary'], ['No', 'btn'], ['Restart…', 'btn'], ['Abort…', 'btn danger']];
+  assert.deepEqual([actButtons(page), menuLabels(page), texts(page.$('composer-sentence'))], [BUTTONS, ['Restart…', 'Abort…'], [AT_CAP]]);
+  assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, (page.$('msg') as unknown as HTMLTextAreaElement).placeholder], [false, false, 'Words with your answer, if you write any']);
+  typeMessage(page, 'The cello is too loud.');
+  await clickAnswer(page, 'no');
+  assert.deepEqual(answersSent(page), [{ answer: 'no', at: stopped.updated_at, text: 'The cello is too loud.' }]);
+  assert.deepEqual(['answer-yes-button', 'answer-no-button'].map((id) => page.$(id).disabled), [true, true]);
+  await replyAnswer(page, 500, { ok: false, error: { code: 'answer_unsaved', message: 'The last answer could not be saved. Answer again.' } });
+  await follow(page, capStop({ updated_at: '2026-11-01T10:06:00.000Z', error: { code: 'workflow_edge_question', message: `${AT_CAP}\nThe last answer could not be saved.` } }));
+  assert.deepEqual([page.$('msg').value, actButtons(page).map(([label]) => label)], ['The cello is too loud.', ['Yes', 'No', 'Restart…', 'Abort…']]);
+  assert.match(page.$('composer-sentence').textContent, /good enough to go on\?\s+The last answer could not be saved\./);
+  await clickAnswer(page, 'yes');
+  assert.deepEqual(answersSent(page)[1], { answer: 'yes', at: '2026-11-01T10:06:00.000Z', text: 'The cello is too loud.' });
+  await replyAnswer(page, 200, { ok: true, result: { state: 'running_step' } });
+  assert.deepEqual([page.$('msg').value, page.$('action-status').textContent], ['', 'Answered. The workflow goes on.']);
+});
+
 test('job client: the card of a question on the board says Question and has the button Open the decision; that of a command without a result has Open the job', async () => {
   for (const [row, say, button] of [
-    [earlyStop('workflow_question', 'The step go asks: Do we fly?'), 'Question', 'Open the decision'], [noResult(), 'Workflow command has no result', 'Open the job'],
+    [earlyStop('workflow_question', 'The step go asks: Do we fly?'), 'Question', 'Open the decision'], [capStop(), 'Question', 'Open the decision'],
+    [capStop({ own_step: { id: 'listen', kind: 'skill', state: 'asks', visits: 4, capped: true, number: 4, total: 5 } }),'Listen waits for your answer, 4th time', 'Open the decision'], [noResult(), 'Workflow command has no result', 'Open the job'],
   ] as const) {
     const page = await openJob(detail(row));
     page.location.hash = '#board';
@@ -2516,7 +2540,7 @@ const ownStep = (id: string, kind = 'skill', state = 'waiting', extra: Record<st
 function ownDetail(state: string, steps: OwnStep[], current: number | null, extra: Record<string, unknown> = {}): Detail {
   const place = current === null ? undefined : steps[current]!;
   const row = job(state, {
-    iteration: 0, own_workflow: { result: null }, ...(place === undefined ? {} : { early_step: true, own_step: { id: place.id, kind: place.kind, state: place.state, visits: place.visits, number: current! + 1, total: steps.length } }), ...extra,
+    iteration: 0, own_workflow: { result: null }, ...(place === undefined ? {} : { early_step: true, own_step: { id: place.id, kind: place.kind, state: place.state, visits: place.visits, ...(place.capped === undefined ? {} : { capped: place.capped }), number: current! + 1, total: steps.length } }), ...extra,
   });
   return detail(row, { own_steps: { steps, current } } as Partial<Omit<Detail, 'job'>>);
 }
@@ -2670,6 +2694,9 @@ test('job client: the head says the step in one sentence and the row what holds 
     ['aborted', ownStep('score', 'skill', 'running'), {}, 'Aborted at Score', 'aborted', /^Aborted by you\. The branch stays/],
     ['needs_human', ownStep('launch', 'command', 'asks'), stop('own_command_unknown', 'The step launch has no result. Check that first.'), 'Launch has no result', 'no result', /^The step launch has no result\. Check that first\./],
     ['needs_human', ownStep('like_it', 'question', 'asks', { visits: 2 }), stop('workflow_question', 'Do you like it?'), 'Like it waits for your answer, 2nd time', 'your answer, 2nd time', /./],
+    // A step of every kind asks at its used-up edge.
+    ...(['skill', 'command', 'question'] as const).map((kind, index): (typeof cases)[number] => ['needs_human', ownStep('listen', kind, 'asks', { visits: 4 - index, capped: true }), stop('workflow_edge_question', AT_CAP),
+      `Listen waits for your answer, ${['4th', '3rd', '2nd'][index]} time`, `your answer, ${['4th', '3rd', '2nd'][index]} time`, /^The step listen sent the work back to score 3 times, the most this workflow allows\. Is its result good enough to go on\?/]),
     ['needs_human', ownStep('score', 'command', 'failed', { exit_code: 2 }), stop('own_command_failed', 'The step score failed. It ended with exit code 2.'), 'Score failed', 'failed, exit code 2', /^The step score failed\. It ended with exit code 2\./],
     ['needs_human', ownStep('score', 'skill', 'failed'), stop('own_step_failed', 'The step score failed. No answer. Run sf retry to run it again.'), 'Score failed', 'failed', /^The step score failed\. No answer\./],
     ['needs_human', ownStep('like_it', 'question', 'failed', { answer: 'no' }), stop('workflow_edge_cap', 'An edge reached its cap.'), 'Like it failed', 'you said No', /./],
@@ -2766,6 +2793,7 @@ test('job client: the actions of a workflow of own steps stand below the Stream 
     ['waiting_limit', place, { ...cut, limit: { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' } }, [['Resume now', 'btn primary'], stopIt], ['Resume now', 'Stop…']],
     ['needs_human', place, stop('own_command_failed'), [['Retry', 'btn primary'], abort], ['Abort…']],
     ['needs_human', place, stop('workflow_edge_cap'), [['Restart…', 'btn primary'], abort], ['Restart…', 'Abort…']],
+    ['needs_human', place, stop('workflow_edge_question', AT_CAP), [['Yes', 'btn primary'], ['No', 'btn'], ['Restart…', 'btn'], abort], ['Restart…', 'Abort…']],
     ['needs_human', place, stop('own_command_unknown', NO_RESULT), [['Retry', 'btn primary'], ['It passed', 'btn'], ['It failed', 'btn'], abort], ['Abort…']],
     ['completed', undefined, {}, [['Archive…', 'btn primary']], ['Archive…']],
     ['aborted', place, {}, [['Restart…', 'btn primary'], ['Archive…', 'btn']], ['Restart…', 'Archive…']],
@@ -2774,7 +2802,7 @@ test('job client: the actions of a workflow of own steps stand below the Stream 
     await bring(page, ownDetail(state, steps ?? DONE, steps === undefined ? null : 0, extra));
     assert.deepEqual([actButtons(page), menuLabels(page)], [acts, menu], what);
     // Beside the menu there is no second Resume, and the box is open only where an answer can have words.
-    assert.deepEqual([page.$('jhead').querySelector('.tools')!.querySelector('.btn.primary'), page.$('msg').hidden], [null, !what.includes('own_command_unknown')], what);
+    assert.deepEqual([page.$('jhead').querySelector('.tools')!.querySelector('.btn.primary'), page.$('msg').hidden], [null, !/own_command_unknown|workflow_edge_question/.test(what)], what);
     assert.doesNotMatch(page.$('composer-sentence').textContent, /The message box is hidden/, what);
     // Pause is offered before it can be used, with the server's reason.
     const pause = page.document.getElementById('pause-button');

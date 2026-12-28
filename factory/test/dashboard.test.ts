@@ -2653,7 +2653,7 @@ test('dashboard (SF-423): home_user_only marks the stops only the user decides: 
     });
     const row = async (): Promise<Record<string, unknown>> => JSON.parse((await fetchRaw(new URL('api/jobs', base))).body).jobs.find((candidate: Job) => candidate.ticket === 'T-1');
     const cases: Array<[string, boolean]> = [
-      ['decision_requested', true], ['workflow_question', true], ['tests_failed', true], ['e2e_failed', true], ['workflow_floor_unmet', true],
+      ['decision_requested', true], ['workflow_question', true], ['workflow_edge_question', true], ['tests_failed', true], ['e2e_failed', true], ['workflow_floor_unmet', true],
       // A review cap with a Fix or Say path, an error and an unknown code follow the ordinary ownership.
       ['gate_rounds', false], ['iteration_limit', false], ['max_turns', false], ['mr_failed', false], ['tests_unavailable', false], ['odd_code', false],
     ];

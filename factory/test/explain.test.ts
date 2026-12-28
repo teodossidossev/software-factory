@@ -12,7 +12,7 @@ import { acceptFindings } from '../src/accepted-findings.js';
 import { jobDetail, jobsPayload, ToolCallCounter } from '../src/dashboard-payloads.js';
 import {
   capExplainInput, currentExplanation, explainInput, EXPLAIN_SCHEMA, type ExplainInput, type ExplainModel, type ExplainOutput, Explainer, explanationLines, explanationPath,
-  actionCommand, type ExplanationRecord, ledgerStopEntries, MAX_EXPLANATION_WORDS, outputProblem, readExplanation, stopAnswers, taskGoal,
+  actionCommand, type ExplanationRecord, ledgerStopEntries, MAX_EXPLANATION_WORDS, outputProblem, readExplanation, stopAnswers, stopId, taskGoal,
 } from '../src/explain.js';
 import { type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
@@ -332,13 +332,19 @@ test('explain: at sf serve\'s start a stopped job without an explanation gets on
   await errored.idle();
   assert.equal(fake.calls.length, count + 1);
 
-  // A question of the workflow is its own explanation: none.
-  await jobs.write({ ...job, error: { code: 'workflow_question', message: 'The step go asks: Do we fly?' } });
-  await writeFile(explanationPath(jobs, 'app', 'T-1'), '{}');
-  const asked = new Explainer({ jobs, configDir: config, model: fake.model });
-  await asked.start();
-  await asked.idle();
-  assert.equal(fake.calls.length, count + 1);
+  // A question of the workflow is its own explanation: none, and the page waits for none.
+  for (const error of [
+    { code: 'workflow_question', message: 'The step go asks: Do we fly?' },
+    { code: 'workflow_edge_question', message: 'The step listen sent the work back to score 1 time, the most this workflow allows. Is its result good enough to go on?' },
+  ]) {
+    const held: Job = { ...job, error };
+    await jobs.write(held);
+    await writeFile(explanationPath(jobs, 'app', 'T-1'), '{}');
+    const asked = new Explainer({ jobs, configDir: config, model: fake.model });
+    await asked.start();
+    await asked.idle();
+    assert.deepEqual([fake.calls.length, stopId(held), await currentExplanation(jobs, held)], [count + 1, null, null], error.code);
+  }
 
   // A job that is not in needs_human: none.
   await jobs.write({ ...job, state: 'working' });
@@ -559,6 +565,7 @@ test('a workflow step that failed before the first change: the answers are exact
     ['own_step_failed', [retry, abort]], ['own_command_failed', [retry, abort]],
     ['own_command_unknown', [retry, { label: 'It passed', command: 'sf answer app T-1 yes' }, { label: 'It failed', command: 'sf answer app T-1 no' }, abort]],
     ['workflow_question', [{ label: 'Yes', command: 'sf answer app T-1 yes' }, { label: 'No', command: 'sf answer app T-1 no' }, abort]],
+    ['workflow_edge_question', [{ label: 'Yes', command: 'sf answer app T-1 yes' }, { label: 'No', command: 'sf answer app T-1 no' }, { label: 'Restart', command: 'sf restart app T-1' }, abort]],
   ] as const) {
     const job = stopped(code, { iteration: 0 });
     const facts = { ledger: [], review: undefined, earlyStep: true };
@@ -610,6 +617,7 @@ test('the explanation, the dashboard\'s list and its detail read the saved job: 
     ['failed', stopped('own_step_failed', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
     ['command-failed', stopped('own_command_failed', { iteration: 0 }), undefined, true, early, ['retry', 'abort']],
     ['command-unknown', stopped('own_command_unknown', { iteration: 0 }), undefined, true, ['sf retry app T-1', 'sf answer app T-1 yes', 'sf answer app T-1 no', 'sf abort app T-1'], ['retry', 'answer-yes', 'answer-no', 'abort']],
+    ['edge-question', stopped('workflow_edge_question', { iteration: 0 }), undefined, true, ['sf answer app T-1 yes', 'sf answer app T-1 no', 'sf restart app T-1', 'sf abort app T-1'], ['answer-yes', 'answer-no', 'restart', 'abort']],
     ['own-step', stopped(SIGN_IN, { iteration: 0 }), 'read_feedback', true, early, ['retry', 'abort']],
     ['implement', stopped(SIGN_IN, { iteration: 0 }), 'implement', false, today, ['goon', 'abort']],
     ['unreadable', stopped(SIGN_IN, { iteration: 0 }), 'read_feedback', false, today, ['goon', 'abort']],

@@ -16,6 +16,8 @@ export interface OwnStepView {
   kind: 'skill' | 'command' | 'question';
   state: 'waiting' | 'running' | 'asks' | 'passed' | 'failed' | 'left_out';
   visits: number;
+  // Only while the job asks whether the failure of a step that used up its rounds is good enough.
+  capped?: true;
   answer?: 'yes' | 'no';
   exit_code?: number;
   changes?: true;
@@ -27,7 +29,7 @@ export interface OwnStepView {
 export interface OwnStepsView { steps: OwnStepView[]; current: number | null }
 
 // The step in place in a job's row. Its number is counted from 1.
-export type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits'> & { number: number; total: number };
+export type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits' | 'capped'> & { number: number; total: number };
 
 type SavedPlace = Pick<WorkflowCheckpointV1, 'position' | 'attempts' | 'results'> & { context: Pick<WorkflowCheckpointV1['context'], 'edgeCapSettings'> };
 type StepAt = Placed & { node: Step; kind: OwnStepView['kind'] };
@@ -36,7 +38,8 @@ const KINDS: Readonly<Record<string, OwnStepView['kind']>> = { skill: 'skill', r
 // The states in which a job at iteration 0 can have a step in place.
 const STEP_STATES: readonly JobState[] = ['running_step', 'needs_human', 'paused', 'waiting_limit', 'aborted'];
 const FAILED_STOPS: readonly string[] = ['own_step_failed', 'own_command_failed'];
-const ASKING_STOPS: readonly string[] = ['workflow_question', 'own_command_unknown'];
+const CAP_STOP = 'workflow_edge_question';
+const ASKING_STOPS: readonly string[] = ['workflow_question', 'own_command_unknown', CAP_STOP];
 
 // Only a look at the pass or the fail of one step has words, and one `not` around it the opposite ones.
 function conditionOf(when: Predicate | undefined): OwnStepView['condition'] {
@@ -102,21 +105,23 @@ export function projectOwnSteps(workflow: Template, checkpoint: SavedPlace, job:
   const stop = job.state === 'needs_human' ? job.error?.code ?? '' : undefined;
   const ended = Object.values(attempts).filter(({ disposition }) => disposition === 'completed');
   // A step whose visit ended stays in place when the workflow stopped there or was cut before its next step.
-  const visitEnded = position.attempt !== null && own(attempts, position.attempt)?.disposition === 'completed';
+  const visit = position.attempt === null ? undefined : own(attempts, position.attempt);
+  const visitEnded = visit?.disposition === 'completed';
 
-  const stateOf = ({ node, kind }: StepAt, index: number): Pick<OwnStepView, 'state' | 'answer' | 'exit_code' | 'changes'> => {
+  const stateOf = ({ node, kind }: StepAt, index: number): Pick<OwnStepView, 'state' | 'capped' | 'answer' | 'exit_code' | 'changes'> => {
     const result = own(results, node.id);
     const end = result === undefined || result.status === 'skipped' ? undefined : endOf(kind, result, saved.get(node.id));
     if (completed || index !== here) {
       return end ?? { state: completed || index < here ? 'left_out' : 'waiting' };
     }
+    const atStop = visitEnded && result?.attempt === position.attempt ? end : undefined;
     if (stop === undefined) {
-      return { state: 'running' };
+      // A person has answered at this visit's cap, and the job is about to leave the step.
+      return visit?.cap_answer !== undefined && atStop !== undefined ? atStop : { state: 'running' };
     }
     if (ASKING_STOPS.includes(stop)) {
-      return { state: 'asks' };
+      return { state: 'asks', ...(stop === CAP_STOP ? { capped: true as const } : {}) };
     }
-    const atStop = visitEnded && result?.attempt === position.attempt ? end : undefined;
     if (FAILED_STOPS.includes(stop)) {
       return atStop?.state === 'failed' ? atStop : { state: 'failed' };
     }
@@ -138,7 +143,7 @@ export function projectOwnSteps(workflow: Template, checkpoint: SavedPlace, job:
 
 export function ownStepSummary(view: OwnStepsView | undefined): OwnStepSummary | undefined {
   const step = view === undefined || view.current === null ? undefined : view.steps[view.current];
-  return step === undefined ? undefined : { id: step.id, kind: step.kind, state: step.state, visits: step.visits, number: view!.current! + 1, total: view!.steps.length };
+  return step === undefined ? undefined : { id: step.id, kind: step.kind, state: step.state, visits: step.visits, ...(step.capped === true ? { capped: true as const } : {}), number: view!.current! + 1, total: view!.steps.length };
 }
 
 const COMMAND_LINES = 4;

@@ -144,7 +144,7 @@ export function withoutSimplify({ actions, availability }: JobActions) {
 // The Board keeps user-only stops in Decide even while a coordinator owns the workspace's stops.
 // ADR 0006, Standing delegation, reserves risk and proved quality-floor failures for the user. A
 // question of the workflow is for a person, and only a person lets a step judge again.
-const USER_ONLY_STOPS: readonly StopCode[] = ['decision_requested', 'workflow_question', 'tests_failed', 'e2e_failed'];
+const USER_ONLY_STOPS: readonly StopCode[] = ['decision_requested', 'workflow_question', 'workflow_edge_question', 'tests_failed', 'e2e_failed'];
 function homeUserOnly(job: Job, code: StopCode | null, facts: JobFacts, now: Date): boolean {
   if (job.state !== 'needs_human') {
     return false;

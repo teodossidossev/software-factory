@@ -45,6 +45,7 @@ import { commitDue, lastReviewTriageDue, triageHold } from './workflow-last-revi
 import { stalledUses } from './workflow-settled-round.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
 import { gateFacts, bindStep, stepRan } from './workflow-gate-reads.js';
+import { edgeQuestionAt } from './workflow-step-control.js';
 
 export type Boundary = 'turn' | 'skill' | 'review' | 'prepare' | 'tests' | 'e2e' | 'dashboard_screenshots' | 'mr_text' | 'commit' | 'handover' | 'visual';
 
@@ -693,7 +694,8 @@ export class WorkflowSteps {
     }
     job = { ...job, ...(await stop.beforeStop?.()) };
     // Stage any bound decision request before publishing its stop on the job.
-    const error = (await decisionRequestFor(this.#ports, job, decision, published.error)) ?? published.error;
+    // A workflow of own steps alone asks a person at the used-up cap of a failure edge.
+    const error = (await edgeQuestionAt(this.#ports, job, decision)) ?? (await decisionRequestFor(this.#ports, job, decision, published.error)) ?? published.error;
     // Keep the core.transition call form so the transitions test can find it.
     const core = this.#ports.store;
     if (job.state === 'running_step') {

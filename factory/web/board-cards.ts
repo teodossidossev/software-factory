@@ -233,7 +233,9 @@ function needsCard(job: JobRow, place: 'you' | 'coordinator' | 'folded'): HTMLLI
   }
   head.append(waitingAge(job.updated_at));
   const step = nextStep(job);
-  item.append(head, el('div', 'title', titleOf(job)), el('div', `say ${step.sayClass}`.trim(), step.say));
+  // At a used-up cap the card also says what the job asks: which step, how often, and what Yes means.
+  const asked = job.state === 'needs_human' && job.stop_code === 'workflow_edge_question' ? [el('div', 'asked', jobStop(job).sentence(job))] : [];
+  item.append(head, el('div', 'title', titleOf(job)), el('div', `say ${step.sayClass}`.trim(), step.say), ...asked);
   const position = ownStepPosition(job);
   const facts = place !== 'folded' ? waitingFacts(job) : position !== undefined ? [position] : [];
   if (facts.length > 0) {

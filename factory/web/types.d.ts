@@ -33,6 +33,8 @@ interface OwnStepView {
   kind: 'skill' | 'command' | 'question';
   state: 'waiting' | 'running' | 'asks' | 'passed' | 'failed' | 'left_out';
   visits: number;
+  // The step asks because it has used up its rounds, whatever its kind.
+  capped?: true;
   // These three are of its latest result.
   answer?: 'yes' | 'no';
   exit_code?: number;
@@ -43,7 +45,7 @@ interface OwnStepView {
 // The step in place is counted from 0. A completed workflow has none.
 interface OwnStepsView { steps: OwnStepView[]; current: number | null }
 // The step in place. Its number is counted from 1.
-type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits'> & { number: number; total: number };
+type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits' | 'capped'> & { number: number; total: number };
 // Marks a job whose workflow has no Implementer. The result is the last thing that one of its steps
 // said. It is null before the workflow has completed and when no step said anything.
 interface OwnWorkflowView { result: string | null }

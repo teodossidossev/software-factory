@@ -9,7 +9,7 @@ import { type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { FactoryError } from '../src/errors.js';
 import {
-  ACTION_IDS, canonicalStop, checkNoPendingDecision, pendingDecisionMessage, codesWith, codesWithAction, fixCodes, GUARDED_RETRY_STOPS, type JobFacts, jobActions, NO_FACTS, OWN_STEP_STOPS, settleCodes, settleEntries, settles,
+  ACTION_IDS, ANSWERED_STOPS, canonicalStop, checkNoPendingDecision, pendingDecisionMessage, codesWith, codesWithAction, EARLY_RETRY_STOPS, fixCodes, GUARDED_RETRY_STOPS, type JobFacts, jobActions, NO_FACTS, OWN_STEP_STOPS, settleCodes, settleEntries, settles,
   STOP_CODES, stopFields, STOPS, WORKFLOW_BUILTIN_STOP, WORKFLOW_COMMAND_SANDBOX_STOP,
 } from '../src/stops.js';
 import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
@@ -178,6 +178,7 @@ test('a workflow step before the first published change: what each state and sto
   const retry = ['*retry:Retry', '!abort:Abort…'];
   const answered = ['*retry:Retry', 'answer-yes:It passed', 'answer-no:It failed', '!abort:Abort…'];
   const question = ['*answer-yes:Yes', 'answer-no:No', '!abort:Abort…'];
+  const atCap = ['*answer-yes:Yes', 'answer-no:No', 'restart:Restart…', '!abort:Abort…'];
   const restart = ['*restart:Restart…', '!abort:Abort…'];
   const resume = ['*resume:Resume', 'restart:Restart…', '!abort:Abort…'];
   // The job, its facts, what is offered, then why not: a message and Go on, Retry, Restart.
@@ -192,6 +193,7 @@ test('a workflow step before the first published change: what each state and sto
     ['a failed command', step('own_command_failed'), early, retry, controls, '', ''],
     ['a command without a result', step('own_command_unknown'), early, answered, controls, '', ''],
     ['a question', step('workflow_question'), early, question, controls, stepRetry, ''],
+    ['a question at a used-up edge', step('workflow_edge_question'), early, atCap, controls, stepRetry, ''],
     ['the sign-in', step('workflow_auth_refresh_required'), early, retry, controls, '', ''],
     ['the sandbox', step('sandbox_unavailable'), early, retry, controls, '', ''],
     ['a used-up edge', step('workflow_edge_cap'), early, restart, controls, stepRetry, ''],
@@ -211,13 +213,18 @@ test('a workflow step before the first published change: what each state and sto
     assert.notEqual(reason(step('own_step_failed'), id, early), '', id);
   }
   assert.deepEqual([reason(job('completed'), 'archive'), reason(job('completed'), 'archive', { landing: 'unresolved' }) === ''], ['', false]);
-  assert.deepEqual([...OWN_STEP_STOPS], ['own_step_failed', 'own_command_failed', 'own_command_unknown', 'workflow_question']);
-  for (const code of ['own_step_failed', 'own_command_failed', 'own_command_unknown', 'workflow_question'] as const) {
+  const stops = [['own_step_failed', 'error', retry], ['own_command_failed', 'error', retry], ['own_command_unknown', 'error', answered], ['workflow_question', 'decision', question], ['workflow_edge_question', 'decision', atCap]] as const;
+  assert.deepEqual([...OWN_STEP_STOPS], stops.map(([code]) => code));
+  for (const [code, saidKind, actions] of stops) {
     const { kind, aliases, group, settle, fix } = STOPS[code];
-    assert.deepEqual({ kind, aliases, group, settle, fix }, { kind: code === 'workflow_question' ? 'decision' : 'error', aliases: [], group: null, settle: null, fix: false }, code);
+    assert.deepEqual({ kind, aliases, group, settle, fix }, { kind: saidKind, aliases: [], group: null, settle: null, fix: false }, code);
     // A caller without the fact gets the same from the row.
-    assert.deepEqual(shown(step(code)), code === 'workflow_question' ? question : code === 'own_command_unknown' ? answered : retry, code);
+    assert.deepEqual(shown(step(code)), [...actions], code);
   }
+  assert.deepEqual([[...ANSWERED_STOPS], [...EARLY_RETRY_STOPS]], [
+    ['own_command_unknown', 'workflow_question', 'workflow_edge_question'],
+    ['own_step_failed', 'own_command_failed', 'own_command_unknown', 'workflow_auth_refresh_required', 'sandbox_unavailable'],
+  ]);
   // No other stop takes an answer, and no other state.
   for (const subject of [step('own_step_failed'), step('own_command_failed'), step('decision_requested'), job('running_step', { iteration: 0 }), job('completed', { iteration: 0 })]) {
     assert.deepEqual((['answer-yes', 'answer-no'] as const).map((id) => reason(subject, id, early)), Array(2).fill('only while a workflow step asks a question, or its command has no result.'), subject.error?.code ?? subject.state);

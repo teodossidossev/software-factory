@@ -16,15 +16,17 @@ import { checkArgs, COMMANDS, type Serve } from '../src/commands.js';
 import { loadConfig } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { sandboxStopMessage } from '../src/execution/agent-holds.js';
+import { earlierSteps, MAX_STEP_RESULTS_BYTES, stepResultsText } from '../src/execution/earlier-results.js';
 import { commandLimit } from '../src/execution/own-command.js';
 import { STEP_AUTH_INSTRUCTION } from '../src/execution/workflow-agent-launch.js';
 import { failedAttempts } from '../src/execution/workflow-agent-session.js';
 import { workflowStop } from '../src/execution/workflow-dispatch.js';
 import { STEP_CONTROLS } from '../src/execution/workflow-step-control.js';
 import type { Job } from '../src/jobs.js';
+import { jobNotification } from '../src/notify.js';
 import { liveOwner } from '../src/pid-lock.js';
 import { QueueStore, RunQueue } from '../src/queue.js';
-import { resolveWorkspace } from '../src/registry.js';
+import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { canonicalResultPath } from '../src/review-result-store.js';
 import { type OwnResultDetails, parseResult, type ReviewResult } from '../src/review-results.js';
 import { lockPath, runnerLauncher, type RunnerRequest, Runners } from '../src/runner.js';
@@ -35,9 +37,9 @@ import { RETRY_AFTER_MS, retriedNotifier, retryCommand, technicalRetryLook } fro
 import { waitCommand } from '../src/wait-command.js';
 import { buildWorkflow, loadWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
 import { CHECKPOINT_FILE, parseCheckpoint, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { SNAPSHOT_FILE } from '../src/workflow-snapshot.js';
+import { readVerifiedSnapshot, SNAPSHOT_FILE } from '../src/workflow-snapshot.js';
 import { cleanCompletedWorktree } from '../src/worktree.js';
-import { bubblewrapStarts, BWRAP_CANNOT_START, bwrapLog, type Env, FAKE, git, newEnv, newRepo, probeLog, processEnv, putTask, reviewLog, reviewScript } from './support/harness.js';
+import { bubblewrapStarts, BWRAP_CANNOT_START, bwrapLog, type Env, FAKE, git, newEnv, newRepo, probeLog, processEnv, putTask, reviewLog, reviewScript, runCli, script } from './support/harness.js';
 
 const APP = 'app';
 const TICKET = 'S-1';
@@ -95,6 +97,10 @@ const POINTS = {
   ended: ['scratch', 'before', () => true],
   writing: ['result', 'before', () => true],
   linked: ['beside', 'before', () => true],
+  // The write of an answer at a used-up edge with the route that it chose, and the end of that route.
+  capSaving: ['checkpoint', 'before', (next) => next.decisions.pending?.id.startsWith('cap:') === true],
+  capSaved: ['checkpoint', 'after', (next) => next.decisions.pending?.id.startsWith('cap:') === true],
+  capApplied: ['checkpoint', 'after', (next) => next.decisions.last?.id.startsWith('cap:') === true],
   // A read of the saved result of an answer.
   reading: ['read', 'before', (next) => next?.own?.answer !== undefined],
 } satisfies Record<string, Point>;
@@ -109,6 +115,7 @@ interface Options {
   settings?: string; // The workspace's settings file extends the workflow, with these lines. The Task names none.
   template?: true; // The Task names a template of the factory. The workspace runs classic.
   review?: 'claude' | 'codex';
+  reviewed?: true; // The Claude review reads each iteration of a change.
   signIn?: true;
   steps?: string[]; // These in the place of the two skills. edge is their transitions then.
   whole?: string; // With template: true, its bindings and its flow.
@@ -291,7 +298,7 @@ let count = 0;
 async function world(answers: unknown[], options: Options) {
   count += 1;
   const name = `skill-workflow-${count}`;
-  const env = await newEnv(name, {}, { realBwrap: options.real === true });
+  const env = await newEnv(name, options.reviewed === true ? { SF_REVIEW: 'on' } : {}, { realBwrap: options.real === true });
   const outer = options.outer === undefined ? undefined : await realpath(await mkdtemp(join(OUTER!, OUTER_NAME)));
   if (options.outer === 'state') {
     env.state = join(outer!, 'state');
@@ -442,6 +449,30 @@ async function completed(run: World, steps = ['first', 'second']): Promise<Job> 
 }
 
 const toldOf = async (run: World): Promise<unknown[]> => (await run.events('own_step')).map(({ step }) => step);
+
+// What a used-up failure edge asks. cap is its limit, whatever a person's No added to its uses.
+const capped = (step: string, to: string, cap = 1): string => `The step ${step} sent the work back to ${to} ${cap} ${cap === 1 ? 'time' : 'times'}, the most this workflow allows. Is its result good enough to go on?`;
+
+// The job asks that, and takes an answer, a new run or its end, and no Retry. The visit in place has ended and has no answer.
+async function heldCap(run: World, asks: string, last?: string): Promise<Job> {
+  const message = last === undefined ? asks : `${asks}\n${last}`;
+  const job = await eventually(run.job, ({ state, error }) => state === 'needs_human' && error?.message === message);
+  assert.equal(job.error?.code, 'workflow_edge_question');
+  assert.equal(retryCommand(job, new Date()), undefined);
+  assert.deepEqual(jobActions(job, { ...NO_FACTS, earlyStep: true }, new Date()).actions.map(({ action, label }) => [action, label]), [
+    ['answer-yes', 'Yes'], ['answer-no', 'No'], ['restart', 'Restart…'], ['abort', 'Abort…'],
+  ]);
+  const { attempts, decisions, position } = await run.checkpoint();
+  const visit = attempts[position.attempt!];
+  assert.deepEqual([job.workflow_decision, decisions.pending, visit?.disposition, visit?.cap_answer], [decisions.last?.id, null, 'completed', undefined]);
+  return job;
+}
+
+// The answers at used-up edges in the order of their visits, the uses of the first edge with the rounds,
+// and the decisions that these answers brought.
+const capAnswers = async (run: World): Promise<unknown[]> => Object.values((await run.checkpoint()).attempts).flatMap(({ stepId, cap_answer: said }) => (said === undefined ? [] : [[stepId, said.answer, said.text]]));
+const charged = async (run: World): Promise<number[]> => { const { counters } = await run.checkpoint(); return [counters.edgeUses[0] ?? 0, counters.iterations]; };
+const capRoutes = async (run: World): Promise<string[]> => (await run.checkpoint()).decisions.applied.filter((id) => id.startsWith('cap:'));
 
 // A step that judges
 
@@ -619,13 +650,33 @@ readers('a judgement that cannot be saved follows the failure edge as every resu
   assert.doesNotMatch((await run.prompts())[2]!, /asks for 1 change/);
 });
 
-readers('a judge cannot follow its failure edge beyond the cap', [ANSWER, JUDGED, ANSWER, JUDGED], REVISE, async (run) => {
-  assert.deepEqual(await run.stop(), { code: 'workflow_edge_cap', message: 'Workflow edge revise reached limit 1.' });
-  await assert.rejects(run.retry(), NOT_FAILED);
-  const checkpoint = await run.checkpoint();
-  assert.equal(checkpoint.counters.edgeUses[0], 1);
-  assert.equal(failedAttempts(checkpoint, 'second'), 0);
+readers('a judge at its used-up edge asks a person in the same words in sf status, sf watch and the notice; Yes goes on and leaves the judgement, its file, its comments and its entry as they were', [ANSWER, JUDGED, ANSWER, JUDGED], REVISE, async (run) => {
+  const asks = capped('second', 'first');
+  const job = await heldCap(run, asks);
+  const before = await run.checkpoint();
+  assert.deepEqual([await charged(run), failedAttempts(before, 'second'), before.results.second?.status], [[1, 1], 0, 'fail']);
   assert.deepEqual(await toldOf(run), ['first', 'second', 'first', 'second']);
+  const said = `workflow_edge_question: ${asks}`;
+  const [status, watched] = [await runCli(run.env, ['status', APP, TICKET]), await runCli(run.env, ['watch', APP, TICKET, '--once'])];
+  assert.ok(status.stdout.split('\n').includes(said), status.stdout);
+  assert.ok(watched.stdout.includes(`state running_step -> needs_human (${said})`), watched.stdout);
+  const notice = jobNotification(job);
+  assert.deepEqual([notice.title, notice.body.split('\n')[1]], ['S-1: needs_human', said]);
+  // Nobody but the person who answers takes it on, and nothing of it is a failure to try again.
+  await leftToAPerson(run, job, 4);
+  await assert.rejects(run.retry(), NOT_FAILED);
+  await assert.rejects(run.pause(), { code: 'invalid_state' });
+  await assert.rejects(run.execution.say(APP, TICKET, 'Go on.'), { code: 'invalid_state' });
+  const [events, files] = [await run.events('own_step'), await savedEnds(run)];
+  await answered(run, 'yes', 'Good', 'enough.');
+  await completed(run, ['first', 'second', 'first', 'second']);
+  const after = await run.checkpoint();
+  const { cap_answer: answer, ...visit } = after.attempts[after.results.second!.attempt]!;
+  assert.deepEqual([after.results, visit, answer], [before.results, before.attempts[before.results.second!.attempt], { answer: 'yes', text: 'Good enough.' }]);
+  assert.deepEqual([await run.events('own_step'), await savedEnds(run), (await run.prompts()).length], [events, files, 4]);
+  assert.deepEqual([await charged(run), await capRoutes(run)], [[1, 1], [`cap:${after.results.second!.attempt}`]]);
+  const decided = (await readFile(join(run.dir, 'decisions.jsonl'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(decided.filter(({ action }) => action === 'answer_step').map(({ from, to }) => [from, to]), [['needs_human', 'running_step']]);
 });
 
 readers('a judgement whose event cannot be written right after its session is followed all the same', [ANSWER, JUDGED, ANSWER, GOOD], { ...REVISE, fails: 'judged' }, async (run) => {
@@ -817,12 +868,15 @@ for (const review of ['claude', 'codex'] as const) {
 // The edges of a step
 
 // The edge has the name of a Fix edge of the factory, whose cap speaks of reviews after Implement.
-// The file binds a decision to a reached cap, and nothing is asked.
-readers('an edge named review_fix leads back until its cap, which asks nothing', [ANSWER, FAIL, ANSWER, FAIL], { edge: backEdge('review_fix', 'fail', 1) }, async (run) => {
-  assert.deepEqual(await run.stop(), { code: 'workflow_edge_cap', message: 'Workflow edge review_fix reached limit 1.' });
-  const { attempts, counters, decision_requests: asked } = await run.checkpoint();
-  assert.deepEqual([Object.values(attempts).map(({ stepId }) => stepId), counters.edgeUses[0], asked], [['first', 'second', 'first', 'second'], 1, undefined]);
+// The file binds a decision to a reached cap, and that decision is not the one that is asked.
+readers('an edge named review_fix leads back until its cap, which asks as any other does, and No leads back once more', [ANSWER, FAIL, ANSWER, FAIL, ANSWER, ANSWER], { edge: backEdge('review_fix', 'fail', 1) }, async (run) => {
+  await heldCap(run, capped('second', 'first'));
+  const { attempts, decision_requests: asked } = await run.checkpoint();
+  assert.deepEqual([Object.values(attempts).map(({ stepId }) => stepId), await charged(run), asked], [['first', 'second', 'first', 'second'], [1, 1], undefined]);
   await assert.rejects(run.retry(), NOT_FAILED);
+  await answered(run, 'no');
+  await completed(run, ['first', 'second', 'first', 'second', 'first', 'second']);
+  assert.deepEqual([await charged(run), (await run.checkpoint()).results.second?.status], [[2, 2], 'pass']);
 });
 
 test('before the first change the cap of each Fix edge of the factory is an edge cap', () => {
@@ -1369,9 +1423,23 @@ readers('a failed command follows its edge', [], {
     [['clear', 0, undefined], ['launch', 3, 'It ended with exit code 3.'], ['clear', 0, undefined], ['launch', 0, undefined]]);
 });
 
-readers('a command that fails each time stops at the cap of its edge', [], { steps: [command('launch', `${COUNTED}; exit 3`)], edge: failEdge('again', 'launch', 'launch', ', cap: 1') }, async (run) => {
-  assert.deepEqual(await run.stop(), { code: 'workflow_edge_cap', message: 'Workflow edge again reached limit 1.' });
-  assert.deepEqual([await runsOf(run), Object.values((await run.checkpoint()).attempts).length], [2, 2]);
+readers('a command that fails each time asks at the used-up edge to itself: each No runs it once more, the first of two answers counts, and Yes goes on', [], {
+  steps: [command('launch', `${COUNTED}; exit 3`), TELL], edge: failEdge('again', 'launch', 'launch', ', cap: 1'),
+}, async (run) => {
+  const asks = capped('launch', 'launch');
+  await heldCap(run, asks);
+  assert.deepEqual([await runsOf(run), await charged(run)], [2, [1, 1]]);
+  await answered(run, 'no');
+  await heldCap(run, asks);
+  assert.deepEqual([await runsOf(run), await charged(run), await capAnswers(run)], [3, [2, 2], [['launch', 'no', '']]]);
+  const sent = await Promise.allSettled([answered(run, 'no'), answered(run, 'no')]);
+  assert.deepEqual(sent.flatMap((one) => (one.status === 'rejected' ? [(one.reason as { code?: string }).code] : [])), ['invalid_state']);
+  await heldCap(run, asks);
+  assert.deepEqual([await runsOf(run), await charged(run)], [4, [3, 3]]);
+  await answered(run, 'yes');
+  await completed(run, ['launch', 'launch', 'launch', 'launch', 'tell']);
+  assert.deepEqual([await runsOf(run), await charged(run), await codesOf(run)], [4, [3, 3], [['launch', 3], ['launch', 3], ['launch', 3], ['launch', 3], ['tell', 0]]]);
+  assert.deepEqual([(await capAnswers(run)).map((said) => (said as string[])[1]), new Set(await capRoutes(run)).size], [['no', 'no', 'yes'], 3]);
 });
 
 // A test command with 126 or 127 is called unavailable, and 255 is above what a signal gives.
@@ -2147,6 +2215,290 @@ for (const at of ['saved', 'stopping'] as const) {
   });
 }
 
+const LEFT = 'printf %s "$SF_STEP_RESULTS"';
+// What each visit of a command that prints it got.
+const leftOf = async (run: World, id: string): Promise<Array<Array<Record<string, unknown>>>> => (await run.events('own_step')).filter(({ step }) => step === id).map(({ summary }) => JSON.parse(String(summary)));
+
+// A person says at a used-up failure edge whether the result is good enough
+
+const INVALID = { code: 'workflow_recovery_invalid', message: 'Workflow recovery data is missing or invalid.' };
+const NO_ANSWER_HERE = { code: 'invalid_state', message: 'An answer needs a workflow step that asks a question, or whose command has no result. The job is needs_human.' };
+const FAILS = `${COUNTED}; exit 3`;
+const BACK = failEdge('back', 'check', 'draft', ', cap: 1');
+const TWICE = ['draft', 'check', 'draft', 'check'];
+
+readers('a No to a question follows its edge until the cap, and then the workflow asks whether that No is good enough', [], {
+  steps: [command('route', 'true'), ask('go'), command('land', LEFT)], edge: failEdge('again', 'go', 'route', ', cap: 1'),
+}, async (run) => {
+  await heldQuestion(run);
+  await answered(run, 'no', 'The wind is too strong.');
+  await heldQuestion(run);
+  await answered(run, 'no', 'It still blows.');
+  await heldCap(run, capped('go', 'route'));
+  assert.deepEqual(await charged(run), [1, 1]);
+  await answered(run, 'yes', 'We fly all the same.');
+  await completed(run, ['route', 'go', 'route', 'go', 'land']);
+  // The answer to the question stays the step's result. The answer at the cap is beside it.
+  assert.deepEqual((await leftOf(run, 'land'))[0]!.at(-1), {
+    step: 'go', status: 'fail', answer: 'no', error: 'The answer is No.', summary: 'It still blows.', cap_answer: { answer: 'yes', text: 'We fly all the same.' }, comments: [],
+  });
+  assert.equal((await saidOf(run)).length, 5);
+});
+
+readers('Yes takes the pass edge of its step, later conditions read that pass, and the later steps read the failure with the answer beside it', [ANSWER], {
+  steps: [
+    command('draft', 'echo loud'), command('check', 'echo too loud; exit 3'), command('mend', 'true'), command('land', LEFT, ', when: {result: check, status: pass}'),
+    '{id: tell, action: skill, skills: [tdd], when: {not: {result: check, status: fail}}}', command('mourn', 'true', ', when: {result: check, status: fail}'),
+  ],
+  edge: `${BACK}, {id: on, from: {node: check, status: pass}, to: land}`,
+}, async (run) => {
+  await heldCap(run, capped('check', 'draft'));
+  await answered(run, 'yes', 'I like it.');
+  await completed(run, [...TWICE, 'land', 'tell']);
+  const [left] = await leftOf(run, 'land');
+  assert.deepEqual(left, [
+    { step: 'draft', status: 'pass', exit_code: 0, summary: 'loud', comments: [] },
+    { step: 'check', status: 'fail', exit_code: 3, error: 'It ended with exit code 3.', summary: 'too loud', cap_answer: { answer: 'yes', text: 'I like it.' }, comments: [] },
+  ]);
+  assert.deepEqual(Object.keys(left![1]!).slice(-3), ['summary', 'cap_answer', 'comments']);
+  const told = JSON.parse(/<earlier_steps>\n(.*)\n<\/earlier_steps>/.exec((await run.prompts())[0]!)![1]!) as unknown[];
+  assert.deepEqual(told.slice(0, 2), left);
+  assert.equal((await run.checkpoint()).results.check?.status, 'fail');
+});
+
+readers('No sends the work back once more with its words, and the next failure asks again; a stale or overlong answer is refused and changes nothing', [], {
+  steps: [command('draft', LEFT), command('check', 'exit 3'), TELL], edge: BACK,
+}, async (run) => {
+  const asks = capped('check', 'draft');
+  const { updated_at: first } = await heldCap(run, asks);
+  const before = await untouched(run);
+  assert.throws(() => answered(run, 'maybe'), { code: 'bad_request' });
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'no', 'x'.repeat(2_001), first), { code: 'bad_request', message: 'Write at most 2000 characters with the answer.' });
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', '2026-01-01T00:00:00.000Z'), MOVED_ON);
+  assert.deepEqual(await untouched(run), before);
+  await run.execution.answerStep(APP, TICKET, 'no', '  Softer, please.\n', first);
+  await heldCap(run, asks);
+  assert.deepEqual([await charged(run), await capAnswers(run)], [[2, 2], [['check', 'no', 'Softer, please.']]]);
+  // The writer reads the words on the way that they chose, and nothing of an answer before that.
+  assert.deepEqual((await leftOf(run, 'draft')).map((left) => left.filter(({ step }) => step === 'check').map(({ status, cap_answer: said }) => [status, said])), [
+    [], [['fail', undefined]], [['fail', { answer: 'no', text: 'Softer, please.' }]],
+  ]);
+  // The page of the first stop, and an answer that waited in line since then.
+  const held = await untouched(run);
+  await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', first), MOVED_ON);
+  await assert.rejects(run.send({ kind: 'answer', answer: 'yes', text: '', at: first }), MOVED_ON);
+  assert.deepEqual(await untouched(run), held);
+  await answered(run, 'yes', 'x'.repeat(2_000));
+  await completed(run, [...TWICE, 'draft', 'check', 'tell']);
+  assert.deepEqual([await charged(run), await capAnswers(run)], [[2, 2], [['check', 'no', 'Softer, please.'], ['check', 'yes', 'x'.repeat(2_000)]]]);
+});
+
+readers('the question names the first step of a group that can run and counts the cap, also when a pickup asks it', [], {
+  steps: [command('look', 'true'), `{id: again, kind: sequential, children: [${command('mend', 'true', ', when: {result: look, status: fail}')}, ${command('draft', 'true')}]}`, command('check', FAILS)],
+  edge: failEdge('back', 'check', 'again', ', cap: 2'), cut: 'stopping',
+}, async (run) => {
+  // The decision of the stop is saved, and the job does not say so yet.
+  await run.cut();
+  assert.equal((await run.job()).state, 'running_step');
+  await run.kill();
+  await run.pickUp();
+  await heldCap(run, capped('check', 'draft', 2));
+  assert.deepEqual([await charged(run), await runsOf(run)], [[2, 2], 3]);
+  await answered(run, 'yes');
+  await completed(run, ['look', 'draft', 'check', 'draft', 'check', 'draft', 'check']);
+});
+
+for (const answer of ['yes', 'no'] as const) {
+  readers(`the limit of rounds is a limit of its own after ${answer} at a used-up edge`, [ANSWER, FAIL, ANSWER, FAIL], { edge: backEdge('back', 'fail', 1), loops: 1 }, async (run) => {
+    await heldCap(run, capped('second', 'first'));
+    await answered(run, answer);
+    if (answer === 'yes') {
+      await completed(run, ['first', 'second', 'first', 'second']);
+    } else {
+      const job = await eventually(run.job, ({ state, error }) => state === 'needs_human' && error?.code !== 'workflow_edge_question');
+      assert.deepEqual(job.error, { code: 'iteration_limit', message: 'This job reached its limit of 1 round.' });
+      await assert.rejects(answered(run, 'yes'), NO_ANSWER_HERE);
+    }
+    assert.deepEqual([await charged(run), await capAnswers(run), (await run.prompts()).length], [[1, 1], [['second', answer, '']], 4]);
+  });
+
+  // Each of the four sessions costs 0.02.
+  readers(`a used-up cost limit starts no step after ${answer} at a used-up edge, and what is held back is not counted`, [ANSWER, JUDGED, ANSWER, JUDGED], {
+    cost: 0.08, steps: ['{id: first, action: skill, skills: [code-review]}', '{id: second, action: skill, skills: [tdd], findings: fail}', command('land', COUNTED)], edge: backEdge('back', 'fail', 1),
+  }, async (run) => {
+    await heldCap(run, capped('second', 'first'));
+    await answered(run, answer);
+    const job = await eventually(run.job, ({ state, error }) => state === 'needs_human' && error?.code !== 'workflow_edge_question');
+    assert.equal(job.error?.code, 'workflow_cost_cap');
+    assert.deepEqual([await charged(run), await capAnswers(run), (await run.prompts()).length, await runsOf(run)], [[1, 1], [['second', answer, '']], 4, 0]);
+    assert.equal(Object.keys((await run.checkpoint()).attempts).length, 4);
+    await assert.rejects(answered(run, 'yes'), NO_ANSWER_HERE);
+  });
+}
+
+// What the saved place may not have lost or changed since the job asked.
+readers('an answer at a used-up edge needs the visit, the failure, the edge and the decision that the job asked about: without one of them it is refused, and nothing of it is saved', [], {
+  steps: [command('draft', 'true'), command('check', 'exit 3'), TELL], edge: `${BACK}, ${failEdge('other', 'check', 'draft', ', cap: 1')}`,
+}, async (run) => {
+  await heldCap(run, capped('check', 'draft'));
+  const path = join(run.dir, CHECKPOINT_FILE);
+  const kept = await readFile(path, 'utf8');
+  const [earlier] = Object.entries((await run.checkpoint()).attempts).find(([, { stepId }]) => stepId === 'check')!;
+  const spoiled: Array<[string, (next: WorkflowCheckpointV1) => void]> = [
+    ['another attempt', (next) => { next.position.attempt = earlier; next.results.check!.attempt = earlier; }],
+    ['another attempt, also in the result and the decision', (next) => { next.position.attempt = earlier; next.results.check!.attempt = earlier; next.decisions.last!.decision.source.attempt = earlier; }],
+    ['the result of another attempt', (next) => { next.results.check!.attempt = earlier; }],
+    ['a stop at another step', ({ decisions: { last } }) => { Object.assign(last!.decision, { at: 'draft' }); }],
+    ['no failure', (next) => { next.results.check!.status = 'pass'; }],
+    ['another edge', ({ decisions: { last } }) => { Object.assign((last!.decision as { reason: object }).reason, { edgeId: 'other', edgeIndex: 1 }); }],
+    ['another cap', ({ decisions: { last } }) => { Object.assign((last!.decision as { reason: object }).reason, { cap: 2 }); }],
+    ['an edge with uses left', (next) => { next.counters.edgeUses = {}; }],
+    ['another decision ID', ({ decisions }) => { const id = `result:${earlier}`; decisions.applied = decisions.applied.map((each) => (each === decisions.last!.id ? `${id}-2` : each)); decisions.last!.id = `${id}-2`; }],
+    ['the route of an answer already applied, without the answer', ({ position, decisions }) => { decisions.applied.push(`cap:${position.attempt}`); }],
+  ];
+  const refused = async (what: string): Promise<void> => {
+    const before = await untouched(run);
+    for (const answer of ['yes', 'no']) {
+      await assert.rejects(answered(run, answer, 'I looked.'), INVALID, `${what} ${answer}`);
+      assert.deepEqual(await untouched(run), before, `${what} ${answer}`);
+    }
+  };
+  for (const [what, spoil] of spoiled) {
+    const next = parseCheckpoint(JSON.parse(kept));
+    spoil(next);
+    // Each of them can be read, so that the answer meets its own check.
+    await writeFile(path, JSON.stringify(parseCheckpoint(JSON.parse(JSON.stringify(next)))));
+    await refused(what);
+  }
+  await rm(path);
+  await refused('no checkpoint');
+  await writeFile(path, kept);
+  await answered(run, 'yes');
+  await completed(run, [...TWICE, 'tell']);
+});
+
+readers('an answer at a used-up edge that cannot be saved follows no edge and asks again with a second line, and the next one counts', [], { steps: [command('draft', 'true'), command('check', FAILS), TELL], edge: BACK }, async (run) => {
+  const asks = capped('check', 'draft');
+  await heldCap(run, asks);
+  const before = await run.checkpoint();
+  for (const answer of ['yes', 'no']) {
+    const { updated_at: at } = await run.job();
+    await run.points.arm('capSaving', 'fail');
+    await assert.rejects(answered(run, answer, 'I looked.'), NOT_SAVED);
+    assert.notEqual((await heldCap(run, asks, 'The last answer could not be saved.')).updated_at, at);
+    assert.deepEqual([await run.checkpoint(), await runsOf(run)], [before, 2]);
+  }
+  // The second line stays with the question when a new runner takes the job.
+  await run.pickUp();
+  await heldCap(run, asks, 'The last answer could not be saved.');
+  await answered(run, 'yes', 'I looked again.');
+  await completed(run, [...TWICE, 'tell']);
+  assert.deepEqual([await capAnswers(run), await runsOf(run)], [[['check', 'yes', 'I looked again.']], 2]);
+});
+
+for (const answer of ['yes', 'no'] as const) {
+  for (const at of ['retried', 'capSaving', 'capSaved', 'capApplied'] as const) {
+    const saved = at === 'capSaved' || at === 'capApplied';
+    readers(`a runner killed at the point ${at} of ${answer} at a used-up edge ${saved ? 'follows the answer once and asks nobody again' : 'asks the same again, and the next answer counts'}`, [], {
+      steps: [command('draft', 'true'), command('check', `${COUNTED}; [ "$(wc -l < "$HOME/runs")" -gt 2 ] || exit 3`), TELL], edge: BACK,
+    }, async (run) => {
+      const asks = capped('check', 'draft');
+      await heldCap(run, asks);
+      await cutAnswer(run, at, answer, 'I looked.');
+      if (!saved) {
+        await heldCap(run, asks);
+        assert.deepEqual([await capAnswers(run), await charged(run), await runsOf(run)], [[], [1, 1], 2]);
+        await answered(run, answer, 'I looked.');
+      }
+      await completed(run, [...TWICE, ...(answer === 'yes' ? [] : ['draft', 'check']), 'tell']);
+      assert.deepEqual([await charged(run), await runsOf(run), await capAnswers(run), (await capRoutes(run)).length], [answer === 'yes' ? [1, 1] : [2, 2], answer === 'yes' ? 2 : 3, [['check', answer, 'I looked.']], 1]);
+      const stops = (await readFile(join(run.dir, 'decisions.jsonl'), 'utf8')).split('\n').filter((line) => line.includes('"to":"needs_human"'));
+      assert.equal(stops.length, saved ? 1 : 2);
+    });
+  }
+}
+
+// Each step with commands keeps what it was given in the home, where no limit of an output cuts it.
+const KEEP = 'printf "%s\\n" "$SF_STEP_RESULTS" >> "$HOME/left"';
+readers('a credential in the words at a used-up edge is redacted in the checkpoint, in the prompt of a later session and in what a later command reads', [ANSWER, ANSWER, ANSWER, ANSWER], {
+  steps: ['{id: draft, action: skill, skills: [tdd]}', command('check', `${KEEP}; exit 3`), command('land', KEEP), '{id: tell, action: skill, skills: [tdd]}'], edge: BACK,
+}, async (run) => {
+  const token = `ghp_${'a'.repeat(36)}`;
+  const kept = 'It used [redacted] to play.';
+  for (const answer of ['no', 'yes']) {
+    await heldCap(run, capped('check', 'draft'));
+    await answered(run, answer, `It used ${token} to play.`);
+  }
+  await completed(run, [...TWICE, 'draft', 'check', 'land', 'tell']);
+  assert.deepEqual(await capAnswers(run), [['check', 'no', kept], ['check', 'yes', kept]]);
+  // A draft after No and the last session after Yes; the check after No and the command after Yes.
+  const words = (text: string): boolean[] => (['no', 'yes'] as const).map((answer) => text.includes(JSON.stringify({ cap_answer: { answer, text: kept } }).slice(1, -1)));
+  assert.deepEqual((await run.prompts()).map(words), [[false, false], [false, false], [true, false], [false, true]]);
+  const left = await readFile(join(run.env.home, 'left'), 'utf8');
+  assert.deepEqual(left.trim().split('\n').map(words), [[false, false], [false, false], [true, false], [false, true]]);
+  for (const text of [left, ...await run.prompts(), ...await Promise.all([run.jobs.eventsPath(APP, TICKET), join(run.dir, 'job.json'), join(run.dir, CHECKPOINT_FILE), join(run.dir, 'decisions.jsonl')].map((path) => readFile(path, 'utf8')))]) {
+    assert.equal(text.includes(token), false);
+  }
+});
+
+readers('at the limit of the earlier results a person\'s choice stays; the comments go first, then the words of the answer, then the summary', [ANSWER, JUDGED, ANSWER, JUDGED], REVISE, async (run) => {
+  await heldCap(run, capped('second', 'first'));
+  await answered(run, 'yes', 'Loud, and that is how I like it');
+  const job = await completed(run, ['first', 'second', 'first', 'second']);
+  const { payload: { workflow } } = (await readVerifiedSnapshot(run.dir, 'workflow'))!;
+  const judged = (await earlierSteps(run.jobs, job, workflow, await run.checkpoint())).at(-1)!;
+  // A step's name of this length fills the list to its last byte with these of the texts.
+  const read = (name: string): Array<Record<string, unknown>> => JSON.parse(stepResultsText([{ ...judged, step: name }])) as Array<Record<string, unknown>>;
+  const roomy = read('n')[0]!;
+  const [comment] = JUDGED.output.comments;
+  const whole = {
+    step: 'n', status: 'fail', error: 'It asks for 1 change.', summary: JUDGED.output.summary, cap_answer: { answer: 'yes', text: 'Loud, and that is how I like it' },
+    comments: [{ path: comment!.path, line: comment!.line, text: `[change] ${comment!.text}` }],
+  };
+  assert.deepEqual(roomy, whole);
+  const none = { comments: [], comments_left_out: 1 };
+  const bare = { cap_answer: { answer: 'yes' }, ...none };
+  const steps = [whole, { ...whole, ...none }, { ...whole, ...bare }, { ...whole, summary: null, ...bare }];
+  for (const [index, fits] of steps.entries()) {
+    const name = 'n'.repeat(MAX_STEP_RESULTS_BYTES - Buffer.byteLength(JSON.stringify([fits])) + 1);
+    assert.deepEqual(read(name), [{ ...fits, step: name }], String(index));
+    const next = steps[index + 1];
+    if (next !== undefined) {
+      assert.deepEqual(read(`${name}n`), [{ ...next, step: `${name}n` }], String(index));
+    }
+  }
+});
+
+readers('a job that is already parked at the older stop of a used-up edge keeps it, also after a pickup, and takes no answer', [], { steps: [command('check', 'exit 3')], edge: failEdge('again', 'check', 'check', ', cap: 1') }, async (run) => {
+  const job = await heldCap(run, capped('check', 'check'));
+  const parked = { ...job, error: { code: 'workflow_edge_cap', message: 'Workflow edge again reached limit 1.' } };
+  await writeFile(join(run.dir, 'job.json'), JSON.stringify(parked));
+  await run.pickUp();
+  assert.deepEqual((await run.job()).error, parked.error);
+  assert.deepEqual(jobActions(await run.job(), { ...NO_FACTS, earlyStep: true }, new Date()).actions.map(({ action }) => action), ['restart', 'abort']);
+  await assert.rejects(answered(run, 'yes'), NO_ANSWER_HERE);
+  await assert.rejects(run.retry(), NOT_FAILED);
+  assert.deepEqual(await capAnswers(run), []);
+});
+
+test('a used-up failure edge of a workflow with an Implementer keeps its own stop beside a step of the workspace, and takes no answer', TIMEOUT, async () => {
+  const clean = { output: { verdict: 'clean', summary: 'Read.', items: [], accepted_sensitive: [] } };
+  const run = await world([ANSWER, clean, clean, clean], { settings: '', reviewed: true });
+  try {
+    await writeFile(join(run.env.config, 'workflows', `${APP}.yaml`), 'schema_version: 1\nextends: classic\ninsert_after:\n  - {after: implement, step: {id: read_it, executor: claude, action: skill, skills: [tdd], findings: comments}}\n');
+    await saveRegistry({ workspaces: { [APP]: { read_checkout: run.repo, work_checkout: run.repo, test_command: 'exit 1' } } }, run.env.config);
+    await script(run.env, ['one', 'two', 'three', 'four'].map((word) => ({ write: { 'README.md': `${word}\n` }, text: `Report: ${word}` })));
+    await run.start();
+    const job = await eventually(run.job, ({ state }) => state === 'needs_human');
+    const { attempts, counters, results } = await run.checkpoint();
+    assert.deepEqual([job.error?.code, results.tests?.status, counters.edgeUses[2]], ['tests_failed', 'fail', 2]);
+    assert.ok(Object.values(attempts).some(({ stepId }) => stepId === 'read_it'));
+    await assert.rejects(answered(run, 'yes'), NO_ANSWER_HERE);
+  } finally {
+    await run.cleanup();
+  }
+});
+
 // A lost checkpoint. Before the first command the workflow is entered as ever, and after it nobody
 // can tell which commands ran.
 for (const cut of ['entry', 'named'] as const) {
@@ -2514,9 +2866,6 @@ test('a command stands among own steps alone, whichever file they come from: in 
 
 // ---------- What the earlier steps left ----------
 
-const LEFT = 'printf %s "$SF_STEP_RESULTS"';
-// What each visit of a command that prints it got.
-const leftOf = async (run: World, id: string): Promise<Array<Array<Record<string, unknown>>>> => (await run.events('own_step')).filter(({ step }) => step === id).map(({ summary }) => JSON.parse(String(summary)));
 const shortly = (steps: Array<Record<string, unknown>>): unknown[] => steps.map(({ step, status, exit_code: code }) => [step, status, code]);
 
 readers('each step reads what the steps before it left, a skill in its prompt and a command in SF_STEP_RESULTS', [{ output: { summary: 'By the Moon.', comments: [] }, costTotal: 0.02 }, ANSWER], {

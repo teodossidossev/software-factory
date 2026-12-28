@@ -33,7 +33,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 41);
+    assert.equal(STATE_VERSION, 42);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -914,7 +914,7 @@ test('the migration 34 → 35 keeps an unmarked own attempt and its binding', as
   }
 });
 
-test('the migrations 35 → 41 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
+test('the migrations 35 → 42 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
   const dir = await stateDir();
   try {
     const at = '2026-12-26T10:00:00.000Z';
@@ -935,11 +935,12 @@ test('the migrations 35 → 41 rewrite nothing: the saved answer of a workflow s
     const answer = await markedAnswer(job, { stepId: 'read', own_launch: { session, iteration: 0 } }, visit);
     assert.deepEqual([answer?.result.status, answer?.own.summary, answer?.own.exit_code, answer?.own.answer, answer?.own.changes_requested], ['pass', 'Clear.', undefined, undefined, undefined]);
     // Older runners refuse the state: they cannot load a command (35), take an answer (36), load a
-    // question (37), hand off a command's files (38), follow a judgement (39) or hand off a skill's files (40).
-    for (const current of [35, 36, 37, 38, 39, 40]) {
+    // question (37), hand off a command's files (38), follow a judgement (39), hand off a skill's files
+    // (40) or read an answer at a used-up edge (41).
+    for (const current of [35, 36, 37, 38, 39, 40, 41]) {
       await assert.rejects(checkStateVersion(dir, { current }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new', String(current));
     }
-    assert.equal(await versionIn(dir), '41');
+    assert.equal(await versionIn(dir), '42');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1005,6 +1006,47 @@ test('the migration 38 → 39 changes only the version, and a runner that cannot
     assert.equal(await readFile(snapshot, 'utf8'), old);
     await assert.rejects(checkStateVersion(dir, { current: 38 }), { code: 'state_too_new' });
     assert.equal(await versionIn(dir), '39');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 41 → 42 changes only the version: a job at a used-up edge keeps its stop and its checkpoint, which has no answer, and a runner that knows no such question refuses the new state', async () => {
+  const dir = await stateDir();
+  try {
+    const [created, visit] = ['2026-12-27T09:00:00.000Z', '20261227T095900000Z-0000beef'];
+    const jobs = new JobStore(dir);
+    const stopped: Job = {
+      workspace: 'app', ticket: 'C-1', branch: 'C-1-launch', base: 'main', continues: null, builds_on: null, builds_on_commit: null,
+      base_commit: 'a'.repeat(40), state: 'needs_human', worktree: '/wt/C-1', prepared_commit: null, iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0,
+      session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, engine: 'workflow', workflow_decision: `result:${visit}`, created_at: created, updated_at: '2026-12-27T10:00:00.000Z',
+      error: { code: 'workflow_edge_cap', message: 'Workflow edge again reached limit 1.' },
+    };
+    await jobs.write(stopped);
+    const total = { total: 0, complete: true };
+    const attempt = { stepId: 'launch', startedAt: created, usageKeys: [], disposition: 'completed', artifacts: [] };
+    const checkpoint = {
+      schema_version: 1, workspace: 'app', ticket: 'C-1', created_at: created, snapshot_digest: 'a'.repeat(64),
+      position: { stepId: 'launch', attempt: visit }, counters: { iterations: 1, edgeUses: { 0: 1 } }, attempts: { [visit]: attempt },
+      context: { facts: {}, edgeCapSettings: {} }, usage: { claude_usd: total, codex_tokens: total },
+      results: { launch: { stepId: 'launch', attempt: visit, status: 'fail', findings: [] } }, effects: {}, sessions: {}, decisions: { pending: null, last: null, applied: [] },
+    };
+    const path = join(dir, 'jobs', 'app', 'C-1', 'workflow.checkpoint.json');
+    await writeFile(path, JSON.stringify(checkpoint));
+    await writeFile(join(dir, STATE_VERSION_FILE), '41\n');
+    assert.deepEqual(await checkStateVersion(dir, { current: 42 }), { found: 41, version: 42, migrated: [41] });
+    assert.deepEqual([await jobs.read('app', 'C-1'), await readFile(path, 'utf8')], [stopped, JSON.stringify(checkpoint)]);
+    assert.equal(parseCheckpoint(JSON.parse(await readFile(path, 'utf8'))).attempts[visit]?.cap_answer, undefined);
+    await assert.rejects(checkStateVersion(dir, { current: 41 }), { code: 'state_too_new' });
+    assert.equal(await versionIn(dir), '42');
+    // The answer that the new version saves: a Yes or a No and at most 2,000 characters, on a visit that has ended.
+    const answered = (answer: unknown, disposition = 'completed'): unknown => ({ ...checkpoint, attempts: { [visit]: { ...attempt, disposition, cap_answer: answer } }, ...(disposition === 'completed' ? {} : { results: {} }) });
+    for (const answer of [{ answer: 'yes', text: '' }, { answer: 'no', text: 'x'.repeat(2000) }]) {
+      assert.deepEqual(parseCheckpoint(answered(answer)).attempts[visit]?.cap_answer, answer);
+    }
+    for (const bad of [answered({ answer: 'maybe', text: '' }), answered({ answer: 'yes' }), answered({ answer: 'yes', text: 'x'.repeat(2001) }), answered({ answer: 'yes', text: '', at: created }), answered({ answer: 'yes', text: '' }, 'active')]) {
+      assert.throws(() => parseCheckpoint(bad), { code: 'checkpoint_malformed' }, JSON.stringify(bad).slice(0, 80));
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

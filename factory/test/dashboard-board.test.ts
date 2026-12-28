@@ -13,12 +13,13 @@ import { jobDetail, jobsPayload } from '../src/dashboard-payloads.js';
 import type { Job } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { FactoryError } from '../src/errors.js';
-import { lastWords, type OwnStepsView, projectOwnSteps, readOwnSteps } from '../src/own-steps-view.js';
+import { lastWords, ownStepSummary, type OwnStepsView, projectOwnSteps, readOwnSteps } from '../src/own-steps-view.js';
 import { recordLaunchedResult } from '../src/review-result-store.js';
 import { type OwnResultDetails, type ReviewResult, skillResult } from '../src/review-results.js';
 import { followJobs } from '../src/runner.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
+import { loadPage } from './support/fake-dom.js';
 import { taskSha256 } from '../src/task-file.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import type { Node, Predicate, Step, Template } from '../src/workflow-schema.js';
@@ -641,6 +642,48 @@ test('own steps: the step in place at a stop is failed, asks, has its result or 
   assert.equal(ownView('score', [...before, ['score', 'fail']], 'needs_human', 'own_command_failed', code3)!.steps[3]!.exit_code, 3);
 });
 
+test('own steps: a step at its used-up edge asks and is marked, also in the short form; after an answer it shows its own failure while that visit is its latest one', () => {
+  const visits: OwnVisit[] = [['theme', 'pass'], ['like_it', 'fail'], ['theme', 'pass'], ['like_it', 'fail']];
+  const failure = { status: 'fail', findings: [], own: { exit_code: 3 } } as unknown as ReviewResult;
+  const saved = new Map([['like_it', failure]]);
+  // The step after the last visit, whose cap a person has answered or not.
+  const shown = (at: string, ended: OwnVisit[], state: Job['state'], answer?: 'yes' | 'no', code?: string) => {
+    const checkpoint = ownCheckpoint(at, ended);
+    if (answer !== undefined) {
+      checkpoint.attempts[ownAttempt(visits.length)]!.cap_answer = { answer, text: 'Good enough.' };
+    }
+    const view = projectOwnSteps(OWN_WORKFLOW, checkpoint, { state, ...(code === undefined ? {} : { error: { code, message: '' } }) }, saved)!;
+    const { edges: _edges, ...step } = view.steps[1]!;
+    return { step, place: ownStepSummary(view), first: view.steps[0]!.state };
+  };
+  const like = { id: 'like_it', kind: 'command', visits: 2 };
+  const asks = shown('like_it', visits, 'needs_human', undefined, 'workflow_edge_question');
+  assert.deepEqual([asks.step, asks.place], [{ ...like, state: 'asks', capped: true }, { ...like, state: 'asks', capped: true, number: 2, total: 6 }]);
+  const failed = { ...like, state: 'failed', exit_code: 3 };
+  for (const answer of ['yes', 'no'] as const) {
+    // The answer is saved and its route not taken yet. The job can also be paused there.
+    for (const state of ['running_step', 'paused'] as const) {
+      const said = shown('like_it', visits, state, answer);
+      assert.deepEqual([said.step, said.place], [failed, { ...like, state: 'failed', number: 2, total: 6 }], `${answer} ${state}`);
+    }
+  }
+  // Yes leads on and No leads back: the failure stays until the step runs again.
+  assert.deepEqual(shown('score', [...visits, ['score', 'active']], 'running_step', 'yes').step, failed);
+  const back = shown('theme', [...visits, ['theme', 'active']], 'running_step', 'no');
+  assert.deepEqual([back.step, back.first], [failed, 'running']);
+  assert.deepEqual(shown('score', [...visits, ['score', 'pass']], 'completed', 'yes').step, failed);
+  // After a No on an edge to the step itself, and before that visit has an attempt, it shows the new visit.
+  for (const ended of [visits, [...visits, ['like_it', 'active'] as OwnVisit]]) {
+    const checkpoint = ownCheckpoint('like_it', ended);
+    checkpoint.attempts[ownAttempt(visits.length)]!.cap_answer = { answer: 'no', text: '' };
+    checkpoint.position.attempt = ended === visits ? null : checkpoint.position.attempt;
+    const { edges: _edges, ...step } = projectOwnSteps(OWN_WORKFLOW, checkpoint, { state: 'running_step' }, saved)!.steps[1]!;
+    assert.deepEqual(step, { ...like, visits: 3, state: 'running' });
+  }
+  // A job that is already parked at the old stop shows the failure, without the mark.
+  assert.deepEqual(shown('like_it', visits, 'needs_human', undefined, 'workflow_edge_cap').step, failed);
+});
+
 test('own steps: the details of a result: an exit code, an answer, and the changes that a skill asks for', () => {
   const finding = { severity: 'major', path: null, line: null, text: 'Say hello.', source: 'theme' } as const;
   const saved = new Map([
@@ -745,6 +788,40 @@ test('own steps: a job\'s row has its step in place and the detail all steps wit
     await spoil();
     assert.deepEqual((await detail()).own_steps!.steps[3], { id: 'score', kind: 'command', state: 'passed', visits: 1, edges: [{ to: 'record', back: false, status: 'fail' }] });
   }
+});
+
+test('own steps: the card of a used-up edge stays under Needs you with its question while a coordinator is connected in a workspace that lands by itself, where an ordinary stop is the coordinator\'s', async () => {
+  const { jobs, own, digest, bind, save, row } = await savedOwnJob('own-steps-capped');
+  const checkpoint = ownCheckpoint('like_it', [['theme', 'pass'], ['like_it', 'fail'], ['theme', 'pass'], ['like_it', 'fail']], digest);
+  await bind(checkpoint, 4, { summary: 'Too loud.', exit_code: 3 });
+  await save(checkpoint);
+  const question = 'The step like_it sent the work back to theme 1 time, the most this workflow allows. Is its result good enough to go on?';
+  const stop = async (code: string, message: string) => {
+    await jobs.write({ ...own, state: 'needs_human', updated_at: new Date().toISOString(), error: { code, message } });
+    return row();
+  };
+  const cardOf = async (shown: Awaited<ReturnType<typeof row>>) => {
+    const coordinator = { status: { text: 'Landing T-1', at: new Date().toISOString() }, questions: [], link: null, status_requested_at: null };
+    const page = await loadPage(new URL('../../static/', import.meta.url), (path) => (path === 'api/jobs' ? { jobs: [shown], landings: [] } : path === 'api/coordinator' ? coordinator : undefined));
+    page.location.hash = '#board';
+    page.document.dispatch('DOMContentLoaded');
+    await page.flush();
+    const stream = page.streams.at(-1)!;
+    for (const [event, data] of [['open', undefined], ['coordinator', {}], ['jobs', { jobs: [shown], landings: [] }], ['workspaces', { workspaces: [{ ...workspaceRow('app'), auto_land: true }] }], ['tickets', { tickets: [], archived: [], queue: null, chains: [], job_lands_after: [] }]] as const) {
+      stream.emit(event, data);
+    }
+    await page.flush();
+    const found = (column: 'you' | 'working') => page.$(`list-${column}`).querySelectorAll('.card').filter((card) => card.dataset.key === 'app/T-2');
+    const [mine, theirs] = [found('you'), found('working')];
+    const card = mine[0] ?? theirs[0]!;
+    return { mine: mine.length, theirs: theirs.length, said: ['.say', '.asked'].map((part) => card.querySelector(part)?.textContent), buttons: card.querySelectorAll('.btn').map((node) => node.textContent), count: page.$('count-you').textContent };
+  };
+  const asked = await stop('workflow_edge_question', question);
+  assert.deepEqual([asked.home_user_only, asked.own_step], [true, { id: 'like_it', kind: 'command', state: 'asks', visits: 2, capped: true, number: 2, total: 6 }]);
+  assert.deepEqual(await cardOf(asked), { mine: 1, theirs: 0, said: ['Like it waits for your answer, 2nd time', question], buttons: ['Open the decision'], count: '1' });
+  const parked = await stop('workflow_edge_cap', 'Workflow edge again reached limit 1.');
+  const other = await cardOf(parked);
+  assert.deepEqual([other.mine, other.theirs, other.said[1], other.count], [0, 1, undefined, '0']);
 });
 
 test('own steps: an old run, a job past its first change and a checkpoint that is missing, unreadable or of another workflow leave the row and the detail as they are without steps', async () => {

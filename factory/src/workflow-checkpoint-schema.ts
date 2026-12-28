@@ -4,6 +4,7 @@
 // Record Git effect intent before the write and the receipt after it. If the receipt is
 // missing after a crash, probe the repository before repeating a potentially completed write.
 import { z } from 'zod';
+import { MAX_SUMMARY_CHARS } from './last-review.js';
 import type { DeliveryResultRef } from './review-result-store.js';
 import { BASELINE_DISPOSITIONS, type E2eBaselineDisposition } from './e2e-baseline-report.js';
 import { ATTEMPT_ID, attemptId as newAttemptId, DELIVERY_STEPS, type DeliveryStep, RESULT_SEVERITIES, RESULT_STATUSES, RESULT_STEPS, type ResultStep } from './review-results.js';
@@ -55,6 +56,12 @@ export interface OwnLaunch {
   iteration: number;
 }
 
+// The text is redacted. It is empty when the person wrote no words.
+export interface CapAnswer {
+  answer: 'yes' | 'no';
+  text: string;
+}
+
 export interface AttemptRecord {
   stepId: string;
   startedAt: string;
@@ -76,6 +83,9 @@ export interface AttemptRecord {
   admitted_turn?: string;
   // Written with the admission of an own step's session. Only that session can answer for this visit.
   own_launch?: OwnLaunch;
+  // A person's answer when this visit's failure edge had used its cap. Written with the route that it
+  // chose. The visit's own result stays the failure.
+  cap_answer?: CapAnswer;
   // IDs of sessions already charged to usage.
   settled_sessions?: string[];
   // Compared against the frozen delivery target.
@@ -303,6 +313,8 @@ const attemptRecord = z.strictObject({
   adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), judged: z.literal(true).optional(), sourceRef: commandSource.optional(),
   accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
   admitted_at: time.optional(), admitted_turn: attemptId.optional(), own_launch: z.strictObject({ session: attemptId, iteration: count }).optional(), settled_sessions: z.array(attemptId).optional(),
+  // The limit is read at the check, because last-review.ts and this module can load each other.
+  cap_answer: z.strictObject({ answer: z.enum(['yes', 'no']), text: z.string().refine((text) => text.length <= MAX_SUMMARY_CHARS) }).optional(),
   e2eBaseline: z.strictObject({ disposition: z.enum(BASELINE_DISPOSITIONS), target_commit: z.string().regex(COMMIT), path: z.string().min(1).nullable(), sha256: sha256.nullable() }).optional(),
   conflict_record: z.strictObject({ sha256 }).optional(),
   turn_stamp: z.strictObject({ role: z.literal('rebase'), turn: attemptId, at: time, iteration, iterations: count }).optional(),
@@ -493,6 +505,9 @@ export function acceptTargets(checkpoint: Pick<WorkflowCheckpointV1, 'attempts' 
 
 function boundCoherently(record: AttemptRecord): boolean {
   const { adapterAttempt, resultRef, own_launch: launch, judged } = record;
+  if (record.cap_answer !== undefined && record.disposition !== 'completed') {
+    return false;
+  }
   if (judged === true && (resultRef === undefined || launch === undefined)) {
     return false;
   }

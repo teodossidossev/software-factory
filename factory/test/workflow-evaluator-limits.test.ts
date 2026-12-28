@@ -135,6 +135,39 @@ test('the uses below the cap pass and the use at it stops; edges sharing an endp
   assert.partialDeepStrictEqual(evaluateSequential(classic, at('e2e'), result('e2e', 'fail'), context({ facts: { fix_due: false } })), { kind: 'needs_human', reason: { code: 'unhandled_result' } });
 });
 
+test('a failure edge at its cap leads on once when the caller names it: it counts as usual, every other edge and every later evaluation stops, and so do the round and cost limits', () => {
+  const back = edge('back', 'b', 'fail', 'a', { cap: 2 });
+  const workflow = mini([step('a'), step('b')], [back, edge('again', 'b', 'findings', 'b', { cap: 1 })]);
+  const spent = at('b', { iterations: 3, edgeUses: { 0: 2, 1: 1 } });
+  const decide = (pastCap?: number, position = spent, status: 'fail' | 'findings' = 'fail', extra: Partial<WorkflowContext> = {}, of = workflow): unknown =>
+    evaluateSequential(of, position, result('b', status, status === 'findings' ? [blocker] : []), context(extra), undefined, pastCap);
+  const capped = { kind: 'needs_human', at: 'b', iterationDelta: 0, reason: { code: 'edge_cap', edgeId: 'back', edgeIndex: 0, cap: 2 } };
+  assert.deepEqual(decide(0), { source: spent, findings: [], kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'back', edgeIndex: 0 }, iterationDelta: 1, incrementEdgeIndex: 0 });
+  // Without the index, with that of another edge, and at the next failure it stops.
+  assert.partialDeepStrictEqual(decide(), capped);
+  assert.partialDeepStrictEqual(decide(1), capped);
+  assert.partialDeepStrictEqual(decide(undefined, at('b', { iterations: 4, edgeUses: { 0: 3, 1: 1 } })), capped);
+  // The index lets no edge pass that another result selects.
+  const other = { kind: 'needs_human', reason: { code: 'edge_cap', edgeId: 'again', edgeIndex: 1, cap: 1 } };
+  assert.partialDeepStrictEqual(decide(0, spent, 'findings'), other);
+  assert.partialDeepStrictEqual(decide(1, spent, 'findings'), other);
+  // A self edge is one retry more.
+  const self = mini([step('a'), step('b')], [edge('self', 'b', 'fail', 'b', { cap: 2 })]);
+  assert.partialDeepStrictEqual(decide(0, spent, 'fail', {}, self), { kind: 'retry', to: 'b', iterationDelta: 1, incrementEdgeIndex: 0 });
+  // An edge whose cap has no value stays stopped.
+  const unset = mini([step('a'), step('b')], [edge('back', 'b', 'fail', 'a', { cap: { setting: 'SF_GATE_MAX_ROUNDS' } })]);
+  assert.partialDeepStrictEqual(decide(0, spent, 'fail', {}, unset), { kind: 'needs_human', reason: { code: 'unresolved_edge_cap' } });
+  // The limits of the whole job hold, and nothing is counted then.
+  const limited = (limits: Record<string, unknown>): EffectiveWorkflow => mini([step('a'), step('b')], [back], { ...NO_CAPS, ...limits });
+  for (const [stopped, code] of [
+    [decide(0, spent, 'fail', {}, limited({ iterations: 3 })), 'iteration_cap'],
+    [decide(0, spent, 'fail', { usage: { claude_usd: used(5), codex_tokens: used(0) } }, limited({ cost_usd: 5 })), 'cost_cap'],
+  ] as const) {
+    assert.partialDeepStrictEqual(stopped, { kind: 'needs_human', reason: { code }, iterationDelta: 0 });
+    assert.equal(Object.hasOwn(stopped as object, 'incrementEdgeIndex'), false, code);
+  }
+});
+
 test('a cap naming a setting reads the caller\'s resolved value; unresolved, zero, negative or fractional values stop before traversal', async () => {
   const workflow = mini([step('a'), step('b')], [edge('back', 'b', 'fail', 'a', { cap: { setting: 'SF_GATE_MAX_ROUNDS' } })]);
   const decide = (settings: WorkflowContext['edgeCapSettings'], uses = 0): unknown => evaluateSequential(workflow, at('b', { edgeUses: { 0: uses } }), result('b', 'fail'), context({ edgeCapSettings: settings }));

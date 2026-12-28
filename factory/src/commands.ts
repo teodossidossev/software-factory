@@ -154,7 +154,7 @@ export const COMMANDS = {
   },
   answer: {
     name: 'answer', args: ['<workspace>', '<ticket>', 'yes|no', '[text...]'],
-    description: 'Answer the workflow step that waits for you, without running it again: yes is a pass, no a fail, and your words are the step\'s result',
+    description: 'Answer the workflow that waits for you, with optional words. Yes goes on. No follows the workflow\'s failure route when it has one.',
     run: (s, [w = '', t = '', answer = '', ...words]) => s.execution.answerStep(w, t, answer, words.join(' ')),
   },
   accept: {

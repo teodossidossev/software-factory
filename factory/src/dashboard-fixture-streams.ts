@@ -110,12 +110,16 @@ export const OWN_STEPS: Readonly<Record<string, OwnStepsView>> = {
   'SF-20': { current: 0, steps: [ownStep('publish_page', 'command', 'asks')] },
   'SF-23': { current: 1, steps: [ownStep('compare_greetings', 'skill', 'passed'), ownStep('go_on', 'question', 'asks')] },
   'SF-30': { current: 0, steps: [ownStep('idea', 'skill', 'failed', { changes: true }), ownStep('like_it', 'question'), ownStep('score', 'skill')] },
+  'SF-31': { current: 1, steps: [
+    ownStep('score', 'command', 'passed', { visits: 2, exit_code: 0 }),
+    ownStep('listen', 'command', 'asks', { visits: 2, capped: true, edges: [{ to: 'score', back: true, status: 'fail', cap: 1 }] }), ownStep('publish', 'skill'),
+  ] },
 };
 // The step in place, for the job's row.
 export function ownStepOf(ticket: string): Pick<JobRow, 'own_step'> {
   const view = OWN_STEPS[ticket];
   const step = view?.steps[view.current ?? -1];
-  return view === undefined || step === undefined ? {} : { own_step: { id: step.id, kind: step.kind, state: step.state, visits: step.visits, number: view.steps.indexOf(step) + 1, total: view.steps.length } };
+  return view === undefined || step === undefined ? {} : { own_step: { id: step.id, kind: step.kind, state: step.state, visits: step.visits, ...(step.capped === true ? { capped: true as const } : {}), number: view.steps.indexOf(step) + 1, total: view.steps.length } };
 }
 
 // The saved result beside each workflow step's entry. A step begins when the entry before it ends.
@@ -150,6 +154,18 @@ export const QUESTION_STREAM: StreamEntry[] = [
   { k: '0', ts: at('10:49'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
   { k: '1', ts: at('11:00'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'Readers remember the short greeting. The long one says the same twice.', comments: 0, to_fix: 0, error: null, findings: [] },
   { k: '2', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code: 'workflow_question', msg: QUESTION, stop_code: 'workflow_question', stop_kind: 'decision' },
+];
+// A check has sent the work back as often as its workflow allows, and has failed again. The Stream is
+// short, so that its stop stays in sight above the message box.
+export const CAP_ASKED_AT = at('11:00');
+export const CAP_QUESTION = 'The step listen sent the work back to score 1 time, the most this workflow allows. Is its result good enough to go on?';
+const ran = (k: string, time: string, step: string, exit_code: number, error: string | null = null): StreamEntry =>
+  ({ k, ts: at(time), it: 0, who: 'factory', t: 'own_step', step, summary: '', comments: 0, to_fix: 0, exit_code, error, findings: [] });
+const listened = (k: string, time: string): StreamEntry => ran(k, time, 'listen', 1, 'It ended with exit code 1.');
+export const CAP_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('10:48'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  ran('1', '10:53', 'score', 0), listened('2', '10:54'), ran('3', '10:59', 'score', 0), listened('4', '11:00'),
+  { k: '5', ts: CAP_ASKED_AT, it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code: 'workflow_edge_question', msg: CAP_QUESTION, stop_code: 'workflow_edge_question', stop_kind: 'decision' },
 ];
 
 export const STREAM: StreamEntry[] = [

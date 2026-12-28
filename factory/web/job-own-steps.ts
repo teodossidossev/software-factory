@@ -2,6 +2,9 @@
 // in place in one sentence, and the jump to a step's latest entry in the Stream.
 'use strict';
 
+// A question asks the user, and so does a step of any kind that has used up its rounds. The user's
+// answer to a command without a result says only how that command ended.
+const asksYou = ({ kind, capped }: Pick<OwnStepView, 'kind' | 'capped'>): boolean => kind === 'question' || capped === true;
 const visitWords = (visits: number): string => (visits < 2 ? '' : `, ${ordinal(visits)} time`);
 
 // Undefined for a job that has no step in place, whose pages keep the words of its state.
@@ -14,7 +17,7 @@ function ownStepSentence(job: JobSummary): string | undefined {
   const words = job.state === 'paused' ? `Paused at ${name}`
     : job.state === 'waiting_limit' ? `Waiting for limits at ${name}`
     : job.state === 'aborted' ? `Aborted at ${name}`
-    : step.state === 'asks' ? (step.kind === 'question' ? `${name} waits for your answer` : `${name} has no result`)
+    : step.state === 'asks' ? (asksYou(step) ? `${name} waits for your answer` : `${name} has no result`)
     : step.state === 'failed' ? judgedStop(job)?.reason ?? `${name} failed`
     : job.state === 'needs_human' ? `Stopped at ${name}`
     : `${name} is running`;
@@ -32,7 +35,7 @@ const HELD_WORDS: Readonly<Partial<Record<JobState, string>>> = { paused: 'pause
 function ownStepNote(step: OwnStepView, held: string | undefined): string {
   const said = step.answer === undefined ? undefined : `you said ${step.answer === 'yes' ? 'Yes' : 'No'}`;
   const notes: Readonly<Record<OwnStepView['state'], string>> = {
-    waiting: 'not yet', running: held ?? 'running', asks: step.kind === 'question' ? 'your answer' : 'no result', passed: said ?? 'done',
+    waiting: 'not yet', running: held ?? 'running', asks: asksYou(step) ? 'your answer' : 'no result', passed: said ?? 'done',
     failed: said ?? (step.changes === true ? 'asked for changes' : step.exit_code === undefined ? 'failed' : `failed, exit code ${step.exit_code}`), left_out: 'left out',
   };
   return `${notes[step.state]}${visitWords(step.visits)}`;

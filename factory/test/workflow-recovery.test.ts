@@ -17,7 +17,7 @@ import { buildWorkflow, type EffectiveWorkflow } from '../src/workflow.js';
 import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, effectKey, type EffectIntent, type EffectProof, type SessionReference, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import type { ProviderLimit } from '../src/workflow-evaluator.js';
-import { recoverWorkflow, type RecoveryOptions, type RecoveryOutcome } from '../src/workflow-recovery.js';
+import { contextOf, recoverWorkflow, type RecoveryOptions, type RecoveryOutcome } from '../src/workflow-recovery.js';
 import { readVerifiedSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { budgetEventId, type BudgetWarning, type FrozenBudgetFuse } from '../src/workflow-budget.js';
 import { BudgetRefusal } from '../src/workflow-checkpoint-budget.js';
@@ -240,6 +240,30 @@ test('a completed failure takes its retry edge, charged once; an unhandled one s
   // The user's decision leaves the stop.
   await store.stageDecision('user:1', { source: positionOf(checkpointOf(stopped)), findings: [], iterationDelta: 0, kind: 'advance', to: 'c', rule: { kind: 'sequential' } });
   readyAt(await recover(store), 'c');
+});
+
+test('contextOf reads a pass without findings only for the latest visit that a Yes at its cap answered; the saved results stay as they are', async () => {
+  const store = await job();
+  const finding = { severity: 'blocker', path: null, line: null, text: 'broken', source: 'a' } as const;
+  const first = readyAt(await recover(store), 'a');
+  await store.completeAttempt({ stepId: 'a', attempt: first, status: 'fail', findings: [finding] }, { claude: 1 });
+  const answer = (attempt: string, said: 'yes' | 'no'): Promise<WorkflowCheckpointV1> => store.amend((next) => {
+    next.attempts[attempt]!.cap_answer = { answer: said, text: 'Good enough.' };
+    return true;
+  });
+  const read = (checkpoint: WorkflowCheckpointV1): unknown => contextOf(checkpoint, NOW, undefined).results.a;
+  const failed = { stepId: 'a', attempt: first, status: 'fail', findings: [finding] };
+  assert.deepEqual(read((await store.load())!), failed);
+  assert.deepEqual(read(await answer(first, 'no')), failed);
+  const yes = await answer(first, 'yes');
+  assert.deepEqual([read(yes), yes.results.a], [{ stepId: 'a', attempt: first, status: 'pass', findings: [] }, failed]);
+  // The next visit of the step has a result of its own, and the answer to the visit before says nothing of it.
+  const retried = await store.stageDecision(`result:${first}`, { source: positionOf(yes), findings: [finding], iterationDelta: 1, kind: 'retry', to: 'a', rule: { kind: 'edge', edgeId: 'a_retry', edgeIndex: 0 }, incrementEdgeIndex: 0 });
+  assert.equal(retried.attempts[first]?.cap_answer?.answer, 'yes');
+  const second = readyAt(await recover(store), 'a');
+  await store.completeAttempt({ stepId: 'a', attempt: second, status: 'fail', findings: [] }, { claude: 1 });
+  const later = (await store.load())!;
+  assert.deepEqual([read(later), later.attempts[first]?.cap_answer], [{ stepId: 'a', attempt: second, status: 'fail', findings: [] }, { answer: 'yes', text: 'Good enough.' }]);
 });
 
 test('an advance to the end completes and holds; a human step stops there', async () => {

@@ -81,6 +81,8 @@ const COMMANDS = ['#fixture/SF-19', '#fixture/SF-20'];
 const QUESTION = '#fixture/SF-23';
 // The stop at a judgement, which the stop words and the step in place draw.
 const JUDGED = '#fixture/SF-30';
+// The question at a used-up edge.
+const CAPPED = '#fixture/SF-31';
 const OWN_WORKFLOW = [RUNNING_STEP, COMPLETED, `${COMPLETED}/changes`, `${COMPLETED}/mr`];
 // The Merge request screens of the four managed previews, in PAGES order.
 const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixture/${ticket}/mr`);
@@ -144,7 +146,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // screen: the ready job's, the landing job's and the archived run's.
     // The composer's also those of a workflow without an Implementer, which has its actions there: the
     // running step's, the completed job's, a command's two stops and the question's.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, ...LANDING_MR]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS]],
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ...LANDING_MR]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
@@ -152,7 +154,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]],
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ...LANDING_MR, ...PREVIEW_MR]],
     // The steps of a workflow without an Implementer: its jobs, and the Board, whose cards say the step.
-    ['job-own-steps.ts', ['#board', RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED]],
+    ['job-own-steps.ts', ['#board', RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED, CAPPED]],
     // The files of the completed job's command.
     ['step-files.ts', [COMPLETED]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
@@ -215,7 +217,7 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   assert.deepEqual([legacyOf(['factory/web/goals.ts']), legacyOf(['factory/web/reports.ts'])], [['#goals'], ['#digest', '#stats']]);
   for (const [name, hashes] of [
     ['board.ts', ['#board']], ['coordinator.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['home.ts', ['#board', '#home']],
-    ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED]], ['job-own-steps.ts', ['#board', '#home', RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED]],
+    ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED]], ['job-own-steps.ts', ['#board', '#home', RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED, CAPPED]],
   ] as const) {
     assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
   }
@@ -502,7 +504,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', GARDEN, J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, ...LANDING_MR];
+  const hashes = ['#board', GARDEN, J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ...LANDING_MR];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -1148,6 +1150,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     '/api/jobs/fixture/SF-17', '/api/jobs/fixture/SF-17/stream', '/api/jobs/fixture/SF-18', '/api/jobs/fixture/SF-18/stream', '/api/jobs/fixture/SF-18/changes',
     '/api/jobs/fixture/SF-19', '/api/jobs/fixture/SF-19/stream', '/api/jobs/fixture/SF-20', '/api/jobs/fixture/SF-20/stream',
     '/api/jobs/fixture/SF-23', '/api/jobs/fixture/SF-23/stream', '/api/jobs/fixture/SF-30', '/api/jobs/fixture/SF-30/stream',
+    '/api/jobs/fixture/SF-31', '/api/jobs/fixture/SF-31/stream',
   ];
   for (const path of reads) {
     assert.equal(fixtureReply(path, new URLSearchParams())?.kind, 'json', path);
@@ -1187,7 +1190,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const [compared] = (jsonOf('/api/jobs/fixture/SF-18/stream', 'from=0') as StreamPage).entries.flatMap((entry) => (entry.t === 'own_step' && entry.step === 'compare_greetings' ? [entry.summary] : []));
   assert.ok(compared);
   assert.deepEqual(own.map((row) => row.own_workflow), [undefined, { result: compared }]);
-  assert.deepEqual(['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-23', 'SF-30', 'SF-1'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).job.own_workflow), [{ result: null }, { result: compared }, { result: null }, { result: null }, { result: null }, { result: null }, undefined]);
+  assert.deepEqual(['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-23', 'SF-30', 'SF-31', 'SF-1'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).job.own_workflow), [{ result: null }, { result: compared }, { result: null }, { result: null }, { result: null }, { result: null }, { result: null }, undefined]);
   assert.deepEqual([Date.parse(own[1]!.updated_at) - Date.parse(own[1]!.created_at), PAGES.get(COMPLETED)], [2 * 3600_000, {
     selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"])'
       + ':has([data-own-step="count_letters"] img[data-loaded]):has([data-own-step="count_letters"] audio):has([data-own-step="count_letters"] [aria-label="Read text of letters.csv"]) li.e',
@@ -1223,16 +1226,27 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   }
   // The two jobs at a command's stop, with Retry and Abort, and where nobody knows how the command
   // ended with a person's two answers between them. The question offers the two answers and Abort, and
-  // the judgement Retry and Abort.
-  const stops = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => [...COMMANDS, QUESTION, JUDGED].includes(`#fixture/${row.ticket}`));
+  // the judgement Retry and Abort. The used-up edge offers the answers, Restart and Abort.
+  const stops = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => [...COMMANDS, QUESTION, JUDGED, CAPPED].includes(`#fixture/${row.ticket}`));
   assert.deepEqual(stops.map((row) => [row.ticket, row.state, row.early_step, row.error?.code, row.stop_code, row.actions.map(({ action }) => action)]), [
     ['SF-19', 'needs_human', true, 'own_command_failed', 'own_command_failed', ['retry', 'abort']], ['SF-20', 'needs_human', true, 'own_command_unknown', 'own_command_unknown', ['retry', 'answer-yes', 'answer-no', 'abort']],
     ['SF-23', 'needs_human', true, 'workflow_question', 'workflow_question', ['answer-yes', 'answer-no', 'abort']],
     ['SF-30', 'needs_human', true, 'own_step_failed', 'own_step_failed', ['retry', 'abort']],
+    ['SF-31', 'needs_human', true, 'workflow_edge_question', 'workflow_edge_question', ['answer-yes', 'answer-no', 'restart', 'abort']],
   ]);
+  // The used-up edge as the server sends it: the user's alone, with the sentence of its step, edge and
+  // cap, in the row, in the detail and in the Stream. The row and the detail mark the step in place.
+  const capped = stops.find((row) => row.ticket === 'SF-31')!;
+  const { own_steps: cappedSteps } = jsonOf('/api/jobs/fixture/SF-31') as JobDetail;
+  assert.deepEqual([capped.stop_kind, capped.home_user_only, capped.own_step], ['decision', true, { id: 'listen', kind: 'command', state: 'asks', visits: 2, capped: true, number: 2, total: 3 }]);
+  assert.deepEqual([cappedSteps!.current, cappedSteps!.steps.map(({ id, state, visits, capped: mark }) => [id, state, visits, mark])], [1, [['score', 'passed', 2, undefined], ['listen', 'asks', 2, true], ['publish', 'waiting', 0, undefined]]]);
+  const [used] = cappedSteps!.steps[1]!.edges;
+  assert.equal(capped.error!.message, `The step listen sent the work back to ${used!.to} ${used!.cap} time, the most this workflow allows. Is its result good enough to go on?`);
+  const lastAsked = (jsonOf('/api/jobs/fixture/SF-31/stream', 'from=0') as StreamPage).entries.at(-1)!;
+  assert.deepEqual([lastAsked.t === 'state' && [lastAsked.code, lastAsked.msg], lastAsked.ts], [['workflow_edge_question', capped.error!.message], capped.updated_at]);
   // The judgement's row as the server sends one: only the user may decide it, at the first of the three
   // steps of the workflow symphony. Its Stream has the same message.
-  const judged = stops.at(-1)!;
+  const judged = stops.find((row) => row.ticket === 'SF-30')!;
   assert.deepEqual([judged.error!.message, judged.stop_kind, judged.home_user_only, judged.own_step], [
     judgementStop('idea', 2, false), 'error', true, { id: 'idea', kind: 'skill', state: 'failed', visits: 1, number: 1, total: 3 },
   ]);
@@ -1246,7 +1260,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // Each of their steps has its result beside the entry, which the parser of a saved result reads
   // whole: its step, status, end and cost, the words, the count of changes and the comments of the entry,
   // and the time it took.
-  const ends = ['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-30'].map((ticket) => {
+  const ends = ['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-30', 'SF-31'].map((ticket) => {
     const saved = (jsonOf(`/api/jobs/fixture/${ticket}`) as { review_results: unknown[] }).review_results;
     const results = saved.map((value) => parseResult(JSON.parse(JSON.stringify(value))) as ReviewResult);
     assert.deepEqual(results, saved, ticket);
@@ -1263,6 +1277,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     [['read_greetings', 'pass', undefined, undefined, 0.4, 360, undefined], ['count_letters', 'pass', 0, undefined, 0, 60, undefined], ['go_on', 'pass', undefined, 'yes', 0, 180, undefined], ['compare_greetings', 'pass', undefined, undefined, 0.4, 420, undefined]],
     [['count_letters', 'fail', 2, undefined, 0, 60, undefined]], [['publish_page', 'fail', null, undefined, 0, 600, undefined]],
     [['idea', 'fail', undefined, undefined, 0.4, 300, 2]],
+    [['score', 'pass', 0, undefined, 0, 300, undefined], ['listen', 'fail', 1, undefined, 0, 60, undefined], ['score', 'pass', 0, undefined, 0, 300, undefined], ['listen', 'fail', 1, undefined, 0, 60, undefined]],
   ]);
   assert.deepEqual(jsonOf('/api/jobs/fixture/SF-18/changes'), { base: { ref: 'main', commit: null }, iterations: [] });
   // The Digest's Today has the completed run, at the moment its Stream says it completed, and the digest was made after it.

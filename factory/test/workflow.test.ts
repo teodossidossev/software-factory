@@ -43,7 +43,7 @@ import { loadEnvFile } from '../src/env-file.js';
 import type { SkillList } from '../src/planning-skills.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
-import { revisionCodexSettings, revisionPolicy, sourcedRevisionPolicy } from '../src/plan-revision-settings.js';
+import { revisionCodexSettings, revisionPolicy, revisionStance, sourcedRevisionPolicy } from '../src/plan-revision-settings.js';
 import { DEFAULT_TASK_CHECK_POLICY, policyOf, resolveTaskCheckPolicy, rulesBudget } from '../src/task-check-settings.js';
 import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview, taskWriteFiles } from '../src/task-file.js';
 import { evaluateSequential } from '../src/workflow-evaluator.js';
@@ -1590,6 +1590,29 @@ test('the plan revision\'s patch: wrong types, unknown fields, an executor other
     `workflow: planning.stages.${index}.claude: Unknown field.`,
     `workflow: planning.stages.${index}.executor: Expected "codex".`,
   ]);
+});
+
+test('the sensitive patterns of a plan revision: the policy of the plan check carries reviews.sensitive_paths of the workspace\'s default workflow, an empty list too; they take the place of the factory\'s own list, which counts where the setting is absent', async () => {
+  const reviews = (base: string, list?: string): string => differences(base, ...(list === undefined ? [] : [`reviews: {sensitive_paths: ${list}}`]));
+  const own = ['env/**'];
+  const cases: Array<[root: string, inPolicy: string[] | undefined]> = [
+    [await settings(), undefined],
+    [await settings(reviews('classic')), undefined],
+    [await settings(reviews('classic', '["conf/**", "*.pem"]')), ['conf/**', '*.pem']],
+    [await settings(reviews('classic', '[]')), []],
+    [await sharing(reviews('classic', '["shared/**"]')), ['shared/**']],
+    [await sharing(reviews('classic', '["shared/**"]'), reviews('shared')), ['shared/**']],
+    [await sharing(reviews('classic', '["shared/**"]'), reviews('shared', '[]')), []],
+    // The other settings of reviews say nothing about them.
+    [await settings(differences('classic', 'reviews: {gate_level: full}')), undefined],
+  ];
+  for (const [root, inPolicy] of cases) {
+    const policy = await resolveTaskCheckPolicy('demo', root);
+    assert.deepEqual(policy, { ...DEFAULT_TASK_CHECK_POLICY, ...(inPolicy === undefined ? {} : { sensitivePaths: inPolicy }) });
+    const stance = revisionStance(true, { kind: 'on', policy }, { planRevision: { rounds: 2, forceMajors: false } });
+    const base = { gate: GATE_ON, model: undefined, timeoutMs: 1000, maxTokens: 50, sensitivePaths: own };
+    assert.deepEqual(revisionCodexSettings(base, stance.policy!).sensitivePaths, inPolicy ?? own);
+  }
 });
 
 test('the plan revision\'s targeted: off without a word and with an explicit false; the shared file\'s true is inherited and the workspace\'s own value wins; it turns no revision on; a wrong type and a wrong stage are refused; the page lists its path and shows it in the YAML alone', async () => {

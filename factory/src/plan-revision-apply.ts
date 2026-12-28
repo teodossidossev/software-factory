@@ -117,7 +117,7 @@ export async function applyRevision(w: RevisionWrites, target: WriteTarget, text
     let written = newSha;
     try {
       if (newSha !== target.textSha) {
-        written = (await writeTask(workspace, target.ticket, text, w.jobs, { expectedSha256: target.textSha, preserveFrontMatter: true, record: recordOf(w, ref, target.textSha) })).sha256;
+        written = (await writeTask(workspace, target.ticket, text, w.jobs, { expectedSha256: target.textSha, verbatim: true, record: recordOf(w, ref, target.textSha) })).sha256;
       }
     } catch (error) {
       await clear();
@@ -239,7 +239,7 @@ export async function recoverRevision(w: RevisionWrites, entry: QueueEntry): Pro
     if (onDisk === apply.intent_sha256 && current.force !== true && !(await w.liveJob(current)) && (await w.history.approvedAt(entry.workspace, entry.ticket, apply.intent_sha256)) === undefined
       && staged?.meta.intent_sha256 === apply.intent_sha256 && taskSha256(staged.text) === apply.new_sha256 && (await replayable(w, current, workspace, task!, staged.meta))
       && belowCap(await w.stance(entry.workspace), state.rounds)) {
-      const written = await writeTask(workspace, entry.ticket, staged.text, w.jobs, { expectedSha256: apply.intent_sha256, preserveFrontMatter: true, record: recordOf(w, entry, apply.intent_sha256) }).then((result) => result.sha256, (error: unknown) => {
+      const written = await writeTask(workspace, entry.ticket, staged.text, w.jobs, { expectedSha256: apply.intent_sha256, verbatim: true, record: recordOf(w, entry, apply.intent_sha256) }).then((result) => result.sha256, (error: unknown) => {
         console.error(`warning: the plan revision of ${keyOf(entry)} could not be written again after a restart (${errorText(error)}); it is dropped.`);
         return undefined;
       });

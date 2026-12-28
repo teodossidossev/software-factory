@@ -34,6 +34,8 @@ export interface TaskCheckPolicy {
   rulesMaxBytes?: number;
   revisionPatch?: PlanRevisionPatch;
   revisionSkills?: SkillList;
+  // The workspace's reviews.sensitive_paths. An empty list counts as set.
+  sensitivePaths?: string[];
   steps?: PlanStep[];
 }
 
@@ -50,10 +52,11 @@ export function policyOf(loaded: Pick<BuiltWorkflow, 'workflow' | 'setIn' | 'tem
   const { workflow } = loaded;
   const stage = workflow.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
   const rulesMaxBytes = workflow.planning?.rules_max_bytes;
+  const sensitivePaths = workflow.reviews?.sensitive_paths;
   const [revisionPatch, revisionSkills, steps] = [revisionPatchOf(workflow), skillListOf(loaded, PLAN_REVISION_STAGE), planStepsOf(loaded)];
   const outsideStage = {
     ...(rulesMaxBytes !== undefined ? { rulesMaxBytes } : {}), ...(revisionPatch !== undefined ? { revisionPatch } : {}), ...(revisionSkills !== undefined ? { revisionSkills } : {}),
-    ...(steps.length > 0 ? { steps } : {}),
+    ...(sensitivePaths !== undefined ? { sensitivePaths } : {}), ...(steps.length > 0 ? { steps } : {}),
   };
   if (stage === undefined) {
     return { ...DEFAULT_TASK_CHECK_POLICY, ...outsideStage };

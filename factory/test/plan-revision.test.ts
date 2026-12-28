@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { answerQuestion, askQuestion, MAX_QUESTION_CHARS, readCoordinator } from '../src/coordinator.js';
@@ -28,15 +28,17 @@ import { type RecheckBoundary, REVISION_DIR, RevisionFiles } from '../src/queue-
 import { saveRegistry, type Workspace } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
 import { SKILL_BLOCKS_LINE } from '../src/skills.js';
-import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, TaskChecks, type TaskChecksOptions, taskSha256, withPolicy } from '../src/task-check.js';
+import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, currentCheckSha256, TaskChecks, type TaskChecksOptions, taskSha256, withPolicy } from '../src/task-check.js';
 import {
   capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
 } from '../src/task-check-codex.js';
-import { DEFAULT_TASK_CHECK_POLICY } from '../src/task-check-settings.js';
+import { DEFAULT_TASK_CHECK_POLICY, gateReader } from '../src/task-check-settings.js';
 import { TASK_DIR } from '../src/task-file.js';
+import { taskWorkflow } from '../src/task-workflow.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { newMarker, removeMarker, updateMarked, writeMarker } from '../src/update.js';
 import { renderJiraPlan, SNAPSHOT_CLOSE, SNAPSHOT_OPEN } from '../src/jira-plan.js';
+import { loadWorkflow } from '../src/workflow.js';
 import type { PlanRevisionPatch } from '../src/workflow-schema.js';
 
 let temp: string;
@@ -136,7 +138,7 @@ async function rig(name: string, overrides: Partial<RevisionRun> = {}): Promise<
     } };
   };
   const run: RevisionRun = {
-    workspace, ticket: 'R-1', task: TASK, findings: revisionFindings(record()), stateDir: state, worktreeRoot: join(temp, name, 'worktrees'), configDir: join(temp, name, 'config'),
+    workspace, ticket: 'R-1', task: TASK, findings: revisionFindings(record()), record: record(), stateDir: state, worktreeRoot: join(temp, name, 'worktrees'), configDir: join(temp, name, 'config'),
     sandbox: true, signal: new AbortController().signal, prepare, ...overrides,
   };
   const settings: CodexCheckSettings = { gate: { on: true, codexPath: join(temp, 'codex') } as CodexCheckSettings['gate'], model: 'gpt-x', timeoutMs: 900_000, maxTokens: 10_000 };
@@ -306,7 +308,7 @@ test('protected lines: a decisions section, quotations, approvals, waivers and g
 
 test('runRevision in both modes: the case of the text frees the planner\'s own items only in the targeted mode, which without a case only adds; the ordinary mode keeps its prompt and its protection whatever the case is', async () => {
   const task = '---\nticket: R-1\ntitle: Revise me\nbase: main\n---\n\n# R-1\n\n## Decisions taken without asking\n\n- One module.\n\n## Files\n\n- src/a.ts\n';
-  const edits = (old: string, next: string) => ({ edits: [{ findings: [1], old, new: next }], answers: [{ finding: 1, result: 'fixed', reason: 'Done.', line: null }] });
+  const edits = (old: string, next: string) => ({ edits: [{ findings: [1], old, new: next }], scope_add: [], scope_remove: [], answers: [{ finding: 1, result: 'fixed', reason: 'Done.', line: null }] });
   const [choice, added] = [edits('- One module.', '- Two modules.'), edits('- src/a.ts', '- src/a.ts\n- src/b.ts')];
   const findings = revisionFindings(record()).slice(0, 1);
   const r = await rig('cases', { task, findings });
@@ -726,7 +728,7 @@ test('a targeted revision through Codex\'s run and the real coordinator: its edi
   const overrides: Partial<PlanRevisionOptions> = {
     gate: async () => ({ kind: 'on', policy: { ...DEFAULT_TASK_CHECK_POLICY, revisionPatch: { targeted: true } } }),
     revise: (target, _settings, signal) => runRevision({ ...codex.run, ...target, signal }, codex.settings, { findBwrap: bwrap, runCodex: fakeCodex(codex, () => answered({
-      edits: [{ findings: [1], old: 'Change the README.', new: 'Change README.md.' }],
+      edits: [{ findings: [1], old: 'Change the README.', new: 'Change README.md.' }], scope_add: [], scope_remove: [],
       answers: [{ finding: 1, result: 'fixed', reason: 'There is one README.', line: null }, { finding: 2, result: 'waits', reason: 'Only you name the ticket.', line: 'title: Revise me' }],
     })) }),
     auto: () => ({ isPending: () => false, trigger: (_workspace, _ticket, reason) => void checked.push(String(reason)) }),
@@ -779,6 +781,80 @@ test('a targeted revision through Codex\'s run and the real coordinator: its edi
   } finally {
     services.forEach((service) => service.close());
   }
+});
+
+test('a changed scope: from the check to the saved Task, over the settings files: the sensitive patterns are those of the workspace\'s default workflow, also for a Task whose own workflow sets others, and the factory\'s own list counts only where the default sets none', async () => {
+  const { SF_CONFIG_DIR } = process.env;
+  const cases: Array<[setting: string, path: string, saves: boolean]> = [
+    ['reviews: {sensitive_paths: ["conf/**"]}', 'conf/app.yml', false],
+    // Sensitive for the Task's own workflow alone, and for the factory's own list alone.
+    ['reviews: {sensitive_paths: ["conf/**"]}', 'lib/x.ts', true],
+    ['reviews: {sensitive_paths: ["conf/**"]}', 'env/y.ts', true],
+    ['reviews: {sensitive_paths: []}', 'env/y.ts', true],
+    ['', 'env/y.ts', false],
+    ['', 'conf/app.yml', true],
+  ];
+  try {
+    for (const [index, [setting, path, saves]] of cases.entries()) {
+      const name = `scope-sensitive-${index}`;
+      const [work, config, state] = ['work', 'config', 'state'].map((part) => join(temp, name, part)) as [string, string, string];
+      process.env.SF_CONFIG_DIR = config;
+      const codex = await rig(`${name}-codex`);
+      const service = await afterRig(name, [], MAJORS, {
+        gate: gateReader(config),
+        codex: { ...codex.settings, sensitivePaths: ['env/**'] },
+        revise: (target, settings, signal) => runRevision({
+          ...target, stateDir: state, worktreeRoot: join(temp, name, 'worktrees'), configDir: config, sandbox: true, signal, prepare: () => prepareRevision(target),
+        }, settings, { findBwrap: bwrap, runCodex: fakeCodex(codex, () => answered({ edits: [], scope_add: [{ findings: [1], path }], scope_remove: [], answers: [{ finding: 1, result: 'fixed', reason: 'It is needed.', line: null }] })) }),
+      });
+      try {
+        await mkdir(join(config, 'workflows', 'app'), { recursive: true });
+        await writeFile(join(config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\n${setting}\nplanning: {plan_revision: {targeted: true}}\n`);
+        await writeFile(join(config, 'workflows', 'app', 'strict.yaml'), 'schema_version: 1\nextends: classic\nreviews: {sensitive_paths: ["lib/**"]}\n');
+        for (const file of ['conf/app.yml', 'lib/x.ts', 'env/y.ts']) {
+          await mkdir(join(work, dirname(file)), { recursive: true });
+          await writeFile(join(work, file), 'x\n');
+        }
+        const git = (...args: string[]): string => execFileSync('git', ['-C', work, '-c', 'user.name=t', '-c', 'user.email=t@example.test', ...args], { encoding: 'utf8' }).trim();
+        git('add', 'conf', 'lib', 'env');
+        git('commit', '-q', '-m', 'initial');
+        const task = TASK.replace('base: main\r\n', 'base: main\r\nworkflow: strict\r\nscope: [README.md]\r\n');
+        assert.deepEqual((await loadWorkflow('app', config, taskWorkflow(task, 'R-1.md'))).workflow.reviews?.sensitive_paths, ['lib/**']);
+        await writeFile(join(work, TASK_DIR, 'R-1.md'), task);
+        await new TicketHistory(state).append('app', 'R-1', { kind: 'written', by: 'context_owner', sha256: taskSha256(task) });
+        const { codex: _codex, ...rest } = record();
+        const sha256 = await currentCheckSha256({ name: 'app', readCheckout: work, workCheckout: work }, 'R-1', task);
+        await service.checks.store.write({ ...rest, sha256, commit: git('rev-parse', 'HEAD'), output: { paraphrase: 'p', files: [], verdict: 'not_ready', findings: [finding('major', 'scope:', `${path} is missing.`, 'missing')] } });
+        await service.revisions.wake();
+        await service.revisions.idle();
+        const [attempt] = await service.revisions.files.attempts(R1);
+        const what = `${setting}: ${path}`;
+        assert.deepEqual([await service.text(), attempt!.error], saves ? [task.replace('[README.md]', `[README.md, ${path}]`), null]
+          : [task, `The revision's answer cannot be used: ${path} is a sensitive file that neither scope: nor may_touch: covers.`], what);
+        const prompt = codex.calls[0]!.prompt;
+        assert.deepEqual(['conf/**', 'lib/**', 'env/**'].map((pattern) => prompt.includes(`\`${pattern}\``)), [setting.includes('conf'), false, setting === ''], what);
+      } finally {
+        service.close();
+      }
+    }
+  } finally {
+    if (SF_CONFIG_DIR === undefined) {
+      delete process.env.SF_CONFIG_DIR;
+    } else {
+      process.env.SF_CONFIG_DIR = SF_CONFIG_DIR;
+    }
+  }
+});
+
+test('runRevision cancelled while Git says what an added path is: cancelled with its tokens, and the checkout goes', async () => {
+  const controller = new AbortController();
+  const task = TASK.replace('base: main\r\n', 'base: main\r\nscope: [README.md]\r\n');
+  const r = await rig('cancel-scope', { task, targeted: true, lastWord: 'planner', signal: controller.signal, findings: [{ ...finding('major', 'scope:', 'src/b.ts is missing.', 'missing'), checkers: ['claude'] }] });
+  const outcome = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => {
+    setImmediate(() => controller.abort());
+    return answered({ edits: [], scope_add: [{ findings: [1], path: 'src/b.ts' }], scope_remove: [], answers: [{ finding: 1, result: 'fixed', reason: 'It is needed.', line: null }] });
+  }) });
+  assert.deepEqual([outcome, r.removed()], [{ ok: false, kind: 'cancelled', error: 'The plan revision was cancelled.', tokens }, 1]);
 });
 
 test('the coordinator question: <ws>/<ticket> first, why and the remaining findings, cut to MAX_QUESTION_CHARS; ask, recover by attribution and time (open or answered) and answer through the coordinator', async () => {

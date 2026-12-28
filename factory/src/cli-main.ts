@@ -191,7 +191,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   });
   const revisions = new PlanRevisions({
     stateDir: config.stateDir, enabled: config.taskCheckAuto, gate: gateReader(configDir()), resolve: (name) => resolveWorkspace(name), entries: async () => (await queueStore.read()).entries,
-    queue: runQueue, checks, auto: () => autoChecks, jobs, history, questions: coordinatorQuestions(config.stateDir), codex: codexSettings(config),
+    queue: runQueue, checks, auto: () => autoChecks, jobs, history, questions: coordinatorQuestions(config.stateDir), codex: { ...codexSettings(config), sensitivePaths: config.sensitivePaths },
     sandboxMissing: () => (config.sandbox === undefined ? 'SF_SANDBOX is off.' : findBwrap() === undefined ? 'there is no bwrap on PATH.' : undefined),
     revise: (target, settings, signal) => runRevision({
       ...target, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, configDir: configDir(), sandbox: config.sandbox !== undefined, signal, prepare: () => prepareRevision(target),

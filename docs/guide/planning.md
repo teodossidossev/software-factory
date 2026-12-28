@@ -531,9 +531,12 @@ transitions:
   they stand on the job's page and send nothing back.
 - **What the next round gets.** The step that runs again reads the judge's comments, as it reads
   what every step before it left.
-- **When it ends.** `cap` says how often the work may go back. After that the job stops, and you
-  restart or abort it. When no transition leads back, the job waits for you after the first judgement,
-  and **Retry** lets the step judge again.
+- **When it ends.** `cap` says how often the work may go back. After that the job asks you whether the
+  result is good enough. **Yes** goes on as if the judge had passed it. **No** sends the work back once
+  more, and the job asks again at the next failure. Your words with either answer reach the steps after
+  it. In a workflow that also changes code the job stops there instead, and you restart or abort it.
+  When no transition leads back, the job waits for you after the first judgement, and **Retry** lets
+  the step judge again.
 - **Where you see it.** The page of the workflow says at the step that a comment asking for a change
   fails it. The value stands in the file alone; the settings have no control for it.
 

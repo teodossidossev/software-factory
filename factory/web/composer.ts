@@ -87,8 +87,11 @@ function renderComposer(): void {
   const offered = listedActions(job).filter((shown) => !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''));
   const shownHere = offered.filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action)));
   const delivery = own ? undefined : shownHere.find((shown) => MR_SCREEN_ACTIONS.includes(shown.action));
+  // The server's label stands at a step before the first change, and on Retry review at a step after
+  // Implement, where the sentence names the button by it.
+  const keepsLabel = (action: string): boolean => earlyStep || (action === 'review' && afterImplement(job.stop_code, job.error?.message) !== undefined);
   const buttons: HTMLElement[] = own ? ownWorkflowActs(job, offered, answers) : shownHere.filter((shown) => !MR_SCREEN_ACTIONS.includes(shown.action))
-    .map((shown) => actionButton(job, shown.action, TRY_AGAIN.includes(shown.action) && !earlyStep ? 'Try again' : shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
+    .map((shown) => actionButton(job, shown.action, TRY_AGAIN.includes(shown.action) && !keepsLabel(shown.action) ? 'Try again' : shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
   if (delivery !== undefined) {
     buttons.unshift(mrLinkButton(job, `btn${delivery.primary ? ' primary' : ''}`));
   }

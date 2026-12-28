@@ -274,9 +274,47 @@ const WORKFLOW_SANDBOX: Readonly<Record<'native' | 'request', StopWords>> = {
     sentence: (job: JobRow) => `${WORKFLOW_SANDBOX_STOP}. Answer the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the job.`,
   },
 };
-// Own-step failures share review_failed. Match the message from ownStepFailed.
+// The stops at a step after Implement share review_failed with the Claude review. Their messages end with
+// what Retry review and a message do there, and an error can stand before that on lines of its own. Keep
+// the first one in sync with ownStepFailed in src/own-step-result.ts, and the others with answerNext in
+// src/execution/reader-fix.ts.
+const STEP_FAILED_END = /(?:^|\n)The step ([a-z][a-z0-9_-]*) failed: [^\n]*\nRetry review runs it again\. A message goes to the Implementer,(?: with what the (?:readers|steps) before it asked for,)? and the reviews follow without the step(?: and the (?:readers|steps) after it)?\.$/;
+const ANSWER_SAVED_END = /(?:^|\n)The answer of the step ([a-z][a-z0-9_-]*) is saved\. Retry review goes on with the next (?:reader|step)\. A message goes to the Implementer,(?: with what the (?:readers|steps) asked for,)? and the reviews follow without the (?:readers|steps) that are left\.$/;
+const NO_CHANGE_END = /(?:^|\n)The step ([a-z][a-z0-9_-]*) has no change for the Implementer\. Retry review goes on with the reviews\. A message goes to the Implementer, and the reviews follow\.$/;
+const UNSENT_END = /(?:^|\n)The changes the (?:step [a-z][a-z0-9_-]* asks|readers asked|steps asked) for \(([1-9]\d*)\) were not sent to the Implementer\. Retry review sends them, and so does a message, before your text\.$/;
+function afterImplementReason(message: string): string | undefined {
+  const failed = STEP_FAILED_END.exec(message)?.[1];
+  if (failed !== undefined) {
+    return `${wpHuman(failed)} could not run`;
+  }
+  const saved = (ANSWER_SAVED_END.exec(message) ?? NO_CHANGE_END.exec(message))?.[1];
+  if (saved !== undefined) {
+    return `The answer of ${wpHuman(saved)} is saved`;
+  }
+  const unsent = Number(UNSENT_END.exec(message)?.[1] ?? 0);
+  return unsent === 0 ? undefined : `${counted(unsent, 'change')} ${unsent === 1 ? 'was' : 'were'} not sent`;
+}
+// What such a message says: what happened, its last line, and the lines before that.
+interface AfterImplement {
+  reason: string;
+  sentence: string;
+  before: string;
+}
+function afterImplement(code: unknown, message: unknown): AfterImplement | undefined {
+  if (code !== 'review_failed' || typeof message !== 'string') {
+    return undefined;
+  }
+  const reason = afterImplementReason(message);
+  const last = message.lastIndexOf('\n') + 1;
+  return reason === undefined ? undefined : { reason, sentence: message.slice(last), before: message.slice(0, last).trim() };
+}
+// A failure whose message was cut before that end still names its step where it stands at the beginning.
 const OWN_STEP_STOP = /^The step ([a-z][a-z0-9_-]*) failed: /;
 function ownStepWords(code: unknown, message: unknown): StopWords | undefined {
+  const after = afterImplement(code, message);
+  if (after !== undefined) {
+    return { reason: after.reason, button: STOPS.review_failed.button, sentence: () => after.sentence };
+  }
   const id = code === 'review_failed' && typeof message === 'string' ? OWN_STEP_STOP.exec(message)?.[1] : undefined;
   if (id === undefined) {
     return undefined;

@@ -174,7 +174,7 @@ export const E2E_BASELINE_INCONCLUSIVE = 'The comparison of the failed E2E specs
 
 export type Phase = 'working' | 'awaiting_review' | 'preparing_mr';
 const PHASES: Readonly<Record<string, Phase>> = {
-  implement: 'working', fix: 'working', skill: 'awaiting_review',
+  implement: 'working', fix: 'working', skill: 'awaiting_review', run: 'awaiting_review', question: 'awaiting_review',
   claude_review: 'awaiting_review', codex_gate: 'awaiting_review', review_stop: 'awaiting_review', clean: 'awaiting_review', simplify: 'awaiting_review',
   tests: 'preparing_mr', e2e: 'preparing_mr', dashboard_screenshots: 'preparing_mr', mr_text: 'preparing_mr', last_review: 'preparing_mr', evidence: 'preparing_mr',
   design_review: 'preparing_mr', last_review_triage: 'preparing_mr', commit: 'preparing_mr', handover: 'preparing_mr', visual: 'preparing_mr',
@@ -251,7 +251,7 @@ export interface WorkflowSide {
   // Check for a held Design review first.
   heldStep?(job: Job, command: HeldCommand): Promise<{ state: JobState } | 'native' | undefined>;
   sayBinding?(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined>;
-  // Refuses what a workflow step before the first change does not take. True means its Retry.
+  // Refuses what a workflow step that a person controls does not take. True means its Retry.
   stepRequest?(job: Job, request: RunnerRequest): Promise<boolean>;
 }
 

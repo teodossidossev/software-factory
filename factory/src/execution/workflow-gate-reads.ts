@@ -3,18 +3,19 @@
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { dashboardEligiblePaths } from '../dashboard-screenshots.js';
-import { claudeReviews, type Job } from '../jobs.js';
+import { readOwnFile } from '../decision-settings.js';
+import { claudeReviews, type Job, type JobStore } from '../jobs.js';
 import { matchesOwnFiles } from '../own-files.js';
 import type { Workspace } from '../registry.js';
 import { canonicalResultPath, readOwnStepResult } from '../review-result-store.js';
-import { bySignal, type OwnResultDetails, type ReviewResult } from '../review-results.js';
+import { bySignal, type OwnResultDetails, parseResult, type ReviewResult } from '../review-results.js';
 import { lastReviewSkills } from '../skills.js';
 import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { AttemptRecord, BoundResultRef, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { isOwnHandler, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, type Step } from '../workflow-schema.js';
 import { discoverResult } from './workflow-dispatch-hooks.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import { rowEnd } from './reader-fix.js';
+import { endsOf, rowEnd } from './reader-fix.js';
 import type { ClassicPair, ClassicStop } from './workflow-dispatch.js';
 import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { FLOOR_UNMET, floorRetryTarget, readFloor, requiredChecks } from './workflow-command-adapters.js';
@@ -27,7 +28,8 @@ import type { StepOutcome, Boundary } from './workflow-dispatch-steps.js';
 
 // Require dashboard screenshots if the changed paths cannot be read.
 // A published quick fix skips the review steps and bypasses the manual review stop.
-// In a row of readers a change is due only behind the last one that runs, whichever reader asked for it.
+// In a row after Implement a change is due only behind the last step that runs, whichever step asked for
+// it, also by a failed command or a No. A reader that failed stops the job, so none is due there.
 export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOutcome, boundary: Boundary, stop: ClassicStop, at?: { workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1 }): Promise<Record<string, boolean>> {
   const { config } = ports.settings;
   const workspace: Partial<Workspace> = (await ports.settings.resolve?.(job.workspace).catch(() => undefined)) ?? {};
@@ -46,7 +48,7 @@ export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOut
     handover_due: stop.handoverDue === true, last_review_triage_due: at !== undefined && lastReviewTriageDue(at.workflow, at.checkpoint), ...(await designFacts(ports.store.jobs, job)),
   };
   const row = at === undefined || boundary !== 'skill' ? undefined : rowEnd(at.workflow, at.checkpoint, at.checkpoint.position.stepId, { status: outcome.status, findings: outcome.findings ?? [] }, facts);
-  return row === undefined ? facts : { ...facts, fix_due: outcome.status !== 'fail' && row.left.length === 0 && row.asked.length > 0 };
+  return row === undefined ? facts : { ...facts, fix_due: !row.halted && row.left.length === 0 && row.asked.length > 0 };
 }
 
 // True allows routing, including for steps that publish no sidecar.
@@ -162,6 +164,47 @@ export async function nothingSaved(jobDir: string, { session, iteration }: NonNu
 export async function markedAnswer(jobDir: string, record: Pick<AttemptRecord, 'stepId' | 'own_launch'>, visit: string): Promise<MarkedAnswer | undefined> {
   const found = await markedResult(jobDir, record, visit);
   return found !== undefined && answersVisit(found.result, record, visit) ? found : undefined;
+}
+
+// What is saved under the mark of a visit: the end of a command, or a person's answer. The mark does
+// not say which. Only a file that is missing, or one that reads and answers nothing, means that
+// nothing is saved. One that cannot be read throws: the job stops with the mark in its place, where no
+// new answer is taken, and Retry reads the file again.
+export async function savedUnderMark(jobDir: string, record: AttemptRecord, visit: string): Promise<MarkedAnswer | undefined> {
+  const found = await markedAnswer(jobDir, record, visit);
+  const { own_launch: launch, stepId } = record;
+  if (found !== undefined || launch === undefined) {
+    return found;
+  }
+  // markedAnswer says the same of a result that is no answer and of one that it could not read.
+  const text = await readOwnFile(join(jobDir, canonicalResultPath('skill', launch.iteration, launch.session)!));
+  let result: ReviewResult | undefined;
+  try {
+    result = text === undefined ? undefined : parseResult(JSON.parse(text));
+  } catch { // not JSON: the file reads and holds no answer
+    return undefined;
+  }
+  if (result?.step === 'skill' && result.step_id === stepId && answersVisit(result, record, visit)) {
+    throw new Error('its saved result could not be read.');
+  }
+  return undefined;
+}
+
+// The same after Implement, where nothing saved is passed by. Undefined means that nothing stands under
+// the mark, or that a command ended there without an exit code, and that no event of that launch says
+// otherwise: it is written after the result, so one with an exit code or an answer proves a result that is
+// gone. Anything else that is no answer of the step throws too: what it said is lost, and the row does not
+// go on without it.
+export async function markedEnd(jobs: JobStore, job: Job, record: AttemptRecord, visit: string, handler: string | undefined, step: Declaration): Promise<MarkedAnswer | undefined> {
+  const { own_launch: launch, stepId } = record;
+  if (launch === undefined) return undefined;
+  const jobDir = jobs.dir(job.workspace, job.ticket);
+  const found = await markedResult(jobDir, record, visit);
+  if (found !== undefined && answersVisit(found.result, record, visit) && ownEndFits(handler, step, found.own)) return found;
+  const open = found === undefined ? await nothingSaved(jobDir, launch)
+    : handler === OWN_COMMAND_HANDLER && found.own.routable === false && found.own.exit_code === null && found.own.error !== null;
+  if (open && !(await endsOf(jobs, job, record)).some((event) => event.attempt === launch.session && (typeof event.exit_code === 'number' || event.answer !== undefined))) return undefined;
+  throw new Error(`The saved result of the step ${stepId} is damaged or gone.`);
 }
 
 // An own step can have several sessions. Bind the exact publication being routed, marked as judged when

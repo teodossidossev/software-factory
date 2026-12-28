@@ -1,6 +1,9 @@
-// Tells whether a job stands at a workspace's own step before the first published change, what it
-// takes there, and what a person's answer makes of the step. See ADR 0006, Before the first published
-// change there is no Implementer.
+// Tells whether a job stands at a workspace's own step that a person controls, what it takes there, and
+// what a person's answer makes of the step. Before the first published change that is every step. After
+// Implement it is a question that waits and a command whose end nobody saw: their two stops take the same
+// answers and the same Retry, refuse the same requests, and lead back to awaiting_review, where the row
+// goes on. See ADR 0006, Before the first published change there is no Implementer, and Commands and
+// questions after Implement.
 import { access, constants, readdir } from 'node:fs/promises';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobStore, oldRun } from '../jobs.js';
@@ -15,12 +18,12 @@ import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { evaluateSequential, resolveNode, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
 import { ownSequence, place } from '../workflow-graph.js';
 import { contextOf, routedResult } from '../workflow-recovery.js';
-import { OWN_STEP_HANDLER } from '../workflow-schema.js';
-import { EARLIER_CLOSE, EARLIER_OPEN, handedOver, runningReaders } from '../workflow-readers.js';
+import { OWN_COMMAND_HANDLER, OWN_STEP_HANDLER } from '../workflow-schema.js';
+import { EARLIER_CLOSE, EARLIER_OPEN, handedOver, readersAfter, runningReaders } from '../workflow-readers.js';
 import { canonical, readVerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { earlierSteps, stepResultsText } from './earlier-results.js';
-import { mayRunAgain, OWN_COMMAND_UNKNOWN } from './own-command.js';
+import { atCommandStop, commandStop, factoryRetryRefused, mayRunAgain, OWN_COMMAND_UNKNOWN } from './own-command.js';
 import type { SettingsPort } from './ports.js';
 import { startsReading } from './reader-start.js';
 import { reviewRedactor } from './review-denials.js';
@@ -34,7 +37,7 @@ export async function atEarlyOwnStep(jobs: Pick<JobStore, 'dir'>, job: Job): Pro
   if (job.state !== 'needs_human') {
     return false;
   }
-  // Only such a step stops with these codes, so the answer needs no saved workflow.
+  // Only such a step stops with these codes, after Implement too, so the answer needs no saved workflow.
   if (OWN_STEP_STOPS.includes(job.error?.code ?? '')) {
     return true;
   }
@@ -55,6 +58,32 @@ export async function atEarlyOwnStep(jobs: Pick<JobStore, 'dir'>, job: Job): Pro
     return readers.length > 0 ? !handedOver(job, readers, checkpoint) : checkpoint !== undefined && stepHandler(workflow, checkpoint.position.stepId) === OWN_STEP_HANDLER;
   } catch { // unreadable, malformed or mismatched checkpoint or snapshot: the stop keeps its row, and a command meets its own checks
     return false;
+  }
+}
+
+// The state in which the workspace's own step at the cursor runs, and to which Retry and an answer lead.
+// The steps before Implement end before the first version is published, and the others stand behind it.
+export const stepPhase = ({ iteration }: Pick<Job, 'iteration'>): 'running_step' | 'awaiting_review' => (iteration === 0 ? 'running_step' : 'awaiting_review');
+
+// The command of the row after Implement at which a job in review stands, and since when. launched says
+// that it was started: with the reviews off the job rests there and nothing runs. Undefined at any other
+// step, and once its end is taken.
+export async function rowCommand(jobs: Pick<JobStore, 'dir'>, job: Job): Promise<{ stepId: string; since: string | null; launched: boolean } | undefined> {
+  if (job.state !== 'awaiting_review' || oldRun(job)) {
+    return undefined;
+  }
+  const dir = jobs.dir(job.workspace, job.ticket);
+  try {
+    const workflow = (await readVerifiedSnapshot(dir, 'workflow'))?.payload.workflow;
+    if (workflow === undefined || !readersAfter(workflow).readers.some(({ handler }) => handler === OWN_COMMAND_HANDLER)) {
+      return undefined;
+    }
+    const checkpoint = await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
+    const { stepId, attempt } = checkpoint?.position ?? { stepId: '', attempt: null };
+    const visit = attempt === null ? undefined : checkpoint!.attempts[attempt];
+    return stepHandler(workflow, stepId) === OWN_COMMAND_HANDLER && visit?.disposition !== 'completed' ? { stepId, since: visit?.startedAt ?? null, launched: visit?.own_launch !== undefined } : undefined;
+  } catch { // unreadable, malformed or mismatched checkpoint or snapshot: nothing says that a command is at work, so the reviewers' words stand
+    return undefined;
   }
 }
 
@@ -148,6 +177,24 @@ export async function checkStepRequest(jobs: Pick<JobStore, 'dir'>, job: Job, re
   }
   if (job.state !== 'needs_human' || !EARLY_RETRY_STOPS.some((code) => code === job.error?.code)) {
     throw new FactoryError('invalid_state', `Retry needs a workflow step that failed, or that the sign-in or the sandbox stopped; the job is ${job.state}${job.error !== undefined ? ` (${job.error.code})` : ''}.`);
+  }
+  return true;
+}
+
+// The stop of a command at which a Retry was asked for, and whether the factory gave the Retry by
+// itself, in the queued request.
+export interface AskedAt { asked_at?: string | undefined; by_factory?: true }
+
+// The same check for a request that comes in. A person's Retry at the stop of a command then names that
+// stop in queued, and one that the factory gives by itself is refused there.
+export async function admitStepRequest(ports: WorkflowPorts, job: Job, request: Parameters<typeof checkStepRequest>[2], queued: AskedAt): Promise<boolean> {
+  if (!(await checkStepRequest(ports.store.jobs, job, request))) {
+    return false;
+  }
+  if (request.kind === 'retry' && atCommandStop(job)) {
+    if (queued.by_factory === true) throw factoryRetryRefused();
+    const { checkpoint } = await validateRecovery(ports, job);
+    queued.asked_at = checkpoint === undefined ? undefined : commandStop(job, checkpoint);
   }
   return true;
 }

@@ -12,8 +12,8 @@ import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHE
 import { loadWorkflow, type SuppliedSources } from './workflow.js';
 import type { WorkflowValue } from './workflow-edit.js';
 import { handlerIn, isCodex, ownSequence, type Path, place } from './workflow-graph.js';
-import { fixTransition, readersAfter } from './workflow-readers.js';
-import { FIX_OR_COMMENTS, goesToFix, isGroup, OWN_STEP_HANDLER, PLAN_REVISION_STAGE, type Step, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { fixTransitions, readersAfter } from './workflow-readers.js';
+import { FIX_OR_COMMENTS, isGroup, OWN_STEP_HANDLER, PLAN_REVISION_STAGE, type Step, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 import { differencesExtend, isCompleteDefinition, parseSource, readOverlay, readOwnWorkflow, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 export type WorkflowViewAgent = 'claude' | 'codex';
@@ -328,8 +328,8 @@ export function placesOf(workflow: Template, reviews: boolean): WorkflowViewPlac
     return apart.length > 0 ? before : [...before, ...runs.map((id): WorkflowViewPlace => ({ side: 'after', anchor: id, row: id }))];
   }
   const next = children[children.findIndex(({ id }) => id === last.id) + 1];
-  const made = readers.filter(({ step }) => goesToFix(step)).map(({ step }) => fixTransition(step));
-  const written = transitions.some((edge) => readers.some(({ step }) => step.id === edge.from.node || step.id === edge.to) && !made.some((own) => isDeepStrictEqual(own, edge)));
+  const made = fixTransitions(workflow);
+  const written = transitions.some((edge) => readers.some(({ step }) => step.id === edge.from.node || step.id === edge.to) && !made.some(({ transition }) => isDeepStrictEqual(transition, edge)));
   const free = implement !== undefined && runs.includes(implement) && next !== undefined && !isGroup(next) && next.id === 'fix' && next.enabled !== false && !written;
   return free ? [...before, { side: 'after', anchor: implement, row: last.id }] : before;
 }

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { type Conditions, evaluatePredicate, own, type Truth } from './workflow-conditions.js';
 import { ownSequence, type Path } from './workflow-graph.js';
 import { readersBefore } from './workflow-readers.js';
-import { isGroup, type Node, type Step, type Template } from './workflow-schema.js';
+import { isGroup, type Node, OWN_HANDLERS, type Step, type Template } from './workflow-schema.js';
 
 // Messages identify the step without quoting setting values.
 export type OrderProblem = { path: Path; message: string };
@@ -17,10 +17,12 @@ const AFTER_CHECKS = ['dashboard_screenshots', 'mr_text'];
 const AFTER_CAPTURE = ['design_review', 'evidence', 'last_review_triage', 'commit'];
 const AFTER_MR_TEXT = ['last_review', 'visual', ...AFTER_CAPTURE];
 const AT_START = ['implement'];
+// The workspace's own steps between Implement and the reviews, of every kind.
+const AFTER_IMPLEMENT = [...OWN_HANDLERS, ...REVIEWS];
 const AFTER: Readonly<Record<string, readonly string[]>> = {
-  implement: ['skill', ...REVIEWS],
+  implement: AFTER_IMPLEMENT,
   fix: ['skill', ...REVIEWS],
-  skill: ['skill', ...REVIEWS],
+  ...Object.fromEntries(OWN_HANDLERS.map((handler) => [handler, AFTER_IMPLEMENT])),
   claude_review: ['clean'],
   codex_gate: ['clean'],
   clean: AFTER_CLEAN,

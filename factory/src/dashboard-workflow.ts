@@ -21,7 +21,7 @@ import { shownChatGptList, type SkillList } from './planning-skills.js';
 import { Redactor } from './redact.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { handlerIn, isBackward, isCodex, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
+import { isBackward, isCodex, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
   type Cap, type CapSetting, factoryLimit, type FLOORS, isGroup, type Node, OWN_QUESTION_HANDLER, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
@@ -30,7 +30,7 @@ import { classifiedWorkflows, type TicketWorkflowChoice, ticketWorkflows } from 
 import type { InsertList } from './workflow-edit.js';
 import { digest } from './workflow-overlay.js';
 import { questionLine } from './workflow-own.js';
-import { readersAfter, readersBefore } from './workflow-readers.js';
+import { asksByFailure, type Reader, readersAfter, readersBefore } from './workflow-readers.js';
 import { CLASSIC, isOwnFile, isOwnId, ownFileLabel, readOwnFile, readTemplate, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply } from './workspace-engine.js';
 
@@ -300,12 +300,8 @@ const asks = (step: Step, handler: string | undefined): step is Step & { text: s
 // The fields that a file can change on a step of its base that reads before Implement.
 const READER_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'findings'] as const satisfies readonly PatchField[];
 
-// early: the step stands before Implement. list: the list whose entry inserts it.
+// early: the step reads before Implement. list: the list whose entry inserts it.
 function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean, handler: string | undefined, early: boolean, list: InsertList): string[] {
-  // A command and a question before Implement have the one place, also one of the template.
-  if (early && handler !== OWN_STEP_HANDLER) {
-    return ['insert_before[].step'];
-  }
   if (asks(step, handler)) {
     return [`steps.${step.id}.when`, ...(step.optional === true ? [`steps.${step.id}.enabled`] : [])];
   }
@@ -341,9 +337,13 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
 // listOf gives the list of the file that an inserted step comes from.
 type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: WorkflowViewFileOf; settingsFile: WorkflowViewFileOf<WorkflowViewSettingsFile>; listOf: (path: Path) => InsertList; simplify: WorkflowViewSetting };
 
-// The commands and the questions among the steps beside Implement. The page changes and removes a
-// reader alone, so for these it has no file and no choices.
-const byHand = (workflow: Template): Step[] => [...readersBefore(workflow), ...readersAfter(workflow).readers].map(({ step }) => step).filter((step) => handlerIn(workflow.bindings.actions, step.action) !== OWN_STEP_HANDLER);
+// The commands and the questions among the steps beside Implement, each with the list of its side. The
+// page changes and removes a reader alone, so for these it has no file, no choices and that one place,
+// also for one of the template.
+function byHand(workflow: Template): ReadonlyMap<Step, InsertList> {
+  const placed = (row: readonly Reader[], list: InsertList) => row.filter(asksByFailure).map(({ step }): [Step, InsertList] => [step, list]);
+  return new Map([...placed(readersBefore(workflow), 'insert_before'), ...placed(readersAfter(workflow).readers, 'insert_after')]);
+}
 
 // Every planning step reads by its skills, also one of Codex without a binding.
 const skillsOf = (value: Step, path: Path, { workflow, fileOf }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> => (
@@ -363,8 +363,10 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   // Codex takes its own settings and none of the action's binding, which may be Claude's.
   const codexReads = reads && isCodex(executor);
   const early = readersBefore(workflow).some(({ step }) => step === value);
+  const typed = byHand(workflow).get(value);
   return {
-    type: 'step', id: value.id, parent, origin, added_in: byHand(workflow).includes(value) ? null : settingsFile(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler, early, projected.listOf(path)),
+    type: 'step', id: value.id, parent, origin, added_in: typed !== undefined ? null : settingsFile(path),
+    overlay_paths: typed !== undefined ? [`${typed}[].step`] : overlayPaths(value, kind, origin, modelled, action?.handler, early, projected.listOf(path)),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     question: asks(value, action?.handler) ? questionLine(value.text,new Redactor({ cwd: '' })) : null,
@@ -599,7 +601,7 @@ export function projectWorkflowView(
   const values = valuesOf(projected);
   const under = layers.findLast(({ layer }) => below.includes(layer));
   const underFile = settingsFileOf(loaded, under?.setIn);
-  const typed = new Set(byHand(workflow).map(({ id }) => id));
+  const typed = new Set([...byHand(workflow).keys()].map(({ id }) => id));
   const choices = under === undefined ? undefined : choicesOf(
     { ...values, nodes: values.nodes.filter(({ id }) => !typed.has(id)), workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: underFile, settingsFile: underFile }), workflow: under.workflow },
     (path) => settingsFile(path) === changed, (name) => settingOf(name, entry, config), config,

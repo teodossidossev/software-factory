@@ -1,6 +1,8 @@
 // workflow-editor.js, in-memory drafts of workspace and shared workflow YAML.
 // Save sends checked text with the digest of the file it was based on.
 // Changes are picked up by other pages on their next read.
+// The editor of an own workflow (workflow-file-editor.ts) shares the words of a Save that did not go
+// through and the two clicks of Reload.
 'use strict';
 
 // Debounce validation while the user is typing.
@@ -47,7 +49,10 @@ type EdUndone = { workspace: string } & Pick<EdDraft, 'text' | 'saved' | 'sha256
 // The removed step can be restored across saves and rereads. Null refused means no error.
 type EdGone = { workspace: string; id: string; name: string; before: string; after: string; refused: string | null };
 
-const ed: {
+// The first click on Reload arms it for a moment.
+interface EdArm { armed: boolean; armTimer: ReturnType<typeof setTimeout> | null }
+
+const ed: EdArm & {
   workspace: string | null;
   // Guards replies after a read or navigation.
   instance: number;
@@ -58,8 +63,6 @@ const ed: {
   checks: number;
   // Counts definite and possible writes.
   saves: number;
-  armed: boolean;
-  armTimer: ReturnType<typeof setTimeout> | null;
   queued: EdDraft | null;
   undone: EdUndone | null;
   gone: EdGone | null;
@@ -69,12 +72,12 @@ const overlayPath = (workspace: string): string => `api/workspaces/${encodeURICo
 const edDraft = (): EdDraft | undefined => (ed.workspace === null ? undefined : ed.drafts.get(ed.workspace));
 const edClean = (draft: Pick<EdDraft, 'saved' | 'starter'>): string => draft.saved ?? draft.starter;
 const edEdited = (draft: EdDraft): boolean => draft.text !== edClean(draft);
-const edLost = (draft: EdDraft): boolean => draft.conflict || draft.uncertain;
+const edLost = (draft: Pick<EdDraft, 'conflict' | 'uncertain'>): boolean => draft.conflict || draft.uncertain;
 // Treat a conflict or uncertain Save as dirty even if the text matches the saved copy.
 const edDirty = (draft: EdDraft): boolean => edEdited(draft) || edLost(draft);
 const edShownNow =(workspace: string): boolean => ed.workspace === workspace && ui.screen === 'workflow';
 const edOpen = (): boolean => ui.screen === 'workflow' && wf.view === 'yaml' && wf.canEdit;
-const workflowUnsaved = (): boolean => [...ed.drafts.values()].some(edDirty);
+const workflowUnsaved = (): boolean => [...ed.drafts.values()].some(edDirty) || wfeUnsaved();
 
 // A valid starter projects a file that does not exist. Clear its presence flag.
 const edStarted = <T extends EdCheck | null>(check: T): T => (check?.valid !== true ? check : { ...check, projection: { ...check.projection, [wpAll() ? 'shared' : 'overlay']: false } });
@@ -99,20 +102,35 @@ function edAnswer<T>(request: Promise<T>): Promise<T> {
 }
 
 const edNoAnswer = (arrived: boolean, error: unknown): string => `The answer ${arrived ? 'cannot be used' : 'did not arrive'} (${errorMessage(error)})`;
+// Both hold every further Save until Reload.
+const ED_CONFLICT = 'The file changed since it was read; your draft is kept. Reload reads the file again and discards the draft.';
+const edUnconfirmed = (arrived: boolean, error: unknown): string => `${edNoAnswer(arrived, error)}: the file may or may not be saved. Reload to read it before saving again.`;
 
 function edStopTimer(): void {
   clearTimeout(ed.timer ?? undefined);
   ed.timer = null;
 }
 
-function edArm(on: boolean): void {
-  clearTimeout(ed.armTimer ?? undefined);
-  ed.armed = on;
-  ed.armTimer = !on ? null : setTimeout(() => {
-    ed.armTimer = null;
-    ed.armed = false;
-    fmDraw();
+const edArm = (on: boolean): void => edArmIn(ed, on, fmDraw);
+function edArmIn(place: EdArm, on: boolean, draw: () => void): void {
+  clearTimeout(place.armTimer ?? undefined);
+  place.armed = on;
+  place.armTimer = !on ? null : setTimeout(() => {
+    place.armTimer = null;
+    place.armed = false;
+    draw();
   }, ARM_MS);
+}
+
+// A dirty draft needs a second Reload click: the first arms the button. True means that the caller may
+// read the file again.
+function edDiscards(place: EdArm, dirty: boolean, draw: () => void): boolean {
+  if (!dirty || place.armed) {
+    return true;
+  }
+  edArmIn(place, true, draw);
+  draw();
+  return false;
 }
 
 // Discard pending file reads and checks of edits. A saved-text check may still refresh the base.
@@ -443,14 +461,14 @@ async function edSave(): Promise<void> {
   } catch (error) {
     if (error instanceof ActionError && error.code === 'overlay_changed') {
       draft.conflict = true;
-      draft.outcome = { level: 'error', text: 'The file changed since it was read; your draft is kept. Reload reads the file again and discards the draft.' };
+      draft.outcome = { level: 'error', text: ED_CONFLICT };
     } else if (error instanceof ActionError) {
       draft.outcome = { level: 'error', text: `Not saved: ${error.message}` };
     } else {
       draft.uncertain = true;
       edWrote(workspace);
       cwSaved(workspace, null);
-      draft.outcome = { level: 'warn', text: `${edNoAnswer(arrived, error)}: the file may or may not be saved. Reload to read it before saving again.` };
+      draft.outcome = { level: 'warn', text: edUnconfirmed(arrived, error) };
     }
   }
   draft.saving = false;
@@ -490,6 +508,17 @@ function edWrote(workspace: string): void {
   }
   if (edGoesBy(wf.workspace, workspace)) {
     wf.stale = 'due';
+  }
+}
+
+// The same for a definite or possible write of an own workflow, which the workspace's settings may
+// extend: their saved text needs a new check before Undo shows it. The page reads itself again on entry.
+function edOwnWrote(workspace: string): void {
+  ed.saves += 1;
+  for (const [name, draft] of ed.drafts) {
+    if (name === workspace || edGoesBy(name, workspace)) {
+      draft.was = null;
+    }
   }
 }
 
@@ -585,15 +614,10 @@ async function edFollow(): Promise<void> {
   }
 }
 
-// A dirty draft needs a second Reload click. True means the reload started.
+// True means the reload started.
 function edReload(): boolean {
   const draft = edDraft();
-  if (draft?.saving === true || ed.workspace === null) {
-    return false;
-  }
-  if (draft !== undefined && edDirty(draft) && !ed.armed) {
-    edArm(true);
-    fmDraw();
+  if (draft?.saving === true || ed.workspace === null || !edDiscards(ed, draft !== undefined && edDirty(draft), fmDraw)) {
     return false;
   }
   ed.drafts.delete(ed.workspace);

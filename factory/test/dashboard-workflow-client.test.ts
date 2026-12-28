@@ -25,11 +25,14 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import type { MessageHistoryItem } from '../src/dashboard-messages.js';
+import { workflowFileProblem } from '../src/dashboard-own-workflow-editor.js';
 import { projectWorkflowView, readWorkflowFile, readWorkflowView, type WorkflowFileAnswer, type WorkflowViewPayload } from '../src/dashboard-workflow.js';
+import { workflowList } from '../src/dashboard-workflow-catalog.js';
 import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { changeWorkflowText, workflowPlaces, type WorkflowValue } from '../src/workflow-edit.js';
+import { checkWorkflowFile, saveWorkflowFile } from '../src/workflow-file-edit.js';
 import { openWorkflowOverlay, previewWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 import { newEnv, newRepo } from './support/harness.js';
@@ -5546,19 +5549,28 @@ test('workflow link: a workspace or a view chosen, and an address with an unknow
   });
 });
 
-test('yaml: where the settings extend a workflow of the workspace\'s own, the read-only text says which file to edit, and the settings file beside it is edited and saved as before', async () => {
-  const own = { ...appSelection(), template_id: 'quick-look', own_file: 'workflows/app/quick-look.yaml' };
-  const words = 'Read-only. Edit workflows/app/quick-look.yaml in the settings folder.';
+test('yaml: where the settings extend a workflow of the workspace\'s own, a link to its editor stands beside the name of the settings file, in the read-only view in the place of the instruction, and the settings file is edited and saved as before', async () => {
+  // A file of differences has the template_id of its template: the ID of the link is the file's name.
+  const own = { ...appSelection(), template_id: 'classic', own_file: 'workflows/app/quick-look.yaml' };
   const overlay = 'schema_version: 1\nextends: quick-look\n';
+  const link = (of: Page): FakeElement | undefined => root(of).querySelectorAll('a').find((node) => node.textContent === 'Edit this workflow' && !node.hidden);
   const page = await openText(overlay, own);
   assert.deepEqual([source(page).value, source(page).getAttribute('aria-label')], [overlay, 'workflows/app.yaml']);
-  assert.equal(openFold(page, 'whole').querySelector('.wf-def p')!.textContent, words);
+  // Beside the name above the textarea while the fold below is closed.
+  assert.equal(foldOf(page, 'whole').open, false);
+  assert.deepEqual([link(page)!.getAttribute('href'), link(page)!.parentElement!.textContent], ['#workflows?ws=app&id=quick-look&mode=edit', 'workflows/app.yamlEdit this workflow']);
+  assert.equal(openFold(page, 'whole').querySelector('.wf-def p')!.textContent, 'Read-only.');
   await typeInto(page, `${overlay}planning: {approval: {mode: required}}\n`);
   page.tick(300);
   await page.flush();
   checked(checksOf(page).at(-1)!, own);
   await page.flush();
   assert.equal(control(page, 'save')?.disabled, false);
+  await press(page, 'save');
+  assert.deepEqual(JSON.parse(savesOf(page).at(-1)!.body!), { content: `${overlay}planning: {approval: {mode: required}}\n`, sha256: DIGEST });
+  savesOf(page).at(-1)!.respond(200, { ok: true, result: { sha256: 'b'.repeat(64), projection: own } });
+  await page.flush();
+  assert.equal(status(page), 'Saved workflows/app.yaml.');
   // A refusal of the draft for a fault in that file is said whole, and no line of the draft is marked.
   const message = 'workflows/app/quick-look.yaml:7:19: Use the action skill, which reads, or run, which runs a command.';
   await typeInto(page, `${overlay}planning: {approval: {mode: advisory}}\n`);
@@ -5568,8 +5580,17 @@ test('yaml: where the settings extend a workflow of the workspace\'s own, the re
   await page.flush();
   assert.ok(root(page).textContent.includes(message));
   assert.deepEqual(layerMarks(page).filter((mark) => mark.startsWith('error')), []);
-  // For a template the sentence stays the template's.
-  assert.match(openFold(await openText(overlay), 'whole').querySelector('.wf-def p')!.textContent, /^Read-only: template /);
+  assert.equal(link(page)!.getAttribute('href'), '#workflows?ws=app&id=quick-look&mode=edit', 'the link stays while the draft fails');
+  // For a template the sentence stays the template's, and there is no link.
+  const template = await openText(overlay);
+  assert.match(openFold(template, 'whole').querySelector('.wf-def p')!.textContent, /^Read-only: template /);
+  assert.equal(link(template), undefined);
+  // Without the settings' editor the link follows the word in the one text that shows.
+  const reader = await openPage('#workflow?ws=app&view=yaml');
+  reads(reader).at(-1)!.respond(200, { ...editable(own), can_edit_overlay: false });
+  await reader.flush();
+  assert.equal(root(reader).querySelector('.wf-def p')!.textContent, 'Read-only. Edit this workflow');
+  assert.deepEqual([link(reader)!.getAttribute('href'), root(reader).querySelector('textarea')], ['#workflows?ws=app&id=quick-look&mode=edit', null]);
 });
 
 test('workflow step: while the reviews are off, "Enabled" goes by the workflow that the page shows: a step of a template does not run and one of an own file does, also when a draft, or its Save, changes which of them the settings extend', async () => {
@@ -5834,5 +5855,590 @@ flow:
     await says('app', [
       ['reader', JUDGES, `${FAILS} · set for this workspace`, []], ['judge', READS, 'stays as comments · set for this workspace', []], PLAN,
     ]);
+  });
+});
+
+// ---------- The editor of an own workflow (workflow-file-editor.js) ----------
+
+const EDIT = `${FILE}&mode=edit`;
+const OWN_LABEL = 'workflows/app/broken.yaml';
+const NEXT = 'b'.repeat(64);
+const BOM = String.fromCharCode(0xfeff);
+const EFFECT = 'Running jobs keep the workflow they started with. Plan checks for Tasks that use this workflow become stale when the saved text changes.';
+const KEPT = 'The file changed since it was read; your draft is kept. Reload reads the file again and discards the draft.';
+const ownFile = (extra: Record<string, unknown> = {}, selection: unknown = appSelection()) => fileAnswer(selection, { saved_sha256: DIGEST, edit_problem: null, ...extra });
+const editButtons = (page: Page): FakeElement[] => filePage(page).querySelectorAll('button').filter((node) => node.dataset.wfe !== undefined && !node.hidden);
+const editButton = (page: Page, name: string): FakeElement | undefined => editButtons(page).find((node) => node.dataset.wfe === name);
+// The buttons that show, those that are off in brackets.
+const editRow = (page: Page): string[] => editButtons(page).map((node) => (node.disabled ? `(${node.textContent})` : node.textContent));
+const editArea = (page: Page): FakeElement & { readOnly?: boolean } => filePage(page).querySelector('textarea')!;
+const editWords = (page: Page): string[] => filePage(page).querySelectorAll('.fm-status').filter((node) => !node.hidden).map((node) => node.textContent);
+const editMarks = (page: Page): string[] => filePage(page).querySelectorAll('.wy-layer li').flatMap((line) => (line.classList.contains('err') ? [`${line.dataset.line}: ${line.querySelector('.wy-message')!.textContent}`] : []));
+const ownPosts = (page: Page, path = 'workflow-file', workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/workspaces/${workspace}/${path}`);
+const ownChecks = (page: Page): FetchRequest[] => ownPosts(page, 'workflow-file/validate');
+const editLink = (page: Page): FakeElement | undefined => filePage(page).querySelectorAll('a').find((node) => node.textContent === 'Edit');
+const ownFault = (extra: Record<string, unknown> = {}) => ({ ok: true, result: { valid: false, diagnostic: { code: 'workflow_file_invalid', file: OWN_LABEL, line: 4, column: 3, message: 'Expected a list.', ...extra } } });
+async function editPress(page: Page, name: string): Promise<void> {
+  editButton(page, name)!.click();
+  await page.flush();
+}
+async function editType(page: Page, text: string): Promise<void> {
+  const area = editArea(page);
+  area.value = text;
+  area.dispatch('input');
+  await page.flush();
+}
+async function answerPost(page: Page, body: unknown, status = 200, request = ownPosts(page).at(-1)!): Promise<void> {
+  request.respond(status, body);
+  await page.flush();
+}
+const savedAs = (sha256: unknown) => ({ ok: true, result: { sha256, projection: appSelection() } });
+const refusedAs = (code: string, message: string) => ({ ok: false, error: { code, message } });
+// The editor at its address, with its read answered.
+async function openEdit(extra: Record<string, unknown> = {}): Promise<Page> {
+  const page = await openPage(EDIT);
+  await answerFile(page, ownFile(extra));
+  return page;
+}
+// A plain click on a link that the page answers itself.
+async function clickLink(page: Page, link: FakeElement): Promise<void> {
+  assert.equal(link.dispatch('click', { button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }).defaultPrevented, true);
+  await page.flush();
+}
+
+test('workflow editor: "Edit" stands on the page of an own workflow whose file is read, also on a broken one that opens at YAML and on one that cannot be saved from here; not for a template or a file that is not read; a click with a key is the browser\'s', async () => {
+  for (const [answered, address] of [
+    [ownFile(), FILE], [ownFile({}, fileInvalid()), `${FILE}&view=yaml`], [ownFile({ edit_problem: 'By hand.' }), FILE],
+    [fileAnswer(), null], [fileAnswer(fileInvalid({ line: null, column: null }), { saved_text: null, saved_sha256: null, edit_problem: null }), null],
+  ] as const) {
+    const page = await openFile(FILE, answered);
+    assert.equal(editLink(page)?.getAttribute('href'), address === null ? undefined : EDIT);
+    if (address !== null) {
+      assert.deepEqual([page.location.hash, editLink(page)!.parentElement!.textContent], [address, 'StepsYAMLEdit']);
+      for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 }]) {
+        assert.equal(editLink(page)!.dispatch('click', { button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...init }).defaultPrevented, false);
+      }
+      assert.equal(page.location.hash, address);
+    }
+  }
+});
+
+test('workflow editor: it opens from the page with its own title, crumbs, tab and line in the narrow bar, the description from the start of the text, the saved text with its numbers and the words beside Save; the crumb has the focus until the text comes; Back, Escape, and the browser\'s Back lead to the page with the focus on Edit', async () => {
+  const { page, entries, go } = await openWithHistory(FILE);
+  await answerFile(page, ownFile());
+  await clickLink(page, editLink(page)!);
+  assert.deepEqual([entries(), focusAt(page), fileBody(page), fileReads(page).length], [[FILE, `> ${EDIT}`], 'list', 'Reading the workflow file…', 2]);
+  assert.deepEqual([filePage(page).querySelector('.title')!.textContent, filePage(page).querySelector('.crumbs')!.textContent, filePage(page).getAttribute('aria-label'), page.$('page-none').textContent, page.document.title],
+    ['Edit Broken', 'Workflows›Edit Broken', 'Edit Broken', 'Workflows › Edit Broken', 'Edit Broken · Software Factory']);
+  assert.deepEqual(page.$('settings-menu').querySelectorAll('[aria-current]').map((node) => node.dataset.page), ['workflows']);
+  assert.deepEqual([editRow(page), filePage(page).querySelector('textarea')], [['Back'], null], 'no Check and no Save before the text');
+  await answerFile(page, ownFile());
+  assert.deepEqual(filePage(page).querySelector('.t2')!.children.map((part) => part.textContent), ['app', 'Reads it.']);
+  assert.ok(page.document.activeElement === editArea(page), 'the text takes the focus from the crumb');
+  assert.deepEqual([editArea(page).value, editArea(page).getAttribute('aria-label'), filePage(page).querySelector('.wy-file h3')!.textContent], [SAVED, OWN_LABEL, OWN_LABEL]);
+  assert.deepEqual([filePage(page).querySelectorAll('.wy-layer .ln').map((node) => node.textContent), filePage(page).querySelectorAll('.wy-layer code').map((node) => node.textContent).join('\n')], [['1', '2', '3', '4', '5'], SAVED]);
+  assert.deepEqual([editRow(page), editWords(page), filePage(page).querySelector('.fm-bar .acts p')!.textContent], [['Check', '(Save)', 'Back'], [], EFFECT]);
+
+  // Each way back reads the page again and gives Edit the focus.
+  const backOnEdit = async (shown: string[]): Promise<void> => {
+    assert.deepEqual([entries(), focusAt(page), fileBody(page)], [shown, 'list', 'Reading the workflow…']);
+    await answerFile(page, ownFile());
+    assert.ok(page.document.activeElement === editLink(page), 'Edit has the focus');
+  };
+  await editPress(page, 'back');
+  await backOnEdit([FILE, EDIT, `> ${FILE}`]);
+  await go(-1);
+  await answerFile(page, ownFile());
+  assert.ok(page.document.activeElement === editArea(page));
+  // Escape leaves the text too, at once.
+  page.key('Escape');
+  await page.flush();
+  await backOnEdit([FILE, EDIT, `> ${FILE}`]);
+  await go(-1);
+  await answerFile(page, ownFile());
+  await go(-1);
+  await backOnEdit([`> ${FILE}`, EDIT, FILE]);
+  await go(1);
+  assert.deepEqual([page.location.hash, filePage(page).querySelector('.title')!.textContent], [EDIT, 'Edit Broken']);
+  await answerFile(page, ownFile());
+  // The crumb leads to the list.
+  fileControl(page, 'list').click();
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.document.activeElement?.textContent], ['#workflows', 'Workflows']);
+  // On a page that comes after it the focus stays where that page puts it.
+  await goTo(page, FILE);
+  await answerFile(page, ownFile());
+  assert.equal(focusAt(page), 'list');
+});
+
+test('workflow editor: opened at its address, Back and Escape lead to Workflows; a focus that was moved meanwhile stays; Escape first closes a short message', async () => {
+  for (const leave of ['back', 'Escape']) {
+    const { page, entries } = await openWithHistory(EDIT);
+    editButton(page, 'back')!.focus();
+    await answerFile(page, ownFile());
+    assert.equal(page.document.activeElement?.dataset.wfe, 'back', 'the text takes no focus from Back');
+    if (leave === 'back') {
+      await editPress(page, 'back');
+    } else {
+      page.$('toast').hidden = false;
+      page.key('Escape');
+      await page.flush();
+      assert.deepEqual([page.$('toast').hidden, page.location.hash], [true, EDIT]);
+      page.key('Escape');
+      await page.flush();
+    }
+    assert.deepEqual([entries(), list(page).hidden, listReads(page).length, page.document.activeElement?.textContent], [[EDIT, '> #workflows'], false, 1, 'Workflows'], leave);
+  }
+});
+
+test('workflow editor: the link of an own default opens the editor from Workflow settings, also at the settings\' own address, and Back gives the link the focus; its reply is the default\'s with the file', async () => {
+  const own = { ...appSelection(), own_file: OWN_LABEL };
+  const link = (page: Page): FakeElement => root(page).querySelectorAll('a').find((node) => node.textContent === 'Edit this workflow' && !node.hidden)!;
+  for (const canEdit of [true, false]) {
+    const { page, entries } = await openWithHistory('#workflow?view=yaml');
+    const settle = async (): Promise<void> => {
+      reads(page).at(-1)!.respond(200, { ...editable(own), can_edit_overlay: canEdit });
+      await page.flush();
+      if (canEdit) {
+        overlayReads(page).at(-1)!.respond(200, fileOf(STARTER, own));
+        await page.flush();
+      }
+    };
+    await settle();
+    await clickLink(page, link(page));
+    // The entry that is left names the workspace that the server chose.
+    assert.deepEqual([entries(), fileReads(page).map(({ path }) => path)], [['#workflow?ws=app&view=yaml', `> ${EDIT}`], ['api/workflow?workspace=app&id=broken']]);
+    await answerFile(page, { default: true, file: OWN_LABEL, description: 'Reads it.', saved_text: SAVED, saved_sha256: DIGEST, edit_problem: null });
+    assert.deepEqual([editArea(page).value, filePage(page).querySelector('.t2')!.children.map((part) => part.textContent), editRow(page)], [SAVED, ['app', 'Reads it.'], ['Check', '(Save)', 'Back']]);
+    page.key('Escape');
+    await page.flush();
+    await settle();
+    assert.deepEqual([entries(), root(page).hidden, page.document.activeElement === link(page)], [['#workflow?ws=app&view=yaml', EDIT, '> #workflow?ws=app&view=yaml'], false, true], String(canEdit));
+  }
+});
+
+test('workflow editor: Check sends the ID and the text and writes nothing; both buttons are off until it answers; it says a pass, a fault with its place, a failure; the line is marked and offered only for a fault in this file, and typing takes the words away', async () => {
+  const page = await openEdit();
+  await editPress(page, 'check');
+  assert.deepEqual([ownChecks(page).map(({ body }) => JSON.parse(body!)), ownPosts(page).length], [[{ id: 'broken', content: SAVED }], 0]);
+  assert.deepEqual([editWords(page), editRow(page)], [['Checking the draft…'], ['(Check)', '(Save)', 'Back']]);
+  const answer = (body: unknown, status = 200): Promise<void> => answerPost(page, body, status, ownChecks(page).at(-1)!);
+  await answer({ ok: true, result: { valid: true, projection: appSelection() } });
+  assert.deepEqual([editWords(page), editRow(page)], [['The draft passes its checks.'], ['Check', '(Save)', 'Back']]);
+
+  await editPress(page, 'check');
+  await answer(ownFault());
+  assert.deepEqual([editWords(page), editMarks(page), editRow(page), editArea(page).getAttribute('aria-invalid')], [[`${OWN_LABEL}:4:3: Expected a list.`], ['4: Expected a list.'], ['Check', '(Save)', 'Go to line 4', 'Back'], 'true']);
+  await editPress(page, 'line');
+  const at = SAVED.indexOf('id: broken') + 2;
+  assert.deepEqual([page.document.activeElement === editArea(page), editArea(page).selectionStart, editArea(page).selectionEnd], [true, at, at]);
+  await editType(page, `${SAVED}# more\n`);
+  assert.deepEqual([editWords(page), editMarks(page), editRow(page), editArea(page).getAttribute('aria-invalid')], [[], [], ['Check', 'Save', 'Back'], 'false']);
+
+  for (const [fault, words] of [
+    [{ file: 'workflows/app.yaml', line: 2, column: null }, 'workflows/app.yaml:2: Expected a list.'], [{ line: null, column: null }, `${OWN_LABEL}: Expected a list.`],
+  ] as const) {
+    await editPress(page, 'check');
+    await answer(ownFault(fault));
+    assert.deepEqual([editWords(page), editMarks(page), editRow(page)], [[words], [], ['Check', 'Save', 'Back']]);
+  }
+  for (const [reply, reason] of [
+    [() => answer(refusedAs('workflow_file_unsafe', 'The file is a link.'), 409), 'The file is a link.'], [() => answer({ ok: true, result: { valid: false } }), 'the answer is not a check'],
+    [async () => {
+      ownChecks(page).at(-1)!.fail('no network');
+      await page.flush();
+    }, 'no network'],
+  ] as const) {
+    await editPress(page, 'check');
+    await reply();
+    assert.deepEqual([editWords(page), editMarks(page), editRow(page)], [[`The draft could not be checked (${reason}).`], [], ['Check', 'Save', 'Back']]);
+  }
+  assert.equal(ownPosts(page).length, 0);
+});
+
+test('workflow editor: a Check\'s answer for older text, and one that comes after the page was left, says nothing; until it comes no other request starts, and the text keeps its node, its cursor and what was typed', async () => {
+  const page = await openEdit();
+  await editPress(page, 'check');
+  const area = editArea(page);
+  area.selectionStart = 3;
+  area.selectionEnd = 3;
+  await editType(page, `${SAVED}# newer\n`);
+  assert.deepEqual([editRow(page), editWords(page)], [['(Check)', '(Save)', 'Back'], ['Checking the draft…']]);
+  editButton(page, 'save')!.click();
+  editButton(page, 'check')!.click();
+  await page.flush();
+  assert.deepEqual([ownChecks(page).length, ownPosts(page).length], [1, 0]);
+  await answerPost(page, ownFault(), 200, ownChecks(page)[0]!);
+  assert.deepEqual([editRow(page), editWords(page), editMarks(page), editArea(page) === area, area.value], [['Check', 'Save', 'Back'], [], [], true, `${SAVED}# newer\n`]);
+
+  await editPress(page, 'check');
+  await goTo(page, '#stats');
+  await goTo(page, EDIT);
+  assert.deepEqual([editRow(page), editWords(page)], [['Check', 'Save', 'Back'], []]);
+  await editPress(page, 'check');
+  await answerPost(page, ownFault(), 200, ownChecks(page)[1]!);
+  assert.deepEqual([editWords(page), editMarks(page)], [['Checking the draft…'], []], 'the answer of the page that was left');
+  await answerPost(page, { ok: true, result: { valid: true, projection: appSelection() } }, 200, ownChecks(page)[2]!);
+  assert.deepEqual(editWords(page), ['The draft passes its checks.']);
+});
+
+test('workflow editor: Save sends the text over the digest of the read, and the next one over the digest of the answer; it is off for the saved text; the text is locked until the answer; a refusal has the server\'s words, marks no line and leaves the next try to the user', async () => {
+  const page = await openEdit();
+  const [one, two] = [`${SAVED}# one\n`, `${SAVED}# two\n`];
+  await editType(page, one);
+  assert.deepEqual(editRow(page), ['Check', 'Save', 'Back']);
+  await editType(page, SAVED);
+  assert.deepEqual(editRow(page), ['Check', '(Save)', 'Back'], 'an edit that was taken back');
+  await editType(page, one);
+  // No Check has to come first.
+  await editPress(page, 'save');
+  assert.deepEqual([ownPosts(page).map(({ body }) => JSON.parse(body!)), ownChecks(page).length], [[{ id: 'broken', content: one, sha256: DIGEST }], 0]);
+  assert.deepEqual([editWords(page), editRow(page), editArea(page).readOnly], [['Saving…'], ['(Check)', '(Saving…)', 'Back'], true]);
+  await editType(page, two);
+  assert.equal(editArea(page).value, one, 'nothing is typed under a Save');
+  await answerPost(page, savedAs(NEXT));
+  assert.deepEqual([editWords(page), editRow(page), editArea(page).readOnly, page.location.hash], [[`Saved ${OWN_LABEL}.`], ['Check', '(Save)', 'Back'], false, EDIT]);
+
+  await editType(page, two);
+  await editPress(page, 'save');
+  assert.deepEqual(JSON.parse(ownPosts(page)[1]!.body!), { id: 'broken', content: two, sha256: NEXT });
+  await answerPost(page, refusedAs('workflow_file_invalid', `${OWN_LABEL}:4:3: Expected a list.`), 400);
+  assert.deepEqual([editWords(page), editMarks(page), editRow(page), editArea(page).value], [[`Not saved. ${OWN_LABEL}:4:3: Expected a list.`], [], ['Check', 'Save', 'Back'], two]);
+  await editPress(page, 'check');
+  await answerPost(page, ownFault(), 200, ownChecks(page)[0]!);
+  assert.deepEqual(editMarks(page), ['4: Expected a list.'], 'Check marks it');
+  await editPress(page, 'save');
+  assert.deepEqual([JSON.parse(ownPosts(page)[2]!.body!).sha256, editMarks(page)], [NEXT, []]);
+  await answerPost(page, refusedAs('workflow_file_invalid', 'workflows/app.yaml:2:1: Unknown key.'), 400);
+  assert.deepEqual([editWords(page), editMarks(page), ownPosts(page).length], [['Not saved. workflows/app.yaml:2:1: Unknown key.'], [], 3]);
+});
+
+test('workflow editor: a conflict and a Save without a usable answer keep the draft and hold Save, also while the user types and beside a later Check; the second click on Reload discards it, and the next Save has the digest that was read then; no Save after a failed read until Retry', async () => {
+  const lost = (arrived: string, reason: string): string => `The answer ${arrived} (${reason}): the file may or may not be saved. Reload to read it before saving again.`;
+  const none = lost('cannot be used', 'no digest in the answer');
+  for (const [reply, words] of [
+    [(page: Page) => answerPost(page, refusedAs('workflow_file_conflict', 'Load it again.'), 409), KEPT],
+    [async (page: Page) => {
+      ownPosts(page).at(-1)!.fail('no network');
+      await page.flush();
+    }, lost('did not arrive', 'no network')],
+    [(page: Page) => answerPost(page, { ok: true, result: { projection: appSelection() } }), none], [(page: Page) => answerPost(page, savedAs(`${'b'.repeat(63)}B`)), none], [(page: Page) => answerPost(page, { ok: true, result: null }), none],
+  ] as const) {
+    const page = await openEdit();
+    const draft = `${SAVED}# mine\n`;
+    await editType(page, draft);
+    await editPress(page, 'save');
+    await reply(page);
+    assert.deepEqual([editWords(page), editRow(page), editArea(page).value, editArea(page).readOnly], [[words], ['Check', '(Save)', 'Reload', 'Back'], draft, false]);
+    await editType(page, `${draft}# more\n`);
+    await editPress(page, 'check');
+    await answerPost(page, ownFault(), 200, ownChecks(page)[0]!);
+    assert.deepEqual([editWords(page), editMarks(page), editRow(page)], [[words, `${OWN_LABEL}:4:3: Expected a list.`], ['4: Expected a list.'], ['Check', '(Save)', 'Go to line 4', 'Reload', 'Back']]);
+
+    // The first click only arms it, for a moment.
+    await editPress(page, 'reload');
+    assert.deepEqual([editButton(page, 'reload')!.textContent, fileReads(page).length], ['Click again to discard', 1]);
+    page.tick(4000);
+    assert.equal(editButton(page, 'reload')!.textContent, 'Reload');
+    await editPress(page, 'reload');
+    await editPress(page, 'reload');
+    assert.deepEqual([fileBody(page), fileReads(page).length, editRow(page)], ['Reading the workflow file…', 2, ['Back']]);
+    fileReads(page)[1]!.fail();
+    await page.flush();
+    assert.deepEqual([filePage(page).querySelector('.card2 p')!.textContent, editRow(page), filePage(page).querySelector('textarea')], ['The workflow file could not be read.', ['Back'], null]);
+    filePage(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
+    await page.flush();
+    await answerFile(page, ownFile({ saved_text: 'id: theirs\n', saved_sha256: NEXT }));
+    assert.deepEqual([editArea(page).value, editWords(page), editRow(page), page.document.activeElement === editArea(page)], ['id: theirs\n', [], ['Check', '(Save)', 'Back'], true]);
+    await editType(page, 'id: ours\n');
+    await editPress(page, 'save');
+    assert.deepEqual([JSON.parse(ownPosts(page).at(-1)!.body!), ownPosts(page).length], [{ id: 'broken', content: 'id: ours\n', sha256: NEXT }, 2]);
+  }
+});
+
+test('workflow editor: a draft with changes comes back as it was left, over its first digest and without a read; one without is read again; each workflow keeps its own, and the browser asks before the page is closed', async () => {
+  const page = await openEdit();
+  assert.equal(asksToLeave(page), false);
+  const draft = `${SAVED}# mine\n`;
+  await editType(page, draft);
+  assert.equal(asksToLeave(page), true);
+  await goTo(page, FILE);
+  await answerFile(page, ownFile({ saved_text: 'id: theirs\n', saved_sha256: NEXT, description: 'Theirs.' }));
+  assert.equal(asksToLeave(page), true, 'also on another page');
+  // Another workspace's file of the same ID has a draft of its own.
+  await goTo(page, '#workflows?ws=web&id=broken&mode=edit');
+  await answerFile(page, { ...ownFile(), selection: webSelection(), file: 'workflows/web/broken.yaml' });
+  assert.equal(editArea(page).value, SAVED);
+  const count = fileReads(page).length;
+  await goTo(page, EDIT);
+  assert.deepEqual([fileReads(page).length, editArea(page).value, filePage(page).querySelector('.t2')!.children.map((part) => part.textContent), page.document.activeElement === editArea(page)], [count, draft, ['app', 'Reads it.'], true]);
+  await editPress(page, 'save');
+  assert.equal(JSON.parse(ownPosts(page).at(-1)!.body!).sha256, DIGEST, 'so a change made meanwhile is a conflict');
+  await answerPost(page, refusedAs('workflow_file_conflict', 'Load it again.'), 409);
+  // Taken back to the saved text, the conflict still holds the draft.
+  await editType(page, SAVED);
+  await goTo(page, '#stats');
+  assert.equal(asksToLeave(page), true);
+  await goTo(page, EDIT);
+  assert.deepEqual([editWords(page), editRow(page), fileReads(page).length], [[KEPT], ['Check', '(Save)', 'Reload', 'Back'], count]);
+  // The one without a change is read again.
+  await goTo(page, '#workflows?ws=web&id=broken&mode=edit');
+  assert.deepEqual([fileReads(page).length, fileBody(page)], [count + 1, 'Reading the workflow file…']);
+});
+
+test('workflow editor: a Save belongs to its draft also when the page was left: back before the answer the text is locked, after it there is the saved file, the refusal or the unknown result', async () => {
+  const draft = `${SAVED}# mine\n`;
+  const begin = async (): Promise<Page> => {
+    const page = await openEdit();
+    await editType(page, draft);
+    await editPress(page, 'save');
+    await goTo(page, '#stats');
+    return page;
+  };
+  // Back before the answer.
+  const early = await begin();
+  await goTo(early, EDIT);
+  assert.deepEqual([editWords(early), editRow(early), editArea(early).readOnly, editArea(early).value], [['Saving…'], ['(Check)', '(Saving…)', 'Back'], true, draft]);
+  await answerPost(early, savedAs(NEXT));
+  assert.deepEqual([editWords(early), editArea(early).readOnly, fileReads(early).length], [[`Saved ${OWN_LABEL}.`], false, 1]);
+  await editType(early, SAVED);
+  await editPress(early, 'save');
+  assert.equal(JSON.parse(ownPosts(early).at(-1)!.body!).sha256, NEXT);
+
+  const saved = await begin();
+  assert.equal(asksToLeave(saved), true);
+  await answerPost(saved, savedAs(NEXT));
+  assert.equal(asksToLeave(saved), false);
+  await goTo(saved, EDIT);
+  assert.equal(fileReads(saved).length, 2, 'the saved file is read');
+  await answerFile(saved, ownFile({ saved_text: draft, saved_sha256: NEXT }));
+  assert.deepEqual([editArea(saved).value, editRow(saved)], [draft, ['Check', '(Save)', 'Back']]);
+
+  const unknown = await begin();
+  await answerPost(unknown, { ok: true, result: {} });
+  await goTo(unknown, EDIT);
+  assert.deepEqual([editWords(unknown).length, editWords(unknown)[0]!.includes('(no digest in the answer)'), editRow(unknown), editArea(unknown).value, fileReads(unknown).length], [1, true, ['Check', '(Save)', 'Reload', 'Back'], draft, 1]);
+
+  const refusedPage = await begin();
+  await answerPost(refusedPage, refusedAs('workflow_file_invalid', 'Unknown key.'), 400);
+  await goTo(refusedPage, EDIT);
+  assert.deepEqual([editWords(refusedPage), editRow(refusedPage)], [['Not saved. Unknown key.'], ['Check', 'Save', 'Back']]);
+});
+
+test('workflow editor: a byte order mark and the line endings stay as they were read; the mark is no text of the field, and a fault on its line is found', async () => {
+  const text = `${BOM}id: broken\r\nflow:\r\n  - one\r\n`;
+  const page = await openEdit({ saved_text: text });
+  assert.deepEqual([editArea(page).value, editRow(page)], ['id: broken\nflow:\n  - one\n', ['Check', '(Save)', 'Back']]);
+  await editPress(page, 'check');
+  assert.equal(JSON.parse(ownChecks(page)[0]!.body!).content, text);
+  await answerPost(page, ownFault({ line: 1, column: 6 }), 200, ownChecks(page)[0]!);
+  await editPress(page, 'line');
+  assert.equal(editArea(page).selectionStart, 4);
+  // Everything cut and brought back is the saved text; something else typed instead has its line endings.
+  await editType(page, '');
+  assert.deepEqual(editRow(page), ['Check', 'Save', 'Back']);
+  await editType(page, 'id: broken\nflow:\n  - one\n');
+  assert.deepEqual(editRow(page), ['Check', '(Save)', 'Back']);
+  await editType(page, '');
+  await editType(page, 'id: other\nflow: []\n');
+  await editPress(page, 'check');
+  assert.equal(JSON.parse(ownChecks(page)[1]!.body!).content, `${BOM}id: other\r\nflow: []\r\n`);
+  await answerPost(page, ownFault(), 200, ownChecks(page)[1]!);
+  await editType(page, '# first\nid: broken\nflow:\n  - one\n  - two\n');
+  await editPress(page, 'save');
+  assert.equal(JSON.parse(ownPosts(page)[0]!.body!).content, `${BOM}# first\r\nid: broken\r\nflow:\r\n  - one\r\n  - two\r\n`);
+});
+
+test('workflow editor: a file that cannot be saved from here says why and has no Check and no Save; a read that fails, or one without a text or a usable digest, offers Retry; an answer for a page that was left changes nothing', async () => {
+  const page = await openPage(EDIT);
+  await answerFile(page, ownFile({ edit_problem: 'It must be UTF-8 text.' }));
+  assert.deepEqual([filePage(page).querySelectorAll('.card2 p').map((node) => node.textContent), editRow(page), filePage(page).querySelector('textarea')], [['This workflow cannot be edited here.', 'It must be UTF-8 text.'], ['Back'], null]);
+  for (const [status, answered] of [
+    [404, ''], [500, { ok: false, error: { code: 'internal_error', message: 'x' } }], [200, ownFile({ saved_text: null, saved_sha256: null })], [200, ownFile({ saved_sha256: 'A'.repeat(64) })], [200, ownFile({ id: 'other' })],
+    [200, { default: true, file: OWN_LABEL, description: '', saved_text: null, saved_sha256: null, edit_problem: null }],
+  ] as const) {
+    const failed = await openPage(EDIT);
+    fileReads(failed)[0]!.respond(status, answered);
+    await failed.flush();
+    assert.deepEqual([filePage(failed).querySelector('.card2 p')!.textContent, editRow(failed), failed.location.hash], ['The workflow file could not be read.', ['Back'], EDIT]);
+  }
+  const left = await openPage(EDIT);
+  const [late] = fileReads(left);
+  await goTo(left, FILE);
+  await answerFile(left, ownFile());
+  await answerFile(left, ownFile({ saved_text: 'id: late\n' }), late!);
+  assert.deepEqual([left.location.hash, fileView(left), filePage(left).querySelector('textarea')], [FILE, 'steps', null]);
+});
+
+test('workflow editor: the edit address of a workflow of the factory is replaced by that of its page, and of the default by Workflow settings, in the same entry', async () => {
+  for (const [answered, hash] of [[fileAnswer(), FILE], [{ default: true }, '#workflow?ws=app']] as const) {
+    const { page, entries } = await openWithHistory('#stats');
+    await goTo(page, EDIT);
+    await answerFile(page, answered);
+    assert.deepEqual([page.location.hash, entries().at(-1)!.replace('> ', ''), filePage(page).hidden, root(page).hidden], [hash, hash, hash !== FILE, hash === FILE]);
+    assert.equal(filePage(page).querySelector('textarea'), null);
+  }
+});
+
+// One own workflow of the settings folder of a test, and the page's requests about it answered by the
+// factory's own functions over the files as they are then.
+async function withOwn(name: string, files: Record<string, string | Buffer>, work: (world: { configRoot: string; put(file: string, text: string): Promise<void>; bytes(file: string): Promise<Buffer>; settle(page: Page): Promise<void> }) => Promise<void>): Promise<void> {
+  const env = await newEnv(`own-${name}`);
+  const checkout = await newRepo(env, `own-${name}-repo`, false);
+  const service = { configRoot: env.config, config: loadConfig({ HOME: env.home, SF_STATE_DIR: env.state }) };
+  const pathOf = (file: string): string => join(env.config, 'workflows', `${file}.yaml`);
+  await saveRegistry({ workspaces: { app: { read_checkout: checkout } } }, env.config);
+  await mkdir(join(env.config, 'workflows', 'app'), { recursive: true });
+  await Promise.all(Object.entries(files).map(([file, text]) => writeFile(pathOf(file), text)));
+  const answered = new WeakSet<FetchRequest>();
+  const answerOf = async ({ method, path, body }: FetchRequest): Promise<unknown> => {
+    const { pathname, searchParams } = new URL(path, 'http://page/');
+    const sent = JSON.parse(body ?? '{}') as { id: string; content: string; sha256: string };
+    switch (`${method} ${pathname}`) {
+      case 'GET /api/workflow': return readWorkflowFile(searchParams.get('workspace')!, searchParams.get('id')!, service.configRoot, service.config, workflowFileProblem);
+      case 'GET /api/workflow-list': return workflowList(service.configRoot);
+      case 'GET /api/workflows': return readWorkflowView(searchParams.get('workspace') ?? undefined, service.configRoot, true, service.config);
+      case 'GET /api/workspaces/app/workflow-overlay': return openWorkflowOverlay('app', service);
+      case 'POST /api/workspaces/app/workflow-overlay/validate': return { ok: true, result: await previewWorkflowOverlay('app', sent.content, service, {}) };
+      case 'POST /api/workspaces/app/workflow-file/validate': return { ok: true, result: await checkWorkflowFile('app', sent, service) };
+      case 'POST /api/workspaces/app/workflow-file': return { ok: true, result: await saveWorkflowFile('app', sent, sent.sha256, service) };
+      default: throw new Error(`the test answers no ${method} ${path}`);
+    }
+  };
+  await work({
+    configRoot: env.config, put: (file, text) => writeFile(pathOf(file), text), bytes: (file) => readFile(pathOf(file)),
+    settle: async (page) => {
+      await page.flush();
+      for (;;) {
+        const request = page.requests.find((each) => /^api\/(workflow|workspaces\/)/.test(each.path) && !answered.has(each));
+        if (request === undefined) {
+          return;
+        }
+        answered.add(request);
+        const [status, answer] = await answerOf(request).then((found) => [200, found] as const, (error: { code: string; message: string }) => [409, refusedAs(error.code, error.message)] as const);
+        request.respond(status, answer);
+        await page.flush();
+      }
+    },
+  });
+}
+const ownYaml = (id: string, description: string): string => `schema_version: 1\nid: ${id}\ndescription: ${description}\nflow:\n  id: readers\n  kind: sequential\n  children:\n    - {id: look, action: ask, text: "Go on?"}\n`;
+
+test('workflow editor over the real files: a broken file with a byte order mark is repaired from its page, over the digest of its bytes; the page and the list then read the new text and description; a change made outside is a conflict, and Reload takes it', async () => {
+  const broken = `${BOM}${ownYaml('broken', 'Old.').replace('kind: sequential', 'kind: nothing').replaceAll('\n', '\r\n')}`;
+  await withOwn('repair', { 'app/broken': broken }, async (world) => {
+    const { page } = await openWithHistory(FILE);
+    await world.settle(page);
+    assert.equal(fileView(page), 'yaml');
+    await clickLink(page, editLink(page)!);
+    await world.settle(page);
+    await editPress(page, 'check');
+    await world.settle(page);
+    assert.match(editWords(page)[0]!, /^workflows\/app\/broken\.yaml:6:\d+: /);
+    assert.deepEqual([editMarks(page).length, editButton(page, 'line')!.textContent, (await world.bytes('app/broken')).equals(Buffer.from(broken))], [1, 'Go to line 6', true]);
+    await editType(page, editArea(page).value.replace('kind: nothing', 'kind: sequential').replace('Old.', 'New.'));
+    await editPress(page, 'save');
+    await world.settle(page);
+    assert.deepEqual([editWords(page), editRow(page)], [[`Saved ${OWN_LABEL}.`], ['Check', '(Save)', 'Back']]);
+    const repaired = `${BOM}${ownYaml('broken', 'New.').replaceAll('\n', '\r\n')}`;
+    assert.ok((await world.bytes('app/broken')).equals(Buffer.from(repaired)));
+
+    // The page that opened the editor asks again, and so does the list.
+    await editPress(page, 'back');
+    await world.settle(page);
+    assert.deepEqual([filePage(page).querySelector('.t2')!.children.map((part) => part.textContent), filePage(page).querySelector('.card2 .err-text')], [['app', 'New.'], null]);
+    fileControl(page, 'yaml').click();
+    await page.flush();
+    assert.equal(fileText(page)[2], 'description: New.\r');
+    fileControl(page, 'list').click();
+    await world.settle(page);
+    assert.ok(list(page).textContent.includes('New.'));
+
+    // Back with a changed draft, after somebody changed the file.
+    await goTo(page, EDIT);
+    await world.settle(page);
+    const mine = editArea(page).value.replace('New.', 'Mine.');
+    await editType(page, mine);
+    await goTo(page, '#stats');
+    await world.put('app/broken', ownYaml('broken', 'Theirs.'));
+    await goTo(page, EDIT);
+    await world.settle(page);
+    assert.equal(editArea(page).value, mine);
+    await editPress(page, 'save');
+    await world.settle(page);
+    assert.deepEqual([editWords(page), editArea(page).value, (await world.bytes('app/broken')).toString('utf8')], [[KEPT], mine, ownYaml('broken', 'Theirs.')]);
+    await editPress(page, 'reload');
+    await editPress(page, 'reload');
+    await world.settle(page);
+    assert.equal(editArea(page).value, ownYaml('broken', 'Theirs.'));
+    await editType(page, ownYaml('broken', 'Both.'));
+    await editPress(page, 'save');
+    await world.settle(page);
+    assert.deepEqual([editWords(page), (await world.bytes('app/broken')).toString('utf8')], [[`Saved ${OWN_LABEL}.`], ownYaml('broken', 'Both.')]);
+  });
+});
+
+test('workflow editor over the real files: the link of the settings follows a passing draft from one own file to another, stays while a draft fails and goes with one that extends a template; the editor of the default, a file of differences, shows its description', async () => {
+  const settings = 'schema_version: 1\nextends: one\n';
+  await withOwn('follow', { app: settings, 'app/one': 'schema_version: 1\nextends: classic\nsteps:\n  codex_gate: {effort: low}\n', 'app/two': ownYaml('two', 'The second.') }, async (world) => {
+    const page = await openPage('#workflow?ws=app&view=yaml');
+    await world.settle(page);
+    const link = (): FakeElement | undefined => root(page).querySelectorAll('.wy-file a').find((node) => !node.hidden);
+    const to = (): string | undefined => link()?.getAttribute('href') ?? undefined;
+    const draft = async (text: string): Promise<void> => {
+      await typeInto(page, text);
+      page.tick(300);
+      await world.settle(page);
+    };
+    const [one, two] = ['#workflows?ws=app&id=one&mode=edit', '#workflows?ws=app&id=two&mode=edit'];
+    assert.equal(to(), one);
+    await draft(settings.replace('one', 'two'));
+    assert.equal(to(), two);
+    await draft(settings.replace('one', 'nowhere'));
+    assert.equal(to(), two, 'a draft that fails changes nothing');
+    await draft(settings.replace('one', 'classic'));
+    assert.equal(to(), undefined);
+    await draft(settings);
+    assert.equal(to(), one);
+    await clickLink(page, link()!);
+    await world.settle(page);
+    assert.deepEqual([page.location.hash, editWords(page), editArea(page).value.split('\n')[1]], [one, [], 'extends: classic']);
+    const described = filePage(page).querySelector('.t2')!.children.map((part) => part.textContent);
+    const listed = (await workflowList(world.configRoot)).workspaces[0]!.rows!.find(({ id }) => id === 'one')!;
+    assert.deepEqual(described, ['app', listed.description]);
+    assert.notEqual(listed.description, '');
+  });
+});
+
+test('workflow editor over the real files: after a Save of the own default, "Undo all" of a draft of the settings that was left open shows the workflow as it is saved now; an own default that cannot be saved from here says why at its link', async () => {
+  const settings = 'schema_version: 1\nextends: two\n';
+  await withOwn('undo', { app: settings, 'app/two': ownYaml('two', 'The second.') }, async (world) => {
+    const { page } = await openWithHistory('#workflow?ws=app&view=yaml');
+    await world.settle(page);
+    openFold(page, 'whole');
+    const inForce = (): string => foldOf(page, 'whole').textContent;
+    const link = (): FakeElement => root(page).querySelectorAll('.wy-file a').find((node) => !node.hidden)!;
+    await typeInto(page, `${settings}# mine\n`);
+    page.tick(300);
+    await world.settle(page);
+    assert.ok(inForce().includes('look') && !inForce().includes('listen'));
+    await clickLink(page, link());
+    await world.settle(page);
+    await editType(page, editArea(page).value.replace('id: look', 'id: listen'));
+    await editPress(page, 'save');
+    await world.settle(page);
+    assert.deepEqual(editWords(page), ['Saved workflows/app/two.yaml.']);
+    await editPress(page, 'back');
+    await world.settle(page);
+    assert.deepEqual([page.location.hash, source(page).value], ['#workflow?ws=app&view=yaml', `${settings}# mine\n`]);
+    await press(page, 'undo');
+    await world.settle(page);
+    assert.deepEqual([source(page).value, inForce().includes('listen'), inForce().includes('look')], [settings, true, false]);
+
+    await world.put('app/two', `${ownYaml('two', 'The second.')}#${'x'.repeat(65_536)}\n`);
+    await clickLink(page, link());
+    await world.settle(page);
+    assert.deepEqual([filePage(page).querySelectorAll('.card2 p').map((node) => node.textContent), editRow(page)],
+      [['This workflow cannot be edited here.', 'It must be UTF-8 text without NUL characters, at most 65,536 bytes.'], ['Back']]);
   });
 });

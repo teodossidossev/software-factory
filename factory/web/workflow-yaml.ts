@@ -1,19 +1,26 @@
 // workflow-yaml.js, the Workflow page's YAML editor and read-only view.
 // Keep the textarea and its numbered layer wrapped alike in app.css so the text lines up.
 // Reuse the mounted textarea on redraw to preserve the browser's undo and selection.
+// The functions that take a place serve the editor of an own workflow too (workflow-file-editor.ts).
 'use strict';
 
-const wy: {
+// A textarea over its numbered layer. at is the cursor in the text, whose lines end in LF there, and
+// drawn the text that the layer shows.
+interface YamlPlace {
   area: HTMLTextAreaElement | null;
+  layer: HTMLElement | null;
   at: number;
+  drawn: string | null;
+}
+
+const wy: YamlPlace & {
   opening: boolean; // Place the cursor when the first check arrives.
   kept: boolean; // Keep the selected step until the cursor moves.
   moved: boolean;
   row: string | null;
   show: boolean;
-  drawn: string | null;
   folds: Set<string>;
-} = { area: null, at: 0, opening: true, kept: false, moved: false, row: null, show: false, drawn: null, folds: new Set() };
+} = { area: null, layer: null, at: 0, opening: true, kept: false, moved: false, row: null, show: false, drawn: null, folds: new Set() };
 
 function workflowQuery(): string {
   const params = new URLSearchParams();
@@ -188,18 +195,92 @@ function yamlShifted(before: string, after: string): void {
 
 const yamlHead = (start: number, end: number, direction: string): number => (direction === 'backward' ? start : end);
 
-// Restore the shifted selection only if its moving end lands at the editor's cursor.
-function yamlSet(area: HTMLTextAreaElement, text: string): void {
+// Restore the shifted selection only if its moving end lands at the editor's cursor, at.
+function yamlSet(area: HTMLTextAreaElement, text: string, at: number): void {
   const { selectionStart, selectionEnd, selectionDirection } = area;
   const moved = yamlMoved(area.value, text);
   const [start, end] = [moved(selectionStart), moved(selectionEnd)];
   // Assigning a new value starts a fresh browser undo history for the textarea.
   area.value = text;
-  if (yamlHead(start, end, selectionDirection) === wy.at) {
+  if (yamlHead(start, end, selectionDirection) === at) {
     area.setSelectionRange(start, end, selectionDirection);
   } else {
-    area.setSelectionRange(wy.at, wy.at);
+    area.setSelectionRange(at, at);
   }
+}
+
+// Mount a new textarea over its layer. typed runs on input, cursor after each move that the browser
+// reports on the textarea.
+function yamlField(place: YamlPlace, name: string, typed: () => void, cursor: () => void): HTMLElement {
+  const area = el('textarea', 'wy-field');
+  area.setAttribute('aria-label', name);
+  for (const [attribute, value] of [['rows', '1'], ['spellcheck', 'false'], ['autocomplete', 'off'], ['autocapitalize', 'off'], ['autocorrect', 'off'], ['translate', 'no']] as const) {
+    area.setAttribute(attribute, value);
+  }
+  area.addEventListener('input', typed);
+  for (const event of ['keyup', 'click', 'select']) {
+    area.addEventListener(event, cursor);
+  }
+  const layer = el('div', 'wy-behind');
+  layer.setAttribute('aria-hidden', 'true');
+  const text = el('div', 'wy-text');
+  text.append(layer, area);
+  Object.assign(place, { area, layer, drawn: null } satisfies Partial<YamlPlace>);
+  return text;
+}
+
+// Show the text in the mounted textarea. error is the ID of what describes the fault of the text, or
+// null without one.
+function yamlShow(place: YamlPlace, full: string, locked: boolean, error: string | null): void {
+  const { area, layer } = place;
+  if (area === null) {
+    return;
+  }
+  const text = yamlLf(full);
+  if (area.value !== text) {
+    yamlSet(area, text, place.at);
+  }
+  area.readOnly = locked;
+  area.setAttribute('aria-invalid', String(error !== null));
+  if (error === null) {
+    area.removeAttribute('aria-describedby');
+  } else {
+    area.setAttribute('aria-describedby', error);
+  }
+  if (place.drawn !== text) {
+    place.drawn = text;
+    layer?.replaceChildren(yamlList('wy-layer', text));
+  }
+}
+
+// Mark the line of the cursor and the one at fault, which has the message.
+function yamlMarks(place: YamlPlace, error: { line?: number | null; message: string } | null): void {
+  const cursor = String(yamlLineAt(place.drawn ?? '', place.at));
+  for (const line of place.layer?.querySelectorAll<HTMLElement>('.wy-layer li') ?? []) {
+    const wrong = error?.line != null && line.dataset.line === String(error.line);
+    line.classList.toggle('cur', line.dataset.line === cursor);
+    line.classList.toggle('err', wrong);
+    line.querySelector('.wy-message')?.remove();
+    if (wrong) {
+      line.append(el('span', 'wy-message', error.message));
+    }
+  }
+}
+
+const yamlScroll = (place: YamlPlace): void => place.layer?.querySelector<HTMLElement>('li.cur')?.scrollIntoView({ block: 'nearest' });
+
+// Select nothing but the place's cursor, and show its line.
+function yamlPoint(place: YamlPlace): void {
+  const { area, at } = place;
+  if (area !== null && (area.selectionEnd !== at || area.selectionStart !== at)) {
+    area.setSelectionRange(at, at);
+  }
+  yamlScroll(place);
+}
+
+function yamlEnter(place: YamlPlace): void {
+  place.area?.focus({ preventScroll: true });
+  yamlScroll(place);
 }
 
 const yamlMounted = (): boolean => wy.area !== null && byId('workflow').contains(wy.area);
@@ -342,10 +423,7 @@ function yamlReveal(): void {
   }
   if (wy.moved) {
     wy.moved = false;
-    if (area.selectionEnd !== wy.at || area.selectionStart !== wy.at) {
-      area.setSelectionRange(wy.at, wy.at);
-    }
-    byId('workflow').querySelector<HTMLElement>('.wy-layer li.cur')?.scrollIntoView({ block: 'nearest' });
+    yamlPoint(wy);
   }
   if (wy.show) {
     wy.show = false;
@@ -370,11 +448,9 @@ function yamlWithin(box: HTMLElement, nodes: readonly HTMLElement[]): void {
 }
 
 function yamlFocus(): void {
-  if (wy.area === null || !yamlMounted()) {
-    return;
+  if (yamlMounted()) {
+    yamlEnter(wy);
   }
-  wy.area.focus({ preventScroll: true });
-  byId('workflow').querySelector<HTMLElement>('.wy-layer li.cur')?.scrollIntoView({ block: 'nearest' });
 }
 
 // A diagnostic has a line only when its first problem is in this file.
@@ -415,16 +491,35 @@ function yamlList(className: string, text: string): HTMLElement {
   return list;
 }
 
+// The link to the editor of the own workflow that the settings extend. Its ID is the name of its file:
+// a file of differences has the template_id of its template.
+const yamlOwnId = (file: string): string => file.slice(file.lastIndexOf('/') + 1).replace(/\.yaml$/, '');
+function yamlOwnLink(): HTMLAnchorElement {
+  const link = wfeLink('', 'Edit this workflow', wfLeaveEntry);
+  link.dataset.wf = 'own';
+  return link;
+}
+function yamlOwnShow(link: HTMLAnchorElement, file: string | undefined): void {
+  link.hidden = file === undefined;
+  if (file !== undefined) {
+    wfeAim(link, wf.workspace ?? '', yamlOwnId(file));
+  }
+}
+
 // Render the server's allowlisted YAML. It omits command bodies and action settings.
+// Where the settings can be edited the link to an own workflow stands above the textarea.
 function wfYaml(shown: WfShown): HTMLElement {
   const pane = el('section', 'wf-def');
   pane.setAttribute('aria-label', 'The whole workflow in force');
   const files = [...(shown.shared ? ['the shared settings'] : []), ...(shown.overlay ? ['the workspace overlay'] : [])];
   const template = `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${files.length === 0 ? `no ${wpAll() ? 'shared settings' : 'workspace overlay'}` : `with ${files.join(' and ')}`}; without command bodies, credentials or settings' values.`;
-  pane.append(
-    el('p', 'muted fs12', shown.own_file === undefined ? template : `Read-only. Edit ${shown.own_file} in the settings folder.`),
-    yamlList('wf-yaml', shown.yaml.replace(/\n$/, '')),
-  );
+  const words = el('p', 'muted fs12', shown.own_file === undefined ? template : 'Read-only.');
+  if (shown.own_file !== undefined && !wf.canEdit) {
+    const link = yamlOwnLink();
+    yamlOwnShow(link, shown.own_file);
+    words.append(document.createTextNode(' '), link);
+  }
+  pane.append(words, yamlList('wf-yaml', shown.yaml.replace(/\n$/, '')));
   return pane;
 }
 
@@ -463,33 +558,31 @@ function yamlRetry(keep: boolean): HTMLButtonElement {
 
 function yamlBody(): HTMLElement[] {
   wy.area = null;
+  wy.layer = null;
   wy.drawn = null;
   if (edDraft() === undefined) {
     return yamlNoText();
   }
   const name = ED_TARGET.file(wf.workspace ?? '');
-  const area = el('textarea', 'wy-field');
-  area.dataset.wf = 'text';
-  area.setAttribute('aria-label', name);
-  for (const [attribute, value] of [['rows', '1'], ['spellcheck', 'false'], ['autocomplete', 'off'], ['autocapitalize', 'off'], ['autocorrect', 'off'], ['translate', 'no']] as const) {
-    area.setAttribute(attribute, value);
-  }
-  area.addEventListener('input', yamlInput);
-  for (const event of ['keyup', 'click', 'select']) {
-    area.addEventListener(event, yamlCursor);
-  }
-  wy.area = area;
-  const text = el('div', 'wy-text');
-  const layer = el('div', 'wy-behind');
-  layer.setAttribute('aria-hidden', 'true');
-  text.append(layer, area);
+  const text = yamlField(wy, name, yamlInput, yamlCursor);
+  wy.area!.dataset.wf = 'text';
   const held = el('p', 'wy-held muted fs12');
   held.setAttribute('role', 'status');
   const again = el('div', 'wy-again');
   again.append(yamlRetry(true));
   const file = el('section', 'wy-file');
   file.setAttribute('aria-label', name);
-  file.append(el('h3', '', name), el('p', 'wy-holds muted fs12'), held, again, text);
+  const head = el('div', 'wf-ihead');
+  const title = el('h3', '', name);
+  const own = yamlOwnLink();
+  own.hidden = true;
+  // The rules for the box's own title and paragraphs do not reach into this row.
+  head.style.setProperty('padding', '0 12px');
+  title.style.setProperty('margin', '0');
+  own.style.setProperty('flex', 'none');
+  own.style.setProperty('font-size', '13px');
+  head.append(title, own);
+  file.append(head, el('p', 'wy-holds muted fs12'), held, again, text);
   const main = el('div', 'wf-main');
   const panel = el('aside', 'wf-inspector');
   panel.id = 'wy-panel';
@@ -504,30 +597,19 @@ function yamlReadOnly(shown: WfShown): HTMLElement {
 }
 
 function yamlFill(): void {
-  const { area } = wy;
   const draft = edDraft();
-  if (area === null || draft === undefined) {
+  if (wy.area === null || draft === undefined) {
     return;
   }
   const page = byId('workflow');
-  const text = yamlLf(draft.text);
-  if (area.value !== text) {
-    yamlSet(area, text);
-  }
   const waits = edTextHeld(draft);
-  area.readOnly = edLocked(draft);
-  const failed = draft.failed !== null;
-  area.setAttribute('aria-invalid', String(failed));
-  if (failed) {
-    area.setAttribute('aria-describedby', 'wy-panel');
-  } else {
-    area.removeAttribute('aria-describedby');
-  }
-  if (wy.drawn !== text) {
-    wy.drawn = text;
-    page.querySelector('.wy-behind')?.replaceChildren(yamlList('wy-layer', text));
-  }
+  yamlShow(wy, draft.text, edLocked(draft), draft.failed === null ? null : 'wy-panel');
   yamlLines();
+  // The page keeps its last passing projection while a draft is checked or fails.
+  const own = page.querySelector<HTMLAnchorElement>('.wy-file [data-wf="own"]');
+  if (own !== null) {
+    yamlOwnShow(own, wfShown()?.own_file);
+  }
   const [holds, held, again] = [page.querySelector('.wy-holds'), page.querySelector<HTMLElement>('.wy-held'), page.querySelector<HTMLElement>('.wy-again')];
   if (holds !== null) {
     holds.textContent = yamlHolds(draft);
@@ -547,17 +629,7 @@ function yamlFill(): void {
 
 function yamlLines(): void {
   const draft = edDraft();
-  const error = draft?.check?.valid === false ? draft.check.diagnostic : null;
-  const cursor = String(yamlLineAt(wy.drawn ?? '', wy.at));
-  for (const line of byId('workflow').querySelectorAll<HTMLElement>('.wy-layer li')) {
-    const wrong = error?.line !== undefined && line.dataset.line === String(error.line);
-    line.classList.toggle('cur', line.dataset.line === cursor);
-    line.classList.toggle('err', wrong);
-    line.querySelector('.wy-message')?.remove();
-    if (wrong) {
-      line.append(el('span', 'wy-message', error.message));
-    }
-  }
+  yamlMarks(wy, draft?.check?.valid === false ? draft.check.diagnostic : null);
 }
 
 function yamlFold(name: string, title: string): HTMLDetailsElement {

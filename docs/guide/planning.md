@@ -832,7 +832,7 @@ Three things to know:
 - Every step is one more session at every check of every version of a plan.
 - A plan that needs no plan check starts without the step. The ticket's page then says that the step has not
   read this plan. `check: required` in the plan's front matter makes the start from the queue wait for both.
-- **Start anyway** goes past the step as it goes past the plan check.
+- `sf queue force` and **Start now…** go past the step as they go past the plan check.
 
 ### The form of a merge request
 
@@ -1169,8 +1169,11 @@ planning:
   does not make. If it is a blocker or a major, the plan waits with it: no revision and no automatic check of
   that text starts. The queue says what is to decide ("plan needs you: [major] …"), and one question about it
   is asked.
-- The plan goes on when its text changes, when you press Start anyway, or when a check that you start finds
-  the same text ready. An answer to the question alone does not move it.
+- The plan goes on when its text changes, when you start it anyway (**Start now…** or `sf queue force`), or
+  when a check that you start finds the same text ready. An answer to the question alone does not move it.
+- The check after such a revision reads only the changes and the earlier findings, under the conditions of
+  [`SF_TASK_CHECK_FOLLOW_UP`](configuration.md). It costs less, and a gap in a line that did not change can be
+  seen later. After any other revision the whole plan is read again.
 
 The details: [Task check](../../factory/README.md#task-check) and
 [Ticket images](../../factory/README.md#ticket-images).

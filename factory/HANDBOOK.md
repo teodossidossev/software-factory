@@ -39,7 +39,8 @@ on the dashboard. You cannot propose a change to a running job yourself.
    they must check and why the plan's decisions were made (a Task whose workflow changes no file
    needs none, see the format). Show the user the plan. When the user
    says to skip the questions ("just write it"), write it at once, and list in the task text the
-   decisions you took without asking, under a list headed "Decisions taken without asking".
+   decisions you took without asking, under a list headed "Decisions taken without asking". List every
+   technical choice of your own there, also when the user answered your questions.
 4. The Task is checked before Start only when it needs a check: a small Task (a `scope:` of up to
    10 paths without globs, no `lands_after` ticket of another workspace, at most 1,200 words, no
    `check:` key) starts without one, and `write_task` answers `check: "not_needed"` with the reason

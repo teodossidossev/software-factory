@@ -128,7 +128,9 @@ function wpStageActors(stage: WorkflowViewPlanningStage): WpActor[] {
 // When a setting is clicked, at is its YAML path.
 type WpSelect = (key: string, at?: string) => void;
 
-const wpReadsPlan = (step: WorkflowViewStep): boolean => step.parent === 'task_check';
+// A template can give the group of the job's steps the ID of the plan check. A reader before Implement
+// there reads no plan.
+const wpReadsPlan = (step: WorkflowViewStep): boolean => step.parent === 'task_check' && step.before_implement !== true;
 const wpSteps = (shown: WfShown): WorkflowViewStep[] => [...shown.planning?.steps ?? [], ...shown.nodes.filter((node) => node.type === 'step')];
 
 // A step of the workspace's own may have the ID of a step that the page describes.
@@ -144,7 +146,7 @@ function wpStepWords(step: WorkflowViewStep, always = 'In sequence', shown?: WfS
   const copy = step.origin === 'template' && !own && Object.hasOwn(WP_COPY, step.id) ? WP_COPY[step.id] : undefined;
   const changed = step.origin === 'inserted' || step.when !== step.template_when;
   const after = shown !== undefined && own ? wpBefore(shown, step) : null;
-  const when = wpReadsPlan(step) ? 'beside the plan check' : copy !== undefined && !changed ? copy.when : step.when !== null ? `when ${step.when}` : after === null ? always : `once, right after ${after}`;
+  const when = wpReadsPlan(step) ? 'beside the plan check' : step.before_implement === true ? 'before the Implementer begins' : copy !== undefined && !changed ? copy.when : step.when !== null ? `when ${step.when}` : after === null ? always : `once, right after ${after}`;
   return { name: copy?.name ?? wpHuman(step.id), when, does: copy?.does ?? wpOwnDoes(step, shown !== undefined && wpOwnAlone(shown)) ?? 'Runs the configured action.' };
 }
 
@@ -168,9 +170,12 @@ function wpOwnDoes(step: WorkflowViewStep, ownAlone: boolean): string | null {
     return null;
   }
   const plan = wpReadsPlan(step);
+  const before = step.before_implement === true;
   const then = findings === 'fix' ? (plan ? ' A blocker or a major that it finds holds the start.' : ' What it asks to change goes to a fix before the reviews.')
-    : findings === 'comments' ? ` Its comments stay on the ${plan ? 'ticket' : 'job'}'s page.` : findings === 'fail' ? ' A comment asking for a change fails the step.' : '';
-  return `${step.executor_handler === 'codex' ? 'Codex' : 'Claude'} reads the ${plan ? 'plan' : ownAlone ? 'repository' : 'change'} by the skill${skills.length === 1 ? '' : 's'} ${wpNames(skills)}.${then}`;
+    : findings === 'comments' ? (before ? ' Its summary and comments go to the Implementer with the first prompt.' : ` Its comments stay on the ${plan ? 'ticket' : 'job'}'s page.`)
+    : findings === 'fail' ? ` A comment asking for a change ${before ? 'stops the job before the first change' : 'fails the step'}.` : '';
+  const what = plan ? 'plan' : before ? 'Task and the code' : ownAlone ? 'repository' : 'change';
+  return `${step.executor_handler === 'codex' ? 'Codex' : 'Claude'} reads the ${what} by the skill${skills.length === 1 ? '' : 's'} ${wpNames(skills)}.${then}`;
 }
 
 interface WpCard {

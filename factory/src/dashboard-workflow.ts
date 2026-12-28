@@ -89,6 +89,8 @@ export type WorkflowViewStep = {
   command: string | null;
   lock: string | null;
   ports: number[];
+  // Only on a step of the workspace's own that stands before Implement, also one that is off.
+  before_implement?: true;
 };
 export type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
 
@@ -363,6 +365,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
     optional: value.optional ?? false, enabled: value.enabled ?? (setting === null || setting.value === 'on'), enabled_in: fileOf([...path, 'enabled']), enabled_setting: setting,
     findings: reads ? value.findings ?? 'fix' : null, findings_in: reads ? fileOf([...path, 'findings']) : null,
     floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null, ports: [...(value.ports ?? [])],
+    ...(reader ? { before_implement: true } : {}),
   };
 }
 

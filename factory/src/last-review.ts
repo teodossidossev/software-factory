@@ -288,9 +288,9 @@ export function lastReviewPrompt(input: LastReviewInput): string {
 
 // earlier is the JSON text of what the steps before this one left, only before the first change. So
 // are the two folders: inputs with the files of those steps, and outputs for the ones that this step
-// names, which come as JSON text too.
+// names, which come as JSON text too. beforeImplement says that the step reads for the Implementer.
 export type OwnStepInput = LastReviewInput & {
-  step: string; fix: boolean; judge?: boolean; method: { text: string; omitted: string[] }; earlier?: string; inputs?: string; outputs?: { folder: string; paths: string };
+  step: string; fix: boolean; judge?: boolean; beforeImplement?: boolean; method: { text: string; omitted: string[] }; earlier?: string; inputs?: string; outputs?: { folder: string; paths: string };
 };
 
 function outputLines({ folder, paths }: NonNullable<OwnStepInput['outputs']>, judge: boolean): string[] {
@@ -301,9 +301,22 @@ function outputLines({ folder, paths }: NonNullable<OwnStepInput['outputs']>, ju
   ];
 }
 
-// Iteration 0 is the tree before the first change: no patch, no message and nobody to fix a comment.
+// What becomes of the answer of a step before the first change.
+function answerLines({ judge = false, beforeImplement = false }: OwnStepInput): string[] {
+  if (!beforeImplement) {
+    return [
+      ...(judge ? ['A comment of the kind change fails this step. Write one only for what must change before the work is good enough.'] : []),
+      'Every comment, of each kind, stays on the job\'s page for the user.',
+    ];
+  }
+  return [judge
+    ? 'A comment of the kind change stops the job before the first change, until a person lets this step read again. Write one only for what has to change before the work begins. When you ask for no change, your summary and your comments go to the Implementer with the first prompt. The user reads them on the job\'s page either way.'
+    : 'Your summary and your comments go to the Implementer with the first prompt. They stay on the job\'s page for the user too.'];
+}
+
+// Iteration 0 is the tree before the first change: no patch, no message and no Fix for a comment.
 function earlyStepPrompt(input: OwnStepInput): string {
-  const { ticket, step, method, earlier = '[]', inputs, outputs } = input;
+  const { ticket, step, method, beforeImplement = false, earlier = '[]', inputs, outputs } = input;
   const bare = method.text === '' && method.omitted.length === 0;
   const first = earlier === '[]';
   return [
@@ -313,12 +326,11 @@ function earlyStepPrompt(input: OwnStepInput): string {
     ...(first ? [] : ['What the steps before this one left is in <earlier_steps> as JSON, the latest result of each, the oldest first. Use what this step needs of it. An answer is a person\'s, and their words are its summary. A summary that is null was left out for room or is lost.']),
     ...(inputs === undefined ? [] : [`The files that the steps before this one left are in the folder ${inputs}, which you can only read, each at <step>/<path>.${first ? '' : ' <earlier_steps> names them under files with their sizes in bytes. An entry can be left out there for room, but its files are in the folder all the same.'} The folder is empty when no step left a file.`]),
     ...(outputs === undefined ? [] : outputLines(outputs, input.judge === true)),
-    ...(input.judge === true ? ['A comment of the kind change fails this step. Write one only for what must change before the work is good enough.'] : []),
-    'Every comment, of each kind, stays on the job\'s page for the user.',
+    ...answerLines(input),
     `At most ${MAX_COMMENTS} comments are kept: write the most important first.`,
     `- Do not spawn sub-agents and ask nothing.${bare ? '' : ' Where the method says to run a command or to read a diff, read the files instead.'}`,
     '- Each comment: the path, the line of the file (1 for the whole file), the text, and its kind: change (something to change), question, follow_up (worth a later ticket).',
-    '- summary: the result of this step. The steps after this one read it. No comment is a good answer when nothing stands out.',
+    `- summary: the result of this step. The steps after this one${beforeImplement ? ' and the Implementer' : ''} read it. No comment is a good answer when nothing stands out.`,
     '- Answer only with the output schema.',
     '',
     ...(bare ? [] : ['<review_method>', method.text.trimEnd(), ...omittedLines(method.omitted), '</review_method>', '']),

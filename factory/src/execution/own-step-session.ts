@@ -33,10 +33,10 @@ import { launchModel } from './workflow-step-model.js';
 
 type SessionPorts = WorkflowPorts & { settings: SettingsPort };
 
-// visit is the visit that launches the session, and codex says that Codex reads: both come from the
-// frozen workflow. left is what the steps before this one left, and undefined after the first change,
-// where a step gets no files.
-export interface OwnSessionInput { ports: SessionPorts; job: Job; step: Step; visit: string; codex: boolean; signal: AbortSignal; left: readonly StepLeft[] | undefined }
+// visit is the visit that launches the session. codex says that Codex reads, and beforeImplement that the
+// Implementer gets the answer with the first prompt: both come from the frozen workflow. left is what the
+// steps before this one left, and undefined after the first change, where a step gets no files.
+export interface OwnSessionInput { ports: SessionPorts; job: Job; step: Step; visit: string; codex: boolean; beforeImplement: boolean; signal: AbortSignal; left: readonly StepLeft[] | undefined }
 
 const timeLimit = (step: Pick<Step, 'timeout_ms'>): number => step.timeout_ms ?? LAST_REVIEW_TIMEOUT_MS;
 
@@ -116,7 +116,7 @@ export async function ownSession(input: OwnSessionInput): Promise<OwnStepEnd> {
 // What either reader reads. The pictures are there only before the first change.
 interface Reading { worktree: string; launch: AgentLaunch; prompt: string; images: ImageRef[]; fix: boolean }
 
-async function readingOf({ ports, job, step, left }: OwnSessionInput, launch: AgentLaunch | undefined, staged: StagedFolder | undefined): Promise<Reading> {
+async function readingOf({ ports, job, step, beforeImplement, left }: OwnSessionInput, launch: AgentLaunch | undefined, staged: StagedFolder | undefined): Promise<Reading> {
   const { store, settings: { config } } = ports;
   const { workspace, ticket, iteration, worktree } = job;
   const early = left !== undefined;
@@ -138,7 +138,7 @@ async function readingOf({ ports, job, step, left }: OwnSessionInput, launch: Ag
   const folders = staged === undefined ? {} : { inputs: staged.files, ...(staged.out === undefined ? {} : { outputs: { folder: staged.out, paths: json(step.files) } }) };
   return {
     worktree, launch: { ...launch, staged }, fix, images: early ? imageRefs(ticket, store.jobs.attachmentsDir(workspace, ticket), job.attachments ?? [], task) : [],
-    prompt: ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix, judge: step.findings === 'fail', earlier: left && stepResultsText(left), ...folders }),
+    prompt: ownStepPrompt({ ticket, iteration, task, ...read, method, step: step.id, fix, judge: step.findings === 'fail', beforeImplement, earlier: left && stepResultsText(left), ...folders }),
   };
 }
 

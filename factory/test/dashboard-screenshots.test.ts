@@ -102,6 +102,8 @@ const NEW_WORKFLOW = '#workflows?ws=fixture&mode=new';
 const IMPORT_WORKFLOW = '#workflows?ws=fixture&mode=import';
 // The step of a job that Codex reads, in the settings of the second workspace.
 const CODEX_STEP = '#workflow/software-factory:change_wording';
+// Its step that reads the Task before the Implementer begins.
+const READER = '#workflow/software-factory:read_task';
 // The pages of Settings, in the order of its menu. Workflows, its other page, is #workflows.
 const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'];
 const FACTORY = { name: 'software-factory' };
@@ -124,7 +126,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The page's head with the button of the third view, and that view.
     ['workflow-view.ts', ['#workflow', '#workflow?view=compare', SYMPHONY]], ['workflow-compare.ts', ['#workflow?view=compare']], ['workflow-graph.ts', ['#workflow']],
     // The planning rows, and a model in words, which the planned ticket's page writes too.
-    ['workflow-planning.ts', ['#workflow', SYMPHONY, '#fixture/SF-4/ticket']],
+    ['workflow-planning.ts', ['#workflow', READER, SYMPHONY, '#fixture/SF-4/ticket']],
     // The workspace's file as the page's second view: what keeps it, and what draws it.
     ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT]], ['workflow-yaml.ts', ['#workflow?view=yaml', READ_GUIDE, SYMPHONY_EDIT]],
     // "Add a step", a row of the rail.
@@ -134,7 +136,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The part after the job, and a message's details, which the details' own script opens too.
     ['workflow-landing.ts', ['#workflow', '#workflow/tell_team']],
     // The comparison has the words of the rows, and a panel of the details once a cell is open.
-    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY]], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP, '#workflow?view=compare', SYMPHONY, QUICK_CHECK]], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
+    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', READER, '#workflow?view=compare', SYMPHONY]], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP, READER, '#workflow?view=compare', SYMPHONY, QUICK_CHECK]], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement']],
     // The page of Stats, and what it draws of the weekly delivery; its warnings and jobs share a script with the Digest.
     ['stats-page.ts', ['#stats']], ['goals.ts', ['#stats']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the controls of Digest settings share one script; the
@@ -238,7 +240,7 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   }
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, CODEX_STEP, RESULTS].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, CODEX_STEP, READER, RESULTS].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
   assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
@@ -1528,11 +1530,18 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.ok(Object.values(reviews).every(({ from }) => from === 'default'));
   }
   assert.equal((PAGES.get('#workflow?view=yaml') as { text: string }).text, String(lines.length));
-  // The second workspace has another effort for Implement and one more step after it, whose findings are
-  // comments, so the comparison has a value and a step to tell apart; it is ready with that effort in all three columns.
+  // The second workspace has another effort for Implement, a step before it that judges the Task, whose
+  // place no file is named for, and one more step after it, whose findings are comments, so the comparison has a value and a step to tell apart; it is ready with that effort in all three columns.
   const stepsOf = ({ selection }: WorkflowViewPayload) => (selection?.state === 'ok' ? selection.nodes.flatMap((node) => (node.type === 'step' ? [node] : [])) : []);
   assert.deepEqual([all, workflow, second].map((answer) => stepsOf(answer).find(({ id }) => id === 'implement')?.effort), ['medium', 'medium', 'max']);
-  assert.deepEqual([all, workflow, second].map((answer) => stepsOf(answer).filter(({ origin }) => origin === 'inserted').map(({ id, findings, added_in: file }) => [id, findings, file])), [[], [], [['change_wording', 'comments', 'overlay']]]);
+  assert.deepEqual([all, workflow, second].map((answer) => stepsOf(answer).filter(({ origin }) => origin === 'inserted').map(({ id, findings, added_in: file }) => [id, findings, file])), [[], [], [['read_task', 'fail', null], ['change_wording', 'comments', 'overlay']]]);
+  // Its page stands right behind the one of the step after Implement, and waits for the step pressed on
+  // the rail and both sentences of its details.
+  assert.deepEqual(stepsOf(second).filter(({ id }) => id === 'read_task').map(({ executor_handler, skills, optional, enabled, before_implement: early }) => [executor_handler, skills, optional, enabled, early]), [['claude', ['codebase-design'], true, true, true]]);
+  assert.equal(ALL.indexOf(READER), ALL.indexOf(CODEX_STEP) + 1);
+  assert.deepEqual(PAGES.get(READER), {
+    selector: '#workflow:has([data-wfstep="read_task"][aria-pressed="true"]) .wf-inspector .wf-purpose', text: 'Claude reads the Task and the code by the skill codebase-design. A comment asking for a change stops the job before the first change.',
+  });
   // Codex reads for that step, with the factory's Codex settings. Its page waits for the tag, on the
   // rail and in the details.
   assert.deepEqual(stepsOf(second).filter(({ id }) => id === 'change_wording').map(({ executor_handler, launch_settings, action_settings }) => [executor_handler, launch_settings, action_settings]), [['codex', { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' }, []]]);
@@ -1564,7 +1573,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   }
   // The page of one step comes right after the whole page, then the plan check's, that step's for all
   // workspaces, the Codex gate's, a message's, that of the step that Codex reads, the file, and the comparison.
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 9), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow/tell_team', CODEX_STEP, '#workflow?view=yaml', '#workflow?view=compare']);
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow'), ALL.indexOf('#workflow') + 10), ['#workflow', '#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow/tell_team', CODEX_STEP, READER, '#workflow?view=yaml', '#workflow?view=compare']);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });

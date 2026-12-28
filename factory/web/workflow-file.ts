@@ -1,6 +1,7 @@
 // workflow-file.js, the page of one workflow of the list at #workflows?ws=<workspace>&id=<id>: its steps
 // with the details of the selected one, and its file as it is saved. The page changes nothing; with
-// mode=edit the same section holds the editor of an own file (workflow-file-editor.ts). The
+// mode=edit the same section holds the editor of an own file (workflow-file-editor.ts), and with
+// mode=new and mode=import the setup and the editor of a new one (workflow-file-start.ts). The
 // workspace's default has the page Workflow settings instead (workflow-view.ts).
 // It draws with that page's helpers, which read the globals of the settings: wpWithWorkspace lends them
 // this page's values while they draw. What the page keeps stands in wff alone.
@@ -8,32 +9,41 @@
 
 // data: 'gone' when the workspace has no such workflow. step: null until the rail was drawn once.
 // reads numbers the reads, so that a reply is dropped once another read began or the page was left.
-// edit: the section holds the editor, which keeps what it shows in wfe.
-const wff: { workspace: string; id: string; view: 'steps' | 'yaml'; edit: boolean; data: WorkflowFilePayload | 'reading' | 'failed' | 'gone'; step: string | null; reads: number } = {
-  workspace: '', id: '', view: 'steps', edit: false, data: 'reading', step: null, reads: 0,
+// mode: 'read' shows the workflow. In the others the section holds the editor, which keeps what it shows
+// in wfe. 'new' and 'import' have no ID, and from is the workflow of the factory that 'new' starts with.
+type WffMode = 'read' | 'edit' | 'new' | 'import';
+const wff: { workspace: string; id: string; view: 'steps' | 'yaml'; mode: WffMode; from: string; data: WorkflowFilePayload | 'reading' | 'failed' | 'gone'; step: string | null; reads: number } = {
+  workspace: '', id: '', view: 'steps', mode: 'read', from: '', data: 'reading', step: null, reads: 0,
 };
 
-const workflowFileName = (): string => `${wff.edit ? 'Edit ' : ''}${workflowName(wff)}`;
+const workflowFileName = (): string => (wff.mode === 'new' ? 'New workflow' : wff.mode === 'import' ? 'Import workflow' : `${wff.mode === 'edit' ? 'Edit ' : ''}${workflowName(wff)}`);
 const wffPage = (): HTMLElement => byId('workflow-file');
 
 function workflowFileHash(): string {
-  return wff.edit ? wfeHash(wff.workspace, wff.id) : `workflows?${new URLSearchParams({ ws: wff.workspace, id: wff.id, ...(wff.view === 'yaml' ? { view: 'yaml' } : {}) }).toString()}`;
+  const { workspace, id, mode, from } = wff;
+  if (mode === 'new' || mode === 'import') {
+    return wfsHash(workspace, mode, from);
+  }
+  return mode === 'edit' ? wfeHash(workspace, id) : `workflows?${new URLSearchParams({ ws: workspace, id, ...(wff.view === 'yaml' ? { view: 'yaml' } : {}) }).toString()}`;
 }
 
-// The query of #workflows, which opens the list, one workflow of it or that one's editor. The page
-// writes its address in its own form into the same history entry.
+// The query of #workflows, which opens the list, one workflow of it, that one's editor or the setup of
+// a new one. The page writes its address in its own form into the same history entry.
 function readWorkflowsQuery(query: string): void {
   const params = new URLSearchParams(query);
-  const [workspace, id] = [params.get('ws') ?? '', params.get('id') ?? ''];
+  const workspace = params.get('ws') ?? '';
   const view = params.get('view') === 'yaml' ? 'yaml' : 'steps';
-  const edit = params.get('mode') === 'edit';
+  const asked = params.get('mode');
+  const mode: WffMode = asked === 'edit' || asked === 'new' || asked === 'import' ? asked : 'read';
+  const id = mode === 'new' || mode === 'import' ? '' : params.get('id') ?? '';
+  const from = mode === 'new' ? params.get('from') ?? '' : '';
   ui.pending = false;
-  if (workspace !== '' && id !== '') {
-    if (ui.screen !== 'workflow-file' || workspace !== wff.workspace || id !== wff.id || edit !== wff.edit) {
-      openWorkflowFile(workspace, id, view, edit);
+  if (workspace !== '' && (id !== '' || mode === 'new' || mode === 'import')) {
+    if (ui.screen !== 'workflow-file' || workspace !== wff.workspace || id !== wff.id || mode !== wff.mode || from !== wff.from) {
+      openWorkflowFile(workspace, id, view, mode, from);
       return;
     }
-    if (!edit) {
+    if (mode === 'read') {
       wffShow(view);
     }
   } else if (ui.screen !== 'workflows') {
@@ -43,7 +53,7 @@ function readWorkflowsQuery(query: string): void {
   setHash(true);
 }
 
-function openWorkflowFile(workspace: string, id: string, view: typeof wff.view, edit = false): void {
+function openWorkflowFile(workspace: string, id: string, view: typeof wff.view, mode: WffMode = 'read', from = ''): void {
   if (ui.job !== null) {
     leaveJob();
   }
@@ -58,12 +68,12 @@ function openWorkflowFile(workspace: string, id: string, view: typeof wff.view, 
   byId('job').hidden = true;
   byId('ticket').hidden = true;
   leavePages();
-  Object.assign(wff, { workspace, id, view, edit, step: null } satisfies Partial<typeof wff>);
+  Object.assign(wff, { workspace, id, view, mode, from, step: null } satisfies Partial<typeof wff>);
   wffPage().hidden = false;
-  if (edit) {
-    wfeOpen();
-  } else {
+  if (mode === 'read') {
     void readWorkflowFile();
+  } else {
+    wfeOpen();
   }
   setHash(true);
   focusHeading('workflow-file');
@@ -73,8 +83,8 @@ function openWorkflowFile(workspace: string, id: string, view: typeof wff.view, 
 // A reply under way is dropped.
 function leaveWorkflowFile(): void {
   wff.reads += 1;
-  wfeLeave(wff.edit);
-  wff.edit = false;
+  wfeLeave(wff.mode !== 'read');
+  wff.mode = 'read';
 }
 
 async function readWorkflowFile(): Promise<void> {
@@ -242,7 +252,8 @@ function wffHead(description: string, tools: readonly HTMLElement[]): HTMLElemen
   return head;
 }
 
-// Steps and YAML, and the way to the editor for an own file whose text is there.
+// Steps and YAML, and the way to the editor for an own file whose text is there. A workflow that comes
+// with the factory has no digest at all in the answer, and a new workflow can start from it.
 function wffTools({ saved_text: text, saved_sha256: sha256 }: WorkflowFilePayload): HTMLElement[] {
   const { workspace, id, view } = wff;
   const views = el('div', 'seg2');
@@ -255,7 +266,12 @@ function wffTools({ saved_text: text, saved_sha256: sha256 }: WorkflowFilePayloa
     turn.addEventListener('click', () => wffShow(each, true));
     views.append(turn);
   }
-  if (text === null || typeof sha256 !== 'string') {
+  if (sha256 === undefined) {
+    const start = wfsLink('btn linkbtn', 'New workflow from this', workspace, 'new', id);
+    start.dataset.wff = 'start';
+    return [views, start];
+  }
+  if (text === null || sha256 === null) {
     return [views];
   }
   const edit = wfeLink('btn linkbtn', 'Edit');
@@ -264,7 +280,7 @@ function wffTools({ saved_text: text, saved_sha256: sha256 }: WorkflowFilePayloa
   return [views, edit];
 }
 
-// A button or the link Edit that had the focus keeps it when it is still there. Else the first crumb
+// A button or a link of the tools that had the focus keeps it when it is still there. Else the first crumb
 // takes the focus that was on the page.
 function drawWorkflowFile(): void {
   const page = wffPage();

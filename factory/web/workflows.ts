@@ -61,14 +61,7 @@ async function readWorkflowList(): Promise<void> {
   wfl.data = 'reading';
   wfl.registered = wflRegistered();
   drawWorkflowList();
-  let data: WorkflowListPayload | 'failed' = 'failed';
-  try {
-    const payload = await getJson('api/workflow-list');
-    if (Array.isArray(fieldOf(payload, 'workspaces'))) {
-      data = payload as WorkflowListPayload;
-    }
-  } catch { // A fetch or JSON error: the page says that the read failed and offers another one.
-  }
+  const data = await wflFetch(getJson('api/workflow-list'));
   if (read !== wfl.reads) {
     return;
   }
@@ -78,6 +71,26 @@ async function readWorkflowList(): Promise<void> {
     return;
   }
   drawWorkflowList();
+  wfeReturned();
+}
+
+async function wflFetch(request: Promise<unknown>): Promise<WorkflowListPayload | 'failed'> {
+  try {
+    const payload = await request;
+    return Array.isArray(fieldOf(payload, 'workspaces')) ? payload as WorkflowListPayload : 'failed';
+  } catch { // A fetch or JSON error, or no answer in time: the page says that the read failed and offers another one.
+    return 'failed';
+  }
+}
+
+// The names in use in one workspace, for a new workflow (workflow-file-start.ts).
+async function wflRows(workspace: string): Promise<WorkflowListRow[] | 'failed' | 'unregistered'> {
+  const data = await wflFetch(edAnswer(getJson('api/workflow-list')));
+  if (data === 'failed') {
+    return data;
+  }
+  const found = data.workspaces.find((each) => each.workspace === workspace);
+  return found === undefined ? 'unregistered' : found.rows ?? 'failed';
 }
 
 // After every redraw of the bar. A workspace that was added or removed asks for a new read, and
@@ -155,7 +168,16 @@ function wflSection({ workspace, rows }: WorkflowListPayload['workspaces'][numbe
   const section = el('section', 'wfl-sec');
   const title = el('h3');
   title.append(wsDot(workspace), workspace);
-  section.append(title);
+  const ways = el('div', 'wfl-new');
+  for (const [mode, text, name] of [['new', 'New workflow', `New workflow in ${workspace}`], ['import', 'Import', `Import a workflow into ${workspace}`]] as const) {
+    const link = wfsLink('btn small', text, workspace, mode);
+    link.setAttribute('aria-label', name);
+    link.dataset.wfl = `${mode} ${workspace}`;
+    ways.append(link);
+  }
+  const head = el('div', 'wfl-head');
+  head.append(title, ways);
+  section.append(head);
   if (rows === null) {
     section.append(el('p', 'err-text', 'This workspace\'s workflows could not be read.'));
     return section;

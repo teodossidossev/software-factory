@@ -19,7 +19,7 @@
 // read, a cell and the way back to it, unsaved changes in several, and its address, over answers made by
 // the factory's own functions from files of the test's. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -6293,7 +6293,7 @@ async function withOwn(name: string, files: Record<string, string | Buffer>, wor
   const answered = new WeakSet<FetchRequest>();
   const answerOf = async ({ method, path, body }: FetchRequest): Promise<unknown> => {
     const { pathname, searchParams } = new URL(path, 'http://page/');
-    const sent = JSON.parse(body ?? '{}') as { id: string; content: string; sha256: string };
+    const sent = JSON.parse(body ?? '{}') as { id: string; content: string; sha256: string | null };
     switch (`${method} ${pathname}`) {
       case 'GET /api/workflow': return readWorkflowFile(searchParams.get('workspace')!, searchParams.get('id')!, service.configRoot, service.config, workflowFileProblem);
       case 'GET /api/workflow-list': return workflowList(service.configRoot);
@@ -6441,4 +6441,810 @@ test('workflow editor over the real files: after a Save of the own default, "Und
     assert.deepEqual([filePage(page).querySelectorAll('.card2 p').map((node) => node.textContent), editRow(page)],
       [['This workflow cannot be edited here.', 'It must be UTF-8 text without NUL characters, at most 65,536 bytes.'], ['Back']]);
   });
+});
+
+// ---------- New workflow and Import workflow (workflow-file-start.js) ----------
+
+const NEW = '#workflows?ws=app&mode=new';
+const IMPORT = '#workflows?ws=app&mode=import';
+const editOf = (id: string): string => `#workflows?ws=app&id=${id}&mode=edit`;
+const labelOf = (id: string): string => `workflows/app/${id}.yaml`;
+const TAKEN = 'A workflow with this name already exists. Choose another name.';
+const BAD_NAME = 'Start with a lowercase letter. Use lowercase letters, digits, underscores or hyphens, up to 100 characters.';
+const IN_TAB = 'This tab holds an unsaved text of a workflow with this name. Choose another name.';
+const BAD_FILE = 'Choose a UTF-8 .yaml file of at most 65,536 bytes.';
+const FACTORY_ID = 'The factory uses this ID itself. Choose another.';
+const UNSAFE = 'The workflow file or its folder is a symbolic link, not a regular file or folder, or linked more than once.';
+const stepsText = (id: string): string => `schema_version: 1\nid: "${id}"\nflow:\n  id: steps\n  kind: sequential\n  children:\n    - id: ready\n      action: ask\n      text: Is this ready?\n`;
+const extendsText = (id: string): string => `schema_version: 1\nextends: ${id}\n`;
+const startPart = (page: Page, name: string): FakeElement | undefined => filePage(page).querySelectorAll('[data-wfe]').find((node) => node.dataset.wfe === name);
+const nameInput = (page: Page): FakeElement => page.$('wfs-name');
+// The messages of the setup or of "Change name" that show, each after its place.
+const setupSays = (page: Page): string[] => ['wfs-name-error', 'wfs-file-error', 'wfs-source-error', 'wfs-status'].flatMap((id) => {
+  const node = filePage(page).querySelector(`#${id}`);
+  return node === null || node.hidden ? [] : [`${id.slice(4).replace('-error', '')}: ${node.textContent}`];
+});
+const chosenStart = (page: Page): string[] => filePage(page).querySelectorAll('.nt-choice input').filter((node) => node.checked).map((node) => node.value);
+const copySource = (page: Page): string | null => (page.$('wfs-source').hidden ? null : startPart(page, 'source')!.value);
+async function setField(page: Page, name: string, value: string, event = 'input'): Promise<void> {
+  const node = startPart(page, name)!;
+  node.value = value;
+  node.dispatch(event);
+  await page.flush();
+}
+const typeName = (page: Page, name: string): Promise<void> => setField(page, 'name', name);
+async function startWith(page: Page, start: string, source?: string): Promise<void> {
+  startPart(page, `start-${start}`)!.dispatch('change');
+  if (source !== undefined) {
+    await setField(page, 'source', source, 'change');
+  }
+  await page.flush();
+}
+// The setup at an address with its names answered, and the editor after "Continue".
+async function openSetup(hash = NEW, workspaces: unknown = LISTED): Promise<Page> {
+  const page = await openPage(hash, { TextDecoder });
+  await answerList(page, workspaces);
+  return page;
+}
+async function beginNew(name: string, start = 'steps', hash = NEW): Promise<Page> {
+  const page = await openSetup(hash);
+  await typeName(page, name);
+  await startWith(page, start);
+  await editPress(page, 'go');
+  return page;
+}
+async function chooseFile(page: Page, name: string, content: string | Uint8Array<ArrayBuffer>): Promise<void> {
+  const chooser = startPart(page, 'file')! as FakeElement & { files: File[] };
+  chooser.files = [new File([content], name)];
+  chooser.dispatch('change');
+  await page.flush();
+}
+const sentOf = (request: FetchRequest): { id: string; content: string; sha256?: string | null } => JSON.parse(request.body!);
+const factoryPosts = (page: Page): FetchRequest[] => page.requests.filter(({ method }) => method === 'POST');
+// A loaded history around the same setup.
+async function setupWithHistory(hash: string): Promise<Awaited<ReturnType<typeof openWithHistory>>> {
+  const opened = await openWithHistory(hash, { TextDecoder });
+  await answerList(opened.page);
+  return opened;
+}
+
+test('new workflow: each workspace of the list has "New workflow" and "Import", also one whose workflows could not be read, and only the chosen workspace while the bar has one; each opens its setup, and Back, Escape, the crumb and the browser\'s Back give the link the focus; an entry of the top bar goes to the heading', async () => {
+  const { page, entries, go } = await setupWithHistory('#workflows');
+  await registered(page, 'app', 'web');
+  await answerList(page, [LISTED[0], { workspace: 'web', rows: null }]);
+  const links = (): unknown[] => list(page).querySelectorAll('.wfl-new').map((ways) => ways.querySelectorAll('a').map((link) => [link.textContent, link.getAttribute('aria-label'), link.getAttribute('href')]));
+  const linksOf = (name: string): unknown[] => [['New workflow', `New workflow in ${name}`, `#workflows?ws=${name}&mode=new`], ['Import', `Import a workflow into ${name}`, `#workflows?ws=${name}&mode=import`]];
+  assert.deepEqual(links(), [linksOf('app'), linksOf('web')]);
+  assert.equal(list(page).querySelector('.wfl-sec')!.querySelector('.wfl-new'), null, 'the shared settings have no such action');
+  await filterTo(page, 'web');
+  assert.deepEqual(links(), [linksOf('web')]);
+  await filterTo(page, '');
+
+  const linkNamed = (key: string): FakeElement => list(page).querySelectorAll('a').find((node) => node.dataset.wfl === key)!;
+  for (const [key, hash, title, first] of [['new app', NEW, 'New workflow', 'name'], ['import app', IMPORT, 'Import workflow', 'choose']] as const) {
+    const ways: ReadonlyArray<readonly [string, () => Promise<void>]> = [
+      ['Back', () => editPress(page, 'back')], ['Escape', async () => {
+        page.key('Escape');
+        await page.flush();
+      }],
+      ['the crumb', async () => {
+        fileControl(page, 'list').click();
+        await page.flush();
+      }], ['the browser', () => go(-1)],
+    ];
+    for (const [way, leave] of ways) {
+      await clickLink(page, linkNamed(key));
+      assert.deepEqual([entries().at(-1), focusAt(page), fileBody(page), editRow(page)], [`> ${hash}`, 'list', 'Reading the workflow names…', ['Back']], way);
+      assert.deepEqual([filePage(page).querySelector('.title')!.textContent, filePage(page).querySelector('.crumbs')!.textContent, filePage(page).querySelector('.t2')!.textContent, filePage(page).getAttribute('aria-label'), page.$('page-none').textContent, page.document.title],
+        [title, `Workflows›${title}`, 'app', title, `Workflows › ${title}`, `${title} · Software Factory`]);
+      assert.deepEqual(page.$('settings-menu').querySelectorAll('[aria-current]').map((node) => node.dataset.page), ['workflows']);
+      await answerList(page);
+      assert.equal(page.document.activeElement?.dataset.wfe, first, way);
+      await leave();
+      assert.equal(page.document.activeElement?.textContent, 'Workflows', way);
+      await answerList(page);
+      assert.deepEqual([page.location.hash, page.document.activeElement === linkNamed(key)], ['#workflows', true], way);
+    }
+  }
+  // The setup asks nothing and keeps nothing.
+  await clickLink(page, linkNamed('new app'));
+  await answerList(page);
+  await typeName(page, 'mine');
+  await startWith(page, 'steps');
+  assert.equal(asksToLeave(page), false);
+  page.$('open-settings').click();
+  page.$('menu-workflows').closest('a')!.focus();
+  page.$('menu-workflows').closest('a')!.click();
+  await page.flush();
+  await answerList(page);
+  assert.equal(page.document.activeElement?.textContent, 'Workflows', 'an entry of the bar goes to the heading');
+  await clickLink(page, linkNamed('new app'));
+  await answerList(page);
+  assert.deepEqual([nameInput(page).value, chosenStart(page), setupSays(page), factoryPosts(page).length], ['', ['classic'], [], 0]);
+});
+
+test('new workflow: "New workflow from this" stands on the page of a workflow of the factory and in the settings whose default is one, and opens New with that workflow; not on an own one, one whose file could not be read, an own default, the shared settings or the comparison', async () => {
+  const { page, entries } = await openWithHistory(FILE);
+  await answerFile(page, fileAnswer());
+  const start = (): FakeElement | undefined => filePage(page).querySelectorAll('a').find((node) => node.textContent === 'New workflow from this');
+  assert.deepEqual([start()!.getAttribute('href'), start()!.parentElement!.textContent], [`${NEW}&from=broken`, 'StepsYAMLNew workflow from this']);
+  await clickLink(page, start()!);
+  await answerList(page, [{ workspace: 'app', rows: [CLASSIC_ROW, { ...CLASSIC_ROW, id: 'broken', default: false }] }]);
+  assert.deepEqual([entries(), chosenStart(page), copySource(page), page.document.activeElement?.dataset.wfe], [[FILE, `> ${NEW}&from=broken`], ['copy'], 'broken', 'name']);
+  await typeName(page, 'from_it');
+  await editPress(page, 'go');
+  assert.deepEqual([editArea(page).value, fileReads(page).length], [extendsText('broken'), 1]);
+  await editPress(page, 'back');
+  await answerFile(page, fileAnswer());
+  assert.ok(page.document.activeElement === start(), 'the link has the focus again');
+
+  const file = await openPage(FILE);
+  for (const answered of [ownFile(), ownFile({ edit_problem: 'By hand.' }), fileAnswer(fileInvalid({ line: null, column: null }), { saved_text: null, saved_sha256: null, edit_problem: null })]) {
+    await goTo(file, FILE);
+    await answerFile(file, answered);
+    assert.equal(filePage(file).textContent.includes('New workflow from this'), false);
+    await goTo(file, '#stats');
+  }
+
+  // Without a workspace in the address the entry gets it, so that Back shows the same settings.
+  const settings = await openWithHistory('#workflow');
+  const [shown] = [settings.page];
+  reads(shown).at(-1)!.respond(200, editable());
+  await shown.flush();
+  const from = (): FakeElement | undefined => root(shown).querySelectorAll('.jhead a').find((node) => node.textContent === 'New workflow from this');
+  assert.equal(from()!.getAttribute('href'), `${NEW}&from=classic`);
+  await clickLink(shown, from()!);
+  await answerList(shown);
+  assert.deepEqual([settings.entries(), chosenStart(shown), copySource(shown)], [['#workflow?ws=app', `> ${NEW}&from=classic`], ['copy'], 'classic']);
+  await editPress(shown, 'back');
+  reads(shown).at(-1)!.respond(200, editable());
+  await shown.flush();
+  assert.ok(shown.document.activeElement === from(), 'the link of the settings has the focus again');
+  for (const [hash, selection] of [
+    ['#workflow?ws=app', { ...appSelection(), own_file: OWN_LABEL }], ['#workflow?ws=_shared', { ...appSelection(), workspace: '_shared' }], ['#workflow?ws=app&view=compare', appSelection()],
+  ] as const) {
+    const other = await openPage(hash);
+    reads(other).at(-1)!.respond(200, editable(selection));
+    await other.flush();
+    assert.equal(root(other).querySelectorAll('.jhead a').some((node) => node.textContent === 'New workflow from this'), false, hash);
+  }
+});
+
+test('new workflow: its addresses open the setups; without a workspace they open the list, and one that is not registered is named; a "from" that is no workflow of the factory is left out; Copy offers every workflow but a file with a wrong name, the default first', async () => {
+  for (const hash of ['#workflows?mode=new', '#workflows?mode=import', '#workflows?mode=new&from=classic']) {
+    const page = await openPage(hash);
+    assert.deepEqual([page.location.hash, list(page).hidden, filePage(page).hidden], ['#workflows', false, true], hash);
+  }
+  for (const hash of ['#workflows?ws=gone&mode=new', '#workflows?ws=gone&mode=import']) {
+    const page = await openSetup(hash);
+    assert.deepEqual([fileBody(page), editRow(page), page.location.hash], ['This workspace is not registered.', ['Back'], hash]);
+  }
+  const page = await openSetup();
+  assert.deepEqual([filePage(page).querySelectorAll('.wfs label, .wfs legend').map((node) => (node.querySelector('b') ?? node).textContent), chosenStart(page), copySource(page), editRow(page), page.document.activeElement === nameInput(page)],
+    [['Workflow name', 'Start from', 'Classic with code', 'Own steps without code', 'Copy a workflow', 'Workflow to copy'], ['classic'], null, ['Continue', 'Back'], true]);
+  await startWith(page, 'copy');
+  assert.deepEqual([copySource(page), startPart(page, 'source')!.children.map((node) => [(node as FakeElement).value, node.textContent])], ['my_review', [
+    ['classic', 'Classic'], ['my_review', 'My review (default)'], ['broken', 'Broken · cannot be used'], ['linked', 'Linked · cannot be used'],
+  ]]);
+  for (const from of ['my_review', 'broken', 'nowhere', '']) {
+    const other = await openSetup(`${NEW}&from=${from}`);
+    assert.deepEqual(chosenStart(other), ['classic'], from);
+  }
+  // Without a default the first row is chosen.
+  const without = await openSetup(NEW, [{ workspace: 'app', rows: LISTED[0]!.rows.map((row) => ({ ...row, default: false })) }]);
+  await startWith(without, 'copy');
+  assert.equal(copySource(without), 'classic');
+  // An address of the other setup, or of another "from", opens that one.
+  await goTo(page, IMPORT);
+  await answerList(page);
+  assert.deepEqual([filePage(page).querySelector('.title')!.textContent, page.$('wfs-file-name').textContent], ['Import workflow', 'No file chosen.']);
+  await goTo(page, `${NEW}&from=classic`);
+  await answerList(page);
+  assert.deepEqual([chosenStart(page), copySource(page)], [['copy'], 'classic']);
+});
+
+test('new workflow: a bad name and one of the list are refused at the name, Classic also when the default is an own workflow; the same name in another workspace is free; Enter goes on; nothing is sent', async () => {
+  for (const hash of [NEW, IMPORT]) {
+    const page = await openSetup(hash);
+    if (hash === IMPORT) {
+      await chooseFile(page, 'Draft.yaml', 'a: 1\n');
+    }
+    for (const [name, message] of [
+      ['', BAD_NAME], ['Mine', BAD_NAME], ['1st', BAD_NAME], ['my review', BAD_NAME], [' mine', BAD_NAME], ['mine.yaml', BAD_NAME], ['é', BAD_NAME], [`a${'b'.repeat(100)}`, BAD_NAME],
+      ['classic', TAKEN], ['my_review', TAKEN], ['linked', TAKEN],
+    ] as const) {
+      await typeName(page, name);
+      assert.deepEqual(setupSays(page), []);
+      await editPress(page, 'go');
+      assert.deepEqual([setupSays(page), nameInput(page).getAttribute('aria-invalid'), page.document.activeElement === nameInput(page), filePage(page).querySelector('textarea')], [[`name: ${message}`], 'true', true, null], name);
+    }
+    await typeName(page, `a${'b'.repeat(99)}`);
+    assert.equal(filePage(page).querySelector('form')!.dispatch('submit').defaultPrevented, true);
+    await page.flush();
+    assert.deepEqual([filePage(page).querySelector('.wy-file h3')!.textContent, page.document.activeElement === editArea(page), page.location.hash, factoryPosts(page).length], [labelOf(`a${'b'.repeat(99)}`), true, hash, 0]);
+  }
+  const web = await openSetup('#workflows?ws=web&mode=new');
+  await typeName(web, 'my_review');
+  await editPress(web, 'go');
+  assert.equal(filePage(web).querySelector('.wy-file h3')!.textContent, 'workflows/web/my_review.yaml');
+});
+
+test('new workflow: names that cannot be read leave the setup with "Retry" and no way on; what was typed and chosen stays, and the next read lets it go on', async () => {
+  const failing: ReadonlyArray<(page: Page) => void> = [
+    (page) => listReads(page).at(-1)!.respond(500, { ok: false }), (page) => listReads(page).at(-1)!.respond(200, { workspaces: 'none' }),
+    (page) => listReads(page).at(-1)!.respond(200, { workspaces: [{ workspace: 'app', rows: null }] }),
+  ];
+  for (const fail of failing) {
+    const page = await openPage(`${NEW}&from=classic`);
+    fail(page);
+    await page.flush();
+    assert.deepEqual([setupSays(page), editRow(page)], [['status: Workflow names could not be read.'], ['(Continue)', 'Retry', 'Back']]);
+    await typeName(page, 'mine');
+    await startWith(page, 'steps');
+    await editPress(page, 'retry');
+    assert.deepEqual([setupSays(page), editRow(page), page.document.activeElement === nameInput(page)], [['status: Reading the workflow names…'], ['(Continue)', 'Back'], true]);
+    fail(page);
+    await page.flush();
+    await editPress(page, 'retry');
+    await answerList(page);
+    assert.deepEqual([setupSays(page), nameInput(page).value, chosenStart(page), listReads(page).length], [[], 'mine', ['steps'], 3]);
+    await editPress(page, 'go');
+    assert.equal(editArea(page).value, stepsText('mine'));
+  }
+  // An answer after the page was left, or for the setup before, changes nothing.
+  const left = await openPage(NEW);
+  const [late] = listReads(left);
+  await goTo(left, IMPORT);
+  await answerList(left, LISTED, late);
+  assert.equal(fileBody(left), 'Reading the workflow names…');
+  await answerList(left);
+  assert.ok(startPart(left, 'choose') !== undefined);
+});
+
+test('new workflow: the starters open as unsaved text that can be saved as it is, with "Start over" and never Reload; Check and Save send the name, the text and no digest; a workspace has one draft of New, whatever "from" says, and one of Import', async () => {
+  const { page, entries } = await setupWithHistory(NEW);
+  await typeName(page, 'mine');
+  await editPress(page, 'go');
+  assert.deepEqual([editArea(page).value, editRow(page), editWords(page), asksToLeave(page), entries(), filePage(page).querySelector('.title')!.textContent],
+    [extendsText('classic'), ['Check', 'Save', 'Start over', 'Back'], [], true, [`> ${NEW}`], 'New workflow']);
+  assert.deepEqual([factoryPosts(page).length, editButton(page, 'reload')!.getAttribute('title')], [0, 'Discards this text and opens the setup again. Click twice.']);
+  await editType(page, `${extendsText('classic')}# mine\n`);
+  await editPress(page, 'check');
+  assert.deepEqual([sentOf(ownChecks(page)[0]!), editRow(page)], [{ id: 'mine', content: `${extendsText('classic')}# mine\n` }, ['(Check)', '(Save)', 'Start over', 'Back']]);
+  await answerPost(page, ownFault({ file: labelOf('mine'), line: 2, column: 1 }), 200, ownChecks(page)[0]!);
+  assert.deepEqual([editMarks(page), editWords(page)], [['2: Expected a list.'], [`${labelOf('mine')}:2:1: Expected a list.`]]);
+  await editPress(page, 'save');
+  assert.deepEqual([sentOf(ownPosts(page)[0]!), editRow(page), editArea(page).readOnly], [{ id: 'mine', content: `${extendsText('classic')}# mine\n`, sha256: null }, ['(Check)', '(Saving…)', '(Start over)', 'Back'], true]);
+  await answerPost(page, refusedAs('workflow_file_invalid', 'Unknown key.'), 409);
+  assert.deepEqual([editWords(page), editRow(page)], [['Not saved. Unknown key.'], ['Check', 'Save', 'Start over', 'Back']]);
+
+  // Import has a draft of its own, and so has the other workspace.
+  await goTo(page, IMPORT);
+  await answerList(page);
+  await chooseFile(page, 'mine.yaml', 'other: 1\n');
+  await editPress(page, 'go');
+  await goTo(page, '#workflows?ws=web&mode=new');
+  assert.equal(fileBody(page), 'Reading the workflow names…');
+  await goTo(page, `${NEW}&from=classic`);
+  assert.deepEqual([editArea(page).value, page.document.activeElement === editArea(page), page.location.hash], [`${extendsText('classic')}# mine\n`, true, `${NEW}&from=classic`]);
+  await editPress(page, 'reload');
+  assert.deepEqual([editRow(page).includes('Click again to discard'), editArea(page).value], [true, `${extendsText('classic')}# mine\n`]);
+  await editPress(page, 'reload');
+  assert.equal(fileBody(page), 'Reading the workflow names…');
+  await answerList(page);
+  assert.deepEqual([chosenStart(page), copySource(page), nameInput(page).value, page.document.activeElement === nameInput(page), page.location.hash], [['copy'], 'classic', '', true, `${NEW}&from=classic`]);
+  await goTo(page, IMPORT);
+  assert.equal(editArea(page).value, 'other: 1\n', 'the draft of Import is still there');
+  // The first click alone passes after a while.
+  await editPress(page, 'reload');
+  page.tick(4000);
+  await page.flush();
+  assert.deepEqual(editRow(page), ['Check', 'Save', 'Start over', 'Back']);
+});
+
+test('new workflow: a copy reads the saved text of an own workflow; a read that fails offers Retry, a file that could not be saved from here says why, both with the setup kept; an answer after the page was left or for another choice is dropped', async () => {
+  const page = await openSetup();
+  await typeName(page, 'copied');
+  await startWith(page, 'copy', 'broken');
+  await editPress(page, 'go');
+  assert.deepEqual([fileReads(page).map(({ path }) => path), setupSays(page), editRow(page), nameInput(page).disabled, page.document.activeElement?.className], [['api/workflow?workspace=app&id=broken'], ['status: Reading the workflow file…'], ['(Continue)', 'Back'], true, 'composer fm-bar']);
+  fileReads(page)[0]!.respond(500, { ok: false });
+  await page.flush();
+  assert.deepEqual([setupSays(page), editRow(page), page.document.activeElement?.dataset.wfe, nameInput(page).value, copySource(page)], [['status: The workflow file could not be read.'], ['Continue', 'Retry', 'Back'], 'retry', 'copied', 'broken']);
+  await editPress(page, 'retry');
+  await answerFile(page, ownFile({ edit_problem: 'It must be UTF-8 text.' }, fileInvalid()));
+  assert.deepEqual([setupSays(page), page.document.activeElement?.dataset.wfe, nameInput(page).value, filePage(page).querySelector('textarea')], [['source: It must be UTF-8 text.'], 'source', 'copied', null]);
+  // Another choice takes the reason away. One of the factory needs no read.
+  await startWith(page, 'copy', 'classic');
+  assert.deepEqual(setupSays(page), []);
+  await startWith(page, 'copy', 'broken');
+  await editPress(page, 'go');
+  await answerFile(page, ownFile());
+  assert.deepEqual([editArea(page).value, filePage(page).querySelector('.wy-file h3')!.textContent, page.document.activeElement === editArea(page)], ['# A note.\nschema_version: 1\n\nid: "copied"   # <b>kept</b>\n', labelOf('copied'), true]);
+
+  const left = await openSetup();
+  await typeName(left, 'copied');
+  await startWith(left, 'copy', 'broken');
+  await editPress(left, 'go');
+  await goTo(left, '#stats');
+  await answerFile(left, ownFile());
+  assert.equal(asksToLeave(left), false);
+  await goTo(left, NEW);
+  await answerList(left);
+  assert.equal(nameInput(left).value, '');
+
+  const factory = await openSetup();
+  await typeName(factory, 'copied');
+  await startWith(factory, 'copy', 'classic');
+  await editPress(factory, 'go');
+  assert.deepEqual([editArea(factory).value, fileReads(factory).length], [extendsText('classic'), 0]);
+});
+
+test('new workflow over the real files: the starters and a copy pass Check, also under the name true; a copy changes the root id that holds the old name, plain, quoted or with a comment behind it, and no other byte; one without such a line stays as it is, and the server says what is missing; the source stays as saved', async () => {
+  const body = ownYaml('one', 'Any.').split('\n').slice(2).join('\n');
+  const own = (id: string): string => `schema_version: 1\nid: ${id}\n${body}`;
+  const nested = `schema_version: 1\n${body.replace('id: readers', 'id: named')}id: named\n`;
+  const cases: ReadonlyArray<readonly [source: string, text: string, copy: (name: string) => string, fault: RegExp | null]> = [
+    ['plain', own('plain'), (name) => own(`"${name}"`), null],
+    ['single', own('\'single\''), (name) => own(`"${name}"`), null],
+    ['double', own('"double"  '), (name) => own(`"${name}"  `), null],
+    ['noted', own('noted # noted'), (name) => own(`"${name}" # noted`), null],
+    ['named', nested, (name) => nested.replace('\nid: named', `\nid: "${name}"`), null],
+    ['crlf', `${BOM}${own('crlf').replaceAll('\n', '\r\n')}`, (name) => `${BOM}${own(`"${name}"`).replaceAll('\n', '\r\n')}`, null],
+    ['differs', 'schema_version: 1\nextends: classic\nsteps:\n  codex_gate: {effort: low}\n', () => 'schema_version: 1\nextends: classic\nsteps:\n  codex_gate: {effort: low}\n', null],
+    ['another', own('other_name'), () => own('other_name'), /:2:\d+: Set id to match the file name without \.yaml\./],
+    ['longer', own('longer_x'), () => own('longer_x'), /:2:\d+: Set id to match the file name without \.yaml\./],
+    ['bare', `schema_version: 1\n${body}`, () => `schema_version: 1\n${body}`, /\bid\b/],
+  ];
+  await withOwn('copies', Object.fromEntries(cases.map(([source, text]) => [`app/${source}`, text])), async (world) => {
+    const check = async (page: Page): Promise<string> => {
+      await editPress(page, 'check');
+      await world.settle(page);
+      return editWords(page).join(' ');
+    };
+    for (const [source, text, copied, fault] of cases) {
+      for (const name of ['copied', 'true']) {
+        const page = await openPage(NEW);
+        await world.settle(page);
+        await typeName(page, name);
+        await startWith(page, 'copy', source);
+        await editPress(page, 'go');
+        await world.settle(page);
+        const said = await check(page);
+        assert.equal(sentOf(ownChecks(page)[0]!).content, copied(name), source);
+        assert.match(said, fault ?? /^The draft passes its checks\.$/, source);
+      }
+      assert.ok((await world.bytes(`app/${source}`)).equals(Buffer.from(text)), 'the source stays as saved');
+    }
+    for (const start of ['classic', 'steps']) {
+      const page = await openPage(NEW);
+      await world.settle(page);
+      await typeName(page, 'true');
+      await startWith(page, start);
+      await editPress(page, 'go');
+      assert.deepEqual([editArea(page).value, await check(page)], [start === 'classic' ? extendsText('classic') : stepsText('true'), 'The draft passes its checks.']);
+    }
+  });
+});
+
+test('import workflow: the file gives the text and the name, which another file changes unless the person did; one that cannot be taken clears the one before, and a cancelled choice nothing; "Continue" without a file says the same; nothing is sent before Check', async () => {
+  const page = await openSetup(IMPORT);
+  const state = (): unknown[] => [page.$('wfs-file-name').textContent, nameInput(page).value, setupSays(page)];
+  assert.deepEqual([state(), startPart(page, 'file')!.getAttribute('accept'), startPart(page, 'file')!.hidden, editRow(page)], [['No file chosen.', '', []], '.yaml', true, ['Choose YAML file', 'Continue', 'Back']]);
+  await typeName(page, 'typed');
+  await editPress(page, 'go');
+  assert.deepEqual([state(), page.document.activeElement?.dataset.wfe], [['No file chosen.', 'typed', [`file: ${BAD_FILE}`]], 'choose']);
+
+  const other = await openSetup(IMPORT);
+  const now = (): unknown[] => [other.$('wfs-file-name').textContent, nameInput(other).value, setupSays(other)];
+  await chooseFile(other, 'first.yaml', 'id: first\n');
+  assert.deepEqual(now(), ['first.yaml', 'first', []]);
+  const chooser = startPart(other, 'file')! as FakeElement & { files: File[] };
+  chooser.files = [];
+  chooser.dispatch('change');
+  await other.flush();
+  assert.deepEqual(now(), ['first.yaml', 'first', []], 'a cancelled choice');
+  await chooseFile(other, 'second.yaml', 'id: second\n');
+  assert.deepEqual(now(), ['second.yaml', 'second', []]);
+  const refusedFiles: ReadonlyArray<readonly [string, string | Uint8Array<ArrayBuffer>]> = [
+    ['third.yml', 'id: third\n'], ['third.YAML', 'id: third\n'], ['third.yaml.txt', 'id: third\n'], ['third.yaml', new Uint8Array([0x69, 0x64, 0x3a, 0xff])], ['third.yaml', `#${'x'.repeat(65_536)}`],
+  ];
+  for (const [name, content] of refusedFiles) {
+    await chooseFile(other, 'second.yaml', 'id: second\n');
+    await chooseFile(other, name, content);
+    assert.deepEqual(now(), ['No file chosen.', '', [`file: ${BAD_FILE}`]], name);
+    await editPress(other, 'go');
+    assert.deepEqual([now()[2], filePage(other).querySelector('textarea')], [[`name: ${BAD_NAME}`, `file: ${BAD_FILE}`], null]);
+  }
+  await typeName(other, 'typed');
+  await chooseFile(other, 'fourth.yaml', 'id: [not yaml\n');
+  assert.deepEqual(now(), ['fourth.yaml', 'typed', []]);
+  // Of two files the later one counts, whichever is read first.
+  const slow = new File(['id: slow\n'], 'slow.yaml');
+  let give: (bytes: ArrayBuffer) => void = () => undefined;
+  slow.arrayBuffer = () => new Promise((resolve) => {
+    give = resolve;
+  });
+  chooser.files = [slow];
+  chooser.dispatch('change');
+  await other.flush();
+  assert.deepEqual([other.$('wfs-file-name').textContent, editRow(other)], ['Reading the file…', ['Choose YAML file', '(Continue)', 'Back']]);
+  await chooseFile(other, 'fifth.yaml', 'id: [not yaml\n');
+  give(new ArrayBuffer(3));
+  await other.flush();
+  assert.deepEqual(now(), ['fifth.yaml', 'typed', []]);
+  await editPress(other, 'go');
+  assert.deepEqual([editArea(other).value, other.requests.some(({ method, path, body }) => method !== 'GET' || /typed|fifth|not yaml/.test(`${path}${body ?? ''}`))], ['id: [not yaml\n', false]);
+  await editPress(other, 'check');
+  assert.deepEqual(sentOf(ownChecks(other)[0]!), { id: 'typed', content: 'id: [not yaml\n' });
+
+  // A file of the longest size, with a mark and the line ends of Windows, goes as it was.
+  const full = `${BOM}# é\r\n`;
+  const text = `${full}#${'x'.repeat(65_536 - Buffer.byteLength(full) - 1)}`;
+  const exact = await openSetup(IMPORT);
+  await chooseFile(exact, 'full.yaml', text);
+  await editPress(exact, 'go');
+  await editPress(exact, 'check');
+  assert.ok(sentOf(ownChecks(exact)[0]!).content === text);
+});
+
+test('new workflow: a confirmed Save makes the page the editor of the file in the same entry, with the same field and its focus, and the next Save goes over the returned digest; Back then leads to the link that opened the setup', async () => {
+  for (const hash of [NEW, IMPORT]) {
+    const { page, entries } = await setupWithHistory('#workflows');
+    await registered(page, 'app', 'web');
+    await answerList(page);
+    await clickLink(page, list(page).querySelectorAll('a').find((node) => node.getAttribute('href') === hash)!);
+    await answerList(page);
+    await (hash === IMPORT ? chooseFile(page, 'mine.yaml', stepsText('mine')) : typeName(page, 'mine'));
+    await editPress(page, 'go');
+    const area = editArea(page);
+    await editPress(page, 'save');
+    assert.equal(sentOf(ownPosts(page)[0]!).sha256, null);
+    await answerPost(page, { ok: true, result: { sha256: NEXT, projection: { ...appSelection(), description: 'Mine.' } } });
+    assert.deepEqual([entries(), editArea(page) === area, editRow(page), editWords(page), asksToLeave(page)], [['#workflows', `> ${editOf('mine')}`], true, ['Check', '(Save)', 'Back'], [`Saved ${labelOf('mine')}.`], false]);
+    assert.deepEqual([filePage(page).querySelector('.title')!.textContent, filePage(page).querySelector('.crumbs')!.textContent, filePage(page).querySelector('.t2')!.children.map((part) => part.textContent), filePage(page).getAttribute('aria-label'), page.$('page-none').textContent, page.document.title],
+      ['Edit Mine', 'Workflows›Edit Mine', ['app', 'Mine.'], 'Edit Mine', 'Workflows › Edit Mine', 'Edit Mine · Software Factory']);
+    await editType(page, `${area.value}# more\n`);
+    await editPress(page, 'save');
+    assert.deepEqual(sentOf(ownPosts(page)[1]!), { id: 'mine', content: area.value, sha256: NEXT });
+    await answerPost(page, refusedAs('workflow_file_conflict', 'Load it again.'), 409);
+    assert.deepEqual([editWords(page), editRow(page)], [[KEPT], ['Check', '(Save)', 'Reload', 'Back']]);
+    await editPress(page, 'back');
+    await answerList(page);
+    assert.ok(page.document.activeElement === list(page).querySelectorAll('a').find((node) => node.getAttribute('href') === hash));
+    // The setup is free again.
+    await goTo(page, hash);
+    await answerList(page);
+    assert.equal(nameInput(page).value, '');
+  }
+});
+
+test('new workflow: left during a Save that creates the file, an open list is read again and the address stays; back before the answer the page becomes Edit; on another page nothing changes and the draft is gone', async () => {
+  const saving = async (): Promise<Awaited<ReturnType<typeof openWithHistory>>> => {
+    const opened = await setupWithHistory(NEW);
+    await typeName(opened.page, 'mine');
+    await editPress(opened.page, 'go');
+    await editPress(opened.page, 'save');
+    return opened;
+  };
+  const away = await saving();
+  await goTo(away.page, '#workflows');
+  await answerList(away.page);
+  const [before, count] = [away.entries(), listReads(away.page).length];
+  await answerPost(away.page, savedAs(NEXT));
+  assert.deepEqual([listReads(away.page).length, away.entries(), away.page.location.hash], [count + 1, before, '#workflows']);
+  await answerList(away.page, [{ workspace: 'app', rows: [CLASSIC_ROW, { ...CLASSIC_ROW, id: 'mine', default: false, source: 'own' }] }]);
+  assert.ok(list(away.page).textContent.includes('Mine'));
+  assert.equal(asksToLeave(away.page), false);
+
+  const back = await saving();
+  await goTo(back.page, '#stats');
+  await goTo(back.page, NEW);
+  assert.deepEqual([editWords(back.page), editRow(back.page), editArea(back.page).readOnly], [['Saving…'], ['(Check)', '(Saving…)', '(Start over)', 'Back'], true]);
+  await answerPost(back.page, savedAs(NEXT));
+  assert.deepEqual([back.page.location.hash, editRow(back.page), filePage(back.page).querySelector('.title')!.textContent, listReads(back.page).length], [editOf('mine'), ['Check', '(Save)', 'Back'], 'Edit Mine', 1]);
+
+  const other = await saving();
+  await goTo(other.page, IMPORT);
+  await answerList(other.page);
+  await answerPost(other.page, savedAs(NEXT));
+  assert.deepEqual([other.page.location.hash, startPart(other.page, 'choose') !== undefined, asksToLeave(other.page)], [IMPORT, true, false]);
+  await goTo(other.page, NEW);
+  assert.equal(fileBody(other.page), 'Reading the workflow names…');
+});
+
+test('new workflow: an unknown Save keeps the text, names "Start over" and not Reload and refuses further saves until it was clicked twice; the setup then reads the names again', async () => {
+  for (const [answered, reason] of [[{ ok: true, result: {} }, 'The answer cannot be used (no digest in the answer)'], [null, 'The answer did not arrive']] as const) {
+    const page = await beginNew('mine');
+    await editPress(page, 'save');
+    if (answered === null) {
+      ownPosts(page)[0]!.respond(500, 'no JSON');
+      await page.flush();
+    } else {
+      await answerPost(page, answered);
+    }
+    const [said, ...more] = editWords(page);
+    assert.ok(said!.startsWith(reason) && said!.endsWith(': the file may or may not be saved. Start over discards this text and reads the names again.'), said);
+    assert.deepEqual([more, editRow(page), editArea(page).value], [[], ['Check', '(Save)', 'Start over', 'Back'], stepsText('mine')]);
+    await editType(page, `${stepsText('mine')}# more\n`);
+    assert.deepEqual(editRow(page), ['Check', '(Save)', 'Start over', 'Back']);
+    await goTo(page, '#stats');
+    assert.equal(asksToLeave(page), true);
+    await goTo(page, NEW);
+    const count = listReads(page).length;
+    await editPress(page, 'reload');
+    assert.deepEqual([editArea(page).value, listReads(page).length], [`${stepsText('mine')}# more\n`, count]);
+    await editPress(page, 'reload');
+    assert.deepEqual([listReads(page).length, ownPosts(page).length, asksToLeave(page)], [count + 1, 1, false]);
+  }
+});
+
+test('new workflow over the real files: a file that appeared after the setup refuses the name and keeps the text; "Change name" shows the old one, "Cancel" and Escape keep everything, a name that the list has is refused, and the new one renames the text and is saved by the next Save alone', async () => {
+  await withOwn('appears', {}, async (world) => {
+    for (const hash of [NEW, IMPORT]) {
+      const [name, next] = hash === NEW ? ['mine', 'yours'] : ['theirs', 'ours'];
+      const page = await openPage(hash, { TextDecoder });
+      await world.settle(page);
+      if (hash === NEW) {
+        await typeName(page, name);
+        await startWith(page, 'steps');
+      } else {
+        await chooseFile(page, `${name}.yaml`, stepsText(name));
+      }
+      await editPress(page, 'go');
+      const text = `# first\n${stepsText(name)}# mine\n`;
+      await editType(page, text);
+      const taken = ownYaml(name, 'Theirs.');
+      await world.put(`app/${name}`, taken);
+      await editPress(page, 'save');
+      await world.settle(page);
+      assert.deepEqual([editWords(page), editRow(page), editArea(page).value, (await world.bytes(`app/${name}`)).toString('utf8')], [[TAKEN], ['Check', 'Save', 'Change name', 'Start over', 'Back'], text, taken]);
+      for (const leave of ['cancel', 'Escape']) {
+        await editPress(page, 'rename');
+        assert.deepEqual([nameInput(page).value, page.document.activeElement === nameInput(page), editRow(page), editWords(page)], [name, true, ['Use this name', 'Cancel', '(Check)', '(Save)', 'Start over', 'Back'], []]);
+        await typeName(page, 'never');
+        if (leave === 'cancel') {
+          await editPress(page, 'cancel');
+        } else {
+          page.key('Escape');
+          await page.flush();
+        }
+        assert.deepEqual([editWords(page), editRow(page), editArea(page).value, page.document.activeElement?.dataset.wfe, page.location.hash], [[TAKEN], ['Check', 'Save', 'Change name', 'Start over', 'Back'], text, 'rename', hash], leave);
+      }
+      await editPress(page, 'rename');
+      for (const [bad, message] of [[name, TAKEN], ['classic', TAKEN], ['Bad', BAD_NAME]] as const) {
+        await typeName(page, bad);
+        await editPress(page, 'go');
+        await world.settle(page);
+        assert.deepEqual([setupSays(page), page.document.activeElement === nameInput(page), editArea(page).value], [[`name: ${message}`], true, text], bad);
+      }
+      const area = editArea(page);
+      area.setSelectionRange(text.length, text.length);
+      await typeName(page, next);
+      const posts = factoryPosts(page).length;
+      await editPress(page, 'go');
+      assert.deepEqual([setupSays(page), editRow(page)], [['status: Reading the workflow names…'], ['(Use this name)', 'Cancel', '(Check)', '(Save)', 'Start over', 'Back']]);
+      await world.settle(page);
+      const renamed = text.replace(`id: "${name}"`, `id: "${next}"`);
+      assert.deepEqual([editArea(page) === area, area.value, filePage(page).querySelector('.wy-file h3')!.textContent, area.getAttribute('aria-label'), editRow(page), editWords(page), factoryPosts(page).length, page.document.activeElement?.dataset.wfe],
+        [true, renamed, labelOf(next), labelOf(next), ['Check', 'Save', 'Start over', 'Back'], [], posts, 'save']);
+      await editPress(page, 'save');
+      assert.equal(sentOf(ownPosts(page).at(-1)!).sha256, null);
+      await world.settle(page);
+      assert.deepEqual([page.location.hash, editWords(page), (await world.bytes(`app/${next}`)).toString('utf8'), (await world.bytes(`app/${name}`)).toString('utf8')], [editOf(next), [`Saved ${labelOf(next)}.`], renamed, taken]);
+    }
+  });
+});
+
+test('new workflow over the real files: a name that the factory uses itself is refused by Check and by Save with the server\'s words and "Change name", and the next name is saved', async () => {
+  await withOwn('factory-id', {}, async (world) => {
+    for (const [ask, next] of [['check', 'one'], ['save', 'two']] as const) {
+      const page = await openPage(NEW);
+      await world.settle(page);
+      await typeName(page, 'shared');
+      await startWith(page, 'steps');
+      await editPress(page, 'go');
+      await editPress(page, ask);
+      await world.settle(page);
+      assert.deepEqual([editWords(page), editRow(page), editArea(page).value], [[FACTORY_ID], ['Check', 'Save', 'Change name', 'Start over', 'Back'], stepsText('shared')], ask);
+      await editPress(page, 'rename');
+      await editPress(page, 'cancel');
+      assert.deepEqual([editWords(page), editArea(page).value], [[FACTORY_ID], stepsText('shared')]);
+      await editPress(page, 'rename');
+      await typeName(page, next);
+      filePage(page).querySelector('form')!.dispatch('submit');
+      await world.settle(page);
+      await editPress(page, 'save');
+      assert.deepEqual(sentOf(ownPosts(page).at(-1)!), { id: next, content: stepsText(next), sha256: null });
+      await world.settle(page);
+      assert.deepEqual([page.location.hash, (await world.bytes(`app/${next}`)).toString('utf8')], [editOf(next), stepsText(next)]);
+    }
+  });
+});
+
+test('new workflow over the real files: a link that appeared under the name after the setup is refused by Check and by Save with the server\'s words and "Change name", with the text kept; the next name is saved and the link stays; a Check after the link is gone takes the words away', async () => {
+  await withOwn('unsafe', {}, async (world) => {
+    const theirs = join(world.configRoot, 'theirs.yaml');
+    const target = ownYaml('mine', 'Theirs.');
+    await writeFile(theirs, target);
+    for (const [hash, ask, put] of [[NEW, 'save', symlink], [IMPORT, 'save', link], [NEW, 'check', symlink]] as const) {
+      const [name, next] = [`mine-${put.name}-${ask}`, `next-${put.name}-${ask}`];
+      const place = join(world.configRoot, 'workflows', 'app', `${name}.yaml`);
+      const page = await openPage(hash, { TextDecoder });
+      await world.settle(page);
+      if (hash === NEW) {
+        await typeName(page, name);
+        await startWith(page, 'steps');
+      } else {
+        await chooseFile(page, `${name}.yaml`, stepsText(name));
+      }
+      await editPress(page, 'go');
+      const text = `${stepsText(name)}# mine\n`;
+      await editType(page, text);
+      await put(theirs, place);
+      const refused = async (): Promise<void> => {
+        await editPress(page, ask);
+        await world.settle(page);
+        assert.deepEqual([editWords(page), editRow(page), editArea(page).value, page.location.hash], [[UNSAFE], ['Check', 'Save', 'Change name', 'Start over', 'Back'], text, hash], name);
+      };
+      await refused();
+      if (ask === 'check') {
+        await rm(place);
+        await editPress(page, 'check');
+        await world.settle(page);
+        assert.deepEqual([editWords(page), editRow(page)], [['The draft passes its checks.'], ['Check', 'Save', 'Start over', 'Back']]);
+        await put(theirs, place);
+        await refused();
+      }
+      await editPress(page, 'rename');
+      await typeName(page, next);
+      await editPress(page, 'go');
+      await world.settle(page);
+      await editPress(page, 'save');
+      const renamed = text.replace(`id: "${name}"`, `id: "${next}"`);
+      assert.deepEqual(sentOf(ownPosts(page).at(-1)!), { id: next, content: renamed, sha256: null });
+      await world.settle(page);
+      assert.deepEqual([page.location.hash, editWords(page), (await world.bytes(`app/${next}`)).toString('utf8'), (await readFile(place)).toString('utf8')], [editOf(next), [`Saved ${labelOf(next)}.`], renamed, target]);
+    }
+  });
+});
+
+test('new workflow: "Change name" says when the names cannot be read and offers Retry with the text and the name kept; an answer after Cancel or after the page was left renames nothing', async () => {
+  const page = await beginNew('mine');
+  await editPress(page, 'save');
+  await answerPost(page, refusedAs('workflow_file_conflict', 'Load it again.'), 409);
+  await editPress(page, 'rename');
+  await typeName(page, 'yours');
+  await editPress(page, 'go');
+  listReads(page).at(-1)!.respond(500, { ok: false });
+  await page.flush();
+  assert.deepEqual([setupSays(page), nameInput(page).value, editRow(page), page.document.activeElement?.dataset.wfe], [['status: Workflow names could not be read.'], 'yours', ['Use this name', 'Retry', 'Cancel', '(Check)', '(Save)', 'Start over', 'Back'], 'retry']);
+  await editPress(page, 'retry');
+  await editPress(page, 'cancel');
+  await answerList(page);
+  assert.deepEqual([editArea(page).value, editWords(page), filePage(page).querySelector('form')], [stepsText('mine'), [TAKEN], null]);
+  await editPress(page, 'rename');
+  await typeName(page, 'yours');
+  await editPress(page, 'go');
+  await goTo(page, '#stats');
+  await goTo(page, NEW);
+  await answerList(page);
+  assert.deepEqual([editArea(page).value, editWords(page), editRow(page)], [stepsText('mine'), [TAKEN], ['Check', 'Save', 'Change name', 'Start over', 'Back']]);
+});
+
+test('new workflow: a name under which this tab holds an unsaved text of Edit is refused in New, in Import, at "Change name" and right before Save sends, also after an unknown Save; one that arises during the Save stays with the conflict of Edit; no text is lost', async () => {
+  const mine = `${SAVED}# mine\n`;
+  const withoutIt = [{ workspace: 'app', rows: [CLASSIC_ROW] }, LISTED[1]!];
+  // The text of Edit, unsaved or with a Save that got no answer.
+  const holdEdit = async (page: Page, unknown = false): Promise<void> => {
+    await goTo(page, EDIT);
+    await answerFile(page, ownFile());
+    await editType(page, mine);
+    if (unknown) {
+      await editPress(page, 'save');
+      await answerPost(page, { ok: true, result: {} });
+    }
+  };
+  const keeps = async (page: Page): Promise<void> => {
+    await goTo(page, EDIT);
+    assert.equal(editArea(page).value, mine);
+  };
+  for (const unknown of [false, true]) {
+    const page = await openPage('#stats', { TextDecoder });
+    await holdEdit(page, unknown);
+    for (const hash of [NEW, IMPORT]) {
+      await goTo(page, hash);
+      await answerList(page, withoutIt);
+      await (hash === IMPORT ? chooseFile(page, 'broken.yaml', stepsText('broken')) : typeName(page, 'broken'));
+      await editPress(page, 'go');
+      assert.deepEqual([setupSays(page), filePage(page).querySelector('textarea')], [[`name: ${IN_TAB}`], null], hash);
+    }
+    await typeName(page, 'free');
+    await editPress(page, 'go');
+    await editPress(page, 'save');
+    await answerPost(page, refusedAs('workflow_file_conflict', 'Load it again.'), 409);
+    await editPress(page, 'rename');
+    await typeName(page, 'broken');
+    await editPress(page, 'go');
+    await answerList(page, withoutIt);
+    assert.deepEqual([setupSays(page), editArea(page).value], [[`name: ${IN_TAB}`], stepsText('broken')]);
+    await keeps(page);
+    // The same name in the other workspace is free.
+    await goTo(page, '#workflows?ws=web&mode=new');
+    await answerList(page, withoutIt);
+    await typeName(page, 'broken');
+    await editPress(page, 'go');
+    assert.equal(filePage(page).querySelector('.wy-file h3')!.textContent, 'workflows/web/broken.yaml');
+  }
+
+  // It arises after the setup and before Save, which sends nothing.
+  const before = await openPage(NEW);
+  await answerList(before, withoutIt);
+  await typeName(before, 'broken');
+  await editPress(before, 'go');
+  await holdEdit(before);
+  await goTo(before, NEW);
+  await editPress(before, 'save');
+  assert.deepEqual([ownPosts(before).length, editWords(before), editRow(before), editArea(before).value], [0, [IN_TAB], ['Check', 'Save', 'Change name', 'Start over', 'Back'], extendsText('classic')]);
+  await keeps(before);
+
+  // And during the Save: the file is there, and the page shows the text of Edit.
+  const during = await openPage(NEW);
+  await answerList(during, withoutIt);
+  await typeName(during, 'broken');
+  await editPress(during, 'go');
+  await editPress(during, 'save');
+  const [creation] = ownPosts(during);
+  await holdEdit(during);
+  await goTo(during, NEW);
+  await answerPost(during, savedAs(NEXT), 200, creation);
+  assert.deepEqual([during.location.hash, editArea(during).value, editWords(during), editRow(during), asksToLeave(during)], [EDIT, mine, [KEPT], ['Check', '(Save)', 'Reload', 'Back'], true]);
+  await editPress(during, 'reload');
+  await editPress(during, 'reload');
+  await answerFile(during, ownFile({ saved_text: extendsText('classic'), saved_sha256: NEXT }));
+  assert.equal(editArea(during).value, extendsText('classic'));
+
+  // The text of Edit is on the screen, or on none, when the creation is confirmed: the page and the history
+  // stay, and Edit holds its Save at once.
+  for (const stay of [true, false]) {
+    const { page: away, entries } = await openWithHistory(NEW);
+    await answerList(away, withoutIt);
+    await typeName(away, 'broken');
+    await editPress(away, 'go');
+    await editPress(away, 'save');
+    const [pending] = ownPosts(away);
+    await holdEdit(away);
+    const area = editArea(away);
+    if (!stay) {
+      await goTo(away, '#stats');
+    }
+    const before = entries();
+    await answerPost(away, savedAs(NEXT), 200, pending);
+    assert.deepEqual([entries(), away.location.hash, asksToLeave(away)], [before, stay ? EDIT : '#stats', true]);
+    if (stay) {
+      assert.ok(editArea(away) === area);
+    } else {
+      await goTo(away, EDIT);
+    }
+    assert.deepEqual([editArea(away).value, editWords(away), editRow(away)], [mine, [KEPT], ['Check', '(Save)', 'Reload', 'Back']], String(stay));
+    await editType(away, `${mine}# more\n`);
+    await editPress(away, 'save');
+    assert.deepEqual([ownPosts(away).length, editWords(away)], [1, [KEPT]]);
+    await goTo(away, NEW);
+    assert.equal(fileBody(away), 'Reading the workflow names…');
+  }
+
+  // A Save of Edit that was under way knew the file when the server confirms it: no conflict is left.
+  const both = await openPage(NEW);
+  await answerList(both, withoutIt);
+  await typeName(both, 'broken');
+  await editPress(both, 'go');
+  await editPress(both, 'save');
+  const [first] = ownPosts(both);
+  await holdEdit(both);
+  await editPress(both, 'save');
+  await answerPost(both, savedAs(DIGEST), 200, first);
+  assert.deepEqual(editWords(both), [KEPT, 'Saving…']);
+  await answerPost(both, savedAs(NEXT));
+  assert.deepEqual([editWords(both), editRow(both), editArea(both).value, asksToLeave(both)], [[`Saved ${OWN_LABEL}.`], ['Check', '(Save)', 'Back'], mine, false]);
 });

@@ -1065,7 +1065,9 @@ pre.raw.doc .heading { font-weight: 700; }
 #workflows-status { max-width: 1040px; margin: 0 auto 14px; }
 #workflows .wfl-list > p { margin: 0; }
 .wfl-sec { justify-self: stretch; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 20px; display: grid; gap: 4px; min-width: 0; }
-.wfl-sec > h3 { margin: 0; display: flex; gap: 8px; align-items: center; font-size: 15px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.wfl-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; min-width: 0; }
+.wfl-new { display: flex; flex-wrap: wrap; gap: 8px; }
+.wfl-sec h3 { margin: 0; display: flex; gap: 8px; align-items: center; font-size: 15px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .wfl-sec > p { margin: 0; font-size: 13px; }
 .wfl-shared { display: flex; flex-wrap: wrap; gap: 2px 14px; }
 .wfl-rows { list-style: none; margin: 0; padding: 0; display: grid; }
@@ -1074,11 +1076,23 @@ pre.raw.doc .heading { font-weight: 700; }
 .wfl-about { flex: 1 1 auto; display: grid; gap: 2px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
 .wfl-about > b { font-size: 14px; font-weight: 600; }
 .wfl-acts { flex: none; display: flex; flex-wrap: wrap; gap: 8px; }
-.wfl-acts .btn { display: inline-flex; align-items: center; justify-content: center; color: inherit; text-decoration: none; }
+:is(.wfl-acts, .wfl-new) .btn { display: inline-flex; align-items: center; justify-content: center; color: inherit; text-decoration: none; }
 @media (max-width: 767px) {
   .wfl-sec { padding: 12px 14px; }
   .wfl-row { flex-direction: column; align-items: stretch; }
 }
+/* The setup of a new workflow and "Change name" above its text (workflow-file-start.js), with the
+   choices, the errors and the actions of New ticket. */
+.wfs { width: min(100%, 720px); margin: 0 auto; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.wfs p { margin: 0; }
+.wfs .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.wfs .field label { font-size: 13px; font-weight: 600; }
+.wfs :is(input[type="text"], select) { width: 100%; min-height: var(--control); padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: inherit; font: inherit; }
+.wfs [aria-invalid="true"] { border-color: var(--del); }
+.wfs :is(input[type="text"], select, .btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.wfs :is(input, select):disabled { opacity: .6; }
+.wfs-file { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; overflow-wrap: anywhere; }
+.wfs-rename .wfs { width: 100%; }
 /* The weekly delivery on Stats: four tiles, three charts (Factory beneath Product, the user's actions
    in --a-you, and over the whole width the hours, with a plot for each group, dashed readiness and
    solid landing lines with ringed markers), the lists and tables of the disclosure, and a week's Tasks

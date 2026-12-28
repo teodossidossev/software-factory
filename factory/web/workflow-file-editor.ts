@@ -2,9 +2,12 @@
 // #workflows?ws=<workspace>&id=<id>&mode=edit, a mode of the page of one workflow (workflow-file.ts):
 // the saved text in the textarea of Workflow settings, with Check and Save, also of a file that fails
 // its checks. A draft that a read could not replace without a loss stays when the page is left.
+// The same editor holds the text of a new file at mode=new and mode=import, after the setup of
+// workflow-file-start.ts. Its Save only creates, and a confirmed one leads to mode=edit.
 'use strict';
 
 interface WfeDraft {
+  mode: 'edit' | 'new' | 'import';
   workspace: string;
   id: string;
   // The label that a diagnostic of this file has.
@@ -13,9 +16,10 @@ interface WfeDraft {
   // The byte order mark that the file begins with, or nothing. It is kept out of the textarea, where a
   // person could type before it, and sent with the text.
   mark: string;
-  // The last text that was read or confirmed, and the digest of its file.
+  // The last text that was read or confirmed, and the digest of its file. For a new file the text that
+  // it began with, and null: Save asks that there is no such file.
   saved: string;
-  sha256: string;
+  sha256: string | null;
   text: string;
   edits: number;
   // The Check under way. A new object for each, so that a reply knows whether it is still waited for.
@@ -29,28 +33,37 @@ interface WfeDraft {
   note: { level: 'we-ok' | 'err-text'; text: string } | null;
   // The fault that the last Check found in this file.
   fault: WorkflowFileDiagnostic | null;
+  // Why a new file cannot have this name. A new name, the next Save or a Check can take it away.
+  refused: string | null;
+  // The open field of "Change name".
+  rename: WfsRename | null;
 }
 
-// view: 'text' shows the draft of the page's workflow. from: the address of the page whose link opened
-// the editor. back: the address of the editor that was left, while the page after it may still give
-// its link the focus.
-const wfe: YamlPlace & EdArm & { drafts: Map<string, WfeDraft>; view: 'reading' | 'failed' | 'text' | { description: string; problem: string }; from: string | null; back: string | null } = {
-  area: null, layer: null, at: 0, drawn: null, armed: false, armTimer: null, drafts: new Map(), view: 'reading', from: null, back: null,
+// view: 'text' shows the draft of the page's workflow, 'setup' what stands before a new one. from: the
+// address of the page whose link opened the editor. link: the address of that link. back: the same
+// after the editor was left, while the page after it may still give its link the focus.
+const wfe: YamlPlace & EdArm & { drafts: Map<string, WfeDraft>; view: 'reading' | 'failed' | 'setup' | 'text' | { description: string; problem: string }; from: string | null; link: string; back: string | null } = {
+  area: null, layer: null, at: 0, drawn: null, armed: false, armTimer: null, drafts: new Map(), view: 'reading', from: null, link: '', back: null,
 };
 
 const WFE_EFFECT = 'Running jobs keep the workflow they started with. Plan checks for Tasks that use this workflow become stale when the saved text changes.';
 const WFE_DIGEST = /^[0-9a-f]{64}$/;
 const WFE_BOM = String.fromCharCode(0xfeff);
 
-const wfeKey = ({ workspace, id }: { workspace: string; id: string }): string => `${workspace}/${id}`;
+// A workspace has one draft for each of its workflows, one of New and one of Import.
+const wfeKey = ({ mode, workspace, id }: Pick<typeof wff, 'mode' | 'workspace' | 'id'>): string => (mode === 'new' || mode === 'import' ? `${mode}:${workspace}` : `${workspace}/${id}`);
+const wfeFile = (workspace: string, id: string): string => `workflows/${workspace}/${id}.yaml`;
 const wfeHash = (workspace: string, id: string): string => `workflows?${new URLSearchParams({ ws: workspace, id, mode: 'edit' }).toString()}`;
 const wfePath = (workspace: string): string => `api/workspaces/${encodeURIComponent(workspace)}/workflow-file`;
-const wfeOpened = (): boolean => ui.screen === 'workflow-file' && wff.edit;
+const wfeOpened = (): boolean => ui.screen === 'workflow-file' && wff.mode !== 'read';
 const wfeDraft = (): WfeDraft | undefined => (wfeOpened() && wfe.view === 'text' ? wfe.drafts.get(wfeKey(wff)) : undefined);
-// A Save under way counts too: its text is not the saved one yet.
-const wfeHeld = (draft: WfeDraft): boolean => draft.text !== draft.saved || edLost(draft);
+// A new file is unsaved from the start. A Save under way counts too: its text is not the saved one yet.
+const wfeEdited = (draft: WfeDraft): boolean => draft.mode !== 'edit' || draft.text !== draft.saved;
+const wfeHeld = (draft: WfeDraft): boolean => wfeEdited(draft) || edLost(draft);
 const wfeBusy = (draft: WfeDraft): boolean => draft.checking !== null || draft.saving;
-const wfeCanSave = (draft: WfeDraft): boolean => draft.text !== draft.saved && !wfeBusy(draft) && !edLost(draft);
+// The open field of "Change name" is answered first.
+const wfeCanCheck = (draft: WfeDraft): boolean => !wfeBusy(draft) && draft.rename === null;
+const wfeCanSave = (draft: WfeDraft): boolean => wfeEdited(draft) && wfeCanCheck(draft) && !edLost(draft);
 const wfeUnsaved = (): boolean => [...wfe.drafts.values()].some(wfeHeld);
 
 // The way in. The entry of the history keeps the address of the page with the link, so that Back leads
@@ -70,19 +83,19 @@ function wfeLink(className: string, text: string, leave: () => void = () => unde
 }
 const wfeAim = (link: HTMLAnchorElement, workspace: string, id: string): void => link.setAttribute('href', `#${wfeHash(workspace, id)}`);
 
-// Once the page that opened the editor has settled, its link takes the focus that is still on the
-// first crumb.
+// Once the page that opened the editor has settled, its link takes the focus that is still where the
+// page put it: on the first crumb, or on the heading of the list.
 function wfeReturned(): void {
   if (wfe.back === null) {
     return;
   }
-  const page = byId(ui.screen === 'workflow' ? 'workflow' : 'workflow-file');
+  const page = byId(ui.screen === 'workflow' || ui.screen === 'workflows' ? ui.screen : 'workflow-file');
   const link = [...page.querySelectorAll<HTMLAnchorElement>('a')].find((node) => node.getAttribute('href') === wfe.back && !node.hidden);
   if (link === undefined) {
     return;
   }
   wfe.back = null;
-  if (document.activeElement === page.querySelector('.crumbs .back')) {
+  if (document.activeElement === (page.querySelector('.crumbs .back') ?? page.querySelector('h2'))) {
     link.focus({ preventScroll: true });
   }
 }
@@ -91,24 +104,30 @@ function wfeReturned(): void {
 function wfeOpen(): void {
   const from = fieldOf(history.state, 'sfFrom');
   wfe.from = typeof from === 'string' ? from : null;
+  wfe.link = `#${workflowFileHash()}`;
   const draft = wfe.drafts.get(wfeKey(wff));
-  if (draft === undefined || !wfeHeld(draft)) {
+  if (draft !== undefined && wfeHeld(draft)) {
+    wfe.view = 'text';
+    wfeDraw();
+  } else if (wff.mode === 'edit') {
     void wfeRead();
-    return;
+  } else {
+    wfsOpen();
   }
-  wfe.view = 'text';
-  wfeDraw();
 }
 
 // edited: the editor is what is left. The reply of a Check is dropped; that of a Save belongs to its
-// draft, which stays locked until it comes.
+// draft, which stays locked until it comes. An entry of the top bar leads to a page and not back to
+// what opened the editor.
 function wfeLeave(edited: boolean): void {
-  wfe.back = edited && wfe.from !== null ? `#${wfeHash(wff.workspace, wff.id)}` : null;
+  wfe.back = edited && wfe.from !== null && !byId('topbar').contains(document.activeElement) ? wfe.link : null;
+  wfsLeave();
   const draft = wfe.drafts.get(wfeKey(wff));
   if (!edited || draft === undefined) {
     return;
   }
   draft.checking = null;
+  draft.rename = null;
   edArmIn(wfe, false, wfeFill);
   wfe.area = null;
   wfe.layer = null;
@@ -131,16 +150,42 @@ function wfeEscape(): boolean {
   if (!wfeOpened() || state.drawer !== null || state.ticketConfirm !== null || state.confirm !== null) {
     return false;
   }
-  if (byId('toast').hidden) {
-    wfeBack();
-  } else {
+  if (!byId('toast').hidden) {
     toast(null);
+  } else if (wfeDraft()?.rename != null) {
+    wfsRenameEnd();
+  } else {
+    wfeBack();
   }
   return true;
 }
 
+type WfeFound = WfeDraft | { description: string; problem: string } | 'failed' | 'page' | 'settings';
+
+const wfeStart = (mode: WfeDraft['mode'], workspace: string, id: string, full: string): WfeDraft => {
+  const mark = full.startsWith(WFE_BOM) ? WFE_BOM : '';
+  const text = full.slice(mark.length);
+  return {
+    mode, workspace, id, file: wfeFile(workspace, id), description: '', mark, saved: text, sha256: null, text, edits: 0, checking: null, saving: false, conflict: false,
+    uncertain: false, lost: '', note: null, fault: null, refused: null, rename: null,
+  };
+};
+
+// Opens the editor with the text of a new file in place of its setup.
+function wfeBegin(id: string, full: string): void {
+  if (wff.mode === 'read' || wff.mode === 'edit') {
+    return;
+  }
+  const draft = wfeStart(wff.mode, wff.workspace, id, full);
+  wfsLeave();
+  wfe.drafts.set(wfeKey(draft), draft);
+  wfe.view = 'text';
+  wfeDraw();
+  yamlEnter(wfe);
+}
+
 // 'page' and 'settings' name where a workflow that comes with the factory is shown.
-function wfeFound(answer: unknown, { workspace, id }: { workspace: string; id: string }): WfeDraft | { description: string; problem: string } | 'failed' | 'page' | 'settings' {
+function wfeFound(answer: unknown, { workspace, id }: { workspace: string; id: string }): WfeFound {
   const usual = fieldOf(answer, 'default') === true;
   if (!usual && wffAnswer(answer, workspace, id) === 'failed') {
     return 'failed';
@@ -155,11 +200,15 @@ function wfeFound(answer: unknown, { workspace, id }: { workspace: string; id: s
   if (typeof problem === 'string') {
     return { description, problem };
   }
-  const mark = full.startsWith(WFE_BOM) ? WFE_BOM : '';
-  const text = full.slice(mark.length);
-  return problem !== null ? 'failed' : {
-    workspace, id, file, description, mark, saved: text, sha256, text, edits: 0, checking: null, saving: false, conflict: false, uncertain: false, lost: '', note: null, fault: null,
-  };
+  return problem !== null ? 'failed' : { ...wfeStart('edit', workspace, id, full), file, description, sha256 };
+}
+
+async function wfeFetch(workspace: string, id: string): Promise<WfeFound> {
+  try {
+    return wfeFound(await edAnswer(getJson(`api/workflow?${new URLSearchParams({ workspace, id }).toString()}`)), { workspace, id });
+  } catch { // A fetch or JSON error, or no answer in time: the page says so and offers Retry.
+    return 'failed';
+  }
 }
 
 async function wfeRead(): Promise<void> {
@@ -168,15 +217,10 @@ async function wfeRead(): Promise<void> {
   wfe.drafts.delete(wfeKey(wff));
   wfe.view = 'reading';
   wfeDraw();
-  let answer: unknown = null;
-  try {
-    answer = await edAnswer(getJson(`api/workflow?${new URLSearchParams({ workspace, id }).toString()}`));
-  } catch { // A fetch or JSON error, or no answer in time: the page says so and offers Retry.
-  }
+  const found = await wfeFetch(workspace, id);
   if (reads !== wff.reads || !wfeOpened()) {
     return;
   }
-  const found = answer === null ? 'failed' : wfeFound(answer, { workspace, id });
   if (found === 'settings') {
     openWorkflow(null, workspace, 'steps', true);
   } else if (found === 'page') {
@@ -262,12 +306,16 @@ function wfeDiagnostic(answer: unknown): WorkflowFileDiagnostic | null {
 }
 
 // The bar has the focus while a request runs, because the button that sent it is off then.
-const wfeParkFocus = (): void => wffPage().querySelector<HTMLElement>('.fm-bar')?.focus({ preventScroll: true });
+const wfeBarNode = (): HTMLElement | null => wffPage().querySelector<HTMLElement>('.fm-bar');
+const wfeParkFocus = (): void => wfeBarNode()?.focus({ preventScroll: true });
+// The server's word that a new file cannot have this name: the factory uses it, or what has the name in
+// the folder is no file that a save may touch, such as a link.
+const wfeNameRefused = (draft: WfeDraft, error: unknown): error is ActionError => draft.mode !== 'edit' && error instanceof ActionError && (error.code === 'workflow_id_unavailable' || error.code === 'workflow_file_unsafe');
 
 // A reply for older text, a replaced draft or a page that was left says nothing about this draft.
 async function wfeCheck(): Promise<void> {
   const draft = wfeDraft();
-  if (draft === undefined || wfeBusy(draft)) {
+  if (draft === undefined || !wfeCanCheck(draft)) {
     return;
   }
   const { edits, id } = draft;
@@ -278,16 +326,25 @@ async function wfeCheck(): Promise<void> {
   wfeFill();
   let found: WorkflowFileDiagnostic | null = null;
   let failure: string | null = null;
+  let refused: string | null = null;
   try {
     found = wfeDiagnostic(await edAnswer(post(`${wfePath(draft.workspace)}/validate`, { id, content: `${draft.mark}${draft.text}` })));
   } catch (error) {
     failure = errorMessage(error);
+    refused = wfeNameRefused(draft, error) ? failure : null;
   }
   if (draft.checking !== checking) {
     return;
   }
   draft.checking = null;
-  if (draft.edits === edits) {
+  // The server looks at the name before the text, so an answer about the text takes back its own refusal.
+  // It says nothing of a file or a text of Edit that has the name.
+  if (failure === null && draft.refused !== WFS_TAKEN && draft.refused !== WFS_IN_TAB) {
+    draft.refused = null;
+  }
+  if (refused !== null) {
+    draft.refused = refused;
+  } else if (draft.edits === edits) {
     if (failure !== null) {
       draft.note = { level: 'err-text', text: `The draft could not be checked (${failure}).` };
     } else if (found === null) {
@@ -308,10 +365,18 @@ async function wfeSave(): Promise<void> {
     return;
   }
   const { id, text, sha256 } = draft;
-  Object.assign(draft, { saving: true, note: null, fault: null } satisfies Partial<WfeDraft>);
+  const creates = draft.mode !== 'edit';
+  if (creates && wfsHeldInTab(draft.workspace, id)) {
+    draft.refused = WFS_IN_TAB;
+    wfeFill();
+    return;
+  }
+  Object.assign(draft, { saving: true, note: null, fault: null, refused: null } satisfies Partial<WfeDraft>);
+  edArmIn(wfe, false, wfeFill);
   wfeParkFocus();
   wfeFill();
   let arrived = false;
+  let created = false;
   try {
     const answer = await edAnswer(post(wfePath(draft.workspace), { id, content: `${draft.mark}${text}`, sha256 }));
     arrived = true;
@@ -319,22 +384,36 @@ async function wfeSave(): Promise<void> {
     if (typeof digest !== 'string' || !WFE_DIGEST.test(digest)) {
       throw new Error('no digest in the answer');
     }
-    Object.assign(draft, { saved: text, sha256: digest, note: { level: 'we-ok', text: `Saved ${draft.file}.` } } satisfies Partial<WfeDraft>);
+    // The server compared the digest, so a conflict that a creation marked meanwhile is none.
+    Object.assign(draft, { saved: text, sha256: digest, conflict: false, lost: '', note: { level: 'we-ok', text: `Saved ${draft.file}.` } } satisfies Partial<WfeDraft>);
     edOwnWrote(draft.workspace);
+    if (creates) {
+      const description = fieldOf(fieldOf(answer, 'projection'), 'description');
+      draft.description = typeof description === 'string' ? description : '';
+      created = true;
+    }
   } catch (error) {
     if (error instanceof ActionError && error.code === 'workflow_file_conflict') {
-      draft.conflict = true;
-      draft.lost = ED_CONFLICT;
+      if (creates) {
+        draft.refused = WFS_TAKEN;
+      } else {
+        draft.conflict = true;
+        draft.lost = ED_CONFLICT;
+      }
+    } else if (wfeNameRefused(draft, error)) {
+      draft.refused = error.message;
     } else if (error instanceof ActionError) {
       draft.note = { level: 'err-text', text: `Not saved. ${error.message}` };
     } else {
       draft.uncertain = true;
-      draft.lost = edUnconfirmed(arrived, error);
+      draft.lost = creates ? `${edNoAnswer(arrived, error)}: the file may or may not be saved. Start over discards this text and reads the names again.` : edUnconfirmed(arrived, error);
       edOwnWrote(draft.workspace);
     }
   }
   draft.saving = false;
-  if (wfeDraft() === draft) {
+  if (created) {
+    wfeCreated(draft);
+  } else if (wfeDraft() === draft) {
     wfeFill();
   } else if (!wfeHeld(draft)) {
     // The next visit reads the saved file.
@@ -342,13 +421,59 @@ async function wfeSave(): Promise<void> {
   }
 }
 
+// The file is there. An unsaved text of Edit under this name was written without knowing the file, so it
+// stays and says that the file is another one, wherever the page is. When the draft of the new file is on
+// the screen, the page becomes the editor of the file, in the same entry of the history.
+function wfeCreated(draft: WfeDraft): void {
+  const shown = wfeDraft() === draft;
+  wfe.drafts.delete(wfeKey(draft));
+  const other = wfe.drafts.get(wfeKey({ mode: 'edit', workspace: draft.workspace, id: draft.id }));
+  const held = other !== undefined && wfeHeld(other);
+  if (held) {
+    Object.assign(other, { conflict: true, lost: ED_CONFLICT } satisfies Partial<WfeDraft>);
+  }
+  if (!shown) {
+    // The text of Edit can be the one on the screen.
+    wfeFill();
+    if (ui.screen === 'workflows') {
+      void readWorkflowList();
+    }
+    return;
+  }
+  Object.assign(wff, { mode: 'edit', id: draft.id, from: '' } satisfies Partial<typeof wff>);
+  if (held) {
+    setHash(true);
+    wfeDraw();
+    wfeEnter();
+    return;
+  }
+  draft.mode = 'edit';
+  wfe.drafts.set(wfeKey(draft), draft);
+  setHash(true);
+  const page = wffPage();
+  const crumb = document.activeElement !== null && document.activeElement === page.querySelector('.crumbs .back');
+  page.setAttribute('aria-label', workflowFileName());
+  page.querySelector('.jhead')?.replaceWith(wffHead(draft.description, []));
+  if (crumb) {
+    page.querySelector<HTMLElement>('.crumbs .back')?.focus({ preventScroll: true });
+  }
+  wfeFill();
+}
+
+// "Reload" reads the saved file again. "Start over" stands in its place for a new file, which has none,
+// and goes back to the setup.
 function wfeReload(): void {
   const draft = wfeDraft();
   if (draft === undefined || draft.saving || !edDiscards(wfe, true, wfeFill)) {
     return;
   }
   edArmIn(wfe, false, wfeFill);
-  void wfeRead();
+  if (draft.mode === 'edit') {
+    void wfeRead();
+  } else {
+    wfe.drafts.delete(wfeKey(draft));
+    wfsOpen();
+  }
 }
 
 function wfeBody(): HTMLElement[] {
@@ -356,6 +481,9 @@ function wfeBody(): HTMLElement[] {
   const draft = wfeDraft();
   if (view === 'reading') {
     return [el('p', 'muted fs13', ED_READING)];
+  }
+  if (view === 'setup') {
+    return wfsBody();
   }
   if (typeof view === 'object') {
     const card = el('div', 'card2');
@@ -365,10 +493,11 @@ function wfeBody(): HTMLElement[] {
   if (draft === undefined) {
     return [wfRetryCard([el('p', 'err-text fs13', 'The workflow file could not be read.')], () => void wfeRead())];
   }
+  const rename = el('div', 'wfs-rename');
+  rename.id = 'wfs-rename';
   const file = el('section', 'wy-file');
-  file.setAttribute('aria-label', draft.file);
-  file.append(el('h3', '', draft.file), yamlField(wfe, draft.file, wfeTyped, wfeCursor));
-  return [file];
+  file.append(el('h3'), yamlField(wfe, draft.file, wfeTyped, wfeCursor));
+  return [rename, file];
 }
 
 function wfeButton(className: string, name: string, text: string, run: () => void): HTMLButtonElement {
@@ -385,7 +514,7 @@ function wfeBar(): HTMLElement {
   const acts = el('div', 'acts');
   const back = wfeButton('btn', 'back', 'Back', wfeBack);
   if (wfe.view !== 'text') {
-    bar.setAttribute('aria-label', 'Leave the editor');
+    bar.setAttribute('aria-label', wfe.view === 'setup' ? 'Leave the setup' : 'Leave the editor');
     acts.append(back);
     bar.append(acts);
     return bar;
@@ -397,12 +526,13 @@ function wfeBar(): HTMLElement {
     line.setAttribute('role', 'status');
     return line;
   };
-  const reload = wfeButton('btn', 'reload', FM_RELOAD, wfeReload);
-  reload.setAttribute('title', FM_RELOAD_TITLE);
   const effect = el('p', 'muted', WFE_EFFECT);
   effect.style.setProperty('flex', '1 1 20rem');
-  acts.append(wfeButton('btn', 'check', 'Check', () => void wfeCheck()), wfeButton('btn primary', 'save', 'Save', () => void wfeSave()), wfeButton('btn', 'line', '', wfeToError), reload, back, effect);
-  bar.append(status('lost'), status('status'), acts);
+  acts.append(
+    wfeButton('btn', 'check', 'Check', () => void wfeCheck()), wfeButton('btn primary', 'save', 'Save', () => void wfeSave()), wfeButton('btn', 'line', '', wfeToError),
+    wfeButton('btn', 'rename', 'Change name', wfsRenameStart), wfeButton('btn', 'reload', FM_RELOAD, wfeReload), back, effect,
+  );
+  bar.append(status('lost'), status('refused'), status('status'), acts);
   return bar;
 }
 
@@ -420,6 +550,7 @@ function wfeDraw(): void {
   wrap.append(body);
   page.replaceChildren(wffHead(typeof wfe.view === 'object' ? wfe.view.description : wfeDraft()?.description ?? '', []), wrap, wfeBar());
   wfeFill();
+  wfsFill();
   if (held !== null) {
     const same = [...page.querySelectorAll<HTMLElement>('[data-wfe]')].find((node) => node.dataset.wfe === held && !node.hidden);
     (same ?? page.querySelector<HTMLElement>('.crumbs .back'))?.focus({ preventScroll: true });
@@ -433,6 +564,13 @@ function wfeFill(): void {
   if (draft === undefined || wfe.area === null) {
     return;
   }
+  // The file has another name after "Change name".
+  const section = wffPage().querySelector<HTMLElement>('.wy-file')!;
+  setText(section.querySelector<HTMLElement>('h3')!, draft.file);
+  for (const named of [section, wfe.area]) {
+    setAttr(named, 'aria-label', draft.file);
+  }
+  wfsRenameFill(draft);
   yamlShow(wfe, draft.text, draft.saving, draft.fault === null ? null : 'wfe-status');
   yamlMarks(wfe, draft.fault);
   const say = (name: string, level: string, text: string): void => {
@@ -442,15 +580,21 @@ function wfeFill(): void {
     setText(line, text);
   };
   say('lost', draft.conflict ? 'err-text' : 'we-warn', edLost(draft) ? draft.lost : '');
+  say('refused', 'err-text', draft.rename === null ? draft.refused ?? '' : '');
   say('status', wfeBusy(draft) ? 'muted' : draft.note?.level ?? 'muted', draft.saving ? 'Saving…' : draft.checking !== null ? 'Checking the draft…' : draft.note?.text ?? '');
   const part = (name: string): HTMLButtonElement => wffPage().querySelector<HTMLButtonElement>(`button[data-wfe="${name}"]`)!;
-  part('check').disabled = wfeBusy(draft);
+  part('check').disabled = !wfeCanCheck(draft);
   part('save').disabled = !wfeCanSave(draft);
   setText(part('save'), draft.saving ? 'Saving…' : 'Save');
   const line = draft.fault?.line ?? null;
   part('line').hidden = line === null;
   setText(part('line'), line === null ? '' : `Go to line ${line}`);
-  part('reload').hidden = !edLost(draft);
+  part('rename').hidden = draft.refused === null || draft.rename !== null || edLost(draft);
+  part('rename').disabled = wfeBusy(draft);
+  const creates = draft.mode !== 'edit';
+  part('reload').hidden = !creates && !edLost(draft);
+  part('reload').disabled = creates && draft.saving;
   part('reload').classList.toggle('primary', draft.conflict || wfe.armed);
-  setText(part('reload'), wfe.armed ? FM_DISCARD : FM_RELOAD);
+  setAttr(part('reload'), 'title', creates ? 'Discards this text and opens the setup again. Click twice.' : FM_RELOAD_TITLE);
+  setText(part('reload'), wfe.armed ? FM_DISCARD : creates ? 'Start over' : FM_RELOAD);
 }

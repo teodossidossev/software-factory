@@ -10,6 +10,7 @@
 // manual steps are in factory/README.md.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { answerNext, type RowEnd, waitingStop } from '../src/execution/reader-fix.js';
 import { iterationLimitMessage } from '../src/execution/turns.js';
 import { ownStepFailed } from '../src/own-step-result.js';
 import { budgetMessage, gateRoundsMessage, overBudgetMessage } from '../src/round.js';
@@ -816,6 +817,9 @@ const TESTS_UNAVAILABLE_ON_WORKFLOW = "bwrap is not installed.\nThe workspace's 
 const E2E_UNAVAILABLE_ON_WORKFLOW = "the backend did not answer on port 8080.\nThe workspace's e2e command `npm run e2e` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.";
 const COMMAND_UNAVAILABLE_MESSAGE = "the dependencies are not installed (exit 127).\nThe workspace's e2e command `npm run e2e` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry.";
 
+// What the factory puts in front of an error that stopped the review round.
+const applying = (message: string): string => `The review's verdict could not be applied: ${message}`;
+
 const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Your decision' | 'Stopped', string, RegExp, string[]]> = [
   ['simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } }, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, 'Your decision',
     'The simplification pass suggests 1 change (saves about 3 lines). Skip here, or run sf simplify.', /^#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/, ['Skip', 'Send', 'Abort…']],
@@ -824,10 +828,22 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
     "The Codex gate stopped without a verdict. Accept with Claude's clean review, or tell the Implementer to go on.", /^Codex wrote no output\.$/, ['Accept and prepare MR', 'Tell it to go on', 'Abort…']],
   ['review_failed', {}, { iterations: [iteration(1, { review: { reviewer: 'claude', error: 'Overloaded.', ...times } })] }, 'Stopped',
     'The Claude review of iteration 1 could not run. Retry it.', /^Overloaded\.$/, ['Try again', 'Send', 'Abort…']],
-  // A workspace's own step that failed: its whole message, and the same buttons.
+  // Its error keeps a last line of its own, also one that begins like the server's.
+  ['review_failed', { message: 'Overloaded.\nRetry review runs it again.' }, {}, 'Stopped',
+    'The Claude review of iteration 1 could not run. Retry it.', /^Overloaded\.\nRetry review runs it again\.$/, ['Try again', 'Send', 'Abort…']],
+  ['review_failed', { message: applying('git fetch origin failed') }, {}, 'Stopped',
+    'The Claude review of iteration 1 could not run. Retry it.', /^The review's verdict could not be applied: git fetch origin failed$/, ['Try again', 'Send', 'Abort…']],
+  // A workspace's own step that failed: the last line of its message, the line before it, and the button of that sentence.
   ['review_failed', { message: ownStepFailed('human_review', 'The session ended: no answer.') }, {}, 'Stopped',
-    'The step Human review could not run on iteration 1. Retry it, or send a message to go on without it.',
-    /^The step human_review failed: The session ended: no answer\.\nRetry review runs it again\. A message goes to the Implementer, and the reviews follow without the step\.$/, ['Try again', 'Send', 'Abort…']],
+    'Retry review runs it again. A message goes to the Implementer, and the reviews follow without the step.',
+    /^The step human_review failed: The session ended: no answer\.$/, ['Retry review', 'Send', 'Abort…']],
+  // The same message cut before its end, which says no more what Retry review and a message do.
+  ['review_failed', { message: ownStepFailed('human_review', 'It timed out.').slice(0, -20) }, {}, 'Stopped',
+    'The step Human review could not run on iteration 1. Retry it, or send a message to go on without it.', /^The step human_review failed: It timed out\.\nRetry review runs it again\./, ['Try again', 'Send', 'Abort…']],
+  // A question that waits for its answer, and a command whose outcome nobody knows.
+  ['workflow_question', { message: 'The step publish_greeting asks: Shall it go out?' }, {}, 'Your decision', 'The step publish_greeting asks: Shall it go out?', /^$/, ['Yes', 'No', 'Abort…']],
+  ['own_command_unknown', { message: 'The step count_letters has no result. What its command did is not known.' }, {}, 'Stopped',
+    'The step count_letters has no result. What its command did is not known.', /^$/, ['Try again', 'It passed', 'It failed', 'Abort…']],
   ['serve_restarted', {}, {}, 'Stopped', 'sf serve restarted while iteration 2 ran. Tell the Implementer to go on.', /^$/, ['Tell it to go on', 'Restart…', 'Abort…']],
   ['mr_serve_restarted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Try again', 'Tell it to go on', 'Abort…']],
   ['mr_interrupted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Try again', 'Tell it to go on', 'Abort…']],
@@ -924,6 +940,74 @@ const explanationOf = (row: Row) => ({
   output: { headline: 'Decide R1.', explanation: 'It asks which language.', choices: [{ choice: 'The Must fix button next to R1', effect: 'It is fixed.', recommended: true }], recommendation: 'Must fix.' },
 });
 const children = (node: FakeElement): FakeElement[] => node.children as FakeElement[];
+
+// Stops at a step after Implement: the server's message, its headline, and the lines before the last one.
+const ENOSPC = new Error('ENOSPC: no space left on device, write');
+const LINES = new Error('The checkpoint could not be written:\n  the disk is full\n\n  at open');
+const TIMED_OUT = 'The step human_review failed: It timed out.';
+const rowEnds = (extra: Partial<RowEnd> = {}): RowEnd => ({ left: [], asked: [], changes: 0, mixed: false, halted: false, ...extra });
+const NEXT_STOPS: ReadonlyArray<readonly [message: string, reason: string, before: string]> = [
+  [ownStepFailed('human_review', 'It timed out.', { asked: true, left: true }), 'Human review could not run', TIMED_OUT],
+  [ownStepFailed('count_letters', 'The workflow command sandbox could not start.', { left: true, mixed: true }), 'Count letters could not run', 'The step count_letters failed: The workflow command sandbox could not start.'],
+  [applying(waitingStop(ENOSPC, ownStepFailed('human_review', 'It timed out.')).message), 'Human review could not run', `${applying(ENOSPC.message)}\n${TIMED_OUT}`],
+  [applying(waitingStop(LINES, ownStepFailed('human_review', 'It timed out.', { mixed: true, asked: true })).message), 'Human review could not run', `${applying(LINES.message)}\n${TIMED_OUT}`],
+  [applying(waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ left: ['ui-check'], mixed: true }))).message), 'The answer of Publish greeting is saved', applying(ENOSPC.message)],
+  [waitingStop(LINES, answerNext('human_review', 2, rowEnds({ left: ['ui-check'], asked: ['human_review'], changes: 2 }))).message, 'The answer of Human review is saved', LINES.message],
+  [waitingStop(ENOSPC, answerNext('human_review', 0)).message, 'The answer of Human review is saved', ENOSPC.message],
+  [waitingStop(LINES, answerNext('human_review', 0, rowEnds())).message, 'The answer of Human review is saved', LINES.message],
+  [applying(waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ mixed: true }))).message), 'The answer of Publish greeting is saved', applying(ENOSPC.message)],
+  [waitingStop(ENOSPC, answerNext('count_letters', 0, rowEnds({ left: ['publish_greeting'], asked: ['count_letters'], changes: 1, mixed: true }))).message, 'The answer of Count letters is saved', ENOSPC.message],
+  [applying(waitingStop(LINES, answerNext('human_review', 1)).message), '1 change was not sent', applying(LINES.message)],
+  [waitingStop(ENOSPC, answerNext('ui-check', 0, rowEnds({ asked: ['human_review'], changes: 3 }))).message, '3 changes were not sent', ENOSPC.message],
+  [applying(waitingStop(LINES, answerNext('publish_greeting', 0, rowEnds({ asked: ['count_letters', 'publish_greeting'], changes: 2, mixed: true }))).message), '2 changes were not sent', applying(LINES.message)],
+];
+
+test('stream client: a stop at a step after Implement says what happened, then the last line of the server\'s message and once the lines before it, in the block and in the Details of an explanation, without the error of the iteration\'s own review; the button under the message box is Retry review and asks for that', async () => {
+  // The review of the same iteration failed earlier, with an error of its own.
+  const failed = { iterations: [iteration(1, { review: { reviewer: 'claude', error: 'Overloaded.', ...times } })] };
+  for (const [message, reason, before] of NEXT_STOPS) {
+    const sentence = message.split('\n').at(-1)!;
+    const row = stopped('review_failed', { message });
+    const entries = [state('1', 'starting', 'working'), state('2', 'awaiting_review', 'needs_human', 'review_failed', message, 9)];
+    const page = await withEntries(row, detail(row, failed), entries);
+    const block = page.$('stopblock');
+    assert.deepEqual(children(block).map((child) => [child.className, child.textContent]), [['bh', `Stopped${reason}review_failed`], ['', sentence], ['raw', before]], message);
+    assert.deepEqual([page.$('composer-sentence').children[0]!.textContent, labels(page)], [sentence, ['Retry review', 'Send']], message);
+    // An explanation takes the place of these words, and its Details have them.
+    const explained = await withEntries(row, detail(row, { ...failed, explanation: explanationOf(row) }), entries);
+    assert.deepEqual([byClass(explained.$('stopblock'), 'raw').length, explained.$('stopblock').textContent.includes(sentence)], [0, false], message);
+    buttonIn(explained.$('stopblock'), 'Details').click();
+    const [details] = byClass(explained.$('stopblock'), 'stop-details');
+    assert.deepEqual(children(details!).map((child) => [child.className, child.textContent]), [['', sentence], ['raw', before]], message);
+    assert.deepEqual(labels(explained), ['Retry review', 'Send'], message);
+  }
+  const row = stopped('review_failed', { message: NEXT_STOPS[4]![0] });
+  const page = await withEntries(row, detail(row), [state('2', 'awaiting_review', 'needs_human', 'review_failed', NEXT_STOPS[4]![0], 9)]);
+  act(page, 'Retry review').click();
+  await page.flush();
+  assert.deepEqual(sent(page).map(([path]) => path), ['review']);
+  // An answer without an error in front of it leaves no empty lines under the sentence.
+  const bare = stopped('review_failed', { message: waitingStop('', answerNext('human_review', 0)).message });
+  const alone = await withEntries(bare, detail(bare), [state('2', 'awaiting_review', 'needs_human', 'review_failed', 'x', 9)]);
+  assert.deepEqual(byClass(alone.$('stopblock'), 'raw').length, 0);
+});
+
+test('stream client: an earlier stop at a step after Implement has the headline of what happened with its saved message and what became of it; one whose message was cut before its end keeps the words from before', async () => {
+  const saved = waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ left: ['ui-check'], mixed: true }))).message;
+  const failure = ownStepFailed('human_review', 'It timed out.');
+  const long = applying(waitingStop('e'.repeat(700), ownStepFailed('human_review', 'y'.repeat(700))).message).slice(0, 1000);
+  const cases: Array<[string, string]> = [
+    ...NEXT_STOPS.map(([message, reason]): [string, string] => [message, reason]),
+    // Cut: a failure at the beginning still names its step, one behind an error and a saved answer do not.
+    [failure.slice(0, -20), 'Human review could not run'], [long, 'Claude review could not run'], [saved.slice(0, -20), 'Claude review could not run'], ['Overloaded.', 'Claude review could not run'],
+  ];
+  const row = job('working');
+  for (const [message, reason] of cases) {
+    const page = await withEntries(row, detail(row), [state('0', 'awaiting_review', 'needs_human', 'review_failed', message), state('1', 'needs_human', 'working')]);
+    const [block] = byClass(entryOf(page, '0'), 'stop');
+    assert.deepEqual(children(block!).map((child) => [child.className, child.textContent]), [['bh', `Stopped${reason}review_failed`], ['muted', message], ['muted', 'Then: The Implementer starts.']], message);
+  }
+});
 
 // The six stops whose findings the user settles (SF-425): the card's lead, each finding's text (its
 // severity, reviewers, path, problem, expected change, question or dispute) and whether it is

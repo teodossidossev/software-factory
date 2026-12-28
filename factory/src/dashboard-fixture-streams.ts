@@ -169,6 +169,18 @@ export const CAP_STREAM: StreamEntry[] = [
   { k: '5', ts: CAP_ASKED_AT, it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code: 'workflow_edge_question', msg: CAP_QUESTION, stop_code: 'workflow_edge_question', stop_kind: 'decision' },
 ];
 
+// The Stream of a job that stopped in its first review round: the stop alone.
+export const heldStream = ({ error, stop_code, stop_kind }: Pick<JobRow, 'error' | 'stop_code' | 'stop_kind'>, ts = at('10:40')): StreamEntry[] => [
+  { k: '0', ts, it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: error!.code, msg: error!.message, stop_code: stop_code!, stop_kind: stop_kind! },
+];
+// A row after Implement with a question and a step left. The answer was saved, but its line in the Stream
+// was not, so the job stopped. The first line has the error, and answerNext writes the second.
+export const ANSWER_SAVED_AT = at('10:30');
+export const ANSWER_SAVED_MESSAGE = [
+  "The review's verdict could not be applied: ENOSPC: no space left on device, write",
+  'The answer of the step publish_greeting is saved. Retry review goes on with the next step. A message goes to the Implementer, and the reviews follow without the steps that are left.',
+].join('\n');
+
 export const STREAM: StreamEntry[] = [
   { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-1.', first: 'Implement SF-1.', task_changed: false },
   { k: '1', ts: at('09:20'), it: 0, who: 'implementer', t: 'text', text: 'Fixture stream message: the greeting now names the whole world.' },

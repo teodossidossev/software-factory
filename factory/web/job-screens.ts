@@ -1632,8 +1632,9 @@ function settle(id: string, decision: string): void {
 }
 
 // The sentence of some stops is the job's message itself, and that of a judgement says all of it in the
-// page's own words, so the stop's block shows no message under it.
-const saysMessage = (job: JobRow, message: string): boolean => judgedStop(job) !== undefined || jobStop(job).sentence(job).trim() === message.trim();
+// page's own words. At a step after Implement it is the last line, and stopInline has the lines before
+// it. So the stop's block shows no whole message under any of these sentences.
+const saysMessage = (job: JobRow, message: string): boolean => judgedStop(job) !== undefined || afterImplement(job.stop_code, message) !== undefined || jobStop(job).sentence(job).trim() === message.trim();
 
 // With a stop explanation, keep actionable content visible and put full details behind the toggle.
 function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'controls' | 'text' = 'all'): HTMLElement[] {
@@ -1669,8 +1670,14 @@ function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'contr
       return findings(Array.isArray(job.stop?.items) ? job.stop.items : [...(last?.review?.items ?? []), ...(last?.gate?.items ?? [])]);
     case 'gate_failed':
       return typeof last?.gate?.error === 'string' ? [el('pre', 'raw', last.gate.error)] : whole();
-    case 'review_failed':
+    case 'review_failed': {
+      // At a step after Implement the error of the iteration's own review is not what stopped the job.
+      const before = afterImplement(code, message)?.before;
+      if (before !== undefined) {
+        return before === '' ? [] : [el('pre', 'raw', before)];
+      }
       return typeof last?.review?.error === 'string' ? [el('pre', 'raw', last.review.error)] : whole();
+    }
     case 'mr_conflict': {
       const files = /conflicts in (.+?);/.exec(message)?.[1];
       if (files === undefined) {

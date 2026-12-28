@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { answerNext, type RowEnd, waitingStop } from '../src/execution/reader-fix.js';
 import { ownStepFailed } from '../src/own-step-result.js';
 import { type WorkspaceColor, workspaceColor } from '../src/registry.js';
 import { served, servedDetail } from './support/dashboard-client.js';
@@ -660,10 +661,75 @@ test('board client: a stop for every stop code: on the board its reason, red onl
   assert.deepEqual([groups(page, 'you'), groupKeys(page, 'you:decide')!.length], [[`Decide ${STOP_CARDS.length}`], STOP_CARDS.length]);
 });
 
-test('board client: a stop of a workspace\'s own step (the message ownStepFailed makes) says the step in words, with Retry step; every other review_failed keeps the Claude review\'s words', async () => {
+// The stops at a step after Implement, in the server's own words: each message and the headline of its card.
+const applying = (message: string): string => `The review's verdict could not be applied: ${message}`;
+const rowEnds = (extra: Partial<RowEnd> = {}): RowEnd => ({ left: [], asked: [], changes: 0, mixed: false, halted: false, ...extra });
+const ENOSPC = new Error('ENOSPC: no space left on device, write');
+const LINES = new Error('The checkpoint could not be written:\n  the disk is full\n\n  at open');
+const NEXT_STOPS: ReadonlyArray<readonly [message: string, reason: string]> = [
+  // A reader that failed: alone, and in a row with or without steps behind it and changes before it.
+  [ownStepFailed('human_review', 'The session ended:\n  no answer.'), 'Human review could not run'],
+  [ownStepFailed('ui-check', 'x', { left: true }), 'Ui check could not run'],
+  [ownStepFailed('ui-check', 'x', { asked: true }), 'Ui check could not run'],
+  [ownStepFailed('ui-check', 'x', { asked: true, left: true }), 'Ui check could not run'],
+  // A reader and a command that could not start, in a row that has a command or a question.
+  [ownStepFailed('ui-check', 'x', { asked: true, left: true, mixed: true }), 'Ui check could not run'],
+  [ownStepFailed('count_letters', 'The workflow command sandbox could not start.', { left: true, mixed: true }), 'Count letters could not run'],
+  [ownStepFailed('count_letters', 'The command is not allowed any more.', { asked: true, mixed: true }), 'Count letters could not run'],
+  // Its failure behind the error of the decision on it.
+  [applying(waitingStop(ENOSPC, ownStepFailed('human_review', 'It timed out.')).message), 'Human review could not run'],
+  [waitingStop(LINES, ownStepFailed('human_review', 'It timed out.', { asked: true, left: true, mixed: true })).message, 'Human review could not run'],
+  [applying(waitingStop('', ownStepFailed('human_review', 'It timed out.')).message), 'Human review could not run'],
+  // A saved answer with steps left.
+  [applying(waitingStop(ENOSPC, answerNext('human_review', 0, rowEnds({ left: ['ui-check'] }))).message), 'The answer of Human review is saved'],
+  [waitingStop(LINES, answerNext('human_review', 2, rowEnds({ left: ['ui-check'], asked: ['human_review'], changes: 2 }))).message, 'The answer of Human review is saved'],
+  [applying(waitingStop(LINES, answerNext('publish_greeting', 0, rowEnds({ left: ['ui-check'], mixed: true }))).message), 'The answer of Publish greeting is saved'],
+  [waitingStop(ENOSPC, answerNext('count_letters', 0, rowEnds({ left: ['publish_greeting'], asked: ['count_letters'], changes: 1, mixed: true }))).message, 'The answer of Count letters is saved'],
+  // None left and no change: a reader alone, and a finished row.
+  [applying(waitingStop(ENOSPC, answerNext('human_review', 0)).message), 'The answer of Human review is saved'],
+  [waitingStop(LINES, answerNext('human_review', 0, rowEnds())).message, 'The answer of Human review is saved'],
+  [applying(waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ mixed: true }))).message), 'The answer of Publish greeting is saved'],
+  // None left and changes: a reader alone, a row of readers, and one with a command and a question.
+  [applying(waitingStop(ENOSPC, answerNext('human_review', 1)).message), '1 change was not sent'],
+  [waitingStop(LINES, answerNext('human_review', 12)).message, '12 changes were not sent'],
+  [applying(waitingStop(LINES, answerNext('human_review', 0, rowEnds({ asked: ['ui-check'], changes: 3 }))).message), '3 changes were not sent'],
+  [applying(waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ asked: ['publish_greeting'], changes: 1, mixed: true }))).message), '1 change was not sent'],
+  [waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ asked: ['count_letters', 'publish_greeting'], changes: 2, mixed: true }))).message, '2 changes were not sent'],
+];
+// A review_failed that keeps the words of the Claude review: its own errors, also with a last line that
+// begins like the server's, and a message that was cut before its end or goes on after it.
+const REVIEW_STOPS: readonly string[] = [
+  'Overloaded.', applying('git fetch origin failed'), 'It says: The step human_review failed: x', 'Overloaded.\nRetry review runs it again.', `${answerNext('human_review', 0)}\nMore.`,
+  applying(waitingStop('e'.repeat(700), ownStepFailed('human_review', 'y'.repeat(700))).message).slice(0, 1000), answerNext('human_review', 0, rowEnds({ left: ['ui-check'] })).slice(0, -20),
+  waitingStop(ENOSPC, answerNext('human_review', 2)).message.slice(0, -20),
+];
+
+test('board client: a review_failed after Implement has the headline of what happened on its card, and the job\'s line says the last line of the server\'s message; the Claude review and a cut message keep their words, and so do an unanswered question and a command without a result', async () => {
+  const asked = 'The step publish_greeting asks: Shall it go out?';
+  const unknown = 'The step count_letters has no result. What its command did is not known.';
+  const stops: Array<[Job, string, string]> = [
+    ...NEXT_STOPS.map(([message, reason], index): [Job, string, string] => [job(`N-${index}`, 'needs_human', { error: { code: 'review_failed', message } }), reason, message.split('\n').at(-1)!.replace(/\.$/, '')]),
+    ...REVIEW_STOPS.map((message, index): [Job, string, string] => [job(`R-${index}`, 'needs_human', { iteration: 2, error: { code: 'review_failed', message } }), 'Claude review could not run', 'The Claude review of iteration 2 could not run. Retry it']),
+    // Cut before its end, a failure that stands at the beginning still says which step it was.
+    [job('C-1', 'needs_human', { iteration: 2, error: { code: 'review_failed', message: ownStepFailed('human_review', 'It timed out.').slice(0, -20) } }), 'Human review could not run', 'The step Human review could not run on iteration 2. Retry it, or send a message to go on without it'],
+    [job('Q-1', 'needs_human', { error: { code: 'workflow_question', message: asked } }), 'Question', asked],
+    [job('U-1', 'needs_human', { error: { code: 'own_command_unknown', message: unknown } }), 'Workflow command has no result', unknown.replace(/\.$/, '')],
+  ];
+  const page = await openBoard(stops.map(([row]) => row), []);
+  for (const [row, reason, line] of stops) {
+    const said = (row.error as unknown as { message: string }).message;
+    assert.equal(part(card(page, `app/${row.ticket}`), 'say')!.textContent, reason, said);
+    page.location.hash = `#app/${row.ticket}`;
+    page.window.dispatch('hashchange');
+    await page.flush();
+    assert.equal(page.$('jhead').all().find((element) => element.className === 'sentence')!.getAttribute('title'), line, said);
+  }
+});
+
+test('board client: a stop of a workspace\'s own step (the message ownStepFailed makes) says the step in words, with Retry review, and a cut one Retry step; every other review_failed keeps the Claude review\'s words', async () => {
   const messages: Array<[string, string, string, string]> = [
-    ['review_failed', ownStepFailed('human_review', 'The session ended: no answer.'), 'Human review could not run', 'Retry step'],
-    ['review_failed', ownStepFailed('ui-check', 'x'), 'Ui check could not run', 'Retry step'],
+    ['review_failed', ownStepFailed('human_review', 'The session ended: no answer.'), 'Human review could not run', 'Retry review'],
+    ['review_failed', ownStepFailed('ui-check', 'x').slice(0, -1), 'Ui check could not run', 'Retry step'],
     ['review_failed', 'Overloaded.', 'Claude review could not run', 'Retry review'],
     ['review_failed', 'It says: The step human_review failed: x', 'Claude review could not run', 'Retry review'],
     ['gate_failed', ownStepFailed('human_review', 'x'), 'Codex gate gave no verdict', 'Decide'],
@@ -1825,7 +1891,7 @@ test('board client: the job page says the sentence of the stop with the numbers 
     [{ error: { code: 'iteration_limit', message: 'x' }, fixes: 5 }, 'The last Fix rounds did not bring the open findings down. Tell it to go on (it gets the held-back findings and a new count), accept the change with its open findings listed on the Merge request screen, or give a direction'],
     [{ error: { code: 'max_turns', message: 'x' }, iteration: 2 }, 'The Implementer used all its turns on iteration 3. Tell it to go on'],
     [{ error: { code: 'review_failed', message: 'x' }, iteration: 2 }, 'The Claude review of iteration 2 could not run. Retry it'],
-    [{ error: { code: 'review_failed', message: ownStepFailed('human_review', 'It timed out.') }, iteration: 2 }, 'The step Human review could not run on iteration 2. Retry it, or send a message to go on without it'],
+    [{ error: { code: 'review_failed', message: ownStepFailed('human_review', 'It timed out.') }, iteration: 2 }, 'Retry review runs it again. A message goes to the Implementer, and the reviews follow without the step'],
     [{ error: { code: 'session_failed', message: "You've hit your limit · resets 3am (Europe/Sofia)" } }, 'The Claude usage limit was reached; it resets at 3am (Europe/Sofia). Tell the Implementer to go on after that'],
     [{ error: { code: 'turn_failed', message: 'The turn ended with error_during_execution.\nstack' } }, "The Implementer's session failed: The turn ended with error_during_execution. Tell it to go on, or restart"],
     [{ error: { code: 'mr_conflict', message: 'x' }, base: 'develop' }, 'The change conflicts with develop. Tell the Implementer how to go on, or abort'],

@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
+import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
 import { ARCHIVED_RESULTS, archivedFile, RESULTS_FILE_PATH, RESULTS_PAGE } from './dashboard-fixture-archive.js';
 import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer } from './dashboard-fixture-stats.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowFilePage, workflowView } from './dashboard-fixture-workflow.js';
@@ -35,6 +35,7 @@ const COMMAND_STOP_PAGES = [`#${WS}/SF-19`, `#${WS}/SF-20`];
 const QUESTION_PAGE = `#${WS}/SF-23`;
 const JUDGED_PAGE = `#${WS}/SF-30`;
 const CAP_PAGE = `#${WS}/SF-31`;
+const ANSWER_SAVED_PAGE = `#${WS}/SF-43`;
 const QUEUED_TICKET = 'SF-24';
 // The pages of two workflows of the list: one that can be used, and one that names a missing skill.
 const SYMPHONY_PAGE = `#workflows?ws=${WS}&id=symphony`;
@@ -62,9 +63,9 @@ const ARCHIVED_PAGE = `#archive/${FACTORY_WORKSPACE}/SF-6/${encodeURIComponent('
 const BASE = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 // Capture uses this order, independent of the order of changed files.
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
-  // One selector asks for the judgement on the running step's card and the queued Task's fulfilled chip
-  // too, because any one check of a list is enough.
-  ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"] .judgement):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
+  // One selector asks for the judgement on the running step's card, the queued Task's fulfilled chip and
+  // the card of the saved answer too, because any one check of a list is enough.
+  ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"] .judgement):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed):has(.card[data-open="${WS}/SF-43"]) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once.
   ['#board?q=garden', { selector: '#cols:has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
   // The shared link, the sections of both workspaces, "Make default" of a usable workflow and "Delete" of
@@ -125,6 +126,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [QUESTION_PAGE, { selector: '#stopblock', text: 'Shall we write it on the front page?' }],
   [JUDGED_PAGE, { selector: '#job:has(#retry-button):has(#stream [data-own-step="idea"] .findings > li:nth-child(2)) #stopblock', text: 'Idea asks for 2 changes' }],
   [CAP_PAGE, { selector: '#job:has(#msg:not([hidden])):has(#answer-yes-button.primary ~ #answer-no-button):has(#job-own-steps [aria-current="step"]) #stopblock', text: 'Is its result good enough to go on?' }],
+  // The live stop stands with its way on and with the button that its sentence names.
+  [ANSWER_SAVED_PAGE, { selector: '#job:has(#msg:not([hidden])):has(#review-button) #stopblock', text: 'Retry review goes on with the next step.' }],
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
   [ARCHIVED_PAGE, { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' }],
   // The files of its session and of its command are drawn after their reads.
@@ -157,8 +160,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'],
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE],
-  'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, RESULTS_PAGE], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES],
+  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE],
+  'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, RESULTS_PAGE], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE],
   'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
@@ -276,6 +279,12 @@ const AT_CAP = jobRow('SF-31', 'Write a waltz for the summer party', 'needs_huma
   ],
   availability: { 'answer-yes': '', 'answer-no': '', restart: '', abort: '' },
 });
+// It has waited the longest in its group of Needs you, so its card is in sight without scrolling.
+const ANSWER_SAVED = jobRow('SF-43', 'Publish the greeting for the readers', 'needs_human', {
+  review: null, updated_at: ANSWER_SAVED_AT, error: { code: 'review_failed', message: ANSWER_SAVED_MESSAGE }, stop_code: 'review_failed', stop_kind: 'error',
+  actions: [{ action: 'review', label: 'Retry review', primary: true, danger: false }, { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  availability: { review: '', say: '', abort: '' },
+});
 // The remote preview omits the local port and URL.
 const PREVIEW_OF = { created_at: at('09:00'), at: at('10:30'), saved: BASE };
 const PREVIEW_CASES: ReadonlyArray<{ ticket: string; title: string; preview: NonNullable<JobDetail['preview']> }> = [
@@ -330,11 +339,11 @@ const JOBS: JobRow[] = [
   READY, GARDEN_READY, GARDEN_USER_STOP, GARDEN_STOP, ...FOLDED_JOBS, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Factory', what: 'running the tests' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, COMMAND_FAILED, COMMAND_UNKNOWN, ASKING, JUDGED, AT_CAP, LANDING, ...PREVIEW_JOBS,
+  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, COMMAND_FAILED, COMMAND_UNKNOWN, ASKING, JUDGED, AT_CAP, ANSWER_SAVED, LANDING, ...PREVIEW_JOBS,
 ];
-const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD].map((row) => [row.ticket, [
-  { k: '0', ts: at('10:40'), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: row.error!.code, msg: row.error!.message, stop_code: row.stop_code!, stop_kind: row.stop_kind! },
-]]));
+const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = {
+  ...Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD].map((row) => [row.ticket, heldStream(row)])), [ANSWER_SAVED.ticket]: heldStream(ANSWER_SAVED, ANSWER_SAVED_AT),
+};
 const OWN_STREAMS: ReadonlyMap<JobRow, StreamEntry[]> = new Map([
   [RUNNING_STEP, RUNNING_STEP_STREAM], [COMPLETED, COMPLETED_STREAM], [COMMAND_FAILED, commandStream(COMMAND_FAILED_STOP)], [COMMAND_UNKNOWN, commandStream(COMMAND_UNKNOWN_STOP)],
   [ASKING, QUESTION_STREAM], [JUDGED, JUDGED_STREAM], [AT_CAP, CAP_STREAM],

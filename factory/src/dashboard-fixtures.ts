@@ -52,6 +52,8 @@ const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE, `${COMPLETED_PAGE
 const CODEX_STEP_PAGE = `#workflow/${FACTORY_WORKSPACE}:change_wording`;
 // Its step that reads the Task before the Implementer begins.
 const READER_PAGE = `#workflow/${FACTORY_WORKSPACE}:read_task`;
+// The comparison at that step's rows, which the picture from its top does not reach.
+const COMPARE_READER_PAGE = `${READER_PAGE}?view=compare`;
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
 const L = `#${FACTORY_WORKSPACE}/SF-6`;
@@ -75,10 +77,13 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow/codex_gate', { selector: '.wf-inspector .wf-dl dd', text: '**/*.proto · set for this workspace' }],
   ['#workflow/tell_team', { selector: '#workflow:has([data-wfrow="tell_boss"]):has([data-wfrow="tell_team"]) .wf-inspector:has(.wl-text ~ .wl-text) p:has(> a[href^="#archive/"])', text: 'sent', min: 2 }],
   [CODEX_STEP_PAGE, { selector: '#workflow:has([data-wfrow="change_wording"] .wp-tag.wp-a-codex) .wf-inspector .wf-purpose:has(> .wp-tag.wp-a-codex)', text: 'Codex reads the change' }],
-  // The step is chosen on the rail, and its details say what it reads and what a comment does.
-  [READER_PAGE, { selector: '#workflow:has([data-wfstep="read_task"][aria-pressed="true"]) .wf-inspector .wf-purpose', text: 'Claude reads the Task and the code by the skill codebase-design. A comment asking for a change stops the job before the first change.' }],
+  // The step is chosen on the rail, its details say what it reads and what a comment does, and its form
+  // has the choice of that. "Add a step" stands right before Implement.
+  [READER_PAGE, { selector: '#workflow:has([data-wfstep="read_task"][aria-pressed="true"]):has(.ws-add > [data-wf="step:add-before:implement"]):has(.ws-add + [data-wfrow="implement"]) .wf-inspector:has([data-wf^="fm:steps.read_task.findings="]) .wf-purpose', text: 'Claude reads the Task and the code by the skill codebase-design. A comment asking for a change stops the job before the first change.' }],
   ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '50' }],
   ['#workflow?view=compare', { selector: `.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:${WS}:"]) [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'max' }],
+  // The three columns are read, after which the rows keep their place, and the step has what it finds.
+  [COMPARE_READER_PAGE, { selector: `.cw:has(tr[data-at="steps.implement.effort"] [data-wf^="cell:_shared:"]):has(tr[data-at="steps.implement.effort"] [data-wf^="cell:${WS}:"]) tr[data-at="steps.read_task.findings"] [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'a comment asking for a change stops the job' }],
   [SYMPHONY_PAGE, { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' }],
   [READ_GUIDE_PAGE, { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' }],
   [QUICK_CHECK_PAGE, { selector: '#workflow-file:has([data-wfstep="implement"][aria-pressed="true"]) .wf-inspector .wf-dl dd', text: 'low · set in this file' }],
@@ -144,9 +149,9 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'home.ts': ['#board'],
   'workflows.ts': ['#workflows', ...START_PAGES, '#new-ticket'], 'workflow-default.ts': ['#workflows'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE, QUICK_CHECK_PAGE, SYMPHONY_EDIT_PAGE, ...START_PAGES],
   'workflow-file-editor.ts': [SYMPHONY_EDIT_PAGE, ...START_PAGES], 'workflow-file-start.ts': START_PAGES,
-  'workflow-view.ts': ['#workflow', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', READER_PAGE, SYMPHONY_PAGE, `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT_PAGE], 'workflow-yaml.ts': ['#workflow?view=yaml', READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE], 'workflow-step.ts': ['#workflow'],
-  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', READER_PAGE, '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP_PAGE, READER_PAGE, '#workflow?view=compare', SYMPHONY_PAGE, QUICK_CHECK_PAGE],
-  'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
+  'workflow-view.ts': ['#workflow', '#workflow?view=compare', COMPARE_READER_PAGE, SYMPHONY_PAGE], 'workflow-compare.ts': ['#workflow?view=compare', COMPARE_READER_PAGE], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', READER_PAGE, SYMPHONY_PAGE, `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT_PAGE], 'workflow-yaml.ts': ['#workflow?view=yaml', READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE], 'workflow-step.ts': ['#workflow', READER_PAGE],
+  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', READER_PAGE, '#workflow?view=compare', COMPARE_READER_PAGE, SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP_PAGE, READER_PAGE, '#workflow?view=compare', COMPARE_READER_PAGE, SYMPHONY_PAGE, QUICK_CHECK_PAGE],
+  'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', READER_PAGE], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings/digest'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings/workspaces', '#settings/digest'], 'planning-source.ts': ['#new-ticket', `#${WS}/SF-4/ticket`],
   'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'],

@@ -197,9 +197,9 @@ type WpSub = { key: string; stage: WorkflowViewPlanningStage } | { key: string; 
 const wpSubActors = (sub: WpSub): WpActor[] => ('stage' in sub ? wpStageActors(sub.stage) : [wpStepActor(sub.step)]);
 
 // A parallel row selects through its cards and has no key.
-// An add row has no workflow node. Its add field names the step before it.
+// An add row has no workflow node. Its add field is the place that its button adds a step at.
 interface WpRow {
-  add?: string;
+  add?: WorkflowViewPlace;
   key: string | null;
   id: string;
   name: string;
@@ -359,8 +359,9 @@ function wpJobRows(shown: WfShown): { rows: WpRow[]; anchors: Map<string, WpAnch
   }
   // Count each Add a step row so route brackets still end at the right nodes.
   for (const place of fmOff() ? [] : wsStands(shown)) {
-    const at = anchors.get(place)!.leave + 1;
-    rows.splice(at, 0, { add: place, key: null, id: '', name: wpNodeName(shown, place), when: '', does: '', join: null, actors: [], shape: 'fill', disabled: false, line: [], parts: [], cards: [], subs: [] });
+    const beside = anchors.get(place.row)!;
+    const at = place.side === 'before' ? beside.enter : beside.leave + 1;
+    rows.splice(at, 0, { add: place, key: null, id: '', name: wpNodeName(shown, place.anchor), when: '', does: '', join: null, actors: [], shape: 'fill', disabled: false, line: [], parts: [], cards: [], subs: [] });
     const moved = (row: number): number => (row < at ? row : row + 1);
     anchors.forEach(({ enter, leave }, id) => anchors.set(id, { enter: moved(enter), leave: moved(leave) }));
   }

@@ -180,7 +180,8 @@ function wfDetails(shown: WfShown, found: WfFound, onSelect?: (key: string) => v
     list.append(...paths.map((path) => {
       const item = el('li');
       item.append(el('code', '', path));
-      if (path === 'insert_after[].step' && step !== null) {
+      // A command and a question before Implement have this path wherever they stand, so no entry is named.
+      if (step !== null && (path === 'insert_after[].step' || (path === 'insert_before[].step' && step.action_handler === 'skill'))) {
         // Respect Show step IDs in the overlay hint too.
         item.append(document.createTextNode(` (the entry whose step.id is ${wp.ids ? step.id : 'this step\'s ID'})`));
       }

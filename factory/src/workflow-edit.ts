@@ -9,7 +9,8 @@ export const WORKFLOW_VALUE_PATTERN = new RegExp(
   `^(?:steps\\.${ID_PATTERN.source.slice(1, -1)}\\.(?:model|effort|enabled|findings)|planning\\.(?:task_check\\.(?:enabled|executor|(?:claude|codex)\\.(?:model|effort))|plan_revision\\.(?:model|effort|enabled|rounds)))$`,
 );
 export type WorkflowValue = string | number | boolean;
-export type WorkflowNewStep = { after: string; id: string; skill: string };
+// A step before Implement comes last in insert_before, one after a step into insert_after.
+export type WorkflowNewStep = { id: string; skill: string } & ({ before: string; after?: undefined } | { after: string; before?: undefined });
 export type WorkflowEdit = { content: string } | { refused: string };
 // previous is the value of extends that stood in the text. line is where a person has to change it.
 export type WorkflowBaseEdit = { content: string; previous: string } | { refused: string; line: number };
@@ -110,7 +111,9 @@ function withBase(text: string, base: string): { content: string; previous: stri
   }
 }
 
-export const addWorkflowStep = (content: string, step: WorkflowNewStep): WorkflowEdit => edited(() => withStep(content, step));
+// row has the IDs of the steps that stand in the row of a new step after Implement. The new entry goes
+// behind the last one of this file that puts one of them there.
+export const addWorkflowStep = (content: string, step: WorkflowNewStep, row: readonly string[] = []): WorkflowEdit => edited(() => withStep(content, step, row));
 
 export const removeWorkflowStep = (content: string, id: string): WorkflowEdit => edited(() => withoutStep(content, id));
 
@@ -192,18 +195,25 @@ function change(text: string, at: string, value: WorkflowValue | null): string {
   return checked(next, before, path, value);
 }
 
-const insertsOf = (root: unknown): unknown[] => (isMapping(root) && Array.isArray(root.insert_after) ? (root.insert_after as unknown[]) : []);
-const insertsAs = (root: unknown, id: string | undefined): number[] =>
-  insertsOf(root).flatMap((insert, index) => (isMapping(insert) && isMapping(insert.step) && insert.step.id === id ? [index] : []));
+// The lists of a settings file whose entries put a step into the workflow.
+const LISTS = ['insert_before', 'insert_after'] as const;
+export type InsertList = (typeof LISTS)[number];
+type Inserted = { list: InsertList; index: number };
 
-// Call with the original text after removeWorkflowStep has accepted the removal.
-export function insertedAction(content: string, id: string): string {
+const insertsOf = (root: unknown, list: InsertList): unknown[] => (isMapping(root) && Array.isArray(root[list]) ? (root[list] as unknown[]) : []);
+const stepIdOf = (insert: unknown): unknown => (isMapping(insert) && isMapping(insert.step) ? insert.step.id : undefined);
+const insertsAs = (root: unknown, id: string | undefined): Inserted[] =>
+  LISTS.flatMap((list) => insertsOf(root, list).flatMap((insert, index) => (stepIdOf(insert) === id ? [{ list, index }] : [])));
+
+// The entry of this text that inserts the step, or undefined when none or more than one does.
+export function insertedStep(content: string, id: string): (Inserted & { action: string }) | undefined {
   const { value } = parsed(content);
-  return String((insertsOf(value)[insertsAs(value, id)[0]!] as { step: Json }).step.action);
+  const [found, ...others] = insertsAs(value, id);
+  return found === undefined || others.length > 0 ? undefined : { ...found, action: String((insertsOf(value, found.list)[found.index] as { step: Json }).step.action) };
 }
 
-// A missing insert_after returns null. A block that cannot be edited by line is refused.
-function insertsIn(text: string, contents: Node | null): Entry | null {
+// A missing list returns null. A block that cannot be edited by line is refused.
+function insertsIn(text: string, contents: Node | null, name: InsertList): Entry | null {
   if (contents === null || (isEmpty(contents) && isPlain(contents, rootProps(text)))) {
     return null;
   }
@@ -211,7 +221,7 @@ function insertsIn(text: string, contents: Node | null): Entry | null {
     throw new Refused(CANNOT_STEP);
   }
   const map = contents as YAMLMap;
-  const pair = map.items.find((item) => isScalar(item.key) && item.key.value === 'insert_after');
+  const pair = map.items.find((item) => isScalar(item.key) && item.key.value === name);
   if (pair === undefined) {
     return null;
   }
@@ -224,9 +234,25 @@ function insertsIn(text: string, contents: Node | null): Entry | null {
 
 const dashOf = (list: YAMLSeq, index: number): number => (list.srcToken as CST.BlockSequence).items[index]!.start.find((token) => token.type === 'seq-item-ind')!.offset;
 
-function withStep(text: string, { after, id, skill }: WorkflowNewStep): string {
+// Behind an entry and the comments under it that stand deeper than its dash, also over blank lines. A
+// comment above the next entry stays with that one.
+function placeBehind(text: string, list: YAMLSeq, index: number): number {
+  const dash = columnAt(text, dashOf(list, index));
+  let place = nextLine(text, endOf(list.items[index] as Node));
+  for (let deeper = true; deeper;) {
+    const comment = /^(?:[ \t]*\r?\n)*( *)#/.exec(text.slice(place));
+    deeper = comment !== null && comment[1]!.length > dash;
+    place = deeper ? nextLine(text, place + comment![0].length) : place;
+  }
+  return place;
+}
+
+function withStep(text: string, { after, before: ahead, id, skill }: WorkflowNewStep, row: readonly string[]): string {
   const { contents, value: before } = parsed(text);
-  const found = insertsIn(text, contents);
+  const [name, side, anchor] = ahead === undefined ? ['insert_after', 'after', after] as const : ['insert_before', 'before', ahead] as const;
+  const found = insertsIn(text, contents, name);
+  const inserts = insertsOf(before, name);
+  const at = name === 'insert_before' ? inserts.length : inserts.findLastIndex((insert) => row.some((step) => step === stepIdOf(insert))) + 1;
   const root = isMap(contents) ? contents as YAMLMap : undefined;
   const last = root?.items.at(-1);
   // Match the existing entry's indentation, including the space after its dash.
@@ -239,22 +265,26 @@ function withStep(text: string, { after, id, skill }: WorkflowNewStep): string {
   const inner = entry === undefined ? dash + 2 : column(text, entry.items[0]!);
   const field = ' '.repeat(inner + step);
   const lines = [
-    `${' '.repeat(dash)}-${' '.repeat(Math.max(1, inner - dash - 1))}after: ${written(after)}`, `${' '.repeat(inner)}step:`,
+    `${' '.repeat(dash)}-${' '.repeat(Math.max(1, inner - dash - 1))}${side}: ${written(anchor)}`, `${' '.repeat(inner)}step:`,
     `${field}id: ${written(id)}`, `${field}executor: claude`, `${field}action: skill`, `${field}skills: [${written(skill)}]`, `${field}optional: true`,
   ];
-  // Insert above the first entry's leading comment so it stays with that entry.
-  const next = found !== null ? withLines(text, nextLine(text, colon(found) + 1), lines)
-    : withLines(text, endOfBlocks(text, last === undefined ? 0 : nextLine(text, endOf(last))), [`${' '.repeat(key)}insert_after:`, ...lines]);
-  const added = { after, step: { id, executor: 'claude', action: 'skill', skills: [skill], optional: true } };
-  return checkedStep(next, { ...(isMapping(before) ? before : {}), insert_after: [added, ...insertsOf(before)] });
+  // At the front insert above the first entry's leading comment so it stays with that entry.
+  const next = found !== null ? withLines(text, list === null || at === 0 ? nextLine(text, colon(found) + 1) : placeBehind(text, list, at - 1), lines)
+    : withLines(text, endOfBlocks(text, last === undefined ? 0 : nextLine(text, endOf(last))), [`${' '.repeat(key)}${name}:`, ...lines]);
+  const added = { [side]: anchor, step: { id, executor: 'claude', action: 'skill', skills: [skill], optional: true } };
+  return checkedStep(next, { ...(isMapping(before) ? before : {}), [name]: inserts.toSpliced(at, 0, added) });
 }
 
 // Remove comments inside the entry with it. Keep comments above and below it.
 function withoutStep(text: string, id: string): string {
   const { contents, value: before } = parsed(text);
-  const found = insertsIn(text, contents);
-  const [index, ...others] = insertsAs(before, id);
-  if (found === null || index === undefined || others.length > 0) {
+  const [entryAt, ...others] = insertsAs(before, id);
+  if (entryAt === undefined || others.length > 0) {
+    throw new Refused(CANNOT_STEP);
+  }
+  const { list: name, index } = entryAt;
+  const found = insertsIn(text, contents, name);
+  if (found === null) {
     throw new Refused(CANNOT_STEP);
   }
   const list = found.pair.value as YAMLSeq;
@@ -266,10 +296,10 @@ function withoutStep(text: string, id: string): string {
   if (step === undefined || !isPlain(step.value, (step.srcToken as CST.CollectionItem).sep ?? []) || text.slice(from, dash).trim() !== '') {
     throw new Refused(CANNOT_STEP);
   }
-  const left = insertsOf(before).filter((_, at) => at !== index);
-  const { insert_after: _all, ...rest } = before as Json;
+  const left = insertsOf(before, name).filter((_, at) => at !== index);
+  const { [name]: _all, ...rest } = before as Json;
   const next = cut(text, from, nextLine(text, endOf(entry)));
-  return checkedStep(left.length > 0 ? next : withoutLine(next, (found.pair.key as Node).range![0], colon(found) + 1), left.length > 0 ? { ...rest, insert_after: left } : rest);
+  return checkedStep(left.length > 0 ? next : withoutLine(next, (found.pair.key as Node).range![0], colon(found) + 1), left.length > 0 ? { ...rest, [name]: left } : rest);
 }
 
 // An empty document counts as an empty map when checking a step edit.
@@ -292,12 +322,12 @@ function pathOf(root: unknown, at: string): Path {
   if (own.length > 1) {
     throw new Refused(CANNOT);
   }
-  return own.length === 1 ? ['insert_after', own[0]!, 'step', keys[2]!] : keys;
+  return own.length === 1 ? [own[0]!.list, own[0]!.index, 'step', keys[2]!] : keys;
 }
 
 // Each line takes its first key's path or inherits the preceding line's path.
 // Lines before the first key are null. A refused parse makes every line null.
-// Paths use list indexes. An insert with a step ID uses steps.<id>, including its after key.
+// Paths use list indexes. An insert with a step ID uses steps.<id>, including its before or after key.
 export function workflowPlaces(content: string): Array<string | null> {
   const places: Array<string | null> = content.split('\n').map(() => null);
   let contents: Node | null;
@@ -325,7 +355,7 @@ function keyPlaces(node: unknown, above: string, found: (offset: number, place: 
   const inside = (key: string | number): string => (above === '' ? String(key) : `${above}.${key}`);
   if (isSeq(node)) {
     for (const [index, item] of node.items.entries()) {
-      const step: unknown = above === 'insert_after' && isMap(item) ? item.get('step') : undefined;
+      const step: unknown = LISTS.some((list) => list === above) && isMap(item) ? item.get('step') : undefined;
       const id: unknown = isMap(step) ? step.get('id') : undefined;
       if (typeof id !== 'string') {
         keyPlaces(item, inside(index), found);

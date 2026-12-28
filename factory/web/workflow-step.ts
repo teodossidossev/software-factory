@@ -3,7 +3,7 @@
 'use strict';
 
 // Closing New step advances the read number so a late skills response is ignored.
-const ws: { place: string | null; query: string; skills: SkillRow[] | null; error: string | null; read: number } = { place: null, query: '', skills: null, error: null, read: 0 };
+const ws: { place: WorkflowViewPlace | null; query: string; skills: SkillRow[] | null; error: string | null; read: number } = { place: null, query: '', skills: null, error: null, read: 0 };
 
 // Match the workflow schema’s ID_PATTERN so skill names can serve as step IDs.
 const WS_ID = /^[a-z][a-z0-9_-]*$/;
@@ -12,26 +12,22 @@ const wsRemoveAt = (id: string): string => `step:remove:${id}`;
 
 const wsControl = (name: string): HTMLElement | undefined => [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wf], input[data-wf]')].find((node) => node.dataset.wf === name);
 
-// An existing skill step blocks insertion even when disabled. One before Implement leaves the place after
-// Implement free.
-function wsStands(shown: WfShown): string[] {
-  const { form } = wf;
-  if (!fmEditable(shown) || form?.own_step !== 'runs' || shown.nodes.some((node) => node.type === 'step' && node.action_handler === 'skill' && node.before_implement !== true)) {
-    return [];
-  }
-  return (form.own_step_places ?? []).filter((id) => shown.nodes.some((node) => node.type === 'step' && node.id === id));
-}
+const wsAddAt = ({ side, anchor }: WorkflowViewPlace): string => `step:add${side === 'before' ? '-before' : ''}:${anchor}`;
 
-function wsRow(place: string, name: string, pieces: readonly HTMLElement[]): HTMLElement {
+// The places that the server gives for the workflow on the page, also for a draft.
+const wsStands = (shown: WfShown): WorkflowViewPlace[] => (!fmEditable(shown) ? []
+  : (shown.own_step_places ?? []).filter(({ row }) => shown.nodes.some((node) => node.type === 'step' && node.id === row)));
+
+function wsRow(place: WorkflowViewPlace, name: string, pieces: readonly HTMLElement[]): HTMLElement {
   const item = el('li', 'wp-stage ws-add');
-  const add = button('btn small', 'Add a step', { wf: `step:add:${place}` });
-  add.setAttribute('aria-label', `Add a step after ${name}`);
+  const add = button('btn small', 'Add a step', { wf: wsAddAt(place) });
+  add.setAttribute('aria-label', `Add a step ${place.side} ${name}`);
   add.addEventListener('click', () => wsOpen(place));
   item.append(...pieces, add);
   return item;
 }
 
-function wsOpen(place: string): void {
+function wsOpen(place: WorkflowViewPlace): void {
   wsClose();
   ws.place = place;
   wf.step = null;
@@ -62,7 +58,7 @@ function wsCancel(): boolean {
   wsClose();
   fmDraw();
   void edFollow();
-  (wsControl(`step:add:${place}`) ?? wfHeading())?.focus();
+  (wsControl(wsAddAt(place)) ?? wfHeading())?.focus();
   return true;
 }
 
@@ -120,14 +116,22 @@ function wsList(): HTMLElement[] {
   return [list];
 }
 
+// What the step does at this place. A row that is there already comes before a step after Implement.
+function wsWords(shown: WfShown, { side, anchor, row }: WorkflowViewPlace): string {
+  const [reads, when] = side === 'before' ? ['the Task and the code', 'before the Implementer begins']
+    : ['the change', row !== anchor ? 'after the other steps there and before the reviews' : `right after ${wpNodeName(shown, anchor)}${anchor === 'implement' ? ' and before the reviews' : ''}`];
+  return `Claude reads ${reads} by the skill you choose: once, ${when}. It changes nothing itself.`;
+}
+
 // Wait for draft validation before deciding the insertion point disappeared.
 // Return null when New step has taken over the inspector.
 function wsPanel(shown: WfShown | null, panel: HTMLElement | null): HTMLElement | null {
-  const { place } = ws;
-  if (place === null) {
+  if (ws.place === null) {
     return panel;
   }
-  if (panel === null || shown === null || wf.view !== 'steps' || (fmHeld()?.check !== null && !wsStands(shown).includes(place))) {
+  // Another step can have joined the row of the place that was opened.
+  const place = shown === null ? undefined : wsStands(shown).find((stand) => wsAddAt(stand) === wsAddAt(ws.place!)) ?? (fmHeld()?.check === null ? ws.place : undefined);
+  if (panel === null || shown === null || wf.view !== 'steps' || place === undefined) {
     wsClose();
     return panel;
   }
@@ -155,7 +159,7 @@ function wsPanel(shown: WfShown | null, panel: HTMLElement | null): HTMLElement 
   const box = el('div', 'fm ws-new');
   box.append(label, wsNote(WS_NEW, fm.busy !== null && fm.busy.used.startsWith('step:skill:')), list);
   panel.setAttribute('aria-label', 'New step');
-  panel.replaceChildren(head, el('p', '', `Claude reads the change by the skill you choose: once, right after ${wpNodeName(shown, place)}${place === 'implement' ? ' and before the reviews' : ''}. It changes nothing itself.`), box);
+  panel.replaceChildren(head, el('p', '', wsWords(shown, place)), box);
   return null;
 }
 
@@ -211,7 +215,8 @@ async function wsAdd(skill: string): Promise<void> {
     id = `${skill}-${number}`;
   }
   const used = `step:skill:${skill}`;
-  const changed = await wsChange(used, (content) => ({ content, add: { after: place, id, skill } }));
+  const { side, anchor } = place;
+  const changed = await wsChange(used, (content) => ({ content, add: { ...(side === 'before' ? { before: anchor } : { after: anchor }), id, skill } }));
   if (changed === undefined) {
     return;
   }

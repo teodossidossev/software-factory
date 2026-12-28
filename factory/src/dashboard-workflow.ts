@@ -8,7 +8,7 @@
 import { stringify } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting } from './config.js';
 import { lastMessagesOf, type MessageHistoryItem } from './dashboard-messages.js';
-import { choicesOf, CODEX_LAUNCH_SETTINGS, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
+import { choicesOf, CODEX_LAUNCH_SETTINGS, formOf, launchOf, launchSettingsOf, placesOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewPlace, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
 import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
 import { landingOf, planningOf } from './dashboard-workflow-planning.js';
 import { jobReviewsOf, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
@@ -21,15 +21,16 @@ import { shownChatGptList, type SkillList } from './planning-skills.js';
 import { Redactor } from './redact.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { isBackward, isCodex, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
+import { handlerIn, isBackward, isCodex, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
   type Cap, type CapSetting, factoryLimit, type FLOORS, isGroup, type Node, OWN_QUESTION_HANDLER, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
 import { skillMembers } from './skills.js';
 import { classifiedWorkflows, type TicketWorkflowChoice, ticketWorkflows } from './ticket-workflows.js';
+import type { InsertList } from './workflow-edit.js';
 import { digest } from './workflow-overlay.js';
 import { questionLine } from './workflow-own.js';
-import { readersBefore } from './workflow-readers.js';
+import { readersAfter, readersBefore } from './workflow-readers.js';
 import { CLASSIC, isOwnFile, isOwnId, ownFileLabel, readOwnFile, readTemplate, settingsLabel, SHARED_FILE } from './workflow-source.js';
 import { screenshotsApply } from './workspace-engine.js';
 
@@ -203,6 +204,8 @@ export type WorkflowViewDiagnostic = { message: string; file: string | null; lin
 // YAML line ranges are one-based and inclusive.
 // Check and Save return the workspaces affected by a shared draft in selection.reach.
 // The page's GET returns the reach of saved shared settings in form.reach.
+// own_step_places lists the places where the settings can take a step more. The page of one workflow,
+// which changes nothing, has none.
 // own_file is the label of the workspace's own workflow when its settings extend one.
 // Only the page of one workflow has the next two: differences when its file holds only differences, and
 // base_id, the ID of the own file that the settings under it extend.
@@ -210,7 +213,7 @@ export type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean; shared: boolean; own_file?: string; differences?: true; base_id?: string; description?: string;
     planning: WorkflowViewPlanning | null; landing?: WorkflowViewLanding;
-    nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits; job_limits: WorkflowViewJobLimits;
+    nodes: WorkflowViewNode[]; own_step_places?: WorkflowViewPlace[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits; job_limits: WorkflowViewJobLimits;
     job_reviews: WorkflowViewJobReviews; settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
     choices?: Record<string, WorkflowViewChoice>;
@@ -294,17 +297,23 @@ type PatchField = (typeof PATCH_FIELDS)[number];
 const NOT_AGENT_ONLY: Readonly<Partial<Record<PatchField, string>>> = { model: 'null', effort: 'null', session: 'fresh', escalate: 'false' };
 const asks = (step: Step, handler: string | undefined): step is Step & { text: string } => handler === OWN_QUESTION_HANDLER && typeof step.text === 'string';
 
-function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean, handler: string | undefined, reader: boolean): string[] {
-  // Every step before Implement has the one place, also one of the template: the page has no form for
-  // its fields.
-  if (reader) {
+// The fields that a file can change on a step of its base that reads before Implement.
+const READER_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'skills', 'findings'] as const satisfies readonly PatchField[];
+
+// early: the step stands before Implement. list: the list whose entry inserts it.
+function overlayPaths(step: Step, kind: WorkflowViewStep['executor_kind'], origin: WorkflowViewStep['origin'], modelled: boolean, handler: string | undefined, early: boolean, list: InsertList): string[] {
+  // A command and a question before Implement have the one place, also one of the template.
+  if (early && handler !== OWN_STEP_HANDLER) {
     return ['insert_before[].step'];
   }
   if (asks(step, handler)) {
     return [`steps.${step.id}.when`, ...(step.optional === true ? [`steps.${step.id}.enabled`] : [])];
   }
   if (origin === 'inserted') {
-    return ['insert_after[].step'];
+    return [`${list}[].step`];
+  }
+  if (early) {
+    return [...READER_FIELDS, ...(step.optional === true ? ['enabled'] : [])].map((field) => `steps.${step.id}.${field}`);
   }
   // The page omits hooks. Only steps whose action uses the skill handler accept findings.
   return PATCH_FIELDS.filter((field) => field !== 'hooks' && field !== 'findings' && ((field !== 'title' && field !== 'template') || handler === 'mr_text') && (field === 'enabled' ? step.optional === true : field === 'command' || field === 'lock' || field === 'ports' ? kind === 'command' : true))
@@ -329,7 +338,12 @@ function stepsOf(node: Node, into = new Map<string, Step>()): Map<string, Step> 
 
 // Without a template layer, treat every step as part of the template. fileOf gives the file of a step's
 // value, settingsFile that of a step itself and of the planning, which name the settings files alone.
-type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: WorkflowViewFileOf; settingsFile: WorkflowViewFileOf<WorkflowViewSettingsFile>; simplify: WorkflowViewSetting };
+// listOf gives the list of the file that an inserted step comes from.
+type Projected = { workflow: Template; template: ReadonlyMap<string, Step> | undefined; fileOf: WorkflowViewFileOf; settingsFile: WorkflowViewFileOf<WorkflowViewSettingsFile>; listOf: (path: Path) => InsertList; simplify: WorkflowViewSetting };
+
+// The commands and the questions among the steps beside Implement. The page changes and removes a
+// reader alone, so for these it has no file and no choices.
+const byHand = (workflow: Template): Step[] => [...readersBefore(workflow), ...readersAfter(workflow).readers].map(({ step }) => step).filter((step) => handlerIn(workflow.bindings.actions, step.action) !== OWN_STEP_HANDLER);
 
 // Every planning step reads by its skills, also one of Codex without a binding.
 const skillsOf = (value: Step, path: Path, { workflow, fileOf }: Projected): Pick<WorkflowViewStep, 'skills' | 'skills_from' | 'skills_in'> => (
@@ -348,10 +362,9 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   const reads = action?.handler === OWN_STEP_HANDLER;
   // Codex takes its own settings and none of the action's binding, which may be Claude's.
   const codexReads = reads && isCodex(executor);
-  // The page has no form for a step before Implement and no sentence about its file, so neither is named.
-  const reader = readersBefore(workflow).some(({ step }) => step === value);
+  const early = readersBefore(workflow).some(({ step }) => step === value);
   return {
-    type: 'step', id: value.id, parent, origin, added_in: reader ? null : settingsFile(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler, reader),
+    type: 'step', id: value.id, parent, origin, added_in: byHand(workflow).includes(value) ? null : settingsFile(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler, early, projected.listOf(path)),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     question: asks(value, action?.handler) ? questionLine(value.text,new Redactor({ cwd: '' })) : null,
@@ -365,7 +378,7 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
     optional: value.optional ?? false, enabled: value.enabled ?? (setting === null || setting.value === 'on'), enabled_in: fileOf([...path, 'enabled']), enabled_setting: setting,
     findings: reads ? value.findings ?? 'fix' : null, findings_in: reads ? fileOf([...path, 'findings']) : null,
     floor: value.floor ?? null, command: value.command ?? null, lock: plainOrNull(value.lock) ?? null, ports: [...(value.ports ?? [])],
-    ...(reader ? { before_implement: true } : {}),
+    ...(early ? { before_implement: true } : {}),
   };
 }
 
@@ -576,7 +589,9 @@ export function projectWorkflowView(
   const edges = transitionsOf(workflow, jobLimits);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(drawn, edges, shownLimits), { indent: 2, lineWidth: 0 });
-  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: valueFile, settingsFile, simplify: settingOf('SF_SIMPLIFY', entry, config)! };
+  // A diagnostic at an inserted step names the place of its entry.
+  const listOf = (path: Path): InsertList => (layers.at(-1)?.cite(path, '').path.startsWith('insert_before.') === true ? 'insert_before' : 'insert_after');
+  const projected: Projected = { workflow, template: templateLayer === undefined ? undefined : stepsOf(templateLayer.workflow.flow), fileOf: valueFile, settingsFile, listOf, simplify: settingOf('SF_SIMPLIFY', entry, config)! };
   const valuesOf = (of: Projected): Pick<WorkflowViewProjection, 'nodes' | 'planning'> => ({
     planning: of.workflow.planning === undefined ? null : planningWithSteps(planningOf(of.workflow.planning, entry, workflowCheckSettings(config), of.settingsFile, chatGpt), of),
     nodes: nodesOf(of.workflow.flow, ['flow'], null, of).filter((node) => captures || !isCapture(node)),
@@ -584,15 +599,15 @@ export function projectWorkflowView(
   const values = valuesOf(projected);
   const under = layers.findLast(({ layer }) => below.includes(layer));
   const underFile = settingsFileOf(loaded, under?.setIn);
-  const readers = new Set(readersBefore(workflow).map(({ step }) => step.id));
+  const typed = new Set(byHand(workflow).map(({ id }) => id));
   const choices = under === undefined ? undefined : choicesOf(
-    { ...values, nodes: values.nodes.filter(({ id }) => !readers.has(id)), workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: underFile, settingsFile: underFile }), workflow: under.workflow },
+    { ...values, nodes: values.nodes.filter(({ id }) => !typed.has(id)), workflow }, { ...valuesOf({ ...projected, workflow: under.workflow, fileOf: underFile, settingsFile: underFile }), workflow: under.workflow },
     (path) => settingsFile(path) === changed, (name) => settingOf(name, entry, config), config,
   );
   const landing = landingOf(workflow.landing, entry, settingsFile);
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined, shared: loaded.shared !== undefined, ...(loaded.own === true ? { own_file: loaded.template } : {}), ...(workflow.description === undefined ? {} : { description: workflow.description }),
-    ...values, ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config, valueFile), settings: settingsOf(drawn, [...values.nodes, ...values.planning?.steps ?? []], entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
+    ...values, own_step_places: placesOf(workflow, config.review !== false), ...(landing === undefined ? {} : { landing }), transitions: edges, limits: shownLimits, job_limits: jobLimits, job_reviews: jobReviewsOf(loaded, config, valueFile), settings: settingsOf(drawn, [...values.nodes, ...values.planning?.steps ?? []], entry, config), yaml, lines: stepLines(yaml), ...(choices === undefined ? {} : { choices }),
   };
 }
 
@@ -665,10 +680,11 @@ const UNREAD: OwnText = { saved_text: null, saved_sha256: null, edit_problem: nu
 
 const fileChanged = (): FactoryError => new FactoryError('workflow_changed', 'The workflow changed while it was read. Try again.');
 
-// The workflow alone: the planning and the messages after the merge belong to the workspace's settings.
+// The workflow alone: the planning, the messages after the merge and the places for a step more belong
+// to the workspace's settings.
 export function projectWorkflowFile(workspace: string, loaded: LoadedWorkflow, entry: WorkspaceEntry, config: WorkflowViewConfig): WorkflowViewSelection {
   const differs = holdsDifferences(loaded);
-  const { landing: _landing, ...view } = projectWorkflowView(workspace, loaded, entry, config, undefined, differs ? pageFileOf(loaded) : undefined);
+  const { landing: _landing, own_step_places: _places, ...view } = projectWorkflowView(workspace, loaded, entry, config, undefined, differs ? pageFileOf(loaded) : undefined);
   return { ...view, planning: null, ...(differs ? { differences: true as const } : {}), ...(loaded.base === undefined ? {} : { base_id: loaded.base.id }) };
 }
 

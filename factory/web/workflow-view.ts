@@ -11,6 +11,7 @@ const wf: {
   chosen: string | null | undefined; // Undefined until read, null for the server default.
   visiting: string | null; // An address overrides the saved choice.
   linked: string | null; // The step named in the address, independent of selection.
+  compared: { step: string; top: number | null } | null; // The step at whose rows the address opens the comparison, and where the page was scrolled for it.
   before: string | null; // Last workspace shown outside the shared settings.
   workspaces: string[];
   selection: WorkflowViewSelection | null;
@@ -30,7 +31,7 @@ const wf: {
   follow: number;
   off: WfFocus | null; // Restore focus when the control is available again.
 } = {
-  workspace: null, chosen: undefined, visiting: null, linked: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, view: 'steps', canEdit: false, codex: WP_NO_CODEX,
+  workspace: null, chosen: undefined, visiting: null, linked: null, compared: null, before: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, view: 'steps', canEdit: false, codex: WP_NO_CODEX,
   form: null, addresses: {}, lastMessages: undefined, wanted: null, stale: null, follow: 0, off: null,
 };
 
@@ -59,6 +60,7 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
   const before = wfAsked();
   wf.visiting = visiting;
   wf.linked = linked;
+  wf.compared = view === 'compare' && step !== null ? { step, top: null } : null;
   wf.view = view;
   cwOpening();
   setHash(address);
@@ -77,18 +79,19 @@ function openWorkflow(step: string | null = null, visiting: string | null = null
 // The heading holds the focus for a control that is not there yet or is gone.
 const wfHeading = (): HTMLElement | null => byId('workflow').querySelector<HTMLElement>('[data-wf="title"]');
 
-// Replace #workflow/<step> or #workflow/<workspace>:<step> with the query form.
+// Replace #workflow/<step> or #workflow/<workspace>:<step> with the query form. With ?view=compare
+// behind it, the address opens the comparison at that step's rows; its query form names no step.
 // Reserve plan: for planning stages. The server validates workspace names.
 function routeWorkflowStep(hash: string): boolean {
   if (hash === `workflow/${WP_ALL}`) {
     openWorkflow(null, WP_ALL, 'steps', true);
     return true;
   }
-  const found = /^workflow\/(?:(_shared|(?!plan:)[a-z0-9][a-z0-9-]*):)?((?:plan:|after_job:)?[a-z][a-z0-9_-]*)$/.exec(hash);
+  const found = /^workflow\/(?:(_shared|(?!plan:)[a-z0-9][a-z0-9-]*):)?((?:plan:|after_job:)?[a-z][a-z0-9_-]*)(\?view=compare)?$/.exec(hash);
   if (found === null) {
     return false;
   }
-  openWorkflow(found[2]!, found[1] ?? null, 'steps', true);
+  openWorkflow(found[2]!, found[1] ?? null, found[3] === undefined ? 'steps' : 'compare', true);
   return true;
 }
 
@@ -255,6 +258,7 @@ async function loadWorkflowView(quiet = false): Promise<void> {
       } else {
         wf.wanted = null;
         wf.linked = null;
+        wf.compared = null;
       }
       wf.visiting = null;
       wf.workspace = null;
@@ -279,6 +283,7 @@ async function loadWorkflowView(quiet = false): Promise<void> {
     fmDraw();
   } else {
     renderWorkflow();
+    wfRevealCompared();
   }
   if (wanted !== null) {
     wfReveal(wanted);
@@ -395,6 +400,28 @@ function wfReveal(key: string): void {
   const lines = edOpen() ? [] : [...byId('workflow').querySelectorAll<HTMLElement>('.wf-yaml li.hl')];
   for (const item of [implement === undefined ? null : wfRow(implement), node, lines.at(-1), lines[0]]) {
     item?.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+// A column that arrives can put rows above those of the step that the address named, so they are brought
+// into view after each one, the last row first as above. That ends with the last column, and before it
+// when the user scrolls or opens a value.
+function wfRevealCompared(): void {
+  const { compared } = wf;
+  const list = byId('workflow').querySelector('.form2');
+  if (compared === null || list === null || cw.columns.size === 0) {
+    return;
+  }
+  const taken = cw.open !== null || (compared.top !== null && Math.abs(list.scrollTop - compared.top) > 1);
+  if (!taken) {
+    const rows = [...list.querySelectorAll<HTMLElement>('.cw-table tbody tr')].filter((row) => yamlKey(row.dataset.at) === compared.step);
+    for (const row of [rows.at(-1), rows[0]]) {
+      row?.scrollIntoView({ block: 'nearest' });
+    }
+    compared.top = list.scrollTop;
+  }
+  if (taken || [...cw.columns.values()].every((column) => column.state === 'read' || column.state === 'failed')) {
+    wf.compared = null;
   }
 }
 
@@ -624,7 +651,7 @@ function wfFocus(): WfFocus | null {
 function wfRefocus(focused: WfFocus): void {
   const { by, name, caret } = focused;
   const node = [...byId('workflow').querySelectorAll<HTMLElement>(`[data-${by}]`)].find((item) => item.dataset[by] === name);
-  if (node === undefined ? name.startsWith('step:add:') : 'disabled' in node && node.disabled === true) {
+  if (node === undefined ? name.startsWith('step:add:') || name.startsWith('step:add-before:') : 'disabled' in node && node.disabled === true) {
     wf.off = focused;
     return;
   }
@@ -648,6 +675,10 @@ function wfStartFrom(): HTMLElement[] {
 function renderWorkflow(): void {
   if (ui.screen !== 'workflow') {
     return;
+  }
+  // The address leads to the step's rows only until another view shows.
+  if (!cwShows()) {
+    wf.compared = null;
   }
   const page = byId('workflow');
   const crumbs = el('nav', 'crumbs');

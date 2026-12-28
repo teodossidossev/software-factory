@@ -515,7 +515,7 @@ test('setup: tickets lists the Task files without a live job; createTicket write
   // The Task directory is excluded from Git, as write_task does it.
   assert.match(await readFile(join(repo, '.git', 'info', 'exclude'), 'utf8'), /^\.software-factory\/$/m);
   assert.equal(git(repo, 'status', '--porcelain'), '');
-  assert.deepEqual(await setup.tickets(), [{ workspace: 'app', ticket: 'T-1', title: 'Add a thing', base: 'main', draft: true, request: 'Please add\nthe thing.', owner: 'chatgpt', planning_chat: null, job: null, lands_after: [], attachments: [] }]);
+  assert.deepEqual(await setup.tickets(), [{ workspace: 'app', ticket: 'T-1', title: 'Add a thing', base: 'main', draft: true, request: 'Please add\nthe thing.', owner: 'chatgpt', planning_chat: null, job: null, lands_after: [], attachments: [], workflow: null }]);
 
   // Refused: an existing ticket (never replaced), bad names, an empty or oversized title or request, an unknown workspace.
   assert.equal(await refused(setup.createTicket({ workspace: 'app', ticket: 'T-1', title: 'Again', request: 'x' }), 'ticket_exists'), 'T-1 exists: choose another key.');
@@ -544,8 +544,8 @@ test('setup: tickets lists the Task files without a live job; createTicket write
   await writeFile(join(repo, '.software-factory', 'T-5.md'), '---\nticket: T-9\ntitle: Other\nbase: main\n---\n');
   await writeFile(join(repo, '.software-factory', '.T-6.md'), '---\nticket: .T-6\ntitle: Hidden\nbase: main\n---\n');
   assert.deepEqual(await setup.tickets(), [
-    { workspace: 'app', ticket: 'T-1', title: 'Add a thing', base: 'main', draft: true, request: 'Please add\nthe thing.', owner: 'chatgpt', planning_chat: null, job: null, lands_after: [], attachments: [] },
-    { workspace: 'app', ticket: 'T-3', title: 'Third', base: 'main', draft: false, request: null, owner: 'chatgpt', planning_chat: null, job: 'pushed', lands_after: [], attachments: [] },
+    { workspace: 'app', ticket: 'T-1', title: 'Add a thing', base: 'main', draft: true, request: 'Please add\nthe thing.', owner: 'chatgpt', planning_chat: null, job: null, lands_after: [], attachments: [], workflow: null },
+    { workspace: 'app', ticket: 'T-3', title: 'Third', base: 'main', draft: false, request: null, owner: 'chatgpt', planning_chat: null, job: 'pushed', lands_after: [], attachments: [], workflow: null },
   ]);
   await refused(setup.createTicket({ workspace: 'app', ticket: 'T-2', title: 't', request: 'r' }), 'ticket_exists');
 
@@ -791,6 +791,28 @@ test('setup: the lists read a Task file again only when it changed (an edit, a s
   assert.equal(setup.display.reads, 6);
 });
 
+test('setup: a ticket row has the workflow that its header names, null without one, and nothing where the header is refused: a repeated or wrong line, or a fault of its overrides; it follows an edit and costs no read of its own', async () => {
+  const env = await newEnv('setup-task-workflow');
+  const repo = await newRepo(env, 'setup-task-workflow-repo', true);
+  const setup = setupOf(env.config, new JobStore(env.state));
+  await putPart(repo, 'T-1', 'workflow: symphony # with a melody\n');
+  await putPart(repo, 'T-2', '');
+  await putPart(repo, 'T-3', 'workflow: symphony\nworkflow: symphony\n');
+  await putPart(repo, 'T-4', 'workflow: Symphony\n');
+  await putPart(repo, 'T-5', 'workflow: symphony\noverrides: nope\n');
+  await putPart(repo, 'T-6', 'overrides: implement:model=opus\n');
+  await putPart(repo, 'T-7', 'workflow: symphony\n', true);
+  const named = async (): Promise<unknown[]> => (await ticketsPayload(setup, undefined, undefined)).tickets.map((row) => [row.ticket, Object.hasOwn(row, 'workflow') ? row.workflow : 'nothing']);
+  assert.deepEqual(await named(), [['T-1', 'symphony'], ['T-2', null], ['T-3', 'nothing'], ['T-4', 'nothing'], ['T-5', 'nothing'], ['T-6', null]]);
+  assert.deepEqual(await setup.archivedTickets(), [{ workspace: 'app', ticket: 'T-7', title: 'Title T-7' }]);
+  const { reads } = setup.display;
+  await named();
+  assert.equal(setup.display.reads, reads);
+  await putPart(repo, 'T-1', 'workflow: classic\n');
+  assert.deepEqual((await named())[0], ['T-1', 'classic']);
+  assert.equal(setup.display.reads, reads + 1);
+});
+
 test('setup: a Task file over MAX_TASK_BYTES is measured before anything is parsed: the lists skip it active (a large body or a large front matter block) and title it archived', async () => {
   // A large body after a small front matter block, and a front matter block that fills the file.
   const bigBody = (ticket: string, title: string) => `---\nticket: ${ticket}\ntitle: ${title}\nbase: main\n---\n${DRAFT_MARKER}\n${'x\n'.repeat(MAX_TASK_BYTES / 2)}`;
@@ -801,7 +823,7 @@ test('setup: a Task file over MAX_TASK_BYTES is measured before anything is pars
   }
   // Under the limit: the whole text, as before.
   const small = draftContent('T-2', 'Small', 'main');
-  assert.deepEqual(taskDisplay(small), { fields: parseFrontMatter(small), draft: true, bytes: Buffer.byteLength(small) });
+  assert.deepEqual(taskDisplay(small), { fields: parseFrontMatter(small), draft: true, bytes: Buffer.byteLength(small), workflow: null });
 
   const env = await newEnv('setup-display-big');
   const repo = await newRepo(env, 'setup-display-big-repo', true);
@@ -1191,7 +1213,7 @@ test('setup: the tickets payload without a queue and Task checks verifies each w
   const ticket = (id: string, title: string, draft: boolean, landsAfter: Array<{ workspace: string; ticket: string; state: string }>) => {
     const message = ticketConversation('app', id, undefined, [], 'chatgpt');
     return {
-      workspace: 'app', ticket: id, title, base: 'main', draft, request: null, owner: 'chatgpt', planning_chat: null, job: null, lands_after: landsAfter, attachments: [],
+      workspace: 'app', ticket: id, title, base: 'main', draft, request: null, owner: 'chatgpt', planning_chat: null, job: null, lands_after: landsAfter, attachments: [], workflow: null,
       conversation: { message, url: conversationUrl(message) }, queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null,
       queue_queued_at: null,
     };

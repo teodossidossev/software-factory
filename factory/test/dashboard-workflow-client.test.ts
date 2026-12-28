@@ -32,7 +32,7 @@ import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { changeWorkflowText, workflowPlaces, type WorkflowValue } from '../src/workflow-edit.js';
-import { checkWorkflowFile, saveWorkflowFile } from '../src/workflow-file-edit.js';
+import { checkWorkflowFile, deleteWorkflowFile, restoreWorkflowFile, saveWorkflowFile } from '../src/workflow-file-edit.js';
 import { openWorkflowOverlay, previewWorkflowOverlay, saveWorkflowOverlay, setWorkflowDefault } from '../src/workflow-overlay.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 import { newEnv, newRepo } from './support/harness.js';
@@ -421,7 +421,7 @@ async function openEarly(): Promise<Page> {
   return page;
 }
 
-test('workflow list: Workflows of the menu and of the page select opens #workflows with the focus on its heading and reads the workflows; a row says its name, mark, description, problem and source, and offers New ticket, Export and, when it can be used and is not the default, Make default', async () => {
+test('workflow list: Workflows of the menu and of the page select opens #workflows with the focus on its heading and reads the workflows; a row says its name, mark, description, problem and source, and offers New ticket, Export, Make default when it can be used and Delete for a file of the workspace, neither of them for the default', async () => {
   const page = await openList();
   assert.deepEqual([page.location.hash, list(page).hidden, root(page).hidden, page.document.activeElement?.textContent, page.document.title], ['#workflows', false, true, 'Workflows', 'Workflows · Software Factory']);
   assert.equal(list(page).querySelector('.t2')!.textContent, 'The steps a ticket goes through. Each workspace has a default and can have others.');
@@ -437,8 +437,8 @@ test('workflow list: Workflows of the menu and of the page select opens #workflo
   assert.deepEqual(rows(app), [
     [['Classic', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in app'], ['Make default', 'Make default: Classic in app']]],
     [['My review default', 'Reads it.', 'Changed 4 Dec 2026'], [['New ticket', 'New ticket with My review in app'], ['Export', 'Export My review from app']]],
-    [['Broken', 'This workflow could not be loaded.', 'Changed 4 Dec 2026'], [['Export', 'Export Broken from app']]],
-    [['Linked', 'This workflow could not be loaded.'], []],
+    [['Broken', 'This workflow could not be loaded.', 'Changed 4 Dec 2026'], [['Export', 'Export Broken from app'], ['Delete', 'Delete Broken from app']]],
+    [['Linked', 'This workflow could not be loaded.'], [['Delete', 'Delete Linked from app']]],
     [['My Notes.yaml', 'This workflow file has an invalid name.'], []],
   ]);
   assert.deepEqual(rows(web), [[['Classic default', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in web']]]]);
@@ -6306,6 +6306,8 @@ async function withOwn(name: string, files: Record<string, string | Buffer>, wor
         return { ok: true, result: await setWorkflowDefault('app', sent.extends === undefined ? { id: sent.id } : { extends: sent.extends }, sent.sha256, service) };
       case 'POST /api/workspaces/app/workflow-file/validate': return { ok: true, result: await checkWorkflowFile('app', sent, service) };
       case 'POST /api/workspaces/app/workflow-file': return { ok: true, result: await saveWorkflowFile('app', sent, sent.sha256, service) };
+      case 'POST /api/workspaces/app/workflow-file/delete': return { ok: true, result: await deleteWorkflowFile('app', sent.id, service) };
+      case 'POST /api/workspaces/app/workflow-file/restore': return { ok: true, result: await restoreWorkflowFile('app', { id: sent.id, sha256: sent.sha256! }, service) };
       default: throw new Error(`the test answers no ${method} ${path}`);
     }
   };
@@ -7825,5 +7827,445 @@ test('make default over the real files: from shared Classic to an own workflow a
     await world.settle(page);
     assert.deepEqual([source(page).value, await base()], [draft, 'two']);
     assert.match(status(page)!, /^The file changed since it was read; your draft is kept\./);
+  });
+});
+
+// ---------- Delete on the page Workflows, and the waiting Tasks of both questions ----------
+
+const movePosts = (page: Page): FetchRequest[] => page.requests.filter(({ method, path }) => method === 'POST' && /\/workflow-file\/(delete|restore)$/.test(path));
+const postedMoves = (page: Page): unknown[] => movePosts(page).map(({ path, body }) => [...path.split('/').slice(2).filter((part) => part !== 'workflow-file'), JSON.parse(body!)]);
+const movedAs = (id: unknown, sha256: unknown = DIGEST) => ({ ok: true, result: { id, sha256 } });
+const FILE_CONFLICT = refusedAs('workflow_file_conflict', 'The workflow file is not the one that was read, or a file has this name already. Load it again.');
+const FILE_CHANGED_WORDS = 'The workflow changed meanwhile. Reload the workflows and choose again.';
+const FILE_UNKNOWN = 'The workflow may have changed. Reload the workflows before trying again.';
+// The list without these workflows of app.
+const listedWithout = (...ids: string[]) => [{ workspace: 'app', rows: NOTED[0]!.rows.filter(({ id }) => !ids.includes(id)) }, NOTED[1]!];
+const askWords = (page: Page): string[] => theQuestion(page)!.querySelectorAll('p').map((each) => each.textContent).filter((text) => text !== '');
+const askTasks = (page: Page): string[] | null => theQuestion(page)!.querySelector('ul')?.children.map((each) => (each as FakeElement).textContent) ?? null;
+async function openNoted(): Promise<Page> {
+  const page = await openList();
+  await answerList(page, NOTED);
+  return page;
+}
+// The list with quick of app deleted and read again without it.
+async function openDeleted(): Promise<Page> {
+  const page = await openNoted();
+  await pressRow(page, 'delete app quick');
+  await pressRow(page, 'confirm app quick');
+  await answerRequest(page, movePosts(page)[0]!, movedAs('quick'));
+  await answerList(page, listedWithout('quick'));
+  return page;
+}
+const taskRow = (ticket: string, extra: Record<string, unknown> = {}) => ({
+  workspace: 'app', ticket, title: `Title ${ticket}`, base: 'main', draft: false, owner: 'chatgpt', job: null, lands_after: [], attachments: [], planning_chat: null, queue_position: null, queue_error: null, queue_reason: null,
+  queue_force: false, queue_retry: null, planner_waiting_since: null, queue_queued_at: null, conversation: { message: 'Plan it.', url: null }, workflow: null, ...extra,
+});
+
+test('delete a workflow: every file of the workspace that is not the default has it, also a faulty one; the question has the focus, says what happens to the file, reads nothing and can be confirmed at once; Keep it, Escape, a filter and leaving close it', async () => {
+  const page = await openNoted();
+  assert.deepEqual(list(page).querySelectorAll('button').map((node) => node.dataset.wfl).filter((key) => key?.startsWith('delete ')), ['delete app broken', 'delete app linked', 'delete app quick', 'delete web notes']);
+  const requests = page.requests.length;
+  await pressRow(page, 'delete app broken');
+  const node = theQuestion(page)!;
+  const title = node.querySelector('b')!;
+  assert.deepEqual([node.getAttribute('role'), node.getAttribute('aria-labelledby') === title.id, title.textContent, page.document.activeElement === node], ['group', true, 'Delete Broken?', true]);
+  assert.deepEqual([askWords(page), questionSays(page), inList(page, 'confirm app broken')!.className], [
+    ['Running jobs keep their steps. The file stays in the settings folder as broken.yaml.deleted until you delete a workflow of that name again.'], ['Broken', [], ['Delete', 'Keep it']], 'btn danger small',
+  ]);
+  assert.equal(page.requests.length, requests, 'opening it reads nothing');
+  // The same button again keeps the question.
+  await pressRow(page, 'delete app broken');
+  assert.ok(theQuestion(page) === node);
+
+  await pressRow(page, 'cancel app broken');
+  assert.deepEqual([theQuestion(page), listFocus(page)], [null, 'delete app broken']);
+  await pressRow(page, 'delete app quick');
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'delete app quick', '#workflows']);
+  await pressRow(page, 'delete app quick');
+  await filterTo(page, 'app');
+  assert.equal(theQuestion(page)!.querySelector('b')!.textContent, 'Delete Quick?');
+  await filterTo(page, 'web');
+  await filterTo(page, '');
+  assert.equal(theQuestion(page), null);
+  await pressRow(page, 'delete app quick');
+  await goTo(page, '#stats');
+  await goTo(page, '#workflows');
+  await answerList(page, NOTED);
+  assert.deepEqual([theQuestion(page), movePosts(page).length], [null, 0]);
+  // A list that marks the row as the default takes the question away.
+  await pressRow(page, 'delete app quick');
+  await registered(page, 'app', 'web', 'more');
+  await answerList(page, [{ workspace: 'app', rows: NOTED[0]!.rows.map((row) => ({ ...row, default: row.id === 'quick' })) }, NOTED[1], { workspace: 'more', rows: [] }]);
+  assert.deepEqual([theQuestion(page), inList(page, 'delete app quick')], [null, undefined]);
+});
+
+test('delete a workflow: one question of either kind is open; each takes the other over in the same row and in another one, and the read of a new default that was left is dropped', async () => {
+  const page = await openNoted();
+  await pressRow(page, 'default app quick');
+  const [read] = overlayReads(page);
+  await pressRow(page, 'delete app quick');
+  assert.deepEqual([list(page).querySelectorAll('.wfl-ask').length, theQuestion(page)!.querySelector('b')!.textContent, listFocus(page)], [1, 'Delete Quick?', 'ask app quick']);
+  await answerRequest(page, read!, fileOf(REVIEWED, REVIEW));
+  assert.deepEqual([questionSays(page), theQuestion(page)!.querySelector('b')!.textContent], [['Quick', [], ['Delete', 'Keep it']], 'Delete Quick?']);
+  await pressRow(page, 'default app quick');
+  assert.deepEqual([questionSays(page), overlayReads(page).length], [['Quick', ['Reading workflow settings…'], ['(Make default)', 'Cancel']], 2]);
+  await pressRow(page, 'delete web notes');
+  assert.deepEqual([questionSays(page), list(page).querySelectorAll('.wfl-ask').length], [['Notes', [], ['Delete', 'Keep it']], 1]);
+  await askClassic(page);
+  await pressRow(page, 'cancel app classic');
+  assert.deepEqual([listFocus(page), movePosts(page).length, defaultPosts(page).length], ['default app classic', 0, 0]);
+});
+
+test('waiting Tasks: each question names those of its workspace that it concerns, five of six in the order of the rows and one more; drafts, other workspaces, a Task with a job at work or ended and one whose workflow is unknown are left out, and a later event does not redraw it', async () => {
+  const page = await openNoted();
+  const stream = page.streams.at(-1)!;
+  const { workflow: _none, ...unknown } = taskRow('U-1');
+  // The jobs list can be newer than the tickets: T-1 is at work there and has no job in its row.
+  const others = (workflow: string | null) => [
+    taskRow('D-1', { workflow, draft: true }), taskRow('W-1', { workflow, workspace: 'web' }), taskRow('T-1', { workflow }), taskRow('T-2', { workflow }), taskRow('E-1', { workflow, job: 'failed' }), taskRow('E-2', { workflow, job: 'completed' }), unknown, taskRow('O-1', { workflow: 'other' }),
+  ];
+  const six = (workflow: string | null) => [9, 8, 1, 2, 3, 4].map((n) => taskRow(`P-${n}`, { workflow, title: n === 9 ? 'A <b>bold</b> plan' : `Plan ${n}` }));
+  stream.emit('jobs', { jobs: [job('T-1', 'working'), job('T-2', 'pushed')] });
+  stream.emit('tickets', { tickets: [...others(null), ...six(null), ...others('quick'), ...six('quick')], archived: [] });
+  await page.flush();
+  const requests = page.requests.length;
+  const named = ['P-9: A <b>bold</b> plan', 'P-8: Plan 8', 'P-1: Plan 1', 'P-2: Plan 2', 'P-3: Plan 3', 'and 1 more'];
+  await pressRow(page, 'delete app quick');
+  assert.deepEqual([askTasks(page), askWords(page)[1], page.requests.length], [named, 'These Tasks cannot start until they name another workflow:', requests]);
+  const parts = (): string[] => theQuestion(page)!.children.map((each) => (each as FakeElement).tagName);
+  assert.deepEqual(parts(), ['B', 'P', 'P', 'UL', 'DIV']);
+  await pressRow(page, 'default app quick');
+  assert.deepEqual([askTasks(page), parts().slice(0, 3), askWords(page).includes('These Tasks cannot start until they name another workflow:')], [named, ['B', 'P', 'UL'], false]);
+
+  // Fewer: no line for more. A later event leaves the open question.
+  stream.emit('tickets', { tickets: six('quick').slice(0, 5), archived: [] });
+  await page.flush();
+  assert.deepEqual(askTasks(page), named);
+  await pressRow(page, 'delete app quick');
+  assert.deepEqual(askTasks(page), [...named.slice(0, 4), 'P-3: Plan 3']);
+  // Without any there is neither the list nor the sentence.
+  for (const key of ['default app quick', 'delete app linked', 'delete web notes']) {
+    await pressRow(page, key);
+    assert.deepEqual([askTasks(page), theQuestion(page)!.textContent.includes('These Tasks')], [null, false], key);
+  }
+});
+
+test('delete a workflow: one write goes, the row says so and then that it is deleted, with Undo; when the row is gone this stands in the section, whose heading takes the focus; Undo sends the digest once, and the workflow is back without a further Undo', async () => {
+  const page = await openNoted();
+  await pressRow(page, 'delete app quick');
+  const confirm = inList(page, 'confirm app quick')!;
+  confirm.click();
+  confirm.click();
+  await page.flush();
+  assert.deepEqual([theQuestion(page), postedMoves(page), listNotes(page), listFocus(page)], [null, [['app', 'delete', { id: 'quick' }]], [['Quick', 'Deleting Quick…']], 'delete app quick']);
+  assert.deepEqual(['delete app quick', 'default app quick', 'delete web notes'].map((key) => inList(page, key)!.getAttribute('aria-disabled')), ['true', 'true', 'true']);
+  await answerRequest(page, movePosts(page)[0]!, movedAs('quick'));
+  assert.deepEqual([listNotes(page), listReads(page).length, listFocus(page)], [[['Quick', 'Quick is deleted.', 'Undo']], 2, 'delete app quick']);
+  await answerList(page, listedWithout('quick'));
+  assert.deepEqual([listNotes(page), listFocus(page), page.document.activeElement?.tagName], [[['no row', 'Quick is deleted.', 'Undo']], 'section app', 'H3']);
+  assert.equal(inList(page, 'undo app quick')!.closest('.wfl-sec')!.querySelector('h3')!.textContent, 'app');
+
+  inList(page, 'undo app quick')!.focus();
+  const undo = inList(page, 'undo app quick')!;
+  undo.click();
+  undo.click();
+  await page.flush();
+  assert.deepEqual([postedMoves(page).slice(1), listNotes(page), listFocus(page)], [[['app', 'restore', { id: 'quick', sha256: DIGEST }]], [['no row', 'Restoring Quick…']], 'section app']);
+  await answerRequest(page, movePosts(page)[1]!, movedAs('quick'));
+  await answerList(page, NOTED);
+  assert.deepEqual([listNotes(page), listFocus(page)], [[['Quick', 'Quick is back.']], 'section app']);
+  await goTo(page, '#stats');
+  await goTo(page, '#workflows');
+  await answerList(page, NOTED);
+  assert.deepEqual(listNotes(page), []);
+
+  // A control that the person moved to keeps the focus, in the list and outside it.
+  for (const move of [(at: Page) => inList(at, 'ticket web classic')!, (at: Page) => at.$('workspace-filter')]) {
+    const moved = await openNoted();
+    await pressRow(moved, 'delete app quick');
+    await pressRow(moved, 'confirm app quick');
+    move(moved).focus();
+    await answerRequest(moved, movePosts(moved)[0]!, movedAs('quick'));
+    await answerList(moved, listedWithout('quick'));
+    assert.ok(moved.document.activeElement === move(moved));
+  }
+});
+
+test('delete a workflow: a click during a write of the other kind does nothing, and the newest confirmed change of either kind owns the one Undo; a refused one leaves the former', async () => {
+  const page = await openDeleted();
+  await askClassic(page);
+  await pressRow(page, 'confirm app classic');
+  assert.deepEqual(listNotes(page), [['no row', 'Quick is deleted.', '(Undo)'], ['Classic', 'Saving default workflow…']]);
+  for (const key of ['delete app broken', 'delete web notes', 'undo app quick']) {
+    await pressRow(page, key);
+  }
+  assert.deepEqual([theQuestion(page), movePosts(page).length], [null, 1]);
+  await answerRequest(page, defaultPosts(page)[0]!, changedTo('classic', 'my_review'));
+  const now = [{ workspace: 'app', rows: listedWithout('quick')[0]!.rows.map((row) => ({ ...row, default: row.id === 'classic' })) }, NOTED[1]!];
+  await answerList(page, now);
+  assert.deepEqual(listNotes(page), [['Classic default', 'Classic is now the default of app.', 'Undo']]);
+
+  await pressRow(page, 'delete web notes');
+  await pressRow(page, 'confirm web notes');
+  for (const key of ['default app my_review', 'undo app classic']) {
+    await pressRow(page, key);
+  }
+  assert.deepEqual([theQuestion(page), defaultPosts(page).length], [null, 1]);
+  // A refusal takes the Undo of the change before it from nobody.
+  await answerRequest(page, movePosts(page)[1]!, refusedAs('workflow_file_unsafe', 'A link.'), 409);
+  assert.deepEqual(listNotes(page), [['Classic default', 'Classic is now the default of app.', 'Undo'], ['Notes', 'A link.']]);
+  await pressRow(page, 'delete web notes');
+  await pressRow(page, 'confirm web notes');
+  await answerRequest(page, movePosts(page)[2]!, movedAs('notes', NEXT));
+  await answerList(page, [now[0], { workspace: 'web', rows: [CLASSIC_ROW] }]);
+  assert.deepEqual(listNotes(page), [['no row', 'Notes is deleted.', 'Undo']]);
+  await pressRow(page, 'undo web notes');
+  assert.deepEqual(postedMoves(page).at(-1), ['web', 'restore', { id: 'notes', sha256: NEXT }]);
+});
+
+test('delete a workflow: a conflict and an unknown outcome of the deletion and of its Undo hold every write of both kinds and drop the Undo, until a Reload brings the rows of that workspace; a failed Reload keeps it', async () => {
+  const replies: Array<[string, (page: Page, request: FetchRequest) => unknown]> = [
+    [FILE_CHANGED_WORDS, (_page, request) => request.respond(409, FILE_CONFLICT)], [FILE_UNKNOWN, (_page, request) => request.respond(500, refusedAs('internal_error', 'x'))], [FILE_UNKNOWN, (_page, request) => request.fail()], [FILE_UNKNOWN, (page) => page.tick(60_000)],
+    ...[{}, 'no JSON', movedAs('other'), movedAs(['quick']), movedAs(null), movedAs('quick', 'short'), movedAs('quick', [DIGEST]), movedAs('quick', null)].map((body) => [FILE_UNKNOWN, (_page: Page, request: FetchRequest) => request.respond(200, body)] as [string, (page: Page, request: FetchRequest) => unknown]),
+  ];
+  for (const undo of [false, true]) {
+    for (const [index, [text, reply]] of replies.entries()) {
+      const label = `${undo} ${index}`;
+      const page = await openDeleted();
+      if (undo) {
+        await pressRow(page, 'undo app quick');
+      } else {
+        await pressRow(page, 'delete app broken');
+        await pressRow(page, 'confirm app broken');
+      }
+      reply(page, movePosts(page).at(-1)!);
+      await page.flush();
+      assert.deepEqual([listNotes(page), listReads(page).length], [[[undo ? 'no row' : 'Broken', text, 'Reload']], 2], label);
+      // Both kinds, in both workspaces: the words move there and nothing is read or sent.
+      const requests = page.requests.length;
+      for (const [key, name] of [['default app classic', 'Classic'], ['delete web notes', 'Notes'], ['delete app broken', 'Broken']] as const) {
+        await pressRow(page, key);
+        assert.deepEqual([listNotes(page), theQuestion(page), page.requests.length], [[[name, text, 'Reload']], null, requests], `${label} ${key}`);
+      }
+      await pressRow(page, 'reload app broken');
+      listReads(page).at(-1)!.respond(500, '');
+      await page.flush();
+      assert.deepEqual([listStatus(page), listNotes(page)], ['Workflows could not be read.', [['no row', text, 'Reload']]], label);
+      await pressRow(page, 'reload app broken');
+      await answerList(page, [NOTED[1]]);
+      assert.deepEqual(listNotes(page), [['no row', text, 'Reload']], label);
+      inList(page, 'reload app broken')!.focus();
+      await pressRow(page, 'reload app broken');
+      await answerList(page, listedWithout('quick', 'broken'));
+      assert.deepEqual([listNotes(page), listFocus(page)], [[], 'section app'], label);
+      await pressRow(page, 'delete web notes');
+      assert.equal(theQuestion(page)!.querySelector('b')!.textContent, 'Delete Notes?', label);
+    }
+  }
+});
+
+test('delete a workflow: another refusal of the deletion stands under its row and one of the Undo in the section, with the reason of the server and, when the default cannot be told, the link to the settings; it stays until it was seen and the page is left', async () => {
+  const refusals: Array<[string, string, number, string[]]> = [
+    ['workflow_is_default', 'This workflow is the default. Make another workflow the default first.', 409, []], ['workflow_default_unknown', 'The default cannot be told. Repair the workspace\'s settings first.', 409, ['Workflow settings']],
+    ['workflow_file_too_large', 'Too large.', 413, []], ['workflow_file_unsafe', 'A link.', 409, []], ['update_in_progress', 'The factory is being updated.', 409, []],
+  ];
+  for (const undo of [false, true]) {
+    for (const [code, message, status, controls] of refusals) {
+      for (const left of [false, true]) {
+        const page = undo ? await openDeleted() : await openNoted();
+        const rows = undo ? listedWithout('quick') : NOTED;
+        if (undo) {
+          await pressRow(page, 'undo app quick');
+        } else {
+          await pressRow(page, 'delete app quick');
+          await pressRow(page, 'confirm app quick');
+        }
+        const note = [[undo ? 'no row' : 'Quick', message, ...controls]];
+        const reads = listReads(page).length;
+        if (left) {
+          await goTo(page, '#stats');
+        }
+        await answerRequest(page, movePosts(page).at(-1)!, refusedAs(code, message), status);
+        assert.deepEqual([listReads(page).length, theQuestion(page)], [reads, null]);
+        if (left) {
+          await goTo(page, '#workflows');
+          await answerList(page, rows);
+        }
+        assert.deepEqual(listNotes(page), note, `${undo} ${code} ${left}`);
+        if (controls.length > 0) {
+          assert.equal(inList(page, 'repair app quick')!.getAttribute('href'), '#workflow?ws=app&view=yaml');
+        }
+        await goTo(page, '#stats');
+        await goTo(page, '#workflows');
+        await answerList(page, rows);
+        assert.deepEqual(listNotes(page), []);
+      }
+    }
+  }
+  // It holds nothing: a question of either kind takes it away.
+  const page = await openNoted();
+  await pressRow(page, 'delete app quick');
+  await pressRow(page, 'confirm app quick');
+  // Another read of the list during the write took the row away.
+  await registered(page, 'app', 'web', 'more');
+  await answerList(page, [...listedWithout('quick'), { workspace: 'more', rows: [] }]);
+  assert.deepEqual(listNotes(page), [['no row', 'Deleting Quick…']]);
+  await answerRequest(page, movePosts(page)[0]!, refusedAs('workflow_file_unsafe', 'A link.'), 409);
+  assert.deepEqual(listNotes(page), [['no row', 'A link.']]);
+  await askClassic(page);
+  assert.deepEqual(listNotes(page), []);
+});
+
+test('delete a workflow: a refusal that comes while the filter hides its workspace waits there, through a question of either kind and a write in another workspace, until it was seen', async () => {
+  const refuse = (page: Page, request: FetchRequest, text: string): Promise<void> => answerRequest(page, request, refusedAs('workflow_file_unsafe', text), 409);
+  for (const undo of [false, true]) {
+    for (const other of ['delete web notes', 'default web notes']) {
+      const label = `${undo} ${other}`;
+      const page = undo ? await openDeleted() : await openNoted();
+      await registered(page, 'app', 'web', 'more');
+      await answerList(page, [...(undo ? listedWithout('quick') : NOTED), { workspace: 'more', rows: [] }]);
+      if (undo) {
+        await pressRow(page, 'undo app quick');
+      } else {
+        await pressRow(page, 'delete app quick');
+        await pressRow(page, 'confirm app quick');
+      }
+      await filterTo(page, 'web');
+      await refuse(page, movePosts(page).at(-1)!, 'A link.');
+      assert.deepEqual(listNotes(page), [], label);
+      const first = [undo ? 'no row' : 'Quick', 'A link.'];
+
+      // A question alone, closed again.
+      await pressRow(page, other);
+      assert.notEqual(theQuestion(page), null, label);
+      await pressRow(page, 'cancel web notes');
+      // A write that is refused too: each refusal stands in its own place.
+      await pressRow(page, 'delete web notes');
+      await pressRow(page, 'confirm web notes');
+      await refuse(page, movePosts(page).at(-1)!, 'A folder.');
+      assert.deepEqual(listNotes(page), [['Notes', 'A folder.']], label);
+      await filterTo(page, 'more');
+      await filterTo(page, 'app');
+      assert.deepEqual(listNotes(page), [first], label);
+      await filterTo(page, '');
+      assert.deepEqual(listNotes(page), [first, ['Notes', 'A folder.']], label);
+
+      // Both were seen: they go with the next question.
+      await pressRow(page, other);
+      assert.deepEqual(listNotes(page), [], label);
+    }
+  }
+
+  // The page is left and opened with the other workspace: the refusal still waits, also through a deletion there.
+  const page = await openNoted();
+  await pressRow(page, 'delete app quick');
+  await pressRow(page, 'confirm app quick');
+  await filterTo(page, 'web');
+  await refuse(page, movePosts(page)[0]!, 'A link.');
+  await goTo(page, '#stats');
+  await goTo(page, '#workflows');
+  await answerList(page, NOTED);
+  await pressRow(page, 'delete web notes');
+  await pressRow(page, 'confirm web notes');
+  await answerRequest(page, movePosts(page)[1]!, movedAs('notes'));
+  await answerList(page, [NOTED[0], { workspace: 'web', rows: [CLASSIC_ROW] }]);
+  assert.deepEqual(listNotes(page), [['no row', 'Notes is deleted.', 'Undo']]);
+  await filterTo(page, 'app');
+  assert.deepEqual(listNotes(page), [['Quick', 'A link.']]);
+  await goTo(page, '#stats');
+  await goTo(page, '#workflows');
+  await answerList(page, NOTED);
+  assert.deepEqual(listNotes(page), []);
+});
+
+test('delete a workflow: a page that is left during the write shows it on the way back,and after the reply the receipt with its Undo or the words that ask for Reload; the reply moves nothing on another page', async () => {
+  const leave = async (): Promise<Page> => {
+    const page = await openNoted();
+    await pressRow(page, 'delete app quick');
+    await pressRow(page, 'confirm app quick');
+    await goTo(page, '#stats');
+    return page;
+  };
+  const back = await leave();
+  await goTo(back, '#workflows');
+  await answerList(back, NOTED);
+  assert.deepEqual([listNotes(back), listFocus(back), inList(back, 'delete app quick')!.getAttribute('aria-disabled')], [[['Quick', 'Deleting Quick…']], 'Workflows', 'true']);
+  await answerRequest(back, movePosts(back)[0]!, movedAs('quick'));
+  await answerList(back, listedWithout('quick'));
+  assert.deepEqual([listNotes(back), listFocus(back)], [[['no row', 'Quick is deleted.', 'Undo']], 'Workflows']);
+  // Back before the reply, during the read of the visit: the older answer still has the row.
+  const early = await leave();
+  await goTo(early, '#workflows');
+  const older = listReads(early).at(-1)!;
+  await answerRequest(early, movePosts(early)[0]!, movedAs('quick'));
+  await answerList(early, listedWithout('quick'));
+  await answerList(early, NOTED, older);
+  assert.deepEqual([listNotes(early), inList(early, 'delete app quick')], [[['no row', 'Quick is deleted.', 'Undo']], undefined]);
+
+  for (const [body, status, note, rows] of [
+    [movedAs('quick'), 200, ['no row', 'Quick is deleted.', 'Undo'], listedWithout('quick')], [FILE_CONFLICT, 409, ['no row', FILE_CHANGED_WORDS, 'Reload'], listedWithout('quick')], [{}, 200, ['Quick', FILE_UNKNOWN, 'Reload'], NOTED],
+  ] as const) {
+    const page = await leave();
+    const [at, count] = [page.document.activeElement, listReads(page).length];
+    await answerRequest(page, movePosts(page)[0]!, body, status);
+    assert.deepEqual([page.location.hash, listReads(page).length, page.document.activeElement === at], ['#stats', count, true]);
+    await goTo(page, '#workflows');
+    await answerList(page, rows);
+    assert.deepEqual([listNotes(page), listFocus(page)], [[note], 'Workflows']);
+    // An Undo stays also after it was seen.
+    await goTo(page, '#stats');
+    await goTo(page, '#workflows');
+    await answerList(page, rows);
+    assert.deepEqual(listNotes(page), [note]);
+  }
+});
+
+test('delete a workflow over the real files: the file goes to its other name and back byte for byte; an unsaved text of it stays and its Save meets the conflict; another writer\'s file under the name makes the Undo a conflict', async () => {
+  const two = ownYaml('two', 'The second.');
+  await withOwn('delete', { app: 'schema_version: 1\nextends: classic\n', 'app/two': two, 'app/bad': 'flow: [' }, async (world) => {
+    const page = await openPage('#workflows?ws=app&id=two&mode=edit');
+    await world.settle(page);
+    await editType(page, `${two}# mine\n`);
+    await goTo(page, '#workflows');
+    await world.settle(page);
+    const remove = async (id: string): Promise<void> => {
+      await pressRow(page, `delete app ${id}`);
+      await pressRow(page, `confirm app ${id}`);
+      await world.settle(page);
+    };
+    const copy = (id: string): Promise<string> => readFile(join(world.configRoot, 'workflows', 'app', `${id}.yaml.deleted`), 'utf8');
+    await remove('bad');
+    assert.deepEqual([listNotes(page), inList(page, 'open app bad'), await copy('bad'), listFocus(page)], [[['no row', 'Bad is deleted.', 'Undo']], undefined, 'flow: [', 'section app']);
+    await pressRow(page, 'undo app bad');
+    await world.settle(page);
+    assert.deepEqual([listNotes(page), (await world.bytes('app/bad')).toString('utf8')], [[['Bad', 'Bad is back.']], 'flow: [']);
+
+    await remove('two');
+    await goTo(page, '#workflows?ws=app&id=two&mode=edit');
+    await world.settle(page);
+    assert.equal(editArea(page).value, `${two}# mine\n`);
+    await editPress(page, 'save');
+    await world.settle(page);
+    assert.deepEqual([editWords(page), editArea(page).value, await copy('two')], [[KEPT], `${two}# mine\n`, two]);
+    await assert.rejects(world.bytes('app/two'), { code: 'ENOENT' });
+
+    await world.put('app/two', ownYaml('two', 'Theirs.'));
+    await goTo(page, '#workflows');
+    await world.settle(page);
+    assert.deepEqual(listNotes(page), [['Two', 'Two is deleted.', 'Undo']]);
+    await pressRow(page, 'undo app two');
+    await world.settle(page);
+    assert.deepEqual([listNotes(page), (await world.bytes('app/two')).toString('utf8'), await copy('two')], [[['Two', FILE_CHANGED_WORDS, 'Reload']], ownYaml('two', 'Theirs.'), two]);
+
+    // Another page made it the default after the list was read.
+    await pressRow(page, 'reload app two');
+    await world.settle(page);
+    await pressRow(page, 'delete app two');
+    await world.put('app', 'schema_version: 1\nextends: two\n');
+    await pressRow(page, 'confirm app two');
+    await world.settle(page);
+    assert.deepEqual(listNotes(page), [['Two', 'This workflow is the default. Make another workflow the default first.']]);
   });
 });

@@ -1412,9 +1412,10 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.ok(workflow.selection?.state === 'ok');
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);
   // The list of the workflows: both workspaces, each with the choices that its New ticket has, two files
-  // with a day among them. Its page waits for the shared link, both sections, the file with a problem and
-  // "Make default", which only Symphony has: it can be used and is not the default. Classic follows the
-  // shared settings, which both workspaces have. There is nothing to download.
+  // with a day among them. Its page waits for the shared link, both sections, the file with a problem,
+  // "Make default", which only Symphony has: it can be used and is not the default, and "Delete", which
+  // both own files have. Classic follows the shared settings, which both workspaces have. There is
+  // nothing to download.
   const listed = jsonOf('/api/workflow-list') as WorkflowListPayload;
   assert.deepEqual(listed.workspaces.map(({ workspace, rows }) => [workspace, rows!.map(({ id, source, default: usual, problem, changed_at: changed, follows_shared: follows }) => [id, source, usual, problem !== null, changed !== null, follows])]), [
     ['fixture', [['classic', 'template', true, false, false, true], ['symphony', 'own', false, false, true, false], ['read-guide', 'own', false, true, true, false]]],
@@ -1424,7 +1425,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.deepEqual((jsonOf('/api/workflows', `workspace=${workspace}`) as WorkflowViewPayload).ticket_workflows, rows!.map(({ id, description, code, default: usual, problem }) => ({ id, description, code, default: usual, problem })), workspace);
   }
   assert.deepEqual(PAGES.get('#workflows'), {
-    selector: '#workflows:has([data-wfl="shared"]):has([data-wfl="default fixture symphony"]):has([data-wfl="settings fixture classic"]):has([data-wfl="settings software-factory classic"]) .wfl-row .nt-err', text: 'names a skill that is not installed',
+    selector: '#workflows:has([data-wfl="shared"]):has([data-wfl="default fixture symphony"]):has([data-wfl="delete fixture symphony"]):has([data-wfl="delete fixture read-guide"]):has([data-wfl="settings fixture classic"]):has([data-wfl="settings software-factory classic"]) .wfl-row .nt-err', text: 'names a skill that is not installed',
   });
   assert.equal(ALL.indexOf('#workflows') + 1, ALL.indexOf('#workflow'));
   assert.equal(fixtureReply('/api/workflow-export', new URLSearchParams('workspace=fixture&id=symphony')), undefined);

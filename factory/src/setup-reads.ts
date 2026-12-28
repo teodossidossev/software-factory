@@ -99,6 +99,8 @@ export interface TaskFileRow {
   ticket: string;
   fields: Map<string, string>;
   draft: boolean;
+  // As TaskDisplay has it.
+  workflow?: string | null;
   job: Job | undefined;
   archived: boolean;
 }
@@ -134,12 +136,12 @@ async function folderTaskFiles(jobs: Pick<JobStore, 'read'>, display: FileCache<
     if (ticket === undefined) {
       continue;
     }
-    const { fields, draft, bytes } = await displayOf(display, workspace, ticket, archived, reads);
+    const { fields, bytes, ...shown } = await displayOf(display, workspace, ticket, archived, reads);
     if (bytes > MAX_TASK_BYTES || fields === undefined || fields.get('ticket') !== ticket || !fields.get('title') || !fields.get('base')) {
       continue;
     }
     const job = await jobOf(jobs, name, ticket, reads).catch((error: unknown) => (archived ? undefined : Promise.reject(error)));
-    rows.push({ name, workspace, ticket, fields, draft, archived, job });
+    rows.push({ name, workspace, ticket, fields, ...shown, archived, job });
   }
   return rows;
 }

@@ -61,7 +61,7 @@ function leaveWorkflows(): void {
 
 // keep leaves the rows that are there until the answer comes. asked: a person asked for this read; one
 // that takes its place counts as asked for too. Every read waits for a bounded time: until it ends, the
-// page can hide what a change of a default left to say or to reload.
+// page can hide what a change of a default or a deletion left to say or to reload.
 async function readWorkflowList({ keep = false, asked = false } = {}): Promise<void> {
   wfl.reads += 1;
   const read = wfl.reads;
@@ -143,17 +143,19 @@ function drawWorkflowList(): void {
   }
 }
 
-// Focuses what has this key, else the name of the workflow in the same row, else the page's heading.
-// A new default moves to the top of its list, so its name is scrolled into view.
+// Focuses what has this key, else the name of the workflow in the same row, else the heading of its
+// workspace, else the page's. A new default moves to the top of its list, so its name is scrolled into
+// view, and so is a heading.
 function wflFocus(key: string): void {
   const keyed = [...byId('workflows-list').querySelectorAll<HTMLElement>('[data-wfl]')];
   const find = (wanted: string): HTMLElement | undefined => keyed.find((node) => node.dataset.wfl === wanted);
   const row = key.slice(key.indexOf(' '));
+  const [, workspace = ''] = key.split(' ');
   const same = find(key);
   if (same !== undefined) {
     same.focus({ preventScroll: true });
   } else {
-    (find(`settings${row}`) ?? find(`open${row}`) ?? byId('workflows').querySelector<HTMLElement>('h2'))?.focus();
+    (find(`settings${row}`) ?? find(`open${row}`) ?? find(`section ${workspace}`) ?? byId('workflows').querySelector<HTMLElement>('h2'))?.focus();
   }
 }
 
@@ -166,7 +168,7 @@ function wflRetry(): HTMLElement {
 function wflSections({ workspaces }: WorkflowListPayload): HTMLElement[] {
   const { filter } = wfl;
   if (filter === '' || workspaces.length === 0) {
-    // What a change of a default left to say or to reload stays there when its workspace is not in the answer.
+    // What a change of a default or a deletion left to say or to reload stays there when its workspace is not in the answer.
     const omitted = wfdLoose((place) => !workspaces.some(({ workspace }) => workspace === place.workspace));
     return [...omitted, ...(workspaces.length === 0 ? [el('p', '', 'No workspace is registered: add one under Workspaces.')] : [wflShared(), ...workspaces.map(wflSection)])];
   }
@@ -194,6 +196,8 @@ function wflShared(): HTMLElement {
 function wflSection({ workspace, rows }: WorkflowListPayload['workspaces'][number]): HTMLElement {
   const section = el('section', 'wfl-sec');
   const title = el('h3');
+  title.setAttribute('tabindex', '-1');
+  title.dataset.wfl = `section ${workspace}`;
   title.append(wsDot(workspace), workspace);
   const ways = el('div', 'wfl-new');
   for (const [mode, text, name] of [['new', 'New workflow', `New workflow in ${workspace}`], ['import', 'Import', `Import a workflow into ${workspace}`]] as const) {
@@ -246,7 +250,7 @@ function wflRow(workspace: string, row: WorkflowListRow): HTMLElement {
     const create = button('btn small', 'New ticket', { wfl: key('ticket') });
     create.setAttribute('aria-label', `New ticket with ${name} in ${workspace}`);
     create.addEventListener('click', () => openNewTicket({ workspace, id: row.id }));
-    actions.append(create, ...wfdAction(workspace, row));
+    actions.append(create, ...wfdAction('default', workspace, row));
   }
   if (row.exportable) {
     const link = el('a', 'btn small', 'Export');
@@ -256,6 +260,7 @@ function wflRow(workspace: string, row: WorkflowListRow): HTMLElement {
     link.dataset.wfl = key('export');
     actions.append(link);
   }
+  actions.append(...wfdAction('delete', workspace, row));
   if (actions.children.length > 0) {
     item.append(actions);
   }

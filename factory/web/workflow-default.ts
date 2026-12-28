@@ -1,42 +1,66 @@
-// workflow-default.js, "Make default" in the rows of the page Workflows (workflows.ts): the question
-// under a row with the read that it needs, the save, the way back, and what each of them says there.
+// workflow-default.js, "Make default" and "Delete" in the rows of the page Workflows (workflows.ts): the
+// question under a row, with the read that a new default needs and the waiting Tasks that the change
+// concerns, the write, the way back, and what each of them says there.
 'use strict';
 
-// The question under one row. node stays the same while it is open, so that a change of its words
-// leaves the focus and a screen reader where they are. sha256 is what a confirmation in the state
-// 'ready' sends. fault is the first one of settings that do not pass their check.
-interface WfdQuestion extends WorkflowPair {
+// The question under one row, of either action. action names the button that opened it. node stays the
+// same while the question is open, so that a change of its words leaves the focus and a screen reader
+// where they are.
+interface WfdAsked extends WorkflowPair {
+  node: HTMLElement;
+  confirm: HTMLButtonElement;
+}
+// sha256 is what a confirmation in the state 'ready' sends. fault is the first one of settings that do
+// not pass their check.
+interface WfdDefaultQuestion extends WfdAsked {
+  action: 'default';
   state: 'reading' | 'unread' | 'changed' | 'ready';
   sha256: string | null;
   fault: string;
-  node: HTMLElement;
-  confirm: HTMLButtonElement;
   says: HTMLElement;
   about: HTMLElement;
   again: HTMLButtonElement;
   reload: HTMLButtonElement;
   settings: HTMLAnchorElement;
 }
+// It reads nothing: the server looks at the file and at the default when the write comes.
+interface WfdDeleteQuestion extends WfdAsked { action: 'delete' }
+type WfdQuestion = WfdDefaultQuestion | WfdDeleteQuestion;
+
+// One write. 'default' goes from a row by its ID, or from an Undo with the former value of extends.
+// 'restore' is the Undo of 'delete', over the digest of the deleted file.
+type WfdWrite = WorkflowPair & (
+  | { kind: 'default'; sends: { id: string; sha256: string | null } | { extends: string; sha256: string } }
+  | { kind: 'delete' }
+  | { kind: 'restore'; sha256: string }
+);
+type WfdReceipt = WorkflowPair & { text: string; undo: WfdWrite | null };
 
 // reads numbers the reads of the settings, so that a reply is dropped once its question is gone.
-// writing: the row of the write whose answer is awaited. One write goes at a time in this tab.
-// hold: a write that met other settings, or whose answer is unknown. No other write goes in any row
-//   until a person had the list read again with the rows of that workspace. at is the row that says so.
+// writing: the write whose answer is awaited. One write goes at a time in this tab.
+// hold: a write that met other settings or another file, or whose answer is unknown. No other write goes
+//   in any row until a person had the list read again with the rows of that workspace. at is the row that
+//   says so.
 // receipt: the last confirmed change, with what its Undo sends, or null after an Undo. No read of the
-//   list takes an Undo away: when the settings changed since, its digest meets the conflict.
-// problem: the server's refusal of the last write.
+//   list takes an Undo away: when the settings or the file changed since, its digest meets the conflict.
+// problems: the server's refusals. One that was seen goes with the next question or write. One that came
+//   while the page or its workspace was not shown waits for that place, whatever is done elsewhere.
 // seen: the page showed it, so it goes when the page is left. An Undo stays.
 const wfd: {
   question: WfdQuestion | null;
   reads: number;
-  writing: WorkflowPair | null;
+  writing: WfdWrite | null;
   hold: { workspace: string; text: string; at: WorkflowPair } | null;
-  receipt: (WorkflowPair & { undo: { extends: string; sha256: string } | null; seen: boolean }) | null;
-  problem: (WorkflowPair & { text: string; settings: boolean; seen: boolean }) | null;
-} = { question: null, reads: 0, writing: null, hold: null, receipt: null, problem: null };
+  receipt: (WfdReceipt & { seen: boolean }) | null;
+  problems: Array<WorkflowPair & { text: string; settings: boolean; seen: boolean }>;
+} = { question: null, reads: 0, writing: null, hold: null, receipt: null, problems: [] };
 
 const WFD_CONFLICT = 'The settings changed meanwhile. Reload the workflows and choose again.';
 const WFD_UNKNOWN = 'The default may have changed. Reload the workflows before trying again.';
+const WFD_FILE_CONFLICT = 'The workflow changed meanwhile. Reload the workflows and choose again.';
+const WFD_FILE_UNKNOWN = 'The workflow may have changed. Reload the workflows before trying again.';
+// How many of the waiting Tasks a question names.
+const WFD_TASKS_SHOWN = 5;
 
 // What a reply says is taken only as it is: a value of another type is not turned into text.
 const wfdIsDigest = (value: unknown): value is string => typeof value === 'string' && WFE_DIGEST.test(value);
@@ -60,13 +84,19 @@ function wfdWaiting(node: HTMLButtonElement, waits: boolean): HTMLButtonElement 
   return node;
 }
 
-// The action of a row.
-function wfdAction(workspace: string, row: WorkflowListRow): HTMLElement[] {
-  if (row.problem !== null || row.default) {
+// Which rows have each action. A file of the workspace can be deleted whatever its fault is.
+const WFD_OFFERS: Readonly<Record<WfdQuestion['action'], (row: WorkflowListRow) => boolean>> = {
+  default: (row) => row.problem === null && !row.default,
+  delete: (row) => row.source === 'own' && !row.default,
+};
+
+// The button of an action in a row that has it.
+function wfdAction(action: WfdQuestion['action'], workspace: string, row: WorkflowListRow): HTMLElement[] {
+  if (!WFD_OFFERS[action](row)) {
     return [];
   }
-  const node = wfdButton('btn small', 'Make default', `default ${workspace} ${row.id}`, () => wfdOpen(workspace, row));
-  node.setAttribute('aria-label', `Make default: ${workflowName(row)} in ${workspace}`);
+  const node = wfdButton('btn small', action === 'default' ? 'Make default' : 'Delete', `${action} ${workspace} ${row.id}`, () => wfdOpen(action, workspace, row));
+  node.setAttribute('aria-label', action === 'default' ? `Make default: ${workflowName(row)} in ${workspace}` : `Delete ${workflowName(row)} from ${workspace}`);
   return [wfdWaiting(node, wfdWaits())];
 }
 
@@ -76,7 +106,7 @@ function wfdSettingsLink(workspace: string, key: string): HTMLAnchorElement {
 
 // The question
 
-function wfdOpen(workspace: string, row: WorkflowListRow): void {
+function wfdOpen(action: WfdQuestion['action'], workspace: string, row: WorkflowListRow): void {
   const place = { workspace, id: row.id };
   if (wfdWaits()) {
     return;
@@ -86,29 +116,72 @@ function wfdOpen(workspace: string, row: WorkflowListRow): void {
     drawWorkflowList();
     return;
   }
-  if (!wfdAt(wfd.question, place)) {
-    wfd.problem = null;
-    wfd.question = wfdQuestion(place, row);
+  if (wfd.question?.action !== action || !wfdAt(wfd.question, place)) {
+    // The read of a question that this one takes over is dropped with it.
+    wfdDrop();
+    wfdForget();
+    const question = action === 'default' ? wfdDefaultQuestion(place, row) : wfdDeleteQuestion(place);
+    wfd.question = question;
     drawWorkflowList();
-    void wfdRead(wfd.question);
+    if (question.action === 'default') {
+      void wfdRead(question);
+    }
   }
   wfd.question?.node.focus();
 }
 
-function wfdQuestion(place: WorkflowPair, row: WorkflowListRow): WfdQuestion {
-  const { workspace, id } = place;
-  const key = (what: string): string => `${what} ${workspace} ${id}`;
+// The node of a question, with its title.
+function wfdAsk({ workspace, id }: WorkflowPair, words: string): HTMLElement {
   const node = el('div', 'wfl-ask');
-  const title = el('b', '', `Make ${workflowName(row)} the default of ${workspace}?`);
+  const title = el('b', '', words);
   title.id = 'wfd-title';
   node.setAttribute('role', 'group');
   node.setAttribute('aria-labelledby', title.id);
   node.setAttribute('tabindex', '-1');
-  node.dataset.wfl = key('ask');
+  node.dataset.wfl = `ask ${workspace} ${id}`;
+  node.append(title);
+  return node;
+}
+
+// The waiting Tasks of a workspace that name this workflow, or none for null, as the page knows them.
+// Drafts, Tasks with a job and Tasks whose workflow is unknown are left out.
+const wfdTasks = (workspace: string, workflow: string | null): TicketRow[] =>
+  (state.tickets ?? []).filter((row) => row.workspace === workspace && row.draft === false && row.workflow === workflow && lastJobState(row) === null);
+
+// Their list, or nothing without one.
+function wfdTaskList(tasks: readonly TicketRow[]): HTMLElement[] {
+  if (tasks.length === 0) {
+    return [];
+  }
+  const list = el('ul', 'wfl-tasks');
+  list.setAttribute('aria-label', 'Waiting Tasks');
+  list.append(...tasks.slice(0, WFD_TASKS_SHOWN).map(({ ticket, title }) => el('li', '', `${ticket}: ${title}`)));
+  if (tasks.length > WFD_TASKS_SHOWN) {
+    list.append(el('li', 'muted', `and ${tasks.length - WFD_TASKS_SHOWN} more`));
+  }
+  return [list];
+}
+
+function wfdDeleteQuestion(place: WorkflowPair): WfdDeleteQuestion {
+  const { workspace, id } = place;
+  const node = wfdAsk(place, `Delete ${workflowName(place)}?`);
+  const confirm = wfdButton('btn danger small', 'Delete', `confirm ${workspace} ${id}`, wfdConfirm);
+  const tasks = wfdTaskList(wfdTasks(workspace, id));
+  const actions = el('div');
+  actions.append(confirm, wfdButton('btn small', 'Keep it', `cancel ${workspace} ${id}`, wfdCancel));
+  node.append(el('p', '', `Running jobs keep their steps. The file stays in the settings folder as ${id}.yaml.deleted until you delete a workflow of that name again.`),
+    ...(tasks.length === 0 ? [] : [el('p', '', 'These Tasks cannot start until they name another workflow:'), ...tasks]), actions);
+  return { ...place, action: 'delete', node, confirm };
+}
+
+function wfdDefaultQuestion(place: WorkflowPair, row: WorkflowListRow): WfdDefaultQuestion {
+  const { workspace, id } = place;
+  const key = (what: string): string => `${what} ${workspace} ${id}`;
+  const node = wfdAsk(place, `Make ${workflowName(row)} the default of ${workspace}?`);
   const says = el('p', 'muted');
   says.setAttribute('role', 'status');
-  const question: WfdQuestion = {
-    ...place, state: 'reading', sha256: null, fault: '', node, says, about: el('p', 'nt-err'),
+  const question: WfdDefaultQuestion = {
+    ...place, action: 'default', state: 'reading', sha256: null, fault: '', node, says, about: el('p', 'nt-err'),
     confirm: wfdButton('btn primary small', 'Make default', key('confirm'), wfdConfirm),
     again: wfdButton('btn small', 'Try again', key('reread'), () => void wfdRead(question)),
     reload: wfdButton('btn small', 'Reload', key('reload'), wfdReload),
@@ -116,7 +189,8 @@ function wfdQuestion(place: WorkflowPair, row: WorkflowListRow): WfdQuestion {
   };
   const actions = el('div');
   actions.append(question.confirm, question.again, question.reload, question.settings, wfdButton('btn small', 'Cancel', key('cancel'), wfdCancel));
-  node.append(title, el('p', '', 'New ticket opens with it chosen, and this workspace’s settings then apply to it. Tasks that name no workflow and have not started use it, after a new plan check where they need one. Running jobs keep their steps.'));
+  node.append(el('p', '', 'New ticket opens with it chosen, and this workspace’s settings then apply to it. Tasks that name no workflow and have not started use it, after a new plan check where they need one. Running jobs keep their steps.'),
+    ...wfdTaskList(wfdTasks(workspace, null)));
   if (row.follows_shared) {
     node.append(el('p', '', 'It follows the settings for all workspaces.'));
   }
@@ -124,7 +198,7 @@ function wfdQuestion(place: WorkflowPair, row: WorkflowListRow): WfdQuestion {
   return question;
 }
 
-const WFD_SAYS: Readonly<Record<WfdQuestion['state'], string>> = {
+const WFD_SAYS: Readonly<Record<WfdDefaultQuestion['state'], string>> = {
   reading: 'Reading workflow settings…',
   unread: 'Workflow settings could not be read.',
   changed: 'The default changed. Reload the workflows and choose again.',
@@ -132,7 +206,7 @@ const WFD_SAYS: Readonly<Record<WfdQuestion['state'], string>> = {
 };
 
 // Puts the state of the question into its node. A focused control that goes gives its focus to the question.
-function wfdShow(question: WfdQuestion): void {
+function wfdShow(question: WfdDefaultQuestion): void {
   const { state: now, fault, node, says, about } = question;
   const active = document.activeElement;
   setText(says, WFD_SAYS[now]);
@@ -150,7 +224,7 @@ function wfdShow(question: WfdQuestion): void {
 
 // Reads the saved settings: their digest, and the default that they name, which has to be the one of
 // the list. Settings that do not pass their check name none, so nothing can be confirmed over them.
-async function wfdRead(question: WfdQuestion): Promise<void> {
+async function wfdRead(question: WfdDefaultQuestion): Promise<void> {
   const { workspace } = question;
   wfd.reads += 1;
   const read = wfd.reads;
@@ -208,6 +282,11 @@ function wfdDrop(): void {
   wfd.reads += 1;
 }
 
+// Drops the refusals that were seen.
+function wfdForget(): void {
+  wfd.problems = wfd.problems.filter(({ seen }) => !seen);
+}
+
 // Closes the question. Its row's action takes the focus.
 function wfdCancel(): void {
   const { question } = wfd;
@@ -216,7 +295,7 @@ function wfdCancel(): void {
   }
   wfdDrop();
   drawWorkflowList();
-  wflFocus(`default ${question.workspace} ${question.id}`);
+  wflFocus(`${question.action} ${question.workspace} ${question.id}`);
 }
 
 // Escape closes the question before it leaves the page. What lies over the page comes first.
@@ -228,16 +307,16 @@ function wfdEscape(): boolean {
   return true;
 }
 
-// The save and the way back
+// The write and the way back
 
 function wfdConfirm(): void {
   const { question } = wfd;
-  if (question === null || question.state !== 'ready' || wfdWaits() || wfd.hold !== null) {
+  if (question === null || (question.action === 'default' && question.state !== 'ready') || wfdWaits() || wfd.hold !== null) {
     return;
   }
-  const { workspace, id, sha256 } = question;
-  void wfdSend({ workspace, id }, { id, sha256 });
-  wflFocus(`default ${workspace} ${id}`);
+  const { workspace, id, action } = question;
+  void wfdSend(question.action === 'default' ? { workspace, id, kind: 'default', sends: { id, sha256: question.sha256 } } : { workspace, id, kind: 'delete' });
+  wflFocus(`${action} ${workspace} ${id}`);
 }
 
 function wfdUndo(): void {
@@ -245,9 +324,8 @@ function wfdUndo(): void {
   if (receipt === null || receipt.undo === null || wfd.writing !== null) {
     return;
   }
-  const { workspace, id, undo } = receipt;
   wfd.receipt = null;
-  void wfdSend({ workspace, id }, undo);
+  void wfdSend(receipt.undo);
 }
 
 // asked: what the write named. The shared settings can lead to another workflow than the list last had,
@@ -260,28 +338,57 @@ function wfdSaved(answer: unknown, asked: string): WorkflowDefaultSaved {
   return { id, sha256, previous_extends: previous };
 }
 
+function wfdMoved(answer: unknown, asked: string): WorkflowFileMoved {
+  const [id, sha256] = ['id', 'sha256'].map((name) => fieldOf(answer, name));
+  if (id !== asked || !wfdIsDigest(sha256)) {
+    throw new Error('it is not one to a deletion or its Undo');
+  }
+  return { id: asked, sha256 };
+}
+
+// Sends the write and gives what its confirmation says, with the write of its Undo.
+async function wfdAnswer(write: WfdWrite): Promise<WfdReceipt> {
+  const { workspace, id } = write;
+  const sent = (path: string, body: object): Promise<unknown> => edAnswer(post(path, body));
+  if (write.kind === 'default') {
+    const { sends } = write;
+    const undo = 'extends' in sends;
+    const saved = wfdSaved(await sent(`${overlayPath(workspace)}/default`, sends), undo ? sends.extends : sends.id);
+    const place = { workspace, id: saved.id };
+    return { ...place, text: `${workflowName(place)} is now the default of ${workspace}.`, undo: undo ? null : { ...place, kind: 'default', sends: { extends: saved.previous_extends, sha256: saved.sha256 } } };
+  }
+  if (write.kind === 'restore') {
+    wfdMoved(await sent(`${wfePath(workspace)}/restore`, { id, sha256: write.sha256 }), id);
+    return { workspace, id, text: `${workflowName(write)} is back.`, undo: null };
+  }
+  const { sha256 } = wfdMoved(await sent(`${wfePath(workspace)}/delete`, { id }), id);
+  return { workspace, id, text: `${workflowName(write)} is deleted.`, undo: { workspace, id, kind: 'restore', sha256 } };
+}
+
 // The write goes on when the page is left, and its answer is kept for the next visit.
-async function wfdSend(at: WorkflowPair, choice: { id: string; sha256: string | null } | { extends: string; sha256: string }): Promise<void> {
-  const { workspace } = at;
-  const undo = 'extends' in choice;
+async function wfdSend(write: WfdWrite): Promise<void> {
+  const { workspace, id } = write;
+  const at = { workspace, id };
+  const settings = write.kind === 'default';
+  // What Workflow settings has to check again after a change that is certain or possible.
+  const wrote = settings ? edWrote : edOwnWrote;
   wfdDrop();
-  wfd.problem = null;
-  wfd.writing = at;
+  wfdForget();
+  wfd.writing = write;
   drawWorkflowList();
   let confirmed = false;
   try {
-    const saved = wfdSaved(await edAnswer(post(`${overlayPath(workspace)}/default`, choice)), undo ? choice.extends : choice.id);
-    wfd.receipt = { workspace, id: saved.id, undo: undo ? null : { extends: saved.previous_extends, sha256: saved.sha256 }, seen: false };
+    wfd.receipt = { ...await wfdAnswer(write), seen: false };
     confirmed = true;
-    edWrote(workspace);
+    wrote(workspace);
   } catch (error) {
     if (!(error instanceof ActionError)) {
-      wfdHold(at, WFD_UNKNOWN);
-      edWrote(workspace);
-    } else if (error.code === 'overlay_changed') {
-      wfdHold(at, WFD_CONFLICT);
+      wfdHold(at, settings ? WFD_UNKNOWN : WFD_FILE_UNKNOWN);
+      wrote(workspace);
+    } else if (error.code === (settings ? 'overlay_changed' : 'workflow_file_conflict')) {
+      wfdHold(at, settings ? WFD_CONFLICT : WFD_FILE_CONFLICT);
     } else {
-      wfd.problem = { ...at, text: error.message, settings: error.code.startsWith('overlay_'), seen: false };
+      wfd.problems.push({ ...at, text: error.message, settings: error.code.startsWith('overlay_') || error.code === 'workflow_default_unknown', seen: false });
     }
   }
   wfd.writing = null;
@@ -319,13 +426,13 @@ function wfdFollow(): void {
     return;
   }
   const row = wfdRows(question.workspace)?.find(({ id }) => id === question.id);
-  if (row === undefined || row.default || row.problem !== null || (wfl.filter !== '' && wfl.filter !== question.workspace)) {
+  if (row === undefined || !WFD_OFFERS[question.action](row) || (wfl.filter !== '' && wfl.filter !== question.workspace)) {
     wfdDrop();
   }
 }
 
 // A read of the list ended. asked: a person asked for it, after the hold began. Only its rows for the
-// workspace of the hold end it. A list without that workspace says nothing about its default.
+// workspace of the hold end it. A list without that workspace says nothing about its workflows.
 function wfdListRead(asked: boolean): void {
   if (wfd.hold !== null && asked && wfdRows(wfd.hold.workspace) !== null) {
     wfd.hold = null;
@@ -335,9 +442,7 @@ function wfdListRead(asked: boolean): void {
 // The page is left.
 function wfdLeave(): void {
   wfdDrop();
-  if (wfd.problem?.seen === true) {
-    wfd.problem = null;
-  }
+  wfdForget();
   if (wfd.receipt?.seen === true && wfd.receipt.undo === null) {
     wfd.receipt = null;
   }
@@ -353,9 +458,12 @@ function wfdNote(className: string, role: 'status' | 'alert', text: string, ...a
   return item;
 }
 
+const wfdWriting = (write: WfdWrite): string =>
+  (write.kind === 'default' ? 'Saving default workflow…' : `${write.kind === 'delete' ? 'Deleting' : 'Restoring'} ${workflowName(write)}…`);
+
 // The question and the notes of the places that are meant.
 function wfdUnder(meant: (place: WorkflowPair) => boolean): HTMLElement[] {
-  const { question, writing, hold, problem, receipt } = wfd;
+  const { question, writing, hold, problems, receipt } = wfd;
   const items: HTMLElement[] = [];
   if (question !== null && meant(question)) {
     const item = el('li', 'wfl-under');
@@ -363,20 +471,19 @@ function wfdUnder(meant: (place: WorkflowPair) => boolean): HTMLElement[] {
     items.push(item);
   }
   if (writing !== null && meant(writing)) {
-    items.push(wfdNote('muted', 'status', 'Saving default workflow…'));
+    items.push(wfdNote('muted', 'status', wfdWriting(writing)));
   }
   if (hold !== null && meant(hold.at)) {
     items.push(wfdNote('err-text', 'alert', hold.text, wfdWaiting(wfdButton('btn small', 'Reload', `reload ${hold.at.workspace} ${hold.at.id}`, wfdReload), wfl.kept)));
   }
-  if (problem !== null && meant(problem)) {
+  for (const problem of problems.filter(meant)) {
     problem.seen = true;
     items.push(wfdNote('err-text', 'alert', problem.text, ...(problem.settings ? [wfdSettingsLink(problem.workspace, `repair ${problem.workspace} ${problem.id}`)] : [])));
   }
   if (receipt !== null && meant(receipt)) {
-    const { workspace, id, undo } = receipt;
+    const { workspace, id, text, undo } = receipt;
     receipt.seen = true;
-    items.push(wfdNote('', 'status', `${workflowName(receipt)} is now the default of ${workspace}.`,
-      ...(undo === null ? [] : [wfdWaiting(wfdButton('btn small', 'Undo', `undo ${workspace} ${id}`, wfdUndo), writing !== null)])));
+    items.push(wfdNote('', 'status', text, ...(undo === null ? [] : [wfdWaiting(wfdButton('btn small', 'Undo', `undo ${workspace} ${id}`, wfdUndo), writing !== null)])));
   }
   return items;
 }

@@ -363,6 +363,7 @@ export interface Checks {
   WorkflowFileDiagnostic: Copy<WorkflowFileDiagnostic, Extract<Awaited<ReturnType<typeof WorkflowFileEdit.checkWorkflowFile>>, { valid: false }>['diagnostic']>;
   WorkflowFileCheck: Copy<WorkflowFileCheck, Awaited<ReturnType<typeof WorkflowFileEdit.checkWorkflowFile>>>;
   WorkflowFileSaved: Copy<WorkflowFileSaved, Awaited<ReturnType<typeof WorkflowFileEdit.saveWorkflowFile>>>;
+  WorkflowFileMoved: Copy<WorkflowFileMoved, Awaited<ReturnType<typeof WorkflowFileEdit.deleteWorkflowFile | typeof WorkflowFileEdit.restoreWorkflowFile>>>;
   WorkflowOverlaySource: Copy<WorkflowOverlaySource, Awaited<ReturnType<typeof WorkflowOverlay.openWorkflowOverlay>>>;
   WorkflowOverlayDiagnostic: Copy<WorkflowOverlayDiagnostic, WorkflowOverlay.OverlayDiagnostic>;
   WorkflowOverlayPreview: Copy<WorkflowOverlayPreview, Awaited<ReturnType<typeof WorkflowOverlay.previewWorkflowOverlay>>>;

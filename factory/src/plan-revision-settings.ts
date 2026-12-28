@@ -48,6 +48,8 @@ export interface RevisionPolicy {
   // Codex returns edits tied to findings. The Workflow page shows it in its YAML alone.
   targeted: boolean;
   skills?: SkillList;
+  // The sensitive patterns of the workspace's default workflow, also for a Task that names another one.
+  sensitivePaths?: readonly string[];
 }
 
 export function revisionPolicy(patch: PlanRevisionPatch | undefined, registry: Workspace['planRevision']): RevisionPolicy {
@@ -55,10 +57,14 @@ export function revisionPolicy(patch: PlanRevisionPatch | undefined, registry: W
   return { enabled: sourced.enabled.value, rounds: sourced.rounds.value ?? undefined, forceMajors: sourced.force_majors.value, model: patch?.model, effort: patch?.effort, targeted: patch?.targeted === true };
 }
 
-// Use the revision's own skills and discard the plan check's overlay metadata.
-export function revisionCodexSettings(base: CodexCheckSettings, policy: Pick<RevisionPolicy, 'model' | 'effort' | 'skills'>): CodexCheckSettings {
+// Use the revision's own skills and discard the plan check's overlay metadata. The workspace's list of
+// sensitive paths, also an empty one, takes the place of the factory's list in base.
+export function revisionCodexSettings(base: CodexCheckSettings, policy: Pick<RevisionPolicy, 'model' | 'effort' | 'skills' | 'sensitivePaths'>): CodexCheckSettings {
   const { overlay: _overlay, skills: _skills, ...rest } = base;
-  return { ...rest, model: policy.model ?? base.model, effort: policy.effort ?? base.effort, ...(policy.skills !== undefined ? { skills: policy.skills } : {}) };
+  return {
+    ...rest, model: policy.model ?? base.model, effort: policy.effort ?? base.effort, ...(policy.skills !== undefined ? { skills: policy.skills } : {}),
+    ...(policy.sensitivePaths !== undefined ? { sensitivePaths: policy.sensitivePaths } : {}),
+  };
 }
 
 export interface RevisionStance {
@@ -72,8 +78,10 @@ export function revisionStance(enabled: boolean, gate: CheckGate, workspace: Pic
   if (gate.kind === 'invalid') {
     return { checks: 'invalid', policy: undefined, acts: false };
   }
-  const { revisionPatch, revisionSkills } = gate.policy;
-  const policy: RevisionPolicy = { ...revisionPolicy(revisionPatch, workspace.planRevision), ...(revisionSkills !== undefined ? { skills: revisionSkills } : {}) };
+  const { revisionPatch, revisionSkills, sensitivePaths } = gate.policy;
+  const policy: RevisionPolicy = {
+    ...revisionPolicy(revisionPatch, workspace.planRevision), ...(revisionSkills !== undefined ? { skills: revisionSkills } : {}), ...(sensitivePaths !== undefined ? { sensitivePaths } : {}),
+  };
   const checks = enabled && gate.kind === 'on' ? 'on' : 'off';
   return { checks, policy, acts: checks === 'on' && policy.enabled && policy.rounds !== undefined };
 }

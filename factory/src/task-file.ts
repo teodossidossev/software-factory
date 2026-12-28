@@ -413,8 +413,8 @@ export interface WriteTaskOptions {
   // Refuse stale edits or a missing starting version.
   expectedSha256?: string;
   record?: RecordWrite;
-  // Copy the saved header verbatim, including its Jira estimate.
-  preserveFrontMatter?: boolean;
+  // Save the text byte for byte: nothing of the saved Task is carried into it. The Task must exist.
+  verbatim?: boolean;
   createOnly?: boolean;
   // Require an intact factory plan with the same Jira source.
   refreshJira?: boolean;
@@ -468,13 +468,21 @@ async function writeTaskLocked(workspace: Workspace, ticket: string, content: st
   if (options.createOnly === true && saved !== undefined) {
     throw new FactoryError('ticket_exists', `${TASK_DIR}/${ticket}.md already exists in workspace "${workspace.name}"; the ticket is listed below.`);
   }
+  const refuseStale = (onDisk: string): void => {
+    if (options.expectedSha256 !== undefined && taskSha256(onDisk) !== options.expectedSha256) {
+      throw new FactoryError('task_changed', `${TASK_DIR}/${ticket}.md changed since this version was read; reload it before saving.`);
+    }
+  };
   let text: string;
   if (options.refreshJira === true) {
     checkFactoryPlan(saved, content, ticket);
     text = content;
-  } else if (options.preserveFrontMatter === true) {
-    text = withFrontMatterOf(content, saved ?? await readTaskRaw(workspace, ticket));
-    guardJiraWrite(saved, text, ticket);
+  } else if (options.verbatim === true) {
+    // The front matter in the text can be older than the one on disk, so a stale version is named
+    // before the Jira guard can refuse it as a changed estimate.
+    refuseStale(saved ?? await readTaskRaw(workspace, ticket));
+    guardJiraWrite(saved, content, ticket);
+    text = content;
   } else {
     guardJiraWrite(saved, content, ticket);
     const planner = saved !== undefined && !hasJiraMarks(saved) && !isDraft(content);
@@ -485,8 +493,8 @@ async function writeTaskLocked(workspace: Workspace, ticket: string, content: st
   }
   const buffer = checkTaskContent(ticket, text);
   await refuseWhileJobRunning(workspace, ticket, jobs);
-  if (options.expectedSha256 !== undefined && taskSha256(saved ?? await readTaskRaw(workspace, ticket)) !== options.expectedSha256) {
-    throw new FactoryError('task_changed', `${TASK_DIR}/${ticket}.md changed since this version was read; reload it before saving.`);
+  if (options.expectedSha256 !== undefined) {
+    refuseStale(saved ?? await readTaskRaw(workspace, ticket));
   }
   if (options.refreshJira === true && saved === text) {
     return { result: { path: `${TASK_DIR}/${ticket}.md`, status: 'unchanged', bytes: buffer.byteLength, sha256: taskSha256(text) }, text };

@@ -44,6 +44,8 @@ const FIXED = [answer(1, 'fixed')];
 
 interface Ran { outcome: RevisionOutcome; prompt: string; schema: Record<string, unknown> }
 let runs = 0;
+// The two arrays for scope: are empty in an answer that says nothing about either.
+const withScope = (output: unknown): unknown => (typeof output === 'object' && output !== null && 'edits' in output && !('scope_add' in output) && !('scope_remove' in output) ? { scope_add: [], scope_remove: [], ...output } : output);
 // The text is a planner's, unless the test says whose; null gives the run no case.
 async function revise(task: string, output: unknown, { count = 1, targeted = true, token, word = 'planner' }: { count?: number; targeted?: boolean; token?: string; word?: LastWord | null } = {}): Promise<Ran> {
   const dir = join(temp, `run-${runs += 1}`);
@@ -59,11 +61,11 @@ async function revise(task: string, output: unknown, { count = 1, targeted = tru
   const seen = { prompt: '', schema: {} as Record<string, unknown> };
   const codex = (async <T>(prompt: string, _options: unknown, asked: CodexTask<T>) => {
     Object.assign(seen, { prompt, schema: asked.schema });
-    const parsed = asked.parse(output);
+    const parsed = asked.parse(withScope(output));
     return parsed.ok ? { ok: true, output: parsed.output, tokens: TOKENS, startedAt: 'a', endedAt: 'b' } : { ok: false, message: parsed.message, tokens: TOKENS, startedAt: 'a', endedAt: 'b' };
   }) as unknown as typeof runCodex;
   const outcome = await runRevision({
-    workspace, ticket: 'R-1', task, findings: findingsOf(count), ...(targeted ? { targeted } : {}), ...(word === null ? {} : { lastWord: word }), stateDir, worktreeRoot: join(dir, 'worktrees'), configDir: join(dir, 'config'), sandbox: true, signal: new AbortController().signal,
+    workspace, ticket: 'R-1', task, findings: findingsOf(count), record: { commit: 'c'.repeat(40), output: null }, ...(targeted ? { targeted } : {}), ...(word === null ? {} : { lastWord: word }), stateDir, worktreeRoot: join(dir, 'worktrees'), configDir: join(dir, 'config'), sandbox: true, signal: new AbortController().signal,
     prepare: async () => ({ root, images: [], remove: async () => undefined }),
   }, settings, { findBwrap: () => '/usr/bin/bwrap', runCodex: codex });
   return { outcome, ...seen };
@@ -100,7 +102,8 @@ test('the mode picks the prompt and the schema: without targeted the prompt, the
   assert.match(((await revise(task, { edits: [], answers: [] }, { targeted: false })).outcome as { error: string }).error, /^Codex returned an invalid revision: /);
   // Codex's strict output needs every object closed with all its fields required.
   const objects = (value: unknown): Array<Record<string, unknown>> => (typeof value !== 'object' || value === null ? [] : [...('properties' in value ? [value as Record<string, unknown>] : []), ...Object.values(value).flatMap(objects)]);
-  assert.equal(objects(TARGETED_SCHEMA).length, 3);
+  assert.equal(objects(TARGETED_SCHEMA).length, 5);
+  assert.deepEqual(TARGETED_SCHEMA.required, ['edits', 'scope_add', 'scope_remove', 'answers']);
   for (const object of objects(TARGETED_SCHEMA)) {
     assert.deepEqual([object.additionalProperties, object.required], [false, Object.keys(object.properties as object)]);
   }
@@ -141,7 +144,7 @@ test('the first fault refuses the whole answer, in words that name it: a wrong f
     [[edit('One.', '1.', 1, 1)], FIXED, 'edit 1 names finding 1 more than once.'],
     [[one], [answer(1, 'dropped')], 'edit 1 names finding 1, which is not answered as fixed.'],
     [[one], [answer(1, 'waits')], 'edit 1 names finding 1, which is not answered as fixed.'],
-    [[one], [answer(1, 'fixed'), answer(2, 'fixed')], 'finding 2 is answered as fixed and no edit names it.', 2],
+    [[one], [answer(1, 'fixed'), answer(2, 'fixed')], 'finding 2 is answered as fixed, and no edit and no change of scope: names it.', 2],
     [[one, edit('', 'New.')], FIXED, 'the old text of edit 2 has no line that is not blank.'],
     [[edit('\n  ', 'New.')], FIXED, 'the old text of edit 1 has no line that is not blank.'],
     [[edit('One.', 'One.')], FIXED, 'edit 1 changes nothing.'],
@@ -174,6 +177,37 @@ test('the first fault refuses the whole answer, in words that name it: a wrong f
     }
   }
   assert.match(await refusal(task, { edits: [] }), /^The revision's answer cannot be used: answers: /);
+});
+
+test('the two arrays for scope: are required and may be empty, and their items are strict; an operation names findings as an edit does: known ones, each once, all answered as fixed', async () => {
+  const task = `${HEAD.replace('base: main\n', 'base: main\nscope: [src/a.ts]\n')}\n# R-1\n\nOne.\n`;
+  const said = 'The revision\'s answer cannot be used: ';
+  const dropped = [answer(1, 'dropped')];
+  assert.deepEqual((await revise(task, { edits: [], scope_add: [], scope_remove: [], answers: dropped })).outcome, { ok: true, task, answers: dropped, tokens: TOKENS });
+  const add = (...findings: number[]) => ({ findings, path: 'src/b.ts' });
+  const remove = (...findings: number[]) => ({ findings, entry: 'src/a.ts' });
+  const cases: Array<[scope: Record<string, unknown>, answers: RevisionAnswer[], fault: string | RegExp]> = [
+    [{ scope_add: [] }, dropped, /^scope_remove: /],
+    [{ scope_remove: [] }, dropped, /^scope_add: /],
+    [{ scope_add: [{ ...add(1), action: 'create' }], scope_remove: [] }, FIXED, /^scope_add\.\S+: /],
+    [{ scope_add: [{ findings: [1] }], scope_remove: [] }, FIXED, /^scope_add\.\S+\.path: /],
+    [{ scope_add: [], scope_remove: [{ findings: [1], path: 'src/a.ts' }] }, FIXED, /^scope_remove\.\S+/],
+    [{ scope_add: [add()], scope_remove: [] }, FIXED, 'scope_add 1 names no finding.'],
+    [{ scope_add: [add(2)], scope_remove: [] }, FIXED, 'finding 2 is not in the list.'],
+    [{ scope_add: [], scope_remove: [remove(1, 1)] }, FIXED, 'scope_remove 1 names finding 1 more than once.'],
+    [{ scope_add: [add(1)], scope_remove: [] }, dropped, 'scope_add 1 names finding 1, which is not answered as fixed.'],
+    [{ scope_add: [], scope_remove: [remove(1)] }, [answer(1, 'waits')], 'scope_remove 1 names finding 1, which is not answered as fixed.'],
+    [{ scope_add: [], scope_remove: [] }, FIXED, 'finding 1 is answered as fixed, and no edit and no change of scope: names it.'],
+  ];
+  for (const [scope, answers, fault] of cases) {
+    const error = await refusal(task, { edits: [], answers, ...scope });
+    assert.ok(error.startsWith(said), error);
+    if (typeof fault === 'string') {
+      assert.equal(error, `${said}${fault}`);
+    } else {
+      assert.match(error.slice(said.length), fault);
+    }
+  }
 });
 
 test('protection belongs to the lines that the scanner picks, by their place: an equal ordinary line elsewhere can be edited, and inside an edit the protected line takes the first place and keeps its bytes', async () => {

@@ -12,6 +12,7 @@ import { plural } from './queue-plan.js';
 import { type CodexRunSettings, codexRunSettings, type CodexTask, findBwrap, GATE_SANDBOX_UNAVAILABLE, noTokens, redactedGateOutcome, runCodex } from './gate.js';
 import type { GateTokens } from './jobs.js';
 import { droppedProtected, PROTECTED_KINDS } from './plan-protection.js';
+import { expectedFiles, type ScopeGrounds } from './plan-revision-scope.js';
 import { applyTargeted, hasBody, type RevisionAnswer, type TargetedOutput, targetedPrompt, targetedTask, UnusableAnswer } from './plan-revision-targeted.js';
 import { listSkills, type SkillBlocks, type SkillList } from './planning-skills.js';
 import { Redactor } from './redact.js';
@@ -51,6 +52,8 @@ export interface CodexCheckSettings {
   // Policy overrides are recorded as overlay.
   overlay?: { model?: true; effort?: true };
   skills?: SkillList;
+  // Only a revision reads them: the sensitive patterns beside the factory's built-in ones.
+  sensitivePaths?: readonly string[];
 }
 
 export interface CodexCheckRun<T extends CheckOutput = CheckOutput> {
@@ -283,6 +286,8 @@ export interface RevisionRun {
   ticket: string;
   task: string;
   findings: RevisionFinding[];
+  // The check that the revision answers. A targeted one reads its commit and its expected files.
+  record: Pick<CheckRecord, 'commit' | 'output' | 'codex'>;
   // Codex returns edits and answers in place of the whole Task. Set at the launch.
   targeted?: boolean;
   // Whose the last word on the text is, for a targeted revision. Missing means unknown.
@@ -360,7 +365,8 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
       return cancelled();
     }
     const lastWord = run.lastWord ?? 'unknown';
-    const prompt = run.targeted === true ? targetedPrompt(run.ticket, run.task, { lastWord, tools: REVISION_TOOLS_SENTENCE, findings: promptFindings(run.findings), skills: skills?.text })
+    const scope: ScopeGrounds = { findings: run.findings, expected: expectedFiles(run.record), sensitive: settings.sensitivePaths ?? [], root: checkout.root, commit: run.record.commit, signal: run.signal };
+    const prompt = run.targeted === true ? targetedPrompt(run.ticket, run.task, { lastWord, tools: REVISION_TOOLS_SENTENCE, findings: promptFindings(run.findings), scope, skills: skills?.text })
       : revisionPrompt(run.ticket, run.task, run.findings, skills?.text);
     const outcome = await (deps.runCodex ?? runCodex)<{ task: string } | TargetedOutput>(prompt, {
       codexPath: settings.gate.codexPath, cwd: checkout.root, dir, model: settings.model, effort: settings.effort, timeoutMs: settings.timeoutMs,
@@ -384,7 +390,7 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     let answers: RevisionAnswer[] | undefined;
     try {
       if ('edits' in outcome.output) {
-        ({ task: text, answers } = applyTargeted(run.task, lastWord, outcome.output, run.findings.length, (value) => redactor.freeText(value)));
+        ({ task: text, answers } = await applyTargeted(run.task, lastWord, outcome.output, scope, (value) => redactor.freeText(value)));
         if (!hasBody(text)) {
           throw new FactoryError('invalid_content', 'nothing is left below its front matter.');
         }
@@ -395,7 +401,13 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
       guardJiraWrite(run.task, text, run.ticket);
       checkTaskContent(run.ticket, text);
     } catch (error) {
+      if (run.signal.aborted) {
+        return cancelled(outcome.tokens);
+      }
       return fail('failed', error instanceof UnusableAnswer ? error.message : `The revision is not a usable Task file: ${errorText(error)}`, outcome.tokens);
+    }
+    if (run.signal.aborted) {
+      return cancelled(outcome.tokens);
     }
     // A targeted answer has passed its own check of the protected lines, which knows their places.
     const dropped = answers === undefined ? droppedProtected(run.task, text) : [];

@@ -25,7 +25,7 @@ import { type Job, type JobState, JobStore, TERMINAL_STATES } from '../src/jobs.
 import { type ChannelResult, type Notification, notifyTaskCheck, taskCheckNotification } from '../src/notify.js';
 import { readOnlyPlanCheck } from '../src/plan-revision-admission.js';
 import type { RevisionAnswer } from '../src/plan-revision-targeted.js';
-import { MAX_REVISION_FAILURES, PlanRevisions, REVISION_RETRY_MS, REVISION_WATCH_MS, type RevisionTarget } from '../src/plan-revision.js';
+import { MAX_REVISION_FAILURES, PlanRevisions, prepareRevision, REVISION_RETRY_MS, REVISION_WATCH_MS, type RevisionTarget } from '../src/plan-revision.js';
 import { type QueueEntry, QueueStore, RunQueue } from '../src/queue.js';
 import type { PlanCheckOf } from '../src/queue-plan.js';
 import type { QueueReads } from '../src/queue-reads.js';
@@ -35,7 +35,7 @@ import { Setup } from '../src/setup.js';
 import { type CheckMode, type CheckRecord, checkSettings, CheckStore, currentCheckSha256, TaskChecks, type TaskChecksOptions, taskSha256 } from '../src/task-check.js';
 import { type CheckGate, CHECKS_OFF_REASON, gateReader, manualCheckSettings, POLICY_INVALID, type TaskCheckPolicy } from '../src/task-check-settings.js';
 import { AutoChecks, planCheck, type WatchFolder } from '../src/task-check-auto.js';
-import { type CodexCheckSettings, type RevisionOutcome, runRevision } from '../src/task-check-codex.js';
+import { type CodexCheckSettings, type RevisionCheckout, type RevisionOutcome, runRevision } from '../src/task-check-codex.js';
 import type { PlanRevisionPatch } from '../src/workflow-schema.js';
 import { Rechecks, RETRY_AFTER_MS } from '../src/task-check-recheck.js';
 import { appendFix, checkNeed, observedTaskVersion, readTask, taskWriteLockPath, writeTask } from '../src/task-file.js';
@@ -3904,7 +3904,7 @@ test('plan revision: the list of skills of a settings file, through the real gat
   await takeSlot(rig);
   const prompts: string[] = [];
   rig.outcome = (target) => runRevision({
-    workspace: target.workspace, ticket: target.ticket, task: target.task, findings: target.findings, stateDir: rig.env.state, worktreeRoot: join(rig.env.state, 'worktrees'), configDir: rig.env.config, sandbox: true, signal: rig.revises.at(-1)!.signal,
+    workspace: target.workspace, ticket: target.ticket, task: target.task, findings: target.findings, record: target.record, stateDir: rig.env.state, worktreeRoot: join(rig.env.state, 'worktrees'), configDir: rig.env.config, sandbox: true, signal: rig.revises.at(-1)!.signal,
     prepare: async () => {
       const root = join(rig.env.state, `check-${target.ticket}`, 'repo');
       await mkdir(root, { recursive: true });
@@ -3951,7 +3951,7 @@ const answersWith = (edited: boolean, results: Array<RevisionAnswer['result']> =
 
 // The real run of a revision (runRevision) with a Codex that gives the output through the run's own
 // parse. The run's sandbox reads the Claude settings of the home, so the home is the test's own.
-function realRun(t: TestContext, rig: RevisionRig, output: (target: RevisionTarget) => unknown): (target: RevisionTarget) => Promise<RevisionOutcome> {
+function realRun(t: TestContext, rig: RevisionRig, output: (target: RevisionTarget) => unknown, prepare?: (target: RevisionTarget) => Promise<RevisionCheckout>): (target: RevisionTarget) => Promise<RevisionOutcome> {
   const { HOME } = process.env;
   t.after(() => {
     if (HOME === undefined) {
@@ -3966,6 +3966,9 @@ function realRun(t: TestContext, rig: RevisionRig, output: (target: RevisionTarg
     return runRevision({
       ...target, stateDir: rig.env.state, worktreeRoot: join(rig.env.state, 'worktrees'), configDir: rig.env.config, sandbox: true, signal,
       prepare: async () => {
+        if (prepare !== undefined) {
+          return prepare(target);
+        }
         const root = join(rig.env.state, `check-${target.ticket}`, 'repo');
         await mkdir(root, { recursive: true });
         return { root, images: [], remove: () => rm(dirname(root), { recursive: true, force: true }) };
@@ -4024,7 +4027,7 @@ test('targeted revision, through the real run: the edits of the same answer are 
   const long = `${'a'.repeat(70)} ${token} ${'b'.repeat(900)}`;
   const waiting = new Map<number, [line: string | null, reason: string]>([[1, [null, 'A nit can wait.']], [2, [null, 'Which file?']], [3, [line, long]], [8, [null, 'Who says it?']]]);
   rig.outcome = realRun(t, rig, (target) => ({
-    edits: [{ findings: [4], old: 'Change the README.', new: 'Change README.md.' }],
+    edits: [{ findings: [4], old: 'Change the README.', new: 'Change README.md.' }], scope_add: [], scope_remove: [],
     answers: target.findings.map((_finding, index) => {
       const [at, reason] = waiting.get(index + 1) ?? [null, 'It stands in the Task already.'];
       return { finding: index + 1, result: waiting.has(index + 1) ? 'waits' : index === 3 ? 'fixed' : 'dropped', reason, line: at };
@@ -4068,7 +4071,7 @@ test('targeted revision: the mode of the launch parses the answer and shapes the
     const held = new Promise<void>((resolve) => (release = resolve));
     rig.outcome = realRun(t, rig, async (target) => {
       await held;
-      return launched ? { edits: [], answers: [{ finding: 1, result: 'waits', reason: 'Which one?', line: null }] } : { task: `${target.task}Revised.\n` };
+      return launched ? { edits: [], scope_add: [], scope_remove: [], answers: [{ finding: 1, result: 'waits', reason: 'Which one?', line: null }] } : { task: `${target.task}Revised.\n` };
     });
     await revisionsStarted(rig, 1);
     rig.patch = { targeted: !launched };
@@ -4088,7 +4091,7 @@ test('targeted revision: the mode of the launch parses the answer and shapes the
 
 const CHOICES = 'Change the README.\n\n## Decisions taken without asking\n\n- One module.\n- One test.';
 // An answer for the one finding of a check: an edit of the plan's choices.
-const choice = (old: string, next: string) => () => ({ edits: [{ findings: [1], old, new: next }], answers: [{ finding: 1, result: 'fixed', reason: 'The code has it.', line: null }] });
+const choice = (old: string, next: string) => () => ({ edits: [{ findings: [1], old, new: next }], scope_add: [], scope_remove: [], answers: [{ finding: 1, result: 'fixed', reason: 'The code has it.', line: null }] });
 const wordsOf = async (rig: RevisionRig): Promise<string[]> => (await rig.history.read('app', 'W-1')).map((event) => `${event.kind} by ${event.by}${'planner' in event ? `, planner ${event.planner}` : ''}`);
 // The check that is due runs and ends with a blocker, which brings the next revision.
 async function nextRound(rig: RevisionRig): Promise<void> {
@@ -4837,7 +4840,7 @@ async function realFollowUps(t: TestContext, name: string, options: { changes?: 
   const given: NodeJS.ProcessEnv = { ...processEnv(rig.env), SF_REVIEW_MODEL: 'fake-checker', ...extra };
   const edited = LINES.slice(0, changes);
   rig.outcome = realRun(t, rig, (target) => (target.targeted !== true ? { task: edited.reduce((task, line) => task.replace(`\n${line}\n`, `\nchanged ${line}\n`), target.task) } : {
-    edits: edited.map((line) => ({ findings: [1], old: line, new: `changed ${line}` })),
+    edits: edited.map((line) => ({ findings: [1], old: line, new: `changed ${line}` })), scope_add: [], scope_remove: [],
     answers: [{ finding: 1, result: changes === 0 ? 'dropped' : 'fixed', reason: 'It says which.', line: null }],
   }));
   // The sessions of this process are those of the rig.
@@ -5209,6 +5212,70 @@ test('targeted revision: a failed save of the attempt or of the intent leaves th
   await rig.settle();
   assert.deepEqual([await roundsOf(rig), await noteOf(rig), await rig.row('W-1'), rig.asked.map((item) => item.text), rig.revises.length, rig.runner.starts], [[1, null], note, WAIT_ROW, [WAIT_QUESTION], 2, []]);
   assert.deepEqual([await rig.revisions.files.staged(W1), (await rig.history.read('app', 'W-1')).length], [undefined, 2]);
+});
+
+// The rig's own queue whose service stops right behind the first saved intent.
+const stopsBehindIntent = (self: RevisionRig): ConstructorParameters<typeof PlanRevisions>[0]['queue'] => {
+  let stopped = false;
+  return {
+    ...failingSaves(() => false)(self),
+    reviseEntry: (workspace, ticket, work) => self.queue.reviseEntry(workspace, ticket, (entry, save) => work(entry, async () => {
+      await save();
+      if (!stopped && entry?.revision?.apply != null) {
+        stopped = true;
+        self.revisions.close();
+        throw new Error('The service stopped.');
+      }
+    })),
+  };
+};
+
+test('a changed scope is saved with the front matter as it is: beside a finding about a sensitive file that waits, whose row and question quote the new line, also after a restart; after a stop behind the saved intent the staged text is written and the round counts once; an ordinary revision keeps the front matter of the checked text', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const extra = '# Jira estimate W-1: 3\npoints: 3\nscope: [README.md]\nsize: small\n';
+  for (const targeted of [true, false]) {
+    for (const cut of [false, true]) {
+      const what = `${targeted ? 'targeted' : 'ordinary'}${cut ? ', cut' : ''}`;
+      const rig = await revisionRig(`scope-saved-${targeted}-${cut}`, { rounds: 3 }, { patch: { targeted }, ...(cut ? { queue: stopsBehindIntent } : {}) });
+      await takeSlot(rig);
+      const text = await planned(rig, undefined, extra);
+      const base = await rig.check('W-1', ['major']);
+      const about = (path: string) => ({ kind: 'missing' as const, severity: 'major' as const, where: 'scope:', problem: `${path} is a file the change needs, and scope: does not name it.`, expected: `Add ${path} to scope:.` });
+      await rig.runner.store.write({
+        ...base, commit: execFileSync('git', ['-C', rig.repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        output: { ...base.output!, findings: [about('src/new.ts'), about('package.json')], files: [{ path: 'src/new.ts', action: 'create' }, { path: 'package.json', action: 'modify' }] },
+      });
+      const body = 'Change the README.\nSee README.md.';
+      rig.outcome = realRun(t, rig, () => (targeted ? {
+        edits: [{ findings: [1], old: 'Change the README.', new: body }], scope_add: [{ findings: [1], path: 'src/new.ts' }], scope_remove: [],
+        answers: [{ finding: 1, result: 'fixed', reason: 'It is needed.', line: null }, { finding: 2, result: 'waits', reason: 'The file is sensitive.', line: 'scope: [README.md]' }],
+      } : { task: planText('W-1', body, 'scope: [README.md, src/new.ts]\n') }), prepareRevision);
+      // Queued once the record is the last one: a look can start the revision at any time from here.
+      await rig.queue.add('app', 'W-1');
+      await rig.settle();
+      assert.deepEqual((await rig.revisions.files.attempts(W1)).map((attempt) => attempt.error), [null], what);
+      const line = 'scope: [README.md, src/new.ts]';
+      const saved = planText('W-1', body, targeted ? extra.replace('scope: [README.md]', line) : extra);
+      if (cut) {
+        assert.deepEqual([await taskOf(rig), (await rig.entry('W-1'))?.revision?.apply?.new_sha256, (await rig.revisions.files.staged(W1))?.text, rig.asked], [text, taskSha256(saved), saved, []], what);
+        rig.restart();
+        await rig.settle();
+      }
+      const kept = async (): Promise<void> => {
+        assert.deepEqual([await taskOf(rig), await roundsOf(rig), rig.revises.length, await wordsOf(rig)], [saved, [1, null], 1, ['written by context_owner', 'revised by factory, planner true']], what);
+        if (targeted) {
+          assert.equal(await rig.row('W-1'), `plan needs you: [major] scope:: the line "${line}" would have to change: The file is sensitive.`, what);
+          assert.equal(rig.asked.length, 1, what);
+          assert.ok(rig.asked[0]!.text.endsWith(`package.json is a file the change needs, and scope: does not name it. The line "${line}" would have to change. Why: The file is sensitive.`), rig.asked[0]!.text);
+        }
+      };
+      await kept();
+      rig.restart();
+      await rig.restartAuto();
+      await rig.settle();
+      await kept();
+    }
+  }
 });
 
 test('targeted revision: a replay after a restart whose note cannot be written leaves the intent, and the next restart ends the round once; the source text alone on disk, without the stage, counts none', async (t) => {

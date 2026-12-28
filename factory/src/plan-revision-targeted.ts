@@ -1,9 +1,11 @@
-// A targeted plan revision: Codex returns edits tied to findings and an answer for each finding.
-// The first fault refuses the whole answer. Lines that no edit replaces keep their bytes,
-// except for the ending of the last line where the end of the Task changes.
+// A targeted plan revision: Codex returns edits and changes of scope: tied to findings, and an answer
+// for each finding. The first fault refuses the whole answer. Lines that no edit replaces keep their
+// bytes, except for the ending of the last line where the end of the Task changes, and for the scope:
+// line where an operation changes it.
 import * as z from 'zod/v4';
 import type { CodexTask } from './gate.js';
 import { keptIndexes, PROTECTED_KINDS, staysProtected } from './plan-protection.js';
+import { changedScopeLine, type ScopeGrounds, scopePrompt } from './plan-revision-scope.js';
 import { issues } from './review.js';
 import { SKILL_BLOCKS_LINE } from './skills.js';
 import { TASK_DIR } from './task-file.js';
@@ -13,15 +15,20 @@ export const ANSWER_RESULTS = ['fixed', 'dropped', 'waits'] as const;
 
 // Findings are numbered from one, as the prompt lists them.
 const editSchema = z.strictObject({ findings: z.array(z.int()), old: z.string(), new: z.string() });
+const scopeAddSchema = z.strictObject({ findings: z.array(z.int()), path: z.string() });
+const scopeRemoveSchema = z.strictObject({ findings: z.array(z.int()), entry: z.string() });
 const answerSchema = z.strictObject({ finding: z.int(), result: z.enum(ANSWER_RESULTS), reason: z.string(), line: z.string().nullable() });
-export const targetedOutput = z.strictObject({ edits: z.array(editSchema), answers: z.array(answerSchema) });
+export const targetedOutput = z.strictObject({ edits: z.array(editSchema), scope_add: z.array(scopeAddSchema), scope_remove: z.array(scopeRemoveSchema), answers: z.array(answerSchema) });
 export type TargetedOutput = z.infer<typeof targetedOutput>;
 export type RevisionAnswer = z.infer<typeof answerSchema>;
 type Edit = z.infer<typeof editSchema>;
 
 const closed = (properties: Record<string, unknown>): Record<string, unknown> => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
+const NUMBERS = { type: 'array', items: { type: 'integer' } };
 export const TARGETED_SCHEMA: Record<string, unknown> = closed({
-  edits: { type: 'array', items: closed({ findings: { type: 'array', items: { type: 'integer' } }, old: { type: 'string' }, new: { type: 'string' } }) },
+  edits: { type: 'array', items: closed({ findings: NUMBERS, old: { type: 'string' }, new: { type: 'string' } }) },
+  scope_add: { type: 'array', items: closed({ findings: NUMBERS, path: { type: 'string' } }) },
+  scope_remove: { type: 'array', items: closed({ findings: NUMBERS, entry: { type: 'string' } }) },
   answers: { type: 'array', items: closed({ finding: { type: 'integer' }, result: { type: 'string', enum: [...ANSWER_RESULTS] }, reason: { type: 'string' }, line: { type: ['string', 'null'] } }) },
 });
 
@@ -58,7 +65,10 @@ const MAY_CHANGE: Record<LastWord, readonly string[]> = {
 };
 
 // The caller supplies the sentence about the tools and the numbered findings, which both modes share.
-export function targetedPrompt(ticket: string, task: string, { lastWord, tools, findings, skills = '' }: { lastWord: LastWord; tools: string; findings: readonly string[]; skills?: string | undefined }): string {
+export function targetedPrompt(ticket: string, task: string, { lastWord, tools, findings, scope: grounds, skills = '' }: {
+  lastWord: LastWord; tools: string; findings: readonly string[]; scope: Pick<ScopeGrounds, 'expected' | 'sensitive'>; skills?: string | undefined;
+}): string {
+  const scope = scopePrompt(task, lastWord, grounds);
   return [
     `You revise the Task file of ticket ${ticket}: you answer each finding of its plan check below (the Claude check and the Codex check), and you change only what a finding names. An Implementer, or the steps of its workflow where it has none, carries the Task out afterwards without a design decision of their own.`,
     tools,
@@ -70,14 +80,17 @@ export function targetedPrompt(ticket: string, task: string, { lastWord, tools, 
     '- Keep old as short as it can be and still stand there once. Edits do not overlap, and each one changes something.',
     '- findings holds the numbers of the findings that the edit answers: at least one, each once. Several edits may name one finding.',
     '',
+    'The scope: line of the front matter:',
+    ...scope.rules,
+    '',
     'Answers: give every finding exactly one, with its number, a result, a reason of one line, and a line.',
-    '- fixed: your edits resolve it. At least one edit names it. No edit names a finding with another result.',
+    '- fixed: your edits, scope_add or scope_remove resolve it. At least one item of these arrays names it. None names a finding with another result.',
     '- dropped: the finding does not hold. What it misses stands in the Task already, or the code shows otherwise. The reason says where. Never drop a finding that holds.',
-    '- waits: the finding holds, and a person decides it. That is so when its answer would change what the user sees or does, would split the Task, or needs a change to a protected line or to the front matter. It is also so when a choice is missing that neither the code nor a recorded rule settles, also where you could guess it, and when you cannot tell whose a decision is. The reason says what is to decide.',
-    `- line is null, except for a finding that waits because of a protected line or a line of the front matter: then it is that line, word for word.${lastWord === 'unknown' ? ' For a blank line it is the nearest line of the body above it that is not blank, or below it where none stands above.' : ''}`,
+    '- waits: the finding holds, and a person decides it. That is so when its answer would change what the user sees or does, would split the Task, or needs a change to a protected line or to the front matter that is not allowed here. It is also so when a choice is missing that neither the code nor a recorded rule settles, also where you could guess it, and when you cannot tell whose a decision is. The reason says what is to decide.',
+    `- line is null, except for a finding that waits because of a protected line or a line of the front matter: then it is that line, word for word. ${scope.waitsOn}${lastWord === 'unknown' ? ' For a blank line it is the nearest line of the body above it that is not blank, or below it where none stands above.' : ''}`,
     '',
     'What you may change:',
-    '- The front matter (the leading block between the --- lines) may not change.',
+    `- The front matter (the leading block between the --- lines) may not change${scope.allowed ? ', except for its scope: line through scope_add and scope_remove' : ''}.`,
     ...MAY_CHANGE[lastWord],
     '- After the edits every protected line still stands where it is protected. So add no heading, list marker or blank line that takes one out of its section, its paragraph or its item.',
     '',
@@ -89,7 +102,7 @@ export function targetedPrompt(ticket: string, task: string, { lastWord, tools, 
     'Also:',
     '- Refer to the repository\'s files by repository-relative paths only, never by an absolute path or a path outside the repository.',
     '- Comply with the repository\'s architecture decision records (ADRs), and add no requirement of your own.',
-    '- Answer with JSON matching the output schema: edits and answers.',
+    '- Answer with JSON matching the output schema: edits, scope_add, scope_remove and answers.',
     '',
     ...(skills === '' ? [] : [SKILL_BLOCKS_LINE, skills, '']),
     'Findings:',
@@ -138,7 +151,7 @@ export function hasBody(task: string): boolean {
   return lines.slice(bodyStart(lines)).some((line) => !isBlank(line.text));
 }
 
-function checkAnswers({ edits, answers }: TargetedOutput, count: number, mayWaitOn: ReadonlySet<string>): void {
+function checkAnswers({ edits, scope_add: add, scope_remove: remove, answers }: TargetedOutput, count: number, mayWaitOn: ReadonlySet<string>): void {
   const known = (finding: number): void => void (finding >= 1 && finding <= count || refuse(`finding ${finding} is not in the list.`));
   const given = new Map<number, RevisionAnswer>();
   for (const answer of answers) {
@@ -164,24 +177,27 @@ function checkAnswers({ edits, answers }: TargetedOutput, count: number, mayWait
     }
   }
   const named = new Set<number>();
-  for (const [index, { findings }] of edits.entries()) {
-    if (findings.length === 0) {
-      refuse(`edit ${index + 1} names no finding.`);
-    }
-    for (const finding of findings) {
-      known(finding);
-      if (findings.indexOf(finding) !== findings.lastIndexOf(finding)) {
-        refuse(`edit ${index + 1} names finding ${finding} more than once.`);
+  for (const [kind, items] of [['edit', edits], ['scope_add', add], ['scope_remove', remove]] as const) {
+    for (const [index, { findings }] of items.entries()) {
+      const what = `${kind} ${index + 1}`;
+      if (findings.length === 0) {
+        refuse(`${what} names no finding.`);
       }
-      if (given.get(finding)!.result !== 'fixed') {
-        refuse(`edit ${index + 1} names finding ${finding}, which is not answered as fixed.`);
+      for (const finding of findings) {
+        known(finding);
+        if (findings.indexOf(finding) !== findings.lastIndexOf(finding)) {
+          refuse(`${what} names finding ${finding} more than once.`);
+        }
+        if (given.get(finding)!.result !== 'fixed') {
+          refuse(`${what} names finding ${finding}, which is not answered as fixed.`);
+        }
+        named.add(finding);
       }
-      named.add(finding);
     }
   }
   for (const { finding, result } of answers) {
     if (result === 'fixed' && !named.has(finding)) {
-      refuse(`finding ${finding} is answered as fixed and no edit names it.`);
+      refuse(`finding ${finding} is answered as fixed, and no edit and no change of scope: names it.`);
     }
   }
 }
@@ -271,13 +287,17 @@ export interface TargetedRevision {
 
 // lastWord picks the protected lines, before the edits and after them. Throws UnusableAnswer on the
 // first fault. Redaction comes after matching, so an edit can name a line that redaction changes.
-export function applyTargeted(task: string, lastWord: LastWord, output: TargetedOutput, count: number, redact: (text: string) => string): TargetedRevision {
+export async function applyTargeted(task: string, lastWord: LastWord, output: TargetedOutput, grounds: ScopeGrounds, redact: (text: string) => string): Promise<TargetedRevision> {
   const lines = linesOf(task);
   const from = bodyStart(lines);
   const guarded = keptIndexes(task, lastWord);
   const what = lastWord === 'unknown' ? 'every line, because no planner is known to have written it' : PROTECTED_KINDS;
   const mayWaitOn = new Set([...lines.slice(1, Math.max(1, from - 1)), ...guarded.map((index) => lines[index]!)].map((line) => line.text.trim()).filter((text) => text !== ''));
-  checkAnswers(output, count, mayWaitOn);
+  checkAnswers(output, grounds.findings.length, mayWaitOn);
+  const scope = await changedScopeLine(task, lastWord, output, grounds);
+  if (scope !== undefined && 'fault' in scope) {
+    throw new UnusableAnswer(scope.fault);
+  }
   const placed = output.edits.map((edit, index) => place(lines, from, edit, index + 1)).sort((a, b) => a.start - b.start);
   const kept = new Set(guarded);
   const result: Line[] = [];
@@ -296,12 +316,19 @@ export function applyTargeted(task: string, lastWord: LastWord, output: Targeted
   // The Task ends as before: with an ending, or without one when its last line had none.
   const last = ended.at(-1)!;
   ended[ended.length - 1] = { ...last, eol: lines.at(-1)!.eol === '' ? '' : last.eol };
+  // No edit reaches the front matter, so its lines keep their places.
+  if (scope !== undefined) {
+    const at = lines.findIndex((line) => line.text === scope.before);
+    ended[at] = { ...ended[at]!, text: scope.after };
+  }
   const revised = ended.map((line) => line.text + line.eol).join('');
   if (!staysProtected(task, revised, lastWord)) {
     refuse('a protected line of the Task is free after the edits.');
   }
+  // A finding that waits on the scope: line shows it as the saved Task has it.
+  const shown = (line: string): string => (line.trim() === scope?.before ? scope.after : line.trim());
   return {
     task: revised,
-    answers: output.answers.map((answer) => ({ ...answer, reason: redact(answer.reason.trim()), line: answer.line === null ? null : redact(answer.line.trim()) })),
+    answers: output.answers.map((answer) => ({ ...answer, reason: redact(answer.reason.trim()), line: answer.line === null ? null : redact(shown(answer.line)) })),
   };
 }

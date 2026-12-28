@@ -655,6 +655,25 @@ what the steps before it asked for, and the reviews follow without the step and 
 several of them no other step may stand between Implement and Fix. The form adds each one behind the last,
 and offers no second one where such another step stands.
 
+A step there can also run a command or ask you something, written as in
+[a workflow of your own](#a-workflow-of-your-own):
+
+```yaml
+insert_after:
+  - after: implement
+    step: {id: no_debugger, action: run, shell: "! git grep --untracked -n 'debugger;' -- src"}
+  - after: implement
+    step: {id: looks_right, action: ask, text: "Does the new page look right?"}
+```
+
+They stand in one row with the steps that read, in the order of the file. The command reads the changed
+code and writes nothing. Exit code 0 and your **Yes** go on. When the command fails, or you say **No**, the
+rest of the row still runs, and the Implementer gets the end of the output, or your question with your
+words, in the same one Fix. After that Fix neither comes again, so what has to pass at the end belongs in
+the tests. When nobody knows how a command ended, the job waits for you at `own_command_unknown`: **Retry**
+runs it again, **It passed** and **It failed** say how it ended. At that stop and at a question a message
+has to wait. You write, change and remove both in the file.
+
 A workspace that uses the shared file can change the step for itself:
 
 ```yaml
@@ -670,9 +689,8 @@ reviews and replaces none of them. If it fails, the job stops at
 `review_failed` ([When a job stops](when-a-job-stops.md#errors-of-the-reviewers)).
 
 Not possible yet: a step at another place than before or after Implement or, for the plan, with the plan check
-([A step that reads the plan](#a-step-that-reads-the-plan)); one that changes the code or the plan; a
-command as the reader; one that asks you what to do with its comments; and another step after the job
-than the message below. A file that asks for one is refused when it is checked, and the message says what to
+([A step that reads the plan](#a-step-that-reads-the-plan)); one that changes the code or the plan; and
+another step after the job than the message below. A file that asks for one is refused when it is checked, and the message says what to
 write instead.
 
 #### Before the Implementer begins

@@ -95,10 +95,12 @@ reviewing, each with a fresh context.
    branch: `sf workspace add my-app --read ~/work/my-app --handoff off`, and set
    `SF_GITHUB_TOKEN` (or `SF_GITLAB_TOKEN`) in `secrets.env` so the factory can open and merge merge
    requests.
-3. Discuss the plan with the coordinator. It writes each ticket's Task file directly into
-   `~/work/my-app/.software-factory/` with the whole design: goal, decisions, behaviour, out of
-   scope, tests, docs, acceptance, the Review brief, `scope` and `lands_after`. It asks you the
-   decisions only you can make before writing.
+3. Discuss the plan with the coordinator. It writes each ticket's Task file into
+   `~/work/my-app/.software-factory/` with `write_task` of the factory's MCP server (`sf mcp-url`), with
+   the whole design: goal, decisions, behaviour, out of scope, tests, docs, acceptance, the Review brief,
+   `scope` and `lands_after`. It asks you the decisions only you can make before writing. A file that is
+   copied there by hand works too, but the factory then does not know that a planner wrote it, and a
+   targeted plan revision only adds lines to it.
 4. It runs the Task check on larger Task files (`sf check-task my-app APP-12`) and fixes what it
    finds.
 5. It queues the tickets (`sf queue add my-app APP-12`, `sf queue limit 3`) and waits for the jobs

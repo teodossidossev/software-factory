@@ -6425,8 +6425,10 @@ with `write_task` instead. A save makes the last plan check stale.
 
 **History.** The factory records each write of a Task file in
 `<state dir>/tickets/<workspace>/<ticket>/history.jsonl`, append-only, one line `{ts, kind, by,
-sha256}` (the sha256 of the text written; a Fix section adds its number `fix`): `created` by `you`
+sha256}` (the sha256 of the text written; a Fix section adds its number `fix`, and a plan revision `planner: true`
+while the last word on the text is the planner's): `created` by `you`
 (New ticket), `written` by `context_owner` (`write_task`), `edited` by `you` (Save on the page),
+`revised` by `factory` (a plan revision; the field decides what the next targeted one may change),
 `fix_added` by `factory` (each `## Fix N`; by `you` for the Fix of your *Must fix* on a resuming
 stop, "Fix N added by the factory for your Must fix"). The page's History merges them, newest first, with what
 the state directory already has: every Task check (`<state dir>/checks/…`) and every job of the

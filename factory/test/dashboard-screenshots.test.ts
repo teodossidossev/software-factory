@@ -1350,15 +1350,15 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual((archived.messages as MessageView[]).map(({ step, status, attempts, text }) => [step, status, attempts, text]), [['tell_team', 'sent', 1, 'SF-6 is merged: The factory lands its own ready jobs https://example.invalid/software-factory/pull/405']]);
   assert.deepEqual(PAGES.get(LANDING_MR[1]!), { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' });
   // The archived run of own steps: what each step left, by its created_at only, on a page that waits for
-  // the comment, the controls of the three files and the step that was left out. Its files answer for
-  // this run alone. Jobs has the same run, counted as completed.
+  // the comment, the controls of the four files and the step that was left out. Its files answer for
+  // this run and the visit that left them alone. Jobs has the same run, counted as completed.
   const results = jsonOf('/api/jobs/fixture/SF-36/archived-mr', 'run=2026-12-10T09:00:00.000Z') as ArchivedResultsView;
   assert.deepEqual([results.kind, results.steps!.map(({ step, state }) => [step, state])], ['results', [
     ['read_greetings', 'saved'], ['count_letters', 'saved'], ['shorten', 'left_out'], ['go_on', 'saved'], ['compare_greetings', 'saved'],
   ]]);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-36/archived-mr', new URLSearchParams('run=2026-12-09T09:00:00.000Z')), undefined);
   assert.deepEqual(PAGES.get(RESULTS), {
-    selector: '#archived-mr:has([data-own-step="read_greetings"] .findings):has([data-own-step="count_letters"] img[data-loaded]):has([data-own-step="count_letters"] audio)'
+    selector: '#archived-mr:has([data-own-step="read_greetings"] .findings):has([data-own-step="read_greetings"] [aria-label="Read text of greetings.md"]):has([data-own-step="count_letters"] img[data-loaded]):has([data-own-step="count_letters"] audio)'
       + ':has([data-own-step="count_letters"] [aria-label="Read text of letters.csv"]) [data-own-step="shorten"]',
     text: 'Left out.',
   });
@@ -1366,6 +1366,15 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const archivedFile = (path: string, changed: Record<string, string> = {}): ReturnType<typeof fixtureReply> => fixtureReply('/api/jobs/fixture/SF-36/step-file', new URLSearchParams({ run: results.created_at, attempt: left.attempt, iteration: '0', path, view: 'info', ...changed }));
   assert.deepEqual([left.exit_code, left.files!.map(({ path }) => (archivedFile(path)!.body as StepFileInfo).kind)], [0, ['picture', 'sound', 'text']]);
   assert.deepEqual([archivedFile('letters.csv', { run: '2026-12-09T09:00:00.000Z' }), archivedFile('letters.csv', { attempt: results.steps![0]!.result!.attempt })], [undefined, undefined]);
+  // The session's text: what it is, its three lines, and no reply under the command's visit or any other address.
+  const greeted = results.steps![0]!.result!;
+  const greetingsFile = (changed: Record<string, string> = {}): ReturnType<typeof fixtureReply> => archivedFile('greetings.md', { attempt: greeted.attempt, ...changed });
+  const greetings = '- Formal: Good day. We are happy you came.\n- Casual: Hello!\n- With a name: Hello, reader!\n';
+  assert.deepEqual(greeted.files, [{ path: 'greetings.md', bytes: Buffer.byteLength(greetings) }]);
+  assert.deepEqual([greetingsFile(), greetingsFile({ view: 'preview' })], [{ kind: 'json', body: { kind: 'text', type: 'text/plain; charset=utf-8' } }, { kind: 'text', body: greetings, contentType: 'text/plain; charset=utf-8' }]);
+  for (const [name, value] of [['run', '2026-12-09T09:00:00.000Z'], ['attempt', left.attempt], ['iteration', '1'], ['path', 'letters.csv'], ['view', 'x']] as const) {
+    assert.equal(greetingsFile({ [name]: value }), undefined, name);
+  }
   const period = jsonOf('/api/stats', 'weeks=6&workspace=fixture') as StatsPayload;
   assert.deepEqual(period.jobs.filter((job) => job.state === 'completed').map((job) => [job.ticket, job.archived, job.created_at, job.completed_at]), [['SF-36', true, results.created_at, '2026-12-10T09:25:00.000Z']]);
   assert.deepEqual([period.totals.jobs_finished, period.completed_runs?.weeks.map(({ count }) => count), period.completed_runs?.median_elapsed_s], [{ total: 4, pushed: 3, aborted: 0, failed: 0, completed: 1 }, [1, 0, 0, 0, 0, 0], 1500]);

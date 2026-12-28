@@ -366,7 +366,7 @@ interface JobDetail {
   job: JobSummary;
   // Only for a workflow without an Implementer, also after its end.
   own_steps?: OwnStepsView;
-  // Only for a workflow where a command leaves files: from a step's ID to the session of its last
+  // Only for a workflow where a step leaves files: from a step's ID to the session of its last
   // visit, for the visits that left some.
   step_files?: { latest: Record<string, string> };
   iterations: IterationRow[];
@@ -417,8 +417,8 @@ interface JobDetail {
     // For a skill result, this is the workflow step ID that produced it.
     step_id?: string;
     // What a workflow step's launch left. Only a command has exit_code, null when it ended without
-    // one, and files, when it left some. Only a step that a person answered has answer. Only a judgement
-    // has changes_requested.
+    // one. A command or a session has files, when it left some. Only a step that a person answered has
+    // answer. Only a judgement has changes_requested.
     own?: {
       workflow_attempt: string; started_at: string; ended_at: string; summary: string; error: string | null; left_out: number;
       exit_code?: number | null; files?: Array<{ path: string; bytes: number; sha256: string }>; answer?: 'yes' | 'no'; changes_requested?: number; routable: boolean;

@@ -335,6 +335,7 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
   if (result.metrics.codex !== undefined) {
     node.append(el('div', 'expected', rrMetricsLine(result.metrics.codex, 'Codex: ')));
   }
+  node.append(...latestFileRows(result));
   if (result.findings.length > 0) {
     const list = el('ul', 'findings');
     const ordered = RR_SEVERITIES.flatMap((severity) => result.findings.filter((finding) => finding.severity === severity));

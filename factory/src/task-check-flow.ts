@@ -106,9 +106,10 @@ function quoted(redacted: string): string {
 }
 
 function stepLine({ id, action, command, text, files, findings, skills = [], when }: Step, bindings: Template['bindings'], redactor: Redactor): string {
+  const writes = files === undefined ? '' : `; it writes ${files.join(', ')}`;
   const does = handlerIn(bindings.actions, action) === OWN_QUESTION_HANDLER && typeof text === 'string' ? `the question ${quoted(questionLine(text, redactor))}, which a person answers with Yes or No`
-    : command === undefined ? `a read-only session with the skills ${skills.join(', ')}`
-    : `the command ${quoted(redactor.freeText(plainShell(bindings, command) ?? command))}, with a read-only tree and no network${files === undefined ? '' : `; it writes ${files.join(', ')}`}`;
+    : command === undefined ? `a ${files === undefined ? 'read-only ' : ''}session with the skills ${skills.join(', ')}${writes}`
+    : `the command ${quoted(redactor.freeText(plainShell(bindings, command) ?? command))}, with a read-only tree and no network${writes}`;
   return `${id}: ${does}${findings === 'fail' ? '; it fails when it asks for a change' : ''}${when === undefined ? '' : `; it runs only when ${JSON.stringify(when)}`}`;
 }
 

@@ -2000,6 +2000,32 @@ test('Review results show the files of the last visit alone: with the same resul
   assert.deepEqual([where(), sound.paused], [[], true]);
 });
 
+test('a step with skills shows its files in Review results on its last visit alone, also one that asks for changes, between its facts and its comments, and a file can be downloaded', async () => {
+  const visit = (attempt: string, files: Named | undefined, own: object = {}) => ({
+    ...result('skill', attempt, 0, 'changes_requested' in own ? 'fail' : 'pass', [finding('advice', 'README.md', 1, '[change] Name the audience.', 'draw')], { role: 'advisory', model: 'opus', seconds: 5, cost_usd: 0.05 }),
+    step_id: 'draw', own: { error: null, ...own, ...(files === undefined ? {} : { files }) },
+  });
+  for (const [own, verdict] of [[{}, 'pass'], [{ changes_requested: 1, error: 'It asks for 1 change.' }, 'asks for 1 change']] as const) {
+    const shown = { ...filesDetail(RUN, null, []), review_results: [visit(FIRST, [WORDS]), visit(SECOND, [WORDS], own)], step_files: { latest: { draw: SECOND } } } as unknown as FilesDetail;
+    const files = await openFiles(shown);
+    const [earlier, last] = files.page.$('review-results-body').querySelectorAll('[data-attempt]') as [FakeElement, FakeElement];
+    assert.deepEqual([earlier, last].map((attempt) => [attempt.dataset.attempt, attempt.querySelector('.verdict')!.textContent, attempt.querySelectorAll('.step-file').length]), [[FIRST, 'pass', 0], [SECOND, verdict, 1]]);
+    assert.match(earlier.textContent, /Name the audience\./);
+    const [facts, rows, comments] = (last.children as FakeElement[]).slice(-3);
+    assert.match(facts!.textContent, /opus/);
+    assert.equal(rows!.querySelector('.step-file-path')!.textContent, 'notes.txt (12 B)');
+    assert.match(comments!.textContent, /Name the audience\./);
+
+    const row = files.row('review-results-body', WORDS.path);
+    await answer(files, files.reads('info')[0]!, 200, TEXT);
+    assert.deepEqual(controls(row), ['Download notes.txt', 'Read text of notes.txt']);
+    control(row, 'Download notes.txt')!.click();
+    assert.equal(new URL(files.reads('download')[0]!.path, 'http://page/').searchParams.get('attempt'), SECOND);
+    await answer(files, files.reads('download')[0]!, 200, new Blob(['Hello, reader']));
+    assert.deepEqual(files.saved.map((link) => link.download), ['notes.txt']);
+  }
+});
+
 test('both lists share the first read of a file, a waiting read whose row is gone never starts, and an error of the player or of the picture asks past the kept answer', async () => {
   const many: Named = ['1', '2', '3', '4', '5'].map((name) => ({ path: `${name}.txt`, bytes: 1 }));
   const files = await openFiles(filesDetail(RUN, FIRST, many));

@@ -112,8 +112,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [CAP_PAGE, { selector: '#job:has(#msg:not([hidden])):has(#answer-yes-button.primary ~ #answer-no-button):has(#job-own-steps [aria-current="step"]) #stopblock', text: 'Is its result good enough to go on?' }],
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
   [ARCHIVED_PAGE, { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' }],
-  // The files of its command are drawn after their reads, as on the completed job's page.
-  [RESULTS_PAGE, { selector: `#archived-mr:has([data-own-step="read_greetings"] .findings)${[
+  // The files of its session and of its command are drawn after their reads.
+  [RESULTS_PAGE, { selector: `#archived-mr:has([data-own-step="read_greetings"] .findings):has([data-own-step="read_greetings"] [aria-label="Read text of greetings.md"])${[
     'img[data-loaded]', 'audio', '[aria-label="Read text of letters.csv"]',
   ].map((file) => `:has([data-own-step="count_letters"] ${file})`).join('')} [data-own-step="shorten"]`, text: 'Left out.' }],
   [`#${WS}/SF-11/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],

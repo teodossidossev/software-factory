@@ -2699,6 +2699,8 @@ test('job client: the head says the step in one sentence and the row what holds 
     ...(['skill', 'command', 'question'] as const).map((kind, index): (typeof cases)[number] => ['needs_human', ownStep('listen', kind, 'asks', { visits: 4 - index, capped: true }), stop('workflow_edge_question', AT_CAP),
       `Listen waits for your answer, ${['4th', '3rd', '2nd'][index]} time`, `your answer, ${['4th', '3rd', '2nd'][index]} time`, /^The step listen sent the work back to score 3 times, the most this workflow allows\. Is its result good enough to go on\?/]),
     ['needs_human', ownStep('score', 'command', 'failed', { exit_code: 2 }), stop('own_command_failed', 'The step score failed. It ended with exit code 2.'), 'Score failed', 'failed, exit code 2', /^The step score failed\. It ended with exit code 2\./],
+    // A command that did not write its file: its exit code gives no reason, and the stop does.
+    ['needs_human', ownStep('score', 'command', 'failed', { exit_code: 0 }), stop('own_command_failed', 'The step score failed. It did not write report.md.'), 'Score failed', 'failed', /^The step score failed\. It did not write report\.md\./],
     ['needs_human', ownStep('score', 'skill', 'failed'), stop('own_step_failed', 'The step score failed. No answer. Run sf retry to run it again.'), 'Score failed', 'failed', /^The step score failed\. No answer\./],
     ['needs_human', ownStep('like_it', 'question', 'failed', { answer: 'no' }), stop('workflow_edge_cap', 'An edge reached its cap.'), 'Like it failed', 'you said No', /./],
     ['needs_human', ownStep('read_notes', 'skill', 'passed'), stop('workflow_state_invalid', 'The state cannot be read.'), 'Stopped at Read notes', 'done', /./],

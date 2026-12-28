@@ -6801,6 +6801,15 @@ method rule of each path, and builds one context the other modules share (SF-188
 - `src/dashboard-changes.ts`: the change feed: the event streams and what they are told after a
   change.
 - `src/dashboard-routes.ts`: `POST_ROUTES`, the job and queue actions (below).
+- `src/dashboard-response.ts`: sends the bodies, with gzip where the body and the request allow it
+  (SF-691). The event stream, a ticket's attachments, and the pictures, sounds and downloads of a
+  step's files have writers of their own and stay plain.
+
+A text of 1,024 bytes or more goes out with `Content-Encoding: gzip` when `Accept-Encoding` allows
+it, on both listeners: JSON, `text/*`, SVG, and YAML that is UTF-8. The page's own files are
+compressed once, when the dashboard starts. An answer to `HEAD` or to a request with `Range` stays
+plain, and so does a body that could not be compressed. Every answer that could be compressed has
+`Vary: Accept-Encoding`. There is no setting for it.
 
 The stream tells the pages what changed: the changes that arrive
 within one tick are merged and sent once, one event per changed kind (`jobs`, then a `job` event

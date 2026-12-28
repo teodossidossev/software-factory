@@ -572,6 +572,9 @@ refused), and the factory's test command passed in a sandbox without network on 
   - A foreign web page cannot act on it, nor show it inside a frame to trick a click
     (`frame-ancestors 'none'`, `X-Frame-Options: DENY`).
   - No token is written to a log.
+  - Compressed answers give nothing away by their length: none of them joins a secret of the factory
+    with text that a caller without the token can choose. The token stands in the address, and its
+    cookie in a header.
   - The coordinator's state (its status, its open questions and its chat link) is a local file
     in the state directory. `sf coordinator`, through `sf serve`, writes it. One route of the
     dashboard's server writes one thing in it, the time of a request for a status, through

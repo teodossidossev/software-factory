@@ -596,8 +596,8 @@ Workflow settings shows each of these lists and where it comes from.
 
 ### A step of your own
 
-Claude can read every change by a skill of your choice right after Implement, before the reviews. In
-**Steps** in Workflow settings, choose "Add a step" after Implement and pick a skill. For all workspaces
+Claude or Codex can read every change by a skill of your choice right after Implement, before the
+reviews. In **Steps** in Workflow settings, choose "Add a step" after Implement and pick a skill. For all workspaces
 that use the shared settings, choose "All workspaces" first.
 
 Or add the step to a workspace's file, or to the shared file for all workspaces:
@@ -620,6 +620,11 @@ insert_after:
 `id` is a name of your choice. `skills` lists one or more installed skills (`sf skills` shows them).
 Without `model` and `effort` the step uses the settings `SF_REVIEW_MODEL` and `SF_REVIEW_EFFORT`. It
 has 10 minutes; set `timeout_ms` for another limit.
+
+With `executor: codex` Codex reads instead of Claude. Its model and effort are then the ones of Codex:
+leave both out to use `SF_CODEX_MODEL` and `SF_CODEX_EFFORT`. The job's page shows its tokens and no
+price, and Stats counts them in no total. In a workflow of own steps alone every step with skills can
+have either reader, but only Claude can leave files.
 
 The step reads the version Implement ended with, in a session of its own, and changes nothing. It
 does not run again after a Fix. What happens with its comments, of which at most 30 are kept:
@@ -649,8 +654,8 @@ reviews and replaces none of them. If it fails, the job stops at
 
 Not possible yet: a second step after Implement (name both skills in one step instead); a step at another
 place than after Implement or, for the plan, with the plan check
-([A step that reads the plan](#a-step-that-reads-the-plan)); one that changes the code or the plan; Codex or
-a command as the reader; one that asks you what to do with its comments; and another step after the job
+([A step that reads the plan](#a-step-that-reads-the-plan)); one that changes the code or the plan; a
+command as the reader; one that asks you what to do with its comments; and another step after the job
 than the message below. A file that asks for one is refused when it is checked, and the message says what to
 write instead.
 
@@ -705,8 +710,8 @@ took it but did not answer within ten seconds.
 
 #### A step that reads the plan
 
-Claude can also read the plan itself by a skill of your choice, before the job starts. Add the step to a
-workspace's file, or to the shared file for all workspaces:
+Claude or, with `executor: codex`, Codex can also read the plan itself by a skill of your choice, before
+the job starts. Add the step to a workspace's file, or to the shared file for all workspaces:
 
 ```yaml
 schema_version: 1
@@ -722,7 +727,7 @@ insert_after:
 ```
 
 Whenever the plan check runs, the step reads the same plan at the same time, in a session of its own that
-changes nothing. Without `model` and `effort` it has those of the plan check. It has 10 minutes; set
+changes nothing. Without `model` and `effort` it has those of its reader's plan check. It has 10 minutes; set
 `timeout_ms` for another limit. At most 30 of its findings are kept. You can add several such steps, and a
 workspace can change one of the shared file under `steps`, by its `id`.
 
@@ -740,7 +745,7 @@ A step with `findings: comments` that fails holds nothing.
 
 Three things to know:
 
-- Every step is one more Claude session at every check of every version of a plan.
+- Every step is one more session at every check of every version of a plan.
 - A plan that needs no plan check starts without the step. The ticket's page then says that the step has not
   read this plan. `check: required` in the plan's front matter makes the start from the queue wait for both.
 - **Start anyway** goes past the step as it goes past the plan check.

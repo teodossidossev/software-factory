@@ -946,15 +946,18 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   code: `Only the workflow files decide whether the last review runs; remove last_review:skills from
   the Task's overrides.` `last_review:enabled` is refused as any step's `enabled` is.
 - **A step of a workspace's own** (ADR 0006, amendment 2026-12-24; `src/execution/own-step.ts`). A
-  settings file inserts it with `insert_after` right after `implement`, with `executor: claude`,
-  `action: skill` and at least one skill: a read-only Claude session, the last review's in its
-  tools, sandbox and answer, reads the version Implement ended with. `findings` says where its
+  settings file inserts it with `insert_after` right after `implement`, with `executor: claude` or
+  `executor: codex`, `action: skill` and at least one skill: a read-only session, for Claude the
+  last review's in its tools, sandbox and answer, reads the version Implement ended with. `findings` says where its
   comments of the kind `change` lead: `fix` (also when the field is absent) to one Fix before the
   reviews, by the transition `<id>-fix` that the loader adds after the template's; `comments`
   nowhere, they stay on the job's page. A third value, `fail`, stands only in a workflow of own
   steps alone (below). Only such a step takes `findings`, and a workspace's file may change it on a
   step the shared file inserts. `model`, `effort` and `timeout_ms` default to `SF_REVIEW_MODEL`,
-  `SF_REVIEW_EFFORT` and 10 minutes. The step has no `session`, `hooks`, `principles`, `escalate`,
+  `SF_REVIEW_EFFORT` and 10 minutes, for Codex to `SF_CODEX_MODEL` and `SF_CODEX_EFFORT`, then to
+  Codex's own configuration. Codex reads the same prompt in the gate's read-only sandbox, without
+  network: it may run read-only commands. Its result and its event name it with its tokens
+  (`metrics.executor`, `cost_usd: null`); they are in no cost of the job and in no total of Stats. The step has no `session`, `hooks`, `principles`, `escalate`,
   `budget` or `floor`, and after `implement` stands at most one step with the action `skill` (those
   with `after: task_check` read the plan: section Task check). It does not run with `SF_REVIEW=off`.
   What it says is redacted, recorded per session (`skill.result-<attempt>.json`, an `own_step`
@@ -1006,7 +1009,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   hashes before the launch. A difference, or a step with `files` whose result is lost, stops the job at
   `own_command_failed` before the command starts; Retry compares them again.
 - **The files of a step with skills** (`src/execution/own-step-session.ts`). In a workflow of own
-  steps alone a step with `action: skill` may name `files` by the same rules, but no `.env`, no
+  steps alone a step with `executor: claude` and `action: skill` may name `files` by the same rules, but no `.env`, no
   `.env.*` and no path that ends in white space, because its session is denied them. Its session
   gets the tools Write and Edit for its `SF_OUT` alone, a fresh folder outside the worktree, the
   job's folder and the scratch folder, and loads no settings source, so it does not read the

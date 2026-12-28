@@ -247,6 +247,16 @@ Label example:
   the page could not learn what the file is, it offers Download and Try again. When the page draws
   them again while the job runs, a sound plays on, opened text stays open and a download goes on.
   All of it ends when another job, another run of the ticket or another page is opened.
+- The Board is the parent of the archived run's page. Its address keeps the `/mr` ending.
+- A run of own steps alone has the heading “<ticket>: results of an archived run”. Its latest step
+  results are open in workflow order, with the job page's file controls. The page offers reading and
+  downloading; it has no job actions and no message box.
+- After Archive of such a run its results replace the open job page, with the focus on their
+  heading. A reply that comes after the person left the job's page does not take them back.
+- A failed read of the results offers “Retry”. Leaving the page drops late reads and the state of
+  its files.
+- Stats → Jobs has a “View results” link on each archived completed row, for that row's run. A saved
+  address opens the run also after its row has left the period.
 - The Stream and Review results name Codex on a step that it read, and show the tokens it reported,
   also after a failure. Tokens that it did not report and dollars are left out.
 - The steps of a workflow without an Implementer stand in one row above the Stream, by the owner's

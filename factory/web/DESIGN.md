@@ -251,10 +251,10 @@ Label example:
 - A run of own steps alone has the heading “<ticket>: results of an archived run”. Its latest step
   results are open in workflow order, with the job page's file controls. The page offers reading and
   downloading; it has no job actions and no message box.
-- After Archive of such a run its results replace the open job page, with the focus on their
-  heading. A reply that comes after the person left the job's page does not take them back.
-- A failed read of the results offers “Retry”. Leaving the page drops late reads and the state of
-  its files.
+- After Archive of a completed job the message says that its results stay in Stats, under Jobs. The
+  page of results does not open by itself.
+- A failed read of an archived run's page offers “Retry”. Leaving the page drops late reads and the
+  state of its files.
 - Stats → Jobs has a “View results” link on each archived completed row, for that row's run. A saved
   address opens the run also after its row has left the period.
 - The Stream and Review results name Codex on a step that it read, and show the tokens it reported,

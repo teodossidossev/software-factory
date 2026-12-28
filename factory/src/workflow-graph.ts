@@ -4,7 +4,7 @@ import { mrFormProblems } from './mr-form.js';
 import { ONLY_CLAUDE_FILES, ONLY_OWN_WRITER_FILES, sessionFileProblems } from './own-files.js';
 import { codexReads, stepExecutor, takesModel } from './workflow-agent.js';
 import { evaluatePredicate } from './workflow-conditions.js';
-import { placeProblem, readerEdgeProblems, readerProblems, readersAfter, type ReadersAfter, readersBefore, rowProblems, unboundAction } from './workflow-readers.js';
+import { asksByFailure, commandFileProblems, placeProblem, type Reader, readerEdgeProblems, readerProblems, readersAfter, type ReadersAfter, readersBefore, rowProblems, unboundAction } from './workflow-readers.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, goesToFix, type Group, isGroup, isOwnHandler, type Node, OWN_COMMAND_HANDLER, OWN_JUDGE_ONLY, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Predicate, SKILL_STEPS, type Status, type Step, type Template } from './workflow-schema.js';
 
 export { isCodex } from './workflow-agent.js';
@@ -589,12 +589,12 @@ const NOT_ON_OWN_STEP = {
 
 export function ownStepProblems(workflow: Template): Problem[] {
   const after = readersAfter(workflow);
-  const standing = new Set(after.readers.map(({ step }) => step));
+  const standing = new Map(after.readers.map((reader) => [reader.step, reader]));
   // rowProblems says of these where they belong.
-  const placedByRow = new Set(after.row ? after.apart.map(({ step }) => step) : []);
+  const placedByRow = new Set(after.row ? after.apart.filter((reader) => !asksByFailure(reader)).map(({ step }) => step) : []);
   const sequence = ownSequence(workflow);
   const readers = new Map(readersBefore(workflow).map((reader) => [reader.step, reader]));
-  const ended = [...readers.keys(), ...standing].filter((step) => handlerOf(workflow, step) === OWN_STEP_HANDLER).map(({ id }) => id);
+  const ended = [...readers.keys(), ...standing.keys()].filter((step) => handlerOf(workflow, step) === OWN_STEP_HANDLER).map(({ id }) => id);
   return [...readerEdgeProblems(workflow), ...rowProblems(workflow), ...place(workflow.flow).flatMap((placed): Problem[] => {
     const step = placed.node;
     if (isGroup(step)) {
@@ -610,13 +610,12 @@ export function ownStepProblems(workflow: Template): Problem[] {
       problems.push({ path: at('files'), message: ONLY_OWN_WRITER_FILES, alternatives: byAction });
     }
     const reader = readers.get(step);
-    if ((sequence || reader !== undefined) && AGENT_STEPS.has(step.id)) {
+    const behind = standing.get(step);
+    if ((sequence || reader !== undefined || (behind !== undefined && asksByFailure(behind))) && AGENT_STEPS.has(step.id)) {
       problems.push({ path: at('id'), message: `The factory has a step of its own with the ID ${step.id}. Give this step another ID.` });
     }
-    if (reader !== undefined) {
-      problems.push(...readerProblems(reader, handler));
-    }
-    const misplaced = sequence || standing.has(step) || placedByRow.has(step) || reader !== undefined || !isOwnHandler(handler) ? undefined : placeProblem(workflow, { step, path: placed.path });
+    problems.push(...(reader !== undefined ? readerProblems(reader) : behind !== undefined ? commandFileProblems(behind) : []));
+    const misplaced = sequence || behind !== undefined || placedByRow.has(step) || reader !== undefined || !isOwnHandler(handler) ? undefined : placeProblem(workflow, { step, path: placed.path });
     if (handler === OWN_COMMAND_HANDLER) {
       problems.push(...(misplaced === undefined ? [] : [misplaced]),
         ...commandProblems(workflow.bindings, step, placed.path),
@@ -629,6 +628,7 @@ export function ownStepProblems(workflow: Template): Problem[] {
         ...Object.keys(step).filter((field) => field !== 'files' && !QUESTION_FIELDS.has(field)).map((field) => ({ path: at(field), message: `A step with the action ask takes no ${field}.`, alternatives: byAction })));
     }
     if (handler !== OWN_STEP_HANDLER) {
+      problems.push(...(behind === undefined ? [] : fixProblems(workflow, behind, at, after)));
       const resumed = typeof step.session === 'object' && ended.includes(step.session.resume) ? step.session.resume : undefined;
       return [
         ...problems,
@@ -655,20 +655,24 @@ export function ownStepProblems(workflow: Template): Problem[] {
         problems.push({ path: at(field), message: `A step with the action skill takes no ${field}: ${instead}.`, alternatives: [at('action')] });
       }
     }
-    return standing.has(step) ? [...problems, ...fixProblems(workflow, step, at, after)] : problems;
+    return behind !== undefined ? [...problems, ...fixProblems(workflow, behind, at, after)] : problems;
   })];
 }
 
-// Fix must be eligible with only fix_due set to true so it can take findings or a message.
-// After Implement and all readers behind it that are on pass, Fix must be ruled out so review can follow.
-function fixProblems(workflow: Template, step: Step, at: (field: string) => Path, { implement, readers }: ReadersAfter): Problem[] {
+// What the Fix behind a step takes from it, beside a message at its stop.
+const givesFix = ({ step, handler }: Reader): string => (handler === OWN_COMMAND_HANDLER ? 'its failure and for ' : handler === OWN_QUESTION_HANDLER ? 'a No and for ' : goesToFix(step) ? 'its findings and for ' : '');
+
+// Fix must be eligible with only fix_due set to true so it can take what a step asks for or a message.
+// After Implement and all steps of the row that are on pass, Fix must be ruled out so review can follow.
+function fixProblems(workflow: Template, reader: Reader, at: (field: string) => Path, { implement, readers }: ReadersAfter): Problem[] {
+  const { step } = reader;
   const nodes = place(workflow.flow);
   const fix = nodes.find(({ node }) => node.id === 'fix');
   if (step.enabled === false || fix === undefined || isGroup(fix.node)) {
     return [];
   }
   const { when } = fix.node;
-  const needs = `The step ${step.id} needs the step fix for ${goesToFix(step) ? 'its findings and for ' : ''}a message when it failed`;
+  const needs = `The step ${step.id} needs the step fix for ${givesFix(reader)}a message when it failed`;
   const problems: Problem[] = [];
   if (handlerOf(workflow, fix.node) !== 'fix') {
     problems.push({ path: [...fix.path, 'action'], message: `${needs}, so that step must have the action fix: write action: fix.`, alternatives: [['bindings', 'actions', fix.node.action, 'handler'], at('action'), at('enabled')] });

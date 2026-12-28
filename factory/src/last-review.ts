@@ -294,9 +294,16 @@ export type OwnStepInput = LastReviewInput & {
 };
 const NO_EARLIER = '[]';
 
-// Whether a result that the prompt shows has the status findings, which only a reader after Implement
-// gets. The text can leave out the oldest results for room, so it is the text that is asked.
-const showsFindings = (earlier: string): boolean => (JSON.parse(earlier) as Array<{ status?: string }>).some(({ status }) => status === 'findings');
+// What the prompt says of the results that go to the Implementer in any case. Only a reader after
+// Implement gets the status findings, and past a fail the walk goes on only there, at a command that
+// failed and at a No. The text can leave out the oldest results for room, so it is the text that is asked.
+function goesAnyway(earlier: string): string {
+  const shown = new Set((JSON.parse(earlier) as Array<{ status?: string }>).map(({ status }) => status));
+  if (shown.has('fail')) {
+    return ' What a step with the status findings asks to change, a command that failed and a No go to the Implementer in any case: do not ask for it again.';
+  }
+  return shown.has('findings') ? ' What a step with the status findings asks to change goes to the Implementer in any case: do not ask for it again.' : '';
+}
 
 function outputLines({ folder, paths }: NonNullable<OwnStepInput['outputs']>, judge: boolean): string[] {
   return [
@@ -351,7 +358,7 @@ export function ownStepPrompt(input: OwnStepInput): string {
     return earlyStepPrompt(input);
   }
   const { earlier = NO_EARLIER } = input;
-  const said = `The latest results of the steps that read before you are in <earlier_steps>, the oldest first.${showsFindings(earlier) ? ' What a step with the status findings asks to change goes to the Implementer in any case: do not ask for it again.' : ''}`;
+  const said = `The latest results of the steps that read before you are in <earlier_steps>, the oldest first.${goesAnyway(earlier)}`;
   return readingPrompt(input, {
     earlier: earlier === NO_EARLIER ? [] : [said, '<earlier_steps>', earlier, '</earlier_steps>', ''],
     opening: `Step ${input.step} of ticket ${input.ticket}, iteration ${input.iteration}: the Implementer has just ended this version and no reviewer has read it yet. You read; you change nothing.`,

@@ -36,7 +36,7 @@ import { stopFindings } from './stop-findings.js';
 import { visualJudgement } from './execution/screenshot-judgement.js';
 import { visualConfirmation } from './execution/visual-confirm.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
-import { atEarlyOwnStep } from './execution/workflow-step-control.js';
+import { atEarlyOwnStep, rowCommand } from './execution/workflow-step-control.js';
 import { type OwnStepSummary, ownStepSummary, readOwnSteps } from './own-steps-view.js';
 import { stepFiles } from './dashboard-step-files.js';
 import { stepsFacts } from './dashboard-strip.js';
@@ -124,7 +124,8 @@ function jobSummary(job: Job, counts: { files: number; undeclared: number; delet
     workspace: job.workspace, ticket: job.ticket, branch: job.branch, base: job.base, continues: job.continues ?? null, state: job.state,
     iteration: job.iteration, mr_attempts: job.mr_attempts, mr_conflict_turn: job.mr_conflict_turn, updated_at: job.updated_at, created_at: job.created_at,
     error: job.error ?? null, worktree: job.worktree, prepared_commit: job.prepared_commit,
-    ...(job.completion_note !== undefined ? { completion_note: job.completion_note } : {}), ...(facts.earlyStep === true ? { early_step: true as const } : {}),
+    // The page's words for an early step fit only before the hand-over. The actions keep the fact at both stops after it.
+    ...(job.completion_note !== undefined ? { completion_note: job.completion_note } : {}), ...(facts.earlyStep === true && job.iteration === 0 ? { early_step: true as const } : {}),
     fixes: job.fixes, gate_fixes: job.gate_fixes, gate_tokens: job.gate_tokens, ...counts,
     mr: job.mr, mr_host: mrHost, paused: job.paused ?? null, limit: job.limit ?? null, task_changed: taskChanged, turn_limit: ownAttempt ?? turnLimitLine(job) ?? null,
     handover: job.handover ?? null, handoff_skipped: job.handoff_skipped ?? null, claude_review: claudeReviews(job), progress,
@@ -271,7 +272,8 @@ async function lastJudgement(jobs: JobStore, job: Job): Promise<NowLine | null> 
 }
 
 // In joint review, show Claude until it has a verdict, then show Codex from the verdict time.
-// This is a display rule for the Now line. Only a row with a step in place names a judgement.
+// This is a display rule for the Now line. Only a row with a step in place names a judgement. A command
+// after Implement stands in the place of the reviewer while it runs.
 async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_ended_at: string | null }, preparation: Preparation | undefined, ownStep: OwnStepSummary | undefined): Promise<NowLine | null> {
   switch (job.state) {
     case 'starting':
@@ -279,13 +281,18 @@ async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_
       return lastImplementerStep(await tailLines(jobs.eventsPath(job.workspace, job.ticket), NOW_TAIL_BYTES), job.worktree);
     case 'running_step':
       return ownStep === undefined ? null : lastJudgement(jobs, job);
-    case 'awaiting_review':
+    case 'awaiting_review': {
+      const command = await rowCommand(jobs, job);
+      if (command?.launched === true) {
+        return { who: command.stepId, what: 'running its command', ts: command.since ?? job.updated_at };
+      }
       if (!claudeReviews(job)) {
         return { who: 'Codex gate', what: `reviewing iteration ${job.iteration}`, ts: job.updated_at };
       }
       return facts.review === 'clean' || facts.review === 'fix'
         ? { who: 'Codex gate', what: `reviewing iteration ${job.iteration}`, ts: facts.review_ended_at }
         : { who: 'Claude review', what: `reviewing iteration ${job.iteration}`, ts: job.updated_at };
+    }
     case 'preparing_mr':
       return preparation?.now ?? null;
     default:

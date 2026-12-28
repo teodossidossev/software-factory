@@ -3887,6 +3887,8 @@ any other is refused with `illegal_transition`.
 | `needs_human` | `running_step` | `answer_step` |
 | `needs_human` | `awaiting_review` | `review_retry` |
 | `needs_human` | `awaiting_review` | `go_on` |
+| `needs_human` | `awaiting_review` | `retry_step` |
+| `needs_human` | `awaiting_review` | `answer_step` |
 | `needs_human` | `needs_human` | `repair_handover` |
 | `needs_human` | `needs_human` | `mr_retry` |
 | `needs_human` | `needs_human` | `push` |

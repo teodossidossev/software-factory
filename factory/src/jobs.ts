@@ -92,11 +92,12 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('repair_handover', JOB_STATES.filter((state) => !['starting', 'failed', 'pushed', 'completed'].includes(state)), ['needs_human']),
   ...rows('repair_handover', ['needs_human', 'ready_for_human_review', 'preparing_mr', 'aborted'], ['ready_for_human_review']),
   // Before the first change the workspace's own steps run in running_step until the workflow is over,
-  // or until the last of those that stand before Implement hands the job to the Implementer.
+  // or until the last of those that stand before Implement hands the job to the Implementer. After
+  // Implement they run in awaiting_review, so Retry and an answer lead back there.
   ...rows('launch', ['running_step'], ['working']),
   ...rows('stop_step', ['running_step'], ['needs_human']),
-  ...rows('retry_step', ['needs_human'], ['running_step']),
-  ...rows('answer_step', ['needs_human'], ['running_step']),
+  ...rows('retry_step', ['needs_human'], ['running_step', 'awaiting_review']),
+  ...rows('answer_step', ['needs_human'], ['running_step', 'awaiting_review']),
   ...rows('complete', ['running_step'], ['completed']),
   ...rows('publish', ['working'], ['awaiting_review', 'needs_human']),
   ...rows('mr_turn_end', ['preparing_mr'], ['awaiting_review', 'needs_human']),

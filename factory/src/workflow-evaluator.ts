@@ -7,7 +7,7 @@ import { type CapSource, effectiveCaps, type EffectiveCaps } from './workflow-bu
 import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
 import { type Conditions, effectiveStatus, evaluatePredicate, isBlocking, own, type ResultStatus, SKIPPED, stepEligible } from './workflow-conditions.js';
 import { COMMAND_FACT_SET, COMMAND_FACTS, type CommandKind, isBackward, isCommandTransition, place, type Placed } from './workflow-graph.js';
-import { currentResults, insideRow, readersAfter, type ReadersAfter, restOfRow } from './workflow-readers.js';
+import { asksByFailure, currentResults, insideRow, readersAfter, type ReadersAfter, restOfRow } from './workflow-readers.js';
 import { type CapSetting, isGroup, type Node } from './workflow-schema.js';
 
 export interface WorkflowPosition {
@@ -51,7 +51,7 @@ export interface WorkflowContext {
   providerLimit?: ProviderLimit;
   // Without a frozen budget, use the workflow's absolute caps.
   budget?: EffectiveCaps;
-  // The saved visits in the order in which they began, which tell an earlier walk through the readers
+  // The saved visits in the order in which they began, which tell an earlier walk through the row
   // after Implement from this one. Without them every result counts.
   attempts?: WorkflowCheckpointV1['attempts'];
 }
@@ -101,7 +101,7 @@ const isPositiveInteger = (value: unknown): value is number => typeof value === 
 
 export const within = (node: Placed, ancestor: Placed): boolean => node.entry >= ancestor.entry && node.exit <= ancestor.exit;
 
-// A parallel group is returned whole, even if none of its children are eligible. row holds the readers
+// A parallel group is returned whole, even if none of its children are eligible. row holds the steps
 // of a row after Implement, whose conditions see no change that is due.
 export function resolveNode(node: Node, conditions: Conditions, row?: ReadonlySet<Node>): Node | undefined {
   if (!isGroup(node)) {
@@ -177,7 +177,13 @@ export class WorkflowRouter {
     return this.#row.has(node);
   }
 
-  // The way on from a reader of the row: the next one that runs, then the one Fix with what the whole row
+  // A command that failed and a No go into the Fix of their row. A reader that failed said nothing, so
+  // the job stops there.
+  failureLeadsOn(node: Node): boolean {
+    return this.#after.readers.some((reader) => reader.step === node && asksByFailure(reader));
+  }
+
+  // The way on from a step of the row: the next one that runs, then the one Fix with what the whole row
   // asked for, or what stands behind that Fix.
   alongRow(here: Placed, rule: DispatchRule): WorkflowDecision {
     const { readers, fix } = this.#after;
@@ -370,7 +376,7 @@ class Evaluation {
     if (result.status === 'fail' && limit !== undefined) {
       return this.#providerLimited(limit);
     }
-    if (router.inRow(here.node) && result.status !== 'fail') {
+    if (router.inRow(here.node) && (result.status !== 'fail' || router.failureLeadsOn(here.node))) {
       return router.alongRow(here, { kind: 'sequential' });
     }
     const edge = router.selectEdge(this.#candidates(here, result));

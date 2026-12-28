@@ -762,7 +762,7 @@ test('the loader takes a sequence of own steps alone, and each step keeps its ru
     [[skill, { ...implement, optional: true, enabled: false }], place],
     [[skill, { ...implement, when: { result: 'read', status: 'pass' } }], place],
     [[group('more', skill), implement], place],
-    [[implement, skill, next], /flow\.children\.2\.action: The step next needs the step fix, which stands in the job's sequence behind the readers\.$/m],
+    [[implement, skill, next], /flow\.children\.2\.action: The step next needs the step fix, which stands in the job's sequence behind the steps\.$/m],
     [[{ ...skill, skills: [] }, next], /needs at least one skill/],
     [[{ ...skill, session: 'fresh' }, next], /takes no session/],
     [[{ ...skill, budget: { cost_usd: 1 } }, next], /takes no budget/],
@@ -789,30 +789,30 @@ test('the loader takes several steps with skills after Implement in one row up t
   })).workflow;
   const row = built(work, first, second, fix);
   assert.deepEqual([row.flow.children.map(({ id }) => id), row.transitions], [['work', 'first', 'second', 'fix'], [{ id: 'first-fix', from: { node: 'first', status: 'findings' }, to: 'fix' }]]);
-  const oneRow = 'Put all the readers after implement in one row.';
-  const behind = 'Put this step behind fix: between implement and fix stand only the readers.';
+  const oneRow = 'Put all the steps after implement in one row.';
+  const behind = 'Put this step behind fix: between implement and fix stand only readers, commands and questions.';
   const refused: Array<[children: unknown[], where: string, why: string]> = [
     [[work, first, fix, second], '3.action', oneRow],
     [[work, first, polish, second, fix], '2.action', behind],
     [[work, polish, first, second, fix], '1.action', behind],
     [[work, first, second, polish, fix], '3.action', behind],
     [[work, first, second, { id: 'empty', kind: 'sequential', children: [] }, fix], '3.id', behind],
-    [[work, first, second], '2.action', "The step second needs the step fix, which stands in the job's sequence behind the readers."],
+    [[work, first, second], '2.action', "The step second needs the step fix, which stands in the job's sequence behind the steps."],
   ];
   for (const [children, where, why] of refused) {
     assert.throws(() => built(...children), (error: Error) => error.message.split('\n').some((line) => line.endsWith(`: flow.children.${where}: ${why}`)), `${where} ${why}`);
   }
 });
 
-test('a command stands among own steps alone or right before Implement, whichever file they come from: in a template, and in a frozen workflow, which no longer names its file', () => {
+test('a command stands among own steps alone or right before or after Implement, whichever file they come from: in a template, and in a frozen workflow, which no longer names its file', () => {
   const launch = { id: 'launch', executor: 'sh', action: 'run', command: 'go', lock: null, ports: [] };
   const work = { id: 'work', executor: 'claude', action: 'implement' };
   const sealed = { shell: 'true', credentials: { TOKEN: { env: 'SF_TOKEN' } } };
-  const built = (children: unknown[], go: unknown = { shell: 'true' }) => buildWorkflow('own', JSON.stringify({
-    schema_version: 1, id: 'own', facts: [], limits: { iterations: null, cost_usd: null, codex_tokens: null },
+  const built = (children: unknown[], go: unknown = { shell: 'true' }, facts: string[] = []) => buildWorkflow('own', JSON.stringify({
+    schema_version: 1, id: 'own', facts, limits: { iterations: null, cost_usd: null, codex_tokens: null },
     bindings: {
       executors: { claude: { kind: 'agent', handler: 'claude' }, sh: { kind: 'command', handler: 'command' } },
-      actions: { skill: { executor: 'claude', handler: 'skill' }, implement: { executor: 'claude', handler: 'implement' }, run: { executor: 'sh', handler: 'run' } },
+      actions: { skill: { executor: 'claude', handler: 'skill' }, implement: { executor: 'claude', handler: 'implement' }, fix: { executor: 'claude', handler: 'fix' }, run: { executor: 'sh', handler: 'run' } },
       commands: { go },
     },
     flow: { id: 'all', kind: 'sequential', children },
@@ -823,10 +823,16 @@ test('a command stands among own steps alone or right before Implement, whicheve
   for (const beside of [built([launch, work]), frozen([launch, work])]) {
     assert.deepEqual(beside.flow.children, [launch, work], 'right before Implement it stands too');
   }
+  // One command alone is a row, which gives its failure to the step fix behind it.
+  const fix = { id: 'fix', executor: 'claude', action: 'fix', when: { fact: 'fix_due', equals: true } };
+  for (const behind of [built([work, launch, fix], undefined, ['fix_due']), validateEffectiveWorkflow({ ...built([work, launch, fix], undefined, ['fix_due']) })]) {
+    assert.deepEqual([behind.flow.children, behind.transitions], [[work, launch, fix], undefined], 'and right after it');
+  }
   const without = (field: string, more: Record<string, unknown> = {}): Record<string, unknown> => ({ ...Object.fromEntries(Object.entries(launch).filter(([name]) => name !== field)), ...more });
   const refused: Array<[children: unknown[], why: RegExp, go?: unknown]> = [
-    [[work, launch], /A step with the action run stands before implement, with insert_before, or in a workflow that has the workspace's own steps alone \(workflows\/<workspace>\/<id>\.yaml\)\./],
-    [[launch, { ...work, id: 'other', action: 'nowhere' }, work], /A step with the action run stands before implement, with insert_before, or /],
+    [[work, launch], /flow\.children\.1\.action: The step launch needs the step fix, which stands in the job's sequence behind the steps\./],
+    [[work, { ...work, id: 'fix', action: 'fix' }, launch], /A step with the action run stands before or after implement, with insert_before or insert_after, or in a workflow that has the workspace's own steps alone \(workflows\/<workspace>\/<id>\.yaml\)\./],
+    [[launch, { ...work, id: 'other', action: 'nowhere' }, work], /A step with the action run stands before or after implement, with insert_before or insert_after, or /],
     [[{ ...launch, lock: 'e2e' }], /Remove lock\. A step with the action run takes none\./],
     [[{ ...launch, ports: [4200] }], /Remove ports\. A step with the action run takes none\./],
     [[launch], /A step with the action run takes a shell command without credentials\./, sealed],

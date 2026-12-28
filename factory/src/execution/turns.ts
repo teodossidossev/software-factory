@@ -10,6 +10,7 @@ import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
 import { attachWorktree, branchFree, checkBranchFree, isAncestor } from '../handoff.js';
 import { batchStale } from '../workflow-decision-records.js';
+import { OWN_HANDLERS } from '../workflow-schema.js';
 import { iterationTime } from '../iteration-time.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobState, now, type PauseStep } from '../jobs.js';
@@ -43,7 +44,7 @@ import { recordBatchSettles } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 import { publishHold } from './agent-holds.js';
 import { CONFLICT_TITLE, markersLeft, mergedBaseline, moveOnto } from './onto-target.js';
-import { rowFix, unsentFix } from './own-step.js';
+import { rowFix, unsentFix } from './reader-fix.js';
 import { settledBeforeStop } from './workflow-budget.js';
 import { iterationLimitMessage, judgeRound, stalledRoundsText } from './workflow-settled-round.js';
 import { UserTurns } from './user-turns.js';
@@ -239,7 +240,7 @@ export class TurnsPart {
         const { job: published, changes } = await this.publish(based, live, outcome, await buildPatch(live.cwd, based.base_commit!), []);
         const escalated = await this.#answerFix(published, live.cwd, outcome.text);
         const escalation = escalated.length > 0 ? { code: 'escalated', message: escalationMessage(escalated) } : undefined;
-        const stop = { ...(escalation !== undefined ? { classic: escalation } : {}), lines: [notificationLine(changes)], note, expect: ['claude_review', 'codex_gate', 'skill'] };
+        const stop = { ...(escalation !== undefined ? { classic: escalation } : {}), lines: [notificationLine(changes)], note, expect: ['claude_review', 'codex_gate', ...OWN_HANDLERS] };
         if ((await this.#settings.steps?.gate(published, 'turn', { status: escalation === undefined ? 'pass' : 'needs_human' }, stop))?.go === false) {
           return;
         }
@@ -554,8 +555,8 @@ export class TurnsPart {
     };
   }
 
-  // Call under the operation lock. A message that ends a row of readers starts one turn with what they
-  // asked for in front of its words. Undefined leaves the message to its own turn. When a replay finds
+  // Call under the operation lock. A message that ends the row after Implement starts one turn with what
+  // the steps there asked for in front of its words. Undefined leaves the message to its own turn. When a replay finds
   // the job working, the Fix stands and its prompt is made again.
   async #rowFix(job: Job): Promise<{ job: Job; prompt: string; images?: ImageRef[] } | undefined> {
     const row = await rowFix(this.#holdPorts(), job);

@@ -1,11 +1,11 @@
 // A workspace's own workflow (ADR 0006, A workspace can write its own workflow): what its file may
 // leave out, and the rules, texts and warnings that templates do not have.
 // Such a workflow holds only sequences of the workspace's own steps, so a rule refuses what its run
-// could never follow. A step before Implement may leave out the same, so its bindings and its fields
-// are filled in here too.
+// could never follow. A step right before or after Implement may leave out the same, so its bindings and
+// its fields are filled in here too.
 import type { Scrub } from './result-text.js';
 import { CAP_REQUIRED, commandProblems, handlerIn, isBackward, type Path, place, type Placed, type Problem, questionProblems, UNCAPPED } from './workflow-graph.js';
-import { placedBefore } from './workflow-readers.js';
+import { asksByFailure, placedBefore, readersAfter } from './workflow-readers.js';
 import { type Group, isGroup, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type OwnWorkflow, type Predicate, type Status, type Step, type Template, type WrittenStep } from './workflow-schema.js';
 import type { Diagnostic, Source } from './workflow-source.js';
 
@@ -17,7 +17,7 @@ interface Expansion { actions: NonNullable<Bindings['actions']>; commands: Comma
 // No template holds a command of a workspace or a question to a person, so these two are bound here.
 const OWN_ACTIONS = { run: { executor: 'command', handler: OWN_COMMAND_HANDLER }, ask: { executor: 'builtin', handler: OWN_QUESTION_HANDLER } } as const;
 
-// What a step before Implement with the action run or ask adds to the bindings that stand: the action
+// What a step beside Implement with the action run or ask adds to the bindings that stand: the action
 // and its usual executor, each where it is missing. An action that has another handler is none of the
 // two, so it adds nothing.
 export function missingBindings({ actions = {}, executors = {} }: Bindings, action: string): Pick<Bindings, 'actions' | 'executors'> {
@@ -231,9 +231,11 @@ const OWN_FAILURE: Readonly<Record<string, string>> = {
 const JUDGE_FAILURE = 'If this step asks for changes, the job stops for you. Add a failure transition to send them back to another step.';
 
 // Start and Restart do not repeat these warnings, only the command that checks the file gives them. A
-// step before Implement gets none: no file can write a failure transition for it.
+// step before Implement gets none, because no file can write a failure transition for it, and so does a
+// command or a question after Implement, whose failure goes into the Fix.
 export function ownWarnings(workflow: Template, cite: (path: Path, message: string) => Diagnostic): Diagnostic[] {
-  const handled = new Set([...(workflow.transitions ?? []).filter(({ from }) => from.status === 'fail').map(({ from }) => from.node), ...placedBefore(workflow).map(({ step }) => step.id)]);
+  const beside = [...placedBefore(workflow), ...readersAfter(workflow).readers.filter(asksByFailure)];
+  const handled = new Set([...(workflow.transitions ?? []).filter(({ from }) => from.status === 'fail').map(({ from }) => from.node), ...beside.map(({ step }) => step.id)]);
   return place(workflow.flow).flatMap(({ node, path }) => (isGroup(node) || node.enabled === false || handled.has(node.id) ? []
     : [cite(path, node.findings === 'fail' ? JUDGE_FAILURE : OWN_FAILURE[handlerIn(workflow.bindings.actions, node.action) ?? ''] ?? OWN_FAILURE[OWN_STEP_HANDLER]!)]));
 }

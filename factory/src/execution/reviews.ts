@@ -154,6 +154,7 @@ export class ReviewsPart {
   // Hold the operation lock. Resume a saved Fix before considering a new round or its limits.
   // A quick fix can proceed to MR preparation even with reviews off.
   // Resolve the gate level before checking its token budget.
+  // An answer is that of a person at a workspace's own step, before or after Implement.
   async startReview(job: Job, answer?: StepAnswer): Promise<void> {
     this.#runner.runnerJob();
     const { config } = this.#settings;
@@ -170,7 +171,7 @@ export class ReviewsPart {
     if (job.quick_fix !== undefined) {
       return this.quickFix.decide(job);
     }
-    if (!config.review || (await this.#ownStep.start(job))) {
+    if (!config.review || (await this.#ownStep.start(job, answer))) {
       return;
     }
     const { workspace, ticket, iteration } = job;

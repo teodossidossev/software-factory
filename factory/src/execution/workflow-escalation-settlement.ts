@@ -11,7 +11,7 @@ import { positionOf } from '../workflow-checkpoint.js';
 import { evaluateSequential, isCommandEdge, type WorkflowDecision } from '../workflow-evaluator.js';
 import { readersAfter } from '../workflow-readers.js';
 import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
-import { OWN_STEP_HANDLER } from '../workflow-schema.js';
+import { isOwnHandler, OWN_STEP_HANDLER } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { keptLedger, LEDGER_CHANGED } from './settled-round-evidence.js';
 import { journaledReset } from './continuation-journal.js';
@@ -54,11 +54,12 @@ export async function limitUnproved(jobDir: string, checkpoint: WorkflowCheckpoi
   return (await attemptProved(jobDir, checkpoint)) ? undefined : 'a result of the review round changed or is missing';
 }
 
-// The readers after Implement whose changes Fix still has to send, by ID in their order. stepId is the
-// reader at which the way to Fix began, or one of them on re-entry.
-// On re-entry to Fix, ignore the findings if a completed Fix began at or after the reader's attempt.
-// Otherwise the findings may still need sending. A row sends once for all its readers, also where a
-// message led to Fix from a reader that failed.
+// The steps after Implement whose changes Fix still has to send, by ID in their order: readers that asked
+// for one, and in a row also failed commands and questions with a No. stepId is the step at which the way
+// to Fix began, or one of them on re-entry.
+// On re-entry to Fix, ignore what they asked for if a completed Fix began at or after the step's attempt.
+// Otherwise it may still need sending. A row sends once for all its steps, also where a message led to
+// Fix from a step that failed.
 export function ownStepFixOf(workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1): { stepId: string; again: boolean; asked: string[] } | undefined {
   const { position, decisions, results, attempts } = checkpoint;
   const decision = decisions.last?.decision;
@@ -85,11 +86,12 @@ export function ownStepFixOf(workflow: EffectiveWorkflow, checkpoint: WorkflowCh
 }
 
 // Retry a failed workspace step or the Fix that still needs to send its findings.
-// Going straight to review could skip those findings.
+// Going straight to review could skip those findings. A command that was started never comes here: its
+// saved end is followed first, and without one its own stop waits for a person.
 export function againDecision(site: { snapshot: Pick<VerifiedSnapshot, 'payload'>; checkpoint: WorkflowCheckpointV1 }): WorkflowDecision | undefined {
   const { payload } = site.snapshot;
   const source = positionOf(site.checkpoint);
-  if (source.attempt !== null && (stepHandler(payload.workflow, source.stepId) === OWN_STEP_HANDLER || ownStepFixOf(payload.workflow, site.checkpoint) !== undefined)) {
+  if (source.attempt !== null && (isOwnHandler(stepHandler(payload.workflow, source.stepId)) || ownStepFixOf(payload.workflow, site.checkpoint) !== undefined)) {
     return { source, findings: [], iterationDelta: 0, kind: 'retry', to: source.stepId, rule: { kind: 'entry' } };
   }
   if (source.attempt === null || !disputeRoutes(payload)) {

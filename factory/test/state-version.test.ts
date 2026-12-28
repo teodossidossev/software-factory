@@ -18,6 +18,7 @@ import { markedAnswer } from '../src/execution/workflow-gate-reads.js';
 import { jobSkills, lastReviewSkills, turnSkills } from '../src/skills.js';
 import { checkStateVersion, type Migration, MIGRATIONS, STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { parseCheckpoint, parseDecision } from '../src/workflow-checkpoint-schema.js';
+import { readersAfter } from '../src/workflow-readers.js';
 import { prepareWorkflowSnapshot, readVerifiedSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { newEnv, runCli } from './support/harness.js';
 
@@ -33,7 +34,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 45);
+    assert.equal(STATE_VERSION, 46);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -914,7 +915,7 @@ test('the migration 34 → 35 keeps an unmarked own attempt and its binding', as
   }
 });
 
-test('the migrations 35 → 45 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
+test('the migrations 35 → 46 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
   const dir = await stateDir();
   try {
     const at = '2026-12-26T10:00:00.000Z';
@@ -937,11 +938,12 @@ test('the migrations 35 → 45 rewrite nothing: the saved answer of a workflow s
     // Older runners refuse the state: they cannot load a command (35), take an answer (36), load a
     // question (37), hand off a command's files (38), follow a judgement (39), hand off a skill's files
     // (40), read an answer at a used-up edge (41), hand a job from its readers to the Implementer (42),
-    // load a command or a question before Implement (43) or go through a row of readers after it (44).
-    for (const current of [35, 36, 37, 38, 39, 40, 41, 42, 43, 44]) {
+    // load a command or a question before Implement (43), go through a row of readers after it (44) or
+    // run a command and ask a question there (45).
+    for (const current of [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45]) {
       await assert.rejects(checkStateVersion(dir, { current }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new', String(current));
     }
-    assert.equal(await versionIn(dir), '45');
+    assert.equal(await versionIn(dir), '46');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1039,6 +1041,52 @@ test('the migration 42 → 43 changes only the version, and a runner that cannot
     assert.equal(await readFile(snapshot, 'utf8'), old);
     await assert.rejects(checkStateVersion(dir, { current: 42 }), { code: 'state_too_new' });
     assert.equal(await versionIn(dir), '43');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 45 → 46 changes only the version, and a runner that cannot load a command or a question after Implement refuses the new state', async () => {
+  const dir = await stateDir();
+  try {
+    const snapshot = join(dir, 'workflow.snapshot.json');
+    const old = '{"flow":{"id":"root","kind":"sequential","children":[{"id":"implement"},{"id":"read"},{"id":"again"},{"id":"fix"}]}}\n';
+    await writeFile(snapshot, old);
+    await writeFile(join(dir, STATE_VERSION_FILE), '45\n');
+    assert.deepEqual(await checkStateVersion(dir), { found: 45, version: 46, migrated: [45] });
+    assert.deepEqual([await readFile(snapshot, 'utf8'), (await readdir(dir)).toSorted()], [old, [STATE_VERSION_FILE, 'workflow.snapshot.json'].toSorted()]);
+    await assert.rejects(checkStateVersion(dir, { current: 45 }), { code: 'state_too_new' });
+    assert.equal(await versionIn(dir), '46');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a saved workflow of version 45 whose row of readers is longer than the settings allow, all of them off, loads after the migration; the same row in the settings is refused', async () => {
+  const dir = await stateDir();
+  try {
+    const [settings, jobDir] = [join(dir, 'settings'), join(dir, 'jobs', 'app', 'B-1')];
+    await mkdir(join(settings, 'workflows'), { recursive: true });
+    await mkdir(jobDir, { recursive: true });
+    const short = Array.from({ length: 40 }, (_each, n) => `r${n}_`);
+    const long = short.map((id) => id.padEnd(1900, 'x'));
+    const row = (ids: readonly string[]): Promise<void> => writeFile(join(settings, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\ninsert_after:\n${ids.map((id) => `  - {after: implement, step: {id: ${id}, executor: claude, action: skill, skills: [tdd], findings: comments, optional: true, enabled: false}}\n`).join('')}`);
+    const config = { review: true, gate: { on: true, codexPath: '/bin/codex' }, claudeReview: 'ticket', sources: {} } as unknown as Config;
+    const claimed = (): Promise<Buffer> => prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, settings, { members: async () => new Set(['tdd']) });
+    // Version 45 had no bound, so the long names go into a claim of the short ones.
+    await row(short);
+    const { payload } = JSON.parse((await claimed()).toString('utf8').replaceAll(/"(r\d+_)"/g, (_all, id: string) => JSON.stringify(long[short.indexOf(id)]))) as { payload: WorkflowSnapshotV1 };
+    const old = Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`);
+    await writeWorkflowSnapshot(jobDir, old);
+    await writeFile(join(dir, STATE_VERSION_FILE), '45\n');
+    assert.deepEqual(await checkStateVersion(dir), { found: 45, version: STATE_VERSION, migrated: since(45) });
+    assert.deepEqual(await readFile(join(jobDir, SNAPSHOT_FILE)), old);
+    const read = (await readVerifiedSnapshot(jobDir, 'workflow'))!;
+    assert.deepEqual({ digest: read.digest, payload: read.payload }, JSON.parse(old.toString('utf8')));
+    assert.deepEqual(readersAfter(read.payload.workflow).readers.map(({ step }) => [step.id, step.enabled]), long.map((id) => [id, false]));
+
+    await row(long);
+    await assert.rejects(claimed(), ({ message }: Error) => /^workflows\/app\.yaml:36:\d+: insert_after\.32\.step\.action: Too many steps stand after implement: one Fix has to name them all\. Take some out\.$/.test(message));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

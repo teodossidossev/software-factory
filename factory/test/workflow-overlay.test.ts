@@ -817,7 +817,7 @@ test('a second step that reads the change joins the row of the draft, and over t
     // With another step between the reader and fix the settings refuse a second one.
     const apart = `${draft}  - after: tdd\n    step: { id: polish, executor: claude, action: simplify, optional: true, enabled: false }\n`;
     const between = await previewWorkflowOverlay(workspace, apart, service, { add });
-    assert.match(between.valid ? '' : between.diagnostic.message, /Put this step behind fix: between implement and fix stand only the readers\.$/);
+    assert.match(between.valid ? '' : between.diagnostic.message, /Put this step behind fix: between implement and fix stand only readers, commands and questions\.$/);
     assert.deepEqual(passed(await previewWorkflowOverlay(workspace, apart, service)).projection.own_step_places, [{ side: 'before', anchor: 'implement', row: 'implement' }]);
     assert.equal(passed(await previewWorkflowOverlay(workspace, both.content!, service, { remove: 'grilling' })).content, draft);
     assert.equal(passed(await previewWorkflowOverlay(workspace, both.content!, service, { remove: 'tdd' })).content, `${STARTER}insert_after:\n${second}`);
@@ -935,6 +935,42 @@ test('of the steps before Implement the form changes and removes only a reader: 
   passed(await previewWorkflowOverlay('app', EXTENDS_SHARED, service, { change: { at: 'steps.tdd.enabled', value: false } }));
 });
 
+test('beside a command and a question after Implement the form adds a reader at the end of the row, and changes and removes the readers alone: at their entry or at steps for one of the file below, also where the entry is what the draft fails at', async () => {
+  const setup = '  - after: implement\n    step:\n      id: setup\n      action: run\n      shell: ./setup.sh\n      optional: true\n';
+  const ready = '  - after: implement\n    step:\n      id: ready\n      action: ask\n      text: Are we ready?\n      optional: true\n';
+  const row = ({ projection }: Passed): string[] => projection.nodes.map(({ id }) => id).filter((id) => ['implement', 'setup', 'tdd', 'ready', 'grilling', 'fix'].includes(id));
+  const mixed = `insert_after:\n${setup}${readsBy()}${ready}`;
+  const IN_YAML = 'Change it in the YAML: the form changes and removes only a step that reads by a skill.';
+  const { root, service } = await sharing('ov-late-kinds', { app: {}, web: {} }, { _shared: STARTER });
+  const add = { after: 'implement', id: 'grilling', skill: 'grilling' };
+  for (const workspace of ['app', '_shared']) {
+    const draft = `${STARTER}${mixed}`;
+    const more = passed(await previewWorkflowOverlay(workspace, draft, service, { add }));
+    const second = readsBy('grilling').replace('[tdd]', '[grilling]');
+    assert.deepEqual([more.content, row(more), more.projection.own_step_places?.at(-1)], [`${draft}${second}`, ['implement', 'setup', 'tdd', 'ready', 'grilling', 'fix'], { side: 'after', anchor: 'implement', row: 'grilling' }]);
+    for (const [id, line] of [['setup', 4], ['ready', 17]] as const) {
+      for (const change of [{ at: `steps.${id}.enabled`, value: false }, { at: `steps.${id}.enabled`, value: null }, { at: `steps.${id}.model`, value: 'claude-opus-5-6' }, { at: `steps.${id}.findings`, value: 'comments' }]) {
+        assert.deepEqual(await previewWorkflowOverlay(workspace, draft, service, { change }), refused(IN_YAML, line, 5), `${workspace} ${JSON.stringify(change)}`);
+      }
+      assert.deepEqual(await previewWorkflowOverlay(workspace, draft, service, { remove: id }), refused(IN_YAML, line, 5), `${workspace} ${id}`);
+    }
+    assert.equal(passed(await previewWorkflowOverlay(workspace, draft, service, { remove: 'tdd' })).content, `${STARTER}insert_after:\n${setup}${ready}`);
+    passed(await previewWorkflowOverlay(workspace, draft, service, { change: { at: 'steps.tdd.findings', value: 'comments' } }));
+    for (const [id, entry] of [['setup', setup], ['ready', ready]] as const) {
+      assert.deepEqual(await previewWorkflowOverlay(workspace, `${STARTER}insert_after:\n${entry}`, service, { remove: id }), refused(IN_YAML, 4, 5));
+      const broken = `${STARTER}insert_after:\n${entry}      session: fresh\n`;
+      assert.equal((await previewWorkflowOverlay(workspace, broken, service)).valid, false);
+      assert.deepEqual(await previewWorkflowOverlay(workspace, broken, service, { remove: id }), refused(IN_YAML, 4, 5));
+    }
+  }
+  // Those of the shared file under a workspace's own, whose reader stands behind them.
+  await writeFile(overlay(root, '_shared'), `${STARTER}${mixed}`);
+  for (const id of ['setup', 'ready']) {
+    assert.deepEqual(await previewWorkflowOverlay('app', EXTENDS_SHARED, service, { change: { at: `steps.${id}.enabled`, value: false } }), refused(IN_YAML, 4, 3), id);
+  }
+  assert.deepEqual(row(passed(await previewWorkflowOverlay('app', EXTENDS_SHARED, service, { add }))), ['implement', 'setup', 'tdd', 'ready', 'grilling', 'fix']);
+});
+
 test('an addition and a removal that the checks refuse, each with the message: a skill that is not installed, an ID that is there, a step that another one needs, brackets', async () => {
   const { service, root } = await sharing('ov-step-refused', { app: {}, web: {} });
   const draft = `${STARTER}insert_after:\n${readsBy()}`;
@@ -969,7 +1005,7 @@ test('an addition and a removal that the checks refuse, each with the message: a
   passed(await previewWorkflowOverlay('_shared', STARTER, service, { add }));
   await writeFile(overlay(root, 'web'), `${mine}  - after: mine\n    step: { id: polish, executor: claude, action: simplify, optional: true, enabled: false }\n`);
   const both = await previewWorkflowOverlay('_shared', STARTER, service, { add });
-  assert.match(both.valid ? '' : both.diagnostic.message, /^web would not pass its checks.*: Put this step behind fix: between implement and fix stand only the readers\./);
+  assert.match(both.valid ? '' : both.diagnostic.message, /^web would not pass its checks.*: Put this step behind fix: between implement and fix stand only readers, commands and questions\./);
 });
 
 test('a step is not added where the settings bind the action skill to something else than reading the change: in the draft, in the shared file under it, and in the file of a workspace that reads the shared draft, by its name', async () => {
@@ -983,6 +1019,10 @@ test('a step is not added where the settings bind the action skill to something 
     // Typed by hand, the same text is refused for the step's place, at its action: only an addition says what its step does.
     assert.deepEqual(await previewWorkflowOverlay(workspace, `${draft}insert_after:\n${readsBy()}`, service),
       refused(`${workspace === '_shared' ? 'app would not pass its checks: ' : ''}No job can run the step tdd here: to change how a job simplifies, set the fields of steps.simplify.`, 11, 7), `${workspace} ${starter}`);
+    // Nor is it added as a command or a question, which stand there too.
+    for (const kind of ['run', 'question']) {
+      assert.equal((await previewWorkflowOverlay(workspace, `${starter}${binds(kind)}`, service, { add })).valid, false, `${workspace} ${starter} ${kind}`);
+    }
     // Bound anew to its own handler, the action reads the change.
     assert.equal(stepOf(passed(await previewWorkflowOverlay(workspace, `${starter}${binds('skill')}`, service, { add })), 'tdd')!.action_handler, 'skill');
   }

@@ -12,7 +12,10 @@ import { pathToFileURL } from 'node:url';
 import { scratchKey, scratchRoot } from '../src/agent-scratch.js';
 import { refusalProved, sandboxHold } from '../src/execution/agent-holds.js';
 import { AGENT_ROLES, type AgentRole, type SandboxRefusal } from '../src/execution/workflow-agent-launch.js';
+import { commandStop } from '../src/execution/own-command.js';
 import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { STEP_CONTROLS } from '../src/execution/workflow-step-control.js';
+import { explainInput, stopAnswers, stopId } from '../src/explain.js';
 import { ownStepFailed, type OwnStepShown } from '../src/own-step-result.js';
 import { jobUserMessages } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
@@ -20,10 +23,14 @@ import { saveRegistry } from '../src/registry.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
 import { metricsOf, parseResult, type ResultFinding, type ReviewResult, skillResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
-import { rowEnd } from '../src/execution/reader-fix.js';
+import { leftOut, MAX_ROW_FIX_BYTES, rowEnd, rowFixText } from '../src/execution/reader-fix.js';
+import { MAX_COMMENTS } from '../src/last-review.js';
+import { MAX_FIX_BYTES } from '../src/task-file.js';
+import { MAX_OVERLAY_BYTES } from '../src/workflow-overlay.js';
 import { buildWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
 import { type AttemptRecord, CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { evaluateSequential, type WorkflowContext, type WorkflowPosition, type WorkflowResult } from '../src/workflow-evaluator.js';
+import { ROW_BYTES, ROW_LINE_BYTES, rowLengthProblems } from '../src/workflow-readers.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { killGroup } from './support/children.js';
@@ -32,6 +39,9 @@ import { eventsOf, exists, gateEnv, mrText, worktreeOf } from './support/gate.js
 import {
   assertPathDenials, call, codexLog, codexScript, type Env, FAKE, FAKE_SKILLS, fakeBwrapBin, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, runnerPids, script, serve, type Served, skillsSourceDir, stop, temp,
 } from './support/harness.js';
+import {
+  answered as answerIn, APP, ask, command, earlierIn, eventually as within, LEFT, reader, scanTechnicalRetries, TICKET, world, type World as FactoryWorld,
+} from './support/own-workflow.js';
 
 const TIMEOUT = { timeout: 240_000 };
 const T = 'O-1';
@@ -129,6 +139,14 @@ async function listingCodex(name: string): Promise<string> {
   const path = join(temp, `own-${name}-codex`);
   await writeFile(path, `#!/bin/sh\nif [ "$1" = mcp ]; then [ -e "$HOME/refuse" ] && exit 1; echo '[]'; exit; fi\nexec '${fakeCodex}' "$@"\n`, { mode: 0o755 });
   return path;
+}
+
+// A bubblewrap that starts nothing while the file "refuse" stands in the home.
+async function refusing(name: string): Promise<Record<string, string>> {
+  const bin = join(temp, `own-${name}-bwrap`);
+  await mkdir(bin);
+  await writeFile(join(bin, 'bwrap'), `#!/bin/sh\n[ -e "$HOME/refuse" ] && exit 1\nexec '${join(fakeBwrapBin, 'bwrap')}' "$@"\n`, { mode: 0o755 });
+  return { PATH: `${bin}:${fakeBwrapBin}:${process.env.PATH ?? ''}` };
 }
 
 const jobOf = async (w: World): Promise<Job> => (await w.jobs.read('app', T))!;
@@ -604,7 +622,7 @@ describe('several steps after Implement: a row', { concurrency: 4 }, () => {
     const decision = evaluateSequential(workflow, { stepId: 'first', attempt: 'a6', edgeUses: {} } as unknown as WorkflowPosition, context.results.first as WorkflowResult, context);
     assert.deepEqual(['to' in decision && decision.to, decision.findings], ['polish', []]);
     const row = rowEnd(workflow, { attempts: context.attempts!, results: context.results as WorkflowCheckpointV1['results'], context: { facts: {} } as WorkflowCheckpointV1['context'] }, 'first');
-    assert.deepEqual(row, { left: [], asked: [], changes: 0 });
+    assert.deepEqual(row, { left: [], asked: [], changes: 0, mixed: false, halted: false });
   });
 
   // What a reader with findings: comments proposes can be asked for again. For Codex the second line of the prompt stays its own.
@@ -620,6 +638,708 @@ describe('several steps after Implement: a row', { concurrency: 4 }, () => {
     assert.deepEqual([second!, third!, codex].map((prompt) => [prompt.includes('\n<earlier_steps>\n'), prompt.includes(told), prompt.includes('Greet all.')]), [[true, false, true], [true, false, true], [true, true, true]]);
     assert.match(codex.split('\n')[1]!, /^The current directory is the job's worktree: it holds the change, not committed\. .*You work read-only and have no network/);
   }));
+});
+
+// ---------- A row with commands and questions ----------
+
+const inserted = (...steps: string[]): string => `insert_after:\n${steps.map((step) => `  - {after: implement, step: ${step}}\n`).join('')}`;
+const mixed = (...steps: string[]): string => `schema_version: 1\nextends: classic\n${inserted(...steps)}`;
+// A command that writes its name down each time it runs.
+const noted = (id: string, shell = 'true', more = ''): string => command(id, `echo ${id} >> "$HOME/ran"; ${shell}`, more);
+const ranOf = async (at: string): Promise<string[]> => (await readFile(join(at, 'ran'), 'utf8').catch(() => '')).split('\n').filter((line) => line !== '');
+const ranIn = (w: World): Promise<string[]> => ranOf(w.env.home);
+const GO = 'Is it good enough?';
+const ASKS_GO = `The step go asks: ${GO}`;
+const TESTS_FAIL = 'echo "2 tests failed"; exit 3';
+const endedWith = (id: string, code: number, output: string, iteration = 1): string => `The step ${id} ran its command on iteration ${iteration}, and it ended with exit code ${code}. The end of its output:\n\n\`\`\`text\n${output}\n\`\`\``;
+const saysWords = (words?: string): string => (words === undefined ? '' : `\nIt says: ${words}`);
+const saidNo = (words?: string, question = GO): string => `The step go asked: ${question} The answer is No.${saysWords(words)}`;
+const unseen = (id: string, words?: string): string => `The step ${id} ran its command on iteration 1. Nobody saw how it ended, and a person says that it failed.${saysWords(words)}`;
+// Hangs until the file "release" stands in the home, over its time limit before that.
+const HANGS = 'until [ -e "$HOME/release" ]; do sleep 0.05; done';
+const LIMITED = ', timeout_ms: 2000';
+const OVER_TIME = /^The step setup has no result\. It reached its time limit of 2 seconds\. What its command did is not known\. Check that first, because sf retry runs it again\.$/;
+const CUT_OFF = 'The step setup has no result. Its command was cut off while it ran. What its command did is not known. Check that first, because sf retry runs it again.';
+const visitsOf = async (w: World): Promise<string[]> => Object.values((await checkpointOf(w)).attempts).map(({ stepId }) => stepId).filter((stepId) => !['review_round', 'claude_review'].includes(stepId));
+const answers = (w: World, ...words: string[]): Promise<void> => done(w, 'answer', ...words);
+async function asksGo(w: World, last = ''): Promise<void> {
+  await inState(w, 'needs_human', 'workflow_question');
+  assert.equal((await jobOf(w)).error!.message, `${ASKS_GO}${last}`);
+}
+async function unknownEnd(w: World, message: RegExp = OVER_TIME): Promise<void> {
+  await inState(w, 'needs_human', 'own_command_unknown');
+  assert.match((await jobOf(w)).error!.message, message);
+}
+async function refusedWith(w: World, words: string, ...args: string[]): Promise<void> {
+  const { code, stdout, stderr } = await runCli(w.env, [args[0]!, 'app', T, ...args.slice(1)]);
+  assert.notEqual(code, 0, args[0]);
+  assert.ok((stdout + stderr).includes(words), stdout + stderr);
+}
+type Row = Job & { ticket: string; now: { who: string; what: string } | null; actions: Array<{ action: string }>; availability: Record<string, string>; stop_code: string | null };
+async function boardRow(w: World): Promise<Row> {
+  const { body } = await fetchRaw(new URL('api/jobs', w.served.dashboard));
+  return (JSON.parse(body) as { jobs: Row[] }).jobs.find(({ ticket }) => ticket === T)!;
+}
+const YES_NO = ['answer-yes', 'answer-no'];
+
+// What a stop of the row offers: the answers, with a Retry only for a command, and nothing that goes past it.
+async function controlsAt(w: World, retry: boolean): Promise<void> {
+  const before = await jobOf(w);
+  const row = await boardRow(w);
+  assert.deepEqual(['early_step' in row, row.actions.map(({ action }) => action)], [false, [...(retry ? ['retry'] : []), ...YES_NO, 'abort']]);
+  assert.ok(row.availability.say !== '' && row.availability.goon !== '', JSON.stringify(row.availability));
+  assert.deepEqual([...YES_NO.map((id) => row.availability[id]), row.availability.retry === ''], ['', '', retry]);
+  const words = ({ command: line }: { command: string }): string => line.replace(` app ${T}`, '');
+  const offered = [...(retry ? ['sf retry'] : []), 'sf answer yes', 'sf answer no', 'sf abort'];
+  assert.deepEqual([(await explainInput(w.jobs, before)).answers.map(words), stopAnswers(before, { ledger: [], review: undefined, earlyStep: true }).map(words)], [offered, offered]);
+  assert.equal(stopId(before) === null, !retry, 'a question gets no generated explanation');
+  for (const args of [['say', WORDS], ['review'], ['accept']]) {
+    await refusedWith(w, STEP_CONTROLS, ...args);
+  }
+  assert.deepEqual([(await jobOf(w)).updated_at, (await jobOf(w)).error], [before.updated_at, before.error]);
+}
+
+describe('commands and questions after Implement', { concurrency: 4 }, () => {
+  test('a command that fails, a reader that asks for a change, a No with words and a command that passes: one Fix with three blocks in their order, the reviews read its version, and nothing of the row runs again', TIMEOUT, () => flow('mixed', {
+    turns: [FIRST, FIXED, PREPARED], reviews: [asking('Name the reader.'), CLEAN], own: mixed(noted('setup', TESTS_FAIL), reader('first'), ask('go', GO), noted('last', 'echo fine')),
+  }, async (w) => {
+    await asksGo(w);
+    await answers(w, 'no', 'Too', 'windy.');
+    await ready(w);
+    assert.deepEqual([await fixOf(w), await sessionsOf(w), await ranIn(w), (await jobOf(w)).iteration], [fixText(endedWith('setup', 3, '2 tests failed'), asked('first', 'Name the reader.'), saidNo('Too windy.')), ['first 1', 'review 2'], ['setup', 'last'], 2]);
+    assert.deepEqual((await visitsOf(w)).slice(0, 7), ['implement', 'setup', 'first', 'go', 'last', 'fix', 'clean']);
+    assert.match((await turnsOf(w))[1]!, /Fix 1/);
+    // Each result stands in the Stream of its iteration, once.
+    assert.deepEqual((await ownEvents(w)).map(({ step, iteration, exit_code: code, answer: said, summary }) => [step, iteration, code, said, summary]), [
+      ['setup', 1, 3, undefined, '2 tests failed'], ['first', 1, undefined, undefined, 'One note.'], ['go', 1, undefined, 'no', 'Too windy.'], ['last', 1, 0, undefined, 'fine'],
+    ]);
+    assert.deepEqual((await shownOf(w)).map(({ step }) => step), ['setup', 'first', 'go', 'last']);
+    assert.deepEqual(await w.jobs.readLedger('app', T), []);
+  }));
+
+  // Each kind alone, and as the first step of a mixed row.
+  for (const [what, steps, said, reviews, blocks] of [
+    ['a failed command alone', [noted('setup', TESTS_FAIL)], false, [], [endedWith('setup', 3, '2 tests failed')]],
+    ['a No alone', [ask('go', GO)], true, [], [saidNo()]],
+    ['a failed command before a reader without a change', [noted('setup', TESTS_FAIL), reader('first')], false, [NOTHING], [endedWith('setup', 3, '2 tests failed')]],
+    ['a No before a reader without a change', [ask('go', GO), reader('first')], true, [NOTHING], [saidNo()]],
+    ['a reader with a change before a command that passes', [reader('first'), noted('setup')], false, [asking('Name the reader.')], [asked('first', 'Name the reader.')]],
+  ] as const) {
+    test(`${what} makes one Fix of one block`, TIMEOUT, () => flow(`one-${what.length}`, { turns: [FIRST, FIXED, PREPARED], reviews: [...reviews, CLEAN], own: mixed(...steps) }, async (w) => {
+      if (said) {
+        await asksGo(w);
+        await answers(w, 'no');
+      }
+      await ready(w);
+      assert.deepEqual([await fixOf(w), (await jobOf(w)).iteration, (await ranIn(w)).length, (await turnsOf(w)).length], [fixText(...blocks), 2, steps.some((step) => step.includes('setup')) ? 1 : 0, 3]);
+    }));
+  }
+
+  test('all pass: no Fix; a step that is off and one whose condition does not hold are passed by, also as the last one', TIMEOUT, () => flow('mixed-pass', {
+    turns: [FIRST, PREPARED], reviews: [answer(comment('question', 'Which reader?')), CLEAN],
+    own: mixed(noted('setup'), noted('off', 'exit 3', ', optional: true, enabled: false'), ask('go', GO), reader('first'), noted('mourn', 'exit 3', ', when: {result: setup, status: fail}')),
+  }, async (w) => {
+    await asksGo(w);
+    await answers(w, 'yes', 'Clear skies.');
+    await ready(w);
+    assert.deepEqual([await fixOf(w), await ranIn(w), await sessionsOf(w), (await jobOf(w)).iteration], [undefined, ['setup'], ['first 1', 'review 1'], 1]);
+  }));
+
+  test('a condition sees the failure of the command before it, and that no Fix is due yet; the last step is passed by, and the failure is sent', TIMEOUT, () => flow('mixed-when', {
+    turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN],
+    own: mixed(noted('setup', TESTS_FAIL), noted('mourn', 'true', ', when: {result: setup, status: fail}'), noted('due', 'true', ', when: {fact: fix_due, equals: true}'), reader('late', ', when: {result: setup, status: pass}')),
+  }, async (w) => {
+    await ready(w);
+    assert.deepEqual([await fixOf(w), await ranIn(w), await sessionsOf(w)], [fixText(endedWith('setup', 3, '2 tests failed')), ['setup', 'mourn'], ['review 2']]);
+  }));
+
+  test('a last command that runs only after a failure and fails too stands in the same Fix', TIMEOUT, () => flow('mixed-when-last', {
+    turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN], own: mixed(noted('setup', TESTS_FAIL), noted('logs', "echo 'a ``` in the log'; exit 4", ', when: {result: setup, status: fail}')),
+  }, async (w) => {
+    await ready(w);
+    // A longer fence keeps the output in its block.
+    const logs = endedWith('logs', 4, 'a ``` in the log').replace('```text', '````text').replace(/```$/, '````');
+    assert.deepEqual([await fixOf(w), await ranIn(w)], [fixText(endedWith('setup', 3, '2 tests failed'), logs), ['setup', 'logs']]);
+  }));
+
+  test('SF_REVIEW=off: no command runs and no question is asked', TIMEOUT, () => flow('mixed-off', { turns: [FIRST], reviews: [], own: mixed(noted('setup'), ask('go', GO)), extra: { SF_REVIEW: 'off' } }, async (w) => {
+    await inState(w, 'awaiting_review');
+    await pause(1_500);
+    assert.deepEqual([await ranIn(w), (await jobOf(w)).state, await ownEvents(w)], [[], 'awaiting_review', []]);
+    // Nothing runs, so nothing says that a command does.
+    assert.notEqual((await boardRow(w)).now?.what, 'running its command');
+    await done(w, 'pause');
+    assert.deepEqual([(await jobOf(w)).paused?.step, (await eventsOf(w.env, T)).filter(({ type }) => type === 'interrupted')], [null, []]);
+  }));
+
+  // How a person leads on from a command over its time limit.
+  for (const [how, args, block, runs] of [
+    ['Retry runs it again', ['retry'], undefined, 2], ['Yes goes on', ['answer', 'yes', 'It is up.'], undefined, 1], ['No goes into the Fix with its words', ['answer', 'no', 'It hung.'], unseen('setup', 'It hung.'), 1], ['No without words', ['answer', 'no'], unseen('setup'), 1],
+  ] as const) {
+    test(`a command over its time limit waits, with its own controls alone: ${how}`, TIMEOUT, () => flow(`unknown-${args.join('-').length}`, {
+      turns: [FIRST, ...(block === undefined ? [] : [FIXED]), PREPARED], reviews: [NOTHING, CLEAN], own: mixed(noted('setup', HANGS, LIMITED), reader('first')),
+    }, async (w) => {
+      await unknownEnd(w);
+      await controlsAt(w, true);
+      assert.deepEqual([(await jobOf(w)).iteration, await ranIn(w)], [1, ['setup']]);
+      await writeFile(home(w, 'release'), '');
+      await done(w, ...args);
+      await ready(w);
+      assert.deepEqual([(await ranIn(w)).length, await fixOf(w), await sessionsOf(w)], [runs, block === undefined ? undefined : fixText(block), ['first 1', `review ${block === undefined ? 1 : 2}`]]);
+    }));
+  }
+
+  test('a question waits with its own controls alone: it takes no Retry and no Pause, and Abort ends the run', TIMEOUT, () => flow('question-controls', { turns: [FIRST], reviews: [], own: mixed(ask('go', GO), noted('setup')) }, async (w) => {
+    await asksGo(w);
+    await controlsAt(w, false);
+    await refusedWith(w, 'Retry needs a workflow step that failed', 'retry');
+    await refusedWith(w, 'sf pause needs working or awaiting_review', 'pause');
+    await asksGo(w);
+    await done(w, 'abort');
+    await runnerGone(w);
+    assert.deepEqual([(await jobOf(w)).state, await ranIn(w), await fixOf(w)], ['aborted', [], undefined]);
+  }));
+
+  test('Abort at a command whose end nobody saw ends the run', TIMEOUT, () => flow('unknown-abort', { turns: [FIRST], reviews: [], own: mixed(noted('setup', HANGS, LIMITED), noted('last')) }, async (w) => {
+    await unknownEnd(w);
+    await done(w, 'abort');
+    await runnerGone(w);
+    assert.deepEqual([(await jobOf(w)).state, await ranIn(w), await fixOf(w)], ['aborted', ['setup'], undefined]);
+  }));
+
+  test('with a notification for each iteration, a Retry and an answer in the row send none on their way back', TIMEOUT, async () => {
+    const bin = join(temp, 'own-notify-bin');
+    await mkdir(bin);
+    await writeFile(join(bin, 'notify-send'), '#!/bin/sh\necho "$*" | tr "\\n" " " >> "$HOME/notified"\necho >> "$HOME/notified"\n', { mode: 0o755 });
+    await flow('mixed-notify', {
+      turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN], own: mixed(noted('setup', HANGS, LIMITED), ask('go', GO)),
+      extra: { PATH: `${bin}:${fakeBwrapBin}:${process.env.PATH ?? ''}`, SF_DESKTOP_NOTIFY: 'on', SF_NOTIFY_ITERATIONS: 'on' },
+    }, async (w) => {
+      await unknownEnd(w);
+      await writeFile(home(w, 'release'), '');
+      await done(w, 'retry');
+      await asksGo(w);
+      await answers(w, 'no');
+      await ready(w);
+      const notified = async (): Promise<string[]> => (await readFile(home(w, 'notified'), 'utf8')).split('\n').filter((line) => line !== '');
+      await eventually('the last notification', w, async () => (await notified()).some((line) => line.includes('ready_for_human_review')));
+      // One for each version, and one for each stop.
+      const lines = await notified();
+      assert.deepEqual([1, 2].map((n) => lines.filter((line) => line.includes(`Report and Patch of iteration ${n} are ready`)).length), [1, 1], lines.join('\n'));
+      assert.deepEqual(['own_command_unknown', 'workflow_question'].map((code) => lines.filter((line) => line.includes(code)).length), [1, 1]);
+    });
+  });
+
+  for (const [how, args, sessions] of [['Retry review runs it', ['review'], ['second 1', 'second 1', 'third 1', 'review 2']], ['a message sends the block of the command before its words', ['say', WORDS], ['second 1', 'review 2']]] as const) {
+    test(`a reader fails after a failed command: ${how}`, TIMEOUT, () => flow(`mixed-failed-${args[0]}`, {
+      turns: [FIRST, FIXED, PREPARED], reviews: [FAILED, ...(args[0] === 'review' ? [NOTHING, NOTHING] : []), CLEAN], own: mixed(noted('setup', TESTS_FAIL), reader('second'), reader('third')),
+    }, async (w) => {
+      await inState(w, 'needs_human', 'review_failed');
+      assert.equal(await nextOf(w), 'Retry review runs it again. A message goes to the Implementer, with what the steps before it asked for, and the reviews follow without the step and the steps after it.');
+      await done(w, ...args);
+      await ready(w);
+      const turns = await turnsOf(w);
+      assert.deepEqual([await sessionsOf(w), await sentFix(w), await ranIn(w), turns.length], [[...sessions], fixText(endedWith('setup', 3, '2 tests failed')), ['setup'], 3]);
+      assert.deepEqual([/Fix 1/.test(turns[1]!), turns[1]!.includes(WORDS), await wordsOf(w)], [true, args[0] === 'say', args[0] === 'say' ? [WORDS] : []]);
+      assert.ok(args[0] !== 'say' || turns[1]!.indexOf('The step setup ran its command') < turns[1]!.indexOf(WORDS), turns[1]);
+    }));
+  }
+
+  // The first walk ends with the reviews' own failure, and the message there leads back to Implement.
+  test('a route back to Implement: the whole row runs again, and what it said before counts no more', TIMEOUT, () => flow('mixed-anew', {
+    turns: [FIRST, FIXED, { ...FIXED_AGAIN, text: 'Politer.' }, PREPARED], reviews: [NOTHING, CLEAN, NOTHING, CLEAN], gates: [{ error: 'The gate broke.' }, { error: 'The gate broke.' }],
+    own: mixed(noted('setup', '[ "$(grep -c setup "$HOME/ran")" -eq 1 ] || { echo "2 tests failed"; exit 3; }'), ask('go', GO), noted('seen', LEFT), reader('first')),
+  }, async (w) => {
+    await asksGo(w);
+    await answers(w, 'yes', 'Clear skies.');
+    await inState(w, 'needs_human', 'gate_failed');
+    await codexScript(w.env, [CLEAN]);
+    await done(w, 'say', WORDS);
+    await eventually('the question again', w, async () => (await jobOf(w)).error?.code === 'workflow_question');
+    await answers(w, 'no');
+    await ready(w);
+    assert.deepEqual([await ranIn(w), await sessionsOf(w)], [['setup', 'seen', 'setup', 'seen'], ['first 1', 'review 1', 'first 2', 'review 3']]);
+    assert.equal((await sentFix(w, 2))!.replace(/^## Fix \d+\n\n/, ''), `${endedWith('setup', 3, '2 tests failed', 2)}\n\n${saidNo()}\n`);
+    const seen = (await ownEvents(w)).filter(({ step }) => step === 'seen').map(({ summary }) => (JSON.parse(String(summary)) as Fields[]).map(({ step, status, answer: said }) => [step, status, said]));
+    assert.deepEqual(seen, [[['setup', 'pass', undefined], ['go', 'pass', 'yes']], [['setup', 'fail', undefined], ['go', 'fail', 'no']]]);
+  }));
+
+  test('each step gets what those before it left, a prompt says what becomes of a failure, no secret comes through, and the job names the command that runs', TIMEOUT, () => {
+    const token = `ghp_${'a'.repeat(36)}`;
+    const question = 'Is API_TOKEN=[redacted] right?';
+    return flow('mixed-told', {
+      turns: [FIRST, FIXED, PREPARED], reviews: [asking('Name the reader.'), NOTHING, NOTHING, CLEAN],
+      own: mixed(noted('ready'), reader('first'), noted('setup', `until [ -e "$HOME/release" ]; do sleep 0.05; done; printf %s "$SF_STEP_RESULTS" > "$HOME/left"; echo "no ${token}"; exit 3`), reader('second'), ask('go', 'Is API_TOKEN="abc123\n  def456" right?'), reader('third')),
+    }, async (w) => {
+      await eventually('the command', w, async () => (await ranIn(w)).includes('setup'));
+      const { state, now: line } = await boardRow(w);
+      assert.deepEqual([state, line?.who, line?.what], ['awaiting_review', 'setup', 'running its command']);
+      await writeFile(home(w, 'release'), '');
+      await inState(w, 'needs_human', 'workflow_question');
+      assert.equal((await jobOf(w)).error!.message, `The step go asks: ${question}`);
+      await answers(w, 'no', `It is ${token}.`);
+      await ready(w);
+      assert.equal(await fixOf(w), fixText(asked('first', 'Name the reader.'), endedWith('setup', 3, 'no [redacted]'), saidNo('It is [redacted].', question)));
+      const [first, second, third] = (await reviewLog(w.env)).map(({ prompt }) => prompt);
+      const FIRST_SENTENCE = 'The latest results of the steps that read before you are in <earlier_steps>, the oldest first.';
+      const FAILURE = ' What a step with the status findings asks to change, a command that failed and a No go to the Implementer in any case: do not ask for it again.';
+      const told = (prompt: string): Array<unknown> => [prompt.split('\n').find((each) => each.startsWith(FIRST_SENTENCE)), earlierIn(prompt).map(({ step, status, exit_code: code, answer: said }) => [step, status, code, said])];
+      const [ready1, first1, setup1, second1] = [['ready', 'pass', 0, undefined], ['first', 'findings', undefined, undefined], ['setup', 'fail', 3, undefined], ['second', 'pass', undefined, undefined]];
+      // A command that passed is read with the first sentence alone.
+      assert.deepEqual([first!, second!, third!].map(told), [
+        [FIRST_SENTENCE, [ready1]], [`${FIRST_SENTENCE}${FAILURE}`, [ready1, first1, setup1]], [`${FIRST_SENTENCE}${FAILURE}`, [ready1, first1, setup1, second1, ['go', 'fail', undefined, 'no']]],
+      ]);
+      const left = JSON.parse(await readFile(home(w, 'left'), 'utf8')) as Fields[];
+      assert.deepEqual(left, earlierIn(second!).slice(0, 2));
+      for (const path of [w.jobs.eventsPath('app', T), join(w.dir, 'job.json'), join(w.dir, CHECKPOINT_FILE), join(worktreeOf(w.env, T), '.software-factory', `${T}.md`)]) {
+        assert.doesNotMatch(await readFile(path, 'utf8'), /ghp_a|abc123|def456/, path);
+      }
+    });
+  });
+
+  // The first command leaves a sandbox that starts nothing while the file "refuse" stands.
+  const REFUSES = `: > "$HOME/refuse"; ${TESTS_FAIL}`;
+  async function refusedCommand(w: World): Promise<void> {
+    await inState(w, 'needs_human', 'review_failed');
+    await runnerGone(w);
+    const { message } = (await jobOf(w)).error!;
+    assert.match(message, /^The step setup failed: /);
+    assert.doesNotMatch(message, /sf retry/);
+    assert.equal(await nextOf(w), 'Retry review runs it again. A message goes to the Implementer, with what the steps before it asked for, and the reviews follow without the step and the steps after it.');
+    const { attempts, position } = await checkpointOf(w);
+    assert.deepEqual([await ranIn(w), attempts[position.attempt!]!.stepId, attempts[position.attempt!]!.disposition, attempts[position.attempt!]!.own_launch], [['before'], 'setup', 'active', undefined]);
+    await unlink(home(w, 'refuse'));
+  }
+  for (const [how, args, ran] of [['Retry review starts it once, and the Fix has the block before it', ['review'], ['before', 'setup', 'last']], ['a message ends the row and sends the block before its words in one turn', ['say', WORDS], ['before']]] as const) {
+    test(`the sandbox refuses a command after one that failed: ${how}`, TIMEOUT, async () => {
+      const name = `mixed-refused-${args[0]}`;
+      await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN], own: mixed(noted('before', REFUSES), noted('setup'), noted('last')), extra: await refusing(name) }, async (w) => {
+        await refusedCommand(w);
+        await done(w, ...args);
+        await ready(w);
+        const turns = await turnsOf(w);
+        assert.deepEqual([await ranIn(w), await sentFix(w), turns.length, turns[1]!.includes(WORDS), await sessionsOf(w)], [[...ran], fixText(endedWith('before', 3, '2 tests failed')), 3, args[0] === 'say', ['review 2']]);
+        assert.ok(args[0] !== 'say' || turns[1]!.indexOf('The step before ran') < turns[1]!.indexOf(WORDS), turns[1]);
+      });
+    });
+  }
+});
+
+// The same row in a job whose factory runs in the test, which can give the requests that no command gives.
+describe('what the factory asks for by itself, and an answer or a Retry that comes late', () => {
+  const inFactory = (name: string, steps: string[], work: (run: FactoryWorld) => Promise<void>, { turns = [], refusing }: { turns?: Fields[]; refusing?: true } = {}): void => {
+    test(name, TIMEOUT, async () => {
+      const run = await world([CLEAN], { reviewed: true, code: { settings: inserted(...steps), turns: [FIRST, ...turns] }, ...(refusing === true ? { refusing: '' } : {}) });
+      try {
+        await (refusing === true ? unlink(join(run.env.home, 'refuse')) : undefined);
+        await run.start();
+        await work(run);
+      } finally {
+        await run.cleanup();
+      }
+    });
+  };
+  const stoppedAt = (run: FactoryWorld, code: string, not?: string): Promise<Job> => within(run.job, ({ state, error, updated_at: at }) => state === 'needs_human' && error?.code === code && at !== not);
+  const fixIn = (run: FactoryWorld): Promise<string | undefined> => run.jobs.readFix(APP, TICKET, { kind: 'iteration', n: 1 });
+  const reviewed = (run: FactoryWorld, iteration: number): Promise<unknown> => within(run.prompts, (prompts) => prompts.some((prompt) => prompt.startsWith(`Code review of iteration ${iteration} `)));
+
+  inFactory('the factory\'s own Retry review starts a command that the sandbox refused, once', [noted('before', `: > "$HOME/refuse"; ${TESTS_FAIL}`), noted('setup')], async (run) => {
+    const stopped = await stoppedAt(run, 'review_failed');
+    assert.deepEqual(await ranOf(run.env.home), ['before']);
+    await unlink(join(run.env.home, 'refuse'));
+    await scanTechnicalRetries(run, stopped);
+    await reviewed(run, 2);
+    assert.deepEqual([await ranOf(run.env.home), (await run.events('technical_retry')).map(({ outcome }) => outcome)], [['before', 'setup'], ['planned', 'started']]);
+    assert.equal((await fixIn(run))!.replace(/<!-- continuation: \S+ -->\n\n/, ''), fixText(endedWith('before', 3, '2 tests failed')));
+  }, { turns: [FIXED], refusing: true });
+
+  inFactory('a command whose end nobody saw runs again only for a person\'s Retry at this stop: not for the factory\'s and not for one from an older stop', [noted('setup', '[ -e "$HOME/release" ] || exit 143')], async (run) => {
+    const first = await stoppedAt(run, 'own_command_unknown');
+    const old = commandStop(first, await run.checkpoint());
+    await run.retry();
+    const second = await stoppedAt(run, 'own_command_unknown', first.updated_at);
+    const ran = await ranOf(run.env.home);
+    assert.equal(ran.length, 2);
+    const byFactory = /The factory does not run a command again by itself\./;
+    await assert.rejects(run.execution.retryMr(APP, TICKET, true), { code: 'invalid_state', message: byFactory });
+    // One that waited in line while the job came to this stop.
+    for (const queued of [{ asked_at: old }, { by_factory: true }]) {
+      await assert.rejects(run.send({ kind: 'retry', ...queued } as Parameters<typeof run.send>[0]), { code: 'invalid_state', message: /^The job has stopped anew since this Retry was asked for/ });
+    }
+    assert.deepEqual([(await run.job()).updated_at, (await run.job()).error, await ranOf(run.env.home)], [second.updated_at, second.error, ran]);
+    await run.send({ kind: 'move' }).then(() => assert.fail('the job was moved'), ({ message }: Error) => assert.equal(message, STEP_CONTROLS));
+    await writeFile(join(run.env.home, 'release'), '');
+    await run.retry();
+    await reviewed(run, 1);
+    assert.deepEqual([(await ranOf(run.env.home)).length, await fixIn(run)], [3, undefined]);
+  });
+
+  inFactory('a command whose unknown end cannot be told in the Stream waits at its own stop all the same', [noted('setup', 'until [ -e "$HOME/release" ]; do sleep 0.05; done; exit 143')], async (run) => {
+    await within(() => ranOf(run.env.home), (ran) => ran.length === 1);
+    await run.points.arm('saved', 'fail');
+    await writeFile(join(run.env.home, 'release'), '');
+    const { error } = await within(run.job, ({ state }) => state === 'needs_human');
+    assert.deepEqual([error?.code, await run.events('own_step')], ['own_command_unknown', []]);
+    await answerIn(run, 'yes');
+    await reviewed(run, 1);
+    assert.equal((await ranOf(run.env.home)).length, 1);
+  });
+
+  inFactory('an answer to an older stop is refused, and one that could not be saved is asked for again', [ask('go', GO), noted('setup', 'exit 143')], async (run) => {
+    const { updated_at: old } = await stoppedAt(run, 'workflow_question');
+    await assert.rejects(run.send({ kind: 'move' }), { code: 'invalid_state', message: STEP_CONTROLS });
+    await run.points.arm('writing', 'fail');
+    await assert.rejects(answerIn(run, 'no', 'Too windy.'), { code: 'answer_unsaved', message: 'The last answer could not be saved. Answer again.' });
+    const again = await stoppedAt(run, 'workflow_question', old);
+    assert.deepEqual([again.error!.message, await run.events('own_step')], [`${ASKS_GO}\nThe last answer could not be saved.`, []]);
+    const late = { code: 'invalid_state', message: 'The job has moved on since the page showed this stop. Look at it again.' };
+    await assert.rejects(run.execution.answerStep(APP, TICKET, 'yes', '', old), late);
+    await answerIn(run, 'no', 'Too windy.');
+    const { updated_at: at } = await stoppedAt(run, 'own_command_unknown');
+    await assert.rejects(run.send({ kind: 'answer', answer: 'yes', text: '', at: again.updated_at }), late);
+    assert.equal((await run.job()).updated_at, at);
+    await run.points.arm('writing', 'fail');
+    await assert.rejects(answerIn(run, 'no', 'It fell.'), { code: 'answer_unsaved' });
+    assert.match((await stoppedAt(run, 'own_command_unknown', at)).error!.message, /^The step setup has no result\. The last answer could not be saved\./);
+    await answerIn(run, 'no', 'It fell.');
+    await reviewed(run, 2);
+    assert.deepEqual([await fixIn(run), await ranOf(run.env.home)], [fixText(saidNo('Too windy.'), unseen('setup', 'It fell.')), ['setup']]);
+  }, { turns: [FIXED] });
+
+  // A step of the row: at waits until it is under way, and end ends it. Its command fails, or a person says No.
+  const ENDS = {
+    'a failed command': { id: 'setup', step: noted('setup', `${HANGS}; ${TESTS_FAIL}`), block: endedWith('setup', 3, '2 tests failed'), ran: ['setup'], async at(run: FactoryWorld) { await within(() => ranOf(run.env.home), (ran) => ran.includes('setup')); }, end: (run: FactoryWorld) => writeFile(join(run.env.home, 'release'), '') },
+    'a No': { id: 'go', step: ask('go', GO), block: saidNo('Too windy.'), ran: [], async at(run: FactoryWorld) { await stoppedAt(run, 'workflow_question'); }, end: (run: FactoryWorld) => answerIn(run, 'no', 'Too windy.') },
+  };
+  const lastLine = ({ error }: Job): string => error!.message.split('\n').at(-1)!;
+  const sentIn = async (run: FactoryWorld): Promise<string | undefined> => (await fixIn(run))?.replace(/<!-- continuation: \S+ -->\n\n/, '');
+
+  // The result of the visit in place, published under its mark, written anew. What comes back restores it.
+  // Without a change the file goes.
+  async function spoil(run: FactoryWorld, change?: (text: string) => string): Promise<() => Promise<void>> {
+    const { position, attempts } = await run.checkpoint();
+    const { own_launch: launch } = attempts[position.attempt!]!;
+    const path = join(run.jobs.iterationDir(APP, TICKET, launch!.iteration), `skill.result-${launch!.session}.json`);
+    const text = await readFile(path, 'utf8');
+    await (change === undefined ? unlink(path) : writeFile(path, change(text)));
+    return () => writeFile(path, text);
+  }
+  const changedOwn = (change: Fields) => (text: string): string => {
+    const result = JSON.parse(text) as { own: Fields };
+    return JSON.stringify({ ...result, own: { ...result.own, ...change } });
+  };
+  const SPOILT: ReadonlyArray<readonly [how: string, change: (text: string) => string]> = [
+    ['cut in the middle', (text) => text.slice(0, text.length / 2)], ['of another visit', changedOwn({ workflow_attempt: 'another' })], ['without its answer', changedOwn({ exit_code: undefined, answer: undefined })],
+    ['that nothing may follow', changedOwn({ routable: false })],
+  ];
+  for (const [what, { id, step, block, ran, at, end }] of Object.entries(ENDS)) {
+    for (const [how, change] of SPOILT) {
+      inFactory(`the saved end of ${what} ${how} before it was bound, the runner killed: pickup stops the job, nothing runs or asks again, and no message passes it by until it is back`, [step, noted('last')], async (run) => {
+        await at(run);
+        await run.points.arm('saved', 'hold');
+        const ending = Promise.resolve(end(run)).catch(() => undefined); // The reply ends with its runner.
+        await run.cut();
+        await run.kill();
+        const restore = await spoil(run, change);
+        await run.pickUp();
+        const { error } = await stoppedAt(run, 'workflow_recovery_invalid');
+        await ending;
+        await assert.rejects(run.say(WORDS), { code: 'workflow_recovery_invalid' });
+        assert.deepEqual([(await run.job()).error, await ranOf(run.env.home), await run.events('own_step'), await fixIn(run), (await run.turns()).length], [error, ran, [], undefined, 1]);
+        await restore();
+        await run.say(WORDS);
+        await reviewed(run, 2);
+        const [, turn] = await run.turns();
+        assert.deepEqual([await sentIn(run), await ranOf(run.env.home), (await run.events('own_step')).length, turn!.includes('Fix 1') && turn!.includes(WORDS)], [fixText(block), ran, 1, true]);
+      }, { turns: [FIXED] });
+    }
+
+    // The event proves the end that its file no longer holds.
+    inFactory(`the event of ${what} is written, then the runner killed before the binding and the result gone: pickup stops the job, nothing runs or asks again, and no message passes it by until it is back`, [step, noted('last')], async (run) => {
+      await at(run);
+      await run.points.arm('told', 'hold');
+      const ending = Promise.resolve(end(run)).catch(() => undefined);
+      await run.cut();
+      await run.kill();
+      const restore = await spoil(run);
+      const mark = async (): Promise<unknown> => {
+        const { position, attempts } = await run.checkpoint();
+        return attempts[position.attempt!]!.own_launch;
+      };
+      const marked = await mark();
+      await run.pickUp();
+      const { error } = await stoppedAt(run, 'workflow_recovery_invalid');
+      await ending;
+      await assert.rejects(run.say(WORDS), { code: 'workflow_recovery_invalid' });
+      await assert.rejects(run.retry(), { code: 'invalid_state' });
+      await assert.rejects(answerIn(run, 'yes'), { code: 'invalid_state' });
+      assert.deepEqual([(await run.job()).error, await ranOf(run.env.home), (await run.events('own_step')).length, await fixIn(run), (await run.turns()).length, await mark()], [error, ran, 1, undefined, 1, marked]);
+      await restore();
+      await run.say(WORDS);
+      await reviewed(run, 2);
+      assert.deepEqual([await sentIn(run), await ranOf(run.env.home), (await run.events('own_step')).length], [fixText(block), ran, 1]);
+    }, { turns: [FIXED] });
+
+    inFactory(`the event of ${what} is written, its binding fails and the result goes: Retry review and a message are refused, and nothing runs or asks again`, [step, noted('last')], async (run) => {
+      await at(run);
+      await run.points.arm('binding', 'fail');
+      await end(run);
+      const { error } = await stoppedAt(run, 'review_failed');
+      await spoil(run);
+      for (const command of [() => run.execution.retryReview(APP, TICKET), () => run.say(WORDS)]) {
+        await assert.rejects(command, { code: 'workflow_recovery_invalid' });
+        assert.deepEqual([(await run.job()).error, await ranOf(run.env.home), (await run.events('own_step')).length, await fixIn(run)], [error, ran, 1, undefined]);
+      }
+    });
+
+    const FIRST_FAILS = noted('before', TESTS_FAIL);
+    const LEFT_NEXT = `The answer of the step ${id} is saved. Retry review goes on with the next step. A message goes to the Implementer, with what the steps asked for, and the reviews follow without the steps that are left.`;
+    const UNSENT = 'The changes the steps asked for (2) were not sent to the Implementer. Retry review sends them, and so does a message, before your text.';
+    for (const [place, steps, next, before, after] of [['with a step left', [step, noted('last')], LEFT_NEXT, [], ['last']], ['at the end of the row', [FIRST_FAILS, step], UNSENT, ['before'], []]] as const) {
+      const fix = fixText(...before.map((id) => endedWith(id, 3, '2 tests failed')), block);
+      for (const words of [undefined, WORDS]) {
+        inFactory(`the event of ${what} cannot be written ${place}: the stop says what follows, and ${words === undefined ? 'Retry review' : 'a message'} sends one Fix with every block`, [...steps], async (run) => {
+          await at(run);
+          await run.points.arm('saved', 'fail');
+          await end(run);
+          const stopped = await stoppedAt(run, 'review_failed');
+          const told = async (): Promise<unknown[]> => (await run.events('own_step')).map((event) => event.step);
+          assert.deepEqual([lastLine(stopped), await told(), await fixIn(run)], [next, before, undefined]);
+          await (words === undefined ? run.execution.retryReview(APP, TICKET) : run.say(words));
+          await reviewed(run, 2);
+          const followed = words === undefined ? after : [];
+          assert.deepEqual([await sentIn(run), await ranOf(run.env.home), await told()], [fix, [...before, ...ran, ...followed], [...before, id, ...followed]]);
+          // A message ends an unfinished row in the turn of the Fix. At the end of the row it follows in its own.
+          const turns = (await run.turns()).map((prompt) => [prompt.includes('Fix 1'), prompt.includes(WORDS)]).slice(1, 3).filter((each) => each.includes(true));
+          assert.deepEqual(turns, words === undefined ? [[true, false]] : after.length > 0 ? [[true, true]] : [[true, false], [false, true]]);
+        }, { turns: [FIXED, FIXED_AGAIN] });
+      }
+    }
+
+    inFactory(`a runner killed before the event of ${what}, which pickup cannot write either: the same stop, and Retry review goes on`, [step, noted('last')], async (run) => {
+      await at(run);
+      await run.points.arm('saved', 'hold');
+      const ending = Promise.resolve(end(run)).catch(() => undefined);
+      await run.cut();
+      await run.kill();
+      await run.points.arm('saved', 'fail');
+      await run.pickUp();
+      assert.equal(lastLine(await stoppedAt(run, 'review_failed')), LEFT_NEXT);
+      await ending;
+      await run.execution.retryReview(APP, TICKET);
+      await reviewed(run, 2);
+      assert.deepEqual([await sentIn(run), await ranOf(run.env.home), (await run.events('own_step')).length], [fixText(block), [...ran, 'last'], 2]);
+    }, { turns: [FIXED] });
+
+    // There is no event then. The binding proves that there was an end.
+    for (const [how, change] of [['damaged', () => '{}'], ['gone', undefined]] as const) {
+      inFactory(`the saved end of ${what} ${how} at the stop of an event that could not be written: Retry review and a message are refused, and nothing runs or asks again`, [step, noted('last')], async (run) => {
+        await at(run);
+        await run.points.arm('saved', 'fail');
+        await end(run);
+        const { error } = await stoppedAt(run, 'review_failed');
+        await spoil(run, change);
+        for (const command of [() => run.execution.retryReview(APP, TICKET), () => run.say(WORDS)]) {
+          await assert.rejects(command, { code: 'workflow_recovery_invalid' });
+          assert.deepEqual([(await run.job()).error, await ranOf(run.env.home), await run.events('own_step'), await fixIn(run)], [error, ran, [], undefined]);
+        }
+      });
+    }
+  }
+
+  inFactory('a runner killed at the event of an unknown end, which pickup cannot write either: the command waits at its own stop', [noted('setup', `${HANGS}; exit 143`)], async (run) => {
+    await within(() => ranOf(run.env.home), (ran) => ran.length === 1);
+    await run.points.arm('saved', 'hold');
+    await writeFile(join(run.env.home, 'release'), '');
+    await run.cut();
+    await run.kill();
+    await run.points.arm('saved', 'fail');
+    await run.pickUp();
+    await stoppedAt(run, 'own_command_unknown');
+    assert.deepEqual([(await ranOf(run.env.home)).length, await run.events('own_step')], [1, []]);
+  });
+
+  inFactory('a runner killed after the event of an unknown end, and the result gone: the event proves no exit code, so the command waits at its own stop', [noted('setup', `${HANGS}; exit 143`)], async (run) => {
+    await within(() => ranOf(run.env.home), (ran) => ran.length === 1);
+    await run.points.arm('told', 'hold');
+    await writeFile(join(run.env.home, 'release'), '');
+    await run.cut();
+    await run.kill();
+    await spoil(run);
+    await run.pickUp();
+    await stoppedAt(run, 'own_command_unknown');
+    assert.deepEqual([(await ranOf(run.env.home)).length, (await run.events('own_step')).map(({ exit_code: code }) => code)], [1, [null]]);
+  });
+});
+
+describe('the Fix of a long row', () => {
+  const bytesOf = (text: string): number => Buffer.byteLength(text, 'utf8');
+  test('the longest texts are cut to one length, the short ones stay whole, and every block, comment and answer is there; a short row is not touched', () => {
+    const short = { stepId: 'short', exitCode: 1, output: 'One line.' };
+    const asks = { stepId: 'first', left: '', findings: Array.from({ length: 30 }, (_each, n) => ({ path: 'README.md', line: n + 1, text: `[change] ${n + 1}: ${'€'.repeat(990)}` })) };
+    const output = Array.from({ length: 39 }, (_each, n) => `line ${n + 1} ${'x'.repeat(40)}`).join('\n');
+    const long = Array.from({ length: 30 }, (_each, n) => ({ stepId: `long${n}`, exitCode: 3, output }));
+    const no = { stepId: 'go', question: GO, words: `Too windy. ${'é'.repeat(1900)}` };
+    const text = rowFixText(1, [short, asks, ...long, no, { stepId: 'hung', words: 'It hung.' }]);
+    assert.ok(bytesOf(text) <= MAX_ROW_FIX_BYTES && bytesOf(text) > MAX_ROW_FIX_BYTES - 200, String(bytesOf(text)));
+    assert.ok(text.startsWith(`${endedWith('short', 1, 'One line.')}\n\nThe step first read iteration 1 and asks for these changes:\n- \`README.md:1\`: 1: €`));
+    assert.ok(text.endsWith(`\n\n${unseen('hung', 'It hung.')}`));
+    assert.equal(text.match(/^- `README\.md:\d+`: \d+: €+…$/gmu)?.length, 30);
+    assert.match(text, /The step go asked: Is it good enough\? The answer is No\.\nIt says: Too windy\. é+…\n/);
+    // The end of the output, in a block that is closed.
+    assert.equal(text.match(/^The step long\d+ ran its command on iteration 1, and it ended with exit code 3\. The end of its output:\n\n```text\n….*\n(?:line \d+ x{40}\n)*line 39 x{40}\n```$/gmu)?.length, 30);
+    assert.doesNotMatch(text, /�/);
+    // One long line before a short last one uses the room too.
+    const wide = rowFixText(1, long.map((step) => ({ ...step, output: `${'€'.repeat(1900)}\nend` })));
+    assert.ok(bytesOf(wide) <= MAX_ROW_FIX_BYTES && bytesOf(wide) > MAX_ROW_FIX_BYTES - 200, String(bytesOf(wide)));
+    assert.equal(wide.match(/^…€{300,}\nend\n```$/gmu)?.length, 30);
+    assert.equal(rowFixText(1, [short, no]), `${endedWith('short', 1, 'One line.')}\n\n${saidNo(no.words)}`);
+  });
+
+  test('half a character and a NUL in a person\'s words, which no Fix takes, do not reach it', () => {
+    assert.equal(rowFixText(1, [{ stepId: 'go', question: GO, words: 'Too\0 windy \ud83c' }]), saidNo('Too windy �'));
+  });
+
+  const SHORT = (n: number): string => `Steps that failed or ask for a change on iteration 1: ${n}. A Fix has no room for a block of each, so they stand here in one line each, in the order of the row.`;
+  test('a row whose blocks alone pass the limit gets one line for each step, with as much of its text as there is room for', () => {
+    const failing = (output: string) => Array.from({ length: 600 }, (_each, n) => ({ stepId: `c${n + 100}`, exitCode: 1, output }));
+    assert.equal(rowFixText(1, failing('')), [SHORT(600), ...failing('').map(({ stepId }) => `- ${stepId} exit 1`)].join('\n'));
+    const kinds = [
+      { stepId: 'first', left: '', findings: [{ path: 'README.md', line: 1, text: '[change] Greet all.' }, { path: null, line: null, text: '[change] Be\nbrief.' }] },
+      { stepId: 'go', question: GO, words: 'Too windy.' }, { stepId: 'hung', words: 'It hung.' }, { stepId: 'still', words: '' }, { stepId: 'last', exitCode: 3, output: 'One line.\n2 tests failed' },
+    ];
+    const lines = ['- first asks for 2 changes: `README.md:1`: Greet all. Be brief.', `- go answered No: Too windy. The question: ${GO}`, '- hung said to have failed: It hung.', '- still said to have failed', '- last exit 3: One line. 2 tests failed'];
+    assert.equal(rowFixText(1, [...failing(''), ...kinds]), [SHORT(605), ...failing('').map(({ stepId }) => `- ${stepId} exit 1`), ...lines].join('\n'));
+    // An output keeps its end here too.
+    const long = rowFixText(1, failing(`${'€'.repeat(1900)}\nend`));
+    assert.ok(bytesOf(long) <= MAX_ROW_FIX_BYTES && bytesOf(long) > MAX_ROW_FIX_BYTES - 2000, String(bytesOf(long)));
+    assert.equal(long.match(/^- c\d+ exit 1: …€{10,} end$/gmu)?.length, 600);
+  });
+
+  // The bound of a row in workflow-readers.ts and the lines of the Fix hold together here.
+  test('the longest row that the settings accept: one Fix names each step and says how it ended, also where every line is the longest one', () => {
+    const problemsOf = (steps: readonly string[]): string[] => rowLengthProblems({
+      bindings: { actions: Object.fromEntries(['implement', 'fix', 'skill', 'run', 'question'].map((handler) => [handler, { executor: 'claude', handler }])) },
+      flow: { id: 'root', kind: 'sequential', children: [{ id: 'implement', action: 'implement' }, ...steps.map((id, n) => ({ id, action: ['skill', 'run', 'question', 'run'][n % 4]!, findings: 'comments' })), { id: 'fix', action: 'fix' }] },
+    } as unknown as Parameters<typeof rowLengthProblems>[0]).map(({ path, message }) => `${path.join('.')}: ${message}`);
+    // As many steps as there can be. The last one takes what is left of the room.
+    const count = Math.floor(ROW_BYTES / (ROW_LINE_BYTES + 2));
+    const letters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    const names = Array.from({ length: count }, (_each, n) => `${letters[Math.floor(n / 36)]}${letters[n % 36]}`);
+    names.push(names.pop()!.padEnd(2 + (ROW_BYTES % (ROW_LINE_BYTES + 2)), 'z'));
+    assert.deepEqual([new Set(names).size, problemsOf(names)], [count, []]);
+    assert.deepEqual(problemsOf([...names.slice(0, -1), `${names.at(-1)}z`]), [`flow.children.${count}.action: Too many steps stand after implement: one Fix has to name them all. Take some out.`]);
+
+    const text = 'x'.repeat(2000);
+    const dropped = leftOut(Number.MAX_SAFE_INTEGER);
+    const findings = Array.from({ length: MAX_COMMENTS }, () => ({ path: 'README.md', line: 1, text }));
+    const kinds = [
+      [(stepId: string) => ({ stepId, left: dropped, findings }), `asks for ${MAX_COMMENTS} changes${dropped}`], [(stepId: string) => ({ stepId, exitCode: 4_294_967_295, output: text }), 'exit 4294967295'],
+      [(stepId: string) => ({ stepId, question: text, words: text }), 'answered No'], [(stepId: string) => ({ stepId, words: text }), 'said to have failed'],
+    ] as const;
+    // The kinds in turn, and then each one alone.
+    for (const row of [kinds, [kinds[0]], [kinds[1]], [kinds[3]]]) {
+      const fix = rowFixText(1_000_000, names.map((id, n) => row[n % row.length]![0](id)));
+      assert.ok(bytesOf(fix) <= MAX_ROW_FIX_BYTES, String(bytesOf(fix)));
+      const lines = fix.split('\n').slice(1);
+      const starts = names.map((id, n) => `- ${id} ${row[n % row.length]![1]}: `);
+      assert.deepEqual(lines.map((line, n) => line.slice(0, starts[n]?.length)), starts);
+      // With its line break and the sign of a cut text alone, each fits in the room that the settings count for it.
+      assert.ok(names.every((id, n) => bytesOf(`- ${id} ${row[n % row.length]![1]}: …\n`) <= id.length + ROW_LINE_BYTES));
+    }
+    // Questions alone have shorter blocks, which fit.
+    const asks = rowFixText(1_000_000, names.map(kinds[2][0]));
+    assert.ok(bytesOf(asks) <= MAX_ROW_FIX_BYTES, String(bytesOf(asks)));
+    assert.deepEqual(asks.split('\n\n').map((each) => /^The step (\S+) asked: x*… The answer is No\.\nIt says: x*…$/u.exec(each)?.[1]), names);
+  });
+
+  const COUNT = 40;
+  const ids = Array.from({ length: COUNT }, (_each, n) => `check${n + 1}`);
+  const LONG = mixed(...ids.map((id) => noted(id, `for n in $(seq 39); do echo "${id} $n ${'x'.repeat(36)}"; done; exit 3`)));
+  // Every block in its order, each with the end of its output, in a Fix that the Implementer gets.
+  async function wholeRow(w: World, turns: number): Promise<void> {
+    await ready(w);
+    const fix = (await sentFix(w))!;
+    assert.ok(bytesOf(fix) > 60_000 && bytesOf(fix) <= MAX_FIX_BYTES, String(bytesOf(fix)));
+    const blocks = [...fix.matchAll(/^The step (check\d+) ran its command on iteration 1, and it ended with exit code 3\. The end of its output:\n\n```text\n….*\n(?:\1 \d+ x+\n)+?```$/gmu)];
+    assert.deepEqual([blocks.map(([, id]) => id), blocks.filter(([block, id]) => block.endsWith(`\n${id} 39 ${'x'.repeat(36)}\n\`\`\``)).length, await ranIn(w)], [ids, COUNT, ids]);
+    const prompts = await turnsOf(w);
+    assert.deepEqual([prompts.length, prompts.filter((prompt) => prompt.includes('Fix 1')).length, prompts[1]!.includes('Fix 1')], [turns, 1, true]);
+    // The Implementer reads it in the Task, which has room for it.
+    assert.ok((await readFile(join(worktreeOf(w.env, T), '.software-factory', `${T}.md`), 'utf8')).includes(fix.trimEnd().split('\n\n').slice(1).join('\n\n')));
+  }
+  test('forty commands fail with a long output each: one Fix within the limit has a block for each of them', TIMEOUT, () => flow('long', { turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN], own: LONG }, (w) => wholeRow(w, 3)));
+
+  // The attempt of the Fix fails to begin once.
+  async function unsentOnce(name: string): Promise<string> {
+    const path = join(temp, `own-${name}-fails.mjs`);
+    await writeFile(path, `import { existsSync, writeFileSync } from 'node:fs';
+import { WorkflowCheckpointStore } from ${JSON.stringify(new URL('../src/workflow-checkpoint.js', import.meta.url).href)};
+const mark = ${JSON.stringify(join(temp, `own-${name}-fired`))};
+const { beginAttempt } = WorkflowCheckpointStore.prototype;
+WorkflowCheckpointStore.prototype.beginAttempt = async function (...args) {
+  if (args[0].stepId === 'fix' && !existsSync(mark)) {
+    writeFileSync(mark, '');
+    throw new Error('injected fault');
+  }
+  return beginAttempt.apply(this, args);
+};
+`);
+    return `--import=${pathToFileURL(path).href}`;
+  }
+  for (const args of [['review'], ['say', WORDS]]) {
+    test(`the Fix of forty failed commands could not begin: ${args[0] === 'review' ? 'Retry review sends it' : 'a message sends it before its own turn'}`, TIMEOUT, async () => {
+      const name = `long-${args[0]}`;
+      await flow(name, { turns: [FIRST, FIXED, ...(args[0] === 'say' ? [FIXED_AGAIN] : []), PREPARED], reviews: [CLEAN], own: LONG, extra: { NODE_OPTIONS: await unsentOnce(name) } }, async (w) => {
+        await inState(w, 'needs_human', 'review_failed');
+        assert.equal(await nextOf(w), `The changes the steps asked for (${COUNT}) were not sent to the Implementer. Retry review sends them, and so does a message, before your text.`);
+        await done(w, ...args);
+        await wholeRow(w, args[0] === 'say' ? 4 : 3);
+      });
+    });
+
+  }
+
+  test('a reader that stands alone is no row: its Fix over the limit of a row and within that of a Fix arrives whole, at once, by Retry review and before a message', TIMEOUT, async () => {
+    const texts = Array.from({ length: MAX_COMMENTS }, (_each, n) => `${n + 1}: ${'€'.repeat(715)}`);
+    const block = [`The step ${STEP} read iteration 1 and asks for these changes:`, ...texts.map((text, n) => `- \`README.md:${n + 1}\`: ${text}`)].join('\n');
+    assert.ok(bytesOf(block) > MAX_ROW_FIX_BYTES && bytesOf(block) < MAX_FIX_BYTES, String(bytesOf(block)));
+    const reviews = [answer(...texts.map((text, n) => comment('change', text, n + 1))), CLEAN];
+    for (const args of [undefined, ['review'], ['say', WORDS]]) {
+      const name = `alone-${args?.[0]}`;
+      const turns = [FIRST, FIXED, ...(args?.[0] === 'say' ? [FIXED_AGAIN] : []), PREPARED];
+      await flow(name, { turns, reviews, ...(args === undefined ? {} : { extra: { NODE_OPTIONS: await unsentOnce(name) } }) }, async (w) => {
+        if (args !== undefined) {
+          await inState(w, 'needs_human', 'review_failed');
+          await done(w, ...args);
+        }
+        await ready(w);
+        assert.deepEqual([await sentFix(w) === fixText(block), (await turnsOf(w)).length], [true, turns.length], name);
+      });
+    }
+  });
+
+  // Long names bring the blocks over the limit with fewer commands, in a row and a file that are accepted.
+  for (const [how, args] of [['the Fix has a line for each', undefined], ['the Fix could not begin, and Retry review sends it with a line for each', ['review']], ['the Fix could not begin, and a message sends it with a line for each before its own turn', ['say', WORDS]]] as const) {
+    test(`commands without output whose blocks alone pass the limit: ${how}`, TIMEOUT, async () => {
+      const name = `names-${args?.[0]}`;
+      const named = Array.from({ length: 125 }, (_each, n) => `${'c'.repeat(409)}${n}`);
+      const own = mixed(...named.map((id) => command(id, 'exit 1')));
+      assert.ok(bytesOf(named.map((id) => endedWith(id, 1, '')).join('\n\n')) > MAX_ROW_FIX_BYTES && bytesOf(own) <= MAX_OVERLAY_BYTES);
+      const says = args?.[0] === 'say';
+      await flow(name, { turns: [FIRST, FIXED, ...(says ? [FIXED_AGAIN] : []), PREPARED], reviews: [CLEAN], own, ...(args === undefined ? {} : { extra: { NODE_OPTIONS: await unsentOnce(name) } }) }, async (w) => {
+        if (args !== undefined) {
+          await inState(w, 'needs_human', 'review_failed');
+          assert.equal(await nextOf(w), 'The changes the steps asked for (125) were not sent to the Implementer. Retry review sends them, and so does a message, before your text.');
+          await done(w, ...args);
+        }
+        await ready(w);
+        assert.equal(await sentFix(w), fixText([SHORT(125), ...named.map((id) => `- ${id} exit 1`)].join('\n')));
+        const prompts = await turnsOf(w);
+        assert.deepEqual([prompts.length, prompts.filter((prompt) => prompt.includes('Fix 1')).length, (await ownEvents(w)).length], [says ? 4 : 3, 1, 125]);
+      });
+    });
+  }
 });
 
 // A session that has answered with a change and is cut before its run ends: its answer must not be used.
@@ -1694,6 +2414,162 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
     assert.deepEqual([await sessionsOf(w), await sentFix(w), turns.length, /Fix 1/.test(turns[1]!), turns[1]!.includes(WORDS)], [['first 1', 'review 2'], fixText(asked('first', NAME)), 3, true, true]);
   }));
 
+  // ---------- At a command or a question of the row ----------
+
+  const MIXED_ROW = mixed(noted('setup', TESTS_FAIL), ask('go', GO), reader('third'));
+  const THREE_BLOCKS = [endedWith('setup', 3, '2 tests failed'), saidNo('Too windy.'), asked('third', ALL)];
+  // The end of a walk over that row: each step ran once, each saved result has one event and one result, and one Fix has every block.
+  async function walkedOnce(w: World): Promise<void> {
+    await ready(w);
+    assert.deepEqual([await ranIn(w), await sessionsOf(w), await sentFix(w), (await turnsOf(w)).length, (await jobOf(w)).iteration], [['setup'], ['third 1', 'review 2'], fixText(...THREE_BLOCKS), 3, 2]);
+    assert.deepEqual([(await ownEvents(w)).filter(({ step }) => step !== 'third').map(({ step }) => step), (await resultsOf(w)).map(({ result }) => result.step_id)], [['setup', 'go'], ['setup', 'go', 'third']]);
+    assert.deepEqual((await visitsOf(w)).slice(0, 5), ['implement', 'setup', 'go', 'third', 'fix']);
+  }
+
+  for (const [step, write] of [['setup', 'event'], ['setup', 'bound'], ['setup', 'completed'], ['setup', 'applied'], ['go', 'event'], ['go', 'bound'], ['go', 'completed'], ['go', 'applied'], ['third', 'applied']] as const) {
+    test(`a runner killed ${write === 'event' ? 'before the event' : `once the attempt was ${write}`} of ${{ setup: 'a command that failed', go: 'a No', third: 'the reader behind both' }[step]}: its saved end leads on once, and one Fix has every block`, TIMEOUT, async () => {
+      const name = `mixed-cut-${step}-${write}`;
+      const fault = await (write === 'event' ? cutBeforeEvent(name, step) : cutAfter(name, write, step));
+      await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [asking(ALL), CLEAN], own: MIXED_ROW, extra: { NODE_OPTIONS: fault } }, async (w) => {
+        await (step === 'setup' ? servedAgain(w, name) : undefined);
+        await asksGo(w);
+        // The reply to the answer never comes where the runner ends with it.
+        await runCli(w.env, ['answer', 'app', T, 'no', 'Too windy.']);
+        await (step === 'setup' ? undefined : servedAgain(w, name));
+        await walkedOnce(w);
+      });
+    });
+  }
+
+  test('a runner killed before the Fix of a mixed row was saved: one Fix has every block, and nothing of the row runs again', TIMEOUT, () => flow('mixed-cut-fix', { turns: [FIRST, FIXED, PREPARED], reviews: [asking(ALL), CLEAN], own: MIXED_ROW, extra: cutAt('mixed-cut-fix', 'begun:fix') }, async (w) => {
+    await asksGo(w);
+    await answers(w, 'no', 'Too windy.');
+    await servedAgain(w, 'mixed-cut-fix');
+    await walkedOnce(w);
+  }));
+
+  const RUNNING = mixed(noted('before', TESTS_FAIL), noted('setup', HANGS), noted('last'));
+  const atWork = (w: World): Promise<void> => eventually('the command', w, async () => (await ranIn(w)).includes('setup'));
+  test('a runner killed while a command runs: nobody saw its end, so it waits, and a No goes into the Fix behind the block before it', TIMEOUT, () => flow('mixed-killed', { turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN], own: RUNNING }, async (w) => {
+    await atWork(w);
+    await killed(w);
+    await inState(w, 'needs_human', 'own_command_unknown');
+    assert.deepEqual([(await jobOf(w)).error!.message, await ranIn(w)], [CUT_OFF, ['before', 'setup']]);
+    // A new factory leaves the stop as it is.
+    const { updated_at: at } = await jobOf(w);
+    await killed(w);
+    await pause(1_000);
+    assert.equal((await jobOf(w)).updated_at, at);
+    await answers(w, 'no', 'It hung.');
+    await ready(w);
+    assert.deepEqual([await ranIn(w), await sentFix(w)], [['before', 'setup', 'last'], fixText(endedWith('before', 3, '2 tests failed'), unseen('setup', 'It hung.'))]);
+  }));
+
+  test('Pause and Resume at a running command: the pause names a workflow step and no reviewer, Resume takes no message, and the command waits for a person', TIMEOUT, () => flow('mixed-pause', { turns: [FIRST, FIXED, PREPARED], reviews: [CLEAN], own: RUNNING }, async (w) => {
+    await atWork(w);
+    await done(w, 'pause');
+    await inState(w, 'paused');
+    const { paused } = await jobOf(w);
+    assert.deepEqual([paused?.from, paused?.step], ['awaiting_review', 'workflow_step']);
+    const cut = (await eventsOf(w.env, T)).filter(({ type }) => type === 'interrupted');
+    assert.deepEqual(cut.map(({ step, iteration, reviewer: by }) => [step, iteration, by]), [['workflow_step', 1, undefined]]);
+    await refusedWith(w, 'Resume this step without a message.', 'resume', WORDS);
+    assert.equal((await jobOf(w)).state, 'paused');
+    await done(w, 'resume');
+    await inState(w, 'needs_human', 'own_command_unknown');
+    assert.deepEqual([(await jobOf(w)).error!.message, await ranIn(w)], [CUT_OFF, ['before', 'setup']]);
+    await writeFile(home(w, 'release'), '');
+    await done(w, 'retry');
+    await ready(w);
+    assert.deepEqual([await ranIn(w), await sentFix(w)], [['before', 'setup', 'setup', 'last'], fixText(endedWith('before', 3, '2 tests failed'))]);
+  }));
+
+  for (const [what, step] of [['a command', 'setup'], ['a question', 'go']] as const) {
+    test(`a runner killed once the end of ${what} was saved, then Pause and Resume: it is followed once`, TIMEOUT, async () => {
+      const name = `mixed-paused-${step}`;
+      await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [asking(ALL), CLEAN], own: MIXED_ROW, extra: { NODE_OPTIONS: await cutBeforeEvent(name, step) } }, async (w) => {
+        const answering = step === 'go' ? asksGo(w).then(() => runCli(w.env, ['answer', 'app', T, 'no', 'Too windy.'])) : undefined;
+        await eventually('the cut', w, () => exists(join(temp, `own-${name}-fired`)));
+        await done(w, 'pause');
+        await inState(w, 'paused');
+        await done(w, 'resume');
+        await answering;
+        if (step === 'setup') {
+          await asksGo(w);
+          await answers(w, 'no', 'Too windy.');
+        }
+        await walkedOnce(w);
+      });
+    });
+  }
+
+  // The bound result of a step of the row, damaged while no runner reads it. What comes back restores it.
+  async function damaged(w: World, step: string): Promise<() => Promise<void>> {
+    const visit = Object.values((await checkpointOf(w)).attempts).find(({ stepId }) => stepId === step)!;
+    const path = join(w.dir, visit.resultRef!.path);
+    const text = await readFile(path, 'utf8');
+    await writeFile(path, '{}');
+    return () => writeFile(path, text);
+  }
+  for (const [write, last] of [['bound', 'its own end'], ['completed', 'the block of the Fix']] as const) {
+    test(`a runner killed once a failed command was ${write}, its result damaged: without ${last} pickup stops the job, the command does not run again, and a message is refused until the result is back; then the Fix goes before it`, TIMEOUT, async () => {
+      const name = `mixed-damaged-${write}`;
+      await flow(name, { turns: [FIRST, FIXED, FIXED_AGAIN, PREPARED], reviews: [CLEAN], own: mixed(noted('setup', TESTS_FAIL)), extra: { NODE_OPTIONS: await cutAfter(name, write, 'setup') } }, async (w) => {
+        let restore = async (): Promise<void> => undefined;
+        await servedAgain(w, name, async () => void (restore = await damaged(w, 'setup')));
+        await inState(w, 'needs_human', 'workflow_recovery_invalid');
+        await runnerGone(w);
+        const { error } = await jobOf(w);
+        await refusedWith(w, 'Workflow recovery data is missing or invalid', 'say', WORDS);
+        assert.deepEqual([(await jobOf(w)).error, await ranIn(w), await fixOf(w), (await turnsOf(w)).length], [error, ['setup'], undefined, 1]);
+        await restore();
+        await done(w, 'say', WORDS);
+        await ready(w);
+        assert.deepEqual([await ranIn(w), await sentFix(w), (await turnsOf(w)).map((prompt) => prompt.includes(WORDS))], [['setup'], fixText(endedWith('setup', 3, '2 tests failed')), [false, false, true, false]]);
+      });
+    });
+  }
+
+  // A write of the gate fails once and the runner goes on. The end of the command is saved.
+  const KEPT = 'The answer of the step setup is saved. Retry review goes on with the next step. A message goes to the Implementer, with what the steps asked for, and the reviews follow without the steps that are left.';
+  for (const write of ['bound', 'completed', 'applied'] as const) {
+    for (const args of [RETRY, SAY]) {
+      test(`the write that has a failed command ${write} fails: ${args === SAY ? 'a message ends the row, with the block of the command and the words in one turn' : 'Retry review goes on with the next step'}, and the command does not run again`, TIMEOUT, async () => {
+        const name = `mixed-kept-${write}-${args[0]}`;
+        await flow(name, { turns: [FIRST, FIXED, PREPARED], reviews: [...(args === SAY ? [] : [NOTHING]), CLEAN], own: mixed(noted('setup', TESTS_FAIL), reader('third')), extra: { NODE_OPTIONS: await failsAt(name, write, false, 'setup') } }, async (w) => {
+          await inState(w, 'needs_human', 'review_failed');
+          assert.equal(await nextOf(w), KEPT);
+          await done(w, ...args);
+          await ready(w);
+          const turns = await turnsOf(w);
+          assert.deepEqual([await ranIn(w), await sessionsOf(w), await sentFix(w), turns.length, turns[1]!.includes(WORDS)], [['setup'], [...(args === SAY ? [] : ['third 1']), 'review 2'], fixText(endedWith('setup', 3, '2 tests failed')), 3, args === SAY]);
+          assert.deepEqual((await ownEvents(w)).filter(({ step }) => step === 'setup').length, 1);
+        });
+      });
+    }
+  }
+
+  for (const args of [RETRY, SAY]) {
+    test(`a mixed row has ended and its Fix could not begin: ${args === SAY ? 'a message sends the Fix first, then its words in a turn of its own' : 'Retry review sends it'}`, TIMEOUT, async () => {
+      const name = `mixed-unsent-${args[0]}`;
+      await flow(name, {
+        turns: [FIRST, FIXED, ...(args === SAY ? [FIXED_AGAIN] : []), PREPARED], reviews: [answer(comment('change', HELLO), comment('change', ALL)), NOTHING, CLEAN], own: mixed(noted('setup', TESTS_FAIL), reader('first'), ask('go', GO), reader('third')), extra: { NODE_OPTIONS: await failsAt(name, 'begun', false, 'third') },
+      }, async (w) => {
+        await asksGo(w);
+        await answers(w, 'no');
+        await inState(w, 'needs_human', 'review_failed');
+        // Two of the reader, one of the command and one of the question.
+        assert.equal(await nextOf(w), 'The changes the steps asked for (4) were not sent to the Implementer. Retry review sends them, and so does a message, before your text.');
+        await done(w, ...args);
+        await ready(w);
+        const turns = await turnsOf(w);
+        const { iteration } = await jobOf(w);
+        assert.deepEqual([await ranIn(w), await sessionsOf(w), await sentFix(w)], [['setup'], ['first 1', 'third 1', `review ${iteration}`], fixText(endedWith('setup', 3, '2 tests failed'), `${asked('first', HELLO)}\n- \`README.md:1\`: ${ALL}`, saidNo())]);
+        assert.deepEqual([/Fix 1/.test(turns[1]!), turns.map((prompt) => prompt.includes(WORDS))], [true, args === SAY ? [false, false, true, false] : [false, false, false]]);
+      });
+    });
+  }
+
   // A job of the state format before the one that knows a row: its saved workflow has one reader.
   test('a job with one reader whose Fix was under way before the state format rose: its saved workflow goes on, and the step does not run again', TIMEOUT, () => flow('older', { turns: [FIRST, { ...FIXED, startFile: 'fixing', waitFile: 'never' }, FIXED, PREPARED], reviews: [asking(NAME), CLEAN] }, async (w) => {
     await eventually('the turn of the Fix', w, () => exists(home(w, 'fixing')));
@@ -1762,13 +2638,6 @@ WorkflowCheckpointStore.prototype.${method} = async function (...args) {
     assert.deepEqual([await readings(w), await sessionsOf(w)], [[], []]);
   }, { extra: { SF_GATE: 'off' } }));
 
-  // A bubblewrap that starts nothing while the file "refuse" stands in the home.
-  async function refusing(name: string): Promise<Record<string, string>> {
-    const bin = join(temp, `own-${name}-bwrap`);
-    await mkdir(bin);
-    await writeFile(join(bin, 'bwrap'), `#!/bin/sh\n[ -e "$HOME/refuse" ] && exit 1\nexec '${join(fakeBwrapBin, 'bwrap')}' "$@"\n`, { mode: 0o755 });
-    return { PATH: `${bin}:${fakeBwrapBin}:${process.env.PATH ?? ''}` };
-  }
   const INFRA = ['bindings:', '  decisions:', '    infra: { category_handler: infrastructure_error, mode: human, rule_version: v1, actions: { retry: retry, stop: stop } }'];
 
   // The refusal of the held step stands for its reader alone. With any other role or vendor in its place

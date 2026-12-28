@@ -12,14 +12,14 @@ import { ONLY_RUN_FILES } from './own-files.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
-import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, modelProblems, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblems, skillProblems } from './workflow-graph.js';
+import { type ByPerson, checkWorkflow, dropUnusedLists, hookProblems, modelProblems, ownSequence, ownStepProblems, type Path, planningSkillProblems, type Problem, runOnProblems, skillProblems } from './workflow-graph.js';
 import { checkDifferences, checkInput, checkOverlay, checkShared, isMapping, issueProblems, SET_IN_SETTINGS, stagesWith } from './workflow-input.js';
 import { completeOwnFlow, expandOwn, expandStep, missingBindings, ownInputProblems, ownRouteProblems } from './workflow-own.js';
 import { type Container, insertPlace, isContainer, type Json, messageFieldProblem, messageProblems, OTHER_PLAN_FIELD, planStepProblems, valueAt } from './workflow-places.js';
-import { completeReaders, fixTransition, insertReaders, insertRefusals, kindProblems, kindsBefore, placeInserts, readersAfter } from './workflow-readers.js';
+import { type Anchor, completeReaders, fixTransitions, insertReaders, JobInserts, kindProblems, kindsBeside, rowLengthProblems } from './workflow-readers.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, goesToFix, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, ownWorkflowSchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
-  PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, templateSchema,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, legacyEffectiveWorkflowSchema, type Node, overlaySchema, ownWorkflowSchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
+  PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, templateSchema, unwrittenIssues, type WrittenStep,
 } from './workflow-schema.js';
 import {
   CLASSIC, DEFAULT_BASE, type Diagnostic, diagnostic, differencesExtend, fieldPath, hasOwnWorkflow, isCompleteDefinition, type Origin, parseOwnWorkflow, parseSource, readOverlay, readOwnWorkflow, readTemplate, settingsLabel, SHARED_BASE, SHARED_FILE, type Source, WorkflowError,
@@ -141,7 +141,7 @@ function stepFieldsOn(root: Json, path: Path): Path[] {
 // A fault that the workspace's own workflow makes in a field it leaves out names the binding it writes.
 // The executor that a step leaves out comes from its action. A fault of the place that an insert gives
 // its step names that place in the insert's own file, also when a later patch brings the fault.
-// changed says which steps before Implement a patch gives another kind.
+// changed says which steps beside Implement a patch gives another kind.
 function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, patches: readonly Source[], registered: ReadonlySet<string> | undefined, own: Source['own'], lower: ReadonlyArray<Source | undefined>, changed: readonly Diagnostic[]): Template {
   const wrote = ({ path }: Origin): boolean => valueAt(own?.written, path) !== undefined;
   const bindingsOf = ({ path, alternatives = [] }: Problem): Path[] => [
@@ -170,7 +170,7 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
     const { source } = originOf(root, path, provenance);
     return patches.includes(source) || (source.own !== undefined && path[0] === 'flow');
   };
-  const workflow = checkTemplate(root, cite, registered, false, (checked) => [...modelProblems(checked), ...skillProblems(checked, byPerson), ...runOnProblems(checked)], byPerson, own?.classic);
+  const workflow = checkTemplate(root, cite, registered, false, (checked) => [...modelProblems(checked), ...skillProblems(checked, byPerson), ...runOnProblems(checked), ...rowLengthProblems(checked)], byPerson, own?.classic);
   if (changed.length > 0) {
     throw new WorkflowError([...changed]);
   }
@@ -178,8 +178,9 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
   return workflow;
 }
 
-// Loaded layers check whether launches can use the configured model, skills and run_on.
-// A snapshot skips those launch checks. A pinless snapshot also uses relaxed step skill rules.
+// Loaded layers check whether launches can use the configured model, skills and run_on, and whether one
+// Fix can name every step of the row after Implement.
+// A snapshot skips those checks. A pinless snapshot also uses relaxed step skill rules.
 // Pass the classic template for a workspace's own workflow, which has rules of its own.
 function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError, registered?: ReadonlySet<string>, legacy = false, launches: (workflow: Template) => Problem[] = () => [], byPerson?: ByPerson, classic?: Template): Template {
   const parsed = (legacy ? legacyEffectiveWorkflowSchema : effectiveWorkflowSchema).safeParse(value);
@@ -219,10 +220,10 @@ function stepsById(flow: Group): Map<string, Step> {
 
 // Merge in place. Check preview eligibility against the original template before applying patches.
 // The differences of an own file change the job alone, so they are refused outside it.
-// Returns what gives a step before Implement another kind, to stand beside the faults of the result.
+// Returns what gives a step beside Implement another kind, to stand beside the faults of the result.
 function merge(root: Template, overlay: Source, provenance: WeakMap<object, Provenance>, template: Template, jobAlone: boolean): Diagnostic[] {
   const value = overlaySchema.parse(overlay.value);
-  const kinds = kindsBefore(root);
+  const kinds = kindsBeside(root);
   // A binding can stand in a file below. All other paths here are of this file.
   const inFile = ({ path, message }: Problem): Diagnostic => diagnostic(path[0] === 'bindings' ? originOf(root as unknown as Json, path, provenance) : { source: overlay, path }, message);
   const record = (target: object, field: string, item: unknown, path: Path): void => {
@@ -311,7 +312,7 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     }
   }
   const steps = new Map<string, Step>();
-  const anchors = new Map<string, { step: Step; siblings: Node[] }>();
+  const anchors = new Map<string, Anchor>();
   const groups = new Set<string>();
   const visit = (group: Group): void => {
     for (const child of group.children) {
@@ -344,28 +345,24 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       }
     }
   }
-  (value.insert_before ?? []).forEach(({ step: { action } }, index) => bind(missingBindings(root.bindings, action), ['insert_before', index, 'step']));
-  // The text of a command before Implement stands under the name of its step, which no file lists.
-  const named = Object.fromEntries(Object.entries(root.bindings.commands ?? {}).filter(([name]) => originOf(root as unknown as Json, ['bindings', 'commands', name], provenance).path[0] !== 'insert_before'));
+  for (const [list, inserts] of [['insert_before', value.insert_before ?? []], ['insert_after', value.insert_after ?? []]] as const) {
+    inserts.forEach(({ step: { action } }, index) => bind(missingBindings(root.bindings, action), [list, index, 'step']));
+  }
+  // The text of a command beside Implement stands under the name of its step, which no file lists.
+  const named = Object.fromEntries(Object.entries(root.bindings.commands ?? {}).filter(([name]) => !String(originOf(root as unknown as Json, ['bindings', 'commands', name], provenance).path[0]).startsWith('insert_')));
   const written: Problem[] = [];
-  problems.push(...[...insertReaders(root, value.insert_before ?? [], (step, at) => {
+  const filledIn = (step: WrittenStep, at: Path): Step => {
     const commands = {};
     const expanded = expandStep(step, at, { actions: root.bindings.actions ?? {}, commands, named, problems: written });
     bind(step.shell === undefined ? {} : { commands }, at);
     return adopt(expanded, { source: overlay, path: at }, provenance) as unknown as Step;
-  }), ...written].map(inFile));
-  const behindReader = (refusal: ReturnType<typeof insertRefusals>, insert: Parameters<typeof refusal>[0], index: number): Diagnostic[] => {
-    const message = refusal(insert);
-    return message === undefined ? [] : [diagnostic({ source: overlay, path: ['insert_after', index, 'after'] }, message)];
   };
-  const refusal = insertRefusals(root);
-  const following = new Map<Step, Step[]>();
-  const inserted = new Set<number>();
-  const touched = new Set<Node[]>();
+  problems.push(...insertReaders(root, value.insert_before ?? [], filledIn).map(inFile));
+  const inJobPlace = new JobInserts(root);
   (value.insert_after ?? []).forEach((insert, index) => {
-    const behind = behindReader(refusal, insert, index);
-    if (behind.length > 0) {
-      problems.push(...behind);
+    const refused = inJobPlace.refused(insert, index);
+    if (refused !== undefined) {
+      problems.push(inFile(refused));
       return;
     }
     const anchor = anchors.get(insert.after);
@@ -388,7 +385,13 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       problems.push(diagnostic({ source: overlay, path }, message));
       return;
     }
-    const step = adopt(insert.step, { source: overlay, path: ['insert_after', index, 'step'] }, provenance) as unknown as Step;
+    const at: Path = ['insert_after', index, 'step'];
+    // Among own steps alone an inserted one is written in full.
+    const whole = insert.after !== 'implement' && ownSequence(root);
+    if (whole) {
+      problems.push(...issueProblems(unwrittenIssues(insert.step), overlay.value, at).map(inFile));
+    }
+    const step = place === 'job' && !whole ? filledIn(insert.step, at) : adopt(insert.step, { source: overlay, path: at }, provenance) as unknown as Step;
     if (anchor === undefined) {
       const section = place === 'planning' ? root.planning! : root.landing!;
       if (section.steps === undefined) {
@@ -397,24 +400,14 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       section.steps!.push(step);
       return;
     }
-    inserted.add(index);
-    following.set(anchor.step, [...(following.get(anchor.step) ?? []), step]);
+    inJobPlace.take(anchor, step, index);
     if (!anchors.has(step.id)) {
       anchors.set(step.id, { step, siblings: anchor.siblings });
     }
-    touched.add(anchor.siblings);
   });
+  problems.push(...written.map(inFile));
   const changed = kindProblems(root, kinds).map(inFile);
-  if (problems.length > 0) {
-    throw new WorkflowError([...problems, ...changed]);
-  }
-  const arranged = placeInserts(root, following);
-  for (const siblings of touched) {
-    siblings.splice(0, siblings.length, ...arranged(siblings));
-  }
-  // An insert into the job can be in one of the rows itself, and another one can name it.
-  const made = insertRefusals(root);
-  const refused = (value.insert_after ?? []).flatMap((insert, index) => (inserted.has(index) ? behindReader(made, insert, index) : []));
+  const refused = problems.length > 0 ? problems : inJobPlace.place().map(inFile);
   if (refused.length > 0) {
     throw new WorkflowError([...refused, ...changed]);
   }
@@ -454,13 +447,13 @@ function applyTask(root: Template, task: TaskSource, provenance: WeakMap<object,
 // Append the transition from the findings of each reader after Implement that takes one to Fix after the
 // template transitions. Cite generated fields at the reader (ADR 0006, Where its findings lead).
 function connect(root: Template, provenance: WeakMap<object, Provenance>): void {
-  for (const { step, path } of readersAfter(root).readers.filter((reader) => goesToFix(reader.step))) {
+  for (const { path, transition } of fixTransitions(root)) {
     const origin = originOf(root as unknown as Json, path, provenance);
     if (root.transitions === undefined) {
       root.transitions = [];
       provenance.set(root.transitions, { origin, fields: new Map() });
     }
-    root.transitions.push(adopt(fixTransition(step), origin, provenance) as unknown as NonNullable<Template['transitions']>[number]);
+    root.transitions.push(adopt(transition, origin, provenance) as unknown as typeof transition);
   }
 }
 

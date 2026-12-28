@@ -67,7 +67,8 @@ const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must b
 // A job's skill step runs right before or right after Implement. A planning skill step runs with the
 // plan check.
 export const OWN_STEP_HANDLER = 'skill';
-// A shell command before Implement or in a workflow of the workspace's own steps alone.
+// A shell command in one of the two rows beside Implement or in a workflow of the workspace's own steps
+// alone.
 export const OWN_COMMAND_HANDLER = 'run';
 // A question to a person in the same places, whose action is ask. A template's handler ask is
 // something else, which no job runs.
@@ -219,6 +220,11 @@ const effectiveGroupSchema = flowSchemas(effectiveStepSchema).group;
 const writtenStepSchema = fileStepSchema.partial({ executor: true }).extend({ shell: text.optional() });
 export type WrittenStep = z.output<typeof writtenStepSchema>;
 const ownFlow = flowSchemas(writtenStepSchema);
+// What the form of a full step says of a written one: its executor is missing, or shell is there.
+export const unwrittenIssues = (step: Pick<WrittenStep, 'executor' | 'shell'>): z.core.$ZodIssue[] => [
+  ...(step.executor === undefined ? [{ code: 'invalid_type' as const, expected: 'string' as const, path: ['executor'], input: undefined, message: '' }] : []),
+  ...(step.shell === undefined ? [] : [{ code: 'unrecognized_keys' as const, keys: ['shell'], path: [], input: step, message: '' }]),
+];
 
 predicateSchema.register(definitions, { id: 'predicate' });
 sequentialSchema.register(definitions, { id: 'sequential_group' });
@@ -540,7 +546,16 @@ export const overlaySchema = z.strictObject({
   // Reads the Task and the code, runs a command or asks a person before the first change. before is
   // always implement.
   insert_before: z.array(z.strictObject({ before: id, step: writtenStepSchema })).optional(),
-  insert_after: z.array(z.strictObject({ after: id, step: fileStepSchema })).optional(),
+  insert_after: z.array(z.strictObject({ after: id, step: writtenStepSchema }).superRefine((entry: { after?: unknown; step?: Partial<WrittenStep> } | null, context) => {
+    const { after, step } = entry ?? {}; // This check also gets an entry that is empty in the file.
+    // Only what stands right after Implement may leave out as much as a step before it. A command or a
+    // question elsewhere is told its place by the merge, which knows the workflow.
+    const partly = typeof step !== 'object' || step === null || after === 'implement' || step.action === 'run' || step.action === 'ask';
+    for (const issue of partly ? [] : unwrittenIssues(step)) {
+      context.addIssue({ ...issue, path: ['step', ...issue.path] });
+    }
+  // Also beside other faults of the entry, so that one check names them all.
+  }, { when: () => true })).optional(),
   reviews: reviews.optional(),
   limits: z.strictObject({ calibrated_budget: z.boolean().optional(), ...limitFields('overlay'), technical_failure_retries: technicalFailureRetries })
     // Report empty limits at calibrated_budget only if field validation passed.

@@ -8,6 +8,7 @@ import { GATE_REVIEWER } from '../gate.js';
 import { recoverInterrupted } from '../implementer-results.js';
 import { claudeReviews, type Job, type JobState, madeWorktree, now, oldRun, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
 import { SIMPLIFIER } from '../ledger.js';
+import { SILENT_LINES } from '../notify.js';
 import { factoryPrompt } from '../prompts.js';
 import { DENIED_TOOLS } from '../rules.js';
 import { factoryRoots, reapOrphanedSandboxes } from '../sandbox-reaper.js';
@@ -29,12 +30,11 @@ import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout, cutPreparation } from './errors.js';
 import { firstPrompt, imagesChangedNote, mergeConflictTurn, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
 import { readCarriedFiles } from './reader-start.js';
-import { atCommandStop, commandStop, factoryRetryRefused } from './own-command.js';
 import { atJudgement, judgeRetryRefused } from '../own-step-result.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { classicRunGone, refuseOldRun } from './workflow-dispatch.js';
-import { validateRecovery, workflowReplay } from './workflow-dispatch-recovery.js';
-import { answerEdgeQuestion, answerUnsaved, atEarlyOwnStep, checkStepRequest, checkStepWorktree, readersBlock, type StepAnswer, takeStepRequest, WORKFLOW_EDGE_QUESTION, workflowOver } from './workflow-step-control.js';
+import { validateRecovery, type WorkflowPorts, workflowReplay } from './workflow-dispatch-recovery.js';
+import { admitStepRequest, answerEdgeQuestion, answerUnsaved, type AskedAt, atEarlyOwnStep, checkStepRequest, checkStepWorktree, readersBlock, rowCommand, type StepAnswer, stepPhase, takeStepRequest, WORKFLOW_EDGE_QUESTION, workflowOver } from './workflow-step-control.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { checkMrWorktree } from './mr-limit.js';
 import { refuseDesignHold } from './workflow-design-proof.js';
@@ -63,10 +63,6 @@ export interface ControlMr {
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
   settled(workspaceName: string, ticket: string): Promise<void>;
 }
-
-// The stop of a command at which a Retry was asked for, and whether the factory gave the Retry by
-// itself, in the queued request.
-interface AskedAt { asked_at?: string | undefined; by_factory?: true }
 
 const REVIEWERS: Partial<Record<PauseStep, string>> = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER };
 
@@ -229,13 +225,13 @@ export class ControlPart {
       }
       const from = job.state;
       const iteration = from === 'working' ? job.iteration + 1 : job.iteration;
-      if (from === 'running_step') {
+      const step = from === 'preparing_mr' ? null : await this.#interruptedStep(job);
+      if (step === 'workflow_step') {
         await this.#store.jobs.endTornEvent(workspaceName, ticket); // The runner may have died in the write of a step's event.
       }
       if (job.worktree !== null && (await exists(job.worktree))) {
         await this.clean(job, iteration, job.worktree);
       }
-      const step = from === 'preparing_mr' ? null : await this.#interruptedStep(job);
       let paused: Job = { ...job, paused: { from, step, at: now() } };
       if (step === 'simplify') {
         // An interrupted pass does not use up the job's one simplification run.
@@ -302,6 +298,9 @@ export class ControlPart {
     if (job.state === 'working') return 'turn';
     if (job.state === 'running_step') return 'workflow_step';
     if (iteration === 0) return null;
+    // A command after Implement stands in the place of a review and is none. With the reviews off none starts.
+    const command = await rowCommand(this.#store.jobs, job);
+    if (command !== undefined) return command.launched || this.#settings.config.review ? 'workflow_step' : null;
     const gate = await this.#store.jobs.readGate(workspace, ticket, iteration);
     if (!claudeReviews(job)) {
       if (gate === undefined) {
@@ -343,7 +342,7 @@ export class ControlPart {
     }
     if (message.includes('\0')) throw new FactoryError('invalid_content', 'The message must be text.');
     if (message.trim() !== '' && job.paused?.from !== 'working') {
-      if (job.paused?.from === 'running_step') throw new FactoryError('invalid_content', 'Resume this step without a message.');
+      if (job.paused?.from === 'running_step' || job.paused?.step === 'workflow_step') throw new FactoryError('invalid_content', 'Resume this step without a message.');
       throw new FactoryError('invalid_content', job.paused?.from === 'preparing_mr' ? 'MR preparation resumes without a message. Run sf resume without a message.'
         : `The job was paused ${job.paused?.step != null ? `during the ${job.paused.step}, which runs again` : 'awaiting review'} on Resume; Resume takes no message then. Resume without one, then send it with sf say.`);
     }
@@ -555,38 +554,38 @@ export class ControlPart {
     await (request.kind === 'answer' ? this.#locks.locked(async () => checkStepRequest(this.#store.jobs, await this.#store.job(workspaceName, ticket), request)) : undefined);
     const queued: typeof request & AskedAt = { ...request, ...(byFactory ? { by_factory: true } : {}) };
     const check = async (job: Job): Promise<void> => {
-      if (!(await checkStepRequest(this.#store.jobs, job, request))) {
+      if (!(await admitStepRequest(this.#workflowPorts(), job, request, queued))) {
         this.#check(job, request);
-      } else if (request.kind === 'retry' && atCommandStop(job)) {
-        if (byFactory) throw factoryRetryRefused();
-        const { checkpoint } = await this.#recovery(job);
-        queued.asked_at = checkpoint === undefined ? undefined : commandStop(job, checkpoint);
       }
     };
     return queueRequest({ locks: this.#locks, store: this.#store, runner: this.#runner, check }, { workspace: workspaceName, ticket }, queued);
   }
 
-  #recovery(job: Job): ReturnType<typeof validateRecovery> {
-    return validateRecovery({ store: this.#store, locks: this.#locks, settings: this.#settings }, job);
+  #workflowPorts(): WorkflowPorts {
+    return { store: this.#store, locks: this.#locks, settings: this.#settings };
   }
 
-  // Retry before the first change, and a person's answer there. A saved result that led somewhere is
-  // followed, and a session without one runs again. A shell command runs again only where its own
-  // two stops asked for it. An edge of the template for a command of the user is not asked.
+  // Retry at a step that a person controls, and a person's answer there: before the first change, and
+  // after Implement at a question and at a command whose end nobody saw. A saved result that led
+  // somewhere is followed, and a session without one runs again. A shell command runs again only where
+  // its own two stops asked for it. An edge of the template for a command of the user is not asked.
   // An answer at a used-up edge cap is saved with its route here, and the walk applies that route.
+  // After Implement the job is only back in review, so nothing says once more that the report is ready.
   #enterStep(workspace: string, ticket: string, request: Extract<RunnerRequest, { kind: 'retry' | 'answer' }> & AskedAt): Promise<{ state: JobState; iteration: number; branch: string }> {
     return lockedJob(this.#locks, { workspace, ticket }, async () => {
       const job = await this.#store.job(workspace, ticket);
       if (!(await checkStepRequest(this.#store.jobs, job, request))) {
-        throw new FactoryError('invalid_state', `The job is not at a step before its first change; it is ${job.state}.`);
+        throw new FactoryError('invalid_state', `The job is not at a step that takes a retry or an answer; it is ${job.state}.`);
       }
-      const recovery = await this.#recovery(job);
+      const recovery = await validateRecovery(this.#workflowPorts(), job);
       // A person's Retry can bring a judgement before the factory's own one gets here.
       if (request.by_factory === true && atJudgement(job, recovery.checkpoint)) throw judgeRetryRefused();
       const atCap = request.kind === 'answer' && job.error?.code === WORKFLOW_EDGE_QUESTION;
       const answer = atCap ? undefined : await takeStepRequest(job, recovery, request);
+      const before = stepPhase(job) === 'running_step';
       const next = atCap ? await answerEdgeQuestion({ store: this.#store, settings: this.#settings }, job, recovery, request)
-        : request.kind === 'retry' ? await this.#store.transition(job, 'running_step', 'retry_step') : await this.#store.transition(job, 'running_step', 'answer_step');
+        : request.kind === 'retry' ? await (before ? this.#store.transition(job, 'running_step', 'retry_step') : this.#store.transition(job, 'awaiting_review', 'retry_step', undefined, SILENT_LINES))
+          : await (before ? this.#store.transition(job, 'running_step', 'answer_step') : this.#store.transition(job, 'awaiting_review', 'answer_step', undefined, SILENT_LINES));
       await this.#peers.reviews.startReview(next, answer);
       if (answer?.saved === false) {
         throw answerUnsaved();

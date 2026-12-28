@@ -20,7 +20,7 @@ import { addWorkflowStep, changeWorkflowBase, changeWorkflowText, insertedStep, 
 import { handlerIn } from './workflow-graph.js';
 import { missingBindings } from './workflow-own.js';
 import { readersAfter, readersBefore } from './workflow-readers.js';
-import { MESSAGE_HANDLER, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, type Template } from './workflow-schema.js';
+import { MESSAGE_HANDLER, OWN_COMMAND_HANDLER, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Template } from './workflow-schema.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
 import { CLASSIC, type Diagnostic, diagnostic, hasOwnWorkflow, isOwnFile, openFolder, parseSource, pinnedFolder, readForEdit, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE, UnsafeEntry } from './workflow-source.js';
 
@@ -205,7 +205,7 @@ export async function readWorkflowOverlay(workspace: string, configRoot: string)
 // The added step names action skill. A draft can bind it to a handler that cannot read the change. Before
 // Implement the settings themselves refuse such a binding.
 function checkAdded(name: string, { workflow }: BuiltWorkflow, added: string): void {
-  if (![...readersBefore(workflow), ...readersAfter(workflow).readers].some(({ step }) => step.id === added)) {
+  if (![...readersBefore(workflow), ...readersAfter(workflow).readers].some(({ step, handler }) => step.id === added && handler === OWN_STEP_HANDLER)) {
     throw new WorkflowError([{ file: settingsLabel(name), path: 'bindings.actions.skill', message: OTHER_ACTION }]);
   }
 }
@@ -352,7 +352,7 @@ async function checkKind(workspace: string, before: string, edited: string, { ch
   const workflow = await draftWorkflow(workspace, before, configRoot) ?? await draftWorkflow(workspace, edited, configRoot);
   const entry = insertedStep(before, id);
   const row = workflow === undefined ? [] : [...readersBefore(workflow), ...readersAfter(workflow).readers];
-  const action = row.find(({ step }) => step.id === id)?.step.action ?? (entry?.list === 'insert_before' ? entry.action : undefined);
+  const action = row.find(({ step }) => step.id === id)?.step.action ?? entry?.action;
   if (workflow === undefined || action === undefined) {
     return;
   }

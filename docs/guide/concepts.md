@@ -128,7 +128,7 @@ stateDiagram-v2
     awaiting_review --> aborted: abort
 
     needs_human --> working: fix, say
-    needs_human --> awaiting_review: review_retry, go_on
+    needs_human --> awaiting_review: review_retry, go_on, retry_step, answer_step
     needs_human --> preparing_mr: prepare_mr
     needs_human --> needs_human: mr_retry, push, fix, repair_handover
     needs_human --> ready_for_human_review: repair_handover

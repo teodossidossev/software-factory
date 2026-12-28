@@ -48,15 +48,15 @@ import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview, taskWriteF
 import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { codexReads } from '../src/workflow-agent.js';
-import { ownSequence } from '../src/workflow-graph.js';
+import { ownSequence, place } from '../src/workflow-graph.js';
 import { ownWarnings, questionLine } from '../src/workflow-own.js';
-import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
+import { buildWorkflow, type BuiltWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { changeWorkflowText } from '../src/workflow-edit.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
 import { NO_TEST_COMMAND_WARNING, noAddressWarning } from '../src/workflow-warnings.js';
 import { approvalMode, type Group, isGroup, LIMIT_NAMES, PATCH_FIELDS, planningSource, type Step, technicalRetries, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { readPlanningSource } from '../src/planning-source.js';
-import { claimLimits, parseSnapshot, prepareWorkflowSnapshot, resolveLimits, type SnapshotClaim, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { claimLimits, parseSnapshot, prepareWorkflowSnapshot, readWorkflowSnapshot, resolveLimits, type SnapshotClaim, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
@@ -3784,7 +3784,7 @@ const lookMembers = async (): Promise<ReadonlySet<string>> => new Set(['code-rev
 const STATUS_WORDS = 'Write status: pass or status: fail.';
 const FORWARD_WORDS = 'After a pass the workflow only goes forward. Name a later step, or go back on status: fail.';
 const PAUSE_WORDS = 'If this step still fails after the automatic tries, the job pauses for a person. Add a failure transition to send it to another step.';
-const NAME_WORDS = 'Begin the name with a small letter and use small letters, digits, _ and -. The names classic and shared are taken.';
+const NAME_WORDS = 'Begin the name with a small letter and use small letters, digits, _ and -. The names classic, shared and default are taken.';
 
 async function putOwn(root: string, text = LOOK, id = 'quick-look'): Promise<string> {
   const path = join(root, 'workflows', 'demo', `${id}.yaml`);
@@ -4745,7 +4745,7 @@ test('an own file of differences: a skill step after implement leads to a Fix an
 
 test('an own file of differences extends an installed template or the shared settings: its own name, another own file, also one with a template\'s name, an unknown name and shared settings that are not there are refused at extends', async (t) => {
   t.after(await secondTemplate('second'));
-  const ONLY = 'Extend an installed template or the shared settings.';
+  const ONLY = 'Extend an installed template, shared or default.';
   const refusedAs = async (files: Record<string, string>, message: string, task = CAREFUL): Promise<void> => {
     const root = await worldOf(files);
     assert.deepEqual(await failure(() => loadChosen(root, task)), [`workflows/demo/${task.workflow}.yaml:2:1: extends: ${message}`]);
@@ -4893,4 +4893,294 @@ test('sf workflow validate of own files of differences asks for the rounds of th
   await claimText(root, BOTH, 'workflow: careful');
   await writeFile(join(root, 'workspaces.json'), JSON.stringify({ workspaces: { demo: { read_checkout: '/nonexistent', plan_revision: { rounds: 2 } } } }));
   assert.deepEqual([validate('careful').status, validate('other').status, validate().status], [0, 0, 0]);
+});
+
+// ---------- An own file that starts from the workspace's default (extends: default) ----------
+
+const QUICK_FILE = 'workflows/demo/quick.yaml';
+const QUICK = chosenBy('workflow: quick');
+const readerStep = (id: string, more = ''): string => `id: ${id}, executor: claude, action: skill, skills: [tdd]${more}`;
+// What a step says in one field, and the file that says it.
+const saysAt = (loaded: BuiltWorkflow, id: string, field: keyof Step): unknown[] => {
+  const { node, path } = place(loaded.workflow.flow).find((placed) => placed.node.id === id)!;
+  return [(node as Step)[field], loaded.setIn([...path, field])];
+};
+const SETTINGS_LINES = ['limits: {review_max_turns: 25, quick_fix_max_files: 3}', 'steps:', '  implement: {model: settings-model, effort: high}', '  fix: {effort: medium}', ...insertOf('implement', readerStep('reader'))];
+const QUICK_TEXT = differences('default', 'limits: {quick_fix_max_files: 5}', 'steps:', '  implement: {effort: low}', '  reader: {skills: [code-review]}', '  fix: {model: quick-fix}');
+
+test('an own file over the default: it gets the limits, the own step and the values of the settings, then its differences, then those of the Task; each value, limit and layer has the file that wrote it, also over the shared settings and over an own file of differences', async () => {
+  const shared = differences('classic', 'limits: {review_max_turns: 20, stalled_gate_rounds: 4}', 'steps:', '  implement: {model: shared-model}', '  last_review: {model: shared-last}');
+  const cases: ReadonlyArray<readonly [Record<string, string>, ReadonlyArray<readonly [string, string]>, string | undefined]> = [
+    [{ 'demo.yaml': differences('classic', ...SETTINGS_LINES) }, [['template', 'classic.yaml'], ['overlay', DEMO_FILE]], undefined],
+    [{ 'demo.yaml': differences('shared', ...SETTINGS_LINES), '_shared.yaml': shared }, [['template', 'classic.yaml'], ['shared', SHARED_FILE], ['overlay', DEMO_FILE]], SHARED_FILE],
+    [{ 'demo.yaml': differences('careful', ...SETTINGS_LINES), '_shared.yaml': shared, 'demo/careful.yaml': differences('shared', 'limits: {tool_stall_minutes: 8}', 'steps: {last_review: {model: own-last}}') },
+      [['template', 'classic.yaml'], ['shared', SHARED_FILE], ['own', CAREFUL_FILE], ['overlay', DEMO_FILE]], CAREFUL_FILE],
+  ];
+  for (const [files, under, last] of cases) {
+    const root = await worldOf({ ...files, 'demo/quick.yaml': QUICK_TEXT });
+    const plain = await loadChosen(root, QUICK);
+    const named = await loadChosen(root, chosenBy('workflow: quick', 'overrides: implement:effort=max, fix:model=task-fix'));
+    for (const loaded of [plain, named]) {
+      const { workflow } = loaded;
+      assert.deepEqual([loaded.id, workflow.id, loaded.template, loaded.own, loaded.complete, loaded.shared, loaded.overlay, loaded.extended], ['quick', 'classic', QUICK_FILE, true, undefined, under.some(([layer]) => layer === 'shared') ? SHARED_FILE : undefined, DEMO_FILE, undefined]);
+      assert.deepEqual([workflow.planning, workflow.landing, workflow.flow.children.slice(0, 3).map(({ id }) => id)], [undefined, undefined, ['implement', 'reader', 'fix']]);
+      assert.deepEqual(saysAt(loaded, 'implement', 'model'), ['settings-model', DEMO_FILE]);
+      assert.deepEqual([saysAt(loaded, 'reader', 'skills'), saysAt(loaded, 'reader', 'action'), saysAt(loaded, 'fix', 'effort')], [[['code-review'], QUICK_FILE], ['skill', DEMO_FILE], ['medium', DEMO_FILE]]);
+      assert.deepEqual([saysAt(loaded, 'implement', 'effort'), saysAt(loaded, 'fix', 'model')], loaded === named ? [['max', TASK], ['task-fix', TASK]] : [['low', QUICK_FILE], ['quick-fix', QUICK_FILE]]);
+      assert.equal(saysAt(loaded, 'last_review', 'model')[1], last ?? 'classic.yaml');
+      const { review_max_turns: turns, quick_fix_max_files: quick } = workflow.limits;
+      assert.deepEqual([turns, loaded.setIn(['limits', 'review_max_turns']), quick, loaded.setIn(['limits', 'quick_fix_max_files'])], [25, DEMO_FILE, 5, QUICK_FILE]);
+      assert.deepEqual([...new Set(loaded.overlayLimits)].toSorted(), ['quick_fix_max_files', 'review_max_turns', ...(last === CAREFUL_FILE ? ['tool_stall_minutes'] : [])]);
+    }
+    // A limit of the shared settings alone is still theirs.
+    if (last !== undefined) {
+      assert.deepEqual([plain.workflow.limits.stalled_gate_rounds, plain.setIn(['limits', 'stalled_gate_rounds'])], [4, SHARED_FILE]);
+      const sources = Object.fromEntries(claimLimits(plain, plain.workflow.limits, await limitConfig({ SF_QUICK_FIX_MAX_FILES: '9' })).map(({ field, source }) => [field, source]));
+      assert.deepEqual([sources.stalled_gate_rounds, sources.review_max_turns, sources.quick_fix_max_files], ['shared', 'overlay', 'overlay']);
+    }
+    assert.deepEqual(named.layers().map(({ layer, label }) => [layer, label]), [...under, ['over_default', QUICK_FILE], ['task', TASK]]);
+    assert.deepEqual(named.layers().map(({ workflow }) => stepOf(workflow, 'implement').effort ?? null).slice(-3), ['high', 'low', 'max']);
+    assert.ok(named.layers().every(({ workflow }) => !Object.hasOwn(workflow, 'planning') && !Object.hasOwn(workflow, 'landing')));
+    // The default itself stays without these differences.
+    const home = await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers);
+    assert.deepEqual([stepOf(home.workflow, 'implement').effort, home.workflow.planning !== undefined, home.template], ['high', true, last === CAREFUL_FILE ? CAREFUL_FILE : 'classic.yaml']);
+  }
+});
+
+test('an own file over the default without a settings file: over Classic, and over the shared settings and their template while those exist', async () => {
+  const root = await worldOf({ 'demo/quick.yaml': differences('default', 'steps: {implement: {effort: low}}') });
+  const plain = await loadChosen(root, QUICK);
+  const like = await loadChosen(await worldOf({ 'demo/quick.yaml': differences('classic', 'steps: {implement: {effort: low}}') }), QUICK);
+  assert.deepEqual([plain.workflow, plain.id, plain.template, plain.shared, plain.overlay, plain.complete], [like.workflow, 'quick', QUICK_FILE, undefined, undefined, undefined]);
+  assert.deepEqual(plain.layers().map(({ layer }) => layer), ['template', 'over_default']);
+  const tasked = await loadChosen(root, chosenBy('workflow: quick', 'overrides: implement:model=task-model'));
+  assert.deepEqual([saysAt(tasked, 'implement', 'model'), saysAt(tasked, 'implement', 'effort')], [['task-model', TASK], ['low', QUICK_FILE]]);
+  await writeFile(join(root, SHARED_FILE), differences('classic', 'limits: {review_max_turns: 20}', 'steps: {implement: {model: shared-model, effort: high}}', ...insertOf('implement', readerStep('reader'))));
+  const over = await loadChosen(root, chosenBy('workflow: quick', 'overrides: fix:model=task-fix'));
+  assert.deepEqual([saysAt(over, 'reader', 'action'), saysAt(over, 'fix', 'model')], [['skill', SHARED_FILE], ['task-fix', TASK]]);
+  assert.deepEqual([saysAt(over, 'implement', 'model'), saysAt(over, 'implement', 'effort'), over.workflow.limits.review_max_turns, over.shared], [['shared-model', SHARED_FILE], ['low', QUICK_FILE], 20, SHARED_FILE]);
+  assert.deepEqual(over.layers().map(({ layer }) => layer), ['template', 'shared', 'over_default', 'task']);
+  await writeFile(join(root, SHARED_FILE), differences('nowhere'));
+  assert.deepEqual(await failure(() => loadChosen(root, QUICK)), [`${SHARED_FILE}:2:1: extends: Unknown template.`]);
+});
+
+test('an own file over a default that is a complete definition: it changes those steps and has the rules of one, so a claim asks for no reviewer; its own step stands where the file says', async () => {
+  const text = differences('default', 'limits: {review_max_turns: 9}', 'steps: {first: {model: opus}}', ...insertOf('second', 'id: third, executor: claude, action: skill, skills: [tdd]'));
+  const root = await worldOf({ 'demo/quick-look.yaml': LOOK.concat('limits: {cost_usd: 3, review_max_turns: 12}\n'), 'demo.yaml': differences('quick-look', 'steps: {first: {model: sonnet, effort: high}}'), 'demo/quick.yaml': text });
+  const loaded = await loadChosen(root, QUICK);
+  assert.deepEqual([loaded.id, loaded.workflow.id, loaded.template, loaded.own, loaded.complete, loaded.workflow.planning], ['quick', 'quick-look', QUICK_FILE, true, true, undefined]);
+  assert.deepEqual([saysAt(loaded, 'first', 'model'), saysAt(loaded, 'first', 'effort'), saysAt(loaded, 'first', 'action'), saysAt(loaded, 'third', 'action')], [['opus', QUICK_FILE], ['high', DEMO_FILE], ['skill', LOOK_FILE], ['skill', QUICK_FILE]]);
+  assert.deepEqual([loaded.workflow.limits.cost_usd, loaded.workflow.limits.review_max_turns, loaded.workflow.flow.children.map(({ id }) => id)], [3, 9, ['first', 'second', 'third']]);
+  // The limit and the step of the settings under it, and the Task's own value over it.
+  const settings = differences('quick-look', 'limits: {tool_stall_minutes: 8}', 'steps: {first: {model: sonnet, effort: high}}', ...insertOf('first', readerStep('late')));
+  await writeFile(join(root, DEMO_FILE), settings);
+  await writeFile(join(root, QUICK_FILE), text.replace('{first: {model: opus}}', '{first: {model: opus}, late: {effort: low}}'));
+  const named = await loadChosen(root, chosenBy('workflow: quick', 'overrides: first:model=haiku'));
+  assert.deepEqual([saysAt(named, 'late', 'action'), saysAt(named, 'late', 'effort'), saysAt(named, 'first', 'model')], [['skill', DEMO_FILE], ['low', QUICK_FILE], ['haiku', TASK]]);
+  assert.deepEqual([named.workflow.limits.tool_stall_minutes, named.setIn(['limits', 'tool_stall_minutes']), named.workflow.flow.children.map(({ id }) => id)], [8, DEMO_FILE, ['first', 'late', 'second', 'third']]);
+  // A change of what a lower file's step does is told at the change, also beside an insert that is right.
+  for (const id of ['late', 'first']) {
+    const turned = differences('default', `steps: {${id}: {executor: command, action: run, command: make}}`, ...insertOf('first', readerStep('extra')));
+    await writeFile(join(root, QUICK_FILE), turned);
+    const told = await failure(() => loadChosen(root, QUICK));
+    assert.ok(told.includes(`${QUICK_FILE}:${at(turned, 'action: run')}: steps.${id}.action: Remove skills. A step with the action run takes none.`), told.join('\n'));
+    assert.ok(told.every((line) => line.includes(`: steps.${id}.`)), told.join('\n'));
+  }
+  await writeFile(join(root, DEMO_FILE), differences('quick-look'));
+  await writeFile(join(root, QUICK_FILE), text);
+  const { payload } = parseSnapshot(await claimText(root, await limitConfig({}), 'workflow: quick'), 'workflow');
+  assert.deepEqual([payload.template_id,stepOf(payload.workflow, 'first').model, payload.workflow.limits.review_max_turns], ['quick-look', 'opus', 9]);
+  // The rules of a complete definition: a step that writes a Fix has no place, told at this file's line.
+  const wrong = text.replace('skills: [tdd]', 'findings: fix, skills: [tdd]');
+  await writeFile(join(root, QUICK_FILE), wrong);
+  assert.deepEqual(await failure(() => loadChosen(root, QUICK)), [`${QUICK_FILE}:${at(wrong, 'findings')}: insert_after.0.step.findings: Use findings: comments or findings: fail. This workflow has no Fix step.`]);
+});
+
+test('an own file over the default: what the merged workflow does not allow is refused at its line in this file, a fault of the settings at theirs; a skill that is not installed too', async () => {
+  const settingsText = differences('shared', 'steps: {implement: {effort: high}}', ...insertOf('implement', readerStep('reader')), '  - after: task_check', `    step: {${readerStep('plan_words')}}`,
+    '  - after: merge', '    step: {id: tell_team, executor: builtin, action: message, to: SF_TEAM_SECRET, text: Merged}');
+  const root = await worldOf({ '_shared.yaml': differences('classic'), 'demo.yaml': settingsText });
+  const [PLANNED, LANDED] = ['Set planning in the workspace settings file.', 'Set landing in the workspace settings file.'];
+  const only = 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.';
+  const cases: ReadonlyArray<readonly [text: string, ...told: Array<readonly [needle: string, line: string]>]> = [
+    [differences('default', 'steps: {implement: {effort: turbo}}'), ['effort', 'steps.implement.effort: Effort must be one of low, medium, high, xhigh, max.']],
+    [differences('default', 'steps: {reader: {skills: [absent]}}'), ['skills', 'steps.reader.skills: Skill 1 is not installed (sf skills lists the installed ones).']],
+    [differences('default', 'steps: {reader: {enabled: false}}'), ['enabled', 'steps.reader.enabled: Only an optional step can be disabled.']],
+    // Beside the settings' own step, which had the place alone, and with its ID, or with one that the plan or the end has.
+    [differences('default', ...insertOf('implement', readerStep('mine'))), ['action', `insert_after.0.step.action: ${only}`]],
+    [differences('default', ...insertOf('clean', readerStep('tell_team', ', findings: comments'))), ['action', 'insert_after.0.step.action: A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.'], ['id: tell_team', 'insert_after.0.step.id: Duplicate node ID.']],
+    [differences('default', 'steps: {plan_words: {model: m}, nowhere: {model: m}}'), ['plan_words', `steps.plan_words: ${PLANNED}`], ['nowhere', 'steps.nowhere: Unknown template step.']],
+    [differences('default', ...insertOf('plan_words', readerStep('mine'))), ['after: plan', `insert_after.0.after: ${PLANNED}`]],
+    [differences('default', ...insertOf('merge', readerStep('mine'))), ['after: merge', `insert_after.0.after: ${LANDED}`]],
+    [differences('default', 'planning: {approval: {mode: required}}', 'landing: {}'), ['planning', `planning: ${PLANNED}`], ['landing', `landing: ${LANDED}`]],
+    [differences('default', 'limits: {}', 'description: Mine'), ['limits', 'limits.calibrated_budget: Required field is missing.'], ['description', 'description: Unknown field.']],
+  ];
+  for (const [text, ...told] of cases) {
+    await writeFile(join(root, 'workflows', 'demo.yaml'), settingsText);
+    await putOwn(root, text, 'quick');
+    assert.deepEqual((await failure(() => loadChosen(root, QUICK))).toSorted(), told.map(([needle, line]) => `${QUICK_FILE}:${at(text, needle)}: ${line}`).toSorted(), text);
+  }
+  // A binding that breaks the settings' step is named at the binding.
+  const bound = differences('default', 'bindings: {actions: {skill: {executor: claude, handler: tests}}}');
+  await putOwn(root, bound, 'quick');
+  for (const line of await failure(() => loadChosen(root, QUICK))) {
+    assert.ok(line.startsWith(`${QUICK_FILE}:3:`), line);
+  }
+  // A Task that breaks a step of the settings under such a file is named itself.
+  await putOwn(root, differences('default'), 'quick');
+  assert.deepEqual(await failure(() => loadChosen(root, chosenBy('workflow: quick', 'overrides: implement:effort=turbo'))), [`${TASK}: overrides entry 1: Effort must be one of low, medium, high, xhigh, max.`]);
+  // The settings are asked first, whatever the file repairs.
+  const broken = differences('classic', 'steps: {implement: {effort: turbo}}');
+  await writeFile(join(root, DEMO_FILE), broken);
+  await putOwn(root, differences('default', 'steps: {implement: {effort: low}}'), 'quick');
+  assert.deepEqual(await failure(() => loadChosen(root, QUICK)), [`${DEMO_FILE}:${at(broken, 'effort')}: steps.implement.effort: Effort must be one of low, medium, high, xhigh, max.`]);
+  // The change of the settings that takes a step away leaves the file with a fault of its own.
+  await writeFile(join(root, DEMO_FILE), differences('classic'));
+  const patch = differences('default', 'steps: {reader: {model: opus}}');
+  await putOwn(root, patch, 'quick');
+  assert.deepEqual(await failure(() => loadChosen(root, QUICK)), [`${QUICK_FILE}:${at(patch, 'reader')}: steps.reader: Unknown template step.`]);
+});
+
+test('an own file over the default: a fault that shows at a value of the settings or of the default is told at the difference that causes it', async () => {
+  const E2E_ONLY = 'Only an e2e command step runs a command with a baseline.';
+  const TWIN_MODEL = 'Parallel steps of one handler take the same model.';
+  const TWIN_SKILLS = 'Parallel steps of one handler take the same skills.';
+  const baseline = differences('classic', 'bindings: {commands: {e2e: {setting: e2e_command, baseline: frozen_target}}}');
+  const arbiter = differences('classic', 'bindings:', '  decisions:', '    caps: {category_handler: cap_reached, mode: arbiter, rule_version: v1, actions: {stop: stop, accept: accept}, arbitration: {actions: [accept], disputed_vendors: {claude: codex_gate, codex: claude_review}}}');
+  const messenger = differences('classic', 'bindings:', '  executors: {post: {kind: builtin, handler: builtin}}', '  actions: {tell: {executor: post, handler: message}}', ...insertOf('merge', 'id: tell_team, executor: builtin, action: tell, to: SF_TEAM_SECRET, text: Merged'));
+  const preview = differences('classic', 'bindings: {commands: {web: {shell: make web}}}', 'steps: {handover: {preview: {command: web, port: 4000}}}');
+  const resumed = differences('classic', ...insertOf('implement', readerStep('reader', ', findings: comments')), '  - {after: reader, step: {id: polish, executor: claude, action: simplify}}', 'steps: {fix: {session: {resume: polish}}}');
+  const cases: ReadonlyArray<readonly [settingsText: string, text: string, needle: string, line: string]> = [
+    [baseline, differences('default', 'steps: {tests: {command: e2e}}'), 'command', `steps.tests.command: ${E2E_ONLY}`],
+    [baseline, differences('default', 'steps: {e2e: {action: tests}}'), 'action', `steps.e2e.action: ${E2E_ONLY}`],
+    [differences('classic', 'steps: {claude_review: {model: opus}}'), differences('default', 'steps: {codex_gate: {executor: claude, action: claude_review}}'), 'action', `steps.codex_gate.action: ${TWIN_MODEL}`],
+    // The same where the other step of the two has the value that the settings gave.
+    [differences('classic', 'steps: {codex_gate: {model: gpt-5}}'), differences('default', 'steps: {claude_review: {executor: codex, action: codex_gate}}'), 'action', `steps.claude_review.action: ${TWIN_MODEL}`],
+    [differences('classic', 'steps: {codex_gate: {model: gpt-5}}'), differences('default', 'bindings: {actions: {claude_review: {executor: claude, handler: codex_gate}}}'), 'claude_review', `bindings.actions.claude_review: ${TWIN_MODEL}`],
+    [differences('classic', 'steps: {codex_gate: {skills: [tdd]}}'), differences('default', 'steps: {claude_review: {executor: codex, action: codex_gate}}'), 'action', `steps.claude_review.action: ${TWIN_SKILLS}`],
+    [differences('classic', 'steps: {claude_review: {skills: [tdd]}}'), differences('default', 'steps: {codex_gate: {executor: claude, action: claude_review}}'), 'action', `steps.codex_gate.action: ${TWIN_SKILLS}`],
+    [preview, differences('default', 'bindings: {commands: {web: {setting: test_command}}}'), 'web', 'bindings.commands.web: The preview\'s command must be a shell command binding without credentials.'],
+    [resumed, differences('default', 'steps: {reader: {findings: fix}}'), 'findings', 'steps.reader.findings: The resumed step does not run earlier on every path into this step.'],
+    [arbiter, differences('default', 'bindings: {executors: {codex: {kind: agent, handler: claude}}}'), 'codex', 'bindings.executors.codex: Must name an agent action of codex, the other vendor.'],
+    [messenger, differences('default', 'bindings: {executors: {post: {kind: command, handler: command}}}'), 'post', 'bindings.executors.post: The factory sends the message itself: write executor: builtin.'],
+  ];
+  const told: string[][] = [];
+  for (const [settingsText, text] of cases) {
+    const root = await worldOf({ 'demo.yaml': settingsText, 'demo/quick.yaml': differences('default') });
+    await loadChosen(root, QUICK);
+    await putOwn(root, text, 'quick');
+    told.push(await failure(() => loadChosen(root, QUICK)));
+  }
+  assert.deepEqual(told, cases.map(([, text, needle, line]) => [`${QUICK_FILE}:${at(text, needle)}: ${line}`]));
+  // The same for the command of a step in a default that is a complete definition.
+  const launch = LOOK.concat('bindings: {commands: {launch: {setting: test_command}}}\n').replace('    - {id: first,', '    - {id: check, action: run, shell: make check}\n    - {id: first,');
+  const text = differences('default', 'steps: {check: {command: launch}}');
+  const root = await worldOf({ 'demo.yaml': differences('quick-look'), 'demo/quick-look.yaml': launch, 'demo/quick.yaml': text });
+  assert.deepEqual(await failure(() => loadChosen(root, QUICK)), [`${QUICK_FILE}:${at(text, 'command')}: steps.check.command: ${PLAIN_WORDS}`]);
+});
+
+test('an own file over the default: the layers are checked in their order by a claim, and a floor or a reviewer that it takes away is told at it', async () => {
+  const REVIEW = '(root): Every route to a delivery step must run a review; one does not.';
+  const claims = async (settingsText: string, text: string): Promise<string[]> => {
+    const root = await worldOf({ 'demo.yaml': settingsText, 'demo/quick.yaml': text });
+    return failure(() => claimText(root, BOTH, 'workflow: quick'));
+  };
+  const off = (id: string): string => `steps: {${id}: {enabled: false}}`;
+  assert.deepEqual(await claims(differences('classic', off('claude_review')), differences('default', off('codex_gate'))), [
+    `${DEMO_FILE}: steps.claude_review.enabled: No review is left: the Claude review is off here, and the Codex gate is off too (${QUICK_FILE}: steps.codex_gate.enabled). The last review does not replace them.`,
+  ]);
+  const none = ['steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}'];
+  assert.deepEqual(await claims(differences('classic', ...none), differences('default', 'steps: {codex_gate: {enabled: true}}')), [`${DEMO_FILE}: ${REVIEW}`]);
+  assert.deepEqual(await claims(differences('classic'), differences('default', 'bindings: {commands: {own: {shell: make check}}}', 'steps: {tests: {command: own}}')), [`${QUICK_FILE}: (root): ${NO_CHECK}`]);
+});
+
+test('the default cannot start from itself: settings that extend such a file are refused at its line for every Task, and so is the name default in a Task, in the settings and in the shared settings', async () => {
+  const NOT_DEFAULT = `${CAREFUL_FILE}:2:1: extends: This file starts from the workspace's default, so it cannot be the default. Extend an installed template or shared.`;
+  // Its other faults do not hide that one.
+  for (const text of [differences('default'), differences('default', 'planning: {}', 'steps: {nowhere: {}}')]) {
+    const root = await worldOf({ 'demo.yaml': differences('careful'), 'demo/careful.yaml': text, 'demo/quick.yaml': differences('default'), 'demo/quick-look.yaml': LOOK });
+    for (const task of [undefined, CAREFUL, QUICK, chosenBy('workflow: quick-look'), chosenBy('workflow: classic')]) {
+      assert.deepEqual(await failure(() => loadWorkflow('demo', root, task, undefined, undefined, lookMembers)), [NOT_DEFAULT], `${task?.workflow}`);
+    }
+    // The text of a check in place of the file, alone and with the settings.
+    for (const alone of [true, false]) {
+      assert.deepEqual(await failure(() => loadWorkflow('demo', root, CAREFUL, { own: { id: 'careful', text, alone } })), [NOT_DEFAULT]);
+    }
+  }
+  const ONLY = 'Extend an installed template, shared or default.';
+  const root = await worldOf({ 'demo/careful.yaml': differences('quick'), 'demo/quick.yaml': differences('default') });
+  assert.deepEqual(await failure(() => loadChosen(root)), [`${CAREFUL_FILE}:2:1: extends: ${ONLY}`]);
+  const noLine = `${TASK}: workflow: Leave this line out to run the workspace's default.`;
+  const unknown = (file: string): string => `${file}:2:1: extends: Unknown template.`;
+  // A file of that name from before is not read, whatever it says.
+  for (const old of [undefined, LOOK.replace('quick-look', 'default'), differences('classic'), '{']) {
+    const files: Record<string, string> = old === undefined ? {} : { 'demo/default.yaml': old };
+    assert.deepEqual(await failure(async () => loadChosen(await worldOf(files), chosenBy('workflow: default'))), [noLine]);
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await worldOf({ ...files, 'demo.yaml': differences('default') }))), [unknown(DEMO_FILE)]);
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await worldOf({ ...files, '_shared.yaml': differences('default') }))), [unknown(SHARED_FILE)]);
+  }
+});
+
+test('a claim of a Task on a file over the default freezes the workflow: a later change of the default, of the settings or of the file reaches the next claim and not the snapshot that is there', async () => {
+  const root = await worldOf({ 'demo.yaml': differences('classic', 'steps: {implement: {model: opus}}'), 'demo/careful.yaml': differences('classic', 'steps: {fix: {effort: max}}'), 'demo/quick.yaml': differences('default', 'steps: {implement: {effort: low}}') });
+  const dir = join(root, 'job');
+  await writeWorkflowSnapshot(dir, await claimText(root, BOTH, 'workflow: quick'));
+  const frozen = await readWorkflowSnapshot(dir);
+  const says = ({ workflow }: WorkflowSnapshotV1): unknown[] => [stepOf(workflow, 'implement').model, stepOf(workflow, 'implement').effort, stepOf(workflow, 'fix').effort];
+  const before = says(frozen!);
+  assert.deepEqual(before.slice(0, 2), ['opus', 'low']);
+  const next = async (): Promise<unknown[]> => says(parseSnapshot(await claimText(root, BOTH, 'workflow: quick'), 'workflow').payload);
+  await writeFile(join(root, DEMO_FILE), differences('careful', 'steps: {implement: {model: sonnet}}'));
+  assert.deepEqual(await next(), ['sonnet', 'low', 'max']);
+  await putOwn(root, differences('default', 'steps: {implement: {effort: medium}}'), 'quick');
+  assert.deepEqual(await next(), ['sonnet', 'medium', 'max']);
+  assert.deepEqual(await readWorkflowSnapshot(dir), frozen);
+  assert.deepEqual(says((await readWorkflowSnapshot(dir))!), before);
+});
+
+test('buildWorkflow with the differences of a file over the default gives what the loader gives for a Task that names it', async () => {
+  const settingsText = differences('classic', ...SETTINGS_LINES);
+  const root = await worldOf({ 'demo.yaml': settingsText, 'demo/quick.yaml': QUICK_TEXT });
+  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  const { layers: _built, setIn: _from, ...built } = buildWorkflow('classic', classic, { workspace: 'demo', text: settingsText }, undefined, { workspace: 'demo', id: 'quick', text: QUICK_TEXT });
+  const { layers: _loaded, setIn: _in, ...loaded } = await loadChosen(root, QUICK);
+  assert.deepEqual(built, loaded);
+});
+
+test('sf workflow validate of a file over the default warns of the steps that the file inserts and of no other, over a complete default and over one that is a template; a step that the settings insert over a complete one keeps its warning in their document', async () => {
+  const { root, validate } = await ownWorld(undefined, { test_command: 'npm test' });
+  const warning = (where: string): string => `warning: ${where}: ${PAUSE_WORDS}`;
+  const complete = differences('default', ...insertOf('second', readerStep('third')));
+  await putOwn(root, LOOK);
+  await writeFile(join(root, DEMO_FILE), differences('quick-look', ...insertOf('first', readerStep('late'))));
+  await putOwn(root, complete, 'quick');
+  const mine = warning(`${QUICK_FILE}:5:5: insert_after.0.step`);
+  const one = validate('quick');
+  assert.deepEqual([one.status, one.ids, one.lines], [0, ['quick-look'], [mine]]);
+  assert.deepEqual(parseYaml(one.stdout), parseYaml(workflowYaml((await loadChosen(root, QUICK)).workflow)));
+  const all = validate();
+  assert.deepEqual([all.status, all.ids, all.lines.toSorted()], [0, ['quick-look', 'quick-look'], [
+    mine, warning(`${DEMO_FILE}:5:5: insert_after.0.step`), ...['7:7: flow.children.0', '8:7: flow.children.1'].map((where) => warning(`${LOOK_FILE}:${where}`)),
+  ].toSorted()]);
+
+  await rm(join(root, LOOK_FILE));
+  await writeFile(join(root, DEMO_FILE), differences('classic'));
+  await putOwn(root, differences('default', ...insertOf('implement', readerStep('mine'))), 'quick');
+  assert.deepEqual([validate('quick').status, validate('quick').lines], [0, [mine]]);
+  await writeFile(join(root, DEMO_FILE), differences('classic', ...insertOf('implement', readerStep('late'))));
+  await putOwn(root, differences('default', 'steps: {late: {model: opus}}'), 'quick');
+  assert.deepEqual([validate('quick').status, validate('quick').lines], [0, []]);
+  assert.deepEqual([validate().status, validate().lines], [0, []]);
+
+  // The rounds of the settings' plan revision are asked for it as for one over a template.
+  await writeFile(join(root, DEMO_FILE), differences('classic', 'planning: {plan_revision: {enabled: true}}'));
+  await putOwn(root, differences('default'), 'quick');
+  assert.deepEqual([validate('quick').status, validate('quick').lines], [1, [`${DEMO_FILE}:3:12: planning.plan_revision.rounds: Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.`]]);
+  // The settings that extend it, and a file that has the taken name.
+  await writeFile(join(root, DEMO_FILE), differences('quick'));
+  assert.deepEqual([validate().status, validate().lines], [1, [`${QUICK_FILE}:2:1: extends: This file starts from the workspace's default, so it cannot be the default. Extend an installed template or shared.`]]);
+  await rm(join(root, DEMO_FILE));
+  await putOwn(root, differences('classic'), 'default');
+  const named = `workflows/demo/default.yaml: (root): ${NAME_WORDS}`;
+  assert.deepEqual([validate('default').lines, validate().lines], [[named], [named]]);
 });

@@ -30,6 +30,7 @@ import { tryLock } from '../src/pid-lock.js';
 import { saveRegistry } from '../src/registry.js';
 import { skillMembers } from '../src/skills.js';
 import { taskWorkflow } from '../src/task-workflow.js';
+import { ticketWorkflows } from '../src/ticket-workflows.js';
 import { loadWorkflow } from '../src/workflow.js';
 import { workflowCommand } from '../src/workflow-cli.js';
 import { checkWorkflowFile,deleteWorkflowFile, restoreWorkflowFile, saveWorkflowFile, WORKFLOW_FILE_ERRORS } from '../src/workflow-file-edit.js';
@@ -233,10 +234,64 @@ test('a new file of differences: Check and Save give the projection of a Task th
 
   await writeFile(join(at.folder, 'other.yaml'), LOOK.replace('id: look', 'id: other'));
   for (const base of ['look', 'other']) {
-    await refusedBoth(at, CODE.replace('classic', base), FILE, 2, 1, 'Extend an installed template or the shared settings.');
+    await refusedBoth(at, CODE.replace('classic', base), FILE, 2, 1, 'Extend an installed template, shared or default.');
   }
   await refusedBoth(at, CODE.replace('classic', 'nobody'), FILE, 2, 1, 'Unknown template.');
   await refusedBoth(at, `${CODE}planning: {approval: {mode: required}}\n`, FILE, 5, 1, 'Set planning in the workspace settings file.');
+});
+
+const FROM_DEFAULT = 'schema_version: 1\nextends: default\nsteps:\n  implement: {effort: low}\n';
+const effortAndModel = ({ nodes }: WorkflowViewProjection, id: string) => {
+  const step = nodes.find((node) => node.id === id);
+  return step?.type === 'step' && [step.effort, step.model];
+};
+
+test('a file that starts from the default: Check and Save give the projection of a Task that names it, with the settings under its values and without planning and landing; its own fault is told at its line, a fault of the settings at theirs', async () => {
+  const settings = 'schema_version: 1\nextends: classic\nplanning: {approval: {mode: required}}\nsteps:\n  implement: {effort: high, model: opus}\n';
+  const at = await site('wf-file-from-default', settings);
+  const checked = await check(at, FROM_DEFAULT);
+  const saved = await save(at, FROM_DEFAULT, null);
+  const projection = await taskView(at, 'look');
+  assert.deepEqual([checked, saved], [{ valid: true, projection }, { sha256: sha(FROM_DEFAULT), projection }]);
+  assert.deepEqual([projection.own_file, projection.planning, projection.landing], [FILE, null, undefined]);
+  assert.deepEqual([effortAndModel(projection, 'implement'), effortAndModel(await taskView(at), 'implement')], [['low', 'opus'], ['high', 'opus']]);
+  await refusedBoth(at, FROM_DEFAULT.replace('implement', 'nobody'), FILE, 4, 3, 'Unknown template step.');
+  await refusedBoth(at, `${FROM_DEFAULT}planning: {approval: {mode: required}}\n`, FILE, 5, 1, 'Set planning in the workspace settings file.');
+  await writeFile(join(at.root, 'workflows', 'app.yaml'), settings.replace('implement', 'nobody'));
+  await refusedBoth(at, FROM_DEFAULT, 'workflows/app.yaml', 5, 3, 'Unknown template step.');
+});
+
+test('a file that the settings extend cannot start from the default: Check, Save of the file and Save of the settings refuse it at its extends', async () => {
+  const at = await site('wf-file-circle', DEFAULT);
+  const digest = await put(at);
+  const circle = 'This file starts from the workspace\'s default, so it cannot be the default. Extend an installed template or shared.';
+  await refusedBoth(at, FROM_DEFAULT, FILE, 2, 1, circle);
+  await writeFile(join(at.root, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\n');
+  await save(at, FROM_DEFAULT, digest);
+  await assert.rejects(saveWorkflowOverlay('app', DEFAULT, sha('schema_version: 1\nextends: classic\n'), at.service), refusal('overlay_invalid', `${FILE}:2:1: ${circle}`));
+  assert.equal(await readFile(join(at.root, 'workflows', 'app.yaml'), 'utf8'), 'schema_version: 1\nextends: classic\n');
+});
+
+test('a Save of the settings that breaks a file over the default goes through, and the file is unusable in the list and in New ticket until the settings are repaired', async () => {
+  const plain = 'schema_version: 1\nextends: classic\n';
+  const settings = `${plain}insert_after:\n  - after: implement\n    step: {id: reader, executor: claude, action: skill, skills: [tdd]}\n`;
+  const at = await site('wf-file-default-breaks', settings);
+  await save(at, 'schema_version: 1\nextends: default\nsteps:\n  reader: {model: opus}\n', null);
+  const problems = async () => {
+    const row = (await workflowList(at.root)).workspaces.find(({ workspace }) => workspace === 'app')!.rows!.find(({ id }) => id === 'look')!;
+    const choice = (await ticketWorkflows('app', at.root)).find(({ id }) => id === 'look')!;
+    assert.equal(choice.problem, row.problem);
+    return [row.problem, row.follows_default];
+  };
+  assert.deepEqual(await problems(), [null, true]);
+  await saveWorkflowOverlay('app', plain, sha(settings), at.service);
+  assert.equal(await readFile(join(at.root, 'workflows', 'app.yaml'), 'utf8'), plain);
+  const [problem, follows] = await problems();
+  assert.ok(typeof problem === 'string');
+  assert.equal(follows, true);
+  await assert.rejects(taskView(at, 'look'), { message: `${FILE}:4:3: steps.reader: Unknown template step.` });
+  await saveWorkflowOverlay('app', settings, sha(plain), at.service);
+  assert.deepEqual(await problems(), [null, true]);
 });
 
 test('a default made of differences is checked over its named base alone and then with the settings: its own fault is told although they write over it, theirs at their line; what passes is the projection of a Task without a choice', async () => {
@@ -947,7 +1002,7 @@ test('the ID of an installed template is refused as the reserved ones are, by it
   await assert.rejects(saveWorkflowFile('app', { id: 'look', content: LOOK }, null, at.service, templates), taken);
   await assert.rejects(deleteWorkflowFile('app', 'look', at.service, templates), taken);
   await assert.rejects(restoreWorkflowFile('app', { id: 'look', sha256: sha(LOOK) }, at.service, templates), taken);
-  for (const id of ['classic', 'shared', '../look', '']) {
+  for (const id of ['classic', 'shared', 'default', '../look', '']) {
     await assert.rejects(check(at, LOOK, id), taken, id);
     await assert.rejects(save(at, LOOK, null, id), taken, id);
     await assert.rejects(remove(at, id), taken, id);

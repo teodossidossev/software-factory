@@ -84,9 +84,10 @@ function wfdWaiting(node: HTMLButtonElement, waits: boolean): HTMLButtonElement 
   return node;
 }
 
-// Which rows have each action. A file of the workspace can be deleted whatever its fault is.
+// Which rows have each action. A workflow that starts from the default cannot be it. A file of the
+// workspace can be deleted whatever its fault is.
 const WFD_OFFERS: Readonly<Record<WfdQuestion['action'], (row: WorkflowListRow) => boolean>> = {
-  default: (row) => row.problem === null && !row.default,
+  default: (row) => row.problem === null && !row.default && !row.follows_default,
   delete: (row) => row.source === 'own' && !row.default,
 };
 
@@ -143,10 +144,10 @@ function wfdAsk({ workspace, id }: WorkflowPair, words: string): HTMLElement {
   return node;
 }
 
-// The waiting Tasks of a workspace that name this workflow, or none for null, as the page knows them.
-// Drafts, Tasks with a job and Tasks whose workflow is unknown are left out.
-const wfdTasks = (workspace: string, workflow: string | null): TicketRow[] =>
-  (state.tickets ?? []).filter((row) => row.workspace === workspace && row.draft === false && row.workflow === workflow && lastJobState(row) === null);
+// The waiting Tasks of a workspace that name one of these workflows, or none for null, as the page knows
+// them. Drafts, Tasks with a job and Tasks whose workflow is unknown are left out.
+const wfdTasks = (workspace: string, workflows: ReadonlyArray<string | null>): TicketRow[] =>
+  (state.tickets ?? []).filter((row) => row.workspace === workspace && row.draft === false && row.workflow !== undefined && workflows.includes(row.workflow) && lastJobState(row) === null);
 
 // Their list, or nothing without one.
 function wfdTaskList(tasks: readonly TicketRow[]): HTMLElement[] {
@@ -166,7 +167,7 @@ function wfdDeleteQuestion(place: WorkflowPair): WfdDeleteQuestion {
   const { workspace, id } = place;
   const node = wfdAsk(place, `Delete ${workflowName(place)}?`);
   const confirm = wfdButton('btn danger small', 'Delete', `confirm ${workspace} ${id}`, wfdConfirm);
-  const tasks = wfdTaskList(wfdTasks(workspace, id));
+  const tasks = wfdTaskList(wfdTasks(workspace, [id]));
   const actions = el('div');
   actions.append(confirm, wfdButton('btn small', 'Keep it', `cancel ${workspace} ${id}`, wfdCancel));
   node.append(el('p', '', `Running jobs keep their steps. The file stays in the settings folder as ${id}.yaml.deleted until you delete a workflow of that name again.`),
@@ -189,8 +190,10 @@ function wfdDefaultQuestion(place: WorkflowPair, row: WorkflowListRow): WfdDefau
   };
   const actions = el('div');
   actions.append(question.confirm, question.again, question.reload, question.settings, wfdButton('btn small', 'Cancel', key('cancel'), wfdCancel));
-  node.append(el('p', '', 'New ticket opens with it chosen, and this workspace’s settings then apply to it. Tasks that name no workflow and have not started use it, after a new plan check where they need one. Running jobs keep their steps.'),
-    ...wfdTaskList(wfdTasks(workspace, null)));
+  // A workflow that starts from the default changes with it, and so do the Tasks that name one.
+  const following = wfdTasks(workspace, (wfdRows(workspace) ?? []).filter((each) => each.follows_default).map((each) => each.id));
+  node.append(el('p', '', `New ticket opens with it chosen, and this workspace’s settings then apply to it. Tasks that name no workflow and have not started use it, after a new plan check where they need one. Running jobs keep their steps.${following.length === 0 ? '' : ' Tasks on a workflow that starts from the default change with it.'}`),
+    ...wfdTaskList([...wfdTasks(workspace, [null]), ...following]));
   if (row.follows_shared) {
     node.append(el('p', '', 'It follows the settings for all workspaces.'));
   }

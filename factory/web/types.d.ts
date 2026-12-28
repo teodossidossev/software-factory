@@ -1657,6 +1657,8 @@ interface WorkflowListRow extends TicketWorkflowChoice {
   exportable: boolean;
   // True for the factory's workflow that the settings for all workspaces extend: made the default from its row, it follows them.
   follows_shared: boolean;
+  // True for an own file that holds differences from the workspace's default, also when it cannot be used. It cannot be the default.
+  follows_default: boolean;
 }
 
 interface WorkflowListPayload {

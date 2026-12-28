@@ -193,11 +193,13 @@ class Validation {
   }
 
   // Warn of the workflow up to the given layer. Own steps are those that a complete definition has,
-  // or that the own file or the settings over it insert.
+  // or that the own file or the settings over it insert. A file over the default has only those that it
+  // inserts itself, whatever the default is.
   #warnOwn(loaded: BuiltWorkflow, upTo?: Layer): void {
     const layers = loaded.layers();
     const { workflow, cite } = layers.find(({ layer }) => layer === upTo) ?? layers.at(-1)!;
-    const base = loaded.complete === true ? undefined : layers[layers.findIndex(({ layer }) => layer === 'own') - 1]!.workflow;
+    const under = (above: Layer): Template | undefined => layers[layers.findIndex(({ layer }) => layer === above) - 1]?.workflow;
+    const base = under('over_default') ?? (loaded.complete === true ? undefined : under('own'));
     for (const warning of ownWarnings(base === undefined ? workflow : withoutSteps(workflow, base), cite)) {
       this.#tell(`warning: ${formatDiagnostic(warning)}`);
     }

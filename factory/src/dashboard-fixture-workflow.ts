@@ -7,13 +7,13 @@ import { loadConfig } from './config.js';
 import { at } from './dashboard-fixture-streams.js';
 import { projectWorkflowFile, projectWorkflowView, refusedWorkflowFile } from './dashboard-workflow.js';
 import { PACKAGE_ROOT } from './package-root.js';
-import { buildWorkflow } from './workflow.js';
+import { buildWorkflow, type BuiltWorkflow } from './workflow.js';
 import { EFFORT_LADDERS } from './workflow-agent.js';
 import { workflowPlaces } from './workflow-edit.js';
 import type { Path } from './workflow-graph.js';
 import { completeOwnFlow, expandOwn } from './workflow-own.js';
 import type { OwnWorkflow, Template } from './workflow-schema.js';
-import { diagnostic, parseOwnWorkflow, SHARED_FILE, WorkflowError } from './workflow-source.js';
+import { DEFAULT_BASE, diagnostic, differencesExtend, parseOwnWorkflow, SHARED_FILE, WorkflowError } from './workflow-source.js';
 
 const EFFORT = 'steps.implement.effort';
 const FILE = 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    effort: medium\n';
@@ -29,13 +29,14 @@ const PLAN_STEP = 'insert_after:\n  - after: task_check\n    step:\n      id: pl
 const messageStep = (id: string, to: string, text: string): string => `  - after: merge\n    step:\n      id: ${id}\n      executor: builtin\n      action: message\n      to: ${to}\n      text: "${text}"\n`;
 const MESSAGES = messageStep('tell_boss', 'SF_BOSS_SECRET', '{ticket} is merged.') + messageStep('tell_team', 'SF_TEAM_SECRET', '{ticket} is merged: {title} {link}');
 const ADDRESSES = { SF_TEAM_SECRET: true, SF_BOSS_SECRET: false };
-const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}${PLAN_STEP}${MESSAGES}`;
+export const FIRST_FILE = `${OWN_FILE}reviews:\n  claude_review: ticket\n  gate_level: full\n  gate_full_paths:\n${listed(FULL_PATHS)}  sensitive_paths:\n${listed(SENSITIVE_PATHS)}${PLAN_STEP}${MESSAGES}`;
 const SECOND_FILE = `${OWN_FILE.replace('effort: medium', 'effort: max')}insert_after:\n  - after: implement\n    step:\n      id: change_wording\n      executor: codex\n      action: skill\n      skills: [code-review]\n      findings: comments\n      optional: true\n`;
 
 // In a capture, PACKAGE_ROOT points to the staged package with the worktree's workflows.
+const classicText = (): string => readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8');
+
 function shown(workspace: string, text: string): ReturnType<typeof projectWorkflowView> {
-  const template = readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8');
-  return projectWorkflowView(workspace, buildWorkflow('classic', template, { workspace, text }), workspace === SHARED_FILE ? undefined : { read_checkout: '/fixture' }, loadConfig({}));
+  return projectWorkflowView(workspace, buildWorkflow('classic', classicText(), { workspace, text }), workspace === SHARED_FILE ? undefined : { read_checkout: '/fixture' }, loadConfig({}));
 }
 
 export const sentMessage = (ticket: string, title: string, url: string, time: string): MessageView => ({
@@ -74,7 +75,8 @@ export function workflowView(workspace: string, names: [string, string], last: N
   };
 }
 
-// The first workspace's own workflows. The second names a skill that is not installed.
+// The first workspace's own workflows. The second names a skill that is not installed, and the third
+// starts from the workspace's default.
 const OWN_WORKFLOWS: Readonly<Record<string, { text: string; missing?: Path }>> = {
   symphony: { text: `# A piece in three steps: an idea, your word on it, and the score.
 schema_version: 1
@@ -108,10 +110,18 @@ flow:
       action: skill
       skills: [new-reader] # not installed on every machine
 `, missing: ['flow', 'children', 0, 'skills', 0] },
+  'quick-check': { text: `# A small change, with less thinking than usual.
+schema_version: 1
+extends: default
+steps:
+  implement:
+    effort: low
+` },
 };
 
-// The page of one of those workflows. The loader reads files asynchronously, so its two results are
-// built here: the workflow with what the file leaves out, and the refusal of the missing skill.
+// The page of one of those workflows. The loader reads files asynchronously, so its results are built
+// here: the workflow with what the file leaves out, also over the settings of the first workspace, and
+// the refusal of the missing skill.
 export function workflowFilePage(workspace: string, names: readonly string[], { id, description, problem }: Pick<WorkflowListRow, 'id' | 'description' | 'problem'>): WorkflowFilePayload | undefined {
   const own = Object.hasOwn(OWN_WORKFLOWS, id) ? OWN_WORKFLOWS[id]! : undefined;
   if (own === undefined) {
@@ -122,10 +132,14 @@ export function workflowFilePage(workspace: string, names: readonly string[], { 
     if (own.missing !== undefined) {
       return refusedWorkflowFile(workspace, new WorkflowError([diagnostic({ source, path: own.missing }, 'The skill is not installed.')]), problem ?? '');
     }
-    const classic = parse(readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8')) as Template;
+    const page = (loaded: BuiltWorkflow): WorkflowViewSelection => projectWorkflowFile(workspace, loaded, { read_checkout: '/fixture' }, loadConfig({}));
+    if (differencesExtend(source.value) === DEFAULT_BASE) {
+      return page(buildWorkflow('classic', classicText(), { workspace, text: FIRST_FILE }, undefined, { workspace, id, text: own.text }));
+    }
+    const classic = parse(classicText()) as Template;
     const { workflow } = expandOwn(source.value as OwnWorkflow, classic);
     completeOwnFlow(workflow, classic);
-    return projectWorkflowFile(workspace, { ...buildWorkflow(id, stringify(workflow)), own: true, template: source.label }, { read_checkout: '/fixture' }, loadConfig({}));
+    return page({ ...buildWorkflow(id, stringify(workflow)), own: true, template: source.label });
   };
   const edit = { saved_sha256: createHash('sha256').update(own.text).digest('hex'), edit_problem: null };
   return { workspaces: [...names], selection: selection(), can_edit_overlay: false, id, description, file: source.label, saved_text: own.text, ...edit };

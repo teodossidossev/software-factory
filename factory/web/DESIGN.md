@@ -290,7 +290,7 @@ Label example:
 - At a stop of a step after Implement the line of the job says the last line of the server's message,
   which tells what Retry review and a message do there. The headline, on the card and in the Stream,
   says what happened: “<Name> could not run”, “The answer of <Name> is saved” or “<n> changes were not
-  sent”.
+  sent”. The button there has the name that the sentence uses, “Retry review”.
 - The Stream and Review results name Codex on a step that it read, and show the tokens it reported,
   also after a failure. Tokens that it did not report and dollars are left out.
 - The steps of a workflow without an Implementer stand in one row above the Stream, also after its

@@ -12,6 +12,7 @@ export type RevisionView =
   | { state: 'needs_majors'; count: number }
   | { state: 'failed' }
   | { state: 'sandbox' }
+  | { state: 'waits'; row: string }
   | { state: 'forced'; rounds: number; majors: number };
 
 // not_needed means there is no current check and the Task or workspace policy requires none.
@@ -47,6 +48,8 @@ export function revisionReason(view: RevisionView): string {
       return 'plan revision failed';
     case 'sandbox':
       return 'plan revision needs the sandbox';
+    case 'waits':
+      return view.row;
     case 'forced':
       return `forced after ${plural(view.rounds, 'revision')}: ${plural(view.majors, 'major')}`;
   }

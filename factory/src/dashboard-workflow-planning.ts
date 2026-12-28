@@ -106,7 +106,7 @@ export function declaredPlanner(planning: Planning | undefined): Definition | un
 export function declaredRevision(planning: Planning | undefined): Definition | undefined {
   const stage = planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
   const fields: Array<[string, unknown]> = [['enabled', stage?.enabled], ['executor', stage?.executor], ['model', modelOrNull(stage?.model)], ['effort', plainOrNull(stage?.effort)], ['rounds', stage?.rounds],
-    ['skills', stage?.skills === undefined ? undefined : [...stage.skills]]];
+    ['targeted', stage?.targeted], ['skills', stage?.skills === undefined ? undefined : [...stage.skills]]];
   const declared = fields.filter(([, value]) => value !== undefined);
   return declared.length === 0 ? undefined : Object.fromEntries(declared);
 }

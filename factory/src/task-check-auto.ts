@@ -69,6 +69,9 @@ export interface AutoChecksOptions {
   fullDue?: (workspace: string, ticket: string) => Promise<boolean>;
   // The plan revision handles not_ready results for managed tickets.
   managed?: (workspace: string, ticket: string) => Promise<boolean>;
+  // Runs start for a due check, or holds it (later: it stays pending; drop: it ends). judged is the digest
+  // of the text the gate judged, null without one: any other text goes back to the gate. No gate holds none.
+  startGate?: (workspace: string, ticket: string, start: (judged?: string | null) => Promise<void>) => Promise<'started' | 'later' | 'drop'>;
   onTaskChanged?: (workspace: string, ticket: string) => void;
   // Without a gate reader, use the default policy.
   gate?: (workspace: string) => Promise<CheckGate>;
@@ -108,6 +111,7 @@ export class AutoChecks {
   readonly #update: AutoChecksOptions['update'];
   readonly #fullDue: NonNullable<AutoChecksOptions['fullDue']>;
   readonly #managed: NonNullable<AutoChecksOptions['managed']>;
+  readonly #startGate: NonNullable<AutoChecksOptions['startGate']>;
   readonly #onTaskChanged: NonNullable<AutoChecksOptions['onTaskChanged']>;
   readonly #gate: NonNullable<AutoChecksOptions['gate']>;
   readonly #entries = new Map<string, Entry>();
@@ -146,6 +150,7 @@ export class AutoChecks {
     this.#update = options.update;
     this.#fullDue = options.fullDue ?? (() => Promise.resolve(false));
     this.#managed = options.managed ?? (() => Promise.resolve(false));
+    this.#startGate = options.startGate ?? ((_workspace, _ticket, start) => start().then(() => 'started'));
     this.#onTaskChanged = options.onTaskChanged ?? (() => {});
     this.#gate = options.gate ?? ALWAYS_ON;
     this.#sweepMs = options.sweepMs ?? SWEEP_MS;
@@ -333,72 +338,84 @@ export class AutoChecks {
       const controller = new AbortController();
       entry.phase = 'starting';
       entry.controller = controller;
-      const backToHead = (): void => {
-        entry.phase = 'due';
-        entry.controller = undefined;
-        this.#due.unshift(key);
-      };
-      const recheck = entry.recheck, expect = this.#state.expected(entry.workspace, entry.ticket);
-      const run = await this.#shouldRun(entry.workspace, entry.ticket, recheck, entry.of, expect).catch((error: unknown) => (error instanceof FactoryError && error.code === 'task_changed' ? false : void console.error(error)));
-      if (entry.gen !== gen) continue;
-      if (typeof run !== 'string') {
-        this.#forget(key, entry, run === false);
-        continue;
-      }
-      // Remove the saved check only after the update catch-up list records it.
-      if (this.#update?.updating() === true) {
-        const lease = this.#state.lease(entry.workspace, entry.ticket);
-        this.#entries.delete(key);
-        const handed = await this.#update.skipped(entry.workspace, entry.ticket).then(() => true, (error: unknown) => void console.error(error));
-        if (handed === true && lease !== undefined) this.#state.drop(entry.workspace, entry.ticket, lease);
-        continue;
-      }
-      // A manual check can take the slot while eligibility is being read.
-      if (this.#checks.runningCount() >= this.#parallel || this.#checks.isRunning(entry.workspace, entry.ticket)) {
-        backToHead();
-        continue;
-      }
-      const full = priorityRecheck(recheck) || (await this.#fullDue(entry.workspace, entry.ticket).catch((error: unknown) => { console.error(error); return true; }));
-      if (entry.gen !== gen) continue;
-      if (this.#checks.runningCount() >= this.#parallel || this.#checks.isRunning(entry.workspace, entry.ticket)) {
-        backToHead();
-        continue;
-      }
-      let ended: Promise<CheckRecord | undefined>, lease: number | undefined;
-      // TaskChecks reserves a slot during setup. Before launch, save the running attempt
-      // with the hash of the text it read so restart counts the interruption for that version.
-      const onRun = async (sha256: string): Promise<void> => { if (entry.gen === gen) lease = await this.#state.started(entry.workspace, entry.ticket, sha256, this.#now()); };
-      const launched = this.#checks.startAuto(entry.workspace, entry.ticket, controller.signal, { ...(full ? { full: true } : {}), ...(expect !== undefined ? { expect } : {}), onRun });
-      entry.phase = 'running';
-      try {
-        ({ ended } = await launched);
-      } catch (error) {
-        const code = error instanceof FactoryError ? error.code : undefined;
-        if (entry.gen === gen && code === 'check_running') backToHead();
-        else if (entry.gen === gen) this.#forget(key, entry, code === 'task_changed');
-        if (code === undefined) console.error(error);
-        continue;
-      }
-      void ended.then((record) => {
-        if (entry.controller === controller) this.#entries.delete(key);
-        // Keep the attempt on disk during shutdown. The lease protects a newer schedule.
-        if (!this.#closed && lease !== undefined) this.#state.drop(entry.workspace, entry.ticket, lease);
-        if (record !== undefined && recheck === 'retry') this.#rechecks?.retried(record);
-        if (record !== undefined && recordVerdict(record) === 'ready') {
-          try {
-            this.#onReady(entry.workspace, entry.ticket, record);
-          } catch (error) {
-            console.error(error);
-          }
-        } else if (record !== undefined) {
-          this.#notices = this.#notices.then(async () => {
-            if (await this.#notifies(record, recheck)) {
-              this.#onCheckEnded(record);
-            }
-          }).catch((error: unknown) => console.error(error));
-        }
-      });
+      // Where the gate cannot tell, the check stays pending and asks it again.
+      const start = async (judged?: string | null): Promise<void> => (entry.gen === gen ? this.#start(key, entry, controller, judged) : undefined);
+      const held = await this.#startGate(entry.workspace, entry.ticket, start).catch((error: unknown) => void console.error(error));
+      if (entry.gen !== gen || held === 'started') continue;
+      if (held === 'drop') this.#forget(key, entry);
+      else this.#arm(key, entry, this.#delayMs);
     }
+  }
+
+  // Returns once the check has read its Task, is due again, or is not to run.
+  async #start(key: string, entry: Entry, controller: AbortController, judged: string | null | undefined): Promise<void> {
+    const gen = entry.gen;
+    const backToHead = (): void => {
+      entry.phase = 'due';
+      entry.controller = undefined;
+      this.#due.unshift(key);
+    };
+    const recheck = entry.recheck, expect = this.#state.expected(entry.workspace, entry.ticket);
+    const run = await this.#shouldRun(entry.workspace, entry.ticket, recheck, entry.of, expect).catch((error: unknown) => (error instanceof FactoryError && error.code === 'task_changed' ? false : void console.error(error)));
+    if (entry.gen !== gen) return;
+    if (typeof run !== 'string') {
+      this.#forget(key, entry, run === false);
+      return;
+    }
+    // Remove the saved check only after the update catch-up list records it.
+    if (this.#update?.updating() === true) {
+      const lease = this.#state.lease(entry.workspace, entry.ticket);
+      this.#entries.delete(key);
+      const handed = await this.#update.skipped(entry.workspace, entry.ticket).then(() => true, (error: unknown) => void console.error(error));
+      if (handed === true && lease !== undefined) this.#state.drop(entry.workspace, entry.ticket, lease);
+      return;
+    }
+    // While eligibility is being read, the file can change and a manual check can take the slot.
+    if ((judged !== undefined && run !== judged) || this.#checks.runningCount() >= this.#parallel || this.#checks.isRunning(entry.workspace, entry.ticket)) {
+      backToHead();
+      return;
+    }
+    const full = priorityRecheck(recheck) || (await this.#fullDue(entry.workspace, entry.ticket).catch((error: unknown) => { console.error(error); return true; }));
+    if (entry.gen !== gen) return;
+    if (this.#checks.runningCount() >= this.#parallel || this.#checks.isRunning(entry.workspace, entry.ticket)) {
+      backToHead();
+      return;
+    }
+    let ended: Promise<CheckRecord | undefined>, lease: number | undefined;
+    // TaskChecks reserves a slot during setup. Before launch, save the running attempt
+    // with the hash of the text it read so restart counts the interruption for that version.
+    const onRun = async (sha256: string): Promise<void> => { if (entry.gen === gen) lease = await this.#state.started(entry.workspace, entry.ticket, sha256, this.#now()); };
+    const launched = this.#checks.startAuto(entry.workspace, entry.ticket, controller.signal, { ...(full ? { full: true } : {}), expect: run, onRun });
+    entry.phase = 'running';
+    try {
+      ({ ended } = await launched);
+    } catch (error) {
+      const code = error instanceof FactoryError ? error.code : undefined;
+      // Only a saved check is for its own text alone. Any other judges the changed text anew.
+      if (entry.gen === gen && (code === 'check_running' || (code === 'task_changed' && expect === undefined))) backToHead();
+      else if (entry.gen === gen) this.#forget(key, entry, code === 'task_changed');
+      if (code === undefined) console.error(error);
+      return;
+    }
+    void ended.then((record) => {
+      if (entry.controller === controller) this.#entries.delete(key);
+      // Keep the attempt on disk during shutdown. The lease protects a newer schedule.
+      if (!this.#closed && lease !== undefined) this.#state.drop(entry.workspace, entry.ticket, lease);
+      if (record !== undefined && recheck === 'retry') this.#rechecks?.retried(record);
+      if (record !== undefined && recordVerdict(record) === 'ready') {
+        try {
+          this.#onReady(entry.workspace, entry.ticket, record);
+        } catch (error) {
+          console.error(error);
+        }
+      } else if (record !== undefined) {
+        this.#notices = this.#notices.then(async () => {
+          if (await this.#notifies(record, recheck)) {
+            this.#onCheckEnded(record);
+          }
+        }).catch((error: unknown) => console.error(error));
+      }
+    });
   }
 
   // Skip notices for checks that failed if a retry follows. Skip not_ready notices from

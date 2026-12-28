@@ -45,12 +45,14 @@ export interface RevisionPolicy {
   forceMajors: boolean;
   model: string | undefined;
   effort: CodexEffort | undefined;
+  // Codex returns edits tied to findings. The Workflow page shows it in its YAML alone.
+  targeted: boolean;
   skills?: SkillList;
 }
 
 export function revisionPolicy(patch: PlanRevisionPatch | undefined, registry: Workspace['planRevision']): RevisionPolicy {
   const sourced = sourcedRevisionPolicy(patch ?? {}, registry, { model: undefined, effort: undefined });
-  return { enabled: sourced.enabled.value, rounds: sourced.rounds.value ?? undefined, forceMajors: sourced.force_majors.value, model: patch?.model, effort: patch?.effort };
+  return { enabled: sourced.enabled.value, rounds: sourced.rounds.value ?? undefined, forceMajors: sourced.force_majors.value, model: patch?.model, effort: patch?.effort, targeted: patch?.targeted === true };
 }
 
 // Use the revision's own skills and discard the plan check's overlay metadata.

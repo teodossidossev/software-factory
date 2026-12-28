@@ -130,6 +130,19 @@ Label example:
 - A conflict or unknown Save holds further saves and keeps the text. “Reload” changes to “Click
   again to discard”. The second click discards the draft and rereads the saved file. A confirmed
   Save stays in the editor and says what happens to running jobs and plan checks.
+- Each workspace section in Workflows has “New workflow” and “Import”. A factory workflow offers
+  “New workflow from this” on its page or, for a factory default, on Workflow settings.
+- `#workflows?ws=<ws>&mode=new` opens “New workflow” and can carry `&from=<id>` for a factory
+  starter. `#workflows?ws=<ws>&mode=import` opens “Import workflow”. Their titles also name their
+  tabs. The workspace stands below the title and the crumbs and narrow bar read “Workflows ›
+  <title>”.
+- New puts “Workflow name” before “Start from” and focuses the name. Import focuses “Choose YAML
+  file” and suggests the name from the filename. “Continue” opens the same YAML editor and focuses
+  its text. Setup and editor share the address. Reload opens setup again after the unsaved text
+  guard.
+- Back, Escape and focus return follow the Edit rules. An unreadable list or copy offers “Retry”
+  with setup kept. A name already in use is refused before editing. A refusal at Save offers “Change
+  name” and keeps the text. A confirmed creation takes the Edit address in the same history entry.
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. A stop that the connected coordinator answers
   stands in "With the coordinator" under Working, after the running jobs and before the folded

@@ -622,6 +622,17 @@ function wfRefocus(focused: WfFocus): void {
   }
 }
 
+// The way to a new workflow that starts from the workspace's default when that comes with the factory.
+function wfStartFrom(): HTMLElement[] {
+  const { workspace, selection, view } = wf;
+  if (workspace === null || wpAll() || view === 'compare' || selection?.state !== 'ok' || selection.own_file !== undefined) {
+    return [];
+  }
+  const link = wfsLink('btn linkbtn', 'New workflow from this', workspace, 'new', selection.template_id, wfLeaveEntry);
+  link.dataset.wf = 'start';
+  return [link];
+}
+
 function renderWorkflow(): void {
   if (ui.screen !== 'workflow') {
     return;
@@ -661,7 +672,7 @@ function renderWorkflow(): void {
       turn.addEventListener('click', () => wfShow(view));
       views.append(turn);
     }
-    tools.append(views);
+    tools.append(views, ...wfStartFrom());
   }
   const t2 = el('div', 't2');
   const lede = el('span', '', wfLede());

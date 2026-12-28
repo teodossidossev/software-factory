@@ -39,6 +39,10 @@ const SYMPHONY_PAGE = `#workflows?ws=${WS}&id=symphony`;
 const READ_GUIDE_PAGE = `#workflows?ws=${WS}&id=read-guide`;
 // The editor of the first one's file.
 const SYMPHONY_EDIT_PAGE = `${SYMPHONY_PAGE}&mode=edit`;
+// The setups of a new workflow.
+const NEW_WORKFLOW_PAGE = `#workflows?ws=${WS}&mode=new`;
+const IMPORT_WORKFLOW_PAGE = `#workflows?ws=${WS}&mode=import`;
+const START_PAGES = [NEW_WORKFLOW_PAGE, IMPORT_WORKFLOW_PAGE];
 const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE, `${COMPLETED_PAGE}/changes`, `${COMPLETED_PAGE}/mr`];
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
@@ -66,6 +70,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [SYMPHONY_PAGE, { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' }],
   [READ_GUIDE_PAGE, { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' }],
   [SYMPHONY_EDIT_PAGE, { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' }],
+  [NEW_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 3 }],
+  [IMPORT_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' }],
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
   // The two reads come apart, so one selector asks for the charts of the first beside both parts of the second.
   ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr', min: 2 }],
@@ -118,7 +124,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board', '#board?q=garden'], 'board-cards.ts': ['#board', '#board?q=garden'], 'coordinator.ts': ['#board', '#board?q=garden'],
   // A change that deletes the script still asks for its pages.
   'home.ts': ['#board'],
-  'workflows.ts': ['#workflows', '#new-ticket'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE], 'workflow-file-editor.ts': [SYMPHONY_EDIT_PAGE],
+  'workflows.ts': ['#workflows', ...START_PAGES, '#new-ticket'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE, ...START_PAGES],
+  'workflow-file-editor.ts': [SYMPHONY_EDIT_PAGE, ...START_PAGES], 'workflow-file-start.ts': START_PAGES,
   'workflow-view.ts': ['#workflow', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', SYMPHONY_PAGE, `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT_PAGE], 'workflow-yaml.ts': ['#workflow?view=yaml', READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE], 'workflow-step.ts': ['#workflow'],
   'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare', SYMPHONY_PAGE],
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],

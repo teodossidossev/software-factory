@@ -91,6 +91,9 @@ const SHARED = ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/cha
 const SYMPHONY = '#workflows?ws=fixture&id=symphony';
 const READ_GUIDE = '#workflows?ws=fixture&id=read-guide';
 const SYMPHONY_EDIT = '#workflows?ws=fixture&id=symphony&mode=edit';
+// The setups of New workflow and Import workflow.
+const NEW_WORKFLOW = '#workflows?ws=fixture&mode=new';
+const IMPORT_WORKFLOW = '#workflows?ws=fixture&mode=import';
 // The pages of Settings, in the order of its menu. Workflows, its other page, is #workflows.
 const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'];
 const FACTORY = { name: 'software-factory' };
@@ -101,11 +104,13 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const cases: Array<[string, string[]]> = [
     // A change that deletes home.ts still asks for its page.
     ['board.ts', ['#board', GARDEN]], ['board-cards.ts', ['#board', GARDEN]], ['coordinator.ts', ['#board', GARDEN]], ['home.ts', ['#board']],
-    // The list of the workflows, and the same names and marks in New ticket.
-    ['workflows.ts', ['#workflows', '#new-ticket']],
+    // The list of the workflows, whose names a new one asks for, and the same names and marks in New ticket.
+    ['workflows.ts', ['#workflows', NEW_WORKFLOW, IMPORT_WORKFLOW, '#new-ticket']],
     // The page of one of them: its steps, which the scripts of the settings draw, and a file with a problem.
-    ['workflow-file.ts', [SYMPHONY, READ_GUIDE, SYMPHONY_EDIT]],
-    ['workflow-file-editor.ts', [SYMPHONY_EDIT]],
+    // The editor and the two setups are modes of it.
+    ['workflow-file.ts', [SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW]],
+    ['workflow-file-editor.ts', [SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW]],
+    ['workflow-file-start.ts', [NEW_WORKFLOW, IMPORT_WORKFLOW]],
     // The page's head with the button of the third view, and that view.
     ['workflow-view.ts', ['#workflow', '#workflow?view=compare', SYMPHONY]], ['workflow-compare.ts', ['#workflow?view=compare']], ['workflow-graph.ts', ['#workflow']],
     // The planning rows, and a model in words, which the planned ticket's page writes too.
@@ -190,11 +195,11 @@ test('each file of factory/web/ shows its pages; every other file there and ever
 // The shared pages of a capture without labels, in the order of its pages: Goals was a page of its own.
 const LEGACY_SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board, no list of workflows and no page of one; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts, workflows.ts, workflow-file.ts and workflow-file-editor.ts the shared pages', () => {
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board, no list of workflows and no page of one; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts, workflows.ts, workflow-file.ts, workflow-file-editor.ts and workflow-file-start.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
-  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/workflow-file.ts', 'factory/web/workflow-file-editor.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
+  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/workflow-file.ts', 'factory/web/workflow-file-editor.ts', 'factory/web/workflow-file-start.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
     assert.deepEqual(legacyOf([path]), LEGACY_SHARED, path);
   }
   // The scripts that also draw the page of one workflow keep their pages of then.
@@ -214,7 +219,7 @@ test('the mapping from before Settings (a legacy fixture module, a capture witho
   }
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
   const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, SYMPHONY_EDIT].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
+  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
   assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
   assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
@@ -1378,9 +1383,14 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // rail, the second for the reason over the file and the line of the skill. The default is only named.
   assert.deepEqual(PAGES.get(SYMPHONY), { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' });
   assert.deepEqual(PAGES.get(READ_GUIDE), { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' });
-  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow?view=compare'), ALL.indexOf('#digest') + 1), ['#workflow?view=compare', SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, '#digest']);
+  assert.deepEqual(ALL.slice(ALL.indexOf('#workflow?view=compare'), ALL.indexOf('#digest') + 1), ['#workflow?view=compare', SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, '#digest']);
   // The editor waits for the numbered text, its two buttons and the words beside Save.
   assert.deepEqual(PAGES.get(SYMPHONY_EDIT), { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' });
+  // The setups wait for the list of the workflows, which has the names in use: New for its name, its
+  // heading and the three starts, Import for its file button and its name.
+  assert.deepEqual([NEW_WORKFLOW, IMPORT_WORKFLOW].map((hash) => PAGES.get(hash)), [
+    { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 3 }, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' },
+  ]);
   assert.deepEqual(['workspace=fixture&id=classic', 'workspace=software-factory&id=classic'].map((query) => jsonOf('/api/workflow', query)), [{ default: true }, { default: true }]);
   for (const query of ['', 'workspace=fixture&id=nope', 'workspace=software-factory&id=symphony', 'workspace=constructor&id=symphony']) {
     assert.equal(fixtureReply('/api/workflow', new URLSearchParams(query)), undefined, query);

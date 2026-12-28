@@ -28,9 +28,16 @@ change against them; a screen that breaks one is a finding.
 
 - Draw a sequence on one vertical rail, one step under the other. Do not repeat the steps in a
   second list below the graph.
-- On Workflows, the job's own readers before Implement stand on the same rail; their details show
-  the values and the settings path. From SF-674 on they say that they read the Task and the code,
-  and the form edits them.
+- On Workflows, the job's own readers before Implement stand on the same rail. From SF-674 on the
+  rail and their details say that they read the Task and the code before the Implementer begins, and
+  what becomes of their comments: they go to the Implementer with the first prompt, or a comment
+  that asks for a change stops the job.
+- From SF-694 on the form adds, changes and removes such a reader as one after Implement: model,
+  effort, what happens with its comments, and on or off where it is optional. It does not reorder
+  readers.
+- From SF-694 on “Add a step” stands on the rail at each place that the server offers, at the end
+  of the readers there: right before Implement, and after Implement while the reviews are on. Its
+  accessible name says which of the two. There is no question about the place.
 - Put loop labels and limits in words next to the step they belong to, never floating apart from
   it.
 - Show details in a side panel instead of adding columns.

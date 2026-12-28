@@ -13,65 +13,75 @@ import { questionLine } from './workflow-own.js';
 import { valueAt } from './workflow-places.js';
 import { ID_PATTERN, isGroup, OWN_QUESTION_HANDLER, plainShell, type Step, type Template } from './workflow-schema.js';
 import { taskLabel } from './workflow-snapshot.js';
-import { differencesExtend, hasTemplate, ownFileLabel, parseSource, readOverlayBytes, readOwnWorkflowBytes, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
+import { DEFAULT_BASE, fileExtends, hasTemplate, ownFileLabel, parseSource, readOverlayBytes, readOwnWorkflowBytes, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 const fileLine = (label: string, state: string): string => `workflow file: ${label} ${state}`;
+const MISSING = 'missing';
+const REFUSED = 'refused';
 const digestOf = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
-// The workflow that the workspace's settings extend, and the line of the settings file.
-async function settingsBase(configRoot: string, workspace: string): Promise<{ id: string; line: string } | undefined> {
-  const label = settingsLabel(workspace);
+// A settings file, by its name in the folder: its digest, or the word for one that is not there or that
+// cannot be read. bytes is there with a digest alone.
+async function settingsState(configRoot: string, name: string): Promise<{ state: string; bytes?: Buffer }> {
   try {
-    const bytes = await readOverlayBytes(configRoot, workspace);
-    if (bytes === undefined) {
-      return undefined;
-    }
-    const id = valueAt(parseSource(label, bytes.toString('utf8')).value, ['extends']);
-    return typeof id === 'string' && ID_PATTERN.test(id) ? { id, line: fileLine(label, digestOf(bytes)) } : undefined;
-  } catch { // refused, unreadable or no YAML: the settings name no workflow, and the check and the start report the fault
-    return undefined;
+    const bytes = await readOverlayBytes(configRoot, name);
+    return bytes === undefined ? { state: MISSING } : { state: digestOf(bytes), bytes };
+  } catch { // a link, no regular file, a second hard link or a failed read: the loader refuses the file too
+    return { state: REFUSED };
   }
 }
 
-// Whether the file holds differences from the shared settings.
-function extendsShared(label: string, bytes: Buffer): boolean {
+// The workspace's settings file: its state, and the workflow that it extends, when it names one.
+async function settingsBase(configRoot: string, workspace: string): Promise<{ id: string | undefined; state: string }> {
+  const { state, bytes } = await settingsState(configRoot, workspace);
+  if (bytes === undefined) {
+    return { id: undefined, state };
+  }
   try {
-    return differencesExtend(parseSource(label, bytes.toString('utf8')).value) === SHARED_BASE;
-  } catch { // no YAML that the loader takes: the file extends nothing, and the check and the start report the fault
-    return false;
+    const id = valueAt(parseSource(settingsLabel(workspace), bytes.toString('utf8')).value, ['extends']);
+    return { id: typeof id === 'string' && ID_PATTERN.test(id) ? id : undefined, state };
+  } catch { // no YAML that the loader takes: the settings name no workflow, and the check and the start report the fault
+    return { id: undefined, state };
   }
 }
 
-// The digest of the file, or the word for one that cannot be read. Undefined means that the name
-// counts as an installed template's.
-async function ownState(configRoot: string, workspace: string, id: string): Promise<{ state: string; shared: boolean } | undefined> {
+// The digest of the file with what it extends, or the word for one that cannot be read. Undefined means
+// that the name counts as an installed template's.
+async function ownState(configRoot: string, workspace: string, id: string): Promise<{ state: string; base?: unknown } | undefined> {
   let bytes: Buffer | undefined;
   try {
     bytes = await readOwnWorkflowBytes(configRoot, workspace, id);
   } catch { // a link, no regular file, a second hard link or a failed read: the loader refuses the file too
-    return { state: 'refused', shared: false };
+    return { state: REFUSED };
   }
   if (bytes !== undefined) {
-    return { state: digestOf(bytes), shared: extendsShared(ownFileLabel(workspace, id), bytes) };
+    return { state: digestOf(bytes), base: fileExtends(ownFileLabel(workspace, id), bytes) };
   }
   // A look that fails counts as a template: the check and the start report that fault.
-  return (await hasTemplate(id).catch(() => true)) ? undefined : { state: 'missing', shared: false };
+  return (await hasTemplate(id).catch(() => true)) ? undefined : { state: MISSING };
 }
 
-async function sharedState(configRoot: string): Promise<string> {
-  try {
-    const bytes = await readOverlayBytes(configRoot, SHARED_FILE);
-    return bytes === undefined ? 'missing' : digestOf(bytes);
-  } catch { // a link, no regular file, a second hard link or a failed read: the loader refuses the file too
-    return 'refused';
+const sharedLine = async (configRoot: string): Promise<string> => fileLine(settingsLabel(SHARED_FILE), (await settingsState(configRoot, SHARED_FILE)).state);
+
+// The files of the workspace's default, for a Task whose workflow starts from it: the settings file,
+// the own workflow that it extends, and the shared settings where one of them or no settings file leads
+// to them. Settings that name no workflow end the list: only without a file is there a default.
+async function defaultLines(configRoot: string, workspace: string, { id, state }: { id: string | undefined; state: string }): Promise<string[]> {
+  const line = fileLine(settingsLabel(workspace), state);
+  if (id === undefined && state !== MISSING) {
+    return [line];
   }
+  const own = id === undefined || id === SHARED_BASE ? undefined : await ownState(configRoot, workspace, id);
+  const shared = id === undefined || id === SHARED_BASE || own?.base === SHARED_BASE;
+  return [line, ...(own === undefined ? [] : [fileLine(ownFileLabel(workspace, id!), own.state)]), ...(shared ? [await sharedLine(configRoot)] : [])];
 }
 
 // What the key of a plan check says of the workflow's files: the workspace's own workflow that the
 // Task runs, then the settings file when it extends that workflow, then the shared settings when the
-// own workflow holds differences from them. Empty for a Task on a template or on no workflow that can
-// be told, and for a Workspace without its settings folder. Never throws for a file or a Task that is
-// refused.
+// own workflow holds differences from them. After an own workflow that the Task names and that starts
+// from the default come the files of the default, each once. Empty for a Task on a template or on no
+// workflow that can be told, and for a Workspace without its settings folder. Never throws for a file
+// or a Task that is refused.
 export async function workflowFileLines({ name, configRoot }: Pick<Workspace, 'name' | 'configRoot'>, task: string): Promise<string[]> {
   if (configRoot === undefined) {
     return [];
@@ -83,14 +93,19 @@ export async function workflowFileLines({ name, configRoot }: Pick<Workspace, 'n
     return [];
   }
   const settings = await settingsBase(configRoot, name);
-  const id = chosen ?? settings?.id;
+  const id = chosen ?? settings.id;
   if (id === undefined || id === SHARED_BASE) {
     return [];
   }
   const own = await ownState(configRoot, name, id);
-  return own === undefined ? [] : [
-    fileLine(ownFileLabel(name, id), own.state), ...(settings?.id === id ? [settings.line] : []), ...(own.shared ? [fileLine(settingsLabel(SHARED_FILE), await sharedState(configRoot))] : []),
-  ];
+  if (own === undefined) {
+    return [];
+  }
+  const line = fileLine(ownFileLabel(name, id), own.state);
+  if (chosen !== undefined && own.base === DEFAULT_BASE) {
+    return [...new Set([line, ...await defaultLines(configRoot, name, settings)])];
+  }
+  return [line, ...(settings.id === id ? [fileLine(settingsLabel(name), settings.state)] : []), ...(own.base === SHARED_BASE ? [await sharedLine(configRoot)] : [])];
 }
 
 const MAX_FAULT_CHARS = 1000;

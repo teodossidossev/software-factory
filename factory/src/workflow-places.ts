@@ -126,7 +126,7 @@ export function messageProblems(workflow: Template): Problem[] {
     const problems: Problem[] = [];
     const refuse = (field: string, message: string): void => void problems.push({ path: ['landing', 'steps', index, field], message });
     if (ids.has(step.id)) {
-      refuse('id', 'Duplicate node ID.');
+      problems.push({ path: ['landing', 'steps', index, 'id'], message: 'Duplicate node ID.', alternatives: nodes.filter(({ node }) => node.id === step.id).map(({ path }) => [...path, 'id']) });
     }
     ids.add(step.id);
     if (!builtin(step.executor)) {

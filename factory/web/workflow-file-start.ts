@@ -5,7 +5,7 @@
 // itself keeps nothing: leaving the page forgets it. No name and no text goes to the factory from here.
 'use strict';
 
-type WfsStart = 'classic' | 'steps' | 'copy';
+type WfsStart = 'default' | 'classic' | 'steps' | 'copy';
 
 // A new object for each opening, so that a reply knows whether its setup is still on the page.
 interface WfsSetup {
@@ -44,6 +44,7 @@ const WFS_READING_NAMES = 'Reading the workflow names…';
 const WFS_UNREAD_FILE = 'The workflow file could not be read.';
 const WFS_UNREGISTERED = 'This workspace is not registered.';
 const WFS_STARTS: ReadonlyArray<readonly [WfsStart, string, string]> = [
+  ['default', 'The default, with your settings', 'Runs as this workspace usually does. The file names only what differs.'],
   ['classic', 'Classic with code', 'The factory\'s usual steps for a change to code. The file names only what differs.'],
   ['steps', 'Own steps without code', 'Steps of your own alone. The first one asks you a question.'],
   ['copy', 'Copy a workflow', 'Starts from a workflow of this workspace, which stays as it is.'],
@@ -59,6 +60,7 @@ function wfsLink(className: string, text: string, workspace: string, mode: 'new'
 }
 
 const wfsExtends = (id: string): string => `schema_version: 1\nextends: ${id}\n`;
+const WFS_OVER_DEFAULT = `${wfsExtends('default')}# Add only what differs, for example another effort for a step.\n`;
 // The quotation marks keep a name such as true a text.
 const wfsSteps = (id: string): string => `schema_version: 1
 id: "${id}"
@@ -97,7 +99,7 @@ function wfsNameProblem(rows: readonly WorkflowListRow[], workspace: string, nam
 
 function wfsOpen(): void {
   const setup: WfsSetup = {
-    names: 'reading', shown: false, name: '', named: false, chosen: false, start: 'classic', source: null, file: null, picking: null, copy: null,
+    names: 'reading', shown: false, name: '', named: false, chosen: false, start: 'default', source: null, file: null, picking: null, copy: null,
     errors: { name: null, file: null, source: null },
   };
   wfs.now = setup;
@@ -394,7 +396,7 @@ async function wfsContinue(): Promise<void> {
   if (importing) {
     wfeBegin(name, file!.text);
   } else if (start !== 'copy') {
-    wfeBegin(name, start === 'classic' ? wfsExtends('classic') : wfsSteps(name));
+    wfeBegin(name, start === 'default' ? WFS_OVER_DEFAULT : start === 'classic' ? wfsExtends('classic') : wfsSteps(name));
   } else {
     const row = setup.names.find(({ id }) => id === setup.source);
     if (row?.source === 'template') {

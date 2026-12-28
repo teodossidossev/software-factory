@@ -76,7 +76,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [SYMPHONY_PAGE, { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' }],
   [READ_GUIDE_PAGE, { selector: '#workflow-file:has(.card2 .err-text) .wf-yaml li.hl', text: 'skills: [new-reader]' }],
   [SYMPHONY_EDIT_PAGE, { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' }],
-  [NEW_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 3 }],
+  [NEW_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 4 }],
   [IMPORT_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' }],
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
   // The two reads come apart, so one selector asks for the charts of the first beside both parts of the second.
@@ -654,12 +654,13 @@ const WORKLOG_DAY: WorklogDay = {
 };
 
 // The workflows of both workspaces, for the list and for New ticket.
-const CLASSIC_ROW: WorkflowListRow = { id: 'classic', description: 'Implement, Review round, Prepare merge request', code: true, default: true, problem: null, source: 'template', changed_at: null, exportable: false, follows_shared: true };
+const CLASSIC_ROW: WorkflowListRow = { id: 'classic', description: 'Implement, Review round, Prepare merge request', code: true, default: true, problem: null, source: 'template', changed_at: null, exportable: false, follows_shared: true, follows_default: false };
 const WORKFLOW_ROWS: Readonly<Record<string, WorkflowListRow[]>> = {
   [WS]: [
     CLASSIC_ROW,
-    { id: 'symphony', description: 'Idea, Like it, Score', code: false, default: false, problem: null, source: 'own', changed_at: at('09:20', '2026-12-04'), exportable: true, follows_shared: false },
-    { id: 'read-guide', description: 'Read guide', code: false, default: false, problem: 'This workflow names a skill that is not installed.', source: 'own', changed_at: at('10:05', '2026-12-08'), exportable: true, follows_shared: false },
+    { id: 'symphony', description: 'Idea, Like it, Score', code: false, default: false, problem: null, source: 'own', changed_at: at('09:20', '2026-12-04'), exportable: true, follows_shared: false, follows_default: false },
+    { id: 'read-guide', description: 'Read guide', code: false, default: false, problem: 'This workflow names a skill that is not installed.', source: 'own', changed_at: at('10:05', '2026-12-08'), exportable: true, follows_shared: false, follows_default: false },
+    { id: 'quick-check', description: 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged.', code: true, default: false, problem: null, source: 'own', changed_at: at('11:40', '2026-12-09'), exportable: true, follows_shared: false, follows_default: true },
   ],
   [FACTORY_WORKSPACE]: [CLASSIC_ROW],
 };
@@ -734,7 +735,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/stats': () => statsAnswer(query.get('weeks') === '12' ? 12 : 6, query.get('workspace')),
     '/api/workflows': () => ({
       ...workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE], lastMessages(MESSAGE_RUNS)),
-      ticket_workflows: WORKFLOW_ROWS[query.get('workspace') ?? WS]?.map(({ source: _source, changed_at: _changed, exportable: _exportable, follows_shared: _follows, ...choice }) => choice),
+      ticket_workflows: WORKFLOW_ROWS[query.get('workspace') ?? WS]?.map(({ source: _source, changed_at: _changed, exportable: _exportable, follows_shared: _shared, follows_default: _default, ...choice }) => choice),
     }),
     '/api/workflow': () => workflowRead(query.get('workspace') ?? '', query.get('id') ?? ''),
     '/api/workflow-list': () => ({ workspaces: Object.entries(WORKFLOW_ROWS).map(([workspace, rows]) => ({ workspace, rows })) } satisfies WorkflowListPayload),

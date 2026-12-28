@@ -14,6 +14,8 @@ const CORE_TAGS: ReadonlySet<string> = new Set(['str', 'int', 'float', 'bool', '
 // The underscore keeps the shared filename outside the workspace name pattern.
 export const SHARED_FILE = '_shared';
 export const SHARED_BASE = 'shared';
+// In an own file of differences: what a Task that names no workflow gets in this workspace.
+export const DEFAULT_BASE = 'default';
 export const CLASSIC = 'classic';
 export const settingsLabel = (name: string): string => `workflows/${name}.yaml`;
 
@@ -149,9 +151,9 @@ export function parseSource(label: string, text: string, unreadable: (code: stri
 
 const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException).code ?? 'unknown error';
 
-// Undefined means no template. `shared` in `extends` refers to shared settings, so skip that ID.
+// Undefined means no template. `shared` and `default` in `extends` refer to no template, so skip those IDs.
 export async function readTemplate(id: string): Promise<string | undefined> {
-  if (id === SHARED_BASE) {
+  if (id === SHARED_BASE || id === DEFAULT_BASE) {
     return undefined;
   }
   try {
@@ -323,9 +325,10 @@ export const readOverlay = (root: string, name: string): Promise<string | undefi
 // The bytes of the file that readOverlay reads, under the same rules.
 export const readOverlayBytes = (root: string, name: string): Promise<Buffer | undefined> => overlay(root, name, asBytes);
 
-// Settings files and the factory mean the classic template and the shared settings by these names.
-const TAKEN: readonly string[] = [CLASSIC, SHARED_BASE];
-export const OWN_NAME = `Begin the name with a small letter and use small letters, digits, _ and -. The names ${TAKEN.join(' and ')} are taken.`;
+// Settings files, own files and the factory mean the classic template, the shared settings and the
+// workspace's default by these names.
+const TAKEN: readonly string[] = [CLASSIC, SHARED_BASE, DEFAULT_BASE];
+export const OWN_NAME = `Begin the name with a small letter and use small letters, digits, _ and -. The names ${TAKEN.slice(0, -1).join(', ')} and ${TAKEN.at(-1)} are taken.`;
 export const isOwnId = (id: string): boolean => ID_PATTERN.test(id) && !TAKEN.includes(id);
 
 const ownFolderLabel = (workspace: string): string => `workflows/${workspace}`;
@@ -341,6 +344,15 @@ export const parseOwnWorkflow = (workspace: string, id: string, text: string): S
 export const isCompleteDefinition = (value: unknown): boolean => typeof value === 'object' && value !== null && (Object.hasOwn(value, 'id') || Object.hasOwn(value, 'flow'));
 // What a file of differences extends, unchecked. Undefined for a complete definition too.
 export const differencesExtend = (value: unknown): unknown => (typeof value !== 'object' || value === null || isCompleteDefinition(value) || !Object.hasOwn(value, 'extends') ? undefined : (value as { extends: unknown }).extends);
+
+// The same for the bytes of an own file. Undefined also when they are no YAML that the loader takes.
+export function fileExtends(label: string, bytes: Buffer): unknown {
+  try {
+    return differencesExtend(parseSource(label, bytes.toString('utf8')).value);
+  } catch { // no YAML that the loader takes: the file extends nothing, and the loader reports the fault
+    return undefined;
+  }
+}
 
 // Undefined means that there is no such file, so a template can have the name. Nothing is read under
 // a taken name.

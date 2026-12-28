@@ -32,6 +32,7 @@ import { captureDashboard } from '../src/dashboard-capture-host.js';
 import { pageScripts, readinessScript } from '../src/dashboard-capture.js';
 import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
 import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
+import { FIRST_FILE } from '../src/dashboard-fixture-workflow.js';
 import { chatLink } from '../src/coordinator.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
 import type { MessageView } from '../src/dashboard-messages.js';
@@ -1428,15 +1429,17 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const workflow = jsonOf('/api/workflows') as WorkflowViewPayload;
   assert.ok(workflow.selection?.state === 'ok');
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);
-  // The list of the workflows: both workspaces, each with the choices that its New ticket has, two files
+  // The list of the workflows: both workspaces, each with the choices that its New ticket has, three files
   // with a day among them. Its page waits for the shared link, both sections, the file with a problem,
-  // "Make default", which only Symphony has: it can be used and is not the default, and "Delete", which
-  // both own files have. Classic follows the shared settings, which both workspaces have. There is
-  // nothing to download.
+  // "Make default", which only Symphony has: it can be used, is not the default and does not start from
+  // it as Quick check does, and "Delete", which every own file has. Classic follows the shared settings,
+  // which both workspaces have. There is nothing to download.
   const listed = jsonOf('/api/workflow-list') as WorkflowListPayload;
-  assert.deepEqual(listed.workspaces.map(({ workspace, rows }) => [workspace, rows!.map(({ id, source, default: usual, problem, changed_at: changed, follows_shared: follows }) => [id, source, usual, problem !== null, changed !== null, follows])]), [
-    ['fixture', [['classic', 'template', true, false, false, true], ['symphony', 'own', false, false, true, false], ['read-guide', 'own', false, true, true, false]]],
-    ['software-factory', [['classic', 'template', true, false, false, true]]],
+  assert.deepEqual(listed.workspaces.map(({ workspace, rows }) => [workspace, rows!.map(({ id, source, default: usual, problem, changed_at: changed, follows_shared: follows, follows_default: starts }) => [id, source, usual, problem !== null, changed !== null, follows, starts])]), [
+    ['fixture', [
+      ['classic', 'template', true, false, false, true, false], ['symphony', 'own', false, false, true, false, false], ['read-guide', 'own', false, true, true, false, false], ['quick-check', 'own', false, false, true, false, true],
+    ]],
+    ['software-factory', [['classic', 'template', true, false, false, true, false]]],
   ]);
   for (const { workspace, rows } of listed.workspaces) {
     assert.deepEqual((jsonOf('/api/workflows', `workspace=${workspace}`) as WorkflowViewPayload).ticket_workflows, rows!.map(({ id, description, code, default: usual, problem }) => ({ id, description, code, default: usual, problem })), workspace);
@@ -1454,9 +1457,9 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // The editor waits for the numbered text, its two buttons and the words beside Save.
   assert.deepEqual(PAGES.get(SYMPHONY_EDIT), { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' });
   // The setups wait for the list of the workflows, which has the names in use: New for its name, its
-  // heading and the three starts, Import for its file button and its name.
+  // heading and the four starts, Import for its file button and its name.
   assert.deepEqual([NEW_WORKFLOW, IMPORT_WORKFLOW].map((hash) => PAGES.get(hash)), [
-    { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 3 }, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' },
+    { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 4 }, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' },
   ]);
   assert.deepEqual(['workspace=fixture&id=classic', 'workspace=software-factory&id=classic'].map((query) => jsonOf('/api/workflow', query)), [{ default: true }, { default: true }]);
   for (const query of ['', 'workspace=fixture&id=nope', 'workspace=software-factory&id=symphony', 'workspace=constructor&id=symphony']) {
@@ -1533,16 +1536,17 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');
 });
 
-test('the fixture\'s two workflow files are answered as the dashboard answers the same files: the steps of the one, the reason and the line of the skill of the other', async () => {
+test('the fixture\'s three workflow files are answered as the dashboard answers the same files beside the same settings: the steps of the first, the reason and the line of the skill of the second, the default with another effort for the third', async () => {
   const [config, skills] = [join(root, 'workflow-files'), join(root, 'workflow-skills')];
   const before = process.env.SF_SKILLS_DIR;
-  const answers = ['symphony', 'read-guide'].map((id) => fixtureReply('/api/workflow', new URLSearchParams({ workspace: 'fixture', id }))!.body as WorkflowFilePayload);
+  const answers = ['symphony', 'read-guide', 'quick-check'].map((id) => fixtureReply('/api/workflow', new URLSearchParams({ workspace: 'fixture', id }))!.body as WorkflowFilePayload);
   await mkdir(join(config, 'workflows', 'fixture'), { recursive: true });
   await saveRegistry({ workspaces: { fixture: { read_checkout: '/fixture' }, 'software-factory': { read_checkout: '/fixture' } } }, config);
   for (const { id, saved_text: text } of answers) {
     await writeFile(join(config, 'workflows', 'fixture', `${id}.yaml`), text!);
   }
-  const installed = ['invent-melody', 'write-score', 'check-voices'];
+  await writeFile(join(config, 'workflows', 'fixture.yaml'), FIRST_FILE);
+  const installed = ['invent-melody', 'write-score', 'check-voices', 'security-audit'];
   for (const name of installed) {
     await mkdir(join(skills, 'skills', name), { recursive: true });
     await writeFile(join(skills, 'skills', name, 'SKILL.md'), `---\nname: ${name}\ndescription: ${name}\n---\n`);
@@ -1551,7 +1555,7 @@ test('the fixture\'s two workflow files are answered as the dashboard answers th
   process.env.SF_SKILLS_DIR = join(skills, 'skills');
   try {
     for (const answer of answers) {
-      // As a server with the editor reads them: both files can be saved from the page.
+      // As a server with the editor reads them: each file can be saved from the page.
       const real = await readWorkflowFile('fixture', answer.id, config, loadConfig({}), workflowFileProblem) as WorkflowFilePayload;
       assert.deepEqual([real.saved_sha256, real.edit_problem], [createHash('sha256').update(real.saved_text!).digest('hex'), null], answer.id);
       const { description: _description, ...expected } = JSON.parse(JSON.stringify(real)) as WorkflowFilePayload;
@@ -1559,7 +1563,14 @@ test('the fixture\'s two workflow files are answered as the dashboard answers th
       assert.deepEqual(shown, expected, answer.id);
       assert.notEqual(description, '', answer.id);
     }
-    const [symphony, guide] = answers.map(({ selection }) => selection);
+    const [symphony, guide, quick] = answers.map(({ selection }) => selection);
+    const usual = (fixtureReply('/api/workflows', new URLSearchParams())!.body as WorkflowViewPayload).selection;
+    assert.ok(quick?.state === 'ok' && usual?.state === 'ok');
+    // The file's own effort at Implement, and the settings of the demo for the rest.
+    const steps = ({ nodes }: { nodes: typeof quick.nodes }) => nodes.flatMap((node) => (node.type === 'step' ? [[node.id, node.effort, node.model]] : []));
+    assert.deepEqual(steps(quick), steps(usual).map(([id, effort, model]) => [id, id === 'implement' ? 'low' : effort, model]));
+    assert.equal(steps(usual).find(([id]) => id === 'implement')![1], 'medium');
+    assert.deepEqual(quick.job_reviews, usual.job_reviews);
     assert.ok(symphony?.state === 'ok' && guide?.state === 'invalid');
     assert.deepEqual(symphony.nodes.flatMap((node) => (node.type === 'step' ? [node.id] : [])), ['idea', 'like_it', 'score']);
     assert.deepEqual([guide.diagnostic.message, answers[1]!.saved_text!.split('\n')[guide.diagnostic.line! - 1]], ['This workflow names a skill that is not installed.', '      skills: [new-reader] # not installed on every machine']);

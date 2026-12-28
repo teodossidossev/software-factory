@@ -373,7 +373,7 @@ test('workflow client: #workflow is Workflow settings: it opens with the focus o
 });
 
 // The list of the workflows (workflows.js).
-const CLASSIC_ROW = { id: 'classic', description: 'Implement, Fix', code: true, default: true, problem: null as string | null, source: 'template', changed_at: null as string | null, exportable: false, follows_shared: false };
+const CLASSIC_ROW = { id: 'classic', description: 'Implement, Fix', code: true, default: true, problem: null as string | null, source: 'template', changed_at: null as string | null, exportable: false, follows_shared: false, follows_default: false };
 // Noon of that day in the test's own time zone, which is the page's too.
 const FILE_CHANGED = new Date(2026, 11, 4, 12).toISOString();
 const LISTED = [
@@ -455,6 +455,19 @@ test('workflow list: Workflows of the menu and of the page select opens #workflo
   narrow.$('page-select').dispatch('change');
   await narrow.flush();
   assert.deepEqual([narrow.location.hash, narrow.document.activeElement?.textContent, narrow.$('page-select').value], ['#workflows', 'Workflows', 'workflows']);
+});
+
+test('workflow list: a workflow that starts from the default says so in front of the day it changed and offers no Make default; with a fault its row keeps the words, the reason and Delete', async () => {
+  const page = await openList();
+  const quick = { ...CLASSIC_ROW, id: 'quick_check', default: false, source: 'own', changed_at: FILE_CHANGED, exportable: true, follows_default: true };
+  await answerList(page, [{ workspace: 'app', rows: [CLASSIC_ROW, quick, { ...quick, id: 'faulty', description: '', problem: 'This workflow could not be loaded.' }] }, LISTED[1]]);
+  const [, app] = list(page).querySelectorAll('.wfl-sec') as [FakeElement, FakeElement];
+  assert.deepEqual(app.querySelectorAll('.wfl-row').slice(1).map((row) => [
+    row.querySelector('.wfl-about')!.children.map((part) => (part as FakeElement).textContent), row.querySelectorAll('.wfl-acts button, .wfl-acts a').map((action) => action.textContent),
+  ]), [
+    [['Quick check', 'Implement, Fix', 'Starts from the default · Changed 4 Dec 2026'], ['New ticket', 'Export', 'Delete']],
+    [['Faulty', 'This workflow could not be loaded.', 'Starts from the default · Changed 4 Dec 2026'], ['Export', 'Delete']],
+  ]);
 });
 
 test('workflow list: the day of a changed file is the one of the browser\'s own calendar, also where UTC has another', async () => {
@@ -6513,6 +6526,7 @@ const FACTORY_ID = 'The factory uses this ID itself. Choose another.';
 const UNSAFE = 'The workflow file or its folder is a symbolic link, not a regular file or folder, or linked more than once.';
 const stepsText = (id: string): string => `schema_version: 1\nid: "${id}"\nflow:\n  id: steps\n  kind: sequential\n  children:\n    - id: ready\n      action: ask\n      text: Is this ready?\n`;
 const extendsText = (id: string): string => `schema_version: 1\nextends: ${id}\n`;
+const DEFAULT_TEXT = `${extendsText('default')}# Add only what differs, for example another effort for a step.\n`;
 const startPart = (page: Page, name: string): FakeElement | undefined => filePage(page).querySelectorAll('[data-wfe]').find((node) => node.dataset.wfe === name);
 const nameInput = (page: Page): FakeElement => page.$('wfs-name');
 // The messages of the setup or of "Change name" that show, each after its place.
@@ -6616,7 +6630,7 @@ test('new workflow: each workspace of the list has "New workflow" and "Import", 
   assert.equal(page.document.activeElement?.textContent, 'Workflows', 'an entry of the bar goes to the heading');
   await clickLink(page, linkNamed('new app'));
   await answerList(page);
-  assert.deepEqual([nameInput(page).value, chosenStart(page), setupSays(page), factoryPosts(page).length], ['', ['classic'], [], 0]);
+  assert.deepEqual([nameInput(page).value, chosenStart(page), setupSays(page), factoryPosts(page).length], ['', ['default'], [], 0]);
 });
 
 test('new workflow: "New workflow from this" stands on the page of a workflow of the factory and in the settings whose default is one, and opens New with that workflow; not on an own one, one whose file could not be read, an own default, the shared settings or the comparison', async () => {
@@ -6677,14 +6691,15 @@ test('new workflow: its addresses open the setups; without a workspace they open
   }
   const page = await openSetup();
   assert.deepEqual([filePage(page).querySelectorAll('.wfs label, .wfs legend').map((node) => (node.querySelector('b') ?? node).textContent), chosenStart(page), copySource(page), editRow(page), page.document.activeElement === nameInput(page)],
-    [['Workflow name', 'Start from', 'Classic with code', 'Own steps without code', 'Copy a workflow', 'Workflow to copy'], ['classic'], null, ['Continue', 'Back'], true]);
+    [['Workflow name', 'Start from', 'The default, with your settings', 'Classic with code', 'Own steps without code', 'Copy a workflow', 'Workflow to copy'], ['default'], null, ['Continue', 'Back'], true]);
+  assert.equal(filePage(page).querySelector('.nt-choice')!.textContent, 'The default, with your settingsRuns as this workspace usually does. The file names only what differs.');
   await startWith(page, 'copy');
   assert.deepEqual([copySource(page), startPart(page, 'source')!.children.map((node) => [(node as FakeElement).value, node.textContent])], ['my_review', [
     ['classic', 'Classic'], ['my_review', 'My review (default)'], ['broken', 'Broken · cannot be used'], ['linked', 'Linked · cannot be used'],
   ]]);
   for (const from of ['my_review', 'broken', 'nowhere', '']) {
     const other = await openSetup(`${NEW}&from=${from}`);
-    assert.deepEqual(chosenStart(other), ['classic'], from);
+    assert.deepEqual(chosenStart(other), ['default'], from);
   }
   // Without a default the first row is chosen.
   const without = await openSetup(NEW, [{ workspace: 'app', rows: LISTED[0]!.rows.map((row) => ({ ...row, default: false })) }]);
@@ -6762,7 +6777,7 @@ test('new workflow: the starters open as unsaved text that can be saved as it is
   await typeName(page, 'mine');
   await editPress(page, 'go');
   assert.deepEqual([editArea(page).value, editRow(page), editWords(page), asksToLeave(page), entries(), filePage(page).querySelector('.title')!.textContent],
-    [extendsText('classic'), ['Check', 'Save', 'Start over', 'Back'], [], true, [`> ${NEW}`], 'New workflow']);
+    [DEFAULT_TEXT, ['Check', 'Save', 'Start over', 'Back'], [], true, [`> ${NEW}`], 'New workflow']);
   assert.deepEqual([factoryPosts(page).length, editButton(page, 'reload')!.getAttribute('title')], [0, 'Discards this text and opens the setup again. Click twice.']);
   await editType(page, `${extendsText('classic')}# mine\n`);
   await editPress(page, 'check');
@@ -6872,13 +6887,13 @@ test('new workflow over the real files: the starters and a copy pass Check, also
       }
       assert.ok((await world.bytes(`app/${source}`)).equals(Buffer.from(text)), 'the source stays as saved');
     }
-    for (const start of ['classic', 'steps']) {
+    for (const [start, text] of [['default', DEFAULT_TEXT], ['classic', extendsText('classic')], ['steps', stepsText('true')]] as const) {
       const page = await openPage(NEW);
       await world.settle(page);
       await typeName(page, 'true');
       await startWith(page, start);
       await editPress(page, 'go');
-      assert.deepEqual([editArea(page).value, await check(page)], [start === 'classic' ? extendsText('classic') : stepsText('true'), 'The draft passes its checks.']);
+      assert.deepEqual([editArea(page).value, await check(page)], [text, 'The draft passes its checks.']);
     }
   });
 });
@@ -7241,7 +7256,7 @@ test('new workflow: a name under which this tab holds an unsaved text of Edit is
   await holdEdit(before);
   await goTo(before, NEW);
   await editPress(before, 'save');
-  assert.deepEqual([ownPosts(before).length, editWords(before), editRow(before), editArea(before).value], [0, [IN_TAB], ['Check', 'Save', 'Change name', 'Start over', 'Back'], extendsText('classic')]);
+  assert.deepEqual([ownPosts(before).length, editWords(before), editRow(before), editArea(before).value], [0, [IN_TAB], ['Check', 'Save', 'Change name', 'Start over', 'Back'], DEFAULT_TEXT]);
   await keeps(before);
 
   // And during the Save: the file is there, and the page shows the text of Edit.
@@ -8000,6 +8015,38 @@ test('waiting Tasks: each question names those of its workspace that it concerns
     await pressRow(page, key);
     assert.deepEqual([askTasks(page), theQuestion(page)!.textContent.includes('These Tasks')], [null, false], key);
   }
+});
+
+test('waiting Tasks: the question of "Make default" also names those on a workflow that starts from the default, after the ones that name none, with one sentence, one limit and one count; without one it says nothing of them', async () => {
+  const page = await openList();
+  const own = { ...CLASSIC_ROW, default: false, source: 'own' };
+  // One of the two that start from the default does not load, and its Tasks follow the default all the same.
+  await answerList(page, [
+    { workspace: 'app', rows: [CLASSIC_ROW, { ...own, id: 'careful', follows_default: true }, { ...own, id: 'quick', problem: 'This workflow could not be loaded.', follows_default: true }, { ...own, id: 'notes' }] },
+    { workspace: 'web', rows: [CLASSIC_ROW, { ...own, id: 'notes', follows_default: true }] },
+  ]);
+  const effect = 'New ticket opens with it chosen, and this workspace’s settings then apply to it. Tasks that name no workflow and have not started use it, after a new plan check where they need one. Running jobs keep their steps.';
+  const sentence = ' Tasks on a workflow that starts from the default change with it.';
+  const on = (prefix: string, count: number, workflow: string | null) => Array.from({ length: count }, (_, n) => taskRow(`${prefix}-${n + 1}`, { workflow, title: prefix }));
+  const asked = async (tickets: unknown[]): Promise<[string | undefined, string[] | null]> => {
+    page.streams.at(-1)!.emit('tickets', { tickets, archived: [] });
+    await page.flush();
+    await pressRow(page, 'default app notes');
+    const says: [string | undefined, string[] | null] = [askWords(page)[0], askTasks(page)];
+    await pressRow(page, 'cancel app notes');
+    return says;
+  };
+  // Those of web's own notes, of app's notes and a draft are none of them.
+  const others = [...on('W', 1, 'notes').map((row) => ({ ...row, workspace: 'web' })), ...on('N', 1, 'notes'), taskRow('D-1', { workflow: 'quick', draft: true })];
+  assert.deepEqual(await asked([...others, ...on('A', 1, null)]), [effect, ['A-1: A']]);
+  assert.deepEqual(await asked(others), [effect, null]);
+  const [q1, q2] = on('Q', 2, 'quick');
+  const [c1] = on('C', 1, 'careful');
+  // In the order of the list and not by workflow, behind the ones that name none.
+  assert.deepEqual(await asked([q1, c1, ...on('A', 1, null), q2, ...others]), [effect + sentence, ['A-1: A', 'Q-1: Q', 'C-1: C', 'Q-2: Q']]);
+  assert.deepEqual(await asked([q1]), [effect + sentence, ['Q-1: Q']]);
+  assert.deepEqual(await asked([q1, q2, c1, ...on('A', 4, null)]), [effect + sentence, ['A-1: A', 'A-2: A', 'A-3: A', 'A-4: A', 'Q-1: Q', 'and 2 more']]);
+  assert.deepEqual(await asked([q1, ...on('A', 6, null)]), [effect + sentence, ['A-1: A', 'A-2: A', 'A-3: A', 'A-4: A', 'A-5: A', 'and 2 more']]);
 });
 
 test('delete a workflow: one write goes, the row says so and then that it is deleted, with Undo; when the row is gone this stands in the section, whose heading takes the focus; Undo sends the digest once, and the workflow is back without a further Undo', async () => {

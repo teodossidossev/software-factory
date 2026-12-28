@@ -956,8 +956,8 @@ test('dashboard: GET api/workflow-list: every registered workspace with the choi
       ]);
       // The choices are those of New ticket, whose answer has no field more.
       for (const name of ['app', 'bare', 'web']) {
-        const choices = rowsOf(name)!.map(({ source: _source, changed_at: _changed, exportable: _exportable, follows_shared: follows, ...choice }) => {
-          assert.equal(follows, false, `${name} ${choice.id}: there are no shared settings`);
+        const choices = rowsOf(name)!.map(({ source: _source, changed_at: _changed, exportable: _exportable, follows_shared: follows, follows_default: starts, ...choice }) => {
+          assert.deepEqual([follows, starts], [false, false], `${name} ${choice.id}: there are no shared settings, and no file starts from the default`);
           return choice;
         });
         assert.deepEqual(choices, await ticketWorkflows(name, config), name);
@@ -5650,6 +5650,79 @@ test('dashboard: a default is not changed over settings that another form of ext
     await symlink(world.path('elsewhere'), world.path('app'));
     await world.refuse({ id: 'notes' }, 409, 'overlay_unsafe', /symbolic link/);
     assert.equal(await world.read('elsewhere'), settingsOf('classic'));
+  } finally {
+    await world.dashboard.close();
+  }
+});
+
+const OVER_DEFAULT = `${settingsOf('default')}steps:\n  implement:\n    effort: low\n`;
+const NOT_THE_DEFAULT = 'This file starts from the workspace\'s default, so it cannot be the default. Extend an installed template or shared.';
+
+test('dashboard: a workflow that starts from the default is not made the default, neither from a row nor by Undo, nor by a save of the settings or a check of that file: each names its line and leaves the settings', async () => {
+  const world = await defaultWorld('dash-default-circle');
+  const circle = (id: string): string => `workflows/app/${id}.yaml:2:1: ${NOT_THE_DEFAULT}`;
+  try {
+    await world.put('app/quick', OVER_DEFAULT);
+    for (const text of [null, settingsOf('classic'), settingsOf('notes')]) {
+      await (text === null ? world.drop('app') : world.put('app', text));
+      await world.refuse({ id: 'quick' }, 400, 'overlay_invalid', circle('quick'));
+      await world.refuse({ extends: 'quick' }, 400, 'overlay_invalid', circle('quick'));
+    }
+    await world.refuse({ id: 'default' }, 400, 'overlay_invalid', /^workflows\/app\.yaml:2:\d+: Unknown template\.$/);
+    // The former default starts from the default by the time of its Undo.
+    await world.put('app', settingsOf('careful'));
+    const saved = await world.change({ id: 'notes' });
+    await world.put('app/careful', OVER_DEFAULT);
+    await world.refuse({ extends: saved.previous_extends, sha256: saved.sha256 }, 400, 'overlay_invalid', circle('careful'));
+    assert.equal(await world.read(), settingsOf('notes'));
+
+    const save = await act(world.dashboard.url, 'api/workspaces/app/workflow-overlay', { content: settingsOf('quick'), sha256: digestOf(settingsOf('notes')) });
+    assert.deepEqual([save.status, JSON.parse(save.body).error.code, JSON.parse(save.body).error.message.endsWith(NOT_THE_DEFAULT), await world.read()], [400, 'overlay_invalid', true, settingsOf('notes')]);
+    // The text of the present default in the editor of its file.
+    const check = await act(world.dashboard.url, 'api/workspaces/app/workflow-file/validate', { id: 'notes', content: OVER_DEFAULT });
+    assert.deepEqual([check.status, JSON.parse(check.body).result], [200, { valid: false, diagnostic: { code: 'workflow_file_invalid', file: 'workflows/app/notes.yaml', line: 2, column: 1, message: NOT_THE_DEFAULT } }]);
+  } finally {
+    await world.dashboard.close();
+  }
+});
+
+test('dashboard: the list says of each row whether its file starts from the default, also of one that a change of the settings made unusable; New ticket has it unusable too until the settings are repaired; a file with the taken name default is a row with that reason in both', async () => {
+  const world = await defaultWorld('dash-follows-default');
+  const follows = async () => (await world.rows()).map((row) => [row.id, row.follows_default, row.problem !== null]);
+  const offered = async (): Promise<Array<[string, string | null]>> => (await ticketWorkflows('app', world.configRoot)).map(({ id, problem }) => [id, problem]);
+  try {
+    const withStep = `${settingsOf('classic')}insert_after:\n  - after: implement\n    step: {id: reader, executor: claude, action: skill, skills: [tdd]}\n`;
+    await world.put('app', withStep);
+    await world.put('app/quick', `${settingsOf('default')}steps: {reader: {model: opus}}\n`);
+    await world.put('app/over', settingsOf('shared'));
+    await world.put('_shared', settingsOf('classic'));
+    await world.put('app/broken', 'extends: default\nextends: [');
+    await symlink(world.path('app/quick'), world.path('app/link'));
+    const others = [['careful', false, false], ['link', false, true], ['notes', false, false], ['over', false, false]] as const;
+    const listed = (unusable: boolean) => [['classic', false, false], ['broken', false, true], others[0], ...others.slice(1), ['quick', true, unusable]];
+    assert.deepEqual(await follows(), listed(false));
+    assert.equal((await offered()).find(([id]) => id === 'quick')![1], null);
+
+    // The settings lose the step that the file changes. Their save asks nothing about it.
+    const save = async (content: string) => {
+      const reply = await act(world.dashboard.url, 'api/workspaces/app/workflow-overlay', { content, sha256: await world.now() });
+      assert.equal(reply.status, 200, reply.body);
+    };
+    await save(settingsOf('classic'));
+    assert.deepEqual(await follows(), listed(true));
+    assert.match((await offered()).find(([id]) => id === 'quick')![1]!, /^This workflow could not be loaded\./);
+    await save(withStep);
+    assert.deepEqual(await follows(), listed(false));
+    // Settings that do not load leave no usable row, and the file still says what it starts from.
+    await world.put('app', settingsOf('nowhere'));
+    assert.deepEqual((await follows()).filter(([, starts]) => starts), [['quick', true, true]]);
+
+    await world.put('app', settingsOf('classic'));
+    await world.put('app/default', settingsOf('default'));
+    const reason = 'This workflow file has an invalid name.';
+    const { source, problem, follows_default: starts, exportable } = (await world.rows()).find(({ id }) => id === 'default.yaml')!;
+    assert.deepEqual([source, problem, starts, exportable], ['invalid-name', reason, false, false]);
+    assert.deepEqual((await offered()).find(([id]) => id === 'default.yaml'), ['default.yaml', reason]);
   } finally {
     await world.dashboard.close();
   }

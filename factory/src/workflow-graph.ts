@@ -167,7 +167,7 @@ class Checker {
         const action = Object.hasOwn(actions, step.action) ? actions[step.action]! : undefined;
         const executor = action !== undefined && Object.hasOwn(executors, action.executor) ? executors[action.executor]! : undefined;
         if (action?.handler !== 'e2e' || executor?.kind !== 'command') {
-          this.#problem(['bindings', 'commands', name, 'baseline'], 'Only an e2e command step runs a command with a baseline.', [[...placed.path, 'action']]);
+          this.#problem(['bindings', 'commands', name, 'baseline'], 'Only an e2e command step runs a command with a baseline.', [[...placed.path, 'action'], [...placed.path, 'command']]);
         }
       }
     }
@@ -193,7 +193,7 @@ class Checker {
         if (seen === undefined) {
           first.set(handler, { list, index });
         } else if (seen.list !== list) {
-          this.#problem([...placed.path, 'children', index, 'skills'], 'Parallel steps of one handler take the same skills.', [[...placed.path, 'children', seen.index, 'skills']]);
+          this.#problem([...placed.path, 'children', index, 'skills'], 'Parallel steps of one handler take the same skills.', [[...placed.path, 'children', seen.index, 'skills'], ...[index, seen.index].map((at): Path => [...placed.path, 'children', at, 'action'])]);
         }
       });
     }
@@ -332,7 +332,9 @@ class Checker {
     } else if (siblingBranches(resumed, placed)) {
       this.#problem(at, 'The resumed step is in a sibling branch of a parallel group.');
     } else if (!this.#onEveryPath(resumed, placed)) {
-      this.#problem(at, 'The resumed step does not run earlier on every path into this step.');
+      // The findings of the workspace's own step decide whether a transition leads from it to Fix.
+      const own = ownStep(this.#workflow);
+      this.#problem(at, 'The resumed step does not run earlier on every path into this step.', own === undefined ? [] : [[...own.path, 'findings']]);
     }
   }
 
@@ -493,11 +495,12 @@ export function modelProblems(workflow: Template): Problem[] {
       }
       continue;
     }
-    const byHandler = new Map<string, Array<{ model: Step['model']; path: Path }>>();
+    const byHandler = new Map<string, Array<{ model: Step['model']; path: Path; action: Path }>>();
     for (const [index, child] of (node.kind === 'parallel' ? node.children : []).entries()) {
       const handler = isGroup(child) ? undefined : actionOf(child)?.handler;
       if (!isGroup(child) && handler !== undefined) {
-        byHandler.set(handler, [...(byHandler.get(handler) ?? []), { model: child.model, path: [...path, 'children', index, 'model'] }]);
+        const at = (field: string): Path => [...path, 'children', index, field];
+        byHandler.set(handler, [...(byHandler.get(handler) ?? []), { model: child.model, path: at('model'), action: at('action') }]);
       }
     }
     for (const steps of byHandler.values()) {
@@ -505,10 +508,11 @@ export function modelProblems(workflow: Template): Problem[] {
       if (!steps.some(differs)) {
         continue;
       }
-      // Cite only model fields with a source location.
+      // Cite only model fields with a source location. The action of any of the steps can be what gives
+      // them one handler.
       const written = steps.filter((step) => step.model !== undefined);
       const [cited, ...alternatives] = [...written.filter(differs), ...written.filter((step) => !differs(step))].map((step) => step.path);
-      problems.push({ path: cited!, message: 'Parallel steps of one handler take the same model.', alternatives });
+      problems.push({ path: cited!, message: 'Parallel steps of one handler take the same model.', alternatives: [...alternatives, ...steps.map((step) => step.action)] });
     }
   }
   return problems;
@@ -566,7 +570,7 @@ export function commandProblems(bindings: Template['bindings'], step: Step, path
   const none = (field: string): Problem => ({ path: [...path, field], message: `Remove ${field}. A step with the action run takes none.` });
   return [
     ...executorKindProblems(bindings, step, 'command', path),
-    ...(listed === undefined ? [] : [{ path: ['bindings', 'commands', command!, 'setting' in listed ? 'setting' : 'credentials'], message: 'A step with the action run takes a shell command without credentials.' }]),
+    ...(listed === undefined ? [] : [{ path: ['bindings', 'commands', command!, 'setting' in listed ? 'setting' : 'credentials'], message: 'A step with the action run takes a shell command without credentials.', alternatives: [[...path, 'command']] }]),
     ...((lock ?? null) === null ? [] : [none('lock')]),
     ...((ports ?? []).length === 0 ? [] : [none('ports')]),
     ...((skills ?? []).length === 0 ? [] : [none('skills')]),
@@ -640,9 +644,10 @@ export function ownStepProblems(workflow: Template): Problem[] {
     if (!sequence && step !== standing) {
       const previous = before(workflow.flow, placed);
       const after = handlerOf(workflow, previous?.node);
-      problems.push(after === OWN_STEP_HANDLER || after === 'implement'
-        ? { path: at('action'), message: 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.' }
-        : { path: at('action'), message: 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.', ...(previous === undefined ? {} : { alternatives: [[...previous.path, 'action']] }) });
+      const message = after === OWN_STEP_HANDLER || after === 'implement'
+        ? 'Only one step with the action skill can stand after implement: name the skills of both in the skills of one step.'
+        : 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.';
+      problems.push({ path: at('action'), message, ...(previous === undefined ? {} : { alternatives: [[...previous.path, 'action']] }) });
     }
     const executor = stepExecutor(workflow.bindings, step);
     if (executor !== undefined && (executor.kind !== 'agent' || !SKILL_HANDLERS.includes(executor.handler))) {

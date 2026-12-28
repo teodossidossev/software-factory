@@ -5,16 +5,19 @@ import { configDir, loadRegistry } from './registry.js';
 import { classifiedWorkflows, type TicketWorkflowChoice, type WorkflowSourceKind } from './ticket-workflows.js';
 import { loadWorkflow } from './workflow.js';
 import { ID_PATTERN } from './workflow-schema.js';
-import { hasTemplate, type OwnFile, parseSource, readOverlay, readOwnFile, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
+import { DEFAULT_BASE, fileExtends, hasTemplate, type OwnFile, ownFileLabel, parseSource, readOverlay, readOwnFile, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 // changed_at: when the own file changed, null when it cannot be read or there is none.
 // exportable: the own file can be downloaded, also when it is no usable workflow.
 // follows_shared: made the default from its row, this workflow has the shared settings under it.
+// follows_default: the own file holds differences from the workspace's default, also when it cannot be
+// used, so it cannot be the default itself.
 export interface WorkflowListRow extends TicketWorkflowChoice {
   source: WorkflowSourceKind;
   changed_at: string | null;
   exportable: boolean;
   follows_shared: boolean;
+  follows_default: boolean;
 }
 
 // rows is null when the folder of the workspace's own workflows could not be listed.
@@ -48,6 +51,7 @@ async function rowsOf(root: string, workspace: string): Promise<WorkflowListRow[
     return {
       ...choice, source, changed_at: file?.changed.toISOString() ?? null, exportable: file !== undefined,
       follows_shared: await followsShared(root, choice.id, source !== 'template').catch(() => false), // Shared settings without a template that can be told: the row is as usable as without them.
+      follows_default: file !== undefined && fileExtends(ownFileLabel(workspace, choice.id), file.bytes) === DEFAULT_BASE,
     };
   }));
 }

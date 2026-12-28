@@ -221,11 +221,11 @@ function wflSection({ workspace, rows }: WorkflowListPayload['workspaces'][numbe
 
 // Where a workflow comes from. A file that cannot be read has no day, and one with an invalid name
 // has only its problem.
-function wflSource({ source, changed_at }: WorkflowListRow): string | null {
+function wflSource({ source, changed_at, follows_default }: WorkflowListRow): string | null {
   if (source === 'template') {
     return 'comes with the factory';
   }
-  return changed_at === null ? null : `Changed ${glDay(localTime(changed_at).slice(0, 10), true)}`;
+  return changed_at === null ? null : `${follows_default ? 'Starts from the default · ' : ''}Changed ${glDay(localTime(changed_at).slice(0, 10), true)}`;
 }
 
 function wflRow(workspace: string, row: WorkflowListRow): HTMLElement {

@@ -900,6 +900,105 @@ test('the key of a check: a settings file with a second hard link that extends a
   assert.equal(await key(long), taskSha256(long));
 });
 
+const OTHER_LABEL = 'workflows/app/other-look.yaml';
+
+test('the key of a check: of a Task that names a file over the default it has that file, the settings, the own workflow that they extend and the shared settings, each once, and it changes with each of them and with a change of the default', async () => {
+  const { workflows, own, settings, key } = await keyRig('key-over-default');
+  const shared = join(workflows, '_shared.yaml');
+  const other = own.replace('quick-look', 'other-look');
+  const text = extendsLine('default', 'steps: {implement: {effort: low}}\n');
+  const task = taskText('C-70', LOOK);
+  await writeFile(own, text);
+  const is = async (what: string, ...after: Array<[string, string]>): Promise<void> => assert.equal(await key(task), keyOf(task, [OWN_LABEL, sha(text)], ...after), what);
+  const common = extendsLine('classic');
+
+  await is('no settings and no shared settings', [SETTINGS_LABEL, 'missing'], [SHARED_LABEL, 'missing']);
+  await writeFile(shared, common);
+  await is('the shared settings alone', [SETTINGS_LABEL, 'missing'], [SHARED_LABEL, sha(common)]);
+  const states: ReadonlyArray<readonly [what: string, over: string, theirs: string | undefined, ...after: Array<[string, string]>]> = [
+    ['settings over classic', extendsLine('classic'), undefined],
+    ['a comment in them', extendsLine('classic', '# a note\n'), undefined],
+    ['settings that only their check refuses', extendsLine('classic', 'no_such_field: 1\n'), undefined],
+    ['settings over the shared ones', extendsLine('shared'), undefined, [SHARED_LABEL, sha(common)]],
+    ['settings over a complete own workflow', extendsLine('other-look'), quickLook(), [OTHER_LABEL, sha(quickLook())]],
+    ['settings over differences from a template', extendsLine('other-look'), extendsLine('classic'), [OTHER_LABEL, sha(extendsLine('classic'))]],
+    ['settings over differences from the shared ones', extendsLine('other-look'), extendsLine('shared'), [OTHER_LABEL, sha(extendsLine('shared'))], [SHARED_LABEL, sha(common)]],
+    ['settings over an own workflow that is no YAML', extendsLine('other-look'), 'extends: [', [OTHER_LABEL, sha('extends: [')]],
+    ['settings over another file over the default', extendsLine('other-look'), extendsLine('default'), [OTHER_LABEL, sha(extendsLine('default'))]],
+    ['settings over an ID that nobody has', extendsLine('other-look'), undefined, [OTHER_LABEL, 'missing']],
+    ['settings over the name default', extendsLine('default'), undefined, ['workflows/app/default.yaml', 'missing']],
+    ['settings over the file itself', extendsLine('quick-look'), undefined],
+  ];
+  const seen = new Set<string>();
+  for (const [what, over, theirs, ...after] of states) {
+    await writeFile(settings, over);
+    await (theirs === undefined ? rm(other, { force: true }) : writeFile(other, theirs));
+    await is(what, [SETTINGS_LABEL, sha(over)], ...after);
+    const before = await key(task);
+    seen.add(before);
+    // The shared settings count exactly where the default reads them.
+    await writeFile(shared, `${common}# another\n`);
+    assert.equal(await key(task) !== before, after.some(([label]) => label === SHARED_LABEL), what);
+    await writeFile(shared, common);
+  }
+  assert.equal(seen.size, states.length);
+
+  // The own workflow of the default behind a link is refused, and so are the shared settings.
+  await writeFile(settings, extendsLine('other-look'));
+  await symlink(own, other);
+  await is('a linked default', [SETTINGS_LABEL, sha(extendsLine('other-look'))], [OTHER_LABEL, 'refused']);
+  await writeFile(settings, extendsLine('shared'));
+  await rm(shared);
+  await symlink(own, shared);
+  await is('linked shared settings', [SETTINGS_LABEL, sha(extendsLine('shared'))], [SHARED_LABEL, 'refused']);
+  // A change of the file itself, and the Tasks that do not name it.
+  await writeFile(own, `${text}# a note\n`);
+  assert.equal(await key(task), keyOf(task, [OWN_LABEL, sha(`${text}# a note\n`)], [SETTINGS_LABEL, sha(extendsLine('shared'))], [SHARED_LABEL, 'refused']));
+  const plain = taskText('C-70');
+  assert.equal(await key(plain), taskSha256(plain));
+});
+
+test('the key of a check: under malformed or refused settings, or ones without a valid extends, a Task on a file over the default has the lines of its file and of the settings alone; it changes with bytes that can be read', async () => {
+  const { workflows, own, settings, key } = await keyRig('key-over-default-broken');
+  const text = extendsLine('default');
+  const task = taskText('C-70', LOOK);
+  await writeFile(own, text);
+  await writeFile(join(workflows, '_shared.yaml'), extendsLine('classic'));
+  const is = async (state: string, what: string): Promise<void> => assert.equal(await key(task), keyOf(task, [OWN_LABEL, sha(text)], [SETTINGS_LABEL, state]), what);
+  for (const over of ['extends: [', 'extends: [ # a note', '', 'schema_version: 1\n', '- shared\n', extendsLine('5'), extendsLine('Shared'), extendsLine('../app/other'), extendsLine('null'), 'a: &a shared\nextends: *a\n']) {
+    await writeFile(settings, over);
+    await is(sha(over), over);
+  }
+  const raw = Buffer.from([0xff, 0xfe]);
+  await writeFile(settings, raw);
+  await is(sha(raw), 'no UTF-8');
+  await rm(settings);
+  await symlink(join(workflows, '_shared.yaml'), settings);
+  await is('refused', 'a link');
+  await rm(settings);
+  await mkdir(settings);
+  await is('refused', 'a folder');
+});
+
+test('the key of a check: an own default.yaml from before counts as missing without being read, for a Task that names default and under settings that extend it, whose line stays; no line of the shared settings comes from it', async () => {
+  const { workflows, own, settings, key } = await keyRig('key-old-default');
+  const old = own.replace('quick-look', 'default');
+  const label = 'workflows/app/default.yaml';
+  await writeFile(join(workflows, '_shared.yaml'), extendsLine('classic'));
+  const [named, byDefault] = [taskText('C-70', 'workflow: default\n'), taskText('C-70')];
+  for (const text of [extendsLine('shared'), quickLook().replace('quick-look', 'default'), undefined]) {
+    await (text === undefined ? rm(old) : writeFile(old, text));
+    await rm(settings, { force: true });
+    assert.equal(await key(named), keyOf(named, [label, 'missing']), text);
+    assert.equal(await key(byDefault), taskSha256(byDefault), text);
+    const over = extendsLine('default');
+    await writeFile(settings, over);
+    for (const task of [named, byDefault]) {
+      assert.equal(await key(task), keyOf(task, [label, 'missing'], [SETTINGS_LABEL, sha(over)]), text);
+    }
+  }
+});
+
 test('the key of a check: the lines of the workflow follow those of the images and of the chain, and a check that fails for its images is stored under them too', async () => {
   const content = taskText('C-71', `${LOOK}builds_on: C-72\n${POINTS}`, `${LOOK_BODY}\n\n![the mockup](C-71/1.png)`);
   const env = await newEnv('key-order', { SF_REVIEW_MODEL: 'fake-checker' });

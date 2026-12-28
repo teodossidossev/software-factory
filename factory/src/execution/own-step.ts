@@ -22,6 +22,7 @@ import { positionOf } from '../workflow-checkpoint.js';
 import type { AttemptRecord } from '../workflow-checkpoint-schema.js';
 import type { WorkflowDecision } from '../workflow-evaluator.js';
 import { questionLine } from '../workflow-own.js';
+import { readersBefore } from '../workflow-readers.js';
 import { recoverWorkflow } from '../workflow-recovery.js';
 import { goesToFix, isOwnHandler, OWN_COMMAND_HANDLER, OWN_HANDLERS, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, plainShell, type Step } from '../workflow-schema.js';
 import type { EffectiveWorkflow } from '../workflow.js';
@@ -64,8 +65,9 @@ export interface OwnStepPeers {
 }
 
 // Only the handler run has a shell command, and only the handler question a question, which is
-// redacted and on one line. codex says that Codex reads a step with skills.
-interface OwnAt { step: Step; handler: string | undefined; shell: string | undefined; question: string | undefined; codex: boolean }
+// redacted and on one line. codex says that Codex reads a step with skills, and beforeImplement that the
+// Implementer gets its answer with the first prompt.
+interface OwnAt { step: Step; handler: string | undefined; shell: string | undefined; question: string | undefined; codex: boolean; beforeImplement: boolean }
 
 type OwnStepAnswer =
   | { ref: ResultAttemptRef | undefined; failed: { code: string; message: string } }
@@ -165,10 +167,10 @@ function ownAt(job: Job, workflow: EffectiveWorkflow, stepId: string): OwnAt | u
     return undefined;
   }
   if (handler === OWN_QUESTION_HANDLER) {
-    return typeof step.text === 'string' ? { step, handler, shell: undefined, question: questionLine(step.text, new Redactor({ cwd: job.worktree ?? '' })), codex: false } : undefined;
+    return typeof step.text === 'string' ? { step, handler, shell: undefined, question: questionLine(step.text, new Redactor({ cwd: job.worktree ?? '' })), codex: false, beforeImplement: false } : undefined;
   }
   const shell = handler === OWN_COMMAND_HANDLER && step.command !== undefined ? plainShell(workflow.bindings, step.command) : undefined;
-  return { step, handler, shell, question: undefined, codex: codexReads(workflow.bindings, step) };
+  return { step, handler, shell, question: undefined, codex: codexReads(workflow.bindings, step), beforeImplement: readersBefore(workflow).some((reader) => reader.step.id === stepId) };
 }
 
 // Only a person's answer answers a question. A command's saved end answers with an exit code or with
@@ -530,7 +532,7 @@ export class OwnStep {
     return saved;
   }
 
-  async #run(job: Job, running: RunningReview, { step, shell, codex }: OwnAt, visit: string): Promise<void> {
+  async #run(job: Job, running: RunningReview, { step, shell, codex, beforeImplement }: OwnAt, visit: string): Promise<void> {
     const left = job.state === 'running_step' ? await this.#earlier(job) : undefined;
     const session = attemptId(now());
     if (!(await admittedLaunch(this.#ports, job, OWN_HANDLERS, { visit, session, iteration: job.iteration }))) {
@@ -538,7 +540,7 @@ export class OwnStep {
       return;
     }
     const { signal } = running.controller;
-    const ended = await (shell === undefined ? ownSession({ ports: this.#ports, job, step, visit, codex, signal, left }) : runOwnCommand(this.#ports, job, step, shell, signal, left));
+    const ended = await (shell === undefined ? ownSession({ ports: this.#ports, job, step, visit, codex, beforeImplement, signal, left }) : runOwnCommand(this.#ports, job, step, shell, signal, left));
     await this.#ports.sessions.afterSession(job).catch((error: unknown) => console.error(error));
     await this.#ports.locks.locked(() => this.#ended(job, running, step, ended, { visit, session }));
   }

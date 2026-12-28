@@ -75,6 +75,9 @@ for (const reviewed of [false, true]) {
     }
     assert.match(after!, /<patch/);
     assert.doesNotMatch(after!, /<earlier_steps>|before Implement/);
+    const lines = after!.split('\n');
+    assert.equal(lines[lines.indexOf(KEPT_LINE) - 1], 'Every comment, of each kind, stays on the job\'s page for the user; none goes to the change\'s author and none holds the change back.');
+    assert.ok(lines.includes('- summary: one note on the whole change. No comment is a good answer when nothing stands out.'));
   });
 }
 
@@ -86,7 +89,47 @@ readers('a judging reader stops the job before the first change, only a person\'
   await assert.rejects(run.say('Go on.'), { code: 'invalid_state', message: STEP_CONTROLS });
   await run.retry();
   await implemented(run, ['look', 'look']);
-  assert.deepEqual(opening((await run.turns())[0]), [COMMAND, block(left('look', GOOD.output.summary, '[question] Who is the audience?'))]);
+  const first = (await run.turns())[0]!;
+  assert.deepEqual(opening(first), [COMMAND, block(left('look', GOOD.output.summary, '[question] Who is the audience?'))]);
+  assert.ok(!first.includes(JUDGED.output.summary) && !first.includes(JUDGED.output.comments[0]!.text));
+});
+
+// What the prompt of a step says of its answer
+
+const KEPT_LINE = 'At most 30 comments are kept: write the most important first.';
+const TO_IMPLEMENTER = 'Your summary and your comments go to the Implementer with the first prompt. They stay on the job\'s page for the user too.';
+const STOPS = 'A comment of the kind change stops the job before the first change, until a person lets this step read again. Write one only for what has to change before the work begins. '
+  + 'When you ask for no change, your summary and your comments go to the Implementer with the first prompt. The user reads them on the job\'s page either way.';
+const STAYS = 'Every comment, of each kind, stays on the job\'s page for the user.';
+const FAILS = 'A comment of the kind change fails this step. Write one only for what must change before the work is good enough.';
+const summaryLine = (readBy: string): string => `- summary: the result of this step. ${readBy} read it. No comment is a good answer when nothing stands out.`;
+const FOR_STEPS = summaryLine('The steps after this one');
+const FOR_IMPLEMENTER = summaryLine('The steps after this one and the Implementer');
+// The lines from the folder's rules to the number of comments, and the line about the summary.
+function saysOf(prompt: string): string[] {
+  const lines = prompt.split('\n');
+  const [from, to] = [lines.findIndex((line) => line.startsWith('Do for the Task below ')), lines.indexOf(KEPT_LINE)];
+  assert.ok(from > 0 && to > from, prompt);
+  return [...lines.slice(from + 1, to).filter((line) => !/<earlier_steps>|^The files that the steps before /.test(line)), ...lines.filter((line) => line.startsWith('- summary: '))];
+}
+
+readers('the prompt of a reader before Implement says that its answer goes to the Implementer, and of a judging one what a change does, for Claude and for Codex', [GOOD, GOOD, GOOD], {
+  code: {
+    settings: insertBefore(...(['claude', 'codex'] as const).flatMap((by) => [reader(`${by}_plain`, '', by), reader(`${by}_comments`, ', findings: comments', by), reader(`${by}_judge`, JUDGE, by)])), turns: [REPORT],
+  },
+  codex: [GOOD, GOOD, GOOD].map(({ output }) => ({ output })),
+}, async (run) => {
+  await implemented(run, ['claude', 'codex'].flatMap((by) => [`${by}_plain`, `${by}_comments`, `${by}_judge`]));
+  const told = [[TO_IMPLEMENTER, FOR_IMPLEMENTER], [TO_IMPLEMENTER, FOR_IMPLEMENTER], [STOPS, FOR_IMPLEMENTER]];
+  assert.deepEqual([(await run.prompts()).map(saysOf), (await codexLog(run.env)).map(({ prompt }) => saysOf(prompt))], [told, told]);
+});
+
+readers('the prompt of a step in a workflow of own steps alone says nothing of an Implementer, with and without findings: fail, for Claude and for Codex', [GOOD, GOOD], {
+  steps: [reader('plain'), reader('judge', JUDGE), reader('codex_plain', '', 'codex'), reader('codex_judge', JUDGE, 'codex')], codex: [GOOD, GOOD].map(({ output }) => ({ output })),
+}, async (run) => {
+  await run.state('completed');
+  const told = [[STAYS, FOR_STEPS], [FAILS, STAYS, FOR_STEPS]];
+  assert.deepEqual([(await run.prompts()).map(saysOf), (await codexLog(run.env)).map(({ prompt }) => saysOf(prompt))], [told, told]);
 });
 
 // While the readers run, and what the hand-over puts into the worktree

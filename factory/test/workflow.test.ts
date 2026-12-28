@@ -5521,7 +5521,10 @@ test('the settings over a template with two Implement steps: insert_before goes 
   assert.deepEqual(buildWorkflow('own', template(claude('write', 'implement'), implement), { workspace: 'demo', text: both }).workflow.flow.children.map(({ id }) => id), ['write', 'look', 'implement', 'fix']);
 });
 
-test('a reader before Implement on the Workflow page: its place, no file and no choices, also in the shared settings; its values are those of its file', async () => {
+// The nodes of a view that have the mark of a reader before Implement.
+const earlyIn = ({ nodes }: Pick<ReturnType<typeof projectWorkflowView>, 'nodes'>): unknown[] => nodes.flatMap((node) => (Object.hasOwn(node, 'before_implement') ? [[node.id, (node as { before_implement?: unknown }).before_implement]] : []));
+
+test('a reader before Implement on the Workflow page: its place and its mark, no file and no choices, also in the shared settings; its values are those of its file', async () => {
   const text = differences('classic', ...readersOf(readerLine('look_first', ', model: claude-sonnet-5, optional: true')), ...insertOf('implement', 'id: look_back, executor: claude, action: skill, skills: [tdd]'));
   const views = [
     projectWorkflowView('demo', await loadWorkflow('demo', await settings(text)), ENTRY, VIEW_CONFIG), projectWorkflowView('_shared', await loadWorkflow(undefined, await sharing(text)), undefined, VIEW_CONFIG),
@@ -5535,6 +5538,7 @@ test('a reader before Implement on the Workflow page: its place, no file and no 
     const of = (id: string): string[] => Object.keys(view.choices!).filter((key) => key.startsWith(`steps.${id}.`));
     assert.deepEqual([of('look_first'), of('look_back')], [[], ['steps.look_back.model', 'steps.look_back.effort', 'steps.look_back.findings']]);
     assert.ok(view.lines.look_first !== undefined);
+    assert.deepEqual(earlyIn(view), [['look_first', true]]);
   }
   // The template writes the first reader itself, and the settings patch it and add another behind it.
   const template = JSON.stringify({
@@ -5551,7 +5555,14 @@ test('a reader before Implement on the Workflow page: its place, no file and no 
     ]);
     assert.ok(steps[2]!.overlay_paths.includes('steps.implement.model'));
     assert.deepEqual(Object.keys(view.choices!).filter((key) => key.startsWith('steps.')), ['steps.implement.model', 'steps.implement.effort']);
+    // One of the template that is off has the mark too.
+    assert.deepEqual(earlyIn(view), [['look', true], ['look_next', true]]);
   }
+  // The steps of a workflow without an Implementer stand before none.
+  const { root } = await ownWorld(differences('quick-look'));
+  await putOwn(root);
+  const alone = projectWorkflowView('demo', await loadWorkflow('demo', root, undefined, undefined, undefined, lookMembers), ENTRY, VIEW_CONFIG);
+  assert.deepEqual([alone.nodes.map(({ id }) => id), earlyIn(alone)], [['readers', 'first', 'second'], []]);
 });
 
 test('sf workflow validate has no warning for a reader before Implement, judging or not, in an own file of differences and in the settings over it; the step after Implement keeps its own', async () => {
@@ -5580,6 +5591,7 @@ test('readers before Implement and an own file over the default: its readers sta
   assert.deepEqual(kindsOf(page, 'mine'), { model: [null, null], effort: [null, null], skills: [['tdd'], 'own'], enabled: [true, null], findings: ['fail', 'own'], added_in: null });
   const steps = page.nodes.filter((node) => node.type === 'step').slice(0, 3);
   assert.deepEqual(steps.map(({ overlay_paths: paths }) => paths), steps.map(() => ['insert_before[].step']));
+  assert.deepEqual(earlyIn(page), [['look_first', true], ['judge', true], ['mine', true]]);
 
   // [the line of the own file, the text that is cited, the field, the messages at it].
   const JUDGES = 'findings: fail stands only before implement and in a workflow that has the workspace\'s own steps alone. Here use findings: fix, which sends the comments to a Fix.';

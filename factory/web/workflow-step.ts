@@ -12,10 +12,11 @@ const wsRemoveAt = (id: string): string => `step:remove:${id}`;
 
 const wsControl = (name: string): HTMLElement | undefined => [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wf], input[data-wf]')].find((node) => node.dataset.wf === name);
 
-// An existing skill step blocks insertion even when disabled.
+// An existing skill step blocks insertion even when disabled. One before Implement leaves the place after
+// Implement free.
 function wsStands(shown: WfShown): string[] {
   const { form } = wf;
-  if (!fmEditable(shown) || form?.own_step !== 'runs' || shown.nodes.some((node) => node.type === 'step' && node.action_handler === 'skill')) {
+  if (!fmEditable(shown) || form?.own_step !== 'runs' || shown.nodes.some((node) => node.type === 'step' && node.action_handler === 'skill' && node.before_implement !== true)) {
     return [];
   }
   return (form.own_step_places ?? []).filter((id) => shown.nodes.some((node) => node.type === 'step' && node.id === id));

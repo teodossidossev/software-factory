@@ -1457,14 +1457,16 @@ interface WorkflowViewStep {
   enabled_in?: WorkflowViewFile | null;
   // Simplify uses this setting when no file sets enabled.
   enabled_setting?: WorkflowViewSetting | null;
-  // Skill steps default to fix, or to comments in a workflow of the workspace's own steps alone, where
-  // fail stands too. Other steps have null findings.
+  // Skill steps default to fix, or to comments before Implement and in a workflow of the workspace's own
+  // steps alone, where fail stands too. Other steps have null findings.
   findings?: 'fix' | 'comments' | 'fail' | null;
   findings_in?: WorkflowViewFile | null;
   floor: 'tests' | 'e2e' | 'review' | 'evidence' | null;
   command: string | null;
   lock: string | null;
   ports: number[];
+  // A step of the workspace's own that stands before Implement, also one that is off.
+  before_implement?: true;
 }
 
 // parent is null for the flow's root group. join is null for sequential groups.

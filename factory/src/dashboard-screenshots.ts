@@ -31,10 +31,11 @@ export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
 // A script left out here shows the shared pages. There Goals is a page of its own, between the pages of
 // Workflow and Digest, on which the order of the labels depends. Home was a page right after the Board,
 // with cards of its own, the Board had no picture of a search, and there was no list of workflows, no
-// page of one of them, no step of a job that Codex reads and no page of an archived run's results.
+// page of one of them, no step of a job that Codex reads, none before Implement and no page of an
+// archived run's results.
 const LEGACY_SHARED: readonly string[] = SHARED.flatMap((hash) => (hash === '#stats' ? ['#goals', hash] : [hash]));
 const LEGACY_HOME: readonly string[] = ['board-cards.ts', 'home.ts', 'stop-words.ts', 'job-own-steps.ts'];
-const hasNoOlderPage = (hash: string): boolean => ['#board?q=garden', RESULTS_PAGE, '#workflow/software-factory:change_wording'].includes(hash) || hash.startsWith('#workflows?');
+const hasNoOlderPage = (hash: string): boolean => ['#board?q=garden', RESULTS_PAGE, '#workflow/software-factory:change_wording', '#workflow/software-factory:read_task'].includes(hash) || hash.startsWith('#workflows?');
 const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts', 'workflows.ts', 'workflow-default.ts', 'workflow-file.ts', 'workflow-file-editor.ts', 'workflow-file-start.ts', 'archived-results.ts'].includes(name))
     .map(([name, hashes]) => [name, [...hashes.filter((hash) => !hasNoOlderPage(hash)), ...(LEGACY_HOME.includes(name) ? ['#home'] : [])]])),

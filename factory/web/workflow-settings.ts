@@ -123,7 +123,7 @@ function wpPair(shown: WfShown, found: WfFound, rows: readonly WfSettingRow[]): 
   return [box];
 }
 
-type WpChosen = 'enabled' | 'executor' | 'rounds' | 'findings' | 'plan_findings';
+type WpChosen = 'enabled' | 'executor' | 'rounds' | 'findings' | 'plan_findings' | 'early_findings';
 interface WpItem { value: string | number | boolean | null; from: WorkflowViewFrom | 'workspaces.json' | 'task_check'; setting: string | null }
 interface WpValue { label: string; field: WpField | WpChosen; codex: boolean; item: WpItem }
 
@@ -154,7 +154,7 @@ function wpStepSwitch({ enabled, enabled_in: file, enabled_setting: setting }: W
 }
 
 const wpStepFindings = (step: WorkflowViewStep): WpValue | null => (step.findings == null ? null
-  : wpChosen('What it finds', wpReadsPlan(step) ? 'plan_findings' : 'findings', step.findings, step.findings_in ?? 'default'));
+  : wpChosen('What it finds', wpReadsPlan(step) ? 'plan_findings' : step.before_implement === true ? 'early_findings' : 'findings', step.findings, step.findings_in ?? 'default'));
 
 const wpRevisionFrom = (source: WorkflowViewRevisionSource): WpItem['from'] => (source === 'SF_CODEX_MODEL' || source === 'SF_CODEX_EFFORT' ? 'setting' : source);
 
@@ -190,6 +190,9 @@ function wpStageValues(stage: WorkflowViewPlanningStage): Array<[string, WpValue
 function wpValueWords(codex: boolean, field: WpValue['field'], value: WpItem['value']): string {
   if (field === 'executor') {
     return value === null ? 'the default rule' : WP_CHECKERS[String(value)] ?? String(value);
+  }
+  if (field === 'early_findings') {
+    return value === 'fail' ? 'a comment asking for a change stops the job' : 'goes to the first prompt';
   }
   if (field === 'findings' || field === 'plan_findings') {
     return value === 'comments' ? 'stays as comments' : value === 'fail' ? 'a comment asking for a change fails the step' : field === 'findings' ? 'goes to a fix' : 'fixed before the start';
@@ -325,12 +328,13 @@ const wpImplements = (shown: WfShown): boolean => shown.nodes.some((node) => nod
 
 // An empty step skill list overrides the workspace’s last-review skill.
 // If the projection omits that setting, the fallback skill is unknown.
-// The steps of a workflow without an Implementer run with the reviews off too. A draft can change
-// which workflow is shown, so that is asked of the projection and not of the page's form.
+// The steps before Implement and those of a workflow without an Implementer run with the reviews off too.
+// A draft can change which workflow is shown, so that is asked of the projection and not of the page's
+// form.
 function wpStepMeaning(shown: WfShown, step: WorkflowViewStep): string | null {
   const handler = step.action_handler;
   if (handler === 'skill') {
-    return !wpReadsPlan(step) && step.enabled && wpImplements(shown) && wf.form?.own_step === 'reviews_off' ? 'It does not run while the reviews are off (SF_REVIEW=off).' : null;
+    return !wpReadsPlan(step) && step.before_implement !== true && step.enabled && wpImplements(shown) && wf.form?.own_step === 'reviews_off' ? 'It does not run while the reviews are off (SF_REVIEW=off).' : null;
   }
   if (step.origin === 'inserted' || handler === null) {
     return null;

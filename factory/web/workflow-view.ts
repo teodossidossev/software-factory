@@ -374,14 +374,26 @@ function selectWorkflowStep(key: string, focus = false): void {
 const wfStepButton = (key: string): HTMLElement | undefined =>
   [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wfstep]')].find((node) => node.dataset.wfstep === key);
 
-// Reveal the whole row for an after-job stage or message so its text is visible.
+const wfRow = (key: string): HTMLElement | null | undefined => wfStepButton(key)?.closest<HTMLElement>('[data-wfrow]');
+
+// The Implement that this reader stands before, or undefined for any other step. More readers can stand
+// between the two.
+function wfImplementAfter(shown: WfShown, key: string): string | undefined {
+  const steps = shown.nodes.filter((node) => node.type === 'step');
+  const at = steps.findIndex((step) => step.id === key);
+  return steps[at]?.before_implement === true ? steps.slice(at).find((step) => step.before_implement !== true)?.id : undefined;
+}
+
+// Reveal the whole row for an after-job stage or message, and for a reader before Implement, so its text
+// is visible. Reveal Implement's row before the reader's, so that the order shows and the reader stays
+// visible if both won't fit.
 // Reveal the last marked YAML line first so the first line stays visible if the range won't fit.
 function wfReveal(key: string): void {
   const shown = wfShown();
-  const name = wfStepButton(key);
-  const node = shown !== null && wlFind(shown, key) !== undefined ? name?.closest<HTMLElement>('[data-wfrow]') : name;
+  const implement = shown === null ? undefined : wfImplementAfter(shown, key);
+  const node = implement !== undefined || (shown !== null && wlFind(shown, key) !== undefined) ? wfRow(key) : wfStepButton(key);
   const lines = edOpen() ? [] : [...byId('workflow').querySelectorAll<HTMLElement>('.wf-yaml li.hl')];
-  for (const item of [node, lines.at(-1), lines[0]]) {
+  for (const item of [implement === undefined ? null : wfRow(implement), node, lines.at(-1), lines[0]]) {
     item?.scrollIntoView({ block: 'nearest' });
   }
 }

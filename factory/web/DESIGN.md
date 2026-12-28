@@ -140,6 +140,12 @@ Label example:
   file” and suggests the name from the filename. “Continue” opens the same YAML editor and focuses
   its text. Setup and editor share the address. Reload opens setup again after the unsaved text
   guard.
+- “Start from” has three choices: “Classic with code”, which is chosen at first, “Own steps without
+  code” and “Copy a workflow”. With `from` the third one is chosen with that workflow of the
+  factory; any other `from` is left out. The setup keeps nothing when it is left.
+- A workspace has one unsaved New and one unsaved Import. Coming back to New or Import shows its text,
+  whatever `from` says. “Start over” stands there in place of Reload: the first click changes it to
+  “Click again to discard”, the second opens the setup.
 - Back, Escape and focus return follow the Edit rules. An unreadable list or copy offers “Retry”
   with setup kept. A name already in use is refused before editing. A refusal at Save offers “Change
   name” and keeps the text. A confirmed creation takes the Edit address in the same history entry.

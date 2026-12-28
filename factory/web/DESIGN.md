@@ -110,7 +110,10 @@ Label example:
   and the file as it is saved, also the file of a workflow that comes with the factory. The planning and
   what follows the merge are the same for every workflow of a workspace: they stand in its settings and
   not here. The first step is open on entry. Its details cannot be closed and name the step's ID. They
-  say each value alone; where a value comes from stands in Workflow settings. A file
+  say each value alone; where a value comes from stands in Workflow settings. From SF-689 on the
+  values of an own file that holds only differences say it here too, in the words of Workflow
+  settings: “set in this file”, “set for this workspace”, “from the shared settings”, “from <name>”
+  for an own workflow under them, “the factory's own”. A file
   that cannot be used opens at its text, with the reason that the list gives. A click on Steps or YAML
   makes an entry in the browser's history; Back and Forward between the two keep the selected step and
   read nothing again. The address of the default opens its workspace's settings. An address without a
@@ -134,7 +137,8 @@ Label example:
   again to discard”. The second click discards the draft and rereads the saved file. A confirmed
   Save stays in the editor and says what happens to running jobs and plan checks.
 - In Workflows a usable row other than the default offers “Make default”. The settings for all
-  workspaces have no such action.
+  workspaces have no such action. From SF-683 on neither has a workflow that starts from the
+  default; its row says “Starts from the default” in front of the day it changed.
 - From SF-688 on the row of a workflow of your own that is not the default offers “Delete”, also
   with a fault. The page of one workflow and the shared settings have none.
 - One question, of either kind, opens in place under its row. It says what changes and that running
@@ -160,9 +164,10 @@ Label example:
   file” and suggests the name from the filename. “Continue” opens the same YAML editor and focuses
   its text. Setup and editor share the address. Reload opens setup again after the unsaved text
   guard.
-- “Start from” has three choices: “Classic with code”, which is chosen at first, “Own steps without
-  code” and “Copy a workflow”. With `from` the third one is chosen with that workflow of the
-  factory; any other `from` is left out. The setup keeps nothing when it is left.
+- “Start from” has the choices “Classic with code”, which is chosen at first, “Own steps without
+  code” and “Copy a workflow”. From SF-683 on “The default, with your settings” stands before them
+  and is chosen at first. With `from` the copy is chosen with that workflow of the factory; any
+  other `from` is left out. The setup keeps nothing when it is left.
 - A workspace has one unsaved New and one unsaved Import. Coming back to New or Import shows its
   text, whatever `from` says. “Start over” always stands there in place of Reload: the first click
   changes it to “Click again to discard”, the second opens the setup.

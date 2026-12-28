@@ -106,6 +106,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['board.ts', ['#board', GARDEN]], ['board-cards.ts', ['#board', GARDEN]], ['coordinator.ts', ['#board', GARDEN]], ['home.ts', ['#board']],
     // The list of the workflows, whose names a new one asks for, and the same names and marks in New ticket.
     ['workflows.ts', ['#workflows', NEW_WORKFLOW, IMPORT_WORKFLOW, '#new-ticket']],
+    // "Make default" in its rows.
+    ['workflow-default.ts', ['#workflows']],
     // The page of one of them: its steps, which the scripts of the settings draw, and a file with a problem.
     // The editor and the two setups are modes of it.
     ['workflow-file.ts', [SYMPHONY, READ_GUIDE, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW]],
@@ -195,11 +197,11 @@ test('each file of factory/web/ shows its pages; every other file there and ever
 // The shared pages of a capture without labels, in the order of its pages: Goals was a page of its own.
 const LEGACY_SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board, no list of workflows and no page of one; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts, workflows.ts, workflow-file.ts, workflow-file-editor.ts and workflow-file-start.ts the shared pages', () => {
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board, no list of workflows and no page of one; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts, workflows.ts, workflow-default.ts, workflow-file.ts, workflow-file-editor.ts and workflow-file-start.ts the shared pages', () => {
   const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
   assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
   assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
-  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/workflow-file.ts', 'factory/web/workflow-file-editor.ts', 'factory/web/workflow-file-start.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
+  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/workflow-default.ts', 'factory/web/workflow-file.ts', 'factory/web/workflow-file-editor.ts', 'factory/web/workflow-file-start.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
     assert.deepEqual(legacyOf([path]), LEGACY_SHARED, path);
   }
   // The scripts that also draw the page of one workflow keep their pages of then.
@@ -1364,18 +1366,19 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.ok(workflow.selection?.state === 'ok');
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);
   // The list of the workflows: both workspaces, each with the choices that its New ticket has, two files
-  // with a day among them. Its page waits for the shared link, both sections and the file with a problem.
-  // There is nothing to download.
+  // with a day among them. Its page waits for the shared link, both sections, the file with a problem and
+  // "Make default", which only Symphony has: it can be used and is not the default. Classic follows the
+  // shared settings, which both workspaces have. There is nothing to download.
   const listed = jsonOf('/api/workflow-list') as WorkflowListPayload;
-  assert.deepEqual(listed.workspaces.map(({ workspace, rows }) => [workspace, rows!.map(({ id, source, default: usual, problem, changed_at: changed }) => [id, source, usual, problem !== null, changed !== null])]), [
-    ['fixture', [['classic', 'template', true, false, false], ['symphony', 'own', false, false, true], ['read-guide', 'own', false, true, true]]],
-    ['software-factory', [['classic', 'template', true, false, false]]],
+  assert.deepEqual(listed.workspaces.map(({ workspace, rows }) => [workspace, rows!.map(({ id, source, default: usual, problem, changed_at: changed, follows_shared: follows }) => [id, source, usual, problem !== null, changed !== null, follows])]), [
+    ['fixture', [['classic', 'template', true, false, false, true], ['symphony', 'own', false, false, true, false], ['read-guide', 'own', false, true, true, false]]],
+    ['software-factory', [['classic', 'template', true, false, false, true]]],
   ]);
   for (const { workspace, rows } of listed.workspaces) {
     assert.deepEqual((jsonOf('/api/workflows', `workspace=${workspace}`) as WorkflowViewPayload).ticket_workflows, rows!.map(({ id, description, code, default: usual, problem }) => ({ id, description, code, default: usual, problem })), workspace);
   }
   assert.deepEqual(PAGES.get('#workflows'), {
-    selector: '#workflows:has([data-wfl="shared"]):has([data-wfl="settings fixture classic"]):has([data-wfl="settings software-factory classic"]) .wfl-row .nt-err', text: 'names a skill that is not installed',
+    selector: '#workflows:has([data-wfl="shared"]):has([data-wfl="default fixture symphony"]):has([data-wfl="settings fixture classic"]):has([data-wfl="settings software-factory classic"]) .wfl-row .nt-err', text: 'names a skill that is not installed',
   });
   assert.equal(ALL.indexOf('#workflows') + 1, ALL.indexOf('#workflow'));
   assert.equal(fixtureReply('/api/workflow-export', new URLSearchParams('workspace=fixture&id=symphony')), undefined);

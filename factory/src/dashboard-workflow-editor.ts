@@ -1,14 +1,15 @@
-// Workflow overlay read, Preview and Save routes. Other pages see saves on their next read.
+// Workflow overlay read, Preview, Save and Make default routes. Other pages see saves on their next read.
 // Unexpected editor errors use a fixed reply and log line to protect private values.
 import type { ServerResponse } from 'node:http';
 import * as z from 'zod/v4';
-import type { Post } from './dashboard-context.js';
+import type { Post, WorkflowOverlayWay } from './dashboard-context.js';
 import { FactoryError } from './errors.js';
 import { internalError, sendJson, statusOf } from './http.js';
 import { WORKFLOW_VALUE_PATTERN } from './workflow-edit.js';
 import { ID_PATTERN } from './workflow-schema.js';
 import { SHA256 } from './workflow-snapshot.js';
-import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, openWorkflowOverlay, type OverlayService, previewWorkflowOverlay, saveWorkflowOverlay } from './workflow-overlay.js';
+import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, openWorkflowOverlay, type OverlayService, previewWorkflowOverlay, saveWorkflowOverlay, setWorkflowDefault } from './workflow-overlay.js';
+import { SHARED_BASE } from './workflow-source.js';
 
 export type WorkflowEditor = OverlayService;
 
@@ -24,9 +25,13 @@ const VALIDATE_BODY = z.strictObject({
   content: text, change: z.strictObject({ at: z.string().regex(WORKFLOW_VALUE_PATTERN), value: z.union([text, z.number(), z.boolean()]).nullable() }).optional(),
   add: z.strictObject({ after: id, id, skill: id }).optional(), remove: id.optional(),
 }).refine(({ change, add, remove }) => [change, add, remove].filter((edit) => edit !== undefined).length <= 1);
-const SAVE_BODY = z.strictObject({ content: text, sha256: z.string().regex(SHA256).nullable() });
+const sha256 = z.string().regex(SHA256).nullable();
+const SAVE_BODY = z.strictObject({ content: text, sha256 });
+// A row names a workflow and never the shared settings, which only a former value of extends can be.
+const DEFAULT_BODY = z.union([z.strictObject({ id: id.refine((value) => value !== SHARED_BASE), sha256 }), z.strictObject({ extends: id, sha256 })]);
 const VALIDATE_SHAPE = '{"content": string} with at most one of "change": {"at": <the place of a value of the form>, "value": string | number | boolean | null}, "add": {"after": <step ID>, "id": <step ID>, "skill": <skill name>} and "remove": <step ID>';
 const SAVE_SHAPE = '{"content": string, "sha256": <64 lowercase hexadecimal digits> | null}';
+const DEFAULT_SHAPE = 'either {"id": <workflow ID, not shared>, "sha256": <64 lowercase hexadecimal digits> | null} or {"extends": <workflow ID> | "shared", "sha256": <64 lowercase hexadecimal digits> | null}';
 
 function sanitized(error: unknown, what: 'read' | 'preview' | 'save'): FactoryError {
   if (error instanceof FactoryError && PASSED.has(error.code)) {
@@ -52,7 +57,7 @@ export function workflowOverlayRead(editor: WorkflowEditor): (res: ServerRespons
   };
 }
 
-export function workflowOverlayPost(service: WorkflowEditor, workspace: string, validate: boolean): Post {
+export function workflowOverlayPost(service: WorkflowEditor, workspace: string, way: WorkflowOverlayWay): Post {
   const guarded = <T>(what: 'preview' | 'save', work: () => Promise<T>) => async (): Promise<T> => {
     try {
       return await work();
@@ -60,7 +65,17 @@ export function workflowOverlayPost(service: WorkflowEditor, workspace: string, 
       throw sanitized(error, what);
     }
   };
-  if (validate) {
+  if (way === 'default') {
+    return {
+      route: 'workflow-overlay-default', shape: DEFAULT_SHAPE,
+      invalidBodyMessage: `workflow-overlay-default expects ${DEFAULT_SHAPE}; no other keys.`,
+      call: (data) => {
+        const parsed = DEFAULT_BODY.safeParse(data);
+        return parsed.success ? guarded('save', () => setWorkflowDefault(workspace, parsed.data, parsed.data.sha256, service)) : undefined;
+      },
+    };
+  }
+  if (way === 'validate') {
     return {
       route: 'workflow-overlay-validate', shape: VALIDATE_SHAPE, bodyLimit: WORKFLOW_OVERLAY_BODY_BYTES,
       invalidBodyMessage: `workflow-overlay-validate expects ${VALIDATE_SHAPE}; no other keys, and the strings must be well-formed.`,

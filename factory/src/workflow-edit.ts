@@ -11,13 +11,24 @@ export const WORKFLOW_VALUE_PATTERN = new RegExp(
 export type WorkflowValue = string | number | boolean;
 export type WorkflowNewStep = { after: string; id: string; skill: string };
 export type WorkflowEdit = { content: string } | { refused: string };
+// previous is the value of extends that stood in the text. line is where a person has to change it.
+export type WorkflowBaseEdit = { content: string; previous: string } | { refused: string; line: number };
 
 const IN_YAML = 'Change it in the YAML:';
 const CANNOT = `${IN_YAML} this value cannot be changed alone here.`;
 const CANNOT_STEP = `${IN_YAML} this step cannot be changed alone here.`;
 const MODEL_NAME = 'A model\'s name starts with a letter or a digit, has only letters, digits and . _ : / -, and may end in one part in square brackets.';
 
-class Refused extends Error {}
+// line is where the edit of the base stopped, for a caller that names it apart from the message. The
+// other edits name a line in the message alone and leave it at 1.
+class Refused extends Error {
+  readonly line: number;
+
+  constructor(message: string, line = 1) {
+    super(message);
+    this.line = line;
+  }
+}
 
 type Entry = { map: YAMLMap; pair: Pair; item: CST.CollectionItem };
 type Json = { [key: string]: unknown };
@@ -68,6 +79,37 @@ export function changeWorkflowText(content: string, at: string, value: WorkflowV
   return edited(() => change(content, at, value));
 }
 
+const BY_HAND = 'Change extends in this file by hand.';
+
+// Change the value of extends at the root and no other byte. The root can be a block or in brackets,
+// the value plain or quoted. This is no place of the form, so WORKFLOW_VALUE_PATTERN does not have it.
+export function changeWorkflowBase(content: string, base: string): WorkflowBaseEdit {
+  try {
+    return withBase(content, base);
+  } catch (error) {
+    if (error instanceof Refused) {
+      return { refused: BY_HAND, line: error.line };
+    }
+    throw error;
+  }
+}
+
+function withBase(text: string, base: string): { content: string; previous: string } {
+  const { contents, value: before, line } = parsed(text);
+  const pair = isMap(contents) ? contents.items.find((item) => isScalar(item.key) && item.key.value === 'extends') : undefined;
+  const at = line((pair?.key as Node | undefined)?.range?.[0] ?? contents?.range?.[0] ?? 0);
+  const node = pair?.value;
+  if (!isScalar(node) || typeof node.value !== 'string' || node.anchor !== undefined || node.tag !== undefined || node.srcToken === undefined || node.srcToken.type === 'block-scalar') {
+    throw new Refused(BY_HAND, at);
+  }
+  const [start, end] = node.range!;
+  try {
+    return { content: checked(`${text.slice(0, start)}${written(base)}${text.slice(end)}`, before, ['extends'], base), previous: node.value };
+  } catch (error) {
+    throw error instanceof Refused ? new Refused(BY_HAND, at) : error;
+  }
+}
+
 export const addWorkflowStep = (content: string, step: WorkflowNewStep): WorkflowEdit => edited(() => withStep(content, step));
 
 export const removeWorkflowStep = (content: string, id: string): WorkflowEdit => edited(() => withoutStep(content, id));
@@ -79,7 +121,7 @@ function parsed(text: string): { contents: Node | null; value: unknown; line: (o
   const line = (offset: number): number => lines.linePos(offset).line;
   const error = [...doc.errors, ...doc.warnings.filter((warning) => warning.code !== 'TAG_RESOLVE_FAILED')][0];
   if (error !== undefined) {
-    throw new Refused(`${IN_YAML} the file has an error on line ${line(error.pos[0])}.`);
+    throw new Refused(`${IN_YAML} the file has an error on line ${line(error.pos[0])}.`, line(error.pos[0]));
   }
   try {
     return { contents: doc.contents, value: doc.toJS(), line };

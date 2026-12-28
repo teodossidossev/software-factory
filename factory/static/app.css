@@ -1072,7 +1072,18 @@ pre.raw.doc .heading { font-weight: 700; }
 .wfl-shared { display: flex; flex-wrap: wrap; gap: 2px 14px; }
 .wfl-rows { list-style: none; margin: 0; padding: 0; display: grid; }
 .wfl-row { display: flex; gap: 8px 16px; align-items: center; padding: 10px 0; min-width: 0; }
-.wfl-row + .wfl-row { border-top: 1px solid var(--border); }
+:is(.wfl-row, .wfl-under, .wfl-note) + .wfl-row { border-top: 1px solid var(--border); }
+/* Under a row: the question of "Make default", and what its save says. */
+.wfl-under { padding: 0 0 12px; min-width: 0; }
+.wfl-ask { display: grid; gap: 8px; max-width: 72ch; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg); font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.wfl-ask:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.wfl-ask > b { font-size: 14px; font-weight: 600; }
+.wfl-ask > p { margin: 0; }
+.wfl-ask > p:empty { display: none; }
+.wfl-ask > div { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.wfl-ask [hidden] { display: none; }
+.wfl-note { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; padding: 0 0 10px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.wfl-list .btn[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
 .wfl-about { flex: 1 1 auto; display: grid; gap: 2px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
 .wfl-about > b { font-size: 14px; font-weight: 600; }
 .wfl-acts { flex: none; display: flex; flex-wrap: wrap; gap: 8px; }

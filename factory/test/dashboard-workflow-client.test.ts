@@ -33,7 +33,7 @@ import { saveRegistry } from '../src/registry.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { changeWorkflowText, workflowPlaces, type WorkflowValue } from '../src/workflow-edit.js';
 import { checkWorkflowFile, saveWorkflowFile } from '../src/workflow-file-edit.js';
-import { openWorkflowOverlay, previewWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
+import { openWorkflowOverlay, previewWorkflowOverlay, saveWorkflowOverlay, setWorkflowDefault } from '../src/workflow-overlay.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 import { newEnv, newRepo } from './support/harness.js';
 import { pushedJob } from './support/merged.js';
@@ -372,7 +372,7 @@ test('workflow client: #workflow is Workflow settings: it opens with the focus o
 });
 
 // The list of the workflows (workflows.js).
-const CLASSIC_ROW = { id: 'classic', description: 'Implement, Fix', code: true, default: true, problem: null as string | null, source: 'template', changed_at: null as string | null, exportable: false };
+const CLASSIC_ROW = { id: 'classic', description: 'Implement, Fix', code: true, default: true, problem: null as string | null, source: 'template', changed_at: null as string | null, exportable: false, follows_shared: false };
 // Noon of that day in the test's own time zone, which is the page's too.
 const FILE_CHANGED = new Date(2026, 11, 4, 12).toISOString();
 const LISTED = [
@@ -411,8 +411,17 @@ async function openList(from = '#board'): Promise<Page> {
   await page.flush();
   return page;
 }
+// The list before the page knows the registered workspaces, with its first read under way.
+async function openEarly(): Promise<Page> {
+  const page = await loadPage(STATIC_DIR, () => undefined);
+  page.location.hash = '#workflows';
+  page.document.dispatch('DOMContentLoaded');
+  page.streams.at(-1)!.emit('open');
+  await page.flush();
+  return page;
+}
 
-test('workflow list: Workflows of the menu and of the page select opens #workflows with the focus on its heading and reads the workflows; a row says its name, mark, description, problem and source, and offers New ticket and Export', async () => {
+test('workflow list: Workflows of the menu and of the page select opens #workflows with the focus on its heading and reads the workflows; a row says its name, mark, description, problem and source, and offers New ticket, Export and, when it can be used and is not the default, Make default', async () => {
   const page = await openList();
   assert.deepEqual([page.location.hash, list(page).hidden, root(page).hidden, page.document.activeElement?.textContent, page.document.title], ['#workflows', false, true, 'Workflows', 'Workflows · Software Factory']);
   assert.equal(list(page).querySelector('.t2')!.textContent, 'The steps a ticket goes through. Each workspace has a default and can have others.');
@@ -426,7 +435,7 @@ test('workflow list: Workflows of the menu and of the page select opens #workflo
     row.querySelector('.wfl-about')!.children.map((part) => (part as FakeElement).textContent), row.querySelectorAll('.wfl-acts button, .wfl-acts a').map((action) => [action.textContent, action.getAttribute('aria-label')]),
   ]);
   assert.deepEqual(rows(app), [
-    [['Classic', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in app']]],
+    [['Classic', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in app'], ['Make default', 'Make default: Classic in app']]],
     [['My review default', 'Reads it.', 'Changed 4 Dec 2026'], [['New ticket', 'New ticket with My review in app'], ['Export', 'Export My review from app']]],
     [['Broken', 'This workflow could not be loaded.', 'Changed 4 Dec 2026'], [['Export', 'Export Broken from app']]],
     [['Linked', 'This workflow could not be loaded.'], []],
@@ -566,14 +575,6 @@ test('workflow list: a workspace that is added or removed is read again, under A
 
 test('workflow list: opened before the page knows the registered workspaces, it reads again once when its answer and the first names differ, whichever comes first, and not when they agree', async () => {
   const names = ['All workspaces', 'app', 'web'];
-  const openEarly = async (): Promise<Page> => {
-    const page = await loadPage(STATIC_DIR, () => undefined);
-    page.location.hash = '#workflows';
-    page.document.dispatch('DOMContentLoaded');
-    page.streams.at(-1)!.emit('open');
-    await page.flush();
-    return page;
-  };
   // The answer first, of a registry before or after the page's: the names that follow ask for a new one.
   for (const older of [[], [LISTED[0]], [...LISTED, { workspace: 'gone', rows: [CLASSIC_ROW] }]]) {
     const page = await openEarly();
@@ -6293,13 +6294,16 @@ async function withOwn(name: string, files: Record<string, string | Buffer>, wor
   const answered = new WeakSet<FetchRequest>();
   const answerOf = async ({ method, path, body }: FetchRequest): Promise<unknown> => {
     const { pathname, searchParams } = new URL(path, 'http://page/');
-    const sent = JSON.parse(body ?? '{}') as { id: string; content: string; sha256: string | null };
+    const sent = JSON.parse(body ?? '{}') as { id: string; content: string; sha256: string | null; extends?: string };
     switch (`${method} ${pathname}`) {
       case 'GET /api/workflow': return readWorkflowFile(searchParams.get('workspace')!, searchParams.get('id')!, service.configRoot, service.config, workflowFileProblem);
       case 'GET /api/workflow-list': return workflowList(service.configRoot);
       case 'GET /api/workflows': return readWorkflowView(searchParams.get('workspace') ?? undefined, service.configRoot, true, service.config);
       case 'GET /api/workspaces/app/workflow-overlay': return openWorkflowOverlay('app', service);
       case 'POST /api/workspaces/app/workflow-overlay/validate': return { ok: true, result: await previewWorkflowOverlay('app', sent.content, service, {}) };
+      case 'POST /api/workspaces/app/workflow-overlay': return { ok: true, result: await saveWorkflowOverlay('app', sent.content, sent.sha256, service) };
+      case 'POST /api/workspaces/app/workflow-overlay/default':
+        return { ok: true, result: await setWorkflowDefault('app', sent.extends === undefined ? { id: sent.id } : { extends: sent.extends }, sent.sha256, service) };
       case 'POST /api/workspaces/app/workflow-file/validate': return { ok: true, result: await checkWorkflowFile('app', sent, service) };
       case 'POST /api/workspaces/app/workflow-file': return { ok: true, result: await saveWorkflowFile('app', sent, sent.sha256, service) };
       default: throw new Error(`the test answers no ${method} ${path}`);
@@ -7247,4 +7251,579 @@ test('new workflow: a name under which this tab holds an unsaved text of Edit is
   assert.deepEqual(editWords(both), [KEPT, 'Saving…']);
   await answerPost(both, savedAs(NEXT));
   assert.deepEqual([editWords(both), editRow(both), editArea(both).value, asksToLeave(both)], [[`Saved ${OWN_LABEL}.`], ['Check', '(Save)', 'Back'], mine, false]);
+});
+
+// ---------- Make default on the page Workflows (workflow-default.js) ----------
+
+const inList = (page: Page, key: string): FakeElement | undefined => list(page).querySelectorAll('[data-wfl]').find((node) => node.dataset.wfl === key);
+const listFocus = (page: Page): string | undefined => page.document.activeElement?.dataset.wfl ?? page.document.activeElement?.textContent;
+async function pressRow(page: Page, key: string): Promise<void> {
+  const node = inList(page, key);
+  assert.ok(node !== undefined, `the list has ${key}`);
+  node.click();
+  await page.flush();
+}
+// The row that an element of the list stands under.
+function rowOver(node: FakeElement): string {
+  const items = node.closest('li')!.parentNode!.children as FakeElement[];
+  const row = items.slice(0, items.indexOf(node.closest('li')!)).findLast((item) => item.classList.contains('wfl-row'));
+  return row === undefined ? 'no row' : row.querySelector('b')!.textContent;
+}
+const shownIn = (node: FakeElement, selector: string): FakeElement[] => node.querySelectorAll(selector).filter((each) => !each.hidden);
+const controlsOf = (node: FakeElement): string[] => shownIn(node, 'button, a').map((each) => (each.disabled || each.getAttribute('aria-disabled') === 'true' ? `(${each.textContent})` : each.textContent));
+const theQuestion = (page: Page): FakeElement | null => list(page).querySelector('.wfl-ask');
+// The open question: its row, what it says of the read, and its controls.
+const questionSays = (page: Page): unknown[] | null => {
+  const node = theQuestion(page);
+  return node === null ? null : [rowOver(node), shownIn(node, '.err-text, .muted, .nt-err').map((each) => each.textContent).filter((text) => text !== ''), controlsOf(node)];
+};
+// What stands under rows besides the question: the row, the words and the controls.
+const listNotes = (page: Page): unknown[] => list(page).querySelectorAll('.wfl-note').map((note) => [rowOver(note), note.querySelector('[role]')!.textContent, ...controlsOf(note)]);
+const defaultPosts = (page: Page): FetchRequest[] => page.requests.filter(({ method, path }) => method === 'POST' && path.endsWith('/workflow-overlay/default'));
+const postedDefaults = (page: Page): unknown[] => defaultPosts(page).map(({ path, body }) => [path.split('/')[2], JSON.parse(body!)]);
+// The settings of app with my_review as the default, as the list has it.
+const REVIEW = { ...appSelection(), own_file: 'workflows/app/my_review.yaml' };
+const REVIEWED = 'schema_version: 1\nextends: my_review\n';
+async function answerRequest(page: Page, request: FetchRequest, body: unknown, status = 200): Promise<void> {
+  request.respond(status, body);
+  await page.flush();
+}
+const changedTo = (id: string, previous_extends: string, sha256 = NEXT) => ({ ok: true, result: { id, sha256, previous_extends } });
+const SETTINGS_CHANGED = 'The settings changed meanwhile. Reload the workflows and choose again.';
+const DEFAULT_UNKNOWN = 'The default may have changed. Reload the workflows before trying again.';
+// The list as it is once this workflow of app is the default.
+const listedWith = (id: string) => [{ workspace: 'app', rows: LISTED[0]!.rows.map((row) => ({ ...row, default: row.id === id })) }, LISTED[1]!];
+// The list with app and web, web with a second workflow too, and the question of Classic in app open with its read answered.
+const NOTED = [{ workspace: 'app', rows: [...LISTED[0]!.rows, { ...CLASSIC_ROW, id: 'quick', default: false, source: 'own' }] }, { workspace: 'web', rows: [CLASSIC_ROW, { ...CLASSIC_ROW, id: 'notes', default: false, source: 'own' }] }];
+async function openAsked(workspaces: unknown = LISTED): Promise<Page> {
+  const page = await openList();
+  await answerList(page, workspaces);
+  await askClassic(page);
+  return page;
+}
+async function askClassic(page: Page): Promise<void> {
+  await pressRow(page, 'default app classic');
+  await answerRequest(page, overlayReads(page).at(-1)!, fileOf(REVIEWED, REVIEW));
+  assert.deepEqual(questionSays(page), ['Classic', [], ['Make default', 'Cancel']]);
+}
+
+test('make default: the question stands under its row with its effect and has the focus; it can be confirmed once the settings were read; another row takes it over, and Cancel, Escape, a filter without the row and leaving close it, with the focus back on the row\'s action', async () => {
+  const page = await openList();
+  await answerList(page, [{ workspace: 'app', rows: [{ ...CLASSIC_ROW, default: false, follows_shared: true }, ...LISTED[0]!.rows.slice(1), { ...CLASSIC_ROW, id: 'quick', default: false, source: 'own' }] }, LISTED[1]!]);
+  assert.deepEqual(list(page).querySelectorAll('button').map((node) => node.dataset.wfl).filter((key) => key?.startsWith('default ')), ['default app classic', 'default app quick']);
+  await pressRow(page, 'default app classic');
+  const node = theQuestion(page)!;
+  const title = node.querySelector('b')!;
+  assert.deepEqual([node.getAttribute('role'), node.getAttribute('aria-labelledby') === title.id, title.textContent, page.document.activeElement === node], ['group', true, 'Make Classic the default of app?', true]);
+  assert.deepEqual(node.querySelectorAll('p').slice(0, 2).map((each) => each.textContent), [
+    'New ticket opens with it chosen, and this workspace’s settings then apply to it. Tasks that name no workflow and have not started use it, after a new plan check where they need one. Running jobs keep their steps.',
+    'It follows the settings for all workspaces.',
+  ]);
+  assert.deepEqual([questionSays(page), overlayReads(page).length], [['Classic', ['Reading workflow settings…'], ['(Make default)', 'Cancel']], 1]);
+  inList(page, 'confirm app classic')!.click();
+  assert.equal(defaultPosts(page).length, 0);
+  const [first] = overlayReads(page);
+
+  // Another row takes the question over, and the answer for the first one is dropped.
+  await pressRow(page, 'default app quick');
+  assert.deepEqual([list(page).querySelectorAll('.wfl-ask').length, theQuestion(page)!.querySelector('b')!.textContent, listFocus(page)], [1, 'Make Quick the default of app?', 'ask app quick']);
+  assert.ok(!theQuestion(page)!.textContent.includes('It follows'));
+  await answerRequest(page, first!, fileOf(REVIEWED, REVIEW));
+  assert.deepEqual(questionSays(page), ['Quick', ['Reading workflow settings…'], ['(Make default)', 'Cancel']]);
+  await answerRequest(page, overlayReads(page)[1]!, fileOf(REVIEWED, REVIEW));
+  assert.deepEqual([questionSays(page), listFocus(page)], [['Quick', [], ['Make default', 'Cancel']], 'ask app quick']);
+
+  await pressRow(page, 'cancel app quick');
+  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'default app quick', '#workflows']);
+  await pressRow(page, 'default app classic');
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'default app classic', '#workflows']);
+  await answerRequest(page, overlayReads(page).at(-1)!, fileOf(REVIEWED, REVIEW));
+  assert.deepEqual([theQuestion(page), defaultPosts(page).length], [null, 0]);
+
+  // The filter keeps it with its row and closes it without.
+  await pressRow(page, 'default app classic');
+  await filterTo(page, 'app');
+  assert.equal(theQuestion(page)!.querySelector('b')!.textContent, 'Make Classic the default of app?');
+  await filterTo(page, 'web');
+  await filterTo(page, '');
+  assert.equal(theQuestion(page), null);
+  // The next Escape is the page's.
+  await pressRow(page, 'default app classic');
+  await goTo(page, '#stats');
+  await answerRequest(page, overlayReads(page).at(-1)!, fileOf(REVIEWED, REVIEW));
+  await goTo(page, '#workflows');
+  await answerList(page);
+  assert.equal(theQuestion(page), null);
+  page.key('Escape');
+  assert.equal(page.location.hash, '#board');
+});
+
+test('make default: settings that cannot be read, do not pass or name another default than the list each say so in the question and leave nothing to confirm; Reload closes it and reads the list, and a new question can', async () => {
+  const page = await openList();
+  await answerList(page);
+  await pressRow(page, 'default app classic');
+  const says = (...words: string[]): unknown[] => ['Classic', words, ['(Make default)', ...(words.length === 1 ? ['Try again'] : ['Workflow settings']), 'Cancel']];
+  const blocked = (): void => {
+    inList(page, 'confirm app classic')!.click();
+    assert.equal(defaultPosts(page).length, 0);
+  };
+  const unreadable = [
+    { ...fileOf(REVIEWED, REVIEW), check: null }, { ...fileOf(REVIEWED, REVIEW), sha256: 'A'.repeat(64) }, { ...fileOf(REVIEWED, REVIEW), sha256: null }, { ...fileOf(null, REVIEW), sha256: DIGEST }, fileOf(REVIEWED, webSelection()), {}, 'no JSON', null,
+    { ...fileOf(REVIEWED, REVIEW), sha256: [DIGEST] },
+    // A default that is none: my_review is the one of the list, so that only its form is at fault.
+    ...[null, '', 7, ['workflows/app/my_review.yaml'], 'my_review', 'workflows/app/my_review', 'workflows/web/my_review.yaml', 'workflows/app/My review.yaml'].map((own_file) => fileOf(REVIEWED, { ...REVIEW, own_file })),
+    ...[undefined, null, '', ['my_review'], 'My review', 'shared'].map((template_id) => fileOf(REVIEWED, { ...appSelection(), template_id })),
+  ];
+  for (const answered of unreadable) {
+    await answerRequest(page, overlayReads(page).at(-1)!, answered);
+    assert.deepEqual(questionSays(page), says('Workflow settings could not be read.'), JSON.stringify(answered).slice(0, 200));
+    blocked();
+    inList(page, 'reread app classic')!.focus();
+    await pressRow(page, 'reread app classic');
+    // The focus of a control that went is on the question.
+    assert.deepEqual([questionSays(page), listFocus(page)], [['Classic', ['Reading workflow settings…'], ['(Make default)', 'Cancel']], 'ask app classic']);
+  }
+  await answerRequest(page, overlayReads(page).at(-1)!, refusedAs('overlay_unsafe', 'A link.'), 409);
+  assert.deepEqual(questionSays(page), says('Workflow settings could not be read.'));
+  await pressRow(page, 'reread app classic');
+  overlayReads(page).at(-1)!.fail();
+  await page.flush();
+  assert.deepEqual(questionSays(page), says('Workflow settings could not be read.'));
+  await pressRow(page, 'reread app classic');
+  // An answer that does not come within the editor's wait.
+  page.tick(60_000);
+  await page.flush();
+  assert.deepEqual(questionSays(page), says('Workflow settings could not be read.'));
+
+  for (const [at, fault] of [[{ line: 4, column: 3 }, 'Line 4, column 3: Unknown template step.'], [{ line: 4 }, 'Line 4: Unknown template step.'], [{}, 'Unknown template step.']] as const) {
+    await pressRow(page, 'cancel app classic');
+    await pressRow(page, 'default app classic');
+    await answerRequest(page, overlayReads(page).at(-1)!, { content: REVIEWED, sha256: DIGEST, check: refused('Unknown template step.', at).result });
+    assert.deepEqual(questionSays(page), says('Workflow settings could not be read.', fault));
+    assert.equal(inList(page, 'repair app classic')!.getAttribute('href'), '#workflow?ws=app&view=yaml');
+    blocked();
+  }
+
+  // Another default than the list has, by the file's name and by the template.
+  for (const other of [appSelection(), { ...appSelection(), own_file: 'workflows/app/quick.yaml' }]) {
+    await pressRow(page, 'cancel app classic');
+    await pressRow(page, 'default app classic');
+    await answerRequest(page, overlayReads(page).at(-1)!, fileOf(REVIEWED, other));
+    assert.deepEqual(questionSays(page), ['Classic', ['The default changed. Reload the workflows and choose again.'], ['(Make default)', 'Reload', 'Cancel']]);
+    blocked();
+  }
+  const count = listReads(page).length;
+  await pressRow(page, 'reload app classic');
+  assert.deepEqual([theQuestion(page), listReads(page).length, listStatus(page), listFocus(page)], [null, count + 1, 'Reading workflows…', 'default app classic']);
+  // The rows of before stay, and nothing starts from them.
+  await pressRow(page, 'default app classic');
+  assert.equal(theQuestion(page), null);
+  await answerList(page);
+  assert.deepEqual([listStatus(page), listFocus(page)], [null, 'default app classic']);
+  await askClassic(page);
+  await pressRow(page, 'confirm app classic');
+  assert.deepEqual(postedDefaults(page), [['app', { id: 'classic', sha256: DIGEST }]]);
+});
+
+test('make default: a confirmed change sends one write over the digest, says so under the new default with Undo, reads the list again and keeps the focus in the row; Undo sends the former value once and leaves no further Undo', async () => {
+  const page = await openAsked();
+  const confirm = inList(page, 'confirm app classic')!;
+  confirm.click();
+  confirm.click();
+  await page.flush();
+  assert.deepEqual([theQuestion(page), postedDefaults(page), listNotes(page), listFocus(page)], [null, [['app', { id: 'classic', sha256: DIGEST }]], [['Classic', 'Saving default workflow…']], 'default app classic']);
+  assert.equal(inList(page, 'default app classic')!.getAttribute('aria-disabled'), 'true');
+  await pressRow(page, 'default app classic');
+  assert.deepEqual([theQuestion(page), overlayReads(page).length], [null, 1]);
+  await answerRequest(page, defaultPosts(page)[0]!, changedTo('classic', 'my_review'));
+  const done = ['Classic', 'Classic is now the default of app.', 'Undo'];
+  assert.deepEqual([listNotes(page), listReads(page).length, listStatus(page), listFocus(page)], [[done], 2, null, 'default app classic']);
+  await answerList(page, listedWith('classic'));
+  // The action is gone, and the name leads to the settings of the workspace.
+  assert.deepEqual([listNotes(page), listFocus(page), inList(page, 'default app my_review') !== undefined], [[['Classic default', ...done.slice(1)]], 'settings app classic', true]);
+
+  inList(page, 'undo app classic')!.focus();
+  const undo = inList(page, 'undo app classic')!;
+  undo.click();
+  undo.click();
+  await page.flush();
+  assert.deepEqual([postedDefaults(page).slice(1), listNotes(page), listFocus(page)], [[['app', { extends: 'my_review', sha256: NEXT }]], [['Classic default', 'Saving default workflow…']], 'settings app classic']);
+  await answerRequest(page, defaultPosts(page)[1]!, changedTo('my_review', 'classic', DIGEST));
+  // A control that the person moved to keeps the focus.
+  inList(page, 'ticket web classic')!.focus();
+  await answerList(page);
+  assert.deepEqual([listNotes(page), listFocus(page), listReads(page).length], [[['My review default', 'My review is now the default of app.']], 'ticket web classic', 3]);
+  // Told once, it is gone on the next visit.
+  await goTo(page, '#stats');
+  await goTo(page, '#workflows');
+  await answerList(page);
+  assert.deepEqual(listNotes(page), []);
+});
+
+test('make default: only the last confirmed change has Undo, in whatever workspace; a refused Undo takes it away and shows the reason; no read of the list does, and an Undo over settings that changed since meets the conflict', async () => {
+  const page = await openAsked(NOTED);
+  await pressRow(page, 'confirm app classic');
+  await answerRequest(page, defaultPosts(page)[0]!, changedTo('classic', 'my_review'));
+  await answerList(page, [listedWith('classic')[0], NOTED[1]]);
+  await pressRow(page, 'default web notes');
+  await answerRequest(page, overlayReads(page, 'web')[0]!, fileOf(null, webSelection()));
+  // The earlier one stays while the new write can still be refused.
+  await pressRow(page, 'confirm web notes');
+  assert.deepEqual([listNotes(page), postedDefaults(page)[1]], [[['Classic default', 'Classic is now the default of app.', '(Undo)'], ['Notes', 'Saving default workflow…']], ['web', { id: 'notes', sha256: null }]]);
+  await pressRow(page, 'undo app classic');
+  assert.equal(defaultPosts(page).length, 2);
+  await answerRequest(page, defaultPosts(page)[1]!, changedTo('notes', 'shared'));
+  const both = [listedWith('classic')[0], { workspace: 'web', rows: NOTED[1]!.rows.map((row) => ({ ...row, default: row.id === 'notes' })) }];
+  await answerList(page, both);
+  assert.deepEqual(listNotes(page), [['Notes default', 'Notes is now the default of web.', 'Undo']]);
+  await pressRow(page, 'undo web notes');
+  assert.deepEqual(postedDefaults(page)[2], ['web', { extends: 'shared', sha256: NEXT }]);
+  await answerRequest(page, defaultPosts(page)[2]!, refusedAs('overlay_invalid', 'workflows/_shared.yaml:4:3: Unknown template step.'), 400);
+  assert.deepEqual([listNotes(page), inList(page, 'repair web notes')!.getAttribute('href'), listReads(page).length], [[['Notes default', 'workflows/_shared.yaml:4:3: Unknown template step.', 'Workflow settings']], '#workflow?ws=web&view=yaml', 3]);
+  // A refusal holds nothing, and a fault that is not one of the settings has no link to them.
+  await pressRow(page, 'default web classic');
+  assert.deepEqual(listNotes(page), []);
+  await answerRequest(page, overlayReads(page, 'web').at(-1)!, fileOf(REVIEWED, { ...webSelection(), own_file: 'workflows/web/notes.yaml' }));
+  await pressRow(page, 'confirm web classic');
+  await answerRequest(page, defaultPosts(page)[3]!, refusedAs('update_in_progress', 'The factory is being updated.'), 409);
+  assert.deepEqual([listNotes(page), listFocus(page)], [[['Classic', 'The factory is being updated.']], 'default web classic']);
+
+  // Lists without any default, without the workspace, without its rows and with another writer's default.
+  const other = await openAsked();
+  await pressRow(other, 'confirm app classic');
+  await answerRequest(other, defaultPosts(other)[0]!, changedTo('classic', 'my_review'));
+  await answerList(other, listedWith('none'));
+  assert.deepEqual(listNotes(other), [['Classic', 'Classic is now the default of app.', 'Undo']]);
+  for (const [listed, row] of [[[LISTED[1]], 'no row'], [[], 'no row'], [[{ workspace: 'app', rows: null }, LISTED[1]], 'no row'], [LISTED, 'Classic']] as const) {
+    await goTo(other, '#stats');
+    await goTo(other, '#workflows');
+    await answerList(other, listed);
+    assert.deepEqual(listNotes(other), [[row, 'Classic is now the default of app.', 'Undo']], JSON.stringify(listed).slice(0, 100));
+  }
+  await pressRow(other, 'undo app classic');
+  assert.deepEqual(postedDefaults(other)[1], ['app', { extends: 'my_review', sha256: NEXT }]);
+  await answerRequest(other, defaultPosts(other)[1]!, CHANGED, 409);
+  assert.deepEqual(listNotes(other), [['Classic', SETTINGS_CHANGED, 'Reload']]);
+});
+
+test('make default: a receipt that is not one to this write, of a row or of Undo, counts as an unknown outcome', async () => {
+  const receipt = (changes: object): unknown => ({ ok: true, result: { id: 'classic', sha256: NEXT, previous_extends: 'my_review', ...changes } });
+  for (const changes of [
+    { previous_extends: '' }, { previous_extends: null }, { previous_extends: 'My review' }, { previous_extends: ['my_review'] }, { sha256: [NEXT] }, { sha256: NEXT.toUpperCase().replace(/^./, 'A') }, { sha256: null }, { id: ['classic'] }, { id: '' },
+  ]) {
+    const page = await openAsked();
+    await pressRow(page, 'confirm app classic');
+    await answerRequest(page, defaultPosts(page)[0]!, receipt(changes));
+    assert.deepEqual(listNotes(page), [['Classic', DEFAULT_UNKNOWN, 'Reload']], JSON.stringify(changes));
+  }
+  // Undo knows the workflow that it brings back, unless that is the one of the shared settings.
+  for (const [previous, changes, confirmed] of [
+    ['my_review', { id: 'my_review' }, 'My review'], ['my_review', { id: 'quick' }, null], ['my_review', { id: 'classic' }, null], ['my_review', { id: 'my_review', previous_extends: '' }, null],
+    ['shared', { id: 'my_review' }, 'My review'], ['shared', { id: 'shared' }, null], ['shared', { id: 'My review' }, null],
+  ] as const) {
+    const page = await openAsked();
+    await pressRow(page, 'confirm app classic');
+    await answerRequest(page, defaultPosts(page)[0]!, changedTo('classic', previous));
+    await answerList(page, listedWith('classic'));
+    await pressRow(page, 'undo app classic');
+    assert.deepEqual(postedDefaults(page)[1], ['app', { extends: previous, sha256: NEXT }]);
+    await answerRequest(page, defaultPosts(page)[1]!, receipt({ previous_extends: 'classic', ...changes }));
+    const said = confirmed === null ? ['Classic default', DEFAULT_UNKNOWN, 'Reload'] : [confirmed, `${confirmed} is now the default of app.`];
+    assert.deepEqual(listNotes(page), [said], JSON.stringify([previous, changes]));
+  }
+});
+
+test('make default: a Reload whose list leaves the workspace of the write out keeps the hold and the button, and no other workspace sends a write', async () => {
+  for (const [text, status, body] of [[SETTINGS_CHANGED, 409, CHANGED], [DEFAULT_UNKNOWN, 200, {}]] as const) {
+    const page = await openAsked(NOTED);
+    await pressRow(page, 'confirm app classic');
+    await answerRequest(page, defaultPosts(page)[0]!, body, status);
+    for (const left of [[NOTED[1]], [], [NOTED[1]]]) {
+      inList(page, 'reload app classic')!.focus();
+      await pressRow(page, 'reload app classic');
+      await answerList(page, left);
+      assert.deepEqual([listNotes(page), listFocus(page)], [[['no row', text, 'Reload']], 'reload app classic']);
+    }
+    await pressRow(page, 'default web notes');
+    assert.deepEqual([listNotes(page), theQuestion(page), overlayReads(page, 'web').length, defaultPosts(page).length], [[['Notes', text, 'Reload']], null, 0, 1]);
+    // The rows of app end it.
+    await pressRow(page, 'reload web notes');
+    await answerList(page, NOTED);
+    assert.deepEqual(listNotes(page), []);
+    await askClassic(page);
+    await pressRow(page, 'confirm app classic');
+    assert.equal(defaultPosts(page).length, 2);
+  }
+});
+
+test('make default: after a conflict and after an unknown outcome no row, workspace or Undo sends anything until a person had the list read again with the rows of that workspace; a failed Reload and one without them keep Reload', async () => {
+  const unknown: Array<(page: Page, request: FetchRequest) => unknown> = [
+    (_page, request) => request.respond(500, refusedAs('internal_error', 'x')), (_page, request) => request.fail(), (page) => page.tick(60_000), (_page, request) => request.respond(200, 'no JSON'), (_page, request) => request.respond(200, changedTo('quick', 'my_review')),
+    (_page, request) => request.respond(200, changedTo('classic', 'my_review', 'short')), (_page, request) => request.respond(200, { ok: true, result: { id: 'classic', sha256: NEXT } }),
+  ];
+  for (const [text, reply] of [[SETTINGS_CHANGED, (_page: Page, request: FetchRequest) => request.respond(409, CHANGED)] as const, ...unknown.map((each) => [DEFAULT_UNKNOWN, each] as const)]) {
+    const page = await openList();
+    await answerList(page, NOTED);
+    // An Undo of web is there.
+    await pressRow(page, 'default web notes');
+    await answerRequest(page, overlayReads(page, 'web')[0]!, fileOf(null, webSelection()));
+    await pressRow(page, 'confirm web notes');
+    await answerRequest(page, defaultPosts(page)[0]!, changedTo('notes', 'classic'));
+    const now = [NOTED[0]!, { workspace: 'web', rows: NOTED[1]!.rows.map((row) => ({ ...row, default: row.id === 'notes' })) }];
+    await answerList(page, now);
+    await askClassic(page);
+    await pressRow(page, 'confirm app classic');
+    reply(page, defaultPosts(page)[1]!);
+    await page.flush();
+    const held = (row: string, off = false): unknown[] => [[row, text, off ? '(Reload)' : 'Reload']];
+    assert.deepEqual([listNotes(page), listReads(page).length], [held('Classic'), 2], text);
+    assert.equal(inList(page, 'undo web notes'), undefined);
+
+    // Another row, another workspace: the words move there and nothing is read or sent.
+    const requests = page.requests.length;
+    for (const [workspace, id, row] of [['app', 'quick', 'Quick'], ['web', 'classic', 'Classic'], ['app', 'classic', 'Classic']] as const) {
+      await pressRow(page, `default ${workspace} ${id}`);
+      assert.deepEqual([listNotes(page), theQuestion(page), page.requests.length, inList(page, `reload ${workspace} ${id}`) !== undefined], [held(row), null, requests, true]);
+    }
+    // A visit reads the list by itself, which is no Reload.
+    await goTo(page, '#stats');
+    await goTo(page, '#workflows');
+    await answerList(page, now);
+    assert.deepEqual(listNotes(page), held('Classic'));
+    await registered(page, 'app', 'web', 'more');
+    await answerList(page, [...now, { workspace: 'more', rows: [] }]);
+    assert.deepEqual(listNotes(page), held('Classic'));
+
+    // A Reload that fails, then one without the rows of app.
+    await pressRow(page, 'reload app classic');
+    assert.deepEqual([listNotes(page), listStatus(page)], [held('Classic', true), 'Reading workflows…']);
+    listReads(page).at(-1)!.respond(500, '');
+    await page.flush();
+    assert.deepEqual([listNotes(page), listStatus(page), inList(page, 'again') !== undefined], [held('no row'), 'Workflows could not be read.', true]);
+    await pressRow(page, 'again');
+    await answerList(page, [{ workspace: 'app', rows: null }, now[1]!, { workspace: 'more', rows: [] }]);
+    assert.deepEqual(listNotes(page), held('no row'));
+    await pressRow(page, 'default web classic');
+    assert.deepEqual([listNotes(page), defaultPosts(page).length, overlayReads(page, 'web').length], [held('Classic'), 2, 1]);
+
+    await pressRow(page, 'reload web classic');
+    // One more workspace during the read: the read that takes its place is still the one asked for.
+    await registered(page, 'app', 'web');
+    await answerList(page, now);
+    assert.deepEqual([listNotes(page), defaultPosts(page).length], [[], 2]);
+    await askClassic(page);
+    await pressRow(page, 'confirm app classic');
+    assert.equal(defaultPosts(page).length, 3);
+  }
+});
+
+test('make default: a page that is left during the write sends nothing more and is not called back; a visit before the reply shows it saving, one after it the receipt or the words that ask for Reload', async () => {
+  const leave = async (): Promise<Page> => {
+    const page = await openAsked();
+    await pressRow(page, 'confirm app classic');
+    await goTo(page, '#stats');
+    return page;
+  };
+  // Back before the reply, during the read of the visit: the reply asks for a newer one.
+  const before = await leave();
+  await goTo(before, '#workflows');
+  const early = listReads(before).at(-1)!;
+  await answerRequest(before, defaultPosts(before)[0]!, changedTo('classic', 'my_review'));
+  assert.equal(listReads(before).length, 3);
+  await answerList(before, listedWith('classic'));
+  await answerList(before, LISTED, early);
+  assert.deepEqual([listNotes(before), listFocus(before)], [[['Classic default', 'Classic is now the default of app.', 'Undo']], 'Workflows']);
+  const saving = await leave();
+  await goTo(saving, '#workflows');
+  await answerList(saving);
+  assert.deepEqual([listNotes(saving), inList(saving, 'default app classic')!.getAttribute('aria-disabled')], [[['Classic', 'Saving default workflow…']], 'true']);
+  await pressRow(saving, 'default app classic');
+  assert.deepEqual([theQuestion(saving), defaultPosts(saving).length], [null, 1]);
+
+  // The reply on another page: it stays there, reads no list and moves no focus.
+  for (const [answered, status, note, listed] of [
+    [changedTo('classic', 'my_review'), 200, ['Classic default', 'Classic is now the default of app.', 'Undo'], listedWith('classic')], [CHANGED, 409, ['Classic', SETTINGS_CHANGED, 'Reload'], LISTED],
+    [{}, 200, ['Classic', DEFAULT_UNKNOWN, 'Reload'], LISTED], [refusedAs('overlay_invalid', 'No.'), 400, ['Classic', 'No.', 'Workflow settings'], LISTED],
+  ] as const) {
+    const page = await leave();
+    const [at, reads] = [page.document.activeElement, listReads(page).length];
+    await answerRequest(page, defaultPosts(page)[0]!, answered, status);
+    assert.deepEqual([page.location.hash, list(page).hidden, listReads(page).length, page.document.activeElement === at], ['#stats', true, reads, true]);
+    await goTo(page, '#workflows');
+    await answerList(page, listed);
+    assert.deepEqual([listNotes(page), listFocus(page)], [[note], 'Workflows']);
+  }
+});
+
+test('make default: a list that never answers after a return to the page ends after the wait and shows the words that ask for Reload, with Try again and nothing sent, whether the write ended before or after the return', async () => {
+  type Wait = Page['timers'][number];
+  // The wait that this step begins. The Board and Stats have timers of the same length, so none of them is opened here.
+  const waitOf = async (page: Page, step: () => Promise<void>): Promise<Wait> => {
+    const count = page.timers.length;
+    await step();
+    const begun = page.timers.slice(count).filter(({ ms, cleared }) => ms === 60_000 && !cleared);
+    assert.equal(begun.length, 1);
+    return begun[0]!;
+  };
+  const over = async (page: Page): Promise<void> => {
+    page.tick(60_000);
+    await page.flush();
+  };
+  const endings: Array<[string, (request: FetchRequest, wait: Wait) => unknown]> = [
+    [DEFAULT_UNKNOWN, (_request, wait) => wait.fire()], [DEFAULT_UNKNOWN, (request) => request.fail()], [SETTINGS_CHANGED, (request) => request.respond(409, CHANGED)],
+  ];
+  // A read that takes the place of the one of the return: none, one for a workspace that was added
+  // meanwhile, and one for an answer of another registry than the page then knew.
+  const replaced = async (page: Page, how: string): Promise<void> => {
+    const count = listReads(page).length;
+    if (how === 'added') {
+      await registered(page, 'app', 'web', 'more');
+    } else if (how === 'answered') {
+      await registered(page, 'app');
+      await answerList(page, NOTED);
+    }
+    assert.equal(listReads(page).length, count + (how === 'none' ? 0 : 1), how);
+  };
+  for (const [text, end] of endings) {
+    for (const when of ['before', 'after']) {
+      for (const how of ['none', 'added', 'answered']) {
+        const page = how === 'answered' ? await openEarly() : await openList('#workspaces');
+        await answerList(page, NOTED);
+        await askClassic(page);
+        const wait = await waitOf(page, () => pressRow(page, 'confirm app classic'));
+        await goTo(page, '#workspaces');
+        const [write] = defaultPosts(page);
+        if (when === 'before') {
+          end(write!, wait);
+          await page.flush();
+        }
+        await goTo(page, '#workflows');
+        if (when === 'after') {
+          end(write!, wait);
+          await page.flush();
+        }
+        await replaced(page, how);
+        const label = JSON.stringify([text, when, how]);
+        assert.deepEqual([listStatus(page), listNotes(page)], ['Reading workflows…', []], label);
+        const late = listReads(page).at(-1)!;
+        await over(page);
+        const held = ['Workflows could not be read.', [['no row', text, 'Reload']], true];
+        const shown = (): unknown[] => [listStatus(page), listNotes(page), inList(page, 'again') !== undefined];
+        assert.deepEqual(shown(), held, label);
+        // Its answer after the wait changes nothing. A Reload without an answer keeps the hold, too.
+        await answerList(page, NOTED, late);
+        assert.deepEqual(shown(), held, label);
+        await pressRow(page, 'reload app classic');
+        await over(page);
+        assert.deepEqual(shown(), held, label);
+        await pressRow(page, 'reload app classic');
+        await answerList(page, NOTED);
+        assert.deepEqual([listStatus(page), listNotes(page), defaultPosts(page).length], [null, [], 1], label);
+        await askClassic(page);
+      }
+    }
+  }
+
+  // The read ends while the write still waits: it says so, and the end of the write then asks for Reload.
+  const page = await openList('#workspaces');
+  await answerList(page, NOTED);
+  await askClassic(page);
+  await pressRow(page, 'confirm app classic');
+  await goTo(page, '#workspaces');
+  (await waitOf(page, () => goTo(page, '#workflows'))).fire();
+  await page.flush();
+  assert.deepEqual([listStatus(page), listNotes(page)], ['Workflows could not be read.', [['no row', 'Saving default workflow…']]]);
+  await over(page);
+  assert.deepEqual([listStatus(page), listNotes(page), inList(page, 'again') !== undefined], ['Workflows could not be read.', [['no row', DEFAULT_UNKNOWN, 'Reload']], true]);
+});
+
+test('make default: settings for all workspaces that are opened during the write are read again after its reply, so that a Save there goes out', async () => {
+  for (const [reply, status] of [[changedTo('classic', 'my_review'), 200], [{}, 200]] as const) {
+    const page = await openAsked();
+    await pressRow(page, 'confirm app classic');
+    await goTo(page, '#workflow?ws=_shared&view=yaml');
+    const shared = { ...appSelection(), workspace: '_shared' };
+    const count = reads(page).length;
+    reads(page).at(-1)!.respond(200, editable(shared));
+    await page.flush();
+    await answerRequest(page, overlayReads(page, '_shared').at(-1)!, fileOf(STARTER, shared));
+    await answerRequest(page, defaultPosts(page)[0]!, reply, status);
+    assert.deepEqual([reads(page).length, checksOf(page, '_shared').length], [count + 1, 1]);
+    checked(checksOf(page, '_shared')[0]!, shared);
+    await answerRequest(page, reads(page).at(-1)!, editable(shared));
+    await typeInto(page, `${STARTER}# more\n`);
+    page.tick(300);
+    await page.flush();
+    checked(checksOf(page, '_shared').at(-1)!, shared);
+    await page.flush();
+    await press(page, 'save');
+    assert.equal(savesOf(page, '_shared').length, 1);
+  }
+});
+
+test('make default over the real files: a file of differences is named after itself, not after its template', async () => {
+  await withOwn('differences', { 'app/careful': 'schema_version: 1\nextends: classic\nsteps:\n  codex_gate: {effort: low}\n' }, async (world) => {
+    const page = await openPage('#workflows');
+    await world.settle(page);
+    await pressRow(page, 'default app careful');
+    await world.settle(page);
+    await pressRow(page, 'confirm app careful');
+    await world.settle(page);
+    assert.deepEqual([(await world.bytes('app')).toString('utf8'), listNotes(page)], ['schema_version: 1\nextends: careful\n', [['Careful default', 'Careful is now the default of app.', 'Undo']]]);
+    // The next question compares the default by the same name.
+    await pressRow(page, 'default app classic');
+    await world.settle(page);
+    assert.deepEqual(questionSays(page), ['Classic', [], ['Make default', 'Cancel']]);
+  });
+});
+
+test('make default over the real files: from shared Classic to an own workflow and back, by Undo and by the row of Classic, the settings say shared; an unsaved draft of them stays and its Save meets the conflict; New ticket opens with the saved default', async () => {
+  await withOwn('default', { _shared: 'schema_version: 1\nextends: classic\n', app: 'schema_version: 1\nextends: shared\n', 'app/two': ownYaml('other', 'The second.').replace('id: other', 'id: two') }, async (world) => {
+    const base = async (): Promise<string> => /^extends: (.*)$/m.exec((await world.bytes('app')).toString('utf8'))![1]!;
+    const { page } = await openWithHistory('#workflow?ws=app&view=yaml');
+    await world.settle(page);
+    const draft = `${source(page).value}# mine\n`;
+    await typeInto(page, draft);
+    page.tick(300);
+    await world.settle(page);
+    assert.equal(status(page), 'The draft passes its checks; it is not saved yet.');
+    await goTo(page, '#workflows');
+    await world.settle(page);
+
+    const make = async (id: string): Promise<void> => {
+      await pressRow(page, `default app ${id}`);
+      await world.settle(page);
+      assert.equal(theQuestion(page)!.textContent.includes('It follows the settings for all workspaces.'), id === 'classic');
+      await pressRow(page, `confirm app ${id}`);
+      await world.settle(page);
+    };
+    await make('two');
+    assert.deepEqual([await base(), listNotes(page), listFocus(page)], ['two', [['Two default', 'Two is now the default of app.', 'Undo']], 'settings app two']);
+    await pressRow(page, 'undo app two');
+    await world.settle(page);
+    assert.deepEqual([await base(), listNotes(page)], ['shared', [['Classic default', 'Classic is now the default of app.']]]);
+    await make('two');
+    await make('classic');
+    assert.equal(await base(), 'shared');
+    await make('two');
+
+    // New ticket has the choices of the factory's own list, whose default is the saved one.
+    const ticket = await openPage('#new-ticket');
+    const asked = ticket.requests.filter(({ path }) => path.startsWith('api/workflows?')).at(-1)!;
+    const rows = (await workflowList(world.configRoot)).workspaces[0]!.rows!;
+    await answerRequest(ticket, asked, { workspaces: ['app'], selection: appSelection(), ticket_workflows: rows });
+    assert.deepEqual(ticket.$('ticket-workflows').querySelectorAll('input').filter((radio) => radio.checked).map((radio) => radio.value), ['two']);
+
+    await goTo(page, '#workflow?ws=app&view=yaml');
+    await world.settle(page);
+    assert.equal(source(page).value, draft);
+    page.tick(300);
+    await world.settle(page);
+    await press(page, 'save');
+    await world.settle(page);
+    assert.deepEqual([source(page).value, await base()], [draft, 'two']);
+    assert.match(status(page)!, /^The file changed since it was read; your draft is kept\./);
+  });
 });

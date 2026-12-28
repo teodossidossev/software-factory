@@ -1621,6 +1621,8 @@ interface WorkflowListRow extends TicketWorkflowChoice {
   changed_at: string | null;
   // True when the own file can be downloaded, also when it is no usable workflow.
   exportable: boolean;
+  // True for the factory's workflow that the settings for all workspaces extend: made the default from its row, it follows them.
+  follows_shared: boolean;
 }
 
 interface WorkflowListPayload {
@@ -1723,6 +1725,13 @@ type WorkflowOverlayPreview =
 interface WorkflowOverlaySaved {
   sha256: string;
   projection: Extract<WorkflowViewSelection, { state: 'ok' }>;
+}
+
+// The receipt of a changed default. Undo sends previous_extends over sha256.
+interface WorkflowDefaultSaved {
+  id: string;
+  sha256: string;
+  previous_extends: string;
 }
 
 // A check that is off is unconfigured and counts as healthy.

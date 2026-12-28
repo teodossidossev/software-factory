@@ -1,4 +1,5 @@
-// Read, preview and save workflows/<workspace>.yaml drafts in the settings folder.
+// Read, preview and save workflows/<workspace>.yaml drafts in the settings folder, and change the one
+// value in it that names the workspace's default.
 // Pin the workflows directory while accessing an overlay to avoid following a swapped symlink.
 // Take the shared lock first so shared and workspace saves cannot race each other's validation.
 import { createHash } from 'node:crypto';
@@ -7,6 +8,7 @@ import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import type { Config } from './config.js';
 import { projectWorkflowView, type WorkflowViewProjection } from './dashboard-workflow.js';
+import { followsShared } from './dashboard-workflow-catalog.js';
 import { reachOf, readsShared, workspaceNames } from './dashboard-workflow-choices.js';
 import { FactoryError } from './errors.js';
 import { withLock } from './pid-lock.js';
@@ -14,11 +16,11 @@ import { shownChatGptList } from './planning-skills.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace, type WorkspaceEntry } from './registry.js';
 import { skillMembers } from './skills.js';
 import { type BuiltWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { addWorkflowStep, changeWorkflowText, insertedAction, removeWorkflowStep, type WorkflowEdit, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from './workflow-edit.js';
+import { addWorkflowStep, changeWorkflowBase, changeWorkflowText, insertedAction, removeWorkflowStep, type WorkflowEdit, type WorkflowNewStep, type WorkflowValue, workflowPlaces } from './workflow-edit.js';
 import { handlerIn, ownStep } from './workflow-graph.js';
 import { MESSAGE_HANDLER } from './workflow-schema.js';
 import { validateWorkflowLayers } from './workflow-snapshot.js';
-import { isOwnFile, openFolder, pinnedFolder, readForEdit, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE, UnsafeEntry } from './workflow-source.js';
+import { CLASSIC, type Diagnostic, hasOwnWorkflow, isOwnFile, openFolder, pinnedFolder, readForEdit, readOverlay, settingsLabel, SHARED_BASE, SHARED_FILE, UnsafeEntry } from './workflow-source.js';
 
 // The limit is in UTF-8 bytes.
 export const MAX_OVERLAY_BYTES = 65_536;
@@ -61,6 +63,15 @@ const SHARED_PREVIEW = 'Set per workspace: the shared settings file cannot set a
 const refusal = (code: keyof typeof OVERLAY_ERRORS): FactoryError => new FactoryError(code, OVERLAY_ERRORS[code]);
 const SHARED_LABEL = settingsLabel(SHARED_FILE);
 // Replace errors that echo a shared step's preview key so they do not expose the step name.
+const shownMessage = ({ file, path, message }: Diagnostic): string => (file === SHARED_LABEL && path.startsWith('steps.') && message.includes(path) ? SHARED_PREVIEW : message);
+// The first fault with its file, line and column.
+function locatedMessage({ diagnostics: [first] }: WorkflowError): string {
+  if (first === undefined) {
+    return INVALID;
+  }
+  const at = [first.line, first.column].filter((part) => part !== undefined).map((part) => `:${part}`).join('');
+  return `${first.file}${at}: ${shownMessage(first)}`;
+}
 // Prefix errors from the shared file when checking a workspace draft. An error in the workspace's own
 // workflow that the draft extends also says its line and column, because it has no place in the draft.
 function firstMessage(error: WorkflowError, workspace: string): string {
@@ -69,13 +80,9 @@ function firstMessage(error: WorkflowError, workspace: string): string {
     return INVALID;
   }
   if (isOwnFile(first.file, workspace)) {
-    return `${first.file}${first.line === undefined ? '' : `:${first.line}:${first.column}`}: ${first.message}`;
+    return locatedMessage(error);
   }
-  if (first.file !== SHARED_LABEL) {
-    return first.message;
-  }
-  const message = first.path.startsWith('steps.') && first.message.includes(first.path) ? SHARED_PREVIEW : first.message;
-  return workspace === SHARED_FILE ? message : `${first.file}: ${message}`;
+  return first.file === SHARED_LABEL && workspace !== SHARED_FILE ? `${first.file}: ${shownMessage(first)}` : shownMessage(first);
 }
 const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
 export const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
@@ -171,6 +178,14 @@ async function hasShared(dir: string): Promise<boolean> {
 }
 
 // Decode strictly and keep the BOM so the editor preserves the source bytes.
+function decoded(bytes: Buffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch { // Invalid UTF-8 gets a fixed refusal to avoid exposing the bytes.
+    throw new FactoryError('overlay_invalid', OVERLAY_UNDECODABLE);
+  }
+}
+
 export async function readWorkflowOverlay(workspace: string, configRoot: string): Promise<OverlaySource> {
   await checkRegistered(workspace, configRoot);
   const found = await inWorkflows(configRoot, false, async (dir) => {
@@ -181,13 +196,7 @@ export async function readWorkflowOverlay(workspace: string, configRoot: string)
   if (bytes === undefined) {
     return { content: null, sha256: null, ...(found?.shared === true ? { starter: SHARED_STARTER } : {}) };
   }
-  let content: string;
-  try {
-    content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch { // Invalid UTF-8 gets a fixed refusal to avoid exposing the bytes.
-    throw new FactoryError('overlay_invalid', OVERLAY_UNDECODABLE);
-  }
-  return { content, sha256: digest(bytes) };
+  return { content: decoded(bytes), sha256: digest(bytes) };
 }
 
 // The added step names action skill. A draft can bind it to a handler that cannot read the change.
@@ -265,6 +274,18 @@ async function checkReaders(content: string, template: string, service: OverlayS
   }
 }
 
+// Check a workspace's settings. Without content they are what its file says, or what it inherits
+// without one.
+async function checkSettings(workspace: string, content: string | undefined, service: OverlayService, added?: string): Promise<{ loaded: BuiltWorkflow; entry: WorkspaceEntry }> {
+  const resolved = await floorWorkspace(workspace, service.configRoot);
+  const { workspaces } = await loadRegistry(service.configRoot);
+  if (!Object.hasOwn(workspaces, workspace)) {
+    throw refusal('workspace_invalid');
+  }
+  const entry = workspaces[workspace]!;
+  return { loaded: await checkLayers(resolved, entry, content === undefined ? {} : { text: content }, service, added), entry };
+}
+
 async function checkDraft(workspace: string, content: string, service: OverlayService, { added, removed }: { added?: string | undefined; removed?: string | undefined } = {}): Promise<WorkflowViewProjection> {
   const { config, configRoot } = service;
   if (workspace === SHARED_FILE) {
@@ -280,13 +301,7 @@ async function checkDraft(workspace: string, content: string, service: OverlaySe
     // Compute reach for the draft's choices, including steps that exist only in the draft.
     return { ...projection, reach: await reachOf(projection, workspaceNames((await loadRegistry(configRoot)).workspaces), configRoot) };
   }
-  const resolved = await floorWorkspace(workspace, configRoot);
-  const { workspaces } = await loadRegistry(configRoot);
-  if (!Object.hasOwn(workspaces, workspace)) {
-    throw refusal('workspace_invalid');
-  }
-  const entry = workspaces[workspace]!;
-  const loaded = await checkLayers(resolved, entry, { text: content }, service, added);
+  const { loaded, entry } = await checkSettings(workspace, content, service, added);
   if (removed !== undefined) {
     checkRemoved(workspace, loaded, removed);
   }
@@ -359,5 +374,61 @@ export async function saveWorkflowOverlay(workspace: string, content: string, sh
     await writeFileAtomic(join(dir, `${workspace}.yaml`), bytes, 0o600);
     return { sha256: digest(bytes), projection };
   })).catch(unsafeRefused);
+  return saved!;
+}
+
+// id: a workflow of the list, for which the save decides what extends has to say. extends: that value
+// itself, which Undo brings back as it was.
+export type WorkflowDefaultChoice = { id: string } | { extends: string };
+// id is the one that a Task selects the default by. previous_extends is what extends said before, or
+// what the workspace followed without a file.
+export type WorkflowDefaultSaved = { id: string; sha256: string; previous_extends: string };
+
+// Whether the file is still the one with this digest, or still absent for null. One that has become
+// too large, may not be read or is no file to edit is another one.
+async function isUnchanged(dir: string, workspace: string, sha256: string | null): Promise<boolean> {
+  try {
+    const found = await readForEdit(join(dir, `${workspace}.yaml`), MAX_OVERLAY_BYTES);
+    return found !== 'too_large' && (found === undefined ? null : digest(found)) === sha256;
+  } catch (error) {
+    if (error instanceof UnsafeEntry || errorCode(error) === 'EACCES') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+// Change only what a workspace's settings extend, or make the settings file with nothing else in it.
+// The settings have to pass their check before the change and after it. A person's editor takes no
+// lock, so the file is compared once more right before it is replaced.
+export async function setWorkflowDefault(workspace: string, choice: WorkflowDefaultChoice, sha256: string | null, service: OverlayService): Promise<WorkflowDefaultSaved> {
+  const { configRoot } = service;
+  if (workspace === SHARED_FILE) {
+    throw refusal('workspace_invalid');
+  }
+  await checkRegistered(workspace, configRoot);
+  const saved = await inWorkflows(configRoot, true, (dir) => withWorkflowLocks(dir, workspace, async () => {
+    const current = await overlayBytes(dir, workspace);
+    if ((current === undefined ? null : digest(current)) !== sha256) {
+      throw refusal('overlay_changed');
+    }
+    const text = current === undefined ? undefined : decoded(current);
+    const { loaded: before } = await checkSettings(workspace, text, service);
+    const base = 'extends' in choice ? choice.extends
+      : await followsShared(configRoot, choice.id, await hasOwnWorkflow(configRoot, workspace, choice.id)) ? SHARED_BASE : choice.id;
+    const edited = changeWorkflowBase(text ?? STARTER, base);
+    if ('refused' in edited) {
+      throw new WorkflowError([{ file: settingsLabel(workspace), line: edited.line, path: 'extends', message: edited.refused }]);
+    }
+    const bytes = checkSize(edited.content);
+    const { loaded } = await checkSettings(workspace, edited.content, service);
+    if (!await isUnchanged(dir, workspace, sha256)) {
+      throw refusal('overlay_changed');
+    }
+    await writeFileAtomic(join(dir, `${workspace}.yaml`), bytes, 0o600);
+    return { id: loaded.id, sha256: digest(bytes), previous_extends: text !== undefined ? edited.previous : before.shared === undefined ? CLASSIC : SHARED_BASE };
+  })).catch((error: unknown) => {
+    throw error instanceof WorkflowError ? new FactoryError('overlay_invalid', locatedMessage(error)) : error;
+  }).catch(unsafeRefused);
   return saved!;
 }

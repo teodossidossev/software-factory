@@ -1,7 +1,7 @@
 // An own step uses the last review's answer format for its result and Stream event.
 import { FactoryError } from './errors.js';
 import type { EventRecord } from './job-events.js';
-import type { Job } from './jobs.js';
+import type { GateTokens, Job } from './jobs.js';
 import { type LastReviewOutput, lastReviewComments } from './last-review.js';
 import { type OwnFileName, readOwnFileNames } from './own-files.js';
 import type { StructuredOutcome } from './review.js';
@@ -17,7 +17,13 @@ export interface OwnCommandEnd { exitCode: number | null; lines: string }
 // What a person answered at a step. The text is redacted.
 export interface OwnAnswer { yes: boolean; text: string }
 
-export type OwnStepOutcome = StructuredOutcome<LastReviewOutput> & { timedOut?: boolean } & ({ command?: OwnCommandEnd; answer?: undefined } | { command?: undefined; answer?: OwnAnswer });
+// How Codex read a step. Null tokens are unknown. The model and the effort are those of its session, or
+// null where nobody named them.
+export interface CodexReading { tokens: GateTokens | null; model: string | null; effort: string | null }
+
+// codex is there only when Codex is the step's reader, also when no session of it started. The usage
+// of the outcome is Claude's and says nothing then.
+export type OwnStepOutcome = StructuredOutcome<LastReviewOutput> & { timedOut?: boolean; codex?: CodexReading } & ({ command?: OwnCommandEnd; answer?: undefined } | { command?: undefined; answer?: OwnAnswer });
 
 // A command's last lines and a person's words come ready, also after a failure.
 export const leftText = (outcome: OwnStepOutcome, scrub: Scrub): string => outcome.command?.lines ?? outcome.answer?.text ?? (outcome.ok ? safeText(outcome.output.summary, scrub) : '');
@@ -46,9 +52,13 @@ export function ownStepResult(iteration: number, stepId: string, output: LastRev
 
 type OwnStepEvent = Extract<EventRecord, { type: 'own_step' }>;
 
+// What the event says of a reading by Codex. Unknown tokens are left out.
+export const codexFields = (codex: Pick<CodexReading, 'tokens'> | undefined): Pick<OwnStepEvent, 'executor' | 'tokens'> =>
+  (codex === undefined ? {} : { executor: 'codex', ...(codex.tokens === null ? {} : { tokens: codex.tokens }) });
+
 // If ref is absent, the event has no published result to show in the Stream, and no judgement stands.
-export function ownStepEvent(stepId: string, outcome: OwnStepOutcome, mode: OwnFindings, ref: ResultAttemptRef | undefined, scrub: Scrub): Pick<OwnStepEvent, 'type' | 'step' | 'attempt' | 'summary' | 'comments' | 'to_fix' | 'exit_code' | 'answer' | 'changes_requested' | 'error' | 'timed_out'> {
-  const base = { type: 'own_step' as const, step: stepId, attempt: ref?.id ?? null, ...endField(outcome) };
+export function ownStepEvent(stepId: string, outcome: OwnStepOutcome, mode: OwnFindings, ref: ResultAttemptRef | undefined, scrub: Scrub): Pick<OwnStepEvent, 'type' | 'step' | 'attempt' | 'summary' | 'comments' | 'to_fix' | 'exit_code' | 'answer' | 'changes_requested' | 'error' | 'timed_out' | 'executor' | 'tokens'> {
+  const base = { type: 'own_step' as const, step: stepId, attempt: ref?.id ?? null, ...endField(outcome), ...codexFields(outcome.codex) };
   if (!outcome.ok) {
     // A command's error says that it reached its time limit.
     return { ...base, summary: leftText(outcome, scrub), comments: 0, to_fix: 0, error: safeText(outcome.message, scrub), ...(outcome.timedOut === true && outcome.command === undefined ? { timed_out: true as const } : {}) };
@@ -77,8 +87,21 @@ export interface OwnStepShown {
   attempt?: string;
   // Only where a person answered.
   answer?: 'yes' | 'no';
+  // Only where Codex read. The tokens are left out when they are unknown.
+  executor?: 'codex';
+  tokens?: GateTokens;
   error: string | null;
   findings: ResultFinding[];
+}
+
+// The reader and the tokens that an event names. Tokens that are not three counts are unknown.
+export function codexShown({ executor, tokens }: Record<string, unknown>): Pick<OwnStepShown, 'executor' | 'tokens'> {
+  if (executor !== 'codex') {
+    return {};
+  }
+  const { input, cached_input, output } = (tokens ?? {}) as Partial<Record<keyof GateTokens, unknown>>;
+  const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+  return { executor, ...(isCount(input) && isCount(cached_input) && isCount(output) && input + cached_input + output > 0 ? { tokens: { input, cached_input, output } } : {}) };
 }
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
@@ -105,7 +128,7 @@ export async function ownStepShown(record: Record<string, unknown>, iteration: n
     step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files, attempt: String(record.attempt) }),
     ...(changes === undefined ? {} : { changes_requested: changes }),
     ...(record.exit_code === undefined ? {} : { exit_code: typeof record.exit_code === 'number' ? record.exit_code : null }),
-    ...(record.answer === 'yes' || record.answer === 'no' ? { answer: record.answer } : {}), error, findings: named?.findings ?? [],
+    ...(record.answer === 'yes' || record.answer === 'no' ? { answer: record.answer } : {}), ...codexShown(record), error, findings: named?.findings ?? [],
   };
 }
 

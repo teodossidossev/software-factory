@@ -34,6 +34,7 @@ import { buildWorkflow } from '../src/workflow.js';
 import { changeWorkflowText, workflowPlaces, type WorkflowValue } from '../src/workflow-edit.js';
 import { checkWorkflowFile, deleteWorkflowFile, restoreWorkflowFile, saveWorkflowFile } from '../src/workflow-file-edit.js';
 import { openWorkflowOverlay, previewWorkflowOverlay, saveWorkflowOverlay, setWorkflowDefault } from '../src/workflow-overlay.js';
+import { CODEX_EFFORTS } from '../src/workflow-schema.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 import { newEnv, newRepo } from './support/harness.js';
 import { pushedJob } from './support/merged.js';
@@ -5856,6 +5857,55 @@ flow:
     await says('app', [
       ['reader', JUDGES, `${FAILS} · set for this workspace`, []], ['judge', READS, 'stays as comments · set for this workspace', []], PLAN,
     ]);
+  });
+});
+
+test('a job\'s step that Codex reads names Codex on the rail and in its details, with the settings of Codex and without a turn limit, in a workflow of its own and before the reviews', async (t) => {
+  await installTdd(t);
+  const workflow = `schema_version: 1
+id: quick-look
+flow:
+  id: readers
+  kind: sequential
+  children:
+    - {id: reader, executor: codex, action: skill, skills: [tdd]}
+    - {id: judge, executor: codex, action: skill, skills: [tdd], findings: fail, model: gpt-5.6-terra, effort: low}
+    - {id: beside, action: skill, skills: [tdd]}
+`;
+  const web = `${STARTER}insert_after:\n  - after: implement\n    step: {id: look, executor: codex, action: skill, skills: [tdd]}\n`;
+  await withWorld({ 'app/quick-look': workflow, app: 'schema_version: 1\nextends: quick-look\n', web }, async (world) => {
+    const shown = async (workspace: string, id: string) => {
+      const page = await openCompare(world, `#workflow?ws=${workspace}`);
+      stepButton(page, id).click();
+      await world.settle(page);
+      const row = root(page).querySelectorAll('li').find((node) => node.dataset.wfrow === id)!;
+      const tags = [own(row, 'wp-title')[0]!, inspector(page)].map((node) => node.querySelectorAll('.wp-tag').map((tag) => `${tag.textContent}:${tag.className}`));
+      return { page, tags, does: own(row, 'wp-does')[0]!.textContent, purpose: inspector(page).querySelector('.wf-purpose')!.textContent, settings: partOf(page, 'Settings')!.textContent };
+    };
+    const TAG = ['Codex:wp-tag wp-a-codex'];
+    for (const [workspace, id, does] of [
+      ['app', 'reader', 'Codex reads the repository by the skill tdd. Its comments stay on the job\'s page.'],
+      ['app', 'judge', 'Codex reads the repository by the skill tdd. A comment asking for a change fails the step.'],
+      ['web', 'look', 'Codex reads the change by the skill tdd. What it asks to change goes to a fix before the reviews.'],
+    ] as const) {
+      const { page, tags, does: said, purpose, settings } = await shown(workspace, id);
+      assert.deepEqual([tags, said, purpose], [[TAG, TAG], does, `Codex ${does}`], id);
+      assert.doesNotMatch(settings, /Turn limit|SF_REVIEW|Claude/, id);
+      const { Model: model, Effort: effort } = settingRows(page);
+      if (id === 'judge') {
+        assert.deepEqual([model, effort].map((value) => value!.split(' · ')[0]), ['gpt-5.6-terra', 'low']);
+      } else {
+        assert.match(`${model} ${effort}`, /SF_CODEX_MODEL.*SF_CODEX_EFFORT/, id);
+      }
+      // Its own workflow is changed in its file. Beside the factory's steps the efforts are those of Codex.
+      if (workspace === 'web') {
+        assert.deepEqual(offered(page, `steps.${id}.effort`).map((choice) => choice.replace('*', '')), CODEX_EFFORTS);
+      }
+    }
+    // A step that Claude reads beside them keeps its turn limit.
+    const beside = await shown('app', 'beside');
+    assert.deepEqual(beside.tags[0], ['Claude:wp-tag wp-a-claude']);
+    assert.match(beside.settings, /Turn limit/);
   });
 });
 

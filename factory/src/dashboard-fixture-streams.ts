@@ -57,7 +57,7 @@ export const COMPLETED_STREAM: StreamEntry[] = [
   { k: '1', ts: at('10:48'), it: 0, who: 'claude', t: 'own_step', step: 'read_greetings', summary: 'The three greetings are a formal one, a casual one and one with the reader’s name.', comments: 0, to_fix: 0, error: null, findings: [] },
   { k: '2', ts: at('10:49'), it: 0, who: 'factory', t: 'own_step', step: 'count_letters', summary: LETTERS.map((row) => row.join(' ')).join('\n'), comments: 0, to_fix: 0, files: LETTER_FILES.map(({ path, bytes }) => ({ path, bytes })), attempt: LETTERS_SESSION, exit_code: 0, error: null, findings: [] },
   { k: '3', ts: at('10:52'), it: 0, who: 'you', t: 'own_step', step: 'go_on', summary: GO_ON_WORDS, comments: 0, to_fix: 0, answer: 'yes', error: null, findings: [] },
-  { k: '4', ts: at('10:59'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 0, to_fix: 0, error: null, findings: [] },
+  { k: '4', ts: at('10:59'), it: 0, who: 'codex', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 0, to_fix: 0, executor: 'codex', tokens: { input: 1050, cached_input: 640, output: 150 }, error: null, findings: [] },
   { k: '5', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'completed', code: null, msg: null },
 ];
 
@@ -132,6 +132,7 @@ export function ownResults(stream: readonly StreamEntry[]): NonNullable<JobDetai
     const [started, ended] = [stream[index - 1]!.ts!, entry.ts!];
     const id = (suffix: string): string => `${started.replace(/[-:.]/gu, '')}-${suffix}000000${entry.k}`;
     const session = entry.exit_code === undefined && entry.answer === undefined;
+    const codex = entry.executor === 'codex';
     return [{
       schema_version: 1 as const, step: 'skill' as const, step_id: entry.step, attempt: entry.attempt ?? id('0'), iteration: 0, status: entry.error === null ? 'pass' as const : 'fail' as const,
       reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [], findings: entry.findings,
@@ -142,8 +143,8 @@ export function ownResults(stream: readonly StreamEntry[]): NonNullable<JobDetai
         ...(entry.files === undefined ? {} : { files: entry.files.map((file) => ({ ...file, sha256: 'a'.repeat(64) })) }),
       },
       metrics: {
-        seconds: (Date.parse(ended) - Date.parse(started)) / 1000, cost_usd: session ? SESSION_COST : 0, tokens: null, model: session ? 'claude-opus-5-5' : null, model_version: null,
-        effort: session ? 'high' : null, role: 'advisory' as const,
+        seconds: (Date.parse(ended) - Date.parse(started)) / 1000, cost_usd: codex ? null : session ? SESSION_COST : 0, tokens: entry.tokens ?? null,
+        model: codex ? 'gpt-5.6-codex' : session ? 'claude-opus-5-5' : null, model_version: null, effort: session ? 'high' : null, role: 'advisory' as const, ...(codex ? { executor: 'codex' as const } : {}),
       },
     }];
   });

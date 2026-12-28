@@ -47,6 +47,7 @@ import { DEFAULT_TASK_CHECK_POLICY, policyOf, resolveTaskCheckPolicy, rulesBudge
 import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview, taskWriteFiles } from '../src/task-file.js';
 import { evaluateSequential } from '../src/workflow-evaluator.js';
 import { taskWorkflow } from '../src/task-workflow.js';
+import { codexReads } from '../src/workflow-agent.js';
 import { ownSequence } from '../src/workflow-graph.js';
 import { ownWarnings, questionLine } from '../src/workflow-own.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
@@ -3375,7 +3376,7 @@ test('an own step: a workspace turns the shared step\'s findings, model and skil
 });
 
 const NO_SKILL = 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].';
-const CODEX_PLAN_ONLY = 'In a job only Claude runs a step with the action skill: write executor: claude. Codex can run one beside the plan check (after: task_check).';
+const ONLY_READERS = 'Write executor: claude or executor: codex for a skill step.';
 const PLACE = 'A step with the action skill stands right after implement in the job\'s own sequence: insert it with after: implement.';
 
 test('an own step refused, each at its line in words that say what to write: no skill, another place, a second one, a field it does not take, another executor, and findings on any other step', async () => {
@@ -3400,13 +3401,30 @@ test('an own step refused, each at its line in words that say what to write: no 
   for (const [text, needle, field, message] of refusals) {
     assert.deepEqual(await failure(async () => effective(await settings(text))), [`workflows/demo.yaml:${at(text, needle)}: ${field}: ${message}`]);
   }
-  // Codex as the runner: by its name, also with a model and with an action bound to it, and by another
-  // name that the workflow binds to Codex. That is the only refusal of each.
+  // Codex as the reader: by its name, also with a model and with an action bound to it, and by another
+  // name that the workflow binds to Codex. Its Fix leads to the reviews as Claude's does.
   for (const codex of [
     ownStep({ executor: 'codex' }), ownStep({ executor: 'codex', model: undefined }, ['bindings:', '  actions:', '    skill: {executor: codex, handler: skill}']),
     ownStep({ executor: 'reader' }, ['bindings:', '  executors:', '    reader: {kind: agent, handler: codex}']),
+    ownStep({ executor: 'reader', action: 'study' }, ['bindings:', '  executors:', '    reader: {kind: agent, handler: codex}', '  actions:', '    study: {executor: claude, handler: skill}']),
   ]) {
-    assert.deepEqual(await failure(async () => effective(await settings(codex))), [`workflows/demo.yaml:${at(codex, 'executor')}: insert_after.0.step.executor: ${CODEX_PLAN_ONLY}`], codex);
+    const workflow = await effective(await settings(codex));
+    assert.deepEqual([stepOf(workflow, 'human_review').skills, workflow.transitions!.at(-1)], [['human-review'], OWN_FIX], codex);
+  }
+  // Any other reader, bound or not, gets the words for a skill step.
+  for (const [other, more] of [['nobody', []], ['builtin', []], ['reader', ['bindings:', '  executors:', '    reader: {kind: command, handler: codex}']], ['reader', ['bindings:', '  executors:', '    reader: {kind: agent, handler: gemini}']]] as Array<[string, string[]]>) {
+    const text = ownStep({ executor: other, model: undefined, effort: undefined }, more);
+    const lines = await failure(async () => effective(await settings(text)));
+    assert.ok(lines.includes(`workflows/demo.yaml:${at(text, 'executor')}: insert_after.0.step.executor: ${ONLY_READERS}`), lines.join('\n'));
+    assert.ok(lines.every((line) => !line.includes('Unknown executor')), lines.join('\n'));
+  }
+  // Claude under the name of Codex keeps the check of its action's binding.
+  const swapped = ownStep({ executor: 'codex' }, ['bindings:', '  executors:', '    codex: {kind: agent, handler: claude}']);
+  assert.deepEqual(await failure(async () => effective(await settings(swapped))), [`workflows/demo.yaml:${at(swapped, 'action: skill')}: insert_after.0.step.action: The action is bound to another executor.`]);
+  // The effort of a step that Codex reads is one of Codex's, by whatever name it has.
+  for (const more of [[], ['bindings:', '  executors:', '    codex: {kind: agent, handler: codex}']]) {
+    const effort = ownStep({ executor: 'codex', effort: 'max' }, more);
+    assert.deepEqual(await failure(async () => effective(await settings(effort))), [`workflows/demo.yaml:${at(effort, 'effort')}: insert_after.0.step.effort: Effort must be one of low, medium, high, xhigh.`]);
   }
   // Another value of findings, as the schema refuses it.
   const ask = ownStep({ findings: 'ask' });
@@ -3533,6 +3551,34 @@ test('an own step on the Workflow page: its YAML holds findings and the page sho
   const fixing = projectWorkflowView('demo', await loadWorkflow('demo', await settings(ownStep())), ENTRY, VIEW_CONFIG);
   assert.deepEqual(fixing.transitions.filter(({ id }) => id === OWN_FIX.id).map(({ from, status, to, cap }) => [from, status, to, cap]), [['human_review', 'findings', 'fix', null]]);
   assert.ok(parseYaml(fixing.yaml).transitions.some((edge: Record<string, unknown>) => edge.id === OWN_FIX.id && !Object.hasOwn(edge, 'cap')));
+});
+
+test('an own step that Codex reads: the page names the reader, offers Codex\'s models and efforts over the factory\'s two Codex settings and nothing of the action\'s binding; a claim freezes the reader, its skills and no more, and reads it back', async () => {
+  const config: WorkflowViewConfig = {
+    ...VIEW_CONFIG, reviewModel: 'claude-opus-5-5', codexModel: 'gpt-5.4', codexEffort: 'xhigh', sources: settingSources({ SF_REVIEW_MODEL: 'claude-opus-5-5', SF_CODEX_MODEL: 'gpt-5.4', SF_CODEX_EFFORT: 'xhigh' }),
+  };
+  // By its own name, which the workflow binds, and through an alias of the executor and of the action,
+  // whose binding stays Claude's and names Claude's setting.
+  const alias = ['bindings:', '  executors:', '    reader: {kind: agent, handler: codex}', '  actions:', '    study: {executor: claude, handler: skill, settings: {model: SF_REVIEW_MODEL}}'];
+  for (const [changes, more] of [[{ executor: 'codex' }, []], [{ executor: 'reader', action: 'study' }, alias]] as Array<[Record<string, string>, string[]]>) {
+    const text = ownStep({ ...changes, model: undefined, effort: undefined }, more);
+    const view = projectWorkflowView('demo', await loadWorkflow('demo', await settings(text)), ENTRY, config);
+    const step = view.nodes.find((node) => node.id === 'human_review');
+    assert.ok(step?.type === 'step');
+    assert.deepEqual([step.executor_kind, step.executor_handler, step.action_settings, step.launch_settings, step.skills, step.findings], ['agent', 'codex', [], { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' }, ['human-review'], 'fix'], text);
+    assert.deepEqual(['model', 'effort'].map((field) => view.choices![`steps.human_review.${field}`]), [
+      { agent: 'codex', own: false, below: { value: 'gpt-5.4', from: 'setting', setting: 'SF_CODEX_MODEL' } }, { agent: 'codex', own: false, below: { value: 'xhigh', from: 'setting', setting: 'SF_CODEX_EFFORT' } },
+    ], text);
+    assert.deepEqual(['SF_CODEX_MODEL', 'SF_CODEX_EFFORT'].map((name) => view.settings.find((setting) => setting.name === name)?.value), ['gpt-5.4', 'xhigh'], text);
+    // The claim keeps what the file says. The two settings are read when the session starts.
+    const { bytes, payload } = await prepare({ overlay: text });
+    const frozen = parseSnapshot(bytes, 'workflow').payload.workflow;
+    const kept = stepOf(frozen, 'human_review');
+    assert.deepEqual([codexReads(frozen.bindings, kept), kept.executor, kept.model, kept.effort, payload.workflow.transitions!.at(-1)], [true, changes.executor, undefined, undefined, OWN_FIX], text);
+  }
+  // Claude's step keeps its own settings.
+  const claude = projectWorkflowView('demo', await loadWorkflow('demo', await settings(ownStep({ model: undefined, effort: undefined }))), ENTRY, config).nodes.find((node) => node.id === 'human_review');
+  assert.deepEqual(claude?.type === 'step' && [claude.executor_handler, claude.launch_settings], ['claude', { model: 'SF_REVIEW_MODEL', effort: 'SF_REVIEW_EFFORT' }]);
 });
 
 test('an own step\'s skills reach the job under the step\'s id, also when that id is a role\'s, whose own list stays', async () => {
@@ -3839,12 +3885,11 @@ test('an own workflow: a binding of the file replaces the one of its name whole 
   // The executor that the step leaves out comes from this binding, so the fault stands there.
   const other = text.replace('scan: {executor: reader', 'scan: {executor: builtin');
   await putOwn(root, other);
-  assert.ok((await failure(() => loadLook(root))).includes(`${LOOK_FILE}:${at(other, 'executor: builtin')}: bindings.actions.scan.executor: Only Claude runs a step with the action skill: write executor: claude and action: skill.`));
-  // A step that leaves out its executor is refused at the binding of the file that gives it a wrong one.
-  const codex = `${LOOK}bindings: {executors: {claude: {kind: agent, handler: codex}}}\n`;
-  await putOwn(root, codex);
-  const said = await failure(() => loadLook(root));
-  assert.ok(said.includes(`${LOOK_FILE}:${at(codex, 'handler: codex')}: bindings.executors.claude.handler: ${CODEX_PLAN_ONLY}`), said.join('\n'));
+  assert.ok((await failure(() => loadLook(root))).includes(`${LOOK_FILE}:${at(other, 'executor: builtin')}: bindings.actions.scan.executor: ${ONLY_READERS}`));
+  // The handler decides who reads: the name claude can stand for Codex.
+  await putOwn(root, `${LOOK}bindings: {executors: {claude: {kind: agent, handler: codex}}}\n`);
+  const read = (await loadLook(root)).workflow;
+  assert.deepEqual(['first', 'second'].map((id) => [stepOf(read, id).executor, codexReads(read.bindings, stepOf(read, id))]), [['claude', true], ['claude', true]]);
 });
 
 test('an own workflow: a limit that the file writes holds over the environment\'s and is one of the workspace on the page; for one that it leaves out the environment counts, also after the printed file is read again', async () => {
@@ -3899,7 +3944,8 @@ test('an own workflow: each refusal names the file, the line, the column and the
     [LOOK.replace('second, action: skill', 'second, findings: fix, action: skill'), 'findings', 'flow.children.1.findings', 'Use findings: comments or findings: fail. This workflow has no Fix step.'],
     // Rules of the templates that hold here too.
     [LOOK.replace(', skills: [tdd]', ''), '{id: second', 'flow.children.1.skills', 'A step with the action skill needs at least one skill: name it in skills, for example skills: [human-review].'],
-    [LOOK.replace('second, action: skill', 'second, executor: codex, action: skill'), 'executor: codex', 'flow.children.1.executor', CODEX_PLAN_ONLY],
+    [LOOK.replace('second, action: skill', 'second, executor: codex, effort: max, action: skill'), 'effort: max', 'flow.children.1.effort', 'Effort must be one of low, medium, high, xhigh.'],
+    [LOOK.replace('second, action: skill', 'second, executor: gemini, action: skill'), 'executor: gemini', 'flow.children.1.executor', ONLY_READERS],
     [LOOK.replace('second, action: skill', 'second, session: fresh, action: skill'), 'session', 'flow.children.1.session', 'A step with the action skill takes no session: it always runs in a session of its own.'],
     [LOOK.replace('id: second', 'id: implement'), 'id: implement', 'flow.children.1.id', 'The factory has a step of its own with the ID implement. Give this step another ID.'],
     [LOOK.concat('planning: {}\n'), 'planning', 'planning', 'Unknown field.'],
@@ -4548,11 +4594,31 @@ test('files on a step with skills are refused where the workflow has other steps
   for (const [text, needle] of [[codexed, 'executor: codex'], [alias, 'executor: reader']] as const) {
     await putOwn(root, text);
     assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}:${at(text, needle)}: flow.children.1.executor: ${ONLY_CLAUDE}`], text);
-    // Without files the words are the ones for every step that Codex cannot read.
-    const bare = text.replace(', files: [report.md]', '');
-    await putOwn(root, bare);
-    assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}:${at(bare, needle)}: flow.children.1.executor: ${CODEX_PLAN_ONLY}`], bare);
+    // Without files Codex reads the step.
+    await putOwn(root, text.replace(', files: [report.md]', ''));
+    const { workflow } = await loadLook(root);
+    assert.equal(codexReads(workflow.bindings, stepOf(workflow, 'tell')), true, text);
   }
+  // The name codex needs no binding at an action with skills either: the step takes it from there, or
+  // names it too. The job's frozen workflow says the same.
+  const unbound = LAUNCH.replace('action: skill, skills: [tdd]', 'action: study, skills: [tdd]').concat('bindings: {actions: {study: {executor: codex, handler: skill}}}\n');
+  for (const text of [unbound, unbound.replace('action: study', 'executor: codex, action: study')]) {
+    await putOwn(root, text);
+    for (const { workflow } of [await loadLook(root), (await freezeLook(root, await limitConfig({}))).payload]) {
+      const tell = stepOf(workflow, 'tell');
+      assert.deepEqual([tell.executor, codexReads(workflow.bindings, tell), Object.hasOwn(workflow.bindings.executors!, 'codex')], ['codex', true, false], text);
+    }
+  }
+  // Another name, a binding of the name codex, and an action of another handler keep their rules.
+  const missing = unbound.replace('executor: codex, handler', 'executor: gemini, handler');
+  await putOwn(root, missing);
+  assert.ok((await failure(() => loadLook(root))).includes(`${LOOK_FILE}:${at(missing, 'executor: gemini')}: bindings.actions.study.executor: Unknown executor.`));
+  await putOwn(root, unbound.replace('bindings: {', 'bindings: {executors: {codex: {kind: agent, handler: claude}}, '));
+  const { workflow: claudes } = await loadLook(root);
+  assert.equal(codexReads(claudes.bindings, stepOf(claudes, 'tell')), false);
+  const gate = LAUNCH.concat('bindings: {actions: {other: {executor: codex, handler: codex_gate}}}\n');
+  await putOwn(root, gate);
+  assert.deepEqual(await failure(() => loadLook(root)), [`${LOOK_FILE}:${at(gate, 'executor: codex')}: bindings.actions.other.executor: Unknown executor.`]);
   // Where the step leaves out its executor, the fault stands at the binding that makes it Codex.
   const bound = LAUNCH.replace('skills: [tdd]', files).concat('bindings: {executors: {claude: {kind: agent, handler: codex}}}\n');
   await putOwn(root, bound);

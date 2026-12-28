@@ -19,6 +19,7 @@ import { type DeliveryResult, type ReviewResult } from '../review-results.js';
 import { canonicalStop } from '../stops.js';
 import type { TestsRecord } from '../test-command.js';
 import type { AcceptRecord, AttemptRecord, BoundResultRef, ContinuationAction, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { stepExecutor } from '../workflow-agent.js';
 import { pendingRequests } from '../workflow-decision-records.js';
 import { type CommandKind, evaluateCommand, evaluateSequential, isCommandEdge, type Transition, type WorkflowContext, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
 import { isStockTransition, OWNERSHIP_FACTS, place, STOCK_EDGES } from '../workflow-graph.js';
@@ -168,10 +169,8 @@ export const isDeliveryStep = (workflow: EffectiveWorkflow, stepId: string): boo
 
 export function usageKeysOf(workflow: EffectiveWorkflow, stepId: string): ('claude' | 'codex')[] {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
-  const executors = workflow.bindings.executors ?? {};
-  if (node === undefined || isGroup(node) || !Object.hasOwn(executors, node.executor)) return [];
-  const executor = executors[node.executor]!;
-  return executor.kind === 'agent' && (executor.handler === 'claude' || executor.handler === 'codex') ? [executor.handler] : [];
+  const executor = node === undefined || isGroup(node) ? undefined : stepExecutor(workflow.bindings, node);
+  return executor?.kind === 'agent' && (executor.handler === 'claude' || executor.handler === 'codex') ? [executor.handler] : [];
 }
 
 export function stepHandler(workflow: EffectiveWorkflow, stepId: string): string | undefined {

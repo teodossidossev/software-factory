@@ -427,6 +427,45 @@ test('a judgement asks for its changes in Review results and in the Stream, in p
   }
 });
 
+test('a step that Codex read: the Stream names Codex and the sum of its tokens, on a pass, a judgement and a failure, and Review results all three numbers; without tokens neither names any; the gate stays the Codex check', async () => {
+  const attempt = '20261211T101600000Z-00000021';
+  const tokens = { input: 1050, cached_input: 640, output: 150 };
+  const saved = (status: string, told: object | null, end: object = {}) => ({
+    ...result('skill', attempt, 0, status, [], { role: 'advisory', executor: 'codex', cost_usd: null, tokens: told, model: 'gpt-5.6-codex', effort: 'high' }), step_id: 'compare', own: { error: null, routable: true, ...end },
+  });
+  const entry = { k: '0', t: 'own_step', step: 'compare', it: 0, who: 'codex', executor: 'codex', ts: START, summary: 'Both greet.', comments: 0, to_fix: 0, error: null, findings: [], attempt };
+  const show = async (row: unknown, shown: Record<string, unknown>) => {
+    const page = await openJob(detail([row]));
+    page.streams.at(-1)!.emit('entries', { line: 2, entries: [shown, { k: '1', ts: END, it: 1, who: 'codex', t: 'verdict', verdict: 'clean', effective: 'clean', summary: 'Fine.', items: [] }] });
+    await page.flush();
+    const senders = page.$('stream').querySelectorAll('.who').map((node) => node.textContent);
+    return { page, senders, facts: page.$('review-results-body').querySelector('[data-attempt] .expected')!.textContent, stream: page.$('stream').textContent };
+  };
+  for (const [status, end, words] of [
+    ['pass', {}, 'no comments'], ['fail', { changes_requested: 2, error: 'It asks for 2 changes.' }, 'asks for 2 changes'], ['fail', { error: 'Codex ended.' }, 'failed: Codex ended.'],
+  ] as const) {
+    const told = await show(saved(status, tokens, end), { ...entry, ...end, tokens });
+    assert.deepEqual(told.senders.map((sender) => sender.trim()), ['Codex', 'Codex check'], words);
+    assert.equal(told.page.document.querySelector('[data-own-step="compare"] .bh .muted')!.textContent, `${words} · 1,200 tokens`);
+    assert.match(told.facts, /^Codex: .*1,050 in, 640 cached, 150 out tokens · gpt-5\.6-codex · effort high/, words);
+    const untold = await show(saved(status, null, end), { ...entry, ...end });
+    assert.deepEqual(untold.senders.map((sender) => sender.trim()), ['Codex', 'Codex check'], words);
+    assert.equal(untold.page.document.querySelector('[data-own-step="compare"] .bh .muted')!.textContent, words);
+    assert.match(untold.facts, /^Codex: /, words);
+    assert.doesNotMatch(untold.facts + untold.stream, /tokens/, words);
+  }
+  // A failure without a summary is one line. Of tokens that are told in part the others are 0.
+  const only = { input: 700, cached_input: 0, output: 0 };
+  const line = await show(saved('fail', only, { error: 'Codex ended.' }), { ...entry, summary: '', error: 'Codex ended.', tokens: only });
+  assert.match(line.stream, /Compare failed: Codex ended\. · 700 tokens/);
+  assert.match(line.facts, /700 in, 0 cached, 0 out tokens/);
+  // Claude's reading keeps its words, and names no reader in Review results.
+  const claude = await show({ ...saved('pass', tokens), metrics: { ...saved('pass', tokens).metrics, executor: undefined } }, { ...entry, who: 'claude', executor: undefined });
+  assert.doesNotMatch(claude.facts, /^Codex/);
+  assert.equal(claude.senders.map((sender) => sender.trim())[1], 'Codex check');
+  assert.notEqual(claude.senders[0]!.trim(), 'Codex');
+});
+
 // A job at read_feedback, the first of two steps of its own workflow, after check_tone sent it back.
 async function steppingJob(name: string): Promise<{ jobs: JobStore; job: Job; checkpoint: string }> {
   const { jobs, job } = await fixture(name);

@@ -46,6 +46,8 @@ const NEW_WORKFLOW_PAGE = `#workflows?ws=${WS}&mode=new`;
 const IMPORT_WORKFLOW_PAGE = `#workflows?ws=${WS}&mode=import`;
 const START_PAGES = [NEW_WORKFLOW_PAGE, IMPORT_WORKFLOW_PAGE];
 const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE, `${COMPLETED_PAGE}/changes`, `${COMPLETED_PAGE}/mr`];
+// A step of a job that Codex reads, in the settings of the second workspace.
+const CODEX_STEP_PAGE = `#workflow/${FACTORY_WORKSPACE}:change_wording`;
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
 const L = `#${FACTORY_WORKSPACE}/SF-6`;
@@ -68,6 +70,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow/_shared:implement', { selector: '.wf-inspector [data-wf="row:steps.implement.effort"] > p:last-child', text: 'Changes 1 of 2 workspaces' }],
   ['#workflow/codex_gate', { selector: '.wf-inspector .wf-dl dd', text: '**/*.proto · set for this workspace' }],
   ['#workflow/tell_team', { selector: '#workflow:has([data-wfrow="tell_boss"]):has([data-wfrow="tell_team"]) .wf-inspector:has(.wl-text ~ .wl-text) p:has(> a[href^="#archive/"])', text: 'sent', min: 2 }],
+  [CODEX_STEP_PAGE, { selector: '#workflow:has([data-wfrow="change_wording"] .wp-tag.wp-a-codex) .wf-inspector .wf-purpose:has(> .wp-tag.wp-a-codex)', text: 'Codex reads the change' }],
   ['#workflow?view=yaml', { selector: '#workflow:has(.wf-inspector [data-wf^="fm:steps.implement.effort="]):has(.wf-inspector [data-wf="fm:steps.implement.effort:back"]) .wy-layer li:last-child .ln', text: '50' }],
   ['#workflow?view=compare', { selector: `.cw tr[data-at="steps.implement.effort"]:has([data-wf^="cell:_shared:"]):has([data-wf^="cell:${WS}:"]) [data-wf^="cell:${FACTORY_WORKSPACE}:"]`, text: 'max' }],
   [SYMPHONY_PAGE, { selector: '#workflow-file:has([data-wfstep="idea"][aria-pressed="true"]):has([data-wfstep="score"]) .wf-inspector .wf-stepid', text: 'Step ID idea' }],
@@ -135,7 +138,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'workflows.ts': ['#workflows', ...START_PAGES, '#new-ticket'], 'workflow-default.ts': ['#workflows'], 'workflow-file.ts': [SYMPHONY_PAGE, READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE, ...START_PAGES],
   'workflow-file-editor.ts': [SYMPHONY_EDIT_PAGE, ...START_PAGES], 'workflow-file-start.ts': START_PAGES,
   'workflow-view.ts': ['#workflow', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-compare.ts': ['#workflow?view=compare'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', SYMPHONY_PAGE, `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT_PAGE], 'workflow-yaml.ts': ['#workflow?view=yaml', READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE], 'workflow-step.ts': ['#workflow'],
-  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare', SYMPHONY_PAGE],
+  'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare', SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP_PAGE, '#workflow?view=compare', SYMPHONY_PAGE],
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement'], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings/digest'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings/workspaces', '#settings/digest'], 'planning-source.ts': ['#new-ticket', `#${WS}/SF-4/ticket`],
@@ -227,7 +230,8 @@ const RUNNING_STEP = jobRow('SF-17', 'Collect what the readers said about the gr
 // The last step of the workflow has the last word.
 const COMPARED = COMPLETED_STREAM.flatMap((entry) => (entry.t === 'own_step' && entry.step === 'compare_greetings' ? [entry.summary] : []))[0]!;
 const COMPLETED = jobRow('SF-18', 'Compare three ways to greet', 'completed', {
-  own_workflow: { result: COMPARED }, iteration: 0, files: 0, review: null, cost_usd: 2 * SESSION_COST, worktree: '/fixture/SF-18',
+  // The reading by Codex has no dollars, so the job costs what the first step did.
+  own_workflow: { result: COMPARED }, iteration: 0, files: 0, review: null, cost_usd: SESSION_COST, worktree: '/fixture/SF-18',
   completion_note: 'The worktree /fixture/SF-18 and the branch SF-18-fixture stay: the worktree has local files or changes.',
   actions: [{ action: 'archive', label: 'Archive', primary: false, danger: false }], availability: { archive: '' },
 });

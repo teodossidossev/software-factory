@@ -27,6 +27,9 @@ import { CHECKPOINT_FILE, parseCheckpoint, type WorkflowCheckpointV1 } from '../
 import { parseStateJson, readStateBytes } from '../workflow-snapshot.js';
 import type { AttemptHooks, HookAgentHold } from './workflow-hooks.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { codexReads } from '../workflow-agent.js';
+import { place } from '../workflow-graph.js';
+import { isGroup, OWN_STEP_HANDLER } from '../workflow-schema.js';
 import { type PinnedLaunch, pinnedLaunch, prepareWorkflowStepSkills, skillFailure, type SkillHold, type StepSkills, trustedLaunch } from './workflow-skill-launch.js';
 import { type LaunchCopy, launchPrototype } from '../prototypes.js';
 import { type DesignPrinciples, PROTOTYPE_MOUNT } from '../workflow-principles.js';
@@ -359,6 +362,20 @@ export function codexHasFlags(codexPath: string, env: NodeJS.ProcessEnv): Promis
 
 export { IMPLEMENTER_SESSION };
 export const VENDOR_OF: Readonly<Record<AgentRole, ArbiterVendor>> = { implementer: 'claude', review: 'claude', gate: 'codex', simplify: 'claude', last_review: 'claude', mr_text: 'claude', rebase: 'claude' };
+
+// The role in which a step with skills runs, whoever reads it.
+export const OWN_STEP_ROLE = 'last_review' satisfies AgentRole;
+
+// Whether a launch in this role and by this vendor can be one of this step. At a step with skills the
+// frozen executor alone says who reads, so the role that the launch names cannot choose the vendor.
+export function launchesAt(workflow: EffectiveWorkflow, stepId: string, role: AgentRole, vendor: unknown): boolean {
+  const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
+  if (node !== undefined && !isGroup(node) && stepHandler(workflow, stepId) === OWN_STEP_HANDLER) {
+    return role === OWN_STEP_ROLE && vendor === (codexReads(workflow.bindings, node) ? 'codex' : 'claude');
+  }
+  return vendor === VENDOR_OF[role];
+}
+
 const ROLE_HANDLERS: Readonly<Record<AgentRole, readonly string[]>> = {
   implementer: ['implement', 'fix'], review: ['claude_review'], gate: ['codex_gate'], simplify: ['simplify'], last_review: ['last_review'], mr_text: ['mr_text'], rebase: [],
 };
@@ -445,8 +462,12 @@ async function runCheckpoint(jobDir: string, job: Job): Promise<WorkflowCheckpoi
   }
 }
 
+// The visit of a step with skills, and who reads there. The runner took both from the frozen workflow
+// before the launch, so they stand for the launch wherever the saved cursor is by then.
+export interface OwnVisit { stepId: string; attempt: string; vendor: ArbiterVendor }
+
 // A missing worktree yields no launch. Implement and Fix fail closed if recovery is unverified.
-export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: AgentRole): Promise<AgentLauncherOption> {
+export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: AgentRole, own?: OwnVisit): Promise<AgentLauncherOption> {
   if (job.worktree === null) {
     return {};
   }
@@ -460,7 +481,7 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
   const jobDir = ports.store.jobs.dir(job.workspace, job.ticket);
   const workflow = recovery?.snapshot.payload.workflow;
   // Prefer the dispatch position for this turn over the saved cursor.
-  const position = (await trustedLaunch(ports.settings.steps, job, role)) ?? (recovery?.checkpoint === undefined || workflow === undefined ? undefined : launchPosition(recovery.checkpoint, workflow, role));
+  const position = own !== undefined ? { stepId: own.stepId, attempt: own.attempt } : (await trustedLaunch(ports.settings.steps, job, role)) ?? (recovery?.checkpoint === undefined || workflow === undefined ? undefined : launchPosition(recovery.checkpoint, workflow, role));
   const bound = recovery === undefined && role === 'implementer' ? await runCheckpoint(jobDir, job) : undefined;
   const at = position ?? (bound === undefined ? undefined : { stepId: bound.position.stepId, attempt: bound.position.attempt });
   const stepId = at?.stepId ?? role;
@@ -484,7 +505,7 @@ export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: Agent
   const context: AgentLaunchContext = {
     workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, snapshot_digest: checkpoint?.snapshot_digest ?? recovery?.snapshot.digest ?? '', step_id: stepId,
     attempt: at?.attempt ?? null, iterations: checkpoint?.counters.iterations ?? 0,
-    executor: { handler: (workflow === undefined ? undefined : stepHandler(workflow, stepId)) ?? '', vendor: VENDOR_OF[role] }, role,
+    executor: { handler: (workflow === undefined ? undefined : stepHandler(workflow, stepId)) ?? '', vendor: own?.vendor ?? VENDOR_OF[role] }, role,
   };
   return {
     agentLaunch: {

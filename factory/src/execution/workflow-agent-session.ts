@@ -2,7 +2,7 @@
 // The Implementer gets its effort separately from turnModel.
 import type { Config } from '../config.js';
 import type { Job } from '../jobs.js';
-import { resolveWorkflowEffort, resolveWorkflowSession } from '../workflow-agent.js';
+import { codexReads, resolveWorkflowEffort, resolveWorkflowSession, stepExecutor } from '../workflow-agent.js';
 import { PROVIDERS, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { place } from '../workflow-graph.js';
 import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup } from '../workflow-schema.js';
@@ -25,12 +25,11 @@ export function failedAttempts({ attempts, results }: Pick<WorkflowCheckpointV1,
 // An unsupported launch returns its reason. A step without an agent returns undefined.
 export function resolveAgent(config: Pick<Config, 'reviewEffort' | 'codexEffort'>, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string, owned?: string | null): { effort: string | undefined; fresh: boolean; unsupported?: string } | undefined {
   const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
-  const executors = workflow.bindings.executors ?? {};
   const actions = workflow.bindings.actions ?? {};
-  if (node === undefined || isGroup(node) || !Object.hasOwn(executors, node.executor) || !Object.hasOwn(actions, node.action)) {
+  const executor = node === undefined || isGroup(node) ? undefined : stepExecutor(workflow.bindings, node);
+  if (node === undefined || isGroup(node) || executor === undefined || !Object.hasOwn(actions, node.action)) {
     return undefined;
   }
-  const executor = executors[node.executor]!;
   const action = actions[node.action]!;
   const executorOf = (id: string): string => {
     const source = place(workflow.flow).find((placed) => placed.node.id === id)?.node;
@@ -60,7 +59,7 @@ export function resolveAgent(config: Pick<Config, 'reviewEffort' | 'codexEffort'
   if (resolvedSession !== undefined) {
     return { effort: undefined, fresh: true, unsupported: `the step ${stepId} resumes a session, which a review session does not take` };
   }
-  const codex = action.handler === 'codex_gate';
+  const codex = action.handler === 'codex_gate' || codexReads(workflow.bindings, node);
   const effort = resolveWorkflowEffort(node, executor, codex ? config.codexEffort : config.reviewEffort, failedAttempts(checkpoint, stepId));
   if (effort !== undefined && !(codex ? CODEX_EFFORTS : CLAUDE_EFFORTS).some((known) => known === effort)) {
     return { effort: undefined, fresh: true, unsupported: `the step ${stepId} sets the effort ${effort}, which its review session does not take` };

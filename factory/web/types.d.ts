@@ -424,7 +424,8 @@ interface JobDetail {
       exit_code?: number | null; files?: Array<{ path: string; bytes: number; sha256: string }>; answer?: 'yes' | 'no'; changes_requested?: number; routable: boolean;
     };
     findings: Array<{ severity: 'blocker' | 'major' | 'nit' | 'advice'; path: string | null; line: number | null; text: string; source: string }>;
-    // A missing Task check executor means Claude. Its supplemental Codex run is separate.
+    // A missing executor of a Task check or of a workflow step means Claude. The supplemental Codex
+    // run of a Task check is separate.
     metrics: {
       seconds: number | null;
       cost_usd: number | null;
@@ -703,7 +704,9 @@ type StreamEntry = { k: string; ts: string | null; it: number; who: StreamWho } 
   | { t: 'changes'; files: number; paths: string[] }
   | { t: 'simplify'; suggestions: Suggestion[]; saves_lines: number }
   | { t: 'last_review'; comments: number; error: string | null }
-  | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; files?: Array<{ path: string; bytes: number }>; attempt?: string; exit_code?: number | null; answer?: 'yes' | 'no'; changes_requested?: number; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
+  | { t: 'own_step'; step: string; summary: string; comments: number; to_fix: number; files?: Array<{ path: string; bytes: number }>; attempt?: string; exit_code?: number | null; answer?: 'yes' | 'no'; changes_requested?: number;
+      // Only where Codex read. The tokens are left out when they are unknown.
+      executor?: 'codex'; tokens?: { input: number; cached_input: number; output: number }; error: string | null; findings: NonNullable<JobDetail['review_results']>[number]['findings'] }
   // Missing check means the test command. A null failing count means the count is unknown.
   // A GitHub no_result means the factory runs the tests locally.
   | { t: 'tests'; run: string; command: string; check?: 'e2e'; github?: { url: string } }

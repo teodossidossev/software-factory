@@ -9,7 +9,7 @@ import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import { scrubText } from './execution/auto-land.js';
 import type { GateRecord, IterationMeta, JobStore, ReviewRecord, SimplifyRecord } from './jobs.js';
 import { FACTORY_PROBLEMS, type LedgerEntry } from './ledger.js';
-import { type OwnStepShown, ownStepShown } from './own-step-result.js';
+import { codexShown, type OwnStepShown, ownStepShown } from './own-step-result.js';
 import { QUICK_FIX_END, QUICK_FIX_LEAD } from './prompts.js';
 import { decide, unacceptedItems } from './review.js';
 import { judgedChange } from './review-delta.js';
@@ -578,7 +578,14 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
     }];
   }
   if (record.type === 'own_step') {
-    return record.ignored === true ? noteEntry(raw, 'factory') : [{ t: 'own_step', who: record.answer !== undefined ? 'you' : record.exit_code === undefined ? 'claude' : 'factory', ...(await ownStepShown(record, it, async () => (await ctx.results?.(it)) ?? [])) }];
+    const { executor, tokens } = codexShown(record);
+    if (record.ignored === true) {
+      // The job had moved on, so the factory tells it. Codex and what it used stand behind its words.
+      const reader = executor === undefined ? '' : ` · Codex${tokens === undefined ? '' : ` · ${(tokens.input + tokens.output).toLocaleString('en-US')} tokens`}`;
+      return noteEntry(raw, 'factory').map((entry) => (entry.t === 'note' ? { ...entry, text: `${entry.text}${reader}` } : entry));
+    }
+    const who = record.answer !== undefined ? 'you' : record.exit_code !== undefined ? 'factory' : executor ?? 'claude';
+    return [{ t: 'own_step', who, ...(await ownStepShown(record, it, async () => (await ctx.results?.(it)) ?? [])) }];
   }
   if (record.type === 'review_message') {
     return messageEntries(asRecord(record.message), 'claude');

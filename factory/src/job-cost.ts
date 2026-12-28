@@ -70,11 +70,14 @@ function recordEntry(role: JobCostRole, record: unknown): CostEntry {
 
 const roleOfStem = (stem: string): JobCostRole => (stem === 'review' ? 'claude_review' : stem === 'simplify' ? 'simplify' : 'last_review');
 
+// Codex reports no dollars, so a step that it read is neither a cost nor a gap.
+const byCodex = ({ step, metrics }: Pick<ReviewResult, 'step' | 'metrics'>): boolean => step === 'skill' && metrics.executor === 'codex';
+
 // An attempt file, even unreadable, rules out the per-step file to avoid double-counting.
 async function reviewCosts(jobs: JobStore, workspace: string, name: string, number: number): Promise<CostEntry[]> {
   const { results, failed, unlisted } = await iterationResults(jobs, workspace, name, number);
   const entries = [
-    ...results.filter(({ stem }) => stem !== 'gate').flatMap(({ stem, result }) => attemptEntry(roleOfStem(stem), result)),
+    ...results.filter(({ stem, result }) => stem !== 'gate' && !byCodex(result)).flatMap(({ stem, result }) => attemptEntry(roleOfStem(stem), result)),
     ...failed.filter(({ stem }) => stem !== 'gate').map(({ stem }) => unknownCost(roleOfStem(stem))),
     ...(unlisted ? [unknownCost('last_review')] : []),
   ];

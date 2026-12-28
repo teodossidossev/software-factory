@@ -7,10 +7,10 @@ import {
   type WorkflowViewStep,
 } from './dashboard-workflow.js';
 import { MAX_REVISION_ROUNDS, WORKSPACE_NAME_PATTERN } from './registry.js';
-import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, planningExecutor, resolveWorkflowModel, takesModel } from './workflow-agent.js';
+import { type ActionBinding, EFFORT_LADDERS, type ExecutorBinding, MODEL_LAUNCHES, type ModelSettings, planningExecutor, resolveWorkflowModel, stepExecutor, takesModel } from './workflow-agent.js';
 import type { WorkflowValue } from './workflow-edit.js';
 import { isCodex, ownSequence, type Path, place } from './workflow-graph.js';
-import { FIX_OR_COMMENTS, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
+import { FIX_OR_COMMENTS, OWN_STEP_HANDLER, PLAN_REVISION_STAGE, TASK_CHECK_EXECUTORS, TASK_CHECK_STAGE, type Template } from './workflow-schema.js';
 import { differencesExtend, isCompleteDefinition, parseSource, readOverlay, readOwnWorkflow, settingsLabel, SHARED_BASE, SHARED_FILE } from './workflow-source.js';
 
 export type WorkflowViewAgent = 'claude' | 'codex';
@@ -43,9 +43,9 @@ const agentOf = (handler: unknown): WorkflowViewAgent | undefined => (handler ==
 const stepsIn = (nodes: readonly WorkflowViewNode[]): WorkflowViewStep[] => nodes.filter((node) => node.type === 'step');
 const allSteps = ({ planning, nodes }: Pick<Values, 'nodes'> & Partial<Values>): WorkflowViewStep[] => [...planning?.steps ?? [], ...stepsIn(nodes)];
 
-// With planning on, the step stands beside the plan check, where Codex too runs an action skill.
+// With planning on, the step stands beside the plan check, where every step reads by skills.
 export function launchOf({ bindings }: Template, step: { executor: string; action: string }, planning = false): { executor: ExecutorBinding | undefined; action: ActionBinding | undefined; modelled: boolean } {
-  const executor = planning ? planningExecutor(bindings, step) : Object.hasOwn(bindings.executors ?? {}, step.executor) ? bindings.executors![step.executor] : undefined;
+  const executor = planning ? planningExecutor(bindings, step) : stepExecutor(bindings, step);
   const action = Object.hasOwn(bindings.actions ?? {}, step.action) ? bindings.actions![step.action] : undefined;
   return { executor, action, modelled: (planning && isCodex(executor)) || takesModel(executor, action) };
 }
@@ -53,10 +53,11 @@ export function launchOf({ bindings }: Template, step: { executor: string; actio
 // Null means there is no factory setting for the field.
 export type WorkflowViewLaunchSettings = { model: string | null; effort: string | null };
 
+export const CODEX_LAUNCH_SETTINGS: WorkflowViewLaunchSettings = { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' };
 // Keep effort defaults aligned with resolveAgent and the model defaults with settingOf.
 const factorySettings = ({ handler }: ActionBinding): WorkflowViewLaunchSettings => (
   ['implement', 'fix', 'mr_text'].includes(handler) ? { model: 'SF_MODEL', effort: null }
-    : handler === 'codex_gate' ? { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' } : { model: 'SF_REVIEW_MODEL', effort: 'SF_REVIEW_EFFORT' }
+    : handler === 'codex_gate' ? CODEX_LAUNCH_SETTINGS : { model: 'SF_REVIEW_MODEL', effort: 'SF_REVIEW_EFFORT' }
 );
 // Pass setting names as values so resolveWorkflowModel returns the name it reads.
 const MODEL_NAMES: ModelSettings = { model: 'SF_MODEL', reviewModel: 'SF_REVIEW_MODEL', codexModel: 'SF_CODEX_MODEL' };
@@ -147,7 +148,9 @@ export function choicesOf(
     if (agent !== undefined) {
       const planning = step.parent === TASK_CHECK_STAGE;
       const { action, modelled } = launchOf(shown.workflow, step, planning);
-      const launched = !planning ? action : agent === 'codex' ? PLANNING_ACTIONS.codex : undefined;
+      // Codex takes nothing of the action that a step with skills runs.
+      const reads = agent === 'codex' && (planning || action?.handler === OWN_STEP_HANDLER);
+      const launched = reads ? PLANNING_ACTIONS.codex : planning ? undefined : action;
       rows.push(...FIELDS.filter((field) => field === 'effort' || modelled).map((field) => ({
         at: `steps.${step.id}.${field}`, of: { agent }, below: stepBelow(step, steps.get(step.id), field, setting, check), action: launched,
       })));

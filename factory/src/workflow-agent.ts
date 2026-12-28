@@ -3,7 +3,7 @@
 import type { CodexEffort, Config, ReviewEffort } from './config.js';
 import type { TaskFixSession } from './task-file.js';
 import type { EffectiveWorkflow } from './workflow.js';
-import type { Step } from './workflow-schema.js';
+import { OWN_STEP_HANDLER, type Step } from './workflow-schema.js';
 
 type Bindings = EffectiveWorkflow['bindings'];
 export type ExecutorBinding = NonNullable<Bindings['executors']>[string];
@@ -25,7 +25,8 @@ const CLAUDE_LADDER: readonly ReviewEffort[] = ['low', 'medium', 'high', 'xhigh'
 const CODEX_LADDER: readonly CodexEffort[] = ['low', 'medium', 'high', 'xhigh'];
 export const EFFORT_LADDERS: Readonly<Record<string, readonly string[]>> = { claude: CLAUDE_LADDER, codex: CODEX_LADDER };
 
-// A model override applies only when the launch uses the agent handler listed here.
+// A model override applies only when the launch uses the agent handler listed here. takesModel adds
+// the other reader of a step with skills.
 export const MODEL_LAUNCHES = {
   implement: 'claude', fix: 'claude', mr_text: 'claude', claude_review: 'claude', codex_gate: 'codex', simplify: 'claude', last_review: 'claude', skill: 'claude',
 } as const;
@@ -34,15 +35,31 @@ export type ModelLaunch = keyof typeof MODEL_LAUNCHES;
 const MODEL_SETTINGS = { SF_MODEL: 'model', SF_REVIEW_MODEL: 'reviewModel', SF_CODEX_MODEL: 'codexModel' } as const;
 export type ModelSettings = Pick<Config, (typeof MODEL_SETTINGS)[keyof typeof MODEL_SETTINGS]>;
 
+export const isCodex = (executor: ExecutorBinding | undefined): boolean => executor?.kind === 'agent' && executor.handler === 'codex';
+
+// Claude or Codex can read a step with skills.
 export const takesModel = (executor: ExecutorBinding | undefined, action: ActionBinding | undefined): boolean => (
-  executor?.kind === 'agent' && action !== undefined && Object.hasOwn(MODEL_LAUNCHES, action.handler) && MODEL_LAUNCHES[action.handler as ModelLaunch] === executor.handler
+  executor?.kind === 'agent' && action !== undefined && Object.hasOwn(MODEL_LAUNCHES, action.handler)
+    && (MODEL_LAUNCHES[action.handler as ModelLaunch] === executor.handler || (action.handler === OWN_STEP_HANDLER && isCodex(executor)))
 );
 
-// Who reads the plan in a step beside the plan check. The name codex needs no binding there; a
-// binding of that name decides like any other.
+// Who reads in a step with skills, in a job or beside the plan check. The name codex needs no binding
+// there; a binding of that name decides like any other.
 export function planningExecutor({ executors = {} }: Bindings, { executor }: Pick<Step, 'executor'>): ExecutorBinding | undefined {
   return Object.hasOwn(executors, executor) ? executors[executor] : executor === 'codex' ? { kind: 'agent', handler: 'codex' } : undefined;
 }
+
+const actionOf = ({ actions = {} }: Bindings, { action }: Pick<Step, 'action'>): ActionBinding | undefined => (Object.hasOwn(actions, action) ? actions[action] : undefined);
+
+// Who runs a step of a job. Only a step with skills can have its reader without a binding.
+export function stepExecutor(bindings: Bindings, step: Pick<Step, 'executor' | 'action'>): ExecutorBinding | undefined {
+  const { executors = {} } = bindings;
+  return actionOf(bindings, step)?.handler === OWN_STEP_HANDLER ? planningExecutor(bindings, step) : Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined;
+}
+
+// Whether Codex reads this step with skills, whichever executor its action is bound to.
+export const codexReads = (bindings: Bindings, step: Pick<Step, 'executor' | 'action'>): boolean =>
+  actionOf(bindings, step)?.handler === OWN_STEP_HANDLER && isCodex(planningExecutor(bindings, step));
 
 // Undefined leaves model selection to the provider.
 export function resolveWorkflowModel(step: Pick<Step, 'model'>, action: ActionBinding | undefined, settings: ModelSettings): string | undefined {

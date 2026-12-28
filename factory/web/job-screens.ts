@@ -1868,11 +1868,13 @@ function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
 
 const isWho = (value: unknown): value is StreamWho => typeof value === 'string' && Object.hasOwn(WHO, value);
 // Among the workflow steps before the first change Claude reads for a step, not as the reviewer. The
-// group tells it, because the entries of a step's session carry iteration 1.
+// group tells it, because the entries of a step's session carry iteration 1. A step that Codex read is
+// no check, wherever it stands.
 function entryHtml(entry: ShownEntry, prevWho: string | null, inSteps: boolean): { node: HTMLElement; label: string } {
   const open = ui.open.has(entry.k);
   const who = isWho(entry.who) ? entry.who : 'factory';
-  const label = entry.t === 'state' ? 'State' : entry.t === 'prompt' ? 'Factory' : inSteps && who === 'claude' ? 'Workflow step' : WHO[who];
+  const label = entry.t === 'state' ? 'State' : entry.t === 'prompt' ? 'Factory' : inSteps && who === 'claude' ? 'Workflow step'
+    : entry.t === 'own_step' && entry.executor === 'codex' ? 'Codex' : WHO[who];
   const cont = prevWho === label && ['tool', 'text', 'result'].includes(entry.t);
   const lines = entry.t === 'text' ? String(entry.text ?? '').split('\n').length : 0;
   const node = el('li', `e e-${/^[a-z_]+$/.test(String(entry.t)) ? entry.t : 'note'} who-${who}${open ? ' open' : ''}${entry.t === 'tool' && entry.res?.err ? ' err' : ''}${!open && lines > CLAMP_LINES ? ' clamp' : ''}`);

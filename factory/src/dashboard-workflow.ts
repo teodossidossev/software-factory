@@ -8,7 +8,7 @@
 import { stringify } from 'yaml';
 import { type Config, DEFAULT_E2E_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, loadConfig, type SourcedSetting } from './config.js';
 import { lastMessagesOf, type MessageHistoryItem } from './dashboard-messages.js';
-import { choicesOf, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
+import { choicesOf, CODEX_LAUNCH_SETTINGS, formOf, launchOf, launchSettingsOf, type WorkflowViewChoice, type WorkflowViewForm, type WorkflowViewLaunchSettings, type WorkflowViewReach, workspaceNames } from './dashboard-workflow-choices.js';
 import { jobLimitsOf, limitsOf, resolvedCap, type WorkflowViewJobLimits, type WorkflowViewLimits } from './dashboard-workflow-limits.js';
 import { landingOf, planningOf } from './dashboard-workflow-planning.js';
 import { jobReviewsOf, type WorkflowViewJobReviews } from './dashboard-workflow-reviews.js';
@@ -21,7 +21,7 @@ import { shownChatGptList, type SkillList } from './planning-skills.js';
 import { Redactor } from './redact.js';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type Layer, type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
-import { isBackward, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
+import { isBackward, isCodex, isCommandTransition, type Path, place, takesSkills } from './workflow-graph.js';
 import {
   type Cap, type CapSetting, factoryLimit, type FLOORS, isGroup, type Node, OWN_QUESTION_HANDLER, type OWN_STEP_FINDINGS, OWN_STEP_HANDLER, PATCH_FIELDS, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
@@ -329,13 +329,15 @@ function stepView(value: Step, path: Path, parent: string, projected: Projected)
   const listedReview = action?.handler === 'last_review' && value.skills !== undefined;
   const setting = action?.handler === 'simplify' ? projected.simplify : null;
   const reads = action?.handler === OWN_STEP_HANDLER;
+  // Codex takes its own settings and none of the action's binding, which may be Claude's.
+  const codexReads = reads && isCodex(executor);
   return {
     type: 'step', id: value.id, parent, origin, added_in: fileOf(path), overlay_paths: overlayPaths(value, kind, origin, modelled, action?.handler),
     template_when: templateStep?.when === undefined ? null : conditionText(templateStep.when),
     executor: value.executor, executor_kind: kind, executor_handler: executor?.handler ?? null, action: value.action, action_handler: action?.handler ?? null,
     question: asks(value, action?.handler) ? questionLine(value.text,new Redactor({ cwd: '' })) : null,
-    action_settings: Object.entries(action?.settings ?? {}).filter(([field]) => !(listedReview && field === 'skill')).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
-    launch_settings: kind !== 'agent' || action === undefined ? null : launchSettingsOf(action),
+    action_settings: codexReads ? [] : Object.entries(action?.settings ?? {}).filter(([field]) => !(listedReview && field === 'skill')).map(([field, setting]) => ({ field: plainOrNull(field)!, setting: plainOrNull(setting)! })),
+    launch_settings: kind !== 'agent' || action === undefined ? null : codexReads ? CODEX_LAUNCH_SETTINGS : launchSettingsOf(action),
     model: modelOrNull(value.model) ?? null, model_from: sourceOf(value, 'model', workflow), model_in: ownIn('model'),
     effort: plainOrNull(value.effort) ?? null, effort_from: sourceOf(value, 'effort', workflow), effort_in: ownIn('effort'), when: value.when === undefined ? null : conditionText(value.when),
     session: value.session === undefined ? null : sessionCopy(value.session), escalate: value.escalate ?? null,
@@ -354,7 +356,7 @@ function planningWithSteps(planning: WorkflowViewPlanning, projected: Projected)
   const steps = (projected.workflow.planning?.steps ?? []).map((value, index): WorkflowViewStep => {
     const view: WorkflowViewStep = { ...stepView(value, ['planning', 'steps', index], TASK_CHECK_STAGE, projected), action_settings: [], launch_settings: null };
     if (view.executor_handler === 'codex') {
-      return { ...view, launch_settings: { model: 'SF_CODEX_MODEL', effort: 'SF_CODEX_EFFORT' } };
+      return { ...view, launch_settings: CODEX_LAUNCH_SETTINGS };
     }
     return {
       ...view,

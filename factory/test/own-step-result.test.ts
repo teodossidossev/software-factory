@@ -471,6 +471,67 @@ test('the job\'s cost: a session that took no time and has no cost adds nothing,
   });
 });
 
+// What Codex told of its reading. It has no usage of Claude's beside it.
+const TOLD = { input: 1050, cached_input: 640, output: 150 };
+const byCodex = (outcome: OwnStepOutcome, tokens: typeof TOLD | null = TOLD): OwnStepOutcome => ({ ...outcome, codex: { tokens, model: 'gpt-5.6-codex', effort: 'high' } });
+
+test('a step that Codex read, passed, failed or cut off: the result keeps the reader, its settings and tokens without dollars; the visit counts them once; the job\'s cost has neither an entry nor a gap', async () => {
+  await withJobs(async (jobs, saved) => {
+    const job = initial(saved);
+    const byVisit = (session: string) => attemptSessions(jobs, job, 'skill', { ...marked(session), usageKeys: ['codex' as const] }, true, VISIT);
+    for (const [index, [outcome, cancelled]] of ([
+      [byCodex(answered(THREE)), false], [byCodex(cut('Codex ended with exit code 3.')), false], [byCodex(cut('Cancelled.')), true], [byCodex(answered(THREE)), true],
+      [byCodex(cut('Codex ended.'), { input: 700, cached_input: 0, output: 0 }), false],
+    ] as Array<[OwnStepOutcome, boolean]>).entries()) {
+      const session = `20261224T101500123Z-0000000${index}`;
+      const { tokens } = outcome.codex!;
+      const ref = await launched(jobs, job, outcome, { session, routable: !cancelled }, cancelled);
+      const result = parseResult(JSON.parse(await readFile(join(jobs.dir('app', 'T-1'), ref!.path), 'utf8')))!;
+      assert.deepEqual(result.metrics, { seconds: 90.5, cost_usd: null, tokens, model: 'gpt-5.6-codex', model_version: null, effort: 'high', role: 'advisory', executor: 'codex' });
+      assert.deepEqual(result.status, cancelled || !outcome.ok ? 'fail' : 'pass');
+      assert.deepEqual(await byVisit(session), [{ id: session, readings: { codex: tokens!.input + tokens!.output } }]);
+    }
+    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), []);
+    // A step that Claude read beside them still counts, and a missing reading of Claude's is still a gap.
+    await launched(jobs, job, priced(0.05), { session: SECOND });
+    assert.deepEqual((await jobCosts(jobs, 'app', 'T-1', job)).map(({ usd }) => usd), [0.05]);
+    await launched(jobs, job, priced(null), { session: ATTEMPT });
+    assert.deepEqual((await jobCosts(jobs, 'app', 'T-1', job)).map(({ usd }) => usd).sort(), [0.05, null]);
+    // Unknown tokens are no count of 0.
+    const unknown = '20261224T101500123Z-00000009';
+    await launched(jobs, job, byCodex(cut('Cancelled.'), null), { session: unknown, routable: false }, true);
+    assert.deepEqual(await byVisit(unknown), [{ id: unknown, readings: { codex: null } }]);
+    assert.equal((await jobReviewResults(jobs, job)).find(({ attempt }) => attempt === unknown)!.metrics.tokens, null);
+  });
+});
+
+test('the Stream of a step that Codex read, from its saved events: Codex as the sender with the tokens it told; an interruption keeps the factory\'s words and adds Codex and its tokens; tokens that are no counts show nowhere', async () => {
+  await withJobs(async (jobs) => {
+    const shown = async (outcome: OwnStepOutcome, more: Record<string, unknown> = {}, iteration = 0) => {
+      const line = JSON.stringify({ ...ownStepEvent('read', outcome, 'comments', undefined, scrub), iteration, ts: END, ...more });
+      const [entry, ...others] = await lineEntries(line, 1, streamContext(jobs, 'app', 'T-1'));
+      assert.deepEqual(others, []);
+      const { t, who, text, executor, tokens } = entry as unknown as Record<string, unknown>;
+      return { t, who, text, executor, tokens };
+    };
+    for (const iteration of [0, 1]) {
+      for (const outcome of [answered(THREE), cut('Codex ended.')]) {
+        assert.deepEqual(await shown(byCodex(outcome), {}, iteration), { t: 'own_step', who: 'codex', text: undefined, executor: 'codex', tokens: TOLD });
+        assert.deepEqual(await shown(byCodex(outcome, null), {}, iteration), { t: 'own_step', who: 'codex', text: undefined, executor: 'codex', tokens: undefined });
+        assert.deepEqual(await shown(outcome, {}, iteration), { t: 'own_step', who: 'claude', text: undefined, executor: undefined, tokens: undefined });
+      }
+    }
+    const ignored = { ignored: true };
+    const plain = await shown(cut('Cancelled.'), ignored);
+    assert.deepEqual([plain.t, plain.who], ['note', 'factory']);
+    assert.deepEqual(await shown(byCodex(cut('Cancelled.')), ignored), { ...plain, text: `${plain.text} · Codex · 1,200 tokens` });
+    assert.deepEqual(await shown(byCodex(cut('Cancelled.'), null), ignored), { ...plain, text: `${plain.text} · Codex` });
+    for (const tokens of [{ input: 'many', cached_input: 0, output: 1 }, { input: -1, cached_input: 0, output: 1 }, { input: 1 }, { input: 0, cached_input: 0, output: 0 }, 'x']) {
+      assert.equal((await shown(byCodex(answered(THREE)), { tokens })).tokens, undefined, JSON.stringify(tokens));
+    }
+  });
+});
+
 test('a kept job cost sees a second result at iteration zero; its day is the session\'s end, though its ID was chosen the day before', async () => {
   await withJobs(async (jobs, saved) => {
     const job = initial(saved);

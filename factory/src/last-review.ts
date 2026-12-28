@@ -286,19 +286,33 @@ export function lastReviewPrompt(input: LastReviewInput): string {
   });
 }
 
-// earlier is the JSON text of what the steps before this one left, only before the first change.
-export type OwnStepInput = LastReviewInput & { step: string; fix: boolean; judge?: boolean; method: { text: string; omitted: string[] }; earlier?: string };
+// earlier is the JSON text of what the steps before this one left, only before the first change. So
+// are the two folders: inputs with the files of those steps, and outputs for the ones that this step
+// names, which come as JSON text too.
+export type OwnStepInput = LastReviewInput & {
+  step: string; fix: boolean; judge?: boolean; method: { text: string; omitted: string[] }; earlier?: string; inputs?: string; outputs?: { folder: string; paths: string };
+};
+
+function outputLines({ folder, paths }: NonNullable<OwnStepInput['outputs']>, judge: boolean): string[] {
+  return [
+    `The folder for your files (SF_OUT) is ${folder}. Write these files there with Write or Edit, each at its path below that folder, in this order: ${paths}. The folders in these paths are there already.`,
+    'This step fails when one of these files is missing, is larger than 10 MB, or when all are larger than 50 MB together. Whatever else you write there is thrown away. Give the usual answer in the output schema too.',
+    ...(judge ? ['The files stay also when your answer asks for changes, for the user and for the steps after this one.'] : []),
+  ];
+}
 
 // Iteration 0 is the tree before the first change: no patch, no message and nobody to fix a comment.
 function earlyStepPrompt(input: OwnStepInput): string {
-  const { ticket, step, method, earlier = '[]' } = input;
+  const { ticket, step, method, earlier = '[]', inputs, outputs } = input;
   const bare = method.text === '' && method.omitted.length === 0;
   const first = earlier === '[]';
   return [
-    `Step ${step} of ticket ${ticket}. No change has been made for this ticket. You read; you change nothing.`,
-    'The current directory is the job\'s worktree. Your tools are Read, Grep and Glob; nothing else is available.',
+    `Step ${step} of ticket ${ticket}. No change has been made for this ticket. You read; you change nothing${outputs === undefined ? '' : ' outside the folder for your files'}.`,
+    `The current directory is the job's worktree. Your tools are ${outputs === undefined ? 'Read, Grep and Glob' : 'Read, Grep, Glob, Write and Edit'}; nothing else is available.`,
     bare ? 'Read what the Task below asks for and report what you find.' : 'Do for the Task below what the method below says: each <skill> block is one skill of this step.',
     ...(first ? [] : ['What the steps before this one left is in <earlier_steps> as JSON, the latest result of each, the oldest first. Use what this step needs of it. An answer is a person\'s, and their words are its summary. A summary that is null was left out for room or is lost.']),
+    ...(inputs === undefined ? [] : [`The files that the steps before this one left are in the folder ${inputs}, which you can only read, each at <step>/<path>.${first ? '' : ' <earlier_steps> names them under files with their sizes in bytes. An entry can be left out there for room, but its files are in the folder all the same.'} The folder is empty when no step left a file.`]),
+    ...(outputs === undefined ? [] : outputLines(outputs, input.judge === true)),
     ...(input.judge === true ? ['A comment of the kind change fails this step. Write one only for what must change before the work is good enough.'] : []),
     'Every comment, of each kind, stays on the job\'s page for the user.',
     `At most ${MAX_COMMENTS} comments are kept: write the most important first.`,

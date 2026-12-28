@@ -1312,6 +1312,63 @@ test('the file-tool guard (SF-123): writes only in the own worktree outside its 
   }
 });
 
+test('the file-tool guard of a step that leaves files: it reads the inputs and the worktree, and writes below its output folder alone, by real path', async () => {
+  const l = await homeLayout('denials-staged');
+  const at = (...parts: string[]): string => join(l.tmp, 'sf-claude-staged', ...parts);
+  const [files, out] = [at('files'), at('out')];
+  await mkdir(join(files, 'route'), { recursive: true, mode: 0o700 });
+  await mkdir(join(out, 'art'), { recursive: true, mode: 0o700 });
+  await writeFile(join(files, 'route', 'route.txt'), 'moon');
+  await writeFile(join(out, 'route.txt'), 'sun');
+  await mkdir(join(l.tmp, 'beside'));
+  // Links that lead out of the folder: to the worktree, to the inputs, and to nothing yet.
+  await symlink(l.own, join(out, 'tree'));
+  await symlink(join(files, 'route', 'route.txt'), join(out, 'copy.txt'));
+  await symlink(at('new'), join(out, 'dangling'));
+  await symlink(join(out, 'art'), join(out, 'inside'));
+  const asking = async (staged: DenialScope['staged']) => {
+    const denials = await pathDenials({ ...homeScope(l), staged });
+    return (tool: string, input: unknown): Promise<string | undefined> => guard(denials, l.own, tool, input);
+  };
+  const ask = await asking({ files, out });
+  const writes = (path: string): Array<[string, unknown]> => [['Write', { file_path: path, content: 'x' }], ['Edit', { file_path: path, old_string: 'sun', new_string: 'x' }], ['MultiEdit', { file_path: path, edits: [] }], ['NotebookEdit', { notebook_path: path, new_source: '' }]];
+  for (const path of [join(out, 'route.txt'), join(out, 'art', 'cover.png'), join(out, 'new', 'deep.txt'), join(out, 'inside', 'cover.png'), `${out}/art/../route.txt`]) {
+    for (const [tool, input] of writes(path)) {
+      assert.equal(await ask(tool, input), undefined, `${tool} ${path}`);
+    }
+  }
+  for (const path of [
+    out, at(), at('new'), `${out}/../new`, `${out}/../files/route/route.txt`, join(files, 'route', 'route.txt'), join(files, 'new'), join(l.tmp, 'beside', 'new'),
+    join(l.own, 'README.md'), 'README.md', join(l.own, '.software-factory', 'A-1.md'), join(l.state, 'jobs', 'app', 'A-1', 'job.json'), join(l.home, '.bashrc'),
+    join(out, 'tree', 'README.md'), join(out, 'copy.txt'), join(out, 'dangling'),
+  ]) {
+    for (const [tool, input] of writes(path)) {
+      const reason = await ask(tool, input);
+      assert.ok(reason?.startsWith(FILE_GUARD) && reason.endsWith(` is outside the folder for this step's files, ${await realpath(out)}.`), `${tool} ${path}: ${reason}`);
+    }
+  }
+  const reads: Array<[string, unknown]> = [
+    ['Read', { file_path: join(files, 'route', 'route.txt') }], ['Grep', { pattern: 'moon', path: files }], ['Glob', { pattern: '**', path: files }], ['Glob', { pattern: `${files}/*/route.txt` }], ['Read', { file_path: 'README.md' }],
+  ];
+  for (const [tool, input] of [...reads, ['Read', { file_path: join(out, 'route.txt') }]] as const) {
+    assert.equal(await ask(tool, input), undefined, `${tool} ${JSON.stringify(input)}`);
+  }
+  for (const path of [at('other.txt'), join(l.tmp, 'beside', 'x'), join(l.sibling, 'README.md')]) {
+    assert.ok((await ask('Read', { file_path: path }))?.startsWith(FILE_GUARD), path);
+  }
+  // A step that names no files reads the inputs too, and the folder that is not its own stays closed.
+  const reader = await asking({ files });
+  for (const [tool, input] of reads) {
+    assert.equal(await reader(tool, input), undefined, `${tool} ${JSON.stringify(input)}`);
+  }
+  assert.ok((await reader('Read', { file_path: join(out, 'route.txt') }))?.startsWith(FILE_GUARD));
+  for (const [tool, input] of [...writes(join(out, 'route.txt')), ...writes(join(files, 'new'))]) {
+    assert.ok((await reader(tool, input))?.startsWith(FILE_GUARD), `${tool} ${JSON.stringify(input)}`);
+  }
+  // Without the folders nothing of them can be read.
+  assert.ok((await (await asking(undefined))('Read', { file_path: join(files, 'route', 'route.txt') }))?.startsWith(FILE_GUARD));
+});
+
 test('the guard refuses a Bash call in the background (SF-196): a factory turn waits for its commands; a foreground one passes', async () => {
   const l = await homeLayout('denials-background');
   const ask = async (input: unknown): Promise<string | undefined> => guard(await pathDenials(homeScope(l)), l.own, 'Bash', input);

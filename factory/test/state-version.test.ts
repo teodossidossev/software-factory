@@ -33,7 +33,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 40);
+    assert.equal(STATE_VERSION, 41);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -914,7 +914,7 @@ test('the migration 34 → 35 keeps an unmarked own attempt and its binding', as
   }
 });
 
-test('the migrations 35 → 40 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
+test('the migrations 35 → 41 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
   const dir = await stateDir();
   try {
     const at = '2026-12-26T10:00:00.000Z';
@@ -935,11 +935,11 @@ test('the migrations 35 → 40 rewrite nothing: the saved answer of a workflow s
     const answer = await markedAnswer(job, { stepId: 'read', own_launch: { session, iteration: 0 } }, visit);
     assert.deepEqual([answer?.result.status, answer?.own.summary, answer?.own.exit_code, answer?.own.answer, answer?.own.changes_requested], ['pass', 'Clear.', undefined, undefined, undefined]);
     // Older runners refuse the state: they cannot load a command (35), take an answer (36), load a
-    // question (37), hand off a command's files (38) or follow a judgement (39).
-    for (const current of [35, 36, 37, 38, 39]) {
+    // question (37), hand off a command's files (38), follow a judgement (39) or hand off a skill's files (40).
+    for (const current of [35, 36, 37, 38, 39, 40]) {
       await assert.rejects(checkStateVersion(dir, { current }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new', String(current));
     }
-    assert.equal(await versionIn(dir), '40');
+    assert.equal(await versionIn(dir), '41');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

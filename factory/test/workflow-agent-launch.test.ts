@@ -21,7 +21,7 @@ import { FactoryError } from '../src/errors.js';
 import { contentDigest, materializeSkillSource, openMirror, readSkillFiles } from '../src/skill-source-store.js';
 import {
   ACK_PREFIX, type AgentLaunch, AUTH_REFRESH_BUTTON, AUTH_REFRESH_INSTRUCTION, AUTH_REFRESH_REASON, type GuardedLaunch, guardedCommand, prepareGuardedLaunch, refusalHold,
-  launchCurrent, launchPosition, WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP,
+  launchCurrent, launchPosition, type StagedFolder, WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP,
 } from '../src/execution/workflow-agent-launch.js';
 import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { type Job, JobStore } from '../src/jobs.js';
@@ -38,7 +38,8 @@ import { GuardRefusal } from '../src/protected-paths.js';
 import { SANDBOX_RESTARTS, type SandboxRestart, sandboxRestartLine } from '../src/sandbox-restart.js';
 import { runGate } from '../src/gate.js';
 import { lastReviewPrompt, NO_SKILL_REVIEW_LINE, PINNED_REVIEW_LINE, runLastReview } from '../src/last-review.js';
-import { runReview } from '../src/review.js';
+import { type ReviewOptions, runReview, runStructuredSession } from '../src/review.js';
+import { pathDenials } from '../src/sandbox-denials.js';
 import { type IdleOutcome, ImplementerSession } from '../src/session.js';
 import { runSimplify } from '../src/simplify.js';
 import type { Group, Step } from '../src/workflow-schema.js';
@@ -650,6 +651,184 @@ test('real bwrap: a skill an earlier turn left in the shared scratch is not seen
   };
   assert.deepEqual(await seen(chosen('grilling')), ['The grilling method.', 'end']);
   assert.deepEqual(await seen(chosen()), ['end']);
+});
+
+// ---------- The folders of an own step ----------
+
+// A private folder of one launch outside the job's folders, with an input and an empty output folder.
+async function stagedFolder(): Promise<Required<StagedFolder>> {
+  const folder = await tempDir();
+  const [files, out] = [join(folder, 'files'), join(folder, 'out')];
+  await mkdir(join(files, 'route'), { recursive: true, mode: 0o700 });
+  await mkdir(join(out, 'art'), { recursive: true, mode: 0o700 });
+  await writeFile(join(files, 'route', 'route.txt'), 'moon');
+  return { folder, files, out };
+}
+
+test('the folders of an own step: the parent and the inputs are bound read-only and the output folder writable after every denial, and the environment names them', async () => {
+  const env = await newEnv('guarded-staged');
+  const launch = await e2eLaunch(env.home, 'last_review', await passThroughBwrap());
+  const staged = await stagedFolder();
+  const { folder, files, out } = staged;
+  const inputs = ['--ro-bind', folder, folder, '--ro-bind', files, files];
+  for (const [given, mounts, names] of [
+    [staged, [...inputs, '--bind', out, out], { SF_FILES: files, SF_OUT: out }], [{ folder, files }, inputs, { SF_FILES: files }], [undefined, [], {}],
+  ] as const) {
+    const prepared = await preparedLaunch({ ...launch, staged: given });
+    const args = prepared.wrapper('/bin/sh');
+    const at = args.indexOf(folder) - 1;
+    assert.deepEqual(args.filter((arg) => arg.startsWith(folder)), mounts.filter((arg) => arg.startsWith('/')));
+    if (given !== undefined) {
+      assert.deepEqual(args.slice(at, at + mounts.length), mounts);
+      assert.ok(at > args.lastIndexOf('--tmpfs'), 'no later mount hides them');
+      assert.ok(at > args.lastIndexOf('/tmp'));
+    }
+    assert.deepEqual(Object.fromEntries(Object.entries(prepared.env).filter(([name]) => name.startsWith('SF_'))), names);
+    // The worktree stays the working folder. An empty folder of the sandbox's own stands over the job's
+    // state, and no folder of the host is writable but the session's scratch and the output folder.
+    assert.equal(args[args.indexOf('--chdir') + 1], launch.worktree);
+    assert.equal(args[args.indexOf(launch.stateDir) - 1], '--tmpfs');
+    assert.deepEqual(args.flatMap((arg, index) => (arg === '--bind' ? [args[index + 1]] : [])), [prepared.scratch.dir, prepared.scratch.tmp, ...(given !== undefined && 'out' in given ? [out] : [])]);
+    await prepared.dispose();
+  }
+});
+
+test('an unsafe folder for the files of an own step refuses the launch before anything starts', async () => {
+  const env = await newEnv('guarded-staged-unsafe');
+  const launch = await e2eLaunch(env.home, 'last_review', await passThroughBwrap());
+  const good = await stagedFolder();
+  const open = await stagedFolder();
+  await chmod(open.folder, 0o755);
+  const links = await tempDir();
+  await symlink(good.folder, join(links, 'folder'));
+  await symlink(good.out, join(links, 'out'));
+  await mkdir(join(links, 'files'));
+  await writeFile(join(links, 'file'), '');
+  const inJob = join(launch.jobDir, 'staged');
+  const inTree = join(launch.worktree, 'staged');
+  const parts = async (folder: string): Promise<StagedFolder> => {
+    await mkdir(join(folder, 'files'), { recursive: true, mode: 0o700 });
+    await mkdir(join(folder, 'out'), { mode: 0o700 });
+    return { folder, files: join(folder, 'files'), out: join(folder, 'out') };
+  };
+  const cases: Array<[string, StagedFolder]> = [
+    ['others can enter it', open],
+    ['a link stands in its place', { folder: join(links, 'folder'), files: join(links, 'folder', 'files'), out: join(links, 'folder', 'out') }],
+    ['its output folder is a link', { folder: links, files: join(links, 'files'), out: join(links, 'out') }],
+    ['its output folder is a file', { folder: links, files: join(links, 'files'), out: join(links, 'file') }],
+    ['its output folder is missing', { ...good, out: join(good.folder, 'gone') }],
+    ['its output folder lies outside it', { ...good, out: open.out }],
+    ['its output folder is the folder itself', { ...good, out: good.folder }],
+    ['its output folder lies in the inputs', { ...good, out: join(good.files, 'route') }],
+    ['the inputs lie in the output folder', { ...good, files: join(good.out, 'art') }],
+    ['it lies in the job\'s folder', await parts(inJob)],
+    ['it lies in the worktree', await parts(inTree)],
+    ['the worktree lies in it', { folder: join(launch.worktree, '..'), files: join(launch.worktree, '..', 'state'), out: launch.worktree }],
+  ];
+  await chmod(join(launch.worktree, '..'), 0o700);
+  for (const [why, staged] of cases) {
+    assert.deepEqual(await prepareGuardedLaunch({ ...launch, staged }), { refusal: 'mount_unsafe' }, why);
+  }
+  const prepared = await preparedLaunch({ ...launch, staged: good });
+  await prepared.dispose();
+});
+
+test('a session that leaves files has Write and Edit for its folder alone, loads no settings and needs the file-tool guard; one without keeps its options', async () => {
+  const env = await newEnv('guarded-writer');
+  const bwrap = await passThroughBwrap();
+  const answer = { output: { summary: 'Done.', comments: [] } };
+  await reviewScript(env, [answer, answer]);
+  const { folder, files, out } = await stagedFolder();
+  const launch = await e2eLaunch(env.home, 'last_review', bwrap);
+  const denialsFor = (staged: StagedFolder | undefined): NonNullable<ReviewOptions['pathDenials']> => (sessionTmp) =>
+    pathDenials({ session: 'job', workspace: 'app', checkout: join(launch.stateDir, '..', 'checkout'), worktree: launch.worktree, stateDir: launch.stateDir, worktreeRoot: join(launch.stateDir, 'worktrees'), env: { ...process.env, SF_CONFIG_DIR: launch.configDir }, sessionTmp, staged });
+  const run = (staged: StagedFolder | undefined, more: Partial<ReviewOptions> = {}) => withHome(env.home, () => runLastReview('Look.', {
+    cwd: launch.worktree, claudePath: FAKE, sandbox: undefined, model: undefined, maxTurns: 3, signal: new AbortController().signal, agentLaunch: { ...launch, staged }, pathDenials: denialsFor(staged), ...more,
+  }));
+  for (const staged of [{ folder, files, out }, { folder, files }]) {
+    const outcome = await run(staged);
+    assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  }
+  const optionsOf = (argv: string[]) => (name: string): string | undefined => {
+    const at = argv.findIndex((arg) => arg === `--${name}` || arg.startsWith(`--${name}=`));
+    return at === -1 ? undefined : argv[at]!.includes('=') ? argv[at]!.slice(name.length + 3) : argv[at + 1];
+  };
+  const [writer, reader] = (await reviewLog(env)).map(({ argv }) => optionsOf(argv));
+  const seen = (option: typeof writer) => ['tools', 'permission-mode', 'setting-sources', 'allowedTools'].map((name) => option!(name));
+  assert.deepEqual(seen(writer), ['Read,Grep,Glob,Write,Edit', 'dontAsk', '', `Read,Grep,Glob,StructuredOutput,Write(/${out}/**),Edit(/${out}/**)`]);
+  assert.deepEqual(seen(reader), ['Read,Grep,Glob', 'auto', 'project', undefined]);
+  const [denied, deniedReader] = [writer, reader].map((option) => option!('disallowedTools')!.split(','));
+  assert.deepEqual(deniedReader!.filter((rule) => !denied!.includes(rule)), ['Edit', 'Write'], 'every other rule stays');
+  assert.deepEqual(['Bash', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Task', 'Agent', 'mcp__*'].filter((tool) => !denied!.includes(tool)), []);
+  // Without the guard of that very folder no session starts, nor where no rule can name the folder whole.
+  const odd = join(await tempDir(), 'a (b), c');
+  await mkdir(join(odd, 'files'), { recursive: true, mode: 0o700 });
+  await mkdir(join(odd, 'out'), { mode: 0o700 });
+  const other = await stagedFolder();
+  const guarded = { folder, files, out };
+  const guards: Array<[string, ReviewOptions['pathDenials']]> = [
+    ['no guard is built', undefined],
+    ['the denials have no hooks', async (sessionTmp) => ({ ...(await denialsFor(guarded)(sessionTmp)), hooks: undefined })],
+    ['the hooks are empty', async (sessionTmp) => ({ ...(await denialsFor(guarded)(sessionTmp)), hooks: {} })],
+    ['a hook of another kind stands there', async (sessionTmp) => ({ ...(await denialsFor(guarded)(sessionTmp)), hooks: { PreToolUse: [{ hooks: [async () => ({})] }] } })],
+    ['the guard is the worktree\'s', denialsFor(undefined)],
+    ['the guard has the inputs alone', denialsFor({ folder, files })],
+    ['the guard is another folder\'s', denialsFor(other)],
+    ['the guard is the one of the parent', denialsFor({ folder, files, out: folder })],
+  ];
+  const refusals: Array<[string, Awaited<ReturnType<typeof run>>]> = [['no rule can name the folder', await run({ folder: odd, files: join(odd, 'files'), out: join(odd, 'out') })]];
+  for (const [why, given] of guards) {
+    refusals.push([why, await run(guarded, { pathDenials: given })]);
+  }
+  for (const [why, refused] of refusals) {
+    assert.ok(!refused.ok && refused.hold?.code === 'sandbox_unavailable' && refused.hold.refusal.reason === 'mount_unsafe', `${why}: ${JSON.stringify(refused)}`);
+    assert.doesNotMatch(refused.message, /\/out/);
+  }
+  assert.equal((await reviewLog(env)).length, 2, 'no provider started');
+  // The session itself asks for the same, whoever starts it.
+  const unwrapped = (more: Partial<ReviewOptions>) => runStructuredSession('Look.', {
+    cwd: launch.worktree, claudePath: FAKE, sandbox: undefined, model: undefined, maxTurns: 1, signal: new AbortController().signal, writes: out, ...more,
+  }, { schema: {}, output: {} as never, noun: 'own step', outputNoun: 'answer' });
+  const neverSpawned = (): never => assert.fail('a provider starts');
+  for (const more of [{}, { pathDenials: denialsFor(guarded) }, { spawnClaudeCodeProcess: neverSpawned }, { spawnClaudeCodeProcess: neverSpawned, pathDenials: denialsFor(other) }]) {
+    await assert.rejects(unwrapped(more), /its mounts or the file-tool guard of its folder are missing/);
+  }
+});
+
+test('real bwrap: a step that leaves files writes in its output folder alone and reads the inputs, and another step has no folder to write in', { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+  const env = await newEnv('guarded-staged-real');
+  const launch = await e2eLaunch(env.home, 'last_review', 'bwrap');
+  await mkdir(join(launch.worktree, '.software-factory'));
+  await writeFile(join(launch.worktree, '.software-factory', 'T-1.md'), 'The Task.');
+  await writeFile(join(launch.jobDir, 'job.json'), '{}');
+  const { folder, files, out } = await stagedFolder();
+  await symlink(launch.worktree, join(out, 'tree'));
+  const places = {
+    out: join(out, 'route.txt'), deep: join(out, 'art', 'cover.png'), input: join(files, 'route', 'route.txt'), new_input: join(files, 'new'), parent: join(folder, 'new'), beside: `${out}/../new`,
+    worktree: join(launch.worktree, 'new'), task: join(launch.worktree, '.software-factory', 'T-1.md'), link: join(out, 'tree', 'new'),
+  };
+  const job = join(launch.jobDir, 'job.json');
+  const writes = Object.entries(places).map(([name, path]) => `(echo x >> '${path}') 2>/dev/null && echo ${name}`).join('; ');
+  // The job's state is hidden, not read-only: a write there lands in the empty folder over it and ends
+  // with the sandbox. So the script says that it sees none, and the host's files are what counts.
+  const script = `cat '${places.input}'; echo; test -e '${job}' || echo hidden; (echo x >> '${job}') 2>/dev/null; ${writes}; mv '${out}' '${folder}/moved' 2>/dev/null && echo moved; echo end`;
+  const seen = async (staged: StagedFolder): Promise<string[]> => {
+    const prepared = await preparedLaunch({ ...launch, staged });
+    const run = spawnSync('bwrap', [...prepared.wrapper('/bin/sh'), '/bin/sh', '-c', script], { encoding: 'utf8', timeout: 30_000 });
+    await prepared.dispose();
+    return `${run.stdout}${run.stderr}`.trim().split('\n');
+  };
+  const onHost = async (): Promise<Record<string, string | undefined>> =>
+    Object.fromEntries(await Promise.all(Object.entries({ ...places, job, moved: join(folder, 'moved', 'route.txt') }).map(async ([name, path]) => [name, await readFile(path, 'utf8').catch((error: NodeJS.ErrnoException) => {
+      assert.equal(error.code, 'ENOENT', name);
+      return undefined;
+    })])));
+  const before = await onHost();
+  assert.deepEqual([before.input, before.task, before.job, before.out], ['moon', 'The Task.', '{}', undefined]);
+  assert.deepEqual(await seen({ folder, files }), ['moon', 'hidden', 'end']);
+  assert.deepEqual(await onHost(), before, 'without an output folder nothing changes');
+  assert.deepEqual(await seen({ folder, files, out }), ['moon', 'hidden', 'out', 'deep', 'end']);
+  assert.deepEqual(await onHost(), { ...before, out: 'x\n', deep: 'x\n' }, 'the files in the output folder and nothing else');
 });
 
 test('a launch changes nothing behind a skills folder of its scratch that is a link: Codex\'s starts, Claude\'s refuses, and the empty folders it leads to stay', async () => {

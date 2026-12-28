@@ -33,8 +33,8 @@
 // $HOME/fake-issue.log, its init lists the servers of --mcp-config, each with the turn's mcpStatus
 // (default connected), and its probes, put to the hooks like the Task check's, answer with their result
 // (a string or text blocks, with an optional tool_use_result, is_error and sibling blocks).
-// A review entry's probes (the Task check, SF-054) are Read, Grep and Glob calls made after the
-// init: each is first put to the SDK's PreToolUse hooks (registered at initialize) through the
+// A review entry's probes (the Task check, SF-054) are Read, Grep, Glob, Write and Edit calls made
+// after the init: each is first put to the SDK's PreToolUse hooks (registered at initialize) through the
 // hook_callback control request, as the real CLI does; a denied one gets an error result, an
 // allowed one runs here on the real files (without honouring any ignore file: the worst case). Each
 // probe, its decision and its output go to $HOME/fake-probe.log. When hooks are registered, the
@@ -81,6 +81,9 @@ interface Turn {
   waitFile?: string;
   // A file under HOME the run writes as its prompt arrives, before any waitFile: the test sees the run started.
   startFile?: string;
+  // Review runs only: a file under HOME the run writes once its probes are over. It answers when the
+  // test has removed the file.
+  probedFile?: string;
   permissionMode?: string;
   // The init message's slash commands; default ['implement'], the factory's own skill as the wrapper gives it.
   slashCommands?: string[];
@@ -352,7 +355,13 @@ function expandBraces(pattern: string): string[] {
   return group[1]!.split(',').flatMap((part) => expandBraces(pattern.slice(0, group.index) + part + pattern.slice(group.index + group[0].length)));
 }
 
-// Runs an allowed probe on the real files: Read the file, Grep lines with the pattern, Glob paths.
+// The folders of an own step stand only in the run's environment. A script names them by $SF_OUT and
+// $SF_FILES in the path of a probe, and the run puts the whole path in before the hooks see it.
+const stepFolders = (input: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(input).map(([key, value]) =>
+  [key, typeof value === 'string' && key !== 'content' ? value.replace(/\$(SF_OUT|SF_FILES)\b/g, (whole, variable: string) => process.env[variable] ?? whole) : value]));
+
+// Runs an allowed probe on the real files: Read the file, Grep lines with the pattern, Glob paths,
+// Write the file with the folders above it, Edit the one place that holds the old text.
 // Paths are taken as Claude Code takes them: trimmed, ~ and ~/ expanded to the home, and Grep's
 // file_path standing in for path.
 function runProbe(tool: string, input: Record<string, unknown>): string {
@@ -367,6 +376,19 @@ function runProbe(tool: string, input: Record<string, unknown>): string {
   try {
     if (tool === 'Read') {
       return readFileSync(at(input.file_path), 'utf8');
+    }
+    if (tool === 'Write') {
+      mkdirSync(dirname(at(input.file_path)), { recursive: true });
+      writeFileSync(at(input.file_path), String(input.content));
+      return 'written';
+    }
+    if (tool === 'Edit') {
+      const [before, after, ...more] = readFileSync(at(input.file_path), 'utf8').split(String(input.old_string));
+      if (after === undefined || more.length > 0) {
+        return 'error: the old text does not stand there exactly once';
+      }
+      writeFileSync(at(input.file_path), `${before}${String(input.new_string)}${after}`);
+      return 'edited';
     }
     if (tool === 'Grep') {
       const pattern = String(input.pattern);
@@ -410,7 +432,8 @@ async function hookedCall(id: string, tool: string, input: Record<string, unknow
 // The probes of a review run, each through the hooks first.
 async function runProbes(probes: NonNullable<Turn['probes']>): Promise<void> {
   for (const [index, probe] of probes.entries()) {
-    await hookedCall(`p${index}`, probe.tool, probe.input, () => probe.result ?? runProbe(probe.tool, probe.input), probe);
+    const input = stepFolders(probe.input);
+    await hookedCall(`p${index}`, probe.tool, input, () => probe.result ?? runProbe(probe.tool, input), probe);
   }
 }
 
@@ -647,6 +670,11 @@ async function runReview(): Promise<void> {
     out({ type: 'system', subtype: 'notification', text: literal });
   }
   await runProbes(turn.probes ?? []);
+  if (turn.probedFile !== undefined) {
+    const probed = join(home, turn.probedFile);
+    writeFileSync(probed, String(process.pid));
+    await untilTold(() => !existsSync(probed));
+  }
   verdict = waitsForVerdict ? givenVerdict() : verdict;
   const output = (await verdict) ?? turn.output ?? defaultOutput;
   out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed.' }] } });
@@ -767,12 +795,14 @@ lines.on('line', (line) => {
   }
 });
 
-// Resolves once the turn's waitFile exists (at once without one). A fake whose test is gone has
-// nothing left to wait for (SF-364): it exits with code 1 once its HOME folder no longer exists, its
-// parent is no longer the process that started it, or the process that read its output is gone. A
-// holdOpen turn stays until its test kills it.
-async function released(): Promise<void> {
-  while (turn.waitFile !== undefined && !existsSync(join(home, turn.waitFile))) {
+// Resolves once the turn's waitFile exists (at once without one).
+const released = (): Promise<void> => untilTold(() => turn.waitFile === undefined || existsSync(join(home, turn.waitFile)));
+
+// Resolves once the test says so. A fake whose test is gone has nothing left to wait for (SF-364): it
+// exits with code 1 once its HOME folder no longer exists, its parent is no longer the process that
+// started it, or the process that read its output is gone. A holdOpen turn stays until its test kills it.
+async function untilTold(told: () => boolean): Promise<void> {
+  while (!told()) {
     if (turn.holdOpen !== true && (!existsSync(home) || process.ppid !== startedBy || outputClosed())) {
       process.exit(1);
     }

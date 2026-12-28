@@ -7,7 +7,8 @@ import type { ReviewResult } from '../review-results.js';
 import type { AttemptRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { own } from '../workflow-conditions.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import { answersVisit, commandEndFits } from './workflow-gate-reads.js';
+import { stepHandler } from './workflow-dispatch-adapters.js';
+import { answersVisit, type Declaration, ownEndFits } from './workflow-gate-reads.js';
 import { stepOf } from './workflow-hooks.js';
 
 // A binding proves an answer only as far as the same result would answer the visit unbound. Whether
@@ -40,8 +41,8 @@ export const MAX_STEP_RESULTS_BYTES = 64 * 1024;
 
 // The latest result of a step in the checkpoint, with what its visit saved. Where nothing was saved,
 // or its file cannot be read any more, the step's name and status are left. writes says that the
-// workflow names files for the step.
-export interface StepLeft { step: string; status: ReviewResult['status']; saved: ReviewResult | undefined; resultPath?: string; writes?: boolean }
+// workflow names files for the step, and judged that its visit asked for changes.
+export interface StepLeft { step: string; status: ReviewResult['status']; saved: ReviewResult | undefined; resultPath?: string; writes?: boolean; judged?: boolean }
 
 // Retry takes away the result of the step that runs again. A visit that was skipped leaves it.
 export async function earlierSteps(jobs: JobStore, job: Job, workflow: EffectiveWorkflow, { attempts, results }: Pick<WorkflowCheckpointV1, 'attempts' | 'results'>): Promise<StepLeft[]> {
@@ -50,22 +51,19 @@ export async function earlierSteps(jobs: JobStore, job: Job, workflow: Effective
     const step = attempt.stepId;
     const result = results[step];
     if (result?.attempt !== visit || result.status === 'skipped') continue;
-    const declared = stepOf(workflow, step)?.files;
+    const declaration: Declaration = stepOf(workflow, step) ?? {};
     const saved = await boundResult(jobs, job, visit, attempt);
-    const end = saved?.own;
-    const fits = declared !== undefined || end?.exit_code !== undefined
-      ? end !== undefined && commandEndFits(declared, end)
-      : end?.files === undefined;
-    left.push({ step, status: result.status, saved: fits ? saved : undefined, resultPath: attempt.resultRef?.path, writes: declared !== undefined });
+    const fits = ownEndFits(stepHandler(workflow, step), declaration, saved?.own);
+    left.push({ step, status: result.status, saved: fits ? saved : undefined, resultPath: attempt.resultRef?.path, writes: declaration.files !== undefined, judged: attempt.judged === true });
   }
   return left;
 }
 
-// Only a saved result knows the files of its step. A pass that lost it may have left some, so a later
-// command is not started without them.
+// Only a saved result knows the files of its step. A pass or a judgement that lost it may have left
+// some, so a later step is not started without them.
 export function earlierFileSources(steps: readonly StepLeft[]): OwnFileSource[] {
-  return steps.flatMap(({ step, status, saved, resultPath, writes }) => {
-    if (saved === undefined && writes === true && status === 'pass') {
+  return steps.flatMap(({ step, status, saved, resultPath, writes, judged }) => {
+    if (saved === undefined && writes === true && (status === 'pass' || judged === true)) {
       throw new OwnFileInputError(`The result of the step ${step}, which lists its files, is missing or was changed.`);
     }
     if (saved?.own?.files === undefined || resultPath === undefined) return [];
@@ -88,7 +86,7 @@ interface EarlierStep {
 }
 
 // Without a "<", no saved word can end the block of the prompt that holds this text.
-const json = (value: unknown): string => JSON.stringify(value).replaceAll('<', '\\u003c');
+export const json = (value: unknown): string => JSON.stringify(value).replaceAll('<', '\\u003c');
 
 const bytes = (value: unknown): number => Buffer.byteLength(json(value));
 

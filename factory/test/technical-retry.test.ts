@@ -19,6 +19,7 @@ import { GoalsRecords } from '../src/goals-records.js';
 import type { EventRecord } from '../src/job-events.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
+import { ownStepUnstarted } from '../src/own-step-result.js';
 import { saveRegistry } from '../src/registry.js';
 import { lockPath } from '../src/runner.js';
 import { STOPS } from '../src/stops.js';
@@ -309,6 +310,14 @@ test('a workflow step before the first change is retried as often as its workflo
     await w.stops(1, code, 'The step launch has no result.');
     await w.looks(6);
     assert.deepEqual([w.commands, w.sent.map((sent) => sent.code), (await w.job()).state], [[], [code], 'needs_human'], code);
+  }
+  // A step whose files from an earlier one are lost has not started. Only a person can bring them back.
+  for (const reason of ['The file route.txt that the step route left is missing or was changed.', 'The result of the step route, which lists its files, is missing or was changed.']) {
+    const w = await world(2, 'running_step', { iteration: 0 });
+    await w.stops(1, 'own_step_failed', ownStepUnstarted('read', reason));
+    assert.deepEqual(w.sent.map((sent) => sent.code), ['own_step_failed'], 'told at once');
+    await w.looks(6);
+    assert.deepEqual([w.commands, await w.outcomes(), (await w.job()).state], [[], [], 'needs_human'], reason);
   }
 });
 

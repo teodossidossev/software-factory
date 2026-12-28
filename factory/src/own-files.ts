@@ -1,4 +1,5 @@
-// A command's files belong to its session. Only a saved result makes them available to later steps.
+// The files that a command or a step with skills leaves belong to its session. Only a saved result
+// makes them available to later steps.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, type FileHandle, mkdir, mkdtemp, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -10,6 +11,10 @@ export const OWN_PATH_PATTERN = /^(?:(?!\.{1,2}(?:\/|$))[^/\\\x00-\x1f\x7f-\x9f]
 export const OWN_FILES_LIST = 'Write files as a list of 1 to 20 relative paths.';
 export const OWN_FILE_PATH = 'Write a relative path of at most 200 bytes, with no empty, . or .. part, backslash or control character.';
 export const ONLY_RUN_FILES = 'Only a step with the action run takes files.';
+export const ONLY_OWN_WRITER_FILES = 'Only a step with the action run or skill takes files.';
+const OWN_FLOW_FILES = 'files stands only in a workflow that has the workspace\'s own steps alone.';
+const SESSION_FILE_PATH = 'A step with skills cannot write this file.';
+export const ONLY_CLAUDE_FILES = 'Only a Claude step can write files.';
 export const MAX_OWN_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 5 * MAX_OWN_FILE_BYTES;
 const TOO_MUCH = 'Its files are larger than 50 MB together.';
@@ -32,6 +37,15 @@ export function pathClash(paths: readonly string[], index: number): string | und
     return 'Write file paths where none is a folder of another.';
   }
   return undefined;
+}
+
+// The tools of a session are denied every .env file, and the file-tool guard refuses a path that ends
+// in white space, so a step with skills could never leave such a file.
+const sessionWrites = (path: string): boolean => !/^\.env(?:\.|$)/u.test(path.slice(path.lastIndexOf('/') + 1)) && path.trimEnd() === path;
+
+// What refuses the files of a step with skills, each at the field files or at the entry in it.
+export function sessionFileProblems(paths: readonly string[], ownFlow: boolean): Array<{ at: number[]; message: string }> {
+  return ownFlow ? paths.flatMap((path, index) => (sessionWrites(path) ? [] : [{ at: [index], message: SESSION_FILE_PATH }])) : [{ at: [], message: OWN_FLOW_FILES }];
 }
 
 export interface OwnFileName { path: string; bytes: number }
@@ -179,10 +193,10 @@ export async function readKeptFile(jobDir: string, { folder, session }: Pick<Own
   return 'data' in read && read.data.length === bytes && sha(read.data) === sha256 ? read.data : undefined;
 }
 
-// What an earlier step left cannot be handed on, so the command that would read it does not start.
+// What an earlier step left cannot be handed on, so the step that would read it does not start.
 export class OwnFileInputError extends Error {}
 
-// Mount private copies so the command reads the same bytes that passed verification.
+// Mount private copies so the step reads the same bytes that passed verification.
 export async function stageOwnFiles(scratch: string, jobDir: string, sources: readonly OwnFileSource[], paths: readonly string[]): Promise<{ mounts: string[]; extraEnv: Record<string, string> }> {
   const input = join(scratch, 'files');
   await mkdir(input, { mode: 0o700 });

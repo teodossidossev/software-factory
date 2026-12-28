@@ -1,10 +1,10 @@
-// The files that the commands of a workflow left, for the job page: which visit's files each step
-// shows, and the bytes of one file. A file is read only through the saved result of its visit, with
-// the same checks as for the commands that run later.
+// The files that the commands and the steps with skills of a workflow left, for the job page: which
+// visit's files each step shows, and the bytes of one file. A file is read only through the saved
+// result of its visit, with the same checks as for the steps that run later.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, dirname } from 'node:path';
 import { boundResult } from './execution/earlier-results.js';
-import { commandEndFits, markedAnswer } from './execution/workflow-gate-reads.js';
+import { type Declaration, markedAnswer, ownEndFits } from './execution/workflow-gate-reads.js';
 import { stepHandler } from './execution/workflow-dispatch-adapters.js';
 import { stepOf } from './execution/workflow-hooks.js';
 import { FactoryError } from './errors.js';
@@ -17,11 +17,11 @@ import { WorkflowCheckpointStore } from './workflow-checkpoint.js';
 import { READ_ONLY_SCRUB } from './workflow-checkpoint-budget.js';
 import { activeAttempts, type AttemptRecord, type WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
 import { place } from './workflow-graph.js';
-import { isGroup, OWN_COMMAND_HANDLER } from './workflow-schema.js';
+import { isGroup, OWN_COMMAND_HANDLER, OWN_STEP_HANDLER } from './workflow-schema.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from './workflow-snapshot.js';
 
 const MAX_TEXT_PREVIEW_BYTES = 16 * 1024;
-// A file is what a command wrote, so none may run a script or stand in a frame. The styles are the
+// A file is what a command or a session wrote, so none may run a script or stand in a frame. The styles are the
 // browser's own around a picture in a tab of its own.
 const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox";
 const VIEWS = ['info', 'preview', 'download'] as const;
@@ -42,10 +42,12 @@ async function verifiedCheckpoint(jobs: JobStore, job: Job, snapshot: VerifiedSn
 }
 
 type Left = { folder: string; session: string; files: readonly OwnFile[] };
+// A step that names files, and the handler that says how it leaves them.
+type Declared = { handler: string; step: Declaration };
 
 // What a visit left, by its bound result. A visit in place can have ended without a binding yet: then
 // the answer of its own launch counts. An interrupted visit left nothing, whatever stands beside it.
-async function leftBy(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, visit: string, attempt: AttemptRecord, declared: readonly string[]): Promise<Left | undefined> {
+async function leftBy(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1, visit: string, attempt: AttemptRecord, { handler, step }: Declared): Promise<Left | undefined> {
   if (attempt.disposition === 'interrupted') {
     return undefined;
   }
@@ -55,20 +57,26 @@ async function leftBy(jobs: JobStore, job: Job, checkpoint: WorkflowCheckpointV1
   const result = bound ? await boundResult(jobs, job, visit, attempt) : marked?.result;
   const path = bound ? attempt.resultRef?.path : marked?.resultRef.path;
   const end = result?.own;
-  return result === undefined || path === undefined || end?.files === undefined || !commandEndFits(declared, end) ? undefined
+  return result === undefined || path === undefined || end?.files === undefined || !ownEndFits(handler, step, end) ? undefined
     : { folder: dirname(path), session: result.attempt, files: end.files };
 }
 
-const declaredFiles = ({ payload: { workflow } }: VerifiedSnapshot, stepId: string): readonly string[] | undefined =>
-  (stepHandler(workflow, stepId) === OWN_COMMAND_HANDLER ? stepOf(workflow, stepId)?.files : undefined);
+function declaredFiles({ payload: { workflow } }: VerifiedSnapshot, stepId: string): Declared | undefined {
+  const handler = stepHandler(workflow, stepId);
+  if (handler !== OWN_COMMAND_HANDLER && handler !== OWN_STEP_HANDLER) {
+    return undefined;
+  }
+  const step = stepOf(workflow, stepId);
+  return step?.files === undefined ? undefined : { handler, step };
+}
 
-// Never throws. Undefined is for every job whose saved workflow does not say that a command leaves
+// Never throws. Undefined is for every job whose saved workflow does not say that a step leaves
 // files. A step whose last visit has no result with files is left out, also when an earlier one had.
 export async function stepFiles(jobs: JobStore, job: Job): Promise<StepFilesView | undefined> {
   let snapshot: VerifiedSnapshot | undefined;
   try {
     snapshot = await verifiedSnapshot(jobs, job);
-  } catch { // The saved workflow cannot be read or is invalid: nothing says that a command leaves files.
+  } catch { // The saved workflow cannot be read or is invalid: nothing says that a step leaves files.
     return undefined;
   }
   const steps = snapshot === undefined ? [] : place(snapshot.payload.workflow.flow).flatMap(({ node }) => (isGroup(node) || declaredFiles(snapshot, node.id) === undefined ? [] : [node.id]));

@@ -26,7 +26,11 @@ import { OutputTail, recordCommandResult, saveDashboardScreenshots } from '../sr
 import { commandClassic, recordCheckResult, writeResult, writeResultAt } from '../src/review-result-store.js';
 import { type CommandOutcome, commandResult, metricsOf, type ResultEvidence, type ReviewResult, verdictResult, visualResult } from '../src/review-results.js';
 import type { VisualCase } from '../src/visual-result.js';
-import { buildWorkflow } from '../src/workflow.js';
+import { recordOwnStep } from '../src/execution/review-result-hooks.js';
+import { lineEntries, streamContext } from '../src/job-stream.js';
+import { fileNames } from '../src/own-files.js';
+import { ownStepEvent, type OwnStepOutcome } from '../src/own-step-result.js';
+import { buildWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE, type WorkflowSnapshotV1, workflowSnapshotDigest, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { type CommandJob, commandJob, type CommandVisit, fakeActions, fakeSetup, fetchRaw, openStream, served, servedDetail, wav } from './support/dashboard-client.js';
@@ -1121,6 +1125,113 @@ test('the step-file GET refuses an invalid binding, although the visit\'s own an
     await (await commandJob(jobs, saved, { tell: null })).visit('tell', 'completed', {});
     assert.equal(await latestOf(dashboard.url), undefined);
   });
+});
+
+// The same job with steps that Claude reads in the place of the commands: draw judges unless findings
+// says otherwise, and names the files. visit adds one as the engine leaves it after a judging session,
+// with its event: bound and completed, or waiting for its binding. An answer that was cut off keeps no files.
+async function withSkills(name: string, work: (base: URL, commands: CommandJob, visit: (judges: boolean, bound: boolean, more?: { cutOff?: true }) => Promise<CommandVisit>, stream: () => Promise<Array<Record<string, unknown>>>) => Promise<void>, findings: 'fail' | 'comments' = 'fail'): Promise<void> {
+  const declared = ['art/chart.png', 'notes.md'];
+  await withDashboard(name, fakeActions(), async (dashboard, { jobs, job: saved }) => {
+    const commands = await commandJob(jobs, saved, { draw: declared, tell: null });
+    const { workflow } = buildWorkflow('reading', JSON.stringify({
+      schema_version: 1, id: 'reading', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+      bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { study: { executor: 'claude', handler: 'skill' } } },
+      flow: { id: 'root', kind: 'sequential', children: [{ id: 'draw', executor: 'claude', action: 'study', skills: ['tdd'], findings }, { id: 'tell', executor: 'claude', action: 'study', skills: ['tdd'] }] },
+    }));
+    const frozen = validateEffectiveWorkflow({ ...workflow, flow: { ...workflow.flow, children: workflow.flow.children.map((step) => (step.id === 'draw' ? { ...step, files: declared } : step)) } });
+    const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: frozen.id, workflow: frozen, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+    const digest = workflowSnapshotDigest(payload);
+    await writeWorkflowSnapshot(commands.dir, Buffer.from(JSON.stringify({ digest, payload })));
+    commands.checkpoint.snapshot_digest = digest;
+    const visit = async (judges: boolean, bound: boolean, { cutOff }: { cutOff?: true } = {}): Promise<CommandVisit> => {
+      const made = await commands.visit('draw', 'running');
+      const { startedAt } = commands.checkpoint.attempts[made.visit]!;
+      const outcome: OwnStepOutcome = {
+        ok: true, output: { summary: 'Drawn.', comments: judges ? [{ path: 'README.md', line: 1, text: 'Use fewer colours.', kind: 'change' }] : [] }, costUsd: 0.02, usage: null, model: 'opus', startedAt, endedAt: startedAt,
+      };
+      const collected = [CHART, Buffer.from(NOTES)].map((data, index) => ({ path: declared[index]!, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data }));
+      const ref = await recordOwnStep(jobs, commands.job, 0, 'draw', outcome, 'fail', { reviewModel: undefined, reviewEffort: 'high' }, cutOff === true, { visit: made.visit, session: made.session, routable: cutOff !== true, declared, collected });
+      assert.ok(ref !== undefined);
+      await jobs.appendEvent('app', 'T-1', {
+        ts: startedAt, iteration: 0, ...ownStepEvent('draw', outcome, cutOff === true ? 'comments' : 'fail', ref, new Redactor({ cwd: '/wt' })), ...(cutOff === true ? { ignored: true as const } : { files: fileNames(collected) }),
+      });
+      if (bound) {
+        const sha256 = createHash('sha256').update(await readFile(join(commands.dir, ref.path))).digest('hex');
+        Object.assign(commands.checkpoint.attempts[made.visit]!, {
+          disposition: 'completed', adapterAttempt: made.session, resultRef: { attempt: made.session, path: ref.path, step: 'skill', iteration: 0, sha256 }, ...(judges ? { judged: true } : {}),
+        });
+        commands.checkpoint.results.draw = { stepId: 'draw', attempt: made.visit, status: judges ? 'fail' : 'pass', findings: [] };
+      }
+      await commands.save();
+      return made;
+    };
+    const stream = async (): Promise<Array<Record<string, unknown>>> => {
+      const context = streamContext(jobs, 'app', 'T-1');
+      const lines = (await readFile(jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"own_step"'));
+      return (await Promise.all(lines.map((line, index) => lineEntries(line, index, context)))).flat() as unknown as Array<Record<string, unknown>>;
+    };
+    await work(dashboard.url, commands, visit, stream);
+  });
+}
+
+for (const judges of [false, true]) {
+  test(`the files of a step with skills that ${judges ? 'asks for changes' : 'passes'}: the Stream names them and the step-file GET opens them, before and after the binding; a visit that was cut off and a manifest at odds with the workflow open nothing`, async () => {
+    await withSkills(`dash-step-files-skill-${judges}`, async (base, commands, visit, stream) => {
+      const names = [{ path: 'art/chart.png', bytes: CHART.length }, { path: 'notes.md', bytes: NOTES.length }];
+      for (const bound of [false, true]) {
+        const made = await visit(judges, bound);
+        const url = (path: string, view: string): URL => stepFileUrl(base, made, path, view);
+        const info = await fetchRaw(url('art/chart.png', 'info'));
+        assert.deepEqual([info.status, (JSON.parse(info.body) as { kind: string }).kind], [200, 'picture'], String(bound));
+        assert.equal((await fetchRaw(url('notes.md', 'download'))).body, NOTES);
+        assert.deepEqual(await latestOf(base), bound ? { draw: made.session } : {}, 'the detail names what is bound');
+        const entry = (await stream()).at(-1)!;
+        assert.deepEqual([entry.t, entry.who, entry.files, entry.attempt, entry.changes_requested], ['own_step', 'claude', names, made.session, judges ? 1 : undefined]);
+        // The page draws a row for each of them under the visit.
+        const page = await openJob(detail([], { draw: made.session }));
+        page.streams.at(-1)!.emit('entries', { line: 1, entries: [entry] });
+        await page.flush();
+        assert.deepEqual(page.document.querySelector('[data-own-step="draw"]')!.querySelectorAll('.step-file-path').map((path) => path.textContent), ['art/chart.png (308 B)', 'notes.md (22 B)']);
+      }
+
+      // The manifest names one file less than the step declares, before the binding and after it.
+      for (const bound of [false, true]) {
+        const odd = await visit(judges, bound);
+        assert.equal(await statusOf(stepFileUrl(base, odd, 'notes.md')), 200);
+        const path = join(commands.dir, 'iterations', '000', `skill.result-${odd.session}.json`);
+        const saved = JSON.parse(await readFile(path, 'utf8')) as ReviewResult;
+        const less = JSON.stringify({ ...saved, own: { ...saved.own!, files: saved.own!.files!.slice(1) } });
+        await writeFile(path, less);
+        const record = commands.checkpoint.attempts[odd.visit]!;
+        if (record.resultRef !== undefined) {
+          record.resultRef = { ...record.resultRef, sha256: createHash('sha256').update(less).digest('hex') };
+          await commands.save();
+        }
+        assert.deepEqual([await statusOf(stepFileUrl(base, odd, 'notes.md')), await latestOf(base)], [404, {}], String(bound));
+      }
+
+      const cut = await visit(judges, false, { cutOff: true });
+      assert.deepEqual([await statusOf(stepFileUrl(base, cut, 'notes.md')), await latestOf(base)], [404, {}]);
+      assert.equal((await stream()).at(-1)!.files, undefined);
+      // An interrupted visit is refused, although its session has a saved answer with its files.
+      const interrupted = await visit(judges, true);
+      commands.checkpoint.attempts[interrupted.visit]!.disposition = 'interrupted';
+      await commands.save();
+      assert.deepEqual([await statusOf(stepFileUrl(base, interrupted, 'notes.md')), await latestOf(base)], [404, {}]);
+    });
+  });
+}
+
+test('the step-file GET opens the files of a pass of a step that only comments, and none of a judgement there, before and after the binding', async () => {
+  await withSkills('dash-step-files-comments', async (base, _commands, visit) => {
+    for (const bound of [false, true]) {
+      const passed = await visit(false, bound);
+      assert.deepEqual([await statusOf(stepFileUrl(base, passed, 'notes.md')), await latestOf(base)], [200, bound ? { draw: passed.session } : {}]);
+      const judged = await visit(true, bound);
+      assert.deepEqual([await statusOf(stepFileUrl(base, judged, 'notes.md')), await latestOf(base)], [404, {}], String(bound));
+    }
+  }, 'comments');
 });
 
 test('the step-file GET refuses a session and iteration that two visits claim, for a bound result and for a saved answer before its binding; the same session in another iteration is another visit', async () => {

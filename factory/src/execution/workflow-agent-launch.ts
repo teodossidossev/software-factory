@@ -383,6 +383,10 @@ export function launchCurrent(checkpoint: WorkflowCheckpointV1, at: { step_id: s
 // Mount host settings and credentials read-only so refresh stays on the host.
 const HOST_FILES: Readonly<Record<ArbiterVendor, readonly string[]>> = { claude: ['settings.json', 'settings.local.json', '.credentials.json'], codex: ['auth.json', 'config.toml'] };
 
+// The private folder of one launch of an own step: files holds the checked copies of what the steps
+// before it left, and out, where the step names files, is the one place it may write to.
+export interface StagedFolder { folder: string; files: string; out?: string | undefined }
+
 export interface AgentLaunch {
   context: AgentLaunchContext;
   jobDir: string;
@@ -405,6 +409,7 @@ export interface AgentLaunch {
   ownedSession?: string | null | undefined;
   pinned?: PinnedLaunch | undefined; // Takes precedence over recorded skills.
   hooks?: AttemptHooks | undefined;
+  staged?: StagedFolder | undefined;
   // Undefined means this step has no design check. Null means the snapshot has no design policy.
   // Refuse as unbound when the run's checkpoint is identifiable but its snapshot cannot be trusted.
   // Refuse as unverified when recovery fails and no checkpoint for this run can be read.
@@ -546,6 +551,9 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
     const restore = [...(launch.pinned !== undefined ? [] : launch.skills).map((skill) => ({ source: skill, target: join(skillsFolder, basename(skill)) })), ...inputs.map((path) => ({ source: path, target: path }))];
     policy = await protectedPaths({ ...launch, workspace: context.workspace, home, role: context.role, restore, scratch: scratch.dir, denyWrite: launch.denials!.denyWrite, skillPolicy: skills?.policy });
     files = HOST_FILES[vendor].map((name) => join(hostConfig, name)).filter(bindableFile);
+    if (launch.staged !== undefined) {
+      await checkStaged(launch.staged, [policy.worktree, launch.jobDir, launch.stateDir, scratch.dir, scratch.tmp, hostConfig, launch.configDir, ...policy.hidden]);
+    }
     await mkdir(out, { mode: 0o700 });
   } catch (error) {
     await scratch.end().finally(() => skills?.dispose()).finally(() => copy?.dispose());
@@ -554,7 +562,10 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
   const nonce = randomBytes(16).toString('hex');
   return {
     scratch, nonce, out, listed: listedEntries([...launch.denials!.denyRead, ...hidden]), skills: skills?.paths ?? [], design, prototype: copy?.name,
-    env: vendor === 'claude' ? { CLAUDE_CONFIG_DIR: scratch.config, CLAUDE_CODE_TMPDIR: scratch.tmp, TMPDIR: scratch.tmp } : { CODEX_HOME: scratch.config, TMPDIR: scratch.tmp },
+    env: {
+      ...(vendor === 'claude' ? { CLAUDE_CONFIG_DIR: scratch.config, CLAUDE_CODE_TMPDIR: scratch.tmp, TMPDIR: scratch.tmp } : { CODEX_HOME: scratch.config, TMPDIR: scratch.tmp }),
+      ...(launch.staged === undefined ? {} : { SF_FILES: launch.staged.files, ...(launch.staged.out === undefined ? {} : { SF_OUT: launch.staged.out }) }),
+    },
     // Bind the session's temporary folder writable.
     wrapper: (executable, binds = []) => {
       const real = mountPoint(executable);
@@ -573,6 +584,8 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
         // Reapply read denials after binding the runtime so nested denied paths stay hidden.
         ...runtime.flatMap((path) => ['--ro-bind', path, path]), ...denied.flatMap((path) => hiding(path)),
         ...files.flatMap((path) => ['--ro-bind', path, join(scratch.config, basename(path))]),
+        // After the denials and the private /tmp, which would hide it.
+        ...(launch.staged === undefined ? [] : stagedMounts(launch.staged)),
         // Bind the prototype after writable mounts so none can cover it.
         ...(source === undefined ? [] : ['--ro-bind', source, `${PROTOTYPE_MOUNT}/${copy!.name}`]),
         '--chdir', policy.worktree,
@@ -582,6 +595,24 @@ export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly
     dispose: () => scratch.end().finally(() => skills?.dispose()).finally(() => copy?.dispose()),
   };
 }
+
+const linkFree = (path: string): boolean => mountPoint(path) === path;
+
+// The folder must be the launch's own, reached through no link and apart from everything else that the
+// launch mounts or hides. Its parts must be plain folders inside it.
+async function checkStaged({ folder, files, out }: StagedFolder, others: readonly string[]): Promise<void> {
+  const parts = [files, ...(out === undefined ? [] : [out])];
+  const kinds = await Promise.all([folder, ...parts].map((path) => lstat(path)));
+  const top = kinds[0]!;
+  if (!isAbsolute(folder) || kinds.some((kind) => !kind.isDirectory()) || ![folder, ...parts].every(linkFree) || parts.some((path) => path === folder || !within(path, folder)) || (out !== undefined && (within(out, files) || within(files, out)))
+    || (top.mode & 0o777) !== 0o700 || (process.getuid !== undefined && top.uid !== process.getuid()) || others.map(mountPoint).some((path) => within(path, folder) || (path !== '/' && within(folder, path)))) {
+    throw new GuardRefusal('mount_unsafe', 'The folder for the files of this step is not a private folder of its own.');
+  }
+}
+
+// The folder itself stays read-only, so nothing can stand beside its parts or take their place.
+const stagedMounts = ({ folder, files, out }: StagedFolder): string[] =>
+  ['--ro-bind', folder, folder, '--ro-bind', files, files, ...(out === undefined ? [] : ['--bind', out, out])];
 
 // Mask the shared skills folder so a pinless step sees only its own skills.
 function ownSkillsMounts(policy: ProtectedPathPolicy, folder: string): string[] {

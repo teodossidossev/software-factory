@@ -232,7 +232,8 @@ Label example:
   differ around midnight, and nothing warns of that; when they fall in different weeks, the older part
   is read again by itself.
 - "Reviews and checks" stands among these tables. A check without records in the
-  period has no row in it; a line under the table names it.
+  period has no row in it; a line under the table names it. An own step beside the plan check is not
+  named there, because without a record nothing says that it exists.
 - A page asks before it is left when unsaved changes would be lost. The texts of a merge request and
   of a workflow stay until the browser's tab is closed or loaded again, and only that asks. A form on
   Workspaces, Digest settings or Worklog settings has unsaved changes when its Save would send

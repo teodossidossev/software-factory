@@ -1,4 +1,5 @@
-// stop-words.js, stop labels for cards and job details. The server supplies the canonical code and kind.
+// stop-words.js, stop labels for cards and job details, and the words for what an action of a job did.
+// The server supplies the canonical code and kind of a stop.
 'use strict';
 
 // Null means the job supplied no item list. An empty list means zero items.
@@ -366,3 +367,145 @@ const restartOnly = (job: JobRow): boolean => job.state === 'needs_human' && job
 // by Restart, so the sentence that asks for it stands only where that button does. A judgement always
 // has Retry.
 const jobStop = (job: JobRow): StopWords => judgedStop(job) ?? (restartOnly(job) ? EARLY_STOP : stopEntry(job.stop_code, job.error?.message));
+
+const actionResult = (result: unknown): ActionResult => (result !== null && typeof result === 'object' ? (result as ActionResult) : {});
+
+// The note of a completed job says what of it stays. Without one nothing is added.
+const withNote = (text: string, note: string | undefined): string => (typeof note === 'string' && note.trim() !== '' ? `${text} ${note}` : text);
+const RESULTS_STAY = 'Its results stay in Stats, under Jobs.';
+
+// A successful HTTP response can report a failed job action.
+function describeOutcome(action: string, result: unknown, earlyStep: boolean): Outcome {
+  const data = actionResult(result);
+  const detail = data.error ? `${data.error.code}: ${data.error.message}` : '';
+  if (action === 'archive' && data.completed === true) {
+    return { level: 'ok', text: withNote(`Archived the job's record in ${data.archived ?? 'the state directory'}. ${RESULTS_STAY}`, data.completion_note) };
+  }
+  if (action === 'archive') {
+    return { level: 'ok', text: `Archived: the job left the list (its history is in ${data.archived ?? 'the state directory'}); the branch ${data.branch ?? ''} is untouched.` };
+  }
+  if (action === 'approve') {
+    if (data.state === 'pushed') {
+      const text = `Pushed ${data.branch}.${data.title ? ` ${data.title}` : ''}${typeof data.message === 'string' ? ` ${data.message}` : ''}`;
+      return typeof data.link === 'string'
+        ? { level: 'ok', text: `${text} Merge request:`, link: data.link }
+        : { level: 'ok', text: `${text} No merge request link: the origin URL could not be parsed. Open the merge request for branch ${data.branch} by hand.` };
+    }
+    if (data.state === 'needs_human' || (data.state === 'handed_over' && data.error)) {
+      return { level: 'error', text: `Not pushed: the push failed (${detail || 'no details'}). Fix it, then approve again.` };
+    }
+    return { level: 'warn', text: `Not pushed: the job is ${data.state}${detail ? ` (${detail})` : ''}.` };
+  }
+  if (action === 'handover') {
+    return { level: 'ok', text: `Handed over: ${data.branch} is checked out in your checkout with the job's changes as Local Changes and the commit message prefilled.` };
+  }
+  if (action === 'takeback') {
+    return { level: 'ok', text: `Taken back: your checkout is back where it was; ${data.branch} waits for you to approve (state ${data.state}).` };
+  }
+  if (action === 'handed-done') {
+    return { level: 'ok', text: `Pushed by you: ${data.branch} is on origin${typeof data.commit === 'string' ? ` at ${data.commit.slice(0, 12)}` : ''}; the job is ${data.state}.` };
+  }
+  if (action === 'merged-archive') {
+    return { level: 'ok', text: `Merged and archived: the job left the board (its history is in ${data.archived ?? 'the state directory'}); the branch ${data.branch ?? ''} is untouched.` };
+  }
+  if (action === 'mr-create') {
+    if (data.mr !== null && typeof data.mr === 'object') {
+      const pushed = typeof data.link === 'string' ? `Pushed ${data.branch}. ` : '';
+      return { level: 'ok', text: `${pushed}Merge request #${data.mr.number} ${data.mr.reused === true ? 'was already open; reused' : 'opened'}:`, link: data.mr.url };
+    }
+    if (data.state === 'pushed' && data.error) {
+      return { level: 'error', text: `Pushed ${data.branch}, but the merge request was not opened (${detail}). Fix it, then create the merge request again.` };
+    }
+    if (data.state === 'needs_human' || (data.state === 'handed_over' && data.error)) {
+      return { level: 'error', text: `Not pushed: the push failed (${detail || 'no details'}). Fix it, then try again.` };
+    }
+    return { level: 'warn', text: `No merge request: the job is ${data.state}${detail ? ` (${detail})` : ''}.` };
+  }
+  if (action === 'mr-merge') {
+    const commit = typeof data.mr?.merge_commit === 'string' ? ` (merge commit ${data.mr.merge_commit.slice(0, 12)})` : '';
+    return { level: 'ok', text: `Merged merge request #${data.mr?.number}${commit}.` };
+  }
+  if (action === 'mr-status') {
+    const text = [mrFoundText(data), data.status !== null && typeof data.status === 'object' ? mrStatusText(data.status) : ''].filter((part) => part !== '').join(' ');
+    return text !== '' ? { level: 'ok', text } : { level: 'warn', text: 'The host said nothing of the merge request.' };
+  }
+  if (action === 'review') {
+    return { level: 'ok', text: `The review of iteration ${data.iteration} runs again (state ${data.state}).` };
+  }
+  if (action === 'last-review-dismiss' && typeof data.dismissed === 'number') {
+    return { level: 'ok', text: `Dismissed ${counted(data.dismissed, 'comment')} of the last review.` };
+  }
+  if (action === 'screenshots-confirm') {
+    return { level: 'ok', text: 'Screenshots confirmed: automatic landing may merge this job once nothing else holds it.' };
+  }
+  if (action === 'retry') {
+    return { level: 'ok', text: earlyStep ? 'The workflow step runs again.' : `MR preparation runs again (state ${data.state}).` };
+  }
+  if (action === 'answer') {
+    return { level: 'ok', text: data.state === 'needs_human' ? 'Answered. The workflow waits for you again.' : 'Answered. The workflow goes on.' };
+  }
+  if (action === 'accept') {
+    return { level: 'ok', text: `Accepted over the gate: the factory prepares the MR of iteration ${data.iteration} (state ${data.state}).` };
+  }
+  if (action === 'settle' && data.id === undefined) {
+    // A batch settlement omits the finding ID.
+    return { level: 'ok', text: data.state === 'working' ? 'Sent: the Implementer works on the fixes you chose; the findings left are accepted risks.' : `Settled: the findings left are accepted risks (state ${data.state}).` };
+  }
+  if (action === 'settle') {
+    const status = data.status === 'accepted_risk' ? 'accepted as a risk' : data.status === 'user_fix' ? 'to be fixed' : data.status;
+    const waiting = Array.isArray(data.waiting) ? data.waiting : [];
+    return waiting.length > 0
+      ? { level: 'ok', text: `Settled ${data.id}: ${status}. Still to settle: ${waiting.join(', ')}.` }
+      : { level: 'ok', text: `Settled ${data.id}: ${status} (state ${data.state}).` };
+  }
+  if (action === 'pause') {
+    if (data.state === 'paused' && data.step === 'workflow_step') {
+      return { level: 'ok', text: `Paused during the workflow step: nothing of the job runs; the worktree and the branch ${data.branch} stay. Resume goes on from there.` };
+    }
+    return data.state === 'paused'
+      ? { level: 'ok', text: `Paused${data.step ? ` during the ${data.step}` : ''}: nothing of the job runs; the worktree, the branch ${data.branch} and the session stay.` }
+      : { level: 'warn', text: `Not paused: the step had ended as the job stopped; the job is ${data.state}.` };
+  }
+  if (action === 'resume') {
+    if (data.step === 'workflow_step' || data.state === 'running_step') return { level: 'ok', text: 'Resumed the workflow step.' };
+    // Paused MR preparation returns no step name. A usage-limit park returns the interrupted step.
+    // Both replay with the saved Task copy and report any edits without applying them.
+    // Recovery can stop the job again before the reply.
+    const paused = data.step === null && !['awaiting_review', 'working'].includes(String(data.state));
+    const mrStep = paused ? 'MR preparation' : ({ mr_text: 'the MR text turn', mr_rebase: 'the rebase of MR preparation', move_rebase: 'the move onto the base' } as Record<string, string>)[String(data.step)];
+    const changed = data.task_changed !== true ? '' : mrStep !== undefined ? ` The Task file changed while the job was ${paused ? 'paused' : 'parked'}; MR preparation uses the previous copy.` : ' The changed Task file went with it.';
+    if (mrStep !== undefined) return data.state === 'working' ? { level: 'ok', text: `Resumed: ${mrStep} went on, and the Implementer works on the Fix saved for it.${changed}` } : ['preparing_mr', 'awaiting_review', 'ready_for_human_review', 'handed_over'].includes(String(data.state)) ? { level: 'ok', text: `Resumed: ${mrStep} ${paused ? 'goes on at the step that was cut off' : 'runs again'}.${changed}` } : { level: 'warn', text: `Resumed, but ${mrStep} stopped again; the job is ${data.state}.${changed}` };
+    return data.step === 'turn' || data.state === 'working'
+      ? { level: 'ok', text: `Resumed: the Implementer goes on with iteration ${Number(data.iteration) + 1}.${changed}` }
+      : { level: 'ok', text: `Resumed: ${data.step ? `the ${data.step} of iteration ${data.iteration} runs again` : `the job awaits review of iteration ${data.iteration}`}.${changed}` };
+  }
+  if (action === 'restart') {
+    const kept = Array.isArray(data.kept) && data.kept.length > 0 ? ` ${data.kept.length === 1 ? '1 file' : `${data.kept.length} files`} of the old worktree ${data.kept.length === 1 ? 'was' : 'were'} copied in.` : '';
+    const branch = typeof data.branch_deleted === 'string' ? ` The old branch ${data.branch_deleted} was deleted.` : '';
+    return { level: 'ok', text: `Restarted on ${data.branch} from the current Task file (the old job is in ${data.archived}).${branch}${kept}` };
+  }
+  if (action === 'abort') {
+    if (data.error) {
+      return { level: 'error', text: `The job ended (${data.state}), but discard failed: ${detail} The discard may be partial: look at the branch ${data.branch} and the worktree by hand before relying on either.` };
+    }
+    return data.discarded === true
+      ? { level: 'ok', text: `Aborted; the branch ${data.branch}, its worktree and its changes were removed.` }
+      : { level: 'ok', text: `Aborted; the branch ${data.branch} stays${typeof data.worktree === 'string' ? ` with its worktree ${data.worktree}` : ''}.` };
+  }
+  return data.queued === true
+    ? { level: 'ok', text: `Queued: the message runs after the current turn ends (state ${data.state}); it has not run yet.` }
+    : { level: 'ok', text: `Sent: the Implementer is working on it (state ${data.state}).` };
+}
+
+const DONE_TEXT: Readonly<Record<string, string>> = {
+  say: 'Message sent', quickfix: 'Quick fix sent', approve: 'Pushed', abort: 'Aborted', review: 'The review runs again', accept: 'The MR is being prepared', settle: 'Settled',
+  archive: 'Archived', 'mr-create': 'Merge request opened', 'mr-merge': 'Merged', 'mr-status': 'MR status read',
+  pause: 'Paused', resume: 'Resumed', restart: 'Restarted', handover: 'Handed over to your checkout', takeback: 'Taken back', 'handed-done': 'Your push is recorded',
+  'merged-archive': 'Merged and archived', 'screenshots-confirm': 'Screenshots confirmed',
+  'last-review-send': 'Comments sent', 'last-review-dismiss': 'Comments dismissed',
+};
+
+function doneText(action: string, result: unknown): string {
+  const data = actionResult(result);
+  return action === 'archive' && data.completed === true ? withNote(`Archived the job's record. ${RESULTS_STAY}`, data.completion_note) : DONE_TEXT[action] ?? 'Done';
+}

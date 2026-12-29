@@ -174,6 +174,11 @@ it shows the cause and the cost of each round and the list of the stops. A round
 iteration here; the bar above the Stream counts what the Stream shows and every wait, so the two may
 differ. What Codex did has no price and is not in the amounts.
 
+When a job is far above the usual before its end, its card on the Board and its page say so, with what
+began its later rounds: "Out of the usual for its size: $64.10 so far (usual $19.00) · 4 your message, 2
+review findings". Its size is its story points, and the usual comes from the last 30 finished jobs of the
+workspace with the same points. It is only a sign for you: nothing stops and nothing is asked.
+
 At the bottom, the **composer**: the message box and the actions that apply now (the first one is
 the primary action; one that is off says why when you hover it).
 

@@ -6117,6 +6117,12 @@ the job's page on its Stream (a click, or Enter while it has the focus) and hold
 button: the job's other actions are on its page. The board is drawn again every minute, unless the
 focus is on it, so the times move.
 
+- A job before its end that is far above the usual, by the rule of the warning on Stats, says so in a
+  line under its state, and on its page above **Rounds and waiting**: `Out of the usual for its size:
+  $64.10 so far (usual $19.00) · 4 your message, 2 review findings` (SF-727, `src/dashboard-usual.ts`;
+  `unusual` of `api/jobs` and of the job in the detail). "For its workspace" stands there when it was
+  compared with jobs of every size. It stops and asks nothing. The jobs to compare with are read at
+  most once a minute.
 - A **Working** card has at the right of its first line what the job's Claude sessions have cost so
   far (the number of `EST_USD`), only when it is positive ("$1.23 so far" while it runs, "at least
   $1.23 so far" when a part of it is not known: `cost_complete` of `api/jobs` is false; not a
@@ -7195,14 +7201,16 @@ and some of the totals; the whole answer has these parts:
   "How warnings are found". The job and review-churn warnings are only of the jobs last updated on
   the last 7 local days ending today, whatever the period: a warning is about what needs attention
   now.
-  - **a job far above the usual**: its reference is the last 30 finished jobs (pushed, aborted,
-    failed; by their last change) of its workspace, itself left out, and there is no warning with
-    fewer than 5 of them. **Cost**: more than three times their median cost and at least $5.
-    **Codex gate tokens**: more than three times their median, when that median is above 0.
+  - **a job far above the usual** (`src/job-usual.ts`): its reference is the last 30 finished jobs
+    (pushed, aborted, failed; by their last change) of its workspace with its story points, itself
+    left out. With fewer than 5 of them, or without points, it is the last 30 of every size, and
+    there is no warning with fewer than 5 of those. **Cost**: more than three times their median
+    cost and at least $5. **Codex gate tokens**: more than three times their median, when that
+    median is above 0.
     **Iterations**: more than three times their median and at least 5. A job gives one warning
     that lists the measures it is unusual on, in that order: `T-1: cost $18.07 (usual $7.46);
     2.8M Codex gate tokens (usual 582k); 7 iterations (usual 2) — compared with the last 30
-    finished jobs of app.`
+    finished jobs of 3 points of app.`
   - **review churn**: a ledger entry reopened twice or more (the one reopened most, the lowest id
     on a tie), or else a stop with `review_churn` or `review_disputed` on one of those 7 days.
   - **a stage failing**: the 3 newest runs of the Claude review, the Codex gate, the

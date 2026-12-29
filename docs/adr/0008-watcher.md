@@ -82,11 +82,12 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - A job that works again before its turn is left out. A reading that has begun runs to its end, with its
   second attempt, also when the job works again or the explanations are switched off meanwhile. It says
   after which round it was written.
-- A usage limit or the end of the service breaks a reading off and ends the look. It leaves nothing behind,
-  its cost is not known and not counted, and the next look begins it again. A usage limit also ends the
-  looks that wait for other workspaces, because they would meet the same limit: a workspace is looked at
-  again when a job of it ends or the service starts. When a result cannot be saved, that run is not read
-  again before the next start of the service.
+- A usage limit or the end of the service breaks a reading off and ends the look. It leaves nothing
+  behind, its cost is not known and not counted, and the next look begins it again. A usage limit also
+  ends the looks that wait for other workspaces, because they would meet the same limit: a workspace is
+  looked at again when a job of it ends or the service starts. An expired login of Claude counts like a
+  usage limit, because every reading after it would fail too. When a result cannot be saved, that run is
+  not read again before the next start of the service.
 - The model gets the goal of the Task, the rounds with cause and cost, the stops with their waiting and
   their message, the user's messages, “Done” and “Open questions” of each Report, the serious findings with
   their answers, and the Implementer's tool calls that failed. A call of a review that ended with an error

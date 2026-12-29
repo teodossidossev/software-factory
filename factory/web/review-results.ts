@@ -134,7 +134,6 @@ const RR_VISUAL_FAILURES: Readonly<Record<NonNullable<VisualCaseRow['reason']>, 
   setup_failed: 'its setup failed', capture_failed: 'its capture failed', timeout: 'it timed out', artifact_invalid: 'a screenshot was not a valid PNG',
   dimension_mismatch: 'the screenshots are not the same size',
 };
-const RR_CONFIRMED_TEXT = 'Screenshots confirmed: automatic landing may merge this job once nothing else holds it.';
 
 // Open Review results once per job and capture digest when screenshots need confirmation.
 // After that, honor the user's choice to close it.
@@ -225,9 +224,6 @@ function rrConfirmation(confirmation: NonNullable<JobDetail['visual_confirmation
     go.disabled = true;
     go.textContent = PENDING_TEXT[action] ?? '';
     void run(action, key, { sha256: confirmation.sha256 }).finally(() => {
-      if (state.outcomes.get(key)?.level === 'ok') {
-        setOutcome(key, { level: 'ok', text: RR_CONFIRMED_TEXT });
-      }
       rrDrawn = '';
       renderReviewResults();
     });

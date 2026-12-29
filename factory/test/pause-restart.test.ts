@@ -11,7 +11,7 @@ import fsPromises, { chmod, mkdir, open, readdir, readFile, readlink, rename, rm
 import { syncBuiltinESMExports } from 'node:module';
 import { delimiter, join, relative } from 'node:path';
 import { mock, test } from 'node:test';
-import type { Config } from '../src/config.js';
+import { type Config, loadConfig } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { Execution, firstPrompt } from '../src/execution.js';
@@ -22,7 +22,7 @@ import { runnerLauncher } from '../src/runner.js';
 import { taskSha256, writeTask } from '../src/task-file.js';
 import { type OverlayService, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { assertRules, call, FAKE, fakeBwrapBin, fakeLog, git, type LoggedRun, newEnv, newRepo, processEnv, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
-import { exists, LONG, worktreeOf } from './support/pause.js';
+import { exists, LONG, until, worktreeOf } from './support/pause.js';
 
 test('Restart: a new job from the current Task file on a fresh branch; the old job archived and its branch deleted; --keep-files copies the old files in', async () => {
   const env = await newEnv('restart');
@@ -258,6 +258,56 @@ test('Restart --keep-files: when the start fails after the save, the error names
     assert.deepEqual(await readdir(outside), ['x.txt']);
   } finally {
     await stop(served);
+  }
+});
+
+test('Restart --keep-files: when the copy of the Task cannot be saved, the start ends as failed and names the folder that still holds the kept file; the next one has the file', async () => {
+  const env = await newEnv('restart-task-copy');
+  const repo = await newRepo(env, 'restart-task-copy-repo', false);
+  await putTask(env, repo, 'K-12', 'Copy it');
+  await script(env, [{ write: { 'scratch.txt': 's\n' } }, { delayMs: LONG }]);
+  const before = process.env.SF_CONFIG_DIR;
+  process.env.SF_CONFIG_DIR = env.config;
+  const settings = processEnv(env);
+  const execution = new Execution(loadConfig(settings), (workspace) => resolveWorkspace(workspace, env.config), undefined, '', { launch: runnerLauncher(settings), lockProc: env.proc });
+  const { jobs } = execution;
+  const logged = mock.method(console, 'error', () => undefined);
+  const { rename: move } = fsPromises;
+  const full = Object.assign(new Error('ENOSPC: no space left on device, rename to /a/host/path'), { code: 'ENOSPC' });
+  try {
+    await execution.start('app', 'K-12');
+    await until('the first turn ends', async () => (await jobs.read('app', 'K-12'))?.state === 'awaiting_review');
+    await execution.abort('app', 'K-12', false);
+    const failing = mock.method(fsPromises, 'rename', async (from: string, to: string) => (String(to) === join(jobs.dir('app', 'K-12'), 'task.md') ? Promise.reject(full) : move(from, to)));
+    syncBuiltinESMExports();
+    let told: { code?: string; message?: string } = {};
+    try {
+      await assert.rejects(execution.restart('app', 'K-12', true), (error: Error) => { told = error; return true; });
+    } finally {
+      failing.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const failed = (await jobs.read('app', 'K-12'))!;
+    assert.deepEqual([failed.state, failed.error], ['failed', { code: 'start_failed', message: told.message }]);
+    assert.equal(told.code, 'start_failed');
+    const folder = /^The job could not be prepared \(ENOSPC\)\. Fix it, then sf restart the ticket\. The files kept from the previous job are in (\S+)\.$/.exec(told.message!)?.[1];
+    assert.ok(folder !== undefined, told.message);
+    assert.equal(await readFile(join(folder, 'scratch.txt'), 'utf8'), 's\n');
+    assert.ok(logged.mock.calls.some(({ arguments: [first] }) => (first as unknown) === full), 'the log has the whole error');
+    assert.equal(git(worktreeOf(env, 'K-12'), 'rev-parse', '--abbrev-ref', 'HEAD').trim(), failed.branch);
+    assert.equal((await fakeLog(env)).length, 1, 'no session started');
+
+    await new Promise((resolve) => setTimeout(resolve, 1_100)); // The name of an archive holds its second.
+    assert.deepEqual((await execution.restart('app', 'K-12', true)).kept, ['scratch.txt']);
+    assert.equal(await readFile(join(worktreeOf(env, 'K-12'), 'scratch.txt'), 'utf8'), 's\n');
+  } finally {
+    logged.mock.restore();
+    await execution.abort('app', 'K-12', false).catch(() => undefined);
+    if (before === undefined) {
+      delete process.env.SF_CONFIG_DIR;
+    } else {
+      process.env.SF_CONFIG_DIR = before;
+    }
   }
 });
 

@@ -1206,6 +1206,11 @@ interface StatsReviewCheckRow {
   seconds: number | null;
   // The amounts that an attempt of the period lacks.
   at_least: Array<'usd' | 'tokens' | 'seconds'>;
+  // The same numbers by the size that the Task names, null without one, and by local week, its Monday as
+  // YYYY-MM-DD, the newest first. One with neither an attempt nor a finding is left out. only is null
+  // where that of the check is, and where nothing of the part was compared and no finding of it counts.
+  by_size: Array<Omit<StatsReviewCheckRow, 'id' | 'by_size' | 'by_week'> & { size: 'small' | 'medium' | 'complex' | null }>;
+  by_week: Array<Omit<StatsReviewCheckRow, 'id' | 'by_size' | 'by_week'> & { week: string }>;
 }
 interface StatsPayload {
   generated_at: string;

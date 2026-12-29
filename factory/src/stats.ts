@@ -14,10 +14,10 @@ import { entryOf, type Outcome, type Outcomes, outcomeOf } from './metrics.js';
 import { QueueStore } from './queue.js';
 import { REVIEWER, type ReviewItem, type Severity } from './review.js';
 import { type ArmRow, armRows, type FindingsChecklistArmRow, findingsChecklistArmRows, type FixSessionArmRow, fixSessionArmRows, median } from './stats-arms.js';
-import { type JobReviewChecks, readReviewChecks, type ReviewCheckRow, reviewCheckRows } from './stats-checks.js';
+import { type JobReviewChecks, readReviewChecks, recordedSize, type RecordedSize, type ReviewCheckRow, reviewCheckRows } from './stats-checks.js';
 import { type CompletedRun, type CompletedRuns, completedRuns } from './stats-completed.js';
 import { archivedEventSums, type EventSums } from './stats-event-cache.js';
-import { planCheckReaders, type PlanReading, planReading } from './stats-plan-checks.js';
+import { planCheckReaders, planCheckRows, type PlanReading, planReading } from './stats-plan-checks.js';
 import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
 import { parseFrontMatter } from './task-file.js';
@@ -312,6 +312,8 @@ interface VerdictSummary {
 interface JobSummary {
   signature: string;
   title: string | null;
+  // The size that the job's copy of the Task names.
+  size: RecordedSize;
   // Each iteration after the first counts. Null means its cost is unknown.
   fixRounds: Array<number | null>;
   gateRuns: Array<{ at: string; tokens: GateTokens }>;
@@ -594,7 +596,7 @@ export class Stats {
       }
     };
     const summary: JobSummary = {
-      signature, title: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null,
+      signature, title: null, size: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null,
       reviewChecks: { attempts: [], findings: [], compared: [] }, unreadable: 0,
     };
     const ledger = await attempt(() => jobs.readLedger(workspace, name));
@@ -657,6 +659,7 @@ export class Stats {
     }
     const task = await attempt(() => jobs.readTaskCopy(workspace, name));
     summary.title = (task === undefined ? undefined : parseFrontMatter(task)?.get('title')) ?? null;
+    summary.size = recordedSize(task);
     for (const entry of ledger ?? []) {
       const most = summary.churn;
       if (entry.reopened >= 2 && (most === null || entry.reopened > most.reopened || (entry.reopened === most.reopened && ledgerNumber(entry.id) < ledgerNumber(most.id)))) {
@@ -1169,7 +1172,7 @@ export class Stats {
       },
       totals,
       ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
-      reviews_and_checks: reviewCheckRows(read.map(({ summary, costs }) => ({ checks: summary.reviewChecks, costs })), plans, inPeriod),
+      reviews_and_checks: [...reviewCheckRows(read.map(({ summary, costs }) => ({ checks: summary.reviewChecks, costs, size: summary.size })), inPeriod), ...planCheckRows(plans, inPeriod)],
       rounds_compared: read.flatMap(({ summary }) => summary.reviewChecks.compared).filter(inPeriod).length,
       plan_checks_compared: plans.compared.filter(inPeriod).length,
       days_rows: [...rows.values()],
@@ -1210,9 +1213,12 @@ async function readCheck(path: string, workspace: string, ticket: string): Promi
       findings[severity] += 1;
     }
   }
+  // The checked text stands beside its record and is written before it. One that cannot be read names no
+  // size, and the record counts all the same.
+  const text = await readFile(path.replace(/\.json$/, '.task.md'), 'utf8').catch(() => undefined);
   return {
     workspace, ticket, sha256: record.sha256, status: record.status, mode: recordMode(record.mode), findings, cost: costOf(record.cost_usd),
-    started_at: record.started_at, ended_at: record.ended_at, reading: planReading(record),
+    started_at: record.started_at, ended_at: record.ended_at, reading: planReading(record, recordedSize(text)),
   };
 }
 

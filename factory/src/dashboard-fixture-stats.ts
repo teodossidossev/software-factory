@@ -158,26 +158,63 @@ const costOf = (rows: readonly StatsJobRow[]): Record<StatsCostRole, number> => 
   ...Object.fromEntries(COST_ROLES.map((role) => [role, 0])), implementer: jobsUsd(rows) * 0.8, claude_review: jobsUsd(rows) * 0.2, task_check: checksUsd(rows),
 }) as Record<StatsCostRole, number>;
 const arm = (name: 'on' | 'off'): StatsArmRow => ({ arm: name, jobs: 2, delivered: 2, aborted: 0, cost_usd: 8, cost_complete: true, usd_per_delivered: 4, median_iterations: 2, codex_findings: 3, codex_findings_per_job: 1.5 });
-// A fifth of the serious findings was dropped and a third of the fixed ones is inferred. Only this
-// reader saw between one and two thirds of the serious ones.
-function checkRow(id: StatsReviewCheckRow['id'], { runs, failed, serious, open }: Pick<StatsReviewCheckRow, 'runs' | 'failed' | 'serious' | 'open'>, minutes: number, used: Pick<StatsReviewCheckRow, 'usd' | 'tokens'>): StatsReviewCheckRow {
-  const dropped = Math.floor(serious / 5);
-  const fixed = serious - open - dropped;
-  return { id, runs, failed, serious, fixed, inferred: Math.floor(fixed / 3), dropped, open, unknown: 0, only: { low: Math.floor(serious / 3), high: Math.floor((2 * serious) / 3) }, ...used, seconds: runs * minutes * 60, at_least: [] };
+// What the sample Tasks name as their size. The others name none.
+const TASK_SIZES: Readonly<Record<string, 'small' | 'medium' | 'complex'>> = {
+  'SF-3': 'small', 'SF-91': 'small', 'SF-92': 'small', 'SF-70': 'medium', 'SF-82': 'medium', 'SF-90': 'medium', 'SF-5': 'complex', 'SF-55': 'complex', 'SF-60': 'complex', 'SF-80': 'complex',
+};
+// What one reader did for a job: its attempts, the failed ones among them, and its serious findings.
+interface SampleReads {
+  runs: number;
+  failed?: number;
+  serious: number;
+  open?: number;
+  usd?: number;
+  tokens?: number;
 }
-// A finding of each job that waits for the user is still open.
-function reviewCheck(id: 'codex_gate' | 'claude_review', started: readonly StatsJobRow[], minutes: number, failed: number, used: Pick<StatsReviewCheckRow, 'usd' | 'tokens'>): StatsReviewCheckRow {
-  const majors = (rows: readonly StatsJobRow[]): number => sum(rows, (row) => (id === 'codex_gate' ? row.codex : row.claude).major);
-  const open = started.filter((job) => job.state === 'needs_human' && majors([job]) > 0).length;
-  return checkRow(id, { runs: sum(started, (job) => job.iterations) + failed, failed, serious: majors(started), open }, minutes, used);
+// All of a job stands in the week in which it started. A fifth of the serious findings was dropped and a
+// quarter of the others is inferred. Only this reader saw between one and two thirds of them. The parts
+// add up to the row, because each finding has its end before the findings are grouped.
+function sampleCheck(id: StatsReviewCheckRow['id'], started: readonly StatsJobRow[], minutes: number, readsOf: (job: StatsJobRow, index: number) => SampleReads): StatsReviewCheckRow[] {
+  let count = 0;
+  const all = started.map((job, index) => {
+    const reads = readsOf(job, index);
+    const findings = Array.from({ length: reads.serious }, (_, ofJob) => {
+      const overall = count;
+      count += 1;
+      return { end: ofJob < (reads.open ?? 0) ? 'open' : overall % 5 === 4 ? 'dropped' : overall % 4 === 3 ? 'inferred' : 'fixed', surely: overall % 3 === 2, perhaps: overall % 3 === 1 };
+    });
+    return { ...reads, findings, size: TASK_SIZES[job.ticket] ?? null, week: MONDAYS.find((monday) => job.created_at.slice(0, 10) >= monday)! };
+  }).filter(({ runs }) => runs > 0);
+  const numbers = (part: typeof all): Omit<StatsReviewCheckRow, 'id' | 'by_size' | 'by_week'> => {
+    const total = (pick: (reads: SampleReads) => number | undefined): number => part.reduce((value, reads) => value + (pick(reads) ?? 0), 0);
+    const findings = part.flatMap((reads) => reads.findings);
+    const ends = (...wanted: string[]): number => findings.filter(({ end }) => wanted.includes(end)).length;
+    const low = findings.filter(({ surely }) => surely).length;
+    return {
+      runs: total(({ runs }) => runs), failed: total(({ failed }) => failed), serious: findings.length, fixed: ends('fixed', 'inferred'), inferred: ends('inferred'), dropped: ends('dropped'), open: ends('open'), unknown: 0,
+      only: { low, high: low + findings.filter(({ perhaps }) => perhaps).length }, usd: part[0]!.usd === undefined ? null : total(({ usd }) => usd), tokens: part[0]!.tokens === undefined ? null : total(({ tokens }) => tokens),
+      seconds: total(({ runs }) => runs * minutes * 60), at_least: [],
+    };
+  };
+  const parts = <Key>(keys: readonly Key[], keyOf: (reads: (typeof all)[number]) => Key): Array<[Key, typeof all]> => keys.map((key): [Key, typeof all] => [key, all.filter((reads) => keyOf(reads) === key)]).filter(([, part]) => part.length > 0);
+  return all.length === 0 ? [] : [{
+    id, ...numbers(all), by_size: parts(['small', 'medium', 'complex', null] as const, ({ size }) => size).map(([size, part]) => ({ ...numbers(part), size })), by_week: parts(MONDAYS, ({ week }) => week).map(([week, part]) => ({ ...numbers(part), week })),
+  }];
 }
-// Both plan checks and one own step read each plan. The step cost a quarter of the dollars. Every plan
-// has a job, so none of their findings is still open.
-function planChecks({ runs, usd }: { runs: number; usd: number }): StatsReviewCheckRow[] {
-  const row = (id: StatsReviewCheckRow['id'], serious: number, minutes: number, used: Pick<StatsReviewCheckRow, 'usd' | 'tokens'>): StatsReviewCheckRow => checkRow(id, { runs, failed: 0, serious, open: 0 }, minutes, used);
+// One attempt of the Codex gate failed. A finding of each job that waits for the user is still open. Both
+// plan checks and one own step read each plan. The step cost a quarter of the dollars. Every plan has a
+// job, so none of their findings is still open.
+function sampleChecks(started: readonly StatsJobRow[]): StatsReviewCheckRow[] {
+  const review = ({ major }: StatsFindings, job: StatsJobRow): SampleReads => ({ runs: job.iterations, serious: major, open: job.state === 'needs_human' ? Math.min(major, 1) : 0 });
   return [
-    row('claude_plan_check', runs * 2, 4, { usd: usd * 0.75, tokens: null }), row('codex_plan_check', runs, 5, { usd: null, tokens: runs * 21_000 }),
-    row('plan_step:blast_radius:claude', runs, 2, { usd: usd * 0.25, tokens: null }),
+    ...sampleCheck('codex_gate', started, 6, (job, index) => {
+      const failed = index === 0 ? 1 : 0;
+      return { ...review(job.codex, job), runs: job.iterations + failed, failed, tokens: job.codex_tokens };
+    }),
+    ...sampleCheck('claude_review', started, 9, (job) => ({ ...review(job.claude, job), usd: costOf([job]).claude_review })),
+    ...sampleCheck('claude_plan_check', started, 4, (job) => ({ runs: job.plan_checks, serious: 2, usd: job.plan_check_usd * 0.75 })),
+    ...sampleCheck('codex_plan_check', started, 5, (job) => ({ runs: job.plan_checks, serious: 1, tokens: 21_000 })),
+    ...sampleCheck('plan_step:blast_radius:claude', started, 2, (job) => ({ runs: job.plan_checks, serious: 1, usd: job.plan_check_usd * 0.25 })),
   ];
 }
 const opinion: StatsSecondOpinion = { iterations: 4, caught: 1, findings: 2, fixed: 2, cases: [] };
@@ -208,7 +245,7 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
       median_time_to_ready_s: ready(started), median_iterations: median(pushed.map((job) => job.iterations)),
     },
     ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
-    reviews_and_checks: [reviewCheck('codex_gate', started, 6, 1, { usd: null, tokens }), reviewCheck('claude_review', started, 9, 0, { usd: cost.claude_review, tokens: null }), ...planChecks(checks)],
+    reviews_and_checks: sampleChecks(started),
     rounds_compared: runs, plan_checks_compared: checks.runs,
     days_rows: started.map((job) => ({ day: job.created_at.slice(0, 10), cost: costOf([job]), codex_tokens: gateTokens(job.codex_tokens), started: 1 })).reverse(),
     roles: [

@@ -47,7 +47,10 @@ const PAYLOAD = {
     { id: 'codex_plan_check', runs: 12, failed: 0, serious: 7, fixed: 6, inferred: 2, dropped: 1, open: 0, unknown: 0, only: null, usd: null, tokens: 9_100_000, seconds: 4200, at_least: [] },
     { id: 'plan_step:blast_radius:claude', runs: 188, failed: 5, serious: 91, fixed: 80, inferred: 33, dropped: 7, open: 4, unknown: 0, only: { low: 41, high: 77 }, usd: 95.5, tokens: null, seconds: 21_000, at_least: ['usd', 'seconds'] },
     { id: 'plan_step:blast_radius:codex', runs: 21, failed: 1, serious: 9, fixed: 9, inferred: 3, dropped: 0, open: 0, unknown: 0, only: { low: 5, high: 5 }, usd: null, tokens: 2_400_000, seconds: 2400, at_least: ['tokens'] },
-  ],
+  ].map(({ id, ...numbers }) => ({
+    id, ...numbers, by_size: ['small', 'medium', 'complex', null].map((size) => ({ ...numbers, size, only: size === 'small' ? null : numbers.only })),
+    by_week: ['2026-12-07', '2026-11-30', '2026-11-23', '2026-11-16', '2026-11-09', '2026-11-02'].map((week) => ({ ...numbers, week })),
+  })),
   rounds_compared: 219, plan_checks_compared: 187,
   completed_runs: {
     weeks: [['2026-12-07', 2], ['2026-11-30', 0], ['2026-11-23', 1], ['2026-11-16', 0], ['2026-11-09', 0], ['2026-11-02', 0]].map(([week, count]) => ({ week, count })), median_elapsed_s: 5820, cost_usd: 3.5, cost_complete: false,
@@ -391,16 +394,23 @@ for (const scheme of ['light', 'dark'] as const) {
     await fx.page.locator('#stats details summary').first().click();
     await fx.page.locator('.st-numbers > summary').click();
     const checks = fx.page.locator('.st-numbers-body section').filter({ has: fx.page.getByRole('heading', { name: 'Reviews and checks', exact: true }) });
-    for (const shown of [checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByRole('row', { name: /^Blast radius \(plan\)/ }), checks.getByRole('cell', { name: 'Not compared', exact: true }), checks.getByText('Serious means blocker or major. Inferred means'),
-      checks.getByRole('columnheader', { name: 'Only this one saw', exact: true }), checks.getByRole('cell', { name: '118 to 163', exact: true }), checks.getByText('Both reviews read 219 rounds. 187 plan checks had more than one reader. The lower number counts findings')]) {
+    // A check is open: its rows stand right under its own, and its button has the focus.
+    const codex = checks.getByRole('button', { name: 'Codex gate', exact: true });
+    await codex.click();
+    assert.deepEqual([await codex.getAttribute('aria-expanded'), await codex.evaluate((node) => node === document.activeElement)], ['true', true]);
+    assert.deepEqual((await checks.locator('tbody tr').evaluateAll((rows) => rows.map((row) => row.firstElementChild!.textContent))).slice(0, 12), [
+      'Codex gate', 'Small Tasks', 'Medium Tasks', 'Complex Tasks', 'No size recorded', 'Week of 7 Dec', 'Week of 30 Nov', 'Week of 23 Nov', 'Week of 16 Nov', 'Week of 9 Nov', 'Week of 2 Nov', 'Claude review',
+    ]);
+    for (const shown of [checks.getByRole('row', { name: /^Small Tasks/ }), checks.getByRole('row', { name: /^Week of 2 Nov/ }), checks.getByText('Defects found after a landing stand under Weekly delivery'), checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByRole('row', { name: /^Blast radius \(plan\)/ }), checks.getByRole('cell', { name: 'Not compared', exact: true }).first(), checks.getByText('Serious means blocker or major. Inferred means'),
+      checks.getByRole('columnheader', { name: 'Only this one saw', exact: true }), checks.getByRole('cell', { name: '118 to 163', exact: true }).first(), checks.getByText('Both reviews read 219 rounds. 187 plan checks had more than one reader. The lower number counts findings')]) {
       assert.equal(await shown.isVisible(), true);
     }
-    const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
+    const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-check', '.st-part', '.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
       '.st-warn-text', '.st-when', '.st-link', '.st-more summary', '.st-table th button', '.st-tkey', '.st-jtitle', '.st-ws', '.st-chip', '.st-table td.num', '.st-table td:nth-child(3)']
       .map((one) => `#stats ${one}`).join(', ');
     const colours = await coloursOf(fx.page, selector);
     assert.ok(colours.length > 100, `${colours.length} elements`);
-    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared']) {
+    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared', 'Small Tasks', 'Week of 2 Nov', 'Defects found after a landing']) {
       assert.ok(colours.some(({ text }) => text.startsWith(words)), `"${words}" is not among the checked texts`);
     }
     for (const { text, color, background } of colours) {

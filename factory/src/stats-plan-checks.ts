@@ -1,12 +1,27 @@
 // What the readers of a plan ran, found and used, and what only one of them saw, from the saved plan
 // checks: the plan check of Claude, that of Codex, and each own step beside them.
 // ADR 0006 says when a finding is fixed, when it comes back and which readers are compared.
-// A PlanReading keeps the texts of the findings. planCheckReaders gives out counts, days and amounts only.
+// A PlanReading keeps the texts of the findings. planCheckReaders gives out counts, sizes, days and
+// amounts only.
 import { costOf } from './job-cost.js';
 import { sameText } from './ledger.js';
 import { ownFindings, stepName } from './plan-steps.js';
 import { oneLine } from './review.js';
-import { type CheckFinding, isObject, type PlanCheckId, type PlanChecks, type PlanCheckVendor, textOf, timesOf, usedTokens } from './stats-checks.js';
+import {
+  type CheckAttempt, type CheckFinding, checkRow, isObject, type PlanCheckId, type PlanCheckVendor, type RecordedSize, type ReviewCheckRow, type Sized, textOf, timesOf, usedTokens,
+} from './stats-checks.js';
+
+// The saved checks of plans, by their readers.
+export interface PlanChecks {
+  // Both plan checks and every step with a record, in the order of the rows.
+  ids: PlanCheckId[];
+  // The size is that of the checked text. compared: another reader of the same check gave an answer too.
+  attempts: Array<Sized<CheckAttempt<PlanCheckId>> & { compared: boolean }>;
+  // The size is that of the text in which the reader raised the finding first.
+  findings: Array<Sized<CheckFinding<PlanCheckId>>>;
+  // The end of the last reader's answer of each check in which at least two readers gave one.
+  compared: string[];
+}
 
 interface PlanFinding {
   serious: boolean;
@@ -38,11 +53,12 @@ interface PlanPart {
 export interface PlanReading {
   ended: number;
   sha256: string;
+  size: RecordedSize;
   followUpOf: string | null;
   parts: readonly PlanPart[];
 }
 
-type PlanRaised = CheckFinding<PlanCheckId> & { reader: string; where: string };
+type PlanRaised = Sized<CheckFinding<PlanCheckId>> & { reader: string; where: string };
 
 // A finding at one of these is the factory's own (scopeFindings and sliceFindings) and counts for no reader.
 const FACTORY_WHERE: readonly unknown[] = ['scope:', 'slice norm'];
@@ -123,8 +139,8 @@ function ownUsd(record: Record<string, unknown>, steps: ReadonlyArray<Record<str
 }
 
 // The parts of a saved check by their readers. Null without a readable end, because such a check has no
-// place among those of its ticket.
-export function planReading(record: Record<string, unknown>): PlanReading | null {
+// place among those of its ticket. size is that of the checked text.
+export function planReading(record: Record<string, unknown>, size: RecordedSize): PlanReading | null {
   const ended = Date.parse(textOf(record.ended_at));
   if (Number.isNaN(ended)) {
     return null;
@@ -136,7 +152,7 @@ export function planReading(record: Record<string, unknown>): PlanReading | null
   const lists = { output: { findings: all }, own_steps: steps.map((step) => ({ findings: step.findings, output: { findings: answerOf(step.output) ?? [] } })) };
   const own = all === null ? null : ownFindings(lists as unknown as Parameters<typeof ownFindings>[0]);
   return {
-    ended, sha256: textOf(record.sha256), followUpOf: typeof record.follow_up_of === 'string' ? record.follow_up_of : null,
+    ended, sha256: textOf(record.sha256), size, followUpOf: typeof record.follow_up_of === 'string' ? record.follow_up_of : null,
     parts: [
       partOf(record, null, vendor, own, { usd: ownUsd(record, steps), tokens: record.codex_tokens }),
       ...(vendor === 'claude' && isObject(record.codex) ? [partOf(record.codex, null, 'codex', answerOf(record.codex.output), { usd: null, tokens: record.codex.tokens })] : []),
@@ -196,7 +212,7 @@ function ticketFindings(readings: readonly PlanReading[], started: (after: numbe
     const fresh = answered.flatMap((part) => {
       const others = answered.filter((other) => other !== part).flatMap(findingsOf);
       return findingsOf(part).filter(({ serious, where }) => serious && !going.some((old) => old.reader === part.reader && old.where === where))
-        .map((finding): PlanRaised => ({ check: part.id, reader: part.reader, where: finding.where, at: part.at, end: 'open', only: answered.length > 1 ? onlyOf(finding, others) : null }));
+        .map((finding): PlanRaised => ({ check: part.id, reader: part.reader, where: finding.where, size: reading.size, at: part.at, end: 'open', only: answered.length > 1 ? onlyOf(finding, others) : null }));
     });
     all.push(...fresh);
     going.push(...fresh);
@@ -233,15 +249,24 @@ export function planCheckReaders(
   const readings = checks.flatMap(({ reading }) => reading ?? []);
   const compared = readings.map(({ parts }) => parts.filter(isAnswered)).filter((answered) => answered.length > 1);
   const inCompared = new Set<PlanPart>(compared.flat());
-  const parts = readings.flatMap((reading) => reading.parts);
-  const steps = [...new Map(parts.flatMap(({ id, step, vendor }) => (step === null ? [] : [[id, { id, step, vendor }] as const]))).values()];
+  const parts = readings.flatMap(({ size, parts: own }) => own.map((part) => ({ part, size })));
+  const steps = [...new Map(parts.flatMap(({ part: { id, step, vendor } }) => (step === null ? [] : [[id, { id, step, vendor }] as const]))).values()];
   steps.sort((a, b) => stepName(a.step).localeCompare(stepName(b.step)) || a.step.localeCompare(b.step) || a.vendor.localeCompare(b.vendor));
   return {
     ids: ['claude_plan_check', 'codex_plan_check', ...steps.map(({ id }) => id)],
-    attempts: parts.flatMap((part) => (part.at === null ? [] : [{
-      check: part.id, at: part.at, run: isAnswered(part) ? 'verdict' as const : 'failed' as const, usd: part.usd, tokens: part.tokens, seconds: part.seconds, compared: inCompared.has(part),
+    attempts: parts.flatMap(({ part, size }) => (part.at === null ? [] : [{
+      check: part.id, at: part.at, run: isAnswered(part) ? 'verdict' as const : 'failed' as const, usd: part.usd, tokens: part.tokens, seconds: part.seconds, size, compared: inCompared.has(part),
     }])),
-    findings: findings.map(({ check, at, end, only }) => ({ check, at, end, only })),
+    findings: findings.map(({ check, at, end, only, size }) => ({ check, at, end, only, size })),
     compared: compared.flatMap((answered) => answered.flatMap(({ at }) => at ?? []).sort().at(-1) ?? []),
   };
+}
+
+// The rows of the readers of plans, each with its parts by the size of the checked text and by week.
+export function planCheckRows(plans: PlanChecks, inPeriod: (at: string | null) => boolean): ReviewCheckRow[] {
+  return plans.ids.flatMap((id) => {
+    const attempts = plans.attempts.filter(({ check }) => check === id);
+    const findings = plans.findings.filter(({ check }) => check === id);
+    return checkRow<PlanCheckId>(id, { attempts, findings, usd: attempts, compared: attempts.filter(({ compared }) => compared) }, inPeriod);
+  });
 }

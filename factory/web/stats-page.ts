@@ -256,7 +256,7 @@ const stFind = (key: string): HTMLElement | undefined => [...byId('stats-view').
 // Where the focus goes when a redraw took away what had it: to the heading of its part, or to the
 // summary of the disclosure that held it.
 const ST_FOCUS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/^(run-|sort-|jobs-all|scroll-jobs)/, 'st-jobs'], [/^(warn-|archived|rules|retry-jobs)/, 'st-warnings'], [/^(week-|panel-|scroll-)/, 'tables'],
+  [/^(run-|sort-|jobs-all|scroll-jobs)/, 'st-jobs'], [/^(warn-|archived|rules|retry-jobs)/, 'st-warnings'], [/^(week-|panel-|scroll-|check-)/, 'tables'],
 ];
 function stRefocus(key: string): void {
   const part = ST_FOCUS.find(([of]) => of.test(key))?.[1];
@@ -396,8 +396,11 @@ function stCheckName(id: StatsReviewCheckRow['id']): string {
   return ST_CHECKS.find((check) => check.id === id)?.name ?? `${wpHuman(step)} (${id.endsWith(':codex') ? 'plan, Codex' : 'plan'})`;
 }
 
+// The numbers of a check, or of one size or week of it.
+type StCheckNumbers = Omit<StatsReviewCheckRow, 'id' | 'by_size' | 'by_week'>;
+
 // An amount in words, or its share for each of the fixed findings.
-function stCheckAmount(row: StatsReviewCheckRow, amount: 'usd' | 'tokens' | 'seconds', findings = 1): string {
+function stCheckAmount(row: StCheckNumbers, amount: 'usd' | 'tokens' | 'seconds', findings = 1): string {
   const value = row[amount];
   if (value === null) {
     return 'Not known';
@@ -408,18 +411,40 @@ function stCheckAmount(row: StatsReviewCheckRow, amount: 'usd' | 'tokens' | 'sec
 }
 
 // compared: the period has a round or a plan check with more than one reader, so the rows say what only
-// one of them saw. Codex has no dollars.
-function stCheckCells(row: StatsReviewCheckRow, compared: boolean): string[] {
-  const { id, runs, failed, serious, fixed, inferred, dropped, open, unknown, only } = row;
-  const cost = id === 'codex_gate' || id === 'codex_plan_check' || id.endsWith(':codex') ? 'tokens' : 'usd';
+// one of them saw. cost: Codex has no dollars.
+function stCheckCells(name: Node, row: StCheckNumbers, cost: 'usd' | 'tokens', compared: boolean): Array<string | Node> {
+  const { runs, failed, serious, fixed, inferred, dropped, open, unknown, only } = row;
   const perFix = fixed === 0 ? 'Nothing fixed' : row[cost] === null && row.seconds === null ? 'Not known' : `${stCheckAmount(row, cost, fixed)} · ${stCheckAmount(row, 'seconds', fixed)}`;
   const alone = only === null ? 'Not compared' : only.low === only.high ? String(only.low) : `${only.low} to ${only.high}`;
   return [
-    stCheckName(id), `${runs}${failed > 0 ? ` (${failed} failed)` : ''}`,
+    name, `${runs}${failed > 0 ? ` (${failed} failed)` : ''}`,
     `${serious}${open > 0 ? `, ${open} still open` : ''}${unknown > 0 ? `, ${unknown} with an unknown end` : ''}`,
     `${fixed}${inferred > 0 ? `, ${inferred} of them inferred` : ''}`, String(dropped),
     ...(compared ? [alone] : []), stCheckAmount(row, cost), stCheckAmount(row, 'seconds'), perFix,
   ];
+}
+
+const stSizeName = (size: StatsReviewCheckRow['by_size'][number]['size']): string => (size === null ? 'No size recorded' : `${wpHuman(size)} Tasks`);
+
+// The row of a check, whose name opens and closes the rows of its sizes and weeks right under it.
+function stCheckRows(row: StatsReviewCheckRow, compared: boolean): Array<Array<string | Node>> {
+  const { id, by_size: sizes, by_week: weeks } = row;
+  const key = `check-${id}`;
+  const open = st.open.has(key);
+  const cost = id === 'codex_gate' || id === 'codex_plan_check' || id.endsWith(':codex') ? 'tokens' : 'usd';
+  const name = button('grphead st-check', stCheckName(id), { st: key });
+  name.setAttribute('aria-expanded', String(open));
+  name.addEventListener('click', () => {
+    if (open) {
+      st.open.delete(key);
+    } else {
+      st.open.add(key);
+    }
+    renderStats();
+    stFind(key)?.focus({ preventScroll: true });
+  });
+  const parts = [...sizes.map((part) => ({ part, title: stSizeName(part.size) })), ...weeks.map((part) => ({ part, title: `Week of ${glDay(part.week)}` }))];
+  return [stCheckCells(name, row, cost, compared), ...(open ? parts : []).map(({ part, title }) => stCheckCells(el('span', 'st-part', title), part, cost, compared))];
 }
 
 // How much was read by more than one reader, and what the range of a row then says.
@@ -444,10 +469,11 @@ function stReviewChecks(data: StatsPayload): HTMLElement {
   }
   const without = ST_CHECKS.filter(({ id }) => !rows.some((row) => row.id === id)).map(({ name }) => name);
   section.append(
-    stTable('checks', ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', ...(compared ? ['Only this one saw'] : []), 'Cost', 'Time', 'Cost per fix'], rows.map((row) => stCheckCells(row, compared))),
+    stTable('checks', ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', ...(compared ? ['Only this one saw'] : []), 'Cost', 'Time', 'Cost per fix'], rows.flatMap((row) => stCheckRows(row, compared))),
     ...(without.length === 0 ? [] : [el('p', 'muted fs13', `No records in this period: ${without.join(', ')}.`)]),
     el('p', 'muted fs13', 'Serious means blocker or major. Inferred means that a later version was read and nobody raised the finding again.'),
     el('p', 'muted fs13', stComparedLine(rounds, plans)),
+    el('p', 'muted fs13', 'Defects found after a landing stand under Weekly delivery, in the column Recorded linked bugs. Only those count that somebody linked with a Task, and they do not say which check missed them.'),
   );
   return section;
 }

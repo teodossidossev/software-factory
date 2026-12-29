@@ -63,7 +63,7 @@ Label example:
 - One top bar stands above every page, always in the same place: also above a job, a ticket and the
   New ticket form. A page adds no bar of its own and no "← Board" button.
 - The bar leads to the Board, Stats, Digest, Worklog (while the daily worklog is on) and the menu
-  Settings. Settings holds Workspaces, Workflows, Skills, Checks (from SF-718 on), Digest settings and
+  Settings. Settings holds Workspaces, Workflows, Skills, Checks, Digest settings and
   Worklog settings. Each is a page of its own, and its second line in the menu says how it stands now.
 - The second lines: "3 workspaces" at Workspaces and "In 3 workspaces" at Workflows, because each has
   its workflow ("None yet" at both without one), "7 in use" at Skills, "7 kinds" or "None yet" at
@@ -231,7 +231,7 @@ Label example:
   read again keeps what it showed, with the time of that read, and can still be used. The two days can
   differ around midnight, and nothing warns of that; when they fall in different weeks, the older part
   is read again by itself.
-- "Reviews and checks" (from SF-712 on) stands among these tables. A check without records in the
+- "Reviews and checks" stands among these tables. A check without records in the
   period has no row in it; a line under the table names it.
 - A page asks before it is left when unsaved changes would be lost. The texts of a merge request and
   of a workflow stay until the browser's tab is closed or loaded again, and only that asks. A form on

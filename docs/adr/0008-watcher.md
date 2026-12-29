@@ -47,6 +47,22 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   and start it. For a setting it shows the text and where to put it. No puts the proposal away.
 - **The rules of the pages** stand in `factory/web/DESIGN.md`.
 
+### How it is counted (coordinator defaults, 2026-12-29)
+
+- The first prompt of a round says what began it. A Fix counts by its title: “Tests” and “E2E” under
+  failed tests; “Conflict”, “Guard” and “Checks” under other, which names them; every other Fix, also one
+  without a title or one that the user asked for, under the findings of the reviews.
+- A message of the user counts under the reviews when it answers a stop of a review: one that failed,
+  one at its limit, fixes that keep making findings, a disputed or an escalated finding. It counts under
+  failed tests when it answers a stop of the tests or of the e2e specs. Every other message is the
+  user's own, a quick fix too.
+- Where the records do not say what began a round, the page says “Not known”. That is no cause.
+- Own steps before the first change stand before round 1. The merge request text, a turn that was not
+  published, the explanations of stops and the arbiters belong to no round and have a line of their own.
+  What Codex did has no price, and the page says that it is not in the amounts.
+- A wait ends at the next change of state, another stop included, or when the job is archived.
+- A job has the part on its page once it has a round or a stop.
+
 It comes in five parts: the counts on the job's page, the explanations, the proposals, Yes and No, and
 the mark on a job that passes three times its usual while it runs, with a comparison by story points. The
 first three are built now. The last two wait for the user's word.

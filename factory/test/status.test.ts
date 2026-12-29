@@ -181,19 +181,19 @@ async function everySession(jobs: JobStore, ticket: string): Promise<Job> {
 }
 
 const EVERY_SESSION: CostEntry[] = [
-  { role: 'implementer', at: at('11:00:00'), usd: 1 },
-  { role: 'claude_review', at: at('11:02:00'), usd: 4 },
-  { role: 'claude_review', at: at('11:06:00'), usd: 8 },
-  { role: 'implementer', at: at('12:00:00'), usd: 2 },
-  { role: 'simplify', at: at('12:02:00'), usd: 16 },
-  { role: 'last_review', at: at('12:06:00'), usd: 32 },
-  { role: 'last_review', at: at('12:11:00'), usd: 64 },
-  { role: 'last_review', at: at('12:16:00'), usd: 128 },
-  { role: 'last_review', at: at('12:21:00'), usd: 256 },
-  { role: 'implementer', at: at('12:31:00'), usd: 0.5 },
-  { role: 'implementer', at: at('12:41:00'), usd: 0.25 },
-  { role: 'explanation', at: at('12:50:00'), usd: 0.125 },
-  { role: 'last_review', at: at('12:56:00'), usd: 512 },
+  { role: 'implementer', at: at('11:00:00'), usd: 1, round: 1 },
+  { role: 'claude_review', at: at('11:02:00'), usd: 4, round: 1 },
+  { role: 'claude_review', at: at('11:06:00'), usd: 8, round: 1 },
+  { role: 'implementer', at: at('12:00:00'), usd: 2, round: 2 },
+  { role: 'simplify', at: at('12:02:00'), usd: 16, round: 2 },
+  { role: 'last_review', at: at('12:06:00'), usd: 32, round: 2 },
+  { role: 'last_review', at: at('12:11:00'), usd: 64, round: 2 },
+  { role: 'last_review', at: at('12:16:00'), usd: 128, round: 2 },
+  { role: 'last_review', at: at('12:21:00'), usd: 256, round: 2 },
+  { role: 'implementer', at: at('12:31:00'), usd: 0.5, round: null },
+  { role: 'implementer', at: at('12:41:00'), usd: 0.25, round: null },
+  { role: 'explanation', at: at('12:50:00'), usd: 0.125, round: null },
+  { role: 'last_review', at: at('12:56:00'), usd: 512, round: null },
 ];
 const byEnd = (entries: readonly CostEntry[]): CostEntry[] => [...entries].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''));
 
@@ -230,7 +230,7 @@ test('job cost, the Implementer\'s later turns: from the millisecond the last ro
   // The last round without an end: the bound is the round's before it, its own cost counts without a time.
   await publish(jobs, 'B-1', { ...meta(2, 2), ended_at: undefined as unknown as string });
   assert.deepEqual(await costs(2), { usd: 1 + 2 + 1000 + 4 + 8, complete: true });
-  assert.deepEqual((await jobCosts(jobs, 'app', 'B-1', { iteration: 2, mr_attempts: 0 })).filter((entry) => entry.at === null), [{ role: 'implementer', at: null, usd: 2 }]);
+  assert.deepEqual((await jobCosts(jobs, 'app', 'B-1', { iteration: 2, mr_attempts: 0 })).filter((entry) => entry.at === null), [{ role: 'implementer', at: null, usd: 2, round: 2 }]);
 });
 
 test('job cost, the classic records: each counts only where its step has no result file in that iteration, one that cannot be read included; a failed one adds nothing, a malformed one is not known', async () => {
@@ -248,7 +248,7 @@ test('job cost, the classic records: each counts only where its step has no resu
   await putJson(second, 'simplify.json', { reviewer: 'simplify', error: 'exit 1', started_at: CREATED, ended_at: CREATED });
   await putJson(second, 'last-review.json', { reviewer: 'last_review', error: 'exit 1', timed_out: false, skill: null, started_at: CREATED, ended_at: CREATED });
   const classic: CostEntry[] = [
-    { role: 'claude_review', at: at('10:01:00'), usd: 1 }, { role: 'simplify', at: at('10:02:00'), usd: 2 }, { role: 'last_review', at: at('10:03:00'), usd: 4 },
+    { role: 'claude_review', at: at('10:01:00'), usd: 1, round: 1 }, { role: 'simplify', at: at('10:02:00'), usd: 2, round: 1 }, { role: 'last_review', at: at('10:03:00'), usd: 4, round: 1 },
   ];
   assert.deepEqual(await rest(), classic);
   // Iteration 3: a review result beside the classic record, and one of the simplification that cannot be read.
@@ -258,7 +258,7 @@ test('job cost, the classic records: each counts only where its step has no resu
   await putJson(third, 'simplify.json', simplified(at('10:13:00'), 1000));
   // No end, so malformed: its cost is not taken.
   await putJson(third, 'last-review.json', { reviewer: 'last_review', cost_usd: 1000 });
-  assert.deepEqual(await rest(), [...classic, { role: 'claude_review', at: at('10:11:00'), usd: 8 }, { role: 'simplify', at: null, usd: null }, { role: 'last_review', at: null, usd: null }]);
+  assert.deepEqual(await rest(), [...classic, { role: 'claude_review', at: at('10:11:00'), usd: 8, round: 3 }, { role: 'simplify', at: null, usd: null, round: 3 }, { role: 'last_review', at: null, usd: null, round: 3 }]);
   // Records that are not JSON, or not an object.
   await writeFile(join(second, 'review.json'), '{ cut');
   await writeFile(join(second, 'simplify.json'), 'null');
@@ -315,7 +315,7 @@ test('job cost, the arbiter: a malformed attempt or record is one entry, with th
     return [...(await jobCosts(jobs, 'app', 'A-1', job))];
   };
   const attempt = (minute: string, fields: Record<string, unknown>) => ({ receipt: { vendor: 'claude' }, outcome: 'declined', ended_at: at(`12:${minute}:00`), ...fields });
-  const entry = (minute: string | null, usd: number | null): CostEntry => ({ role: 'last_review', at: minute === null ? null : at(`12:${minute}:00`), usd });
+  const entry = (minute: string | null, usd: number | null): CostEntry => ({ role: 'last_review', at: minute === null ? null : at(`12:${minute}:00`), usd, round: null });
   const [first, last] = [attempt('01', { usage: { claude_usd: 1 } }), attempt('09', { usage: { claude_usd: 2 } })];
 
   // Each malformed attempt between two valid ones: the end it has stays.

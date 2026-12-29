@@ -362,8 +362,35 @@ interface StepFileInfo {
 
 type VisualVerdictRow = { kind: 'expected'; criterion: string; text: string } | { kind: 'unexpected'; reason: string };
 
+type RoundCause = 'first' | 'review' | 'tests' | 'message' | 'other' | 'unknown';
+type CauseNote = 'guard' | 'conflict' | 'checks' | 'answer';
+
+// In dollars. Null means that nothing is known. Not complete means that a part is not known.
+interface RoundCost {
+  usd: number | null;
+  complete: boolean;
+}
+
+interface StopWait {
+  code: string;
+  message: string | null;
+  at: string;
+  // Null while the stop is open.
+  until: string | null;
+}
+
+// before has the costs of the workflow steps before the first change, outside those that no round has.
+interface RoundCauses {
+  rounds: Array<{ number: number; cause: RoundCause; note: CauseNote | null } & RoundCost>;
+  before: RoundCost | null;
+  outside: RoundCost | null;
+  stops: StopWait[];
+}
+
 interface JobDetail {
   job: JobSummary;
+  // Only for a job with a round or a stop because of a problem.
+  round_causes?: RoundCauses;
   // Only for a workflow without an Implementer, also after its end.
   own_steps?: OwnStepsView;
   // Only for a workflow where a step leaves files: from a step's ID to the session of its last

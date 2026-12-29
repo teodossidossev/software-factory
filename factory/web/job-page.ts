@@ -40,6 +40,7 @@ function roundLine(job: JobRow): string {
 
 function renderHead(): void {
   renderReviewResults();
+  renderRoundCauses();
   // Until the detail of a job arrives, the panel of the job before it would stand there.
   renderLastReview();
   const job = shownJob();

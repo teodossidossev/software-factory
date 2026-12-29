@@ -14,10 +14,16 @@ import { CHECKPOINT_FILE } from './workflow-checkpoint-schema.js';
 export type JobCostRole = 'implementer' | 'claude_review' | 'simplify' | 'last_review' | 'explanation';
 
 // Null means unknown. at is the end time in ISO UTC.
-export interface CostEntry {
+interface Cost {
   role: JobCostRole;
   at: string | null;
   usd: number | null;
+}
+
+// The round is the published iteration that the cost belongs to, 0 for the workflow steps before the
+// first change and null for what no round has.
+export interface CostEntry extends Cost {
+  round: number | null;
 }
 
 // Sum known costs only. With no entries, usd is null and complete is true.
@@ -36,13 +42,13 @@ const ARBITRATIONS = '"arbitrations"';
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
 export const costOf = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
-const unknownCost = (role: JobCostRole): CostEntry => ({ role, at: null, usd: null });
+const unknownCost = (role: JobCostRole): Cost => ({ role, at: null, usd: null });
 
 function isoOf(ms: number): string | null {
   const date = new Date(ms);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
-const timeOf = (value: unknown): string | null => (typeof value === 'string' ? isoOf(Date.parse(value)) : null);
+export const timeOf = (value: unknown): string | null => (typeof value === 'string' ? isoOf(Date.parse(value)) : null);
 
 export function costSum(entries: readonly CostEntry[]): JobCost {
   const known = entries.flatMap((entry) => entry.usd ?? []);
@@ -51,7 +57,7 @@ export function costSum(entries: readonly CostEntry[]): JobCost {
 
 // Skip attempts with zero elapsed time and no recorded cost. An own step's ID is chosen before its
 // launch, so its end cannot be worked out from the ID and the duration.
-function attemptEntry(role: JobCostRole, { attempt, metrics, own }: Pick<ReviewResult, 'attempt' | 'metrics' | 'own'>): CostEntry[] {
+function attemptEntry(role: JobCostRole, { attempt, metrics, own }: Pick<ReviewResult, 'attempt' | 'metrics' | 'own'>): Cost[] {
   if (metrics.cost_usd === null && metrics.seconds === 0) {
     return [];
   }
@@ -63,7 +69,7 @@ function attemptEntry(role: JobCostRole, { attempt, metrics, own }: Pick<ReviewR
 }
 
 // A record without a valid end time has unknown cost.
-function recordEntry(role: JobCostRole, record: unknown): CostEntry {
+function recordEntry(role: JobCostRole, record: unknown): Cost {
   const at = isObject(record) ? timeOf(record.ended_at) : null;
   return { role, at, usd: at === null ? null : costOf((record as Record<string, unknown>).cost_usd) };
 }
@@ -74,7 +80,7 @@ const roleOfStem = (stem: string): JobCostRole => (stem === 'review' ? 'claude_r
 const byCodex = ({ step, metrics }: Pick<ReviewResult, 'step' | 'metrics'>): boolean => step === 'skill' && metrics.executor === 'codex';
 
 // An attempt file, even unreadable, rules out the per-step file to avoid double-counting.
-async function reviewCosts(jobs: JobStore, workspace: string, name: string, number: number): Promise<CostEntry[]> {
+async function reviewCosts(jobs: JobStore, workspace: string, name: string, number: number): Promise<Cost[]> {
   const { results, failed, unlisted } = await iterationResults(jobs, workspace, name, number);
   const entries = [
     ...results.filter(({ stem, result }) => stem !== 'gate' && !byCodex(result)).flatMap(({ stem, result }) => attemptEntry(roleOfStem(stem), result)),
@@ -105,7 +111,7 @@ async function reviewCosts(jobs: JobStore, workspace: string, name: string, numb
 
 // Count only turns starting at or after the last known published end time to avoid
 // double-counting. With no attempt files, any MR attempt leaves an unknown cost.
-async function laterTurns(jobs: JobStore, workspace: string, name: string, job: CostJob, since: string | null): Promise<CostEntry[]> {
+async function laterTurns(jobs: JobStore, workspace: string, name: string, job: CostJob, since: string | null): Promise<Cost[]> {
   const dir = jobs.dir(workspace, name);
   let names: string[];
   try {
@@ -121,7 +127,7 @@ async function laterTurns(jobs: JobStore, workspace: string, name: string, job: 
     return job.mr_attempts > 0 ? [unknownCost('implementer')] : [];
   }
   const from = since === null ? '' : since.replace(/[-:.]/g, '');
-  const entries: CostEntry[] = [];
+  const entries: Cost[] = [];
   for (const attempt of attempts.filter((one) => one.slice(0, ATTEMPT_START_CHARS) >= from)) {
     const result = await readAttemptResult(dir, attempt);
     if (result === undefined) {
@@ -134,7 +140,7 @@ async function laterTurns(jobs: JobStore, workspace: string, name: string, job: 
 }
 
 // A null ended_at marks an explanation in progress.
-async function explanationCost(jobs: JobStore, workspace: string, name: string): Promise<CostEntry[]> {
+async function explanationCost(jobs: JobStore, workspace: string, name: string): Promise<Cost[]> {
   try {
     const record: unknown = JSON.parse(await readFile(explanationPath(jobs, workspace, name), 'utf8'));
     return isObject(record) && record.ended_at === null ? [] : [recordEntry('explanation', record)];
@@ -144,7 +150,7 @@ async function explanationCost(jobs: JobStore, workspace: string, name: string):
 }
 
 // Keep an attempt with an unknown vendor because it may have used Claude.
-function arbiterEntry(attempt: unknown): CostEntry[] {
+function arbiterEntry(attempt: unknown): Cost[] {
   if (!isObject(attempt)) {
     return [unknownCost('last_review')];
   }
@@ -157,7 +163,7 @@ function arbiterEntry(attempt: unknown): CostEntry[] {
 
 // Skip JSON parsing unless the checkpoint mentions arbitrations. A malformed entry can still
 // contribute the fields we can read.
-async function arbiterCosts(jobs: JobStore, workspace: string, name: string): Promise<CostEntry[]> {
+async function arbiterCosts(jobs: JobStore, workspace: string, name: string): Promise<Cost[]> {
   try {
     const bytes = await readFile(join(jobs.dir(workspace, name), CHECKPOINT_FILE));
     if (!bytes.includes(ARBITRATIONS)) {
@@ -177,18 +183,21 @@ async function arbiterCosts(jobs: JobStore, workspace: string, name: string): Pr
 // Use the job directory name from JobStore.listAll, including for archives.
 // File read and parse failures do not reject this call.
 export async function jobCosts(jobs: JobStore, workspace: string, name: string, job: CostJob): Promise<readonly CostEntry[]> {
-  const entries: CostEntry[] = await reviewCosts(jobs, workspace, name, 0);
+  const entries: CostEntry[] = [];
+  const add = (round: number | null, costs: readonly Cost[]): void => {
+    entries.push(...costs.map((cost) => ({ ...cost, round })));
+  };
+  add(0, await reviewCosts(jobs, workspace, name, 0));
   let published: string | null = null;
   for (let number = 1; number <= job.iteration; number += 1) {
     const meta: unknown = await jobs.readMeta(workspace, name, number).catch(() => undefined);
     const at = isObject(meta) ? timeOf(meta.ended_at) : null;
     published = at ?? published;
-    entries.push({ role: 'implementer', at, usd: isObject(meta) ? costOf(meta.cost_usd) : null });
-    entries.push(...(await reviewCosts(jobs, workspace, name, number)));
+    add(number, [{ role: 'implementer', at, usd: isObject(meta) ? costOf(meta.cost_usd) : null }, ...(await reviewCosts(jobs, workspace, name, number))]);
   }
-  entries.push(...(await laterTurns(jobs, workspace, name, job, published)));
-  entries.push(...(await explanationCost(jobs, workspace, name)));
-  entries.push(...(await arbiterCosts(jobs, workspace, name)));
+  add(null, await laterTurns(jobs, workspace, name, job, published));
+  add(null, await explanationCost(jobs, workspace, name));
+  add(null, await arbiterCosts(jobs, workspace, name));
   return entries;
 }
 

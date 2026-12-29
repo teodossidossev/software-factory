@@ -253,7 +253,7 @@ test('a session before the first change: its result in iteration zero under the 
     assert.ok(summary.startsWith('It logs ') && !summary.includes(SECRET), summary);
     const sha256 = createHash('sha256').update(await readFile(join(jobDir, ref!.path))).digest('hex');
     assert.deepEqual(await readBoundResult(jobDir, { path: ref!.path, attempt: ATTEMPT, step: 'skill', iteration: 0, sha256 }), result);
-    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: 0.05 }]);
+    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: 0.05, round: 0 }]);
     const event = JSON.stringify({ ...ownStepEvent('read', priced(0.05, many), 'comments', ref, scrub), iteration: 0, ts: END });
     const [entry] = await lineEntries(event, 1, streamContext(jobs, 'app', 'T-1'));
     assert.deepEqual([entry?.it, entry?.t, entry?.t === 'own_step' ? entry.findings : undefined], [0, 'own_step', result!.findings]);
@@ -297,7 +297,7 @@ test('a command\'s end and a person\'s answer: what the saved result and the eve
       const [result] = await jobReviewResults(jobs, job);
       assert.deepEqual([result?.status, result?.reason, result?.own], [outcome.ok ? 'pass' : 'fail', null, { workflow_attempt: VISIT, started_at: START, ended_at: END, left_out: 0, routable, ...own }]);
       assert.deepEqual(result?.metrics, { seconds: 90.5, cost_usd: 0, tokens: null, model: null, model_version: null, effort: null, role: 'advisory' });
-      assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: 0 }]);
+      assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: 0, round: 0 }]);
       assert.deepEqual(ownStepEvent('launch', outcome, 'comments', ref, scrub), { type: 'own_step', step: 'launch', attempt: ref!.id, comments: 0, to_fix: 0, ...event });
       await assert.rejects(recordOwnStep(jobs, job, 0, 'launch', outcome, 'comments', SETTINGS), /needs its launch/);
       // Cancelled: only a command without a code can have been cut off.
@@ -467,7 +467,7 @@ test('the job\'s cost: a session that took no time and has no cost adds nothing,
       assert.deepEqual(await attemptSessions(jobs, job, 'skill', marked(session), true, VISIT), [{ id: session, readings: { claude: null } }]);
     }
     assert.ok(await launched(jobs, job, cut('Cancelled.'), { session: '20261224T101502123Z-33333333', routable: false }, true));
-    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: null }]);
+    assert.deepEqual(await jobCosts(jobs, 'app', 'T-1', job), [{ role: 'last_review', at: END, usd: null, round: 0 }]);
   });
 });
 

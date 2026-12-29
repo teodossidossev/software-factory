@@ -221,6 +221,11 @@ export interface Checks {
   LedgerEntry: Copy<LedgerEntry, ServerDetail['ledger'][number]>;
   StopFindings: Copy<StopFindings, NonNullable<ServerDetail['stop_findings']>>;
   ExplanationRecord: Copy<ExplanationRecord, NonNullable<ServerDetail['explanation']>>;
+  RoundCause: Same<RoundCause, NonNullable<ServerDetail['round_causes']>['rounds'][number]['cause']>;
+  CauseNote: Same<CauseNote, NonNullable<NonNullable<ServerDetail['round_causes']>['rounds'][number]['note']>>;
+  RoundCost: Copy<RoundCost, NonNullable<NonNullable<ServerDetail['round_causes']>['before']>>;
+  StopWait: Copy<StopWait, NonNullable<ServerDetail['round_causes']>['stops'][number]>;
+  RoundCauses: Copy<RoundCauses, NonNullable<ServerDetail['round_causes']>>;
   JobDetail: Copy<JobDetail, ServerDetail>;
   OwnStepsView: Copy<OwnStepsView, NonNullable<ServerDetail['own_steps']>>;
   OwnStepView: Copy<OwnStepView, NonNullable<ServerDetail['own_steps']>['steps'][number]>;

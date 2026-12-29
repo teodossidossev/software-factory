@@ -63,14 +63,17 @@ Label example:
 - One top bar stands above every page, always in the same place: also above a job, a ticket and the
   New ticket form. A page adds no bar of its own and no "← Board" button.
 - The bar leads to the Board, Stats, Digest, Worklog (while the daily worklog is on) and the menu
-  Settings. Settings holds Workspaces, Workflows, Skills, Digest settings and Worklog settings. Each
-  is a page of its own, and its second line in the menu says how it stands now.
+  Settings. Settings holds Workspaces, Workflows, Skills, Checks (from SF-718 on), Digest settings and
+  Worklog settings. Each is a page of its own, and its second line in the menu says how it stands now.
 - The second lines: "3 workspaces" at Workspaces and "In 3 workspaces" at Workflows, because each has
-  its workflow ("None yet" at both without one), "7 in use" at Skills, the times or "Not scheduled"
-  at Digest settings, "On, 8h a day" or "Off" at Worklog settings. Before the first read a line says
-  "Loading…", after a failed one "Could not be read". A line that could not be read again keeps its
-  last words, without a sign; the page behind it says when a read failed. Opening the menu reads the
-  skills when no read has brought them yet; the other lines come with the live updates of the page.
+  its workflow ("None yet" at both without one), "7 in use" at Skills, "7 kinds" or "None yet" at
+  Checks, the times or "Not scheduled" at Digest settings, "On, 8h a day" or "Off" at Worklog
+  settings. Before the first read a line says "Loading…", after a failed one "Could not be read". A
+  line that could not be read again keeps its last words, without a sign; the page behind it says when
+  a read failed. Opening the menu reads the skills and the kinds when no read has brought them yet; the
+  other lines come with the live updates of the page.
+- Checks holds the recurring kinds of finding, their proposed checks with the trial on old jobs, and
+  the checks that are on.
 - The entry of the open page is marked, also for a page that belongs to it: the Board for a job, a
   plan and an archived merge request, Settings for every page that its menu holds.
 - A menu opens with Enter, Space, Up and Down. Up and Down move in it, Home and End go to its ends,
@@ -228,6 +231,8 @@ Label example:
   read again keeps what it showed, with the time of that read, and can still be used. The two days can
   differ around midnight, and nothing warns of that; when they fall in different weeks, the older part
   is read again by itself.
+- "Reviews and checks" (from SF-712 on) stands among these tables. A check without records in the
+  period has no row in it; a line under the table names it.
 - A page asks before it is left when unsaved changes would be lost. The texts of a merge request and
   of a workflow stay until the browser's tab is closed or loaded again, and only that asks. A form on
   Workspaces, Digest settings or Worklog settings has unsaved changes when its Save would send

@@ -552,6 +552,16 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **A start that fails after its worktree was made (SF-697).** From the stored rules until `working` or `running_step` is saved, an error that leaves the preparation ends the claim as a failure of the rules does. What the preparation answers itself stays as it is: a kept file that cannot be carried over is skipped, and the notes of a plan check may be missing. The job becomes `failed`. Its record and the caller get the same code and message: what failed, “Fix it, then sf restart the ticket.” and, where files of the job before were kept, the folder that holds them. A refusal of the factory's own keeps its code and its words; any other error is `start_failed`, whose message names at most the system's code of the error, such as ENOENT, and the rest of the error goes to the log alone. The worktree, the branch and the kept files stay for the restart. A start ends only its own claim, and only while that is `starting`. When the record cannot be read or written just then, the caller gets that storage error, and nothing is written a second time.
 > - **The exit status of `sf retry` (SF-698).** It says whether the Retry was accepted, as with `sf answer` and `sf say`, and not how the job goes on. An accepted Retry exits with 0, also when the job then stops at a decision of its workflow, for example at a limit of cost; its lines name the state and the decision. A refusal, a request that was not sent and a reply that cannot be read exit with 1.
 
+> Amendment 2026-12-29: What each review and check catches (SF-709, the user's answers of that day; SF-712 to SF-716).
+>
+> - **When a finding is fixed.** Stats gets a section “Reviews and checks”. There a finding is fixed when an answer says so: the Implementer's for a review, the next plan check's for a plan. It is also fixed, but counted as inferred, when a new version followed it and no later reading raises it again. The numbers come from the records that jobs and plan checks leave anyway, and change nothing in a review or a check.
+> - **The tokens of a Codex own step.** Stats shows them in that step's own row of “Reviews and checks”. No other total of Stats holds them, so for the totals the amendments of 2026-12-27 stay as they are.
+
+> Amendment 2026-12-29: Checks without a model before the reviews (SF-710, the user's answers of that day; SF-717 to SF-720).
+>
+> - **An early check** is a rule on the lines or files that a change adds. It runs without a model on every published version right before its reviews, also after a Fix, and is no step of the workflow. The same violation goes back early once; after that it goes through the reviews, and a dispute reaches the user as before. With reviews off nothing goes back early.
+> - **Who decides.** The factory proposes checks; only the user turns one on or off. Approved checks stand in a file of their own, and the factory never writes `checks.json`.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

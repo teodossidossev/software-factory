@@ -73,10 +73,11 @@ rule changes, change it here, through a pull request like any other change.
   start, without a Fix. For Tasks that build on each other, keep the prepared changes as a chain of
   commits and move it onto main right after each landing.
 - **Reviewers.** The Codex gate reviews every ticket. The Claude review runs only on tickets with
-  `review: claude` in the front matter (`SF_CLAUDE_REVIEW=ticket`): give it to every change of the
-  workflow engine, authentication, the sandbox or the state format, and to the product tickets the
-  user names. At the cap of rounds, Accept takes the iteration with its open findings listed on the
-  job's Merge request screen; it needs the user's yes.
+  `review: claude` in the front matter (`SF_CLAUDE_REVIEW=ticket`): give it to the product tickets
+  the user names. A ticket of this repository gets none since 2026-12-29 (the user's decision): in
+  the 249 rounds since 24 December in which both read the same change, the gate had a serious
+  finding in 108, Claude in 4, and never one of its own. At the cap of rounds, Accept takes the
+  iteration with its open findings listed on the job's Merge request screen; it needs the user's yes.
 - **A Review brief names what is out of scope.** The reviewers take it literally. "Check that no wait
   can last forever" brought a finding for every lock that another process might never let go, and
   each fix made the next one (SF-519). Say which failures of other processes the Task leaves aside.

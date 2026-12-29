@@ -15,7 +15,7 @@ periods. The user tried a clickable prototype of another structure on 2026-12-27
 
 - **One bar stands above every page**, always the same and in the same place. Its entries are links.
 - **Settings is a menu**: Workspaces, Workflows, Skills, Digest settings and Worklog settings, each a page
-  of its own.
+  of its own. Checks joins them after Skills (2026-12-29, SF-710).
 - **The Board says what waits for the user.** Needs you is divided by what they have to do: Answer,
   Decide, Review, In your checkout. The coordinator's open questions stand under Answer. Home goes.
 - **Goals and Stats become one page, Stats**, over the last 6 or 12 weeks. The choice applies to

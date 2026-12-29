@@ -90,16 +90,16 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 
 - The proposals are renewed at most once in a local day, after the readings, when there is an explanation
   that the last renewal did not have.
-- They are made from the claims of the jobs that ended in the last 30 days, in all workspaces, and from the
-  titles of what landed in that time. A cause that a landed change has removed is left out. When this is
-  more than the input of a model may hold, the oldest titles are left out first, then the oldest claims.
+- They are made from the claims of the jobs whose state changed last in the last 30 days, in all
+  workspaces, and from the titles of the jobs that were pushed in that time. A cause that one of these
+  changes has removed is left out. When this is more than the input of a model may hold, the oldest titles
+  are left out first, then the oldest claims.
 - A proposal says where its change belongs: to a ticket in a registered workspace, or to a setting with the
-  place where it is changed. It says on which day its cause was last seen, which is when the newest of its
-  jobs ended.
-- A claim belongs to one proposal. What a proposal could have saved at most is the cost of the rounds and
-  the waiting of the stops that its claims name. The proposal with the greatest cost takes its rounds and
-  stops first, the others are counted again without them, and the next one is chosen in the same way. With
-  equal cost the longer waiting goes first.
+  place where it is changed. It says on which day its cause was last seen, which is the last change of
+  state of the newest of its jobs.
+- A claim belongs to one proposal, so no round and no stop counts twice. What a proposal could have saved
+  at most is the cost of the rounds and the waiting of the stops that its claims name. The greatest cost
+  stands first, at equal cost the longest waiting.
 - A proposal keeps a copy of its proof, so it can still be read when a job is read again.
 - When a renewal has failed twice, the proposals of before stay and the page says why. A usage limit or the
   end of the service leaves nothing behind, as for a reading.

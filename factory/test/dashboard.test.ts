@@ -182,8 +182,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows; what the page
     // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js;
     // the change of a workspace's default from its row, workflow-default.js, right after workflows.js;
-    // the page Checks, checks.js, right after skills.js and before settings.js, which reads both).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'archived-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'checks.js', 'settings.js', 'health.js', 'main.js']);
+    // the page Checks, checks.js, right after skills.js and before settings.js, which reads both;
+    // the job page's Rounds and waiting, round-causes.js, right before job-page.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'round-causes.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'archived-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'checks.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -4153,7 +4154,7 @@ test('dashboard (SF-040): no reviewer or subscription in the data; the subscript
   await withDashboard('dash-no-reviewer', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
-    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings', 'visual_confirmation', 'visual_judgement', 'workflow_confirmation']);
+    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'round_causes', 'settle_ids', 'steps_facts', 'stop_findings', 'visual_confirmation', 'visual_judgement', 'workflow_confirmation']);
     assert.equal(detail.last_review, null);
     const { jobs: all } = JSON.parse((await fetchRaw(new URL('api/jobs', base))).body);
     assert.ok(all.every((job: Record<string, unknown>) => !('reviewer' in job)));
@@ -4172,6 +4173,26 @@ test('dashboard (SF-040): no reviewer or subscription in the data; the subscript
     } finally {
       stream.close();
     }
+  });
+});
+
+test('dashboard: the answer of a job has what opened its rounds, their costs and its stops, from the log as it is now; a job without a round and a stop has no such field', async () => {
+  await withDashboard('dash-round-causes', fakeActions(), async (dashboard, { jobs, job }) => {
+    const causesOf = async (ticket: string): Promise<unknown> => JSON.parse((await fetchRaw(new URL(`api/jobs/app/${ticket}`, dashboard.url))).body).round_causes;
+    const first = { number: 1, cause: 'first', note: null, usd: 0.5, complete: true };
+    assert.deepEqual(await causesOf('T-1'), { rounds: [first], before: null, outside: null, stops: [] });
+    await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T11:00:00.000Z', iteration: 1, state: { from: 'awaiting_review', to: 'needs_human', error: { code: 'escalated', message: 'A reviewer disputes it.' } } });
+    await jobs.write({ ...job, state: 'needs_human', error: { code: 'escalated', message: 'A reviewer disputes it.' } });
+    const stop = { code: 'escalated', message: 'A reviewer disputes it.', at: '2026-11-01T11:00:00.000Z' };
+    assert.deepEqual(await causesOf('T-1'), { rounds: [first], before: null, outside: null, stops: [{ ...stop, until: null }] });
+    await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T11:30:00.000Z', iteration: 1, state: { from: 'needs_human', to: 'working' } });
+    await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T11:30:01.000Z', iteration: 2, prompt: 'Keep the old name.', by: 'user' });
+    // The second round has no meta.json yet, so its cost is not known.
+    await jobs.write({ ...job, state: 'awaiting_review', iteration: 2 });
+    assert.deepEqual(await causesOf('T-1'), {
+      rounds: [first, { number: 2, cause: 'review', note: 'answer', usd: null, complete: false }], before: null, outside: null, stops: [{ ...stop, until: '2026-11-01T11:30:00.000Z' }],
+    });
+    assert.equal(await causesOf('T-0'), undefined);
   });
 });
 

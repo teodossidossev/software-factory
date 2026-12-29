@@ -8,6 +8,7 @@ import { type Landings, landingsOf } from './dashboard-landings.js';
 import { CONFIRM_ACTIONS } from './dashboard-routes.js';
 import { FactoryError } from './errors.js';
 import { currentExplanation, ledgerStopEntries } from './explain.js';
+import { roundCauses } from './round-causes.js';
 import { costSum, keptJobCosts } from './job-cost.js';
 import { tailLines } from './job-events.js';
 import { claudeReviews, type Job, type JobStore } from './jobs.js';
@@ -658,6 +659,7 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
   const preparation = job.state === 'preparing_mr' ? preparationOf(job, events, Date.now()) : undefined;
   const own = await readOwnSteps(jobs, job, true);
   const files = await stepFiles(jobs, job);
+  const causes = await roundCauses(jobs, job.workspace, job.ticket, job, events);
   return {
     job: {
       ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress, await technicalRetryNote(jobs, job), ownStepSummary(own?.view)),
@@ -685,6 +687,8 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
     ...(results.length > 0 ? { review_results: results } : {}),
     // Review results keep every attempt, but show files on the last visit of a step alone.
     ...(files === undefined ? {} : { step_files: files }),
+    // Only a job with a round or a stop because of a problem has them.
+    ...(causes === undefined ? {} : { round_causes: causes }),
     // Bind confirmation to the result's SHA-256 so an older approval cannot cover new differences.
     visual_confirmation: await visualConfirmation(jobs, job),
     // Codex's verdicts are advisory and tied to the current capture.

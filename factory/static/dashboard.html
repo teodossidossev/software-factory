@@ -16,6 +16,7 @@
   <script src="job-rounds.js" defer></script>
   <script src="job-own-steps.js" defer></script>
   <script src="workflow-confirmation.js" defer></script>
+  <script src="round-causes.js" defer></script>
   <script src="job-page.js" defer></script>
   <script src="composer.js" defer></script>
   <script src="last-review.js" defer></script>
@@ -166,6 +167,11 @@
       <details class="lastreview" id="review-results" aria-label="Review results" hidden>
         <summary class="lr-kind" id="review-results-title">Review results</summary>
         <div id="review-results-body"></div>
+      </details>
+      <!-- What opened each round, its cost and the stops (round-causes.js), folded by default. -->
+      <details class="lastreview" id="round-causes" aria-label="Rounds and waiting" hidden>
+        <summary class="lr-kind" id="round-causes-title">Rounds and waiting</summary>
+        <div id="round-causes-body"></div>
       </details>
       <div class="streamwrap" id="streamwrap" tabindex="-1"><div class="rounds-bar" id="rounds-bar"></div><ol id="stream" aria-label="Stream"></ol></div>
       <!-- The workflow's proposals the user confirms (workflow-confirmation.js), above the composer. -->

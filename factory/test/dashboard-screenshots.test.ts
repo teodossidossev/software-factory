@@ -183,6 +183,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['step-files.ts', [COMPLETED, RESULTS]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
     ['workflow-confirmation.ts', [S5]],
+    // Rounds and waiting: the stopped job, which has rounds and an open stop.
+    ['round-causes.ts', [S5]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
     ['test-entries.ts', [S6]],
     ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, RESULTS, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],

@@ -228,7 +228,14 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .rdone .ritem.sub { margin-left: 16px; }
 @media (max-width: 767px) { .strip { grid-template-columns: repeat(4, minmax(0, 1fr)); } .rhead { grid-template-columns: auto minmax(0, 1fr); } .rhead .rchips, .rhead .rtime { grid-column: 1 / -1; justify-content: flex-start; } }
 .scr { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.streamwrap { flex: 1; overflow-y: auto; min-height: 0; padding-block: 8px 24px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+/* The parts of the Stream's screen keep their height. Where the window is too low for all of them
+   together, the screen scrolls, so that every control stays in reach. The Stream keeps a few lines at
+   the least, and not more, to push the message box out of a phone's window as little as it can. With a
+   part open, or with proposals to confirm, a phone has to scroll anyway, so the Stream keeps more
+   there (.lastreview[open] below). */
+#scrStream { overflow-y: auto; }
+#scrStream > .composer { flex: none; }
+.streamwrap { flex: 1; overflow-y: auto; min-height: 72px; padding-block: 8px 24px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 
 /* Stream */
 #stream { list-style: none; margin: 0; padding: 0; font-size: 13px; }
@@ -296,15 +303,27 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 /* The last review's panel, above the Stream: it scrolls inside itself, so the Stream keeps room. */
 .lastreview { flex: none; min-width: 0; max-height: 45vh; overflow-y: auto; margin-top: 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 /* The Result of a completed workflow is lower: the row of its steps stands above it. Where the window
-   is low it gives way, on a phone before the composer does, so that the Stream keeps its part. */
-.lastreview.result { flex: 0 999 auto; max-height: 25vh; }
+   is low it gives way, down to its head and first line, so that the Stream keeps its part. */
+.lastreview.result { flex: 0 1 auto; min-height: 72px; max-height: 25vh; }
 .lastreview.result .block { margin: 0; }
 .lastreview.result ~ .streamwrap { min-height: 100px; }
+.lastreview[open] ~ .streamwrap, #scrStream:has(> .wconfirm:not([hidden])) > .streamwrap { min-height: 140px; }
 .lastreview .summary { overflow-wrap: anywhere; }
 .lastreview > summary { padding-bottom: 4px; }
 .lastreview .lr-note { font-weight: 400; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .lastreview .lr-acts { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; }
 .lastreview .lr-kind { margin: 4px 0 0; font-size: 12px; font-weight: 600; }
+/* Rounds and waiting (round-causes.js): the table of the rounds, then the list of the stops. */
+#round-causes-body { display: grid; gap: 8px; padding-bottom: 8px; font-size: 13px; }
+#round-causes-body p { margin: 0; font-size: 12px; }
+.rc-table { justify-self: start; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.rc-table th, .rc-table td { padding: 4px 24px 4px 0; border-bottom: 1px solid var(--border); text-align: left; font-weight: 400; vertical-align: top; }
+.rc-table thead th { font-size: 12px; font-weight: 600; color: var(--muted); }
+.rc-table .num { padding-right: 0; text-align: right; white-space: nowrap; }
+.rc-stops { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.rc-stops li { display: flex; flex-wrap: wrap; gap: 0 10px; }
+.rc-reason { font-weight: 600; }
+.rc-waited { color: var(--muted); font-variant-numeric: tabular-nums; }
 /* The workflow's proposals the user confirms (workflow-confirmation.js), above the composer: the
    user's ring dot and You tag in --a-you, the proposals in order, Yes and No; History folded. */
 .wconfirm { flex: none; min-width: 0; max-height: 45vh; overflow-y: auto; margin: 8px max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); padding: 8px 12px; border: 1px solid var(--a-you); border-radius: var(--radius-sm); background: var(--panel); }

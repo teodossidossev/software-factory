@@ -12,7 +12,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { preparationOf } from '../src/dashboard-preparation.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule } from '../src/mr-form.js';
-import { judgementStop } from '../src/own-step-result.js';
+import { judgementStop, ownStepFailed } from '../src/own-step-result.js';
+import type { RoundCauses } from '../src/round-causes.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../src/rules.js';
 import { completedStays } from '../src/worktree.js';
 import { served, servedDetail } from './support/dashboard-client.js';
@@ -2862,4 +2863,138 @@ test('job client: the buttons below the Stream take the ways of the Job menu: St
   remote.$('retry-button').click();
   await remote.flush();
   assert.deepEqual([remote.$('remote-confirm').hidden, posted(remote)], [false, []]);
+});
+
+// ---------- Rounds and waiting ----------
+
+// An hour of the local day that lies the number of days before today, and as the page writes that day.
+const hourOf = (hour: number, minute = 0, daysAgo = 0): string => {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo, hour, minute).toISOString();
+};
+const dayOf = (iso: string): string => {
+  const date = new Date(iso);
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, '0')).join('-');
+};
+type CountedRound = RoundCauses['rounds'][number];
+type CountedStop = RoundCauses['stops'][number];
+const roundsOf = (...rounds: Array<[cause: CountedRound['cause'], note?: CountedRound['note'], usd?: number | null, complete?: boolean]>): CountedRound[] =>
+  rounds.map(([cause, note = null, usd = 1, complete = true], index) => ({ number: index + 1, cause, note, usd, complete }));
+const stopOf = (at: string, until: string | null, code: CountedStop['code'] = 'review_churn', message: string | null = null): CountedStop => ({ code, message, at, until });
+const causesOf = (extra: Partial<RoundCauses>): RoundCauses => ({ rounds: [], before: null, outside: null, stops: [], ...extra });
+const withCauses = (extra: Partial<RoundCauses>, row: Job = job('needs_human', { iteration: 2 })): Detail => detail(row, { round_causes: causesOf(extra) } as Partial<Omit<Detail, 'job'>>);
+const causesLine = (page: Page): string => page.$('round-causes-title').textContent;
+const causesRows = (page: Page): string[][] => page.$('round-causes-body').querySelectorAll('tr').map(texts);
+const causesStops = (page: Page): string[] => page.$('round-causes-body').querySelectorAll('li').map((item) => item.textContent);
+const causesNotes = (page: Page): string[] => page.$('round-causes-body').querySelectorAll('p').map((note) => note.textContent);
+const CODEX_NOTE = 'What Codex did has no price and is not in it.';
+const COUNT_NOTE = 'Counted here are published rounds and stops because of a problem. The bar above the Stream counts the rounds that it shows and every wait.';
+
+test('job client: Rounds and waiting stands closed between Review results and the Stream; its line has the numbers, the causes with the greatest first and the waits; the table and the stops say each one', async () => {
+  const page = await openJob(withCauses({
+    rounds: roundsOf(['first', null, 2.5], ['message'], ['review', null, 3, false], ['unknown', null, null, false], ['review', 'answer'], ['unknown'], ['tests'], ['other', 'guard'], ['tests', 'answer'], ['unknown'], ['other', 'conflict'], ['other', 'checks'], ['other']),
+    before: { usd: 0.2, complete: true }, outside: { usd: 0.4, complete: false },
+    stops: [stopOf(hourOf(8), hourOf(8, 12), 'review_failed'), stopOf(hourOf(10), hourOf(12, 30)), stopOf(hourOf(17), null, 'session_failed')],
+  }));
+  const screen = page.$('scrStream').children as FakeElement[];
+  const place = screen.findIndex((node) => node.id === 'round-causes');
+  assert.deepEqual([screen[place - 1]!.id, screen[place + 1]!.id], ['review-results', 'streamwrap']);
+  assert.deepEqual([page.$('round-causes').hidden, page.$('round-causes').open], [false, false]);
+  assert.equal(causesLine(page), 'Rounds and waiting · 13 rounds: 4 other, 2 from review findings, 2 from failed tests, 1 from your message, 3 not known · 3 stops, 2 h 42 min, waiting since 17:00');
+  assert.deepEqual(causesRows(page), [
+    ['Round', 'Began with', 'Cost'], ['Workflow steps outside the rounds', '$0.20'],
+    ['1', 'First implementation', '$2.50'], ['2', 'Your message', '$1.00'], ['3', 'Review findings', 'at least $3.00'], ['4', 'Not known', 'not known'], ['5', 'Review findings · after your answer', '$1.00'],
+    ['6', 'Not known', '$1.00'], ['7', 'Failed tests', '$1.00'], ['8', 'Other · guard', '$1.00'], ['9', 'Failed tests · after your answer', '$1.00'], ['10', 'Not known', '$1.00'],
+    ['11', 'Other · conflict', '$1.00'], ['12', 'Other · checks', '$1.00'], ['13', 'Other', '$1.00'],
+    ['Everything else outside the rounds', 'at least $0.40'],
+  ]);
+  assert.deepEqual(causesStops(page), ['Claude review could not run 08:00, waited 12 min', 'Fixes keep making findings 10:00, waited 2 h 30 min', 'Implementer session failed waiting since 17:00']);
+  assert.deepEqual(causesNotes(page), [CODEX_NOTE, COUNT_NOTE]);
+  assert.equal((page.$('round-causes-body').children as FakeElement[]).at(-1)!.textContent, COUNT_NOTE);
+});
+
+test('job client: the line of Rounds and waiting for few rounds, no stops, an open stop alone and an open one of another day; a detail without the field has no such part', async () => {
+  const yesterday = hourOf(17, 0, 1);
+  const page = await openJob(detail(job('working')));
+  assert.equal(page.$('round-causes').hidden, true);
+  for (const [extra, line] of [
+    [{ rounds: roundsOf(['first']) }, '1 round · no stops'],
+    [{ rounds: roundsOf(['first'], ['review'], ['review'], ['message'], ['other'], ['review'], ['review']), stops: [stopOf(hourOf(8), hourOf(12)), stopOf(hourOf(12), hourOf(17)), stopOf(hourOf(18), hourOf(20, 30))] }, '7 rounds: 4 from review findings, 1 from your message, 1 other · 3 stops, 11 h 30 min'],
+    [{ rounds: roundsOf(['first'], ['review']), stops: [stopOf(hourOf(10), hourOf(12, 30)), stopOf(hourOf(17), null)] }, '2 rounds: 1 from review findings · 2 stops, 2 h 30 min, waiting since 17:00'],
+    [{ rounds: roundsOf(['first']), stops: [stopOf(hourOf(17), null)] }, '1 round · 1 stop, waiting since 17:00'],
+    [{ rounds: roundsOf(['first']), stops: [stopOf(yesterday, null)] }, `1 round · 1 stop, waiting since ${dayOf(yesterday)} 17:00`],
+    [{ rounds: roundsOf(['first']), stops: [stopOf(hourOf(10), hourOf(10, 10)), stopOf(hourOf(10, 10), hourOf(10, 30))] }, '1 round · 2 stops, 30 min'],
+    // The sum is that of the exact times, not of the shown minutes.
+    [{ stops: [1, 2, 3].map((minute) => stopOf(hourOf(10, minute), new Date(Date.parse(hourOf(10, minute)) + 20_000).toISOString())) }, '3 stops, 1 min'],
+    [{ stops: [stopOf(hourOf(10), hourOf(10, 12))] }, '1 stop, 12 min'],
+  ] as Array<[Partial<RoundCauses>, string]>) {
+    await show(page, withCauses(extra));
+    assert.deepEqual([causesLine(page), page.$('round-causes').hidden], [`Rounds and waiting · ${line}`, false]);
+  }
+  await show(page, withCauses({ stops: [stopOf(yesterday, null)] }));
+  assert.match(causesStops(page)[0]!, new RegExp(` waiting since ${dayOf(yesterday)} 17:00$`, 'u'));
+  await show(page, detail(job('working')));
+  assert.equal(page.$('round-causes').hidden, true);
+});
+
+test('job client: Rounds and waiting without a round is the list of the stops alone; a workflow of own steps has the cost of its steps', async () => {
+  const stopped = [stopOf(hourOf(10), hourOf(10, 12), 'own_step_failed')];
+  const page = await openJob(withCauses({ stops: stopped }, job('needs_human', { iteration: 0 })));
+  assert.deepEqual([causesLine(page), causesRows(page), causesStops(page), causesNotes(page)], ['Rounds and waiting · 1 stop, 12 min', [], ['Workflow step failed 10:00, waited 12 min'], [COUNT_NOTE]]);
+  const own = ownDetail('completed', [ownStep('read_notes', 'skill', 'done')], null);
+  const steps = await openJob({ ...own, round_causes: causesOf({ before: { usd: 0.2, complete: true }, stops: stopped }) } as Detail);
+  assert.deepEqual([causesLine(steps), causesRows(steps)], ['Rounds and waiting · 1 stop, 12 min', [['Round', 'Began with', 'Cost'], ['Workflow steps outside the rounds', '$0.20']]]);
+  assert.deepEqual(causesNotes(steps), [CODEX_NOTE, COUNT_NOTE]);
+});
+
+test('job client: two stops of one code, of the Claude review and of a reader, have each its own reason in Rounds and waiting', async () => {
+  const page = await openJob(withCauses({ stops: [stopOf(hourOf(8), hourOf(9), 'review_failed', 'The review ended with exit code 1.'), stopOf(hourOf(10), hourOf(11), 'review_failed', ownStepFailed('check_tone', 'It gave no answer.'))] }));
+  assert.deepEqual(page.$('round-causes-body').querySelectorAll('.rc-reason').map((node) => node.textContent), ['Claude review could not run', 'Check tone could not run']);
+});
+
+test('job client: Rounds and waiting counts published rounds and problems, the bar above the Stream the rounds it shows and every wait, and the opened part says so', async () => {
+  const entry = (k: string, it: number, extra: Record<string, unknown>) => ({ k, ts: `2026-11-01T10:${k.padStart(2, '0')}:00.000Z`, it, who: 'factory', ...extra });
+  const says = (k: string, it: number, text: string) => entry(k, it, { who: 'you', t: 'user', text, task_changed: false });
+  const changed = (k: string, it: number) => entry(k, it, { t: 'changes', files: 1, paths: ['a.ts'] });
+  const halt = (k: string, it: number, code: string) => entry(k, it, { t: 'state', from: 'working', to: 'needs_human', code, msg: null, stop_code: code, stop_kind: 'decision' });
+  const entries = [
+    entry('1', 1, { t: 'prompt', kind: 'implement', text: '/implement', first: '/implement', task_changed: false }), changed('2', 1), halt('3', 1, 'implementer_question'), says('4', 2, 'Blue.'), changed('5', 2),
+    halt('6', 2, 'workflow_question'), says('7', 3, 'Bigger.'),
+  ];
+  const page = await openJob(withCauses({ rounds: roundsOf(['first'], ['message']), stops: [stopOf(hourOf(10), hourOf(10, 12), 'implementer_question')] }, job('working', { iteration: 2 })), (path) => (/\/stream\?from=0$/.test(path) ? { entries, next: entries.length, end: true } : undefined));
+  assert.equal(causesLine(page), 'Rounds and waiting · 2 rounds: 1 from your message · 1 stop, 12 min');
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '3 rounds · 2 stops · 2 messages to the job');
+  assert.equal(causesNotes(page).at(-1), COUNT_NOTE);
+});
+
+test('job client: a new round changes the line and the table of Rounds and waiting and leaves it open or closed as it was; the same detail draws nothing; another job and another run begin closed, and a late detail of the run before changes nothing', async () => {
+  const one = withCauses({ rounds: roundsOf(['first']) });
+  const page = await openJob(one, () => undefined, undefined, [{ ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' }]);
+  const panel = page.$('round-causes');
+  panel.open = true;
+  const table = page.$('round-causes-body').children[0];
+  await show(page, one);
+  assert.equal(page.$('round-causes-body').children[0] === table, true);
+  const two = withCauses({ rounds: roundsOf(['first'], ['tests']) });
+  await show(page, two);
+  assert.deepEqual([panel.open, causesLine(page), causesRows(page).length], [true, 'Rounds and waiting · 2 rounds: 1 from failed tests · no stops', 3]);
+  panel.open = false;
+  await show(page, one);
+  assert.deepEqual([panel.open, causesRows(page).length], [false, 2]);
+
+  // Another run of the ticket, then a detail of the first run that comes late.
+  panel.open = true;
+  const rerun = withCauses({ rounds: roundsOf(['first'], ['message']) }, job('working', { iteration: 2, created_at: '2026-11-02T10:00:00.000Z' }));
+  await show(page, rerun);
+  assert.deepEqual([panel.open, causesLine(page)], [false, 'Rounds and waiting · 2 rounds: 1 from your message · no stops']);
+  panel.open = true;
+  await show(page, two);
+  assert.deepEqual([panel.open, causesLine(page)], [true, 'Rounds and waiting · 2 rounds: 1 from your message · no stops']);
+
+  // Another job: nothing of the one before stands there until its own detail comes, and it begins closed.
+  const other = withCauses({ rounds: roundsOf(['first']) }, { ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' });
+  await goTo(page, '#app/T-2');
+  assert.equal(panel.hidden, true);
+  await goTo(page, '#app/T-2', other);
+  assert.deepEqual([panel.hidden, panel.open, causesLine(page)], [false, false, 'Rounds and waiting · 1 round · no stops']);
 });

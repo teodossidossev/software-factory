@@ -25,9 +25,9 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - **What it reads.** A job after its end, when it was expensive or had stopped. Expensive is the rule of
   the warning, by cost, rounds or Codex tokens against the last 30 finished jobs of the workspace. Stopped
   means that the job waited for a person at least once because of a problem. A usage limit, a question that
-  belongs to its workflow, an offer to simplify the change and the review of a ready job are no such stop. While a job stands stopped, the
-  explanation of that stop says what it needs, as before. When the service starts, it looks back at the
-  last 30 ended jobs of each workspace.
+  belongs to its workflow, an offer to simplify the change and the review of a ready job are no such
+  stop. While a job stands stopped, the explanation of that stop says what it needs, as before. When the
+  service starts, it looks back at the last 30 ended jobs of each workspace.
 - **What the model writes.** A short summary and at most six claims: a new request, repeated work, a
   refused tool, something missing in the text, or another cause. A guess is marked as one. Each claim has
   a short quote, and the factory checks that the records contain it. A claim without that proof is left
@@ -67,6 +67,24 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - A job has the part on its page once it has a round or a stop.
 - The bar above the Stream counts what the Stream shows: its groups and every wait for a person. The part
   counts published rounds and stops because of a problem, and says so, so the two may differ.
+
+### How it reads (coordinator defaults, 2026-12-29)
+
+- A job has ended in an end state, or as an archived run in any state, such as one that a restart put away
+  while it stood stopped.
+- When the service starts, and each time a job ends, the watcher goes through the last 30 ended jobs of
+  the workspace, the newest first. It reads each one that was expensive or had stopped and has no reading
+  since its last round. So a job that worked on and ended again is read again: the new explanation takes
+  the place of the old one, and the cost of both counts.
+- A usage limit or the end of the service breaks a reading off. It leaves nothing behind, its cost is not
+  known and not counted, and the next look begins it again.
+- The model gets the goal of the Task, the rounds with cause and cost, the stops with their waiting, the
+  user's messages, “Done” and “Open questions” of each Report, the serious findings with their answers, and
+  the tool calls that failed. When this is more than the input of a model may hold, pieces are left out,
+  the oldest first: tool calls, then Reports, then findings, then messages. The data says how many.
+- A quote is proved when it stands in the piece that the claim names, white space aside. Its round and its
+  time are those of the piece. A round and a stop belong to one claim only.
+- An explanation says after which round it was written. In Stats it counts on the day of its reading.
 
 It comes in five parts: the counts on the job's page, the explanations, the proposals, Yes and No, and
 the mark on a job that passes three times its usual while it runs, with a comparison by story points. The

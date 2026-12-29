@@ -14,6 +14,7 @@ import { entryOf, type Outcome, type Outcomes, outcomeOf } from './metrics.js';
 import { QueueStore } from './queue.js';
 import { REVIEWER, type ReviewItem, type Severity } from './review.js';
 import { type ArmRow, armRows, type FindingsChecklistArmRow, findingsChecklistArmRows, type FixSessionArmRow, fixSessionArmRows, median } from './stats-arms.js';
+import { type JobReviewChecks, readReviewChecks, type ReviewCheckRow, reviewCheckRows } from './stats-checks.js';
 import { type CompletedRun, type CompletedRuns, completedRuns } from './stats-completed.js';
 import { archivedEventSums, type EventSums } from './stats-event-cache.js';
 import { codesWith } from './stops.js';
@@ -208,6 +209,8 @@ export interface StatsPayload {
   };
   // Only in an answer to weeks in which a run completed without a change.
   completed_runs?: CompletedRuns;
+  // The Codex gate first. A review with neither an attempt nor a finding in the period has no row.
+  reviews_and_checks: ReviewCheckRow[];
   days_rows: DayRow[];
   roles: RoleRow[];
   by_workspace: WorkspaceRow[];
@@ -312,6 +315,8 @@ interface JobSummary {
   lastReviews: Array<{ at: string; failed: boolean }>;
   explanation: { at: string; failed: boolean } | null;
   churn: { id: string; reopened: number } | null;
+  // An attempt file that cannot be read is missing in these numbers and does not add to unreadable.
+  reviewChecks: JobReviewChecks;
   unreadable: number;
 }
 
@@ -581,9 +586,12 @@ export class Stats {
       }
     };
     const summary: JobSummary = {
-      signature, title: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null, unreadable: 0,
+      signature, title: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null,
+      reviewChecks: { attempts: [], findings: [] }, unreadable: 0,
     };
     const ledger = await attempt(() => jobs.readLedger(workspace, name));
+    // A restart archives a job in the state in which it stopped. That run has ended too.
+    summary.reviewChecks = await readReviewChecks(jobs, workspace, name, { iteration: job.iteration, ended: dir.archived || isTerminal(job.state) }, ledger);
     // Review rounds start at the first published change. Own steps from before it are no round.
     for (let number = 1; number <= job.iteration; number += 1) {
       const meta = await attempt(() => jobs.readMeta(workspace, name, number));
@@ -1150,6 +1158,7 @@ export class Stats {
       },
       totals,
       ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
+      reviews_and_checks: reviewCheckRows(read.map(({ summary, costs }) => ({ checks: summary.reviewChecks, costs })), inPeriod),
       days_rows: [...rows.values()],
       roles: [...roles.values()],
       by_workspace: [...byWorkspace.values()].sort((a, b) => a.workspace.localeCompare(b.workspace)).map(({ ready, ...row }) => ({

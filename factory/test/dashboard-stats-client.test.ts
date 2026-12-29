@@ -4,7 +4,8 @@
 // failing and read again apart, the older part read once more when the two are of different weeks, a
 // workspace removed while it shows, Escape, the reads a new landing causes (seeded, deduplicated, at
 // most one of each per 60 seconds with one at their end, dropped on leaving), the order of the page,
-// the tile of the cost with its parts and its states, the numbers of the jobs, the warnings (open
+// the tile of the cost with its parts and its states, the numbers of the jobs, the words of the two
+// reviews, the warnings (open
 // first, newest first, the ones about archived jobs folded, labels and links), and the jobs table
 // (state chips with the landing proof, redrawn when the landings change, the archive's keys, the
 // warning dots, every sort, 25 rows then all), and the focus kept across redraws. The tiles, the
@@ -68,6 +69,11 @@ const LANDINGS = [
   { workspace: 'app', ticket: 'U-5', title: 'U-5', created_at: '2026-10-20T10:00:00.000Z', merged_at: '2026-10-21T10:00:00.000Z', landing: null },
 ];
 
+// A row of the reviews: no run, finding or amount unless extra says otherwise.
+function checkRow(id: 'codex_gate' | 'claude_review', extra: Record<string, unknown> = {}) {
+  return { id, runs: 0, failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, usd: null, tokens: null, seconds: null, at_least: [], ...extra };
+}
+
 function payload(extra: Record<string, unknown> = {}) {
   return {
     generated_at: '2026-11-07T12:05:00.000Z', days: null, weeks: 6, workspace: null, period: { from: '2026-09-28', to: '2026-11-07' }, workspaces: ['app', 'web'],
@@ -76,6 +82,7 @@ function payload(extra: Record<string, unknown> = {}) {
       cost_usd: 4037.2, codex_tokens: { input: 2_100_000, cached_input: 1_000_000, output: 40_000 }, jobs_started: 242,
       jobs_finished: { total: 228, pushed: 217, aborted: 4, failed: 7 }, median_time_to_ready_s: 5820, median_iterations: 2,
     },
+    reviews_and_checks: [checkRow('codex_gate', { runs: 44, failed: 3, tokens: 1_210_000, seconds: 7200 }), checkRow('claude_review', { runs: 31, usd: 3.4, seconds: 1500 })],
     days_rows: [{ day: '2026-11-07', cost: ZERO_COST, codex_tokens: { input: 0, cached_input: 0, output: 0 }, started: 0 }],
     roles: [
       { role: 'implementer', cost_usd: 1.2, complete: false, tokens: { input: 340_000, output: 950 }, runs: 31 },
@@ -870,13 +877,13 @@ test('stats client: the runs completed without a change stand in Jobs finished a
   const runs = { weeks: [{ week: '2026-11-02', count: 2 }, { week: '2026-10-26', count: 0 }], median_elapsed_s: 5820, cost_usd: 3.5, cost_complete: true };
   // The delivery's read is still out.
   const page = await openStats(payload({ totals: totals(2), completed_runs: runs }));
-  assert.deepEqual(sections(page), ['Jobs in the period', 'Completed without a change']);
+  assert.deepEqual(sections(page), ['Jobs in the period', 'Reviews and checks', 'Completed without a change']);
   assert.equal(tilesOf(page, 'Jobs in the period')[2], 'Jobs finished230217 pushed, 4 aborted, 7 failed, 2 completed without a change');
   assert.equal(section(page).querySelector('p')!.textContent, '2 runs completed without a change. Median time from Start to completion was 1.6h. Measured cost was $3.50.');
   assert.deepEqual(section(page).querySelectorAll('thead th').map((node) => node.textContent), ['Week starting', 'Completed runs']);
   assert.deepEqual(section(page).querySelectorAll('tbody tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent)), [['2026-11-02', '2'], ['2026-10-26', '0']]);
   await answer(page, 'delivery', delivery(4));
-  assert.deepEqual(sections(page).slice(0, 3), ['Jobs in the period', 'Completed without a change', 'Weekly delivery']);
+  assert.deepEqual(sections(page).slice(0, 4), ['Jobs in the period', 'Reviews and checks', 'Completed without a change', 'Weekly delivery']);
 
   // Twelve weeks: that answer's own numbers.
   periodButton(page, 12).click();
@@ -888,8 +895,54 @@ test('stats client: the runs completed without a change stand in Jobs finished a
 
   for (const weeks of [6, 12]) {
     const none = await openStats(payload({ weeks, totals: totals() }));
-    assert.deepEqual([sections(none), tilesOf(none, 'Jobs in the period')[2]], [['Jobs in the period'], 'Jobs finished230217 pushed, 4 aborted, 7 failed']);
+    assert.deepEqual([sections(none), tilesOf(none, 'Jobs in the period')[2]], [['Jobs in the period', 'Reviews and checks'], 'Jobs finished230217 pushed, 4 aborted, 7 failed']);
   }
+});
+
+const CHECK_HEAD = ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', 'Cost', 'Time', 'Cost per fix'];
+const CHECK_WORDS = 'Serious means blocker or major. Inferred means that a later version was read and nobody raised the finding again.';
+// The section "Reviews and checks": its table with the head first (null without one), and its lines.
+async function checksShown(rows: unknown[]): Promise<{ table: string[][] | null; lines: string[] }> {
+  const page = await openStats(payload({ reviews_and_checks: rows }));
+  const section = body(page).querySelectorAll('.st-numbers-body section').find((one) => one.querySelector('h3')!.textContent === 'Reviews and checks')!;
+  const table = section.querySelectorAll('tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent));
+  return { table: section.querySelector('table') === null ? null : table, lines: section.querySelectorAll('p').map((line) => line.textContent) };
+}
+
+test('stats client: "Reviews and checks" has a row for the Codex gate in tokens and one for the Claude review in dollars, with what is failed, open, unknown and inferred in words', async () => {
+  const codex = checkRow('codex_gate', { runs: 44, failed: 3, serious: 14, fixed: 9, inferred: 4, dropped: 2, open: 2, unknown: 1, tokens: 1_210_000, seconds: 5400 });
+  const claude = checkRow('claude_review', { runs: 31, serious: 3, fixed: 2, dropped: 1, usd: 2.4, seconds: 1440 });
+  assert.deepEqual(await checksShown([codex, claude]), {
+    table: [
+      CHECK_HEAD,
+      ['Codex gate', '44 (3 failed)', '14, 2 still open, 1 with an unknown end', '9, 4 of them inferred', '2', '1.2M tokens', '1.5h', '134k tokens · 10m'],
+      ['Claude review', '31', '3', '2', '1', '$2.40', '24m', '$1.20 · 12m'],
+    ],
+    lines: [CHECK_WORDS],
+  });
+});
+
+test('stats client: "Reviews and checks": an amount with an unknown part begins with "At least", also for one fix; one of which nothing is known says so; without a fixed finding nothing is fixed', async () => {
+  const cells = async (row: unknown): Promise<string[]> => (await checksShown([row])).table![1]!;
+  assert.deepEqual(await cells(checkRow('claude_review', { runs: 2, failed: 1, serious: 1, fixed: 1, inferred: 1, usd: 2, seconds: 600, at_least: ['usd'] })),
+    ['Claude review', '2 (1 failed)', '1', '1, 1 of them inferred', '0', 'At least $2.00', '10m', 'At least $2.00 · 10m']);
+  // The cost for one fix divides by the inferred ones too.
+  assert.deepEqual((await cells(checkRow('claude_review', { runs: 2, serious: 2, fixed: 2, inferred: 1, usd: 2.4, seconds: 1440 }))).slice(3), ['2, 1 of them inferred', '0', '$2.40', '24m', '$1.20 · 12m']);
+  assert.deepEqual((await cells(checkRow('codex_gate', { runs: 2, fixed: 2, serious: 2, tokens: 3000, seconds: 240, at_least: ['tokens', 'seconds'] }))).slice(5), ['At least 3k tokens', 'At least 4m', 'At least 1.5k tokens · At least 2m']);
+  assert.deepEqual((await cells(checkRow('codex_gate', { runs: 1, failed: 1, seconds: 20, at_least: ['tokens'] }))).slice(1), ['1 (1 failed)', '0', '0', '0', 'Not known', '20s', 'Nothing fixed']);
+  assert.deepEqual((await cells(checkRow('codex_gate', { runs: 1, serious: 1, fixed: 1, seconds: 20, at_least: ['tokens'] }))).slice(5), ['Not known', '20s', 'Not known · 20s']);
+  // A finding of a round whose attempt file could not be read.
+  assert.deepEqual((await cells(checkRow('claude_review', { serious: 1, fixed: 1 }))).slice(1), ['0', '1', '1', '0', 'Not known', 'Not known', 'Not known']);
+  assert.deepEqual((await cells(checkRow('claude_review', { usd: 0.4, seconds: 60 }))).slice(1), ['0', '0', '0', '0', '$0.40', '1m', 'Nothing fixed']);
+});
+
+test('stats client: "Reviews and checks" names the review without records under the table; without any record it is one sentence', async () => {
+  const [codex, claude] = [checkRow('codex_gate', { runs: 1, tokens: 1100, seconds: 60 }), checkRow('claude_review', { runs: 1, usd: 1, seconds: 60 })];
+  for (const [row, name, missing] of [[codex, 'Codex gate', 'Claude review'], [claude, 'Claude review', 'Codex gate']] as const) {
+    const { table, lines } = await checksShown([row]);
+    assert.deepEqual([table!.map((cells) => cells[0]), lines], [['Check', name], [`No records in this period: ${missing}.`, CHECK_WORDS]]);
+  }
+  assert.deepEqual(await checksShown([]), { table: null, lines: ['No review or check has a record in this period.'] });
 });
 
 test('stats client: the chips follow the landing evidence without a read: seeded by the stream after the answer, replayed, then gone', async () => {

@@ -315,6 +315,7 @@ export interface Checks {
   StatsJobRow: Copy<StatsJobRow, ServerStats['jobs'][number]>;
   StatsTarget: Copy<StatsTarget, NonNullable<ServerStats['warnings'][number]['target']>>;
   StatsCompletedRuns: Copy<StatsCompletedRuns, NonNullable<ServerStats['completed_runs']>>;
+  StatsReviewCheckRow: Copy<StatsReviewCheckRow, ServerStats['reviews_and_checks'][number]>;
   StatsPayload: Copy<StatsPayload, ServerStats>;
   GoalsMeasure: Copy<GoalsMeasure, ServerGoalsTicket['claude_usd']>;
   GoalsActions: Copy<GoalsActions, ServerGoalsTicket['actions']>;

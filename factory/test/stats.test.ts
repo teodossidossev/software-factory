@@ -12,12 +12,12 @@ import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { jobsOf } from '../src/digest-jobs.js';
 import { DigestStore } from '../src/digest-run.js';
-import { recordOwnStep } from '../src/execution/review-result-hooks.js';
+import { recordGate, recordOwnStep } from '../src/execution/review-result-hooks.js';
 import { type EventRecord, type GateRecord, type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import type { ReviewItem } from '../src/review.js';
 import { EVENT_SUMS_FILE, type EventSums, writeEventSums } from '../src/stats-event-cache.js';
-import { STATS_CACHE_MS, STATS_MAX_EVENTS_BYTES, Stats, type StatsPayload } from '../src/stats.js';
+import { STATS_CACHE_MS, STATS_MAX_EVENTS_BYTES, Stats, type StatsPayload, type StatsQuery } from '../src/stats.js';
 import { type CheckMode, CheckStore } from '../src/task-check.js';
 import { newEnv } from './support/harness.js';
 
@@ -700,6 +700,50 @@ test('limits and caches: maxJobs, an unreadable job.json, no reread after STATS_
   clock += STATS_CACHE_MS + 1;
   assert.deepEqual(role(await counter.compute({ days: 7, workspace: null }), 'implementer').tokens, { input: 42, output: 5 });
   assert.equal(counter.jobReads, 4);
+});
+
+test('reviews and checks: the field stands in both forms of the query beside unchanged totals; an unchanged job is read once; a new attempt file and an answer in the ledger are each in the next read', async () => {
+  const env = await newEnv('stats-reviews-and-checks');
+  // Only the read of a job for its summary reads the ledger.
+  let ledgers = 0;
+  class Counted extends JobStore {
+    override readLedger(workspace: string, ticket: string): Promise<LedgerEntry[]> {
+      ledgers += 1;
+      return super.readLedger(workspace, ticket);
+    }
+  }
+  const jobs = new Counted(env.state);
+  await makeJob(jobs, 'app', 'K-1', [{ ended: on('2026-11-05'), cost: 1 }]);
+  await jobs.writeReview('app', 'K-1', 1, review([item('a', 'SECRET-PROBLEM', 'major')], on('2026-11-05'), 0.5));
+  await jobs.writeGate('app', 'K-1', 1, gate([], on('2026-11-05'), { input: 1000, cached_input: 200, output: 100 }));
+  await jobs.writeLedger('app', 'K-1', [entry('R1', 1, 'claude', 'a', 'SECRET-PROBLEM', 'major', 'open')]);
+
+  let clock = NOW.getTime();
+  const counter = stats(env.state, jobs, { now: () => new Date(clock) });
+  const read = async (query: StatsQuery = { weeks: 6, workspace: null }): Promise<StatsPayload> => {
+    clock += STATS_CACHE_MS + 1;
+    return counter.compute(query);
+  };
+  const none = { failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, seconds: 0, at_least: [] };
+  const codex = { id: 'codex_gate', ...none, runs: 1, usd: null, tokens: 1100 };
+  const claude = { id: 'claude_review', ...none, runs: 1, serious: 1, open: 1, usd: 0.5, tokens: null };
+  for (const query of [{ weeks: 6 }, { days: 7 }] as const) {
+    const payload = await read({ ...query, workspace: null });
+    assert.deepEqual(payload.reviews_and_checks, [codex, claude]);
+    assert.deepEqual([payload.totals.cost_usd, payload.totals.codex_tokens, stage(payload, 'claude_review').runs, stage(payload, 'claude_review').findings.major], [1.5, { input: 1000, cached_input: 200, output: 100 }, 1, 1]);
+    assert.equal(JSON.stringify(payload).includes('SECRET-PROBLEM'), false);
+  }
+  assert.deepEqual([counter.jobReads, ledgers], [1, 1]);
+
+  // A failed retry of the gate leaves an attempt file, which is then read in place of the record.
+  const failed = { ok: false as const, message: 'exit 2', tokens: { input: 40, cached_input: 0, output: 10 }, startedAt: on('2026-11-06', '10:00'), endedAt: on('2026-11-06', '10:01') };
+  await recordGate(jobs, (await jobs.read('app', 'K-1'))!, 1, failed, 'joint', { model: 'm', model_source: 'config', reasoning_effort: 'high', reasoning_effort_source: 'config' });
+  assert.deepEqual((await read()).reviews_and_checks, [{ ...codex, failed: 1, tokens: 50, seconds: 60 }, claude]);
+  await jobs.writeLedger('app', 'K-1', [entry('R1', 1, 'claude', 'a', 'SECRET-PROBLEM', 'major', 'fixed')]);
+  const last = await read();
+  assert.deepEqual(last.reviews_and_checks, [{ ...codex, failed: 1, tokens: 50, seconds: 60 }, { ...claude, fixed: 1, open: 0 }]);
+  assert.deepEqual(last.totals.codex_tokens, { input: 1000, cached_input: 200, output: 100 });
+  assert.deepEqual([counter.jobReads, ledgers], [3, 3]);
 });
 
 test('unreadable digest records: each one that does not parse counts once in notes.unreadable and adds nothing; none counted with a workspace chosen', async () => {

@@ -7220,6 +7220,14 @@ and some of the totals; the whole answer has these parts:
     verdict closed its entry, or when a later round with a verdict did not raise it again. It is
     **dropped or left** when it was contested, accepted as a risk or left, or when its job ended
     without a fix. Until then it is still open. Its end is unknown when no ledger entry fits it.
+  - **Only this one saw** (`only`, SF-713) is a range, `low` to `high`, over the rounds in which both
+    records have a verdict and a readable end (`rounds_compared`, each on the day of the later end).
+    A finding belongs to the round in which its reviewer first rated it serious. It does not count
+    when the other review raised it there too, with any severity: at the same ledger entry, or as the
+    same item by the rule of a joint round (`shareItems`). `low` has the findings in files where the
+    other raised nothing serious in that round, and `high` adds the rest. A line, a range or a column
+    behind a file's name does not count for the file. Without such a round in the period the page
+    leaves the column out and says so. ADR 0006 says which rare cases this gets wrong.
   - The Claude review costs dollars, and the Codex gate costs tokens (input and output). `at_least`
     names the amounts that an attempt of the period lacks. An attempt file that cannot be read has
     no day, so it is missing here without a word.

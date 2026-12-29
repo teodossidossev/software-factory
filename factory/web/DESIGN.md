@@ -224,9 +224,12 @@ Label example:
   no price, and the tile says that it is not in the sum. This tile belongs to the jobs and is always
   there, so nothing moves when they come: until then it says that they are read, or that they could
   not be read; the Retry stands with the jobs.
-- Stats shows the watcher's proposals, then its explanations, between the warnings and the jobs: at most
-  five proposals, ordered by what they could save, each with its tickets and its evidence. Their card
-  says that they do not follow the chosen weeks. The card of the explanations, “Expensive and stopped
+- Stats shows the watcher's proposals, then its explanations, between the warnings and the jobs. The card
+  “Proposals” has at most five, ordered by what they could have saved. Each says its number, its title,
+  what it could have saved at most, its tickets, when its cause was last seen, what to change and where;
+  its proof is closed at first. The card says that it is made from the jobs of the last 30 days and does
+  not follow the chosen weeks. With a workspace chosen it shows the proposals that have a ticket of it,
+  with their whole amounts, and says so. The card of the explanations, “Expensive and stopped
   jobs”, follows them. It begins with what the readings cost and, when both sums are known in full, with
   its share of what those jobs cost. It has one closed row for each job: ticket, title, whether the job was
   expensive or had stopped, its cost and the first sentence of the explanation. The newest ten show, then

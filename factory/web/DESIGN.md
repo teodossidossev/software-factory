@@ -226,8 +226,11 @@ Label example:
   not be read; the Retry stands with the jobs.
 - Stats shows the watcher's proposals, then its explanations, between the warnings and the jobs: at most
   five proposals, ordered by what they could save, each with its tickets and its evidence. Their card
-  says that they do not follow the chosen weeks. The card of the explanations follows them and begins
-  with what the readings cost. Its rows start closed.
+  says that they do not follow the chosen weeks. The card of the explanations, “Expensive and stopped
+  jobs”, follows them. It begins with what the readings cost and, when both sums are known in full, with
+  its share of what those jobs cost. It has one closed row for each job: ticket, title, whether the job was
+  expensive or had stopped, its cost and the first sentence of the explanation. The newest ten show, then
+  “Show all”. It is a part of its own with its own Retry.
 - Every other number stands in its table, which is closed at first; there the runs that completed
   without a change have a part of their own: their number, median time and cost over the period, and a
   table with the number of each week. The weeks and the jobs are read apart: each part shows when it
@@ -287,7 +290,10 @@ Label example:
   first, the stops, the hours of the ended waits, and since when an open one waits. Rounds of which the
   records do not say the cause are named last, as “not known”. Open, the part has one table with the cause
   and the cost of each round and one list of the stops. An explanation of the watcher stands at its top
-  and opens the part when the job is opened. A redraw of the same job keeps what the user chose.
+  and opens the part when the job is opened. It shows the summary, then each claim with its kind, its quote
+  and the round and time of the quote, then who read it, after which round and for how much. A claim that is
+  a guess says so. The same stands in the opened row of Stats. A redraw of the same job keeps what the user
+  chose.
 - A step's picture uses the Task picture's thumbnail and size limit and opens in a new tab, as the
   evidence of the job page does. Sound uses the browser's named player. Text starts closed and opens
   as plain text, with a word when some was left out. A file that is there has Download beside its

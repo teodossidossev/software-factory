@@ -1,7 +1,8 @@
 // End-to-end tests of sf retry (SF-087), the Retry of a transient MR preparation failure after the
 // deciding clean verdict, with the real sf serve, the fake Claude (its --json-schema runs are the
 // Claude reviews), the fake Codex and a real repository with a bare origin: a fetch that fails
-// after the clean verdict and its Retry with no new turn, review or gate; the refusals; a restart of
+// after the clean verdict and its Retry with no new turn, review or gate; the refusals; a Retry that
+// is accepted and ends at the workflow's cost limit; a restart of
 // sf serve during the MR text turn and during the last review, which run again without a Retry; the
 // push again on mr_push_failed, by a new approval and never by sf retry; and no Retry after the turn
 // of a Fix Conflict whose resolution could not be published.
@@ -16,8 +17,9 @@ import { type Job, JobStore } from '../src/jobs.js';
 import { mrPrompt } from '../src/prompts.js';
 import { saveRegistry } from '../src/registry.js';
 import { loadHandbook } from '../src/server.js';
+import { writeTask } from '../src/task-file.js';
 import {
-  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor, wholeFlow,
+  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, STUCK, STUCK_SKIP, task, temp, turnsStarted, unstick, waitFor, wholeFlow,
 } from './support/harness.js';
 import { approving, PASSED_TESTS, seconds } from './support/handoff.js';
 
@@ -163,8 +165,55 @@ test('sf retry is refused with invalid_state on review_failed, on mr_conflict, o
     }
     const cli = await retry(env, 'R-1');
     assert.equal(cli.code, 1);
-    assert.match(cli.stderr, /^sf: sf retry needs needs_human after a transient MR preparation failure \(fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, guard_hit, guard_terms_invalid, guard_failed, tests_unavailable, builds_on_not_ready, last_review_failed, dashboard_screenshots_missing, e2e_unavailable\) or a failed push \(mr_push_failed\) or the workflow's quality floor \(workflow_floor_unmet\); the job is needs_human \(review_failed\)\.$/m);
+    assert.match(cli.stderr, /^sf: sf retry needs needs_human after a transient MR preparation failure \(fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, guard_hit, guard_terms_invalid, guard_failed, tests_unavailable, builds_on_not_ready, last_review_failed, dashboard_screenshots_missing, e2e_unavailable\) or the workflow's quality floor \(workflow_floor_unmet\); the job is needs_human \(review_failed\)\.$/m);
   } finally {
+    await stop(served);
+  }
+});
+
+test('an accepted Retry that ends at the workflow\'s cost limit: sf retry names the state and the decision, says nothing of a push and exits with 0', { skip: STUCK_SKIP }, async () => {
+  const env = await newEnv('retry-decision', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'retry-decision-repo', true);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: STUCK, test_merged: true } } }, env.config);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nlimits: {calibrated_budget: true}\n');
+  // Five landed jobs of 1 USD each: the limit of the job is three times their median, 3 USD.
+  const jobs = new JobStore(env.state);
+  const at = new Date(Date.now() - 24 * 3_600_000).toISOString();
+  for (const ticket of ['H-1', 'H-2', 'H-3', 'H-4', 'H-5']) {
+    await jobs.write({
+      workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
+      mr_attempts: 0, mr_conflict_turn: false, state: 'pushed', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, created_at: at, updated_at: at, engine: 'workflow', points: 3,
+    });
+    await jobs.writeIteration('app', ticket, {
+      report: 'Report.', patch: Buffer.from(''),
+      meta: { iteration: 1, started_at: at, ended_at: at, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: 1, cost_usd_total: null, duration_ms: null },
+    });
+    await jobs.appendEvent('app', ticket, { ts: at, iteration: 1, type: 'merged_on_target', commit: null, target: 'main' });
+  }
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'D-1', task('D-1', 'Costs too much').replace('base: main\n', 'base: main\npoints: 3\n'), jobs);
+  // The target moves during the turn, so the tests run on the merge with it, where STUCK leaves them unavailable.
+  const moved = 'git push -q origin "$(git -c user.name=t -c user.email=t@example.invalid commit-tree -p origin/main -m moved "origin/main^{tree}"):refs/heads/main"';
+  await script(env, [{ write: { 'README.md': 'hello reader\n' }, run: [['sh', '-c', moved]], text: 'iteration 1' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'D-1' });
+    assert.equal((await waitFor(served, 'D-1', 'needs_human', 1)).error.code, 'tests_unavailable');
+    // The limit is reached only at the stop, so the Retry is what meets it.
+    const path = join(env.state, 'jobs', 'app', 'D-1', 'workflow.checkpoint.json');
+    const checkpoint = JSON.parse(await readFile(path, 'utf8'));
+    checkpoint.usage.claude_usd.total = 3;
+    await writeFile(path, JSON.stringify(checkpoint));
+
+    const retried = await retry(env, 'D-1');
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    const { last } = JSON.parse(await readFile(path, 'utf8')).decisions;
+    assert.equal(last.decision.reason.code, 'cost_cap');
+    assert.equal(retried.stdout, `state: needs_human\ndecision: ${last.id}\n`);
+    assert.equal((await eventsOf(env, 'D-1')).filter((event) => event.type === 'tests_started').length, 1, 'the check did not run again');
+  } finally {
+    unstick(env);
     await stop(served);
   }
 });

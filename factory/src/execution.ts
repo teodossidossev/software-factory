@@ -389,7 +389,7 @@ export class Execution implements RunnerWork {
   }
 
   // byFactory: the factory asks by itself, which runs no command of a workspace's own step again.
-  retryMr(workspaceName: string, ticket: string, byFactory = false): Promise<MrOutcome | { state: JobState; iteration: number; branch: string }> {
+  retryMr(workspaceName: string, ticket: string, byFactory = false): Promise<{ state: JobState; iteration: number; branch: string } | { state: JobState; decision: string }> {
     return this.#parts.mr.retryMr(workspaceName, ticket, byFactory);
   }
 

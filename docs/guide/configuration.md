@@ -639,6 +639,7 @@ say) is named once in its jobs' Reports.
 | `added_file` | | a glob | finds the added files it names |
 | `max_files` | | an integer from 1 to 100000 | finds a change of more files than it |
 | `builtin` | | `markdown_outside_scope` or `changed_files_over_norm` | a Markdown file the Task's `scope` does not list; more files than `slice.change_max_files` of the norms, or than the Task's `agreed_files:` |
+| `early` | no (`false`) | `true` or `false`; `true` only beside `added_line` or `added_file` | what the rule finds goes back to the Implementer before the reviews |
 
 The file is read at each iteration's publish, without restarting `sf serve`. A bad file stops
 nothing: a file that is not JSON gives no rules, and a rule that cannot be parsed is skipped while
@@ -650,6 +651,12 @@ section (each finding with its path and lines, or `No finding.`), and each findi
 fix item of the factory quoting the rule, one per rule and path. The Implementer fixes it or
 contests it; a contest the rule still finds is yours to settle (`sf settle`): *Accept risk* drops
 that rule on that path. A standing finding never blocks your Accept or the MR preparation.
+
+A rule with `"early": true` saves a review round. What it finds in a new version goes back to the
+Implementer at once, in a Fix with the title "Checks", and the reviews read the corrected version. The
+same rule at the same path goes back early once. After that the reviews raise it like any other
+finding, and also when the job's workflow has no step that can take the Fix. With reviews off nothing
+goes back early. `sf checks` marks such a rule with `early`.
 
 The reference: [Rule checks](../../factory/README.md#rule-checks).
 

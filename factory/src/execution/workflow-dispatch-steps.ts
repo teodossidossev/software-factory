@@ -522,7 +522,7 @@ export class WorkflowSteps {
       await this.#finish(await this.#named(job, last, outcome.decision));
     } else if ((outcome.kind === 'human_stop' || outcome.kind === 'cost_stop') && outcome.decision.kind === 'needs_human') {
       const { decision } = outcome;
-      const classic = await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision);
+      const classic = await (await import('./own-step-recovery.js')).recoveredOwnStepStop(this.#ports, job, decision);
       await this.#stop(await this.#named(job, last, decision), decision, 'skill', classic === undefined ? {} : { classic });
     } else if (outcome.kind === 'dispatch' || outcome.kind === 'running') {
       const { stepId } = outcome;

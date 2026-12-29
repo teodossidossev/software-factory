@@ -89,6 +89,10 @@ test('readChecks: one problem per rule that cannot be parsed, which is skipped; 
     [{ id: 'paths-long', message: 'm', max_files: 3, paths: ['a'.repeat(201)] }, `paths: [0] is not a relative glob of at most 200 characters without '..' (got "${'a'.repeat(38)}…)`],
     [{ id: 'except', message: 'm', max_files: 3, except: [3] }, 'except: [0] is not a relative glob of at most 200 characters without \'..\' (got 3)'],
     [{ id: 'no-colour', message: 'again', max_files: 3 }, 'id no-colour is already used by an earlier rule'],
+    [{ id: 'early-files', message: 'm', max_files: 3, early: true }, 'early: only for added_line and added_file (got max_files)'],
+    [{ id: 'early-md', builtin: 'markdown_outside_scope', early: true }, 'early: only for added_line and added_file (got builtin)'],
+    [{ id: 'early-yes', message: 'm', added_line: 'x', early: 'yes' }, 'early: not true or false (got "yes")'],
+    [{ id: 'early-null', message: 'm', added_file: 'a/**', early: null }, 'early: not true or false (got null)'],
   ];
   await write(dir, { version: 2, extra: true, workspaces: { web: [good, ...bad.map(([raw]) => raw)], api: [{ id: 'md', builtin: 'markdown_outside_scope' }] } });
   const view = await readChecks(undefined, dir);
@@ -130,6 +134,31 @@ test('readChecks: one problem per rule that cannot be parsed, which is skipped; 
   const allowed = await readChecks('web', dir);
   assert.deepEqual([allowed.workspaces[0]!.rules.map((kept) => kept.id), allowed.problems], [['every', 'tab', 'nowhere', 'tabbed', 'blank'], []]);
   assert.equal(allowed.workspaces[0]!.rules[3]!.message, 'No colour\t(docs/style.md)');
+});
+
+test('the mark early: kept on added_line and added_file, false the same as none, and only a marked rule\'s findings carry it', async () => {
+  const dir = await configDir('early');
+  await write(dir, { version: 1, workspaces: { web: [
+    { id: 'todo', message: 'No TODO', added_line: 'TODO', early: true },
+    { id: 'sql', message: 'No SQL', added_file: '**/*.sql', early: true },
+    { id: 'fixme', message: 'No FIXME', added_line: 'FIXME', early: false },
+    { id: 'size', message: 'Small', max_files: 1, early: false },
+  ] } });
+  const { workspaces: [web], problems } = await readChecks('web', dir);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(web!.rules.map((kept) => [kept.id, 'early' in kept ? kept.early : 'none']), [['todo', true], ['sql', true], ['fixme', 'none'], ['size', 'none']]);
+  const patch = modified('a.ts', ['@@ -0,0 +1,2 @@', '+// TODO', '+// FIXME']);
+  assert.deepEqual(ruleFindings(web!.rules, { files: [file('a.ts'), file('db/x.sql', 'added')], patch, truncated: false }, NORM).findings, [
+    { rule: 'todo', message: 'No TODO', path: 'a.ts', lines: [1], matches: 1, early: true },
+    { rule: 'sql', message: 'No SQL', path: 'db/x.sql', lines: [], early: true },
+    { rule: 'fixme', message: 'No FIXME', path: 'a.ts', lines: [2], matches: 1 },
+    { rule: 'size', message: 'Small', path: '.', lines: [], count: 2, limit: 1 },
+  ]);
+  // The end of the line in sf checks, after the excepted paths where a rule has them.
+  const lines = checksLines({ path: 'c', file: true, workspace: null, problems: [], workspaces: [{ name: 'web', rules: [{ ...web!.rules[0]!, except: ['old/**'] }, ...web!.rules.slice(1)] }] });
+  assert.deepEqual(lines.filter((line) => /^ {2}\S/.test(line)), [
+    '  todo  added_line /TODO/  paths **  except old/**  early', '  sql  added_file **/*.sql  paths **  early', '  fixme  added_line /FIXME/  paths **', '  size  max_files 1  paths **',
+  ]);
 });
 
 test('ruleFindings: added_line on added lines only, with their new line numbers, paths and except applied; added_file on added files only; max_files over the matching files', () => {

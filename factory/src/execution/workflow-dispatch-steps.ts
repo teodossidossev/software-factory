@@ -40,7 +40,7 @@ import { endsHere, nodeOf } from './workflow-dispatch-ends.js';
 import { settlementHandoff } from './workflow-dispute-settlement.js';
 import { reviewHold } from './workflow-design-proof.js';
 import { visualOutcome } from './workflow-visual.js';
-import { enterGuardFix, guardFixStep, takesGuardFix } from './workflow-guard-fix.js';
+import { enterGuardFix, type FixAdmission, fixAdmission, guardFixStep, takesGuardFix } from './workflow-guard-fix.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 import { commitDue, lastReviewTriageDue, triageHold } from './workflow-last-review-triage.js';
 import { stalledUses } from './workflow-settled-round.js';
@@ -397,6 +397,10 @@ export class WorkflowSteps {
 
   takesGuardFix(job: Job): Promise<boolean> {
     return takesGuardFix(this.#ports, job);
+  }
+
+  fixAdmission(job: Job): Promise<FixAdmission> {
+    return fixAdmission(this.#ports, job);
   }
 
   async enterGuardFix(job: Job): Promise<void> {

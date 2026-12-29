@@ -14,7 +14,7 @@ import { OWN_HANDLERS } from '../workflow-schema.js';
 import { iterationTime } from '../iteration-time.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobState, now, type PauseStep } from '../jobs.js';
-import { answerFix, escalationMessage, headings, type LedgerEntry, roundProgress, userFixItems } from '../ledger.js';
+import { answerFix, CHECKS_NAME, escalationMessage, headings, type LedgerEntry, roundProgress, userFixItems } from '../ledger.js';
 import { buildPatch, changedFilesSection, fileChanges, iterationDelta, notificationLine, type Patch, treeChanges } from '../patch.js';
 import { factoryPrompt, iterationCost, roundUsd } from '../prompts.js';
 import { DENIED_TOOLS, type Marks, marksOf } from '../rules.js';
@@ -57,8 +57,8 @@ interface AppliedFix { job: Job; workspace: Workspace; text: string; images: Res
 
 export { iterationLimitMessage };
 
-// Guard and Conflict enter the workflow Fix step without a review edge.
-const entersFixStep = (title: string | null | undefined): boolean => title === 'Guard' || title === CONFLICT_TITLE;
+// Guard, Conflict and Checks enter the workflow Fix step without a review edge.
+const entersFixStep = (title: string | null | undefined): boolean => title === 'Guard' || title === CONFLICT_TITLE || title === CHECKS_NAME;
 
 async function worktreeOnDisk(job: Job): Promise<void> {
   if (job.worktree === null || !(await exists(job.worktree))) {
@@ -492,7 +492,7 @@ export class TurnsPart {
     const workspace = await this.#settings.resolve(workspaceName);
     const free = job;
     await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
-    // For Guard and Conflict, read whether the Fix needs a fresh session before it has an attempt.
+    // For Guard, Conflict and Checks, read whether the Fix needs a fresh session before it has an attempt.
     // Resolve images before reopening the worktree or saving the Fix.
     const enters = entersFixStep(staged === undefined ? title : headingTitle(((await this.#store.jobs.readFix(workspaceName, ticket, { kind: 'iteration', n: job.iteration })) ?? '').split('\n')[0]!));
     const images = await this.#freshImages(job, workspace, enters || step !== undefined ? () => this.#settings.steps?.freshAt?.(job, step) : undefined);

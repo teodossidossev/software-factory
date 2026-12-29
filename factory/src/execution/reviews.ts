@@ -48,6 +48,7 @@ import type { RunnerRequest } from '../runner.js';
 import { type JobStorePort, type LivePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort, type StopPort } from './ports.js';
 import { skipSimplifyByRule } from './auto-land-hooks.js';
 import { LEDGER_ACCEPT_CODES } from './errors.js';
+import { returnsEarly } from './early-checks.js';
 import { e2eEvent, testsEvent } from './events.js';
 import { LastReviewStep } from './last-review-step.js';
 import { OwnStep, type OwnStepPorts } from './own-step.js';
@@ -152,6 +153,7 @@ export class ReviewsPart {
   }
 
   // Hold the operation lock. Resume a saved Fix before considering a new round or its limits.
+  // What the marked rules found goes back after the own steps and before the reviewers and their budget.
   // A quick fix can proceed to MR preparation even with reviews off.
   // Resolve the gate level before checking its token budget.
   // An answer is that of a person at a workspace's own step, before or after Implement.
@@ -171,7 +173,7 @@ export class ReviewsPart {
     if (job.quick_fix !== undefined) {
       return this.quickFix.decide(job);
     }
-    if (!config.review || (await this.#ownStep.start(job, answer))) {
+    if (!config.review || (await this.#ownStep.start(job, answer)) || (await this.#returnedEarly(job))) {
       return;
     }
     const { workspace, ticket, iteration } = job;
@@ -198,6 +200,13 @@ export class ReviewsPart {
     this.#sessions.reviews.set(key, running);
     // Run sessions outside the operation lock so reviewers can take it to save their results.
     await journaledLaunch(job, 'review', iteration, null, () => void this.#round(job, running, runs, place, limit).catch((error: unknown) => console.error(error)));
+  }
+
+  // A failure stops the job, so the reviews do not start behind it.
+  async #returnedEarly(job: Job): Promise<boolean> {
+    let returned = true;
+    await this.applying(job, async () => void (returned = await returnsEarly({ ports: this.#holdPorts, reads: this.#deltaReads(job, true), fix: (...args) => this.#peers.turns.fix(...args) }, job)));
+    return returned;
   }
 
   // Read one budget and set of limits for the whole round.

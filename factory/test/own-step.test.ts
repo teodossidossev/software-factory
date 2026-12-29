@@ -1,6 +1,6 @@
 // A workspace's own step after Implement (src/execution/own-step.ts), through the
 // real sf serve, runner and CLI with the fake Claude and Codex: what its answer leads to (the review round,
-// one Fix before it, the stop review_failed and the two ways on from there), when it runs and when it does
+// one Fix before it, also before the Fix of a marked rule, the stop review_failed and the two ways on from there), when it runs and when it does
 // not, what its session gets, and every interruption while it runs: one attempt of the step, one result
 // used, each session charged once. Every job that is not aborted, over its budget or without reviews ends ready.
 // The Fix of a long row, a saved end that is lost and the requests that no command gives: own-step-row-fix.test.ts.
@@ -21,6 +21,7 @@ import { jobUserMessages } from '../src/job-stream.js';
 import type { Job } from '../src/jobs.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
 import { metricsOf, parseResult, type ResultFinding, type ReviewResult, skillResult } from '../src/review-results.js';
+import { checksFile } from '../src/rule-checks.js';
 import { lockPath } from '../src/runner.js';
 import { rowEnd } from '../src/execution/reader-fix.js';
 import { buildWorkflow, validateEffectiveWorkflow } from '../src/workflow.js';
@@ -593,6 +594,39 @@ describe('commands and questions after Implement', { concurrency: 4 }, () => {
     await answers(w, 'yes', 'Clear skies.');
     await ready(w);
     assert.deepEqual([await fixOf(w), await ranIn(w), await sessionsOf(w), (await jobOf(w)).iteration], [undefined, ['setup'], ['first 1', 'review 1'], 1]);
+  }));
+
+  // A marked rule of checks.json, there before version 1 is published: the first turn waits for it.
+  const marked = async (w: World): Promise<void> => {
+    await writeFile(checksFile(w.env.config), JSON.stringify({ version: 1, workspaces: { app: [{ id: 'no-todo', message: 'No TODO.', added_line: 'TODO', early: true }] } }));
+    await writeFile(home(w, 'go'), '');
+  };
+  const BREAKS = { ...FIRST, write: { 'README.md': 'hello TODO\n' }, waitFile: 'go' };
+  const EARLY = 'The workspace\'s checks found this before the reviews.\n\n1. [R1, major] `README.md`: Breaks the workspace\'s rule no-todo. Expected: No TODO. Lines 1. Change it so the rule holds, or contest a finding the rule should not cover (the user settles it).\n';
+
+  test('a step\'s Fix goes before the one of a marked rule: version 1 has the step\'s alone, version 2 is looked at again and returns the violation, and the reviews read version 3', TIMEOUT, () => flow('before-early', {
+    turns: [BREAKS, { write: { 'README.md': 'hello TODO reader\n' }, text: 'Done.' }, { ...FIXED, text: '| R1 | fixed | Removed. |' }, PREPARED], reviews: [answer(CHANGE), CLEAN],
+  }, async (w) => {
+    await marked(w);
+    await ready(w);
+    assert.deepEqual([await sessionsOf(w), (await jobOf(w)).iteration, (await jobOf(w)).fixes], [[`${STEP} 1`, 'review 3'], 3, 2]);
+    assert.equal(await fixOf(w), `## Fix 1\n\nThe step ${STEP} read iteration 1 and asks for these changes:\n- \`README.md:1\`: Greet the reader by name.\n`);
+    assert.equal(await fixOf(w, 2), `## Fix 2: Checks\n\n${EARLY}`);
+    assert.deepEqual((await w.jobs.readLedger('app', T)).map(({ id, iteration, reviewer, status }) => [id, iteration, reviewer, status]), [['R1', 2, 'Checks', 'fixed']]);
+  }));
+
+  test('a command that passes and a Yes before the Fix of a marked rule: the command runs once and the question is asked once over both versions, the rule is checked again on version 2, and the first review reads it', TIMEOUT, () => flow('mixed-early', {
+    turns: [BREAKS, { ...FIXED, text: '| R1 | fixed | Removed. |' }, PREPARED], reviews: [CLEAN], own: mixed(noted('setup'), ask('go', GO)),
+  }, async (w) => {
+    await marked(w);
+    await asksGo(w);
+    assert.equal(await fixOf(w), undefined);
+    await answers(w, 'yes');
+    await ready(w);
+    assert.deepEqual([await fixOf(w), await ranIn(w), await sessionsOf(w), (await jobOf(w)).iteration], [`## Fix 1: Checks\n\n${EARLY}`, ['setup'], ['review 2'], 2]);
+    assert.deepEqual((await ownEvents(w)).map(({ step, iteration }) => [step, iteration]), [['setup', 1], ['go', 1]]);
+    assert.deepEqual((await visitsOf(w)).slice(0, 5), ['implement', 'setup', 'go', 'fix', 'clean']);
+    assert.deepEqual((await w.jobs.readMeta('app', T, 2)).rule_checks, { findings: [], more: 0, unchecked: 0, problems: [] });
   }));
 
   test('a condition sees the failure of the command before it, and that no Fix is due yet; the last step is passed by, and the failure is sent', TIMEOUT, () => flow('mixed-when', {

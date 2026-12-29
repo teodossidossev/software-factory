@@ -23,7 +23,9 @@ export const BUILTIN_MESSAGES: Readonly<Record<BuiltinCheck, string>> = Object.f
 
 const KINDS = ['added_line', 'added_file', 'max_files', 'builtin'] as const;
 export type CheckKind = (typeof KINDS)[number];
-const RULE_KEYS: readonly string[] = ['id', 'message', 'paths', 'except', ...KINDS];
+const RULE_KEYS: readonly string[] = ['id', 'message', 'paths', 'except', 'early', ...KINDS];
+// Only rules of these kinds can have "early": true.
+const EARLY_KINDS: readonly CheckKind[] = ['added_line', 'added_file'];
 const FILE_KEYS: readonly string[] = ['version', 'workspaces'];
 
 export const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -38,7 +40,8 @@ export const MAX_LINE_CHARS = 2000;
 const MAX_SHOWN_CHARS = 40;
 const EVERY_PATH = '**';
 
-interface RuleBase { id: string; message: string; paths: string[]; except: string[] }
+// What a rule with early finds goes back to the Implementer before the reviews.
+interface RuleBase { id: string; message: string; paths: string[]; except: string[]; early?: true }
 type RuleKind =
   | { kind: 'added_line'; pattern: string }
   | { kind: 'added_file'; pattern: string }
@@ -148,7 +151,14 @@ function parseRule(raw: unknown): CheckRule | string {
   if (exceptError !== undefined) {
     return `except: ${exceptError}`;
   }
-  return { id, message, paths: [...(paths as string[])], except: [...(except as string[])], ...body };
+  const early = Object.hasOwn(raw, 'early') ? raw.early : false;
+  if (typeof early !== 'boolean') {
+    return `early: not true or false (got ${shown(early)})`;
+  }
+  if (early && !EARLY_KINDS.includes(kind)) {
+    return `early: only for ${EARLY_KINDS.join(' and ')} (got ${kind})`;
+  }
+  return { id, message, paths: [...(paths as string[])], except: [...(except as string[])], ...(early ? { early } : {}), ...body };
 }
 
 function resolveChecks(file: unknown, workspace: string | undefined): { workspaces: WorkspaceChecks[]; problems: string[] } {
@@ -232,7 +242,8 @@ export async function readChecks(workspace: string | undefined, dir: string): Pr
 
 // For a whole-change finding, path is '.' and count and limit are file counts.
 // For added_line, lines lists the first matching line numbers on the new side of the diff.
-export interface RuleFinding { rule: string; message: string; path: string; lines: number[]; matches?: number; count?: number; limit?: number }
+// early is the mark of the rule when the version was checked. The review reads it from here.
+export interface RuleFinding { rule: string; message: string; path: string; lines: number[]; matches?: number; count?: number; limit?: number; early?: true }
 // More counts findings beyond MAX_FINDINGS. Unchecked counts files an added_line rule would
 // check whose added lines are partly or wholly missing from the truncated Patch.
 export interface RuleFindings { findings: RuleFinding[]; more: number; unchecked: number }
@@ -305,6 +316,7 @@ export function ruleFindings(rules: CheckRule[], change: ChangeUnderCheck, limit
   let sections: Map<string, string> | undefined;
   for (const rule of rules) {
     const files = change.files.filter((file) => inRule(rule, file.path));
+    const mark = rule.early === true ? { early: rule.early } : {};
     const whole = (count: number, limit: number): void => {
       if (count > limit) {
         all.push({ rule: rule.id, message: rule.message, path: '.', lines: [], count, limit });
@@ -321,12 +333,12 @@ export function ruleFindings(rules: CheckRule[], change: ChangeUnderCheck, limit
         }
         const lines = added.filter((entry) => regexp.test(head(entry.text))).map((entry) => entry.line);
         if (lines.length > 0) {
-          all.push({ rule: rule.id, message: rule.message, path: file.path, lines: lines.slice(0, MAX_FINDING_LINES), matches: lines.length });
+          all.push({ rule: rule.id, message: rule.message, path: file.path, lines: lines.slice(0, MAX_FINDING_LINES), matches: lines.length, ...mark });
         }
       }
     } else if (rule.kind === 'added_file') {
       for (const file of files.filter((entry) => entry.status === 'added' && named([rule.pattern], entry.path))) {
-        all.push({ rule: rule.id, message: rule.message, path: file.path, lines: [] });
+        all.push({ rule: rule.id, message: rule.message, path: file.path, lines: [], ...mark });
       }
     } else if (rule.kind === 'max_files') {
       whole(files.length, rule.limit);
@@ -447,7 +459,7 @@ export async function checkIteration(input: IterationUnderCheck): Promise<{ chec
 export const CHECKS_COMMANDS = {
   checks: {
     name: 'checks', args: ['[workspace]'], openWhileUpdating: true,
-    description: 'The rule checks of each workspace (checks.json in the configuration directory, read at each use; you edit it): each rule with its kind, pattern or limit, paths and message, then the file\'s problems',
+    description: 'The rule checks of each workspace (checks.json in the configuration directory, read at each use; you edit it): each rule with its kind, pattern or limit, paths and message, then the file\'s problems; a line that ends with "early" is a rule that returns its violations to the developer before the reviews',
     run: (_s, [workspace]) => readChecks(workspace, configDir()),
   },
 } satisfies Record<string, Command>;
@@ -468,7 +480,7 @@ export function checksLines(view: ChecksView): string[] {
     ...view.workspaces.flatMap((entry) => [
       `${entry.name}:`,
       ...(entry.rules.length === 0 ? ['  (no rules)'] : entry.rules.flatMap((rule) => [
-        `  ${rule.id}  ${ruleWhat(rule)}  paths ${rule.paths.length === 0 ? '(none)' : visible(rule.paths.join(', '))}${rule.except.length === 0 ? '' : `  except ${visible(rule.except.join(', '))}`}`,
+        `  ${rule.id}  ${ruleWhat(rule)}  paths ${rule.paths.length === 0 ? '(none)' : visible(rule.paths.join(', '))}${rule.except.length === 0 ? '' : `  except ${visible(rule.except.join(', '))}`}${rule.early === true ? '  early' : ''}`,
         `    ${visibleLine(rule.message)}`,
       ])),
     ]),

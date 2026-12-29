@@ -124,6 +124,7 @@ export type Target =
   | { kind: 'ticket-planner'; workspace: string | undefined; ticket: string | undefined; action: 'start' | 'stop' | 'discuss' }
   | { kind: 'ticket-import'; workspace: string | undefined; ticket: string | undefined }
   | { kind: 'coordinator-request' }
+  | { kind: 'watcher-answer' }
   // The worklog service validates the date from the path.
   | { kind: 'worklog'; action: WorklogAction; date: string }
   | { kind: 'read' };
@@ -205,6 +206,9 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'coordinator' && path.length === 3 && a === 'request') {
     return { kind: 'coordinator-request' };
+  }
+  if (kind === 'watcher' && path.length === 3 && a === 'answers') {
+    return { kind: 'watcher-answer' };
   }
   const change = kind === 'queue' && path.length === 3 ? postRoute(`queue-${a}`, 'queue') : undefined;
   if (change !== undefined) {

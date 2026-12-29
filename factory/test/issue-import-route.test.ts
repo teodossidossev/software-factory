@@ -454,7 +454,7 @@ test('sf serve: Create writes the estimate into the skeleton; write_task and Sav
     // Refused before anything is written: another issue; a body with another key or a raw that is not a finite positive number.
     const other = await create(ticketBody('app', 'ABC-5', { jira_points: { issue: 'ABC-6', raw: 4 } }));
     assert.deepEqual([other.status, parsed(other).error], [400, { code: 'invalid_content', message: 'The Jira estimate must be a positive number read from ABC-5 itself.' }]);
-    const shape = 'ticket-new expects {"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira", "workflow"?: string, "outcome"?: string, "draft"?: true}; no other keys, no null.';
+    const shape = 'ticket-new expects {"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira", "workflow"?: string, "outcome"?: string, "draft"?: true, "proposal"?: <16 lowercase hexadecimal digits>}; no other keys, no null.';
     const bodies: Array<[unknown, string?]> = [
       [ticketBody('app', 'ABC-7', { jira_points: { issue: 'ABC-7', raw: 4, points: 5 } })],
       [ticketBody('app', 'ABC-7', { jira_points: { issue: 'ABC-7' } })],

@@ -357,6 +357,12 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .wt-proposal > .wt-saving { font-weight: 600; font-variant-numeric: tabular-nums; }
 .wt-proposal > .wt-change { line-height: 1.5; white-space: pre-line; }
 .wt-proposal > .wt-place { font-size: 13px; color: var(--muted); }
+/* Yes and No, or the answer, and under them the line that says where to put the text by hand. */
+.wt-answer, .wt-hand { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; min-width: 0; margin-top: 8px; font-size: 14px; }
+.wt-hand { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); }
+.wt-hand > .copy-fallback { flex: 1 1 100%; min-width: 0; font: 12.5px/1.45 var(--mono); }
+.wt-said { font-weight: 600; font-variant-numeric: tabular-nums; }
+.wt-answered { list-style: none; margin: 0; padding: 0; }
 .wt-of { display: inline-flex; gap: 4px; align-items: baseline; min-width: 0; }
 .wt-tried { overflow-wrap: anywhere; }
 /* The workflow's proposals the user confirms (workflow-confirmation.js), above the composer: the

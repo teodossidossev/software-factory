@@ -20,6 +20,8 @@ import { HANDOFF_MODES, WORKSPACE_COLORS, WORKSPACE_NAME_PATTERN } from './regis
 import { SHA256 } from './plan-approval.js';
 import { MAX_TASK_BYTES } from './task-file.js';
 import { refuseWhileUpdating } from './update.js';
+import { PROPOSAL_ID } from './watcher-answers.js';
+import { answerProposal } from './watcher-proposals.js';
 import { DISMISS_REASONS } from './worklog-store.js';
 import { ENGINE_STATUS } from './workspace-engine.js';
 import { ID_PATTERN, PLANNING_SOURCES } from './workflow-schema.js';
@@ -75,13 +77,14 @@ const BODIES = {
   'ticket-attachment-add': { shape: 'the image\'s bytes', schema: z.instanceof(Buffer) },
   'ticket-attachment-remove': { shape: '{}', schema: z.strictObject({}) },
   // The owner defaults to chatgpt. Jira planning fetches the issue again and ignores
-  // the submitted title, request and estimate.
+  // the submitted title, request and estimate. The created ticket answers the proposal with yes.
   'ticket-new': {
-    shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira", "workflow"?: string, "outcome"?: string, "draft"?: true}',
+    shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira", "workflow"?: string, "outcome"?: string, "draft"?: true, "proposal"?: <16 lowercase hexadecimal digits>}',
     schema: z.strictObject({
       workspace: z.string(), ticket: z.string(), title: z.string(), request: z.string(), owner: z.enum(TICKET_OWNERS).optional(),
       jira_points: z.strictObject({ issue: z.string(), raw: z.number().positive().finite() }).optional(), planning_source: z.enum(PLANNING_SOURCES).optional(),
       workflow: z.string().regex(ID_PATTERN).optional(), outcome: z.string().optional(), draft: z.literal(true).optional(),
+      proposal: z.string().regex(PROPOSAL_ID).optional(),
     }).refine((body) => body.workflow !== undefined || body.outcome === undefined)
       .refine((body) => body.outcome !== undefined || body.draft === undefined)
       .refine((body) => body.outcome === undefined || (body.owner === undefined && body.jira_points === undefined && body.planning_source === undefined)),
@@ -98,6 +101,10 @@ const BODIES = {
     schema: z.union([z.strictObject({}), z.strictObject({ refresh: z.literal(true), sha256: z.string().regex(SHA256) })]),
   },
   'coordinator-request': { shape: '{}', schema: z.strictObject({}) },
+  'watcher-answer': {
+    shape: '{"proposal": <16 lowercase hexadecimal digits>, "answer": "yes" | "no"}',
+    schema: z.strictObject({ proposal: z.string().regex(PROPOSAL_ID), answer: z.enum(['yes', 'no']) }),
+  },
   'worklog-settings': {
     shape: '{"on"?: boolean, "command"?: string, "day_minutes"?: number, "site"?: string, "hook"?: string, "jira_account_id"?: string} with at least one key',
     schema: z.strictObject({
@@ -266,6 +273,34 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     return { ...setupBody('coordinator-request'), call: (data) => (BODIES['coordinator-request'].schema.safeParse(data).success ? run : undefined) };
   }
 
+  function watcherAnswerPost(): Post {
+    return {
+      ...setupBody('watcher-answer'),
+      statuses: { proposal_gone: 409, proposals_unreadable: 409 },
+      call: (data) => {
+        const parsed = BODIES['watcher-answer'].schema.safeParse(data);
+        return parsed.success ? () => answerProposal(stateDir, parsed.data.proposal, parsed.data.answer) : undefined;
+      },
+    };
+  }
+
+  // The ticket stands also when the answer to its proposal cannot be saved. The result then says why.
+  async function createTicket({ proposal, ...input }: z.output<typeof BODIES['ticket-new']['schema']>): Promise<unknown> {
+    const created = await setup.createTicket(input);
+    if (proposal === undefined) {
+      return created;
+    }
+    try {
+      await answerProposal(stateDir, proposal, 'yes', { workspace: created.workspace, ticket: created.ticket });
+      return created;
+    } catch (error) {
+      if (!(error instanceof FactoryError)) {
+        console.error(error);
+      }
+      return { ...created, proposal_error: error instanceof FactoryError ? error.message : internalError().message };
+    }
+  }
+
   // The worklog service rejects command and hook changes from the remote port.
   function worklogPost({ action, date }: Extract<Target, { kind: 'worklog' }>): Post | undefined {
     const log = worklog;
@@ -293,6 +328,9 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     }
     if (target.kind === 'coordinator-request') {
       return coordinatorRequestPost();
+    }
+    if (target.kind === 'watcher-answer') {
+      return watcherAnswerPost();
     }
     if (target.kind === 'workspace-edit') {
       const name = target.name;
@@ -454,7 +492,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       statuses: { ticket_workflow_changed: 409, ticket_goal_invalid: 400, ticket_outcome_invalid: 400 },
       call: (data) => {
         const parsed = BODIES['ticket-new'].schema.safeParse(data);
-        return parsed.success ? () => setup.createTicket(parsed.data) : undefined;
+        return parsed.success ? () => createTicket(parsed.data) : undefined;
       },
       refreshSetup: true,
     };

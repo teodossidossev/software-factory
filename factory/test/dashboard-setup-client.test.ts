@@ -5115,3 +5115,356 @@ for (const by of ['a click', 'the list that comes late'] as const) {
     assert.deepEqual([page.$('ticket-title').value, page.$('ticket-request').value, page.$('ticket-status').textContent], ['My own title', '', '']);
   });
 }
+
+// Yes on a proposal of Stats, which fills the form (watcher.js); its other answers are in
+// dashboard-watcher-client.test.ts.
+
+const YES_ID = 'a1b2c3d4e5f60718';
+const OTHER_ID = '0f1e2d3c4b5a6978';
+const RENEWED_ANSWER = 'This proposal was renewed. Read the page again for the current ones.';
+const claimIn = (name: string, index: number) => ({
+  workspace: name, ticket: `P-${index}`, title: null, run: '2026-11-01T10:00:00.000Z', kind: 'other', guess: false, text: 'A cause.', quote: `Quote\n ${index}.`, round: index === 2 ? null : index, at: null, standing: 'gone',
+});
+const claimsIn = (name: string, count: number) => Array.from({ length: count }, (_, index) => claimIn(name, index + 1));
+const proposal = (id: string, title: string, proof = claimsIn('app', 1)) => ({
+  id, open: true, title, change: `Change of ${title}.`, where: 'ticket', workspace: 'app', place: null, usd: 1, complete: true, waited_ms: 0, last_seen: '2026-11-01T10:00:00.000Z', proof,
+});
+type Shown = ReturnType<typeof proposal>;
+const yesButton = (page: Page, id: string): FakeElement => page.$('stats-view').querySelectorAll('[data-st]').find((node) => node.dataset.st === `prop-yes-${id}`)!;
+const watcherReads = (page: Page): FetchRequest[] => page.requests.filter(({ path }) => path.startsWith('api/watcher?'));
+async function answerProposals(page: Page, ...all: Array<Shown | (Shown & { answer: 'no' })>): Promise<void> {
+  const at = '2026-11-01T10:00:00.000Z';
+  const [proposals, answered] = [all.filter((one) => !('answer' in one)), all.filter((one) => 'answer' in one).map(({ open: _open, ...one }) => ({ ...one, at, ticket: null }))];
+  watcherReads(page).at(-1)!.respond(200, {
+    generated_at: at, period: { from: '2026-10-01', to: '2026-11-01' }, on: true, cost: { usd: null, complete: true }, job: { usd: null, complete: true }, readings: [],
+    proposals: { tried_at: at, error: null, renewed_at: at, model: 'm', jobs: 1, cost: { usd: 0.1, complete: true }, proposals, answered },
+  });
+  await page.flush();
+}
+const YES_ROWS = [workspace('app', 0, null, null, { suggested_key: 'APP-4' }), workspace('web', 0, null, null, { suggested_key: 'WEB-9' })];
+async function openProposals(proposals: Shown[], globals: Record<string, unknown> = {}): Promise<Page> {
+  const page = await openPage([], YES_ROWS, [], undefined, globals);
+  page.$('open-stats').click();
+  await answerProposals(page, ...proposals);
+  return page;
+}
+const formOf = (page: Page): string[] => ['ticket-workspace', 'ticket-title', 'ticket-request', 'ticket-key'].map((id) => page.$(id).value);
+const sentTickets = (page: Page): Array<Record<string, unknown>> => posts(page).filter(({ path }) => path === 'api/tickets').map(({ body }) => JSON.parse(body!) as Record<string, unknown>);
+async function create(page: Page): Promise<FetchRequest> {
+  page.$('ticket-create').click();
+  await page.flush();
+  return posts(page).at(-1)!;
+}
+function discard(page: Page): void {
+  page.$('nt-cancel').click();
+  assert.equal(page.$('nt-discard').hidden, false);
+  page.$('nt-discard-ok').click();
+}
+
+test('setup client: Yes on a proposal fills New ticket with its workspace, its title and the change with the proof of that workspace, ten lines at most and the rest counted; it sends nothing, another workspace keeps the text, leaving asks, and after Discard the proposal is open', async () => {
+  const long = proposal(YES_ID, 'Long', [...claimsIn('web', 2), ...claimsIn('app', 12)]);
+  const page = await openProposals([long, proposal(OTHER_ID, 'Others', claimsIn('web', 3))]);
+  yesButton(page, YES_ID).click();
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.document.activeElement], ['#new-ticket', false, page.$('ticket-title')]);
+  const lines = Array.from({ length: 10 }, (_, index) => `- P-${index + 1}${index === 1 ? '' : `, round ${index + 1}`}: “Quote ${index + 1}.”`);
+  const request = ['Change of Long.', '', 'Proof:', ...lines, '- 4 other claims on the page Stats'].join('\n');
+  assert.deepEqual(formOf(page), ['app', 'Long', request, 'APP-4']);
+  page.$('ticket-workspace').value = 'web';
+  page.$('ticket-workspace').dispatch('change');
+  assert.deepEqual(formOf(page), ['web', 'Long', request, 'WEB-9']);
+  discard(page);
+  assert.equal(page.location.hash, '#stats');
+  await answerProposals(page, long, proposal(OTHER_ID, 'Others', claimsIn('web', 3)));
+  assert.equal(yesButton(page, YES_ID).disabled, false);
+  yesButton(page, OTHER_ID).click();
+  assert.deepEqual(formOf(page), ['app', 'Others', 'Change of Others.\n\nProof:\n- 3 other claims on the page Stats', 'APP-4']);
+  assert.deepEqual(posts(page), []);
+});
+
+test('setup client: the ticket that is created from the filled form names the proposal, also with another title and workspace, and answers nothing by itself; a ticket that is typed afterwards, or after the form was emptied and left, names none', async () => {
+  const page = await openProposals([proposal(YES_ID, 'One'), proposal(OTHER_ID, 'Two')]);
+  yesButton(page, YES_ID).click();
+  page.$('ticket-workspace').value = 'web';
+  page.$('ticket-workspace').dispatch('change');
+  page.$('ticket-title').value = 'My own title';
+  const first = await create(page);
+  assert.deepEqual(sentTickets(page), [{ workspace: 'web', ticket: 'WEB-9', title: 'My own title', request: 'Change of One.\n\nProof:\n- P-1, round 1: “Quote 1.”', owner: 'chatgpt', planning_source: 'planner', proposal: YES_ID }]);
+  first.respond(200, created('web', 'WEB-9'));
+  await page.flush();
+  assert.deepEqual([page.$('toast-text').textContent, page.location.hash], [createdText('web', 'WEB-9'), '#stats']);
+  // The page opened Stats before its next reading has come: the buttons of that proposal alone are off.
+  assert.deepEqual([yesButton(page, YES_ID).disabled, yesButton(page, OTHER_ID).disabled], [true, false]);
+  await answerProposals(page, proposal(YES_ID, 'One'), proposal(OTHER_ID, 'Two'));
+  assert.equal(yesButton(page, YES_ID).disabled, false);
+
+  page.$('open-new-ticket').click();
+  fill(page, 'W-1');
+  (await create(page)).respond(200, created('web', 'W-1'));
+  await page.flush();
+  yesButton(page, OTHER_ID).click();
+  page.$('ticket-title').value = '';
+  page.$('ticket-request').value = '';
+  page.$('nt-cancel').click();
+  assert.equal(page.$('new-ticket').hidden, true);
+  page.$('open-new-ticket').click();
+  fill(page, 'W-2');
+  await create(page);
+  assert.deepEqual(sentTickets(page).slice(1).map((sent) => 'proposal' in sent), [false, false]);
+  assert.deepEqual(posts(page).filter(({ path }) => path === 'api/watcher/answers'), []);
+});
+
+test('setup client: a creation that ends after Discard keeps its answer and forgets only its own proposal: the form filled from another one meanwhile names that one', async () => {
+  const page = await openProposals([proposal(YES_ID, 'One'), proposal(OTHER_ID, 'Two')]);
+  yesButton(page, YES_ID).click();
+  const first = await create(page);
+  discard(page);
+  // Its answer is on the way.
+  assert.deepEqual([yesButton(page, YES_ID).disabled, yesButton(page, OTHER_ID).disabled], [true, false]);
+  yesButton(page, OTHER_ID).click();
+  assert.equal(page.$('ticket-title').value, 'Two');
+  first.respond(200, { ok: true, result: { ...created('app', 'APP-4').result, proposal_error: RENEWED_ANSWER } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, `Ticket created before the discard: .software-factory/APP-4.md in app. No image was attached and nothing was started: open it from the board. The proposal could not be marked: ${RENEWED_ANSWER}`);
+  assert.equal(page.$('ticket-title').value, 'Two');
+  await create(page);
+  assert.deepEqual(sentTickets(page).map((sent) => sent.proposal), [YES_ID, OTHER_ID]);
+});
+
+test('setup client: the form that was emptied, left and filled from another proposal while its first ticket was on the way keeps that other one', async () => {
+  const page = await openProposals([proposal(YES_ID, 'One'), proposal(OTHER_ID, 'Two')]);
+  yesButton(page, YES_ID).click();
+  const first = await create(page);
+  page.$('ticket-title').value = '';
+  page.$('ticket-request').value = '';
+  page.$('nt-cancel').click();
+  assert.equal(page.location.hash, '#stats');
+  yesButton(page, OTHER_ID).click();
+  first.respond(200, created('app', 'APP-4'));
+  await page.flush();
+  assert.equal(page.$('ticket-title').value, 'Two');
+  await create(page);
+  assert.deepEqual(sentTickets(page).map((sent) => sent.proposal), [YES_ID, OTHER_ID]);
+});
+
+// Two proposals whose filled forms look the same: only the ID tells them apart.
+const TWINS = [proposal(YES_ID, 'Same'), proposal(OTHER_ID, 'Same')];
+const SAME_FORM = ['app', 'Same', 'Change of Same.\n\nProof:\n- P-1, round 1: “Quote 1.”', 'APP-4'];
+function emptyAndLeave(page: Page): void {
+  page.$('ticket-title').value = '';
+  page.$('ticket-request').value = '';
+  page.$('nt-cancel').click();
+  assert.deepEqual([page.location.hash, page.$('nt-discard').hidden], ['#stats', true]);
+}
+const standsOpen = (page: Page): unknown[] => [page.location.hash, page.$('nt-discard').hidden, page.$('ticket-status').textContent, formOf(page)];
+const SAME_STANDS = ['#new-ticket', true, '', SAME_FORM];
+
+test('setup client: a ticket that is created after its form was emptied, left and filled from another proposal with the same title and request leaves that form open as it is, and its ticket answers the other proposal', async () => {
+  const page = await openProposals(TWINS);
+  yesButton(page, YES_ID).click();
+  const first = await create(page);
+  emptyAndLeave(page);
+  yesButton(page, OTHER_ID).click();
+  first.respond(200, created('app', 'APP-4'));
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, createdText('app', 'APP-4'));
+  assert.deepEqual(standsOpen(page), SAME_STANDS);
+  await create(page);
+  assert.deepEqual(sentTickets(page).map((sent) => sent.proposal), [YES_ID, OTHER_ID]);
+});
+
+test('setup client: a ticket that is refused after its form was emptied, left and filled from another proposal says so in a message and marks nothing in that form', async () => {
+  const page = await openProposals(TWINS);
+  for (const [status, body, words] of [
+    [409, { ok: false, error: { code: 'ticket_exists', message: 'APP-4 exists.' } }, /^app\/APP-4 was not created\. ticket_exists: APP-4 exists\.$/],
+    [500, { ok: false, error: { code: 'internal_error', message: 'Internal error.' } }, /^The request to create app\/APP-4 failed \(.+\); it may have taken effect\. /],
+  ] as const) {
+    yesButton(page, YES_ID).click();
+    const first = await create(page);
+    emptyAndLeave(page);
+    yesButton(page, OTHER_ID).click();
+    first.respond(status, body);
+    await page.flush();
+    assert.match(page.$('toast-text').textContent, words);
+    assert.deepEqual([standsOpen(page), page.$('ticket-key-error').hidden], [SAME_STANDS, true]);
+    discard(page);
+    await answerProposals(page, ...TWINS);
+  }
+});
+
+for (const [name, status, body, says] of [
+  ['is created and planned', 200, created('app', 'APP-4'), createdText('app', 'APP-4', true)],
+  ['is refused and says so', 409, { ok: false, error: { code: 'ticket_exists', message: 'APP-4 exists.' } }, 'app/APP-4 was not created. ticket_exists: APP-4 exists.'],
+] as const) {
+  test(`setup client: Discard of the form that was filled from another proposal is no discard of the ticket that was sent before it: that one ${name}`, async () => {
+    const page = await openProposals(TWINS);
+    yesButton(page, YES_ID).click();
+    page.$('owner-chatgpt').checked = false;
+    page.$('owner-claude').checked = true;
+    page.$('ticket-plan').click();
+    await page.flush();
+    emptyAndLeave(page);
+    yesButton(page, OTHER_ID).click();
+    discard(page);
+    posts(page)[0]!.respond(status, body);
+    await page.flush();
+    assert.deepEqual([page.$('toast-text').textContent, page.location.hash], [says, '#stats']);
+    assert.deepEqual(posts(page).slice(1).map(({ path }) => path), status === 200 ? ['api/tickets/app/APP-4/planner'] : []);
+  });
+}
+
+test('setup client: a Fill from Jira that is still read when its form was emptied, left and filled from a proposal neither holds up nor marks that form', async () => {
+  const page = await openPage([], YES_ROWS.map((row) => ({ ...row, jira: true })), []);
+  page.$('open-stats').click();
+  await answerProposals(page, ...TWINS);
+  page.$('open-new-ticket').click();
+  page.$('ticket-issue').value = 'APP-8';
+  page.$('ticket-issue').dispatch('input');
+  page.$('ticket-fill').click();
+  await page.flush();
+  const read = page.requests.at(-1)!;
+  assert.equal(page.$('ticket-create').disabled, true);
+  page.$('ticket-issue').value = '';
+  page.$('ticket-issue').dispatch('input');
+  page.$('ticket-key').value = 'APP-4';
+  emptyAndLeave(page);
+  await answerProposals(page, ...TWINS);
+  yesButton(page, YES_ID).click();
+  assert.deepEqual([standsOpen(page), page.$('ticket-create').disabled], [SAME_STANDS, false]);
+  read.respond(409, { ok: false, error: { code: 'jira_failed', message: 'Jira does not answer.' } });
+  await page.flush();
+  assert.deepEqual(standsOpen(page), SAME_STANDS);
+});
+
+for (const when of ['before the ticket is created','before its conversation is known', 'before the board lists it'] as const) {
+  test(`setup client: Create and plan from a proposal, and the form is left and filled from another one with the same title and request ${when}: the ticket is planned, and its page neither opens nor asks to leave that form`, async () => {
+    const page = await openProposals(TWINS);
+    const another = (): void => {
+      emptyAndLeave(page);
+      yesButton(page, OTHER_ID).click();
+    };
+    yesButton(page, YES_ID).click();
+    page.$('ticket-plan').click();
+    await page.flush();
+    if (when === 'before the ticket is created') {
+      another();
+    }
+    posts(page)[0]!.respond(200, created('app', 'APP-4'));
+    await page.flush();
+    if (when === 'before its conversation is known') {
+      another();
+    }
+    answerPage(pageReads(page, 'app/APP-4')[0]!, ticket('app/APP-4'));
+    await page.flush();
+    if (when === 'before the board lists it') {
+      another();
+    }
+    assert.equal(page.opened[0]!.tab!.location.href, ticket('app/APP-4').conversation.url);
+    page.streams.at(-1)!.emit('tickets', { tickets: [ticket('app/APP-4')], archived: [] });
+    await page.flush();
+    assert.deepEqual(standsOpen(page), SAME_STANDS);
+    await create(page);
+    assert.deepEqual(sentTickets(page).map((sent) => sent.proposal), [YES_ID, OTHER_ID]);
+  });
+}
+
+test('setup client: Yes while the form holds a draft opens it as it is: a typed one answers nothing, and one of another proposal answers that one', async () => {
+  // Every way that the page offers out of a draft asks, so the test opens Stats beside it by itself.
+  let inPage: FunctionConstructor | undefined;
+  const page = await openProposals([proposal(YES_ID, 'One'), proposal(OTHER_ID, 'Two')], {
+    setTimeout: (callback: () => void) => {
+      inPage ??= callback.constructor as FunctionConstructor;
+      return 0;
+    },
+    clearTimeout: () => undefined,
+  });
+  const statsBeside = async (): Promise<void> => {
+    inPage!('openStats()')();
+    await answerProposals(page, proposal(YES_ID, 'One'), proposal(OTHER_ID, 'Two'));
+  };
+  page.$('open-new-ticket').click();
+  fill(page, 'W-1');
+  const typed = formOf(page);
+  await statsBeside();
+  yesButton(page, YES_ID).click();
+  assert.deepEqual([page.location.hash, formOf(page)], ['#new-ticket', typed]);
+  (await create(page)).respond(200, created('web', 'W-1'));
+  await page.flush();
+  assert.equal(page.location.hash, '#stats');
+  await answerProposals(page, proposal(YES_ID, 'One'), proposal(OTHER_ID, 'Two'));
+
+  yesButton(page, YES_ID).click();
+  const filled = formOf(page);
+  await statsBeside();
+  yesButton(page, OTHER_ID).click();
+  assert.deepEqual([filled[1], formOf(page)], ['One', filled]);
+  await create(page);
+  assert.deepEqual(sentTickets(page).map((sent) => sent.proposal), [undefined, YES_ID]);
+});
+
+test('setup client: when the answer cannot be saved the ticket stands, what follows goes on and the message about it ends with the reason, and the buttons of the proposal are on again; a refused ticket keeps the proposal for the next Create', async () => {
+  const page = await openProposals([proposal(YES_ID, 'One')]);
+  yesButton(page, YES_ID).click();
+  (await create(page)).respond(409, { ok: false, error: { code: 'ticket_exists', message: 'APP-4 exists.' } });
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('ticket-title').value], ['#new-ticket', 'One']);
+  (await create(page)).respond(200, { ok: true, result: { ...created('app', 'APP-4').result, proposal_error: RENEWED_ANSWER } });
+  await page.flush();
+  assert.deepEqual(sentTickets(page).map((sent) => sent.proposal), [YES_ID, YES_ID]);
+  assert.deepEqual([page.$('toast-text').textContent, page.location.hash], [`${createdText('app', 'APP-4')} The proposal could not be marked: ${RENEWED_ANSWER}`, '#stats']);
+  assert.equal(yesButton(page, YES_ID).disabled, false);
+});
+
+test('setup client: Yes on a proposal that was answered with no fills the form too, and its ticket names it', async () => {
+  const page = await openPage([], YES_ROWS, []);
+  page.$('open-stats').click();
+  await answerProposals(page, { ...proposal(YES_ID, 'Refused'), answer: 'no' });
+  yesButton(page, YES_ID).click();
+  assert.deepEqual(formOf(page).slice(0, 2), ['app', 'Refused']);
+  await create(page);
+  assert.deepEqual([sentTickets(page).map((sent) => sent.proposal), posts(page).length], [[YES_ID], 1]);
+});
+
+for (const [name, planner, says] of [
+  ['starts', [200, { ok: true, result: { started: true, session: null } }], 'The planner of app/APP-4 started.'], ['is refused', [409, { ok: false, error: { code: 'planner_busy', message: 'Too many run.' } }], 'planner_busy: Too many run.'],
+] as const) {
+  test(`setup client: Create and plan with Claude from a proposal whose answer could not be saved: the planner ${name}, and its message, which takes the place of the one about the ticket, ends with the reason too`, async () => {
+    const page = await openProposals([proposal(YES_ID, 'One')]);
+    yesButton(page, YES_ID).click();
+    page.$('owner-chatgpt').checked = false;
+    page.$('owner-claude').checked = true;
+    page.$('ticket-plan').click();
+    await page.flush();
+    posts(page)[0]!.respond(200, { ok: true, result: { ...created('app', 'APP-4').result, proposal_error: RENEWED_ANSWER } });
+    await page.flush();
+    const reason = ` The proposal could not be marked: ${RENEWED_ANSWER}`;
+    assert.deepEqual([page.$('toast-text').textContent, posts(page)[1]!.path], [`${createdText('app', 'APP-4', true)}${reason}`, 'api/tickets/app/APP-4/planner']);
+    posts(page)[1]!.respond(planner[0], planner[1]);
+    await page.flush();
+    assert.equal(page.$('toast-text').textContent, `${says}${reason}`);
+  });
+}
+
+for (const [name, queue, words] of [
+  ['shows nothing else, so the reason stands alone', [200, { ok: true, result: { position: 1 } }], `The proposal could not be marked: ${RENEWED_ANSWER}`],
+  ['could not add the ticket to the queue, whose message ends with the reason', [409, { ok: false, error: { code: 'queue_refused', message: 'The queue refused it.' } }], `Saved APP-4. Could not add it to the queue. The queue refused it. The proposal could not be marked: ${RENEWED_ANSWER}`],
+] as const) {
+  test(`setup client: Create and start from a proposal whose answer could not be saved: it ${name}`, async () => {
+    const page = await openProposals([proposal(YES_ID, 'One')]);
+    yesButton(page, YES_ID).click();
+    page.requests.find(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+      ...flowOf('app', { executor: 'claude' }), ticket_workflows: [{ id: 'read_guide', description: 'Read the guide.', code: false, default: true, problem: null }],
+    });
+    await page.flush();
+    page.$('ticket-done').value = 'A summary.';
+    page.$('ticket-plan').click();
+    await page.flush();
+    assert.deepEqual([sentTickets(page)[0]!.proposal, sentTickets(page)[0]!.outcome], [YES_ID, 'A summary.']);
+    posts(page)[0]!.respond(200, { ok: true, result: { ...created('app', 'APP-4').result, proposal_error: RENEWED_ANSWER } });
+    await page.flush();
+    assert.equal(posts(page)[1]!.path, 'api/queue/add');
+    posts(page)[1]!.respond(queue[0], queue[1]);
+    await page.flush();
+    assert.deepEqual([page.$('toast').hidden, page.$('toast-text').textContent], [false, words]);
+  });
+}

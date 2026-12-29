@@ -73,11 +73,12 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - A job has ended in an end state, or as an archived run in any state, such as one that a restart put away
   while it stood stopped.
 - When the service starts, and each time a job reaches an end state, the watcher goes through the last 30
-  ended jobs of the workspace, the newest first. A run that a restart put away is found at the next of
+  ended jobs of the workspace, the newest first. A workspace that is no longer registered is not looked at. A run that a restart put away is found at the next of
   these looks. It reads each one that was expensive or had stopped and has no reading since its last round.
   So a job that worked on and ended again is read again, and the new explanation takes the place of the old
   one. The rule of the warning counts here for all 30 jobs, while the warning shows those of the last days.
-  A run whose log is larger than the 256 MiB that Stats reads is left out.
+  A run is left out while its log cannot be read, or when the log is larger than the 256 MiB that Stats
+  reads.
 - A job that works again before its turn is left out. A reading that has begun runs to its end, with its
   second attempt, also when the job works again or the explanations are switched off meanwhile. It says
   after which round it was written.
@@ -93,6 +94,9 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   may hold, pieces are left out, the oldest first: tool calls, then Reports, then findings, then messages.
   The data says how many. Records that have nothing to quote, or are too long even without pieces, make a
   failed reading without an attempt. Like every failed one it is not repeated before a new round.
+- A reading has four minutes, and its summary at most 90 words. Long texts go in from their beginning: a
+  message of the user with up to 6,000 characters, a part of a Report with 2,500, a finding with 900, a
+  failed call with 400 and the message of a stop with 200.
 - A new request is what neither the Task nor a finding asked for. An answer to a stop is one only in what
   it asks for beyond that stop. Something was missing in the text also when the text left a case open that
   the reviews then found one by one.

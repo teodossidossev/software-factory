@@ -283,9 +283,11 @@ Label example:
   visit in the Stream and under its latest visit in Review results, also when that visit asks for
   changes.
 - “Rounds and waiting” is a closed part of the job view between Review results and the Stream. Its line
-  says the whole: the rounds by cause, the stops and how long they waited. Open, it has one table with
-  the cause and the cost of each round and one list of the stops. An explanation of the watcher stands at
-  its top and opens the part when the job is opened. A redraw of the same job keeps what the user chose.
+  says the whole: the number of rounds, the causes of those after the first with the greatest number
+  first, the stops, the hours of the ended waits, and since when an open one waits. Rounds of which the
+  records do not say the cause are named last, as “not known”. Open, the part has one table with the cause
+  and the cost of each round and one list of the stops. An explanation of the watcher stands at its top
+  and opens the part when the job is opened. A redraw of the same job keeps what the user chose.
 - A step's picture uses the Task picture's thumbnail and size limit and opens in a new tab, as the
   evidence of the job page does. Sound uses the browser's named player. Text starts closed and opens
   as plain text, with a word when some was left out. A file that is there has Download beside its

@@ -89,6 +89,9 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   among them: it is mostly a search without a hit. When all this is more than the input of a model may
   hold, pieces are left out, the oldest first: tool calls, then Reports, then findings, then messages. The
   data says how many.
+- A new request is what neither the Task nor a finding asked for. An answer to a stop is one only in what
+  it asks for beyond that stop. Something was missing in the text also when the text left a case open that
+  the reviews then found one by one.
 - A quote is proved when it stands in the piece that the claim names, white space aside. The message of a
   stop is such a piece. The round and the time of a quote are those of its piece. A round and a stop belong
   to one claim only.

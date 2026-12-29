@@ -467,15 +467,18 @@ carrying('a list of the carried files that cannot be saved ends the start, and t
     return rename(from, to);
   });
   syncBuiltinESMExports();
+  let told: { code?: string; message?: string } = {};
   try {
-    await assert.rejects(run.restart(true), { code: 'start_failed', message: /^The list of the carried files could not be saved \(ENOSPC\)\. The files kept from the previous job are in / });
+    await assert.rejects(run.restart(true), (error: Error) => { told = error; return true; });
   } finally {
     failing.mock.restore();
     syncBuiltinESMExports();
   }
   const { state, error } = await run.job();
-  assert.deepEqual([state, error?.code, (await run.prompts()).length], ['failed', 'start_failed', 1]);
-  const folder = / are in (\S+)\.$/.exec(error!.message)![1]!;
+  assert.deepEqual([state, error, (await run.prompts()).length], ['failed', { code: 'start_failed', message: told.message }, 1]);
+  assert.equal(told.code, 'start_failed');
+  const folder = /^The list of the carried files could not be saved \(ENOSPC\)\. Fix it, then sf restart the ticket\. The files kept from the previous job are in (\S+)\.$/.exec(error!.message)?.[1];
+  assert.ok(folder !== undefined, error!.message);
   assert.equal(await readFile(join(folder, 'new.txt'), 'utf8'), 'job\n');
   await new Promise((resolve) => setTimeout(resolve, 1100)); // An archived job is named by its second.
   assert.deepEqual((await run.restart(true)).kept, KEPT);

@@ -7,13 +7,15 @@
 // credentials are test/execution-guards.test.ts's (split so that no file runs near run-tests'
 // per-file limit).
 import assert from 'node:assert/strict';
-import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import fs, { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { iterationLimitMessage } from '../src/execution/turns.js';
-import { type Job, type JobState, JobStore } from '../src/jobs.js';
+import { type Job, type JobState, JobStore, runningJobs } from '../src/jobs.js';
 import { runnerLauncher } from '../src/runner.js';
 import { QueueStore } from '../src/queue.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
@@ -23,6 +25,7 @@ import {
   assertRules, bwrapLog, call, type Env, FAKE, fakeLog, git, implementerRun, type LoggedRun, newEnv, newRepo, processEnv, putRules, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted,
   jobPrompt, waitFor, wholeFlow,
 } from './support/harness.js';
+import { APP, eventually, TICKET, TIMEOUT, world, type World } from './support/own-workflow.js';
 import { LONG } from './support/pause.js';
 
 wholeFlow();
@@ -399,6 +402,251 @@ test('coding rules (SF-059): a Start whose rules cannot be collected fails witho
     await chmod(ownRules, 0o600);
     await stop(served);
   }
+});
+
+// A start that fails after its rules were stored
+
+const FIX_AND_RESTART = 'Fix it, then sf restart the ticket.';
+const NOT_PREPARED = 'The job could not be prepared';
+
+// The served start of a ticket whose base comes from an origin. While Git fetches it, after the new claim,
+// job.json is copied to claimed.json and the shell command runs, which gets the path of the Task file as $task.
+async function duringFetch(name: string, ticket: string, shell: string): Promise<{ env: Env; repo: string; jobDir: string; worktree: string; branch: string; claimed(): Promise<Job> }> {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, true);
+  await putTask(env, repo, ticket, 'Prepare it');
+  const jobDir = join(env.state, 'jobs', 'app', ticket);
+  const wrapper = join(env.home, 'upload-pack.sh');
+  await writeFile(wrapper, `#!/bin/sh\nif [ -e '${jobDir}/job.json' ]; then cp '${jobDir}/job.json' '${env.home}/claimed.json'\ntask='${join(repo, '.software-factory', `${ticket}.md`)}'\n${shell}\nfi\nexec git-upload-pack "$@"\n`, { mode: 0o755 });
+  git(repo, 'config', 'remote.origin.uploadpack', wrapper);
+  return {
+    env, repo, jobDir, worktree: join(env.state, 'worktrees', 'app', ticket), branch: `${ticket}-prepare-it`,
+    claimed: async () => JSON.parse(await readFile(join(env.home, 'claimed.json'), 'utf8')) as Job,
+  };
+}
+
+test('preparation: a Task file removed while the base is fetched ends the start as failed, with the same words for the caller and the record, and frees its place; with the file back sf restart starts the job', async () => {
+  const { env, repo, worktree, branch, claimed } = await duringFetch('prepare-advisory', 'K-20', 'rm -f "$task"');
+  await script(env, [{ write: { 'README.md': 'hello again\n' }, text: 'Report of iteration 1' }]);
+  const served = await serve(env);
+  try {
+    const failure = await refused(served, 'start', { workspace: 'app', ticket: 'K-20' });
+    assert.deepEqual(failure, { code: 'start_failed', message: `The Task file of app/K-20 could not be read (ENOENT). ${FIX_AND_RESTART}` });
+    const job = (await new JobStore(env.state).read('app', 'K-20'))!;
+    assert.deepEqual([(await claimed()).state, (await claimed()).created_at], ['starting', job.created_at]);
+    assert.deepEqual([job.state, job.error, job.worktree], ['failed', failure, worktree]);
+    assert.match((await runCli(env, ['queue', 'list'])).stdout, /^running: 0$/m);
+    assert.equal(git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), branch);
+    await assert.rejects(stat(join(env.home, 'fake-claude.log')), { code: 'ENOENT' });
+
+    git(repo, 'config', '--unset', 'remote.origin.uploadpack');
+    await putTask(env, repo, 'K-20', 'Prepare it');
+    const restarted = await runCli(env, ['restart', 'app', 'K-20']);
+    assert.equal(restarted.code, 0, restarted.stderr);
+    await waitFor(served, 'K-20', 'awaiting_review', 1);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('preparation: with a required approval the same removal leaves the start the approved text', async () => {
+  const { env, repo, jobDir, worktree, claimed } = await duringFetch('prepare-required', 'K-21', 'rm -f "$task"');
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  approval: {mode: required}\n');
+  const file = join(repo, '.software-factory', 'K-21.md');
+  const text = await readFile(file, 'utf8');
+  await script(env, [{ delayMs: LONG }]);
+  const served = await serve(env);
+  try {
+    const approved = await runCli(env, ['plan', 'approve', 'app', 'K-21']);
+    assert.equal(approved.code, 0, approved.stderr);
+    assert.equal((await call(served, 'start', { workspace: 'app', ticket: 'K-21' })).state, 'working');
+    assert.equal((await claimed()).state, 'starting');
+    await assert.rejects(stat(file), { code: 'ENOENT' });
+    assert.equal(await readFile(join(worktree, '.software-factory', 'K-21.md'), 'utf8'), text);
+    assert.equal(await readFile(join(jobDir, 'task.md'), 'utf8'), text);
+    assert.equal((await new JobStore(env.state).read('app', 'K-21'))!.task_sha256, taskSha256(text));
+    await turnsStarted(env, 1);
+    assert.equal((await runCli(env, ['abort', 'app', 'K-21'])).code, 0);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('preparation: a job aborted while its base is fetched keeps its record, and the start says that it ended', async () => {
+  const { env, jobDir } = await duringFetch('prepare-aborted', 'K-22', 'touch "$HOME/fetching"\nwhile [ ! -e "$HOME/go" ]; do sleep 0.05; done');
+  const served = await serve(env);
+  try {
+    const starting = refused(served, 'start', { workspace: 'app', ticket: 'K-22' });
+    await eventually(() => existsSync(join(env.home, 'fetching')), Boolean);
+    const aborted = await runCli(env, ['abort', 'app', 'K-22']);
+    assert.equal(aborted.code, 0, aborted.stderr);
+    const record = await readFile(join(jobDir, 'job.json'), 'utf8');
+    assert.equal((JSON.parse(record) as Job).state, 'aborted');
+    await writeFile(join(env.home, 'go'), '');
+    assert.deepEqual(await starting, { code: 'job_ended', message: 'The job for app/K-22 ended while it was starting.' });
+    assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), record);
+  } finally {
+    await writeFile(join(env.home, 'go'), '');
+    await stop(served);
+  }
+});
+
+// Starts in this process, so that one write of a start can fail. The Task has an image.
+
+const diskError = (code: string): Error => Object.assign(new Error(`${code}: it failed at /a/host/path`), { code });
+const NO_REVIEW = { SF_REVIEW: 'off' };
+const ACTIVE = [['with an Implementer', { code: {}, extra: NO_REVIEW }, 'working'], ['of own steps alone', {}, 'running_step']] as const;
+
+function preparing(name: string, options: Parameters<typeof world>[1], check: (run: World) => Promise<void>): void {
+  test(`preparation: ${name}`, TIMEOUT, async () => {
+    const run = await world([], options);
+    mock.method(console, 'error', () => undefined);
+    try {
+      await check(run);
+    } finally {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+      await run.cleanup();
+    }
+  });
+}
+
+// The image cannot be written into the job's folder. failed runs at that moment.
+function fullDisk(run: World, failed: () => void = () => {}): void {
+  const { rename } = fs;
+  mock.method(fs, 'rename', async (from: string, to: string) => {
+    if (String(to) === join(run.jobs.attachmentsDir(APP, TICKET), '1.png')) {
+      failed();
+      throw diskError('ENOSPC');
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+}
+
+const caught = (work: Promise<unknown>): Promise<{ code?: string; message: string }> => work.then(() => assert.fail('the start went on'), (error: Error) => error);
+const stateIn = (event: object): string | undefined => ('state' in event ? (event.state as { to: string }).to : undefined);
+const recordOf = (run: World): Promise<string> => readFile(join(run.dir, 'job.json'), 'utf8');
+
+preparing('an image that cannot be stored ends a job of own steps alone as failed with the code of the error alone, and starts no runner', {}, async (run) => {
+  fullDisk(run);
+  const { code, message } = await caught(run.start());
+  assert.deepEqual([code, message], ['start_failed', `${NOT_PREPARED} (ENOSPC). ${FIX_AND_RESTART}`]);
+  const job = await run.job();
+  assert.deepEqual([job.state, job.error], ['failed', { code, message }]);
+  assert.ok(existsSync(job.worktree!));
+  assert.notEqual(git(run.repo, 'branch', '--list', job.branch).trim(), '');
+  assert.deepEqual(runningJobs(await run.jobs.list()), []);
+  assert.deepEqual([await run.owner(), await run.prompts()], [undefined, []]);
+});
+
+preparing('an error without a system code is told without parentheses, and goes whole to the log', {}, async (run) => {
+  const error = Object.assign(new Error('Cannot use /a/host/path'), { code: 'ERR_INVALID_ARG_VALUE' });
+  mock.method(run.jobs, 'writeTaskCopy', () => Promise.reject(error));
+  const logged = mock.method(console, 'error', () => undefined);
+  assert.equal((await caught(run.start())).message, `${NOT_PREPARED}. ${FIX_AND_RESTART}`);
+  assert.equal((await run.job()).error?.message, `${NOT_PREPARED}. ${FIX_AND_RESTART}`);
+  assert.ok(logged.mock.calls.some(({ arguments: [first] }) => (first as unknown) === error));
+});
+
+for (const [name, options, active] of ACTIVE) {
+  preparing(`a job ${name} whose active state cannot be saved ends as failed`, options, async (run) => {
+    const write = run.jobs.write.bind(run.jobs);
+    mock.method(run.jobs, 'write', async (job: Job) => (job.state === active ? Promise.reject(diskError('EIO')) : write(job)));
+    const { code, message } = await caught(run.start());
+    assert.deepEqual([code, message], ['start_failed', `${NOT_PREPARED} (EIO). ${FIX_AND_RESTART}`]);
+    const { state, error } = await run.job();
+    assert.deepEqual([state, error], ['failed', { code, message }]);
+  });
+
+  preparing(`an error after the active state of a job ${name} was saved goes to the caller, and the record stays`, options, async (run) => {
+    const error = diskError('EIO');
+    let saved: string | undefined;
+    const append = run.jobs.appendEvent.bind(run.jobs);
+    mock.method(run.jobs, 'appendEvent', async (...args: Parameters<typeof append>) => {
+      if (stateIn(args[2]) === active) {
+        saved = await recordOf(run);
+        throw error;
+      }
+      return append(...args);
+    });
+    assert.equal(await caught(run.start()), error);
+    assert.equal((await run.job()).state, active);
+    assert.equal(await recordOf(run), saved);
+  });
+}
+
+for (const [name, fails, state, writes] of [
+  ['the record cannot be read', 'read', 'starting', []],
+  ['the failed state cannot be saved', 'write', 'starting', ['write failed']],
+  ['the event of the failed state cannot be written', 'event', 'failed', ['write failed', 'event failed']],
+] as const) {
+  preparing(`the caller gets the storage error when ${name}, and nothing is written again`, {}, async (run) => {
+    const error = diskError('EIO');
+    const seen: string[] = [];
+    let recovering = false;
+    const { jobs } = run;
+    const [read, write, append] = [jobs.read.bind(jobs), jobs.write.bind(jobs), jobs.appendEvent.bind(jobs)];
+    mock.method(jobs, 'read', async (...args: Parameters<typeof read>) => (recovering && fails === 'read' ? Promise.reject(error) : read(...args)));
+    mock.method(jobs, 'write', async (job: Job) => {
+      if (recovering) {
+        seen.push(`write ${job.state}`);
+      }
+      return recovering && fails === 'write' ? Promise.reject(error) : write(job);
+    });
+    mock.method(jobs, 'appendEvent', async (...args: Parameters<typeof append>) => {
+      if (recovering) {
+        seen.push(`event ${stateIn(args[2])}`);
+      }
+      return recovering && fails === 'event' ? Promise.reject(error) : append(...args);
+    });
+    fullDisk(run, () => { recovering = true; });
+    assert.equal(await caught(run.start()), error);
+    recovering = false;
+    assert.deepEqual([(await run.job()).state, seen], [state, writes]);
+  });
+}
+
+// The save of the active state fails, and the claim is not this start's any more: change gives the record then.
+function endedMeanwhile(run: World, change: (job: Job) => Job | undefined): () => string | undefined {
+  const write = run.jobs.write.bind(run.jobs);
+  let left: string | undefined;
+  mock.method(run.jobs, 'write', async (job: Job) => {
+    if (job.state !== 'working') {
+      return write(job);
+    }
+    const next = change((await run.jobs.read(APP, TICKET))!);
+    await (next === undefined ? rm(join(run.dir, 'job.json')) : write(next));
+    left = next === undefined ? undefined : await recordOf(run);
+    throw diskError('EIO');
+  });
+  return () => left;
+}
+const ENDED = `The job for ${APP}/${TICKET} ended while it was starting.`;
+
+for (const [name, change] of [
+  ['missing', () => undefined],
+  ['replaced by a later one', (job: Job): Job => ({ ...job, created_at: new Date(Date.parse(job.created_at) + 1000).toISOString() })],
+] as const) {
+  preparing(`a claim found ${name} after its active state could not be saved is left as it is, and the start says that it ended`, { code: {}, extra: NO_REVIEW }, async (run) => {
+    const left = endedMeanwhile(run, change);
+    const { code, message } = await caught(run.start());
+    assert.deepEqual([code, message], ['job_ended', ENDED]);
+    assert.equal(existsSync(join(run.dir, 'job.json')) ? await recordOf(run) : undefined, left());
+  });
+}
+
+preparing('a claim found ended there on a restart is left as it is, and the start also names the folder of the kept files', { code: { turns: [{ write: { 'new.txt': 'job\n' } }] }, extra: NO_REVIEW }, async (run) => {
+  await run.start();
+  await run.state('awaiting_review');
+  await run.abort();
+  const left = endedMeanwhile(run, (job) => ({ ...job, state: 'aborted' }));
+  const { code, message } = await caught(run.restart(true));
+  const folder = /^(.*) The files kept from the previous job are in (\S+)\.$/.exec(message);
+  assert.deepEqual([code, folder?.[1]], ['job_ended', ENDED]);
+  assert.equal(await readFile(join(folder![2]!, 'new.txt'), 'utf8'), 'job\n');
+  assert.equal(await recordOf(run), left());
 });
 
 test('coding rules: a Start, a Restart and the queue\'s own start are refused with rules_over_budget; a file in rules_skip does not count, and then sf restart starts the job', async () => {

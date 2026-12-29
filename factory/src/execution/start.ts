@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { getSystemErrorMap } from 'node:util';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, writeImages } from '../attachments.js';
 import type { Decider } from '../decision-records.js';
@@ -76,6 +77,12 @@ interface Claimed {
 }
 
 const FETCH_TIMEOUT_MS = 60_000;
+
+// The text of an unexpected error can hold host paths, so only the name of a system error is told.
+function codeNote(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return [...getSystemErrorMap().values()].some(([name]) => name === code) ? ` (${code})` : '';
+}
 
 export interface StartOptions {
   // The run queue's own start: the limit can refuse it, and a failed fetch leaves no job.
@@ -401,10 +408,11 @@ export class StartPart {
       const job = await this.#store.jobs.read(workspace.name, ticket);
       return job?.state === 'starting' && job.created_at === claimed.created ? job : undefined;
     };
+    const ended = `The job for ${workspace.name}/${ticket} ended while it was starting.`;
     const ownOrEnded = async (): Promise<Job> => {
       const job = await own();
       if (job === undefined) {
-        throw new FactoryError('job_ended', `The job for ${workspace.name}/${ticket} ended while it was starting.`);
+        throw new FactoryError('job_ended', ended);
       }
       return job;
     };
@@ -421,6 +429,26 @@ export class StartPart {
       throw new FactoryError(failure.code, `${failure.message}${keptNote}`);
     };
     const failLocked = (error: unknown): Promise<never> => this.#locks.locked(() => fail(error));
+    // Hold the operation lock. End the claim whose preparation threw after its rules were stored. When
+    // the active state was saved before the throw, the record stays. An error of this read or of the
+    // write goes to the caller, and nothing is written a second time.
+    const failPreparation = async (error: unknown, problem: string): Promise<never> => {
+      if (!(error instanceof FactoryError)) {
+        console.error(error);
+      }
+      const job = await this.#store.jobs.read(workspace.name, ticket);
+      const mine = job?.created_at === claimed.created;
+      if (mine && (job.state === 'working' || job.state === 'running_step')) {
+        throw error;
+      }
+      if (!mine || job.state !== 'starting') {
+        throw new FactoryError('job_ended', `${ended}${keptNote}`);
+      }
+      const failure = error instanceof FactoryError ? error : new FactoryError('start_failed', `${problem}${codeNote(error)}.`);
+      const message = `${failure.message} Fix it, then sf restart the ticket.${keptNote}`;
+      await this.#store.transition(job, 'failed', 'launch', { code: failure.code, message });
+      throw new FactoryError(failure.code, message);
+    };
     const baseCommit = await (blocked !== undefined ? failLocked(blocked)
       : this.#locks.gitLocked(workspace.name, () => this.#baseCommit(checkout, base, continues, buildsOn.commit, branch)).catch(failLocked));
     // Nothing can end the job between Git's work and the save. A failure is recorded before the
@@ -451,25 +479,35 @@ export class StartPart {
         await this.#store.transition(job, 'failed', 'launch', { code: failure.code, message });
         throw new FactoryError(failure.code, message);
       }
-      const findings = await this.#storeFindings(workspace.name, ticket);
-      job = { ...job, findings_checklist: findings === '' ? null : createHash('sha256').update(findings, 'utf8').digest('hex') };
-      // Retirement saves files only when it has a base commit, so kept implies earlierBase.
-      carried = kept === undefined ? undefined : await carryKept(kept, worktree, { from: earlierBase!, to: baseCommit, tmpRoot: join(this.#settings.config.stateDir, 'tmp') }, `${workspace.name}/${ticket}`);
-      // The workspace's own steps only read, so the Task and its images stay out of the worktree until an
-      // Implementer comes. The files that the restart carried over are in it already.
       const reading = startsReading(claimed.workflow);
-      job = await this.storeImages(job, claimed.images, !reading);
-      // In advisory mode, use the admitted text if a checkout edit adds a design claim
-      // that the frozen snapshot does not cover.
-      const text = claimed.approved ?? (await readFile(join(workspace.workCheckout, TASK_DIR, `${ticket}.md`), 'utf8').then((now) => (touchesDesign(now) ? claimed.admitted : now)));
-      const notes = text === undefined ? '' : await storeCheckNotes(this.#store.jobs, this.#settings.config.stateDir, workspace, job, text);
+      let findings = '';
+      let notes = '';
+      let problem = 'The job could not be prepared';
+      try {
+        findings = await this.#storeFindings(workspace.name, ticket);
+        job = { ...job, findings_checklist: findings === '' ? null : createHash('sha256').update(findings, 'utf8').digest('hex') };
+        // Retirement saves files only when it has a base commit, so kept implies earlierBase.
+        carried = kept === undefined ? undefined : await carryKept(kept, worktree, { from: earlierBase!, to: baseCommit, tmpRoot: join(this.#settings.config.stateDir, 'tmp') }, `${workspace.name}/${ticket}`);
+        // The workspace's own steps only read, so the Task and its images stay out of the worktree until an
+        // Implementer comes. The files that the restart carried over are in it already.
+        job = await this.storeImages(job, claimed.images, !reading);
+        // In advisory mode, use the admitted text if a checkout edit adds a design claim
+        // that the frozen snapshot does not cover.
+        const text = claimed.approved ?? (await readFile(join(workspace.workCheckout, TASK_DIR, `${ticket}.md`), 'utf8').catch((error: unknown) => {
+          problem = `The Task file of ${workspace.name}/${ticket} could not be read`;
+          throw error;
+        }).then((now) => (touchesDesign(now) ? claimed.admitted : now)));
+        notes = text === undefined ? '' : await storeCheckNotes(this.#store.jobs, this.#settings.config.stateDir, workspace, job, text);
+        await (reading ? keepCarriedFiles(this.#store.jobs.dir(workspace.name, ticket), claimed.workflow, ticket, carried) : undefined);
+        job = await this.syncTask(workspace, job, text, !reading);
+        job = await (reading ? this.#store.transition(job, 'running_step', 'launch') : this.#store.transition(job, 'working', 'launch'));
+      } catch (error) {
+        return await failPreparation(error, problem);
+      }
       if (reading) {
-        await keepCarriedFiles(this.#store.jobs.dir(workspace.name, ticket), claimed.workflow, ticket, carried).catch(fail);
-        job = await this.#store.transition(await this.syncTask(workspace, job, text, false), 'running_step', 'launch');
         await this.#runner.serveRunners().ensure(workspace.name, ticket); // Its pickup enters the workflow.
         return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };
       }
-      job = await this.#store.transition(await this.syncTask(workspace, job, text), 'working', 'launch');
       const prompt = factoryPrompt(firstPrompt(ticket, carried?.written ?? [], turnSkills(await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket)), 'implement'), findings, carried, notes), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
       await this.#runner.serveRunners().queue(workspace.name, ticket, { kind: 'turn', prompt, ...(images.length > 0 ? { images } : {}) });

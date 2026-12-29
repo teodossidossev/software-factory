@@ -243,6 +243,12 @@ Label example:
   stopped, its cost and the first sentence of the explanation, or why there is none. A reading that
   failed counts in both sums. The newest ten show, then “Show all”. When the explanations are turned
   off, the card says so above what it has. It is a part of its own with its own Retry.
+- An open proposal has the buttons “Yes” and “No”. Yes on a change that needs a ticket opens New ticket
+  with the text filled in. On a setting, and for a workspace that plans in Jira, it opens a line under the
+  proposal that says where the text goes, with “Copy” and “Done”. The answered ones stand below the open
+  ones in the closed part “Answered 3”, the newest first, each as it was, with its answer, the day and,
+  after a Yes, its ticket. A No has the button “Yes” there. The card counts the open ones, and both lists
+  follow the chosen workspace. After an answer the focus is on the card's title.
 - Every other number stands in its table, which is closed at first; there the runs that completed
   without a change have a part of their own: their number, median time and cost over the period, and a
   table with the number of each week. The weeks and the jobs are read apart: each part shows when it
@@ -306,6 +312,13 @@ Label example:
   and the round and time of the quote, then who read it, after which round and for how much. A claim that is
   a guess says so. The same stands in the opened row of Stats. A redraw of the same job keeps what the user
   chose.
+- A job that is far above the usual before its end says so in one line: on its page above “Rounds and
+  waiting”, in sight without a click, and on its card under the state, also in a folded group. The line is
+  “Out of the usual for its size: $64.10 so far (usual $19.00) · 4 your message, 2 review findings”. It
+  names each measure that is far above, the cost, then the rounds, then the Codex gate tokens, and after
+  them what began the later rounds, the greatest number first. It says “for its workspace” when the job was
+  compared with jobs of every size. “so far” stands beside the cost of a job that works, and “at least”
+  before one that is not fully known. It is words and not only a colour, and it goes when the job ends.
 - A step's picture uses the Task picture's thumbnail and size limit and opens in a new tab, as the
   evidence of the job page does. Sound uses the browser's named player. Text starts closed and opens
   as plain text, with a word when some was left out. A file that is there has Download beside its

@@ -15,6 +15,7 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   'settings/workspaces': () => openSettings('workspaces'),
   workflows: () => openWorkflows(),
   'settings/skills': () => openSettings('skills'),
+  'settings/checks': () => openSettings('checks'),
   'settings/digest': () => openSettings('digest'),
   'settings/worklog': () => openSettings('worklog'),
 };
@@ -23,7 +24,7 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
 // and an archived merge request have their ticket's.
 const PAGE_NAMES: Readonly<Record<string, string>> = {
   board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflows: 'Workflows', workflow: 'Workflow settings', 'new-ticket': 'New ticket',
-  'settings/workspaces': 'Workspaces', 'settings/skills': 'Skills', 'settings/digest': 'Digest settings', 'settings/worklog': 'Worklog settings',
+  'settings/workspaces': 'Workspaces', 'settings/skills': 'Skills', 'settings/checks': 'Checks', 'settings/digest': 'Digest settings', 'settings/worklog': 'Worklog settings',
 };
 const ENTRY_OF: Readonly<Record<string, string>> = {
   board: 'open-board', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
@@ -328,7 +329,7 @@ function openSettingsMenu(last = false): void {
   byId('settings-menu').hidden = false;
   byId('open-settings').setAttribute('aria-expanded', 'true');
   settingsMenuItems().at(last ? -1 : 0)?.focus();
-  readMenuSkills();
+  readMenuLines();
 }
 function closeSettingsMenu(focus: boolean): boolean {
   if (!settingsMenuOpen) {

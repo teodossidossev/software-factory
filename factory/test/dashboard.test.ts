@@ -20,6 +20,7 @@ import {
 import { POST_ROUTES, type RouteName } from '../src/dashboard-routes.js';
 import { FactoryError } from '../src/errors.js';
 import { explanationPath } from '../src/explain.js';
+import { kindId, writeKinds } from '../src/findings-kinds.js';
 import { answerQuestion, askQuestion, readCoordinator, setLink, setStatus } from '../src/coordinator.js';
 import { coordinatorView } from '../src/dashboard-reads.js';
 import { Landings, LANDINGS_READ_MS } from '../src/dashboard-landings.js';
@@ -180,8 +181,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // job-own-steps.js, right after job-rounds.js; SF-654: the page of Stats, stats-page.js,
     // between reports.js, whose helpers it uses, and goals.js, the weekly part it shows; what the page
     // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js;
-    // the change of a workspace's default from its row, workflow-default.js, right after workflows.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'archived-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'settings.js', 'health.js', 'main.js']);
+    // the change of a workspace's default from its row, workflow-default.js, right after workflows.js;
+    // the page Checks, checks.js, right after skills.js and before settings.js, which reads both).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'archived-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'checks.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -603,6 +605,43 @@ test('dashboard: GET api/skills has where each skill is used and the coordinator
       }
     });
   });
+});
+
+test('dashboard: GET api/checks, one entry for each registered workspace in the order of their names, with its kinds, with none, or with a file that cannot be read; never the places of the findings; an empty list without a workspace; a query is an empty 404; a registry that cannot be read is its error', async () => {
+  await withCoordinatorEnv('dash-checks-config', () => withDashboard('dash-checks', fakeActions(), async (dashboard, { state }) => {
+    const url = new URL('api/checks', dashboard.url);
+    const read = async (): Promise<unknown> => {
+      const reply = await fetchRaw(url);
+      assert.equal(reply.status, 200);
+      return JSON.parse(reply.body);
+    };
+    assert.deepEqual(await read(), []);
+
+    // Registered in another order than the answer's.
+    await saveRegistry({ workspaces: Object.fromEntries(['web', 'app', 'lib'].map((name) => [name, { read_checkout: temp }])) }, process.env.SF_CONFIG_DIR);
+    const kind = (sentence: string, check: 'rule' | 'code', examples: Array<{ ticket: string; problem: string }>) => ({ id: kindId(sentence), sentence, check, findings: 5, tickets: 3, examples });
+    const kinds = [
+      kind('Test every new error path.', 'code', [{ ticket: 'A-9', problem: 'No test <b>fails</b> the read.' }, { ticket: 'A-7', problem: 'The write has no test.' }]),
+      kind('Remove the output of a search for a fault.', 'rule', []),
+    ];
+    const places = [{ ticket: 'A-9', run: '2026-12-20T08:00:00.000Z', iteration: 2, finding: 'R4', path: 'src/private-place.ts' }];
+    await mkdir(join(state, 'findings'), { recursive: true });
+    await writeKinds(state, 'app', { date: '2026-12-29', list_sha256: 'a'.repeat(64), findings: 42, tickets: 17, kinds: kinds.map((each) => ({ ...each, places })) });
+    // Valid JSON without the fields of a file of kinds.
+    await writeFile(join(state, 'findings', 'web.json'), '{"schema_version":1}\n');
+    const app = { workspace: 'app', state: 'kinds', date: '2026-12-29', findings: 42, tickets: 17, kinds };
+    const lib = { workspace: 'lib', state: 'none', date: null, findings: null, tickets: null, kinds: [] };
+    assert.deepEqual(await read(), [app, lib, { ...lib, workspace: 'web', state: 'unreadable' }]);
+    assert.doesNotMatch((await fetchRaw(url)).body, /private-place|places|sha256|2026-12-20/);
+
+    for (const query of ['?x=1', '?workspace=app']) {
+      const refused = await fetchRaw(new URL(`api/checks${query}`, dashboard.url));
+      assert.deepEqual([refused.status, refused.body], [404, ''], query);
+    }
+    await writeFile(join(process.env.SF_CONFIG_DIR!, 'workspaces.json'), '{ nope');
+    const broken = await fetchRaw(url);
+    assert.deepEqual([broken.status >= 400, JSON.parse(broken.body).error.code], [true, 'registry_invalid']);
+  }));
 });
 
 test('dashboard (SF-117, SF-654): GET api/stats with days 7, 30 or 90, or weeks 6 or 12, and a workspace; both, a repeated key, any other query or a longer path is an empty 404; POST is 405', async () => {

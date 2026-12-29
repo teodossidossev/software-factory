@@ -330,7 +330,7 @@ test('workflow client: #workflow is Workflow settings: it opens with the focus o
   assert.deepEqual(page.document.querySelectorAll('.topbar .tabs > a').map((link) => link.getAttribute('href')), ['#board', '#stats', '#digest', '#worklog']);
   assert.deepEqual([page.$('open-settings').tagName, page.$('open-settings').getAttribute('aria-haspopup'), page.$('open-settings').getAttribute('aria-current')], ['BUTTON', 'menu', 'page']);
   assert.deepEqual(page.$('settings-menu').querySelectorAll('a').map((link) => [link.getAttribute('role'), link.getAttribute('href'), link.querySelector('b')!.textContent]), [
-    ['menuitem', '#settings/workspaces', 'Workspaces'], ['menuitem', '#workflows', 'Workflows'], ['menuitem', '#settings/skills', 'Skills'], ['menuitem', '#settings/digest', 'Digest settings'], ['menuitem', '#settings/worklog', 'Worklog settings'],
+    ['menuitem', '#settings/workspaces', 'Workspaces'], ['menuitem', '#workflows', 'Workflows'], ['menuitem', '#settings/skills', 'Skills'], ['menuitem', '#settings/checks', 'Checks'],['menuitem', '#settings/digest', 'Digest settings'], ['menuitem', '#settings/worklog', 'Worklog settings'],
   ]);
   // The page is no entry of the select, which says where it stands in a line that cannot be chosen.
   assert.deepEqual([page.$('page-select').value, page.$('page-none').textContent, page.$('page-none').hidden, page.document.title], ['', 'Workflows › Workflow settings', false, 'Workflow settings · Software Factory']);

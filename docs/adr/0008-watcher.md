@@ -118,6 +118,9 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   workspaces, and from the titles of the jobs that were pushed in that time. A pushed change counts as made,
   because not every workspace records the merge. A cause that one of these changes has removed is left out. When this is more than the input of a model may hold, the oldest titles
   are left out first, then the oldest claims.
+- What no change of code, of a setting or of how Tasks are written would have prevented gives no proposal,
+  such as a new wish of the user. When there are more causes than places, those of several jobs go before
+  those of one.
 - A proposal says where its change belongs: to a ticket in a registered workspace, or to a setting with the
   place where it is changed. It says on which day its cause was last seen, which is the last change of
   state of the newest of its jobs.
@@ -126,8 +129,10 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   stands first, at equal cost the longest waiting.
 - A proposal keeps a copy of its proof, so it can still be read when a job is read again.
 - When a renewal has failed twice, the proposals of before stay and the page says why. A usage limit or the
-  end of the service leaves nothing behind, as for a reading.
-- A renewal belongs to no workspace, like a digest, and Stats counts it in the same way.
+  end of the service leaves nothing behind, as for a reading. When a renewal cannot be saved, the next one
+  comes after the next start of the service.
+- A renewal belongs to no workspace, like a digest, and Stats counts it in the same way. The attempts of
+  120 days are kept for this, because Stats shows at most 90.
 
 It comes in five parts: the counts on the job's page, the explanations, the proposals, Yes and No, and
 the mark on a job that passes three times its usual while it runs, with a comparison by story points. The

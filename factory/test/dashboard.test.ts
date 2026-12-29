@@ -66,6 +66,7 @@ import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import type { OverlayPreview } from '../src/workflow-overlay.js';
 import type { Predicate, Step } from '../src/workflow-schema.js';
 import { tryLock } from '../src/pid-lock.js';
+import type { WatcherAnswer } from '../src/watcher-proposals.js';
 import type { WatcherRecord, WatcherView } from '../src/watcher-records.js';
 import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
@@ -4229,6 +4230,30 @@ test('dashboard: the answer of a job has the explanation of its own run without 
     await saveWatched(jobs, 'T-1', { ...record, read_at: '2026-02-30T10:00:00.000Z' });
     assert.equal(await watcherOf(), undefined);
   });
+});
+
+test('dashboard: GET api/watcher answers with the proposals whatever the weeks and the workspace: null before the first try, then those of the file without the attempts, each claim with what its run is now, and "unreadable" for a cut file beside the readings', async () => {
+  await withCoordinatorEnv('dash-proposals-config', () => withDashboard('dash-proposals', fakeActions(), async (dashboard, { jobs, job }) => {
+    const queries = ['weeks=6', 'weeks=12', 'weeks=6&workspace=web'];
+    const read = async (query: string): Promise<WatcherAnswer> => JSON.parse((await fetchRaw(new URL(`api/watcher?${query}`, dashboard.url))).body) as WatcherAnswer;
+    for (const query of queries) {
+      assert.equal((await read(query)).proposals, null, query);
+    }
+    const claim = (ticket: string, run: string) => ({ workspace: 'app', ticket, title: 'The demo', run, kind: 'other', guess: false, text: 'A cause.', quote: 'A quote.', round: 2, at: '2026-11-01T11:00:00.000Z' });
+    const proposal = {
+      title: 'Change it', change: 'So that it goes on.', where: 'setting', workspace: null, place: 'the rules', usd: 3, complete: false, waited_ms: 60_000, last_seen: '2026-11-01T11:00:00.000Z',
+      proof: [claim('T-1', job.created_at), claim('T-1', '2026-10-01T10:00:00.000Z')],
+    };
+    const file = { tried_at: '2026-11-03T10:00:00.000Z', error: 'It broke.', renewed_at: '2026-11-02T10:00:00.000Z', model: 'claude-sonnet-5-5', jobs: 2, cost: { usd: 0.32, complete: true }, proposals: [proposal] };
+    const path = join(jobs.root, '..', 'watcher-proposals.json');
+    await writeFile(path, JSON.stringify({ ...file, attempts: [{ at: '2026-11-03T10:01:00.000Z', usd: 0.2 }] }));
+    for (const query of queries) {
+      assert.deepEqual((await read(query)).proposals, { ...file, proposals: [{ ...proposal, proof: proposal.proof.map((one, index) => ({ ...one, standing: ['current', 'gone'][index] })) }] }, query);
+    }
+    await writeFile(path, JSON.stringify(file).slice(0, -20));
+    const cut = await read('weeks=6');
+    assert.deepEqual([cut.proposals, cut.on, cut.readings], ['unreadable', true, []]);
+  }));
 });
 
 test('dashboard: GET api/watcher with weeks 6 or 12 and a workspace answers the readings of the period, whether the explanations are on, and both sums; any other query or a longer path is an empty 404, POST is 405; a registry that cannot be read is its error', async () => {

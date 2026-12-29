@@ -159,7 +159,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   const timers = serveTimers({ stateDir: config.stateDir, configDir: configDir(), digests, exclusive: (work) => execution.exclusive(work), onChange: () => dashboard?.refreshSetup(),
     claudePath: config.claudePath, model: config.reviewModel });
   const explainer = new Explainer({ jobs, configDir: configDir(), claudePath: config.claudePath, onWritten: (workspace, ticket) => dashboard?.refreshJob(workspace, ticket) });
-  const watcher = new Watcher({ jobs, configDir: configDir(), claudePath: config.claudePath, onWritten: (workspace, ticket) => dashboard?.refreshJob(workspace, ticket) });
+  const watcher = new Watcher({ jobs, stateDir: config.stateDir, configDir: configDir(), claudePath: config.claudePath, onWritten: (workspace, ticket) => dashboard?.refreshJob(workspace, ticket) });
   const runQueue = new RunQueue(queueStore, execution, setup, jobs, {
     onChange: () => dashboard?.refreshSetup(),
     notify: (notification) => sendNotification(notification, notifyConfig()),

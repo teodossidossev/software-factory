@@ -1,14 +1,17 @@
 // Why a job was expensive or had stopped, as watcher.js draws it, run under node:vm against the fake page
 // of test/support/fake-dom.ts: the explanation on top of "Rounds and waiting" of the job page (its claims
-// with their proof, who read it, when the part opens by itself and when it stays as the user left it), and
-// the card "Expensive and stopped jobs" of Stats (its line about the price, its rows, "Show all", its own
-// read with its Retry, and what goes when the period or the workspace changes). Script checks, not browser
-// acceptance: the layout is in the page pictures of #stats and #fixture/SF-3.
+// with their proof, who read it, when the part opens by itself and when it stays as the user left it), the
+// card "Expensive and stopped jobs" of Stats (its line about the price, its rows, "Show all", its own read
+// with its Retry, and what goes when the period or the workspace changes), and the card "Proposals" above it
+// (what each says, where its tickets lead, what stands without one, and what stays when the period, the
+// workspace or the renewal changes). Script checks, not browser acceptance: the layout is in the page
+// pictures of #stats and #fixture/SF-3.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { goalsAnswer } from '../src/dashboard-fixture-stats.js';
 import type { RoundCauses } from '../src/round-causes.js';
-import type { WatcherClaim, WatcherReading, WatcherShown, WatcherView } from '../src/watcher-records.js';
+import type { ShownProof, ShownProposal, ShownProposals, WatcherAnswer } from '../src/watcher-proposals.js';
+import type { WatcherClaim, WatcherReading, WatcherShown } from '../src/watcher-records.js';
 import { served, servedDetail } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
@@ -135,9 +138,9 @@ test('watcher client: an explanation that comes while the page is open shows and
 const readingOf = (ticket: string, extra: Partial<WatcherReading> = {}): WatcherReading => ({ ...shownOf(), workspace: 'app', ticket, title: `Title ${ticket}`, state: 'pushed', archived: false, ...extra });
 // Twelve readings, the newest first; the third failed.
 const TWELVE = Array.from({ length: 12 }, (_, index) => readingOf(`R-${index + 1}`, index === 2 ? { ...FAILED, stopped: true, cost: { usd: 0.31, complete: true } } : {}));
-const viewOf = (readings: WatcherReading[], extra: Partial<WatcherView> = {}): WatcherView => ({
+const viewOf = (readings: WatcherReading[], extra: Partial<WatcherAnswer> = {}): WatcherAnswer => ({
   generated_at: '2026-11-07T12:07:00.000Z', period: { from: '2026-09-28', to: '2026-11-07' }, on: true,
-  cost: { usd: readings.reduce((sum, { cost }) => sum + cost.usd!, 0), complete: true }, job: { usd: readings.reduce((sum, { job }) => sum + job.usd!, 0), complete: true }, readings, ...extra,
+  cost: { usd: readings.reduce((sum, { cost }) => sum + cost.usd!, 0), complete: true }, job: { usd: readings.reduce((sum, { job }) => sum + job.usd!, 0), complete: true }, readings, proposals: null, ...extra,
 });
 const statsPayload = (weeks = 6) => ({
   generated_at: '2026-11-07T12:05:00.000Z', days: null, weeks, workspace: null, period: { from: '2026-09-28', to: '2026-11-07' }, workspaces: ['app', 'web'], now: { running: 0, waiting_for_you: 0, paused: 0, queued: null },
@@ -159,7 +162,7 @@ async function answer(page: Page, path: string, data: unknown, status = 200): Pr
   await page.flush();
 }
 // Stats with its jobs read; the weeks and, without data, the explanations stay pending.
-async function openStats(data?: WatcherView): Promise<Page> {
+async function openStats(data?: WatcherAnswer): Promise<Page> {
   const jobs = [jobRow()];
   const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs, landings: [] } : undefined));
   page.location.hash = '#stats';
@@ -252,13 +255,13 @@ test('watcher client: a row leads where the table of the jobs leads: to the job,
   assert.deepEqual(rows(page).map((row) => row.querySelector('details')!.open), [true, false, false]);
 });
 
-test('watcher client: the card stands between the warnings and the jobs. A failed read of it leaves the weeks, the warnings and the jobs in use and keeps its rows with the time of their read; its Retry reads it alone', async () => {
+test('watcher client: the card stands between the proposals and the jobs. A failed read of it leaves the weeks, the warnings and the jobs in use and keeps its rows with the time of their read; its Retry reads it alone', async () => {
   const page = await openStats(viewOf(TWELVE.slice(0, 2)));
   // The weekly delivery of the page pictures: its charts stand from here on.
   await answer(page, 'api/goals', goalsAnswer(null));
   const charts = (): number => view(page).querySelectorAll('.gl-chart').length;
   assert.equal(charts(), 3);
-  assert.deepEqual(view(page).querySelectorAll('.st-card').map((one) => one.querySelector('h3')!.textContent), ['Warnings 1', 'Expensive and stopped jobs 2', 'Jobs 1']);
+  assert.deepEqual(view(page).querySelectorAll('.st-card').map((one) => one.querySelector('h3')!.textContent), ['Warnings 1', 'Proposals 0', 'Expensive and stopped jobs 2', 'Jobs 1']);
   find(page, 'refresh')!.click();
   assert.equal(standing(page), `${READ} · Updating…`);
   await answer(page, 'api/stats', statsPayload());
@@ -328,4 +331,158 @@ test('watcher client: an answer that comes after the page was left draws nothing
   await page.flush();
   page.$('open-stats').click();
   assert.deepEqual([rows(page).length, find(page, 'watch-all')!.textContent], [10, 'Show all 12']);
+});
+
+// The proposals on Stats
+
+const proofOf = (ticket: string, extra: Partial<ShownProof> = {}): ShownProof => ({
+  workspace: 'app', ticket, title: `Title ${ticket}`, run: RUN, kind: 'repeated_work', guess: false, text: `Cause of ${ticket}.`, quote: 'Write the tests again.', round: 2, at: '2026-11-01T11:05:00.000Z', standing: 'current', ...extra,
+});
+const proposalOf = (title: string, extra: Partial<ShownProposal> = {}): ShownProposal => ({
+  title, change: `Change of ${title}.`, where: 'ticket', workspace: 'app', place: null, usd: 15, complete: true, waited_ms: 0, last_seen: '2026-11-05T23:30:00.000Z', proof: [proofOf('R-1')], ...extra,
+});
+const proposalsOf = (proposals: ShownProposal[] | null, extra: Partial<ShownProposals> = {}): ShownProposals => ({
+  tried_at: '2026-11-07T04:05:00.000Z', error: null, renewed_at: '2026-11-07T04:05:00.000Z', model: 'claude-sonnet-5-5', jobs: 14, cost: { usd: 0.32, complete: true }, proposals, ...extra,
+});
+const NEVER: Partial<ShownProposals> = { renewed_at: null, model: null, jobs: null, cost: null };
+const withProposals = (proposals: WatcherAnswer['proposals']): WatcherAnswer => viewOf([], { proposals });
+const board = (page: Page): FakeElement | null => cardOf(page, 'Proposals');
+const items = (page: Page): FakeElement[] => board(page)!.querySelectorAll('.wt-proposals > li');
+const titles = (page: Page): string[] => items(page).map((item) => item.querySelector('.wt-title')!.textContent);
+const proofIn = (item: FakeElement): FakeElement => item.querySelector('details')!;
+// The words of the card outside the proposals: the line at the heading, then the others.
+const wordsOf = (page: Page): string[] => [board(page)!.querySelector('.st-card-head')!, ...(board(page)!.children as FakeElement[]).filter((node) => node.tagName === 'P')].map((node) => node.textContent);
+const DAYS = 'From the jobs of the 30 days up to the last renewal, whatever weeks are chosen.';
+const OTHERS = ' The amounts include the jobs of other workspaces.';
+const RENEWED = 'Renewed 2026-11-07 06:05 from 14 jobs by claude-sonnet-5-5 · $0.32';
+function chooseWorkspace(page: Page, name: string): void {
+  page.$('workspace-filter').value = name;
+  page.$('workspace-filter').dispatch('change');
+}
+function open(details: FakeElement): void {
+  details.open = true;
+  details.dispatch('toggle');
+}
+
+test('watcher client: three proposals in their order: each has its title, amount, tickets, the local day on which it was last seen, the change and where it belongs, and a closed proof; the days of the jobs stand above them and the renewal below', async () => {
+  const page = await openStats(withProposals(proposalsOf([
+    proposalOf('First', { usd: 41.2, waited_ms: 23_400_000, workspace: 'software-factory', proof: [proofOf('R-1'), proofOf('R-3', { workspace: 'web' }), proofOf('R-1', { text: 'Another cause.', guess: true, title: null })] }),
+    proposalOf('Second <b>', { change: 'One <img src=x>\nTwo', where: 'setting', workspace: null, place: 'the rules for Tasks', last_seen: '2026-11-04T10:00:00.000Z' }), proposalOf('Third', { usd: 0, where: 'setting', place: 'its rules' }),
+  ])));
+  assert.deepEqual(wordsOf(page), [`Proposals 3${DAYS}`, RENEWED]);
+  assert.deepEqual([board(page)!.querySelector('.wt-proposals')!.tagName, board(page)!.querySelectorAll('img, b')], ['OL', []]);
+  const told = items(page).map((item) => (item.children as FakeElement[]).slice(0, -1).map((node) => (node.className === 'wt-line' ? (node.children as FakeElement[]).map((one) => one.textContent) : node.textContent)));
+  assert.deepEqual(told, [
+    ['First', 'Could have saved up to $41.20 and 6 h 30 min of waiting.', ['R-1app', 'R-3web', 'Last seen 2026-11-06'], 'Change of First.', 'A ticket in software-factory'],
+    ['Second <b>', 'Could have saved up to $15.00.', ['R-1', 'Last seen 2026-11-04'], 'One <img src=x>\nTwo', 'A setting: the rules for Tasks'],
+    ['Third', 'No saving was counted.', ['R-1', 'Last seen 2026-11-06'], 'Change of Third.', 'A setting of app: its rules'],
+  ]);
+  assert.deepEqual(items(page).map((item) => [proofIn(item).open, proofIn(item).querySelector('summary')!.textContent]), [[false, 'Proof'], [false, 'Proof'], [false, 'Proof']]);
+  assert.deepEqual(claimsOf(proofIn(items(page)[0]!)), [
+    [['Repeated work', 'Cause of R-1.'], 'Write the tests again.', 'Round 2 · 2026-11-01 13:05'], [['Repeated work', 'Cause of R-3.'], 'Write the tests again.', 'Round 2 · 2026-11-01 13:05'], [['Repeated work', 'Guess', 'Another cause.'], 'Write the tests again.', 'Round 2 · 2026-11-01 13:05'],
+  ]);
+  assert.deepEqual(proofIn(items(page)[0]!).querySelectorAll('.wt-claim .wt-line').map((line) => (line.children as FakeElement[]).map((one) => one.textContent)), [['R-1', 'Title R-1', 'app'], ['R-3', 'Title R-3', 'web'], ['R-1', 'app']]);
+});
+
+test('watcher client: the amount of a proposal leaves out a part that would show as zero and says when a cost is not fully known', async () => {
+  const page = await openStats();
+  for (const [usd, complete, waited, words] of [
+    [3, false, 0, 'Could have saved up to $3.00, without the costs that are not known.'], [0, false, 18_000_000, 'Could have saved up to 5 h 0 min of waiting, without the costs that are not known.'],
+    [41.2, false, 23_400_000, 'Could have saved up to $41.20 and 6 h 30 min of waiting, without the costs that are not known.'], [0, true, 18_000_000, 'Could have saved up to 5 h 0 min of waiting.'],
+    [0, false, 0, 'The cost of its rounds is not fully known.'], [0, true, 20_000, 'No saving was counted.'], [0.004, true, 0, 'No saving was counted.'], [0.004, true, 60_000, 'Could have saved up to 1 min of waiting.'], [0.006, true, 0, 'Could have saved up to $0.01.'],
+  ] as const) {
+    await answer(page, 'api/watcher', withProposals(proposalsOf([proposalOf('One', { usd, complete, waited_ms: waited })])));
+    assert.equal(items(page)[0]!.querySelector('.wt-saving')!.textContent, words);
+    find(page, 'refresh')!.click();
+  }
+});
+
+test('watcher client: where no proposal shows one sentence says why; a try that failed stands above the rest with its day and reason, and the line of the last renewal stays below; the price says what is not known', async () => {
+  const page = await openStats();
+  assert.equal(board(page), null);
+  const failed = { tried_at: '2026-11-08T22:30:00.000Z', error: 'it took longer than 4 minutes' };
+  const FAILURE = 'Could not renew the proposals on 2026-11-09: it took longer than 4 minutes';
+  const YET = 'No proposals yet. They come once a day, after an expensive or stopped job was read.';
+  const NONE = 'No proposal for the jobs of these days.';
+  for (const [proposals, words] of [
+    [null, [`Proposals 0${DAYS}`, YET]], ['unreadable', [`Proposals ${DAYS}`, 'The proposals could not be read.']], [proposalsOf(null, { ...failed, ...NEVER }), [`Proposals 0${DAYS}`, FAILURE, YET]],
+    [proposalsOf([]), [`Proposals 0${DAYS}`, NONE, RENEWED]], [proposalsOf([], failed), [`Proposals 0${DAYS}`, FAILURE, NONE, RENEWED]], [proposalsOf([proposalOf('One')], failed), [`Proposals 1${DAYS}`, FAILURE, RENEWED]],
+    [proposalsOf([], { jobs: 1, cost: { usd: 0.32, complete: false } }), [`Proposals 0${DAYS}`, NONE, 'Renewed 2026-11-07 06:05 from 1 job by claude-sonnet-5-5 · at least $0.32']],
+    [proposalsOf([], { cost: { usd: null, complete: false } }), [`Proposals 0${DAYS}`, NONE, 'Renewed 2026-11-07 06:05 from 14 jobs by claude-sonnet-5-5 · price not known']],
+  ] as const) {
+    await answer(page, 'api/watcher', withProposals(proposals as WatcherAnswer['proposals']));
+    assert.deepEqual(wordsOf(page), words);
+    find(page, 'refresh')!.click();
+  }
+  // Nothing of it stands above the failure but the heading.
+  await answer(page, 'api/watcher', withProposals(proposalsOf([proposalOf('One')], failed)));
+  assert.deepEqual((board(page)!.children as FakeElement[]).map(({ tagName }) => tagName), ['DIV', 'P', 'OL', 'P']);
+  chooseWorkspace(page, 'web');
+  assert.deepEqual(wordsOf(page), [`Proposals 0${DAYS}${OTHERS}`, FAILURE, 'No proposal has a ticket of web.', RENEWED]);
+  await answer(page, 'api/watcher', withProposals(proposalsOf([])));
+  assert.deepEqual(wordsOf(page), [`Proposals 0${DAYS}${OTHERS}`, NONE, RENEWED]);
+});
+
+test('watcher client: a workspace shows the proposals that have a ticket of it at once, with their whole amounts; twelve weeks change nothing; both stay while the answer is awaited and when it fails, and a late one of the choice before is dropped', async () => {
+  const three = proposalsOf([
+    proposalOf('App', { usd: 30 }), proposalOf('Both', { usd: 20, workspace: 'web', proof: [proofOf('R-1'), proofOf('R-1', { workspace: 'web' })] }), proposalOf('Web', { usd: 10, proof: [proofOf('R-5', { workspace: 'web' })] }),
+  ]);
+  const page = await openStats(withProposals(three));
+  const before = wordsOf(page);
+  find(page, 'weeks-12')!.click();
+  assert.deepEqual([titles(page), wordsOf(page), card(page)], [['App', 'Both', 'Web'], before, null]);
+  await answer(page, 'api/watcher', '', 500);
+  assert.deepEqual([titles(page), wordsOf(page)], [['App', 'Both', 'Web'], before]);
+
+  find(page, 'refresh')!.click();
+  const late = readsOf(page, 'api/watcher').at(-1)!;
+  chooseWorkspace(page, 'web');
+  const ofWeb = (): void => {
+    assert.deepEqual([titles(page), wordsOf(page)], [['Both', 'Web'], [`Proposals 2${DAYS}${OTHERS}`, RENEWED]]);
+    assert.equal(items(page)[0]!.querySelector('.wt-saving')!.textContent, 'Could have saved up to $20.00.');
+    // The same ticket in two workspaces is two tickets.
+    assert.deepEqual(items(page)[0]!.querySelectorAll('.wt-of').map((one) => one.textContent), ['R-1app', 'R-1web']);
+  };
+  ofWeb();
+  await page.flush();
+  late.respond(200, withProposals(null));
+  await page.flush();
+  ofWeb();
+  await answer(page, 'api/watcher', '', 500);
+  ofWeb();
+  chooseWorkspace(page, 'app');
+  assert.deepEqual(titles(page), ['App', 'Both']);
+  await answer(page, 'api/watcher', withProposals(proposalsOf([proposalOf('New')], { renewed_at: '2026-11-08T04:05:00.000Z' })));
+  assert.deepEqual(titles(page), ['New']);
+});
+
+test('watcher client: a ticket of a proposal leads where that run is now: to the job, to the archived Task, or nowhere when the archive has it no more or the run is gone; above the proof its run that began last counts, in the proof the one of the claim', async () => {
+  const early = '2026-10-01T10:00:00.000Z';
+  const page = await openStats(withProposals(proposalsOf([proposalOf('One', {
+    proof: [
+      proofOf('R-1', { run: early, standing: 'gone' }), proofOf('R-1'), proofOf('R-2', { standing: 'archived' }), proofOf('R-9', { standing: 'archived' }), proofOf('R-3', { standing: 'gone' }), proofOf('R-3', { run: early }),
+    ],
+  })])));
+  const leads = (node: FakeElement): unknown[] => [node.textContent, node.tagName, node.tagName === 'A' ? node.href : null, node.dataset.task ?? null];
+  const [r1, r2, r9, r3] = [['R-1', 'A', '#app/R-1', null], ['R-2', 'BUTTON', null, 'app/R-2'], ['R-9', 'SPAN', null, null], ['R-3', 'SPAN', null, null]];
+  assert.deepEqual(items(page)[0]!.querySelectorAll('.wt-of .st-tkey').map(leads), [r1, r2, r9, r3]);
+  assert.deepEqual(proofIn(items(page)[0]!).querySelectorAll('.st-tkey').map(leads), [['R-1', 'SPAN', null, null], r1, r2, r9, r3, ['R-3', 'A', '#app/R-3', null]]);
+});
+
+test('watcher client: an opened proof stays open for its proposal when a workspace is chosen and when a renewal failed, and a renewal that succeeded closes it; the focus on its line goes to the heading of the card then', async () => {
+  const three = [proposalOf('One'), proposalOf('Two'), proposalOf('Three', { proof: [proofOf('R-5', { workspace: 'web' })] })];
+  const page = await openStats(withProposals(proposalsOf(three)));
+  const opened = (): string[] => items(page).filter((item) => proofIn(item).open).map((item) => item.querySelector('.wt-title')!.textContent);
+  open(proofIn(items(page)[2]!));
+  chooseWorkspace(page, 'web');
+  assert.deepEqual([titles(page), opened()], [['Three'], ['Three']]);
+  await answer(page, 'api/watcher', withProposals(proposalsOf(three, { tried_at: '2026-11-08T04:05:00.000Z', error: 'It broke.' })));
+  assert.deepEqual([titles(page), opened()], [['Three'], ['Three']]);
+  chooseWorkspace(page, 'app');
+  assert.deepEqual([titles(page), opened()], [['One', 'Two'], []]);
+  chooseWorkspace(page, '');
+  assert.deepEqual(opened(), ['Three']);
+  proofIn(items(page)[2]!).querySelector('summary')!.focus();
+  await answer(page, 'api/watcher', withProposals(proposalsOf(three, { tried_at: '2026-11-09T04:05:00.000Z', renewed_at: '2026-11-09T04:05:00.000Z' })));
+  assert.deepEqual([titles(page), opened(), page.document.activeElement?.id], [['One', 'Two', 'Three'], [], 'st-proposals']);
 });

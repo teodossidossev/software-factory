@@ -187,6 +187,34 @@ test('the watcher\'s attempts count each on its own day and in its workspace, al
   assert.deepEqual([role(broken, 'watcher').runs, broken.notes.unreadable], [0, 1]);
 });
 
+test('the attempts to renew the watcher\'s proposals count under its role, each on its own day, in the total and in no workspace; with a workspace chosen they are left out, and a file that cannot be read is told with all of them alone', async () => {
+  const env = await newEnv('stats-proposals');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'P-1', [{ ended: on('2026-11-05'), cost: 3 }], { state: 'pushed' });
+  let clock = NOW.getTime();
+  const page = stats(env.state, jobs, { now: () => new Date(clock) });
+  const next = (workspace: string | null): Promise<StatsPayload> => {
+    clock += STATS_CACHE_MS + 1;
+    return page.compute({ days: 7, workspace });
+  };
+  const counted = (payload: StatsPayload) => [role(payload, 'watcher'), dayRow(payload, '2026-11-05').cost.watcher, dayRow(payload, '2026-11-06').cost.watcher, payload.by_workspace.map((row) => [row.workspace, row.cost.watcher, row.total_usd]), payload.totals.cost_usd, payload.notes.unreadable];
+  const none = [{ role: 'watcher', cost_usd: 0, complete: true, tokens: null, runs: 0 }, 0, 0, [['app', 0, 3]], 3, 0];
+  assert.deepEqual(counted(await next(null)), none);
+  const file = join(env.state, 'watcher-proposals.json');
+  await writeFile(file, JSON.stringify({
+    tried_at: on('2026-11-06'), error: 'SECRET-REASON', renewed_at: null, model: null, jobs: null, cost: null, proposals: null,
+    attempts: [{ at: on('2026-10-25'), usd: 7 }, { at: on('2026-11-05'), usd: 0.25 }, { at: on('2026-11-06'), usd: 0.5 }, { at: on('2026-11-06', '13:00'), usd: null }],
+  }));
+  const payload = await next(null);
+  assert.deepEqual(counted(payload), [{ role: 'watcher', cost_usd: 0.75, complete: false, tokens: null, runs: 3 }, 0.25, 0.5, [['app', 0, 3]], 3.75, 0]);
+  assert.equal(JSON.stringify(payload).includes('SECRET-REASON'), false);
+  const chosen = await next('app');
+  assert.deepEqual([...counted(chosen), chosen.notes.digest_excluded], [...none, true]);
+  await writeFile(file, '{ broken');
+  assert.deepEqual(counted(await next(null)), [...none.slice(0, 5), 1]);
+  assert.deepEqual(counted(await next('app')), none);
+});
+
 test('review stages: findings by severity, fixed once per ledger entry, failures from the review_failed lines across retries, ignored ones left out; the plan check\'s revised; no review text in the payload', async () => {
   const env = await newEnv('stats-stages');
   const jobs = new JobStore(env.state);

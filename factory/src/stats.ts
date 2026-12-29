@@ -21,6 +21,7 @@ import { planCheckReaders, planCheckRows, type PlanReading, planReading } from '
 import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
 import { parseFrontMatter } from './task-file.js';
+import { proposalAttempts } from './watcher-proposals.js';
 import { readWatcher, type WatcherAttempt, watcherPath } from './watcher-records.js';
 
 // A period ends today. It is a number of local days, or of local weeks from Monday that end with the
@@ -856,10 +857,14 @@ export class Stats {
     notes.unreadable += checks.unreadable;
     const checkRecords = checks.records.filter((record) => chosen(record.workspace));
     let digests: Array<{ id: string; cost_usd: number | null; error: string | null; ended_at: string }> = [];
+    // The watcher's proposals belong to no workspace, like the digests.
+    let renewals: readonly WatcherAttempt[] = [];
     if (workspace === null) {
       const listed = await this.#digestRecords();
       digests = listed.records;
-      notes.unreadable += listed.unreadable;
+      const proposals = await proposalAttempts(this.#stateDir);
+      renewals = proposals.attempts;
+      notes.unreadable += listed.unreadable + proposals.unreadable;
     }
 
     const rows = new Map<string, DayRow>(periodDays.map((day) => [day, {
@@ -1132,6 +1137,7 @@ export class Stats {
     for (const digest of digests) {
       addCost('digest', digest.ended_at, costOf(digest.cost_usd), null, null);
     }
+    renewals.forEach(({ at, usd }) => addCost('watcher', at, usd, null, null));
 
     for (const stage of [stages.claude_review, stages.codex_gate]) {
       stage.fixed = stage.outcomes!.fixed;

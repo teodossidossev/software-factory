@@ -66,7 +66,7 @@ const PAYLOAD = {
 };
 
 // Every read of the Stats answers PAYLOAD for the asked weeks. The weekly delivery, unless a test gives
-// its own, and the explanations are those of the page pictures (src/dashboard-fixture-stats.ts); from 1100 px the top
+// its own, and the explanations with the proposals are those of the page pictures (src/dashboard-fixture-stats.ts); from 1100 px the top
 // bar's Stats opens the page, below it the page select. The tile of the cost is there from the start:
 // the second tile is the sign that the weeks have come. With hold they wait for it, and the page is
 // ready with its jobs alone.
@@ -159,13 +159,13 @@ for (const [width, rows] of [[1280, 1], [900, 3], [400, 5]] as const) {
   });
 }
 
-browserTest('stats page: below the tiles stand the line of the warnings, the three charts with their weeks oldest first, Warnings, the explanations, Jobs and the closed disclosure; the line brings the Warnings heading into view with the focus', async (fx) => {
+browserTest('stats page: below the tiles stand the line of the warnings, the three charts with their weeks oldest first, Warnings, the proposals, the explanations, Jobs and the closed disclosure; the line brings the Warnings heading into view with the focus', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await openStats(fx);
   const parts = await partsOf(fx.page);
   assert.deepEqual(parts.map(([name]) => name), [
     'Stats', 'Weekly delivery, read throu', 'Cost at API prices$4,037Las', '4 open warnings in this per', 'Landed Tasks per week', 'Your actions per landed Tas', 'Median hours from Start',
-    'Jobs and warnings, read thr', 'Warnings 5', 'Expensive and stopped jobs', 'Jobs 30', 'Show the numbers as a table',
+    'Jobs and warnings, read thr', 'Warnings 5', 'Proposals 3', 'Expensive and stopped jobs', 'Jobs 30', 'Show the numbers as a table',
   ]);
   assert.deepEqual(await fx.page.locator('[data-chart="landed"] .gl-date').allTextContents(), ['2 Nov', '9 Nov', '16 Nov', '23 Nov', '30 Nov', '7 Dec']);
   assert.deepEqual([await fx.page.locator('#stats .gl-chart svg').count(), await clipped(fx.page), await crowded(fx.page)], [4, [], []]);
@@ -408,11 +408,11 @@ for (const scheme of ['light', 'dark'] as const) {
       assert.equal(await shown.isVisible(), true);
     }
     const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-check', '.st-part', '.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
-      '.st-warn-text', '.st-when', '.st-link', '.st-more summary', '.st-table th button', '.st-tkey', '.st-jtitle', '.st-ws', '.st-chip', '.st-table td.num', '.st-table td:nth-child(3)']
+      '.st-warn-text', '.st-when', '.st-link', '.st-more summary', '.st-table th button', '.st-tkey', '.st-jtitle', '.st-ws', '.st-chip', '.st-table td.num', '.st-table td:nth-child(3)', '.wt-title', '.wt-saving', '.wt-change', '.wt-place']
       .map((one) => `#stats ${one}`).join(', ');
     const colours = await coloursOf(fx.page, selector);
     assert.ok(colours.length > 100, `${colours.length} elements`);
-    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared', 'Small Tasks', 'Week of 2 Nov', 'Defects found after a landing']) {
+    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared', 'Small Tasks', 'Week of 2 Nov', 'Defects found after a landing', 'Could have saved up to', 'A ticket in software-factory']) {
       assert.ok(colours.some(({ text }) => text.startsWith(words)), `"${words}" is not among the checked texts`);
     }
     for (const { text, color, background } of colours) {

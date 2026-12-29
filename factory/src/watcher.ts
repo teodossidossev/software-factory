@@ -1,6 +1,7 @@
-// The watcher says why a job was expensive or had stopped (ADR 0008). It reads the records of ended jobs in
-// a tool-free session outside those jobs and writes only watcher.json. It looks at one workspace at a time
-// and reads one job at a time, in no slot, queue or lock of the jobs.
+// The watcher says why a job was expensive or had stopped, and proposes what to change (ADR 0008). It reads
+// the records of ended jobs in a tool-free session outside those jobs and writes only watcher.json and
+// watcher-proposals.json. It looks at one workspace at a time and reads one job at a time, in no slot, queue
+// or lock of the jobs. When no look is left, it renews the proposals, at most once a day.
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +13,10 @@ import { configDir as defaultConfigDir, explainSettings, type ExplainSettings, l
 import { runStructuredSession, type StructuredOutcome } from './review.js';
 import { type RoundCauses, roundCauses } from './round-causes.js';
 import { comparedJobs, type MeasuredJob, REFERENCE_JOBS, STATS_MAX_EVENTS_BYTES, unusualJob } from './stats.js';
-import { usageLimit } from './usage-limit.js';
+import { loginExpired, usageLimit } from './usage-limit.js';
+import {
+  askedJobs, checkedProposals, hasNews, mayTry, PROPOSALS_SCHEMA, proposalsAsk, proposalsOutput, type ProposalsOutput, readProposals, recentRuns, writeProposals,
+} from './watcher-proposals.js';
 import {
   checkedAnswer, type EndedRun, errorLine, readWatcher, WATCHER_SCHEMA, watcherAsk, type WatcherAttempt, watcherInput, type WatcherInput, watcherOutput, type WatcherOutput, type WatcherRecord, writeWatcher,
 } from './watcher-records.js';
@@ -30,7 +34,9 @@ const GATHER_TIMES = 5;
 const CLOSE_MS = 2_000;
 
 // Never throws. A failed session returns a failed outcome.
-export type WatcherModel = (prompt: string, options: { model: string; cwd: string; signal: AbortSignal }) => Promise<StructuredOutcome<WatcherOutput>>;
+type SessionModel<T> = (prompt: string, options: { model: string; cwd: string; signal: AbortSignal }) => Promise<StructuredOutcome<T>>;
+export type WatcherModel = SessionModel<WatcherOutput>;
+export type ProposalsModel = SessionModel<ProposalsOutput>;
 
 // The working directory is empty, and no setting of a project or of the user is read.
 export function sdkWatcherModel(claudePath: string | undefined): WatcherModel {
@@ -39,11 +45,20 @@ export function sdkWatcherModel(claudePath: string | undefined): WatcherModel {
   });
 }
 
+export function sdkProposalsModel(claudePath: string | undefined): ProposalsModel {
+  return (prompt, { model, cwd, signal }) => runStructuredSession(prompt, digestSessionOptions(cwd, model, claudePath, signal), {
+    schema: PROPOSALS_SCHEMA, output: proposalsOutput, noun: 'renewal', outputNoun: 'answer',
+  });
+}
+
 export interface WatcherOptions {
   jobs: JobStore;
+  // The folder of watcher-proposals.json.
+  stateDir: string;
   configDir?: string;
   claudePath?: string | undefined;
   model?: WatcherModel;
+  proposalsModel?: ProposalsModel;
   now?: () => Date;
   timeoutMs?: number;
   settleMs?: number;
@@ -67,8 +82,18 @@ const sameRun = (a: Job, b: Job): boolean => a.workspace === b.workspace && a.ti
 const runKey = ({ workspace, ticket, created_at: run }: Job): string => JSON.stringify([workspace, ticket, run]);
 
 // A session that never began has no usage and cost nothing. Null means that the price is not known.
-function priceOf(outcome: StructuredOutcome<WatcherOutput>): number | null {
+function priceOf(outcome: StructuredOutcome<unknown>): number | null {
   return outcome.ok ? outcome.costUsd : outcome.usage === undefined ? 0 : outcome.usage?.costUsd ?? null;
+}
+
+// A usage limit or an expired login: every session after this one would meet it too. Both are 'limit' below.
+const limitOrLogin =(message: string, now: Date): boolean => usageLimit(message, now, 'claude') !== undefined || loginExpired(message) !== undefined;
+
+// What the attempts gave together. model is the one that the last session named, or the asked one.
+interface Asked<R> {
+  result: R | { error: string };
+  attempts: WatcherAttempt[];
+  model: string;
 }
 
 function sumOf(attempts: readonly WatcherAttempt[]): JobCost {
@@ -104,8 +129,10 @@ async function settled<T>(session: Promise<T>, signal: AbortSignal, ms: number):
 
 export class Watcher {
   readonly #jobs: JobStore;
+  readonly #stateDir: string;
   readonly #configDir: string;
   readonly #model: WatcherModel;
+  readonly #proposalsModel: ProposalsModel;
   readonly #now: () => Date;
   readonly #timeoutMs: number;
   readonly #settleMs: number;
@@ -116,13 +143,17 @@ export class Watcher {
   readonly #unstopped = new Map<string, string>();
   // The runs whose result could not be saved. This service does not read them again.
   readonly #unsaved = new Set<string>();
+  // The proposals could not be saved. This service does not renew them again.
+  #unrenewed = false;
   readonly #ending = new AbortController();
   #looking: Promise<void> | undefined;
 
   constructor(options: WatcherOptions) {
     this.#jobs = options.jobs;
+    this.#stateDir = options.stateDir;
     this.#configDir = options.configDir ?? defaultConfigDir();
     this.#model = options.model ?? sdkWatcherModel(options.claudePath);
+    this.#proposalsModel = options.proposalsModel ?? sdkProposalsModel(options.claudePath);
     this.#now = options.now ?? (() => new Date());
     this.#timeoutMs = options.timeoutMs ?? TIMEOUT_MINUTES * 60_000;
     this.#settleMs = options.settleMs ?? SETTLE_MS;
@@ -143,7 +174,7 @@ export class Watcher {
     }
   }
 
-  // Breaks a reading off. It leaves nothing behind, and the next look begins it again.
+  // Breaks a reading or a renewal off. It leaves nothing behind, and a later look begins it again.
   async close(): Promise<void> {
     this.#ending.abort();
     this.#waiting.clear();
@@ -176,30 +207,77 @@ export class Watcher {
   async #lookAll(): Promise<void> {
     // The caller goes on first.
     await otherWork();
-    for (let next = this.#waiting.values().next(); next.done !== true && !this.#closed; next = this.#waiting.values().next()) {
-      this.#waiting.delete(next.value);
-      await this.#look(next.value).catch((error: unknown) => console.error(error));
-    }
+    do {
+      let end: 'limit' | void = undefined;
+      for (let next = this.#waiting.values().next(); next.done !== true && !this.#closed; next = this.#waiting.values().next()) {
+        this.#waiting.delete(next.value);
+        end = await this.#look(next.value).catch((error: unknown) => console.error(error));
+      }
+      if (end !== 'limit') {
+        await this.#renew().catch((error: unknown) => console.error(error));
+      }
+      // A workspace can have come during the renewal.
+    } while (this.#waiting.size > 0 && !this.#closed);
     // In the same turn as the last question for one that waits, so that none is missed.
     this.#looking = undefined;
   }
 
-  async #look(workspace: string): Promise<void> {
+  async #look(workspace: string): Promise<'limit' | undefined> {
     if (await this.#settings(workspace) === undefined) {
-      return;
+      return undefined;
     }
     const { runs, compared } = await this.#ended(workspace);
     for (const run of runs) {
       if (this.#closed) {
-        return;
+        return undefined;
       }
       // A run whose reading breaks does not keep the look from the next one.
       const end = await this.#consider(run, compared).catch((error: unknown) => console.error(error));
       if (end === 'limit') {
         this.#waiting.clear();
-        return;
+        return end;
       }
       await otherWork();
+    }
+    return undefined;
+  }
+
+  // Makes the proposals anew when they are due. A usage limit, an expired login and the end of the service
+  // leave nothing behind.
+  async #renew(): Promise<void> {
+    if (this.#closed || this.#unrenewed || !explainSettings(await loadRegistry(this.#configDir)).on) {
+      return;
+    }
+    const began = this.#now();
+    const kept = await readProposals(this.#stateDir);
+    const before = typeof kept === 'object' ? kept : undefined;
+    if (!mayTry(before, began)) {
+      return;
+    }
+    const runs = await recentRuns(this.#jobs, began);
+    // The settings as they stand right before the session.
+    const registry = await loadRegistry(this.#configDir);
+    const { on, language, model } = explainSettings(registry);
+    if (this.#closed || !on || !hasNews(before, runs)) {
+      return;
+    }
+    const ask = proposalsAsk(language, runs, Object.keys(registry.workspaces));
+    const asked = 'error' in ask ? { result: ask, attempts: [], model } : await this.#ask(this.#proposalsModel, ask.prompt, model, (output) => ({ jobs: askedJobs(ask), proposals: checkedProposals(output, ask) }));
+    if (asked === 'limit') {
+      this.#waiting.clear();
+    }
+    if (typeof asked !== 'object') {
+      return;
+    }
+    const { result, attempts } = asked;
+    const tried = { tried_at: began.toISOString(), attempts };
+    try {
+      await writeProposals(this.#stateDir, before, 'error' in result ? { ...tried, error: result.error } : {
+        ...tried, error: null, renewed_at: tried.tried_at, model: asked.model, cost: sumOf(attempts), ...result,
+      }, this.#now());
+    } catch (error) {
+      this.#unrenewed = true;
+      console.error(error);
     }
   }
 
@@ -320,41 +398,48 @@ export class Watcher {
   // 'limit' and 'closed' leave nothing behind.
   async #read({ run, expensive, causes, input: whole }: Gathered, settings: ExplainSettings): Promise<WatcherRecord | 'limit' | 'closed'> {
     const { created_at, iteration } = run.dir.job;
-    const attempts: WatcherAttempt[] = [];
-    let { model } = settings;
-    let result: Pick<WatcherRecord, 'summary' | 'claims'> | { error: string };
     const ask = watcherAsk(settings.language, whole);
-    if ('error' in ask) {
-      result = ask;
-    } else {
-      do {
-        const { outcome, late } = await this.#attempt(ask.prompt, settings.model);
-        if (this.#closed) {
-          return 'closed';
-        }
-        if (!outcome.ok && usageLimit(outcome.message, this.#now(), 'claude') !== undefined) {
-          return 'limit';
-        }
-        attempts.push({ at: this.#now().toISOString(), usd: priceOf(outcome) });
-        model = outcome.model ?? model;
-        if (late) {
-          result = { error: `it took longer than ${TIMEOUT_MINUTES} minutes` };
-        } else {
-          result = outcome.ok ? checkedAnswer(outcome.output, ask.input, causes) : { error: errorLine(outcome.message) };
-        }
-      } while ('error' in result && attempts.length < WATCHER_ATTEMPTS);
+    const asked: Asked<Pick<WatcherRecord, 'summary' | 'claims'>> | 'limit' | 'closed' = 'error' in ask ? { result: ask, attempts: [], model: settings.model }
+      : await this.#ask(this.#model, ask.prompt, settings.model, (output) => checkedAnswer(output, ask.input, causes));
+    if (typeof asked !== 'object') {
+      return asked;
     }
+    const { result, attempts, model } = asked;
     const read = 'error' in result ? { summary: null, claims: [], error: result.error } : { ...result, error: null };
     return {
       run: created_at, round: iteration, expensive, stopped: (causes?.stops ?? []).length > 0, job: run.cost, model, read_at: this.#now().toISOString(), cost: sumOf(attempts), ...read, attempts,
     };
   }
 
+  // Asks until an answer counts, at most WATCHER_ATTEMPTS times. 'limit' and 'closed' leave nothing behind.
+  async #ask<T, R extends object>(session: SessionModel<T>, prompt: string, name: string, check: (output: T) => R | { error: string }): Promise<Asked<R> | 'limit' | 'closed'> {
+    const attempts: WatcherAttempt[] = [];
+    let model = name;
+    let result: R | { error: string };
+    do {
+      const { outcome, late } = await this.#attempt(session, prompt, name);
+      if (this.#closed) {
+        return 'closed';
+      }
+      if (!outcome.ok && limitOrLogin(outcome.message, this.#now())) {
+        return 'limit';
+      }
+      attempts.push({ at: this.#now().toISOString(), usd: priceOf(outcome) });
+      model = outcome.model ?? model;
+      if (late) {
+        result = { error: `it took longer than ${TIMEOUT_MINUTES} minutes` };
+      } else {
+        result = outcome.ok ? check(outcome.output) : { error: errorLine(outcome.message) };
+      }
+    } while ('error' in result && attempts.length < WATCHER_ATTEMPTS);
+    return { result, attempts, model };
+  }
+
   // Never throws. A failure without usage cost nothing, one with null has no known price. late means that
   // the time was over before the session answered: its answer does not count, but its price does.
-  async #attempt(prompt: string, model: string): Promise<{ outcome: StructuredOutcome<WatcherOutput>; late: boolean }> {
+  async #attempt<T>(begin: SessionModel<T>, prompt: string, model: string): Promise<{ outcome: StructuredOutcome<T>; late: boolean }> {
     const startedAt = new Date().toISOString();
-    const failed = (message: string, usage?: null): StructuredOutcome<WatcherOutput> => (
+    const failed = (message: string, usage?: null): StructuredOutcome<T> => (
       { ok: false, message, ...(usage === undefined ? {} : { usage }), model: null, startedAt, endedAt: new Date().toISOString() });
     let cwd: string;
     try {
@@ -366,7 +451,7 @@ export class Watcher {
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), this.#timeoutMs);
     const signal = AbortSignal.any([this.#ending.signal, timeout.signal]);
-    const session = this.#model(prompt, { model, cwd, signal });
+    const session = begin(prompt, { model, cwd, signal });
     const outcome = await settled(session, signal, this.#settleMs).catch((error: unknown) => failed(error instanceof Error ? error.message : String(error), null));
     clearTimeout(timer);
     // What the session gave is held already, so a folder that stays behind takes nothing from it.

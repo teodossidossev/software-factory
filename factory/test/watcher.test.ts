@@ -16,7 +16,7 @@ import { saveRegistry } from '../src/registry.js';
 import type { StructuredOutcome } from '../src/review.js';
 import type { RoundCauses } from '../src/round-causes.js';
 import { Stats, STATS_MAX_EVENTS_BYTES, type StatsPayload } from '../src/stats.js';
-import { Watcher, type WatcherModel, type WatcherOptions } from '../src/watcher.js';
+import { type ProposalsModel, Watcher, type WatcherModel, type WatcherOptions } from '../src/watcher.js';
 import {
   checkedAnswer, readWatcher, shownWatcher, WATCHER_FILE, watcherAsk, type WatcherInput, watcherOutput, type WatcherOutput, type WatcherRecord, type WatcherView, watcherView,
 } from '../src/watcher-records.js';
@@ -165,7 +165,11 @@ function modelOf(...answers: Answer[]): { model: WatcherModel; asked: Asked[]; t
   };
 }
 
-const watcherOf = ({ jobs, config }: Place, model: WatcherModel, extra: Pick<WatcherOptions, 'now' | 'timeoutMs' | 'settleMs' | 'onWritten'> = {}): Watcher => new Watcher({ jobs, configDir: config, model, now: () => NOW, ...extra });
+// The renewal of the proposals after the readings has tests of its own (watcher-proposals.test.ts). Here each
+// meets a usage limit, which leaves nothing behind.
+const noProposals: ProposalsModel = async () => ({ ok: false, message: "You've hit your limit · resets 3am", model: null, startedAt: at(0), endedAt: at(0) });
+const watcherOf = ({ jobs, state: stateDir, config }: Place, model: WatcherModel, extra: Pick<WatcherOptions, 'now' | 'timeoutMs' | 'settleMs' | 'onWritten'> = {}): Watcher => (
+  new Watcher({ jobs, stateDir, configDir: config, model, proposalsModel: noProposals, now: () => NOW, ...extra }));
 // One look at every registered workspace, as sf serve does at its start.
 async function look(where: Place, model: WatcherModel): Promise<Watcher> {
   const watcher = watcherOf(where, model);
@@ -299,8 +303,9 @@ test('watcher: the ends of many jobs during a look begin one more look; whether 
   watcher = watcherOf(where, model);
   watcher.jobChanged(first, 'working');
   await watcher.idle();
-  // One for each look, and one for the place of the only run that was saved.
-  assert.deepEqual([tickets(), looks], [['T-1'], 3]);
+  // One for each look, one for the place of the only run that was saved, and two for the renewal at the end,
+  // before and after it reads the jobs.
+  assert.deepEqual([tickets(), looks], [['T-1'], 5]);
   // The log of the calm job is asked for its size at each look and read in the first one alone.
   await rm(events('app', 'T-2'));
   await mkdir(events('app', 'T-2'));
@@ -758,22 +763,25 @@ test('watcher: a folder that cannot be removed is logged and takes neither the a
 
 // ---------- A usage limit and the end of the service ----------
 
-test('watcher: a usage limit in a second attempt ends the look and those that wait, and leaves nothing behind; the next look reads all of them', async () => {
-  const where = await place('limit');
-  const { jobs } = where;
-  for (const [index, ticket] of ['T-1', 'T-2'].entries()) {
-    await put(jobs, ticket, { ended: 200 - index, lines: stopped(20) });
-  }
-  await put(jobs, 'W-1', { workspace: 'web', lines: stopped(20) });
-  const { model, tickets } = modelOf(unproved(0.2), limit, proved());
-  const watcher = await look(where, model);
-  assert.deepEqual(tickets(), ['T-1', 'T-1']);
-  assert.deepEqual([await reading(jobs, 'T-1'), roleOf(await statsOf(where))], [undefined, [0, true, 0]]);
-  await watcher.start();
-  await watcher.idle();
-  assert.deepEqual(tickets().slice(2).sort(), ['T-1', 'T-2', 'W-1']);
-  assert.deepEqual((await reading(jobs, 'T-1'))!.attempts.map(({ usd }) => usd), [0.1]);
-});
+const expired = failed('The explanation ended with success: Failed to authenticate. API Error: 401 OAuth token has expired. Please obtain a new token or refresh your existing token.', 0);
+for (const [name, ends] of [['a usage limit', limit], ['an expired login', expired]] as const) {
+  test(`watcher: ${name} in a second attempt ends the look and those that wait, and leaves nothing behind; the next look reads all of them`, async () => {
+    const where = await place(`limit-${ends === limit ? 'usage' : 'login'}`);
+    const { jobs } = where;
+    for (const [index, ticket] of ['T-1', 'T-2'].entries()) {
+      await put(jobs, ticket, { ended: 200 - index, lines: stopped(20) });
+    }
+    await put(jobs, 'W-1', { workspace: 'web', lines: stopped(20) });
+    const { model, tickets } = modelOf(unproved(0.2), ends, proved());
+    const watcher = await look(where, model);
+    assert.deepEqual(tickets(), ['T-1', 'T-1']);
+    assert.deepEqual([await reading(jobs, 'T-1'), roleOf(await statsOf(where))], [undefined, [0, true, 0]]);
+    await watcher.start();
+    await watcher.idle();
+    assert.deepEqual(tickets().slice(2).sort(), ['T-1', 'T-2', 'W-1']);
+    assert.deepEqual((await reading(jobs, 'T-1'))!.attempts.map(({ usd }) => usd), [0.1]);
+  });
+}
 
 for (const [name, ends] of [['a usage limit', limit], ['the end of the service', hang]] as const) {
   test(`watcher: ${name} during a second reading leaves the first explanation and its attempts as they are, starts no session for the job that waits, and the next look reads both`, async () => {
@@ -1066,7 +1074,7 @@ test('watcher, the card: the readings of the weeks by their own day, the newest 
   await put(jobs, 'T-1', { created: 20, lines: stopped(20) });
   const before = await statsOf(where);
   let minute = 0;
-  const watcher = new Watcher({ jobs, configDir: where.config, model: modelOf(proved(0.1), proved(0.2), unproved(0.15)).model, now: () => new Date(NOW.getTime() + (minute += 1) * 1000) });
+  const watcher = watcherOf(where, modelOf(proved(0.1), proved(0.2), unproved(0.15)).model, { now: () => new Date(NOW.getTime() + (minute += 1) * 1000) });
   await watcher.start();
   await watcher.idle();
   const view = await viewOf(where);

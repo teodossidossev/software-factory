@@ -12,7 +12,7 @@ import type { Readable, Writable } from 'node:stream';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PAGE_TIMEOUT_MS, type PageReadiness, type Readiness, THEMES } from './dashboard-fixtures.js';
-import { dashboardHashes, LEGACY_MAPPING } from './dashboard-screenshots.js';
+import { dashboardHashes } from './dashboard-screenshots.js';
 
 // Byte limits include newlines. The host fails the capture if metadata or a reply is late.
 export const MAX_LINE_BYTES = 1024 * 1024;
@@ -577,14 +577,12 @@ export async function runWorker(argv: readonly string[]): Promise<number> {
 const FIXTURE_MODULE = 'factory/src/dashboard-fixtures.ts';
 
 interface LoadedFixtures extends FixtureMapping {
-  legacy: boolean;
   fixtureReply: (path: string, query: URLSearchParams) => unknown;
   streamEvents: (job: string | null) => unknown;
 }
 
 const firstLine = (error: unknown): string => (error instanceof Error ? error.message : String(error)).split('\n')[0]!.slice(0, 300);
 
-// Use LEGACY_MAPPING when both mapping exports are absent.
 async function loadFixtures(path: string): Promise<LoadedFixtures> {
   if (!isAbsolute(path)) {
     throw new Error(`the fixture module ${FIXTURE_MODULE} is not given by its absolute path`);
@@ -595,36 +593,29 @@ async function loadFixtures(path: string): Promise<LoadedFixtures> {
   } catch (error) {
     throw new Error(`the fixture module ${FIXTURE_MODULE} could not be loaded: ${firstLine(error)}`);
   }
-  const missing = (name: string): boolean => exports[name] === undefined;
   const check = (name: string, valid: (value: unknown) => boolean, what: string): void => {
-    if (missing(name)) {
+    if (exports[name] === undefined) {
       throw new Error(`the fixture module ${FIXTURE_MODULE} has no export ${name}`);
     }
     if (!valid(exports[name])) {
       throw new Error(`the fixture module ${FIXTURE_MODULE} exports ${name}, but not as ${what}`);
     }
   };
-  const legacy = missing('WEB_PAGES') && missing('SHARED');
-  if (!legacy) {
-    check('WEB_PAGES', isWebPages, 'a record of file names to lists of page hashes');
-    check('SHARED', isHashList, 'a list of page hashes');
-  }
+  check('WEB_PAGES', isWebPages, 'a record of file names to lists of page hashes');
+  check('SHARED', isHashList, 'a list of page hashes');
   check('PAGES', (value) => value instanceof Map && [...value].every(([hash, ready]) => isHash(hash) && isPageReadiness(ready)), 'a Map of page hashes to their readiness checks');
   check('fixtureReply', (value) => typeof value === 'function', 'a function');
   check('streamEvents', (value) => typeof value === 'function', 'a function');
   return {
-    legacy, WEB_PAGES: legacy ? LEGACY_MAPPING.WEB_PAGES : exports.WEB_PAGES as Record<string, string[]>, SHARED: legacy ? LEGACY_MAPPING.SHARED : exports.SHARED as string[],
+    WEB_PAGES: exports.WEB_PAGES as Record<string, string[]>, SHARED: exports.SHARED as string[],
     PAGES: exports.PAGES as Map<string, PageReadiness>, fixtureReply: exports.fixtureReply as LoadedFixtures['fixtureReply'], streamEvents: exports.streamEvents as LoadedFixtures['streamEvents'],
   };
 }
 
-// Undefined means no reply. For a legacy fixture, strings are plain text and other values are JSON.
-function wireReply(fixtures: LoadedFixtures, value: unknown, label: string): WireReply | null {
+// Undefined means no reply.
+function wireReply(value: unknown, label: string): WireReply | null {
   if (value === undefined) {
     return null;
-  }
-  if (fixtures.legacy) {
-    return typeof value === 'string' ? { kind: 'text', body: value, contentType: 'text/plain; charset=utf-8' } : { kind: 'json', body: value };
   }
   if (!isWireReply(value) || (value.kind === 'json' && value.body === undefined)) {
     throw new Error(`the reply to ${label} is not a json or text reply`);
@@ -635,7 +626,7 @@ function wireReply(fixtures: LoadedFixtures, value: unknown, label: string): Wir
 async function answerOf(fixtures: LoadedFixtures, request: FixtureRequest): Promise<FixtureResponse> {
   const label = requestLabel(request);
   if (request.type === 'reply') {
-    return { type: 'reply', id: request.id, reply: wireReply(fixtures, await fixtures.fixtureReply(request.path, new URLSearchParams(request.query)), label) };
+    return { type: 'reply', id: request.id, reply: wireReply(await fixtures.fixtureReply(request.path, new URLSearchParams(request.query)), label) };
   }
   const events = await fixtures.streamEvents(request.job);
   if (!Array.isArray(events) || !events.every((each) => isRecord(each) && isLine(each.event) && each.data !== undefined)) {

@@ -2,16 +2,15 @@
 // change shows (its files, a rename's old path too, the older meta.json's changed_files only without
 // files), the factory's own workspace only; the capture kept as one attempt only when every page and
 // theme is there as a PNG within its bounds (src/result-evidence.ts saveDashboardScreenshots); the
-// published capture verified on every read (a partial set, a linked, hard-linked or corrupt PNG, an
-// older iteration's capture count as none; checked against the labels it recorded, a legacy one
-// against the installed mapping); the host's capture through bwrap (a pass-through bwrap here: a
-// nested one cannot run where the tests do) with the change's own fixture worker, the driver and a
-// fake Chrome (test/support/fake-chrome.ts), the worktree's pages, readiness checks and replies
-// used, a legacy fixture's too, its failures (compile, exports, selection, the fixture worker's
-// exit, overflow, invalid messages, errors and time) and its cancel, the scratch folder gone after each;
-// the readiness of Stats, and that of Goals for a fixture from before, on both versions of that page; where a
-// Chrome is installed, every page of this checkout's dashboard captured with it through the
-// pass-through bwrap (and #workflow on an older api/workflows answer without action_settings), and where the real bubblewrap starts too, one capture in both for real, with a
+// published capture verified on every read against the labels it recorded (a partial set, a linked,
+// hard-linked or corrupt PNG, an older iteration's capture and one without recorded labels count as
+// none); the host's capture through bwrap (a pass-through bwrap here: a nested one cannot run where
+// the tests do) with the change's own fixture worker, the driver and a fake Chrome
+// (test/support/fake-chrome.ts), the worktree's pages, readiness checks and replies used, its
+// failures (compile, exports, selection, the fixture worker's exit, overflow, invalid messages,
+// errors and time) and its cancel, the scratch folder gone after each; the readiness of Stats, New
+// ticket, the planned ticket, the Board and others; where a Chrome is installed, every page of this
+// checkout's dashboard captured with it through the pass-through bwrap (and #workflow on an older api/workflows answer without action_settings), and where the real bubblewrap starts too, one capture in both for real, with a
 // worktree script run in the worker's own sandbox; and the fixture replies.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -27,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { PACKAGE_ROOT } from '../src/package-root.js';
 import {
-  browserMount, CaptureAborted, captureSandboxArgs, changedPathsOf, chromePath, dashboardEligiblePaths, dashboardHashes, dashboardLabels, INSTALLED_MAPPING, LEGACY_MAPPING, PAGE_TIMEOUT_MS, type PageReadiness, PAGES,
+  browserMount, CaptureAborted, capturedSince, captureSandboxArgs, changedPathsOf, chromePath, dashboardEligiblePaths, dashboardHashes, dashboardLabels, INSTALLED_MAPPING, PAGE_TIMEOUT_MS, type PageReadiness, PAGES,
   publishedSince, screenshotsApply, installMount, screenshotsReady, sweepScratch, verifiedScreenshots,
 } from '../src/dashboard-screenshots.js';
 import { captureDashboard } from '../src/dashboard-capture-host.js';
@@ -41,12 +40,14 @@ import type { MessageView } from '../src/dashboard-messages.js';
 import { workflowFileProblem } from '../src/dashboard-own-workflow-editor.js';
 import { readWorkflowFile, type WorkflowFilePayload, type WorkflowViewPayload } from '../src/dashboard-workflow.js';
 import { loadConfig } from '../src/config.js';
-import { saveRegistry } from '../src/registry.js';
+import { saveRegistry, type Workspace } from '../src/registry.js';
 import type { WorkflowListPayload } from '../src/dashboard-workflow-catalog.js';
 import type { OpenedOverlay } from '../src/workflow-overlay.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
-import { type IterationMeta, JobStore } from '../src/jobs.js';
+import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
+import { type DashboardScreenshotsPorts, DashboardScreenshotsStep } from '../src/execution/dashboard-screenshots-step.js';
 import { answerNext, waitingStop } from '../src/execution/reader-fix.js';
+import type { RunningReview } from '../src/execution/shared.js';
 import { judgementStop } from '../src/own-step-result.js';
 import { parseResult, type ReviewResult } from '../src/review-results.js';
 import { type DashboardShot, MAX_DASHBOARD_ATTEMPT_BYTES, saveDashboardScreenshots } from '../src/result-evidence.js';
@@ -206,7 +207,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', GARDEN, '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared, '#settings/skills'].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
-  // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's row has its Edit.
+  // #settings stands right after #stats in PAGES, ready once the fixture workspace's row has its Edit.
   assert.deepEqual([ALL.includes('#skills') || ALL.includes('#goals'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
     [false, true, { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' }]);
   // Its pages right after it, in the menu's order: Workspaces ready with the fixture workspace's Edit,
@@ -216,55 +217,6 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     { selector: '#set-workspaces [data-workspace="fixture"] [data-ws-edit]' }, { selector: '#set-skills .sk-use', text: 'fixture', min: 2 },
     { selector: '#set-digest #digest-at', value: true }, { selector: '#set-worklog #worklog-hours', value: true },
   ]);
-});
-
-// The shared pages of a capture without labels, in the order of its pages: Goals was a page of its own.
-const LEGACY_SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
-
-test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: Home after the Board, for the four scripts that showed it, no search of the Board, no list of workflows, no page of one, no job at the saved answer of a step after Implement and no results of an archived run; skills.ts shows #skills where #settings is now, goals.ts #goals before the Digest, setup.ts and worklog.ts their own page only, settings.ts, planning-source.ts, stats-page.ts, workflows.ts, workflow-default.ts, workflow-file.ts, workflow-file-editor.ts, workflow-file-start.ts and archived-results.ts the shared pages', () => {
-  const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
-  assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
-  assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
-  for (const path of ['factory/web/settings.ts', 'factory/web/planning-source.ts', 'factory/web/stats-page.ts', 'factory/web/workflows.ts', 'factory/web/workflow-default.ts', 'factory/web/workflow-file.ts', 'factory/web/workflow-file-editor.ts', 'factory/web/workflow-file-start.ts', 'factory/web/archived-results.ts', 'factory/web/routing.ts', 'factory/static/app.css']) {
-    assert.deepEqual(legacyOf([path]), LEGACY_SHARED, path);
-  }
-  // The scripts that also draw the page of one workflow keep their pages of then.
-  for (const [name, hashes] of [
-    ['workflow-view.ts', ['#workflow', '#workflow?view=compare']], ['workflow-planning.ts', ['#workflow', '#fixture/SF-4/ticket']], ['workflow-yaml.ts', ['#workflow?view=yaml']], ['workflow-editor.ts', ['#workflow', '#workflow?view=yaml']],
-    ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', '#workflow?view=compare']],
-    ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', '#workflow?view=compare']],
-  ] as const) {
-    assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
-  }
-  // So do those that also draw the results of an archived run.
-  for (const [name, hashes] of [
-    ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS]], ['step-files.ts', [COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, ...PREVIEW_MR]],
-  ] as const) {
-    assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
-  }
-  assert.deepEqual([LEGACY_MAPPING.PAGES.has(RESULTS), Object.hasOwn(LEGACY_MAPPING.WEB_PAGES, 'archived-results.ts')], [false, false]);
-  // So do those that also draw the stop after Implement; stop-words.ts is below.
-  assert.equal(LEGACY_MAPPING.PAGES.has(ANSWER_SAVED), false);
-  for (const [name, hashes] of [
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ...LANDING_MR]],
-    ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ...LANDING_MR, ...PREVIEW_MR]],
-  ] as const) {
-    assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
-  }
-  assert.deepEqual([legacyOf(['factory/web/goals.ts']), legacyOf(['factory/web/reports.ts'])], [['#goals'], ['#digest', '#stats']]);
-  for (const [name, hashes] of [
-    ['board.ts', ['#board']], ['coordinator.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['home.ts', ['#board', '#home']],
-    ['stop-words.ts', ['#board', '#home', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED]], ['job-own-steps.ts', ['#board', '#home', RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED, CAPPED]],
-  ] as const) {
-    assert.deepEqual(legacyOf([`factory/web/${name}`]), hashes, name);
-  }
-  assert.deepEqual(LEGACY_MAPPING.PAGES.get('#home'), { selector: '#home .card[data-open="fixture/SF-1"]' });
-  const order = [...LEGACY_MAPPING.PAGES.keys()];
-  assert.deepEqual(order, ALL.flatMap((hash) => (hash === '#board' ? ['#board', '#home'] : [GARDEN, '#workflows', SYMPHONY, READ_GUIDE, QUICK_CHECK, SYMPHONY_EDIT, NEW_WORKFLOW, IMPORT_WORKFLOW, CODEX_STEP, READER, COMPARE_READER, ANSWER_SAVED, RESULTS].includes(hash) ? [] : hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', '#digest'] : [hash])));
-  assert.equal(order.indexOf('#goals'), order.indexOf('#workflow?view=compare') + 1);
-  assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
-  assert.deepEqual(LEGACY_MAPPING.PAGES.get('#stats'), { selector: '#stats .st-tiles .st-tile-value' });
-  assert.deepEqual(legacyOf(['factory/web/skills.ts', 'factory/web/goals.ts']), ['#goals', '#skills']);
 });
 
 test('a fixture\'s own mapping selects: its pages in its PAGES order, a worktree-only page included; a page it chooses that its PAGES lacks is refused, naming the page', () => {
@@ -408,69 +360,57 @@ test('the published capture is verified on each read: a partial set, a linked, h
 // The result file of a capture, in its job's directory.
 const resultFile = (dir: string, iteration: number, attempt: string): string => join(dir, `dashboard-screenshots-${iteration}.result-${attempt}.json`);
 
-test('a legacy capture (no recorded labels) of digest-brief.ts is checked against #digest alone, its mapping from before Settings: it verifies, and selecting its labels does not throw', async () => {
-  assert.deepEqual(dashboardHashes(['factory/web/digest-brief.ts'], LEGACY_MAPPING), ['#digest']);
-  assert.deepEqual(dashboardHashesOf(['factory/web/digest-brief.ts']), ['#digest', '#settings/digest']);
-  const { jobs, job } = await jobWith('legacy-digest', 1, ['factory/web/digest-brief.ts']);
-  const dir = jobs.dir(job.workspace, job.ticket);
-  const labels = dashboardLabels(['#digest']);
-  const saved = await saveDashboardScreenshots(dir, 1, '2026-12-13T09:00:00.000Z', labels, shotsOf(labels));
-  const legacy = JSON.parse(await readFile(resultFile(dir, 1, saved.attempt), 'utf8')) as Record<string, unknown>;
-  delete legacy.dashboard_expected_labels;
-  await writeFile(resultFile(dir, 1, saved.attempt), JSON.stringify(legacy));
-  const verified = await verifiedScreenshots(jobs, job);
-  assert.deepEqual([verified?.result.attempt, verified?.shots.map((shot) => shot.label)], [saved.attempt, ['#digest [light]', '#digest [dark]']]);
-});
+test('a complete capture without recorded labels is none for verification and reuse, and an older one with labels is never taken instead: the step takes the screenshots again, and with the labels it goes on without a capture', async () => {
+  const { jobs, job: { workspace, ticket, iteration } } = await jobWith('no-labels', 1, ['factory/web/board.ts']);
+  const job = { workspace, ticket, iteration, worktree: join(root, 'no-labels-worktree') } as Job;
+  const dir = jobs.dir(workspace, ticket);
+  const labels = dashboardLabels(['#board']);
+  await saveDashboardScreenshots(dir, 1, '2026-12-13T09:00:00.000Z', labels, shotsOf(labels));
+  const saved = await saveDashboardScreenshots(dir, 1, '2026-12-13T09:10:00.000Z', labels, shotsOf(labels));
+  const file = resultFile(dir, 1, saved.attempt);
+  const whole = await readFile(file, 'utf8');
+  const { dashboard_expected_labels: recorded, ...rest } = JSON.parse(whole) as Record<string, unknown>;
+  assert.deepEqual(recorded, labels);
 
-test('a legacy capture (no recorded labels) of goals.ts alone, of routing.ts or of app.css still verifies with its pages of then, Goals before Stats, in that order; without #goals, or in another order, it is none', async () => {
-  const files: Array<[string, string, string[]]> = [
-    ['goals', 'factory/web/goals.ts', ['#goals']], ['routing', 'factory/web/routing.ts', LEGACY_SHARED], ['app-css', 'factory/static/app.css', LEGACY_SHARED],
-  ];
-  for (const [name, path, hashes] of files) {
-    const { jobs, job } = await jobWith(`legacy-${name}`, 1, [path]);
-    const dir = jobs.dir(job.workspace, job.ticket);
-    // The newest result without its labels, of these pages.
-    const legacyResult = async (at: string, pages: readonly string[]): Promise<string> => {
-      const labels = dashboardLabels(pages);
-      const saved = await saveDashboardScreenshots(dir, 1, at, labels, shotsOf(labels));
-      const legacy = JSON.parse(await readFile(resultFile(dir, 1, saved.attempt), 'utf8')) as Record<string, unknown>;
-      delete legacy.dashboard_expected_labels;
-      await writeFile(resultFile(dir, 1, saved.attempt), JSON.stringify(legacy));
-      return saved.attempt;
-    };
-    const attempt = await legacyResult('2026-12-13T09:00:00.000Z', hashes);
-    const verified = await verifiedScreenshots(jobs, job);
-    assert.deepEqual([verified?.result.attempt, verified?.shots.map((shot) => shot.label)], [attempt, dashboardLabels(hashes)], path);
-    await legacyResult('2026-12-13T09:10:00.000Z', hashes.length === 1 ? ['#stats'] : hashes.filter((hash) => hash !== '#goals'));
-    assert.equal(await verifiedScreenshots(jobs, job), undefined, `${path}: without Goals`);
-    if (hashes.length > 1) {
-      await legacyResult('2026-12-13T09:20:00.000Z', ['#goals', ...hashes.filter((hash) => hash !== '#goals')]);
-      assert.equal(await verifiedScreenshots(jobs, job), undefined, `${path}: in another order`);
+  // The step with a job whose capture is cancelled as soon as it starts: whether it went on or captured.
+  const continued = async (): Promise<{ next: boolean; captures: boolean }> => {
+    const reviews = new Map<string, RunningReview>();
+    let next = false;
+    let ended = (): void => undefined;
+    const over = new Promise<void>((resolve) => { ended = resolve; });
+    const step = new DashboardScreenshotsStep({
+      store: { jobs }, sessions: { reviews, live: new Map() }, runner: { runnerJob: () => job }, stop: { isStopping: () => false },
+      locks: { locked: async (work: () => Promise<void>) => { await work(); ended(); } },
+      settings: { config: { stateDir: join(root, 'no-labels-state'), worktreeRoot: root }, resolve: () => Promise.resolve(FACTORY) },
+    } as unknown as DashboardScreenshotsPorts);
+    await step.continue(job, { ...FACTORY, workCheckout: root } as Workspace, true, () => { next = true; return Promise.resolve(); });
+    const running = reviews.get(`${workspace}/${ticket}`);
+    if (running !== undefined) {
+      running.controller.abort();
+      await over;
     }
-  }
+    return { next, captures: running !== undefined };
+  };
+
+  assert.equal((await verifiedScreenshots(jobs, job))?.result.attempt, saved.attempt);
+  assert.equal(await capturedSince(jobs, job, FACTORY, '2026-12-13T09:05:00.000Z'), true);
+  assert.deepEqual(await continued(), { next: true, captures: false });
+  // The same capture without its labels: its result still reads, and each file is there.
+  await writeFile(file, JSON.stringify(rest));
+  assert.deepEqual((await readCommandAttempt(jobs, job, 'dashboard_screenshots', 1, saved.attempt))?.evidence, saved.evidence);
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
+  assert.equal(await verifiedScreenshots(jobs, job, saved.attempt), undefined);
+  assert.deepEqual(await screenshotsReady(jobs, job, FACTORY), { eligible: true, capture: undefined });
+  assert.equal(await capturedSince(jobs, job, FACTORY, '2026-12-13T08:00:00.000Z'), false);
+  assert.deepEqual(await continued(), { next: false, captures: true });
 });
 
-test('a legacy capture (no recorded labels) is checked against its iteration\'s files by the installed mapping, and is none when its meta.json cannot be read; a malformed newer result is none, and an older complete one is never taken instead; evidence out of its recorded order is none', async () => {
-  const { jobs, job } = await jobWith('legacy-verify', 1, ['factory/web/board.ts']);
+test('a malformed newer result is none, and an older complete one is never taken instead; evidence out of its recorded order is none', async () => {
+  const { jobs, job } = await jobWith('malformed', 1, ['factory/web/board.ts']);
   const dir = jobs.dir(job.workspace, job.ticket);
   const labels = dashboardLabels(['#board']);
   const older = await saveDashboardScreenshots(dir, 1, '2026-12-13T09:00:00.000Z', labels, shotsOf(labels));
-  // The older one made legacy: its labels taken out; it still verifies by the installed mapping of board.ts.
-  const legacy = JSON.parse(await readFile(resultFile(dir, 1, older.attempt), 'utf8')) as Record<string, unknown>;
-  delete legacy.dashboard_expected_labels;
-  await writeFile(resultFile(dir, 1, older.attempt), JSON.stringify(legacy));
   assert.equal((await verifiedScreenshots(jobs, job))?.result.attempt, older.attempt);
-  assert.equal((await verifiedScreenshots(jobs, job))?.result.dashboard_expected_labels, undefined);
-  // Its iteration's meta.json unreadable: no labels, no capture.
-  const meta = join(jobs.iterationDir(job.workspace, job.ticket, 1), 'meta.json');
-  const kept = await readFile(meta, 'utf8');
-  await writeFile(meta, '{not json');
-  assert.equal(await verifiedScreenshots(jobs, job), undefined);
-  await writeFile(meta, kept);
-  // A legacy capture of other pages than its files show is none.
-  await writeFile(meta, JSON.stringify({ ...JSON.parse(kept) as object, files: [{ path: 'factory/web/goals.ts', status: 'modified', sensitive: 'no', scope: 'none', additions: 1, deletions: 0 }] }));
-  assert.equal(await verifiedScreenshots(jobs, job), undefined);
-  await writeFile(meta, kept);
   // A newer result whose labels are malformed: none, and the older complete one is not taken instead.
   const newer = await saveDashboardScreenshots(dir, 1, '2026-12-13T09:10:00.000Z', labels, shotsOf(labels));
   for (const broken of [[], ['#board [light]'], ['#board [light]', '#board [light]'], ['#board [dark]', '#board [light]'], ['#board [light]', '#goals [dark]'], ['board [light]', 'board [dark]'], 'x']) {
@@ -528,7 +468,7 @@ function fixtureModule(parts: { webPages?: string; shared?: string; pages?: stri
   ].join('\n');
 }
 
-// A fixture of today's form: core.ts shows the worktree-only page #only-here, drawn once
+// A complete fixture module: core.ts shows the worktree-only page #only-here, drawn once
 // #only-here-ready holds; reply: the body of its fixtureReply.
 const OWN_PAGES = 'new Map<string, unknown>([[\'#only-here\', { selector: \'#only-here-ready\', min: 1 }]])';
 const ownFixture = (reply = ''): string => fixtureModule({ webPages: '{ \'core.ts\': [\'#only-here\'] }', shared: '[\'#only-here\']', pages: OWN_PAGES, reply });
@@ -631,25 +571,13 @@ test('this checkout\'s fixtures through the capture: the round\'s Report as its 
   assert.equal(pins!.status, 404);
 });
 
-test('a legacy worktree fixture (no mapping exports, plain replies): the installed mapping with the worktree\'s PAGES, and its replies served as it gives them, /api/pins included; a string is plain text', { timeout: 120_000 }, async () => {
-  const legacy = fixtureModule({
-    pages: 'new Map<string, unknown>([[\'#board\', { selector: \'#cols .card\' }]])',
-    reply: 'if (path === \'/api/pins\') { return { pins: [{ id: 1 }] }; }\n  if (path === \'/api/report\') { return \'# Report\\n\'; }',
-  });
-  const { captured, error, log } = await captureOf('wt-legacy', { fixtures: legacy, paths: ['factory/web/board.ts'], fetch: ['/api/pins', '/api/report'] });
-  assert.equal(error, undefined, error?.message);
-  assert.deepEqual(captured!.expectedLabels, ['#board [light]', '#board [dark]']);
-  const [pins, report] = fetchesIn(log);
-  assert.deepEqual([pins!.status, pins!.type, JSON.parse(body(pins!))], [200, 'application/json; charset=utf-8', { pins: [{ id: 1 }] }]);
-  assert.deepEqual([report!.status, report!.type, body(report!)], [200, 'text/plain; charset=utf-8', '# Report\n']);
-  assert.ok(log.split('\n').some((line) => line.startsWith('evaluate ') && line.includes('#cols .card')));
-});
-
 test('compile, export and selection failures stop the capture before Chrome starts, each naming why; no scratch folder stays', { timeout: 180_000 }, async () => {
   const cases: Array<[string, string, string[], RegExp]> = [
     ['compile', ownFixture().replace('void query;', 'const wrong: number = \'no\';\n  void wrong;'), ['factory/web/core.ts'], /^compiling factory\/src\/dashboard-fixtures\.ts failed \(src\/dashboard-fixtures\.ts\(\d+,\d+\): error TS2322/],
     ['missing', fixtureModule({ webPages: '{}', shared: '[]' }), ['factory/web/core.ts'], /^the fixture worker failed: the fixture module factory\/src\/dashboard-fixtures\.ts has no export PAGES\.$/],
-    ['one-mapping', fixtureModule({ webPages: '{}', pages: OWN_PAGES }), ['factory/web/core.ts'], /^the fixture worker failed: the fixture module factory\/src\/dashboard-fixtures\.ts has no export SHARED\.$/],
+    ['no-mapping', fixtureModule({ pages: OWN_PAGES }), ['factory/web/core.ts'], /^the fixture worker failed: the fixture module factory\/src\/dashboard-fixtures\.ts has no export WEB_PAGES\.$/],
+    ['shared-alone', fixtureModule({ shared: '[]', pages: OWN_PAGES }), ['factory/web/core.ts'], /^the fixture worker failed: the fixture module factory\/src\/dashboard-fixtures\.ts has no export WEB_PAGES\.$/],
+    ['web-pages-alone', fixtureModule({ webPages: '{}', pages: OWN_PAGES }), ['factory/web/core.ts'], /^the fixture worker failed: the fixture module factory\/src\/dashboard-fixtures\.ts has no export SHARED\.$/],
     ['shared', fixtureModule({ webPages: '{}', shared: '[\'no hash\'] as string[]', pages: OWN_PAGES }), ['factory/web/core.ts'], /exports SHARED, but not as a list of page hashes\.$/],
     ['pages', fixtureModule({ webPages: '{}', shared: '[]', pages: '[[\'#a\', { selector: \'.a\' }]]' }), ['factory/web/core.ts'], /exports PAGES, but not as a Map of page hashes to their readiness checks\.$/],
     ['readiness', fixtureModule({ webPages: '{}', shared: '[]', pages: 'new Map<string, unknown>([[\'#a\', { selector: \'\' }]])' }), ['factory/web/core.ts'], /exports PAGES, but not as a Map/],
@@ -677,6 +605,8 @@ test('a fixture worker that exits mid-capture, overflows a line, sends an invali
     ['not-json', reply('/api/x', 'process.stdout.write(\'not json\\n\'); return new Promise(() => undefined);'), /^the fixture worker's answers held a line that is not JSON in UTF-8\.$/],
     ['wrong-id', reply('/api/x', 'process.stdout.write(JSON.stringify({ type: \'reply\', id: 999, reply: null }) + \'\\n\'); return new Promise(() => undefined);'), /^the fixture worker sent an invalid message \(an answer that is not to \/api\/x\)\.$/],
     ['bad-kind', reply('/api/x', 'return { kind: \'xml\', body: \'<x/>\' };'), /^the fixture worker failed answering \/api\/x: the reply to \/api\/x is not a json or text reply\.$/],
+    ['plain-string', reply('/api/x', 'return \'# Report\';'), /^the fixture worker failed answering \/api\/x: the reply to \/api\/x is not a json or text reply\.$/],
+    ['plain-object', reply('/api/x', 'return { pins: [] };'), /^the fixture worker failed answering \/api\/x: the reply to \/api\/x is not a json or text reply\.$/],
     ['throws', reply('/api/x', 'throw new Error(\'reply boom\');'), /^the fixture worker failed answering \/api\/x: reply boom\.$/],
     ['slow', reply('/api/x', 'return new Promise(() => undefined);'), /^the fixture worker did not answer \/api\/x within 5 s\.$/],
   ];
@@ -777,23 +707,13 @@ function holds(ready: PageReadiness, elements: Modelled[]): boolean {
   return runInNewContext(readinessScript(ready), { document, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) }) as boolean;
 }
 
-test('Stats is ready once the charts of its first read stand beside the warnings and the jobs of its second; the readiness of Goals, for a fixture from before, holds on both versions of that page once both weeks are drawn: one week alone, or a tile before last week, is not ready; a single check holds as before', () => {
+test('Stats is ready once the charts of its first read stand beside the warnings and the jobs of its second; New ticket, the planned ticket, the Board, a job\'s screens and the Digest once what each check asks for is drawn', () => {
   const stats = PAGES.get('#stats')!;
   assert.deepEqual(stats, { selector: '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr', min: 2 });
   const row: Modelled = { selectors: ['#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr'], text: 'SF-3 Pushed' };
   assert.equal(holds(stats, [row, row]), true);
   assert.equal(holds(stats, [{ ...row, selectors: ['#stats .st-jobtable tbody tr'] }, { ...row, selectors: ['#stats .st-jobtable tbody tr'] }]), false, 'no charts or no warnings');
   assert.equal(holds(stats, [{ selectors: ['#stats .st-tiles .st-tile-value'], text: '1' }]), false, 'the tiles alone');
-  const goals = LEGACY_MAPPING.PAGES.get('#goals')!;
-  const tile = (sub: string): Modelled => ({ selectors: ['.gl-tiles .st-tile'], text: `Landed this week\n1\n0 in the factory, 1 in products${sub}` });
-  const week = (id: string, tickets: number, drawn = true): Modelled => ({ selectors: ['[data-gl^="week-"]', `[data-gl="week-${id}"]`], text: `Show ${tickets} Task${tickets === 1 ? '' : 's'}`, drawn });
-  // The Goals page with tiles (the overview), its weekly table closed.
-  assert.equal(holds(goals, [tile('; last week 2'), week('2026-12-07', 1, false), week('2026-11-30', 2, false)]), true);
-  assert.equal(holds(goals, [tile(''), week('2026-12-07', 1, false)]), false);
-  // The older Goals page: one weekly table, each week's button shown.
-  assert.equal(holds(goals, [week('2026-12-07', 1), week('2026-11-30', 2)]), true);
-  assert.equal(holds(goals, [week('2026-12-07', 1)]), false);
-  assert.equal(holds(goals, []), false);
   // New ticket: drawn once the plan checker under its workspace names Claude (the fixture's classic workflow)
   // and a workflow that cannot be used says why.
   const CHECKER = '#new-ticket form:has(#ticket-workflows .nt-err) #new-ticket-checker';
@@ -871,9 +791,9 @@ test('with the real browser (through a pass-through bwrap): every page of this c
   // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
-  // Every file WEB_PAGES names: every page but #settings, which only the mapping of a result without
-  // labels reads. In two captures of half the files each, because the pictures
-  // of every page together can be more than one capture's answer holds; a page of both halves is in both.
+  // Every file WEB_PAGES names: every page but #settings, which no file shows; its four pages stand
+  // for it. In two captures of half the files each, because the pictures of every page together can be
+  // more than one capture's answer holds; a page of both halves is in both.
   const paths = Object.keys(INSTALLED_MAPPING.WEB_PAGES).map((name) => `factory/web/${name}`);
   const half = Math.ceil(paths.length / 2);
   const bwrap = await passThroughBwrap();

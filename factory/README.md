@@ -4104,7 +4104,7 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   the same iteration. It goes on at its saved place in the row after Implement, the review round
   (only a reviewer without a kept verdict) or the simplification pass. A paused `running_step`
   job goes back to `running_step`. Resume takes no message in these states. On Resume or after a
-  runner restart, `src/execution/own-step.ts` follows a saved result or answer from the checkpoint.
+  runner restart, `src/execution/own-step-recovery.ts` follows a saved result or answer from the checkpoint.
   A cut reader without a result runs again, a question without a saved answer asks again, and a
   launched command without a saved outcome stops at `own_command_unknown`. A paused MR preparation
   goes back to `preparing_mr` at the step that was cut off, as after a runner that died:
@@ -6800,21 +6800,22 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `job-screens.js`: what the job page reads, Task check, Changes, Merge request, Stream.
 - `test-entries.js`: the Stream's test and e2e runs: how each ended, the link to a run on GitHub, the
   command and the output.
-- `job-page.js`: the job page's header and the job's actions (availability, outcomes, requests, confirmations).
+- `job-page.js`: the job page's header and the job's actions (availability, requests, confirmations).
 - `composer.js`: the job page's composer: its sentence, the planner block, the message box and the
   actions' row, the hand-over panel and the composer's More ▾ menu.
 - `last-review.js`: the job page's last review panel at the top of the Stream (its note, its
   comments by kind, Send, Send chosen, Dismiss and Dismiss all), drawn again only when what it shows
   changed.
-- `stop-words.js`: the words of each stop for the cards and the job page (`STOPS`), and their helpers.
+- `stop-words.js`: the words of each stop for the cards and the job page (`STOPS`), their helpers, and
+  what the page says after an action of a job.
 - `header.js`: the top bar on every page, with navigation, the workspace filter and the run queue's
   controls in Waiting's heading (the run limit, Hold or Release, the reset rule).
 - `zen.js`: Zen's lamps in Landed today's heading, which spell the count of today's landings; it
   reads nothing, board.js passes the count of the landing rows.
 - `board.js`: the board's columns and groups, the search and the landings, workspaces and
-  dependencies, the Waiting rows and the queue's moves, the toast.
-- `board-cards.js`: the Board's job, plan and coordinator question cards, the Working and Needs
-  you groups, and Start now…'s words.
+  dependencies, the queue's moves, the toast.
+- `board-cards.js`: the Board's job, plan and coordinator question cards, the Waiting rows, the
+  Working and Needs you groups, and Start now…'s words.
 - `routing.js`: the view shown, the way back to the Board (`showMain`, `back`), the delegated click,
   input, change and key handlers.
 - `coordinator.js`: the coordinator's connection and questions, the workspace refresh and the
@@ -6823,7 +6824,8 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `ticket-images.js`: a ticket's images, on the planned ticket page and in New ticket.
 - `planner.js`: the planned ticket page's Planning block: Plan, Open the conversation, the planner
   session's line, End, the prototypes, the folded first message, and the session's read every 10 s while it runs.
-- `reports.js`: the Digest page and its Repositories tab, and the Warnings and Jobs on Stats.
+- `reports.js`: the Digest page, and the Warnings and Jobs on Stats. `digest-cards.js` draws the cards of
+  the Digest and its Repositories tab.
 - `stats-page.js`: the Stats page, its period and its reads. `goals.js` draws its weekly delivery.
 - `digest-brief.js`: the Digest's language switch and copy for the stand-up, and Digest settings.
 - `setup.js`: ticket creation, ticket actions and their confirmations, and the archived Task drawer.
@@ -6832,7 +6834,7 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `health.js`: the top bar's health dot and its details with the checks.
 - `main.js`: the stream, the job selected, the page's start and loading; it loads last.
 
-The dashboard screenshots use the pages in `PAGES` in `src/dashboard-fixtures.ts`. For
+The dashboard screenshots use the pages in `PAGES` in `src/dashboard-fixture-pages.ts`. For
 `board.ts`, `board-cards.ts` and `coordinator.ts`, the pages are `#board` and `#board?q=garden`,
 both in light and dark. The search leaves a card in each of the four Needs you groups and a
 card With the coordinator in sight.

@@ -125,7 +125,7 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   in all workspaces, and from the titles of the jobs that were pushed in that time. A pushed change counts
   as made, because not every workspace records the merge. A cause is left out when one of these changes
   has removed it after its job had begun. When this is more than the input of a model may hold, the oldest
-  titles are left out first, then the oldest claims.
+  titles are left out first, then the oldest answers, then the oldest claims.
 - What no change of code, of a setting or of how Tasks are written would have prevented gives no proposal,
   such as a new wish of the user. When there are more causes than places, those of several jobs go before
   those of one.
@@ -162,31 +162,41 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - It is unusual by its cost, its rounds or its Codex gate tokens: more than three times the median of those
   jobs, and at least $5 or five rounds. At least five jobs are needed. A run that completed without a change
   is not compared. Of a cost that is not fully known the known part counts, and the text says “at least”.
-- One rule serves the warning on Stats, the choice of what the watcher reads, and the mark. What was
-  explained before this rule stays.
+- One rule serves the warning on Stats, the choice of what the watcher reads, and the mark. Stats takes the
+  jobs to compare with from those that it reads, which are at most the newest 1,000. What was explained
+  before this rule stays.
 - The mark is one line on the page and on the card of a job that has not ended, with the causes of its later
   rounds. It stops, holds and asks nothing and sends no message. It changes neither the limits of a workflow
   nor the budget of ADR 0006. After the end Stats says it.
-- The numbers that a job is compared with can be a minute old, so a mark can come or go that long after
-  another job ended. When they cannot be read, the mark is missing and the rest of the page shows
-  (coordinator default).
+- The mark is made whenever the Board or the page of the job is read anew, from numbers of other jobs that
+  can be a minute old. A page that stays open while its job stands still keeps its mark until then. When the
+  numbers cannot be read, the mark is missing and the rest of the page shows. When only what began its
+  rounds cannot be read, the mark ends after the numbers (coordinator default).
 
 ### How it takes an answer (coordinator defaults, 2026-12-29)
 
 - Yes on a change that needs a ticket opens New ticket with the workspace, the title, the change and its
-  proof. A ticket that is created from this form answers the proposal, whatever was edited in it. A discarded
-  form answers nothing. A draft that stands in the form already is not touched.
+  proof. Of the proof it takes at most ten claims of that workspace, each with its ticket, its round and its
+  quote, and counts the others, because one workspace can be public while another is not. From then on the
+  text is the user's draft, also when they choose another workspace. A ticket that is created from this form
+  answers the proposal, whatever was edited in it. A discarded form answers nothing. A draft that stands in
+  the form already is not touched. For a workspace that is not registered no form opens, and the page says
+  so.
 - Yes on a setting, and in a workspace whose plans are Jira issues, says where the text goes, offers a copy
-  of it and waits for “Done”. Until then the proposal is open.
+  of it and waits for “Done”. Until then the proposal is open. The server takes a Yes without a ticket for
+  every proposal: it is the user's word that the change was made.
 - No answers at once. An answered proposal keeps its text and its proof under “Answered”. A No can become a
-  Yes there, and a Yes stays.
+  Yes there, and a Yes stays. The ticket of a Yes is linked like those of the proof.
 - The answers stand in a file of their own, `watcher-answers.json` in the state folder: the newest 100, each
   with a copy of its proposal. Only an answer writes that file, and only a renewal writes the proposals. A
-  factory from before the answers shows every proposal as open and leaves the file as it is.
-- A proposal is open while no answer holds one of its claims, also when it was renewed while the answer came.
-  The claims of an answered one are not given to the model again. The model gets the answered proposals and
-  makes no new one of the same cause, except after a Yes: a job that began after the change was made counts
-  again.
+  factory from before the answers shows every proposal as open and leaves the file as it is. While the file
+  cannot be read, no proposal shows and none is made, because the refused ones would come back.
+- A proposal is open while no answer holds one of its claims, also when it was renewed while the answer
+  came. Its other claims then wait for the next renewal. Two claims are the same when their run, kind,
+  text and quote are, so a claim that was worded anew counts as new. The claims of an answered one are not
+  given to the model again. The model gets the answered proposals and makes no new one of the same cause,
+  except after a Yes: a job that began after the change was made counts again. A change counts as made at
+  the last change of the pushed job of its ticket, and without a ticket when the user pressed “Done”.
 
 It comes in five parts: the counts on the job's page, the explanations, the proposals, the mark with the
 comparison by story points, and Yes and No. The user agreed to the last two on 2026-12-29, after the first

@@ -243,7 +243,7 @@ refused), and the factory's test command passed in a sandbox without network on 
   the job, and the user's confirmation stays the only thing automatic landing waits for.
 - **Dashboard screenshots are taken offline.** In the factory's own workspace, a change of the
   dashboard is compiled and drawn before its MR text is written. The data side is the change's
-  own: its fixture module (`factory/src/dashboard-fixtures.ts` of the worktree, with the pages, their
+  own: its fixture module (`factory/src/dashboard-fixtures.ts` of the worktree, which gives the pages, their
   readiness checks and the replies) is compiled with the installed TypeScript and run in a
   sandbox of its own. The installed factory chooses the browser, drives Chrome, sets the time
   limits, fails on logged page errors, sets the sandboxes and checks every answer of the module.

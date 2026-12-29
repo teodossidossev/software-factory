@@ -290,6 +290,9 @@ function describeOutcome(action: string, result: unknown, earlyStep: boolean): O
   if (action === 'last-review-dismiss' && typeof data.dismissed === 'number') {
     return { level: 'ok', text: `Dismissed ${counted(data.dismissed, 'comment')} of the last review.` };
   }
+  if (action === 'screenshots-confirm') {
+    return { level: 'ok', text: 'Screenshots confirmed: automatic landing may merge this job once nothing else holds it.' };
+  }
   if (action === 'retry') {
     return { level: 'ok', text: earlyStep ? 'The workflow step runs again.' : `MR preparation runs again (state ${data.state}).` };
   }

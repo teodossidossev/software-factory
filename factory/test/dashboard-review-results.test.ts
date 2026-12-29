@@ -269,9 +269,9 @@ const RESULTS = [
 ];
 
 // latest: the last visit of each step that left files.
-function detail(results?: unknown[], latest?: Record<string, string>) {
+function detail(results?: unknown[], latest?: Record<string, string>, lastReview: object | null = null) {
   const base = {
-    job: job(), iterations: [], mr: false, gate: true, history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }], last_review: null,
+    job: job(), iterations: [], mr: false, gate: true, history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }], last_review: lastReview,
     ...(latest === undefined ? {} : { step_files: { latest } }),
   };
   return servedDetail(results === undefined ? base : { ...base, review_results: results });
@@ -870,7 +870,7 @@ test('Paired screenshots\' confirmation: Confirm screenshots on the current resu
   assert.deepEqual([pending.disabled, pending.textContent], [true, 'Confirming the screenshots…']);
   posted[0]!.respond(200, { ok: true, result: { sha256, actor: 'dashboard', at: END } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent.includes('Screenshots confirmed'), true);
+  assert.equal(page.$('action-status').textContent, CONFIRMED);
   // The detail with the confirmation: Confirmed with its local time and who confirmed, no button.
   await emit(page, { ...open, visual_confirmation: { sha256, confirmed: { at: END, actor: 'dashboard' } } });
   assert.deepEqual(confirmations().map((line) => [line.dataset.confirmation, line.textContent, line.querySelector('button')]), [['confirmed', 'Confirmed 2026-12-11 12:16:30 (on the job page)', null]]);
@@ -892,22 +892,41 @@ test('Paired screenshots\' confirmation is left out without one in the detail, o
   assert.deepEqual([confirmations(page), section(page).hasAttribute('open')], [[], false]);
 });
 
-test('Confirm screenshots from another device asks for the ticket first (it lets automatic landing merge the job), then posts the SHA-256 with the ticket; Cancel posts nothing and gives the button back', async () => {
+const CONFIRMED = 'Screenshots confirmed: automatic landing may merge this job once nothing else holds it.';
+const confirmButton = (page: Page): FakeElement => page.$('review-results-body').querySelectorAll('button').find((node) => node.textContent === 'Confirm screenshots' || node.textContent === 'Confirming the screenshots…')!;
+const LAST_REVIEW = {
+  iteration: 2, summary: 'One thing.', comments: [{ id: 'C1', path: 'src/a.ts', line: 3, text: 'Rename it', kind: 'change' }], sent: 0, dismissed: 0, error: null, timed_out: false, ended_at: '2026-11-01T10:06:00.000Z',
+};
+const DISMISSED = 'Dismissed 1 comment of the last review.';
+
+// An earlier action of the job that ended well: the comment of LAST_REVIEW is dismissed.
+async function dismissLastReview(page: Page): Promise<void> {
+  page.$('last-review').querySelector('[data-lr="dismiss-all"]')!.click();
+  await page.flush();
+  page.requests.filter((request) => request.method === 'POST').at(-1)!.respond(200, { ok: true, result: { dismissed: 1 } });
+  await page.flush();
+  assert.equal(page.$('action-status').textContent, DISMISSED);
+}
+
+test('Confirm screenshots from another device asks for the ticket first (it lets automatic landing merge the job), then posts the SHA-256 with the ticket; Cancel posts nothing, leaves the words of the action before and gives the button back; the accepted confirmation says so', async () => {
   const sha256 = 'a'.repeat(64);
-  const page = await openJob({ ...detail([VISUAL_ROW]), visual_confirmation: { sha256, confirmed: null }, confirm_actions: ['screenshots-confirm'] }, true);
-  const button = () => page.$('review-results-body').querySelectorAll('button').find((node) => node.textContent === 'Confirm screenshots' || node.textContent === 'Confirming the screenshots…')!;
+  const page = await openJob({ ...detail([VISUAL_ROW], undefined, LAST_REVIEW), visual_confirmation: { sha256, confirmed: null }, confirm_actions: ['screenshots-confirm'] }, true);
+  const button = () => confirmButton(page);
+  const confirmations = () => page.requests.filter((request) => request.method === 'POST' && request.path.endsWith('/screenshots-confirm'));
   const type = (value: string): void => {
     const input = page.$('remote-confirm-input');
     input.value = value;
     input.dispatch('input');
   };
+  await dismissLastReview(page);
   button().click();
   await page.flush();
   assert.deepEqual([page.$('remote-confirm').hidden, page.$('remote-confirm-title').textContent, page.$('remote-confirm-text').textContent],
     [false, 'Type T-1 to continue', 'Confirm screenshots from another device: it lets automatic landing merge this job.']);
   page.$('remote-confirm-cancel').click();
   await page.flush();
-  assert.deepEqual([page.requests.filter((request) => request.method === 'POST').length, button().textContent, button().disabled], [0, 'Confirm screenshots', false]);
+  assert.deepEqual([confirmations().length, button().textContent, button().disabled], [0, 'Confirm screenshots', false]);
+  assert.equal(page.$('action-status').textContent, DISMISSED);
   button().click();
   await page.flush();
   type('T-10');
@@ -915,7 +934,23 @@ test('Confirm screenshots from another device asks for the ticket first (it lets
   type('T-1');
   page.$('remote-confirm-ok').click();
   await page.flush();
-  assert.deepEqual(page.requests.filter((request) => request.method === 'POST').map((request) => [request.path, JSON.parse(request.body ?? '{}')]), [['api/jobs/app/T-1/screenshots-confirm', { sha256, confirm: 'T-1' }]]);
+  assert.deepEqual(confirmations().map((request) => [request.path, JSON.parse(request.body ?? '{}')]), [['api/jobs/app/T-1/screenshots-confirm', { sha256, confirm: 'T-1' }]]);
+  assert.equal(page.$('action-status').textContent, 'Confirming the screenshots…');
+  confirmations()[0]!.respond(200, { ok: true, result: { sha256, actor: 'dashboard', at: END } });
+  await page.flush();
+  assert.deepEqual([page.$('action-status').textContent, page.$('action-status').className, page.$('toast-text').textContent], [CONFIRMED, 'status ok', 'Screenshots confirmed']);
+});
+
+test('Confirm screenshots refused by the server: its code and message stand in place of the words of the action before, never the confirmation\'s, and the button can be pressed again', async () => {
+  const sha256 = 'b'.repeat(64);
+  const page = await openJob({ ...detail([VISUAL_ROW], undefined, LAST_REVIEW), visual_confirmation: { sha256, confirmed: null } });
+  await dismissLastReview(page);
+  confirmButton(page).click();
+  await page.flush();
+  page.requests.filter((request) => request.method === 'POST').at(-1)!.respond(409, { ok: false, error: { code: 'screenshots_unconfirmable', message: 'The job is finished.' } });
+  await page.flush();
+  assert.deepEqual([page.$('action-status').textContent, page.$('action-status').className], ['screenshots_unconfirmable: The job is finished.', 'status error']);
+  assert.deepEqual([confirmButton(page).textContent, confirmButton(page).disabled], ['Confirm screenshots', false]);
 });
 
 // ---------- The comparison with the frozen target ----------

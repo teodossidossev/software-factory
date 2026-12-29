@@ -23,7 +23,7 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   until the next change of the job's state. The page of a job shows causes, costs and waiting, also while
   the job runs.
 - **What it reads.** A job after its end, when it was expensive or had stopped. Expensive is the rule of
-  the warning, by cost, rounds or Codex tokens against the last 30 finished jobs of the workspace. Stopped
+  the warning, by cost, rounds or Codex tokens against finished jobs of its size (“What is unusual”). Stopped
   means that the job waited for a person at least once because of a problem. A usage limit, a question that
   belongs to its workflow, an offer to simplify the change and the review of a ready job are no such
   stop. While a job stands stopped, the explanation of that stop says what it needs, as before. When the
@@ -44,7 +44,10 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - **What the watcher costs counts in Stats under a role of its own, and never in the cost of the job
   that it read.** Failed attempts count too.
 - **Yes and No.** Yes opens New ticket with the text filled in, and the user decides whether to create
-  and start it. For a setting it shows the text and where to put it. No puts the proposal away.
+  and start it. For a setting it shows the text and where to put it. No puts the proposal among the
+  answered ones.
+- **A job says that it is unusual while it can still be changed**, on its page and on its card of the
+  Board.
 - **The rules of the pages** stand in `factory/web/DESIGN.md`.
 
 ### How it is counted (coordinator defaults, 2026-12-29)
@@ -88,6 +91,8 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   looked at again when a job of it ends or the service starts. An expired login of Claude counts like a
   usage limit, because every reading after it would fail too. When a result cannot be saved, that run is
   not read again before the next start of the service.
+- The first sentence of a summary names the greatest cause in words that can be read alone, because the
+  list on Stats shows only that sentence of a closed row.
 - The model gets the goal of the Task, the rounds with cause and cost, the stops with their waiting and
   their message, the user's messages, “Done” and “Open questions” of each Report, the serious findings with
   their answers, and the Implementer's tool calls that failed. A call of a review that ended with an error
@@ -130,6 +135,9 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   is a ticket, also a change that needs both. One that names a workspace that is not registered, a ticket
   without a workspace or a setting without a place is left out. It says on which day its cause was last
   seen, which is the `updated_at` of the newest of its jobs.
+- A change of the factory's own code belongs to the workspace of the factory, also when the cause was seen
+  in another one: the network and the tools that a job gets are such code. When that workspace is not
+  registered, such a change gives no proposal.
 - A claim belongs to one proposal, the first that names it among those that are not left out, so no round
   and no stop counts twice. What a proposal could have saved at most is the cost of the rounds and the
   waiting of the stops that its claims name. The greatest cost stands first, at equal cost the longest
@@ -145,9 +153,44 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - A renewal belongs to no workspace, like a digest, and Stats counts it in the same way. The attempts of
   120 days are kept for this, because Stats shows at most 90.
 
-It comes in five parts: the counts on the job's page, the explanations, the proposals, Yes and No, and
-the mark on a job that passes three times its usual while it runs, with a comparison by story points. The
-first three are built now. The last two wait for the user's word.
+### What is unusual (agreed on 2026-12-29)
+
+- A job is compared with the last 30 other finished jobs of its workspace that have the same story points,
+  when there are at least five of them. Otherwise it is compared with the last 30 of every size. The points
+  are those of the Task at the start of the job. Missing points are not guessed: a job without them is
+  compared with all, and counts among all.
+- It is unusual by its cost, its rounds or its Codex gate tokens: more than three times the median of those
+  jobs, and at least $5 or five rounds. At least five jobs are needed. A run that completed without a change
+  is not compared. Of a cost that is not fully known the known part counts, and the text says “at least”.
+- One rule serves the warning on Stats, the choice of what the watcher reads, and the mark. What was
+  explained before this rule stays.
+- The mark is one line on the page and on the card of a job that has not ended, with the causes of its later
+  rounds. It stops, holds and asks nothing and sends no message. It changes neither the limits of a workflow
+  nor the budget of ADR 0006. After the end Stats says it.
+- The numbers that a job is compared with can be a minute old, so a mark can come or go that long after
+  another job ended. When they cannot be read, the mark is missing and the rest of the page shows
+  (coordinator default).
+
+### How it takes an answer (coordinator defaults, 2026-12-29)
+
+- Yes on a change that needs a ticket opens New ticket with the workspace, the title, the change and its
+  proof. A ticket that is created from this form answers the proposal, whatever was edited in it. A discarded
+  form answers nothing. A draft that stands in the form already is not touched.
+- Yes on a setting, and in a workspace whose plans are Jira issues, says where the text goes, offers a copy
+  of it and waits for “Done”. Until then the proposal is open.
+- No answers at once. An answered proposal keeps its text and its proof under “Answered”. A No can become a
+  Yes there, and a Yes stays.
+- The answers stand in a file of their own, `watcher-answers.json` in the state folder: the newest 100, each
+  with a copy of its proposal. Only an answer writes that file, and only a renewal writes the proposals. A
+  factory from before the answers shows every proposal as open and leaves the file as it is.
+- A proposal is open while no answer holds one of its claims, also when it was renewed while the answer came.
+  The claims of an answered one are not given to the model again. The model gets the answered proposals and
+  makes no new one of the same cause, except after a Yes: a job that began after the change was made counts
+  again.
+
+It comes in five parts: the counts on the job's page, the explanations, the proposals, the mark with the
+comparison by story points, and Yes and No. The user agreed to the last two on 2026-12-29, after the first
+three were in use.
 
 ## Consequences
 

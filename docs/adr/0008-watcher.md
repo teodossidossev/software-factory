@@ -73,12 +73,12 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - A job has ended in an end state, or as an archived run in any state, such as one that a restart put away
   while it stood stopped.
 - When the service starts, and each time a job reaches an end state, the watcher goes through the last 30
-  ended jobs of the workspace, the newest first. A workspace that is no longer registered is not looked at. A run that a restart put away is found at the next of
-  these looks. It reads each one that was expensive or had stopped and has no reading since its last round.
-  So a job that worked on and ended again is read again, and the new explanation takes the place of the old
-  one. The rule of the warning counts here for all 30 jobs, while the warning shows those of the last days.
-  A run is left out while its log cannot be read, or when the log is larger than the 256 MiB that Stats
-  reads.
+  ended jobs of the workspace, the newest first. A workspace that is no longer registered is not looked
+  at. A run that a restart put away is found at the next of these looks. It reads each one that was
+  expensive or had stopped and has no reading since its last round. So a job that worked on and ended
+  again is read again, and the new explanation takes the place of the old one. The rule of the warning
+  counts here for all 30 jobs, while the warning shows those of the last days. A run is left out while its
+  log cannot be read, or when the log is larger than the 256 MiB that Stats reads.
 - A job that works again before its turn is left out. A reading that has begun runs to its end, with its
   second attempt, also when the job works again or the explanations are switched off meanwhile. It says
   after which round it was written.
@@ -115,9 +115,10 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - The proposals are renewed at most once in a local day, after the readings, when there is an explanation
   that the last renewal did not have.
 - They are made from the claims of the jobs whose state changed last in the last 30 days, in all
-  workspaces, and from the titles of the jobs that were pushed in that time. A pushed change counts as made,
-  because not every workspace records the merge. A cause that one of these changes has removed is left out. When this is more than the input of a model may hold, the oldest titles
-  are left out first, then the oldest claims.
+  workspaces, and from the titles of the jobs that were pushed in that time. A pushed change counts as
+  made, because not every workspace records the merge. A cause is left out when one of these changes has
+  removed it after its job had begun. When this is more than the input of a model may hold, the oldest
+  titles are left out first, then the oldest claims.
 - What no change of code, of a setting or of how Tasks are written would have prevented gives no proposal,
   such as a new wish of the user. When there are more causes than places, those of several jobs go before
   those of one.

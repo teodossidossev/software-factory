@@ -6,7 +6,6 @@ import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobAction, type JobState, oldRun } from '../jobs.js';
 import { type RunnerRequest, type RunnerWork, sayScope } from '../runner.js';
-import { canonicalStop, engineActions, type StopAction, type StopCode, STOPS } from '../stops.js';
 import { type CommandKind, COMMAND_KINDS, type StopReason } from '../workflow-evaluator.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import { isGroup } from '../workflow-schema.js';
@@ -98,22 +97,10 @@ export interface ClassicStop {
   expect?: readonly string[];
 }
 
-export type WorkflowStop =
-  | { kind: 'stop'; error: ClassicPair; row: StopCode; actions: readonly StopAction[] }
-  | { kind: 'hold'; state: 'waiting_limit' | 'awaiting_review'; actions: readonly HoldAction[] };
+// A hold leaves the job in its phase. jobActions in stops.ts decides what the job offers at either.
+export type WorkflowStop = { kind: 'stop'; error: ClassicPair } | { kind: 'hold' };
 
-// review_stop has a Clean action without a stop row.
-export interface HoldAction {
-  id: 'resume' | 'abort' | 'clean';
-  label: string;
-}
-const RESUME_NOW: HoldAction = { id: 'resume', label: 'Resume now' };
-const ABORT: HoldAction = { id: 'abort', label: 'Abort…' };
-const CLEAN: HoldAction = { id: 'clean', label: 'Clean' };
-
-function stopOf(error: ClassicPair, row: StopCode = canonicalStop(error.code, error.message, new Date())): WorkflowStop {
-  return { kind: 'stop', error, row, actions: engineActions(row, STOPS[row].actions) };
-}
+const stopOf = (error: ClassicPair): WorkflowStop => ({ kind: 'stop', error });
 
 const rounds = (count: number): string => (count === 1 ? 'round' : 'rounds');
 const REVIEW_LIMIT_GOES_ON = 'The findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.';
@@ -125,46 +112,46 @@ const REVIEW_LIMIT_GOES_ON = 'The findings of the last round stay open. Go on gi
 export function workflowStop(reason: StopReason, at: string, classic?: ClassicPair, failedMessage?: string, early = false): WorkflowStop {
   switch (reason.code) {
     case 'result_mismatch':
-      return stopOf({ code: 'workflow_result_mismatch', message: 'Workflow result does not match the current attempt.' }, 'other');
+      return stopOf({ code: 'workflow_result_mismatch', message: 'Workflow result does not match the current attempt.' });
     case 'result_needs_human':
       return stopOf(classic ?? { code: 'workflow_result_needs_human', message: 'A workflow result needs your decision.' });
     case 'unhandled_result':
       return stopOf(classic ?? { code: 'workflow_unhandled_result', message: 'No workflow transition handles this result.' });
     case 'manual_reset':
-      return { kind: 'hold', state: 'waiting_limit', actions: [RESUME_NOW, ABORT] };
+      return { kind: 'hold' };
     case 'human_step':
       return at === 'review_stop'
-        ? { kind: 'hold', state: 'awaiting_review', actions: [CLEAN] }
-        : stopOf({ code: 'workflow_human_step', message: 'The workflow is waiting for your decision.' }, 'other');
+        ? { kind: 'hold' }
+        : stopOf({ code: 'workflow_human_step', message: 'The workflow is waiting for your decision.' });
     case 'edge_cap': {
       if (reason.edgeId === 'review_fix' && !early) {
-        return stopOf({ code: 'iteration_limit', message: failedMessage ?? `The reviews sent this job ${reason.cap} Fix ${rounds(reason.cap)}, the most it gets.\n${REVIEW_LIMIT_GOES_ON}` }, 'iteration_limit');
+        return stopOf({ code: 'iteration_limit', message: failedMessage ?? `The reviews sent this job ${reason.cap} Fix ${rounds(reason.cap)}, the most it gets.\n${REVIEW_LIMIT_GOES_ON}` });
       }
       const limit = `Workflow edge ${reason.edgeId} reached limit ${reason.cap}.`;
       if (!early && (reason.edgeId === 'tests_fix' || reason.edgeId === 'e2e_fix')) {
         const code = reason.edgeId === 'tests_fix' ? 'tests_failed' : 'e2e_failed';
-        return stopOf({ code, message: failedMessage ?? limit }, code);
+        return stopOf({ code, message: failedMessage ?? limit });
       }
-      return stopOf({ code: 'workflow_edge_cap', message: limit }, 'other');
+      return stopOf({ code: 'workflow_edge_cap', message: limit });
     }
     case 'iteration_cap': {
       // The job-wide limit counts all automatic loop iterations, so name no kind of round.
       const limit = `This job reached its limit of ${reason.cap} ${rounds(reason.cap)}.`;
-      return stopOf({ code: 'iteration_limit', message: reason.edgeId === 'review_fix' && !early ? `${limit}\n${REVIEW_LIMIT_GOES_ON}` : limit }, 'iteration_limit');
+      return stopOf({ code: 'iteration_limit', message: reason.edgeId === 'review_fix' && !early ? `${limit}\n${REVIEW_LIMIT_GOES_ON}` : limit });
     }
     case 'unresolved_edge_cap':
-      return stopOf({ code: 'workflow_unresolved_edge_cap', message: `Workflow edge ${reason.edgeId} has no resolved limit.` }, 'other');
+      return stopOf({ code: 'workflow_unresolved_edge_cap', message: `Workflow edge ${reason.edgeId} has no resolved limit.` });
     case 'cost_cap':
-      return stopOf({ code: 'workflow_cost_cap', message: costStopMessage(reason) }, 'other');
+      return stopOf({ code: 'workflow_cost_cap', message: costStopMessage(reason) });
     case 'usage_incomplete':
-      return stopOf({ code: 'workflow_usage_incomplete', message: `Workflow usage is incomplete for ${reason.usage}.` }, 'other');
+      return stopOf({ code: 'workflow_usage_incomplete', message: `Workflow usage is incomplete for ${reason.usage}.` });
     // Only a proved E2E failure offers Accept. An inconclusive comparison offers Retry.
     case 'e2e_baseline_reproduced':
-      return stopOf({ code: 'e2e_failed', message: E2E_BASELINE_REPRODUCED }, 'e2e_failed');
+      return stopOf({ code: 'e2e_failed', message: E2E_BASELINE_REPRODUCED });
     case 'e2e_baseline_no_fix':
-      return stopOf({ code: 'e2e_failed', message: E2E_BASELINE_NO_FIX }, 'e2e_failed');
+      return stopOf({ code: 'e2e_failed', message: E2E_BASELINE_NO_FIX });
     case 'e2e_baseline_inconclusive':
-      return stopOf(classic?.code === 'e2e_unavailable' ? classic : { code: 'e2e_unavailable', message: E2E_BASELINE_INCONCLUSIVE }, 'e2e_unavailable');
+      return stopOf(classic?.code === 'e2e_unavailable' ? classic : { code: 'e2e_unavailable', message: E2E_BASELINE_INCONCLUSIVE });
   }
 }
 

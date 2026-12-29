@@ -49,7 +49,7 @@ import { call, codexScript, fakeBwrapBin, fakeCodex, git, newEnv, newRepo, putTa
 import { Redactor } from '../src/redact.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { exists } from '../src/execution/shared.js';
-import { jobActions, stopFields, WORKFLOW_COMMAND_SANDBOX_STOP } from '../src/stops.js';
+import { jobActions, NO_FACTS, stopFields, WORKFLOW_COMMAND_SANDBOX_STOP } from '../src/stops.js';
 import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import { positionOf, type WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
@@ -443,25 +443,30 @@ test('retriedCheck after a held after hook\'s Retry: the check whose child is no
   assert.equal(retriedCheck(at('tests', 'active', JOINED, false)), undefined, 'nothing staged');
 });
 
-test('the stop table: each reason\'s job.error and stop row with its actions, or a hold with its own', () => {
+test('the stop table: each reason\'s job.error with the actions the job offers for it, or a bare hold', () => {
   const edge = { edgeId: 'x', edgeIndex: 0 };
-  const row = (stop: WorkflowStop): unknown => (stop.kind === 'stop' ? [stop.error.code, stop.error.message, stop.row, stop.actions.map((action) => action.id)] : [stop.state, stop.actions.map((action) => action.id)]);
+  // Without the Claude review, Accept does not wait for a clean one.
+  const offered = (stop: WorkflowStop): [string, string, string[]] => {
+    assert.ok(stop.kind === 'stop');
+    const stopped = job('S-1', { state: 'needs_human', iteration: 2, claude_review: false, error: stop.error });
+    return [stop.error.code, stop.error.message, jobActions(stopped, NO_FACTS, new Date()).actions.map((item) => item.action)];
+  };
   const classicPair = { code: 'tests_unavailable', message: 'The tests could not run.' };
-  assert.deepEqual(row(workflowStop({ code: 'result_mismatch' }, 'a')), ['workflow_result_mismatch', 'Workflow result does not match the current attempt.', 'other', ['say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'a')), ['workflow_result_needs_human', 'A workflow result needs your decision.', 'other', ['say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'result_mismatch' }, 'a')), ['workflow_result_mismatch', 'Workflow result does not match the current attempt.', ['say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'result_needs_human' }, 'a')), ['workflow_result_needs_human', 'A workflow result needs your decision.', ['say', 'abort']]);
   // An unavailable check offers no Accept.
-  assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'tests', classicPair)), ['tests_unavailable', 'The tests could not run.', 'tests_unavailable', ['retry', 'say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'e2e', { code: 'e2e_unavailable', message: 'm' })), ['e2e_unavailable', 'm', 'e2e_unavailable', ['retry', 'say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'unhandled_result' }, 'a')), ['workflow_unhandled_result', 'No workflow transition handles this result.', 'other', ['say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'unhandled_result' }, 'a', { code: 'review_failed', message: 'm' })), ['review_failed', 'm', 'review_failed', ['review', 'say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'manual_reset' }, 'a')), ['waiting_limit', ['resume', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'human_step' }, 'review_stop')), ['awaiting_review', ['clean']]);
-  assert.deepEqual(row(workflowStop({ code: 'human_step', ...edge }, 'ask')), ['workflow_human_step', 'The workflow is waiting for your decision.', 'other', ['say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'tests_fix', edgeIndex: 2, cap: 2 }, 'tests', undefined, 'The tests still fail.')), ['tests_failed', 'The tests still fail.', 'tests_failed', ['accept', 'say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'e2e_fix', edgeIndex: 3, cap: 2 }, 'e2e', undefined, 'The specs still fail.')), ['e2e_failed', 'The specs still fail.', 'e2e_failed', ['accept', 'say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'result_needs_human' }, 'tests', classicPair)), ['tests_unavailable', 'The tests could not run.', ['retry', 'say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'result_needs_human' }, 'e2e', { code: 'e2e_unavailable', message: 'm' })), ['e2e_unavailable', 'm', ['retry', 'say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'unhandled_result' }, 'a')), ['workflow_unhandled_result', 'No workflow transition handles this result.', ['say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'unhandled_result' }, 'a', { code: 'review_failed', message: 'm' })), ['review_failed', 'm', ['review', 'say', 'abort']]);
+  assert.deepEqual(workflowStop({ code: 'manual_reset' }, 'a'), { kind: 'hold' });
+  assert.deepEqual(workflowStop({ code: 'human_step' }, 'review_stop'), { kind: 'hold' });
+  assert.deepEqual(offered(workflowStop({ code: 'human_step', ...edge }, 'ask')), ['workflow_human_step', 'The workflow is waiting for your decision.', ['say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'edge_cap', edgeId: 'tests_fix', edgeIndex: 2, cap: 2 }, 'tests', undefined, 'The tests still fail.')), ['tests_failed', 'The tests still fail.', ['accept', 'say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'edge_cap', edgeId: 'e2e_fix', edgeIndex: 3, cap: 2 }, 'e2e', undefined, 'The specs still fail.')), ['e2e_failed', 'The specs still fail.', ['accept', 'say', 'abort']]);
   // The review round's own message at its edge's cap (iterationLimitMessage); the limit of the whole job keeps its own.
-  assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 2 }, 'review_round', undefined, '2 rounds made no progress.')), ['iteration_limit', '2 rounds made no progress.', 'iteration_limit', ['accept', 'goon', 'say', 'restart', 'abort']]);
-  assert.match((row(workflowStop({ code: 'iteration_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 2 }, 'review_round', undefined, '2 rounds made no progress.')) as string[])[1]!, /^This job reached its limit of 2 rounds\./);
+  assert.deepEqual(offered(workflowStop({ code: 'edge_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 2 }, 'review_round', undefined, '2 rounds made no progress.')), ['iteration_limit', '2 rounds made no progress.', ['accept', 'goon', 'say', 'restart', 'abort']]);
+  assert.match(offered(workflowStop({ code: 'iteration_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 2 }, 'review_round', undefined, '2 rounds made no progress.'))[1], /^This job reached its limit of 2 rounds\./);
   // Without a message, the limit of Fix rounds in words, by its cap; at review_fix what goes on from there follows.
   const limitActions = ['accept', 'goon', 'say', 'restart', 'abort'];
   const goesOn = 'The findings of the last round stay open. Go on gives it another round, a message gives that round a direction, and Accept takes the iteration as it is.';
@@ -470,14 +475,14 @@ test('the stop table: each reason\'s job.error and stop row with its actions, or
     [8, 'The reviews sent this job 8 Fix rounds, the most it gets.', 'This job reached its limit of 8 rounds.'],
     [1, 'The reviews sent this job 1 Fix round, the most it gets.', 'This job reached its limit of 1 round.'],
   ] as const) {
-    assert.deepEqual(row(workflowStop({ code: 'edge_cap', ...reviewFix, cap }, 'review_round')), ['iteration_limit', `${sent}\n${goesOn}`, 'iteration_limit', limitActions]);
-    assert.deepEqual(row(workflowStop({ code: 'iteration_cap', ...reviewFix, cap }, 'review_round')), ['iteration_limit', `${limit}\n${goesOn}`, 'iteration_limit', limitActions]);
-    assert.deepEqual(row(workflowStop({ code: 'iteration_cap', ...edge, cap }, 'a')), ['iteration_limit', limit, 'iteration_limit', limitActions]);
+    assert.deepEqual(offered(workflowStop({ code: 'edge_cap', ...reviewFix, cap }, 'review_round')), ['iteration_limit', `${sent}\n${goesOn}`, limitActions]);
+    assert.deepEqual(offered(workflowStop({ code: 'iteration_cap', ...reviewFix, cap }, 'review_round')), ['iteration_limit', `${limit}\n${goesOn}`, limitActions]);
+    assert.deepEqual(offered(workflowStop({ code: 'iteration_cap', ...edge, cap }, 'a')), ['iteration_limit', limit, limitActions]);
   }
-  assert.deepEqual(row(workflowStop({ code: 'edge_cap', ...edge, cap: 1 }, 'a')), ['workflow_edge_cap', 'Workflow edge x reached limit 1.', 'other', ['say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'unresolved_edge_cap', ...edge }, 'a')), ['workflow_unresolved_edge_cap', 'Workflow edge x has no resolved limit.', 'other', ['say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'cost_cap', usage: 'claude_usd' }, 'a')), ['workflow_cost_cap', 'Workflow cost limit reached for claude_usd.', 'other', ['say', 'abort']]);
-  assert.deepEqual(row(workflowStop({ code: 'usage_incomplete', usage: 'codex_tokens' }, 'a')), ['workflow_usage_incomplete', 'Workflow usage is incomplete for codex_tokens.', 'other', ['say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'edge_cap', ...edge, cap: 1 }, 'a')), ['workflow_edge_cap', 'Workflow edge x reached limit 1.', ['say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'unresolved_edge_cap', ...edge }, 'a')), ['workflow_unresolved_edge_cap', 'Workflow edge x has no resolved limit.', ['say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'cost_cap', usage: 'claude_usd' }, 'a')), ['workflow_cost_cap', 'Workflow cost limit reached for claude_usd.', ['say', 'abort']]);
+  assert.deepEqual(offered(workflowStop({ code: 'usage_incomplete', usage: 'codex_tokens' }, 'a')), ['workflow_usage_incomplete', 'Workflow usage is incomplete for codex_tokens.', ['say', 'abort']]);
 });
 
 test('the phase moves: publish, review Fix, MR preparation and a check\'s Fix; same-phase routing none; a stop\'s action by the state it leaves', async () => {

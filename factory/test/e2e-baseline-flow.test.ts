@@ -5,7 +5,7 @@
 // reclaimed first, its own deadline, the job's guarded launch without its hooks, the failed specs as
 // its selection, and the worktree removed however it ends (a setup failure, a cancellation, an
 // integrity change of the job's worktree); every route and cap of the decision after the comparison,
-// with no iteration or edge charged by its stops; the stop table's rows, codes and Accept; the
+// with no iteration or edge charged by its stops; the stops' codes, Accept and Retry; the
 // comparison kept on the completed attempt of a real checkpoint (never a group's), verified against
 // the job's target (a moved target or changed bytes prove nothing) and routed again by the recovery;
 // isolation without a comparison: no field or floor credit; and the isolation of the job's e2e
@@ -29,12 +29,14 @@ import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/fake-bwrap.js';
 import { comparisonStop } from '../src/execution/workflow-command-adapters.js';
 import { GuardedCommand, type WorkflowCommandLaunch } from '../src/execution/workflow-command-launch.js';
 import { E2E_BASELINE_INCONCLUSIVE, E2E_BASELINE_NO_FIX, E2E_BASELINE_REPRODUCED, workflowStop } from '../src/execution/workflow-dispatch.js';
+import type { Job } from '../src/jobs.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { COMPARISON_NOTE, recordCommandResult } from '../src/result-evidence.js';
 import { canonicalResultPath, commandClassic, readBoundResult } from '../src/review-result-store.js';
 import { commandResult, commandSha256, parseResult } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
+import { type ActionId, jobActions, NO_FACTS } from '../src/stops.js';
 import { buildWorkflow, type EffectiveWorkflow, validateEffectiveWorkflow, WorkflowError } from '../src/workflow.js';
 import { positionOf, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, markCompleted, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
@@ -556,22 +558,26 @@ test('routes: reproduced stops, fixable keeps only the evaluator capped e2e_fix,
 });
 
 test('stop table: reproduced and no Fix are e2e_failed with Accept; inconclusive is e2e_unavailable without Accept, its own reason first', () => {
+  // Without the Claude review, Accept does not wait for a clean one.
+  const offers = (error: { code: string; message: string }): ActionId[] => {
+    const stopped = { workspace: 'app', ticket: 'T-1', state: 'needs_human', iteration: 2, claude_review: false, error } as Job;
+    return jobActions(stopped, NO_FACTS, new Date()).actions.map((item) => item.action);
+  };
   const reproduced = workflowStop({ code: 'e2e_baseline_reproduced' }, 'mr_prep');
   assert.ok(reproduced.kind === 'stop');
   assert.deepEqual(reproduced.error, { code: 'e2e_failed', message: E2E_BASELINE_REPRODUCED });
   assert.equal(E2E_BASELINE_REPRODUCED, 'All failed E2E specs also failed on the pinned target.');
-  assert.equal(reproduced.row, 'e2e_failed');
-  assert.ok(reproduced.actions.some((action) => action.id === 'accept'));
+  assert.ok(offers(reproduced.error).includes('accept'));
   const noFix = workflowStop({ code: 'e2e_baseline_no_fix' }, 'mr_prep');
   assert.ok(noFix.kind === 'stop');
   assert.deepEqual(noFix.error, { code: 'e2e_failed', message: E2E_BASELINE_NO_FIX });
   assert.equal(E2E_BASELINE_NO_FIX, 'The workflow offers no further E2E Fix.');
+  assert.ok(offers(noFix.error).includes('accept'));
   const unknown = workflowStop({ code: 'e2e_baseline_inconclusive' }, 'mr_prep');
   assert.ok(unknown.kind === 'stop');
   assert.deepEqual(unknown.error, { code: 'e2e_unavailable', message: E2E_BASELINE_INCONCLUSIVE });
-  assert.equal(unknown.row, 'e2e_unavailable');
-  assert.equal(unknown.actions.some((action) => action.id === 'accept'), false);
-  assert.ok(unknown.actions.some((action) => action.id === 'retry'));
+  assert.equal(offers(unknown.error).includes('accept'), false);
+  assert.ok(offers(unknown.error).includes('retry'));
   const said = workflowStop({ code: 'e2e_baseline_inconclusive' }, 'mr_prep', { code: 'e2e_unavailable', message: 'The run at the target timed out.\nmore' });
   assert.ok(said.kind === 'stop');
   assert.equal(said.error.message, 'The run at the target timed out.\nmore');

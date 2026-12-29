@@ -81,8 +81,10 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - A job that works again before its turn is left out. When it goes on during its reading, the explanation
   stays, because it says after which round it was written.
 - A usage limit or the end of the service breaks a reading off and ends the look. It leaves nothing behind,
-  its cost is not known and not counted, and the next look begins it again. When a result cannot be saved,
-  that run is not read again before the next start of the service.
+  its cost is not known and not counted, and the next look begins it again. A usage limit also ends the
+  looks that wait for other workspaces, because they would meet the same limit: a workspace is looked at
+  again when a job of it ends or the service starts. When a result cannot be saved, that run is not read
+  again before the next start of the service.
 - The model gets the goal of the Task, the rounds with cause and cost, the stops with their waiting and
   their message, the user's messages, “Done” and “Open questions” of each Report, the serious findings with
   their answers, and Claude's tool calls that failed. A command of Codex that ended with an error is not
@@ -97,15 +99,15 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   to one claim only.
 - The price of an explanation is that of its own reading, with a failed first attempt. The card adds up the
   prices of the explanations that it counts. In the role of the watcher every attempt counts on its own
-  day, also one of an explanation that a newer one has replaced.
+  day, also one of an explanation that a newer one has replaced, for the runs that Stats reads at all.
 
 ### How it proposes (coordinator defaults, 2026-12-29)
 
 - The proposals are renewed at most once in a local day, after the readings, when there is an explanation
   that the last renewal did not have.
 - They are made from the claims of the jobs whose state changed last in the last 30 days, in all
-  workspaces, and from the titles of the jobs that were pushed in that time. A cause that one of these
-  changes has removed is left out. When this is more than the input of a model may hold, the oldest titles
+  workspaces, and from the titles of the jobs that were pushed in that time. A pushed change counts as made,
+  because not every workspace records the merge. A cause that one of these changes has removed is left out. When this is more than the input of a model may hold, the oldest titles
   are left out first, then the oldest claims.
 - A proposal says where its change belongs: to a ticket in a registered workspace, or to a setting with the
   place where it is changed. It says on which day its cause was last seen, which is the last change of

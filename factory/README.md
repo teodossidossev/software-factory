@@ -7174,8 +7174,8 @@ price and is not in it. Then come four tiles that compare this week so far with 
 Tasks, actions per landed Task, dollars per story point, the factory's median from Start to landing); a
 line that counts the open warnings and leads to them; three charts, oldest week first (landed Tasks
 by group, actions per landed Task, median hours from Start to ready and to landed); the Warnings; the
-Jobs; and the closed **Show the numbers as a table** with Jobs in the period, Weekly delivery, the
-measures, Coverage and Budget calibration (its own 90 days, for one workspace).
+Jobs; and the closed **Show the numbers as a table** with Jobs in the period, Reviews and checks, Weekly
+delivery, the measures, Coverage and Budget calibration (its own 90 days, for one workspace).
 
 `api/stats` also takes `days=7|30|90`, a period of that many local days ending today. A day is the
 local day of each record's own time, not of its job's start. The page shows the Warnings, the Jobs
@@ -7204,6 +7204,21 @@ and some of the totals; the whole answer has these parts:
     that day.
 - **Now**: the jobs running, waiting for you (`needs_human`, `ready_for_human_review`,
   `handed_over`) and paused now, and the run queue's entries (`—` when `queue.json` cannot be read).
+- **Reviews and checks** (`reviews_and_checks`, SF-712): one row for the Codex gate and one for the
+  Claude review, each only when the period has an attempt or a finding of it. What counts stands in
+  ADR 0006, in the amendment of 2026-12-29 on SF-709.
+  - A **run** is an attempt that ended with a verdict or failed. Attempts come from the attempt files
+    of a round, or from `gate.json` and `review.json` when a round has none. A cancelled attempt is
+    no run, but its cost and time count.
+  - A **serious finding** is a blocker or major in the `items` of a round's record. It counts once
+    for each ledger entry and reviewer, on the day on which that reviewer first rated it serious.
+  - It is **fixed** when the Implementer answered so. It is fixed **as inferred** when a clean
+    verdict closed its entry, or when a later round with a verdict did not raise it again. It is
+    **dropped or left** when it was contested, accepted as a risk or left, or when its job ended
+    without a fix. Until then it is still open. Its end is unknown when no ledger entry fits it.
+  - The Claude review costs dollars, and the Codex gate costs tokens (input and output). `at_least`
+    names the amounts that an attempt of the period lacks. An attempt file that cannot be read has
+    no day, so it is missing here without a word.
 - **Does a second model pay?** *Codex found a blocker or major after Claude passed*: the
   iterations whose `gate.json` is a verdict ended in the period and whose Claude review had no
   blocker or major; caught when the gate had one; with how many of those findings were fixed (by

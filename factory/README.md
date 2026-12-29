@@ -7208,9 +7208,9 @@ and some of the totals; the whole answer has these parts:
     that day.
 - **Now**: the jobs running, waiting for you (`needs_human`, `ready_for_human_review`,
   `handed_over`) and paused now, and the run queue's entries (`—` when `queue.json` cannot be read).
-- **Reviews and checks** (`reviews_and_checks`, SF-712): one row for the Codex gate and one for the
-  Claude review, each only when the period has an attempt or a finding of it. What counts stands in
-  ADR 0006, in the amendment of 2026-12-29 on SF-709.
+- **Reviews and checks** (`reviews_and_checks`, SF-712): one row for the Codex gate, one for the
+  Claude review and one for each reader of a plan, each only when the period has an attempt or a
+  finding of it. What counts stands in ADR 0006, in the amendment of 2026-12-29 on SF-709.
   - A **run** is an attempt that ended with a verdict or failed. Attempts come from the attempt files
     of a round, or from `gate.json` and `review.json` when a round has none. A cancelled attempt is
     no run, but its cost and time count.
@@ -7228,6 +7228,22 @@ and some of the totals; the whole answer has these parts:
     other raised nothing serious in that round, and `high` adds the rest. A line, a range or a column
     behind a file's name does not count for the file. Without such a round in the period the page
     leaves the column out and says so. ADR 0006 says which rare cases this gets wrong.
+  - **The readers of a plan** (SF-714) are `claude_plan_check`, `codex_plan_check` and, for each own
+    step beside the plan check, `plan_step:<id>:claude` or `plan_step:<id>:codex`. Their rows come
+    from the saved records of plan checks. A run is one reader's part of a record, on the day on
+    which that part ended. It failed when that part has no output. A finding of a step does not count
+    for the plan check, although the record repeats it when the step has `findings: fix`. What the
+    factory adds itself (`scope:` and `slice norm`) counts for nobody.
+  - **A finding of a plan** is told by its reader and its `where`, without line numbers. It is fixed
+    when a later check says `resolved` for it. It is fixed as inferred when a later check has an
+    answer and nobody raised anything serious at that `where`. It is left when a job of the ticket
+    was created after the last saved check, and open until then.
+  - **Only this one saw, for a plan**: `low` has the findings at a place where no other reader of the
+    same record raised anything serious. A place is a file by its name without the folder, a Decision,
+    or else a section of the Task. `plan_checks_compared` counts the records with at least two
+    answers. `only` is null for a row of which nothing was compared, and the page says "Not compared".
+  - The dollars of a plan check are those of its record without those of its steps. The tokens of an
+    own step that Codex reads stand in that step's row and in no total of Stats.
   - The Claude review costs dollars, and the Codex gate costs tokens (input and output). `at_least`
     names the amounts that an attempt of the period lacks. An attempt file that cannot be read has
     no day, so it is missing here without a word.

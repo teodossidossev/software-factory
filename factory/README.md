@@ -5976,8 +5976,8 @@ and archived merge request pages and Settings marked for its pages. It also hold
 and *New ticket*.
 
 The Settings menu links to *Workspaces* (`#settings/workspaces`), *Workflows* (`#workflows`), *Skills*
-(`#settings/skills`), *Digest settings* (`#settings/digest`) and *Worklog settings*
-(`#settings/worklog`). A second line on each entry shows its status. Arrow Down and Up move in the
+(`#settings/skills`), *Checks* (`#settings/checks`), *Digest settings* (`#settings/digest`) and *Worklog
+settings* (`#settings/worklog`). A second line on each entry shows its status. Arrow Down and Up move in the
 menu, and Escape or a click outside closes it. Below 1100 px a page select lists the same destinations
 with Board first and a Settings group at the end. Below 420 px the name keeps its icon only, and
 nothing scrolls sideways. The addresses `#settings`, `#settings/workflow`, `#skills`, `#goals`
@@ -7327,6 +7327,34 @@ skills are in use.
   a side panel as plain text (set as text, never parsed as HTML, `white-space: pre-wrap`), with a
   note when the file was cut at 256 KiB; Close or Esc closes it, the focus back on the name. The
   next Esc goes back to the board.
+
+### Checks
+
+The page Checks (`#settings/checks`, SF-718) shows for each registered workspace what the reviews keep
+finding, and whether a check without a model could find it. It reads `GET api/checks` when it opens and
+on *Refresh*. The Settings menu shows the number of kinds of all workspaces. The page turns nothing on:
+rules are written in `checks.json` (section Rule checks).
+
+- **A kind** has a sentence, its number of findings and of tickets, its 3 newest findings, and one of
+  three answers: a rule on added lines or added files can find it ("A rule can check it."), only code
+  can ("It needs a check in code. Open an ordinary ticket for it."), or neither ("Only a review can
+  find it."). The sentence and the answer are a model's.
+- **Where the kinds come from** (src/findings-checklist.ts; ADR 0006, the amendment of 2026-12-29 on
+  SF-710). One grouping makes the developer's findings checklist and the kinds, at most once a day
+  (`SF_FINDINGS_CHECKLIST` in the configuration guide) or with `sf findings distill <workspace>`. It
+  reads the fixed blockers and majors of the last 30 days, without those that a rule of `checks.json`
+  found. The model also sees the sentences of the last kinds, so that a kind keeps its sentence. The
+  factory counts: a kind needs 3 findings in 2 tickets, a restarted ticket counts once, and at most 12
+  kinds are kept.
+- **The file** (src/findings-kinds.ts) is `<state dir>/findings/<workspace>.json`, mode 0600. It has the
+  day, the SHA-256 of the checklist it belongs to, the numbers and the kinds, each with an ID made from
+  its sentence and the places of its 100 newest findings. It is saved before the checklist. When the two
+  do not belong together, the page and the developer each get what is saved, and the next daily pass
+  makes both again, from 10 findings on. When the model fails, when there are fewer than 10 findings or
+  when no kind is left, both files stay.
+- **`GET api/checks`** answers one entry for each workspace: `workspace`, `state` (`kinds`, `none` or
+  `unreadable`), `date`, `findings`, `tickets` and `kinds` with their examples. The places and the paths
+  stay in the file.
 
 ### Coordinator state
 

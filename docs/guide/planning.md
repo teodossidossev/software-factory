@@ -1019,8 +1019,9 @@ can keep that branch checked out). At Clean its commit is rebased onto the branc
 then, and Approve pushes it onto that branch, a fast-forward, never forced; the job's own branch is
 not pushed. The same merge request shows the change, its title and description unchanged; `sf mr
 create` reuses it. If someone pushed to the branch after the preparation, the push is refused
-(`mr_push_failed`) and `sf retry` prepares the commit again on the new tip. `continues` must differ
-from `base` and must not be `main` or `master`.
+(`mr_push_failed`): Restart with *Keep the files* (`sf restart my-app APP-12 --keep-files`) prepares
+the commit again on the new tip. `continues` must differ from `base` and must not be `main` or
+`master`.
 
 ## The Task check
 

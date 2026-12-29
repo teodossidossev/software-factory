@@ -7242,6 +7242,14 @@ and some of the totals; the whole answer has these parts:
     same record raised anything serious. A place is a file by its name without the folder, a Decision,
     or else a section of the Task. `plan_checks_compared` counts the records with at least two
     answers. `only` is null for a row of which nothing was compared, and the page says "Not compared".
+  - **By size and by week** (SF-716): each entry has the lists `by_size` and `by_week`, whose entries
+    have the same fields but for `id`. `size` is `small`, `medium` or `complex` as the front matter of
+    the Task says, and null for another word or none: a missing size is not medium here. A job has one
+    size for all its rounds, that of its `task.md` when Stats reads it. A plan check has the size of
+    the text saved beside its record, and a finding of a plan keeps the size of the text in which it
+    was raised first. `week` is the Monday of the local week in which a run ended or a finding was
+    raised first. A part has an entry only when an attempt or a finding belongs to it, so its dollars
+    can be missing from the parts. The page shows the parts as rows under the row of the check.
   - The dollars of a plan check are those of its record without those of its steps. The tokens of an
     own step that Codex reads stand in that step's row and in no total of Stats.
   - The Claude review costs dollars, and the Codex gate costs tokens (input and output). `at_least`

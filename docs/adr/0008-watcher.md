@@ -88,10 +88,11 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   again before the next start of the service.
 - The model gets the goal of the Task, the rounds with cause and cost, the stops with their waiting and
   their message, the user's messages, “Done” and “Open questions” of each Report, the serious findings with
-  their answers, and Claude's tool calls that failed. A command of Codex that ended with an error is not
-  among them: it is mostly a search without a hit. When all this is more than the input of a model may
-  hold, pieces are left out, the oldest first: tool calls, then Reports, then findings, then messages. The
-  data says how many.
+  their answers, and the Implementer's tool calls that failed. A call of a review that ended with an error
+  is not among them: it is mostly a search without a hit. When all this is more than the input of a model
+  may hold, pieces are left out, the oldest first: tool calls, then Reports, then findings, then messages.
+  The data says how many. Records that have nothing to quote, or are too long even without pieces, make a
+  failed reading without an attempt. Like every failed one it is not repeated before a new round.
 - A new request is what neither the Task nor a finding asked for. An answer to a stop is one only in what
   it asks for beyond that stop. Something was missing in the text also when the text left a case open that
   the reviews then found one by one.

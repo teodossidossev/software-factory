@@ -167,6 +167,13 @@ command shows its exit code when it is known. When the workflow completes, **Res
 shows how long it took, the result and any note. Its card stands under **Results to read** with the
 last line of the result.
 
+**Rounds and waiting**, a closed line above the Stream once the job has a round or a stop, says how
+many rounds there were, what began the later ones (review findings, failed tests, your message or
+something else), how many times the job stopped because of a problem and how long it waited for you. Open,
+it shows the cause and the cost of each round and the list of the stops. A round is a published
+iteration here; the bar above the Stream counts what the Stream shows and every wait, so the two may
+differ. What Codex did has no price and is not in the amounts.
+
 At the bottom, the **composer**: the message box and the actions that apply now (the first one is
 the primary action; one that is off says why when you hover it).
 

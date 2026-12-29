@@ -1,4 +1,4 @@
-// digest-cards.js, the Digest's Brief panels, standalone Worklog row, and schedule footer.
+// digest-cards.js, the Digest's Brief panels, repositories, standalone Worklog row, and schedule footer.
 // Render digest text as text nodes so model output cannot become HTML.
 'use strict';
 
@@ -345,4 +345,178 @@ function dgFooter(record: DigestRecord | null): HTMLElement {
   link.dataset.dg = 'settings-time';
   foot.append(link);
   return foot;
+}
+
+function dgRepos(record: DigestRecord, lang: DgLang): HTMLElement[] {
+  const nodes: HTMLElement[] = [];
+  const cross = record.output?.cross_repo ?? [];
+  if (cross.length > 0) {
+    nodes.push(dgCross(cross, record, lang));
+  }
+  const followed = record.workspaces.filter((workspace) => workspace.track);
+  if (followed.length === 0) {
+    const empty = el('div', 'card2 dg-empty');
+    const words = el('p', 'fs13');
+    words.append('No workspace is followed in this digest. Follow one in ', dgSettingsLink(), '.');
+    empty.append(words);
+    nodes.push(empty);
+  }
+  for (const workspace of followed) {
+    nodes.push(dgRepoCard(workspace, record.output?.repos?.find((repo) => repo.name === workspace.name) ?? null, record, lang));
+  }
+  return nodes;
+}
+
+function dgCell(value: DigestText | undefined, lang: DgLang, className = ''): HTMLElement {
+  const filled = value !== undefined && dgFilled(value);
+  const cell = el('td', filled ? className : 'muted');
+  cell.append(...(filled ? dgText(value, lang) : [el('span', '', '—')]));
+  return cell;
+}
+
+function dgCross(rows: readonly DigestCross[], record: DigestRecord, lang: DgLang): HTMLElement {
+  const names = record.workspaces.map((workspace) => workspace.name).filter((name) => rows.some((row) => Object.hasOwn(row.by_workspace ?? {}, name)));
+  const card = el('div', 'card2 dg-cross');
+  card.append(el('h3', '', dgHead(record, DG_WORDS.cross, lang)));
+  const scroller = el('div', 'dg-scroll');
+  const table = el('table', 'dgx');
+  const headRow = el('tr');
+  headRow.append(el('th', '', 'Ticket'), ...names.map((name) => el('th', '', name)), el('th', '', 'For me'));
+  const thead = el('thead');
+  thead.append(headRow);
+  const tbody = el('tbody');
+  for (const row of rows) {
+    const line = el('tr');
+    const ticket = el('td', 'mono');
+    ticket.append(el('span', 'chipx', row.ticket));
+    line.append(ticket, ...names.map((name) => dgCell(row.by_workspace?.[name], lang)), dgCell(row.for_me, lang, 'dg-forme'));
+    tbody.append(line);
+  }
+  table.append(thead, tbody);
+  scroller.append(table);
+  card.append(scroller);
+  return card;
+}
+
+type DigestRepo = DigestOutput['repos'][number];
+
+function dgRepoCard(workspace: DigestWorkspace, repo: DigestRepo | null, record: DigestRecord, lang: DgLang): HTMLElement {
+  const card = el('article', 'card2 dg-repo');
+  card.dataset.ws = workspace.name;
+  const title = el('h3', 'dg-title');
+  title.append(wsDot(workspace.name), el('span', 'dg-name', workspace.name));
+  if (workspace.app !== workspace.name) {
+    title.append(el('span', 'chipx', workspace.app));
+  }
+  card.append(title);
+  if (workspace.fetch?.message) {
+    card.append(el('p', 'notline', workspace.fetch.message));
+  }
+  for (const note of workspace.fetch?.notes ?? []) {
+    card.append(el('p', 'notline', note));
+  }
+  if (workspace.error) {
+    card.append(el('p', 'err-text fs13', workspace.error));
+  }
+  const git = workspace.git;
+  if (git === null || git === undefined) {
+    card.append(el('p', 'muted fs13', 'No Git data for this workspace in this digest.'));
+    return card;
+  }
+  for (const note of git.notes ?? []) {
+    card.append(el('p', 'notline', note));
+  }
+  if (repo?.headline !== undefined && dgFilled(repo.headline)) {
+    const headline = el('div', 'dg-headline');
+    headline.append(...dgText(repo.headline, lang));
+    card.append(headline);
+  }
+  const impact = repo?.impact_on_me ?? [];
+  if (impact.length > 0) {
+    const box = el('div', 'dg-impact');
+    box.append(el('h4', '', dgHead(record, DG_WORDS.effect, lang)), dgList(impact, lang));
+    card.append(box);
+  }
+  // Measure the last 24 hours from the end of the digest period.
+  const recent = Date.parse(record.period.to) - 86400000;
+  const entries = git.landed.map((entry) => dgLanded(entry, repo, lang));
+  const shown = entries.filter((_, index) => Date.parse(git.landed[index]?.date ?? '') >= recent);
+  const earlier = entries.filter((_, index) => Date.parse(git.landed[index]?.date ?? '') < recent);
+  const landed: HTMLElement[] = [];
+  if (git.landed.length === 0) {
+    landed.push(el('p', 'muted fs13', 'Nothing landed in the period.'));
+  }
+  if (shown.length > 0) {
+    const list = el('ul', 'dg-landed');
+    list.append(...shown);
+    landed.push(list);
+  }
+  if (earlier.length > 0) {
+    const list = el('ul', 'dg-landed');
+    list.append(...earlier);
+    landed.push(dgFold(dgFoldId(record, 'earlier', workspace.name), `Earlier in the period (${earlier.length})`, list));
+  }
+  card.append(dgSection(dgHead(record, dgLandedOn(git.main), lang), ...landed));
+  const branches = git.branches.filter((branch) => !branch.landed);
+  card.append(dgSection(dgHead(record, DG_WORDS.live, lang), ...(branches.length === 0 ? [el('p', 'muted fs13', 'No live branch.')] : [dgBranches(branches, repo, lang)])));
+  return card;
+}
+
+function dgLanded(entry: DigestLanded, repo: DigestRepo | null, lang: DgLang): HTMLElement {
+  const item = el('li', entry.mine ? 'dg-entry mine' : 'dg-entry');
+  const meta = el('div', 'dg-meta');
+  meta.append(el('span', 'mono', dgTime(entry.date).slice(5)), el('span', 'dg-who', entry.author));
+  if (entry.mine) {
+    meta.append(el('span', 'tag', 'mine'));
+  }
+  const what = el('div', 'dg-what');
+  if (entry.ticket) {
+    what.append(el('span', 'chipx', entry.ticket));
+  }
+  const problem = dgProblem(repo, entry);
+  what.append(...(problem === undefined ? [el('span', '', entry.subject)] : dgText(problem, lang)));
+  item.append(meta, what);
+  if (problem !== undefined) {
+    item.append(el('div', 'muted fs12 dg-subject', entry.subject));
+  }
+  const where = el('div', 'muted fs12 dg-where');
+  where.append(el('span', 'mono', entry.sha), el('span', '', entry.dirs.join(', ')), el('span', '', entry.stat));
+  item.append(where);
+  return item;
+}
+
+function dgBranches(branches: readonly DigestBranch[], repo: DigestRepo | null, lang: DgLang): HTMLElement {
+  const list = el('ul', 'dg-branches');
+  for (const branch of branches) {
+    const item = el('li', branch.mine ? 'dg-entry mine' : 'dg-entry');
+    const meta = el('div', 'dg-meta');
+    meta.append(el('span', 'mono dg-ref', branch.name));
+    if (branch.local) {
+      meta.append(el('span', 'tag', 'local'));
+    }
+    if (branch.mine) {
+      meta.append(el('span', 'tag', 'mine'));
+    }
+    meta.append(el('span', 'dg-who', branch.author));
+    const counts = el('span', 'mono dg-counts');
+    counts.append(el('span', 'plus', `+${branch.ahead}`), document.createTextNode('/'), el('span', branch.behind > 10 ? 'minus dg-behind' : 'minus', `−${branch.behind}`));
+    if (branch.behind > 10) {
+      counts.setAttribute('title', `${branch.behind} commits behind ${'the main branch'}: a rebase is due`);
+    }
+    meta.append(counts, el('span', 'muted', branch.age_days === 0 ? 'today' : `${branch.age_days} d`));
+    if (branch.local_only > 0) {
+      meta.append(el('span', 'muted', `${branch.local_only} local only`));
+    }
+    item.append(meta);
+    const what = repo?.branches?.find((entry) => entry.ref === branch.name)?.what;
+    const line = el('div', 'dg-what');
+    line.append(...(what === undefined ? [el('span', '', branch.subject)] : dgText(what, lang)));
+    item.append(line);
+    const overlap = branch.overlap ?? [];
+    if (branch.mine && overlap.length > 0) {
+      item.append(el('div', 'fs12 dg-overlap', `Shares with main: ${overlap.join(', ')}`));
+    }
+    list.append(item);
+  }
+  return list;
 }

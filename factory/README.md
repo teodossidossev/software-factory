@@ -6850,7 +6850,7 @@ it only when completed. `result` is `null` when there is no text to show.
 | `api/jobs/<ws>/<ticket>` | `{job, iterations: [{number, started_at, ended_at, cost_usd, changed_files, patch_truncated, denials, files, review, gate, gate_override, simplify}], mr, gate, history: [{ts, from, to, error?} or {ts, event: "gate_overridden", code, unapplied} or {ts, event: "merge_request", action, number, url, state} or {ts, event: "quick_fix", iteration} (a quick fix that stayed small: its iteration got no review)], mr_title, ledger, settle_ids, confirm_actions, explanation, lead: {size, target_hours, started_at, ready_at, done_at, seconds: {working, waiting_for_user, in_user_hands, parked, total}, returns, over_target}}`; `lead` is the job's lead time from `history` and its target by the Task's `size:` (SF-219, section Lead time); `job` has the fields of an `api/jobs` row's job part, `stop_code`, `stop_kind`, `stop_group`, `actions` and `availability` included (SF-129); `settle_ids` the ids of the ledger entries the stop block offers *Accept risk* / *Must fix* for (`[]` unless the stop's row has a settlement); `confirm_actions` the actions that need the job's ticket typed again on the remote port (SF-139: `approve`, `retry`, `mr-create`, `mr-merge`), on both ports; `mr_title` is the MR text's first line or `null`; `explanation` is the job's `explanation.json` while it is the current stop's (SF-106, section Stop explanations), else `null`; `ledger` is `ledger.json` as written (`[]` before the first Fix section, SF-052); `gate` is whether the Codex gate is on, `gate_override` the iteration's `gate-override.json` or `null`, `simplify` its `simplify.json` (SF-055) or `null`; `last_review` (SF-309-3) is the last review the job shows while it waits for the user at the iteration it read, `{iteration, summary, comments, sent, dismissed, error, timed_out, ended_at}` (section Jobs, **The last review**), else `null` |
 | `api/landings?ws=<name>&q=<text>` | the board's search beyond the jobs payload (`src/dashboard-landings.ts`): `{landings, archived}`, `landings` the landed Tasks outside the last 72 hours (older, or without a merge time) whose ticket, `<ws>/<ticket>` or title holds `q` in any case, as rows of the jobs payload's `landings`, newest first, undated last; `archived` the archived Task files that match, `[{workspace, ticket, title}]`, less the Tasks of any landed row; an empty `q` answers both empty; an empty or missing `ws` is every workspace; another key, a repeated one or a `ws` that is no workspace name is `400 invalid_request` |
 | `api/workspaces` | `{workspaces: [{name, path, liveJobs, problem, handoff, color, label?, app, description, derived_description, digest, vision?}], handoff_default, digest}`: the registry, the checkout's path, its non-terminal jobs, why the checkout cannot be used now or `null`, its own hand-over setting or `null`, and its colour on the board (SF-084: its `color`, else the one its name picks); SF-280: `label` when the workspace has one (its workspaces.json `label`), else no key; SF-103: its app (its own, else its name), its own description or `null`, the description derived from the repository or `null`, `digest: {track, my_work}`; `vision: true` when the workspace has a vision page (section Vision; the *Vision ↗* link on Workspaces), else no key; at the top `handoff_default` (`checkout` or `off`, from `SF_HANDOFF`) and the morning digest's `digest: {times, weekdays_only, language}` (SF-210: `times` sorted) |
-| `api/watcher?weeks=6\|12[&workspace=<name>]` | the watcher's readings of those weeks by the day of the reading, newest first, with what they and their jobs cost, whether the explanations are on, and `generated_at` and `period` as in `api/stats` (section Watcher); any other query is an empty 404 |
+| `api/watcher?weeks=6\|12[&workspace=<name>]` | the watcher's readings of those weeks by the day of the reading, newest first, with what they and their jobs cost, whether the explanations are on, `generated_at` and `period` as in `api/stats`, and the proposals, always all of them (section Watcher); any other query is an empty 404 |
 | `api/digests` | `{running, digests: [{id, trigger, period, ended_at, counts: {landed, live_branches, impact}, cost_usd, error}]}`, newest first (SF-103); the counts from the Git data, never from the model; 404 without the digest (in-process dashboards) |
 | `api/digests/<id>` | the stored record `digest/<id>.json` (SF-103); an unknown id or any query is an empty 404 |
 | `api/coordinator` | the coordinator's state, `coordinator.json` read as `sf coordinator` reads it (section Coordinator state): `{version, status: {text, at} \| null, questions: [{id, text, at}], link, next_question, status_requested_at}`; any query is an empty 404; written by `sf coordinator` and, for `status_requested_at` only, by `POST api/coordinator/request`; the Board reads it for the questions under Answer and the coordinator's connection |
@@ -7181,7 +7181,7 @@ price and is not in it. Then come four tiles that compare this week so far with 
 Tasks, actions per landed Task, dollars per story point, the factory's median from Start to landing); a
 line that counts the open warnings and leads to them; three charts, oldest week first (landed Tasks
 by group, actions per landed Task, median hours from Start to ready and to landed); the Warnings;
-**Expensive and stopped jobs** (section Watcher); the Jobs; and the closed **Show the numbers as a table** with Jobs in the period, Reviews and checks, Weekly
+**Proposals** and **Expensive and stopped jobs** (section Watcher); the Jobs; and the closed **Show the numbers as a table** with Jobs in the period, Reviews and checks, Weekly
 delivery, the measures, Coverage and Budget calibration (its own 90 days, for one workspace).
 
 `api/stats` also takes `days=7|30|90`, a period of that many local days ending today. A day is the
@@ -7998,8 +7998,8 @@ never holds, stops or changes a job. What it reads, how it counts and what a quo
 and through those of a job's workspace when that job ends. It reads the ones that were expensive (the
 rule of the warning, whatever their age) or had stopped because of a problem, and have no reading since
 their last round. One session runs at a time, beside the jobs and in none of their slots. It has four
-minutes, and one more attempt. A usage limit leaves nothing behind and ends the look; the next one
-begins when a job ends or `sf serve` starts.
+minutes, and one more attempt. A usage limit and an expired login of Claude leave nothing behind and
+end the look; the next one begins when a job ends or `sf serve` starts.
 
 **The file**: `<job dir>/watcher.json`: the run and the last round that the reading saw, whether the
 job was expensive or had stopped, what it had cost by then, the model, the summary, the causes with
@@ -8010,6 +8010,16 @@ with the job. A new reading of the same run takes the place of the old one and k
 `watcher` of `GET api/jobs/<ws>/<ticket>`) and opens it. Stats has the card **Expensive and stopped
 jobs** with what the readings of the period cost and a closed row for each job, also for one whose
 reading failed.
+
+**The proposals** (SF-723, `src/watcher-proposals.ts`): once a local day at most, after the readings
+and when there is a new one, the same model puts the causes of the last 30 days of all workspaces
+together and proposes at most five changes, each for a ticket or for a setting. It also gets the titles
+of what was pushed in these days, so that it does not propose what is done. The factory counts what
+each could have saved at most: the cost of the rounds and the waiting of the stops that its causes
+name. They stand in Stats in the card **Proposals**, the greatest first, each with its proof, whatever
+weeks are chosen. A proposal changes and starts nothing. The file is `watcher-proposals.json` in the
+state folder: the last try with its error, the proposals with a copy of their proof, and the attempts
+of 120 days, which Stats counts under the role of the watcher and in no workspace.
 
 ## Issue import
 

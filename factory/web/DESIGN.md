@@ -227,9 +227,10 @@ Label example:
 - Stats shows the watcher's proposals, then its explanations, between the warnings and the jobs. The
   card “Proposals” has at most five, ordered by what they could have saved. Each says its number,
   its title, what it could have saved at most, its tickets, when its cause was last seen, what to
-  change and where; its proof is closed at first. The amount leaves out what would show as zero and
-  says when a cost is not fully known, and each ticket stands once. The card says that it is made
-  from the jobs of the last 30 days and does not follow the chosen weeks. With a workspace chosen it
+  change and where; its proof is closed at first and after each renewal, and one that the user
+  opened stays open until then. The amount leaves out what would show as zero and says when a cost
+  is not fully known, and each ticket of a workspace stands once. The card says that it is made from
+  the jobs of the last 30 days and does not follow the chosen weeks. With a workspace chosen it
   shows the proposals that have a ticket of it, with their whole amounts, and says so. It comes in
   the same answer as the explanations, whose card alone says that the answer is awaited or did not
   come. Before the first answer it is not there, and after it the last one stays, also when the

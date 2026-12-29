@@ -123,9 +123,11 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   such as a new wish of the user. When there are more causes than places, those of several jobs go before
   those of one.
 - A proposal says where its change belongs: to a ticket in a registered workspace, or to a setting with
-  the place where it is changed. One that names a workspace that is not registered, a ticket without a
-  workspace or a setting without a place is left out. It says on which day its cause was last seen, which
-  is the `updated_at` of the newest of its jobs.
+  the place where it is changed. A setting is a rule or a text that a person edits, such as the rules of a
+  workspace or the instructions for writing Tasks, and belongs to one workspace or to all. Everything else
+  is a ticket, also a change that needs both. One that names a workspace that is not registered, a ticket
+  without a workspace or a setting without a place is left out. It says on which day its cause was last
+  seen, which is the `updated_at` of the newest of its jobs.
 - A claim belongs to one proposal, the first that names it, so no round and no stop counts twice. What a
   proposal could have saved at most is the cost of the rounds and the waiting of the stops that its claims
   name. The greatest cost stands first, at equal cost the longest waiting.

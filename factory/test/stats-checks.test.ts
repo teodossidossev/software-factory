@@ -208,10 +208,12 @@ interface OnlyCase {
   rounds: Round[];
   // Null for one that cannot be read.
   ledger: LedgerEntry[] | null;
-  codex: [number, number] | null;
-  claude: [number, number] | null;
+  codex: Only;
+  claude: Only;
   compared?: number;
 }
+// The range of a row, 'not compared' for a row without one, and null without the row.
+type Only = [number, number] | 'not compared' | null;
 const inB = item('b.ts', 'B.');
 // A finding of a.ts that is reopened in other words, and what its entry then says.
 const again = (problem: string, id = 'R1'): ReviewItem => item('a.ts', problem, 'major', id);
@@ -261,7 +263,7 @@ const ONLY_CASES: readonly OnlyCase[] = [
   { name: 'Codex raises it before the two are compared and again in a compared round', rounds: [{ codex: [A] }, { codex: [item('a.ts', 'A.', 'major', 'R1')], claude: [] }], ledger: [entry('R1', 1, 'open')], codex: [0, 0], claude: [0, 0] },
   { name: 'Claude has the same words as a nit', rounds: [{ codex: [A], claude: [item('a.ts', 'A.', 'nit')] }], ledger: [entry('R1', 1, 'open')], codex: [0, 0], claude: [0, 0] },
   { name: 'Claude has another nit in the file', rounds: [{ codex: [A], claude: [item('a.ts', 'N.', 'nit')] }], ledger: [entry('R1', 1, 'open'), entry('R2', 1, 'left', 'a.ts', 'N.', { severity: 'nit' })], codex: [1, 1], claude: [0, 0] },
-  { name: 'only Codex gave a verdict', rounds: [{ codex: [A] }], ledger: [entry('R1', 1, 'open')], codex: [0, 0], claude: null, compared: 0 },
+  { name: 'only Codex gave a verdict', rounds: [{ codex: [A] }], ledger: [entry('R1', 1, 'open')], codex: 'not compared', claude: null, compared: 0 },
   {
     name: 'two findings in a.ts and one in b.ts beside another major in a.ts', rounds: [{ codex: [A, item('a.ts', 'C.'), inB], claude: [item('a.ts', 'D.')] }],
     ledger: [entry('R1', 1, 'open'), entry('R2', 1, 'open', 'a.ts', 'C.'), entry('R3', 1, 'open', 'b.ts', 'B.'), entry('R4', 1, 'open', 'a.ts', 'D.')], codex: [1, 3], claude: [0, 1],
@@ -280,9 +282,9 @@ const ONLY_CASES: readonly OnlyCase[] = [
     rounds: [{ claude: [A] }, { claude: [again('B.')] }, { claude: [item('a.ts', 'N.', 'nit', 'R1')] }, { claude: [again('C.')], codex: [A] }], ledger: [reworded('C.', 2)], codex: [0, 1], claude: [0, 0],
   },
 ];
-const onlyOf = (payload: StatsPayload, id: ReviewCheckRow['id']): [number, number] | null => {
+const onlyOf = (payload: StatsPayload, id: ReviewCheckRow['id']): Only => {
   const row = rowOf(payload, id);
-  return row === undefined ? null : [row.only.low, row.only.high];
+  return row === undefined ? null : row.only === null ? 'not compared' : [row.only.low, row.only.high];
 };
 for (const [index, { name, rounds, ledger, codex, claude, compared = 1 }] of ONLY_CASES.entries()) {
   test(`stats checks: what only one review saw: ${name}`, async () => {
@@ -310,7 +312,7 @@ test('stats checks: a round in which the record of one verdict has no readable e
   await jobs.writeReview('app', 'O-1', 1, { ...record, ended_at: 'no time' } as typeof record);
   const { reviews_and_checks: rows, rounds_compared: compared } = await compute(env.state, jobs);
   // Without its day the finding of Claude is in no period.
-  assert.deepEqual([rows, compared], [whole.reviews_and_checks.map((row) => ({ ...row, only: { low: 0, high: 0 }, ...(row.id === 'claude_review' ? { serious: 0, open: 0 } : {}) })), 0]);
+  assert.deepEqual([rows, compared], [whole.reviews_and_checks.map((row) => ({ ...row, only: null, ...(row.id === 'claude_review' ? { serious: 0, open: 0 } : {}) })), 0]);
 });
 
 test('stats checks: a compared round counts on the day of its later verdict, and a finding on its own', async () => {
@@ -432,7 +434,7 @@ test('stats checks: a cancelled Claude attempt alone gives a row with no run and
   assert.deepEqual((await compute(env.state, jobs)).reviews_and_checks, []);
   await attemptFile(jobs, 'C-1', 1, 'claude_review', { ended: on('11-05'), seconds: 60, status: 'fail', reason: 'cancelled', usd: 0.4 });
   const { reviews_and_checks: rows } = await compute(env.state, jobs);
-  assert.deepEqual(rows, [{ id: 'claude_review', runs: 0, failed: 0, ...ends(0), only: { low: 0, high: 0 }, usd: 0.4, tokens: null, seconds: 60, at_least: [] }]);
+  assert.deepEqual(rows, [{ id: 'claude_review', runs: 0, failed: 0, ...ends(0), only: null, usd: 0.4, tokens: null, seconds: 60, at_least: [] }]);
 });
 
 test('stats checks: an attempt file that cannot be read keeps the round\'s record from being a run, while the record\'s findings count; the next readable attempt counts alone', async () => {

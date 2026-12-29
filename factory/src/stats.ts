@@ -17,6 +17,7 @@ import { type ArmRow, armRows, type FindingsChecklistArmRow, findingsChecklistAr
 import { type JobReviewChecks, readReviewChecks, type ReviewCheckRow, reviewCheckRows } from './stats-checks.js';
 import { type CompletedRun, type CompletedRuns, completedRuns } from './stats-completed.js';
 import { archivedEventSums, type EventSums } from './stats-event-cache.js';
+import { planCheckReaders, type PlanReading, planReading } from './stats-plan-checks.js';
 import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
 import { parseFrontMatter } from './task-file.js';
@@ -209,10 +210,13 @@ export interface StatsPayload {
   };
   // Only in an answer to weeks in which a run completed without a change.
   completed_runs?: CompletedRuns;
-  // The Codex gate first. A review with neither an attempt nor a finding in the period has no row.
+  // The Codex gate first, then the Claude review and the readers of plans. One with neither an attempt
+  // nor a finding in the period has no row.
   reviews_and_checks: ReviewCheckRow[];
   // The rounds in which both reviews gave a verdict with a readable end, each on the day of the later one.
   rounds_compared: number;
+  // The plan checks in which at least two readers gave an answer, each on the day of the last one's end.
+  plan_checks_compared: number;
   days_rows: DayRow[];
   roles: RoleRow[];
   by_workspace: WorkspaceRow[];
@@ -339,6 +343,7 @@ interface CheckRow {
   cost: number | null;
   started_at: string;
   ended_at: string;
+  reading: PlanReading | null;
 }
 
 type ReadableDir = JobDir & { job: Job };
@@ -492,6 +497,7 @@ const ledgerNumber = (id: string): number => Number(id.slice(1));
 
 export class Stats {
   jobReads = 0;
+  checkReads = 0;
   readonly #stateDir: string;
   readonly #jobs: JobStore;
   readonly #now: () => Date;
@@ -733,6 +739,7 @@ export class Stats {
           }
           let kept = this.#checks.get(path);
           if (kept === undefined || kept.signature !== signature) {
+            this.checkReads += 1;
             kept = { signature, record: await readCheck(path, workspace, ticket) };
             this.#checks.set(path, kept);
           }
@@ -1139,6 +1146,8 @@ export class Stats {
     const current = dirs.filter((dir): dir is ReadableDir => !dir.archived && dir.job !== undefined && chosen(dir.workspace)).map((dir) => dir.job.state);
     const compared = jobRows.filter((row) => row.state !== 'completed');
     const completedNumbers = query.weeks === undefined ? undefined : completedRuns(completed, periodDays);
+    // A job beyond maxJobs still says that its plan was started.
+    const plans = planCheckReaders(checkRecords, dirs.flatMap(({ workspace: name, job }) => (job === undefined ? [] : [{ workspace: name, ticket: job.ticket, created_at: job.created_at }])));
     let queued: number | null;
     try {
       queued = (await new QueueStore(this.#stateDir, 1).read()).entries.filter((entry) => chosen(entry.workspace)).length;
@@ -1160,8 +1169,9 @@ export class Stats {
       },
       totals,
       ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
-      reviews_and_checks: reviewCheckRows(read.map(({ summary, costs }) => ({ checks: summary.reviewChecks, costs })), inPeriod),
+      reviews_and_checks: reviewCheckRows(read.map(({ summary, costs }) => ({ checks: summary.reviewChecks, costs })), plans, inPeriod),
       rounds_compared: read.flatMap(({ summary }) => summary.reviewChecks.compared).filter(inPeriod).length,
+      plan_checks_compared: plans.compared.filter(inPeriod).length,
       days_rows: [...rows.values()],
       roles: [...roles.values()],
       by_workspace: [...byWorkspace.values()].sort((a, b) => a.workspace.localeCompare(b.workspace)).map(({ ready, ...row }) => ({
@@ -1202,7 +1212,7 @@ async function readCheck(path: string, workspace: string, ticket: string): Promi
   }
   return {
     workspace, ticket, sha256: record.sha256, status: record.status, mode: recordMode(record.mode), findings, cost: costOf(record.cost_usd),
-    started_at: record.started_at, ended_at: record.ended_at,
+    started_at: record.started_at, ended_at: record.ended_at, reading: planReading(record),
   };
 }
 

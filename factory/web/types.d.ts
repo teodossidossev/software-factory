@@ -1182,9 +1182,10 @@ interface StatsCompletedRuns {
   cost_usd: number | null;
   cost_complete: boolean;
 }
-// What one of the two reviews ran, found and used in the period.
+// What one of the two reviews or one reader of a plan ran, found and used in the period. An own step
+// that reads plans has its ID and the vendor that read in id.
 interface StatsReviewCheckRow {
-  id: 'codex_gate' | 'claude_review';
+  id: 'codex_gate' | 'claude_review' | 'claude_plan_check' | 'codex_plan_check' | `plan_step:${string}:${'claude' | 'codex'}`;
   // Attempts with a verdict and failed ones, and the failed ones alone.
   runs: number;
   failed: number;
@@ -1196,9 +1197,9 @@ interface StatsReviewCheckRow {
   dropped: number;
   open: number;
   unknown: number;
-  // The serious findings that only this review saw. high adds those that the other may have described
-  // in other words.
-  only: { low: number; high: number };
+  // The serious findings that only this reader saw. high adds those that the others may have described
+  // in other words. Null when nothing of it was compared.
+  only: { low: number; high: number } | null;
   // Null when nothing of it is known.
   usd: number | null;
   tokens: number | null;
@@ -1222,11 +1223,12 @@ interface StatsPayload {
   };
   // Absent when no run of the weeks completed without a change.
   completed_runs?: StatsCompletedRuns;
-  // The Codex gate first. A review with neither an attempt nor a finding in the period has no row.
+  // In the order of the table. One with neither an attempt nor a finding in the period has no row.
   reviews_and_checks: StatsReviewCheckRow[];
-  // The rounds in which both reviews gave a verdict with a readable end. At 0 what only one of them saw
-  // is not known.
+  // The rounds in which both reviews gave a verdict with a readable end, and the plan checks in which at
+  // least two readers gave an answer. With both at 0 what only one of them saw is not known.
   rounds_compared: number;
+  plan_checks_compared: number;
   days_rows: StatsDayRow[];
   roles: StatsRoleRow[];
   by_workspace: StatsWorkspaceRow[];

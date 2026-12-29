@@ -158,17 +158,27 @@ const costOf = (rows: readonly StatsJobRow[]): Record<StatsCostRole, number> => 
   ...Object.fromEntries(COST_ROLES.map((role) => [role, 0])), implementer: jobsUsd(rows) * 0.8, claude_review: jobsUsd(rows) * 0.2, task_check: checksUsd(rows),
 }) as Record<StatsCostRole, number>;
 const arm = (name: 'on' | 'off'): StatsArmRow => ({ arm: name, jobs: 2, delivered: 2, aborted: 0, cost_usd: 8, cost_complete: true, usd_per_delivered: 4, median_iterations: 2, codex_findings: 3, codex_findings_per_job: 1.5 });
-// A fifth of the serious findings was dropped, a third of the fixed ones is inferred, and a finding of
-// each job that waits for the user is still open. Only this review saw between one and two thirds of
-// the serious ones.
-function reviewCheck(id: StatsReviewCheckRow['id'], started: readonly StatsJobRow[], minutes: number, failed: number, used: Pick<StatsReviewCheckRow, 'usd' | 'tokens'>): StatsReviewCheckRow {
-  const majors = (rows: readonly StatsJobRow[]): number => sum(rows, (row) => (id === 'codex_gate' ? row.codex : row.claude).major);
-  const serious = majors(started);
-  const open = started.filter((job) => job.state === 'needs_human' && majors([job]) > 0).length;
+// A fifth of the serious findings was dropped and a third of the fixed ones is inferred. Only this
+// reader saw between one and two thirds of the serious ones.
+function checkRow(id: StatsReviewCheckRow['id'], { runs, failed, serious, open }: Pick<StatsReviewCheckRow, 'runs' | 'failed' | 'serious' | 'open'>, minutes: number, used: Pick<StatsReviewCheckRow, 'usd' | 'tokens'>): StatsReviewCheckRow {
   const dropped = Math.floor(serious / 5);
   const fixed = serious - open - dropped;
-  const runs = sum(started, (job) => job.iterations) + failed;
   return { id, runs, failed, serious, fixed, inferred: Math.floor(fixed / 3), dropped, open, unknown: 0, only: { low: Math.floor(serious / 3), high: Math.floor((2 * serious) / 3) }, ...used, seconds: runs * minutes * 60, at_least: [] };
+}
+// A finding of each job that waits for the user is still open.
+function reviewCheck(id: 'codex_gate' | 'claude_review', started: readonly StatsJobRow[], minutes: number, failed: number, used: Pick<StatsReviewCheckRow, 'usd' | 'tokens'>): StatsReviewCheckRow {
+  const majors = (rows: readonly StatsJobRow[]): number => sum(rows, (row) => (id === 'codex_gate' ? row.codex : row.claude).major);
+  const open = started.filter((job) => job.state === 'needs_human' && majors([job]) > 0).length;
+  return checkRow(id, { runs: sum(started, (job) => job.iterations) + failed, failed, serious: majors(started), open }, minutes, used);
+}
+// Both plan checks and one own step read each plan. The step cost a quarter of the dollars. Every plan
+// has a job, so none of their findings is still open.
+function planChecks({ runs, usd }: { runs: number; usd: number }): StatsReviewCheckRow[] {
+  const row = (id: StatsReviewCheckRow['id'], serious: number, minutes: number, used: Pick<StatsReviewCheckRow, 'usd' | 'tokens'>): StatsReviewCheckRow => checkRow(id, { runs, failed: 0, serious, open: 0 }, minutes, used);
+  return [
+    row('claude_plan_check', runs * 2, 4, { usd: usd * 0.75, tokens: null }), row('codex_plan_check', runs, 5, { usd: null, tokens: runs * 21_000 }),
+    row('plan_step:blast_radius:claude', runs, 2, { usd: usd * 0.25, tokens: null }),
+  ];
 }
 const opinion: StatsSecondOpinion = { iterations: 4, caught: 1, findings: 2, fixed: 2, cases: [] };
 
@@ -198,8 +208,8 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
       median_time_to_ready_s: ready(started), median_iterations: median(pushed.map((job) => job.iterations)),
     },
     ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
-    reviews_and_checks: [reviewCheck('codex_gate', started, 6, 1, { usd: null, tokens }), reviewCheck('claude_review', started, 9, 0, { usd: cost.claude_review, tokens: null })],
-    rounds_compared: runs,
+    reviews_and_checks: [reviewCheck('codex_gate', started, 6, 1, { usd: null, tokens }), reviewCheck('claude_review', started, 9, 0, { usd: cost.claude_review, tokens: null }), ...planChecks(checks)],
+    rounds_compared: runs, plan_checks_compared: checks.runs,
     days_rows: started.map((job) => ({ day: job.created_at.slice(0, 10), cost: costOf([job]), codex_tokens: gateTokens(job.codex_tokens), started: 1 })).reverse(),
     roles: [
       { role: 'implementer', cost_usd: cost.implementer, complete: true, tokens: { input: 900_000, output: 60_000 }, runs },

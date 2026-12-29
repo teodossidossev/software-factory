@@ -746,6 +746,41 @@ test('reviews and checks: the field stands in both forms of the query beside unc
   assert.deepEqual([counter.jobReads, ledgers], [3, 3]);
 });
 
+test('reviews and checks: an unchanged plan check record is not read again, and one whose size changed is read once; the tokens of its own step stand in the step\'s row and in no sum', async () => {
+  const env = await newEnv('stats-check-reads');
+  const store = new CheckStore(env.state);
+  const ended = on('2026-11-05');
+  const findings = [{ kind: 'missing', severity: 'major', where: 'a.ts', problem: 'SECRET-CHECK', expected: 'y' }];
+  const step = { executor: 'codex', id: 'blast_radius', findings: 'comments', output: { summary: 'S.', findings: [] }, error: null, model: 'm', effort: null, skills: [], tokens: { input: 7000, cached_input: 3000, output: 700 }, cost_usd: 0, started_at: ended, ended_at: ended };
+  const record = {
+    workspace: 'app', ticket: 'T-1', sha256: 'a'.repeat(64), commit: null, status: 'checked', error: null, model: 'm', cost_usd: 0.5, started_at: ended, ended_at: ended,
+    output: { paraphrase: 'P.', findings, files: [], verdict: 'not_ready' }, own_steps: [step],
+  };
+  await store.write(record as never);
+
+  let clock = NOW.getTime();
+  const counter = stats(env.state, new JobStore(env.state), { now: () => new Date(clock) });
+  const read = async (): Promise<StatsPayload> => {
+    clock += STATS_CACHE_MS + 1;
+    return counter.compute({ days: 7, workspace: null });
+  };
+  const rows = (payload: StatsPayload) => payload.reviews_and_checks.map((row) => [row.id, row.serious, row.usd, row.tokens]);
+  assert.equal(counter.checkReads, 0);
+  const first = await read();
+  assert.equal(counter.checkReads, 1);
+  assert.deepEqual(rows(first), [['claude_plan_check', 1, 0.5, null], ['plan_step:blast_radius:codex', 0, null, 7700]]);
+  const { reviews_and_checks: _rows, ...sums } = first;
+  assert.equal(/7700|7000/.test(JSON.stringify(sums)), false);
+  assert.deepEqual([first.totals.codex_tokens, first.totals.cost_usd, dayRow(first, '2026-11-05').codex_tokens, role(first, 'codex_gate').tokens, role(first, 'task_check').cost_usd, stage(first, 'task_check').tokens], [NO_TOKENS, 0.5, NO_TOKENS, NO_TOKENS, 0.5, null]);
+  await read();
+  assert.deepEqual([rows(await read()), counter.checkReads], [rows(first), 1]);
+
+  await store.write({ ...record, output: { ...record.output, findings: [...findings, { ...findings[0], where: 'b.ts' }] } } as never);
+  assert.deepEqual([rows(await read())[0], counter.checkReads], [['claude_plan_check', 2, 0.5, null], 2]);
+  await read();
+  assert.equal(counter.checkReads, 2);
+});
+
 test('unreadable digest records: each one that does not parse counts once in notes.unreadable and adds nothing; none counted with a workspace chosen', async () => {
   const env = await newEnv('stats-digests-unreadable');
   const jobs = new JobStore(env.state);

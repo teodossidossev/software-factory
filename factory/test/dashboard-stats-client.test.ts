@@ -4,8 +4,8 @@
 // failing and read again apart, the older part read once more when the two are of different weeks, a
 // workspace removed while it shows, Escape, the reads a new landing causes (seeded, deduplicated, at
 // most one of each per 60 seconds with one at their end, dropped on leaving), the order of the page,
-// the tile of the cost with its parts and its states, the numbers of the jobs, the words of the two
-// reviews, the warnings (open
+// the tile of the cost with its parts and its states, the numbers of the jobs, the words of the
+// reviews and the readers of plans, the warnings (open
 // first, newest first, the ones about archived jobs folded, labels and links), and the jobs table
 // (state chips with the landing proof, redrawn when the landings change, the archive's keys, the
 // warning dots, every sort, 25 rows then all), and the focus kept across redraws. The tiles, the
@@ -69,9 +69,10 @@ const LANDINGS = [
   { workspace: 'app', ticket: 'U-5', title: 'U-5', created_at: '2026-10-20T10:00:00.000Z', merged_at: '2026-10-21T10:00:00.000Z', landing: null },
 ];
 
-// A row of the reviews: no run, finding or amount unless extra says otherwise.
-function checkRow(id: 'codex_gate' | 'claude_review', extra: Record<string, unknown> = {}) {
-  return { id, runs: 0, failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, only: { low: 0, high: 0 }, usd: null, tokens: null, seconds: null, at_least: [], ...extra };
+// A row of a review or of a reader of plans: no run, finding, comparison or amount unless extra says
+// otherwise.
+function checkRow(id: string, extra: Record<string, unknown> = {}) {
+  return { id, runs: 0, failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, only: null, usd: null, tokens: null, seconds: null, at_least: [], ...extra };
 }
 
 function payload(extra: Record<string, unknown> = {}) {
@@ -82,8 +83,8 @@ function payload(extra: Record<string, unknown> = {}) {
       cost_usd: 4037.2, codex_tokens: { input: 2_100_000, cached_input: 1_000_000, output: 40_000 }, jobs_started: 242,
       jobs_finished: { total: 228, pushed: 217, aborted: 4, failed: 7 }, median_time_to_ready_s: 5820, median_iterations: 2,
     },
-    reviews_and_checks: [checkRow('codex_gate', { runs: 44, failed: 3, tokens: 1_210_000, seconds: 7200 }), checkRow('claude_review', { runs: 31, usd: 3.4, seconds: 1500 })],
-    rounds_compared: 22,
+    reviews_and_checks: [checkRow('codex_gate', { runs: 44, failed: 3, only: { low: 0, high: 0 }, tokens: 1_210_000, seconds: 7200 }), checkRow('claude_review', { runs: 31, only: { low: 0, high: 0 }, usd: 3.4, seconds: 1500 })],
+    rounds_compared: 22, plan_checks_compared: 0,
     days_rows: [{ day: '2026-11-07', cost: ZERO_COST, codex_tokens: { input: 0, cached_input: 0, output: 0 }, started: 0 }],
     roles: [
       { role: 'implementer', cost_usd: 1.2, complete: false, tokens: { input: 340_000, output: 950 }, runs: 31 },
@@ -903,11 +904,12 @@ test('stats client: the runs completed without a change stand in Jobs finished a
 const CHECK_HEAD = ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', 'Cost', 'Time', 'Cost per fix'];
 const ONLY_HEAD = [...CHECK_HEAD.slice(0, 5), 'Only this one saw', ...CHECK_HEAD.slice(5)];
 const CHECK_WORDS = 'Serious means blocker or major. Inferred means that a later version was read and nobody raised the finding again.';
-const NOT_COMPARED = 'No round in this period was read by both reviews, so what only one of them saw is not known.';
-const comparedWords = (rounds: string): string => `Both reviews read ${rounds}. The lower number counts findings in files where the other found nothing serious, the higher one adds those that it may have described in other words.`;
+const NO_PLANS = 'No records in this period: Claude plan check, Codex plan check.';
+const NOTHING_COMPARED = 'Nothing in this period was read by more than one reader, so what only one of them saw is not known.';
+const comparedWords = (read: string): string => `${read} The lower number counts findings at places where the others found nothing serious, the higher one adds those that they may have described in other words.`;
 // The section "Reviews and checks": its table with the head first (null without one), and its lines.
-async function checksShown(rows: unknown[], compared = 0): Promise<{ table: string[][] | null; lines: string[] }> {
-  const page = await openStats(payload({ reviews_and_checks: rows, rounds_compared: compared }));
+async function checksShown(rows: unknown[], rounds = 0, plans = 0): Promise<{ table: string[][] | null; lines: string[] }> {
+  const page = await openStats(payload({ reviews_and_checks: rows, rounds_compared: rounds, plan_checks_compared: plans }));
   const section = body(page).querySelectorAll('.st-numbers-body section').find((one) => one.querySelector('h3')!.textContent === 'Reviews and checks')!;
   const table = section.querySelectorAll('tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent));
   return { table: section.querySelector('table') === null ? null : table, lines: section.querySelectorAll('p').map((line) => line.textContent) };
@@ -922,7 +924,7 @@ test('stats client: "Reviews and checks" has a row for the Codex gate in tokens 
       ['Codex gate', '44 (3 failed)', '14, 2 still open, 1 with an unknown end', '9, 4 of them inferred', '2', '1.2M tokens', '1.5h', '134k tokens · 10m'],
       ['Claude review', '31', '3', '2', '1', '$2.40', '24m', '$1.20 · 12m'],
     ],
-    lines: [CHECK_WORDS, NOT_COMPARED],
+    lines: [NO_PLANS, CHECK_WORDS, NOTHING_COMPARED],
   });
 });
 
@@ -932,12 +934,27 @@ test('stats client: "Reviews and checks" says as a range what only one review sa
   const { table, lines } = await checksShown([codex, claude], 22);
   assert.deepEqual([table!.map((cells) => cells.slice(0, 7)), lines], [
     [ONLY_HEAD.slice(0, 7), ['Codex gate', '44', '14', '9', '5', '3 to 9', '9k tokens'], ['Claude review', '31', '3', '3', '0', '3', '$2.40']],
-    [CHECK_WORDS, comparedWords('22 rounds')],
+    [NO_PLANS, CHECK_WORDS, comparedWords('Both reviews read 22 rounds.')],
   ]);
   assert.deepEqual(table!.map((cells) => cells.length), [9, 9, 9]);
-  assert.deepEqual((await checksShown([codex, claude], 1)).lines, [CHECK_WORDS, comparedWords('1 round')]);
-  const none = await checksShown([codex, claude]);
-  assert.deepEqual([none.table!.map((cells) => cells.slice(4, 6)), none.lines], [[['Dropped or left', 'Cost'], ['5', '9k tokens'], ['0', '$2.40']], [CHECK_WORDS, NOT_COMPARED]]);
+  assert.deepEqual((await checksShown([codex, claude], 1)).lines, [NO_PLANS, CHECK_WORDS, comparedWords('Both reviews read 1 round.')]);
+  const none = await checksShown([{ ...codex, only: null }, { ...claude, only: null }]);
+  assert.deepEqual([none.table!.map((cells) => cells.slice(4, 6)), none.lines], [[['Dropped or left', 'Cost'], ['5', '9k tokens'], ['0', '$2.40']], [NO_PLANS, CHECK_WORDS, NOTHING_COMPARED]]);
+});
+
+test('stats client: "Reviews and checks" has a row for each reader of plans under its plain name, in the order of the answer, Codex in tokens; the line counts rounds and plan checks, and a row without a comparison says so', async () => {
+  const range = { low: 1, high: 4 };
+  const rows = [
+    checkRow('claude_review', { runs: 2, usd: 1, seconds: 60 }), checkRow('claude_plan_check', { runs: 40, serious: 5, fixed: 5, only: range, usd: 8, seconds: 600 }),
+    checkRow('codex_plan_check', { runs: 1, tokens: 2000, seconds: 60 }), checkRow('plan_step:blast_radius:claude', { runs: 3, serious: 2, fixed: 1, dropped: 1, only: { low: 2, high: 2 }, usd: 0.5, seconds: 60 }),
+    checkRow('plan_step:blast_radius:codex', { runs: 1, only: { low: 0, high: 0 }, tokens: 7000, seconds: 60 }),
+  ];
+  const { table, lines } = await checksShown(rows, 0, 1);
+  assert.deepEqual([table![0], table!.slice(1).map((cells) => [cells[0], cells[5], cells[6]])], [ONLY_HEAD, [
+    ['Claude review', 'Not compared', '$1.00'], ['Claude plan check', '1 to 4', '$8.00'], ['Codex plan check', 'Not compared', '2k tokens'], ['Blast radius (plan)', '2', '$0.50'], ['Blast radius (plan, Codex)', '0', '7k tokens'],
+  ]]);
+  assert.deepEqual(lines, ['No records in this period: Codex gate.', CHECK_WORDS, comparedWords('1 plan check had more than one reader.')]);
+  assert.deepEqual((await checksShown(rows, 22, 40)).lines.at(-1), comparedWords('Both reviews read 22 rounds. 40 plan checks had more than one reader.'));
 });
 
 test('stats client: "Reviews and checks": an amount with an unknown part begins with "At least", also for one fix; one of which nothing is known says so; without a fixed finding nothing is fixed', async () => {
@@ -954,12 +971,14 @@ test('stats client: "Reviews and checks": an amount with an unknown part begins 
   assert.deepEqual((await cells(checkRow('claude_review', { usd: 0.4, seconds: 60 }))).slice(1), ['0', '0', '0', '0', '$0.40', '1m', 'Nothing fixed']);
 });
 
-test('stats client: "Reviews and checks" names the review without records under the table; without any record it is one sentence', async () => {
-  const [codex, claude] = [checkRow('codex_gate', { runs: 1, tokens: 1100, seconds: 60 }), checkRow('claude_review', { runs: 1, usd: 1, seconds: 60 })];
-  for (const [row, name, missing] of [[codex, 'Codex gate', 'Claude review'], [claude, 'Claude review', 'Codex gate']] as const) {
-    const { table, lines } = await checksShown([row]);
-    assert.deepEqual([table![0], table!.slice(1).map((cells) => cells[0]), lines], [CHECK_HEAD, [name], [`No records in this period: ${missing}.`, CHECK_WORDS, NOT_COMPARED]]);
+test('stats client: "Reviews and checks" names the reviews and the plan checks without records under the table, never a step; without any record it is one sentence', async () => {
+  const names = { codex_gate: 'Codex gate', claude_review: 'Claude review', claude_plan_check: 'Claude plan check', codex_plan_check: 'Codex plan check' };
+  for (const [id, name] of Object.entries(names)) {
+    const { table, lines } = await checksShown([checkRow(id, { runs: 1, seconds: 60 })]);
+    const missing = Object.values(names).filter((other) => other !== name).join(', ');
+    assert.deepEqual([table![0], table!.slice(1).map((cells) => cells[0]), lines], [CHECK_HEAD, [name], [`No records in this period: ${missing}.`, CHECK_WORDS, NOTHING_COMPARED]]);
   }
+  assert.deepEqual((await checksShown(Object.keys(names).map((id) => checkRow(id, { runs: 1 })))).lines, [CHECK_WORDS, NOTHING_COMPARED]);
   assert.deepEqual(await checksShown([]), { table: null, lines: ['No review or check has a record in this period.'] });
 });
 

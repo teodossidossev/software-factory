@@ -114,24 +114,28 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 
 - The proposals are renewed at most once in a local day, after the readings, when there is an explanation
   that the last renewal did not have.
-- They are made from the claims of the jobs whose state changed last in the last 30 days, in all
-  workspaces, and from the titles of the jobs that were pushed in that time. A pushed change counts as
-  made, because not every workspace records the merge. A cause is left out when one of these changes has
-  removed it after its job had begun. When this is more than the input of a model may hold, the oldest
+- They are made from the claims of the jobs whose record changed last (`updated_at`) in the last 30 days,
+  in all workspaces, and from the titles of the jobs that were pushed in that time. A pushed change counts
+  as made, because not every workspace records the merge. A cause is left out when one of these changes
+  has removed it after its job had begun. When this is more than the input of a model may hold, the oldest
   titles are left out first, then the oldest claims.
 - What no change of code, of a setting or of how Tasks are written would have prevented gives no proposal,
   such as a new wish of the user. When there are more causes than places, those of several jobs go before
   those of one.
-- A proposal says where its change belongs: to a ticket in a registered workspace, or to a setting with the
-  place where it is changed. It says on which day its cause was last seen, which is the last change of
-  state of the newest of its jobs.
-- A claim belongs to one proposal, so no round and no stop counts twice. What a proposal could have saved
-  at most is the cost of the rounds and the waiting of the stops that its claims name. The greatest cost
-  stands first, at equal cost the longest waiting.
+- A proposal says where its change belongs: to a ticket in a registered workspace, or to a setting with
+  the place where it is changed. One that names a workspace that is not registered, a ticket without a
+  workspace or a setting without a place is left out. It says on which day its cause was last seen, which
+  is the `updated_at` of the newest of its jobs.
+- A claim belongs to one proposal, the first that names it, so no round and no stop counts twice. What a
+  proposal could have saved at most is the cost of the rounds and the waiting of the stops that its claims
+  name. The greatest cost stands first, at equal cost the longest waiting.
 - A proposal keeps a copy of its proof, so it can still be read when a job is read again.
-- When a renewal has failed twice, the proposals of before stay and the page says why. A usage limit or the
-  end of the service leaves nothing behind, as for a reading. When a renewal cannot be saved, the next one
-  comes after the next start of the service.
+- An answer whose proposals are all left out counts like one without a proposal. When a renewal has failed
+  twice, the proposals of before stay and the page says why. A usage limit or the end of the service
+  leaves nothing behind, as for a reading. When a renewal cannot be saved, the next one comes after the
+  next start of the service. When the file of the proposals cannot be read, the next renewal writes it
+  anew, also on the same day; what its attempts cost is lost with it, and Stats says that a file could not
+  be read.
 - A renewal belongs to no workspace, like a digest, and Stats counts it in the same way. The attempts of
   120 days are kept for this, because Stats shows at most 90.
 

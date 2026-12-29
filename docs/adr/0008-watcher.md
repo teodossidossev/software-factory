@@ -77,11 +77,12 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   these looks. It reads each one that was expensive or had stopped and has no reading since its last round.
   So a job that worked on and ended again is read again, and the new explanation takes the place of the old
   one. The rule of the warning counts here for all 30 jobs, while the warning shows those of the last days.
+  A run whose log is larger than the 256 MiB that Stats reads is left out.
 - A job that works again before its turn is left out. When it goes on during its reading, the explanation
   stays, because it says after which round it was written.
-- A usage limit or the end of the service breaks a reading off. It leaves nothing behind, its cost is not
-  known and not counted, and the next look begins it again. When a result cannot be saved, that run is not
-  read again before the next start of the service.
+- A usage limit or the end of the service breaks a reading off and ends the look. It leaves nothing behind,
+  its cost is not known and not counted, and the next look begins it again. When a result cannot be saved,
+  that run is not read again before the next start of the service.
 - The model gets the goal of the Task, the rounds with cause and cost, the stops with their waiting and
   their message, the user's messages, “Done” and “Open questions” of each Report, the serious findings with
   their answers, and Claude's tool calls that failed. A command of Codex that ended with an error is not

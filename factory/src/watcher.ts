@@ -8,11 +8,12 @@ import { join } from 'node:path';
 import { setImmediate as otherWork } from 'node:timers/promises';
 import { digestSessionOptions } from './digest-run.js';
 import { costSum, type JobCost, keptJobCosts } from './job-cost.js';
+import { comparedJobs, type MeasuredJob, REFERENCE_JOBS, unusualJob } from './job-usual.js';
 import { type Job, type JobState, type JobStore, TERMINAL_STATES } from './jobs.js';
 import { configDir as defaultConfigDir, explainSettings, type ExplainSettings, loadRegistry } from './registry.js';
 import { runStructuredSession, type StructuredOutcome } from './review.js';
 import { type RoundCauses, roundCauses } from './round-causes.js';
-import { comparedJobs, type MeasuredJob, REFERENCE_JOBS, STATS_MAX_EVENTS_BYTES, unusualJob } from './stats.js';
+import { STATS_MAX_EVENTS_BYTES } from './stats.js';
 import { loginExpired, usageLimit } from './usage-limit.js';
 import {
   askedJobs, checkedProposals, hasNews, mayTry, PROPOSALS_SCHEMA, proposalsAsk, proposalsOutput, type ProposalsOutput, readProposals, recentRuns, writeProposals,

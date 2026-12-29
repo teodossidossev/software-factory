@@ -1,15 +1,19 @@
 // Archived jobs keep sums beside events.jsonl to avoid rescanning after restart.
 // Match the open log's inode, size and mtime, and the time zone used to group tokens by day.
 import { constants } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { type FileHandle, open, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
+import { completionTime } from './job-outcome.js';
+import { statesWith } from './jobs.js';
+import { SIMPLIFIER } from './ledger.js';
 import { localTime } from './local-time.js';
-import type { ClaudeTokens } from './stats.js';
+import { REVIEWER } from './review.js';
+import type { ClaudeTokens, Role } from './stats.js';
 import { codesWith } from './stops.js';
 
 export const EVENT_SUMS_FILE = 'stats-event-sums.json';
-// Raise this when the stored shape or the reduction in stats.ts addLine changes.
+// Raise this when the stored shape or the reduction in addLine changes.
 export const EVENT_SUMS_VERSION = 3;
 
 export interface EventSums {
@@ -153,4 +157,130 @@ function parseSums(value: unknown): EventSums | undefined {
     chosen.push({ ts: one.ts, choice: one.choice });
   }
   return { tokens, runs, ready: value.ready as string | null, pushed: value.pushed as string | null, completed: value.completed as string | null, stops, chosen };
+}
+
+const READY_STATES: readonly string[] = statesWith('ready');
+const CHURN_CODES: readonly string[] = codesWith('ledger');
+// Only a line with one of these is parsed. "state" stands alone, as in the Digest's scan, so whitespace
+// after it hides no change of state.
+const EVENT_MARKS = ['"type":"result"', '"type":"review"', '"type":"review_failed"', '"type":"simplify_chosen"', '"state"'];
+const READ_CHUNK = 1024 * 1024;
+
+export const dayOf = (ts: unknown): string | undefined => localTime(ts)?.slice(0, 10);
+
+export const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+export const noClaudeTokens = (): ClaudeTokens => ({ input: 0, output: 0 });
+
+export interface EventsCache {
+  size: number;
+  // Byte offset after the last complete line.
+  offset: number;
+  sums: EventSums;
+}
+
+export const emptySums = (): EventSums => ({ tokens: new Map(), runs: [], ready: null, pushed: null, completed: null, stops: [], chosen: [] });
+const copySums = (sums: EventSums): EventSums => ({
+  tokens: new Map([...sums.tokens].map(([key, value]) => [key, { ...value }])), runs: [...sums.runs], ready: sums.ready, pushed: sums.pushed ?? null,
+  completed: sums.completed ?? null, stops: [...sums.stops], chosen: [...sums.chosen],
+});
+const tokenKey = (role: string, day: string): string => `${role}\n${day}`;
+
+function resultTokens(message: unknown): ClaudeTokens | undefined {
+  if (!isObject(message) || message.type !== 'result') {
+    return undefined;
+  }
+  const usage = isObject(message.usage) ? message.usage : {};
+  return {
+    input: count(usage.input_tokens) + count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens),
+    output: count(usage.output_tokens),
+  };
+}
+
+// Copy cached sums so a failed scan cannot change them. Leave partial lines for the next scan.
+export async function readOn(handle: FileHandle, size: number, from: number, kept: EventSums): Promise<{ offset: number; sums: EventSums; read: number }> {
+  const sums = copySums(kept);
+  let offset = from;
+  let carry = Buffer.alloc(0);
+  let position = from;
+  while (position < size) {
+    const chunk = Buffer.alloc(Math.min(READ_CHUNK, size - position));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+    if (bytesRead === 0) {
+      break;
+    }
+    position += bytesRead;
+    const data = carry.length === 0 ? chunk.subarray(0, bytesRead) : Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
+    let start = 0;
+    for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
+      addLine(sums, data.toString('utf8', start, end));
+      start = end + 1;
+    }
+    offset += start;
+    carry = data.subarray(start);
+  }
+  return { offset, sums, read: position };
+}
+
+// Bump EVENT_SUMS_VERSION in stats-event-cache.ts when this reduction changes.
+function addLine(sums: EventSums, line: string): void {
+  if (!EVENT_MARKS.some((mark) => line.includes(mark))) {
+    return;
+  }
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch { // Invalid JSON. Skip the line.
+    return;
+  }
+  if (!isObject(record) || typeof record.ts !== 'string' || typeof record.iteration !== 'number') {
+    return;
+  }
+  const { ts } = record;
+  const day = dayOf(ts);
+  if (day === undefined) {
+    return;
+  }
+  sums.completed ??= completionTime(record) ?? null;
+  const add = (role: Role, tokens: ClaudeTokens): void => {
+    const key = tokenKey(role, day);
+    const sum = sums.tokens.get(key) ?? noClaudeTokens();
+    sums.tokens.set(key, { input: sum.input + tokens.input, output: sum.output + tokens.output });
+  };
+  if (record.type === undefined && 'message' in record) {
+    const tokens = resultTokens(record.message);
+    if (tokens !== undefined) {
+      add('implementer', tokens);
+    }
+    return;
+  }
+  if (record.type === 'review_message') {
+    const tokens = resultTokens(record.message);
+    const role = record.reviewer === REVIEWER ? 'claude_review' : record.reviewer === SIMPLIFIER ? 'simplify' : undefined;
+    if (tokens !== undefined && role !== undefined) {
+      add(role, tokens);
+    }
+    return;
+  }
+  if ((record.type === 'review' || record.type === 'review_failed') && typeof record.reviewer === 'string' && record.ignored !== true) {
+    sums.runs.push({ ts, reviewer: record.reviewer, failed: record.type === 'review_failed' });
+    return;
+  }
+  if (record.type === 'simplify_chosen') {
+    if (record.choice === 'simplify' || record.choice === 'skip') {
+      sums.chosen.push({ ts, choice: record.choice });
+    }
+    return;
+  }
+  if (record.type === undefined && isObject(record.state) && typeof record.state.to === 'string') {
+    if (sums.ready === null && READY_STATES.includes(record.state.to)) {
+      sums.ready = ts;
+    }
+    if ((sums.pushed ?? null) === null && record.state.to === 'pushed') {
+      sums.pushed = ts;
+    }
+    const error = record.state.error;
+    if (isObject(error) && typeof error.code === 'string' && CHURN_CODES.includes(error.code)) {
+      sums.stops.push({ ts, code: error.code });
+    }
+  }
 }

@@ -3,135 +3,29 @@
 // after a targeted revision while targeted revisions act.
 // Keep serving existing watches and recheck boundaries while revisions are off and checks run.
 import { FactoryError } from './errors.js';
-import { type JobStore, TERMINAL_STATES } from './jobs.js';
-import { DEPENDENCY_RECHECK_MS, type QueueEntry, type RunQueue } from './queue.js';
-import { dependenciesMerged, type DependencyLookup } from './queue-dependencies.js';
+import { TERMINAL_STATES } from './jobs.js';
+import type { QueueEntry } from './queue.js';
 import type { PlanCheck, RevisionView } from './queue-plan.js';
 import { type LookReads, lookTask, QueueReads } from './queue-reads.js';
 import { shared } from './setup-reads.js';
-import { type RecheckBoundary, type RevisionAttempt, RevisionFiles, type RevisionState } from './queue-store.js';
+import { type RecheckBoundary, type RevisionAttempt, RevisionFiles } from './queue-store.js';
 import type { Workspace } from './registry.js';
-import { activeWait, allowsFollowUp, boundaryAnswer, CHECKING, type CheckGate, gateOrOn, heldPlanCheck, holdable, keepsReason, revisionHold, standingNote } from './plan-revision-admission.js';
+import { activeWait, allowsFollowUp, boundaryAnswer, CHECKING, gateOrOn, heldPlanCheck, holdable, keepsReason, revisionHold, standingNote } from './plan-revision-admission.js';
 import { applyRevision, defers, recoverRevision, removeAnswered, removeDeparted, resetRevision, type RevisionWrites, writable } from './plan-revision-apply.js';
 import { belowCap, revisionCodexSettings, type RevisionStance, revisionStance } from './plan-revision-settings.js';
+import {
+  boundTo, type Decision, type EndedWatches, endedOf, errorText, keyOf, MAX_REVISION_FAILURES, type PlanRevisionOptions, readable, REAL_TIMERS, refOf, REVISION_RETRY_MS, REVISION_WATCH_MS, type RevisionTarget,
+} from './plan-revision-target.js';
 import { askedAbout, asksDecision, saveAsked, savedAnswers, type WaitNote, waitReason, waitsOf, waitView } from './plan-revision-wait.js';
 import { Redactor } from './redact.js';
 import { factoryTokens } from './secrets.js';
-import { type CheckRecord, checkoutAtCommit, currentCheckSha256, placeImages, recordVerdict, type TaskChecks, taskImages } from './task-check.js';
-import { type AutoChecks, type AutoTimers, planCheck } from './task-check-auto.js';
-import {
-  type CodexCheckSettings, combinedCounts, type QuestionReason, type RevisionCheckout, type RevisionFinding, revisionFindings, type RevisionOutcome, type RevisionQuestions, revisionQuestion,
-} from './task-check-codex.js';
+import { type CheckRecord, currentCheckSha256, recordVerdict } from './task-check.js';
+import { type AutoTimers, planCheck } from './task-check-auto.js';
+import { type CodexCheckSettings, combinedCounts, type QuestionReason, revisionFindings, revisionQuestion } from './task-check-codex.js';
 import { isDraft, readTask, taskSha256, type TicketRef } from './task-file.js';
-import { lastWord, type LastWord, type TicketHistory } from './ticket-history.js';
+import { lastWord } from './ticket-history.js';
 
-export const REVISION_RETRY_MS = 10 * 60_000;
-export const MAX_REVISION_FAILURES = 2;
-// Poll watched landings even when the queue has no free slots.
-export const REVISION_WATCH_MS = DEPENDENCY_RECHECK_MS;
-
-export interface RevisionTarget {
-  workspace: Workspace;
-  ticket: string;
-  task: string;
-  textSha: string;
-  record: CheckRecord;
-  findings: RevisionFinding[];
-  rounds: number;
-  // Codex returns edits and answers. Set at the launch, and kept whatever the settings say later.
-  targeted?: true;
-  // Whose the last word on the text is. Set beside targeted.
-  lastWord?: LastWord;
-}
-
-// Use the exact commit the check read.
-export async function prepareRevision(target: RevisionTarget): Promise<RevisionCheckout> {
-  const images = await taskImages(target.workspace, target.ticket, target.task);
-  const checkout = await checkoutAtCommit(target.workspace.workCheckout, target.record.commit);
-  try {
-    return { root: checkout.root, images: (await placeImages(checkout.root, target.ticket, images)).map((ref) => ref.path), remove: checkout.remove };
-  } catch (error) {
-    await checkout.remove();
-    throw error;
-  }
-}
-
-// Clamp delays to Node's timer limit and let the process exit with a timer pending.
-const REAL_TIMERS: AutoTimers = { setTimeout: (callback, ms) => setTimeout(callback, Math.min(ms, 2 ** 31 - 1)).unref(), clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout) };
-
-export interface PlanRevisionOptions {
-  stateDir: string;
-  // SF_TASK_CHECK_AUTO gates new work. Pending writes are reconciled either way.
-  enabled: boolean;
-  // With no reader, treat the check gate as on.
-  gate?: (workspace: string) => Promise<CheckGate>;
-  resolve: (name: string) => Promise<Workspace>;
-  entries: () => Promise<QueueEntry[]>;
-  queue: Pick<RunQueue, 'reviseEntry' | 'revisionWaits' | 'dependencyLookup' | 'withTicket'>;
-  checks: Pick<TaskChecks, 'view' | 'store' | 'isRunning'>;
-  // Look up automatic checks at use time because they may be set up later.
-  auto: () => Pick<AutoChecks, 'isPending' | 'trigger'> | undefined;
-  jobs: JobStore;
-  history: TicketHistory;
-  // The gate's settings supply defaults for each revision.
-  codex: CodexCheckSettings;
-  revise: (target: RevisionTarget, settings: CodexCheckSettings, signal: AbortSignal) => Promise<RevisionOutcome>;
-  sandboxMissing: () => string | undefined;
-  questions: RevisionQuestions;
-  // Prevent new revisions during an update. Wake after the update to resume.
-  updating?: () => boolean;
-  // Observer errors are logged and cannot fail a revision.
-  onChange?: () => void;
-  // A note that held the plan is answered and gone. The settings can bring that without a check that ends.
-  onAnswered?: () => void;
-  clock?: () => number;
-  timers?: AutoTimers;
-}
-
-interface EndedWatches { landed: TicketRef[]; completed: TicketRef[] }
-
-type Decision =
-  | { kind: 'none'; again?: true }
-  | { kind: 'reset' | 'recover' }
-  | { kind: 'watch_ended'; ended: EndedWatches; textSha: string }
-  | { kind: 'await_check'; reason: RecheckBoundary['reason']; trigger: boolean }
-  | { kind: 'defer'; watch: TicketRef[]; textSha: string }
-  | { kind: 'retry_wait'; at: number }
-  | { kind: 'ask'; reason: QuestionReason; textSha: string }
-  | { kind: 'force'; textSha: string; majors: number; at: string }
-  | { kind: 'revise'; target: RevisionTarget };
-
-const keyOf = (ref: TicketRef): string => `${ref.workspace}/${ref.ticket}`;
-const refOf = (ref: TicketRef): TicketRef => ({ workspace: ref.workspace, ticket: ref.ticket });
-const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
-// Undefined where the factory refuses the read, for example without a Task file. Any other error stays one.
-const readable = <T>(read: () => Promise<T>): Promise<T | undefined> => read().catch((error: unknown) => {
-  if (error instanceof FactoryError) {
-    return undefined;
-  }
-  throw error;
-});
-
-// Confirm merged states with a fresh read before triggering the recheck. The completed state comes
-// from job records, which every read takes anew.
-async function endedOf(lookup: DependencyLookup, refs: readonly TicketRef[]): Promise<EndedWatches> {
-  const fetched = new Map<string, boolean>();
-  const ended: EndedWatches = { landed: [], completed: [] };
-  for (const ref of refs) {
-    const merged = await dependenciesMerged(lookup, [ref], fetched);
-    const state = (await lookup.setup.dependencyStates([ref], { fresh: merged }))[0]?.state;
-    if (merged && state === 'merged') {
-      ended.landed.push(refOf(ref));
-    } else if (state === 'completed') {
-      ended.completed.push(refOf(ref));
-    }
-  }
-  return ended;
-}
-
-const boundTo = (forced: RevisionState['forced'] | undefined, final: { textSha: string; majors: number; at: string }): boolean =>
-  forced != null && forced.text_sha256 === final.textSha && forced.majors === final.majors && forced.at === final.at;
+export { MAX_REVISION_FAILURES, type PlanRevisionOptions, prepareRevision, REVISION_RETRY_MS, REVISION_WATCH_MS, type RevisionTarget } from './plan-revision-target.js';
 
 export class PlanRevisions {
   readonly files: RevisionFiles;

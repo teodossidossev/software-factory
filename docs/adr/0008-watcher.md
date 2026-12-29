@@ -49,18 +49,21 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 
 ### How it is counted (coordinator defaults, 2026-12-29)
 
-- The first prompt of a round says what began it. A Fix counts by its title: “Tests” and “E2E” under
-  failed tests; “Conflict”, “Guard” and “Checks” under other, which names them; every other Fix, also one
-  without a title or one that the user asked for, under the findings of the reviews.
-- A message of the user counts under the reviews when it answers a stop of a review: one that failed,
-  one at its limit, fixes that keep making findings, a disputed or an escalated finding. It counts under
-  failed tests when it answers a stop of the tests or of the e2e specs. Every other message is the
-  user's own, a quick fix too.
-- Where the records do not say what began a round, the page says “Not known”. That is no cause.
-- Own steps before the first change stand before round 1. The merge request text, a turn that was not
-  published, the explanations of stops and the arbiters belong to no round and have a line of their own.
-  What Codex did has no price, and the page says that it is not in the amounts.
-- A wait ends at the next change of state, another stop included, or when the job is archived.
+- Round 1 is the first implementation, whatever its records say. The first prompt of a later round says
+  what began it. A Fix counts by its title: “Tests” and “E2E” under failed tests; “Conflict”, “Guard” and
+  “Checks” under other, which names them; every other Fix, also one without a title or one that the user
+  asked for, under the findings of the reviews.
+- A message that ends a stop of a review counts under the reviews: a review or a reader of the workflow
+  that failed, a review at its limit, fixes that keep making findings, a disputed or an escalated
+  finding. One that ends a stop of the tests or of the e2e specs counts under failed tests. Every other
+  message is the user's own, a quick fix too.
+- Where the records do not say what began a later round, the page says “Not known”. That is no cause.
+- The cost of a round is the one in its published record. A turn that was not published is in the record
+  of the round after it. What came after the last round, such as the merge request text, stands in a line
+  of its own with the explanations of stops and the arbiters. Own steps before the first change stand
+  before the rounds. What Codex did has no price, and the page says that it is not in the amounts.
+- A wait ends at the next change of state, another stop included, or when the job is archived. The hours
+  of the waits are those of the ended ones. For an open one the page says since when it waits.
 - A job has the part on its page once it has a round or a stop.
 
 It comes in five parts: the counts on the job's page, the explanations, the proposals, Yes and No, and

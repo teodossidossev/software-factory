@@ -9,7 +9,8 @@
 // first, newest first, the ones about archived jobs folded, labels and links), and the jobs table
 // (state chips with the landing proof, redrawn when the landings change, the archive's keys, the
 // warning dots, every sort, 25 rows then all), and the focus kept across redraws. The tiles, the
-// charts and the tables of the weekly delivery: dashboard-goals-client.test.ts. Script checks, not
+// charts and the tables of the weekly delivery: dashboard-goals-client.test.ts; the explanations, read
+// with every read of the jobs: dashboard-watcher-client.test.ts. Script checks, not
 // browser acceptance: the layout is test/browser/stats-page.test.ts.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -19,7 +20,7 @@ const STATIC_DIR = new URL('../../static/', import.meta.url);
 process.env.TZ = 'Europe/Sofia';
 const LANDING_MS = 60_000;
 
-const ZERO_COST = { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0 };
+const ZERO_COST = { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0, watcher: 0 };
 
 // A job row of the payload: live in app unless extra says otherwise.
 function statsJob(ticket: string, extra: Record<string, unknown> = {}) {
@@ -151,7 +152,7 @@ const landing = (workspace: string, ticket: string, createdAt = '2026-11-07T10:0
 // The page at the hash, with the board's data: api/jobs answers landings when given (none: the
 // field is absent), and the stream's first jobs event carries streamed (by default the same
 // landings; none: no landings field).
-// GETs of api/stats and api/goals stay pending for the test.
+// GETs of api/stats, api/goals and api/watcher stay pending for the test.
 async function openPage(hash: string, options: { landings?: unknown[]; streamed?: unknown[]; archived?: unknown[] } = {}): Promise<Page> {
   const jobs = LIVE;
   const answer = options.landings === undefined ? { jobs } : { jobs, landings: options.landings };
@@ -172,8 +173,12 @@ async function openPage(hash: string, options: { landings?: unknown[]; streamed?
 const statsReads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/stats'));
 const goalsReads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/goals'));
 const readPaths = (page: Page): string[] => statsReads(page).map((request) => request.path);
-// How often each part was read.
-const readCounts = (page: Page): [number, number] => [goalsReads(page).length, statsReads(page).length];
+// How often the delivery and the jobs were read. The explanations are read with every read of the jobs,
+// for the same weeks and workspace.
+const readCounts = (page: Page): [number, number] => {
+  assert.deepEqual(page.requests.filter(({ path }) => path.startsWith('api/watcher')).map(({ path }) => path), readPaths(page).map((path) => path.replace('api/stats', 'api/watcher')));
+  return [goalsReads(page).length, statsReads(page).length];
+};
 // Answers the newest read of a part.
 async function answer(page: Page, part: 'delivery' | 'jobs', data: unknown, status = 200): Promise<void> {
   (part === 'delivery' ? goalsReads(page) : statsReads(page)).at(-1)!.respond(status, data);
@@ -618,12 +623,18 @@ test('stats client: leaving the page drops the read waiting for the end of the 6
   assert.equal(statsReads(page).length, 3);
 });
 
-test('stats client: the order of the page: the tiles, the line that counts the open warnings, the charts, Warnings, Jobs, the closed disclosure; the line focuses the Warnings heading and is not there without an open warning', async () => {
+test('stats client: the order of the page: the tiles, the line that counts the open warnings, the charts, Warnings, the explanations, Jobs, the closed disclosure; the line focuses the Warnings heading and is not there without an open warning', async () => {
   const page = await openStats();
   await answer(page, 'delivery', delivery(4));
-  assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.dataset.part ?? node.dataset.st ?? (node.querySelector('h3') === null || node.tagName === 'DETAILS' ? node.className : node.querySelector('h3')!.textContent)), [
-    'st-head', 'delivery', 'st-tiles gl-tiles', 'warn-line', 'st-charts gl-charts', 'jobs', 'Warnings 7', 'Jobs 9', 'st-numbers',
+  const order = (watcher: string): void => assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.dataset.part ?? node.dataset.st ?? (node.querySelector('h3') === null || node.tagName === 'DETAILS' ? node.className : node.querySelector('h3')!.textContent)), [
+    'st-head', 'delivery', 'st-tiles gl-tiles', 'warn-line', 'st-charts gl-charts', 'jobs', 'Warnings 7', watcher, 'Jobs 9', 'st-numbers',
   ]);
+  // The words of the wait stand where the card comes.
+  order('watcher');
+  const nothing = { usd: null, complete: true };
+  page.requests.findLast(({ path }) => path.startsWith('api/watcher'))!.respond(200, { generated_at: payload().generated_at, period: payload().period, on: true, cost: nothing, job: nothing, readings: [] });
+  await page.flush();
+  order('Expensive and stopped jobs 0');
   assert.equal(body(page).querySelector('details.st-numbers')!.open, false);
   const line = find(page, 'warn-line');
   assert.deepEqual([line.tagName, line.textContent], ['BUTTON', '5 open warnings in this period']);
@@ -639,7 +650,7 @@ test('stats client: the order of the page: the tiles, the line that counts the o
 });
 
 // The roles of an answer: each that costs has a cost of its own, unless costs gives another.
-const COSTS = { implementer: 5258.4, claude_review: 1200, simplify: 30, last_review: 99, task_check: 2055.4, digest: 20.12, explanation: 5 };
+const COSTS = { implementer: 5258.4, claude_review: 1200, simplify: 30, last_review: 99, task_check: 2055.4, digest: 20.12, explanation: 3, watcher: 2 };
 const rolesOf = (costs: Partial<typeof COSTS> = COSTS, incomplete: readonly string[] = []) => [
   ...Object.entries(costs).map(([role, usd]) => ({ role, cost_usd: usd, complete: !incomplete.includes(role), tokens: null, runs: 3 })),
   { role: 'codex_gate', cost_usd: null, complete: true, tokens: { input: 1000, cached_input: 500, output: 100 }, runs: 12 },
@@ -654,7 +665,7 @@ test('stats client: the tile of the cost: the sum and its four parts, each of it
   assert.deepEqual(body(page).querySelectorAll('.gl-tiles b').map((node) => node.textContent), ['$5,258', '$2,055', '$1,299', '$55.12']);
 
   // Each role alone, whole and incomplete, in its part.
-  for (const [role, part] of [['implementer', 0], ['task_check', 1], ['claude_review', 2], ['last_review', 2], ['simplify', 3], ['digest', 3], ['explanation', 3]] as const) {
+  for (const [role, part] of [['implementer', 0], ['task_check', 1], ['claude_review', 2], ['last_review', 2], ['simplify', 3], ['digest', 3], ['explanation', 3], ['watcher', 3]] as const) {
     const amounts = (word: string): string => ['Implement', 'plan checks', 'reviews and own steps', 'other'].map((name, index) => `${name} ${index === part ? `${word}$55.00` : '$0.00'}`).join(', ');
     const line = (word: string): string => `Last 6 weeks, all workspaces: ${amounts(word)}. Codex has no price and is not in it.`;
     const alone = payload({ totals: totalsOf(55), roles: rolesOf({ [role]: 55 }) });

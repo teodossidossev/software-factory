@@ -5,9 +5,9 @@
 /// <reference path="../web/types.d.ts" />
 import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
 import { ARCHIVED_RESULTS, archivedFile, RESULTS_FILE_PATH, RESULTS_PAGE } from './dashboard-fixture-archive.js';
-import { STOPPED_CAUSES } from './dashboard-fixture-causes.js';
+import { PUSHED_CAUSES, PUSHED_EXPLANATION, STOPPED_CAUSES } from './dashboard-fixture-causes.js';
 import { CHECKS } from './dashboard-fixture-checks.js';
-import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer } from './dashboard-fixture-stats.js';
+import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer, watcherAnswer } from './dashboard-fixture-stats.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowFilePage, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS } from './rules.js';
@@ -29,6 +29,7 @@ export interface Readiness {
 export type PageReadiness = Readiness | readonly Readiness[];
 
 const J = `#${WS}/SF-1`;
+const S3 = `#${WS}/SF-3`;
 const S5 = `#${WS}/SF-5`;
 const S6 = `#${WS}/SF-6`;
 const RUNNING_STEP_PAGE = `#${WS}/SF-17`;
@@ -94,8 +95,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [NEW_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 4 }],
   [IMPORT_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' }],
   ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
-  // The two reads come apart, so one selector asks for the charts of the first beside both parts of the second.
-  ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr', min: 2 }],
+  // The three reads come apart, so one selector asks for the charts of the first beside both parts of the second and a row of the third.
+  ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn):has(.wt-rows > li) .st-jobtable tbody tr', min: 2 }],
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/workspaces', { selector: `#set-workspaces [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/skills', { selector: '#set-skills .sk-use', text: WS, min: 2 }],
@@ -109,6 +110,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // Wait for both comment groups and the design rationales in the opened Review results.
   // Pending screenshot confirmation opens Review results automatically.
   [J, { selector: '#scrStream:has(#stream li.e):has(#last-review .findings ~ .findings) #review-results[open] [data-step="design_review"] .problem li.finding', text: 'src/greeting.ts', min: 2 }],
+  [S3, { selector: '#round-causes[open] .wt:has(.wt-quote) p', text: 'Read by claude-sonnet-5-5 after round 2' }],
   [S5, { selector: '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', text: 'Claude and Codex' }],
   [S6, { selector: '#jhead .strip .step.current', text: E2E_NOTE }],
   // Either the approved commit label or the filled title satisfies this check.
@@ -167,7 +169,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE],
   'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, RESULTS_PAGE], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE],
   'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
-  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [S5], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
+  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [S3, S5], 'watcher.ts': ['#stats', S3], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
 
@@ -198,7 +200,7 @@ const WORKING = jobRow('SF-2', 'Show the greeting on the start page', 'working',
   progress: { steps: [{ text: 'Code', done: false }, { text: 'Review', done: false }], phase: 'code', fix_round: 0, ready_from: at('11:40'), ready_to: at('12:10') },
 });
 const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
-  updated_at: at('16:00', '2026-12-09'), created_at: at('10:00', '2026-12-09'),
+  updated_at: at('16:00', '2026-12-09'), created_at: at('10:00', '2026-12-09'), iteration: 2, cost_usd: 4.5,
   mr: { host: 'github', number: 42, url: 'https://example.invalid/fixture/pull/42', state: 'merged', merge_commit: BASE, merged_at: at('16:00', '2026-12-09') },
 });
 const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'needs_human', {
@@ -546,7 +548,7 @@ function detail(row: JobRow): JobDetail {
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
     ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps), own_steps: OWN_STEPS[row.ticket]!, ...latestFiles(steps) }), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
     ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}), workflow_confirmation: stopped ? STOP_CONFIRMATION : null,
-    ...(stopped ? { round_causes: STOPPED_CAUSES } : {}),
+    ...(stopped ? { round_causes: STOPPED_CAUSES } : {}), ...(is(PUSHED) ? { round_causes: PUSHED_CAUSES, watcher: PUSHED_EXPLANATION } : {}),
   };
 }
 
@@ -766,6 +768,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/coordinator': coordinator,
     '/api/goals': () => goalsAnswer(query.get('workspace')),
     '/api/stats': () => statsAnswer(query.get('weeks') === '12' ? 12 : 6, query.get('workspace')),
+    '/api/watcher': () => watcherAnswer(query.get('weeks') === '12' ? 12 : 6, query.get('workspace')),
     '/api/workflows': () => ({
       ...workflowView(query.get('workspace') ?? WS, [WS, FACTORY_WORKSPACE], lastMessages(MESSAGE_RUNS)),
       ticket_workflows: WORKFLOW_ROWS[query.get('workspace') ?? WS]?.map(({ source: _source, changed_at: _changed, exportable: _exportable, follows_shared: _shared, follows_default: _default, ...choice }) => choice),

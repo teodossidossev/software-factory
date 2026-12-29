@@ -66,6 +66,7 @@ import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import type { OverlayPreview } from '../src/workflow-overlay.js';
 import type { Predicate, Step } from '../src/workflow-schema.js';
 import { tryLock } from '../src/pid-lock.js';
+import type { WatcherRecord, WatcherView } from '../src/watcher-records.js';
 import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
@@ -183,8 +184,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // knows of the coordinator and its questions, coordinator.js, between routing.js and ticket-page.js;
     // the change of a workspace's default from its row, workflow-default.js, right after workflows.js;
     // the page Checks, checks.js, right after skills.js and before settings.js, which reads both;
-    // the job page's Rounds and waiting, round-causes.js, right before job-page.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'round-causes.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'archived-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'checks.js', 'settings.js', 'health.js', 'main.js']);
+    // the job page's Rounds and waiting, round-causes.js, and the explanation in it, watcher.js, right
+    // before job-page.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'round-causes.js', 'watcher.js', 'job-page.js', 'composer.js', 'last-review.js', 'step-files.js', 'review-results.js', 'archived-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'checks.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -4194,6 +4196,76 @@ test('dashboard: the answer of a job has what opened its rounds, their costs and
     });
     assert.equal(await causesOf('T-0'), undefined);
   });
+});
+
+// What the watcher saved for a run, with its attempts.
+const watched = (run: string, readAt: string, extra: Partial<WatcherRecord> = {}): WatcherRecord => ({
+  run, round: 1, expensive: false, stopped: true, job: { usd: 0.5, complete: true }, model: 'claude-sonnet-5-5', read_at: readAt, cost: { usd: 0.12, complete: true }, summary: 'It waited for an answer.',
+  claims: [{ kind: 'missing_in_text', text: 'The name was left open.', quote: 'Which name?', guess: false, round: null, at: '2026-11-01T11:00:00.000Z', rounds: [], stops: [{ code: 'implementer_question', at: '2026-11-01T11:00:00.000Z', waited_ms: 60_000 }] }],
+  error: null, attempts: [{ at: readAt, usd: 0.12 }], ...extra,
+});
+const saveWatched = (jobs: JobStore, ticket: string, record: WatcherRecord): Promise<void> => writeFile(join(jobs.dir('app', ticket), 'watcher.json'), JSON.stringify(record));
+
+test('dashboard: the answer of a job has the explanation of its own run without the attempts; one of an earlier run, a file that is no reading and none leave the field out; an open page gets a new one', async () => {
+  await withDashboard('dash-watcher-detail', fakeActions(), async (dashboard, { jobs, job }) => {
+    const watcherOf = async (ticket = 'T-1'): Promise<unknown> => JSON.parse((await fetchRaw(new URL(`api/jobs/app/${ticket}`, dashboard.url))).body).watcher;
+    assert.equal(await watcherOf(), undefined);
+    const record = watched(job.created_at, '2026-11-02T10:00:00.000Z');
+    const { attempts: _attempts, ...shown } = record;
+    const stream = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
+    try {
+      await stream.next('job');
+      await stream.opened();
+      await saveWatched(jobs, 'T-1', record);
+      dashboard.refreshJob('app', 'T-1');
+      assert.deepEqual((await stream.next('job', (sent) => sent.watcher !== undefined)).watcher, shown);
+    } finally {
+      stream.close();
+    }
+    assert.deepEqual(await watcherOf(), shown);
+    assert.equal(await watcherOf('T-0'), undefined);
+    await saveWatched(jobs, 'T-1', { ...record, run: '2026-10-01T10:00:00.000Z' });
+    assert.equal(await watcherOf(), undefined);
+    await saveWatched(jobs, 'T-1', { ...record, read_at: '2026-02-30T10:00:00.000Z' });
+    assert.equal(await watcherOf(), undefined);
+  });
+});
+
+test('dashboard: GET api/watcher with weeks 6 or 12 and a workspace answers the readings of the period, whether the explanations are on, and both sums; any other query or a longer path is an empty 404, POST is 405; a registry that cannot be read is its error', async () => {
+  await withCoordinatorEnv('dash-watcher-config', () => withDashboard('dash-watcher', fakeActions(), async (dashboard, { jobs, job }) => {
+    const base = dashboard.url;
+    const read = async (query: string): Promise<WatcherView> => {
+      const reply = await fetchRaw(new URL(`api/watcher?${query}`, base));
+      assert.deepEqual([reply.status, reply.headers['content-type']], [200, 'application/json; charset=utf-8']);
+      return JSON.parse(reply.body) as WatcherView;
+    };
+    const empty = await read('weeks=6');
+    assert.deepEqual([empty.on, empty.readings, empty.cost.usd, empty.job.usd], [true, [], null, null]);
+    // The server's clock is the real one: one was read a moment ago, the other eight weeks ago.
+    const ago = (days: number): string => new Date(Date.now() - days * 86_400_000).toISOString();
+    await saveWatched(jobs, 'T-1', watched(job.created_at, ago(0)));
+    await jobs.writeTaskCopy('app', 'T-1', Buffer.from('---\nticket: T-1\ntitle: The demo\nbase: main\n---\n\n# T-1\n'));
+    await saveWatched(jobs, 'T-0', watched(job.created_at, ago(56), { summary: null, claims: [], error: 'no claim had a proof', cost: { usd: 0.3, complete: true } }));
+    const six = await read('weeks=6');
+    assert.deepEqual(six.readings.map((one) => [one.workspace, one.ticket, one.title, one.state, one.archived, one.run, one.summary]), [['app', 'T-1', 'The demo', 'awaiting_review', false, job.created_at, 'It waited for an answer.']]);
+    assert.deepEqual([six.cost, six.job, six.readings.some((one) => 'attempts' in one)], [{ usd: 0.12, complete: true }, { usd: 0.5, complete: true }, false]);
+    const stats = JSON.parse((await fetchRaw(new URL('api/stats?weeks=6', base))).body) as { period: unknown };
+    assert.deepEqual(six.period, stats.period);
+    assert.deepEqual((await read('weeks=12&workspace=app')).readings.map((one) => [one.ticket, one.title, one.error]), [['T-1', 'The demo', null], ['T-0', null, 'no claim had a proof']]);
+    assert.deepEqual((await read('weeks=12&workspace=web')).readings, []);
+    await saveRegistry({ workspaces: {}, explain: { on: false } }, process.env.SF_CONFIG_DIR);
+    const off = await read('weeks=6');
+    assert.deepEqual([off.on, off.readings.length], [false, 1]);
+    for (const query of ['', '?weeks=7', '?weeks=', '?weeks=06', '?days=7', '?weeks=6&days=7', '?weeks=6&x=1', '?weeks=6&weeks=6', '?weeks=6&workspace=../x', '?weeks=6&workspace=', '?weeks=6&workspace=app&workspace=web', '?workspace=app', '/x?weeks=6']) {
+      const reply = await fetchRaw(new URL(`api/watcher${query}`, base));
+      assert.deepEqual([reply.status, reply.body], [404, ''], query);
+    }
+    const post = await act(base, 'api/watcher?weeks=6', {});
+    assert.deepEqual([post.status, post.headers.allow], [405, 'GET']);
+    await writeFile(join(process.env.SF_CONFIG_DIR!, 'workspaces.json'), '{ nope');
+    const broken = await fetchRaw(new URL('api/watcher?weeks=6', base));
+    assert.deepEqual([broken.status >= 400, JSON.parse(broken.body).error.code], [true, 'registry_invalid']);
+  }));
 });
 
 test('dashboard: the detail\'s workflow_confirmation is the current run\'s batches projected without a write, each reason scrubbed again (the job\'s worktree); null for a job without a checkpoint', async () => {

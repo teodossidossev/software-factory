@@ -10,7 +10,7 @@
 // least 4.5:1 in the light and the dark scheme.
 import assert from 'node:assert/strict';
 import type { Page } from 'playwright';
-import { goalsAnswer } from '../../src/dashboard-fixture-stats.js';
+import { goalsAnswer, watcherAnswer } from '../../src/dashboard-fixture-stats.js';
 import { browserTest, contrast, eventually, type Fixture, WS } from './support.js';
 
 const STATES = ['starting', 'working', 'awaiting_review', 'preparing_mr', 'waiting_limit', 'paused', 'needs_human', 'ready_for_human_review', 'handed_over', 'pushed', 'aborted', 'failed'];
@@ -31,7 +31,7 @@ const PAYLOAD = {
   now: { running: 3, waiting_for_you: 1, paused: 0, queued: 2 },
   totals: { cost_usd: 4037.2, codex_tokens: { input: 300_000_000, cached_input: 120_000_000, output: 31_100_000 }, jobs_started: 242, jobs_finished: { total: 231, pushed: 217, aborted: 4, failed: 7, completed: 3 }, median_time_to_ready_s: 5820, median_iterations: 2 },
   days_rows: [],
-  roles: [['implementer', 2400], ['claude_review', 500.5], ['simplify', 40], ['last_review', 101], ['codex_gate', null], ['task_check', 980.5], ['digest', 12.2], ['explanation', 3]].map(([role, usd]) => ({ role, cost_usd: usd, complete: true, tokens: null, runs: 240 })),
+  roles: [['implementer', 2400], ['claude_review', 500.5], ['simplify', 40], ['last_review', 101], ['codex_gate', null], ['task_check', 980.5], ['digest', 12.2], ['explanation', 1], ['watcher', 2]].map(([role, usd]) => ({ role, cost_usd: usd, complete: true, tokens: null, runs: 240 })),
   by_workspace: [], stages: [], task_check_modes: [],
   second_opinion: { codex_after_claude: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] }, claude_after_codex: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] } },
   arms: [], arms_fix_session: [], arms_findings_checklist: [], simplify: { offered: 0, taken: 0, skipped: 0 },
@@ -65,8 +65,8 @@ const PAYLOAD = {
   notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
 };
 
-// Every read of the Stats answers PAYLOAD for the asked weeks, and the weekly delivery is that of the
-// page pictures (src/dashboard-fixture-stats.ts) unless a test gives its own; from 1100 px the top
+// Every read of the Stats answers PAYLOAD for the asked weeks. The weekly delivery, unless a test gives
+// its own, and the explanations are those of the page pictures (src/dashboard-fixture-stats.ts); from 1100 px the top
 // bar's Stats opens the page, below it the page select. The tile of the cost is there from the start:
 // the second tile is the sign that the weeks have come. With hold they wait for it, and the page is
 // ready with its jobs alone.
@@ -76,6 +76,7 @@ async function openStats(fx: Fixture, weekly = goalsAnswer(null), hold: Promise<
     const twelve = new URL(route.request().url()).searchParams.get('weeks') === '12';
     return route.fulfill({ json: twelve ? { ...PAYLOAD, weeks: 12, period: { ...PAYLOAD.period, from: '2026-09-21' } } : PAYLOAD });
   });
+  await fx.page.route(/\/api\/watcher\?/, (route) => route.fulfill({ json: watcherAnswer(new URL(route.request().url()).searchParams.get('weeks') === '12' ? 12 : 6, null) }));
   await fx.page.route(/\/api\/goals(\?|$)/, async (route) => {
     await hold;
     await route.fulfill({ json: { ...weekly, generated_at: PAYLOAD.generated_at, local_date: PAYLOAD.period.to } });
@@ -90,6 +91,7 @@ async function openStats(fx: Fixture, weekly = goalsAnswer(null), hold: Promise<
     await fx.page.locator(WEEKS_CAME).waitFor();
   }
   await fx.page.locator('#stats .st-jobtable').waitFor();
+  await fx.page.locator('#stats .wt-rows').waitFor();
   assert.equal(new URL(fx.page.url()).hash, '#stats');
   assert.equal(await fx.page.locator('#topbar').isVisible(), true);
 }
@@ -157,13 +159,13 @@ for (const [width, rows] of [[1280, 1], [900, 3], [400, 5]] as const) {
   });
 }
 
-browserTest('stats page: below the tiles stand the line of the warnings, the three charts with their weeks oldest first, Warnings, Jobs and the closed disclosure; the line brings the Warnings heading into view with the focus', async (fx) => {
+browserTest('stats page: below the tiles stand the line of the warnings, the three charts with their weeks oldest first, Warnings, the explanations, Jobs and the closed disclosure; the line brings the Warnings heading into view with the focus', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await openStats(fx);
   const parts = await partsOf(fx.page);
   assert.deepEqual(parts.map(([name]) => name), [
     'Stats', 'Weekly delivery, read throu', 'Cost at API prices$4,037Las', '4 open warnings in this per', 'Landed Tasks per week', 'Your actions per landed Tas', 'Median hours from Start',
-    'Jobs and warnings, read thr', 'Warnings 5', 'Jobs 30', 'Show the numbers as a table',
+    'Jobs and warnings, read thr', 'Warnings 5', 'Expensive and stopped jobs', 'Jobs 30', 'Show the numbers as a table',
   ]);
   assert.deepEqual(await fx.page.locator('[data-chart="landed"] .gl-date').allTextContents(), ['2 Nov', '9 Nov', '16 Nov', '23 Nov', '30 Nov', '7 Dec']);
   assert.deepEqual([await fx.page.locator('#stats .gl-chart svg').count(), await clipped(fx.page), await crowded(fx.page)], [4, [], []]);

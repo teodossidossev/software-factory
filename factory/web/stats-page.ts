@@ -1,10 +1,11 @@
 // stats-page.js, the page of Stats: one period of weeks for the workspace of the top bar. It reads the
-// weekly delivery and the jobs with their warnings apart, so each part shows when it comes and fails
-// alone. goals.js draws the first part, reports.js the second. The tile of the period's cost comes from
-// the jobs and stands first among the weekly tiles, also before either answer.
+// weekly delivery, the jobs with their warnings, and why jobs were expensive or had stopped apart, so each
+// part shows when it comes and fails alone. goals.js draws the first part, reports.js the second,
+// watcher.js the third. The tile of the period's cost comes from the jobs and stands first among the
+// weekly tiles, also before any answer.
 'use strict';
 
-// One of the two reads. data and error belong to key, what the read asks for. reading: an answer is
+// One of the three reads. data and error belong to key, what the read asks for. reading: an answer is
 // awaited. auto: the page started the last read by itself, because its part was of an older week.
 interface StPart<T> {
   key: string | null;
@@ -14,7 +15,7 @@ interface StPart<T> {
   auto: boolean;
   load: number;
 }
-type StPartName = 'delivery' | 'jobs';
+type StPartName = 'delivery' | 'jobs' | 'watcher';
 const stPart = <T>(): StPart<T> => ({ key: null, data: null, error: null, reading: false, auto: false, load: 0 });
 
 // panel: the week whose Tasks are open. again: the wait before the part of an older week is read once
@@ -23,16 +24,21 @@ const st: {
   weeks: 6 | 12;
   delivery: StPart<GoalsPayload>;
   jobs: StPart<StatsPayload>;
+  watcher: StPart<WatcherPayload>;
   again: ReturnType<typeof setTimeout> | null;
   sort: { key: StSortKey; desc: boolean };
   jobsAll: boolean;
+  watcherAll: boolean;
   open: Set<string>;
   panel: string | null;
-} = { weeks: 6, delivery: stPart(), jobs: stPart(), again: null, sort: { key: 'started', desc: true }, jobsAll: false, open: new Set(), panel: null };
+} = {
+  weeks: 6, delivery: stPart(), jobs: stPart(), watcher: stPart(), again: null, sort: { key: 'started', desc: true }, jobsAll: false, watcherAll: false, open: new Set(), panel: null,
+};
 
 const ST_PARTS: Readonly<Record<StPartName, { title: string; waiting: string }>> = {
   delivery: { title: 'Weekly delivery', waiting: 'Reading weekly delivery records…' },
   jobs: { title: 'Jobs and warnings', waiting: 'Reading jobs and warning history…' },
+  watcher: { title: 'Expensive and stopped jobs', waiting: 'Reading why jobs were expensive or had stopped…' },
 };
 // A service keeps an answer for ten seconds.
 const ST_KEPT_MS = 11_000;
@@ -60,6 +66,7 @@ function openStats(): void {
   leavePages();
   byId('stats').hidden = false;
   st.jobsAll = false;
+  st.watcherAll = false;
   loadStats();
   setHash();
   focusHeading('stats');
@@ -68,7 +75,7 @@ function openStats(): void {
 // Answers under way are dropped, and nothing reads again until the page opens. The open week ends with
 // the page, so the page opens with its heading in sight.
 function leaveStats(): void {
-  for (const part of [st.delivery, st.jobs]) {
+  for (const part of [st.delivery, st.jobs, st.watcher]) {
     part.load += 1;
     part.reading = false;
   }
@@ -84,9 +91,12 @@ function stForgetAgain(): void {
   }
 }
 
-// What a part shows for another key goes at once. Only its last read can still answer.
-async function stRead<T>(part: StPart<T>, key: string, path: string, auto: boolean): Promise<void> {
-  stForgetAgain();
+// What a part shows for another key goes at once. Only its last read can still answer. compared: the part
+// is one of the two whose weeks have to agree.
+async function stRead<T>(part: StPart<T>, key: string, path: string, auto: boolean, compared = true): Promise<void> {
+  if (compared) {
+    stForgetAgain();
+  }
   if (part.key !== key) {
     part.key = key;
     part.data = null;
@@ -109,17 +119,25 @@ async function stRead<T>(part: StPart<T>, key: string, path: string, auto: boole
   part.reading = false;
   part.error = error;
   part.data = data ?? part.data;
-  stSameWeek();
+  if (compared) {
+    stSameWeek();
+  }
   renderStats();
 }
 
+// The explanations are read whenever the jobs are.
 function stReadPart(name: StPartName, auto = false): void {
   const workspace = state.filter === '' ? '' : `workspace=${encodeURIComponent(state.filter)}`;
   if (name === 'delivery') {
     void stRead(st.delivery, state.filter, `api/goals${workspace === '' ? '' : `?${workspace}`}`, auto);
-  } else {
-    void stRead(st.jobs, `${st.weeks} ${state.filter}`, `api/stats?weeks=${st.weeks}${workspace === '' ? '' : `&${workspace}`}`, auto);
+    return;
   }
+  const key = `${st.weeks} ${state.filter}`;
+  const query = `weeks=${st.weeks}${workspace === '' ? '' : `&${workspace}`}`;
+  if (name === 'jobs') {
+    void stRead(st.jobs, key, `api/stats?${query}`, auto);
+  }
+  void stRead(st.watcher, key, `api/watcher?${query}`, false, false);
 }
 
 function loadStats(): void {
@@ -128,7 +146,8 @@ function loadStats(): void {
   renderStats();
 }
 
-// The delivery answer has the weeks of both periods, so only the jobs are read again.
+// The delivery answer has the weeks of both periods, so only the jobs and the explanations are read
+// again.
 function stChoosePeriod(weeks: 6 | 12): void {
   if (st.weeks === weeks) {
     return;
@@ -145,8 +164,9 @@ function stMonday(day: string): string {
   return new Date(Date.UTC(year, month - 1, date - weekday)).toISOString().slice(0, 10);
 }
 
-// The page can stand open over a Monday, and then its two answers can be of different weeks. The older
-// part is read once more by itself when its service no longer keeps the old answer.
+// The page can stand open over a Monday, and then the delivery and the jobs can be of different weeks. The
+// older part is read once more by itself when its service no longer keeps the old answer. The explanations
+// come with every read of the jobs and are not compared.
 function stSameWeek(): void {
   const { delivery, jobs } = st;
   if (delivery.data === null || jobs.data === null || delivery.reading || jobs.reading) {
@@ -189,7 +209,7 @@ const stLandingKey = (row: LandingRow): string => JSON.stringify([row.workspace,
 const stShows = (workspace: string): boolean => state.filter === '' || state.filter === workspace;
 
 // The first landing list seeds deduplication. Replays can redraw chips without a read.
-// While Stats is open, new landings in the filter read both parts again, at most once per minute.
+// While Stats is open, new landings in the filter read all parts again, at most once per minute.
 function stLanded(text: string): void {
   const rows = payload<JobsPayload>(text).landings;
   const now = new Set((Array.isArray(rows) ? rows : []).map(stLandingKey));
@@ -217,7 +237,7 @@ function stLanded(text: string): void {
   }
 }
 
-// Read both parts immediately and start a one-minute window. At the end,
+// Read all parts immediately and start a one-minute window. At the end,
 // read again if Stats is open and a queued landing matches the workspace filter.
 function stLandingRead(): void {
   stLand.queued.clear();
@@ -256,7 +276,8 @@ const stFind = (key: string): HTMLElement | undefined => [...byId('stats-view').
 // Where the focus goes when a redraw took away what had it: to the heading of its part, or to the
 // summary of the disclosure that held it.
 const ST_FOCUS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/^(run-|sort-|jobs-all|scroll-jobs)/, 'st-jobs'], [/^(warn-|archived|rules|retry-jobs)/, 'st-warnings'], [/^(week-|panel-|scroll-|check-)/, 'tables'],
+  [/^(run-|sort-|jobs-all|scroll-jobs)/, 'st-jobs'], [/^(warn-|archived|rules|retry-jobs)/, 'st-warnings'], [/^(watch-|retry-watcher)/, 'st-watcher'],
+  [/^(week-|panel-|scroll-|check-)/, 'tables'],
 ];
 function stRefocus(key: string): void {
   const part = ST_FOCUS.find(([of]) => of.test(key))?.[1];
@@ -307,7 +328,7 @@ function stHead(): HTMLElement {
 function stStatus(name: StPartName): HTMLElement {
   const { data, error, reading } = st[name];
   const { title, waiting } = ST_PARTS[name];
-  const day = name === 'delivery' ? st.delivery.data?.local_date : st.jobs.data?.period.to;
+  const day = name === 'delivery' ? st.delivery.data?.local_date : st[name].data?.period.to;
   const through = day === undefined ? '' : glDay(day, true);
   if (error !== null) {
     const card = el('div', 'card2 st-failed');
@@ -331,7 +352,7 @@ function stStatus(name: StPartName): HTMLElement {
 // last_review. The Codex gate has no price and stands in none.
 const ST_COSTS: ReadonlyArray<{ name: string; roles: readonly StatsRole[] }> = [
   { name: 'Implement', roles: ['implementer'] }, { name: 'plan checks', roles: ['task_check'] },
-  { name: 'reviews and own steps', roles: ['claude_review', 'last_review'] }, { name: 'other', roles: ['simplify', 'digest', 'explanation'] },
+  { name: 'reviews and own steps', roles: ['claude_review', 'last_review'] }, { name: 'other', roles: ['simplify', 'digest', 'explanation', 'watcher'] },
 ];
 
 // What the chosen period cost in the chosen workspace. It comes with the jobs, whose status below says
@@ -583,9 +604,7 @@ function renderStats(): void {
     body.append(...glCharts(delivery, shown));
   }
   body.append(stStatus('jobs'));
-  if (jobs !== null) {
-    body.append(stWarnings(jobs), stJobs(jobs));
-  }
+  body.append(...(jobs === null ? [] : [stWarnings(jobs)]), wtCard(), ...(jobs === null ? [] : [stJobs(jobs)]));
   if (delivery !== null || jobs !== null) {
     body.append(stNumbers([...(jobs === null ? [] : [stPeriodJobs(jobs), stReviewChecks(jobs), ...stCompletedRuns(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown))]));
   }

@@ -119,9 +119,9 @@ test('costs and tokens by role on their record\'s local day, every day of the pe
   assert.equal(payload.days, 7);
   assert.deepEqual(payload.period, { from: '2026-11-01', to: '2026-11-07' });
   assert.deepEqual(payload.days_rows.map((row) => row.day), ['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06', '2026-11-07']);
-  assert.deepEqual(dayRow(payload, '2026-11-01'), { day: '2026-11-01', cost: { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0 }, codex_tokens: NO_TOKENS, started: 0, finished: 0 });
-  assert.deepEqual(dayRow(payload, '2026-11-05').cost, { implementer: 1.5, claude_review: 0.5, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0 });
-  assert.deepEqual(dayRow(payload, '2026-11-06').cost, { implementer: 0, claude_review: 0.25, simplify: 0.125, last_review: 0, task_check: 0, digest: 0, explanation: 0.75 });
+  assert.deepEqual(dayRow(payload, '2026-11-01'), { day: '2026-11-01', cost: { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0, watcher: 0 }, codex_tokens: NO_TOKENS, started: 0, finished: 0 });
+  assert.deepEqual(dayRow(payload, '2026-11-05').cost, { implementer: 1.5, claude_review: 0.5, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0, watcher: 0 });
+  assert.deepEqual(dayRow(payload, '2026-11-06').cost, { implementer: 0, claude_review: 0.25, simplify: 0.125, last_review: 0, task_check: 0, digest: 0, explanation: 0.75, watcher: 0 });
   assert.deepEqual(dayRow(payload, '2026-11-06').codex_tokens, { input: 1000, cached_input: 200, output: 100 });
   assert.equal(dayRow(payload, '2026-11-04').cost.task_check, 0.375);
   assert.equal(dayRow(payload, '2026-11-03').cost.digest, 0.0625);
@@ -136,9 +136,10 @@ test('costs and tokens by role on their record\'s local day, every day of the pe
   assert.deepEqual(role(payload, 'task_check'), { role: 'task_check', cost_usd: 0.375, complete: true, tokens: null, runs: 1 });
   assert.deepEqual(role(payload, 'digest'), { role: 'digest', cost_usd: 0.0625, complete: true, tokens: null, runs: 1 });
   assert.deepEqual(role(payload, 'explanation'), { role: 'explanation', cost_usd: 0.75, complete: true, tokens: null, runs: 1 });
-  assert.deepEqual(payload.roles.map((row) => row.role), ['implementer', 'claude_review', 'simplify', 'last_review', 'codex_gate', 'task_check', 'digest', 'explanation']);
+  assert.deepEqual(payload.roles.map((row) => row.role), ['implementer', 'claude_review', 'simplify', 'last_review', 'codex_gate', 'task_check', 'digest', 'explanation', 'watcher']);
+  assert.deepEqual(role(payload, 'watcher'), { role: 'watcher', cost_usd: 0, complete: true, tokens: null, runs: 0 });
   assert.deepEqual(payload.by_workspace, [{
-    workspace: 'app', cost: { implementer: 1.5, claude_review: 0.75, simplify: 0.125, last_review: 0, task_check: 0.375, explanation: 0.75 }, total_usd: 3.5, codex_tokens: 1100, jobs_started: 1, median_time_to_ready_s: null,
+    workspace: 'app', cost: { implementer: 1.5, claude_review: 0.75, simplify: 0.125, last_review: 0, task_check: 0.375, explanation: 0.75, watcher: 0 }, total_usd: 3.5, codex_tokens: 1100, jobs_started: 1, median_time_to_ready_s: null,
   }]);
   assert.deepEqual(payload.workspaces, ['app']);
   // A-1 of all time: 1.5 + null + 0.5 + 0.25 + 0.125 + 0.75; A-0 is not in the period.
@@ -148,6 +149,42 @@ test('costs and tokens by role on their record\'s local day, every day of the pe
   const month = await stats(env.state, jobs).compute({ days: 30, workspace: null });
   assert.equal(month.days_rows.length, 30);
   assert.equal(role(month, 'implementer').cost_usd, 10.5);
+});
+
+test('the watcher\'s attempts count each on its own day and in its workspace, also when the file comes after the job\'s numbers were counted once, or changes; the job\'s own cost stays, no failed one is a warning, and an unknown price makes the role "at least"', async () => {
+  const env = await newEnv('stats-watcher');
+  const jobs = new JobStore(env.state);
+  // It ended before the period. Its reading falls into it.
+  await makeJob(jobs, 'app', 'W-1', [{ ended: on('2026-10-20'), cost: 2 }], { state: 'pushed', created_at: on('2026-10-20'), updated_at: on('2026-10-20') });
+  await makeJob(jobs, 'web', 'W-2', [{ ended: on('2026-11-05'), cost: 3 }], { state: 'pushed' });
+  let clock = NOW.getTime();
+  const page = stats(env.state, jobs, { now: () => new Date(clock) });
+  const next = (): Promise<StatsPayload> => {
+    clock += STATS_CACHE_MS + 1;
+    return page.compute({ days: 7, workspace: null });
+  };
+  const watched = (payload: StatsPayload) => [role(payload, 'watcher'), dayRow(payload, '2026-11-05').cost.watcher, dayRow(payload, '2026-11-06').cost.watcher, payload.by_workspace.map((row) => [row.workspace, row.cost.watcher, row.total_usd]), payload.totals.cost_usd];
+  const before = await next();
+  assert.deepEqual(watched(before), [{ role: 'watcher', cost_usd: 0, complete: true, tokens: null, runs: 0 }, 0, 0, [['app', 0, 0], ['web', 0, 3]], 3]);
+  const file = (workspace: string, dir: string, run: string, attempts: Array<[string, number | null]>): Promise<void> => writeFile(join(jobs.dir(workspace, dir), 'watcher.json'), JSON.stringify({
+    run, round: 1, expensive: false, stopped: true, job: { usd: 2, complete: true }, model: 'm', read_at: attempts.at(-1)![0], cost: { usd: null, complete: false }, summary: null, claims: [], error: 'SECRET-REASON',
+    attempts: attempts.map(([at, usd]) => ({ at, usd })),
+  }));
+  await file('app', 'W-1', on('2026-10-20'), [[on('2026-10-25'), 7], [on('2026-11-05'), 0.25], [on('2026-11-06'), 0.5]]);
+  const after = await next();
+  assert.deepEqual(watched(after), [{ role: 'watcher', cost_usd: 0.75, complete: true, tokens: null, runs: 2 }, 0.25, 0.5, [['app', 0.75, 0.75], ['web', 0, 3]], 3.75]);
+  await file('app', 'W-1', on('2026-10-20'), [[on('2026-11-05'), 0.25], [on('2026-11-06'), 0.5], [on('2026-11-06', '13:00'), null]]);
+  // A file of another run is none of this job's.
+  await file('web', 'W-2', on('2026-11-01'), [[on('2026-11-06'), 9]]);
+  const third = await next();
+  assert.deepEqual(watched(third), [{ role: 'watcher', cost_usd: 0.75, complete: false, tokens: null, runs: 3 }, 0.25, 0.5, [['app', 0.75, 0.75], ['web', 0, 3]], 3.75]);
+  for (const payload of [after, third]) {
+    assert.deepEqual([payload.jobs, payload.warnings, payload.notes], [before.jobs, before.warnings, before.notes]);
+    assert.equal(JSON.stringify(payload).includes('SECRET-REASON'), false);
+  }
+  await writeFile(join(jobs.dir('app', 'W-1'), 'watcher.json'), '{ broken');
+  const broken = await next();
+  assert.deepEqual([role(broken, 'watcher').runs, broken.notes.unreadable], [0, 1]);
 });
 
 test('review stages: findings by severity, fixed once per ledger entry, failures from the review_failed lines across retries, ignored ones left out; the plan check\'s revised; no review text in the payload', async () => {
@@ -1117,7 +1154,7 @@ test('LR7-1 last review (SF-309-7): its own role row with the cost and runs of e
   assert.deepEqual(role(payload, 'claude_review'), { role: 'claude_review', cost_usd: 0.25, complete: true, tokens: { input: 0, output: 0 }, runs: 1 });
   assert.equal(stage(payload, 'claude_review').cost_usd, 0.25);
   assert.equal(payload.stages.some((row) => (row.stage as string) === 'last_review'), false);
-  assert.deepEqual(dayRow(payload, '2026-11-06').cost, { implementer: 5.5, claude_review: 0, simplify: 0, last_review: 0.05, task_check: 0, digest: 0, explanation: 0 });
+  assert.deepEqual(dayRow(payload, '2026-11-06').cost, { implementer: 5.5, claude_review: 0, simplify: 0, last_review: 0.05, task_check: 0, digest: 0, explanation: 0, watcher: 0 });
   assert.equal(dayRow(payload, '2026-11-05').cost.last_review, 0);
   assert.equal(payload.by_workspace[0]!.cost.last_review, 0.05);
   assert.equal(payload.by_workspace[0]!.total_usd, 1 + 0.5 + 0.25 + 0.05 + 2 + 3);
@@ -1160,7 +1197,7 @@ test('the sessions beside the rounds: an MR text\'s turn, an own step and a fail
   const costOf = (payload: StatsPayload) => payload.jobs.map((row) => [row.ticket, row.cost_usd, row.cost_complete]);
   const first = await next();
   assert.deepEqual(costOf(first), [['X-1', 1.875, true]]);
-  const none = { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0 };
+  const none = { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0, watcher: 0 };
   assert.deepEqual(['2026-11-03', '2026-11-04', '2026-11-05'].map((day) => dayRow(first, day).cost), [
     { ...none, implementer: 1, claude_review: 0.5 }, { ...none, last_review: 0.25 }, { ...none, implementer: 0.125 },
   ]);

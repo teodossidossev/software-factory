@@ -1,0 +1,331 @@
+// Why a job was expensive or had stopped, as watcher.js draws it, run under node:vm against the fake page
+// of test/support/fake-dom.ts: the explanation on top of "Rounds and waiting" of the job page (its claims
+// with their proof, who read it, when the part opens by itself and when it stays as the user left it), and
+// the card "Expensive and stopped jobs" of Stats (its line about the price, its rows, "Show all", its own
+// read with its Retry, and what goes when the period or the workspace changes). Script checks, not browser
+// acceptance: the layout is in the page pictures of #stats and #fixture/SF-3.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { goalsAnswer } from '../src/dashboard-fixture-stats.js';
+import type { RoundCauses } from '../src/round-causes.js';
+import type { WatcherClaim, WatcherReading, WatcherShown, WatcherView } from '../src/watcher-records.js';
+import { served, servedDetail } from './support/dashboard-client.js';
+import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
+
+const STATIC_DIR = new URL('../../static/', import.meta.url);
+// The page shows local time: UTC+2 in November.
+process.env.TZ = 'Europe/Sofia';
+
+const RUN = '2026-11-01T10:00:00.000Z';
+const claimOf = (extra: Partial<WatcherClaim> = {}): WatcherClaim => ({ kind: 'repeated_work', text: 'The tests were written twice.', quote: 'Write the tests again.', guess: false, round: 2, at: '2026-11-01T11:05:00.000Z', rounds: [], stops: [], ...extra });
+const shownOf = (extra: Partial<WatcherShown> = {}): WatcherShown => ({
+  run: RUN, round: 3, expensive: true, stopped: false, job: { usd: 12, complete: true }, model: 'claude-sonnet-5-5', read_at: '2026-11-01T12:00:00.000Z', cost: { usd: 0.12, complete: true },
+  summary: 'The tests were written twice. That cost a round.', claims: [claimOf()], error: null, ...extra,
+});
+const FAILED: Pick<WatcherShown, 'summary' | 'claims' | 'error'> = { summary: null, claims: [], error: 'no claim had a proof' };
+
+// The page of a job
+
+const CAUSES: RoundCauses = { rounds: [{ number: 1, cause: 'first', note: null, usd: 1, complete: true }], before: null, outside: null, stops: [] };
+function jobRow(ticket = 'T-1', extra: Record<string, unknown> = {}) {
+  return served({
+    workspace: 'app', ticket, branch: `${ticket}-demo`, base: 'main', state: 'pushed', iteration: 3, mr_attempts: 0, updated_at: '2026-11-01T11:30:00.000Z', created_at: RUN, error: null,
+    prepared_commit: 'a'.repeat(40), worktree: null, fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 0, undeclared: 0, deleted: 0, title: 'Demo', ...extra,
+  });
+}
+const detailOf = (watcher: WatcherShown | null, extra: Record<string, unknown> = {}, row = jobRow()) =>
+  servedDetail({ job: row, iterations: [], mr: false, gate: true, history: [{ ts: RUN, from: null, to: 'starting' }], round_causes: CAUSES, ...(watcher === null ? {} : { watcher }), ...extra });
+type Detail = ReturnType<typeof detailOf>;
+
+async function openJob(shown: Detail): Promise<Page> {
+  const jobs = [jobRow(), jobRow('T-2')];
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined));
+  page.location.hash = '#app/T-1';
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  page.streams.at(-1)!.emit('open');
+  page.streams.at(-1)!.emit('jobs', { jobs });
+  await show(page, shown);
+  return page;
+}
+async function show(page: Page, shown: Detail): Promise<void> {
+  page.streams.at(-1)!.emit('job', shown);
+  await page.flush();
+}
+async function goTo(page: Page, ticket: string, shown: Detail): Promise<void> {
+  page.location.hash = `#app/${ticket}`;
+  page.window.dispatch('hashchange');
+  await page.flush();
+  page.streams.at(-1)!.emit('open');
+  await show(page, shown);
+}
+
+const part = (page: Page): FakeElement => page.$('round-causes');
+const explained = (page: Page): FakeElement | null => page.$('round-causes-body').querySelector('.wt');
+const readBy = (node: FakeElement): string => node.querySelectorAll('p').at(-1)!.textContent;
+const claimsOf = (node: FakeElement): Array<[string[], string, string | null]> => node.querySelectorAll('.wt-claim').map((claim) => [
+  claim.querySelector('.wt-cause')!.querySelectorAll('span').map((child) => child.textContent), claim.querySelector('.wt-quote')!.textContent, claim.querySelector('.wt-from')?.textContent ?? null,
+]);
+
+test('watcher client: the page of the job opens with its explanation on top of Rounds and waiting: the summary, each claim with its kind, a guess, its quote as text and the round and time of the quote, then who read it and for how much', async () => {
+  const claims: WatcherClaim[] = [
+    claimOf({ kind: 'new_request', text: 'You asked for a second colour.', quote: 'Add <b>blue</b> <img src=x onerror=alert(1)>', round: 1 }), claimOf(), claimOf({ kind: 'refused_tool', text: 'A write was refused.', guess: true, at: null }),
+    claimOf({ kind: 'missing_in_text', text: 'The name was left open.', round: null }), claimOf({ kind: 'other', text: 'The service was slow.', round: null, at: null }),
+  ];
+  const page = await openJob(detailOf(shownOf({ claims })));
+  assert.deepEqual([part(page).hidden, part(page).open], [false, true]);
+  const explanation = explained(page)!;
+  assert.equal(page.$('round-causes-body').children[0], explanation);
+  assert.equal(explanation.querySelector('.wt-summary')!.textContent, 'The tests were written twice. That cost a round.');
+  assert.deepEqual(claimsOf(explanation), [
+    [['New request', 'You asked for a second colour.'], 'Add <b>blue</b> <img src=x onerror=alert(1)>', 'Round 1 · 2026-11-01 13:05'],
+    [['Repeated work', 'The tests were written twice.'], 'Write the tests again.', 'Round 2 · 2026-11-01 13:05'],
+    [['Refused tool', 'Guess', 'A write was refused.'], 'Write the tests again.', 'Round 2'],
+    [['Missing in the text', 'The name was left open.'], 'Write the tests again.', '2026-11-01 13:05'],
+    [['Other cause', 'The service was slow.'], 'Write the tests again.', null],
+  ]);
+  assert.deepEqual(explanation.querySelectorAll('img, b'), []);
+  assert.equal(readBy(explanation), 'Read by claude-sonnet-5-5 after round 3 · $0.12');
+  // The table of the rounds stands below it as before.
+  assert.equal(page.$('round-causes-body').children[1], page.$('round-causes-body').querySelector('table'));
+  for (const [extra, words] of [
+    [{ cost: { usd: 0.12, complete: false } }, 'Read by claude-sonnet-5-5 after round 3 · at least $0.12'], [{ cost: { usd: null, complete: false } }, 'Read by claude-sonnet-5-5 after round 3 · price not known'],
+    [{ round: 0 }, 'Read by claude-sonnet-5-5 · $0.12'],
+  ] as const) {
+    await show(page, detailOf(shownOf(extra)));
+    assert.equal(readBy(explained(page)!), words);
+  }
+});
+
+test('watcher client: a reading that failed says why and opens nothing; without an explanation the part is as before, and without a round and a stop there is none', async () => {
+  const page = await openJob(detailOf(shownOf(FAILED)));
+  assert.deepEqual([part(page).hidden, part(page).open], [false, false]);
+  assert.deepEqual([explained(page)!.querySelector('.wt-summary')!.textContent, claimsOf(explained(page)!), readBy(explained(page)!)], ['No explanation: no claim had a proof', [], 'Read by claude-sonnet-5-5 after round 3 · $0.12']);
+  const without = await openJob(detailOf(null));
+  assert.deepEqual([part(without).hidden, part(without).open, explained(without)], [false, false, null]);
+  const nothing = await openJob(detailOf(shownOf(), { round_causes: undefined }));
+  assert.deepEqual([part(nothing).hidden, explained(nothing)], [true, null]);
+});
+
+test('watcher client: an explanation that comes while the page is open shows and leaves the part as the user left it; another job and another run begin open with theirs', async () => {
+  const page = await openJob(detailOf(null));
+  await show(page, detailOf(shownOf()));
+  assert.deepEqual([part(page).open, explained(page) !== null], [false, true], 'it stays closed');
+  // Read again after another round, while it is closed by the user, then while it is open.
+  const opened = await openJob(detailOf(shownOf()));
+  part(opened).open = false;
+  await show(opened, detailOf(shownOf({ round: 4, summary: 'A fourth round came.' })));
+  assert.deepEqual([part(opened).open, explained(opened)!.querySelector('.wt-summary')!.textContent], [false, 'A fourth round came.']);
+  part(opened).open = true;
+  await show(opened, detailOf(shownOf(FAILED)));
+  assert.equal(part(opened).open, true);
+  // Another run of the ticket, one that failed to be read, and another job.
+  const later = '2026-11-02T10:00:00.000Z';
+  await show(opened, detailOf(shownOf({ ...FAILED, run: later }), {}, jobRow('T-1', { created_at: later })));
+  assert.equal(part(opened).open, false);
+  await goTo(opened, 'T-2', detailOf(shownOf(), {}, jobRow('T-2')));
+  assert.equal(part(opened).open, true);
+  // Back at the first job, which has no explanation.
+  await goTo(opened, 'T-1', detailOf(null));
+  assert.deepEqual([part(opened).open, explained(opened)], [false, null]);
+});
+
+// The card on Stats
+
+const readingOf = (ticket: string, extra: Partial<WatcherReading> = {}): WatcherReading => ({ ...shownOf(), workspace: 'app', ticket, title: `Title ${ticket}`, state: 'pushed', archived: false, ...extra });
+// Twelve readings, the newest first; the third failed.
+const TWELVE = Array.from({ length: 12 }, (_, index) => readingOf(`R-${index + 1}`, index === 2 ? { ...FAILED, stopped: true, cost: { usd: 0.31, complete: true } } : {}));
+const viewOf = (readings: WatcherReading[], extra: Partial<WatcherView> = {}): WatcherView => ({
+  generated_at: '2026-11-07T12:07:00.000Z', period: { from: '2026-09-28', to: '2026-11-07' }, on: true,
+  cost: { usd: readings.reduce((sum, { cost }) => sum + cost.usd!, 0), complete: true }, job: { usd: readings.reduce((sum, { job }) => sum + job.usd!, 0), complete: true }, readings, ...extra,
+});
+const statsPayload = (weeks = 6) => ({
+  generated_at: '2026-11-07T12:05:00.000Z', days: null, weeks, workspace: null, period: { from: '2026-09-28', to: '2026-11-07' }, workspaces: ['app', 'web'], now: { running: 0, waiting_for_you: 0, paused: 0, queued: null },
+  totals: { cost_usd: 1.5, codex_tokens: { input: 0, cached_input: 0, output: 0 }, jobs_started: 1, jobs_finished: { total: 1, pushed: 1, aborted: 0, failed: 0 }, median_time_to_ready_s: null, median_iterations: null },
+  reviews_and_checks: [], rounds_compared: 0, plan_checks_compared: 0, days_rows: [], roles: [], by_workspace: [], stages: [], task_check_modes: [],
+  second_opinion: { codex_after_claude: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] }, claude_after_codex: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] } },
+  arms: [], arms_fix_session: [], arms_findings_checklist: [], simplify: { offered: 0, taken: 0, skipped: 0 },
+  jobs: [{
+    workspace: 'app', ticket: 'T-1', dir: 'T-1', archived: false, title: 'Demo', state: 'pushed', created_at: RUN, iterations: 2, cost_usd: 1.5, cost_complete: true, codex_tokens: 0,
+    claude: { blocker: 0, major: 0, nit: 0 }, codex: { blocker: 0, major: 0, nit: 0 }, time_to_ready_s: null, plan_checks: 0, plan_check_usd: 0, plan_check_usd_complete: true,
+  }],
+  warnings: [{ kind: 'job_unusual', text: 'T-1: cost $12.40 (usual $4.10).', at: '2026-11-07T10:00:00.000Z', target: { kind: 'job', workspace: 'app', ticket: 'T-1', archived: false } }],
+  notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
+});
+
+const readsOf = (page: Page, path: string): FetchRequest[] => page.requests.filter((request) => request.path.startsWith(path));
+async function answer(page: Page, path: string, data: unknown, status = 200): Promise<void> {
+  readsOf(page, path).at(-1)!.respond(status, data);
+  await page.flush();
+}
+// Stats with its jobs read; the weeks and, without data, the explanations stay pending.
+async function openStats(data?: WatcherView): Promise<Page> {
+  const jobs = [jobRow()];
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs, landings: [] } : undefined));
+  page.location.hash = '#stats';
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  stream.emit('jobs', { jobs, landings: [] });
+  stream.emit('workspaces', { workspaces: ['app', 'web'].map((name) => ({ name, path: `/srv/${name}`, liveJobs: 0, problem: null, handoff: null, color: 'teal' })) });
+  stream.emit('tickets', { tickets: [], archived: [{ workspace: 'app', ticket: 'R-2', title: 'Title R-2' }] });
+  await page.flush();
+  await answer(page, 'api/stats', statsPayload());
+  if (data !== undefined) {
+    await answer(page, 'api/watcher', data);
+  }
+  return page;
+}
+const view = (page: Page): FakeElement => page.$('stats-view');
+const find = (page: Page, key: string): FakeElement | null => view(page).querySelectorAll('[data-st]').find((node) => node.dataset.st === key) ?? null;
+const cardOf = (page: Page, title: string): FakeElement | null => view(page).querySelectorAll('.st-card').find((one) => one.querySelector('h3')!.textContent.startsWith(title)) ?? null;
+const card = (page: Page): FakeElement | null => cardOf(page, 'Expensive and stopped jobs');
+const rows = (page: Page): FakeElement[] => view(page).querySelectorAll('.wt-rows > li');
+const ticketsOf = (page: Page): string[] => rows(page).map((row) => row.querySelector('.st-tkey')!.textContent);
+// How the part stands in words, with the time of its read.
+const standing = (page: Page): string => view(page).querySelectorAll('.st-status, .st-failed').find((node) => node.dataset.part === 'watcher')!.textContent;
+const price = (page: Page): string => card(page)!.querySelectorAll('p.fs13').at(-1)!.textContent;
+const WAITING = 'Reading why jobs were expensive or had stopped…';
+const READ = 'Expensive and stopped jobs, read through 7 Nov 2026 at 14:07';
+
+test('watcher client: twelve readings, one of them failed: what they cost and its share, ten closed rows each with ticket, title, workspace, why it was read, cost and the first sentence, then "Show all 12"; the failed one says why and counts; an opened row stays open across a redraw', async () => {
+  const page = await openStats(viewOf(TWELVE));
+  assert.equal(card(page)!.querySelector('.st-card-head')!.textContent, 'Expensive and stopped jobs 12Why jobs cost far more than usual, or had to wait for a person.');
+  // Eleven at $0.12 and the failed one at $0.31, of twelve jobs at $12.
+  assert.deepEqual([standing(page), price(page)], [READ, 'Reading 12 jobs cost $1.63, 1.1% of the $144.00 that they cost.']);
+  assert.deepEqual(ticketsOf(page), TWELVE.slice(0, 10).map(({ ticket }) => ticket));
+  const lineOf = (row: FakeElement): string[] => (row.querySelector('.wt-line')!.children as FakeElement[]).map((child) => child.textContent);
+  assert.deepEqual([lineOf(rows(page)[0]!), lineOf(rows(page)[2]!)], [['R-1', 'Title R-1', 'app', 'Expensive', '$12.00'], ['R-3', 'Title R-3', 'app', 'Expensive', 'Stopped', '$12.00']]);
+  const disclosure = (index: number): FakeElement => rows(page)[index]!.querySelector('details')!;
+  const summaryOf = (index: number): string => disclosure(index).querySelector('summary')!.textContent;
+  assert.deepEqual([summaryOf(0), summaryOf(2), rows(page).some((row) => row.querySelector('details')!.open)], ['The tests were written twice.', 'No explanation: no claim had a proof', false]);
+
+  // The row opens to what the page of its job shows, and stays open when the page is drawn again.
+  disclosure(1).open = true;
+  disclosure(1).dispatch('toggle');
+  assert.deepEqual([claimsOf(disclosure(1)), readBy(disclosure(1))], [[[['Repeated work', 'The tests were written twice.'], 'Write the tests again.', 'Round 2 · 2026-11-01 13:05']], 'Read by claude-sonnet-5-5 after round 3 · $0.12']);
+  const more = find(page, 'watch-all')!;
+  assert.equal(more.textContent, 'Show all 12');
+  more.click();
+  await page.flush();
+  assert.deepEqual([rows(page).length, find(page, 'watch-all'), disclosure(1).open, disclosure(0).open], [12, null, true, false]);
+  find(page, 'refresh')!.click();
+  await answer(page, 'api/watcher', viewOf(TWELVE));
+  assert.deepEqual([rows(page).length, disclosure(1).open], [12, true]);
+});
+
+test('watcher client: the line of the price and what stands in place of rows: at least, not known, no share when a sum is incomplete, one job, none in the period, and the explanations turned off above what there is', async () => {
+  const two = TWELVE.slice(0, 2);
+  const complete = (usd: number | null) => ({ usd, complete: true });
+  const partial = (usd: number | null) => ({ usd, complete: false });
+  const page = await openStats();
+  assert.deepEqual([card(page), standing(page)], [null, WAITING]);
+  for (const [data, words] of [
+    [viewOf(two, { cost: complete(0.43), job: complete(17.9) }), 'Reading 2 jobs cost $0.43, 2.4% of the $17.90 that they cost.'],
+    [viewOf(two, { cost: complete(0.002), job: complete(17.9) }), /, less than 0\.1% of the \$17\.90 that they cost\.$/],
+    [viewOf(two, { cost: partial(0.43), job: complete(17.9) }), 'Reading 2 jobs cost at least $0.43. The jobs cost $17.90.'],
+    [viewOf(two, { cost: complete(0.43), job: partial(17.9) }), 'Reading 2 jobs cost $0.43. The jobs cost at least $17.90.'],
+    [viewOf(two, { cost: complete(0.43), job: partial(null) }), 'Reading 2 jobs cost $0.43.'],
+    [viewOf(two, { cost: partial(null) }), 'What reading 2 jobs cost is not known.'],
+    [viewOf(two.slice(0, 1), { job: complete(12) }), 'Reading 1 job cost $0.12, 1% of the $12.00 that it cost.'],
+    [viewOf([], { cost: complete(null), job: complete(null) }), 'No expensive or stopped job was read in this period.'],
+  ] as const) {
+    await answer(page, 'api/watcher', data);
+    assert.match(price(page), typeof words === 'string' ? new RegExp(`^${words.replace(/[$.]/g, '\\$&')}$`, 'u') : words);
+    assert.equal(rows(page).length, data.readings.length);
+    find(page, 'refresh')!.click();
+  }
+  await answer(page, 'api/watcher', viewOf(two, { on: false }));
+  assert.deepEqual([card(page)!.querySelectorAll('p.fs13').map((line) => line.textContent), rows(page).length], [[READ, 'Explanations are turned off.', 'Reading 2 jobs cost $0.24, 1% of the $24.00 that they cost.'], 2]);
+});
+
+test('watcher client: a row leads where the table of the jobs leads: to the job, to an archived ticket\'s Task, or nowhere when the archive has it no more; two runs of a ticket are two rows', async () => {
+  const older = readingOf('R-1', { archived: true, run: '2026-10-01T10:00:00.000Z', title: null });
+  const page = await openStats(viewOf([readingOf('R-1'), readingOf('R-2', { archived: true }), older]));
+  const keys = rows(page).map((row) => row.querySelector('.st-tkey')!);
+  assert.deepEqual(keys.map((key) => [key.tagName, key.tagName === 'A' ? key.href : null, key.dataset.task ?? null]), [['A', '#app/R-1', null], ['BUTTON', null, 'app/R-2'], ['SPAN', null, null]]);
+  const details = rows(page).map((row) => row.querySelector('details')!);
+  details[0]!.open = true;
+  details[0]!.dispatch('toggle');
+  find(page, 'refresh')!.click();
+  assert.deepEqual(rows(page).map((row) => row.querySelector('details')!.open), [true, false, false]);
+});
+
+test('watcher client: the card stands between the warnings and the jobs. A failed read of it leaves the weeks, the warnings and the jobs in use and keeps its rows with the time of their read; its Retry reads it alone', async () => {
+  const page = await openStats(viewOf(TWELVE.slice(0, 2)));
+  // The weekly delivery of the page pictures: its charts stand from here on.
+  await answer(page, 'api/goals', goalsAnswer(null));
+  const charts = (): number => view(page).querySelectorAll('.gl-chart').length;
+  assert.equal(charts(), 3);
+  assert.deepEqual(view(page).querySelectorAll('.st-card').map((one) => one.querySelector('h3')!.textContent), ['Warnings 1', 'Expensive and stopped jobs 2', 'Jobs 1']);
+  find(page, 'refresh')!.click();
+  assert.equal(standing(page), `${READ} · Updating…`);
+  await answer(page, 'api/stats', statsPayload());
+  await answer(page, 'api/watcher', '', 500);
+  assert.equal(standing(page), 'Expensive and stopped jobs could not be read (api/watcher?weeks=6: HTTP 500). What shows was read at 2026-11-07 14:07, through 7 Nov 2026.Retry');
+  assert.deepEqual([ticketsOf(page), price(page)], [['R-1', 'R-2'], 'Reading 2 jobs cost $0.24, 1% of the $24.00 that they cost.']);
+  assert.deepEqual([charts(), cardOf(page, 'Warnings') !== null, cardOf(page, 'Jobs')!.querySelectorAll('tbody tr').length, view(page).querySelectorAll('.st-failed').length], [3, true, 1, 1]);
+  const count = (): number[] => ['api/goals', 'api/stats', 'api/watcher'].map((path) => readsOf(page, path).length);
+  assert.deepEqual(count(), [2, 2, 2]);
+  find(page, 'retry-watcher')!.focus();
+  find(page, 'retry-watcher')!.click();
+  assert.deepEqual([count(), rows(page).length], [[2, 2, 3], 2]);
+  await answer(page, 'api/watcher', viewOf(TWELVE.slice(0, 3)));
+  assert.deepEqual([standing(page), rows(page).length, page.document.activeElement?.id], [READ, 3, 'st-watcher']);
+
+  // The jobs that fail leave the card as it is, and a first read that fails has its own Retry in its place.
+  find(page, 'refresh')!.click();
+  await answer(page, 'api/watcher', viewOf(TWELVE.slice(0, 2)));
+  await answer(page, 'api/stats', '', 500);
+  assert.deepEqual([standing(page), rows(page).length], [READ, 2]);
+  const first = await openStats();
+  await answer(first, 'api/watcher', '', 503);
+  assert.deepEqual([card(first), standing(first)], [null, 'Expensive and stopped jobs could not be read (api/watcher?weeks=6: HTTP 503).Retry']);
+});
+
+test('watcher client: another period and another workspace take the rows and the time of their read away at once, also when the new answer fails, and a late answer of the choice before is dropped', async () => {
+  const choices: Array<[string, (page: Page) => void]> = [
+    ['weeks=12', (page) => find(page, 'weeks-12')!.click()],
+    ['weeks=6&workspace=web', (page) => {
+      page.$('workspace-filter').value = 'web';
+      page.$('workspace-filter').dispatch('change');
+    }],
+  ];
+  for (const [query, choose] of choices) {
+    const page = await openStats(viewOf(TWELVE));
+    assert.deepEqual([standing(page), rows(page).length], [READ, 10], query);
+    // A read of the first choice is under way.
+    find(page, 'refresh')!.click();
+    const late = readsOf(page, 'api/watcher').at(-1)!;
+    choose(page);
+    // Nothing of the first choice is left: no card, no row, and no time in the words of the part.
+    const gone = (words: string): void => assert.deepEqual([card(page), rows(page).length, standing(page)], [null, 0, words], query);
+    gone(WAITING);
+    await page.flush();
+    late.respond(200, viewOf(TWELVE));
+    await page.flush();
+    gone(WAITING);
+    assert.equal(readsOf(page, 'api/watcher').at(-1)!.path, `api/watcher?${query}`);
+    await answer(page, 'api/watcher', '', 500);
+    gone(`Expensive and stopped jobs could not be read (api/watcher?${query}: HTTP 500).Retry`);
+    assert.doesNotMatch(standing(page), /14:07|What shows was read/);
+    find(page, 'retry-watcher')!.click();
+    await answer(page, 'api/watcher', viewOf(TWELVE.slice(0, 1)));
+    assert.deepEqual([standing(page), ticketsOf(page)], [READ, ['R-1']], query);
+    // With a workspace chosen, its name does not stand in every row.
+    assert.equal(rows(page)[0]!.querySelector('.st-ws') === null, query.includes('workspace'), query);
+  }
+});
+
+test('watcher client: an answer that comes after the page was left draws nothing, and the next visit shows ten rows again', async () => {
+  const page = await openStats(viewOf(TWELVE));
+  find(page, 'watch-all')!.click();
+  find(page, 'refresh')!.click();
+  const late = readsOf(page, 'api/watcher').at(-1)!;
+  page.$('open-digest').click();
+  late.respond(200, viewOf([]));
+  await page.flush();
+  page.$('open-stats').click();
+  assert.deepEqual([rows(page).length, find(page, 'watch-all')!.textContent], [10, 'Show all 12']);
+});

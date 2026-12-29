@@ -87,6 +87,7 @@ import { isPlannerHook, plannerCommand, plannerHookCommand } from './planning-co
 import { plannerSession, startPlanner, stopPlanner } from './planner-session.js';
 import { prototypesRoot } from './prototypes.js';
 import { watchdog } from './watchdog.js';
+import { Watcher } from './watcher.js';
 import { checkStateVersion } from './state-version.js';
 import { answerLines, checkArgs, checkJob, checkName, cliCommand, type Command, COMMANDS, socketName, UsageError } from './commands.js';
 import { DEFAULT_PORT, parsePort, USAGE } from './cli-usage.js';
@@ -158,6 +159,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   const timers = serveTimers({ stateDir: config.stateDir, configDir: configDir(), digests, exclusive: (work) => execution.exclusive(work), onChange: () => dashboard?.refreshSetup(),
     claudePath: config.claudePath, model: config.reviewModel });
   const explainer = new Explainer({ jobs, configDir: configDir(), claudePath: config.claudePath, onWritten: (workspace, ticket) => dashboard?.refreshJob(workspace, ticket) });
+  const watcher = new Watcher({ jobs, configDir: configDir(), claudePath: config.claudePath, onWritten: (workspace, ticket) => dashboard?.refreshJob(workspace, ticket) });
   const runQueue = new RunQueue(queueStore, execution, setup, jobs, {
     onChange: () => dashboard?.refreshSetup(),
     notify: (notification) => sendNotification(notification, notifyConfig()),
@@ -316,6 +318,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
   const followed = followJobs(jobs, (job, from) => {
     autoChecks?.jobChanged(job);
     explainer.jobChanged(job);
+    watcher.jobChanged(job, from);
     dashboard?.onStateChange(job, from);
     execution.afterJobChange(job, from).catch((error: unknown) => console.error(error));
     reschedule(job, from);
@@ -352,6 +355,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     markerWatch.start();
   }
   explainer.start().catch((error: unknown) => console.error(error));
+  watcher.start().catch((error: unknown) => console.error(error));
   const archiveMerged = (): void => void execution.archiveMergedJobs().then((done) => done.forEach((job) => dashboard?.onStateChange(job, job.state)), (error: unknown) => console.error(error));
   const findingsRefresh = startFindingsRefresh(config);
   const keepAwake = keepAwakeOn ? new KeepAwake({ intervalMs: KEEP_AWAKE_EVERY_MS, jobs: () => jobs.list(), command: KEEP_AWAKE_COMMAND }) : undefined;
@@ -382,6 +386,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     const savedChecks = autoChecks?.close();
     timers.close();
     explainer.close();
+    const watched = watcher.close();
     upkept.close();
     keepAwake?.stop();
     passTimers.forEach((timer) => clearTimeout(timer));
@@ -390,7 +395,7 @@ async function serve(options: { tunnel?: 'off'; fromEnvFile?: readonly string[] 
     // End coordinator waits before closing IPC or their connections can hold shutdown open.
     // Wait for retries and their notifications even if another close fails.
     endRequestWaits();
-    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts(), preview.close(), savedChecks, retries.close()]).finally(() => Promise.all([retries.close(), notified()])).then(
+    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts(), preview.close(), savedChecks, watched, retries.close()]).finally(() => Promise.all([retries.close(), notified()])).then(
       () => process.exit(0),
       (error: unknown) => {
         console.error(error);

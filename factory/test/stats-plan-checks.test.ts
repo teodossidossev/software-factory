@@ -1,8 +1,9 @@
 // The readers of a plan in "Reviews and checks" of Stats (src/stats-plan-checks.ts), read through the
 // whole of Stats from saved check records in Europe/Sofia with a fixed now (2026-11-07 14:00 local, the
 // period 2026-11-01 to 2026-11-07): whose a finding is after the parts of a check were joined, when it is
-// fixed, goes on or is left, what only one reader saw, each reader's own amounts and days, and broken
-// records. The records are joined with their own steps as the plan check does it (joinPlanSteps).
+// fixed, goes on or is left, what only one reader saw, each reader's own amounts and days, the parts of a
+// row by the size of the checked text and by week, and broken records. The records are joined
+// with their own steps as the plan check does it (joinPlanSteps).
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { test } from 'node:test';
@@ -43,8 +44,10 @@ interface Step extends Part {
   usd?: number | null;
 }
 // main belongs to vendor. codex is the reading beside a check of Claude. of is the version that a
-// follow-up answers. usd is the plan check's own, before its steps are added.
+// follow-up answers. usd is the plan check's own, before its steps are added. size is the word in the
+// checked text, which is not saved without it.
 interface Check extends Part {
+  size?: string;
   version: number;
   vendor?: 'claude' | 'codex';
   codex?: Part;
@@ -94,7 +97,11 @@ async function read(checks: ReadonlyArray<Check | CheckRecord>, { jobs = [], que
   const env = await newEnv(`stats-plan-checks-${envs}`);
   const store = new CheckStore(env.state);
   for (const [index, check] of checks.entries()) {
-    await store.write('sha256' in check ? check : recordOf({ ended: on(`11-0${index + 1}`), ...check }));
+    if ('sha256' in check) {
+      await store.write(check);
+    } else {
+      await store.write(recordOf({ ended: on(`11-0${index + 1}`), ...check }), check.size === undefined ? undefined : `---\nticket: T-1\nsize: ${check.size}\n---\n\n# T\n`);
+    }
   }
   const jobStore = new JobStore(env.state);
   for (const one of jobs) {
@@ -108,8 +115,11 @@ const CLAUDE = 'claude_plan_check';
 const CODEX = 'codex_plan_check';
 const STEP = 'plan_step:blast_radius:claude';
 const STEP_BY_CODEX = 'plan_step:blast_radius:codex';
+type Numbers = Omit<ReviewCheckRow, 'id' | 'by_size' | 'by_week'>;
+// The rows without their parts.
+const ownNumbers = (rows: readonly ReviewCheckRow[]) => rows.map(({ by_size: _sizes, by_week: _weeks, ...row }) => row);
 type Ends = Partial<Pick<ReviewCheckRow, 'fixed' | 'inferred' | 'dropped' | 'open'>>;
-const endsOf = (row: ReviewCheckRow | undefined) => (row === undefined ? null : { serious: row.serious, fixed: row.fixed, inferred: row.inferred, dropped: row.dropped, open: row.open });
+const endsOf = (row: Numbers | undefined) => (row === undefined ? null : { serious: row.serious, fixed: row.fixed, inferred: row.inferred, dropped: row.dropped, open: row.open });
 const ends = (serious: number, known: Ends = {}) => ({ serious, fixed: 0, inferred: 0, dropped: 0, open: 0, ...known });
 const runsOf = (row: ReviewCheckRow | undefined): [number, number] | null => (row === undefined ? null : [row.runs, row.failed]);
 const only = (low: number, high = low) => ({ low, high });
@@ -192,7 +202,7 @@ test('stats plan checks: Claude and the Codex reading beside it have a row each,
   const both: Check = { version: 1, found: [A], ended: on('11-05'), seconds: 120, usd: 0.5, codex: { found: [at('b.ts')], tokens: 2000, ended: on('11-05', '12:03'), seconds: 300 } };
   const { payload, row } = await read([both]);
   const shared = { runs: 1, failed: 0, ...ends(1, { open: 1 }), unknown: 0, only: only(1), at_least: [] };
-  assert.deepEqual([payload.reviews_and_checks, payload.plan_checks_compared, payload.rounds_compared], [[{ id: CLAUDE, ...shared, usd: 0.5, tokens: null, seconds: 120 }, { id: CODEX, ...shared, usd: null, tokens: 2000, seconds: 300 }], 1, 0]);
+  assert.deepEqual([ownNumbers(payload.reviews_and_checks), payload.plan_checks_compared, payload.rounds_compared], [[{ id: CLAUDE, ...shared, usd: 0.5, tokens: null, seconds: 120 }, { id: CODEX, ...shared, usd: null, tokens: 2000, seconds: 300 }], 1, 0]);
   assert.deepEqual([row(STEP), row('codex_gate')], [undefined, undefined]);
 
   for (const [failed, answered, check] of [[CLAUDE, CODEX, { ...both, found: null }], [CODEX, CLAUDE, { ...both, codex: { ...both.codex!, found: null } }]] as const) {
@@ -291,7 +301,7 @@ test('stats plan checks: a step that Claude and then Codex read is one reader wi
   ]);
   assert.deepEqual([endsOf(row(STEP)), row(STEP)!.usd, row(STEP)!.tokens], [ends(1, { fixed: 1 }), 0.25, null]);
   assert.deepEqual([endsOf(row(STEP_BY_CODEX)), row(STEP_BY_CODEX)!.usd, row(STEP_BY_CODEX)!.tokens], [ends(0), null, 7777]);
-  assert.equal(JSON.stringify(payload).split('7777').length, 2);
+  assert.equal(JSON.stringify({ ...payload, reviews_and_checks: ownNumbers(payload.reviews_and_checks) }).split('7777').length, 2);
   assert.deepEqual([payload.totals.codex_tokens, payload.totals.cost_usd], [{ input: 0, cached_input: 0, output: 0 }, 2.25]);
 });
 
@@ -306,7 +316,7 @@ test('stats plan checks: a check whose readers end on both sides of midnight cou
 test('stats plan checks: an old record without an executor and without steps is a run of the Claude plan check that nothing is compared with', async () => {
   const { executor: _executor, ...old } = recordOf({ version: 1, found: [A] });
   const { payload } = await read([old]);
-  assert.deepEqual([payload.reviews_and_checks, payload.plan_checks_compared], [[{ id: CLAUDE, runs: 1, failed: 0, ...ends(1, { open: 1 }), unknown: 0, only: null, usd: 0, tokens: null, seconds: 60, at_least: [] }], 0]);
+  assert.deepEqual([ownNumbers(payload.reviews_and_checks), payload.plan_checks_compared], [[{ id: CLAUDE, runs: 1, failed: 0, ...ends(1, { open: 1 }), unknown: 0, only: null, usd: 0, tokens: null, seconds: 60, at_least: [] }], 0]);
 });
 
 test('stats plan checks: the plan checks stand before the steps, those by their names, Claude before Codex', async () => {
@@ -319,6 +329,63 @@ test('stats plan checks: a chosen workspace counts its own checks, and a ticket 
   const checks: Check[] = [{ version: 1, found: [A] }, { version: 2, found: [], workspace: 'web' }];
   assert.deepEqual(endsOf((await read(checks)).row(CLAUDE)), ends(1, { open: 1 }));
   assert.deepEqual(endsOf((await read(checks, { query: { weeks: 6, workspace: 'web' } })).row(CLAUDE)), ends(0));
+});
+
+// Sunday evening and Monday morning, 1 and 2 November, and the Mondays of their weeks.
+const [SUNDAY, MONDAY] = [on('11-01', '23:30'), on('11-02', '00:30')];
+const [OLDER, NEWER] = ['2026-10-26', '2026-11-02'];
+// The counts that add up over the sizes and over the weeks of a row. "Not compared" adds nothing.
+const countsOf = ({ runs, failed, serious, fixed, inferred, dropped, open, unknown, only: range }: Numbers): number[] => [runs, failed, serious, fixed, inferred, dropped, open, unknown, range?.low ?? 0, range?.high ?? 0];
+const added = (parts: readonly Numbers[]): number[] => parts.map(countsOf).reduce((sums, counts) => sums.map((sum, index) => sum + counts[index]!));
+
+test('stats plan checks: by size: a run has the size of its own text, and a finding that of the text in which its reader raised it first', async () => {
+  const { row } = await read([
+    { version: 1, size: 'complex', found: [A], usd: 1, steps: [{ found: [at('b.ts')], usd: 2 }] },
+    { version: 2, size: 'medium', found: [], usd: 4, previous: ['resolved'], of: 1, steps: [{ found: [at('b.ts', 'Still so.')], usd: 8 }] },
+  ]);
+  const sizes = (id: ReviewCheckRow['id']) => row(id)!.by_size.map((part) => [part.size, part.runs, part.usd, endsOf(part)]);
+  assert.deepEqual(sizes(CLAUDE), [['medium', 1, 4, ends(0)], ['complex', 1, 1, ends(1, { fixed: 1 })]]);
+  assert.deepEqual(sizes(STEP), [['medium', 1, 8, ends(0)], ['complex', 1, 2, ends(1, { open: 1 })]]);
+});
+
+test('stats plan checks: by size: a text with another word and a record without a text have no size recorded', async () => {
+  const { row, payload } = await read([{ version: 1, size: 'large', found: [A] }, { version: 2, found: [at('b.ts')] }, { version: 3, size: 'small', found: [] }]);
+  assert.deepEqual(row(CLAUDE)!.by_size.map(({ size, runs, serious }) => [size, runs, serious]), [['small', 1, 0], [null, 2, 2]]);
+  assert.equal(payload.notes.unreadable, 0);
+});
+
+test('stats plan checks: by week: a run on Sunday at 23:30 and one on Monday at 00:30 stand in two weeks with their own amounts, and what the first raised and the second resolved is fixed in the first', async () => {
+  const { row } = await read([{ version: 1, found: [A], usd: 1, seconds: 30, ended: SUNDAY }, { version: 2, found: [], usd: 2, seconds: 90, previous: ['resolved'], of: 1, ended: MONDAY }]);
+  assert.deepEqual(row(CLAUDE)!.by_week.map((part) => [part.week, part.runs, part.usd, part.seconds, endsOf(part)]), [[NEWER, 1, 2, 90, ends(0)], [OLDER, 1, 1, 30, ends(1, { fixed: 1 })]]);
+});
+
+test('stats plan checks: a week and a size in which one reader alone read each plan are not compared, and those in which two did have a number or a range', async () => {
+  const beside = { found: [at('c.ts')] };
+  const { row } = await read([
+    { version: 1, size: 'small', found: [A], ended: SUNDAY }, { version: 2, size: 'medium', found: [at('b.ts'), at('c.ts:4', 'Other words.')], codex: beside, ended: MONDAY },
+  ]);
+  const onlyIn = (parts: readonly Numbers[]) => parts.map((part) => part.only);
+  assert.deepEqual([row(CLAUDE)!.only, onlyIn(row(CLAUDE)!.by_week), onlyIn(row(CLAUDE)!.by_size)], [only(1, 2), [only(1, 2), null], [null, only(1, 2)]]);
+  assert.deepEqual([row(CODEX)!.only, onlyIn(row(CODEX)!.by_week), onlyIn(row(CODEX)!.by_size)], [only(0, 1), [only(0, 1)], [only(0, 1)]]);
+  // Two readers in which neither found anything were compared too.
+  const clean = await read([{ version: 1, found: [], codex: { found: [] } }]);
+  assert.deepEqual(onlyIn([...clean.row(CLAUDE)!.by_week, ...clean.row(CLAUDE)!.by_size]), [only(0), only(0)]);
+});
+
+test('stats plan checks: the runs, the findings, their ends and both numbers of what only one saw add up to the row over its sizes and over its weeks', async () => {
+  const { payload, row } = await read([
+    { version: 1, size: 'small', found: [A, at('b.ts')], codex: { found: [at('b.ts', 'Other words.')] }, steps: [{ found: null }], ended: on('11-01', '10:00') },
+    { version: 2, size: 'complex', found: [at('b.ts'), at('d.ts')], previous: ['resolved', 'open'], of: 1, codex: { found: null }, steps: [{ found: [at('e.ts')] }], ended: SUNDAY },
+    { version: 3, found: null, codex: { found: [at('f.ts')] }, steps: [{ found: [] }], ended: MONDAY },
+    { version: 4, size: 'medium', found: [A], codex: { found: [] }, steps: [{ found: [A] }], ticket: 'T-2', ended: on('11-04') },
+  ], { jobs: [job(on('11-05'), { ticket: 'T-2' })] });
+  assert.deepEqual([CLAUDE, CODEX, STEP].map((id) => countsOf(row(id as ReviewCheckRow['id'])!)), [
+    [4, 1, 4, 3, 2, 1, 0, 0, 2, 3], [4, 1, 2, 1, 1, 0, 1, 0, 1, 2], [4, 1, 2, 1, 1, 1, 0, 0, 1, 1],
+  ]);
+  for (const one of payload.reviews_and_checks) {
+    assert.deepEqual([one.by_size.map(({ size }) => size), one.by_week.map(({ week }) => week)], [['small', 'medium', 'complex', null], [NEWER, OLDER]]);
+    assert.deepEqual([added(one.by_size), added(one.by_week)], [countsOf(one), countsOf(one)], one.id);
+  }
 });
 
 test('stats plan checks: broken parts of a record are left out or count as unknown, and no text of a finding is in the payload', async () => {

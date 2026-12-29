@@ -69,10 +69,11 @@ const LANDINGS = [
   { workspace: 'app', ticket: 'U-5', title: 'U-5', created_at: '2026-10-20T10:00:00.000Z', merged_at: '2026-10-21T10:00:00.000Z', landing: null },
 ];
 
-// A row of a review or of a reader of plans: no run, finding, comparison or amount unless extra says
-// otherwise.
+// A row of a review or of a reader of plans: no run, finding, comparison, amount or part unless extra
+// says otherwise.
+const NO_NUMBERS = { runs: 0, failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, only: null, usd: null, tokens: null, seconds: null, at_least: [] };
 function checkRow(id: string, extra: Record<string, unknown> = {}) {
-  return { id, runs: 0, failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, only: null, usd: null, tokens: null, seconds: null, at_least: [], ...extra };
+  return { id, ...NO_NUMBERS, by_size: [], by_week: [], ...extra };
 }
 
 function payload(extra: Record<string, unknown> = {}) {
@@ -907,9 +908,16 @@ const CHECK_WORDS = 'Serious means blocker or major. Inferred means that a later
 const NO_PLANS = 'No records in this period: Claude plan check, Codex plan check.';
 const NOTHING_COMPARED = 'Nothing in this period was read by more than one reader, so what only one of them saw is not known.';
 const comparedWords = (read: string): string => `${read} The lower number counts findings at places where the others found nothing serious, the higher one adds those that they may have described in other words.`;
+const DEFECTS = 'Defects found after a landing stand under Weekly delivery, in the column Recorded linked bugs. Only those count that somebody linked with a Task, and they do not say which check missed them.';
+interface ChecksSection {
+  table: string[][] | null;
+  lines: string[];
+}
 // The section "Reviews and checks": its table with the head first (null without one), and its lines.
-async function checksShown(rows: unknown[], rounds = 0, plans = 0): Promise<{ table: string[][] | null; lines: string[] }> {
-  const page = await openStats(payload({ reviews_and_checks: rows, rounds_compared: rounds, plan_checks_compared: plans }));
+async function checksShown(rows: unknown[], rounds = 0, plans = 0): Promise<ChecksSection> {
+  return checksOn(await openStats(payload({ reviews_and_checks: rows, rounds_compared: rounds, plan_checks_compared: plans })));
+}
+function checksOn(page: Page): ChecksSection {
   const section = body(page).querySelectorAll('.st-numbers-body section').find((one) => one.querySelector('h3')!.textContent === 'Reviews and checks')!;
   const table = section.querySelectorAll('tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent));
   return { table: section.querySelector('table') === null ? null : table, lines: section.querySelectorAll('p').map((line) => line.textContent) };
@@ -924,7 +932,7 @@ test('stats client: "Reviews and checks" has a row for the Codex gate in tokens 
       ['Codex gate', '44 (3 failed)', '14, 2 still open, 1 with an unknown end', '9, 4 of them inferred', '2', '1.2M tokens', '1.5h', '134k tokens · 10m'],
       ['Claude review', '31', '3', '2', '1', '$2.40', '24m', '$1.20 · 12m'],
     ],
-    lines: [NO_PLANS, CHECK_WORDS, NOTHING_COMPARED],
+    lines: [NO_PLANS, CHECK_WORDS, NOTHING_COMPARED, DEFECTS],
   });
 });
 
@@ -934,12 +942,12 @@ test('stats client: "Reviews and checks" says as a range what only one review sa
   const { table, lines } = await checksShown([codex, claude], 22);
   assert.deepEqual([table!.map((cells) => cells.slice(0, 7)), lines], [
     [ONLY_HEAD.slice(0, 7), ['Codex gate', '44', '14', '9', '5', '3 to 9', '9k tokens'], ['Claude review', '31', '3', '3', '0', '3', '$2.40']],
-    [NO_PLANS, CHECK_WORDS, comparedWords('Both reviews read 22 rounds.')],
+    [NO_PLANS, CHECK_WORDS, comparedWords('Both reviews read 22 rounds.'), DEFECTS],
   ]);
   assert.deepEqual(table!.map((cells) => cells.length), [9, 9, 9]);
-  assert.deepEqual((await checksShown([codex, claude], 1)).lines, [NO_PLANS, CHECK_WORDS, comparedWords('Both reviews read 1 round.')]);
+  assert.deepEqual((await checksShown([codex, claude], 1)).lines, [NO_PLANS, CHECK_WORDS, comparedWords('Both reviews read 1 round.'), DEFECTS]);
   const none = await checksShown([{ ...codex, only: null }, { ...claude, only: null }]);
-  assert.deepEqual([none.table!.map((cells) => cells.slice(4, 6)), none.lines], [[['Dropped or left', 'Cost'], ['5', '9k tokens'], ['0', '$2.40']], [NO_PLANS, CHECK_WORDS, NOTHING_COMPARED]]);
+  assert.deepEqual([none.table!.map((cells) => cells.slice(4, 6)), none.lines], [[['Dropped or left', 'Cost'], ['5', '9k tokens'], ['0', '$2.40']], [NO_PLANS, CHECK_WORDS, NOTHING_COMPARED, DEFECTS]]);
 });
 
 test('stats client: "Reviews and checks" has a row for each reader of plans under its plain name, in the order of the answer, Codex in tokens; the line counts rounds and plan checks, and a row without a comparison says so', async () => {
@@ -953,8 +961,8 @@ test('stats client: "Reviews and checks" has a row for each reader of plans unde
   assert.deepEqual([table![0], table!.slice(1).map((cells) => [cells[0], cells[5], cells[6]])], [ONLY_HEAD, [
     ['Claude review', 'Not compared', '$1.00'], ['Claude plan check', '1 to 4', '$8.00'], ['Codex plan check', 'Not compared', '2k tokens'], ['Blast radius (plan)', '2', '$0.50'], ['Blast radius (plan, Codex)', '0', '7k tokens'],
   ]]);
-  assert.deepEqual(lines, ['No records in this period: Codex gate.', CHECK_WORDS, comparedWords('1 plan check had more than one reader.')]);
-  assert.deepEqual((await checksShown(rows, 22, 40)).lines.at(-1), comparedWords('Both reviews read 22 rounds. 40 plan checks had more than one reader.'));
+  assert.deepEqual(lines, ['No records in this period: Codex gate.', CHECK_WORDS, comparedWords('1 plan check had more than one reader.'), DEFECTS]);
+  assert.deepEqual((await checksShown(rows, 22, 40)).lines.at(-2), comparedWords('Both reviews read 22 rounds. 40 plan checks had more than one reader.'));
 });
 
 test('stats client: "Reviews and checks": an amount with an unknown part begins with "At least", also for one fix; one of which nothing is known says so; without a fixed finding nothing is fixed', async () => {
@@ -976,10 +984,84 @@ test('stats client: "Reviews and checks" names the reviews and the plan checks w
   for (const [id, name] of Object.entries(names)) {
     const { table, lines } = await checksShown([checkRow(id, { runs: 1, seconds: 60 })]);
     const missing = Object.values(names).filter((other) => other !== name).join(', ');
-    assert.deepEqual([table![0], table!.slice(1).map((cells) => cells[0]), lines], [CHECK_HEAD, [name], [`No records in this period: ${missing}.`, CHECK_WORDS, NOTHING_COMPARED]]);
+    assert.deepEqual([table![0], table!.slice(1).map((cells) => cells[0]), lines], [CHECK_HEAD, [name], [`No records in this period: ${missing}.`, CHECK_WORDS, NOTHING_COMPARED, DEFECTS]]);
   }
-  assert.deepEqual((await checksShown(Object.keys(names).map((id) => checkRow(id, { runs: 1 })))).lines, [CHECK_WORDS, NOTHING_COMPARED]);
+  assert.deepEqual((await checksShown(Object.keys(names).map((id) => checkRow(id, { runs: 1 })))).lines, [CHECK_WORDS, NOTHING_COMPARED, DEFECTS]);
   assert.deepEqual(await checksShown([]), { table: null, lines: ['No review or check has a record in this period.'] });
+});
+
+// One size or week of a check.
+const part = (key: Record<string, unknown>, extra: Record<string, unknown>) => ({ ...NO_NUMBERS, ...key, ...extra });
+// The Codex gate with all four sizes and with numbers that every cell has words for, and the Claude review
+// with one size. Both have these weeks.
+function partedRows(runs: number, weeks: readonly string[]) {
+  const codex = { runs, failed: 1, serious: 5, fixed: 3, inferred: 1, dropped: 1, open: 1, only: { low: 1, high: 4 }, tokens: 9000, seconds: 5400, at_least: ['tokens'] };
+  const claude = { runs, usd: 2.4, seconds: 60 };
+  return [
+    checkRow('codex_gate', { ...codex, by_size: [part({ size: 'small' }, codex), part({ size: 'medium' }, { runs: 1 }), part({ size: 'complex' }, { runs: 2 }), part({ size: null }, { runs: 3 })], by_week: weeks.map((week) => part({ week }, codex)) }),
+    checkRow('claude_review', { ...claude, by_size: [part({ size: 'complex' }, claude)], by_week: weeks.map((week) => part({ week }, claude)) }),
+  ];
+}
+const checkButton = (page: Page, id: string): FakeElement => find(page, `check-${id}`);
+const firstCells = (page: Page): string[] => checksOn(page).table!.slice(1).map((cells) => cells[0]!);
+
+test('stats client: "Reviews and checks": a click on a check opens the rows of its sizes and weeks right under it with the words of its own row, and keeps the focus; they stay after Refresh; a second click takes them away', async () => {
+  const answered = payload({ reviews_and_checks: partedRows(4, ['2026-12-28', '2026-12-21']) });
+  const page = await openStats(answered);
+  const button = (): FakeElement => checkButton(page, 'codex_gate');
+  assert.deepEqual([firstCells(page), button().tagName, button().getAttribute('aria-expanded')], [['Codex gate', 'Claude review'], 'BUTTON', 'false']);
+  button().click();
+  const open = ['Codex gate', 'Small Tasks', 'Medium Tasks', 'Complex Tasks', 'No size recorded', 'Week of 28 Dec', 'Week of 21 Dec', 'Claude review'];
+  assert.deepEqual([firstCells(page), button().getAttribute('aria-expanded'), page.document.activeElement, checkButton(page, 'claude_review').getAttribute('aria-expanded')], [open, 'true', button(), 'false']);
+  const table = checksOn(page).table!;
+  const words = ['4 (1 failed)', '5, 1 still open', '3, 1 of them inferred', '1', '1 to 4', 'At least 9k tokens', '1.5h', 'At least 3k tokens · 30m'];
+  assert.deepEqual([table[0], table[1], table[2], table[6]], [ONLY_HEAD, ['Codex gate', ...words], ['Small Tasks', ...words], ['Week of 28 Dec', ...words]]);
+  // A part without a comparison, and the unit of the check in one without any amount.
+  assert.deepEqual(table[3], ['Medium Tasks', '1', '0', '0', '0', 'Not compared', 'Not known', 'Not known', 'Nothing fixed']);
+
+  find(page, 'refresh').click();
+  await page.flush();
+  assert.deepEqual(firstCells(page), open);
+  await answer(page, 'jobs', answered);
+  assert.deepEqual([firstCells(page), button().getAttribute('aria-expanded')], [open, 'true']);
+  button().click();
+  assert.deepEqual([firstCells(page), button().getAttribute('aria-expanded'), page.document.activeElement], [['Codex gate', 'Claude review'], 'false', button()]);
+});
+
+test('stats client: "Reviews and checks": two checks are open together, also with another period and another workspace, each with the parts of that answer; after a visit to another page they are still open', async () => {
+  const page = await openStats(payload({ reviews_and_checks: partedRows(4, ['2026-11-02']), rounds_compared: 0 }));
+  for (const id of ['claude_review', 'codex_gate']) {
+    checkButton(page, id).click();
+  }
+  const sizes = ['Small Tasks', 'Medium Tasks', 'Complex Tasks', 'No size recorded'];
+  const shown = (...weeks: string[]): string[] => ['Codex gate', ...sizes, ...weeks, 'Claude review', 'Complex Tasks', ...weeks];
+  assert.deepEqual(firstCells(page), shown('Week of 2 Nov'));
+  // Without anything compared the column is left out of the rows under a check too.
+  assert.deepEqual(new Set(checksOn(page).table!.map((cells) => cells.length)), new Set([CHECK_HEAD.length]));
+
+  periodButton(page, 12).click();
+  await page.flush();
+  await answer(page, 'jobs', payload({ weeks: 12, reviews_and_checks: partedRows(9, ['2026-11-02', '2026-09-07']) }));
+  assert.deepEqual([firstCells(page), checksOn(page).table![2]!.slice(0, 2)], [shown('Week of 2 Nov', 'Week of 7 Sep'), ['Small Tasks', '9 (1 failed)']]);
+
+  await filterTo(page, 'web');
+  // An answer without the Codex gate, and then one that has it again.
+  await answer(page, 'jobs', payload({ weeks: 12, reviews_and_checks: partedRows(2, ['2026-10-05']).slice(1) }));
+  assert.deepEqual(firstCells(page), ['Claude review', 'Complex Tasks', 'Week of 5 Oct']);
+  page.$('open-digest').click();
+  page.$('open-stats').click();
+  await page.flush();
+  await answer(page, 'jobs', payload({ weeks: 12, reviews_and_checks: partedRows(2, ['2026-10-05']) }));
+  assert.deepEqual([firstCells(page), checksOn(page).table![2]!.slice(0, 2)], [shown('Week of 5 Oct'), ['Small Tasks', '2 (1 failed)']]);
+});
+
+test('stats client: "Reviews and checks": the focus on a check that a new answer no longer has goes to the summary of the numbers', async () => {
+  const page = await openStats(payload({ reviews_and_checks: partedRows(4, ['2026-11-02']) }));
+  checkButton(page, 'codex_gate').click();
+  find(page, 'refresh').click();
+  checkButton(page, 'codex_gate').focus();
+  await answer(page, 'jobs', payload({ reviews_and_checks: partedRows(4, ['2026-11-02']).slice(1) }));
+  assert.equal(page.document.activeElement, find(page, 'tables'));
 });
 
 test('stats client: the chips follow the landing evidence without a read: seeded by the stream after the answer, replayed, then gone', async () => {

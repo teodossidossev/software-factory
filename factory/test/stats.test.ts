@@ -724,12 +724,14 @@ test('reviews and checks: the field stands in both forms of the query beside unc
     clock += STATS_CACHE_MS + 1;
     return counter.compute(query);
   };
+  // The rows without their parts by size and by week.
+  const rows = (payload: StatsPayload) => payload.reviews_and_checks.map(({ by_size: _sizes, by_week: _weeks, ...row }) => row);
   const none = { failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, only: { low: 0, high: 0 }, seconds: 0, at_least: [] };
   const codex = { id: 'codex_gate', ...none, runs: 1, usd: null, tokens: 1100 };
   const claude = { id: 'claude_review', ...none, runs: 1, serious: 1, open: 1, only: { low: 1, high: 1 }, usd: 0.5, tokens: null };
   for (const query of [{ weeks: 6 }, { days: 7 }] as const) {
     const payload = await read({ ...query, workspace: null });
-    assert.deepEqual([payload.reviews_and_checks, payload.rounds_compared], [[codex, claude], 1]);
+    assert.deepEqual([rows(payload), payload.rounds_compared], [[codex, claude], 1]);
     assert.deepEqual([payload.totals.cost_usd, payload.totals.codex_tokens, stage(payload, 'claude_review').runs, stage(payload, 'claude_review').findings.major], [1.5, { input: 1000, cached_input: 200, output: 100 }, 1, 1]);
     assert.equal(JSON.stringify(payload).includes('SECRET-PROBLEM'), false);
   }
@@ -738,10 +740,10 @@ test('reviews and checks: the field stands in both forms of the query beside unc
   // A failed retry of the gate leaves an attempt file, which is then read in place of the record.
   const failed = { ok: false as const, message: 'exit 2', tokens: { input: 40, cached_input: 0, output: 10 }, startedAt: on('2026-11-06', '10:00'), endedAt: on('2026-11-06', '10:01') };
   await recordGate(jobs, (await jobs.read('app', 'K-1'))!, 1, failed, 'joint', { model: 'm', model_source: 'config', reasoning_effort: 'high', reasoning_effort_source: 'config' });
-  assert.deepEqual((await read()).reviews_and_checks, [{ ...codex, failed: 1, tokens: 50, seconds: 60 }, claude]);
+  assert.deepEqual(rows(await read()), [{ ...codex, failed: 1, tokens: 50, seconds: 60 }, claude]);
   await jobs.writeLedger('app', 'K-1', [entry('R1', 1, 'claude', 'a', 'SECRET-PROBLEM', 'major', 'fixed')]);
   const last = await read();
-  assert.deepEqual(last.reviews_and_checks, [{ ...codex, failed: 1, tokens: 50, seconds: 60 }, { ...claude, fixed: 1, open: 0 }]);
+  assert.deepEqual(rows(last), [{ ...codex, failed: 1, tokens: 50, seconds: 60 }, { ...claude, fixed: 1, open: 0 }]);
   assert.deepEqual(last.totals.codex_tokens, { input: 1000, cached_input: 200, output: 100 });
   assert.deepEqual([counter.jobReads, ledgers], [3, 3]);
 });
@@ -779,6 +781,42 @@ test('reviews and checks: an unchanged plan check record is not read again, and 
   assert.deepEqual([rows(await read())[0], counter.checkReads], [['claude_plan_check', 2, 0.5, null], 2]);
   await read();
   assert.equal(counter.checkReads, 2);
+});
+
+test('reviews and checks: a review has the size of the job\'s copy of the Task and a plan check that of its own text, which is read once with its record; a record or a job without a readable text has no size recorded and changes nothing else', async () => {
+  const env = await newEnv('stats-check-sizes');
+  const jobs = new JobStore(env.state);
+  const store = new CheckStore(env.state);
+  const text = (size: string): string => `---\nticket: T-1\ntitle: SECRET-TEXT\nsize: ${size}\n---\n\n# T-1\n`;
+  await makeJob(jobs, 'app', 'T-1', [{ ended: on('2026-11-05'), cost: 0 }]);
+  await jobs.writeReview('app', 'T-1', 1, review([], on('2026-11-05')));
+  await jobs.writeTaskCopy('app', 'T-1', Buffer.from(text('small')));
+  const ended = on('2026-11-04');
+  const record = (sha: string) => ({
+    workspace: 'app', ticket: 'T-1', sha256: sha.repeat(64), commit: null, status: 'checked', error: null, model: 'm', cost_usd: 0.5, started_at: ended, ended_at: ended, output: { paraphrase: 'P.', findings: [], files: [], verdict: 'ready' },
+  });
+  await store.write(record('a') as never, text('complex'));
+  await store.write(record('b') as never);
+
+  let clock = NOW.getTime();
+  const counter = stats(env.state, jobs, { now: () => new Date(clock) });
+  const read = async (reader: Stats = counter): Promise<{ sizes: unknown; unreadable: number }> => {
+    clock += STATS_CACHE_MS + 1;
+    const payload = await reader.compute({ days: 7, workspace: null });
+    assert.equal(/SECRET-TEXT/.test(JSON.stringify(payload.reviews_and_checks)), false);
+    return { sizes: Object.fromEntries(payload.reviews_and_checks.map(({ id, by_size }) => [id, by_size.map(({ size, runs }) => [size, runs])])), unreadable: payload.notes.unreadable };
+  };
+  const both = { claude_review: [['small', 1]], claude_plan_check: [['complex', 1], [null, 1]] };
+  assert.deepEqual(await read(), { sizes: both, unreadable: 0 });
+
+  // A text that goes later changes nothing until its record is read again.
+  await rm(store.taskPath('app', 'T-1', 'a'.repeat(64)));
+  assert.deepEqual([await read(), counter.checkReads], [{ sizes: both, unreadable: 0 }, 2]);
+  // Neither a missing text nor one that cannot be read counts as an unreadable file.
+  await mkdir(store.taskPath('app', 'T-1', 'b'.repeat(64)));
+  await rm(join(jobs.dir('app', 'T-1'), 'task.md'));
+  const fresh = stats(env.state, jobs, { now: () => new Date(clock) });
+  assert.deepEqual(await read(fresh), { sizes: { claude_review: [[null, 1]], claude_plan_check: [[null, 2]] }, unreadable: 0 });
 });
 
 test('unreadable digest records: each one that does not parse counts once in notes.unreadable and adds nothing; none counted with a workspace chosen', async () => {

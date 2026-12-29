@@ -1,15 +1,17 @@
-// The rows of "Reviews and checks", and what the Codex gate and the Claude review ran, found and used
-// and what only one of them saw, from the records that jobs keep. stats-plan-checks.ts reads the same
-// of the readers of a plan.
+// The rows of "Reviews and checks" with their parts by Task size and by week, and what the Codex gate and
+// the Claude review ran, found and used and what only one of them saw, from the records that jobs keep.
+// stats-plan-checks.ts reads the same of the readers of a plan.
 // ADR 0006 says what a run and a serious finding are, when a finding is fixed and which are compared.
 // The answer has counts and amounts only, never the text or the path of a finding.
 import { type CostEntry, costOf } from './job-cost.js';
 import type { JobStore } from './jobs.js';
 import { isFactoryProblem, isSimplification, type LedgerEntry, sameText } from './ledger.js';
+import { mondayOf } from './local-time.js';
 import { iterationResults, type StemmedResults } from './review-result-store.js';
 import { REVIEW_FAILURE_REASONS, type ReviewResult } from './review-results.js';
 import { oneLine, type ReviewItem } from './review.js';
 import { shareItems } from './round.js';
+import { parseFrontMatter, type TaskSize } from './task-file.js';
 
 // In the order of the rows.
 export const REVIEW_CHECKS = ['codex_gate', 'claude_review'] as const;
@@ -19,8 +21,19 @@ export type PlanCheckVendor = 'claude' | 'codex';
 export type PlanCheckId = `${PlanCheckVendor}_plan_check` | `plan_step:${string}:${PlanCheckVendor}`;
 export type CheckAmount = 'usd' | 'tokens' | 'seconds';
 
-export interface ReviewCheckRow {
-  id: ReviewCheck | PlanCheckId;
+// The size that a Task names. Null without one of the three words: a run counts such a Task as medium,
+// here it stands apart.
+export type RecordedSize = TaskSize | null;
+// In the order of the rows under a check.
+const SIZES: readonly RecordedSize[] = ['small', 'medium', 'complex', null];
+
+// text: a Task file, undefined when it could not be read.
+export function recordedSize(text: string | undefined): RecordedSize {
+  const named = text === undefined ? undefined : parseFrontMatter(text)?.get('size');
+  return SIZES.find((size) => size !== null && size === named) ?? null;
+}
+
+interface CheckNumbers {
   // Attempts that ended with a verdict or failed, and those of them that failed.
   runs: number;
   failed: number;
@@ -43,6 +56,15 @@ export interface ReviewCheckRow {
   // The amounts that an attempt of the period lacks. An attempt file that cannot be read has no day and
   // adds none.
   at_least: CheckAmount[];
+}
+
+export interface ReviewCheckRow extends CheckNumbers {
+  id: ReviewCheck | PlanCheckId;
+  // The same numbers of one size, in the order of SIZES, and of one local week by its Monday, the newest
+  // first. Each has an attempt or a finding of the check, so an amount without either is in none. only is
+  // null where the row's is, and where nothing of the part was compared and no finding of it counts.
+  by_size: Array<CheckNumbers & { size: RecordedSize }>;
+  by_week: Array<CheckNumbers & { week: string }>;
 }
 
 type FindingEnd = 'fixed' | 'inferred' | 'dropped' | 'open' | 'unknown';
@@ -70,15 +92,18 @@ export interface CheckFinding<Id = ReviewCheck> {
   only: 'surely' | 'perhaps' | null;
 }
 
-// The saved checks of plans, by their readers.
-export interface PlanChecks {
-  // Both plan checks and every step with a record, in the order of the rows.
-  ids: PlanCheckId[];
-  // compared: another reader of the same check gave an answer too.
-  attempts: Array<CheckAttempt<PlanCheckId> & { compared: boolean }>;
-  findings: Array<CheckFinding<PlanCheckId>>;
-  // The end of the last reader's answer of each check in which at least two readers gave one.
-  compared: string[];
+// An entry with the size of the Task that it belongs to.
+export type Sized<T> = T & { size: RecordedSize };
+type Placed = Sized<{ at: string | null }>;
+
+// All that a row and its parts are counted from: the entries of one check.
+export interface CheckEntries<Id> {
+  attempts: ReadonlyArray<Sized<CheckAttempt<Id>>>;
+  findings: ReadonlyArray<Sized<CheckFinding<Id>>>;
+  // The known and unknown parts of the dollars of a reader of Claude.
+  usd: ReadonlyArray<Placed & { usd: number | null }>;
+  // What another reader read too.
+  compared: readonly Placed[];
 }
 
 export interface JobReviewChecks {
@@ -304,41 +329,66 @@ const known = (values: ReadonlyArray<number | null>): number | null => values.re
 
 const isCodex = (id: ReviewCheckRow['id']): boolean => id === 'codex_gate' || id === 'codex_plan_check' || id.endsWith(':codex');
 
-// usd: the known and unknown parts of the dollars of a reader of Claude.
-function rowOf<Id extends ReviewCheckRow['id']>(id: Id, attempts: ReadonlyArray<CheckAttempt<Id>>, findings: ReadonlyArray<CheckFinding<Id>>, usd: ReadonlyArray<number | null>, compared: boolean): ReviewCheckRow[] {
+// The numbers before the caller says whether anything was compared: the range is there in any case.
+type Counted = CheckNumbers & { only: { low: number; high: number } };
+
+// Null without an attempt and a finding.
+function countedOf<Id extends ReviewCheckRow['id']>(id: Id, { attempts, findings, usd }: CheckEntries<Id>): Counted | null {
   if (attempts.length + findings.length === 0) {
-    return [];
+    return null;
   }
   const amounts: Record<CheckAmount, ReadonlyArray<number | null>> = {
-    usd: isCodex(id) ? [] : usd,
+    usd: isCodex(id) ? [] : usd.map((part) => part.usd),
     tokens: isCodex(id) ? attempts.map(({ tokens }) => tokens) : [],
     seconds: attempts.map(({ seconds }) => seconds),
   };
   const ends = (...wanted: FindingEnd[]): number => findings.filter(({ end }) => wanted.includes(end)).length;
   const low = findings.filter(({ only }) => only === 'surely').length;
-  return [{
-    id, runs: attempts.filter(({ run }) => run !== null).length, failed: attempts.filter(({ run }) => run === 'failed').length,
+  return {
+    runs: attempts.filter(({ run }) => run !== null).length, failed: attempts.filter(({ run }) => run === 'failed').length,
     serious: findings.length, fixed: ends('fixed', 'inferred'), inferred: ends('inferred'), dropped: ends('dropped'), open: ends('open'), unknown: ends('unknown'),
-    only: compared ? { low, high: low + findings.filter(({ only }) => only === 'perhaps').length } : null,
+    only: { low, high: low + findings.filter(({ only }) => only === 'perhaps').length },
     usd: known(amounts.usd), tokens: known(amounts.tokens), seconds: known(amounts.seconds),
     at_least: (['usd', 'tokens', 'seconds'] as const).filter((amount) => amounts[amount].includes(null)),
+  };
+}
+
+const entriesWhere = <Id>({ attempts, findings, usd, compared }: CheckEntries<Id>, keep: (entry: Placed) => boolean): CheckEntries<Id> => ({
+  attempts: attempts.filter(keep), findings: findings.filter(keep), usd: usd.filter(keep), compared: compared.filter(keep),
+});
+
+// The row of a check with its parts by size and by week. No row when the period has neither an attempt
+// nor a finding of it.
+export function checkRow<Id extends ReviewCheckRow['id']>(id: Id, all: CheckEntries<Id>, inPeriod: (at: string | null) => boolean): ReviewCheckRow[] {
+  const entries = entriesWhere(all, ({ at }) => inPeriod(at));
+  const row = countedOf(id, entries);
+  if (row === null) {
+    return [];
+  }
+  const isCompared = entries.compared.length > 0;
+  // A finding can count in another week than the round in which it was compared. Its number shows there.
+  const partOf = <Key>(key: Key, keep: (entry: Placed) => boolean): Array<CheckNumbers & Key> => {
+    const own = entriesWhere(entries, keep);
+    const part = countedOf(id, own);
+    return part === null ? [] : [{ ...key, ...part, only: isCompared && (own.compared.length > 0 || part.only.high > 0) ? part.only : null }];
+  };
+  const isIn = (week: string) => ({ at }: Placed): boolean => at !== null && mondayOf(at) === week;
+  const weeks = [...new Set([...entries.attempts, ...entries.findings].flatMap(({ at }) => (at === null ? [] : [mondayOf(at)])))].sort().reverse();
+  return [{
+    id, ...row, only: isCompared ? row.only : null,
+    by_size: SIZES.flatMap((size) => partOf({ size }, (entry) => entry.size === size)), by_week: weeks.flatMap((week) => partOf({ week }, isIn(week))),
   }];
 }
 
-// The two reviews and then the readers of plans. Each has a row when the period has an attempt or a
-// finding of it. costs are the job's costs as the rest of Stats counts them, so the dollars of the Claude
-// review agree. They leave out an attempt of no time and an unknown cost, so such an attempt adds the
-// unknown part.
-export function reviewCheckRows(jobs: ReadonlyArray<{ checks: JobReviewChecks; costs: readonly CostEntry[] }>, plans: PlanChecks, inPeriod: (at: string | null) => boolean): ReviewCheckRow[] {
-  const by = <Id>(id: Id) => ({ check, at }: { check: Id; at: string | null }): boolean => check === id && inPeriod(at);
-  const rounds = jobs.some(({ checks }) => checks.compared.some(inPeriod));
-  const reviews = REVIEW_CHECKS.flatMap((id) => {
-    const attempts = jobs.flatMap(({ checks }) => checks.attempts.filter(by(id)));
-    const costs = jobs.flatMap((job) => job.costs.filter(({ role, at }) => role === id && inPeriod(at)).map(({ usd }) => usd));
-    return rowOf<ReviewCheck>(id, attempts, jobs.flatMap(({ checks }) => checks.findings.filter(by(id))), [...costs, ...attempts.flatMap(({ usd }) => (usd === null ? [null] : []))], rounds);
+// The rows of the two reviews. size is that of the job's Task and counts for all its rounds. costs are
+// the job's costs as the rest of Stats counts them, so the dollars of the Claude review agree. They leave
+// out an attempt of no time and an unknown cost, so such an attempt adds the unknown part.
+export function reviewCheckRows(jobs: ReadonlyArray<{ checks: JobReviewChecks; costs: readonly CostEntry[]; size: RecordedSize }>, inPeriod: (at: string | null) => boolean): ReviewCheckRow[] {
+  const compared = jobs.flatMap(({ checks, size }) => checks.compared.map((at) => ({ at, size })));
+  return REVIEW_CHECKS.flatMap((id) => {
+    const attempts = jobs.flatMap(({ checks, size }) => checks.attempts.filter(({ check }) => check === id).map((attempt) => ({ ...attempt, size })));
+    const findings = jobs.flatMap(({ checks, size }) => checks.findings.filter(({ check }) => check === id).map((finding) => ({ ...finding, size })));
+    const costs = jobs.flatMap((job) => job.costs.filter(({ role }) => role === id).map(({ at, usd }) => ({ at, usd, size: job.size })));
+    return checkRow<ReviewCheck>(id, { attempts, findings, usd: [...costs, ...attempts.filter(({ usd }) => usd === null)], compared }, inPeriod);
   });
-  return [...reviews, ...plans.ids.flatMap((id) => {
-    const attempts = plans.attempts.filter(by(id));
-    return rowOf<PlanCheckId>(id, attempts, plans.findings.filter(by(id)), attempts.map(({ usd }) => usd), attempts.some(({ compared }) => compared));
-  })];
 }

@@ -1717,6 +1717,10 @@ on, a check that reads only what changed answers it too. An older factory reads 
 start the plan before its check. Its migration from 47 changes nothing: a note without the field needs a check
 of the whole plan.
 
+Version 49 (SF-717): a finding of `rule_checks` in a version's `meta.json` may hold `early`, the mark of its
+rule. An older runner does not read it and would leave that finding to the reviews. Its migration from 48
+changes nothing.
+
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix
@@ -8306,7 +8310,8 @@ as before.
 A rule has an `id` (1 to 64 of `a-z`, `0-9` and `-`, unique in its list), a `message` (one line, at
 most 500 characters: the rule and where it is written; a built-in has its own when none is given),
 optional `paths` and `except` (at most 50 globs relative to the checkout; without `paths` every
-path) and exactly one of:
+path), an optional `early` (`true` or `false`; `true` only for `added_line` and `added_file`) and exactly
+one of:
 
 | Kind | Finds |
 | --- | --- |
@@ -8322,7 +8327,8 @@ is no rules with one problem; a rule that cannot be parsed is one problem naming
 
 `sf checks [workspace]` (a command of `sf serve`, open while `sf update` drains or builds) prints
 the file's path, each workspace's rules (id, kind with its pattern or limit, paths, except, the
-message under it) and the problems; it exits 0 with problems too.
+message under it) and the problems; it exits 0 with problems too. The first line of a rule with
+`"early": true` ends with `early`.
 
 Each published iteration is checked against its workspace's rules (`checkIteration`, called by
 the publish): the iteration's file list and Patch against the job's base, as the reviewers see
@@ -8343,6 +8349,17 @@ the latest record already holds is not named again. `meta.json` records it all a
 (`findings`, `more`, `unchecked`, `problems`); a job whose workspace has neither rules nor such a
 problem gets no section and no record. A Task file that cannot be read at the publish leaves that
 iteration without either (said in the log).
+
+**Before the reviews** (SF-717; ADR 0006, the amendment of 2026-12-29 on SF-710). What a rule with
+`"early": true` finds in a published version goes back to the Implementer right before the reviews of
+that version (`returnsEarly`, src/execution/early-checks.ts), after the own steps behind Implement. All
+of it is one Fix with the title `Checks`. It is no review round, and its ledger entries have the
+reviewer name `Checks`. It holds only what the review round of this version would raise, and only a rule
+and path without an entry in the ledger, whatever the state of that entry. So the same violation goes back
+early once, and one that a review has raised never does. A Fix that an own step asks for goes first, and
+the violations are looked at again in the next version. When the job's workflow has no step that can take
+the Fix, the reviews raise the violations. Each finding in `meta.json` keeps the mark (`early`) that its
+rule had at the publish.
 
 In the review round each finding is a major fix item of the factory, one per rule and path:
 problem `Breaks the workspace's rule <id>.`, expected the rule's message with its lines (or the

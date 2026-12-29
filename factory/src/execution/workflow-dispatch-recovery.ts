@@ -253,7 +253,7 @@ export class WorkflowRecovery implements WorkflowSide {
           return;
         }
         // Preserve a workspace step's saved answer if recovery fails while carrying it out.
-        const kept = await (await import('./own-step.js')).leftAnswerStop(this.#ports, job, error).catch((unread: unknown) => (console.error(unread), undefined));
+        const kept = await (await import('./own-step-recovery.js')).leftAnswerStop(this.#ports, job, error).catch((unread: unknown) => (console.error(unread), undefined));
         const failure = kept ?? (error instanceof FactoryError ? { code: error.code, message: error.message } : { code: 'workflow_recovery_failed', message: `Workflow recovery failed: ${(error as Error).message}`.slice(0, 1000) });
         console.error(error);
         await stopRecovery(this.#ports, job, failure);
@@ -447,7 +447,7 @@ export class WorkflowRecovery implements WorkflowSide {
       if (kind === 'review' || kind === 'say') {
         // Carry out the workspace step's saved answer first, after the command's state checks.
         const current = await this.#store.job(job.workspace, job.ticket);
-        await (await import('./own-step.js')).followLeftAnswer(this.#ports, current, () => this.#guard(current, request));
+        await (await import('./own-step-recovery.js')).followLeftAnswer(this.#ports, current, () => this.#guard(current, request));
       }
       return routeCommand(this.#site(), { workspace: job.workspace, ticket: job.ticket }, request, kind, requestId);
     });
@@ -534,7 +534,7 @@ export class WorkflowRecovery implements WorkflowSide {
     if (decision.kind === 'needs_human') {
       // Preserve specific failure codes when their result records prove them.
       const untested = recoveredUntestedStop(workflow, (await validateRecovery(this.#ports, job).catch(() => undefined))?.checkpoint, decision.source.attempt);
-      const classic = untested ?? (await recoveredE2eStop(this.#ports, job, decision)) ?? (await (await import('./own-step.js')).recoveredOwnStepStop(this.#ports, job, decision));
+      const classic = untested ?? (await recoveredE2eStop(this.#ports, job, decision)) ?? (await (await import('./own-step-recovery.js')).recoveredOwnStepStop(this.#ports, job, decision));
       const stop = workflowStop(decision.reason, decision.at, classic, undefined, job.state === 'running_step');
       const error = stop.kind === 'stop' ? (await decisionRequestFor(this.#ports, job, decision, stop.error)) ?? stop.error : undefined;
       switch (error === undefined ? undefined : stopAction(job.state)) {

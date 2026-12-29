@@ -82,15 +82,40 @@ function ruleWhere(finding: RuleFinding): string {
 
 const ruleProblem = (finding: RuleFinding): string => `${RULE_PROBLEM_PREFIX}${finding.rule}.`;
 
+const ruleItem = (finding: RuleFinding): ReviewItem => ({ severity: 'major', path: finding.path, problem: ruleProblem(finding), expected: `${finding.message}${ruleWhere(finding)}${RULE_ASK}` });
+
 // Include whole-change findings in delta rounds even though '.' is outside the judged paths.
+function judgedFindings(checks: RuleChecks | undefined, judged: readonly string[]): RuleFinding[] {
+  const findings: unknown = checks?.findings;
+  return (Array.isArray(findings) ? findings : []).filter(isFinding).filter((finding) => finding.path === '.' || judged.includes(finding.path));
+}
+
 export function ruleItems(checks: RuleChecks | undefined, judged: readonly string[], ledger: readonly LedgerEntry[]): ReviewItem[] {
   const accepted = new Set(ledger.filter((entry) => entry.status === 'accepted_risk').map(factoryKey));
-  const findings: unknown = checks?.findings;
-  return (Array.isArray(findings) ? findings : []).filter(isFinding)
-    .filter((finding) => finding.path === '.' || judged.includes(finding.path))
-    .map((finding): ReviewItem => ({ severity: 'major', path: finding.path, problem: ruleProblem(finding), expected: `${finding.message}${ruleWhere(finding)}${RULE_ASK}` }))
-    .filter((item) => !accepted.has(factoryKey(item)));
+  return judgedFindings(checks, judged).map(ruleItem).filter((item) => !accepted.has(factoryKey(item)));
 }
+
+// The reviewer name of the entries that no reviewer raised, and the title of their Fix.
+export const CHECKS_NAME = 'Checks';
+
+// What goes back before the reviews: the findings of marked rules that the round would raise and that
+// have no entry yet. Any entry of the same rule and path, whatever its status, leaves it to the reviews.
+export function earlyItems(checks: RuleChecks | undefined, judged: readonly string[], ledger: readonly LedgerEntry[]): ReviewItem[] {
+  const known = new Set(ledger.map(factoryKey));
+  return judgedFindings(checks, judged).filter((finding) => finding.early === true).map(ruleItem).filter((item) => !known.has(factoryKey(item)));
+}
+
+export function earlyEntries(ledger: readonly LedgerEntry[], items: readonly ReviewItem[], iteration: number): { ledger: LedgerEntry[]; items: FixItem[] } {
+  const first = nextNumber(ledger);
+  const numbered = items.map((item, index) => ({ id: `R${first + index}`, item }));
+  return { ledger: [...ledger, ...numbered.map((fixItem) => openEntry(fixItem, CHECKS_NAME, iteration))], items: numbered };
+}
+
+// A new entry. The Fix of the same iteration asks for it.
+const openEntry = ({ id, item }: FixItem, reviewer: string, iteration: number, causedBy = ''): LedgerEntry => ({
+  id, iteration, reviewer, severity: item.severity, path: item.path, problem: item.problem, expected: item.expected,
+  status: 'open', response: '', evidence: '', reopened: 0, asked: iteration, caused_by: causedBy, dispute: null, settled: null,
+});
 
 // Keep all open rule entries when checks are incomplete. Complete checks can clear a finding
 // absent from the record, even when the round reviews only a subset of paths.
@@ -118,7 +143,7 @@ export function fixItemLine({ id, item, userNote, by }: FixItem): string {
   return `[${id}, ${item.severity}] \`${oneLine(item.path)}\`: ${oneLine(item.problem)} Expected: ${oneLine(item.expected)}${user}${raised}`;
 }
 
-export function nextNumber(ledger: LedgerEntry[]): number {
+export function nextNumber(ledger: readonly LedgerEntry[]): number {
   return ledger.reduce((max, entry) => Math.max(max, Number(entry.id.slice(1))), 0) + 1;
 }
 
@@ -439,13 +464,10 @@ export function applyVerdict(input: VerdictInput): Applied {
   const extra = items.filter((item) => factoryItems.has(item));
   let number = nextNumber(ledger);
   const assign = (item: ReviewItem): FixItem => {
-    const id = `R${number}`;
+    const fixItem = { id: `R${number}`, item };
     number += 1;
-    ledger.push({
-      id, iteration: input.iteration, reviewer: input.reviewer, severity: item.severity, path: item.path, problem: item.problem, expected: item.expected,
-      status: 'open', response: '', evidence: '', reopened: 0, asked: input.iteration, caused_by: causedBy(item) ?? '', dispute: null, settled: null,
-    });
-    return { id, item };
+    ledger.push(openEntry(fixItem, input.reviewer, input.iteration, causedBy(item)));
+    return fixItem;
   };
   const blocking = [...blockingItems, ...extra];
   // Close only earlier open reviewer findings that the deciding verdict did not carry forward.

@@ -34,7 +34,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 48);
+    assert.equal(STATE_VERSION, 49);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -915,7 +915,7 @@ test('the migration 34 → 35 keeps an unmarked own attempt and its binding', as
   }
 });
 
-test('the migrations 35 → 48 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
+test('the migrations 35 → 49 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
   const dir = await stateDir();
   try {
     const at = '2026-12-26T10:00:00.000Z';
@@ -939,12 +939,12 @@ test('the migrations 35 → 48 rewrite nothing: the saved answer of a workflow s
     // question (37), hand off a command's files (38), follow a judgement (39), hand off a skill's files
     // (40), read an answer at a used-up edge (41), hand a job from its readers to the Implementer (42),
     // load a command or a question before Implement (43), go through a row of readers after it (44),
-    // run a command and ask a question there (45), hold a plan that waits for a decision (46) or read a
-    // note that allows a follow-up (47).
-    for (const current of [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]) {
+    // run a command and ask a question there (45), hold a plan that waits for a decision (46), read a
+    // note that allows a follow-up (47) or return a marked rule's finding before the reviews (48).
+    for (const current of [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48]) {
       await assert.rejects(checkStateVersion(dir, { current }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new', String(current));
     }
-    assert.equal(await versionIn(dir), '48');
+    assert.equal(await versionIn(dir), '49');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1095,6 +1095,29 @@ test('the migration 46 → 47 rewrites nothing: a queue entry\'s revision, the n
     assert.deepEqual([await files.boundary(ref), await files.attempt(ref, name)], [undefined, undefined]);
     await assert.rejects(checkStateVersion(dir, { current: 46 }), { code: 'state_too_new' });
     assert.equal(await versionIn(dir), '47');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 48 → 49 rewrites nothing: a version\'s record without a mark reads as before, one with a mark reads back, and a runner at 48 refuses the new state', async () => {
+  const dir = await stateDir();
+  try {
+    const path = join(dir, 'jobs', 'app', 'T-1', 'iterations', '001', 'meta.json');
+    const finding = { rule: 'no-todo', message: 'No TODO.', path: 'a.ts', lines: [3], matches: 1 };
+    const meta = (found: object): string => `${JSON.stringify({ n: 1, files: [], truncated: false, rule_checks: { findings: [found], more: 0, unchecked: 0, problems: [] } }, null, 2)}\n`;
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(path, meta(finding));
+    await writeFile(join(dir, STATE_VERSION_FILE), '48\n');
+    assert.deepEqual(await checkStateVersion(dir, { current: 49 }), { found: 48, version: 49, migrated: [48] });
+    assert.equal(await readFile(path, 'utf8'), meta(finding));
+    const jobs = new JobStore(dir);
+    assert.deepEqual((await jobs.readMeta('app', 'T-1', 1)).rule_checks?.findings, [finding]);
+    // What version 49 adds.
+    await writeFile(path, meta({ ...finding, early: true }));
+    assert.deepEqual((await jobs.readMeta('app', 'T-1', 1)).rule_checks?.findings, [{ ...finding, early: true }]);
+    await assert.rejects(checkStateVersion(dir, { current: 48 }), { code: 'state_too_new' });
+    assert.equal(await versionIn(dir), '49');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

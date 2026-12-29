@@ -1,12 +1,16 @@
 // Unit tests of the findings ledger (SF-052, src/ledger.ts): the ids of a Fix section, the Report
 // table (each answer, a contest without evidence, unreadable rows, left on a major), the five rules
 // of a verdict for both reviewers, the user's settlement and the reviewers' prompt;
-// what a clean verdict of the reviewer that decides the round settles.
+// what a clean verdict of the reviewer that decides the round settles; the entries of a Fix of the
+// marked rules before the reviews and what the next round does with them.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { answerFix, applyVerdict, escalationMessage, type EvidenceContext, findEvidence, headings, heldBackNote, type LedgerEntry, ledgerSchema, reportRows, roundProgress, settle, settledLines, unappliedEntries, unsettled, userFixItems } from '../src/ledger.js';
+import { isRealFinding } from '../src/findings-checklist.js';
+import { answerFix, applyVerdict, CHECKS_NAME, earlyEntries, earlyItems, escalationMessage, type EvidenceContext, findEvidence, headings, heldBackNote, type LedgerEntry, ledgerSchema, reportRows, roundProgress, settle, settledLines, unappliedEntries, unsettled, userFixItems } from '../src/ledger.js';
 import { GATE_SCHEMA } from '../src/gate.js';
-import { fixContent, REVIEW_SCHEMA, type ReviewItem, reviewOutput, reviewPrompt, scopeItem, sensitiveItem } from '../src/review.js';
+import { entryOf } from '../src/metrics.js';
+import { earlyFixContent, fixContent, REVIEW_SCHEMA, type ReviewItem, reviewOutput, reviewPrompt, scopeItem, sensitiveItem } from '../src/review.js';
+import type { RuleChecks, RuleFinding } from '../src/rule-checks.js';
 
 const item = (path: string, problem: string, severity: ReviewItem['severity'] = 'major', extra: Partial<ReviewItem> = {}): ReviewItem => ({ path, problem, expected: 'Better.', severity, ...extra });
 
@@ -468,6 +472,67 @@ test('a clean verdict settles nothing from a reviewer that does not decide the r
   // ledger.json of an earlier version (no fixed_by_clean) reads, and so does the new field.
   assert.equal(ledgerSchema.safeParse(open).success, true);
   assert.equal(ledgerSchema.safeParse(settled).success, true);
+});
+
+// A marked or unmarked rule's finding as meta.json saves it.
+const found = (rule: string, path: string, extra: Partial<RuleFinding> = {}): RuleFinding => ({ rule, message: `${rule} says so.`, path, lines: [3, 9], matches: 2, early: true, ...extra });
+const checked = (...findings: RuleFinding[]): RuleChecks => ({ findings, more: 0, unchecked: 0, problems: [] });
+const breaks = (rule: string): string => `Breaks the workspace's rule ${rule}.`;
+
+test('the findings of marked rules that go back before the reviews: those inside the judged paths whose rule and path have no entry yet, whatever its status', () => {
+  const { early: _mark, ...unmarked } = found('todo', 'b.ts');
+  const checks = checked(found('todo', 'a.ts'), unmarked, found('fixme', 'a.ts'), found('todo', 'outside.ts'));
+  const early = (ledger: LedgerEntry[]): string[][] => earlyItems(checks, ['a.ts', 'b.ts'], ledger).map(({ path, problem }) => [path, problem]);
+  assert.deepEqual(early([]), [['a.ts', breaks('todo')], ['a.ts', breaks('fixme')]]);
+  for (const status of ['open', 'fixed', 'contested', 'escalated', 'accepted_risk', 'user_fix', 'left'] as const) {
+    assert.deepEqual(early([entry('R1', status, { problem: breaks('todo') })]), [['a.ts', breaks('fixme')]], status);
+  }
+  // The same rule at another path, and another finding at this path, are other violations.
+  assert.equal(early([entry('R1', 'open', { path: 'c.ts', problem: breaks('todo') }), entry('R2', 'open')]).length, 2);
+  // A record without marks or no record at all.
+  assert.deepEqual([earlyItems(checked(unmarked), ['b.ts'], []), earlyItems(undefined, ['a.ts'], [])], [[], []]);
+});
+
+test('the early Fix: its own first sentence without a reviewer, an ID of its own for each item after the job\'s last one, and open entries of the reviewer Checks', () => {
+  const before = [entry('R7', 'fixed')];
+  const early = earlyEntries(before, earlyItems(checked(found('todo', 'a.ts'), found('sql', 'x.sql', { lines: [] })), ['a.ts', 'x.sql'], before), 2);
+  const ask = 'Change it so the rule holds, or contest a finding the rule should not cover (the user settles it).';
+  assert.equal(earlyFixContent(early.items), [
+    "The workspace's checks found this before the reviews.", '',
+    `1. [R8, major] \`a.ts\`: ${breaks('todo')} Expected: todo says so. Lines 3, 9. ${ask}`,
+    `2. [R9, major] \`x.sql\`: ${breaks('sql')} Expected: sql says so. ${ask}`,
+  ].join('\n'));
+  assert.deepEqual(early.ledger[0], before[0]);
+  assert.deepEqual(early.ledger.slice(1).map((e) => [e.id, e.reviewer, e.severity, e.status, e.iteration, e.asked, e.caused_by]), [['R8', CHECKS_NAME, 'major', 'open', 2, 2, ''], ['R9', CHECKS_NAME, 'major', 'open', 2, 2, '']]);
+  assert.equal(ledgerSchema.safeParse(early.ledger).success, true);
+  // No list of a reviewer's own findings has them, also once they are fixed.
+  assert.deepEqual(early.ledger.slice(1).map((e) => isRealFinding({ ...e, status: 'fixed' })), [false, false]);
+  for (const reviewer of REVIEWERS) {
+    assert.equal(entryOf(early.ledger, 2, { ...early.items[0]!.item }, reviewer), undefined);
+  }
+});
+
+test('the round after an early Fix: a repaired violation is closed, one that stays comes back under its ID, and one contested with evidence is a dispute', async () => {
+  const items = earlyItems(checked(found('todo', 'a.ts')), ['a.ts'], []);
+  const { ledger } = earlyEntries([], items, 1);
+  const next = async (row: string, extra: ReviewItem[]): Promise<ReturnType<typeof applyVerdict>> =>
+    applyVerdict({ ledger: (await answerFix(ledger, row, 1, context)).ledger, items: [], extra, reviewer: 'claude', iteration: 2, decides: true });
+  const row = (said: string): string => `| R1 | ${said} |`;
+
+  const repaired = await next(row('fixed | Removed.'), []);
+  assert.deepEqual([repaired.kind, repaired.ledger.map((e) => [e.id, e.status])], ['clean', [['R1', 'fixed']]]);
+
+  for (const said of ['fixed | Removed.', 'contested | It is right.', 'left | Later.']) {
+    const stays = await next(row(said), items);
+    assert.deepEqual(stays.kind === 'fix' && stays.items.map((fixItem) => [fixItem.id, fixItem.item.path]), [['R1', 'a.ts']], said);
+    assert.deepEqual(stays.ledger.map((e) => [e.id, e.status, e.reviewer]), [['R1', 'open', CHECKS_NAME]]);
+    // The first round of the reviews sets the low, so the early entry is no stalled round.
+    assert.deepEqual([roundProgress(ledger, stays.ledger, undefined).progress, roundProgress(ledger, stays.ledger, undefined).least], [true, 1]);
+  }
+
+  const contested = await next(row('contested | The Task asks for it at a.ts:3.'), items);
+  assert.equal(contested.kind === 'stop' ? contested.code : contested.kind, 'review_disputed');
+  assert.deepEqual(contested.ledger.map((e) => [e.id, e.status, e.reviewer]), [['R1', 'contested', CHECKS_NAME]]);
 });
 
 test('a round that asks for a Fix made progress with a new low of open blocker and major entries and no reopen; the first only sets the low', () => {

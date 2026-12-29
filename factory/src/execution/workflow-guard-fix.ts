@@ -1,4 +1,5 @@
-// Admits and enters a Guard Fix for text that must stay private or for a merge conflict.
+// Admits and enters a Guard Fix for text that must stay private, for a merge conflict, or for what the
+// workspace's checks found before the reviews.
 // Save the Fix before entering it. The decision ID is tied to the iteration so pickup can finish
 // the entry after a cut. The event log tells pickup whether the Fix reached a session.
 import { readFile } from 'node:fs/promises';
@@ -25,19 +26,47 @@ export function guardFixStep(workflow: EffectiveWorkflow, checkpoint: WorkflowCh
   return entryStep(workflow, withFixDue(workflow, checkpoint), job.iteration >= 1);
 }
 
-// Undefined means an old run or a different run of the ticket. Invalid recovery data or a
-// frozen workflow with no eligible entry step throws workflow_recovery_invalid.
-async function admitted(ports: WorkflowPorts, job: Job): Promise<Entry | undefined> {
+const invalid = (): FactoryError => new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
+const isInvalid = (error: unknown): boolean => error instanceof FactoryError && error.code === RECOVERY_INVALID;
+
+// other_run means an old run or a different run of the ticket, and no_step a frozen workflow with no
+// eligible entry step. Invalid recovery data throws workflow_recovery_invalid.
+async function entryOf(ports: WorkflowPorts, job: Job): Promise<Entry | 'other_run' | 'no_step'> {
   const current = (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
   if (current.created_at !== job.created_at || oldRun(current)) {
-    return undefined;
+    return 'other_run';
   }
   const { checkpoint, ...recovery } = await validateRecovery(ports, current);
-  const to = checkpoint === undefined ? undefined : guardFixStep(recovery.snapshot.payload.workflow, checkpoint, current);
-  if (checkpoint === undefined || to === undefined) {
-    throw new FactoryError(RECOVERY_INVALID, RECOVERY_INVALID_MESSAGE);
+  if (checkpoint === undefined) {
+    throw invalid();
   }
-  return { ...recovery, checkpoint, to };
+  const to = guardFixStep(recovery.snapshot.payload.workflow, checkpoint, current);
+  return to === undefined ? 'no_step' : { ...recovery, checkpoint, to };
+}
+
+// Undefined means another run. A workflow with no step for the Fix is refused as invalid data is.
+async function admitted(ports: WorkflowPorts, job: Job): Promise<Entry | undefined> {
+  const entry = await entryOf(ports, job);
+  if (entry === 'no_step') {
+    throw invalid();
+  }
+  return entry === 'other_run' ? undefined : entry;
+}
+
+export type FixAdmission = 'step' | 'no_step' | 'invalid';
+
+// For a Fix that the reviews can raise in its place: whether a step takes it, none can, or the saved
+// workflow data is missing or invalid. An old run or a different run of the ticket has no step for it either.
+// Hold the operation lock from this answer to the saved Fix.
+export async function fixAdmission(ports: WorkflowPorts, job: Job): Promise<FixAdmission> {
+  try {
+    return typeof (await entryOf(ports, job)) === 'string' ? 'no_step' : 'step';
+  } catch (error) {
+    if (isInvalid(error)) {
+      return 'invalid';
+    }
+    throw error;
+  }
 }
 
 // This read-only check can run without the operation lock. Hold it when admitting a Fix to save.
@@ -86,7 +115,7 @@ const stepsOf = (ports: WorkflowPorts): WorkflowSteps => (ports.settings.steps i
 // Hold the operation lock. The job publishes the unreviewed change before entering the round.
 // Pickup can finish the entry after a cut. False means a stop was published.
 export async function enterReview(ports: WorkflowPorts, job: Job): Promise<boolean> {
-  const recovery = await validateRecovery(ports, job).catch((error: unknown) => (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : Promise.reject(error)));
+  const recovery = await validateRecovery(ports, job).catch((error: unknown) => (isInvalid(error) ? undefined : Promise.reject(error)));
   const checkpoint = recovery?.checkpoint;
   if (recovery === undefined || checkpoint === undefined) {
     await stopInvalidRecovery(ports, job);

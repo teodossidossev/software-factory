@@ -73,7 +73,7 @@ test('every command of the CLI is in sf help once, with its usage line; the line
   assert.doesNotMatch(help.stdout, /push again/);
   // As they were written by hand before SF-138.
   assert.ok(lines.includes('  sf queue add <workspace> <ticket> [--at N]            Queue a planned ticket at position N (1-based; default: the end); sf serve starts it by itself when a slot is free, its lands_after tickets are merged, or completed without a change, and the Task check of its current Task file is ready'));
-  assert.ok(lines.some((line) => /^ {2}sf checks \[workspace\] +The rule checks of each workspace \(checks\.json in the configuration directory, read at each use; you edit it\): each rule with its kind, pattern or limit, paths and message, then the file's problems$/.test(line)));
+  assert.ok(lines.some((line) => /^ {2}sf checks \[workspace\] +The rule checks of each workspace \(checks\.json in the configuration directory, read at each use; you edit it\): each rule with its kind, pattern or limit, paths and message, then the file's problems; a line that ends with "early" is a rule that returns its violations to the developer before the reviews$/.test(line)));
   assert.ok(lines.includes('  sf queue on-limit resume-then-queue|resume-only|wait  What happens when a usage limit resets: resume the parked jobs, then start queued tickets again (default); resume them and hold the queue; or hold the queue and let you resume them'));
   assert.ok(lines.includes('  sf settle <workspace> <ticket> <id> accept|fix [note...]  Settle an escalated or contested finding of the ledger (needs_human): accept the risk, or the Implementer must fix it; the job goes on once nothing is left to settle'));
   // The socket's own requests are no commands of the CLI.

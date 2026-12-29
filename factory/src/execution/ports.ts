@@ -81,7 +81,8 @@ export interface SettingsPort {
   // Without steps, skip workflow gating. Without an override, use the launch's settings.
   // freshAt checks if the next attempt starts a fresh session. Omit the step for a Guard Fix.
   // Require takesGuardFix to allow a Guard Fix before saving it. Call enterGuardFix after saving.
-  readonly steps?: Pick<WorkflowSteps, 'gate' | 'override'> & Partial<Pick<WorkflowSteps, 'freshAt' | 'takesGuardFix' | 'enterGuardFix'>>;
+  // Before the Fix of the marked rules, ask fixAdmission instead. When it is absent, the reviews raise the findings.
+  readonly steps?: Pick<WorkflowSteps, 'gate' | 'override'> & Partial<Pick<WorkflowSteps, 'freshAt' | 'takesGuardFix' | 'fixAdmission' | 'enterGuardFix'>>;
 }
 
 // Stopping a runner prevents new work from starting.

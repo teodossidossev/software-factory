@@ -491,20 +491,27 @@ export function itemLine(item: ReviewItem): string {
   return `[${item.severity}] \`${oneLine(item.path)}\`: ${oneLine(item.problem)} Expected: ${oneLine(item.expected)}`;
 }
 
+const reviewBy = (by: string, summary: string): string => `Review by ${by}: ${oneLine(summary) || 'see the items.'}`;
+
 export function fixContent(summary: string, items: FixItem[], by = 'Claude'): string {
-  return fixBody([{ by, summary }], items);
+  return fixBody([reviewBy(by, summary)], items);
 }
 
 export function jointFixContent(claude: string, gate: string, items: FixItem[]): string {
-  return fixBody([{ by: 'Claude', summary: claude }, { by: 'Codex', summary: gate }], items);
+  return fixBody([reviewBy('Claude', claude), reviewBy('Codex', gate)], items);
 }
 
-function fixBody(leads: Array<{ by: string; summary: string }>, items: FixItem[]): string {
+// No reviewer has run for this Fix, so it names none.
+export function earlyFixContent(items: FixItem[]): string {
+  return fixBody(["The workspace's checks found this before the reviews."], items);
+}
+
+function fixBody(leads: string[], items: FixItem[]): string {
   // A user decision makes even a nit mandatory.
   const optional = items.filter((fixItem) => fixItem.item.severity === 'nit' && fixItem.userNote === undefined);
   const blockers = items.filter((fixItem) => !optional.includes(fixItem));
   return [
-    ...leads.map(({ by, summary }) => `Review by ${by}: ${oneLine(summary) || 'see the items.'}`),
+    ...leads,
     '',
     ...blockers.map((fixItem, index) => `${index + 1}. ${fixItemLine(fixItem)}`),
     ...(optional.length > 0 ? ['', 'Nits (optional):', ...optional.map((fixItem, index) => `${blockers.length + index + 1}. ${fixItemLine(fixItem)}`)] : []),

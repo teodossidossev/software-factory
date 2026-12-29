@@ -341,6 +341,20 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .wt-rows > li:last-child { border-bottom: 0; }
 .wt-line { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; min-width: 0; font-size: 14px; }
 .wt-cost { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* The card of the proposals: numbered, each with its amount, its tickets, the change and where it belongs. */
+.wt-proposals { margin: 0; padding: 0 0 0 26px; }
+.wt-proposal { min-width: 0; padding: 10px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.wt-proposal:last-child { border-bottom: 0; }
+.wt-proposal::marker { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.wt-proposal > * { max-width: 900px; }
+.wt-proposal > p { margin: 4px 0; font-size: 14px; }
+.wt-proposal > .wt-line { font-size: 13px; }
+.wt-title { margin: 0; font-size: 15px; font-weight: 700; }
+.wt-proposal > .wt-saving { font-weight: 600; font-variant-numeric: tabular-nums; }
+.wt-proposal > .wt-change { line-height: 1.5; white-space: pre-line; }
+.wt-proposal > .wt-place { font-size: 13px; color: var(--muted); }
+.wt-of { display: inline-flex; gap: 4px; align-items: baseline; min-width: 0; }
+.wt-tried { overflow-wrap: anywhere; }
 /* The workflow's proposals the user confirms (workflow-confirmation.js), above the composer: the
    user's ring dot and You tag in --a-you, the proposals in order, Yes and No; History folded. */
 .wconfirm { flex: none; min-width: 0; max-height: 45vh; overflow-y: auto; margin: 8px max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); padding: 8px 12px; border: 1px solid var(--a-you); border-radius: var(--radius-sm); background: var(--panel); }

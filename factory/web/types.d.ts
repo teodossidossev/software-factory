@@ -1314,8 +1314,48 @@ interface WatcherReading extends WatcherShown {
   archived: boolean;
 }
 
+// A claim that a proposal rests on, as it was when the proposal was made, with its job.
+interface WatcherProof extends WatcherClaim {
+  workspace: string;
+  ticket: string;
+  title: string | null;
+  // created_at of the job.
+  run: string;
+  // What that run is by now. Its ticket can have a newer run.
+  standing: 'current' | 'archived' | 'gone';
+}
+
+// What to change, with what it could have saved at most.
+interface WatcherProposal {
+  title: string;
+  change: string;
+  where: 'ticket' | 'setting';
+  // Null for a setting of all workspaces.
+  workspace: string | null;
+  // Only a setting has one.
+  place: string | null;
+  // The known costs. complete is false when one is missing.
+  usd: number;
+  complete: boolean;
+  waited_ms: number;
+  last_seen: string;
+  proof: WatcherProof[];
+}
+
+// The proposals of the last renewal that succeeded, the one that could have saved most first. They and what
+// tells of that renewal are null while none has. error is that of the last try.
+interface WatcherProposals {
+  tried_at: string;
+  error: string | null;
+  renewed_at: string | null;
+  model: string | null;
+  jobs: number | null;
+  cost: RoundCost | null;
+  proposals: WatcherProposal[] | null;
+}
+
 // The answer of api/watcher: the readings of the period, the newest first, with what they cost and what
-// their jobs had cost.
+// their jobs had cost. The proposals are the same for every period and workspace.
 interface WatcherPayload {
   generated_at: string;
   period: { from: string; to: string };
@@ -1324,6 +1364,8 @@ interface WatcherPayload {
   cost: RoundCost;
   job: RoundCost;
   readings: WatcherReading[];
+  // Null when none were tried yet.
+  proposals: WatcherProposals | 'unreadable' | null;
 }
 
 interface GoalsMeasure {

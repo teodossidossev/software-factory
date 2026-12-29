@@ -1,7 +1,7 @@
 // stats-page.js, the page of Stats: one period of weeks for the workspace of the top bar. It reads the
 // weekly delivery, the jobs with their warnings, and why jobs were expensive or had stopped apart, so each
 // part shows when it comes and fails alone. goals.js draws the first part, reports.js the second,
-// watcher.js the third. The tile of the period's cost comes from the jobs and stands first among the
+// watcher.js the third with the proposals that come in the same answer. The tile of the period's cost comes from the jobs and stands first among the
 // weekly tiles, also before any answer.
 'use strict';
 
@@ -18,13 +18,14 @@ interface StPart<T> {
 type StPartName = 'delivery' | 'jobs' | 'watcher';
 const stPart = <T>(): StPart<T> => ({ key: null, data: null, error: null, reading: false, auto: false, load: 0 });
 
-// panel: the week whose Tasks are open. again: the wait before the part of an older week is read once
-// more. The period, the sort and the open disclosures stay while the dashboard is open.
+// panel: the week whose Tasks are open. proposals: those of the last answer of api/watcher, whatever it was
+// asked for, undefined before the first. again: the wait before the part of an older week is read once more. The period, the sort and the open disclosures stay while the dashboard is open.
 const st: {
   weeks: 6 | 12;
   delivery: StPart<GoalsPayload>;
   jobs: StPart<StatsPayload>;
   watcher: StPart<WatcherPayload>;
+  proposals: WatcherPayload['proposals'] | undefined;
   again: ReturnType<typeof setTimeout> | null;
   sort: { key: StSortKey; desc: boolean };
   jobsAll: boolean;
@@ -32,7 +33,7 @@ const st: {
   open: Set<string>;
   panel: string | null;
 } = {
-  weeks: 6, delivery: stPart(), jobs: stPart(), watcher: stPart(), again: null, sort: { key: 'started', desc: true }, jobsAll: false, watcherAll: false, open: new Set(), panel: null,
+  weeks: 6, delivery: stPart(), jobs: stPart(), watcher: stPart(), proposals: undefined, again: null, sort: { key: 'started', desc: true }, jobsAll: false, watcherAll: false, open: new Set(), panel: null,
 };
 
 const ST_PARTS: Readonly<Record<StPartName, { title: string; waiting: string }>> = {
@@ -276,7 +277,7 @@ const stFind = (key: string): HTMLElement | undefined => [...byId('stats-view').
 // Where the focus goes when a redraw took away what had it: to the heading of its part, or to the
 // summary of the disclosure that held it.
 const ST_FOCUS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/^(run-|sort-|jobs-all|scroll-jobs)/, 'st-jobs'], [/^(warn-|archived|rules|retry-jobs)/, 'st-warnings'], [/^(watch-|retry-watcher)/, 'st-watcher'],
+  [/^(run-|sort-|jobs-all|scroll-jobs)/, 'st-jobs'], [/^(warn-|archived|rules|retry-jobs)/, 'st-warnings'], [/^prop-/, 'st-proposals'], [/^(watch-|retry-watcher)/, 'st-watcher'],
   [/^(week-|panel-|scroll-|check-)/, 'tables'],
 ];
 function stRefocus(key: string): void {
@@ -526,7 +527,7 @@ function stNotes(data: StatsPayload): HTMLElement[] {
     ...(notes.truncated > 0 ? [`Only the newest 1000 jobs are counted; ${notes.truncated} older ones are left out.`] : []),
     ...(notes.unreadable > 0 ? [`${notes.unreadable} files could not be read and are left out.`] : []),
     ...(notes.events_skipped > 0 ? [`${notes.events_skipped} event logs are too large to read; their tokens and time to ready are missing.`] : []),
-    ...(notes.digest_excluded ? ['Digests have no workspace and are not counted here.'] : []),
+    ...(notes.digest_excluded ? ['Digests and the watcher\'s proposals have no workspace and are not counted here.'] : []),
   ];
   if (lines.length === 0) {
     return [];
@@ -590,6 +591,7 @@ function renderStats(): void {
   }
   const page = byId('stats-view');
   const closed = stReadOpen();
+  st.proposals = st.watcher.data === null ? st.proposals : st.watcher.data.proposals;
   const { delivery: { data: delivery }, jobs: { data: jobs } } = st;
   // The answer lists the Mondays newest first.
   const shown = delivery?.overview.weeks.slice(0, st.weeks) ?? [];
@@ -604,7 +606,7 @@ function renderStats(): void {
     body.append(...glCharts(delivery, shown));
   }
   body.append(stStatus('jobs'));
-  body.append(...(jobs === null ? [] : [stWarnings(jobs)]), wtCard(), ...(jobs === null ? [] : [stJobs(jobs)]));
+  body.append(...(jobs === null ? [] : [stWarnings(jobs)]), ...wtProposals(), wtCard(), ...(jobs === null ? [] : [stJobs(jobs)]));
   if (delivery !== null || jobs !== null) {
     body.append(stNumbers([...(jobs === null ? [] : [stPeriodJobs(jobs), stReviewChecks(jobs), ...stCompletedRuns(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown))]));
   }

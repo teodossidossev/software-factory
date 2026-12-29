@@ -1,6 +1,6 @@
 // The sample answers of the three reads of Stats: the weekly delivery (api/goals), the jobs with their
-// warnings (api/stats) and why jobs were expensive or had stopped (api/watcher). They follow the asked
-// workspace, and the second and third also the asked weeks.
+// warnings (api/stats) and why jobs were expensive or had stopped, with what to change (api/watcher). They
+// follow the asked workspace, and the second and third also the asked weeks. The proposals follow neither.
 /// <reference path="../web/types.d.ts" />
 import { PUSHED_EXPLANATION } from './dashboard-fixture-causes.js';
 import { at, DAY } from './dashboard-fixture-streams.js';
@@ -160,6 +160,44 @@ const READINGS: readonly WatcherReading[] = [
   },
 ];
 const readingsOf = (from: string, workspace: string | null): WatcherReading[] => READINGS.filter((one) => one.read_at.slice(0, 10) >= from && (workspace === null || workspace === one.workspace));
+// What the last renewal of the proposals cost. It belongs to no workspace.
+const RENEWED_AT = at('05:20');
+const RENEWAL_USD = 0.32;
+const sampleProof = (job: { workspace: string; ticket: string; title: string; run: string; archived: boolean }, claim: WatcherClaim): WatcherProof => {
+  const { archived, ...of } = job;
+  return { ...of, ...claim, standing: archived ? 'archived' : 'current' };
+};
+const SF_90 = { workspace: FACTORY_WORKSPACE, ticket: 'SF-90', title: 'Count the rounds of a gate', run: at('09:00', '2026-12-02'), archived: true };
+const SF_82 = { workspace: WS, ticket: 'SF-82', title: 'Open a project without an error', run: at('09:00', '2026-11-25'), archived: true };
+const SF_3 = { workspace: WS, ticket: 'SF-3', title: 'Say goodbye', run: PUSHED_EXPLANATION.run, archived: false };
+// The one that could have saved most first: one with jobs of two workspaces, one of waiting alone, and one
+// whose job has no saving that was counted.
+const PROPOSALS: WatcherProposals = {
+  tried_at: RENEWED_AT, error: null, renewed_at: RENEWED_AT, model: PUSHED_EXPLANATION.model, jobs: 3, cost: { usd: RENEWAL_USD, complete: true },
+  proposals: [
+    {
+      title: 'Show which tests a change needs before it is handed over',
+      change: 'Add a list of the tests that cover the changed files to the first message of a job. The job can then run them before the review begins. Next time a missing test is found at once and not by the third review.',
+      where: 'ticket', workspace: FACTORY_WORKSPACE, place: null, usd: 7.7, complete: true, waited_ms: 7_800_000, last_seen: at('14:20', '2026-12-04'),
+      proof: [
+        sampleProof(SF_90, { kind: 'repeated_work', text: 'Three rounds went into tests that the review asked for one after the other.', quote: 'R3 is open again: the second gate still has no test.', guess: false, round: 4, at: at('12:40', '2026-12-02') }),
+        sampleProof(SF_82, { kind: 'repeated_work', text: 'The same test failed twice, because it was not run before the review.', quote: 'The project test fails: expected 0 errors, found 1.', guess: false, round: 2, at: at('13:05', '2026-11-25') }),
+      ],
+    },
+    {
+      title: 'Say in each Task what happens when a value is missing',
+      change: 'Add one line to the instructions for writing Tasks: “For every input, say what happens when it is empty.” The question is then answered before the job begins.',
+      where: 'setting', workspace: null, place: 'the instructions for writing Tasks', usd: 0, complete: true, waited_ms: 4_200_000, last_seen: at('16:00', '2026-12-09'),
+      proof: [sampleProof(SF_3, PUSHED_EXPLANATION.claims[0]!)],
+    },
+    {
+      title: 'Install a browser where the tests run',
+      change: 'Add a browser to the setup of the workspace. A test that needs one runs at its first try.',
+      where: 'ticket', workspace: WS, place: null, usd: 0, complete: true, waited_ms: 0, last_seen: at('16:00', '2026-12-09'),
+      proof: [sampleProof(SF_3, PUSHED_EXPLANATION.claims[2]!)],
+    },
+  ],
+};
 const readingsUsd = (readings: readonly WatcherReading[]): number => readings.reduce((total, { cost }) => total + (cost.usd ?? 0), 0);
 const gateTokens = (tokens: number): StatsGateTokens => ({ input: tokens * 0.9, cached_input: tokens * 0.3, output: tokens * 0.1 });
 const sum = (rows: readonly StatsJobRow[], pick: (row: StatsJobRow) => number): number => rows.reduce((total, row) => total + pick(row), 0);
@@ -237,6 +275,7 @@ export function watcherAnswer(weeks: 6 | 12, workspace: string | null): WatcherP
   const readings = readingsOf(from, workspace);
   return {
     generated_at: GENERATED, period: { from, to: DAY }, on: true, cost: { usd: readingsUsd(readings), complete: true }, job: { usd: readings.reduce((total, { job }) => total + (job.usd ?? 0), 0), complete: true }, readings,
+    proposals: PROPOSALS,
   };
 }
 
@@ -251,7 +290,11 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
   const completed = ended.flatMap(({ completed_at: end, created_at, cost_usd }) => (end === undefined ? [] : [{ created_at, completed_at: end, cost: { usd: cost_usd, complete: true } }]));
   const completedNumbers = completedRuns(completed, Array.from({ length: weeks * 7 }, (_, index) => dayPlus(from, index)));
   const readings = readingsOf(from, workspace);
+  const renewals = workspace === null ? [{ ...costOf([]), watcher: RENEWAL_USD }] : [];
   const cost = costOf(started, readings);
+  renewals.forEach(({ watcher }) => {
+    cost.watcher += watcher;
+  });
   const checks = { runs: sum(started, (job) => job.plan_checks), usd: checksUsd(started) };
   const overTwo = started.filter((job) => job.iterations > 2).length;
   const tokens = sum(started, (job) => job.codex_tokens);
@@ -272,13 +315,14 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
     days_rows: [
       ...started.map((job) => ({ day: job.created_at.slice(0, 10), cost: costOf([job]), codex_tokens: gateTokens(job.codex_tokens), started: 1 })),
       ...readings.map((one) => ({ day: one.read_at.slice(0, 10), cost: costOf([], [one]), codex_tokens: gateTokens(0), started: 0 })),
+      ...renewals.map((renewal) => ({ day: RENEWED_AT.slice(0, 10), cost: renewal, codex_tokens: gateTokens(0), started: 0 })),
     ].sort((a, b) => a.day.localeCompare(b.day)),
     roles: [
       { role: 'implementer', cost_usd: cost.implementer, complete: true, tokens: { input: 900_000, output: 60_000 }, runs },
       { role: 'claude_review', cost_usd: cost.claude_review, complete: true, tokens: { input: 300_000, output: 20_000 }, runs },
       { role: 'codex_gate', cost_usd: null, complete: true, tokens: gateTokens(tokens), runs },
       { role: 'task_check', cost_usd: cost.task_check, complete: true, tokens: null, runs: checks.runs },
-      { role: 'watcher', cost_usd: cost.watcher, complete: true, tokens: null, runs: readings.length },
+      { role: 'watcher', cost_usd: cost.watcher, complete: true, tokens: null, runs: readings.length + renewals.length },
     ],
     by_workspace: [WS, FACTORY_WORKSPACE].filter(shows).map((name) => {
       const own = started.filter((job) => job.workspace === name);

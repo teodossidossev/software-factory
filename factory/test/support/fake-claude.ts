@@ -31,6 +31,9 @@
 // A run whose schema is the watcher's (a summary and claims) is a reading of an ended job: its script
 // comes from $HOME/fake-watcher.json ({"readings": [...]}, through $HOME/fake-watcher.count), it logs to
 // $HOME/fake-watcher.log, and by default it gives one claim that quotes the first text of its data.
+// A run whose schema has proposals is a renewal of the watcher's proposals: its script comes from
+// $HOME/fake-proposals.json ({"renewals": [...]}, through $HOME/fake-proposals.count), it logs to
+// $HOME/fake-proposals.log, and by default it gives one proposal with the first claim of its data.
 // A run whose schema is the issue read's (`found` and `attachments`) is an issue read: its script
 // comes from $HOME/fake-issue.json ({"issues": [...]}, through $HOME/fake-issue.count), it logs to
 // $HOME/fake-issue.log, its init lists the servers of --mcp-config, each with the turn's mcpStatus
@@ -182,6 +185,12 @@ function reading(prompt: string): Record<string, unknown> {
   const source = [...pieces, ...stops.map(({ id, message }) => ({ id, text: message }))].find(({ text }) => text !== '')!;
   return { summary: 'The fake read the job.', claims: [{ kind: 'other', text: 'The fake found a cause.', piece: source.id, quote: source.text.slice(0, 40).trim(), guess: false, rounds: [], stops: [] }] };
 }
+function renewal(prompt: string): Record<string, unknown> {
+  const lines = prompt.split('\n');
+  const { claims } = JSON.parse(lines[lines.indexOf('<proposal_data>') + 1]!) as { claims: Array<{ id: string; workspace: string }> };
+  const { id, workspace } = claims[0]!;
+  return { proposals: [{ title: 'The fake proposes a change.', change: 'The fake says what is different.', where: 'ticket', workspace, place: null, claims: [id] }] };
+}
 const ISSUE = { found: true, problem: '', title: 'Export the report as CSV', description: 'Users need the report as CSV.', comments: [], attachments: [] };
 
 // The process that started the fake: while it waits for a waitFile, another parent means that one
@@ -296,11 +305,12 @@ const properties = review ? ((JSON.parse(schema) as { properties?: Record<string
 const explain = review && 'headline' in properties && 'choices' in properties;
 const issue = review && 'found' in properties && 'attachments' in properties;
 const watcher = review && 'summary' in properties && 'claims' in properties;
-const name = issue ? 'fake-issue' : watcher ? 'fake-watcher' : explain ? 'fake-explain' : review ? 'fake-review' : 'fake-claude';
+const proposing = review && 'proposals' in properties;
+const name = issue ? 'fake-issue' : watcher ? 'fake-watcher' : proposing ? 'fake-proposals' : explain ? 'fake-explain' : review ? 'fake-review' : 'fake-claude';
 const controlPath = join(home, `${name}.json`);
 const countPath = join(home, `${name}.count`);
-const control = existsSync(controlPath) ? (JSON.parse(readFileSync(controlPath, 'utf8')) as { turns?: Turn[]; reviews?: Turn[]; explains?: Turn[]; issues?: Turn[]; readings?: Turn[] }) : {};
-const scripted: Turn[] = (issue ? control.issues : watcher ? control.readings : explain ? control.explains : review ? control.reviews : control.turns) ?? [];
+const control = existsSync(controlPath) ? (JSON.parse(readFileSync(controlPath, 'utf8')) as { turns?: Turn[]; reviews?: Turn[]; explains?: Turn[]; issues?: Turn[]; readings?: Turn[]; renewals?: Turn[] }) : {};
+const scripted: Turn[] = (issue ? control.issues : watcher ? control.readings : proposing ? control.renewals : explain ? control.explains : review ? control.reviews : control.turns) ?? [];
 const defaultOutput = issue ? ISSUE : explain ? EXPLANATION : CLEAN;
 // The code reviews that wait for a verdict, in the test's HOME; whether this run is one of them.
 const waitsPath = join(home, 'fake-review-waits');
@@ -686,7 +696,7 @@ async function runReview(prompt: string): Promise<void> {
     await untilTold(() => !existsSync(probed));
   }
   verdict = waitsForVerdict ? givenVerdict() : verdict;
-  const output = (await verdict) ?? turn.output ?? (watcher ? reading(prompt) : defaultOutput);
+  const output = (await verdict) ?? turn.output ?? (watcher ? reading(prompt) : proposing ? renewal(prompt) : defaultOutput);
   out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed.' }] } });
   const subtype = turn.walk !== undefined ? 'error_during_execution' : (turn.subtype ?? 'success');
   if (subtype === 'success' && turn.noOutput !== true && preToolUseHooks.length > 0) {

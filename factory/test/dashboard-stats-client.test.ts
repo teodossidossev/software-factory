@@ -623,18 +623,18 @@ test('stats client: leaving the page drops the read waiting for the end of the 6
   assert.equal(statsReads(page).length, 3);
 });
 
-test('stats client: the order of the page: the tiles, the line that counts the open warnings, the charts, Warnings, the explanations, Jobs, the closed disclosure; the line focuses the Warnings heading and is not there without an open warning', async () => {
+test('stats client: the order of the page: the tiles, the line that counts the open warnings, the charts, Warnings, the proposals once they have come, the explanations, Jobs, the closed disclosure; the line focuses the Warnings heading and is not there without an open warning', async () => {
   const page = await openStats();
   await answer(page, 'delivery', delivery(4));
-  const order = (watcher: string): void => assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.dataset.part ?? node.dataset.st ?? (node.querySelector('h3') === null || node.tagName === 'DETAILS' ? node.className : node.querySelector('h3')!.textContent)), [
-    'st-head', 'delivery', 'st-tiles gl-tiles', 'warn-line', 'st-charts gl-charts', 'jobs', 'Warnings 7', watcher, 'Jobs 9', 'st-numbers',
+  const order = (...watcher: string[]): void => assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.dataset.part ?? node.dataset.st ?? (node.querySelector('h3') === null || node.tagName === 'DETAILS' ? node.className : node.querySelector('h3')!.textContent)), [
+    'st-head', 'delivery', 'st-tiles gl-tiles', 'warn-line', 'st-charts gl-charts', 'jobs', 'Warnings 7', ...watcher, 'Jobs 9', 'st-numbers',
   ]);
   // The words of the wait stand where the card comes.
   order('watcher');
   const nothing = { usd: null, complete: true };
-  page.requests.findLast(({ path }) => path.startsWith('api/watcher'))!.respond(200, { generated_at: payload().generated_at, period: payload().period, on: true, cost: nothing, job: nothing, readings: [] });
+  page.requests.findLast(({ path }) => path.startsWith('api/watcher'))!.respond(200, { generated_at: payload().generated_at, period: payload().period, on: true, cost: nothing, job: nothing, readings: [], proposals: null });
   await page.flush();
-  order('Expensive and stopped jobs 0');
+  order('Proposals 0', 'Expensive and stopped jobs 0');
   assert.equal(body(page).querySelector('details.st-numbers')!.open, false);
   const line = find(page, 'warn-line');
   assert.deepEqual([line.tagName, line.textContent], ['BUTTON', '5 open warnings in this period']);
@@ -1242,7 +1242,7 @@ test('stats client: the notes of a truncated or partial read stay under the jobs
   assert.equal(body(page).children.at(-1), notes);
   assert.deepEqual(notes.querySelectorAll('p').map((p) => p.textContent), [
     'What the whole scan of the jobs left out, whatever the period:', 'Only the newest 1000 jobs are counted; 4 older ones are left out.', '2 files could not be read and are left out.',
-    '1 event logs are too large to read; their tokens and time to ready are missing.', 'Digests have no workspace and are not counted here.',
+    '1 event logs are too large to read; their tokens and time to ready are missing.', 'Digests and the watcher\'s proposals have no workspace and are not counted here.',
   ]);
 });
 

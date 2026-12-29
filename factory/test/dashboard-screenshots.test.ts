@@ -1482,7 +1482,8 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.equal(stats('weeks=12&workspace=fixture').jobs.every((job) => job.workspace === 'fixture'), true);
   // The plan checks, $0.40 for each started job, stand beside the jobs' own cost, which is split four to
   // one: in the roles, the total, the days, the workspaces and the row of their mode. So do the two
-  // readings of the watcher, which api/watcher lists: one of a job whose page has it, one that failed.
+  // readings of the watcher, which api/watcher lists: one of a job whose page has it, one that failed. The
+  // renewal of its proposals, $0.32, belongs to no workspace, so it counts with all of them alone.
   const close = (got: number | null | undefined, wanted: number, name: string): void => assert.ok(typeof got === 'number' && Math.abs(got - wanted) < 1e-9, `${name}: ${got}, not ${wanted}`);
   const pushed = jsonOf('/api/jobs/fixture/SF-3') as JobDetail;
   for (const [query, startedJobs, usd, read, tickets] of [
@@ -1496,17 +1497,22 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     for (const { workspace: _workspace, ticket, title: _title, archived: _archived, ...shown } of readings.readings) {
       assert.deepEqual(ticket === 'SF-3' ? shown : shown.error, ticket === 'SF-3' ? pushed.watcher : 'no claim had a proof', query);
     }
+    const { proposals } = readings;
+    assert.ok(proposals !== null && proposals !== 'unreadable' && proposals.proposals !== null);
+    assert.deepEqual([proposals.cost, proposals.proposals.map(({ where }) => where)], [{ usd: 0.32, complete: true }, ['ticket', 'setting', 'ticket']], query);
+    const renewal = query.includes('workspace=') ? 0 : 0.32;
     const checks = 0.4 * startedJobs;
     const add = (amounts: readonly number[]): number => amounts.reduce((total, amount) => total + amount, 0);
     const role = (name: string) => roles.find((row) => row.role === name);
     assert.deepEqual([totals.jobs_started, role('task_check')?.runs, modes.map(({ mode, runs }) => [mode, runs])], [startedJobs, startedJobs, [['full', startedJobs]]], query);
     close(role('implementer')?.cost_usd, usd * 0.8, `${query}: Implement`);
     close(role('claude_review')?.cost_usd, usd * 0.2, `${query}: the review`);
-    close(role('watcher')?.cost_usd, read, `${query}: the watcher`);
-    close(totals.cost_usd, usd + checks + read, `${query}: the total`);
+    close(role('watcher')?.cost_usd, read + renewal, `${query}: the watcher`);
+    assert.equal(role('watcher')?.runs, tickets.length + (renewal === 0 ? 0 : 1), query);
+    close(totals.cost_usd, usd + checks + read + renewal, `${query}: the total`);
     close(add(roles.map((row) => row.cost_usd ?? 0)), totals.cost_usd, `${query}: the roles`);
     close(add(days.flatMap((row) => Object.values(row.cost))), totals.cost_usd, `${query}: the days`);
-    close(add(own.map((row) => row.total_usd)), totals.cost_usd, `${query}: the workspaces`);
+    close(add(own.map((row) => row.total_usd)), totals.cost_usd - renewal, `${query}: the workspaces`);
     for (const row of own) {
       close(add(Object.values(row.cost)), row.total_usd, `${query}: ${row.workspace}`);
       close(row.cost.task_check, 0.4 * row.jobs_started, `${query}: the plan checks of ${row.workspace}`);

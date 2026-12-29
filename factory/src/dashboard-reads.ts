@@ -34,6 +34,7 @@ import { type CheckMode, type CheckRecord, type CheckVerdict, recordMode, record
 import { jiraSourceOf } from './jira-plan.js';
 import { readVisionPage, VISION_PAGE_CSP } from './vision.js';
 import { followLines } from './watch.js';
+import { shownProposals, type WatcherAnswer } from './watcher-proposals.js';
 import { watcherView } from './watcher-records.js';
 import { SHARED_FILE } from './workflow-source.js';
 
@@ -394,8 +395,9 @@ export function readHandlers(ctx: DashboardContext) {
     await sendJson(res, 200, await stats.compute({ ...period, workspace }));
   }
 
-  // The explanations of expensive and stopped jobs have an address of their own, because the answer of
-  // api/stats holds no text of messages or reviews.
+  // The explanations of expensive and stopped jobs, and the proposals made from them, have an address of
+  // their own, because the answer of api/stats holds no text of messages or reviews. The proposals are the
+  // same for all weeks and workspaces.
   async function watcherRead(res: ServerResponse, query: URLSearchParams): Promise<void> {
     const keys = [...query.keys()];
     const weeks = STATS_WEEKS.find((value) => String(value) === query.get('weeks'));
@@ -404,7 +406,11 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    await hostRead(res, loadRegistry(workflowEditor?.configRoot).then((registry) => watcherView(jobs, { weeks, workspace, on: explainSettings(registry).on, maxJobs: STATS_MAX_JOBS })));
+    const answer = async (): Promise<WatcherAnswer> => {
+      const { on } = explainSettings(await loadRegistry(workflowEditor?.configRoot));
+      return { ...(await watcherView(jobs, { weeks, workspace, on, maxJobs: STATS_MAX_JOBS })), proposals: await shownProposals(ctx.stateDir, jobs) };
+    };
+    await hostRead(res, answer());
   }
 
   async function landingsSearch(res: ServerResponse, query: URLSearchParams): Promise<void> {

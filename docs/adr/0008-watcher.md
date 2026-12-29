@@ -25,7 +25,7 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - **What it reads.** A job after its end, when it was expensive or had stopped. Expensive is the rule of
   the warning, by cost, rounds or Codex tokens against the last 30 finished jobs of the workspace. Stopped
   means that the job waited for a person at least once because of a problem. A usage limit, a question that
-  belongs to its workflow and the review of a ready job are no such stop. While a job stands stopped, the
+  belongs to its workflow, an offer to simplify the change and the review of a ready job are no such stop. While a job stands stopped, the
   explanation of that stop says what it needs, as before. When the service starts, it looks back at the
   last 30 ended jobs of each workspace.
 - **What the model writes.** A short summary and at most six claims: a new request, repeated work, a
@@ -65,6 +65,8 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 - A wait ends at the next change of state, another stop included, or when the job is archived. The hours
   of the waits are those of the ended ones. For an open one the page says since when it waits.
 - A job has the part on its page once it has a round or a stop.
+- The bar above the Stream counts what the Stream shows: its groups and every wait for a person. The part
+  counts published rounds and stops because of a problem, and says so, so the two may differ.
 
 It comes in five parts: the counts on the job's page, the explanations, the proposals, Yes and No, and
 the mark on a job that passes three times its usual while it runs, with a comparison by story points. The

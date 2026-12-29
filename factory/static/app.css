@@ -313,6 +313,10 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .lastreview .lr-note { font-weight: 400; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .lastreview .lr-acts { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; }
 .lastreview .lr-kind { margin: 4px 0 0; font-size: 12px; font-weight: 600; }
+/* The line of a job that is out of the usual before its end, on its card (board-cards.js) and above Rounds
+   and waiting (round-causes.js). It wraps inside both. */
+.unusual { min-width: 0; margin: 0; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--warn); overflow-wrap: anywhere; }
+#job-unusual { flex: none; margin-top: 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 /* Rounds and waiting (round-causes.js): the table of the rounds, then the list of the stops. */
 #round-causes-body { display: grid; gap: 8px; padding-bottom: 8px; font-size: 13px; }
 #round-causes-body p { margin: 0; font-size: 12px; }

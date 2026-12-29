@@ -37,7 +37,7 @@ const READY = jobRow('SF-1', 'Greet the whole world', 'ready_for_human_review', 
   availability: { approve: '', abort: '', say: '' },
 });
 const WORKING = jobRow('SF-2', 'Show the greeting on the start page', 'working', {
-  review: null, now: { who: 'Implementer', what: 'Run the tests of the greeting, the start page and the footer, and list only the ones that fail with their first message', ts: at('11:05') },
+  review: null, cost_usd: 12.4, unusual: 'Out of the usual for its size: $12.40 so far (usual $4.00)', now: { who: 'Implementer', what: 'Run the tests of the greeting, the start page and the footer, and list only the ones that fail with their first message', ts: at('11:05') },
   progress: { steps: [{ text: 'Code', done: false }, { text: 'Review', done: false }], phase: 'code', fix_round: 0, ready_from: at('11:40'), ready_to: at('12:10') },
 });
 const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
@@ -45,7 +45,7 @@ const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
   mr: { host: 'github', number: 42, url: 'https://example.invalid/fixture/pull/42', state: 'merged', merge_commit: BASE, merged_at: at('16:00', '2026-12-09') },
 });
 const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'needs_human', {
-  iteration: 3, claude_review: true, review: null, error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_kind: 'decision', stop_group: 'gate',
+  gate_tokens: 2_100_000, unusual: 'Out of the usual for its size: 2.1M Codex gate tokens (usual 600k) · 2 review findings', iteration: 3, claude_review: true, review: null, error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_kind: 'decision', stop_group: 'gate',
   actions: [
     { action: 'accept', label: 'Accept and prepare MR', primary: true, danger: false }, { action: 'goon', label: 'Tell it to go on', primary: false, danger: false },
     { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true },

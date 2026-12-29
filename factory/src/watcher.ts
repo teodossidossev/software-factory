@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { setImmediate as otherWork } from 'node:timers/promises';
 import { digestSessionOptions } from './digest-run.js';
 import { costSum, type JobCost, keptJobCosts } from './job-cost.js';
-import { comparedJobs, type MeasuredJob, REFERENCE_JOBS, unusualJob } from './job-usual.js';
+import { comparedJobs, jobsToMeasure, type MeasuredJob, sameRun, unusualJob } from './job-usual.js';
 import { type Job, type JobState, type JobStore, TERMINAL_STATES } from './jobs.js';
 import { configDir as defaultConfigDir, explainSettings, type ExplainSettings, loadRegistry } from './registry.js';
 import { runStructuredSession, type StructuredOutcome } from './review.js';
@@ -79,7 +79,6 @@ interface Gathered {
 }
 
 const isEnded = (archived: boolean, state: JobState): boolean => archived || TERMINAL_STATES.includes(state);
-const sameRun = (a: Job, b: Job): boolean => a.workspace === b.workspace && a.ticket === b.ticket && a.created_at === b.created_at;
 const runKey = ({ workspace, ticket, created_at: run }: Job): string => JSON.stringify([workspace, ticket, run]);
 
 // A session that never began has no usage and cost nothing. Null means that the price is not known.
@@ -290,13 +289,13 @@ export class Watcher {
   }
 
   // The last ended jobs of the workspace, the one whose state changed last first, and those that they are
-  // compared with. A run of these leaves itself out, so one more than the reference is measured.
+  // compared with: the last of every size, and the last of the points of each of these jobs.
   async #ended(workspace: string): Promise<{ runs: MeasuredRun[]; compared: MeasuredRun[] }> {
     const ended = (await this.#jobs.listAll()).flatMap(({ job, ...dir }): EndedRun[] => (
       job !== undefined && dir.workspace === workspace && isEnded(dir.archived, job.state) ? [{ ...dir, job }] : []))
       .sort((a, b) => b.job.updated_at.localeCompare(a.job.updated_at));
     const last = ended.slice(0, WATCHED_JOBS);
-    const reference = new Set(comparedJobs(ended.map(({ job }) => job)).slice(0, REFERENCE_JOBS + 1));
+    const reference = new Set(jobsToMeasure(ended.map(({ job }) => job), new Set(last.map(({ job }) => job.points))));
     const measured = new Map<EndedRun, MeasuredRun>();
     for (const dir of ended.filter((one) => last.includes(one) || reference.has(one.job))) {
       measured.set(dir, { ...dir.job, cost: costSum(await keptJobCosts(this.#jobs, workspace, dir.name, dir.job)), dir });

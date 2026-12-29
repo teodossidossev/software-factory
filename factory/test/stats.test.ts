@@ -556,6 +556,35 @@ test('job_unusual: a cost of which a part is not known is "at least" its known s
   ]);
 });
 
+test('job_unusual: a job is compared with the finished ones of its points and the warning says so; with too few of them, or without points, with every size and never with itself', async () => {
+  const env = await newEnv('stats-unusual-points');
+  const jobs = new JobStore(env.state);
+  const make = (workspace: string, ticket: string, cost: number, updated: string, extra: Partial<Job>): Promise<void> => makeJob(jobs, workspace, ticket, [{ ended: updated, cost }], { updated_at: updated, ...extra });
+  const finished = async (workspace: string, count: number, points: 1 | 3 | 5, cost: number): Promise<void> => {
+    for (let n = 1; n <= count; n += 1) {
+      await make(workspace, `P-${points}${n}`, cost, on('2026-10-20'), { state: 'pushed', points });
+    }
+  };
+  await finished('app', 5, 1, 4);
+  await finished('app', 10, 5, 30);
+  await finished('app', 5, 3, 4);
+  await make('app', 'A-1', 13, on('2026-11-06', '15:00'), { points: 1 });
+  await make('app', 'A-3', 13, on('2026-11-06', '14:00'), { points: 3 });
+  await make('app', 'A-5', 40, on('2026-11-06', '13:00'), { points: 5 });
+  for (const [workspace, points] of [['few', { points: 1 }], ['bare', {}]] as const) {
+    await finished(workspace, 4, 1, 4);
+    await finished(workspace, 10, 5, 30);
+    await make(workspace, 'B-1', 91, on('2026-11-06', '12:00'), { state: 'pushed', ...points });
+  }
+  const { warnings } = await stats(env.state, jobs).compute({ days: 7, workspace: null });
+  assert.deepEqual(warnings.map(({ text }) => text).sort(), [
+    'A-1: cost $13.00 (usual $4.00) — compared with the last 5 finished jobs of 1 point of app.',
+    'A-3: cost $13.00 (usual $4.00) — compared with the last 5 finished jobs of 3 points of app.',
+    'B-1: cost $91.00 (usual $30.00) — compared with the last 14 finished jobs of bare.',
+    'B-1: cost $91.00 (usual $30.00) — compared with the last 14 finished jobs of few.',
+  ]);
+});
+
 test('recent only: job and review-churn warnings for jobs updated on the last 7 local days, whatever the period, the stop line from those days too; newest first, ties by ticket; the charts still the period\'s', async () => {
   const env = await newEnv('stats-recent');
   const jobs = new JobStore(env.state);

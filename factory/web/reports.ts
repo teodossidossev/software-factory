@@ -292,9 +292,9 @@ const ST_COLUMNS: ReadonlyArray<{ key: StSortKey; name: string; num: boolean }> 
   { key: 'ticket', name: 'Ticket', num: false }, { key: 'state', name: 'State', num: false }, { key: 'started', name: 'Started', num: false },
   { key: 'rounds', name: 'Rounds', num: true }, { key: 'cost', name: 'Cost', num: true }, { key: 'ready', name: 'Time to ready', num: true },
 ];
-// Keep this copy aligned with the warning rules in src/stats.ts.
+// Keep this copy aligned with the warning rules in src/stats.ts and src/job-usual.ts.
 const ST_RULES = [
-  'A job costs more than three times the median of the last 30 finished jobs of its workspace, and at least $5 (with at least 5 such jobs). Runs completed without a change are not compared.',
+  'A job costs more than three times the median of the last 30 finished jobs of its workspace with the same points, and at least $5. With fewer than 5 of those, or without points, it is compared with the last 30 of every size. At least 5 jobs are needed. Runs completed without a change are not compared.',
   'A job uses more than three times the median Codex gate tokens of those jobs.',
   'A job takes more than three times the median iterations of those jobs, and at least 5.',
   'A job gives one line, which lists each of these measures it is unusual on.',

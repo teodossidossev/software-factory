@@ -68,6 +68,9 @@ const FACTORY_ACTORS: readonly string[] = ['Factory', 'MR writer'];
 // A missing cost_complete field counts as complete.
 const costWords = (job: JobRow, soFar: boolean): string => `${job.cost_complete === false ? 'at least ' : ''}${money(job.cost_usd)}${soFar ? ' so far' : ''}`;
 
+// The server writes the whole line, and only for a job before its end that is out of the usual.
+const unusualLine = (job: JobRow): HTMLElement[] => (typeof job.unusual === 'string' ? [el('div', 'unusual', job.unusual)] : []);
+
 function workingCard(job: JobRow): HTMLLIElement {
   const key = keyOf(job);
   const item = boardCard(key, job.workspace);
@@ -85,7 +88,7 @@ function workingCard(job: JobRow): HTMLLIElement {
     const [from, to] = [localTime(progress.ready_from).slice(11, 16), localTime(progress.ready_to).slice(11, 16)];
     step.append(document.createTextNode(` · ready around ${from === to ? from : `${from}–${to}`}`));
   }
-  item.append(...(landingOf(job) === null ? thinProgress(job) : []), step);
+  item.append(...(landingOf(job) === null ? thinProgress(job) : []), step, ...unusualLine(job));
   if (landingOf(job) !== null) {
     item.append(el('div', 'meta', 'The factory pushes, merges and archives it by itself.'));
   } else if (job.state === 'waiting_limit') {
@@ -235,7 +238,7 @@ function needsCard(job: JobRow, place: 'you' | 'coordinator' | 'folded'): HTMLLI
   const step = nextStep(job);
   // At a used-up cap the card also says what the job asks: which step, how often, and what Yes means.
   const asked = job.state === 'needs_human' && job.stop_code === 'workflow_edge_question' ? [el('div', 'asked', jobStop(job).sentence(job))] : [];
-  item.append(head, el('div', 'title', titleOf(job)), el('div', `say ${step.sayClass}`.trim(), step.say), ...asked);
+  item.append(head, el('div', 'title', titleOf(job)), el('div', `say ${step.sayClass}`.trim(), step.say), ...asked, ...unusualLine(job));
   const position = ownStepPosition(job);
   const facts = place !== 'folded' ? waitingFacts(job) : position !== undefined ? [position] : [];
   if (facts.length > 0) {

@@ -425,6 +425,36 @@ test('board client: a Working card says the step, the thin progress, the ready e
   assert.deepEqual(actions(card(page, 'app/P')), []);
 });
 
+test('board client: a job that is out of the usual says so in a line right under its state, in Working, with the coordinator, in Paused and in Needs you; a card without the line has none', async () => {
+  const unusual = 'Out of the usual for its size: $64.10 (usual $19.00) · 4 your message, 2 review findings';
+  const jobs = [
+    job('W', 'working', { unusual }), job('N', 'working'),
+    job('P', 'paused', { paused: { from: 'working', step: 'turn', at: minutesAgo(1) }, unusual }),
+    job('D', 'needs_human', { error: { code: 'review_churn', message: 'x' }, unusual }),
+    job('R', 'ready_for_human_review', { unusual }), job('H', 'handed_over', { unusual }), job('B', 'ready_for_human_review'),
+  ];
+  const page = await openBoard(jobs, []);
+  groupHead(page, 'working:paused').click();
+  // The class of the line before it, and the line.
+  const lines = (key: string): Array<[string, string]> => {
+    const parts = card(page, key).children as FakeElement[];
+    return parts.flatMap((one, index) => (one.classList.contains('unusual') ? [[parts[index - 1]!.className, one.textContent] as [string, string]] : []));
+  };
+  assert.deepEqual(['app/W', 'app/P', 'app/D', 'app/R', 'app/H'].map(lines), [[['step', unusual]], [['step', unusual]], [['say ask', unusual]], [['say ready', unusual]], [['say ready', unusual]]]);
+  assert.deepEqual([lines('app/N'), lines('app/B')], [[], []]);
+  // A jobs event brings the line and takes it away.
+  page.streams.at(-1)!.emit('jobs', { jobs: [job('W', 'working'), job('N', 'working', { unusual })] });
+  await page.flush();
+  assert.deepEqual([lines('app/W'), lines('app/N')], [[], [['step', unusual]]]);
+
+  const stop = job('C', 'needs_human', { error: { code: 'review_churn', message: 'x' }, unusual });
+  const connected = await openBoard([stop], [], {
+    workspaces: [{ ...workspace('app'), auto_land: true }], answers: { 'api/coordinator': () => coordinatorState({ status: { text: 'At work', at: new Date().toISOString() } }) },
+  });
+  assert.deepEqual(groupKeys(connected, 'working:coordinator'), ['app/C']);
+  assert.equal(part(card(connected, 'app/C'), 'unusual')?.textContent, unusual);
+});
+
 test('board client: the card names who works in bold and what they do in a span beside it, with the whole words in the line\'s title, for the Implementer, the reviews and the factory', async () => {
   const long = `Editing ${'src/deep/'.repeat(20)}greeting.ts`;
   const page = await openBoard([

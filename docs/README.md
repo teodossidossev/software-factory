@@ -31,6 +31,7 @@ The index of `docs/`. Start with the [user guide](guide/README.md).
 | [0005](adr/0005-api-reviewers-and-factory-git.md) | Claude and Codex review; ChatGPT only plans; the factory does Git | accepted |
 | [0006](adr/0006-workflow-engine.md) | A workflow engine runs the steps of a job, written in one YAML file | accepted |
 | [0007](adr/0007-one-bar-above-every-page.md) | One bar above every page of the dashboard, and fewer pages under it | accepted |
+| [0008](adr/0008-watcher.md) | A watcher says why a job was expensive or stopped, and proposes what to change | accepted |
 
 ## History
 

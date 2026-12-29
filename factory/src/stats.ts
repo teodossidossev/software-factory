@@ -211,6 +211,8 @@ export interface StatsPayload {
   completed_runs?: CompletedRuns;
   // The Codex gate first. A review with neither an attempt nor a finding in the period has no row.
   reviews_and_checks: ReviewCheckRow[];
+  // The rounds in which both reviews gave a verdict with a readable end, each on the day of the later one.
+  rounds_compared: number;
   days_rows: DayRow[];
   roles: RoleRow[];
   by_workspace: WorkspaceRow[];
@@ -587,7 +589,7 @@ export class Stats {
     };
     const summary: JobSummary = {
       signature, title: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null,
-      reviewChecks: { attempts: [], findings: [] }, unreadable: 0,
+      reviewChecks: { attempts: [], findings: [], compared: [] }, unreadable: 0,
     };
     const ledger = await attempt(() => jobs.readLedger(workspace, name));
     // A restart archives a job in the state in which it stopped. That run has ended too.
@@ -1159,6 +1161,7 @@ export class Stats {
       totals,
       ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
       reviews_and_checks: reviewCheckRows(read.map(({ summary, costs }) => ({ checks: summary.reviewChecks, costs })), inPeriod),
+      rounds_compared: read.flatMap(({ summary }) => summary.reviewChecks.compared).filter(inPeriod).length,
       days_rows: [...rows.values()],
       roles: [...roles.values()],
       by_workspace: [...byWorkspace.values()].sort((a, b) => a.workspace.localeCompare(b.workspace)).map(({ ready, ...row }) => ({

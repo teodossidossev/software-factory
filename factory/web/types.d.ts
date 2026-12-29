@@ -1196,6 +1196,9 @@ interface StatsReviewCheckRow {
   dropped: number;
   open: number;
   unknown: number;
+  // The serious findings that only this review saw. high adds those that the other may have described
+  // in other words.
+  only: { low: number; high: number };
   // Null when nothing of it is known.
   usd: number | null;
   tokens: number | null;
@@ -1221,6 +1224,9 @@ interface StatsPayload {
   completed_runs?: StatsCompletedRuns;
   // The Codex gate first. A review with neither an attempt nor a finding in the period has no row.
   reviews_and_checks: StatsReviewCheckRow[];
+  // The rounds in which both reviews gave a verdict with a readable end. At 0 what only one of them saw
+  // is not known.
+  rounds_compared: number;
   days_rows: StatsDayRow[];
   roles: StatsRoleRow[];
   by_workspace: StatsWorkspaceRow[];

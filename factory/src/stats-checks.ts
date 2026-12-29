@@ -1,11 +1,14 @@
-// What the Codex gate and the Claude review ran, found and used, from the records that jobs keep.
-// ADR 0006 says what a run and a serious finding are and when a finding is fixed.
+// What the Codex gate and the Claude review ran, found and used, and what only one of them saw, from
+// the records that jobs keep.
+// ADR 0006 says what a run and a serious finding are, when a finding is fixed and which are compared.
 // The answer has counts and amounts only, never the text or the path of a finding.
 import { type CostEntry, costOf } from './job-cost.js';
 import type { JobStore } from './jobs.js';
 import { isFactoryProblem, isSimplification, type LedgerEntry, sameText } from './ledger.js';
 import { iterationResults, type StemmedResults } from './review-result-store.js';
 import { REVIEW_FAILURE_REASONS, type ReviewResult } from './review-results.js';
+import { oneLine, type ReviewItem } from './review.js';
+import { shareItems } from './round.js';
 
 // In the order of the rows.
 export const REVIEW_CHECKS = ['codex_gate', 'claude_review'] as const;
@@ -25,6 +28,9 @@ export interface ReviewCheckRow {
   dropped: number;
   open: number;
   unknown: number;
+  // The serious findings of compared rounds that only this review saw. low has those in files where the
+  // other found nothing serious, high also those that it may have described in other words.
+  only: { low: number; high: number };
   // Null when nothing of it is known. The Codex gate has no dollars and the Claude review no tokens.
   usd: number | null;
   tokens: number | null;
@@ -54,21 +60,25 @@ interface CheckFinding {
   // The end of the round's record in which the reviewer first rated it serious.
   at: string | null;
   end: FindingEnd;
+  // Whether only this reviewer saw it: surely, or perhaps, because the other raised something serious
+  // in a file of it. Null when both saw it or its round is not compared.
+  only: 'surely' | 'perhaps' | null;
 }
 
 export interface JobReviewChecks {
   attempts: CheckAttempt[];
   findings: CheckFinding[];
+  // The end of the later verdict of each round in which both reviews gave one with a readable end. Only
+  // these rounds are compared.
+  compared: string[];
 }
 
 // One entry of a round record's items. A nit raises nothing, but a ledger entry can be its own.
-interface RoundItem {
+interface RoundItem extends ReviewItem {
   check: ReviewCheck;
   round: number;
   at: string | null;
   serious: boolean;
-  path: string;
-  problem: string;
   reopens: string;
 }
 
@@ -131,14 +141,18 @@ function attemptsOf(check: ReviewCheck, files: StemmedResults, record: unknown):
 }
 
 // Undefined without a verdict and its items: such a record does not say what the reviewer raised.
-function itemsOf(check: ReviewCheck, round: number, record: unknown): RoundItem[] | undefined {
+function verdictOf(check: ReviewCheck, round: number, record: unknown): { at: string | null; items: RoundItem[] } | undefined {
   if (!isObject(record) || !hasVerdict(record) || !Array.isArray(record.items)) {
     return undefined;
   }
   const at = isoOf(Date.parse(textOf(record.ended_at)));
-  return record.items.filter(isObject).map((item) => ({
-    check, round, at, serious: item.severity === 'blocker' || item.severity === 'major', path: textOf(item.path), problem: textOf(item.problem), reopens: textOf(item.reopens).trim(),
-  }));
+  const items = record.items.filter(isObject).map((item): RoundItem => {
+    const severity = item.severity === 'blocker' || item.severity === 'major' ? item.severity : 'nit';
+    return {
+      check, round, at, serious: severity !== 'nit', severity, path: textOf(item.path), problem: textOf(item.problem), expected: textOf(item.expected), reopens: textOf(item.reopens).trim(),
+    };
+  });
+  return { at, items };
 }
 
 const samePath = (a: { path: string }, b: { path: string }): boolean => sameText({ path: a.path, problem: '' }, { path: b.path, problem: '' });
@@ -197,17 +211,38 @@ function endOf(entry: LedgerEntry, raised: number, read: readonly number[], ende
   }
 }
 
-function finding(group: readonly RoundItem[], end: FindingEnd): CheckFinding {
-  const first = group.reduce((a, b) => (b.round < a.round ? b : a));
-  return { check: first.check, at: first.at, end };
+// The file of an item: its path without the line, range or column that can stand behind the name.
+const fileOf = ({ path }: RoundItem): string => oneLine(path).replace(/:[0-9]+(?:-[0-9]+|:[0-9]+)?$/, '');
+
+// own are the items of a finding in the round in which its reviewer first rated it serious, a nit too, and
+// others all items of the other reviewer there. isOne says whether two items have one ledger entry. What a
+// joint round takes as one item is one too, also without a ledger.
+function onlyOf(own: readonly RoundItem[], others: readonly RoundItem[], isOne: (a: RoundItem, b: RoundItem) => boolean, ledger: readonly LedgerEntry[]): CheckFinding['only'] {
+  const isShared = (item: RoundItem, other: RoundItem): boolean => {
+    const [claude, gate] = item.check === 'claude_review' ? [item, other] : [other, item];
+    return isOne(item, other) || shareItems([claude], [gate], [...ledger]).shared.size > 0;
+  };
+  if (own.some((item) => others.some((other) => isShared(item, other)))) {
+    return null;
+  }
+  const files = new Set(others.filter(({ serious }) => serious).map(fileOf));
+  return own.some((item) => files.has(fileOf(item))) ? 'perhaps' : 'surely';
 }
 
-function findingsOf(items: readonly RoundItem[], ledger: readonly LedgerEntry[] | undefined, read: readonly number[], ended: boolean): CheckFinding[] {
+function findingsOf(items: readonly RoundItem[], ledger: readonly LedgerEntry[] | undefined, read: readonly number[], compared: ReadonlySet<number>, ended: boolean): CheckFinding[] {
   const serious = items.filter((item) => item.serious);
+  const entries = ledger === undefined ? new Map<RoundItem, LedgerEntry>() : entriesOf(items, ledger);
+  const isOne = (a: RoundItem, b: RoundItem): boolean => entries.has(a) && entries.get(a) === entries.get(b);
+  const finding = (group: readonly RoundItem[], end: FindingEnd): CheckFinding => {
+    const first = group.reduce((a, b) => (b.round < a.round ? b : a));
+    const here = items.filter(({ round }) => round === first.round);
+    const own = here.filter((item) => item.check === first.check && (group.includes(item) || isOne(item, first)));
+    const others = here.filter(({ check }) => check !== first.check);
+    return { check: first.check, at: first.at, end, only: compared.has(first.round) ? onlyOf(own, others, isOne, ledger ?? []) : null };
+  };
   if (ledger === undefined) {
     return alike(serious).map((group) => finding(group, 'unknown'));
   }
-  const entries = entriesOf(items, ledger);
   const alone = serious.filter((item) => !entries.has(item)).map((item) => finding([item], 'unknown'));
   return [...alone, ...[...new Set(entries.values())].flatMap((entry) => {
     const raised = serious.filter((item) => entries.get(item) === entry);
@@ -222,22 +257,28 @@ export async function readReviewChecks(jobs: JobStore, workspace: string, name: 
   const attempts: CheckAttempt[] = [];
   const items: RoundItem[] = [];
   const read: number[] = [];
+  const compared = new Map<number, string>();
   for (let round = 1; round <= job.iteration; round += 1) {
     const files = await iterationResults(jobs, workspace, name, round);
     const records: Record<ReviewCheck, unknown> = {
       codex_gate: await jobs.readGate(workspace, name, round).catch(() => undefined),
       claude_review: await jobs.readReview(workspace, name, round).catch(() => undefined),
     };
+    const ends: string[] = [];
     for (const check of REVIEW_CHECKS) {
       attempts.push(...attemptsOf(check, files, records[check]));
-      const raised = itemsOf(check, round, records[check]);
-      if (raised !== undefined) {
+      const verdict = verdictOf(check, round, records[check]);
+      if (verdict !== undefined) {
         read.push(round);
-        items.push(...raised);
+        items.push(...verdict.items);
+        ends.push(...(verdict.at === null ? [] : [verdict.at]));
       }
     }
+    if (ends.length === REVIEW_CHECKS.length) {
+      compared.set(round, ends.sort().at(-1)!);
+    }
   }
-  return { attempts, findings: findingsOf(items, ledger, read, job.ended) };
+  return { attempts, findings: findingsOf(items, ledger, read, new Set(compared.keys()), job.ended), compared: [...compared.values()] };
 }
 
 const known = (values: ReadonlyArray<number | null>): number | null => values.reduce((sum, value) => (value === null ? sum : (sum ?? 0) + value), null);
@@ -260,9 +301,11 @@ export function reviewCheckRows(jobs: ReadonlyArray<{ checks: JobReviewChecks; c
     };
     const lacksUsd = id === 'claude_review' && attempts.some(({ usd }) => usd === null);
     const ends = (...wanted: FindingEnd[]): number => findings.filter(({ end }) => wanted.includes(end)).length;
+    const low = findings.filter(({ only }) => only === 'surely').length;
     return [{
       id, runs: attempts.filter(({ run }) => run !== null).length, failed: attempts.filter(({ run }) => run === 'failed').length,
       serious: findings.length, fixed: ends('fixed', 'inferred'), inferred: ends('inferred'), dropped: ends('dropped'), open: ends('open'), unknown: ends('unknown'),
+      only: { low, high: low + findings.filter(({ only }) => only === 'perhaps').length },
       usd: known(amounts.usd), tokens: known(amounts.tokens), seconds: known(amounts.seconds),
       at_least: (['usd', 'tokens', 'seconds'] as const).filter((amount) => amounts[amount].includes(null) || (amount === 'usd' && lacksUsd)),
     }];

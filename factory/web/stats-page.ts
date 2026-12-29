@@ -398,32 +398,38 @@ function stCheckAmount(row: StatsReviewCheckRow, amount: 'usd' | 'tokens' | 'sec
   return `${row.at_least.includes(amount) ? 'At least ' : ''}${words}`;
 }
 
-function stCheckCells(row: StatsReviewCheckRow, name: string): string[] {
-  const { runs, failed, serious, fixed, inferred, dropped, open, unknown } = row;
+// compared: the period has a round that both reviews read, so the row says what only this one saw.
+function stCheckCells(row: StatsReviewCheckRow, name: string, compared: boolean): string[] {
+  const { runs, failed, serious, fixed, inferred, dropped, open, unknown, only: { low, high } } = row;
   const cost = row.id === 'codex_gate' ? 'tokens' : 'usd';
   const perFix = fixed === 0 ? 'Nothing fixed' : row[cost] === null && row.seconds === null ? 'Not known' : `${stCheckAmount(row, cost, fixed)} · ${stCheckAmount(row, 'seconds', fixed)}`;
   return [
     name, `${runs}${failed > 0 ? ` (${failed} failed)` : ''}`,
     `${serious}${open > 0 ? `, ${open} still open` : ''}${unknown > 0 ? `, ${unknown} with an unknown end` : ''}`,
-    `${fixed}${inferred > 0 ? `, ${inferred} of them inferred` : ''}`, String(dropped), stCheckAmount(row, cost), stCheckAmount(row, 'seconds'), perFix,
+    `${fixed}${inferred > 0 ? `, ${inferred} of them inferred` : ''}`, String(dropped),
+    ...(compared ? [low === high ? String(low) : `${low} to ${high}`] : []), stCheckAmount(row, cost), stCheckAmount(row, 'seconds'), perFix,
   ];
 }
 
 // What the two reviews found, what became of it and what it cost. A review without records in the
 // period has no row and is named below the table.
 function stReviewChecks(data: StatsPayload): HTMLElement {
-  const { reviews_and_checks: rows } = data;
+  const { reviews_and_checks: rows, rounds_compared: rounds } = data;
+  const compared = rounds > 0;
   const section = stSection('Reviews and checks');
   if (rows.length === 0) {
     section.append(el('p', 'muted fs13', 'No review or check has a record in this period.'));
     return section;
   }
-  const cells = ST_CHECKS.flatMap(({ id, name }) => rows.filter((row) => row.id === id).map((row) => stCheckCells(row, name)));
+  const cells = ST_CHECKS.flatMap(({ id, name }) => rows.filter((row) => row.id === id).map((row) => stCheckCells(row, name, compared)));
   const without = ST_CHECKS.filter(({ id }) => !rows.some((row) => row.id === id)).map(({ name }) => name);
   section.append(
-    stTable('checks', ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', 'Cost', 'Time', 'Cost per fix'], cells),
+    stTable('checks', ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', ...(compared ? ['Only this one saw'] : []), 'Cost', 'Time', 'Cost per fix'], cells),
     ...(without.length === 0 ? [] : [el('p', 'muted fs13', `No records in this period: ${without.join(', ')}.`)]),
     el('p', 'muted fs13', 'Serious means blocker or major. Inferred means that a later version was read and nobody raised the finding again.'),
+    el('p', 'muted fs13', compared
+      ? `Both reviews read ${counted(rounds, 'round')}. The lower number counts findings in files where the other found nothing serious, the higher one adds those that it may have described in other words.`
+      : 'No round in this period was read by both reviews, so what only one of them saw is not known.'),
   );
   return section;
 }

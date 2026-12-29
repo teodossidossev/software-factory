@@ -41,9 +41,10 @@ const PAYLOAD = {
   ],
   // The longest words that the cells can hold.
   reviews_and_checks: [
-    { id: 'codex_gate', runs: 440, failed: 13, serious: 214, fixed: 190, inferred: 44, dropped: 12, open: 9, unknown: 3, usd: null, tokens: 331_100_000, seconds: 158_400, at_least: ['tokens', 'seconds'] },
-    { id: 'claude_review', runs: 231, failed: 4, serious: 103, fixed: 88, inferred: 21, dropped: 11, open: 3, unknown: 1, usd: 500.5, tokens: null, seconds: 124_740, at_least: ['usd', 'seconds'] },
+    { id: 'codex_gate', runs: 440, failed: 13, serious: 214, fixed: 190, inferred: 44, dropped: 12, open: 9, unknown: 3, only: { low: 118, high: 163 }, usd: null, tokens: 331_100_000, seconds: 158_400, at_least: ['tokens', 'seconds'] },
+    { id: 'claude_review', runs: 231, failed: 4, serious: 103, fixed: 88, inferred: 21, dropped: 11, open: 3, unknown: 1, only: { low: 27, high: 52 }, usd: 500.5, tokens: null, seconds: 124_740, at_least: ['usd', 'seconds'] },
   ],
+  rounds_compared: 219,
   completed_runs: {
     weeks: [['2026-12-07', 2], ['2026-11-30', 0], ['2026-11-23', 1], ['2026-11-16', 0], ['2026-11-09', 0], ['2026-11-02', 0]].map(([week, count]) => ({ week, count })), median_elapsed_s: 5820, cost_usd: 3.5, cost_complete: false,
   },
@@ -384,7 +385,8 @@ for (const scheme of ['light', 'dark'] as const) {
     await fx.page.locator('#stats details summary').first().click();
     await fx.page.locator('.st-numbers > summary').click();
     const checks = fx.page.locator('.st-numbers-body section').filter({ has: fx.page.getByRole('heading', { name: 'Reviews and checks', exact: true }) });
-    for (const shown of [checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByText('Serious means blocker or major. Inferred means')]) {
+    for (const shown of [checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByText('Serious means blocker or major. Inferred means'),
+      checks.getByRole('columnheader', { name: 'Only this one saw', exact: true }), checks.getByRole('cell', { name: '118 to 163', exact: true }), checks.getByText('Both reviews read 219 rounds. The lower number counts findings')]) {
       assert.equal(await shown.isVisible(), true);
     }
     const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
@@ -392,9 +394,17 @@ for (const scheme of ['light', 'dark'] as const) {
       .map((one) => `#stats ${one}`).join(', ');
     const colours = await coloursOf(fx.page, selector);
     assert.ok(colours.length > 100, `${colours.length} elements`);
+    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.']) {
+      assert.ok(colours.some(({ text }) => text.startsWith(words)), `"${words}" is not among the checked texts`);
+    }
     for (const { text, color, background } of colours) {
       const ratio = contrast(color, background);
       assert.ok(ratio >= 4.5, `"${text}": ${color} on ${background} is ${ratio.toFixed(2)}:1`);
+    }
+    // The open tables scroll inside their boxes, the page never.
+    for (const width of [1280, 390]) {
+      await fx.page.setViewportSize({ width, height: 900 });
+      assert.deepEqual(await overflow(fx.page), { page: 0, content: 0 }, `at ${width} px`);
     }
   });
 }

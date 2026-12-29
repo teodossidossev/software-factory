@@ -724,12 +724,12 @@ test('reviews and checks: the field stands in both forms of the query beside unc
     clock += STATS_CACHE_MS + 1;
     return counter.compute(query);
   };
-  const none = { failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, seconds: 0, at_least: [] };
+  const none = { failed: 0, serious: 0, fixed: 0, inferred: 0, dropped: 0, open: 0, unknown: 0, only: { low: 0, high: 0 }, seconds: 0, at_least: [] };
   const codex = { id: 'codex_gate', ...none, runs: 1, usd: null, tokens: 1100 };
-  const claude = { id: 'claude_review', ...none, runs: 1, serious: 1, open: 1, usd: 0.5, tokens: null };
+  const claude = { id: 'claude_review', ...none, runs: 1, serious: 1, open: 1, only: { low: 1, high: 1 }, usd: 0.5, tokens: null };
   for (const query of [{ weeks: 6 }, { days: 7 }] as const) {
     const payload = await read({ ...query, workspace: null });
-    assert.deepEqual(payload.reviews_and_checks, [codex, claude]);
+    assert.deepEqual([payload.reviews_and_checks, payload.rounds_compared], [[codex, claude], 1]);
     assert.deepEqual([payload.totals.cost_usd, payload.totals.codex_tokens, stage(payload, 'claude_review').runs, stage(payload, 'claude_review').findings.major], [1.5, { input: 1000, cached_input: 200, output: 100 }, 1, 1]);
     assert.equal(JSON.stringify(payload).includes('SECRET-PROBLEM'), false);
   }

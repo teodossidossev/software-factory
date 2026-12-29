@@ -1,7 +1,8 @@
 // "Reviews and checks" of Stats (src/stats-checks.ts), read through the whole of Stats from job
 // directories in Europe/Sofia with a fixed now (2026-11-07 14:00 local, the period 2026-11-01 to
-// 2026-11-07): which attempts are runs, which findings are one and what became of them, the amounts
-// with their unknown parts, the days that count, the workspace and both forms of the query.
+// 2026-11-07): which attempts are runs, which findings are one and what became of them, what only one
+// of the two reviews saw, the amounts with their unknown parts, the days that count, the workspace and
+// both forms of the query.
 import assert from 'node:assert/strict';
 import { chmod, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -201,6 +202,133 @@ test('stats checks: an unreadable ledger leaves every end unknown and joins what
   assert.equal(payload.notes.unreadable, 1);
 });
 
+// What only one of the two reviews saw: [low, high] of each, and the number of the compared rounds.
+interface OnlyCase {
+  name: string;
+  rounds: Round[];
+  // Null for one that cannot be read.
+  ledger: LedgerEntry[] | null;
+  codex: [number, number] | null;
+  claude: [number, number] | null;
+  compared?: number;
+}
+const inB = item('b.ts', 'B.');
+// A finding of a.ts that is reopened in other words, and what its entry then says.
+const again = (problem: string, id = 'R1'): ReviewItem => item('a.ts', problem, 'major', id);
+const reworded = (problem: string, reopened: number): LedgerEntry => entry('R1', 1, 'open', 'a.ts', problem, { reopened });
+const ONLY_CASES: readonly OnlyCase[] = [
+  { name: 'Codex raises a major and Claude nothing', rounds: [{ codex: [A], claude: [] }], ledger: [entry('R1', 1, 'open')], codex: [1, 1], claude: [0, 0] },
+  { name: 'different majors in one file', rounds: [{ codex: [A], claude: [item('a.ts', 'C.')] }], ledger: [entry('R1', 1, 'open'), entry('R2', 1, 'open', 'a.ts', 'C.')], codex: [0, 1], claude: [0, 1] },
+  { name: 'different majors in one file, at a line and at a range', rounds: [{ codex: [item('a.ts:10', 'A.')], claude: [item('a.ts:12-20', 'C.')] }], ledger: [], codex: [0, 1], claude: [0, 1] },
+  { name: 'different majors in one file, one without a line and one at a line and a column', rounds: [{ codex: [A], claude: [item(' a.ts:10:5', 'C.')] }], ledger: [], codex: [0, 1], claude: [0, 1] },
+  { name: 'only the place at the end of a path is left out', rounds: [{ codex: [item('a:1.ts', 'A.')], claude: [item('a:2.ts', 'C.')] }], ledger: [], codex: [1, 1], claude: [1, 1] },
+  ...[[0, 1], [1, 0]].map((order): OnlyCase => ({
+    name: `a finding with items in a.ts and b.ts beside another major in b.ts, the item of ${order[0] === 0 ? 'a.ts' : 'b.ts'} first`,
+    rounds: [{ codex: order.map((index) => [item('a.ts', 'A.', 'major', 'R1'), item('b.ts', 'A.', 'major', 'R1')][index]!), claude: [inB] }],
+    ledger: [entry('R1', 0, 'open'), entry('R2', 1, 'open', 'b.ts', 'B.')], codex: [0, 1], claude: [0, 1],
+  })),
+  { name: 'one of the two items of a finding is raised by Claude too', rounds: [{ codex: [A, item('b.ts', 'B.', 'major', 'R1')], claude: [inB] }], ledger: [entry('R1', 0, 'open')], codex: [0, 0], claude: [0, 0] },
+  { name: 'a finding has a nit in the file of another major', rounds: [{ codex: [A, item('b.ts', 'N.', 'nit', 'R1')], claude: [inB] }], ledger: [entry('R1', 0, 'open'), entry('R2', 1, 'open', 'b.ts', 'B.')], codex: [0, 1], claude: [1, 1] },
+  { name: 'both raise the same path and problem', rounds: [{ codex: [A], claude: [A] }], ledger: [entry('R1', 1, 'open')], codex: [0, 0], claude: [0, 0] },
+  { name: 'both raise the same path and problem and the ledger cannot be read', rounds: [{ codex: [A], claude: [A] }], ledger: null, codex: [0, 0], claude: [0, 0] },
+  { name: 'both reopen one entry in other words and the ledger cannot be read', rounds: [{ codex: [item('a.ts', 'A.', 'major', 'R7')], claude: [item('b.ts', 'B.', 'major', 'R7')] }], ledger: null, codex: [0, 0], claude: [0, 0] },
+  { name: 'one entry matches the words of both, which differ in a capital letter', rounds: [{ codex: [item('a.ts', 'a.')], claude: [A] }], ledger: [entry('R1', 1, 'open')], codex: [0, 0], claude: [0, 0] },
+  { name: 'the words of both differ in a capital letter and the ledger has no entry', rounds: [{ codex: [item('a.ts', 'a.')], claude: [A] }], ledger: [], codex: [0, 1], claude: [0, 1] },
+  { name: 'the words of both differ in a capital letter and the only entry has others', rounds: [{ codex: [item('a.ts', 'a.')], claude: [A] }], ledger: [entry('R1', 1, 'open', 'b.ts', 'A.')], codex: [0, 1], claude: [0, 1] },
+  {
+    name: 'each reopens an entry of the other, in words that differ in a capital letter',
+    rounds: [{ claude: [item('a.ts', 'X.')], codex: [item('a.ts', 'Y.')], day: '10-20' }, { claude: [again('A.', 'R2')], codex: [again('a.')] }],
+    ledger: [reworded('a.', 1), { ...reworded('A.', 1), id: 'R2', reviewer: 'codex' }], codex: [0, 1], claude: [0, 1],
+  },
+  {
+    name: 'a nit of Claude names an entry that keeps other words, and Codex has those of the nit with another capital letter',
+    rounds: [{ claude: [item('a.ts', 'X.')], day: '10-20' }, { claude: [item('a.ts', 'A.', 'nit', 'R1')], codex: [item('a.ts', 'a.')] }],
+    ledger: [entry('R1', 1, 'fixed', 'a.ts', 'X.'), entry('R2', 2, 'open', 'a.ts', 'a.', { reviewer: 'codex' })], codex: [1, 1], claude: [0, 0],
+  },
+  {
+    name: 'Claude names an entry that is still open and keeps its words, and Codex has those of Claude with another capital letter',
+    rounds: [{ claude: [item('a.ts', 'X.')], day: '10-20' }, { claude: [again('A.')], codex: [item('a.ts', 'a.')] }],
+    ledger: [entry('R1', 1, 'open', 'a.ts', 'X.'), entry('R2', 2, 'open', 'a.ts', 'a.', { reviewer: 'codex' })], codex: [0, 1], claude: [0, 0],
+  },
+  {
+    name: 'Claude reopens an entry at another line, which keeps its path, and Codex has the words with another capital letter',
+    rounds: [{ claude: [item('a.ts:10', 'X.')], day: '10-20' }, { claude: [item('a.ts:14', 'A.', 'major', 'R1')], codex: [item('a.ts:14', 'a.')] }],
+    ledger: [entry('R1', 1, 'open', 'a.ts:10', 'A.', { reopened: 1 }), entry('R2', 2, 'open', 'a.ts:14', 'a.', { reviewer: 'codex' })], codex: [0, 1], claude: [0, 0],
+  },
+  { name: 'the same words twice from Claude and once from Codex, without an entry', rounds: [{ codex: [A], claude: [A, A] }], ledger: [], codex: [0, 0], claude: [0, 0] },
+  { name: 'Claude raises it in round 1 and only Codex in round 2', rounds: [{ codex: [], claude: [A] }, { codex: [item('a.ts', 'A.', 'major', 'R1')], claude: [] }], ledger: [entry('R1', 1, 'open')], codex: [1, 1], claude: [1, 1], compared: 2 },
+  { name: 'Codex raises it in rounds 1 and 2 and Claude never', rounds: [{ codex: [A], claude: [] }, { codex: [item('a.ts', 'A.', 'major', 'R1')], claude: [] }], ledger: [entry('R1', 1, 'open')], codex: [1, 1], claude: [0, 0], compared: 2 },
+  { name: 'Codex raises it before the two are compared and again in a compared round', rounds: [{ codex: [A] }, { codex: [item('a.ts', 'A.', 'major', 'R1')], claude: [] }], ledger: [entry('R1', 1, 'open')], codex: [0, 0], claude: [0, 0] },
+  { name: 'Claude has the same words as a nit', rounds: [{ codex: [A], claude: [item('a.ts', 'A.', 'nit')] }], ledger: [entry('R1', 1, 'open')], codex: [0, 0], claude: [0, 0] },
+  { name: 'Claude has another nit in the file', rounds: [{ codex: [A], claude: [item('a.ts', 'N.', 'nit')] }], ledger: [entry('R1', 1, 'open'), entry('R2', 1, 'left', 'a.ts', 'N.', { severity: 'nit' })], codex: [1, 1], claude: [0, 0] },
+  { name: 'only Codex gave a verdict', rounds: [{ codex: [A] }], ledger: [entry('R1', 1, 'open')], codex: [0, 0], claude: null, compared: 0 },
+  {
+    name: 'two findings in a.ts and one in b.ts beside another major in a.ts', rounds: [{ codex: [A, item('a.ts', 'C.'), inB], claude: [item('a.ts', 'D.')] }],
+    ledger: [entry('R1', 1, 'open'), entry('R2', 1, 'open', 'a.ts', 'C.'), entry('R3', 1, 'open', 'b.ts', 'B.'), entry('R4', 1, 'open', 'a.ts', 'D.')], codex: [1, 3], claude: [0, 1],
+  },
+  { name: 'Codex raises words that a reopening replaced earlier', rounds: [{ claude: [A] }, { claude: [again('B.')] }, { claude: [again('C.')], codex: [A] }], ledger: [reworded('C.', 2)], codex: [0, 1], claude: [0, 0] },
+  {
+    name: 'one of two reopenings replaced nothing, and the item of Codex with the words of the first has an entry of its own', rounds: [{ claude: [A] }, { claude: [again('B.')] }, { claude: [again('C.')], codex: [item('a.ts', 'B.')] }],
+    ledger: [reworded('C.', 1), entry('R2', 3, 'open', 'a.ts', 'B.', { reviewer: 'codex' })], codex: [0, 1], claude: [0, 0],
+  },
+  {
+    name: 'one of two reopenings replaced nothing, and the item of Codex with the words of the first names another entry', rounds: [{ claude: [A, item('a.ts', 'C.')] }, { claude: [again('B.')] }, { claude: [again('X.')], codex: [again('B.', 'R2')] }],
+    ledger: [reworded('X.', 1), { ...reworded('B.', 1), id: 'R2' }], codex: [0, 1], claude: [0, 0],
+  },
+  {
+    name: 'a nit that names the entry between two reopenings replaces nothing, and Codex raises words that were replaced earlier',
+    rounds: [{ claude: [A] }, { claude: [again('B.')] }, { claude: [item('a.ts', 'N.', 'nit', 'R1')] }, { claude: [again('C.')], codex: [A] }], ledger: [reworded('C.', 2)], codex: [0, 1], claude: [0, 0],
+  },
+];
+const onlyOf = (payload: StatsPayload, id: ReviewCheckRow['id']): [number, number] | null => {
+  const row = rowOf(payload, id);
+  return row === undefined ? null : [row.only.low, row.only.high];
+};
+for (const [index, { name, rounds, ledger, codex, claude, compared = 1 }] of ONLY_CASES.entries()) {
+  test(`stats checks: what only one review saw: ${name}`, async () => {
+    const env = await newEnv(`stats-checks-only-${index}`);
+    const jobs = new JobStore(env.state);
+    await makeJob(jobs, 'O-1', rounds, ledger ?? []);
+    if (ledger === null) {
+      await writeFile(join(jobs.dir('app', 'O-1'), 'ledger.json'), '{ broken');
+    }
+    const payload = await compute(env.state, jobs);
+    assert.deepEqual([onlyOf(payload, 'codex_gate'), onlyOf(payload, 'claude_review'), payload.rounds_compared], [codex, claude, compared]);
+  });
+}
+
+test('stats checks: a round in which the record of one verdict has no readable end is not compared, and the rest of both rows stays', async () => {
+  const env = await newEnv('stats-checks-only-no-end');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'O-1', [{ codex: [A], claude: [inB], usd: 2 }], [entry('R1', 1, 'open'), entry('R2', 1, 'open', 'b.ts', 'B.')]);
+  // The attempt files keep both runs and amounts, whatever the records say of their end.
+  await attemptFile(jobs, 'O-1', 1, 'codex_gate', { ended: on('11-05'), seconds: 60, status: 'findings', tokens: { input: 100, cached_input: 40, output: 10 } });
+  await attemptFile(jobs, 'O-1', 1, 'claude_review', { ended: on('11-05'), seconds: 60, status: 'findings', usd: 2 });
+  const whole = await compute(env.state, jobs);
+  assert.deepEqual([onlyOf(whole, 'codex_gate'), onlyOf(whole, 'claude_review'), whole.rounds_compared], [[1, 1], [1, 1], 1]);
+  const record = (await jobs.readReview('app', 'O-1', 1))!;
+  await jobs.writeReview('app', 'O-1', 1, { ...record, ended_at: 'no time' } as typeof record);
+  const { reviews_and_checks: rows, rounds_compared: compared } = await compute(env.state, jobs);
+  // Without its day the finding of Claude is in no period.
+  assert.deepEqual([rows, compared], [whole.reviews_and_checks.map((row) => ({ ...row, only: { low: 0, high: 0 }, ...(row.id === 'claude_review' ? { serious: 0, open: 0 } : {}) })), 0]);
+});
+
+test('stats checks: a compared round counts on the day of its later verdict, and a finding on its own', async () => {
+  const env = await newEnv('stats-checks-only-midnight');
+  const jobs = new JobStore(env.state);
+  const [evening, night] = [on('10-31', '23:58'), on('11-01', '00:02')];
+  for (const [workspace, codexEnd, claudeEnd] of [['before', evening, night], ['after', night, evening]] as const) {
+    await makeJob(jobs, 'O-1', [{ codex: [A], claude: [] }], [entry('R1', 1, 'open')], { workspace });
+    await jobs.writeGate(workspace, 'O-1', 1, { ...(await jobs.readGate(workspace, 'O-1', 1))!, started_at: before(codexEnd, 60), ended_at: codexEnd });
+    await jobs.writeReview(workspace, 'O-1', 1, { ...(await jobs.readReview(workspace, 'O-1', 1))!, started_at: before(claudeEnd, 60), ended_at: claudeEnd });
+  }
+  const of = async (workspace: string | null): Promise<unknown[]> => {
+    const payload = await compute(env.state, jobs, { days: 7, workspace });
+    return [payload.rounds_compared, rowOf(payload, 'codex_gate')?.serious ?? 0, onlyOf(payload, 'codex_gate') ?? [0, 0]];
+  };
+  assert.deepEqual([await of('before'), await of('after'), await of(null)], [[1, 0, [0, 0]], [1, 1, [1, 1]], [2, 1, [1, 1]]]);
+});
+
 test('stats checks: an item of an accepted risk stands in items and in dropped of the record and counts once', async () => {
   const env = await newEnv('stats-checks-dropped');
   const jobs = new JobStore(env.state);
@@ -304,7 +432,7 @@ test('stats checks: a cancelled Claude attempt alone gives a row with no run and
   assert.deepEqual((await compute(env.state, jobs)).reviews_and_checks, []);
   await attemptFile(jobs, 'C-1', 1, 'claude_review', { ended: on('11-05'), seconds: 60, status: 'fail', reason: 'cancelled', usd: 0.4 });
   const { reviews_and_checks: rows } = await compute(env.state, jobs);
-  assert.deepEqual(rows, [{ id: 'claude_review', runs: 0, failed: 0, ...ends(0), usd: 0.4, tokens: null, seconds: 60, at_least: [] }]);
+  assert.deepEqual(rows, [{ id: 'claude_review', runs: 0, failed: 0, ...ends(0), only: { low: 0, high: 0 }, usd: 0.4, tokens: null, seconds: 60, at_least: [] }]);
 });
 
 test('stats checks: an attempt file that cannot be read keeps the round\'s record from being a run, while the record\'s findings count; the next readable attempt counts alone', async () => {

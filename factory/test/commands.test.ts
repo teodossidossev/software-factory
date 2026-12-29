@@ -68,8 +68,10 @@ test('every command of the CLI is in sf help once, with its usage line; the line
     const longer = CLI_COMMANDS.filter((other) => other.name.startsWith(`${command.name} `));
     assert.equal(lines.filter((line) => line.startsWith(`  sf ${command.name} `) && !longer.some((other) => line.startsWith(`  sf ${other.name} `))).length, 1, command.name);
   }
+  assert.ok(lines.includes('  sf accept <workspace> <ticket>                        Accept a clean Claude review over a stopped gate (needs_human with gate_rounds, gate_budget or gate_failed) or a ledger stop (review_churn, review_disputed) or the Fix round limit (iteration_limit) or the workspace\'s tests or e2e specs (tests_failed, e2e_failed: without passing them; a check that could not run takes sf retry) and prepare the MR; on simplify_offered: skip the suggestions (listed on the Merge request screen)'));
+  assert.ok(lines.includes('  sf retry <workspace> <ticket>                         Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; a failed push (mr_push_failed) goes again with sf approve --commit; before the first change: run the workflow step again that failed (own_step_failed, own_command_failed), whose command has no result (own_command_unknown) or that its sign-in or sandbox stopped (workflow_auth_refresh_required, sandbox_unavailable)'));
+  assert.doesNotMatch(help.stdout, /push again/);
   // As they were written by hand before SF-138.
-  assert.ok(lines.includes('  sf accept <workspace> <ticket>                        Accept a clean Claude review over a stopped gate (needs_human with gate_rounds, gate_budget or gate_failed) or a ledger stop (review_churn, review_disputed) or the Fix round limit (iteration_limit) or the workspace\'s tests or e2e specs (tests_failed, tests_unavailable, e2e_failed, e2e_unavailable: without passing them) and prepare the MR; on simplify_offered: skip the suggestions (listed on the Merge request screen)'));
   assert.ok(lines.includes('  sf queue add <workspace> <ticket> [--at N]            Queue a planned ticket at position N (1-based; default: the end); sf serve starts it by itself when a slot is free, its lands_after tickets are merged, or completed without a change, and the Task check of its current Task file is ready'));
   assert.ok(lines.some((line) => /^ {2}sf checks \[workspace\] +The rule checks of each workspace \(checks\.json in the configuration directory, read at each use; you edit it\): each rule with its kind, pattern or limit, paths and message, then the file's problems$/.test(line)));
   assert.ok(lines.includes('  sf queue on-limit resume-then-queue|resume-only|wait  What happens when a usage limit resets: resume the parked jobs, then start queued tickets again (default); resume them and hold the queue; or hold the queue and let you resume them'));
@@ -81,6 +83,11 @@ test('every command of the CLI is in sf help once, with its usage line; the line
   // SF-431: no pins group in the table, and no sf pins line in the help.
   assert.deepEqual(COMMAND_LIST.filter((command) => words(command)[0] === 'pins').map((command) => command.name), []);
   assert.ok(!lines.some((line) => /^ {2}sf pins\b/.test(line)), 'sf help has an sf pins line');
+});
+
+test('sf retry: an accepted Retry prints the lines of its reply and does not fail, with an iteration and at a decision alike', () => {
+  assert.deepEqual(answerLines(COMMANDS.retry, { state: 'needs_human', decision: 'x' }, {}), { lines: ['state: needs_human', 'decision: x'], failed: false });
+  assert.deepEqual(answerLines(COMMANDS.retry, { state: 'preparing_mr', iteration: 2, branch: 'T-1-x' }, {}), { lines: ['state: preparing_mr', 'iteration: 2', 'branch: T-1-x'], failed: false });
 });
 
 test('the one argument message of a command is built from its arguments and flags', () => {

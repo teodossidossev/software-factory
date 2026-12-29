@@ -338,13 +338,14 @@ export class MrPart {
     return retry;
   }
 
-  async retryMr(workspaceName: string, ticket: string, byFactory = false): Promise<MrOutcome | { state: JobState; iteration: number; branch: string }> {
+  // An accepted Retry can end in a decision of the workflow, for example a cost stop.
+  async retryMr(workspaceName: string, ticket: string, byFactory = false): Promise<{ state: JobState; iteration: number; branch: string } | { state: JobState; decision: string }> {
     const job = await this.#store.job(workspaceName, ticket);
     refuseOldRun(job);
     if (job.state === 'needs_human' && job.error?.code === 'mr_push_failed') {
       throw new FactoryError('push_approval_required', `The failed push of ${workspaceName}/${ticket} goes again only with your approval of its commit: use Push again on the Merge request screen, or sf approve --commit ${job.prepared_commit ?? '<full OID of the prepared commit>'}.`);
     }
-    return this.#peers.control.request(workspaceName, ticket, { kind: 'retry' }, byFactory) as Promise<{ state: JobState; iteration: number; branch: string }>;
+    return this.#peers.control.request(workspaceName, ticket, { kind: 'retry' }, byFactory) as ReturnType<MrPart['retryMr']>;
   }
 
   // A new iteration published without review must be reviewed before Retry can prepare it.
@@ -355,7 +356,7 @@ export class MrPart {
     const code = job.error?.code;
     const what = `the job is ${job.state}${code !== undefined ? ` (${code})` : ''}`;
     if (!atHeldStep(job) && !atGuardedStop(job) && (job.state !== 'needs_human' || code === undefined || !(MR_RETRY_CODES.includes(code) || code === FLOOR_UNMET))) {
-      throw new FactoryError('invalid_state', `sf retry needs needs_human after a transient MR preparation failure (${MR_RETRY_CODES.join(', ')}) or a failed push (mr_push_failed) or the workflow's quality floor (${FLOOR_UNMET}); ${what}.`);
+      throw new FactoryError('invalid_state', `sf retry needs needs_human after a transient MR preparation failure (${MR_RETRY_CODES.join(', ')}) or the workflow's quality floor (${FLOOR_UNMET}); ${what}.`);
     }
     if (job.mr_conflict_turn) {
       throw new FactoryError('invalid_state', RETRY_NEEDS_REVIEW);

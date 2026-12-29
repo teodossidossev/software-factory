@@ -149,7 +149,7 @@ export const COMMANDS = {
   },
   retry: {
     name: 'retry', args: ['<workspace>', '<ticket>'],
-    description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; before the first change: run the workflow step again that failed (own_step_failed, own_command_failed), whose command has no result (own_command_unknown) or that its sign-in or sandbox stopped (workflow_auth_refresh_required, sandbox_unavailable)',
+    description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; a failed push (mr_push_failed) goes again with sf approve --commit; before the first change: run the workflow step again that failed (own_step_failed, own_command_failed), whose command has no result (own_command_unknown) or that its sign-in or sandbox stopped (workflow_auth_refresh_required, sandbox_unavailable)',
     run: (s, [w = '', t = '']) => s.execution.retryMr(w, t),
   },
   answer: {
@@ -159,7 +159,7 @@ export const COMMANDS = {
   },
   accept: {
     name: 'accept', args: ['<workspace>', '<ticket>'],
-    description: 'Accept a clean Claude review over a stopped gate (needs_human with gate_rounds, gate_budget or gate_failed) or a ledger stop (review_churn, review_disputed) or the Fix round limit (iteration_limit) or the workspace\'s tests or e2e specs (tests_failed, tests_unavailable, e2e_failed, e2e_unavailable: without passing them) and prepare the MR; on simplify_offered: skip the suggestions (listed on the Merge request screen)',
+    description: 'Accept a clean Claude review over a stopped gate (needs_human with gate_rounds, gate_budget or gate_failed) or a ledger stop (review_churn, review_disputed) or the Fix round limit (iteration_limit) or the workspace\'s tests or e2e specs (tests_failed, e2e_failed: without passing them; a check that could not run takes sf retry) and prepare the MR; on simplify_offered: skip the suggestions (listed on the Merge request screen)',
     run: (s, [w = '', t = '']) => s.execution.acceptGate(w, t),
   },
   simplify: {
@@ -541,19 +541,6 @@ function approved(result: Result): Answer {
   };
 }
 
-// A Retry reply with an iteration reports the job state and exits 0 even if the job stops.
-// A push retry succeeds only if the branch was pushed.
-function retried(result: Result): Answer {
-  const lines = resultLines(result);
-  if ('iteration' in result) {
-    return { lines, failed: false };
-  }
-  if (result.state !== 'pushed') {
-    return { lines: [...lines, 'The push failed; fix it and run sf retry again.'], failed: true };
-  }
-  return { lines: [...lines, ...(result.link === undefined ? [NO_MR_LINK] : [])], failed: false };
-}
-
 function mergeRequestShown(command: Command, result: Result): Answer {
   const mr = result.mr as { number: number; url: string; state: string; reused?: boolean; merge_commit?: string | null } | undefined;
   const error = result.error as { code: string; message: string } | undefined;
@@ -633,7 +620,6 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.queueList, (result) => ({ lines: queueLines(result as unknown as QueueView), failed: false })],
   [COMMANDS.approve, approved],
   [COMMANDS.planRefresh, (result) => ({ lines: [...resultLines(result), result.changed === true ? 'Jira plan refreshed.' : 'Jira plan unchanged.'], failed: false })],
-  [COMMANDS.retry, retried],
   [COMMANDS.mrCreate, (result) => mergeRequestShown(COMMANDS.mrCreate, result)],
   [COMMANDS.mrMerge, (result) => mergeRequestShown(COMMANDS.mrMerge, result)],
   [COMMANDS.mrStatus, (result) => mergeRequestShown(COMMANDS.mrStatus, result)],

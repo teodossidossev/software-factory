@@ -1,6 +1,7 @@
 // The proposals of the watcher (ADR 0008): what the model gets of the causes of the last days, the check of
-// its answer, what each proposal could have saved, the file watcher-proposals.json in the state folder, and
-// the proposals in the answer of api/watcher.
+// its answer, what each proposal could have saved, the file watcher-proposals.json in the state folder, which
+// proposal is open, and the proposals in the answer of api/watcher. What the user answers is in
+// watcher-answers.ts.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
@@ -11,8 +12,12 @@ import type { Job, JobStore } from './jobs.js';
 import { dateOf, localTime } from './local-time.js';
 import { proposalsPrompt } from './prompts.js';
 import { parseFrontMatter } from './task-file.js';
-import { CLAIM_KINDS, readWatcher, type WatcherAttempt, type WatcherClaim, type WatcherView } from './watcher-records.js';
+import {
+  answeredClaims, claimKey, type Proposal, type ProposalAnswer, proposalId, proposalSchema, type proofSchema, readAnswers, saveAnswer, type ToldAnswer, unreadableProposals,
+} from './watcher-answers.js';
+import { readWatcher, type WatcherAttempt, type WatcherClaim, type WatcherView } from './watcher-records.js';
 
+export type { Proposal } from './watcher-answers.js';
 export const PROPOSALS_FILE = 'watcher-proposals.json';
 export const MAX_PROPOSALS = 5;
 // The claims and the pushed changes of this many local days go in, today included.
@@ -44,38 +49,6 @@ export const PROPOSALS_SCHEMA: Record<string, unknown> = proposalsSchema;
 const time = z.iso.datetime();
 const usd = z.number().min(0);
 
-const proofSchema = z.object({
-  workspace: z.string(),
-  ticket: z.string(),
-  title: z.string().nullable(),
-  // created_at of the job.
-  run: z.string(),
-  kind: z.enum(CLAIM_KINDS),
-  guess: z.boolean(),
-  text: z.string(),
-  quote: z.string(),
-  round: z.number().int().min(0).nullable(),
-  at: time.nullable(),
-});
-
-const proposalSchema = z.object({
-  title: z.string(),
-  change: z.string(),
-  where: z.enum(['ticket', 'setting']),
-  workspace: z.string().nullable(),
-  // Only a setting has one.
-  place: z.string().nullable(),
-  // What is known of the rounds that its claims opened. complete is false when a cost of them is missing.
-  usd,
-  complete: z.boolean(),
-  // The waiting of the stops that have ended.
-  waited_ms: z.number().min(0),
-  // updated_at of the newest of its jobs.
-  last_seen: time,
-  proof: z.array(proofSchema).min(1),
-});
-export type Proposal = z.output<typeof proposalSchema>;
-
 const fileSchema = z.object({
   // When the last try began. The days of its input count back from here.
   tried_at: time,
@@ -95,13 +68,20 @@ export type ProposalsFile = z.output<typeof fileSchema>;
 
 const proposalsPath = (stateDir: string): string => join(stateDir, PROPOSALS_FILE);
 
-// Never throws. Undefined means that there was no try.
-export async function readProposals(stateDir: string): Promise<ProposalsFile | 'unreadable' | undefined> {
+// ids are those of its proposals, in their order. Never throws. Undefined means that there was no try.
+async function readWithIds(stateDir: string): Promise<{ file: ProposalsFile; ids: string[] } | 'unreadable' | undefined> {
   try {
-    return fileSchema.safeParse(JSON.parse(await readFile(proposalsPath(stateDir), 'utf8'))).data ?? 'unreadable';
+    const stored: unknown = JSON.parse(await readFile(proposalsPath(stateDir), 'utf8'));
+    const { data } = fileSchema.safeParse(stored);
+    return data === undefined ? 'unreadable' : { file: data, ids: ((stored as { proposals: unknown[] | null }).proposals ?? []).map(proposalId) };
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'unreadable';
   }
+}
+
+export async function readProposals(stateDir: string): Promise<ProposalsFile | 'unreadable' | undefined> {
+  const read = await readWithIds(stateDir);
+  return typeof read === 'object' ? read.file : read;
 }
 
 // The first of this many local days that end with the day of now.
@@ -188,6 +168,15 @@ async function runsIn(jobs: JobStore, dirs: readonly RecentDir[]): Promise<Recen
   return runs;
 }
 
+// The runs without the claims of the answered proposals. A reading that has no other claim is no news.
+export function withoutAnswered(runs: readonly RecentRun[], answers: readonly ProposalAnswer[]): RecentRun[] {
+  const answered = answeredClaims(answers);
+  return runs.map((run) => {
+    const claims = run.claims.filter((claim) => !answered.has(claimKey({ ...run, ...claim })));
+    return { ...run, claims, read_at: claims.length > 0 ? run.read_at : null };
+  });
+}
+
 // Whether the last try began on an earlier day than today, or never.
 export const mayTry = (before: ProposalsFile | undefined, now: Date): boolean => before === undefined || dayOf(before.tried_at) < dateOf(now);
 
@@ -208,17 +197,18 @@ export interface ProposalsAsk {
   workspaces: readonly string[];
 }
 
-// The longest prompt that still fits, or why none can be asked. The oldest titles go first, then the last
-// claims.
-export function proposalsAsk(language: string, runs: readonly RecentRun[], workspaces: readonly string[]): ProposalsAsk | { error: string } {
+// The longest prompt that still fits, or why none can be asked. The oldest titles go first, then the oldest
+// answers, then the last claims. told has the newest answer first.
+export function proposalsAsk(language: string, runs: readonly RecentRun[], told: readonly ToldAnswer[], workspaces: readonly string[]): ProposalsAsk | { error: string } {
   const all = runs.flatMap((run) => run.claims.map((claim): GivenClaim => ({ run, claim }))).map((one, index) => [`C${index + 1}`, one] as const);
   const claims = all.map(([id, { run, claim }]) => ({
     id, workspace: run.workspace, ticket: run.ticket, created_at: run.run, kind: claim.kind, guess: claim.guess, text: claim.text, quote: claim.quote,
   }));
   const pushed = runs.filter((run) => run.pushed && run.title !== null).map(({ updated_at, workspace, ticket, title }) => ({ updated_at, workspace, ticket, title }));
-  const prompt = (): string => proposalsPrompt(language, { claims, pushed, workspaces });
+  const answered = [...told];
+  const prompt = (): string => proposalsPrompt(language, { claims, pushed, answered, workspaces });
   let over = prompt().length - MAX_MODEL_INPUT_CHARS;
-  for (const list of [pushed, claims] as unknown[][]) {
+  for (const list of [pushed, answered, claims] as unknown[][]) {
     while (over > 0 && list.length > 0) {
       const last = JSON.stringify(list.pop());
       // The comma before an entry goes with it.
@@ -264,36 +254,79 @@ export function checkedProposals({ proposals }: ProposalsOutput, { given, worksp
   }).sort((a, b) => b.usd - a.usd || b.waited_ms - a.waited_ms);
 }
 
+// ---------- What is open, and an answer ----------
+
+// Whether no answer holds one of its claims, by the claims of the answers.
+const isOpen = ({ proof }: Proposal, answered: ReadonlySet<string>): boolean => !proof.some((claim) => answered.has(claimKey(claim)));
+
+// ticket is the one that was created from the proposal, null without one.
+export function answerProposal(stateDir: string, id: string, answer: ProposalAnswer['answer'], ticket: ProposalAnswer['ticket'] = null): Promise<Pick<ProposalAnswer, 'answer'>> {
+  return saveAnswer(stateDir, { id, answer, ticket }, async (answers) => {
+    const read = await readWithIds(stateDir);
+    if (read === 'unreadable') {
+      throw unreadableProposals();
+    }
+    const proposal = read?.file.proposals?.[read.ids.indexOf(id)];
+    return proposal !== undefined && isOpen(proposal, answeredClaims(answers)) ? proposal : undefined;
+  });
+}
+
 // ---------- The proposals in the answer of api/watcher ----------
+
+type Standing = 'current' | 'archived' | 'gone';
 
 export interface ShownProof extends z.output<typeof proofSchema> {
   // What the run is by now. A ticket can have a newer run.
-  standing: 'current' | 'archived' | 'gone';
+  standing: Standing;
 }
-export interface ShownProposal extends Omit<Proposal, 'proof'> {
+interface ShownText extends Omit<Proposal, 'proof'> {
+  id: string;
   proof: ShownProof[];
+}
+export interface ShownProposal extends ShownText {
+  // No answer holds one of its claims.
+  open: boolean;
+}
+export interface ShownAnswer extends ShownText, Pick<ProposalAnswer, 'answer' | 'at'> {
+  // The one that was created from it. standing: it has a current job, only archived ones, or none.
+  ticket: { workspace: string; ticket: string; standing: Standing } | null;
 }
 export interface ShownProposals extends Omit<ProposalsFile, 'attempts' | 'proposals'> {
   proposals: ShownProposal[] | null;
+  // The newest answer first.
+  answered: ShownAnswer[];
 }
 export interface WatcherAnswer extends WatcherView {
   // Null when there was no try.
   proposals: ShownProposals | 'unreadable' | null;
 }
 
-const runKey = (workspace: string, ticket: string, run: string): string => JSON.stringify([workspace, ticket, run]);
+const keyOf = (...parts: string[]): string => JSON.stringify(parts);
 
+// 'unreadable' when one of the two files is there and cannot be read.
 export async function shownProposals(stateDir: string, jobs: JobStore): Promise<WatcherAnswer['proposals']> {
-  const file = await readProposals(stateDir);
-  if (typeof file !== 'object') {
-    return file ?? null;
+  const [read, answers] = [await readWithIds(stateDir), await readAnswers(stateDir)];
+  if (read === 'unreadable' || answers === 'unreadable') {
+    return 'unreadable';
   }
-  const { attempts: _attempts, proposals, ...rest } = file;
-  const standing = new Map((await jobs.listAll()).flatMap(({ workspace, archived, job }) => (
-    job === undefined ? [] : [[runKey(workspace, job.ticket, job.created_at), archived ? 'archived' : 'current'] as const])));
+  if (read === undefined) {
+    return null;
+  }
+  const { attempts: _attempts, proposals, ...rest } = read.file;
+  // By run, and by ticket, whose current job goes before its archived ones.
+  const standing = new Map<string, Standing>();
+  for (const { workspace, archived, job } of await jobs.listAll()) {
+    if (job !== undefined) {
+      standing.set(keyOf(workspace, job.ticket, job.created_at), archived ? 'archived' : 'current');
+      standing.set(keyOf(workspace, job.ticket), archived ? standing.get(keyOf(workspace, job.ticket)) ?? 'archived' : 'current');
+    }
+  }
+  const of = (...key: string[]): Standing => standing.get(keyOf(...key)) ?? 'gone';
+  const shown = (id: string, proposal: Proposal): ShownText => ({ id, ...proposal, proof: proposal.proof.map((one) => ({ ...one, standing: of(one.workspace, one.ticket, one.run) })) });
+  const held = answeredClaims(answers);
   return {
-    ...rest, proposals: proposals?.map((proposal) => ({
-      ...proposal, proof: proposal.proof.map((one) => ({ ...one, standing: standing.get(runKey(one.workspace, one.ticket, one.run)) ?? 'gone' })),
-    })) ?? null,
+    ...rest,
+    proposals: proposals?.map((proposal, index) => ({ ...shown(read.ids[index]!, proposal), open: isOpen(proposal, held) })) ?? null,
+    answered: answers.map(({ id, answer, at, ticket, proposal }) => ({ ...shown(id, proposal), answer, at, ticket: ticket === null ? null : { ...ticket, standing: of(ticket.workspace, ticket.ticket) } })),
   };
 }

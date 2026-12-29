@@ -396,7 +396,7 @@ export async function startDashboard(
       (req.method === 'GET' ? reads.route(req, res, path, target.searchParams, remote) : posts.handlePost(req, res, workflowOverlayPost(workflowEditor, what.name ?? '', what.way), remote)).catch(failed);
       return;
     }
-    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'coordinator-request' || what.kind === 'ticket-import' || what.kind === 'worklog') {
+    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'coordinator-request' || what.kind === 'watcher-answer' || what.kind === 'ticket-import' || what.kind === 'worklog') {
       if (req.method !== 'POST') {
         empty(res, 405, { allow: 'POST' });
         return;

@@ -191,7 +191,12 @@ async function submitTicket(plan = false): Promise<void> {
   const planned = plan || (owner === 'claude_code' && fieldOf(done.result, 'auto_planner') === true);
   const note = tab === undefined ? '' : await pointPlanningTab(tab, done.key);
   if (planned && owner === 'claude_code') {
-    void tkPlannerStart(done.key);
+    void tkPlannerStart(done.key).then(() => {
+      // The planner's own message takes the place of the one about the ticket, so it says the reason too.
+      if (done.unmarked !== '') {
+        toast({ level: 'warn', text: `${byId('toast-text').textContent}${done.unmarked}` });
+      }
+    });
   }
   const created = `Ticket created: ${fieldOf(done.result, 'path')} in ${fieldOf(done.result, 'workspace') ?? input.workspace} (base ${fieldOf(done.result, 'base')}).${planned ? '' : ' Plan it from its page.'}`;
   finishCreate(submission, done, created, note, planned);
@@ -212,7 +217,7 @@ async function submitCompleteTicket(submission: number, input: { workspace: stri
   state.setupPending.add('ticket-start');
   renderSetup();
   // A newer draft, another page and a question about leaving that stands stay where they are.
-  const alone = (): boolean => submission === state.ticketSubmits && ui.screen === 'new-ticket' && !ntHolds();
+  const alone = (): boolean => nt.submission === submission && ui.screen === 'new-ticket' && !ntHolds();
   let action = 'save screenshot links';
   let draft = done.attached.length + done.failed.length > 0;
   try {
@@ -238,9 +243,10 @@ async function submitCompleteTicket(submission: number, input: { workspace: stri
     });
   } catch (error) {
     // Without an answer the request may have done its work, so nothing is said about a draft.
-    toast({ level: 'error', text: !(error instanceof ActionError) ? `Saved ${ticket}. The request failed (${errorMessage(error)}); it may have taken effect. Its page shows the current state.`
+    const failed = !(error instanceof ActionError) ? `Saved ${ticket}. The request failed (${errorMessage(error)}); it may have taken effect. Its page shows the current state.`
       : draft ? `Saved ${ticket} as a draft. Could not ${action}. ${error.message}${NT_DRAFT_NOTE}`
-        : `Saved ${ticket}. Could not ${action}. ${error.message}` });
+        : `Saved ${ticket}. Could not ${action}. ${error.message}`;
+    toast({ level: 'error', text: `${failed}${done.unmarked}` });
     if (alone()) {
       finishTicketForm(submission, done.key);
     }
@@ -248,6 +254,9 @@ async function submitCompleteTicket(submission: number, input: { workspace: stri
   } finally {
     state.setupPending.delete('ticket-start');
     renderSetup();
+  }
+  if (done.unmarked !== '') {
+    toast({ level: 'warn', text: done.unmarked.trim() });
   }
   if (alone()) {
     showMain('board');
@@ -257,6 +266,8 @@ async function submitCompleteTicket(submission: number, input: { workspace: stri
 interface CreatedDraft {
   result: unknown;
   key: string;
+  // Why the ticket's proposal is not answered, as the end of a message. Empty when nothing is to say.
+  unmarked: string;
   count: number;
   failed: string[];
   attached: string[];
@@ -268,6 +279,9 @@ interface CreatedDraft {
 async function createWithImages(submission: number, body: Readonly<Record<string, unknown>> & { workspace: string; ticket: string }, source: string): Promise<CreatedDraft | undefined> {
   // Mark the submission pending before the first wait to prevent a duplicate create.
   state.setupPending.add('ticket');
+  nt.submission = submission;
+  // The proposal of this draft. The form can hold another one's by the time the answer comes.
+  const { proposal } = nt;
   const sent = ntSent();
   if (await newImagesSettled() || submission !== state.ticketSubmits) {
     state.setupPending.delete('ticket');
@@ -278,29 +292,42 @@ async function createWithImages(submission: number, body: Readonly<Record<string
   const draft = body.outcome !== undefined && sending.length > 0;
   setSetupStatus('ticket-status', { level: 'pending', text: 'Creating the ticket…' });
   renderSetup();
+  const create = (): Promise<unknown> => post('api/tickets', { ...body, ...(draft ? { draft } : {}), ...(proposal === null ? {} : { proposal }) });
   let result: unknown;
   try {
-    result = await post('api/tickets', draft ? { ...body, draft } : body);
+    result = await (proposal === null ? create() : wtAnswering(proposal, create));
   } catch (error) {
     state.setupPending.delete('ticket');
     releaseNewImages();
-    // Report a refusal only on the draft that sent the request.
-    if (submission === state.ticketSubmits) {
+    // Report a refusal on the draft that sent the request, or in a toast when its form was emptied and
+    // left meanwhile. A discarded draft reports none.
+    if (nt.submission === submission) {
       ntRefusal(error, body.workspace, source);
+    } else if (submission === state.ticketSubmits) {
+      const ticket = `${body.workspace}/${body.ticket}`;
+      setSetupStatus('ticket-status', null);
+      toast({ level: 'error', text: error instanceof ActionError ? `${ticket} was not created. ${error.code}: ${error.message}`
+        : `The request to create ${ticket} failed (${errorMessage(error)}); it may have taken effect. The board refreshes on the next change; reload the page to see the current state.` });
     }
     renderSetup();
     return undefined;
   }
   state.setupPending.delete('ticket');
+  const refused = fieldOf(result, 'proposal_error');
+  const unmarked = typeof refused === 'string' ? ` The proposal could not be marked: ${refused}` : '';
   if (submission !== state.ticketSubmits) {
     // The server completed the create. Report it and skip uploads for the discarded draft.
     releaseNewImages();
-    createdBeforeDiscard(result, body.workspace, null, draft ? NT_DRAFT_NOTE : '');
+    createdBeforeDiscard(result, body.workspace, null, draft ? NT_DRAFT_NOTE : '', unmarked);
     renderSetup();
     return undefined;
   }
   store.set(TICKET_WORKSPACE_KEY, body.workspace);
-  ntClearSent(sent);
+  // The form can have been emptied, left and filled again meanwhile, also with the same words.
+  if (nt.submission === submission) {
+    nt.proposal = null;
+    ntClearSent(sent);
+  }
   const key = `${fieldOf(result, 'workspace') ?? body.workspace}/${fieldOf(result, 'ticket') ?? body.ticket}`;
   state.highlight = key;
   state.highlightShown = false;
@@ -314,13 +341,13 @@ async function createWithImages(submission: number, body: Readonly<Record<string
   }
   releaseNewImages();
   if (submission !== state.ticketSubmits) {
-    createdBeforeDiscard(result, body.workspace, uploaded, draft ? NT_DRAFT_NOTE : '');
+    createdBeforeDiscard(result, body.workspace, uploaded, draft ? NT_DRAFT_NOTE : '', unmarked);
     renderSetup();
     return undefined;
   }
   setSetupStatus('ticket-status', null);
   renderSetup();
-  return { result, key, ...uploaded };
+  return { result, key, unmarked, ...uploaded };
 }
 
 // Match ISSUE_KEY_PATTERN in src/issue-import.ts.
@@ -358,22 +385,24 @@ async function submitJiraPlan(): Promise<void> {
 }
 
 // Null means the discard was seen before image uploads started.
-function createdBeforeDiscard(result: unknown, workspace: string, images: { count: number; failed: string[] } | null, note: string): void {
+function createdBeforeDiscard(result: unknown, workspace: string, images: { count: number; failed: string[] } | null, note: string, unmarked: string): void {
   const failed = images?.failed ?? [];
   const sent = images === null || images.count === 0 ? 'No image was attached' : `${counted(images.count - failed.length, 'image')} attached${failed.length > 0 ? ` (not attached: ${failed.join('; ')})` : ''}`;
-  toast({ level: failed.length > 0 ? 'error' : 'ok', text: `Ticket created before the discard: ${fieldOf(result, 'path')} in ${fieldOf(result, 'workspace') ?? workspace}. ${sent} and nothing was started: open it from the board.${note}` });
+  toast({ level: failed.length > 0 ? 'error' : unmarked !== '' ? 'warn' : 'ok', text: `Ticket created before the discard: ${fieldOf(result, 'path')} in ${fieldOf(result, 'workspace') ?? workspace}. ${sent} and nothing was started: open it from the board.${note}${unmarked}` });
 }
 
 // An image upload failure keeps the form open so the user can see what failed.
-// Report it in a toast if a newer submission owns the form.
+// Report it in a toast if the form does not belong to this submission any more.
 function finishCreate(submission: number, done: CreatedDraft, created: string, note: string, planned: boolean): void {
   if (done.failed.length > 0) {
-    setSetupStatus(submission === state.ticketSubmits ? 'ticket-status' : 'toast', { level: 'error', text: `${created} Not attached: ${done.failed.join('; ')}. Add ${done.failed.length === 1 ? 'it' : 'them'} on the ticket's page: paste or drop on its Screenshots card.${note}` });
+    setSetupStatus(nt.submission === submission ? 'ticket-status' : 'toast', { level: 'error', text: `${created} Not attached: ${done.failed.join('; ')}. Add ${done.failed.length === 1 ? 'it' : 'them'} on the ticket's page: paste or drop on its Screenshots card.${note}${done.unmarked}` });
     renderBoard();
     return;
   }
-  toast({ level: 'ok', text: `${created}${done.count > 0 ? ` ${counted(done.count, 'image')} attached.` : ''}${note}` });
-  finishTicketForm(submission, planned ? done.key : null);
+  toast({ level: done.unmarked !== '' ? 'warn' : 'ok', text: `${created}${done.count > 0 ? ` ${counted(done.count, 'image')} attached.` : ''}${note}${done.unmarked}` });
+  if (nt.submission === submission) {
+    finishTicketForm(submission, planned ? done.key : null);
+  }
 }
 
 // Return true when the server confirms the action.

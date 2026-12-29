@@ -1,6 +1,7 @@
 // watcher.js, why a job was expensive or had stopped, and what to change: the explanation with its quotes, on
 // top of "Rounds and waiting" of the job page (round-causes.js), and the cards "Proposals" and "Expensive and
-// stopped jobs" of Stats (stats-page.js). Every text of it is shown as text.
+// stopped jobs" of Stats (stats-page.js), with the user's answers to the proposals. Every text of it is shown
+// as text.
 'use strict';
 
 const WT_KINDS: Readonly<Record<WatcherClaim['kind'], string>> = {
@@ -114,10 +115,144 @@ function wtCard(): HTMLElement {
   return card;
 }
 
+// The answers to the proposals
+
+// A proposal that is shown, open or answered.
+type WtProposal = Omit<WatcherProposal, 'open'>;
+
+// By the ID of the proposal. sending: its answer is on the way. saved: its answer is saved, and the proposals
+// are still those of the reading before it, which drawn holds; those of the next reading are another object.
+// lines: the open lines of Yes, each with the field that takes the text without a clipboard, so that a redraw
+// keeps it.
+const wt: { sending: Set<string>; saved: Set<string>; drawn: WatcherPayload['proposals'] | undefined; lines: Map<string, HTMLTextAreaElement> } = {
+  sending: new Set(), saved: new Set(), drawn: undefined, lines: new Map(),
+};
+const wtOff = (id: string): boolean => wt.sending.has(id) || wt.saved.has(id);
+
+// send answers the proposal: by itself, or with the ticket that is created from it, whose result can say that
+// the answer was not saved. The buttons of the proposal are off meanwhile, and after a saved answer until the
+// next reading has come. While Stats is not open, that is the one with which it opens.
+async function wtAnswering(id: string, send: () => Promise<unknown>): Promise<unknown> {
+  wt.sending.add(id);
+  renderStats();
+  try {
+    const result = await send();
+    if (fieldOf(result, 'proposal_error') === undefined) {
+      wt.saved.add(id);
+      wt.lines.delete(id);
+    }
+    return result;
+  } finally {
+    wt.sending.delete(id);
+    if (ui.screen === 'stats') {
+      stReadPart('watcher');
+      renderStats();
+    }
+  }
+}
+
+async function wtAnswer(proposal: string, answer: 'yes' | 'no'): Promise<void> {
+  const sent = wtAnswering(proposal, () => post('api/watcher/answers', { proposal, answer }));
+  stFind('st-proposals')?.focus();
+  try {
+    await sent;
+  } catch (error) {
+    toast({ level: 'error', text: error instanceof ActionError ? `${error.code}: ${error.message}` : `The request failed (${errorMessage(error)}); it may have taken effect. Refresh on Stats shows the current state.` });
+  }
+}
+
+const WT_PROOF_LINES = 10;
+
+// The change and its proof: a line for each of the first WT_PROOF_LINES claims of its own workspace. All other
+// claims are only counted.
+function wtRequest({ change, workspace, proof }: WtProposal): string {
+  const own = proof.filter((one) => one.workspace === workspace).slice(0, WT_PROOF_LINES);
+  const others = proof.length - own.length;
+  return [
+    change, '', 'Proof:', ...own.map(({ ticket, round, quote }) => `- ${ticket}${round === null ? '' : `, round ${round}`}: “${quote.replace(/\s+/g, ' ')}”`),
+    ...(others === 0 ? [] : [`- ${counted(others, 'other claim')} on the page Stats`]),
+  ].join('\n');
+}
+
+const wtWorkspace = ({ workspace }: WtProposal): WorkspaceRow | undefined => (state.workspaces ?? []).find(({ name }) => name === workspace);
+// Whether Yes opens a line, because New ticket cannot take the change.
+const wtByHand = (proposal: WtProposal): boolean => proposal.where === 'setting' || wtWorkspace(proposal)?.planning_source === 'jira';
+
+// It sends nothing: the ticket that is created answers the proposal, or Done in the line.
+function wtYes(proposal: WtProposal): void {
+  const { id, title, workspace } = proposal;
+  if (wt.lines.delete(id)) {
+    renderStats();
+  } else if (wtByHand(proposal)) {
+    const field = Object.assign(el('textarea', 'copy-fallback'), { rows: 4, readOnly: true, hidden: true });
+    field.setAttribute('aria-label', `The text to copy: ${title}`);
+    field.dataset.st = `prop-text-${id}`;
+    wt.lines.set(id, field);
+    renderStats();
+  } else if (workspace === null || wtWorkspace(proposal) === undefined) {
+    toast({ level: 'error', text: `The workspace ${workspace ?? ''} is not registered, or the page has not read it yet.` });
+  } else {
+    openFilledTicket(id, workspace, title, wtRequest(proposal));
+  }
+}
+
+function wtButton(kind: string, text: string, { id, title }: WtProposal, press: () => void): HTMLButtonElement {
+  const node = button('btn small', text, { st: `prop-${kind}-${id}` });
+  node.setAttribute('aria-label', `${text}: ${title}`);
+  node.disabled = wtOff(id);
+  node.addEventListener('click', press);
+  return node;
+}
+
+function wtYesButton(proposal: WtProposal): HTMLButtonElement {
+  const yes = wtButton('yes', 'Yes', proposal, () => wtYes(proposal));
+  if (wtByHand(proposal)) {
+    yes.setAttribute('aria-expanded', String(wt.lines.has(proposal.id)));
+  }
+  return yes;
+}
+
+// Where the user puts the text by hand. Done takes their word for it.
+function wtHandLine(proposal: WtProposal): HTMLElement[] {
+  const field = wt.lines.get(proposal.id);
+  if (field === undefined) {
+    return [];
+  }
+  const { id, where, title, change, workspace, place } = proposal;
+  const setting = where === 'setting';
+  const text = setting ? change : `${title}\n\n${wtRequest(proposal)}`;
+  const line = el('div', 'wt-hand');
+  line.append(
+    el('span', '', setting ? `Put the change into: ${place ?? ''}.` : `Put the text into a new Jira issue of ${workspace ?? ''}.`),
+    wtButton('copy', 'Copy', proposal, () => copyValue(text, field, (said) => toast({ level: 'info', text: said }))),
+    wtButton('done', 'Done', proposal, () => void wtAnswer(id, 'yes')), field,
+  );
+  return [line];
+}
+
+function wtOpenButtons(proposal: WtProposal): HTMLElement[] {
+  const line = el('div', 'wt-answer');
+  line.append(wtYesButton(proposal), wtButton('no', 'No', proposal, () => void wtAnswer(proposal.id, 'no')));
+  return [line, ...wtHandLine(proposal)];
+}
+
+// What the user answered, and when. A no can become a yes.
+function wtAnsweredLine(proposal: WatcherAnswered): HTMLElement[] {
+  const { id, answer, at, ticket } = proposal;
+  const line = el('div', 'wt-answer');
+  const said = el('span', 'wt-said', `${answer === 'yes' ? 'Yes' : 'No'} on ${localDay(at)}`);
+  if (ticket !== null) {
+    // Without a current job the page's list of the archived tickets says whether there is one to open.
+    said.append(' · ', wtTicket(ticket, ticket.standing === 'current' ? 'current' : 'archived', `prop-made-${id}`));
+  }
+  line.append(said, ...(answer === 'no' ? [wtYesButton(proposal)] : []));
+  return [line, ...(answer === 'no' ? wtHandLine(proposal) : [])];
+}
+
 // The card "Proposals" on Stats
 
 // What the page would show as zero is left out.
-function wtSaving({ usd, complete, waited_ms: waited }: WatcherProposal): string {
+function wtSaving({ usd, complete, waited_ms: waited }: WtProposal): string {
   const parts = [...(money(usd) === money(0) ? [] : [money(usd)]), ...(dur(waited) === dur(0) ? [] : [`${dur(waited)} of waiting`])];
   if (parts.length === 0) {
     return complete ? 'No saving was counted.' : 'The cost of its rounds is not fully known.';
@@ -125,7 +260,7 @@ function wtSaving({ usd, complete, waited_ms: waited }: WatcherProposal): string
   return `Could have saved up to ${parts.join(' and ')}${complete ? '' : ', without the costs that are not known'}.`;
 }
 
-const wtPlace = ({ where, workspace, place }: WatcherProposal): string => (
+const wtPlace = ({ where, workspace, place }: WtProposal): string => (
   where === 'ticket' ? `A ticket in ${workspace ?? ''}` : `A setting${workspace === null ? '' : ` of ${workspace}`}: ${place ?? ''}`);
 
 // Each ticket of a workspace once, in the order of the claims, with its run in the proof that began last.
@@ -142,8 +277,8 @@ function wtTickets(proof: readonly WatcherProof[]): WatcherProof[] {
 }
 
 // id is the same until the next renewal that succeeded, whichever proposals show, so an opened proof stays
-// open until then.
-function wtProposal(proposal: WatcherProposal, id: string): HTMLElement {
+// open until then. foot stands under the proof.
+function wtProposal(proposal: WtProposal, id: string, foot: readonly HTMLElement[]): HTMLElement {
   const { title, change, last_seen: seen, proof } = proposal;
   const several = new Set(proof.map(({ workspace }) => workspace)).size > 1;
   const at = ({ workspace }: WatcherProof): HTMLElement[] => (several ? [el('span', 'st-ws', workspace)] : []);
@@ -160,11 +295,11 @@ function wtProposal(proposal: WatcherProposal, id: string): HTMLElement {
     of.append(wtTicket(one, one.standing, `${id}-claim-${index}`), ...(one.title === null ? [] : [el('span', 'st-jtitle', one.title)]), ...at(one));
     return wtClaim(one, of);
   })));
-  row.append(el('h4', 'wt-title', title), el('p', 'wt-saving', wtSaving(proposal)), from, el('p', 'wt-change', change), el('p', 'wt-place', wtPlace(proposal)), stDisclosure(id, 'Proof', claims));
+  row.append(el('h4', 'wt-title', title), el('p', 'wt-saving', wtSaving(proposal)), from, el('p', 'wt-change', change), el('p', 'wt-place', wtPlace(proposal)), stDisclosure(id, 'Proof', claims), ...foot);
   return row;
 }
 
-// Why no proposal shows. Undefined when one does.
+// Why no open proposal shows. Undefined when one does.
 function wtNoProposal(kept: WatcherPayload['proposals'], shown: number): string | undefined {
   if (kept === 'unreadable') {
     return 'The proposals could not be read.';
@@ -175,19 +310,39 @@ function wtNoProposal(kept: WatcherPayload['proposals'], shown: number): string 
   if (kept.proposals.length === 0) {
     return 'No proposal for the jobs of these days.';
   }
+  if (!kept.proposals.some(({ open }) => open)) {
+    return 'Every proposal is answered.';
+  }
   return shown === 0 ? `No proposal has a ticket of ${state.filter}.` : undefined;
+}
+
+const wtOfFilter = ({ proof }: WtProposal): boolean => state.filter === '' || proof.some(({ workspace }) => workspace === state.filter);
+
+// The closed part with the answered proposals, the newest answer first. Not there without one.
+function wtAnswered({ renewed_at: renewed, answered }: WatcherProposals): HTMLElement[] {
+  const shown = answered.filter(wtOfFilter);
+  if (shown.length === 0) {
+    return [];
+  }
+  const list = el('ul', 'wt-answered');
+  list.append(...shown.map((proposal) => wtProposal(proposal, `prop-answered-${renewed}-${proposal.id}`, wtAnsweredLine(proposal))));
+  return [stDisclosure('prop-answered', `Answered ${shown.length}`, list)];
 }
 
 // The proposals are the same for all weeks and workspaces, so those of the last answer stay while another one
 // is awaited and when it does not come. Nothing stands here before the first.
 function wtProposals(): HTMLElement[] {
   const kept = st.proposals;
+  if (kept !== wt.drawn) {
+    wt.drawn = kept;
+    wt.saved.clear();
+  }
   if (kept === undefined) {
     return [];
   }
   const made = kept === null || kept === 'unreadable' ? null : kept;
   const shown = (made?.proposals ?? []).map((proposal, index) => ({ proposal, id: `prop-${made?.renewed_at}-${index}` }))
-    .filter(({ proposal }) => state.filter === '' || proposal.proof.some(({ workspace }) => workspace === state.filter));
+    .filter(({ proposal }) => proposal.open && wtOfFilter(proposal));
   const card = stCard('Proposals', shown.length, `From the jobs of the 30 days up to the last renewal, whatever weeks are chosen.${state.filter === '' ? '' : ' The amounts include the jobs of other workspaces.'}`, 'st-proposals');
   const none = wtNoProposal(kept, shown.length);
   if (kept === 'unreadable') {
@@ -200,8 +355,11 @@ function wtProposals(): HTMLElement[] {
     card.append(el('p', 'fs13', none));
   } else {
     const list = el('ol', 'wt-proposals');
-    list.append(...shown.map(({ proposal, id }) => wtProposal(proposal, id)));
+    list.append(...shown.map(({ proposal, id }) => wtProposal(proposal, id, wtOpenButtons(proposal))));
     card.append(list);
+  }
+  if (made !== null && made.proposals !== null) {
+    card.append(...wtAnswered(made));
   }
   if (made !== null && made.renewed_at !== null) {
     card.append(el('p', 'muted fs13', `Renewed ${localTime(made.renewed_at).slice(0, 16)} from ${counted(made.jobs ?? 0, 'job')} by ${made.model ?? ''} · ${wtAmount(made.cost ?? { usd: null, complete: false }, 'price not known')}`));

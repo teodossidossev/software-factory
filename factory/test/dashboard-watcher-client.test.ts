@@ -4,13 +4,13 @@
 // card "Expensive and stopped jobs" of Stats (its line about the price, its rows, "Show all", its own read
 // with its Retry, and what goes when the period or the workspace changes), and the card "Proposals" above it
 // (what each says, where its tickets lead, what stands without one, and what stays when the period, the
-// workspace or the renewal changes). Script checks, not browser acceptance: the layout is in the page
-// pictures of #stats and #fixture/SF-3.
+// workspace or the renewal changes; No, the line of Yes, Answered, and when their buttons are off). Script
+// checks, not browser acceptance: the layout is in the page pictures of #stats and #fixture/SF-3.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { goalsAnswer } from '../src/dashboard-fixture-stats.js';
 import type { RoundCauses } from '../src/round-causes.js';
-import type { ShownProof, ShownProposal, ShownProposals, WatcherAnswer } from '../src/watcher-proposals.js';
+import type { ShownAnswer, ShownProof, ShownProposal, ShownProposals, WatcherAnswer } from '../src/watcher-proposals.js';
 import type { WatcherClaim, WatcherReading, WatcherShown } from '../src/watcher-records.js';
 import { served, servedDetail } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -161,17 +161,18 @@ async function answer(page: Page, path: string, data: unknown, status = 200): Pr
   readsOf(page, path).at(-1)!.respond(status, data);
   await page.flush();
 }
-// Stats with its jobs read; the weeks and, without data, the explanations stay pending.
-async function openStats(data?: WatcherAnswer): Promise<Page> {
+// Stats with its jobs read; the weeks and, without data, the explanations stay pending. The workspace jira
+// plans in Jira.
+async function openStats(data?: WatcherAnswer, clipboard?: { writeText(text: string): Promise<void> }): Promise<Page> {
   const jobs = [jobRow()];
-  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs, landings: [] } : undefined));
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs, landings: [] } : undefined), clipboard);
   page.location.hash = '#stats';
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
   const stream = page.streams.at(-1)!;
   stream.emit('open');
   stream.emit('jobs', { jobs, landings: [] });
-  stream.emit('workspaces', { workspaces: ['app', 'web'].map((name) => ({ name, path: `/srv/${name}`, liveJobs: 0, problem: null, handoff: null, color: 'teal' })) });
+  stream.emit('workspaces', { workspaces: ['app', 'web', 'jira'].map((name) => ({ name, path: `/srv/${name}`, liveJobs: 0, problem: null, handoff: null, color: 'teal', planning_source: name === 'jira' ? 'jira' : 'planner' })) });
   stream.emit('tickets', { tickets: [], archived: [{ workspace: 'app', ticket: 'R-2', title: 'Title R-2' }] });
   await page.flush();
   await answer(page, 'api/stats', statsPayload());
@@ -338,12 +339,17 @@ test('watcher client: an answer that comes after the page was left draws nothing
 const proofOf = (ticket: string, extra: Partial<ShownProof> = {}): ShownProof => ({
   workspace: 'app', ticket, title: `Title ${ticket}`, run: RUN, kind: 'repeated_work', guess: false, text: `Cause of ${ticket}.`, quote: 'Write the tests again.', round: 2, at: '2026-11-01T11:05:00.000Z', standing: 'current', ...extra,
 });
+const idOf = (title: string): string => Buffer.from(title.padEnd(8)).toString('hex').slice(0, 16);
 const proposalOf = (title: string, extra: Partial<ShownProposal> = {}): ShownProposal => ({
-  title, change: `Change of ${title}.`, where: 'ticket', workspace: 'app', place: null, usd: 15, complete: true, waited_ms: 0, last_seen: '2026-11-05T23:30:00.000Z', proof: [proofOf('R-1')], ...extra,
+  id: idOf(title), open: true, title, change: `Change of ${title}.`, where: 'ticket', workspace: 'app', place: null, usd: 15, complete: true, waited_ms: 0, last_seen: '2026-11-05T23:30:00.000Z', proof: [proofOf('R-1')], ...extra,
 });
 const proposalsOf = (proposals: ShownProposal[] | null, extra: Partial<ShownProposals> = {}): ShownProposals => ({
-  tried_at: '2026-11-07T04:05:00.000Z', error: null, renewed_at: '2026-11-07T04:05:00.000Z', model: 'claude-sonnet-5-5', jobs: 14, cost: { usd: 0.32, complete: true }, proposals, ...extra,
+  tried_at: '2026-11-07T04:05:00.000Z', error: null, renewed_at: '2026-11-07T04:05:00.000Z', model: 'claude-sonnet-5-5', jobs: 14, cost: { usd: 0.32, complete: true }, proposals, answered: [], ...extra,
 });
+const answeredOf = (title: string, answered: 'yes' | 'no', extra: Partial<ShownAnswer> = {}): ShownAnswer => {
+  const { open: _open, ...proposal } = proposalOf(title);
+  return { ...proposal, answer: answered, at: '2026-11-06T22:30:00.000Z', ticket: null, ...extra };
+};
 const NEVER: Partial<ShownProposals> = { renewed_at: null, model: null, jobs: null, cost: null };
 const withProposals = (proposals: WatcherAnswer['proposals']): WatcherAnswer => viewOf([], { proposals });
 const board = (page: Page): FakeElement | null => cardOf(page, 'Proposals');
@@ -371,7 +377,8 @@ test('watcher client: three proposals in their order: each has its title, amount
   ])));
   assert.deepEqual(wordsOf(page), [`Proposals 3${DAYS}`, RENEWED]);
   assert.deepEqual([board(page)!.querySelector('.wt-proposals')!.tagName, board(page)!.querySelectorAll('img, b')], ['OL', []]);
-  const told = items(page).map((item) => (item.children as FakeElement[]).slice(0, -1).map((node) => (node.className === 'wt-line' ? (node.children as FakeElement[]).map((one) => one.textContent) : node.textContent)));
+  // The proof and the buttons follow.
+  const told = items(page).map((item) => (item.children as FakeElement[]).slice(0, -2).map((node) => (node.className === 'wt-line' ? (node.children as FakeElement[]).map((one) => one.textContent) : node.textContent)));
   assert.deepEqual(told, [
     ['First', 'Could have saved up to $41.20 and 6 h 30 min of waiting.', ['R-1app', 'R-3web', 'Last seen 2026-11-06'], 'Change of First.', 'A ticket in software-factory'],
     ['Second <b>', 'Could have saved up to $15.00.', ['R-1', 'Last seen 2026-11-04'], 'One <img src=x>\nTwo', 'A setting: the rules for Tasks'],
@@ -485,4 +492,180 @@ test('watcher client: an opened proof stays open for its proposal when a workspa
   proofIn(items(page)[2]!).querySelector('summary')!.focus();
   await answer(page, 'api/watcher', withProposals(proposalsOf(three, { tried_at: '2026-11-09T04:05:00.000Z', renewed_at: '2026-11-09T04:05:00.000Z' })));
   assert.deepEqual([titles(page), opened(), page.document.activeElement?.id], [['One', 'Two', 'Three'], [], 'st-proposals']);
+});
+
+// The answers to the proposals. Yes that opens New ticket is in dashboard-setup-client.test.ts.
+
+const posts = (page: Page): FetchRequest[] => page.requests.filter(({ method }) => method === 'POST');
+const press = (page: Page, kind: string, title: string): void => find(page, `prop-${kind}-${idOf(title)}`)!.click();
+// The buttons of a proposal by their words, with a "-" before one that is off.
+const buttonsOf = (page: Page, title: string): string[] => ['yes', 'no', 'copy', 'done'].flatMap((kind) => {
+  const node = find(page, `prop-${kind}-${idOf(title)}`);
+  return node === null ? [] : [`${node.disabled ? '-' : ''}${node.textContent}`];
+});
+const answeredPart = (page: Page): FakeElement | null => board(page)!.querySelectorAll('details').find((node) => node.dataset.more === 'prop-answered') ?? null;
+const answeredItems = (page: Page): FakeElement[] => answeredPart(page)?.querySelectorAll('.wt-answered > li') ?? [];
+const handLine = (page: Page): FakeElement | null => board(page)!.querySelector('.wt-hand');
+const toastOf = (page: Page): string | null => (page.$('toast').hidden ? null : page.$('toast-text').textContent);
+
+test('watcher client: No posts its answer at once and puts the focus on the title of the card; the buttons of that proposal alone are off until the next reading has come, which shows it under the closed part Answered', async () => {
+  const page = await openStats(withProposals(proposalsOf([proposalOf('One'), proposalOf('Two')])));
+  assert.deepEqual([buttonsOf(page, 'One'), answeredPart(page)], [['Yes', 'No'], null]);
+  assert.deepEqual([find(page, `prop-no-${idOf('One')}`)!.getAttribute('aria-label'), find(page, `prop-yes-${idOf('One')}`)!.getAttribute('aria-expanded')], ['No: One', null]);
+  press(page, 'no', 'One');
+  assert.deepEqual([page.document.activeElement?.id, buttonsOf(page, 'One'), buttonsOf(page, 'Two')], ['st-proposals', ['-Yes', '-No'], ['Yes', 'No']]);
+  assert.deepEqual(posts(page).map(({ path, body }) => [path, JSON.parse(body!)]), [['api/watcher/answers', { proposal: idOf('One'), answer: 'no' }]]);
+  const before = readsOf(page, 'api/watcher?').length;
+  posts(page)[0]!.respond(200, { ok: true, result: { answer: 'no' } });
+  await page.flush();
+  assert.deepEqual([readsOf(page, 'api/watcher?').length, buttonsOf(page, 'One')], [before + 1, ['-Yes', '-No']]);
+  await answer(page, 'api/watcher?', withProposals(proposalsOf([proposalOf('One', { open: false }), proposalOf('Two')], { answered: [answeredOf('One', 'no')] })));
+  assert.deepEqual([titles(page), wordsOf(page), page.document.activeElement?.id, toastOf(page)], [['Two'], [`Proposals 1${DAYS}`, RENEWED], 'st-proposals', null]);
+  assert.deepEqual([answeredPart(page)!.open, answeredPart(page)!.querySelector('summary')!.textContent, buttonsOf(page, 'One')], [false, 'Answered 1', ['Yes']]);
+  // It stands under the open ones, above the line of the renewal.
+  assert.deepEqual((board(page)!.children as FakeElement[]).map(({ tagName }) => tagName), ['DIV', 'OL', 'DETAILS', 'P']);
+});
+
+test('watcher client: a No that cannot be saved shows its reason, reads again and leaves the proposal open with its buttons on; a No that is saved with a failed reading after it keeps them off, and Retry reads again', async () => {
+  const page = await openStats(withProposals(proposalsOf([proposalOf('One')])));
+  for (const [status, body, words] of [
+    [409, { ok: false, error: { code: 'proposal_gone', message: 'This proposal was renewed. Read the page again for the current ones.' } }, 'proposal_gone: This proposal was renewed. Read the page again for the current ones.'],
+    [500, { ok: false, error: { code: 'internal_error', message: 'Internal error.' } }, /^The request failed \(.+\); it may have taken effect\. Refresh on Stats shows the current state\.$/],
+  ] as const) {
+    press(page, 'no', 'One');
+    const before = readsOf(page, 'api/watcher?').length;
+    posts(page).at(-1)!.respond(status, body);
+    await page.flush();
+    assert.deepEqual([titles(page), buttonsOf(page, 'One'), readsOf(page, 'api/watcher?').length], [['One'], ['Yes', 'No'], before + 1]);
+    if (typeof words === 'string') {
+      assert.equal(toastOf(page), words);
+    } else {
+      assert.match(toastOf(page)!, words);
+    }
+    await answer(page, 'api/watcher?', withProposals(proposalsOf([proposalOf('One')])));
+    assert.deepEqual(buttonsOf(page, 'One'), ['Yes', 'No']);
+  }
+  press(page, 'no', 'One');
+  posts(page).at(-1)!.respond(200, { ok: true, result: { answer: 'no' } });
+  await page.flush();
+  await answer(page, 'api/watcher?', '', 500);
+  assert.deepEqual([titles(page), buttonsOf(page, 'One')], [['One'], ['-Yes', '-No']]);
+  assert.match(standing(page), /could not be read/);
+  find(page, 'retry-watcher')!.click();
+  assert.deepEqual(buttonsOf(page, 'One'), ['-Yes', '-No']);
+  await answer(page, 'api/watcher?', withProposals(proposalsOf([proposalOf('One', { open: false })], { answered: [answeredOf('One', 'no')] })));
+  assert.deepEqual([items(page).length, answeredItems(page).length], [0, 1]);
+});
+
+test('watcher client: an answer that was asked for before the saved one is dropped, so an old reading does not put the buttons on again', async () => {
+  const page = await openStats(withProposals(proposalsOf([proposalOf('One')])));
+  press(page, 'no', 'One');
+  find(page, 'refresh')!.click();
+  const early = readsOf(page, 'api/watcher?').at(-1)!;
+  posts(page)[0]!.respond(200, { ok: true, result: { answer: 'no' } });
+  await page.flush();
+  early.respond(200, withProposals(proposalsOf([proposalOf('One')])));
+  await page.flush();
+  assert.deepEqual(buttonsOf(page, 'One'), ['-Yes', '-No']);
+});
+
+test('watcher client: Yes on a setting and on a ticket of a workspace that plans in Jira opens a line and a second press closes it; nothing is sent before Done, which answers with yes; Copy copies the change, or the title and the request', async () => {
+  const copied: string[] = [];
+  const page = await openStats(withProposals(proposalsOf([
+    proposalOf('Rule', { where: 'setting', workspace: null, place: 'the rules for Tasks' }), proposalOf('Issue', { workspace: 'jira', proof: [proofOf('J-1', { workspace: 'jira', round: null }), proofOf('R-1')] }),
+    proposalOf('Other', { where: 'setting', workspace: 'gone', place: 'its rules' }),
+  ])), { writeText: async (text) => void copied.push(text) });
+  const yes = (title: string): FakeElement => find(page, `prop-yes-${idOf(title)}`)!;
+  assert.equal(yes('Rule').getAttribute('aria-expanded'), 'false');
+  yes('Rule').focus();
+  press(page, 'yes', 'Rule');
+  assert.deepEqual([handLine(page)!.children[0]!.textContent, yes('Rule').getAttribute('aria-expanded'), page.document.activeElement], ['Put the change into: the rules for Tasks.', 'true', yes('Rule')]);
+  press(page, 'copy', 'Rule');
+  await page.flush();
+  assert.deepEqual([copied, toastOf(page), handLine(page)!.querySelector('textarea')!.hidden], [['Change of Rule.'], 'Copied.', true]);
+  press(page, 'yes', 'Rule');
+  assert.deepEqual([handLine(page), yes('Rule').getAttribute('aria-expanded')], [null, 'false']);
+  press(page, 'yes', 'Other');
+  assert.equal(handLine(page)!.children[0]!.textContent, 'Put the change into: its rules.');
+  press(page, 'yes', 'Other');
+
+  press(page, 'yes', 'Issue');
+  assert.equal(handLine(page)!.children[0]!.textContent, 'Put the text into a new Jira issue of jira.');
+  press(page, 'copy', 'Issue');
+  await page.flush();
+  assert.equal(copied.at(-1), 'Issue\n\nChange of Issue.\n\nProof:\n- J-1: “Write the tests again.”\n- 1 other claim on the page Stats');
+  assert.deepEqual([posts(page), page.location.hash], [[], '#stats']);
+  press(page, 'done', 'Issue');
+  assert.deepEqual([page.document.activeElement?.id, buttonsOf(page, 'Issue')], ['st-proposals', ['-Yes', '-No', '-Copy', '-Done']]);
+  assert.deepEqual(posts(page).map(({ path, body }) => [path, JSON.parse(body!)]), [['api/watcher/answers', { proposal: idOf('Issue'), answer: 'yes' }]]);
+  posts(page)[0]!.respond(200, { ok: true, result: { answer: 'yes' } });
+  await page.flush();
+  assert.deepEqual([handLine(page), buttonsOf(page, 'Issue')], [null, ['-Yes', '-No']]);
+});
+
+test('watcher client: without a clipboard the text of Copy stands selected in a field, and a redraw of the page keeps it there with the focus', async () => {
+  const page = await openStats(withProposals(proposalsOf([proposalOf('Rule', { change: 'One\nTwo', where: 'setting', workspace: null, place: 'the rules' })])));
+  press(page, 'yes', 'Rule');
+  press(page, 'copy', 'Rule');
+  const field = (): FakeElement => handLine(page)!.querySelector('textarea')!;
+  assert.deepEqual([field().hidden, field().value, field().selected, page.document.activeElement, toastOf(page)], [false, 'One\nTwo', true, field(), 'Selected: press Ctrl+C to copy.']);
+  find(page, 'refresh')!.click();
+  assert.deepEqual([field().hidden, field().value, page.document.activeElement], [false, 'One\nTwo', field()]);
+});
+
+test('watcher client: Answered shows each proposal like an open one, the newest answer first, with its answer, the local day and the ticket: to its current job, to its archived Task, or without a link; only a No has the button Yes', async () => {
+  const page = await openStats(withProposals(proposalsOf([proposalOf('One')], {
+    answered: [
+      answeredOf('Job', 'yes', { ticket: { workspace: 'app', ticket: 'R-1', standing: 'current' } }), answeredOf('Archive', 'yes', { ticket: { workspace: 'app', ticket: 'R-2', standing: 'archived' } }),
+      // Its Task was archived without a job.
+      answeredOf('Task', 'yes', { ticket: { workspace: 'app', ticket: 'R-2', standing: 'gone' } }), answeredOf('None', 'yes', { ticket: { workspace: 'app', ticket: 'R-7', standing: 'gone' } }),
+      answeredOf('Hand', 'yes', { where: 'setting', workspace: null, place: 'the rules' }), answeredOf('Refused', 'no', { where: 'setting', workspace: null, place: 'the rules' }),
+    ],
+  })));
+  assert.deepEqual([wordsOf(page)[0], answeredPart(page)!.querySelector('summary')!.textContent, answeredPart(page)!.open], [`Proposals 1${DAYS}`, 'Answered 6', false]);
+  open(answeredPart(page)!);
+  const said = answeredItems(page).map((item) => {
+    const line = item.querySelector('.wt-said')!;
+    const key = line.querySelector('.st-tkey');
+    return [item.querySelector('.wt-title')!.textContent, line.textContent, key?.tagName ?? null];
+  });
+  assert.deepEqual(said, [
+    ['Job', 'Yes on 2026-11-07 · R-1', 'A'], ['Archive', 'Yes on 2026-11-07 · R-2', 'BUTTON'], ['Task', 'Yes on 2026-11-07 · R-2', 'BUTTON'], ['None', 'Yes on 2026-11-07 · R-7', 'SPAN'],
+    ['Hand', 'Yes on 2026-11-07', null], ['Refused', 'No on 2026-11-07', null],
+  ]);
+  assert.deepEqual(['Job', 'Hand', 'Refused'].map((title) => buttonsOf(page, title)), [[], [], ['Yes']]);
+  const last = answeredItems(page).at(-1)!;
+  assert.deepEqual([last.querySelector('.wt-saving')!.textContent, last.querySelector('.wt-place')!.textContent, claimsOf(proofIn(last)).length], ['Could have saved up to $15.00.', 'A setting: the rules', 1]);
+  // Its Yes does what the one of an open proposal does, and the part stays open.
+  press(page, 'yes', 'Refused');
+  assert.deepEqual([answeredPart(page)!.open, handLine(page)!.children[0]!.textContent], [true, 'Put the change into: the rules.']);
+  press(page, 'done', 'Refused');
+  assert.deepEqual(JSON.parse(posts(page)[0]!.body!), { proposal: idOf('Refused'), answer: 'yes' });
+});
+
+test('watcher client: both lists follow the chosen workspace and the card counts the open ones; when none is open it says that every proposal is answered, whatever workspace is chosen; before the first proposals and with an unreadable file there is no Answered', async () => {
+  const web = answeredOf('Web', 'no', { proof: [proofOf('W-1', { workspace: 'web' })] });
+  const page = await openStats(withProposals(proposalsOf([proposalOf('App')], { answered: [web] })));
+  chooseWorkspace(page, 'web');
+  await answer(page, 'api/watcher?', withProposals(proposalsOf([proposalOf('App')], { answered: [web] })));
+  assert.deepEqual([wordsOf(page), answeredPart(page)!.querySelector('summary')!.textContent], [[`Proposals 0${DAYS}${OTHERS}`, 'No proposal has a ticket of web.', RENEWED], 'Answered 1']);
+  chooseWorkspace(page, 'app');
+  assert.deepEqual([titles(page), answeredPart(page)], [['App'], null]);
+  await answer(page, 'api/watcher?', withProposals(proposalsOf([proposalOf('App', { open: false })], { answered: [answeredOf('App', 'yes'), web] })));
+  for (const [name, counts] of [['app', 'Answered 1'], ['web', 'Answered 1'], ['', 'Answered 2'], ['jira', null]] as const) {
+    chooseWorkspace(page, name);
+    assert.deepEqual([wordsOf(page).slice(1), answeredPart(page)?.querySelector('summary')!.textContent ?? null], [['Every proposal is answered.', RENEWED], counts], name);
+  }
+  chooseWorkspace(page, '');
+  await answer(page, 'api/watcher?', withProposals(proposalsOf(null, { ...NEVER, answered: [web] })));
+  assert.deepEqual([answeredPart(page), wordsOf(page)[1]], [null, 'No proposals yet. They come once a day, after an expensive or stopped job was read.']);
+  find(page, 'refresh')!.click();
+  await answer(page, 'api/watcher?', withProposals('unreadable'));
+  assert.deepEqual([answeredPart(page), wordsOf(page)[1]], [null, 'The proposals could not be read.']);
+});
+
+test('watcher client: Yes on a ticket of a workspace that is not in the list of the page says so and opens nothing', async () => {
+  const page = await openStats(withProposals(proposalsOf([proposalOf('One', { workspace: 'gone' })])));
+  press(page, 'yes', 'One');
+  assert.deepEqual([toastOf(page), page.location.hash, page.$('new-ticket').hidden, handLine(page), posts(page)], ['The workspace gone is not registered, or the page has not read it yet.', '#stats', true, null, []]);
 });

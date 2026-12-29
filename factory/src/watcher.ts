@@ -15,8 +15,9 @@ import { runStructuredSession, type StructuredOutcome } from './review.js';
 import { type RoundCauses, roundCauses } from './round-causes.js';
 import { STATS_MAX_EVENTS_BYTES } from './stats.js';
 import { loginExpired, usageLimit } from './usage-limit.js';
+import { readAnswers, toldAnswers } from './watcher-answers.js';
 import {
-  askedJobs, checkedProposals, hasNews, mayTry, PROPOSALS_SCHEMA, proposalsAsk, proposalsOutput, type ProposalsOutput, readProposals, recentRuns, writeProposals,
+  askedJobs, checkedProposals, hasNews, mayTry, PROPOSALS_SCHEMA, proposalsAsk, proposalsOutput, type ProposalsOutput, readProposals, recentRuns, withoutAnswered, writeProposals,
 } from './watcher-proposals.js';
 import {
   checkedAnswer, type EndedRun, errorLine, readWatcher, WATCHER_SCHEMA, watcherAsk, type WatcherAttempt, watcherInput, type WatcherInput, watcherOutput, type WatcherOutput, type WatcherRecord, writeWatcher,
@@ -243,7 +244,9 @@ export class Watcher {
   }
 
   // Makes the proposals anew when they are due. A usage limit, an expired login and the end of the service
-  // leave nothing behind.
+  // leave nothing behind. Without a readable file of the answers none are made, because the refused ones
+  // would come back. An answer that comes after it was read counts too: a proposal with an answered claim is
+  // not open.
   async #renew(): Promise<void> {
     if (this.#closed || this.#unrenewed || !explainSettings(await loadRegistry(this.#configDir)).on) {
       return;
@@ -254,14 +257,20 @@ export class Watcher {
     if (!mayTry(before, began)) {
       return;
     }
-    const runs = await recentRuns(this.#jobs, began);
+    const recent = await recentRuns(this.#jobs, began);
+    const answers = await readAnswers(this.#stateDir);
+    if (answers === 'unreadable') {
+      return;
+    }
+    const runs = withoutAnswered(recent, answers);
+    const told = await toldAnswers(answers, this.#jobs);
     // The settings as they stand right before the session.
     const registry = await loadRegistry(this.#configDir);
     const { on, language, model } = explainSettings(registry);
     if (this.#closed || !on || !hasNews(before, runs)) {
       return;
     }
-    const ask = proposalsAsk(language, runs, Object.keys(registry.workspaces));
+    const ask = proposalsAsk(language, runs, told, Object.keys(registry.workspaces));
     const asked = 'error' in ask ? { result: ask, attempts: [], model } : await this.#ask(this.#proposalsModel, ask.prompt, model, (output) => ({ jobs: askedJobs(ask), proposals: checkedProposals(output, ask) }));
     if (asked === 'limit') {
       this.#waiting.clear();

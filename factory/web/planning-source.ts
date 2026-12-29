@@ -22,7 +22,12 @@ interface NtAsk {
   step: number | 'push';
 }
 // mark: the history mark of the entry whose page is on screen.
-const nt: { from: string | null; keyEdited: boolean; issue: string; flow: { workspace: string; data: WorkflowViewSelection | 'reading' | 'failed'; reads: number }; ask: NtAsk | null; mark: number | null; started: string | null } = {
+const nt: { from: string | null; keyEdited: boolean; issue: string; flow: { workspace: string; data: WorkflowViewSelection | 'reading' | 'failed'; reads: number }; ask: NtAsk | null; mark: number | null; started: string | null; proposal: string | null; submission: number | null } = {
+  // The proposal of the watcher that filled the draft. Its ticket answers it, whatever was edited since.
+  proposal: null,
+  // The submission that the form belongs to, until the form is discarded, left empty or filled from a
+  // proposal. A submission that ends without the form neither clears, marks nor leaves it.
+  submission: null,
   from: null, keyEdited: false, issue: '', flow: { workspace: '', data: 'reading', reads: 0 }, ask: null, mark: null,
   // The last ticket of Create and start. Its page never takes the place of a newer draft or another page.
   started: null,
@@ -89,6 +94,29 @@ function openNewTicket(asked: WorkflowPair | null = null): void {
   ntFieldError('ticket-workflow', null);
   renderNewTicket();
   ntFirstField().focus();
+}
+
+// Opens the form filled from a proposal, for a workspace that the page has in its list. A draft that
+// stands in it already stays as it is, with the proposal that filled it, if one did.
+function openFilledTicket(proposal: string, workspace: string, title: string, request: string): void {
+  if (!ntHasDraft()) {
+    // The choice of the workspace can hold only what it lists.
+    renderNewTicket();
+    byIdAs('ticket-workspace', 'select').value = workspace;
+    ntField('ticket-title').value = title;
+    ntField('ticket-request').value = request;
+    nt.proposal = proposal;
+    // The ticket made before does not take this form's place once the board lists it, and an issue that is
+    // still read for an earlier draft fills nothing here.
+    nt.submission = null;
+    state.openWhenListed = null;
+    dropTicketFill();
+    // What the form says of a ticket that is still sent stays until that has ended.
+    if (!ntSending()) {
+      setSetupStatus('ticket-status', null);
+    }
+  }
+  openNewTicket();
 }
 
 // The form of a workspace that plans in Jira hides the title.
@@ -249,7 +277,10 @@ function ntDiscard(): void {
   if (ui.screen === 'settings') {
     discardSettings();
   } else {
-    state.ticketSubmits += 1;
+    // A submission whose form was left before is not what is discarded: it goes on.
+    if (nt.submission !== null) {
+      state.ticketSubmits += 1;
+    }
     state.openWhenListed = null;
     dropTicketFill();
     discardNewImages();
@@ -280,6 +311,8 @@ function ntClear(): void {
   }
   nt.keyEdited = false;
   nt.issue = '';
+  nt.proposal = null;
+  nt.submission = null;
   ntFieldError('ticket-workflow', null);
   ntRow.asked = null;
   ntPicker.again = false;

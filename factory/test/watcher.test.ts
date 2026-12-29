@@ -17,6 +17,8 @@ import type { StructuredOutcome } from '../src/review.js';
 import type { RoundCauses } from '../src/round-causes.js';
 import { Stats, STATS_MAX_EVENTS_BYTES, type StatsPayload } from '../src/stats.js';
 import { type ProposalsModel, Watcher, type WatcherModel, type WatcherOptions } from '../src/watcher.js';
+import { ANSWERS_FILE } from '../src/watcher-answers.js';
+import { readProposals } from '../src/watcher-proposals.js';
 import {
   checkedAnswer, readWatcher, shownWatcher, WATCHER_FILE, watcherAsk, type WatcherInput, watcherOutput, type WatcherOutput, type WatcherRecord, type WatcherView, watcherView,
 } from '../src/watcher-records.js';
@@ -435,6 +437,38 @@ test('watcher: nothing is read of a removed workspace, nor while the explanation
   assert.equal((await shownWatcher(jobs, 'app', 'T-1', at(0)))?.summary, 'Why it was so.');
   const { on, readings } = await viewOf(where, { on: false });
   assert.deepEqual([on, readings.map(({ ticket }) => ticket)], [false, ['T-1']]);
+});
+
+test('watcher: a renewal after the readings leaves out what the user answered; with a file of the answers that cannot be read none begins and the file stays as it is, and once it can be read the next look renews', async () => {
+  const where = await place('answers');
+  const { jobs } = where;
+  await put(jobs, 'T-1', { lines: stopped(20) });
+  await put(jobs, 'T-2', { lines: stopped(20), created: 1 });
+  const prompts: string[] = [];
+  const proposalsModel: ProposalsModel = async (prompt) => {
+    prompts.push(prompt);
+    return { ok: true, output: { proposals: [] }, costUsd: 0.1, model: 'claude-test', startedAt: at(0), endedAt: at(0) };
+  };
+  const { model, tickets } = modelOf();
+  const lookAgain = async (): Promise<void> => {
+    const watcher = new Watcher({ jobs, stateDir: where.state, configDir: where.config, model, proposalsModel, now: () => NOW });
+    await watcher.start();
+    await watcher.idle();
+  };
+  const path = join(where.state, ANSWERS_FILE);
+  await writeFile(path, '{"answers": [');
+  await lookAgain();
+  assert.deepEqual([tickets().sort(), prompts, await readFile(path, 'utf8'), await readProposals(where.state)], [['T-1', 'T-2'], [], '{"answers": [', undefined]);
+
+  const [claim] = (await reading(jobs, 'T-1'))!.claims;
+  const { kind, guess, text, quote, round: number, at: when } = claim!;
+  const proof = [{ workspace: 'app', ticket: 'T-1', title: null, run: at(0), kind, guess, text, quote, round: number, at: when }];
+  const proposal = { title: 'Say the colour', change: 'Name it in the Task.', where: 'ticket', workspace: 'app', place: null, usd: 0, complete: true, waited_ms: 0, last_seen: at(100), proof };
+  await writeFile(path, JSON.stringify({ answers: [{ id: '0123456789abcdef', answer: 'no', at: at(200), ticket: null, proposal }] }));
+  await lookAgain();
+  assert.equal(prompts.length, 1);
+  const data = JSON.parse(prompts[0]!.slice(prompts[0]!.indexOf('<proposal_data>\n') + 16, prompts[0]!.lastIndexOf('\n</proposal_data>'))) as { claims: Array<{ ticket: string }>; answered: unknown };
+  assert.deepEqual([data.claims.map(({ ticket }) => ticket), data.answered], [['T-2'], [{ title: 'Say the colour', change: 'Name it in the Task.', answer: 'no', made_at: null }]]);
 });
 
 // ---------- What the model gets ----------

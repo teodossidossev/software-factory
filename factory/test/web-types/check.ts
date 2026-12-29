@@ -233,6 +233,7 @@ export interface Checks {
   WatcherReading: Copy<WatcherReading, WatcherRecords.WatcherView['readings'][number]>;
   WatcherProof: Copy<WatcherProof, WatcherProposalRecords.ShownProof>;
   WatcherProposal: Copy<WatcherProposal, WatcherProposalRecords.ShownProposal>;
+  WatcherAnswered: Copy<WatcherAnswered, WatcherProposalRecords.ShownAnswer>;
   WatcherProposals: Copy<WatcherProposals, WatcherProposalRecords.ShownProposals>;
   WatcherPayload: Copy<WatcherPayload, WatcherProposalRecords.WatcherAnswer>;
   JobDetail: Copy<JobDetail, ServerDetail>;

@@ -1329,6 +1329,9 @@ interface WatcherProof extends WatcherClaim {
 
 // What to change, with what it could have saved at most.
 interface WatcherProposal {
+  id: string;
+  // No answer holds one of its claims.
+  open: boolean;
   title: string;
   change: string;
   where: 'ticket' | 'setting';
@@ -1344,6 +1347,14 @@ interface WatcherProposal {
   proof: WatcherProof[];
 }
 
+// A proposal that the user has answered, as it was then.
+interface WatcherAnswered extends Omit<WatcherProposal, 'open'> {
+  answer: 'yes' | 'no';
+  at: string;
+  // The one that was created from it. standing: it has a current job, only archived ones, or none.
+  ticket: { workspace: string; ticket: string; standing: WatcherProof['standing'] } | null;
+}
+
 // The proposals of the last renewal that succeeded, the one that could have saved most first. They and what
 // tells of that renewal are null while none has. error is that of the last try.
 interface WatcherProposals {
@@ -1354,6 +1365,8 @@ interface WatcherProposals {
   jobs: number | null;
   cost: RoundCost | null;
   proposals: WatcherProposal[] | null;
+  // The newest answer first.
+  answered: WatcherAnswered[];
 }
 
 // The answer of api/watcher: the readings of the period, the newest first, with what they cost and what

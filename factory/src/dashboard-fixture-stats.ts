@@ -176,6 +176,7 @@ const PROPOSALS: WatcherProposals = {
   tried_at: RENEWED_AT, error: null, renewed_at: RENEWED_AT, model: PUSHED_EXPLANATION.model, jobs: 3, cost: { usd: RENEWAL_USD, complete: true },
   proposals: [
     {
+      id: '3f0c5a1be27d4968', open: true,
       title: 'Show which tests a change needs before it is handed over',
       change: 'Add a list of the tests that cover the changed files to the first message of a job. The job can then run them before the review begins. Next time a missing test is found at once and not by the third review.',
       where: 'ticket', workspace: FACTORY_WORKSPACE, place: null, usd: 7.7, complete: true, waited_ms: 7_800_000, last_seen: at('14:20', '2026-12-04'),
@@ -185,16 +186,35 @@ const PROPOSALS: WatcherProposals = {
       ],
     },
     {
+      id: '91d7e4b2c80a6f35', open: true,
       title: 'Say in each Task what happens when a value is missing',
       change: 'Add one line to the instructions for writing Tasks: “For every input, say what happens when it is empty.” The question is then answered before the job begins.',
       where: 'setting', workspace: null, place: 'the instructions for writing Tasks', usd: 0, complete: true, waited_ms: 4_200_000, last_seen: at('16:00', '2026-12-09'),
       proof: [sampleProof(SF_3, PUSHED_EXPLANATION.claims[0]!)],
     },
     {
+      id: 'c4a86f1d05e3b729', open: true,
       title: 'Install a browser where the tests run',
       change: 'Add a browser to the setup of the workspace. A test that needs one runs at its first try.',
       where: 'ticket', workspace: WS, place: null, usd: 0, complete: true, waited_ms: 0, last_seen: at('16:00', '2026-12-09'),
       proof: [sampleProof(SF_3, PUSHED_EXPLANATION.claims[2]!)],
+    },
+  ],
+  // Of an earlier renewal: a yes whose ticket was made, and a no.
+  answered: [
+    {
+      id: '5be19c70d3a4f286', answer: 'yes', at: at('08:10', '2026-12-08'), ticket: { workspace: FACTORY_WORKSPACE, ticket: 'SF-92', standing: 'archived' },
+      title: 'Say which gate a review comes from',
+      change: 'Name the gate in the first line of each finding. The Implementer then knows at once which check has to pass again.',
+      where: 'ticket', workspace: FACTORY_WORKSPACE, place: null, usd: 3.4, complete: true, waited_ms: 0, last_seen: at('14:20', '2026-12-04'),
+      proof: [sampleProof(SF_90, { kind: 'repeated_work', text: 'A round went into a finding of the second gate that was taken for one of the first.', quote: 'This is the finding of the second gate, not of the first.', guess: true, round: 3, at: at('11:15', '2026-12-02') })],
+    },
+    {
+      id: 'e80d2f6794b1ca53', answer: 'no', at: at('08:05', '2026-12-08'), ticket: null,
+      title: 'Allow the setup to read the whole home folder',
+      change: 'Let the setup of the workspace read every folder of the user. It then finds its settings without a question.',
+      where: 'setting', workspace: WS, place: 'the folders that the workspace may read', usd: 0, complete: true, waited_ms: 5_400_000, last_seen: at('13:05', '2026-11-25'),
+      proof: [sampleProof(SF_82, { kind: 'refused_tool', text: 'The setup could not read its settings outside the project.', quote: 'Read refused: the folder is outside the project.', guess: false, round: 1, at: at('10:20', '2026-11-25') })],
     },
   ],
 };

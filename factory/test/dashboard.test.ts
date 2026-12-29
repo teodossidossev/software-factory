@@ -66,6 +66,7 @@ import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
 import type { OverlayPreview } from '../src/workflow-overlay.js';
 import type { Predicate, Step } from '../src/workflow-schema.js';
 import { tryLock } from '../src/pid-lock.js';
+import { proposalId, readAnswers } from '../src/watcher-answers.js';
 import type { WatcherAnswer } from '../src/watcher-proposals.js';
 import type { WatcherRecord, WatcherView } from '../src/watcher-records.js';
 import { followJobs, lockPath } from '../src/runner.js';
@@ -4247,13 +4248,123 @@ test('dashboard: GET api/watcher answers with the proposals whatever the weeks a
     const file = { tried_at: '2026-11-03T10:00:00.000Z', error: 'It broke.', renewed_at: '2026-11-02T10:00:00.000Z', model: 'claude-sonnet-5-5', jobs: 2, cost: { usd: 0.32, complete: true }, proposals: [proposal] };
     const path = join(jobs.root, '..', 'watcher-proposals.json');
     await writeFile(path, JSON.stringify({ ...file, attempts: [{ at: '2026-11-03T10:01:00.000Z', usd: 0.2 }] }));
+    const shown = { ...proposal, id: proposalId(proposal), proof: proposal.proof.map((one, index) => ({ ...one, standing: ['current', 'gone'][index] })) };
     for (const query of queries) {
-      assert.deepEqual((await read(query)).proposals, { ...file, proposals: [{ ...proposal, proof: proposal.proof.map((one, index) => ({ ...one, standing: ['current', 'gone'][index] })) }] }, query);
+      assert.deepEqual((await read(query)).proposals, { ...file, proposals: [{ ...shown, open: true }], answered: [] }, query);
     }
+    const given = { answer: 'yes', at: '2026-11-03T11:00:00.000Z' };
+    await writeFile(join(jobs.root, '..', 'watcher-answers.json'), JSON.stringify({ answers: [{ id: shown.id, ...given, ticket: { workspace: 'app', ticket: 'T-1' }, proposal }] }));
+    assert.deepEqual((await read('weeks=6')).proposals, { ...file, proposals: [{ ...shown, open: false }], answered: [{ ...shown, ...given, ticket: { workspace: 'app', ticket: 'T-1', standing: 'current' } }] });
     await writeFile(path, JSON.stringify(file).slice(0, -20));
     const cut = await read('weeks=6');
     assert.deepEqual([cut.proposals, cut.on, cut.readings], ['unreadable', true, []]);
   }));
+});
+
+// The proposals of a state folder, by their titles, and what the file of the answers has of each.
+const watcherProposal = (title: string) => ({
+  title, change: 'So that it goes on.', where: 'ticket', workspace: 'app', place: null, usd: 3, complete: true, waited_ms: 0, last_seen: '2026-11-01T11:00:00.000Z',
+  proof: [{ workspace: 'app', ticket: 'T-1', title: null, run: '2026-11-01T10:00:00.000Z', kind: 'other', guess: false, text: `Cause of ${title}.`, quote: 'A quote.', round: 2, at: null }],
+});
+async function saveProposals(state: string, ...titles: string[]): Promise<{ ids: string[]; answers(): Promise<unknown[]> }> {
+  const proposals = titles.map(watcherProposal);
+  await writeFile(join(state, 'watcher-proposals.json'), JSON.stringify({ tried_at: '2026-11-02T10:00:00.000Z', error: null, attempts: [], renewed_at: '2026-11-02T10:00:00.000Z', model: 'm', jobs: 1, cost: { usd: 1, complete: true }, proposals }));
+  return {
+    ids: proposals.map(proposalId),
+    answers: async () => {
+      const answers = await readAnswers(state);
+      assert.ok(answers !== 'unreadable');
+      return answers.map(({ answer, ticket, proposal }) => [proposal.title, answer, ticket === null ? null : `${ticket.workspace}/${ticket.ticket}`]);
+    },
+  };
+}
+const refusalOf = (reply: { status: number; body: string }): unknown[] => [reply.status, JSON.parse(reply.body).error?.code, JSON.parse(reply.body).error?.message];
+const RENEWED = 'This proposal was renewed. Read the page again for the current ones.';
+
+test('dashboard: POST api/watcher/answers saves an answer and gives the one in force; an unknown proposal and an unreadable file are 409, another body is 400, and it takes POST alone', async () => {
+  const setup = fakeSetup([workspaceRow('app')]);
+  await withDashboard('dash-watcher-answers', fakeActions(), async (dashboard, { state }) => {
+    const base = dashboard.url;
+    const { ids: [one, two], answers } = await saveProposals(state, 'One', 'Two');
+    const reply = await act(base, 'api/watcher/answers', { proposal: one, answer: 'no' });
+    assert.deepEqual([reply.status, JSON.parse(reply.body)], [200, { ok: true, result: { answer: 'no' } }]);
+    assert.deepEqual([JSON.parse((await act(base, 'api/watcher/answers', { proposal: one, answer: 'yes' })).body).result, JSON.parse((await act(base, 'api/watcher/answers', { proposal: one, answer: 'no' })).body).result], [{ answer: 'yes' }, { answer: 'yes' }]);
+    assert.deepEqual(await answers(), [['One', 'yes', null]]);
+    assert.deepEqual(refusalOf(await act(base, 'api/watcher/answers', { proposal: '0'.repeat(16), answer: 'no' })), [409, 'proposal_gone', RENEWED]);
+    for (const body of [
+      {}, null, [], { proposal: two }, { answer: 'no' }, { proposal: two, answer: 'maybe' }, { proposal: two, answer: null }, { proposal: two, answer: 'no', ticket: 'T-1' }, { proposal: two!.toUpperCase().replace(/^./u, 'A'), answer: 'no' },
+      { proposal: two!.slice(1), answer: 'no' }, { proposal: `${two}0`, answer: 'no' }, { proposal: `${two}\n`, answer: 'no' }, { proposal: 5, answer: 'no' },
+    ]) {
+      assert.deepEqual(refusalOf(await act(base, 'api/watcher/answers', body)), [400, 'invalid_body', 'watcher-answer expects {"proposal": <16 lowercase hexadecimal digits>, "answer": "yes" | "no"}; no other keys, no null.'], JSON.stringify(body));
+    }
+    const wrongOrigin = await act(base, 'api/watcher/answers', { proposal: two, answer: 'no' }, { headers: { origin: 'http://localhost:3000' } });
+    assert.deepEqual([wrongOrigin.status, JSON.parse(wrongOrigin.body).error.code], [403, 'invalid_origin']);
+    const read = await fetchRaw(new URL('api/watcher/answers', base));
+    assert.deepEqual([read.status, read.headers.allow], [405, 'POST']);
+    assert.deepEqual((await answers()).length, 1);
+    await writeFile(join(state, 'watcher-answers.json'), '{');
+    assert.deepEqual(refusalOf(await act(base, 'api/watcher/answers', { proposal: two, answer: 'no' })), [409, 'proposals_unreadable', 'The proposals could not be read.']);
+    assert.equal(await readFile(join(state, 'watcher-answers.json'), 'utf8'), '{');
+    assert.deepEqual(setup.calls, []);
+  }, setup);
+});
+
+test('dashboard: the remote page answers a proposal as it makes its other changes', async () => {
+  const { store, dashboard, remote } = await remoteDashboard('dash-watcher-answers-remote');
+  try {
+    const { ids: [one], answers } = await saveProposals(store.state, 'One');
+    const host = 'pc.tail1234.ts.net';
+    const denied = await act(remote, 'api/watcher/answers', { proposal: one, answer: 'no' }, { host, headers: { origin: REMOTE } });
+    assert.deepEqual([denied.status, await answers()], [403, []]);
+    const reply = await act(remote, 'api/watcher/answers', { proposal: one, answer: 'no' }, { host, headers: { ...LOGIN, origin: REMOTE } });
+    assert.deepEqual([reply.status, await answers()], [200, [['One', 'no', null]]]);
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test('dashboard: POST api/tickets with a proposal makes the ticket as without it and answers the proposal with yes and the ticket that was made; when that cannot be saved the ticket stands and the result says why; a refused ticket answers nothing, and an ID of another form is 400 before a ticket is made', async () => {
+  const setup = fakeSetup([workspaceRow('app'), workspaceRow('web')]);
+  await withDashboard('dash-watcher-ticket', fakeActions(), async (dashboard, { state }) => {
+    const base = dashboard.url;
+    const { ids: [one, two], answers } = await saveProposals(state, 'One', 'Two');
+    const input = { workspace: 'web', ticket: 'W-5', title: 'Another title', request: 'Words.' };
+    const made = { workspace: 'web', ticket: 'W-5', path: '.software-factory/W-5.md', base: 'main' };
+    const create = async (extra: Record<string, unknown>) => {
+      const reply = await act(base, 'api/tickets', { ...input, ...extra });
+      return [reply.status, JSON.parse(reply.body).result ?? JSON.parse(reply.body).error.code];
+    };
+    assert.deepEqual([await create({}), await answers()], [[200, made], []]);
+    assert.deepEqual([await create({ proposal: one }), await answers()], [[200, made], [['One', 'yes', 'web/W-5']]]);
+    // The ticket is made without the proposal. A second one from the same proposal stands, and the answer keeps the first.
+    assert.deepEqual(setup.calls, [['createTicket', input], ['createTicket', input]]);
+    assert.deepEqual([await create({ ticket: 'W-6', proposal: one }), await answers()], [[200, { ...made, ticket: 'W-6', path: '.software-factory/W-6.md' }], [['One', 'yes', 'web/W-5']]]);
+    assert.deepEqual(await create({ proposal: '0'.repeat(16) }), [200, { ...made, proposal_error: RENEWED }]);
+
+    const before = setup.calls.length;
+    for (const proposal of [two!.slice(1), 'A'.repeat(16), `${two}\n`, null, 7]) {
+      assert.deepEqual(await create({ proposal }), [400, 'invalid_body'], String(proposal));
+    }
+    assert.equal(setup.calls.length, before);
+    setup.answer = new FactoryError('ticket_exists', 'W-5 exists.');
+    assert.equal((await create({ proposal: two }))[1], 'ticket_exists');
+    setup.answer = undefined;
+    assert.equal((await answers()).length, 1);
+    // The file of the answers cannot be written: the reason names nothing of this machine, and an answer alone fails.
+    const error = mock.method(console, 'error', () => undefined);
+    await chmod(state, 0o500);
+    try {
+      const [status, result] = await create({ proposal: two });
+      const alone = await act(base, 'api/watcher/answers', { proposal: two, answer: 'no' });
+      assert.deepEqual([status, alone.status, JSON.parse(alone.body).error.code, result], [200, 500, 'internal_error', { ...made, proposal_error: JSON.parse(alone.body).error.message }]);
+      assert.doesNotMatch(alone.body, /EACCES|watcher-answers/u);
+      assert.equal(error.mock.callCount(), 2);
+    } finally {
+      await chmod(state, 0o700);
+      error.mock.restore();
+    }
+    assert.equal((await answers()).length, 1);
+  }, setup);
 });
 
 test('dashboard: GET api/watcher with weeks 6 or 12 and a workspace answers the readings of the period, whether the explanations are on, and both sums; any other query or a longer path is an empty 404, POST is 405; a registry that cannot be read is its error', async () => {

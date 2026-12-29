@@ -224,6 +224,21 @@ it: `SF_MAX_ITERATIONS` and `SF_GATE_MAX_TOKENS` bound it. Or Accept on churn. T
 counting rules:
 [sf metrics](../../factory/README.md#sf-metrics).
 
+## What to change: the proposals on Stats
+
+When a job was far above the usual or had stopped, the factory reads its records once it has ended and
+says why. **Stats** shows this under **Expensive and stopped jobs**. Once a day it puts the causes of the
+last 30 days together and proposes at most five changes under **Proposals**, the one that could have saved
+most first, each with its proof.
+
+- **Yes** on a change that needs a ticket opens New ticket with the text filled in. You read it, change
+  what you like and create the ticket, or discard it. Nothing is made before that.
+- **Yes** on a setting says where the text goes. **Copy** takes it, and **Done** says that you made the
+  change. In a workspace that plans in Jira it is the same with the text of an issue.
+- **No** puts the proposal away, and its causes do not come back.
+
+The answered ones stand in the closed part **Answered**. A No can become a Yes there.
+
 ## Logs: where to look
 
 | What | Where |

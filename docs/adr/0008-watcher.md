@@ -86,6 +86,25 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   time are those of the piece. A round and a stop belong to one claim only.
 - An explanation says after which round it was written. In Stats it counts on the day of its reading.
 
+### How it proposes (coordinator defaults, 2026-12-29)
+
+- The proposals are renewed at most once in a local day, after the readings, when there is an explanation
+  that the last renewal did not have.
+- They are made from the claims of the jobs that ended in the last 30 days, in all workspaces, and from the
+  titles of what landed in that time. A cause that a landed change has removed is left out. When this is
+  more than the input of a model may hold, the oldest titles are left out first, then the oldest claims.
+- A proposal says where its change belongs: to a ticket in a registered workspace, or to a setting with the
+  place where it is changed. It says on which day its cause was last seen, which is when the newest of its
+  jobs ended.
+- A claim belongs to one proposal. What a proposal could have saved at most is the cost of the rounds and
+  the waiting of the stops that its claims name. The proposal with the greatest cost takes its rounds and
+  stops first, the others are counted again without them, and the next one is chosen in the same way. With
+  equal cost the longer waiting goes first.
+- A proposal keeps a copy of its proof, so it can still be read when a job is read again.
+- When a renewal has failed twice, the proposals of before stay and the page says why. A usage limit or the
+  end of the service leaves nothing behind, as for a reading.
+- A renewal belongs to no workspace, like a digest, and Stats counts it in the same way.
+
 It comes in five parts: the counts on the job's page, the explanations, the proposals, Yes and No, and
 the mark on a job that passes three times its usual while it runs, with a comparison by story points. The
 first three are built now. The last two wait for the user's word.

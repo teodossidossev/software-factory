@@ -385,6 +385,49 @@ function stPeriodJobs(data: StatsPayload): HTMLElement {
   return section;
 }
 
+const ST_CHECKS: ReadonlyArray<{ id: StatsReviewCheckRow['id']; name: string }> = [{ id: 'codex_gate', name: 'Codex gate' }, { id: 'claude_review', name: 'Claude review' }];
+
+// An amount in words, or its share for each of the fixed findings.
+function stCheckAmount(row: StatsReviewCheckRow, amount: 'usd' | 'tokens' | 'seconds', findings = 1): string {
+  const value = row[amount];
+  if (value === null) {
+    return 'Not known';
+  }
+  const share = value / findings;
+  const words = amount === 'usd' ? stMoney(share) : amount === 'tokens' ? `${stTokens(share)} tokens` : stDuration(share);
+  return `${row.at_least.includes(amount) ? 'At least ' : ''}${words}`;
+}
+
+function stCheckCells(row: StatsReviewCheckRow, name: string): string[] {
+  const { runs, failed, serious, fixed, inferred, dropped, open, unknown } = row;
+  const cost = row.id === 'codex_gate' ? 'tokens' : 'usd';
+  const perFix = fixed === 0 ? 'Nothing fixed' : row[cost] === null && row.seconds === null ? 'Not known' : `${stCheckAmount(row, cost, fixed)} · ${stCheckAmount(row, 'seconds', fixed)}`;
+  return [
+    name, `${runs}${failed > 0 ? ` (${failed} failed)` : ''}`,
+    `${serious}${open > 0 ? `, ${open} still open` : ''}${unknown > 0 ? `, ${unknown} with an unknown end` : ''}`,
+    `${fixed}${inferred > 0 ? `, ${inferred} of them inferred` : ''}`, String(dropped), stCheckAmount(row, cost), stCheckAmount(row, 'seconds'), perFix,
+  ];
+}
+
+// What the two reviews found, what became of it and what it cost. A review without records in the
+// period has no row and is named below the table.
+function stReviewChecks(data: StatsPayload): HTMLElement {
+  const { reviews_and_checks: rows } = data;
+  const section = stSection('Reviews and checks');
+  if (rows.length === 0) {
+    section.append(el('p', 'muted fs13', 'No review or check has a record in this period.'));
+    return section;
+  }
+  const cells = ST_CHECKS.flatMap(({ id, name }) => rows.filter((row) => row.id === id).map((row) => stCheckCells(row, name)));
+  const without = ST_CHECKS.filter(({ id }) => !rows.some((row) => row.id === id)).map(({ name }) => name);
+  section.append(
+    stTable('checks', ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', 'Cost', 'Time', 'Cost per fix'], cells),
+    ...(without.length === 0 ? [] : [el('p', 'muted fs13', `No records in this period: ${without.join(', ')}.`)]),
+    el('p', 'muted fs13', 'Serious means blocker or major. Inferred means that a later version was read and nobody raised the finding again.'),
+  );
+  return section;
+}
+
 // The runs that completed without a change, apart from the weekly delivery, which counts landed Tasks.
 function stCompletedRuns(data: StatsPayload): HTMLElement[] {
   const { completed_runs: runs } = data;
@@ -494,7 +537,7 @@ function renderStats(): void {
     body.append(stWarnings(jobs), stJobs(jobs));
   }
   if (delivery !== null || jobs !== null) {
-    body.append(stNumbers([...(jobs === null ? [] : [stPeriodJobs(jobs), ...stCompletedRuns(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown))]));
+    body.append(stNumbers([...(jobs === null ? [] : [stPeriodJobs(jobs), stReviewChecks(jobs), ...stCompletedRuns(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown))]));
   }
   if (jobs !== null) {
     body.append(...stNotes(jobs));

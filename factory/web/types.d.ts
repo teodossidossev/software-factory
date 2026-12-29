@@ -1182,6 +1182,27 @@ interface StatsCompletedRuns {
   cost_usd: number | null;
   cost_complete: boolean;
 }
+// What one of the two reviews ran, found and used in the period.
+interface StatsReviewCheckRow {
+  id: 'codex_gate' | 'claude_review';
+  // Attempts with a verdict and failed ones, and the failed ones alone.
+  runs: number;
+  failed: number;
+  // Findings rated blocker or major: the sum of fixed, dropped, open and unknown.
+  serious: number;
+  fixed: number;
+  // The part of fixed that no answer proves.
+  inferred: number;
+  dropped: number;
+  open: number;
+  unknown: number;
+  // Null when nothing of it is known.
+  usd: number | null;
+  tokens: number | null;
+  seconds: number | null;
+  // The amounts that an attempt of the period lacks.
+  at_least: Array<'usd' | 'tokens' | 'seconds'>;
+}
 interface StatsPayload {
   generated_at: string;
   period: { from: string; to: string };
@@ -1198,6 +1219,8 @@ interface StatsPayload {
   };
   // Absent when no run of the weeks completed without a change.
   completed_runs?: StatsCompletedRuns;
+  // The Codex gate first. A review with neither an attempt nor a finding in the period has no row.
+  reviews_and_checks: StatsReviewCheckRow[];
   days_rows: StatsDayRow[];
   roles: StatsRoleRow[];
   by_workspace: StatsWorkspaceRow[];

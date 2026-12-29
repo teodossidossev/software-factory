@@ -39,6 +39,11 @@ const PAYLOAD = {
     ...Array.from({ length: 28 }, (_, index) => statsJob(index)),
     statsJob(40, { archived: true, state: 'pushed' }), statsJob(41, { archived: true, state: 'aborted' }),
   ],
+  // The longest words that the cells can hold.
+  reviews_and_checks: [
+    { id: 'codex_gate', runs: 440, failed: 13, serious: 214, fixed: 190, inferred: 44, dropped: 12, open: 9, unknown: 3, usd: null, tokens: 331_100_000, seconds: 158_400, at_least: ['tokens', 'seconds'] },
+    { id: 'claude_review', runs: 231, failed: 4, serious: 103, fixed: 88, inferred: 21, dropped: 11, open: 3, unknown: 1, usd: 500.5, tokens: null, seconds: 124_740, at_least: ['usd', 'seconds'] },
+  ],
   completed_runs: {
     weeks: [['2026-12-07', 2], ['2026-11-30', 0], ['2026-11-23', 1], ['2026-11-16', 0], ['2026-11-09', 0], ['2026-11-02', 0]].map(([week, count]) => ({ week, count })), median_elapsed_s: 5820, cost_usd: 3.5, cost_complete: false,
   },
@@ -183,9 +188,11 @@ for (const [width, height] of [[1280, 900], [390, 844]] as const) {
     assert.deepEqual(inside, { more: true, left: true, right: true });
     assert.equal(await fx.page.locator('#stats .st-scroll').evaluateAll((nodes) => nodes.every((node) => node.getBoundingClientRect().right <= window.innerWidth)), true);
 
-    // The runs that completed without a change: their own section before the weekly delivery, a row a week.
+    // The two reviews right after the jobs, then the runs that completed without a change: their own
+    // section before the weekly delivery, a row a week.
     const sections = await fx.page.locator('.st-numbers-body section > h3').allTextContents();
-    assert.deepEqual(sections.slice(0, 3), ['Jobs in the period', 'Completed without a change', 'Weekly delivery']);
+    assert.deepEqual(sections.slice(0, 4), ['Jobs in the period', 'Reviews and checks', 'Completed without a change', 'Weekly delivery']);
+    assert.deepEqual(await fx.page.locator('[data-st="scroll-checks"] tbody tr').evaluateAll((rows) => rows.map((row) => row.firstElementChild!.textContent)), ['Codex gate', 'Claude review']);
     const completed = fx.page.locator('[data-st="scroll-completed"]');
     assert.deepEqual(await completed.locator('tr').evaluateAll((rows) => rows.map((row) => [...row.children].map((cell) => cell.textContent))), [
       ['Week starting', 'Completed runs'], ['2026-12-07', '2'], ['2026-11-30', '0'], ['2026-11-23', '1'], ['2026-11-16', '0'], ['2026-11-09', '0'], ['2026-11-02', '0'],
@@ -376,7 +383,11 @@ for (const scheme of ['light', 'dark'] as const) {
     await openStats(fx);
     await fx.page.locator('#stats details summary').first().click();
     await fx.page.locator('.st-numbers > summary').click();
-    const selector = ['.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
+    const checks = fx.page.locator('.st-numbers-body section').filter({ has: fx.page.getByRole('heading', { name: 'Reviews and checks', exact: true }) });
+    for (const shown of [checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByText('Serious means blocker or major. Inferred means')]) {
+      assert.equal(await shown.isVisible(), true);
+    }
+    const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
       '.st-warn-text', '.st-when', '.st-link', '.st-more summary', '.st-table th button', '.st-tkey', '.st-jtitle', '.st-ws', '.st-chip', '.st-table td.num', '.st-table td:nth-child(3)']
       .map((one) => `#stats ${one}`).join(', ');
     const colours = await coloursOf(fx.page, selector);

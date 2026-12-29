@@ -158,6 +158,17 @@ const costOf = (rows: readonly StatsJobRow[]): Record<StatsCostRole, number> => 
   ...Object.fromEntries(COST_ROLES.map((role) => [role, 0])), implementer: jobsUsd(rows) * 0.8, claude_review: jobsUsd(rows) * 0.2, task_check: checksUsd(rows),
 }) as Record<StatsCostRole, number>;
 const arm = (name: 'on' | 'off'): StatsArmRow => ({ arm: name, jobs: 2, delivered: 2, aborted: 0, cost_usd: 8, cost_complete: true, usd_per_delivered: 4, median_iterations: 2, codex_findings: 3, codex_findings_per_job: 1.5 });
+// A fifth of the serious findings was dropped, a third of the fixed ones is inferred, and a finding of
+// each job that waits for the user is still open.
+function reviewCheck(id: StatsReviewCheckRow['id'], started: readonly StatsJobRow[], minutes: number, failed: number, used: Pick<StatsReviewCheckRow, 'usd' | 'tokens'>): StatsReviewCheckRow {
+  const majors = (rows: readonly StatsJobRow[]): number => sum(rows, (row) => (id === 'codex_gate' ? row.codex : row.claude).major);
+  const serious = majors(started);
+  const open = started.filter((job) => job.state === 'needs_human' && majors([job]) > 0).length;
+  const dropped = Math.floor(serious / 5);
+  const fixed = serious - open - dropped;
+  const runs = sum(started, (job) => job.iterations) + failed;
+  return { id, runs, failed, serious, fixed, inferred: Math.floor(fixed / 3), dropped, open, unknown: 0, ...used, seconds: runs * minutes * 60, at_least: [] };
+}
 const opinion: StatsSecondOpinion = { iterations: 4, caught: 1, findings: 2, fixed: 2, cases: [] };
 
 // workspace: the asked one, null for all of them.
@@ -186,6 +197,7 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
       median_time_to_ready_s: ready(started), median_iterations: median(pushed.map((job) => job.iterations)),
     },
     ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
+    reviews_and_checks: [reviewCheck('codex_gate', started, 6, 1, { usd: null, tokens }), reviewCheck('claude_review', started, 9, 0, { usd: cost.claude_review, tokens: null })],
     days_rows: started.map((job) => ({ day: job.created_at.slice(0, 10), cost: costOf([job]), codex_tokens: gateTokens(job.codex_tokens), started: 1 })).reverse(),
     roles: [
       { role: 'implementer', cost_usd: cost.implementer, complete: true, tokens: { input: 900_000, output: 60_000 }, runs },

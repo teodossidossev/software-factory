@@ -18,6 +18,7 @@ import { modelOrNull, plainOrNull, readWorkflowFile, readWorkflowView, type Work
 import { exportedWorkflow, workflowList } from './dashboard-workflow-catalog.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
+import { kindsForClients } from './findings-kinds.js';
 import { type CodexSettingSource, codexRunSettings } from './gate.js';
 import { statusOf } from './http.js';
 import { lineEntries, type StreamEntry, streamContext } from './job-stream.js';
@@ -152,6 +153,7 @@ export function readHandlers(ctx: DashboardContext) {
     // Strip local skill source paths and the coordinator checkout path from the list.
     { pattern: 'api/skills', when: noQuery, handler: ({ res }) => hostRead(res, skillsView(workflowEditor?.configRoot, workflowEditor?.config).then(skillsForClients)) },
     { pattern: 'api/skills/*', when: noQuery, handler: ({ res, params: [name] }) => hostRead(res, skillText(name!)) },
+    { pattern: 'api/checks', when: noQuery, handler: ({ res }) => hostRead(res, kindsForClients(ctx.stateDir, workflowEditor?.configRoot)) },
     { pattern: 'api/digests', when: (query) => digests !== undefined && noQuery(query), handler: async ({ res }) => sendJson(res, 200, await digests!.list()) },
     { pattern: 'api/digests/*', when: (query) => digests !== undefined && noQuery(query), handler: ({ res, params: [id] }) => digestRecord(res, id!) },
     { pattern: 'api/worklog', when: (query) => worklog !== undefined && noQuery(query), handler: ({ res }) => hostRead(res, worklog!.list()) },

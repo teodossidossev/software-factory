@@ -130,7 +130,7 @@ test('skills client: the old #skills is the page Skills of Settings in the same 
   assert.equal(root(board).hidden, true);
   const pages = board.$('page-select');
   assert.deepEqual([pages.querySelector('optgroup')!.getAttribute('label'), pages.querySelectorAll('optgroup option').map((option) => option.getAttribute('value'))],
-    ['Settings', ['settings/workspaces', 'workflows', 'settings/skills', 'settings/digest', 'settings/worklog']]);
+    ['Settings', ['settings/workspaces', 'workflows', 'settings/skills', 'settings/checks', 'settings/digest', 'settings/worklog']]);
   pages.value = 'settings/skills';
   pages.dispatch('change');
   await board.flush();

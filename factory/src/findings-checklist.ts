@@ -1,25 +1,27 @@
-// Builds <state>/findings/<workspace>.md from fixed review findings in current and archived jobs.
-// A check needs evidence from multiple jobs. A run with no qualifying checks keeps the saved file.
-import { mkdir, readFile, stat } from 'node:fs/promises';
+// Builds <state>/findings/<workspace>.md, the developer's list, and the workspace's recurring kinds
+// (findings-kinds.ts) from fixed review findings in current and archived jobs. One grouping makes both.
+// A kind needs findings of multiple tickets. A run with no qualifying kind keeps the saved files.
+import { constants, mkdir, open, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
 import { writeFileAtomic } from './atomic.js';
 import type { Answer, Command, Result } from './commands.js';
 import { type Config, loadConfig, stateDir as serveStateDir } from './config.js';
 import { FactoryError } from './errors.js';
+import {
+  FINDINGS_DIR, findingsPath, isGeneric, type Kind, KIND_CHECKS, kindId, MAX_EXAMPLES, MAX_KINDS, MAX_PLACES, MAX_PROBLEM_CHARS, readKinds, sha256, writeKinds,
+} from './findings-kinds.js';
 import { GATE_REVIEWER } from './gate.js';
 import { JobStore } from './jobs.js';
-import { FACTORY_PROBLEMS, type LedgerEntry } from './ledger.js';
-import { loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { isFactoryProblem, type LedgerEntry } from './ledger.js';
+import { loadRegistry } from './registry.js';
 import { REVIEWER, runStructuredSession, type StructuredOutcome } from './review.js';
 
-export const FINDINGS_DIR = 'findings';
 export const SOURCE_DAYS = 30;
 export const MIN_FINDINGS = 10;
 export const MIN_CHECK_ENTRIES = 3;
+// The distinct tickets.
 export const MIN_CHECK_JOBS = 2;
-export const MAX_CHECKS = 12;
-export const MAX_CHECK_CHARS = 200;
 export const MAX_SOURCE_CHARS = 600;
 export const REFRESH_AFTER_DAYS = 7;
 export const REFRESH_EVERY_MS = 24 * 60 * 60_000;
@@ -29,9 +31,14 @@ export const MODEL_TIMEOUT_MS = 10 * 60_000;
 const MAX_TURNS = 3;
 const DAY = 24 * 60 * 60_000;
 
-// Each archived directory counts separately from the current job.
 export interface SourceFinding {
+  // The ticket. Its archived runs and its present one count as one.
   job: string;
+  // The creation time of the run, the version and the ID in the run's ledger.
+  run: string;
+  iteration: number;
+  finding: string;
+  path: string;
   problem: string;
   expected: string;
   at: string;
@@ -39,10 +46,11 @@ export interface SourceFinding {
 
 const REVIEWERS: readonly string[] = [REVIEWER, GATE_REVIEWER];
 
-// Exclude clean-verdict closures and the factory's scope and sensitive-path findings.
+// Exclude clean-verdict closures, the factory's scope and sensitive-path findings, and what a rule of
+// the workspace found, because a check for that exists already.
 export function isRealFinding(entry: LedgerEntry): boolean {
   return REVIEWERS.includes(entry.reviewer) && entry.severity !== 'nit' && entry.status === 'fixed'
-    && entry.fixed_by_clean === undefined && !FACTORY_PROBLEMS.includes(entry.problem);
+    && entry.fixed_by_clean === undefined && !isFactoryProblem(entry.problem);
 }
 
 const validTime = (value: unknown): value is string => typeof value === 'string' && !Number.isNaN(Date.parse(value));
@@ -70,7 +78,7 @@ export async function sourceFindings(jobs: JobStore, workspace: string, now: Dat
         times.set(entry.iteration, at);
       }
       if (Date.parse(at) >= from && Date.parse(at) <= now.getTime()) {
-        found.push({ job: dir.name, problem: entry.problem, expected: entry.expected, at });
+        found.push({ job: dir.job.ticket, run: dir.job.created_at, iteration: entry.iteration, finding: entry.id, path: entry.path, problem: entry.problem, expected: entry.expected, at });
       }
     }
   }
@@ -81,7 +89,9 @@ const findingsOutput = z.strictObject({
   checks: z.array(z.strictObject({
     text: z.string().describe('One imperative line a developer can verify before handing work over; generic: no ticket ids, file paths, slashes or code.'),
     entries: z.array(z.string()).describe('The ids (E<n>) of the findings this check would have caught.'),
-  })).max(MAX_CHECKS),
+    check: z.enum(KIND_CHECKS).describe('What could find the kind without a model: a rule on an added line or an added file, only code, or neither (review).'),
+    continues: z.string().describe('The id (K<n>) of the kind of the last time that this check is about. Empty for none.'),
+  })).max(MAX_KINDS),
 });
 export type FindingsOutput = z.output<typeof findingsOutput>;
 const { $schema: _draft, ...findingsSchema } = z.toJSONSchema(findingsOutput, { target: 'draft-7' });
@@ -109,19 +119,28 @@ export function findingsInput(findings: readonly SourceFinding[]): Array<{ id: s
   });
 }
 
-export function distillPrompt(findings: readonly SourceFinding[]): string {
+// last: the sentences of the kinds of the last time, which the prompt numbers K1, K2 and so on.
+export function distillPrompt(findings: readonly SourceFinding[], last: readonly string[] = []): string {
   return [
     'Below are review findings that code reviewers raised on a team\'s changes and that turned out real: the developer had to fix each. You have no tools besides the structured output.',
     '',
     'Distil them into a short checklist the developer goes through before handing the next change over, so the same kinds of finding do not come back.',
     '',
     'Rules:',
-    `- checks: at most ${MAX_CHECKS}, the kinds of finding that recur most first. Each covers one kind of mistake that several findings share, from more than one job (J<m>).`,
+    `- checks: at most ${MAX_KINDS}, the kinds of finding that recur most first. Each covers one kind of mistake that several findings share, from more than one ticket. The field job (J<m>) of a finding stands for its ticket.`,
     '- text: one imperative line the developer can verify on their own change, such as "Cover every new error path with a test that triggers it.".',
     '- text is generic: no ticket ids, no file or directory paths, no slashes, no names of files, functions, variables, types or settings, no code, no quotes and no backticks. Plain English words only, ordinary words such as if, return or class included: a capital letter only at the start of a sentence and in short acronyms such as API.',
     '- text has only letters, digits, spaces and the punctuation , . : ? ! ( ) and -; no other symbol.',
-    '- entries: the ids (E<n>) of every finding the check would have caught, exactly as given. A check with fewer than three findings, or with findings of only one job, is left out.',
-    '- No check for a finding that only one job had.',
+    '- entries: the ids (E<n>) of every finding the check would have caught, exactly as given. A check with fewer than three findings, or with findings of only one ticket, is left out.',
+    '- No check for a finding that only one ticket had.',
+    '- check: what could find the kind without a model. rule: a pattern on one added line, or on the path of an added file, can find it. code: only a program that looks at more than that can find it. review: neither can.',
+    ...(last.length === 0 ? ['- continues: an empty string.'] : [
+      '- continues: the id (K<n>) of the kind of the last time, given under last_kinds, that the check is about, or an empty string when it is about none of them. No two checks continue the same kind.',
+      '',
+      '<last_kinds>',
+      ...last.map((text, index) => JSON.stringify({ id: `K${index + 1}`, text })),
+      '</last_kinds>',
+    ]),
     '',
     '<findings>',
     ...findingsInput(findings).map((finding) => JSON.stringify(finding)),
@@ -129,73 +148,73 @@ export function distillPrompt(findings: readonly SourceFinding[]): string {
   ].join('\n');
 }
 
-// Reject code patterns without banning ordinary words such as return and class.
-const PLAIN_TEXT = /^[\p{L}\p{N} ,.:'’?!()-]+$/u;
-
-// Use Unicode letter and digit classes so the same rules apply across scripts.
-const NOT_GENERIC: readonly RegExp[] = [
-  /(?:^|\s)-|!(?=\S)|(?<![\p{L}\p{N}_])0x[0-9a-f]+/iu,
-  /\b(?:makefile|dockerfile|jenkinsfile|gemfile|rakefile|procfile|vagrantfile|gulpfile|gruntfile|readme|license|changelog|codeowners)\b/iu,
-  /["“”]|(?:^|\s)'[^'\s]+'/u,
-  /(?<![\p{L}\p{N}_])\p{L}[\p{L}\p{N}]*-\p{N}+(?![\p{L}\p{N}_])/u,
-  // Reject mixed letters and digits, with an exception for ordinals.
-  /(?<![\p{L}\p{N}_])(?!\p{N}+(?:st|nd|rd|th)(?![\p{L}\p{N}_]))(?=[\p{L}\p{N}]*\p{L})(?=[\p{L}\p{N}]*\p{N})[\p{L}\p{N}]+/iu,
-  /[/\\]/u,
-  /\.(?=\S)/u,
-  /[`{}<>=;$#|]/u,
-  /[\p{L}\p{N}_]\(|::|->|=>/u,
-  /\p{Ll}\p{Lu}/u,
-  /\p{Lu}{2,}\p{Ll}{2,}/u,
-  /[\p{L}\p{N}]_|_[\p{L}\p{N}]/u,
-];
-// Ignore these dots when looking for filenames and member access.
-const ABBREVIATIONS = /\b(?:e\.g|i\.e|etc|vs)\./giu;
-
-// Within a sentence, allow capitalized words only if they consist of up to five capitals.
-function namesSomething(text: string): boolean {
-  for (const match of text.matchAll(/(?<![\p{L}\p{N}_])\p{Lu}[\p{L}\p{N}_]*/gu)) {
-    const before = text.slice(0, match.index).trimEnd();
-    const startsSentence = before === '' || /[.!?:]$/u.test(before);
-    if (!startsSentence && !/^\p{Lu}{1,5}$/u.test(match[0])) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function isGeneric(text: string): boolean {
-  const plain = text.replace(ABBREVIATIONS, ' ');
-  return text !== '' && text.length <= MAX_CHECK_CHARS && PLAIN_TEXT.test(text) && NOT_GENERIC.every((pattern) => !pattern.test(plain)) && !namesSomething(plain);
-}
-
 export interface Check {
   text: string;
   findings: number;
+  // The distinct tickets.
   jobs: number;
 }
 
-// Count each cited input ID once and ignore IDs the model never received.
-export function keptChecks(output: FindingsOutput, findings: readonly SourceFinding[]): { checks: Check[]; dropped: number } {
-  const byId = new Map(findings.map((finding, index) => [`E${index + 1}`, finding]));
-  const kept: Check[] = [];
-  for (const check of output.checks) {
-    const text = oneLine(check.text);
-    const cited = [...new Set(check.entries.map((id) => id.trim()))].map((id) => byId.get(id)).filter((finding) => finding !== undefined);
-    const jobs = new Set(cited.map((finding) => finding.job)).size;
-    if (isGeneric(text) && cited.length >= MIN_CHECK_ENTRIES && jobs >= MIN_CHECK_JOBS) {
-      kept.push({ text, findings: cited.length, jobs });
-    }
-  }
-  const checks = kept.sort((a, b) => b.findings - a.findings).slice(0, MAX_CHECKS);
-  return { checks, dropped: output.checks.length - checks.length };
+interface Group {
+  sentence: string;
+  check: Kind['check'];
+  // The indexes of its findings, each once.
+  cited: Set<number>;
+  answers: number;
 }
 
-export function checklistPath(stateDir: string, workspace: string): string {
-  if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
-    throw new FactoryError('bad_request', `"${workspace}" is not a workspace name.`);
+// Joins the answers that belong to one kind. last: the sentences of the kinds of the last time. An
+// answer with the sentence of a last kind or of an earlier answer belongs to that kind. Else the last
+// kind that it names takes it, unless an earlier answer that names it is in that kind already. Any other
+// answer is a new kind.
+function grouped(output: FindingsOutput, count: number, last: readonly string[]): Group[] {
+  const groups = new Map<string, Group>();
+  // The kind's sentence, by every sentence that belongs to it.
+  const kindOf = new Map(last.map((sentence) => [sentence, sentence]));
+  const names = new Map(last.map((sentence, index) => [`K${index + 1}`, sentence]));
+  const indexes = new Map(Array.from({ length: count }, (_, index) => [`E${index + 1}`, index]));
+  const continued = new Set<string>();
+  for (const answer of output.checks) {
+    const own = oneLine(answer.text);
+    if (!isGeneric(own)) {
+      continue;
+    }
+    const named = names.get(answer.continues.trim());
+    const sentence = kindOf.get(own) ?? (named !== undefined && !continued.has(named) ? named : own);
+    if (sentence === named) {
+      continued.add(named);
+    }
+    kindOf.set(own, sentence);
+    const group = groups.get(sentence) ?? { sentence, check: answer.check, cited: new Set(), answers: 0 };
+    groups.set(sentence, group);
+    group.answers += 1;
+    // IDs that the model never received count for nothing.
+    answer.entries.map((id) => indexes.get(id.trim())).filter((index) => index !== undefined).forEach((index) => group.cited.add(index));
   }
-  return join(stateDir, FINDINGS_DIR, `${workspace}.md`);
+  return [...groups.values()];
 }
+
+// The kinds with enough findings and tickets, the most frequent first, and the developer's checks that
+// they make. findings has the oldest first, so the highest indexes are the newest.
+export function keptChecks(output: FindingsOutput, findings: readonly SourceFinding[], last: readonly string[] = []): { kinds: Kind[]; checks: Check[]; dropped: number } {
+  const kept = grouped(output, findings.length, last)
+    .map((group) => ({ ...group, newest: [...group.cited].sort((a, b) => b - a).map((index) => findings[index]!) }))
+    .map((group) => ({ ...group, tickets: new Set(group.newest.map(({ job }) => job)).size }))
+    .filter(({ newest, tickets }) => newest.length >= MIN_CHECK_ENTRIES && tickets >= MIN_CHECK_JOBS)
+    .sort((a, b) => b.newest.length - a.newest.length)
+    .slice(0, MAX_KINDS);
+  return {
+    kinds: kept.map(({ sentence, check, newest, tickets }) => ({
+      id: kindId(sentence), sentence, check, findings: newest.length, tickets,
+      examples: newest.slice(0, MAX_EXAMPLES).map(({ job, problem }) => ({ ticket: job, problem: cut(problem, MAX_PROBLEM_CHARS) })),
+      places: newest.slice(0, MAX_PLACES).map(({ job, run, iteration, finding, path }) => ({ ticket: job, run, iteration, finding, path })),
+    })),
+    checks: kept.map(({ sentence, newest, tickets }) => ({ text: sentence, findings: newest.length, jobs: tickets })),
+    dropped: output.checks.length - kept.reduce((sum, { answers }) => sum + answers, 0),
+  };
+}
+
+export const checklistPath = (stateDir: string, workspace: string): string => findingsPath(stateDir, workspace, 'md');
 
 export function checklistText(day: string, findings: number, jobs: number, checks: readonly Check[]): string {
   return [`<!-- generated ${day} from ${findings} findings in ${jobs} jobs -->`, ...checks.map((check) => `- ${check.text} (${check.findings})`), ''].join('\n');
@@ -217,8 +236,10 @@ export interface DistillResult {
   written: boolean;
   reason?: 'too_few_findings' | 'no_check';
   findings: number;
+  // The distinct tickets.
   jobs: number;
   checks: number;
+  // The proposed checks that became part of no saved one.
   dropped: number;
   // Whether the file existed before distillation.
   existing: boolean;
@@ -228,7 +249,7 @@ const running = new Set<string>();
 
 const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
 
-// Keep the saved checklist when there is too little evidence or the model fails.
+// Keep the saved kinds and checklist when there is too little evidence or the model fails.
 export async function distill(workspace: string, options: DistillOptions): Promise<DistillResult> {
   const path = checklistPath(options.stateDir, workspace);
   if (running.has(workspace)) {
@@ -247,16 +268,23 @@ export async function distill(workspace: string, options: DistillOptions): Promi
     await mkdir(session, { recursive: true, mode: 0o700 });
     const timeoutMs = options.timeoutMs ?? MODEL_TIMEOUT_MS;
     const signal = AbortSignal.timeout(timeoutMs);
-    const outcome = await (options.call ?? sdkFindingsModel(options.claudePath))(distillPrompt(findings), { model: options.model, cwd: session, signal });
+    const before = await readKinds(options.stateDir, workspace);
+    const last = before.state === 'kinds' ? before.saved.kinds.map(({ sentence }) => sentence) : [];
+    const outcome = await (options.call ?? sdkFindingsModel(options.claudePath))(distillPrompt(findings, last), { model: options.model, cwd: session, signal });
     if (!outcome.ok) {
       const message = signal.aborted ? `the model call timed out after ${Math.round(timeoutMs / 60_000)} minutes` : outcome.message;
-      throw new FactoryError('findings_failed', `The findings checklist of ${workspace} could not be distilled (${message}); the file is left as it was.`);
+      throw new FactoryError('findings_failed', `The findings checklist of ${workspace} could not be distilled (${message}); the saved list and its kinds are left as they were.`);
     }
-    const { checks, dropped } = keptChecks(outcome.output, findings);
+    const { kinds, checks, dropped } = keptChecks(outcome.output, findings, last);
     if (checks.length === 0) {
       return { ...result, reason: 'no_check', dropped };
     }
-    await writeFileAtomic(path, Buffer.from(checklistText(now.toISOString().slice(0, 10), findings.length, jobs, checks), 'utf8'), 0o600);
+    const date = now.toISOString().slice(0, 10);
+    const text = Buffer.from(checklistText(date, findings.length, jobs, checks), 'utf8');
+    // The kinds first, with the hash of the list that they belong to: when a list with another text is
+    // not saved after them, refreshDue sees that the saved one has another hash and is not newer.
+    await writeKinds(options.stateDir, workspace, { date, list_sha256: sha256(text), findings: findings.length, tickets: jobs, kinds });
+    await writeFileAtomic(path, text, 0o600);
     return { ...result, written: true, checks: checks.length, dropped };
   } finally {
     running.delete(workspace);
@@ -285,13 +313,37 @@ export async function showChecklist(stateDir: string, workspace: string, now: Da
   return { workspace, path, text, written_at: info.mtime.toISOString(), age_days: Math.max(0, Math.floor((now.getTime() - info.mtimeMs) / DAY)) };
 }
 
+// The bytes of a regular file. O_NONBLOCK keeps a pipe from holding up the refresh of every workspace.
+async function regularBytes(path: string): Promise<Buffer | null> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    return (await handle.stat()).isFile() ? await handle.readFile() : null;
+  } finally {
+    await handle.close();
+  }
+}
+
+// When the list was written, or null when both files have to be made again: one of them is missing, the
+// list is no regular file, the kinds cannot be read, or the kinds belong to a list that was not saved
+// after them. A list that is newer than the kinds was changed by hand and stays, also as a link to a
+// file: the developer's prompt follows it too.
+async function listWritten(stateDir: string, workspace: string): Promise<number | null> {
+  const path = checklistPath(stateDir, workspace);
+  const [info, text, kinds] = await Promise.all([stat(path).catch(() => null), regularBytes(path).catch(() => null), readKinds(stateDir, workspace)]);
+  if (info === null || !info.isFile() || kinds.state !== 'kinds') {
+    return null;
+  }
+  const belongs = text !== null && sha256(text) === kinds.saved.list_sha256;
+  return belongs || info.mtimeMs > kinds.mtimeMs ? info.mtimeMs : null;
+}
+
 export async function refreshDue(stateDir: string, workspace: string, now: Date): Promise<boolean> {
-  const info = await stat(checklistPath(stateDir, workspace)).catch(() => null);
-  if (info !== null && now.getTime() - info.mtimeMs <= REFRESH_AFTER_DAYS * DAY) {
+  const written = await listWritten(stateDir, workspace);
+  if (written !== null && now.getTime() - written <= REFRESH_AFTER_DAYS * DAY) {
     return false;
   }
   const findings = await sourceFindings(new JobStore(stateDir), workspace, now);
-  const newer = info === null ? findings : findings.filter((finding) => Date.parse(finding.at) > info.mtimeMs);
+  const newer = written === null ? findings : findings.filter((finding) => Date.parse(finding.at) > written);
   return newer.length >= MIN_FINDINGS;
 }
 
@@ -370,7 +422,7 @@ export function startFindingsRefresh(config: Config): FindingsRefresh | undefine
 export const FINDINGS_COMMANDS = {
   findingsDistill: {
     name: 'findings distill', args: ['<workspace>'],
-    description: `Distil the workspace's findings checklist now (one model call): the checks the review findings of its jobs of the last ${SOURCE_DAYS} days that were fixed have in common, each backed by at least ${MIN_CHECK_ENTRIES} findings from ${MIN_CHECK_JOBS} jobs; with fewer than ${MIN_FINDINGS} findings or no such check nothing is written and the old checklist stays. sf serve refreshes it once a day when it is older than ${REFRESH_AFTER_DAYS} days (SF_FINDINGS_CHECKLIST)`,
+    description: `Distil the workspace's findings checklist now (one model call): the checks the review findings of its jobs of the last ${SOURCE_DAYS} days that were fixed have in common, each backed by at least ${MIN_CHECK_ENTRIES} findings from ${MIN_CHECK_JOBS} jobs, where a restarted ticket counts once; with fewer than ${MIN_FINDINGS} findings or no such check nothing is written and the old checklist stays. sf serve refreshes it once a day when it is older than ${REFRESH_AFTER_DAYS} days (SF_FINDINGS_CHECKLIST)`,
     run: (_s, [workspace = '']) => distill(workspace, distillOptions(loadConfig())),
   },
   findingsShow: {

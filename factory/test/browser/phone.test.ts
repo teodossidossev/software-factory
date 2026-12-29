@@ -11,6 +11,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { askQuestion, setLink } from '../../src/coordinator.js';
 import { explanationPath } from '../../src/explain.js';
+import { kindId, writeKinds } from '../../src/findings-kinds.js';
 import { loadRegistry, saveRegistry } from '../../src/registry.js';
 import { browserTest, eventually, type Fixture, JOBS, MR_TEXT, MR_TITLE, PLANNED, WS } from './support.js';
 
@@ -167,7 +168,7 @@ browserTest('phone (SF-119, SF-160, SF-421): at 390 px every top-bar button and 
   assert.deepEqual(await sideScroll(fx, ['#cols', '#qctl']), []);
 });
 
-browserTest('phone (SF-421): at 360 px the page select lists the five pages and the five parts of Settings, each opens its page and keeps the focus but Workflows', async (fx) => {
+browserTest('phone (SF-421): at 360 px the page select lists the pages and the parts of Settings, each opens its page and keeps the focus but Workflows; Checks with a long ticket and a long example stays inside the screen', async (fx) => {
   // The worklog on: its destination is offered.
   const configDir = process.env.SF_CONFIG_DIR!;
   const registry = await loadRegistry(configDir);
@@ -180,12 +181,12 @@ browserTest('phone (SF-421): at 360 px the page select lists the five pages and 
     // Worklog with its count of open days; the parts of Settings as a group at the end.
     await eventually(() => select.locator('option:not([disabled])').evaluateAll((options) => options.map((option) => [option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : '', (option as HTMLOptionElement).value, option.textContent?.trim()])), [
       ['', 'board', 'Board'], ['', 'stats', 'Stats'], ['', 'digest', 'Digest'], ['', 'worklog', 'Worklog (0)'],
-      ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflows', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
+      ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflows', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/checks', 'Checks'],['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
     ]);
     // Each choice opens its page under the bar and leaves the focus on the select, but for Workflows,
     // which takes it.
     for (const [value, page] of [
-      ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflows', '#workflows'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
+      ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['settings/checks', '#set-checks'], ['workflows', '#workflows'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
     ] as const) {
       await select.focus();
       await select.selectOption(value);
@@ -207,12 +208,32 @@ browserTest('phone (SF-421): at 360 px the page select lists the five pages and 
       assert.deepEqual(outside, [], selector);
     };
     await fx.page.locator('#workspace-list .set-ws-item').first().waitFor();
+    // The kinds as the factory saves them, with words that have no place to break, and a second workspace
+    // with a long name and no kinds.
+    const longTicket = `SF-${'1234567890'.repeat(8)}`;
+    const bare = `workspace-${'long-'.repeat(8)}name`;
+    const sentence = `Check ${'averylongwordofonesentence'.repeat(3)} before it is used.`;
+    await saveRegistry({ ...registry, worklog: { on: true }, workspaces: { ...registry.workspaces, [bare]: registry.workspaces[WS]! } }, configDir);
+    await mkdir(join(fx.state, 'findings'), { recursive: true });
+    await writeKinds(fx.state, WS, {
+      date: '2026-12-29', list_sha256: '0'.repeat(64), findings: 12, tickets: 4,
+      kinds: [{
+        id: kindId(sentence), sentence, check: 'code', findings: 3, tickets: 2, places: [],
+        examples: [{ ticket: longTicket, problem: `src/${'a-long-folder/'.repeat(8)}file.ts:12 ${'x'.repeat(400)}` }, { ticket: 'SF-2', problem: 'A short one.' }],
+      }],
+    });
     for (const [part, action, scrollers] of [
       ['digest', '#settings-open-digest', ['#digest-form', '#digest-follows']], ['worklog', '#settings-open-worklog', ['#worklog-form']],
-      ['skills', '#skills-refresh', ['#set-skills-body']], ['workspaces', '#workspace-add-open', ['#workspace-list']],
+      ['skills', '#skills-refresh', ['#set-skills-body']], ['checks', '#checks-refresh', ['#set-checks-body', '.ck-sec', '.ck-sec code', '.ck-kind', '.ck-kind h4', '.ck-examples', '.ck-examples li']], ['workspaces', '#workspace-add-open', ['#workspace-list']],
     ] as const) {
       await select.selectOption(`settings/${part}`);
       await fx.page.locator(`#set-${part}`).waitFor();
+      if (part === 'checks') {
+        // Read anew when the page opens: the workspace that had none has its kinds, and the other one none.
+        await fx.page.locator('.ck-examples li').first().waitFor();
+        assert.deepEqual(await fx.page.locator('.ck-examples b').allInnerTexts(), [longTicket, 'SF-2']);
+        assert.equal(await fx.page.locator('.ck-sec code').innerText(), `sf findings distill ${bare}`);
+      }
       const settings = await box(fx, '#settings .set-wrap');
       assert.ok(settings.x >= 0 && settings.x + settings.width <= 360, JSON.stringify(settings));
       assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings .set-wrap', `#set-${part}`, `#set-${part} .set-sec`, ...scrollers]), [], part);
@@ -353,7 +374,7 @@ browserTest('top bar: at 1280, 1100, 1099, 768, 767 and 360 px it fits every kin
     await fx.open('board');
     for (const [address, page] of [
       ['board', '#board'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflows', '#workflows'], ['workflow', '#workflow'],
-      ['settings/workspaces', '#settings'], ['settings/skills', '#settings'], ['settings/digest', '#settings'], ['settings/worklog', '#settings'], ['new-ticket', '#new-ticket'],
+      ['settings/workspaces', '#settings'], ['settings/skills', '#settings'], ['settings/checks', '#settings'], ['settings/digest', '#settings'], ['settings/worklog', '#settings'], ['new-ticket', '#new-ticket'],
       [`${WS}/${JOBS.ready}`, '#job'], [`${WS}/${JOBS.ready}/changes`, '#job'], [`${WS}/${JOBS.ready}/mr`, '#job'], [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket'],
     ] as const) {
       await fx.open(address);

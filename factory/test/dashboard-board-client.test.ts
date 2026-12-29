@@ -2033,9 +2033,9 @@ test('board client: every page is named in the top bar, the page select and the 
   const pages = page.$('page-select');
   assert.deepEqual(pages.querySelectorAll('option').map((option) => [option.getAttribute('value'), option.textContent]), [
     ['', 'Board'], ['board', 'Board'],['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)'],
-    ['settings/workspaces', 'Workspaces'], ['workflows', 'Workflows'], ['settings/skills', 'Skills'], ['settings/digest', 'Digest settings'], ['settings/worklog', 'Worklog settings'],
+    ['settings/workspaces', 'Workspaces'], ['workflows', 'Workflows'], ['settings/skills', 'Skills'], ['settings/checks', 'Checks'], ['settings/digest', 'Digest settings'], ['settings/worklog', 'Worklog settings'],
   ]);
-  assert.deepEqual([page.$('page-none').disabled, pages.querySelector('optgroup')!.querySelectorAll('option').length], [true, 5]);
+  assert.deepEqual([page.$('page-none').disabled, pages.querySelector('optgroup')!.querySelectorAll('option').length], [true, 6]);
   const bar = page.$('topbar');
   assert.deepEqual([bar.parentElement, page.document.body.children.indexOf(bar)], [page.document.body, 1], 'after the skip link');
   const marked = (): string[] => bar.querySelectorAll('[aria-current="page"]').map((node) => node.id);
@@ -2044,7 +2044,7 @@ test('board client: every page is named in the top bar, the page select and the 
     ['#board', 'open-board', ['board', null], 'Board', true],
     ['#stats', 'open-stats', ['stats', null], 'Stats', true], ['#digest', 'open-digest', ['digest', null], 'Digest', false], ['#worklog', 'open-worklog', ['worklog', null], 'Worklog', false],
     ['#settings/workspaces', 'open-settings', ['settings/workspaces', null], 'Workspaces', false], ['#workflows', 'open-settings', ['workflows', null], 'Workflows', true], ['#workflow', 'open-settings', ['', 'Workflows › Workflow settings'], 'Workflow settings', false], ['#settings/skills', 'open-settings', ['settings/skills', null], 'Skills', false],
-    ['#settings/digest', 'open-settings', ['settings/digest', null], 'Digest settings', false], ['#settings/worklog', 'open-settings', ['settings/worklog', null], 'Worklog settings', false], ['#new-ticket', 'open-new-ticket', ['', 'New ticket'], 'New ticket', false],
+    ['#settings/checks', 'open-settings', ['settings/checks', null], 'Checks', false], ['#settings/digest', 'open-settings', ['settings/digest', null], 'Digest settings', false], ['#settings/worklog', 'open-settings', ['settings/worklog', null], 'Worklog settings', false], ['#new-ticket', 'open-new-ticket', ['', 'New ticket'], 'New ticket', false],
     ['#app/T-1', 'open-board', ['', 'Board › T-1'], 'T-1', false], ['#app/T-1/changes', 'open-board', ['', 'Board › T-1'], 'T-1', false], ['#app/T-1/mr', 'open-board', ['', 'Board › T-1'], 'T-1', false],
     ['#app/T-2/ticket', 'open-board', ['', 'Board › T-2'], 'T-2', false], [archived, 'open-board', ['', 'Board › T-9'], 'T-9', false],
   ] as const) {
@@ -2107,16 +2107,16 @@ test('board client: the menu Settings by keys: Down and Up open it on the first 
   const items = page.$('settings-menu').querySelectorAll('[role="menuitem"]');
   const at = (): number => items.indexOf(page.document.activeElement!);
   const open = (): [boolean, string | null] => [!page.$('settings-menu').hidden, button.getAttribute('aria-expanded')];
-  assert.deepEqual([open(), items.length, items.map((item) => item.getAttribute('tabindex'))], [[false, 'false'], 5, ['-1', '-1', '-1', '-1', '-1']]);
+  assert.deepEqual([open(), items.length, items.map((item) => item.getAttribute('tabindex'))], [[false, 'false'], 6, ['-1', '-1', '-1', '-1', '-1', '-1']]);
   button.focus();
   page.key('ArrowDown');
   assert.deepEqual([open(), at()], [[true, 'true'], 0]);
   const seen = ['ArrowDown', 'ArrowUp', 'ArrowUp', 'ArrowDown', 'End', 'Home'].map((key) => (page.key(key), at()));
-  assert.deepEqual(seen, [1, 0, 4, 0, 4, 0]);
+  assert.deepEqual(seen, [1, 0, 5, 0, 5, 0]);
   page.key('Escape');
   assert.deepEqual([open(), page.document.activeElement, page.location.hash], [[false, 'false'], button, '#board']);
   page.key('ArrowUp');
-  assert.equal(at(), 4);
+  assert.equal(at(), 5);
   // Tab closes it and lets the browser go on from the button.
   assert.notEqual(page.key('Tab')?.defaultPrevented, true);
   assert.deepEqual([open(), page.document.activeElement], [[false, 'false'], button]);

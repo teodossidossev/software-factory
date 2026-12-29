@@ -58,6 +58,7 @@
   <script src="digest-cards.js" defer></script>
   <script src="setup.js" defer></script>
   <script src="skills.js" defer></script>
+  <script src="checks.js" defer></script>
   <script src="settings.js" defer></script>
   <script src="health.js" defer></script>
   <script src="main.js" defer></script>
@@ -82,6 +83,7 @@
           <a role="menuitem" tabindex="-1" href="#settings/workspaces" data-page="settings/workspaces"><b>Workspaces</b><span id="menu-workspaces"></span></a>
           <a role="menuitem" tabindex="-1" href="#workflows" data-page="workflows"><b>Workflows</b><span id="menu-workflows"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/skills" data-page="settings/skills"><b>Skills</b><span id="menu-skills"></span></a>
+          <a role="menuitem" tabindex="-1" href="#settings/checks" data-page="settings/checks"><b>Checks</b><span id="menu-checks"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/digest" data-page="settings/digest"><b>Digest settings</b><span id="menu-digest"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/worklog" data-page="settings/worklog"><b>Worklog settings</b><span id="menu-worklog"></span></a>
         </span>
@@ -100,6 +102,7 @@
         <option value="settings/workspaces">Workspaces</option>
         <option value="workflows">Workflows</option>
         <option value="settings/skills">Skills</option>
+        <option value="settings/checks">Checks</option>
         <option value="settings/digest">Digest settings</option>
         <option value="settings/worklog">Worklog settings</option>
       </optgroup>
@@ -258,8 +261,8 @@
   <section id="workflow" hidden aria-label="Workflow settings"></section>
 
   <!-- The pages of the menu Settings that settings.js shows, one at a time, each from its own heading:
-       Workspaces (the rows, Add and Edit), Skills (skills.js), Digest settings (digest-brief.js) and
-       Worklog settings (worklog.js), at #settings/<page>. Workflows, the menu's other page, is
+       Workspaces (the rows, Add and Edit), Skills (skills.js), Checks (checks.js), Digest settings
+       (digest-brief.js) and Worklog settings (worklog.js), at #settings/<page>. Workflows, the menu's other page, is
        #workflows above. -->
   <section id="settings" hidden>
     <div id="settings-scroll" class="form2 set-scroll">
@@ -446,6 +449,18 @@
             <p class="set-note">A step's skills are chosen in its workflow's YAML and shown on <a class="linkish" href="#workflow">Workflow settings</a>.</p>
             <div id="set-skills-body"></div>
           </div>
+        </section>
+
+        <!-- The recurring kinds of review finding, a card for each workspace (checks.js). -->
+        <section id="set-checks" class="set-page" aria-labelledby="set-checks-title" hidden>
+          <div class="set-head">
+            <div class="set-name">
+              <h2 id="set-checks-title" tabindex="-1">Checks</h2>
+              <p class="set-lede">What the reviews keep finding, and whether a check without a model could find it.</p>
+            </div>
+            <button id="checks-refresh" type="button" class="btn">Refresh</button>
+          </div>
+          <div id="set-checks-body" class="ck-body"></div>
         </section>
       </div>
     </div>

@@ -5,6 +5,7 @@
 /// <reference path="../web/types.d.ts" />
 import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
 import { ARCHIVED_RESULTS, archivedFile, RESULTS_FILE_PATH, RESULTS_PAGE } from './dashboard-fixture-archive.js';
+import { CHECKS } from './dashboard-fixture-checks.js';
 import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer } from './dashboard-fixture-stats.js';
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowFilePage, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
@@ -97,6 +98,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/workspaces', { selector: `#set-workspaces [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/skills', { selector: '#set-skills .sk-use', text: WS, min: 2 }],
+  // The three sorts of kinds, and the second workspace, which has none.
+  ['#settings/checks', { selector: '#set-checks-body:has(.ck-sec + .ck-sec code) .ck-kind', min: 3 }],
   ['#settings/digest', { selector: '#set-digest #digest-at', value: true }],
   ['#settings/worklog', { selector: '#set-worklog #worklog-hours', value: true }],
   ['#worklog', { selector: '.wl-dayitem' }],
@@ -157,7 +160,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', READER_PAGE], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings/digest'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings/workspaces', '#settings/digest'], 'planning-source.ts': ['#new-ticket', `#${WS}/SF-4/ticket`],
-  'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'],
+  'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/checks', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'], 'checks.ts': ['#settings/checks'],
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE],
@@ -773,6 +776,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     [`/api/workspaces/${WS}/workflow-overlay`]: () => workflowFile(WS),
     '/api/skills': () => SKILLS,
     '/api/skills/fixture-skill': () => SKILL_TEXT,
+    '/api/checks': () => CHECKS,
     '/api/worklog': () => WORKLOG,
     [`/api/worklog/${WORKLOG_DAY.date}`]: () => WORKLOG_DAY,
     [`/api/tickets/${WS}/SF-4/page`]: () => TICKET_PAGE,

@@ -429,7 +429,7 @@ browserTest('queue: a drag of SF-T2 above SF-T1 posts api/queue/move to position
 interface Reads { hold: Promise<void> | null }
 async function fixtureData(fx: Fixture): Promise<Reads> {
   const reads: Reads = { hold: null };
-  await fx.page.route(/\/api\/(goals|stats|digests|worklog|skills)(\/|\?|$)/, async (route) => {
+  await fx.page.route(/\/api\/(goals|stats|digests|worklog|skills|checks)(\/|\?|$)/, async (route) => {
     await reads.hold;
     const url = new URL(route.request().url());
     const reply = fixtureReply(url.pathname.slice(url.pathname.indexOf('/api/')), url.searchParams);
@@ -446,7 +446,7 @@ const HEADINGS: Readonly<Record<string, string>> = { stats: 'h2 Stats', digest: 
 // The pages of the menu Settings, with the heading that has the focus when each opens, and Workflow
 // settings, which belongs to Workflows: its first crumb has it.
 const SETTINGS_HEADINGS: Readonly<Record<string, string>> = {
-  'settings/workspaces': 'set-workspaces-title', workflows: 'h2 Workflows', workflow: 'BUTTON', 'settings/skills': 'set-skills-title', 'settings/digest': 'set-digest-title', 'settings/worklog': 'set-worklog-title',
+  'settings/workspaces': 'set-workspaces-title', workflows: 'h2 Workflows', workflow: 'BUTTON', 'settings/skills': 'set-skills-title', 'settings/checks': 'set-checks-title', 'settings/digest': 'set-digest-title', 'settings/worklog': 'set-worklog-title',
 };
 // What shows that a page has its data. On Stats the first tile stands before any answer, and the second
 // comes with the weeks.
@@ -467,7 +467,7 @@ const barEnd = (fx: Fixture): Promise<number> => fx.page.locator('#topbar').eval
 // Every kind of page by its address: the element that shows it, and the entry marked.
 const EVERY_PAGE: ReadonlyArray<readonly [string, string, string]> = [
   ['board','#board', 'open-board'], ['stats', '#stats', 'open-stats'], ['digest', '#digest', 'open-digest'], ['worklog', '#worklog', 'open-worklog'],
-  ['workflows', '#workflows', 'open-settings'], ['workflow', '#workflow', 'open-settings'], ['settings/workspaces', '#settings', 'open-settings'], ['settings/skills', '#settings', 'open-settings'], ['settings/digest', '#settings', 'open-settings'], ['settings/worklog', '#settings', 'open-settings'],
+  ['workflows', '#workflows', 'open-settings'], ['workflow', '#workflow', 'open-settings'], ['settings/workspaces', '#settings', 'open-settings'], ['settings/skills', '#settings', 'open-settings'], ['settings/checks', '#settings', 'open-settings'],['settings/digest', '#settings', 'open-settings'], ['settings/worklog', '#settings', 'open-settings'],
   ['new-ticket', '#new-ticket', 'open-new-ticket'],
   [`${WS}/${JOBS.ready}`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/changes`, '#job', 'open-board'], [`${WS}/${JOBS.ready}/mr`, '#job', 'open-board'],
   [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket', 'open-board'], [`archive/${WS}/${JOBS.pushed}/${encodeURIComponent('2026-11-01T10:00:00.000Z')}/mr`, '#archived-mr', 'open-board'],
@@ -542,7 +542,7 @@ browserTest('top bar: every page opened by its address, then by Back and Forward
   }
 
   // The daily worklog off: its address opens its page, and no entry is marked.
-  await fx.page.unroute(/\/api\/(goals|stats|digests|worklog|skills)(\/|\?|$)/);
+  await fx.page.unroute(/\/api\/(goals|stats|digests|worklog|skills|checks)(\/|\?|$)/);
   await fx.page.goto('about:blank');
   await fx.open('worklog');
   await fx.page.locator('#worklog').waitFor();
@@ -871,7 +871,7 @@ browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the
   await menu.waitFor();
   assert.equal(await button.getAttribute('aria-expanded'), 'true');
   await eventually(() => menu.locator('[role="menuitem"]').evaluateAll((items) => items.map((item) => [...item.children].map((child) => child.textContent))),
-    [['Workspaces', '1 workspace'], ['Workflows', 'In 1 workspace'], ['Skills', '2 in use'], ['Digest settings', '08:00'], ['Worklog settings', 'On, 8h a day']]);
+    [['Workspaces', '1 workspace'], ['Workflows', 'In 1 workspace'], ['Skills', '2 in use'], ['Checks', '3 kinds'],['Digest settings', '08:00'], ['Worklog settings', 'On, 8h a day']]);
   const at = (): Promise<string | null> => fx.page.evaluate(() => document.activeElement?.getAttribute('data-page') ?? document.activeElement?.id ?? null);
   assert.equal(await at(), 'settings/workspaces');
   // The minute's redraw.
@@ -913,7 +913,7 @@ browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the
   assert.deepEqual([await health.isHidden(), await at(), hash(fx)], [true, 'health-light', '#board']);
 
   // Enter follows the item, and so does Space; the focus is on the page's heading.
-  for (const [key, down, to, heading] of [['Enter', 2, '#settings/skills', 'set-skills-title'], [' ', 3, '#settings/digest', 'set-digest-title']] as const) {
+  for (const [key, down, to, heading] of [['Enter', 2, '#settings/skills', 'set-skills-title'], ['Enter', 3, '#settings/checks', 'set-checks-title'], [' ', 4, '#settings/digest', 'set-digest-title']] as const) {
     await button.focus();
     await fx.page.keyboard.press('ArrowDown');
     for (let step = 0; step < down; step += 1) {
@@ -1043,7 +1043,7 @@ browserTest('top bar: each entry of the menu Settings opens its page with the fo
   await fx.open();
   await card(fx, JOBS.working).waitFor();
   for (const [name, address, page] of [
-    ['Workspaces', 'settings/workspaces', '#set-workspaces'], ['Workflows', 'workflows', '#workflows'], ['Skills', 'settings/skills', '#set-skills'], ['Digest settings', 'settings/digest', '#set-digest'], ['Worklog settings', 'settings/worklog', '#set-worklog'],
+    ['Workspaces', 'settings/workspaces', '#set-workspaces'], ['Workflows', 'workflows', '#workflows'], ['Skills', 'settings/skills', '#set-skills'], ['Checks', 'settings/checks', '#set-checks'],['Digest settings', 'settings/digest', '#set-digest'], ['Worklog settings', 'settings/worklog', '#set-worklog'],
   ] as const) {
     await openPart(fx, name);
     await fx.page.locator(page).waitFor();

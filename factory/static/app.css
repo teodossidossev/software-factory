@@ -1605,6 +1605,24 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 .sk-panel p { margin: 0; }
 .sk-text { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 10px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* The page Checks (checks.js): a card for each workspace, its kinds one under the other, each with its
+   examples in the open beside a vertical line. Tickets and examples can be one long word. */
+.ck-body { display: grid; gap: 14px; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.ck-body > p { margin: 0; }
+.ck-body .linkish { font-size: inherit; }
+.ck-body .card2 .btn { justify-self: start; }
+.ck-body .card2 p { margin: 0; }
+.ck-sec h3 { margin: 0; display: flex; gap: 8px; align-items: center; font-size: 15px; font-weight: 600; min-width: 0; }
+.ck-kinds, .ck-examples { list-style: none; margin: 0; padding: 0; display: grid; min-width: 0; }
+.ck-kind { display: grid; gap: 4px; min-width: 0; padding: 12px 0; border-top: 1px solid var(--border); }
+.ck-kind:last-child { padding-bottom: 0; }
+.ck-kind h4 { margin: 0; font-size: 14px; font-weight: 600; }
+.ck-kind p { margin: 0; }
+.ck-examples { gap: 6px; margin-top: 4px; padding-left: 12px; border-left: 2px solid var(--border-strong); }
+.ck-examples li { min-width: 0; }
+.ck-examples b { margin-right: 6px; font-size: 12px; font-weight: 600; }
+.ck-examples span { white-space: pre-line; }
+
 /* The Worklog page (worklog.js, worklog-day.js): a full page like #stats, the open days and History
    in a left column, the selected day beside it; the board's tokens, chips, cards and notices. */
 #worklog { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }

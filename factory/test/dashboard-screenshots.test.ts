@@ -34,6 +34,7 @@ import { pageScripts, readinessScript } from '../src/dashboard-capture.js';
 import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
 import { fixtureReply, streamEvents, THEMES } from '../src/dashboard-fixtures.js';
 import { FIRST_FILE } from '../src/dashboard-fixture-workflow.js';
+import { kindId } from '../src/findings-kinds.js';
 import { chatLink } from '../src/coordinator.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
 import type { MessageView } from '../src/dashboard-messages.js';
@@ -117,7 +118,7 @@ const READER = '#workflow/software-factory:read_task';
 // The comparison at that step's rows.
 const COMPARE_READER = `${READER}?view=compare`;
 // The pages of Settings, in the order of its menu. Workflows, its other page, is #workflows.
-const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'];
+const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/checks', '#settings/digest', '#settings/worklog'];
 const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
 const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
@@ -154,9 +155,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The Digest page's words and Copy and the controls of Digest settings share one script; the
     // Digest's cards and footer have their own.
     ['digest-brief.ts', ['#digest', '#settings/digest']], ['digest-cards.ts', ['#digest']],
-    // The pages of Settings: the script that shows them, and the skills', which draws the page Skills;
+    // The pages of Settings: the script that shows them, and those that draw Skills and Checks;
     // setup.ts and worklog.ts keep New ticket and Worklog; worklog.ts draws the Digest's Worklog row too.
-    ['settings.ts', SETTINGS], ['skills.ts', ['#settings/skills']],
+    ['settings.ts', SETTINGS], ['skills.ts', ['#settings/skills']], ['checks.ts', ['#settings/checks']],
     ['worklog.ts', ['#digest', '#settings/worklog', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['ticket-images.ts', ['#fixture/SF-4/ticket', '#new-ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings/workspaces', '#settings/digest', '#new-ticket']],
     // New ticket's form, and a ticket's plan with its source.
     ['planning-source.ts', ['#fixture/SF-4/ticket', '#new-ticket']],
@@ -211,10 +212,12 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   assert.deepEqual([ALL.includes('#skills') || ALL.includes('#goals'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
     [false, true, { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' }]);
   // Its pages right after it, in the menu's order: Workspaces ready with the fixture workspace's Edit,
-  // Skills with the lines of the fixture's two skills in use, the two forms once a saved value fills them.
-  assert.deepEqual(ALL.slice(ALL.indexOf('#settings') + 1, ALL.indexOf('#settings') + 5), SETTINGS);
+  // Skills with the lines of the fixture's two skills in use, Checks with its three kinds and the section
+  // without kinds, the two forms once a saved value fills them.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#settings') + 1, ALL.indexOf('#settings') + 6), SETTINGS);
   assert.deepEqual(SETTINGS.map((hash) => PAGES.get(hash)), [
     { selector: '#set-workspaces [data-workspace="fixture"] [data-ws-edit]' }, { selector: '#set-skills .sk-use', text: 'fixture', min: 2 },
+    { selector: '#set-checks-body:has(.ck-sec + .ck-sec code) .ck-kind', min: 3 },
     { selector: '#set-digest #digest-at', value: true }, { selector: '#set-worklog #worklog-hours', value: true },
   ]);
 });
@@ -1165,7 +1168,7 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 
 test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
   const reads = [
-    '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/workflow-list', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
+    '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/workflow-list', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/checks', '/api/worklog',
     '/api/workspaces', '/api/workspaces/fixture/workflow-overlay',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
@@ -1351,6 +1354,14 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // The skills: two in use and one that is not, one missing, one workspace not read.
   const skills = jsonOf('/api/skills') as SkillsPayload;
   assert.deepEqual([skills.skills.map(({ name, used_by }) => [name, used_by.length]), skills.missing.map(({ name }) => name), skills.unread], [[['fixture-skill', 1], ['tdd', 1], ['writing-for-agents', 0]], ['prototype'], ['software-factory']]);
+  // The kinds of finding as the server sends them: one of each sort, the most frequent first, each with
+  // its own ID and three examples of its tickets; the other workspace has none.
+  const [kinds, withoutKinds] = jsonOf('/api/checks') as WorkspaceKinds[];
+  assert.deepEqual(withoutKinds, { workspace: 'software-factory', state: 'none', date: null, findings: null, tickets: null, kinds: [] });
+  assert.deepEqual([kinds!.workspace, kinds!.state, kinds!.kinds.map(({ check, findings, tickets }) => [check, findings, tickets])], ['fixture', 'kinds', [['review', 9, 6], ['rule', 5, 3], ['code', 3, 2]]]);
+  for (const { id, sentence, examples, tickets } of kinds!.kinds) {
+    assert.deepEqual([id, examples.length, new Set(examples.map(({ ticket }) => ticket)).size <= tickets], [kindId(sentence), 3, true], sentence);
+  }
   // The preparing jobs on the board: the Factory running the e2e specs with its progress, the
   // Factory running the tests, the MR writer; SF-6's detail with its label and the strip's whole note.
   const rows = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => row.state === 'preparing_mr');

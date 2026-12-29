@@ -1851,6 +1851,21 @@ interface SkillText {
   truncated: boolean;
 }
 
+// What can find a kind without a model: a rule on an added line or file, only code, or neither.
+type KindCheck = 'rule' | 'code' | 'review';
+interface RecurringKind {
+  id: string;
+  sentence: string;
+  check: KindCheck;
+  findings: number;
+  tickets: number;
+  // The newest first.
+  examples: Array<{ ticket: string; problem: string }>;
+}
+// GET api/checks answers one for each registered workspace. date is the UTC day of the grouping.
+type WorkspaceKinds = { workspace: string; kinds: RecurringKind[] } & (
+  { state: 'kinds'; date: string; findings: number; tickets: number } | { state: 'none' | 'unreadable'; date: null; findings: null; tickets: null });
+
 interface CoordinatorQuestion {
   id: string;
   text: string;

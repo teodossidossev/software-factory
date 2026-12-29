@@ -22,6 +22,7 @@ import type * as DashboardReads from '../../src/dashboard-reads.js';
 import type * as DashboardWorkflow from '../../src/dashboard-workflow.js';
 import type * as DashboardWorkflowCatalog from '../../src/dashboard-workflow-catalog.js';
 import type * as ExecutionDto from '../../src/execution/dto.js';
+import type * as FindingsKinds from '../../src/findings-kinds.js';
 import type * as Goals from '../../src/goals.js';
 import type * as IssueImport from '../../src/issue-import.js';
 import type * as JiraPlan from '../../src/jira-plan.js';
@@ -381,6 +382,9 @@ export interface Checks {
   CoordinatorOverride: Same<CoordinatorOverride, CoordinatorSkills.SkillOverride>;
   CoordinatorColumn: Copy<CoordinatorColumn, CoordinatorSkills.CoordinatorColumn>;
   SkillText: Copy<SkillText, Awaited<ReturnType<typeof Skills.skillText>>>;
+  KindCheck: Same<KindCheck, FindingsKinds.WorkspaceKinds['kinds'][number]['check']>;
+  RecurringKind: Copy<RecurringKind, FindingsKinds.WorkspaceKinds['kinds'][number]>;
+  WorkspaceKinds: Copy<WorkspaceKinds, Awaited<ReturnType<typeof FindingsKinds.kindsForClients>>[number]>;
   CoordinatorQuestion: Copy<CoordinatorQuestion, Coordinator.CoordinatorQuestion>;
   CoordinatorState: Copy<CoordinatorState, Awaited<ReturnType<typeof DashboardReads.coordinatorView>>>;
   WorklogDayState: Same<WorklogDayState, WorklogStore.DayState>;

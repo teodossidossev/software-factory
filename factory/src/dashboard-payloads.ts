@@ -41,6 +41,7 @@ import { atEarlyOwnStep, rowCommand } from './execution/workflow-step-control.js
 import { type OwnStepSummary, ownStepSummary, readOwnSteps } from './own-steps-view.js';
 import { stepFiles } from './dashboard-step-files.js';
 import { stepsFacts } from './dashboard-strip.js';
+import { usualsOf } from './dashboard-usual.js';
 import { type Preparation, preparationFields, preparationOf, readPreparation } from './dashboard-preparation.js';
 import { visionPages } from './vision.js';
 import type { PreviewReason, PreviewView } from './managed-preview.js';
@@ -435,11 +436,12 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
     const preparation = job.state === 'preparing_mr' ? await readPreparation(jobs.eventsPath(job.workspace, job.ticket), job, Date.now()) : undefined;
     const own = await readOwnSteps(jobs, job);
     const ownStep = ownStepSummary(own?.view);
+    const unusual = await usualsOf(jobs).onBoard(job, { usd: facts.cost_usd, complete: facts.cost_complete }, current, () => eventsText(jobs, job.workspace, job.ticket));
     return {
       ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current }), await technicalRetryNote(jobs, job), ownStep),
       // The Board shows only the result of a workflow that has completed.
       ...(own !== undefined && job.state === 'completed' ? { own_workflow: own.own_workflow } : {}),
-      ...preparationFields(preparation, 'board'), title: await setup.taskTitle(job.workspace, job.ticket, reads), ...facts,
+      ...preparationFields(preparation, 'board'), title: await setup.taskTitle(job.workspace, job.ticket, reads), ...facts, ...(unusual === undefined ? {} : { unusual }),
       now: await nowOf(jobs, job, facts, preparation, ownStep), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(store, job),
       planner: await plannerOf(jobs, setup, job, reads),
       last_review: lastReviewCount(await shownLastReview(jobs, job)),
@@ -660,12 +662,18 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
   const preparation = job.state === 'preparing_mr' ? preparationOf(job, events, Date.now()) : undefined;
   const own = await readOwnSteps(jobs, job, true);
   const files = await stepFiles(jobs, job);
-  const causes = await roundCauses(jobs, job.workspace, job.ticket, job, events);
+  // When the causes cannot be counted, the page has the rest of the detail.
+  const causes = await roundCauses(jobs, job.workspace, job.ticket, job, events).catch((error: unknown) => {
+    console.error(error);
+    return undefined;
+  });
+  const unusual = await usualsOf(jobs).onPage(job, causes);
   const watched = await shownWatcher(jobs, job.workspace, job.ticket, job.created_at);
   return {
     job: {
       ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress, await technicalRetryNote(jobs, job), ownStepSummary(own?.view)),
       ...(own === undefined ? {} : { own_workflow: own.own_workflow }), ...preparationFields(preparation, 'detail'), planner: await plannerOf(jobs, setup, job),
+      ...(unusual === undefined ? {} : { unusual }),
     },
     ...(own?.view === undefined ? {} : { own_steps: own.view }),
     iterations,
@@ -689,7 +697,7 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
     ...(results.length > 0 ? { review_results: results } : {}),
     // Review results keep every attempt, but show files on the last visit of a step alone.
     ...(files === undefined ? {} : { step_files: files }),
-    // Only a job with a round or a stop because of a problem has them.
+    // Only a job with a round or a stop because of a problem has them, when they could be counted.
     ...(causes === undefined ? {} : { round_causes: causes }),
     // Why this run was expensive or stopped. Only a run that was read has it.
     ...(watched === undefined ? {} : { watcher: watched }),

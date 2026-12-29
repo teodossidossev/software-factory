@@ -273,7 +273,7 @@ export function tokenText(value: number): string {
   }
   return value >= 1000 ? `${Math.round(value / 1000)}k` : String(Math.round(value));
 }
-const countText = (value: number): string => (Number.isInteger(value) ? String(value) : value.toFixed(1));
+export const countText = (value: number): string => (Number.isInteger(value) ? String(value) : value.toFixed(1));
 const onAt = (ts: string): string => {
   const local = localTime(ts) ?? ts;
   return `on ${local.slice(0, 10)} at ${local.slice(11, 16)}`;
@@ -1127,8 +1127,9 @@ function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { da
         ...(usual.tokens === undefined ? [] : [`${tokenText(row.codex_tokens)} Codex gate tokens (usual ${tokenText(usual.tokens)})`]),
         ...(usual.iterations === undefined ? [] : [`${row.iterations} iterations (usual ${countText(usual.iterations)})`]),
       ];
+      const size = usual.points === undefined ? '' : ` of ${usual.points} point${usual.points === 1 ? '' : 's'}`;
       warnings.push({
-        kind: 'job_unusual', text: `${ticket}: ${measures.join('; ')} — compared with the last ${usual.compared} finished jobs of ${data.dir.workspace}.`, at, target: jobTarget(data),
+        kind: 'job_unusual', text: `${ticket}: ${measures.join('; ')} — compared with the last ${usual.compared} finished jobs${size} of ${data.dir.workspace}.`, at, target: jobTarget(data),
       });
     }
     const churn = data.summary.churn;

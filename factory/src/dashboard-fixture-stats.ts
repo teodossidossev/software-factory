@@ -144,7 +144,7 @@ const ENDED: ReadonlySet<JobState> = new Set<JobState>(['pushed', 'aborted', 'co
 
 const jobTarget = (ticket: string, workspace: string, archived: boolean): StatsTarget => ({ kind: 'job', workspace, ticket, archived });
 const STATS_WARNINGS: StatsPayload['warnings'] = [
-  { kind: 'job_unusual', text: 'SF-5: cost $12.40 (usual $4.50); 9 iterations (usual 2) — compared with the last 10 finished jobs of fixture.', at: at('09:00'), target: jobTarget('SF-5', WS, false) },
+  { kind: 'job_unusual', text: 'SF-5: cost $12.40 (usual $4.00); 9 iterations (usual 2) — compared with the last 10 finished jobs of 3 points of fixture.', at: at('09:00'), target: jobTarget('SF-5', WS, false) },
   { kind: 'review_churn', text: 'SF-90: review churn, finding R3 was reopened 2 times.', at: at('09:00', '2026-12-04'), target: jobTarget('SF-90', FACTORY_WORKSPACE, true) },
   { kind: 'cost_spike', text: '2026-11-10 cost $13.80, more than twice the usual $5.20 (median of the 30 days before).', at: at('22:00', '2026-11-09'), target: null },
   { kind: 'cost_spike', text: '2026-09-29 cost $17.90, more than twice the usual $7.00 (median of the 30 days before).', at: at('21:00', '2026-09-28'), target: null },

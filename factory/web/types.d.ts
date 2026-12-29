@@ -98,6 +98,8 @@ interface JobSummary {
   // ADR 0006, Standing delegation.
   home_user_only: boolean;
   planner: JobPlanner;
+  // The whole line that says how far a job before its end is above the usual, and what began its later rounds.
+  unusual?: string;
   // Present only during MR preparation.
   preparation_label?: string;
 }
@@ -416,7 +418,7 @@ interface WatcherShown {
 
 interface JobDetail {
   job: JobSummary;
-  // Only for a job with a round or a stop because of a problem.
+  // Only for a job with a round or a stop because of a problem, when they could be counted.
   round_causes?: RoundCauses;
   // Only for a run that the watcher has read.
   watcher?: WatcherShown;

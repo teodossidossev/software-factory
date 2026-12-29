@@ -1,6 +1,7 @@
 // round-causes.js, the part "Rounds and waiting" of the job page between Review results and the Stream:
 // what opened each published round, what it cost and how long each stop waited. The server counts. An
-// explanation of the run (watcher.js) stands on top of it.
+// explanation of the run (watcher.js) stands on top of it. Above the part stands the line of a job that is
+// out of the usual before its end.
 'use strict';
 
 // The order of equal numbers in the line of the part.
@@ -109,6 +110,7 @@ function rcStops(stops: readonly StopWait[]): HTMLElement[] {
   return [list];
 }
 
+// Draws the line of a job that is out of the usual, then the part.
 // A redraw of the same run keeps the part open or closed, also when its explanation comes. A job that is
 // opened, and another run, begin closed, or open with an explanation; without a run the page has no
 // detail yet, as when it opens. A late detail of a run before the shown one changes nothing.
@@ -118,6 +120,13 @@ function renderRoundCauses(): void {
   const run = detail?.job.created_at ?? null;
   if (olderStepFilesRun(ui.job, run)) {
     return;
+  }
+  // The line of a job that is out of the usual stands above the part, also when there is no part.
+  const line = byId('job-unusual');
+  const unusual = detail?.job.unusual;
+  line.hidden = unusual === undefined;
+  if (line.textContent !== (unusual ?? '')) {
+    line.textContent = unusual ?? '';
   }
   const panel = byIdAs('round-causes', 'details');
   const watched = detail?.watcher;

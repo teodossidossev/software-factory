@@ -2898,7 +2898,7 @@ test('job client: Rounds and waiting stands closed between Review results and th
   }));
   const screen = page.$('scrStream').children as FakeElement[];
   const place = screen.findIndex((node) => node.id === 'round-causes');
-  assert.deepEqual([screen[place - 1]!.id, screen[place + 1]!.id], ['review-results', 'streamwrap']);
+  assert.deepEqual([screen[place - 2]!.id, screen[place - 1]!.id, screen[place + 1]!.id], ['review-results', 'job-unusual', 'streamwrap']);
   assert.deepEqual([page.$('round-causes').hidden, page.$('round-causes').open], [false, false]);
   assert.equal(causesLine(page), 'Rounds and waiting · 13 rounds: 4 other, 2 from review findings, 2 from failed tests, 1 from your message, 3 not known · 3 stops, 2 h 42 min, waiting since 17:00');
   assert.deepEqual(causesRows(page), [
@@ -2911,6 +2911,27 @@ test('job client: Rounds and waiting stands closed between Review results and th
   assert.deepEqual(causesStops(page), ['Claude review could not run 08:00, waited 12 min', 'Fixes keep making findings 10:00, waited 2 h 30 min', 'Implementer session failed waiting since 17:00']);
   assert.deepEqual(causesNotes(page), [CODEX_NOTE, COUNT_NOTE]);
   assert.equal((page.$('round-causes-body').children as FakeElement[]).at(-1)!.textContent, COUNT_NOTE);
+});
+
+test('job client: the line of a job that is out of the usual comes, changes and goes with the details of one run, whether the part Rounds and waiting is there or not; another job has none of it', async () => {
+  const [first, second] = ['Out of the usual for its size: $64.10 so far (usual $19.00)', 'Out of the usual for its size: $64.10 so far (usual $19.00) · 1 your message'];
+  const rounds = { rounds: roundsOf(['first'], ['message']) };
+  for (const made of [(row: Job) => withCauses(rounds, row), (row: Job) => detail(row)]) {
+    const other = { ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' };
+    const shown = (extra: Record<string, unknown> = {}): Detail => made(job('working', { iteration: 2, ...extra }));
+    const page = await openJob(shown(), () => undefined, undefined, [other]);
+    const line = (): [boolean, string] => [page.$('job-unusual').hidden, page.$('job-unusual').textContent];
+    const part = [page.$('round-causes').hidden, causesLine(page), causesRows(page)];
+    assert.deepEqual(line(), [true, '']);
+    for (const [unusual, expected] of [[first, [false, first]], [second, [false, second]], [undefined, [true, '']], [first, [false, first]]] as const) {
+      await show(page, shown(unusual === undefined ? {} : { unusual }));
+      assert.deepEqual(line(), expected);
+      assert.deepEqual([page.$('round-causes').hidden, causesLine(page), causesRows(page)], part);
+    }
+    // Nothing of it stands there until the other job's own detail comes.
+    await goTo(page, '#app/T-2');
+    assert.deepEqual(line(), [true, '']);
+  }
 });
 
 test('job client: the line of Rounds and waiting for few rounds, no stops, an open stop alone and an open one of another day; a detail without the field has no such part', async () => {

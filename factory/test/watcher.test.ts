@@ -48,6 +48,7 @@ interface Seed {
   usd?: number;
   rounds?: number;
   tokens?: number;
+  points?: Job['points'];
   state?: Job['state'];
   // Minutes of its start and of its last change of state.
   created?: number;
@@ -62,6 +63,7 @@ async function put(jobs: JobStore, ticket: string, seed: Seed = {}): Promise<Job
   const job: Job = {
     workspace, ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
     mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: tokens, state: seed.state ?? 'pushed', iteration: rounds, session_id: null, mr: null, created_at: at(created), updated_at: at(ended),
+    ...(seed.points === undefined ? {} : { points: seed.points }),
   };
   await jobs.write(job);
   await jobs.writeTaskCopy(workspace, ticket, Buffer.from(`---\nticket: ${ticket}\ntitle: Title ${ticket}\nbase: main\n---\n\n# ${ticket}: Title ${ticket}\n\n## Goal\n\n${goal}\n`));
@@ -274,6 +276,26 @@ test('watcher: of 40 ended jobs it looks at the 30 whose state changed last, the
   assert.deepEqual([tickets(), most()], [['J-3', 'J-20'], 1]);
   await look(where, model);
   assert.deepEqual(tickets(), ['J-3', 'J-20']);
+});
+
+test('watcher: a job is expensive beside the finished jobs of its points, also when these lie behind the last 30 ended ones; none of those behind is read itself, and one list is made', async () => {
+  const where = await place('points');
+  const { jobs } = where;
+  await put(jobs, 'NEW', { usd: 13, points: 1, ended: 1000 });
+  for (let number = 1; number <= 31; number += 1) {
+    await put(jobs, `BIG-${number}`, { usd: 30, points: 5, ended: 900 - number });
+  }
+  for (let number = 1; number <= 5; number += 1) {
+    await put(jobs, `SMALL-${number}`, { usd: 4, points: 1, ended: 100 - number, ...(number === 1 ? { lines: stopped(20) } : {}) });
+  }
+  const lists = mock.method(jobs, 'listAll');
+  let made = 0;
+  const { model, tickets } = modelOf((asked) => {
+    made = lists.mock.callCount();
+    return proved()(asked);
+  });
+  await look(where, model);
+  assert.deepEqual([tickets(), (await reading(jobs, 'NEW'))?.expensive, made], [['NEW'], true, 1]);
 });
 
 test('watcher: the ends of many jobs during a look begin one more look; whether a job had stopped is asked again only when its log has changed', async () => {

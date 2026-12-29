@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import { DIGEST_ID, DigestStore } from './digest-run.js';
 import { explanationPath, readExplanation } from './explain.js';
 import { GATE_REVIEWER } from './gate.js';
-import { type CostEntry, costOf, costSum, type JobCost, keptJobCosts } from './job-cost.js';
-import { completionTime, jobFinish } from './job-outcome.js';
-import { type GateTokens, type Job, type JobDir, type JobState, type JobStore, RUNNING_STATES, statesWith, TERMINAL_STATES } from './jobs.js';
-import { type LedgerEntry, SIMPLIFIER } from './ledger.js';
+import { type CostEntry, costOf, costSum, keptJobCosts } from './job-cost.js';
+import { jobFinish } from './job-outcome.js';
+import { comparedJobs, isTerminal, unusualJob } from './job-usual.js';
+import { type GateTokens, type Job, type JobDir, type JobState, type JobStore, RUNNING_STATES, statesWith } from './jobs.js';
+import type { LedgerEntry } from './ledger.js';
 import { dateOf, firstMonday, localTime } from './local-time.js';
 import { entryOf, type Outcome, type Outcomes, outcomeOf } from './metrics.js';
 import { QueueStore } from './queue.js';
@@ -16,9 +17,8 @@ import { REVIEWER, type ReviewItem, type Severity } from './review.js';
 import { type ArmRow, armRows, type FindingsChecklistArmRow, findingsChecklistArmRows, type FixSessionArmRow, fixSessionArmRows, median } from './stats-arms.js';
 import { type JobReviewChecks, readReviewChecks, recordedSize, type RecordedSize, type ReviewCheckRow, reviewCheckRows } from './stats-checks.js';
 import { type CompletedRun, type CompletedRuns, completedRuns } from './stats-completed.js';
-import { archivedEventSums, type EventSums } from './stats-event-cache.js';
+import { archivedEventSums, count, dayOf, emptySums, type EventsCache, type EventSums, noClaudeTokens, readOn } from './stats-event-cache.js';
 import { planCheckReaders, planCheckRows, type PlanReading, planReading } from './stats-plan-checks.js';
-import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
 import { parseFrontMatter } from './task-file.js';
 import { proposalAttempts } from './watcher-proposals.js';
@@ -33,12 +33,6 @@ export type StatsWeeks = (typeof STATS_WEEKS)[number];
 export const STATS_MAX_JOBS = 1000;
 export const STATS_MAX_EVENTS_BYTES = 256 * 1024 * 1024;
 export const STATS_CACHE_MS = 10_000;
-// Compare jobs with recent finished jobs in the same workspace.
-export const REFERENCE_JOBS = 30;
-export const MIN_REFERENCE_JOBS = 5;
-export const JOB_FACTOR = 3;
-const JOB_MIN_COST_USD = 5;
-const JOB_MIN_ITERATIONS = 5;
 // Job and churn warnings use their own local-day window.
 export const WARN_RECENT_DAYS = 7;
 export const FAILING_RUNS = 3;
@@ -243,15 +237,7 @@ const MAX_CASES = 50;
 const MAX_JOB_ROWS = 200;
 const SPIKE_DAYS = 30;
 const WAITING_STATES = statesWith('waiting');
-const READY_STATES: readonly string[] = statesWith('ready');
-const CHURN_CODES: readonly string[] = codesWith('ledger');
-// Only a line with one of these is parsed. "state" stands alone, as in the Digest's scan, so whitespace
-// after it hides no change of state.
-const EVENT_MARKS = ['"type":"result"', '"type":"review"', '"type":"review_failed"', '"type":"simplify_chosen"', '"state"'];
 const CHECK_FILE = /^[0-9a-f]{16}\.json$/;
-const READ_CHUNK = 1024 * 1024;
-
-const dayOf = (ts: unknown): string | undefined => localTime(ts)?.slice(0, 10);
 
 function localDays(now: Date, count: number): string[] {
   const days: string[] = [];
@@ -275,14 +261,9 @@ function midnight(day: string): string {
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
-const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
 const noFindings = (): Findings => ({ blocker: 0, major: 0, nit: 0 });
 const noOutcomes = (): Outcomes => ({ fixed: 0, contested: 0, accepted: 0, nit: 0, open: 0 });
 const noGateTokens = (): GateTokens => ({ input: 0, cached_input: 0, output: 0 });
-const noClaudeTokens = (): ClaudeTokens => ({ input: 0, output: 0 });
-const isTerminal = (state: JobState): boolean => TERMINAL_STATES.includes(state);
-// A run that completed without a change counts as finished but is not compared with other jobs.
-const isCompared = (state: JobState): boolean => isTerminal(state) && state !== 'completed';
 const sumCosts = (cost: Record<string, number>): number => Object.values(cost).reduce((total, value) => total + value, 0);
 
 export const money = (value: number): string => `$${value.toFixed(2)}`;
@@ -332,13 +313,6 @@ interface JobSummary {
   unreadable: number;
 }
 
-interface EventsCache {
-  size: number;
-  // Byte offset after the last complete line.
-  offset: number;
-  sums: EventSums;
-}
-
 interface CheckRow {
   workspace: string;
   ticket: string;
@@ -362,113 +336,6 @@ interface JobData {
   // Fetch costs separately because the summary signature can miss new Implementer results.
   costs: readonly CostEntry[];
   events: EventSums | null;
-}
-
-const emptySums = (): EventSums => ({ tokens: new Map(), runs: [], ready: null, pushed: null, completed: null, stops: [], chosen: [] });
-const copySums = (sums: EventSums): EventSums => ({
-  tokens: new Map([...sums.tokens].map(([key, value]) => [key, { ...value }])), runs: [...sums.runs], ready: sums.ready, pushed: sums.pushed ?? null,
-  completed: sums.completed ?? null, stops: [...sums.stops], chosen: [...sums.chosen],
-});
-const tokenKey = (role: string, day: string): string => `${role}\n${day}`;
-
-function resultTokens(message: unknown): ClaudeTokens | undefined {
-  if (!isObject(message) || message.type !== 'result') {
-    return undefined;
-  }
-  const usage = isObject(message.usage) ? message.usage : {};
-  return {
-    input: count(usage.input_tokens) + count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens),
-    output: count(usage.output_tokens),
-  };
-}
-
-// Copy cached sums so a failed scan cannot change them. Leave partial lines for the next scan.
-async function readOn(handle: FileHandle, size: number, from: number, kept: EventSums): Promise<{ offset: number; sums: EventSums; read: number }> {
-  const sums = copySums(kept);
-  let offset = from;
-  let carry = Buffer.alloc(0);
-  let position = from;
-  while (position < size) {
-    const chunk = Buffer.alloc(Math.min(READ_CHUNK, size - position));
-    const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-    if (bytesRead === 0) {
-      break;
-    }
-    position += bytesRead;
-    const data = carry.length === 0 ? chunk.subarray(0, bytesRead) : Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
-    let start = 0;
-    for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
-      addLine(sums, data.toString('utf8', start, end));
-      start = end + 1;
-    }
-    offset += start;
-    carry = data.subarray(start);
-  }
-  return { offset, sums, read: position };
-}
-
-// Bump EVENT_SUMS_VERSION in stats-event-cache.ts when this reduction changes.
-function addLine(sums: EventSums, line: string): void {
-  if (!EVENT_MARKS.some((mark) => line.includes(mark))) {
-    return;
-  }
-  let record: unknown;
-  try {
-    record = JSON.parse(line);
-  } catch { // Invalid JSON. Skip the line.
-    return;
-  }
-  if (!isObject(record) || typeof record.ts !== 'string' || typeof record.iteration !== 'number') {
-    return;
-  }
-  const { ts } = record;
-  const day = dayOf(ts);
-  if (day === undefined) {
-    return;
-  }
-  sums.completed ??= completionTime(record) ?? null;
-  const add = (role: Role, tokens: ClaudeTokens): void => {
-    const key = tokenKey(role, day);
-    const sum = sums.tokens.get(key) ?? noClaudeTokens();
-    sums.tokens.set(key, { input: sum.input + tokens.input, output: sum.output + tokens.output });
-  };
-  if (record.type === undefined && 'message' in record) {
-    const tokens = resultTokens(record.message);
-    if (tokens !== undefined) {
-      add('implementer', tokens);
-    }
-    return;
-  }
-  if (record.type === 'review_message') {
-    const tokens = resultTokens(record.message);
-    const role = record.reviewer === REVIEWER ? 'claude_review' : record.reviewer === SIMPLIFIER ? 'simplify' : undefined;
-    if (tokens !== undefined && role !== undefined) {
-      add(role, tokens);
-    }
-    return;
-  }
-  if ((record.type === 'review' || record.type === 'review_failed') && typeof record.reviewer === 'string' && record.ignored !== true) {
-    sums.runs.push({ ts, reviewer: record.reviewer, failed: record.type === 'review_failed' });
-    return;
-  }
-  if (record.type === 'simplify_chosen') {
-    if (record.choice === 'simplify' || record.choice === 'skip') {
-      sums.chosen.push({ ts, choice: record.choice });
-    }
-    return;
-  }
-  if (record.type === undefined && isObject(record.state) && typeof record.state.to === 'string') {
-    if (sums.ready === null && READY_STATES.includes(record.state.to)) {
-      sums.ready = ts;
-    }
-    if ((sums.pushed ?? null) === null && record.state.to === 'pushed') {
-      sums.pushed = ts;
-    }
-    const error = record.state.error;
-    if (isObject(error) && typeof error.code === 'string' && CHURN_CODES.includes(error.code)) {
-      sums.stops.push({ ts, code: error.code });
-    }
-  }
 }
 
 const blocks = (item: { severity: Severity }): boolean => item.severity !== 'nit';
@@ -1240,39 +1107,6 @@ async function readCheck(path: string, workspace: string, ticket: string): Promi
 
 const warningTicket = (warning: StatsWarning): string => (warning.target !== null && warning.target.kind !== 'digest' ? warning.target.ticket : '');
 const jobTarget = (data: JobData): WarningTarget => ({ kind: 'job', workspace: data.dir.workspace, ticket: data.job.ticket, archived: data.dir.archived });
-
-// The numbers of a job by which it can be unusual. An unknown cost counts as none.
-export interface MeasuredJob extends Pick<Job, 'workspace' | 'state' | 'updated_at' | 'iteration' | 'gate_tokens'> {
-  cost: JobCost;
-}
-
-// The number of jobs that it was compared with, and what is usual where it is far above.
-export interface Unusual {
-  compared: number;
-  cost?: number;
-  tokens?: number;
-  iterations?: number;
-}
-
-// The jobs that a job of a workspace is compared with, the one whose state changed last first.
-export const comparedJobs = <T extends Pick<Job, 'state' | 'updated_at'>>(jobs: readonly T[]): T[] => jobs.filter((job) => isCompared(job.state)).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-
-// Finds whether a job is expensive beside the last others among compared, which comparedJobs gives. A
-// completed run is never expensive.
-export function unusualJob(job: MeasuredJob, compared: readonly MeasuredJob[]): Unusual | undefined {
-  const reference = compared.filter((other) => other !== job && other.workspace === job.workspace).slice(0, REFERENCE_JOBS);
-  if (job.state === 'completed' || reference.length < MIN_REFERENCE_JOBS) {
-    return undefined;
-  }
-  const above = (value: (one: MeasuredJob) => number, least: number, key: 'cost' | 'tokens' | 'iterations'): Partial<Unusual> => {
-    const usual = median(reference.map(value))!;
-    return value(job) > JOB_FACTOR * usual && value(job) >= least && (key !== 'tokens' || usual > 0) ? { [key]: usual } : {};
-  };
-  const usual = {
-    ...above((one) => one.cost.usd ?? 0, JOB_MIN_COST_USD, 'cost'), ...above((one) => one.gate_tokens, 0, 'tokens'), ...above((one) => one.iteration, JOB_MIN_ITERATIONS, 'iterations'),
-  };
-  return Object.keys(usual).length === 0 ? undefined : { compared: reference.length, ...usual };
-}
 
 // A churn stop must also fall in the recent window.
 function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { data: JobData }>, recent: (ts: unknown) => boolean): StatsWarning[] {

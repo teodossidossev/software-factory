@@ -20,7 +20,7 @@ const SETS: readonly [string, readonly JobState[], readonly JobState[]][] = [
   ['update.ts IDLE_STATES', statesWith('idle'), ['needs_human', 'ready_for_human_review', 'handed_over', 'paused', 'waiting_limit', 'failed', 'aborted', 'pushed', 'completed']],
   ['update.ts BUSY_STATES', statesWith('busy'), ['working', 'running_step', 'awaiting_review', 'starting', 'preparing_mr']],
   ['stats.ts WAITING_STATES', statesWith('waiting'), ['needs_human', 'ready_for_human_review', 'handed_over']],
-  ['stats.ts READY_STATES', statesWith('ready'), ['ready_for_human_review', 'handed_over']],
+  ['stats-event-cache.ts READY_STATES', statesWith('ready'), ['ready_for_human_review', 'handed_over']],
   ['stats.ts DELIVERED_STATES', statesWith('delivered'), ['pushed', 'handed_over']],
   ['RUNNER_STATES', RUNNER_STATES, ['working', 'running_step', 'awaiting_review', 'preparing_mr']],
   ['handover-steps.ts SANDBOXED_STATES', statesWith('sandboxed'), ['working', 'running_step', 'awaiting_review', 'preparing_mr']],

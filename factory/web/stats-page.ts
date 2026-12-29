@@ -385,7 +385,16 @@ function stPeriodJobs(data: StatsPayload): HTMLElement {
   return section;
 }
 
-const ST_CHECKS: ReadonlyArray<{ id: StatsReviewCheckRow['id']; name: string }> = [{ id: 'codex_gate', name: 'Codex gate' }, { id: 'claude_review', name: 'Claude review' }];
+// The checks with a name of their own. One without a row is named under the table.
+const ST_CHECKS: ReadonlyArray<{ id: StatsReviewCheckRow['id']; name: string }> = [
+  { id: 'codex_gate', name: 'Codex gate' }, { id: 'claude_review', name: 'Claude review' }, { id: 'claude_plan_check', name: 'Claude plan check' }, { id: 'codex_plan_check', name: 'Codex plan check' },
+];
+
+// Any other row is an own step that reads plans: plan_step, its ID and the vendor.
+function stCheckName(id: StatsReviewCheckRow['id']): string {
+  const step = id.slice(id.indexOf(':') + 1, id.lastIndexOf(':'));
+  return ST_CHECKS.find((check) => check.id === id)?.name ?? `${wpHuman(step)} (${id.endsWith(':codex') ? 'plan, Codex' : 'plan'})`;
+}
 
 // An amount in words, or its share for each of the fixed findings.
 function stCheckAmount(row: StatsReviewCheckRow, amount: 'usd' | 'tokens' | 'seconds', findings = 1): string {
@@ -398,38 +407,47 @@ function stCheckAmount(row: StatsReviewCheckRow, amount: 'usd' | 'tokens' | 'sec
   return `${row.at_least.includes(amount) ? 'At least ' : ''}${words}`;
 }
 
-// compared: the period has a round that both reviews read, so the row says what only this one saw.
-function stCheckCells(row: StatsReviewCheckRow, name: string, compared: boolean): string[] {
-  const { runs, failed, serious, fixed, inferred, dropped, open, unknown, only: { low, high } } = row;
-  const cost = row.id === 'codex_gate' ? 'tokens' : 'usd';
+// compared: the period has a round or a plan check with more than one reader, so the rows say what only
+// one of them saw. Codex has no dollars.
+function stCheckCells(row: StatsReviewCheckRow, compared: boolean): string[] {
+  const { id, runs, failed, serious, fixed, inferred, dropped, open, unknown, only } = row;
+  const cost = id === 'codex_gate' || id === 'codex_plan_check' || id.endsWith(':codex') ? 'tokens' : 'usd';
   const perFix = fixed === 0 ? 'Nothing fixed' : row[cost] === null && row.seconds === null ? 'Not known' : `${stCheckAmount(row, cost, fixed)} · ${stCheckAmount(row, 'seconds', fixed)}`;
+  const alone = only === null ? 'Not compared' : only.low === only.high ? String(only.low) : `${only.low} to ${only.high}`;
   return [
-    name, `${runs}${failed > 0 ? ` (${failed} failed)` : ''}`,
+    stCheckName(id), `${runs}${failed > 0 ? ` (${failed} failed)` : ''}`,
     `${serious}${open > 0 ? `, ${open} still open` : ''}${unknown > 0 ? `, ${unknown} with an unknown end` : ''}`,
     `${fixed}${inferred > 0 ? `, ${inferred} of them inferred` : ''}`, String(dropped),
-    ...(compared ? [low === high ? String(low) : `${low} to ${high}`] : []), stCheckAmount(row, cost), stCheckAmount(row, 'seconds'), perFix,
+    ...(compared ? [alone] : []), stCheckAmount(row, cost), stCheckAmount(row, 'seconds'), perFix,
   ];
 }
 
-// What the two reviews found, what became of it and what it cost. A review without records in the
-// period has no row and is named below the table.
+// How much was read by more than one reader, and what the range of a row then says.
+function stComparedLine(rounds: number, plans: number): string {
+  const read = [
+    ...(rounds > 0 ? [`Both reviews read ${counted(rounds, 'round')}.`] : []),
+    ...(plans > 0 ? [`${counted(plans, 'plan check')} had more than one reader.`] : []),
+  ];
+  return read.length === 0 ? 'Nothing in this period was read by more than one reader, so what only one of them saw is not known.'
+    : [...read, 'The lower number counts findings at places where the others found nothing serious, the higher one adds those that they may have described in other words.'].join(' ');
+}
+
+// What the two reviews and the readers of plans found, what became of it and what it cost. A review or
+// a plan check without records in the period has no row and is named below the table.
 function stReviewChecks(data: StatsPayload): HTMLElement {
-  const { reviews_and_checks: rows, rounds_compared: rounds } = data;
-  const compared = rounds > 0;
+  const { reviews_and_checks: rows, rounds_compared: rounds, plan_checks_compared: plans } = data;
+  const compared = rounds + plans > 0;
   const section = stSection('Reviews and checks');
   if (rows.length === 0) {
     section.append(el('p', 'muted fs13', 'No review or check has a record in this period.'));
     return section;
   }
-  const cells = ST_CHECKS.flatMap(({ id, name }) => rows.filter((row) => row.id === id).map((row) => stCheckCells(row, name, compared)));
   const without = ST_CHECKS.filter(({ id }) => !rows.some((row) => row.id === id)).map(({ name }) => name);
   section.append(
-    stTable('checks', ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', ...(compared ? ['Only this one saw'] : []), 'Cost', 'Time', 'Cost per fix'], cells),
+    stTable('checks', ['Check', 'Runs', 'Serious findings', 'Fixed', 'Dropped or left', ...(compared ? ['Only this one saw'] : []), 'Cost', 'Time', 'Cost per fix'], rows.map((row) => stCheckCells(row, compared))),
     ...(without.length === 0 ? [] : [el('p', 'muted fs13', `No records in this period: ${without.join(', ')}.`)]),
     el('p', 'muted fs13', 'Serious means blocker or major. Inferred means that a later version was read and nobody raised the finding again.'),
-    el('p', 'muted fs13', compared
-      ? `Both reviews read ${counted(rounds, 'round')}. The lower number counts findings in files where the other found nothing serious, the higher one adds those that it may have described in other words.`
-      : 'No round in this period was read by both reviews, so what only one of them saw is not known.'),
+    el('p', 'muted fs13', stComparedLine(rounds, plans)),
   );
   return section;
 }

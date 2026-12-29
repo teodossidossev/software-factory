@@ -43,8 +43,12 @@ const PAYLOAD = {
   reviews_and_checks: [
     { id: 'codex_gate', runs: 440, failed: 13, serious: 214, fixed: 190, inferred: 44, dropped: 12, open: 9, unknown: 3, only: { low: 118, high: 163 }, usd: null, tokens: 331_100_000, seconds: 158_400, at_least: ['tokens', 'seconds'] },
     { id: 'claude_review', runs: 231, failed: 4, serious: 103, fixed: 88, inferred: 21, dropped: 11, open: 3, unknown: 1, only: { low: 27, high: 52 }, usd: 500.5, tokens: null, seconds: 124_740, at_least: ['usd', 'seconds'] },
+    { id: 'claude_plan_check', runs: 412, failed: 9, serious: 530, fixed: 498, inferred: 131, dropped: 24, open: 8, unknown: 0, only: { low: 201, high: 344 }, usd: 611.2, tokens: null, seconds: 98_000, at_least: ['usd'] },
+    { id: 'codex_plan_check', runs: 12, failed: 0, serious: 7, fixed: 6, inferred: 2, dropped: 1, open: 0, unknown: 0, only: null, usd: null, tokens: 9_100_000, seconds: 4200, at_least: [] },
+    { id: 'plan_step:blast_radius:claude', runs: 188, failed: 5, serious: 91, fixed: 80, inferred: 33, dropped: 7, open: 4, unknown: 0, only: { low: 41, high: 77 }, usd: 95.5, tokens: null, seconds: 21_000, at_least: ['usd', 'seconds'] },
+    { id: 'plan_step:blast_radius:codex', runs: 21, failed: 1, serious: 9, fixed: 9, inferred: 3, dropped: 0, open: 0, unknown: 0, only: { low: 5, high: 5 }, usd: null, tokens: 2_400_000, seconds: 2400, at_least: ['tokens'] },
   ],
-  rounds_compared: 219,
+  rounds_compared: 219, plan_checks_compared: 187,
   completed_runs: {
     weeks: [['2026-12-07', 2], ['2026-11-30', 0], ['2026-11-23', 1], ['2026-11-16', 0], ['2026-11-09', 0], ['2026-11-02', 0]].map(([week, count]) => ({ week, count })), median_elapsed_s: 5820, cost_usd: 3.5, cost_complete: false,
   },
@@ -189,11 +193,13 @@ for (const [width, height] of [[1280, 900], [390, 844]] as const) {
     assert.deepEqual(inside, { more: true, left: true, right: true });
     assert.equal(await fx.page.locator('#stats .st-scroll').evaluateAll((nodes) => nodes.every((node) => node.getBoundingClientRect().right <= window.innerWidth)), true);
 
-    // The two reviews right after the jobs, then the runs that completed without a change: their own
+    // The reviews and the readers of plans right after the jobs, then the runs that completed without a change: their own
     // section before the weekly delivery, a row a week.
     const sections = await fx.page.locator('.st-numbers-body section > h3').allTextContents();
     assert.deepEqual(sections.slice(0, 4), ['Jobs in the period', 'Reviews and checks', 'Completed without a change', 'Weekly delivery']);
-    assert.deepEqual(await fx.page.locator('[data-st="scroll-checks"] tbody tr').evaluateAll((rows) => rows.map((row) => row.firstElementChild!.textContent)), ['Codex gate', 'Claude review']);
+    assert.deepEqual(await fx.page.locator('[data-st="scroll-checks"] tbody tr').evaluateAll((rows) => rows.map((row) => row.firstElementChild!.textContent)), [
+      'Codex gate', 'Claude review', 'Claude plan check', 'Codex plan check', 'Blast radius (plan)', 'Blast radius (plan, Codex)',
+    ]);
     const completed = fx.page.locator('[data-st="scroll-completed"]');
     assert.deepEqual(await completed.locator('tr').evaluateAll((rows) => rows.map((row) => [...row.children].map((cell) => cell.textContent))), [
       ['Week starting', 'Completed runs'], ['2026-12-07', '2'], ['2026-11-30', '0'], ['2026-11-23', '1'], ['2026-11-16', '0'], ['2026-11-09', '0'], ['2026-11-02', '0'],
@@ -385,8 +391,8 @@ for (const scheme of ['light', 'dark'] as const) {
     await fx.page.locator('#stats details summary').first().click();
     await fx.page.locator('.st-numbers > summary').click();
     const checks = fx.page.locator('.st-numbers-body section').filter({ has: fx.page.getByRole('heading', { name: 'Reviews and checks', exact: true }) });
-    for (const shown of [checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByText('Serious means blocker or major. Inferred means'),
-      checks.getByRole('columnheader', { name: 'Only this one saw', exact: true }), checks.getByRole('cell', { name: '118 to 163', exact: true }), checks.getByText('Both reviews read 219 rounds. The lower number counts findings')]) {
+    for (const shown of [checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByRole('row', { name: /^Blast radius \(plan\)/ }), checks.getByRole('cell', { name: 'Not compared', exact: true }), checks.getByText('Serious means blocker or major. Inferred means'),
+      checks.getByRole('columnheader', { name: 'Only this one saw', exact: true }), checks.getByRole('cell', { name: '118 to 163', exact: true }), checks.getByText('Both reviews read 219 rounds. 187 plan checks had more than one reader. The lower number counts findings')]) {
       assert.equal(await shown.isVisible(), true);
     }
     const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
@@ -394,7 +400,7 @@ for (const scheme of ['light', 'dark'] as const) {
       .map((one) => `#stats ${one}`).join(', ');
     const colours = await coloursOf(fx.page, selector);
     assert.ok(colours.length > 100, `${colours.length} elements`);
-    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.']) {
+    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared']) {
       assert.ok(colours.some(({ text }) => text.startsWith(words)), `"${words}" is not among the checked texts`);
     }
     for (const { text, color, background } of colours) {

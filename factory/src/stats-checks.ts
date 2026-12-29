@@ -1,5 +1,6 @@
-// What the Codex gate and the Claude review ran, found and used, and what only one of them saw, from
-// the records that jobs keep.
+// The rows of "Reviews and checks", and what the Codex gate and the Claude review ran, found and used
+// and what only one of them saw, from the records that jobs keep. stats-plan-checks.ts reads the same
+// of the readers of a plan.
 // ADR 0006 says what a run and a serious finding are, when a finding is fixed and which are compared.
 // The answer has counts and amounts only, never the text or the path of a finding.
 import { type CostEntry, costOf } from './job-cost.js';
@@ -13,25 +14,29 @@ import { shareItems } from './round.js';
 // In the order of the rows.
 export const REVIEW_CHECKS = ['codex_gate', 'claude_review'] as const;
 export type ReviewCheck = (typeof REVIEW_CHECKS)[number];
+export type PlanCheckVendor = 'claude' | 'codex';
+// The plan check of each vendor, and an own step beside them by its ID and the vendor that read.
+export type PlanCheckId = `${PlanCheckVendor}_plan_check` | `plan_step:${string}:${PlanCheckVendor}`;
 export type CheckAmount = 'usd' | 'tokens' | 'seconds';
 
 export interface ReviewCheckRow {
-  id: ReviewCheck;
+  id: ReviewCheck | PlanCheckId;
   // Attempts that ended with a verdict or failed, and those of them that failed.
   runs: number;
   failed: number;
   // Findings rated blocker or major. fixed, dropped, open and unknown add up to it.
   serious: number;
   fixed: number;
-  // The fixed ones that no answer of the Implementer proves.
+  // The fixed ones that no answer proves: of the Implementer for a review, of the next check for a plan.
   inferred: number;
   dropped: number;
   open: number;
   unknown: number;
-  // The serious findings of compared rounds that only this review saw. low has those in files where the
-  // other found nothing serious, high also those that it may have described in other words.
-  only: { low: number; high: number };
-  // Null when nothing of it is known. The Codex gate has no dollars and the Claude review no tokens.
+  // The serious findings of compared rounds or plan checks that only this reader saw. low has those at
+  // places where the others found nothing serious, high also those that they may have described in other
+  // words. Null when the period compares nothing of it.
+  only: { low: number; high: number } | null;
+  // Null when nothing of it is known. Codex has no dollars and Claude no tokens.
   usd: number | null;
   tokens: number | null;
   seconds: number | null;
@@ -42,27 +47,38 @@ export interface ReviewCheckRow {
 
 type FindingEnd = 'fixed' | 'inferred' | 'dropped' | 'open' | 'unknown';
 
-interface CheckAttempt {
-  check: ReviewCheck;
+export interface CheckAttempt<Id = ReviewCheck> {
+  check: Id;
   at: string;
   // Null for an attempt that is no run. What it used still counts.
   run: 'verdict' | 'failed' | null;
-  // Null for the Codex gate, which has no dollars. The sum of a row comes from the job's costs, and
-  // this only says whether a part of it is missing.
+  // Null for Codex, which has no dollars. The sum of the Claude review comes from the job's costs, and
+  // there this only says whether a part of it is missing.
   usd: number | null;
-  // Input plus output of the Codex gate. Input includes cached input.
+  // Input plus output of Codex. Input includes cached input. Null for Claude.
   tokens: number | null;
   seconds: number | null;
 }
 
-interface CheckFinding {
-  check: ReviewCheck;
-  // The end of the round's record in which the reviewer first rated it serious.
+export interface CheckFinding<Id = ReviewCheck> {
+  check: Id;
+  // The end of the record in which the reader first rated it serious.
   at: string | null;
   end: FindingEnd;
-  // Whether only this reviewer saw it: surely, or perhaps, because the other raised something serious
-  // in a file of it. Null when both saw it or its round is not compared.
+  // Whether only this reader saw it: surely, or perhaps, because another raised something serious at a
+  // place of it. Null when another saw it too or its round or plan check is not compared.
   only: 'surely' | 'perhaps' | null;
+}
+
+// The saved checks of plans, by their readers.
+export interface PlanChecks {
+  // Both plan checks and every step with a record, in the order of the rows.
+  ids: PlanCheckId[];
+  // compared: another reader of the same check gave an answer too.
+  attempts: Array<CheckAttempt<PlanCheckId> & { compared: boolean }>;
+  findings: Array<CheckFinding<PlanCheckId>>;
+  // The end of the last reader's answer of each check in which at least two readers gave one.
+  compared: string[];
 }
 
 export interface JobReviewChecks {
@@ -88,13 +104,20 @@ const ATTEMPT_START = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)(\d{3})Z.*$/;
 // How the response begins in ledgers without fixed_by_clean.
 const SETTLED_BY_CLEAN = 'Settled by the clean';
 
-const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+export const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
-const textOf = (value: unknown): string => (typeof value === 'string' ? value : '');
+export const textOf = (value: unknown): string => (typeof value === 'string' ? value : '');
 const isoOf = (ms: number): string | null => (Number.isNaN(new Date(ms).getTime()) ? null : new Date(ms).toISOString());
 
+// When a stored part ended and how long it took. Null where its times do not say it.
+export function timesOf(record: Record<string, unknown>): { at: string | null; seconds: number | null } {
+  const end = Date.parse(textOf(record.ended_at));
+  const seconds = (end - Date.parse(textOf(record.started_at))) / 1000;
+  return { at: isoOf(end), seconds: isCount(seconds) ? seconds : null };
+}
+
 // Zero tokens mean that Codex reported none.
-function usedTokens(tokens: unknown): number | null {
+export function usedTokens(tokens: unknown): number | null {
   return isObject(tokens) && isCount(tokens.input) && isCount(tokens.output) && tokens.input + tokens.output > 0 ? tokens.input + tokens.output : null;
 }
 
@@ -121,12 +144,8 @@ function fromRecord(check: ReviewCheck, record: unknown): CheckAttempt[] {
   if (!isObject(record) || !(hasVerdict(record) || (!('verdict' in record) && 'error' in record))) {
     return [];
   }
-  const end = Date.parse(textOf(record.ended_at));
-  const at = isoOf(end);
-  const seconds = (end - Date.parse(textOf(record.started_at))) / 1000;
-  return at === null ? [] : [{
-    check, at, run: hasVerdict(record) ? 'verdict' : 'failed', usd: costOf(record.cost_usd), tokens: usedTokens(record.tokens), seconds: isCount(seconds) ? seconds : null,
-  }];
+  const { at, seconds } = timesOf(record);
+  return at === null ? [] : [{ check, at, run: hasVerdict(record) ? 'verdict' : 'failed', usd: costOf(record.cost_usd), tokens: usedTokens(record.tokens), seconds }];
 }
 
 // The round's record stands in only when the folder was listed and has no attempt file of the review,
@@ -283,31 +302,43 @@ export async function readReviewChecks(jobs: JobStore, workspace: string, name: 
 
 const known = (values: ReadonlyArray<number | null>): number | null => values.reduce((sum, value) => (value === null ? sum : (sum ?? 0) + value), null);
 
-// A review has a row when the period has an attempt or a finding of it. costs are the job's costs as the
-// rest of Stats counts them, so the dollars agree. They leave out an attempt of no time and an unknown
-// cost, so the attempts say whether the dollars lack a part.
-export function reviewCheckRows(jobs: ReadonlyArray<{ checks: JobReviewChecks; costs: readonly CostEntry[] }>, inPeriod: (at: string | null) => boolean): ReviewCheckRow[] {
-  return REVIEW_CHECKS.flatMap((id) => {
-    const of = ({ check, at }: { check: ReviewCheck; at: string | null }): boolean => check === id && inPeriod(at);
-    const attempts = jobs.flatMap(({ checks }) => checks.attempts.filter(of));
-    const findings = jobs.flatMap(({ checks }) => checks.findings.filter(of));
-    if (attempts.length + findings.length === 0) {
-      return [];
-    }
-    const amounts: Record<CheckAmount, Array<number | null>> = {
-      usd: id === 'claude_review' ? jobs.flatMap(({ costs }) => costs.filter(({ role, at }) => role === id && inPeriod(at)).map(({ usd }) => usd)) : [],
-      tokens: id === 'codex_gate' ? attempts.map(({ tokens }) => tokens) : [],
-      seconds: attempts.map(({ seconds }) => seconds),
-    };
-    const lacksUsd = id === 'claude_review' && attempts.some(({ usd }) => usd === null);
-    const ends = (...wanted: FindingEnd[]): number => findings.filter(({ end }) => wanted.includes(end)).length;
-    const low = findings.filter(({ only }) => only === 'surely').length;
-    return [{
-      id, runs: attempts.filter(({ run }) => run !== null).length, failed: attempts.filter(({ run }) => run === 'failed').length,
-      serious: findings.length, fixed: ends('fixed', 'inferred'), inferred: ends('inferred'), dropped: ends('dropped'), open: ends('open'), unknown: ends('unknown'),
-      only: { low, high: low + findings.filter(({ only }) => only === 'perhaps').length },
-      usd: known(amounts.usd), tokens: known(amounts.tokens), seconds: known(amounts.seconds),
-      at_least: (['usd', 'tokens', 'seconds'] as const).filter((amount) => amounts[amount].includes(null) || (amount === 'usd' && lacksUsd)),
-    }];
+const isCodex = (id: ReviewCheckRow['id']): boolean => id === 'codex_gate' || id === 'codex_plan_check' || id.endsWith(':codex');
+
+// usd: the known and unknown parts of the dollars of a reader of Claude.
+function rowOf<Id extends ReviewCheckRow['id']>(id: Id, attempts: ReadonlyArray<CheckAttempt<Id>>, findings: ReadonlyArray<CheckFinding<Id>>, usd: ReadonlyArray<number | null>, compared: boolean): ReviewCheckRow[] {
+  if (attempts.length + findings.length === 0) {
+    return [];
+  }
+  const amounts: Record<CheckAmount, ReadonlyArray<number | null>> = {
+    usd: isCodex(id) ? [] : usd,
+    tokens: isCodex(id) ? attempts.map(({ tokens }) => tokens) : [],
+    seconds: attempts.map(({ seconds }) => seconds),
+  };
+  const ends = (...wanted: FindingEnd[]): number => findings.filter(({ end }) => wanted.includes(end)).length;
+  const low = findings.filter(({ only }) => only === 'surely').length;
+  return [{
+    id, runs: attempts.filter(({ run }) => run !== null).length, failed: attempts.filter(({ run }) => run === 'failed').length,
+    serious: findings.length, fixed: ends('fixed', 'inferred'), inferred: ends('inferred'), dropped: ends('dropped'), open: ends('open'), unknown: ends('unknown'),
+    only: compared ? { low, high: low + findings.filter(({ only }) => only === 'perhaps').length } : null,
+    usd: known(amounts.usd), tokens: known(amounts.tokens), seconds: known(amounts.seconds),
+    at_least: (['usd', 'tokens', 'seconds'] as const).filter((amount) => amounts[amount].includes(null)),
+  }];
+}
+
+// The two reviews and then the readers of plans. Each has a row when the period has an attempt or a
+// finding of it. costs are the job's costs as the rest of Stats counts them, so the dollars of the Claude
+// review agree. They leave out an attempt of no time and an unknown cost, so such an attempt adds the
+// unknown part.
+export function reviewCheckRows(jobs: ReadonlyArray<{ checks: JobReviewChecks; costs: readonly CostEntry[] }>, plans: PlanChecks, inPeriod: (at: string | null) => boolean): ReviewCheckRow[] {
+  const by = <Id>(id: Id) => ({ check, at }: { check: Id; at: string | null }): boolean => check === id && inPeriod(at);
+  const rounds = jobs.some(({ checks }) => checks.compared.some(inPeriod));
+  const reviews = REVIEW_CHECKS.flatMap((id) => {
+    const attempts = jobs.flatMap(({ checks }) => checks.attempts.filter(by(id)));
+    const costs = jobs.flatMap((job) => job.costs.filter(({ role, at }) => role === id && inPeriod(at)).map(({ usd }) => usd));
+    return rowOf<ReviewCheck>(id, attempts, jobs.flatMap(({ checks }) => checks.findings.filter(by(id))), [...costs, ...attempts.flatMap(({ usd }) => (usd === null ? [null] : []))], rounds);
   });
+  return [...reviews, ...plans.ids.flatMap((id) => {
+    const attempts = plans.attempts.filter(by(id));
+    return rowOf<PlanCheckId>(id, attempts, plans.findings.filter(by(id)), attempts.map(({ usd }) => usd), attempts.some(({ compared }) => compared));
+  })];
 }

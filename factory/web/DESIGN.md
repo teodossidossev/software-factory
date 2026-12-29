@@ -232,8 +232,9 @@ Label example:
   with their whole amounts, and says so. The card of the explanations, “Expensive and stopped
   jobs”, follows them. It begins with what the readings cost and, when both sums are known in full, with
   its share of what those jobs cost. It has one closed row for each job: ticket, title, whether the job was
-  expensive or had stopped, its cost and the first sentence of the explanation, or why there is none. The
-  newest ten show, then “Show all”. It is a part of its own with its own Retry.
+  expensive or had stopped, its cost and the first sentence of the explanation, or why there is none. A
+  reading that failed counts in both sums. The newest ten show, then “Show all”. When the explanations are
+  turned off, the card says so above what it has. It is a part of its own with its own Retry.
 - Every other number stands in its table, which is closed at first; there the runs that completed
   without a change have a part of their own: their number, median time and cost over the period, and a
   table with the number of each week. The weeks and the jobs are read apart: each part shows when it

@@ -660,14 +660,28 @@ test('the live updates: a dashboard_screenshots event of the followed job (its r
   });
 });
 
-test('the evidence GET of a dashboard capture: each screenshot it lists as image/png, byte for byte; a file of its folder it does not list, another position, another job\'s route and a linked file are an empty 404', async () => {
+test('the evidence GET of a dashboard capture: each screenshot it lists as image/png, byte for byte, also when its result has no recorded labels, and Review results links them; a file of its folder it does not list, another position, another job\'s route and a linked file are an empty 404', async () => {
   await withDashboard('dash-shots-evidence', fakeActions(), async (dashboard, { jobs }) => {
     const shots = await shotsAttempt(jobs);
-    for (const [index, entry] of shots.evidence.entries()) {
-      const image = await fetchRaw(evidenceUrl(dashboard.url, shots, entry.path));
-      assert.deepEqual([image.status, image.headers['content-type']], [200, 'image/png'], entry.note);
-      assert.deepEqual(image.raw, png(256 + index, 0x40 + index), entry.note);
-    }
+    const eachServed = async (what: string): Promise<void> => {
+      for (const [index, entry] of shots.evidence.entries()) {
+        const image = await fetchRaw(evidenceUrl(dashboard.url, shots, entry.path));
+        assert.deepEqual([image.status, image.headers['content-type']], [200, 'image/png'], `${what}: ${entry.note}`);
+        assert.deepEqual(image.raw, png(256 + index, 0x40 + index), `${what}: ${entry.note}`);
+      }
+    };
+    await eachServed('with labels');
+    const file = join(jobs.dir('app', 'T-1'), `dashboard-screenshots-1.result-${shots.attempt}.json`);
+    const { dashboard_expected_labels: recorded, ...rest } = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(recorded, SHOT_LABELS);
+    await writeFile(file, JSON.stringify(rest));
+    await eachServed('without labels');
+    // The detail of that job as its page gets it: Review results has a link to each screenshot.
+    const { review_results: sent } = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', dashboard.url))).body) as { review_results: ReviewResult[] };
+    assert.deepEqual(sent.map((each) => [each.attempt, each.dashboard_expected_labels]), [[shots.attempt, undefined]]);
+    const page = await openJob(detail(sent));
+    assert.deepEqual((page.$('review-results-body').children[0] as FakeElement).querySelectorAll('a').map((link) => [link.textContent, new URL(link.href, dashboard.url).href]),
+      shots.evidence.map((entry) => [entry.note, evidenceUrl(dashboard.url, shots, entry.path).href]));
     const refusedWith = async (url: URL): Promise<void> => {
       const reply = await fetchRaw(url);
       assert.deepEqual([reply.status, reply.body], [404, ''], String(url));

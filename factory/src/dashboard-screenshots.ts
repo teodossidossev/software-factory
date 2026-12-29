@@ -14,8 +14,7 @@ import { readCommandAttempt } from './review-result-store.js';
 import { DASHBOARD_STEP, type ReviewResult } from './review-results.js';
 import { type HiddenMount, hiddenMounts, within } from './test-command.js';
 import { PNG_SIGNATURE } from './e2e-artifacts.js';
-import { RESULTS_PAGE } from './dashboard-fixture-archive.js';
-import { FIXTURE_WORKSPACE, type PageReadiness, PAGES, SHARED, THEMES, WEB_PAGES } from './dashboard-fixtures.js';
+import { PAGES, SHARED, THEMES, WEB_PAGES } from './dashboard-fixtures.js';
 import type { FixtureMapping } from './dashboard-capture.js';
 import { screenshotsApply } from './workspace-engine.js';
 
@@ -27,33 +26,6 @@ export { screenshotsApply } from './workspace-engine.js';
 
 export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
 
-// Use this mapping when a fixture exports neither WEB_PAGES nor SHARED or a result has no labels.
-// A script left out here shows the shared pages. There Goals is a page of its own, between the pages of
-// Workflow and Digest, on which the order of the labels depends. Home was a page right after the Board,
-// with cards of its own, the Board had no picture of a search, and there was no list of workflows, no
-// page of one of them, no step of a job that Codex reads, none before Implement, also not in the
-// comparison, no job at the saved answer of a step after Implement, and no page of an archived run's results.
-const LEGACY_SHARED: readonly string[] = SHARED.flatMap((hash) => (hash === '#stats' ? ['#goals', hash] : [hash]));
-const LEGACY_HOME: readonly string[] = ['board-cards.ts', 'home.ts', 'stop-words.ts', 'job-own-steps.ts'];
-const hasNoOlderPage = (hash: string): boolean => ['#board?q=garden', RESULTS_PAGE, `#${FIXTURE_WORKSPACE}/SF-43`, '#workflow/software-factory:change_wording', '#workflow/software-factory:read_task', '#workflow/software-factory:read_task?view=compare'].includes(hash) || hash.startsWith('#workflows?');
-const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'planning-source.ts', 'stats-page.ts', 'workflows.ts', 'workflow-default.ts', 'workflow-file.ts', 'workflow-file-editor.ts', 'workflow-file-start.ts', 'archived-results.ts'].includes(name))
-    .map(([name, hashes]) => [name, [...hashes.filter((hash) => !hasNoOlderPage(hash)), ...(LEGACY_HOME.includes(name) ? ['#home'] : [])]])),
-  'setup.ts': ['#new-ticket'], 'skills.ts': ['#skills'], 'worklog.ts': ['#worklog'], 'digest-brief.ts': ['#digest'],
-  'goals.ts': ['#goals'], 'routing.ts': LEGACY_SHARED,
-};
-const LEGACY_READY: Readonly<Record<string, PageReadiness>> = {
-  '#home': { selector: `#home .card[data-open="${FIXTURE_WORKSPACE}/SF-1"]` },
-  '#skills': { selector: '[data-sk-open="fixture-skill"]' },
-  '#goals': [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }],
-  '#stats': { selector: '#stats .st-tiles .st-tile-value' },
-};
-const legacyHashes = (hash: string): string[] => (hash === '#settings' ? ['#skills'] : hash === '#digest' ? ['#goals', hash]
-  : hash === '#board' ? [hash, '#home'] : hash === '#workflows' || hasNoOlderPage(hash) ? [] : [hash]);
-export const LEGACY_MAPPING: FixtureMapping = {
-  WEB_PAGES: LEGACY_WEB_PAGES, SHARED: LEGACY_SHARED,
-  PAGES: new Map([...PAGES].flatMap(([page, ready]) => legacyHashes(page).map((hash): [string, PageReadiness] => [hash, LEGACY_READY[hash] ?? ready]))),
-};
 const WEB_DIR = 'factory/web/';
 const STATIC_DIR = 'factory/static/';
 
@@ -122,17 +94,9 @@ async function completeCapture(jobs: JobStore, job: Pick<Job, 'workspace' | 'tic
   return { result, shots };
 }
 
-// Recover labels for results without dashboard_expected_labels using LEGACY_MAPPING.
-async function legacyLabels(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>): Promise<string[] | undefined> {
-  try {
-    return dashboardLabels(dashboardHashes(changedPathsOf(await jobs.readMeta(job.workspace, job.ticket, job.iteration)), LEGACY_MAPPING));
-  } catch { // Unreadable metadata or invalid page mapping. No labels to verify.
-    return undefined;
-  }
-}
-
 // Pick the newest attempt ID before reading, or use the requested attempt alone.
-// Return undefined for an unreadable or incomplete capture to avoid showing older screenshots.
+// Return undefined for an unreadable or incomplete capture, or one without recorded labels, to
+// avoid showing older screenshots.
 export async function verifiedScreenshots(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, attempt?: string): Promise<VerifiedCapture | undefined> {
   if (job.iteration < 1) {
     return undefined;
@@ -143,11 +107,8 @@ export async function verifiedScreenshots(jobs: JobStore, job: Pick<Job, 'worksp
     return match !== null && Number(match[1]) === job.iteration && (attempt === undefined || match[2] === attempt) ? [match[2]!] : [];
   }).sort().at(-1);
   const result = newest === undefined ? undefined : await readCommandAttempt(jobs, job, DASHBOARD_STEP, job.iteration, newest);
-  if (result === undefined) {
-    return undefined;
-  }
-  const labels = result.dashboard_expected_labels ?? await legacyLabels(jobs, job);
-  return labels === undefined || labels.length === 0 ? undefined : completeCapture(jobs, job, result, labels);
+  const labels = result?.dashboard_expected_labels;
+  return labels === undefined ? undefined : completeCapture(jobs, job, result, labels);
 }
 
 // An unreadable iteration meta.json rejects the readiness check.

@@ -94,9 +94,10 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   may hold, pieces are left out, the oldest first: tool calls, then Reports, then findings, then messages.
   The data says how many. Records that have nothing to quote, or are too long even without pieces, make a
   failed reading without an attempt. Like every failed one it is not repeated before a new round.
-- A reading has four minutes, and its summary at most 90 words. Long texts go in from their beginning: a
-  message of the user with up to 6,000 characters, a part of a Report with 2,500, a finding with 900, a
-  failed call with 400 and the message of a stop with 200.
+- Each of the two attempts of a reading has four minutes, and a summary has at most 90 words. Long texts
+  go in from their beginning: a message of the user with up to 6,000 characters, the goal of the Task and a
+  part of a Report with 2,500, a finding with 900, a failed call with 400 and the message of a stop with
+  200.
 - A new request is what neither the Task nor a finding asked for. An answer to a stop is one only in what
   it asks for beyond that stop. Something was missing in the text also when the text left a case open that
   the reviews then found one by one.

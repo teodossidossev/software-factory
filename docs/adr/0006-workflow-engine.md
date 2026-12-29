@@ -554,12 +554,15 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 
 > Amendment 2026-12-29: What each review and check catches (SF-709, the user's answers of that day; SF-712 to SF-716).
 >
-> - **When a finding is fixed.** Stats gets a section “Reviews and checks”. There a finding is fixed when an answer says so: the Implementer's for a review, the next plan check's for a plan. It is also fixed, but counted as inferred, when a new version followed it and no later reading raises it again. The numbers come from the records that jobs and plan checks leave anyway, and change nothing in a review or a check.
+> - **Where it stands.** Stats gets a section “Reviews and checks” among its tables, right after “Jobs in the period”, with a row for each reader and each step. The rows of the two reviews are called “Codex gate” and “Claude review”, as in the guide's glossary.
+> - **What is counted.** A run counts on the local day on which it ended, also when it failed. A finding is serious when its reader rated it blocker or major, and it belongs to the day on which that reader first did. One that comes back counts once, and one that two readers saw counts for each of them. A finding that is neither fixed nor still open is dropped or left. The cost holds failed and cancelled attempts too, in dollars where they are recorded and in tokens for Codex, which has no dollars. A number of which a part is not known begins with “At least”. The cost of a fix is the cost and the time divided by all fixed findings; without one the section says so in words. A check without records has no row and is named under the table.
+> - **When a finding is fixed.** A finding is fixed when an answer says so: the Implementer's for a review, the next plan check's for a plan. It is also fixed, but counted as inferred, when a new version followed it and no later reading raises it again. The numbers come from the records that jobs and plan checks leave anyway, and change nothing in a review or a check.
 > - **The tokens of a Codex own step.** Stats shows them in that step's own row of “Reviews and checks”. No other total of Stats holds them, so for the totals the amendments of 2026-12-27 stay as they are.
 
 > Amendment 2026-12-29: Checks without a model before the reviews (SF-710, the user's answers of that day; SF-717 to SF-720).
 >
 > - **An early check** is a rule on the lines or files that a change adds. It runs without a model on every published version right before its reviews, also after a Fix, and is no step of the workflow. The same violation goes back early once; after that it goes through the reviews, and a dispute reaches the user as before. With reviews off nothing goes back early.
+> - **How a rule is marked.** With `"early": true` at a rule of `checks.json` on added lines or added files. The same violation is the same rule at the same path. The Fix that it causes is no review round and has the title “Checks”, and its entries in the ledger have the reviewer name “Checks”, because no reviewer raised them.
 > - **Who decides.** The factory proposes checks; only the user turns one on or off. Approved checks stand in a file of their own, and the factory never writes `checks.json`.
 
 ## Consequences

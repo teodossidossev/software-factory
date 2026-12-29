@@ -294,7 +294,7 @@ Label example:
   first, the stops, the hours of the ended waits, and since when an open one waits. Rounds of which the
   records do not say the cause are named last, as “not known”. Open, the part has one table with the cause
   and the cost of each round and one list of the stops. An explanation of the watcher stands at its top
-  and opens the part when the job is opened. It shows the summary, then each claim with its kind, its quote
+  and opens the part when the job is opened. A reading that failed says there why and opens nothing. It shows the summary, then each claim with its kind, its quote
   and the round and time of the quote, then who read it, after which round and for how much. A claim that is
   a guess says so. The same stands in the opened row of Stats. A redraw of the same job keeps what the user
   chose.

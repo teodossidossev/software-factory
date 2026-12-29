@@ -224,6 +224,10 @@ Label example:
   no price, and the tile says that it is not in the sum. This tile belongs to the jobs and is always
   there, so nothing moves when they come: until then it says that they are read, or that they could
   not be read; the Retry stands with the jobs.
+- Stats shows the watcher's proposals, then its explanations, between the warnings and the jobs: at most
+  five proposals, ordered by what they could save, each with its tickets and its evidence. Their card
+  says that they do not follow the chosen weeks. The card of the explanations follows them and begins
+  with what the readings cost. Its rows start closed.
 - Every other number stands in its table, which is closed at first; there the runs that completed
   without a change have a part of their own: their number, median time and cost over the period, and a
   table with the number of each week. The weeks and the jobs are read apart: each part shows when it
@@ -278,6 +282,10 @@ Label example:
 - The job view stays full width with one chronological Stream. A step's files stand under its own
   visit in the Stream and under its latest visit in Review results, also when that visit asks for
   changes.
+- “Rounds and waiting” is a closed part of the job view between Review results and the Stream. Its line
+  says the whole: the rounds by cause, the stops and how long they waited. Open, it has one table with
+  the cause and the cost of each round and one list of the stops. An explanation of the watcher stands at
+  its top and opens the part when the job is opened. A redraw of the same job keeps what the user chose.
 - A step's picture uses the Task picture's thumbnail and size limit and opens in a new tab, as the
   evidence of the job page does. Sound uses the browser's named player. Text starts closed and opens
   as plain text, with a word when some was left out. A file that is there has Download beside its

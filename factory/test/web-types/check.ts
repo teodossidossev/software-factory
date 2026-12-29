@@ -36,6 +36,7 @@ import type * as Skills from '../../src/skills.js';
 import type * as Stats from '../../src/stats.js';
 import type * as StepFileKinds from '../../src/step-file-kinds.js';
 import type * as TicketHistory from '../../src/ticket-history.js';
+import type * as WatcherRecords from '../../src/watcher-records.js';
 import type * as WorkflowConfirmation from '../../src/workflow-confirmation.js';
 import type * as WorkflowFileEdit from '../../src/workflow-file-edit.js';
 import type * as WorkflowOverlay from '../../src/workflow-overlay.js';
@@ -226,6 +227,10 @@ export interface Checks {
   RoundCost: Copy<RoundCost, NonNullable<NonNullable<ServerDetail['round_causes']>['before']>>;
   StopWait: Copy<StopWait, NonNullable<ServerDetail['round_causes']>['stops'][number]>;
   RoundCauses: Copy<RoundCauses, NonNullable<ServerDetail['round_causes']>>;
+  WatcherClaim: Copy<WatcherClaim, NonNullable<ServerDetail['watcher']>['claims'][number]>;
+  WatcherShown: Copy<WatcherShown, NonNullable<ServerDetail['watcher']>>;
+  WatcherReading: Copy<WatcherReading, WatcherRecords.WatcherView['readings'][number]>;
+  WatcherPayload: Copy<WatcherPayload, WatcherRecords.WatcherView>;
   JobDetail: Copy<JobDetail, ServerDetail>;
   OwnStepsView: Copy<OwnStepsView, NonNullable<ServerDetail['own_steps']>>;
   OwnStepView: Copy<OwnStepView, NonNullable<ServerDetail['own_steps']>['steps'][number]>;

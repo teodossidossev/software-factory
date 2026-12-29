@@ -28,6 +28,9 @@
 // its script comes from $HOME/fake-explain.json ({"explains": [...]}, through $HOME/fake-explain.count),
 // it logs to $HOME/fake-explain.log and it gives a valid explanation by default, so the reviews'
 // scripts and logs stay as they are when sf serve explains a stop.
+// A run whose schema is the watcher's (a summary and claims) is a reading of an ended job: its script
+// comes from $HOME/fake-watcher.json ({"readings": [...]}, through $HOME/fake-watcher.count), it logs to
+// $HOME/fake-watcher.log, and by default it gives one claim that quotes the first text of its data.
 // A run whose schema is the issue read's (`found` and `attachments`) is an issue read: its script
 // comes from $HOME/fake-issue.json ({"issues": [...]}, through $HOME/fake-issue.count), it logs to
 // $HOME/fake-issue.log, its init lists the servers of --mcp-config, each with the turn's mcpStatus
@@ -173,6 +176,12 @@ const EXPLANATION = {
   headline: 'The job needs your answer.', explanation: 'The fake explains the stop.',
   choices: [{ choice: 'Go on', effect: 'The job goes on.', recommended: true }], recommendation: 'Go on: it is the simplest.',
 };
+function reading(prompt: string): Record<string, unknown> {
+  const lines = prompt.split('\n');
+  const { pieces, stops } = JSON.parse(lines[lines.indexOf('<job_records>') + 1]!) as { pieces: Array<{ id: string; text: string }>; stops: Array<{ id: string; message: string }> };
+  const source = [...pieces, ...stops.map(({ id, message }) => ({ id, text: message }))].find(({ text }) => text !== '')!;
+  return { summary: 'The fake read the job.', claims: [{ kind: 'other', text: 'The fake found a cause.', piece: source.id, quote: source.text.slice(0, 40).trim(), guess: false, rounds: [], stops: [] }] };
+}
 const ISSUE = { found: true, problem: '', title: 'Export the report as CSV', description: 'Users need the report as CSV.', comments: [], attachments: [] };
 
 // The process that started the fake: while it waits for a waitFile, another parent means that one
@@ -286,11 +295,12 @@ const review = schema !== undefined;
 const properties = review ? ((JSON.parse(schema) as { properties?: Record<string, unknown> }).properties ?? {}) : {};
 const explain = review && 'headline' in properties && 'choices' in properties;
 const issue = review && 'found' in properties && 'attachments' in properties;
-const name = issue ? 'fake-issue' : explain ? 'fake-explain' : review ? 'fake-review' : 'fake-claude';
+const watcher = review && 'summary' in properties && 'claims' in properties;
+const name = issue ? 'fake-issue' : watcher ? 'fake-watcher' : explain ? 'fake-explain' : review ? 'fake-review' : 'fake-claude';
 const controlPath = join(home, `${name}.json`);
 const countPath = join(home, `${name}.count`);
-const control = existsSync(controlPath) ? (JSON.parse(readFileSync(controlPath, 'utf8')) as { turns?: Turn[]; reviews?: Turn[]; explains?: Turn[]; issues?: Turn[] }) : {};
-const scripted: Turn[] = (issue ? control.issues : explain ? control.explains : review ? control.reviews : control.turns) ?? [];
+const control = existsSync(controlPath) ? (JSON.parse(readFileSync(controlPath, 'utf8')) as { turns?: Turn[]; reviews?: Turn[]; explains?: Turn[]; issues?: Turn[]; readings?: Turn[] }) : {};
+const scripted: Turn[] = (issue ? control.issues : watcher ? control.readings : explain ? control.explains : review ? control.reviews : control.turns) ?? [];
 const defaultOutput = issue ? ISSUE : explain ? EXPLANATION : CLEAN;
 // The code reviews that wait for a verdict, in the test's HOME; whether this run is one of them.
 const waitsPath = join(home, 'fake-review-waits');
@@ -528,7 +538,7 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
   const shell = Object.fromEntries(SHELL_SETTINGS.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
   appendFileSync(join(home, `${name}.log`), `${JSON.stringify({ argv, prompt, sessionId, cwd: process.cwd(), env: Object.keys(process.env).sort(), shell, memory: memory(), systemPrompt, systemPromptSnapshot, ...(tmpdir !== undefined ? { tmpdir } : {}), ...(blocks !== undefined ? { blocks } : {}) })}\n`);
   if (review) {
-    void runReview();
+    void runReview(prompt);
     return;
   }
   if (turn.startupFailure !== undefined) {
@@ -641,7 +651,7 @@ function mcpServers(): Array<{ name: string; status: string }> {
 
 // A review: init, a Read of README.md and its result, one assistant message, and the result with
 // the structured output.
-async function runReview(): Promise<void> {
+async function runReview(prompt: string): Promise<void> {
   out({
     type: 'system', subtype: 'init', permissionMode: option('permission-mode') ?? 'default', cwd: process.cwd(), tools: [], mcp_servers: issue ? mcpServers() : [],
     model: 'fake-model', slash_commands: [], output_style: 'default', skills: [], plugins: [], apiKeySource: 'none', claude_code_version: '0.0.0-fake',
@@ -676,7 +686,7 @@ async function runReview(): Promise<void> {
     await untilTold(() => !existsSync(probed));
   }
   verdict = waitsForVerdict ? givenVerdict() : verdict;
-  const output = (await verdict) ?? turn.output ?? defaultOutput;
+  const output = (await verdict) ?? turn.output ?? (watcher ? reading(prompt) : defaultOutput);
   out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'Reviewed.' }] } });
   const subtype = turn.walk !== undefined ? 'error_during_execution' : (turn.subtype ?? 'success');
   if (subtype === 'success' && turn.noOutput !== true && preToolUseHooks.length > 0) {

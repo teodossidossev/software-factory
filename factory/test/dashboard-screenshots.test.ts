@@ -78,6 +78,7 @@ const J = '#fixture/SF-1';
 // The Board with a search that leaves a card in each group of Needs you and one with the coordinator.
 const GARDEN = '#board?q=garden';
 const ALL = [...PAGES.keys()];
+const S3 = '#fixture/SF-3';
 const S5 = '#fixture/SF-5';
 const S6 = '#fixture/SF-6';
 // The factory's landing job's Merge request screen and its archived run's, in PAGES order.
@@ -183,8 +184,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['step-files.ts', [COMPLETED, RESULTS]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
     ['workflow-confirmation.ts', [S5]],
-    // Rounds and waiting: the stopped job, which has rounds and an open stop.
-    ['round-causes.ts', [S5]],
+    // Rounds and waiting: the pushed job, whose explanation opens it, and the stopped job, which has
+    // rounds and an open stop. The explanations also on Stats.
+    ['round-causes.ts', [S3, S5]], ['watcher.ts', ['#stats', S3]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
     ['test-entries.ts', [S6]],
     ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, RESULTS, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
@@ -712,13 +714,21 @@ function holds(ready: PageReadiness, elements: Modelled[]): boolean {
   return runInNewContext(readinessScript(ready), { document, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) }) as boolean;
 }
 
-test('Stats is ready once the charts of its first read stand beside the warnings and the jobs of its second; New ticket, the planned ticket, the Board, a job\'s screens and the Digest once what each check asks for is drawn', () => {
+test('Stats is ready once the charts of its first read stand beside the warnings and the jobs of its second and a row of its third; the pushed job once its explanation is open; New ticket, the planned ticket, the Board, a job\'s screens and the Digest once what each check asks for is drawn', () => {
   const stats = PAGES.get('#stats')!;
-  assert.deepEqual(stats, { selector: '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr', min: 2 });
-  const row: Modelled = { selectors: ['#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr'], text: 'SF-3 Pushed' };
+  const FILLED = '#stats:has([data-chart="time"] svg):has(.st-warn):has(.wt-rows > li) .st-jobtable tbody tr';
+  assert.deepEqual(stats, { selector: FILLED, min: 2 });
+  const row: Modelled = { selectors: [FILLED], text: 'SF-3 Pushed' };
   assert.equal(holds(stats, [row, row]), true);
-  assert.equal(holds(stats, [{ ...row, selectors: ['#stats .st-jobtable tbody tr'] }, { ...row, selectors: ['#stats .st-jobtable tbody tr'] }]), false, 'no charts or no warnings');
+  for (const short of ['#stats .st-jobtable tbody tr', '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr']) {
+    assert.equal(holds(stats, [{ ...row, selectors: [short] }, { ...row, selectors: [short] }]), false, 'no charts, no warnings or no explanations');
+  }
   assert.equal(holds(stats, [{ selectors: ['#stats .st-tiles .st-tile-value'], text: '1' }]), false, 'the tiles alone');
+  // The pushed job: drawn once its part of the rounds is open with the quotes and who read them.
+  const READ_BY = '#round-causes[open] .wt:has(.wt-quote) p';
+  assert.deepEqual(PAGES.get(S3), { selector: READ_BY, text: 'Read by claude-sonnet-5-5 after round 2' });
+  assert.equal(holds(PAGES.get(S3)!, [{ selectors: [READ_BY], text: 'Read by claude-sonnet-5-5 after round 2 · $0.12' }]), true);
+  assert.equal(holds(PAGES.get(S3)!, [{ selectors: ['#round-causes .wt p'], text: 'Read by claude-sonnet-5-5 after round 2 · $0.12' }]), false, 'the part is closed');
   // New ticket: drawn once the plan checker under its workspace names Claude (the fixture's classic workflow)
   // and a workflow that cannot be used says why.
   const CHECKER = '#new-ticket form:has(#ticket-workflows .nt-err) #new-ticket-checker';
@@ -1170,10 +1180,10 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 
 test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
   const reads = [
-    '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/workflow-list', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/checks', '/api/worklog',
+    '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/watcher', '/api/workflows', '/api/workflow-list', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/checks', '/api/worklog',
     '/api/workspaces', '/api/workspaces/fixture/workflow-overlay',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
-    '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
+    '/api/jobs/fixture/SF-3', '/api/jobs/fixture/SF-3/stream', '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
     '/api/jobs/fixture/SF-17', '/api/jobs/fixture/SF-17/stream', '/api/jobs/fixture/SF-18', '/api/jobs/fixture/SF-18/stream', '/api/jobs/fixture/SF-18/changes',
     '/api/jobs/fixture/SF-19', '/api/jobs/fixture/SF-19/stream', '/api/jobs/fixture/SF-20', '/api/jobs/fixture/SF-20/stream',
     '/api/jobs/fixture/SF-23', '/api/jobs/fixture/SF-23/stream', '/api/jobs/fixture/SF-30', '/api/jobs/fixture/SF-30/stream',
@@ -1471,20 +1481,29 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   }
   assert.equal(stats('weeks=12&workspace=fixture').jobs.every((job) => job.workspace === 'fixture'), true);
   // The plan checks, $0.40 for each started job, stand beside the jobs' own cost, which is split four to
-  // one: in the roles, the total, the days, the workspaces and the row of their mode.
+  // one: in the roles, the total, the days, the workspaces and the row of their mode. So do the two
+  // readings of the watcher, which api/watcher lists: one of a job whose page has it, one that failed.
   const close = (got: number | null | undefined, wanted: number, name: string): void => assert.ok(typeof got === 'number' && Math.abs(got - wanted) < 1e-9, `${name}: ${got}, not ${wanted}`);
-  for (const [query, startedJobs, usd] of [
-    ['weeks=6', 9, 52.45], ['weeks=6&workspace=fixture', 5, 26.6], ['weeks=6&workspace=software-factory', 4, 25.85],
-    ['weeks=12', 12, 89.25], ['weeks=12&workspace=fixture', 5, 26.6], ['weeks=12&workspace=software-factory', 7, 62.65],
+  const pushed = jsonOf('/api/jobs/fixture/SF-3') as JobDetail;
+  for (const [query, startedJobs, usd, read, tickets] of [
+    ['weeks=6', 9, 52.45, 0.43, ['SF-3', 'SF-80']], ['weeks=6&workspace=fixture', 5, 26.6, 0.12, ['SF-3']], ['weeks=6&workspace=software-factory', 4, 25.85, 0.31, ['SF-80']],
+    ['weeks=12', 12, 89.25, 0.43, ['SF-3', 'SF-80']], ['weeks=12&workspace=fixture', 5, 26.6, 0.12, ['SF-3']], ['weeks=12&workspace=software-factory', 7, 62.65, 0.31, ['SF-80']],
   ] as const) {
-    const { roles, totals, days_rows: days, by_workspace: own, task_check_modes: modes } = stats(query);
+    const { roles, totals, days_rows: days, by_workspace: own, task_check_modes: modes, period: asked } = stats(query);
+    const readings = jsonOf('/api/watcher', query) as WatcherPayload;
+    assert.deepEqual([readings.period, readings.on, readings.readings.map(({ ticket }) => ticket)], [asked, true, tickets], query);
+    close(readings.cost.usd, read, `${query}: the readings`);
+    for (const { workspace: _workspace, ticket, title: _title, archived: _archived, ...shown } of readings.readings) {
+      assert.deepEqual(ticket === 'SF-3' ? shown : shown.error, ticket === 'SF-3' ? pushed.watcher : 'no claim had a proof', query);
+    }
     const checks = 0.4 * startedJobs;
     const add = (amounts: readonly number[]): number => amounts.reduce((total, amount) => total + amount, 0);
     const role = (name: string) => roles.find((row) => row.role === name);
     assert.deepEqual([totals.jobs_started, role('task_check')?.runs, modes.map(({ mode, runs }) => [mode, runs])], [startedJobs, startedJobs, [['full', startedJobs]]], query);
     close(role('implementer')?.cost_usd, usd * 0.8, `${query}: Implement`);
     close(role('claude_review')?.cost_usd, usd * 0.2, `${query}: the review`);
-    close(totals.cost_usd, usd + checks, `${query}: the total`);
+    close(role('watcher')?.cost_usd, read, `${query}: the watcher`);
+    close(totals.cost_usd, usd + checks + read, `${query}: the total`);
     close(add(roles.map((row) => row.cost_usd ?? 0)), totals.cost_usd, `${query}: the roles`);
     close(add(days.flatMap((row) => Object.values(row.cost))), totals.cost_usd, `${query}: the days`);
     close(add(own.map((row) => row.total_usd)), totals.cost_usd, `${query}: the workspaces`);

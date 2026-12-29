@@ -1,5 +1,6 @@
-// round-causes.js, the closed part "Rounds and waiting" of the job page between Review results and the
-// Stream: what opened each published round, what it cost and how long each stop waited. The server counts.
+// round-causes.js, the part "Rounds and waiting" of the job page between Review results and the Stream:
+// what opened each published round, what it cost and how long each stop waited. The server counts. An
+// explanation of the run (watcher.js) stands on top of it.
 'use strict';
 
 // The order of equal numbers in the line of the part.
@@ -108,8 +109,10 @@ function rcStops(stops: readonly StopWait[]): HTMLElement[] {
   return [list];
 }
 
-// A redraw of the same run keeps the part open or closed; another job or run begins closed. A late detail
-// of a run before the shown one changes nothing. renderReviewResults, which runs first, keeps that run.
+// A redraw of the same run keeps the part open or closed, also when its explanation comes. A job that is
+// opened, and another run, begin closed, or open with an explanation; without a run the page has no
+// detail yet, as when it opens. A late detail of a run before the shown one changes nothing.
+// renderReviewResults, which runs first, keeps that run.
 function renderRoundCauses(): void {
   const detail = shownDetail();
   const run = detail?.job.created_at ?? null;
@@ -117,12 +120,13 @@ function renderRoundCauses(): void {
     return;
   }
   const panel = byIdAs('round-causes', 'details');
-  if (rcJob !== ui.job || (run !== null && rcRun !== run)) {
-    panel.open = false;
+  const watched = detail?.watcher;
+  if (run === null || rcJob !== ui.job || rcRun !== run) {
+    panel.open = watched !== undefined && watched.summary !== null;
     [rcJob, rcRun] = [ui.job, run];
   }
   const causes = detail?.round_causes;
-  const signature = causes === undefined ? '' : JSON.stringify([ui.job, run, today(), causes]);
+  const signature = causes === undefined ? '' : JSON.stringify([ui.job, run, today(), causes, watched]);
   if (signature === rcDrawn) {
     return;
   }
@@ -135,7 +139,7 @@ function renderRoundCauses(): void {
   }
   byId('round-causes-title').textContent = ['Rounds and waiting', ...(causes.rounds.length === 0 ? [] : [rcRoundsText(causes.rounds)]), rcStopsText(causes.stops)].join(' · ');
   body.replaceChildren(
-    ...rcTable(causes), ...rcStops(causes.stops),
+    ...(watched === undefined ? [] : [wtExplanation(watched)]), ...rcTable(causes), ...rcStops(causes.stops),
     el('p', 'muted', 'Counted here are published rounds and stops because of a problem. The bar above the Stream counts the rounds that it shows and every wait.'),
   );
 }

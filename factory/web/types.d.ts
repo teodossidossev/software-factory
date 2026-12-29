@@ -387,10 +387,39 @@ interface RoundCauses {
   stops: StopWait[];
 }
 
+// One cause that the watcher found. round and at are those of the quoted text, each where it has one.
+interface WatcherClaim {
+  kind: 'new_request' | 'repeated_work' | 'refused_tool' | 'missing_in_text' | 'other';
+  text: string;
+  quote: string;
+  guess: boolean;
+  round: number | null;
+  at: string | null;
+}
+
+// Why a run was expensive or had stopped. Without a summary the reading failed, and error says why.
+interface WatcherShown {
+  run: string;
+  // The last round that it saw.
+  round: number;
+  expensive: boolean;
+  stopped: boolean;
+  // What the job had cost by then.
+  job: RoundCost;
+  model: string;
+  read_at: string;
+  cost: RoundCost;
+  summary: string | null;
+  claims: WatcherClaim[];
+  error: string | null;
+}
+
 interface JobDetail {
   job: JobSummary;
   // Only for a job with a round or a stop because of a problem.
   round_causes?: RoundCauses;
+  // Only for a run that the watcher has read.
+  watcher?: WatcherShown;
   // Only for a workflow without an Implementer, also after its end.
   own_steps?: OwnStepsView;
   // Only for a workflow where a step leaves files: from a step's ID to the session of its last
@@ -1085,7 +1114,7 @@ interface DigestDaily {
   next: DigestText[];
 }
 
-type StatsRole = 'implementer' | 'claude_review' | 'simplify' | 'last_review' | 'codex_gate' | 'task_check' | 'digest' | 'explanation';
+type StatsRole = 'implementer' | 'claude_review' | 'simplify' | 'last_review' | 'codex_gate' | 'task_check' | 'digest' | 'explanation' | 'watcher';
 type StatsCostRole = Exclude<StatsRole, 'codex_gate'>;
 interface StatsFindings {
   blocker: number;
@@ -1276,6 +1305,25 @@ interface StatsPayload {
   // at is the ISO timestamp the warning concerns.
   warnings: Array<{ kind: 'job_unusual' | 'review_churn' | 'stage_failing' | 'cost_spike'; text: string; at: string; target: StatsTarget | null }>;
   notes: { truncated: number; unreadable: number; events_skipped: number; digest_excluded: boolean };
+}
+
+interface WatcherReading extends WatcherShown {
+  workspace: string;
+  ticket: string;
+  title: string | null;
+  archived: boolean;
+}
+
+// The answer of api/watcher: the readings of the period, the newest first, with what they cost and what
+// their jobs had cost.
+interface WatcherPayload {
+  generated_at: string;
+  period: { from: string; to: string };
+  // Whether the explanations are turned on.
+  on: boolean;
+  cost: RoundCost;
+  job: RoundCost;
+  readings: WatcherReading[];
 }
 
 interface GoalsMeasure {

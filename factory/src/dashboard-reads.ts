@@ -26,14 +26,15 @@ import type { Job, JobStore } from './jobs.js';
 import { evidenceBytes } from './result-evidence.js';
 import { jobCommandResult } from './review-result-store.js';
 import { listPrototypes, PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, type PrototypeEntry, prototypePage, readPrototype } from './prototypes.js';
-import { WORKSPACE_NAME_PATTERN } from './registry.js';
+import { explainSettings, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { skillsForClients, skillsView } from './skill-uses.js';
 import { skillText } from './skills.js';
-import { STATS_DAYS, STATS_WEEKS } from './stats.js';
+import { STATS_DAYS, STATS_MAX_JOBS, STATS_WEEKS } from './stats.js';
 import { type CheckMode, type CheckRecord, type CheckVerdict, recordMode, recordVerdict } from './task-check.js';
 import { jiraSourceOf } from './jira-plan.js';
 import { readVisionPage, VISION_PAGE_CSP } from './vision.js';
 import { followLines } from './watch.js';
+import { watcherView } from './watcher-records.js';
 import { SHARED_FILE } from './workflow-source.js';
 
 export const STREAM_PAGE_LINES = 2000;
@@ -136,6 +137,7 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/workspaces', handler: async ({ res }) => sendJson(res, 200, await workspacesPayload(setup, ctx.stateDir)) },
     { pattern: 'api/tickets', handler: async ({ res }) => sendJson(res, 200, await ticketsPayload(setup, checks, queue, planner)) },
     { pattern: 'api/stats', handler: ({ res, query }) => statsView(res, query) },
+    { pattern: 'api/watcher', handler: ({ res, query }) => watcherRead(res, query) },
     { pattern: 'api/goals', handler: ({ res, query }) => goalsView(res, query) },
     { pattern: 'api/workflows', handler: ({ res, query }) => workflowsView(res, query) },
     { pattern: 'api/workflow', handler: ({ res, query }) => workflowFileRead(res, query) },
@@ -390,6 +392,19 @@ export function readHandlers(ctx: DashboardContext) {
       return;
     }
     await sendJson(res, 200, await stats.compute({ ...period, workspace }));
+  }
+
+  // The explanations of expensive and stopped jobs have an address of their own, because the answer of
+  // api/stats holds no text of messages or reviews.
+  async function watcherRead(res: ServerResponse, query: URLSearchParams): Promise<void> {
+    const keys = [...query.keys()];
+    const weeks = STATS_WEEKS.find((value) => String(value) === query.get('weeks'));
+    const workspace = query.get('workspace');
+    if (weeks === undefined || new Set(keys).size !== keys.length || keys.some((key) => key !== 'weeks' && key !== 'workspace') || (workspace !== null && !WORKSPACE_NAME_PATTERN.test(workspace))) {
+      empty(res, 404);
+      return;
+    }
+    await hostRead(res, loadRegistry(workflowEditor?.configRoot).then((registry) => watcherView(jobs, { weeks, workspace, on: explainSettings(registry).on, maxJobs: STATS_MAX_JOBS })));
   }
 
   async function landingsSearch(res: ServerResponse, query: URLSearchParams): Promise<void> {

@@ -324,6 +324,23 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .rc-stops li { display: flex; flex-wrap: wrap; gap: 0 10px; }
 .rc-reason { font-weight: 600; }
 .rc-waited { color: var(--muted); font-variant-numeric: tabular-nums; }
+/* An explanation of the watcher (watcher.js), there and in an opened row of its card on Stats: the summary,
+   the claims each with its quote, and who read it. */
+.wt { display: grid; gap: 8px; min-width: 0; max-width: 900px; padding-bottom: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.wt p { margin: 0; font-size: 12px; }
+#round-causes-body .wt-summary, .wt .wt-summary { font-size: 14px; line-height: 1.5; }
+.wt-claims { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.wt-claim { display: grid; gap: 4px; min-width: 0; }
+.wt-kind { display: inline-block; margin-right: 4px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--panel-2); font-size: 12px; font-weight: 600; line-height: 18px; white-space: nowrap; }
+.wt-guess { border-color: var(--warn); background: var(--warn-bg); }
+.wt-quote { margin: 0; padding: 2px 10px; border-left: 3px solid var(--border-strong); white-space: pre-wrap; }
+.wt-from { padding-left: 13px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* The rows of that card. */
+.wt-rows { list-style: none; margin: 0; padding: 0; display: grid; }
+.wt-rows > li { min-width: 0; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.wt-rows > li:last-child { border-bottom: 0; }
+.wt-line { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; min-width: 0; font-size: 14px; }
+.wt-cost { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* The workflow's proposals the user confirms (workflow-confirmation.js), above the composer: the
    user's ring dot and You tag in --a-you, the proposals in order, Yes and No; History folded. */
 .wconfirm { flex: none; min-width: 0; max-height: 45vh; overflow-y: auto; margin: 8px max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); padding: 8px 12px; border: 1px solid var(--a-you); border-radius: var(--radius-sm); background: var(--panel); }

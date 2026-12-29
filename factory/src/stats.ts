@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DIGEST_ID, DigestStore } from './digest-run.js';
 import { explanationPath, readExplanation } from './explain.js';
 import { GATE_REVIEWER } from './gate.js';
-import { type CostEntry, costOf, costSum, keptJobCosts } from './job-cost.js';
+import { type CostEntry, costOf, costSum, type JobCost, keptJobCosts } from './job-cost.js';
 import { completionTime, jobFinish } from './job-outcome.js';
 import { type GateTokens, type Job, type JobDir, type JobState, type JobStore, RUNNING_STATES, statesWith, TERMINAL_STATES } from './jobs.js';
 import { type LedgerEntry, SIMPLIFIER } from './ledger.js';
@@ -21,6 +21,7 @@ import { planCheckReaders, planCheckRows, type PlanReading, planReading } from '
 import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
 import { parseFrontMatter } from './task-file.js';
+import { readWatcher, type WatcherAttempt, watcherPath } from './watcher-records.js';
 
 // A period ends today. It is a number of local days, or of local weeks from Monday that end with the
 // current one.
@@ -41,10 +42,10 @@ const JOB_MIN_ITERATIONS = 5;
 export const WARN_RECENT_DAYS = 7;
 export const FAILING_RUNS = 3;
 
-export const ROLES = ['implementer', 'claude_review', 'simplify', 'last_review', 'codex_gate', 'task_check', 'digest', 'explanation'] as const;
+export const ROLES = ['implementer', 'claude_review', 'simplify', 'last_review', 'codex_gate', 'task_check', 'digest', 'explanation', 'watcher'] as const;
 export type Role = (typeof ROLES)[number];
 export type CostRole = Exclude<Role, 'codex_gate'>;
-const COST_ROLES: readonly CostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation'];
+const COST_ROLES: readonly CostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation', 'watcher'];
 
 export type Findings = Record<Severity, number>;
 // Claude input includes cache reads and writes.
@@ -322,6 +323,8 @@ interface JobSummary {
   simplifies: Array<{ at: string; failed: boolean; suggestions: number }>;
   lastReviews: Array<{ at: string; failed: boolean }>;
   explanation: { at: string; failed: boolean } | null;
+  // The attempts to say why the job was expensive or stopped.
+  watcher: readonly WatcherAttempt[];
   churn: { id: string; reopened: number } | null;
   // An attempt file that cannot be read is missing in these numbers and does not add to unreadable.
   reviewChecks: JobReviewChecks;
@@ -565,7 +568,7 @@ export class Stats {
     const numbers = Array.from({ length: dir.job.iteration }, (_, index) => index + 1);
     const parts = await Promise.all([
       ...['job.json', 'ledger.json', 'task.md'].map((name) => file(join(base, name))),
-      file(explanationPath(this.#jobs, dir.workspace, dir.name)),
+      ...[explanationPath, watcherPath].map((path) => file(path(this.#jobs, dir.workspace, dir.name))),
       ...numbers.map(iteration),
     ]);
     return parts.join('|');
@@ -596,7 +599,7 @@ export class Stats {
       }
     };
     const summary: JobSummary = {
-      signature, title: null, size: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, churn: null,
+      signature, title: null, size: null, fixRounds: [], gateRuns: [], reviews: new Map(), gates: new Map(), simplifies: [], lastReviews: [], explanation: null, watcher: [], churn: null,
       reviewChecks: { attempts: [], findings: [], compared: [] }, unreadable: 0,
     };
     const ledger = await attempt(() => jobs.readLedger(workspace, name));
@@ -657,6 +660,9 @@ export class Stats {
     if (explanation !== undefined && explanation.ended_at !== null) {
       summary.explanation = { at: explanation.ended_at, failed: explanation.error !== null };
     }
+    const watched = await readWatcher(jobs, workspace, name, job.created_at);
+    unreadable += watched === 'unreadable' ? 1 : 0;
+    summary.watcher = typeof watched === 'object' ? watched.attempts : [];
     const task = await attempt(() => jobs.readTaskCopy(workspace, name));
     summary.title = (task === undefined ? undefined : parseFrontMatter(task)?.get('title')) ?? null;
     summary.size = recordedSize(task);
@@ -857,7 +863,7 @@ export class Stats {
     }
 
     const rows = new Map<string, DayRow>(periodDays.map((day) => [day, {
-      day, cost: { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0 }, codex_tokens: noGateTokens(), started: 0, finished: 0,
+      day, cost: { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0, watcher: 0 }, codex_tokens: noGateTokens(), started: 0, finished: 0,
     }]));
     const roles = new Map<Role, RoleRow>(ROLES.map((role) => [role, {
       role, cost_usd: role === 'codex_gate' ? null : 0, complete: true,
@@ -865,7 +871,7 @@ export class Stats {
     }]));
     const workspaceNames = await this.#jobs.workspaceNames();
     const byWorkspace = new Map<string, WorkspaceRow & { ready: number[] }>((workspace === null ? workspaceNames : [workspace]).map((name) => [name, {
-      workspace: name, cost: { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, explanation: 0 }, total_usd: 0, codex_tokens: 0, jobs_started: 0,
+      workspace: name, cost: { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, explanation: 0, watcher: 0 }, total_usd: 0, codex_tokens: 0, jobs_started: 0,
       median_time_to_ready_s: null, ready: [],
     }]));
     const windowCost = new Map<string, number>(windowDays.map((day) => [day, 0]));
@@ -938,6 +944,10 @@ export class Stats {
         if (cost.at !== null) {
           addCost(cost.role, cost.at, cost.usd, dir.workspace, data);
         }
+      }
+      // They are no cost of the job, so no warning names them as one.
+      for (const attempt of summary.watcher) {
+        addCost('watcher', attempt.at, attempt.usd, dir.workspace, null);
       }
       for (const run of summary.gateRuns) {
         const row = rows.get(dayOf(run.at) ?? '');
@@ -1225,12 +1235,44 @@ async function readCheck(path: string, workspace: string, ticket: string): Promi
 const warningTicket = (warning: StatsWarning): string => (warning.target !== null && warning.target.kind !== 'digest' ? warning.target.ticket : '');
 const jobTarget = (data: JobData): WarningTarget => ({ kind: 'job', workspace: data.dir.workspace, ticket: data.job.ticket, archived: data.dir.archived });
 
+// The numbers of a job by which it can be unusual. An unknown cost counts as none.
+export interface MeasuredJob extends Pick<Job, 'workspace' | 'state' | 'updated_at' | 'iteration' | 'gate_tokens'> {
+  cost: JobCost;
+}
+
+// The number of jobs that it was compared with, and what is usual where it is far above.
+export interface Unusual {
+  compared: number;
+  cost?: number;
+  tokens?: number;
+  iterations?: number;
+}
+
+// The jobs that a job of a workspace is compared with, the one whose state changed last first.
+export const comparedJobs = <T extends Pick<Job, 'state' | 'updated_at'>>(jobs: readonly T[]): T[] => jobs.filter((job) => isCompared(job.state)).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+
+// Finds whether a job is expensive beside the last others among compared, which comparedJobs gives. A
+// completed run is never expensive.
+export function unusualJob(job: MeasuredJob, compared: readonly MeasuredJob[]): Unusual | undefined {
+  const reference = compared.filter((other) => other !== job && other.workspace === job.workspace).slice(0, REFERENCE_JOBS);
+  if (job.state === 'completed' || reference.length < MIN_REFERENCE_JOBS) {
+    return undefined;
+  }
+  const above = (value: (one: MeasuredJob) => number, least: number, key: 'cost' | 'tokens' | 'iterations'): Partial<Unusual> => {
+    const usual = median(reference.map(value))!;
+    return value(job) > JOB_FACTOR * usual && value(job) >= least && (key !== 'tokens' || usual > 0) ? { [key]: usual } : {};
+  };
+  const usual = {
+    ...above((one) => one.cost.usd ?? 0, JOB_MIN_COST_USD, 'cost'), ...above((one) => one.gate_tokens, 0, 'tokens'), ...above((one) => one.iteration, JOB_MIN_ITERATIONS, 'iterations'),
+  };
+  return Object.keys(usual).length === 0 ? undefined : { compared: reference.length, ...usual };
+}
+
 // A churn stop must also fall in the recent window.
 function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { data: JobData }>, recent: (ts: unknown) => boolean): StatsWarning[] {
   const warnings: StatsWarning[] = [];
-  const finished = read.filter((data) => isCompared(data.job.state)).sort((a, b) => b.job.updated_at.localeCompare(a.job.updated_at));
-  const costs = new Map(rows.map((row) => [row.data, row.cost_usd]));
-  const costOfJob = (data: JobData): number => costs.get(data) ?? costSum(data.costs).usd ?? 0;
+  const measured = new Map(read.map((data) => [data, { ...data.job, workspace: data.dir.workspace, cost: costSum(data.costs) }]));
+  const compared = comparedJobs([...measured.values()]);
   for (const row of rows) {
     const { data } = row;
     const { ticket } = data.job;
@@ -1238,26 +1280,16 @@ function jobWarnings(read: readonly JobData[], rows: ReadonlyArray<JobRow & { da
     if (!recent(at)) {
       continue;
     }
-    const reference = finished.filter((other) => other !== data && other.dir.workspace === data.dir.workspace).slice(0, REFERENCE_JOBS);
-    if (data.job.state !== 'completed' && reference.length >= MIN_REFERENCE_JOBS) {
-      const measures: string[] = [];
-      const usualCost = median(reference.map(costOfJob))!;
-      if (row.cost_usd > JOB_FACTOR * usualCost && row.cost_usd >= JOB_MIN_COST_USD) {
-        measures.push(`cost ${row.cost_complete ? '' : 'at least '}${money(row.cost_usd)} (usual ${money(usualCost)})`);
-      }
-      const usualTokens = median(reference.map((other) => other.job.gate_tokens))!;
-      if (usualTokens > 0 && row.codex_tokens > JOB_FACTOR * usualTokens) {
-        measures.push(`${tokenText(row.codex_tokens)} Codex gate tokens (usual ${tokenText(usualTokens)})`);
-      }
-      const usualIterations = median(reference.map((other) => other.job.iteration))!;
-      if (row.iterations > JOB_FACTOR * usualIterations && row.iterations >= JOB_MIN_ITERATIONS) {
-        measures.push(`${row.iterations} iterations (usual ${countText(usualIterations)})`);
-      }
-      if (measures.length > 0) {
-        warnings.push({
-          kind: 'job_unusual', text: `${ticket}: ${measures.join('; ')} — compared with the last ${reference.length} finished jobs of ${data.dir.workspace}.`, at, target: jobTarget(data),
-        });
-      }
+    const usual = unusualJob(measured.get(data)!, compared);
+    if (usual !== undefined) {
+      const measures = [
+        ...(usual.cost === undefined ? [] : [`cost ${row.cost_complete ? '' : 'at least '}${money(row.cost_usd)} (usual ${money(usual.cost)})`]),
+        ...(usual.tokens === undefined ? [] : [`${tokenText(row.codex_tokens)} Codex gate tokens (usual ${tokenText(usual.tokens)})`]),
+        ...(usual.iterations === undefined ? [] : [`${row.iterations} iterations (usual ${countText(usual.iterations)})`]),
+      ];
+      warnings.push({
+        kind: 'job_unusual', text: `${ticket}: ${measures.join('; ')} — compared with the last ${usual.compared} finished jobs of ${data.dir.workspace}.`, at, target: jobTarget(data),
+      });
     }
     const churn = data.summary.churn;
     if (churn !== null) {

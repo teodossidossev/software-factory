@@ -45,6 +45,7 @@ import { type Preparation, preparationFields, preparationOf, readPreparation } f
 import { visionPages } from './vision.js';
 import type { PreviewReason, PreviewView } from './managed-preview.js';
 import { followLines, parseEvent } from './watch.js';
+import { shownWatcher } from './watcher-records.js';
 import { readWorkflowConfirmation } from './workflow-confirmation.js';
 
 async function fileCounts(jobs: JobStore, job: Job): Promise<{ files: number; undeclared: number; deleted: number }> {
@@ -660,6 +661,7 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
   const own = await readOwnSteps(jobs, job, true);
   const files = await stepFiles(jobs, job);
   const causes = await roundCauses(jobs, job.workspace, job.ticket, job, events);
+  const watched = await shownWatcher(jobs, job.workspace, job.ticket, job.created_at);
   return {
     job: {
       ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress, await technicalRetryNote(jobs, job), ownStepSummary(own?.view)),
@@ -689,6 +691,8 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
     ...(files === undefined ? {} : { step_files: files }),
     // Only a job with a round or a stop because of a problem has them.
     ...(causes === undefined ? {} : { round_causes: causes }),
+    // Why this run was expensive or stopped. Only a run that was read has it.
+    ...(watched === undefined ? {} : { watcher: watched }),
     // Bind confirmation to the result's SHA-256 so an older approval cannot cover new differences.
     visual_confirmation: await visualConfirmation(jobs, job),
     // Codex's verdicts are advisory and tied to the current capture.

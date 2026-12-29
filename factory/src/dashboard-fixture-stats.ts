@@ -1,6 +1,8 @@
-// The sample answers of both reads of Stats: the weekly delivery (api/goals) and the jobs with their
-// warnings (api/stats). Both follow the asked workspace, and the second also the asked weeks.
+// The sample answers of the three reads of Stats: the weekly delivery (api/goals), the jobs with their
+// warnings (api/stats) and why jobs were expensive or had stopped (api/watcher). They follow the asked
+// workspace, and the second and third also the asked weeks.
 /// <reference path="../web/types.d.ts" />
+import { PUSHED_EXPLANATION } from './dashboard-fixture-causes.js';
 import { at, DAY } from './dashboard-fixture-streams.js';
 import { completedRuns } from './stats-completed.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
@@ -148,14 +150,25 @@ const STATS_WARNINGS: StatsPayload['warnings'] = [
   { kind: 'cost_spike', text: '2026-09-29 cost $17.90, more than twice the usual $7.00 (median of the 30 days before).', at: at('21:00', '2026-09-28'), target: null },
 ];
 
-const COST_ROLES: readonly StatsCostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation'];
+const COST_ROLES: readonly StatsCostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation', 'watcher'];
+// The newest first: the pushed job, and an archived one that nobody could explain.
+const READINGS: readonly WatcherReading[] = [
+  { ...PUSHED_EXPLANATION, workspace: WS, ticket: 'SF-3', title: 'Say goodbye', archived: false },
+  {
+    workspace: FACTORY_WORKSPACE, ticket: 'SF-80', title: 'Keep evidence of every run', archived: true, run: at('09:00', '2026-11-10'), round: 5, expensive: true, stopped: true, job: { usd: 13.4, complete: true },
+    model: PUSHED_EXPLANATION.model, read_at: at('05:10', '2026-11-11'), cost: { usd: 0.31, complete: true }, summary: null, claims: [], error: 'no claim had a proof',
+  },
+];
+const readingsOf = (from: string, workspace: string | null): WatcherReading[] => READINGS.filter((one) => one.read_at.slice(0, 10) >= from && (workspace === null || workspace === one.workspace));
+const readingsUsd = (readings: readonly WatcherReading[]): number => readings.reduce((total, { cost }) => total + (cost.usd ?? 0), 0);
 const gateTokens = (tokens: number): StatsGateTokens => ({ input: tokens * 0.9, cached_input: tokens * 0.3, output: tokens * 0.1 });
 const sum = (rows: readonly StatsJobRow[], pick: (row: StatsJobRow) => number): number => rows.reduce((total, row) => total + pick(row), 0);
 const jobsUsd = (rows: readonly StatsJobRow[]): number => sum(rows, (row) => row.cost_usd);
 const checksUsd = (rows: readonly StatsJobRow[]): number => sum(rows, (row) => row.plan_check_usd);
-// Four fifths of a job's cost are the Implementer's, the rest the review's. Its plan checks come on top.
-const costOf = (rows: readonly StatsJobRow[]): Record<StatsCostRole, number> => ({
-  ...Object.fromEntries(COST_ROLES.map((role) => [role, 0])), implementer: jobsUsd(rows) * 0.8, claude_review: jobsUsd(rows) * 0.2, task_check: checksUsd(rows),
+// Four fifths of a job's cost are the Implementer's, the rest the review's. Its plan checks and the
+// readings come on top.
+const costOf = (rows: readonly StatsJobRow[], readings: readonly WatcherReading[] = []): Record<StatsCostRole, number> => ({
+  ...Object.fromEntries(COST_ROLES.map((role) => [role, 0])), implementer: jobsUsd(rows) * 0.8, claude_review: jobsUsd(rows) * 0.2, task_check: checksUsd(rows), watcher: readingsUsd(readings),
 }) as Record<StatsCostRole, number>;
 const arm = (name: 'on' | 'off'): StatsArmRow => ({ arm: name, jobs: 2, delivered: 2, aborted: 0, cost_usd: 8, cost_complete: true, usd_per_delivered: 4, median_iterations: 2, codex_findings: 3, codex_findings_per_job: 1.5 });
 // What the sample Tasks name as their size. The others name none.
@@ -219,6 +232,14 @@ function sampleChecks(started: readonly StatsJobRow[]): StatsReviewCheckRow[] {
 }
 const opinion: StatsSecondOpinion = { iterations: 4, caught: 1, findings: 2, fixed: 2, cases: [] };
 
+export function watcherAnswer(weeks: 6 | 12, workspace: string | null): WatcherPayload {
+  const from = MONDAYS[weeks - 1]!;
+  const readings = readingsOf(from, workspace);
+  return {
+    generated_at: GENERATED, period: { from, to: DAY }, on: true, cost: { usd: readingsUsd(readings), complete: true }, job: { usd: readings.reduce((total, { job }) => total + (job.usd ?? 0), 0), complete: true }, readings,
+  };
+}
+
 // workspace: the asked one, null for all of them.
 export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPayload & { days: null; weeks: 6 | 12 } {
   const from = MONDAYS[weeks - 1]!;
@@ -229,7 +250,8 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
   const pushed = ended.filter((job) => job.state === 'pushed');
   const completed = ended.flatMap(({ completed_at: end, created_at, cost_usd }) => (end === undefined ? [] : [{ created_at, completed_at: end, cost: { usd: cost_usd, complete: true } }]));
   const completedNumbers = completedRuns(completed, Array.from({ length: weeks * 7 }, (_, index) => dayPlus(from, index)));
-  const cost = costOf(started);
+  const readings = readingsOf(from, workspace);
+  const cost = costOf(started, readings);
   const checks = { runs: sum(started, (job) => job.plan_checks), usd: checksUsd(started) };
   const overTwo = started.filter((job) => job.iterations > 2).length;
   const tokens = sum(started, (job) => job.codex_tokens);
@@ -239,7 +261,7 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
   return {
     generated_at: GENERATED, days: null, weeks, period: { from, to: DAY }, workspaces: [WS, FACTORY_WORKSPACE].filter(shows), now: { running: 1, waiting_for_you: 1, paused: 1, queued: 0 },
     totals: {
-      cost_usd: jobsUsd(started) + checks.usd, codex_tokens: gateTokens(tokens), jobs_started: started.length, jobs_finished: {
+      cost_usd: jobsUsd(started) + checks.usd + cost.watcher, codex_tokens: gateTokens(tokens), jobs_started: started.length, jobs_finished: {
         total: ended.length, pushed: pushed.length, aborted: ended.length - pushed.length - completed.length, failed: 0, ...(completed.length === 0 ? {} : { completed: completed.length }),
       },
       median_time_to_ready_s: ready(started), median_iterations: median(pushed.map((job) => job.iterations)),
@@ -247,17 +269,21 @@ export function statsAnswer(weeks: 6 | 12, workspace: string | null): StatsPaylo
     ...(completedNumbers === undefined ? {} : { completed_runs: completedNumbers }),
     reviews_and_checks: sampleChecks(started),
     rounds_compared: runs, plan_checks_compared: checks.runs,
-    days_rows: started.map((job) => ({ day: job.created_at.slice(0, 10), cost: costOf([job]), codex_tokens: gateTokens(job.codex_tokens), started: 1 })).reverse(),
+    days_rows: [
+      ...started.map((job) => ({ day: job.created_at.slice(0, 10), cost: costOf([job]), codex_tokens: gateTokens(job.codex_tokens), started: 1 })),
+      ...readings.map((one) => ({ day: one.read_at.slice(0, 10), cost: costOf([], [one]), codex_tokens: gateTokens(0), started: 0 })),
+    ].sort((a, b) => a.day.localeCompare(b.day)),
     roles: [
       { role: 'implementer', cost_usd: cost.implementer, complete: true, tokens: { input: 900_000, output: 60_000 }, runs },
       { role: 'claude_review', cost_usd: cost.claude_review, complete: true, tokens: { input: 300_000, output: 20_000 }, runs },
       { role: 'codex_gate', cost_usd: null, complete: true, tokens: gateTokens(tokens), runs },
       { role: 'task_check', cost_usd: cost.task_check, complete: true, tokens: null, runs: checks.runs },
+      { role: 'watcher', cost_usd: cost.watcher, complete: true, tokens: null, runs: readings.length },
     ],
     by_workspace: [WS, FACTORY_WORKSPACE].filter(shows).map((name) => {
       const own = started.filter((job) => job.workspace === name);
-      const { digest: _digest, ...ownCost } = costOf(own);
-      return { workspace: name, cost: ownCost, total_usd: jobsUsd(own) + checksUsd(own), codex_tokens: sum(own, (job) => job.codex_tokens), jobs_started: own.length, median_time_to_ready_s: ready(own) };
+      const { digest: _digest, ...ownCost } = costOf(own, readingsOf(from, name));
+      return { workspace: name, cost: ownCost, total_usd: jobsUsd(own) + checksUsd(own) + ownCost.watcher, codex_tokens: sum(own, (job) => job.codex_tokens), jobs_started: own.length, median_time_to_ready_s: ready(own) };
     }),
     stages: [
       { stage: 'claude_review', runs, failed: 0, findings: all((job) => job.claude), fixed: 2, tickets: started.length, cost_usd: cost.claude_review, tokens: { input: 300_000, output: 20_000 } },

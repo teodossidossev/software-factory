@@ -113,7 +113,8 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
 ### How it proposes (coordinator defaults, 2026-12-29)
 
 - The proposals are renewed at most once in a local day, after the readings, when there is an explanation
-  that the last renewal did not have.
+  that the last renewal did not have. One that failed counts for its day too, and the first look of the
+  next day tries again.
 - They are made from the claims of the jobs whose record changed last (`updated_at`) in the last 30 days,
   in all workspaces, and from the titles of the jobs that were pushed in that time. A pushed change counts
   as made, because not every workspace records the merge. A cause is left out when one of these changes
@@ -128,16 +129,18 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   is a ticket, also a change that needs both. One that names a workspace that is not registered, a ticket
   without a workspace or a setting without a place is left out. It says on which day its cause was last
   seen, which is the `updated_at` of the newest of its jobs.
-- A claim belongs to one proposal, the first that names it, so no round and no stop counts twice. What a
-  proposal could have saved at most is the cost of the rounds and the waiting of the stops that its claims
-  name. The greatest cost stands first, at equal cost the longest waiting.
+- A claim belongs to one proposal, the first that names it among those that are not left out, so no round
+  and no stop counts twice. What a proposal could have saved at most is the cost of the rounds and the
+  waiting of the stops that its claims name. The greatest cost stands first, at equal cost the longest
+  waiting, and when both are equal the order of the model stays.
 - A proposal keeps a copy of its proof, so it can still be read when a job is read again.
-- An answer whose proposals are all left out counts like one without a proposal. When a renewal has failed
-  twice, the proposals of before stay and the page says why. A usage limit or the end of the service
-  leaves nothing behind, as for a reading. When a renewal cannot be saved, the next one comes after the
-  next start of the service. When the file of the proposals cannot be read, the next renewal writes it
-  anew, also on the same day; what its attempts cost is lost with it, and Stats says that a file could not
-  be read.
+- A title has at most 120 characters, the change 1,200 and the place 200. An answer that breaks this or
+  has more than five proposals is a failed attempt. One whose proposals are all left out counts like one
+  without a proposal. When a renewal has failed twice, the proposals of before stay and the page says why.
+  A usage limit or the end of the service leaves nothing behind, as for a reading. When a renewal cannot
+  be saved, the next one comes after the next start of the service. When the file of the proposals cannot
+  be read, the next renewal writes it anew, also on the same day; what its attempts cost is lost with it,
+  and Stats says that a file could not be read.
 - A renewal belongs to no workspace, like a digest, and Stats counts it in the same way. The attempts of
   120 days are kept for this, because Stats shows at most 90.
 

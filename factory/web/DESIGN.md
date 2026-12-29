@@ -229,18 +229,20 @@ Label example:
   its title, what it could have saved at most, its tickets, when its cause was last seen, what to
   change and where; its proof is closed at first and after each renewal, and one that the user
   opened stays open until then. The amount leaves out what would show as zero and says when a cost
-  is not fully known, and each ticket of a workspace stands once. The card says that it is made from
-  the jobs of the last 30 days and does not follow the chosen weeks. With a workspace chosen it
-  shows the proposals that have a ticket of it, with their whole amounts, and says so. It comes in
-  the same answer as the explanations, whose card alone says that the answer is awaited or did not
-  come. Before the first answer it is not there, and after it the last one stays, also when the
-  weeks or the workspace change. The card of the explanations, “Expensive and stopped jobs”, follows
-  them. It begins with what the readings cost and, when both sums are known in full, with its share
-  of what those jobs cost. It has one closed row for each job: ticket, title, whether the job was
-  expensive or had stopped, its cost and the first sentence of the explanation, or why there is
-  none. A reading that failed counts in both sums. The newest ten show, then “Show all”. When the
-  explanations are turned off, the card says so above what it has. It is a part of its own with its
-  own Retry.
+  is not fully known, and each ticket of a workspace stands once. A ticket leads where it leads in
+  the card of the explanations, to the run of the proof that began last, and leads nowhere when that
+  run is gone. The last line says when the proposals were renewed, from how many jobs with a cause,
+  by which model and at what cost. The card says that it is made from the jobs of the last 30 days
+  and does not follow the chosen weeks. With a workspace chosen it shows the proposals that have a
+  ticket of it, with their whole amounts, and says so. It comes in the same answer as the
+  explanations, whose card alone says that the answer is awaited or did not come. Before the first
+  answer it is not there, and after it the last one stays, also when the weeks or the workspace
+  change. The card of the explanations, “Expensive and stopped jobs”, follows them. It begins with
+  what the readings cost and, when both sums are known in full, with its share of what those jobs
+  cost. It has one closed row for each job: ticket, title, whether the job was expensive or had
+  stopped, its cost and the first sentence of the explanation, or why there is none. A reading that
+  failed counts in both sums. The newest ten show, then “Show all”. When the explanations are turned
+  off, the card says so above what it has. It is a part of its own with its own Retry.
 - Every other number stands in its table, which is closed at first; there the runs that completed
   without a change have a part of their own: their number, median time and cost over the period, and a
   table with the number of each week. The weeks and the jobs are read apart: each part shows when it

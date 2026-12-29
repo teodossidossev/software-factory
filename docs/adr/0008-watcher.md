@@ -78,8 +78,9 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   So a job that worked on and ended again is read again, and the new explanation takes the place of the old
   one. The rule of the warning counts here for all 30 jobs, while the warning shows those of the last days.
   A run whose log is larger than the 256 MiB that Stats reads is left out.
-- A job that works again before its turn is left out. When it goes on during its reading, the explanation
-  stays, because it says after which round it was written.
+- A job that works again before its turn is left out. A reading that has begun runs to its end, with its
+  second attempt, also when the job works again or the explanations are switched off meanwhile. It says
+  after which round it was written.
 - A usage limit or the end of the service breaks a reading off and ends the look. It leaves nothing behind,
   its cost is not known and not counted, and the next look begins it again. A usage limit also ends the
   looks that wait for other workspaces, because they would meet the same limit: a workspace is looked at
@@ -96,10 +97,12 @@ answer lies in the records of the job. The user agreed to the plan below on 2026
   the reviews then found one by one.
 - A quote is proved when it stands in the piece that the claim names, white space aside. The message of a
   stop is such a piece. The round and the time of a quote are those of its piece. A round and a stop belong
-  to one claim only.
+  to one claim only. When a claim was left out, the first claim that stays takes the place of the summary,
+  which could speak of the one without proof.
 - The price of an explanation is that of its own reading, with a failed first attempt. The card adds up the
   prices of the explanations that it counts. In the role of the watcher every attempt counts on its own
-  day, also one of an explanation that a newer one has replaced, for the runs that Stats reads at all.
+  day, also one of an explanation that a newer one has replaced. The card and the role take the runs that
+  Stats reads at all.
 
 ### How it proposes (coordinator defaults, 2026-12-29)
 

@@ -344,3 +344,20 @@ Why: the dashboard cleanup's decision 21 of 2026-12-09, "remove Simplify and sto
 pass cost about $11 a week, and the user accepted four of its 45 offers.
 
 The rest of this ADR stands.
+
+## Amendment 2026-12-30 (SF-738): Quick fix is withdrawn
+
+What changes: the amendment of 2026-11-23 (SF-313) no longer holds. A change that the user asks
+for at a job ready for review or handed over takes the whole round, as `sf say` starts it: the
+Implementer, the reviews, the tests and the preparation. First every way to ask for a quick fix
+goes (SF-738): the button on the job's page, the request of the dashboard and `sf quickfix`. The
+part of the engine that carries one out goes after them, with its two limits in the settings.
+Until then nothing starts it. What old jobs recorded about their quick fixes stays readable: in
+their Stream, in Stats and in their saved settings.
+
+Why: the user's decision. From 25 November to 10 December 2026 a quick fix was asked for 14
+times. Each time the change was too large or touched a path that needs a review, so it took the
+whole round anyway. A second way to ask for the same thing saved no review and cost a choice on
+the page every time.
+
+The rest of this ADR stands.

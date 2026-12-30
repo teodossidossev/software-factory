@@ -901,6 +901,7 @@ function renderBoard(): void {
   byId('board-hint').textContent = hint;
   byId('board-hint').hidden = hint === '';
   giveFocusBack();
+  refreshDigestPages();
   showRelated();
   showHighlight();
   scheduleRefresh();

@@ -20,6 +20,36 @@ const dgKeysOpen = new Set<string>();
 // Keep folds open across redraws for the same record and app or repository.
 const dgFoldsOpen = new Set<string>();
 
+// Draw again when a ticket that the Digest names has another page than at the last drawing.
+function refreshDigestPages(): void {
+  if (ui.screen === 'digest' && [...dgPages].some(([key, page]) => dgPageOf(key) !== page)) {
+    renderDigest();
+  }
+}
+
+// The focus stays on the same control across a redraw. Of several with the same mark, it is the one at the
+// same place among them. Where that is gone, or is a ticket number without a page, the page's heading takes it.
+const DG_MARKS = ['dgkey', 'dgkeys', 'dgtab', 'dglang', 'dgfold', 'dg', 'wl'] as const;
+function keepDigestFocus(page: HTMLElement, work: () => void): void {
+  const active = document.activeElement;
+  const focused = active !== null && page.contains(active) && hasDataset(active) ? active : null;
+  const name = DG_MARKS.find((key) => focused?.dataset[key] !== undefined);
+  const value = name === undefined ? undefined : focused?.dataset[name];
+  const same = (): HTMLElement[] => (name === undefined ? [] : [...page.querySelectorAll<HTMLElement>(`[data-${name}]`)].filter((node) => node.dataset[name] === value));
+  const place = focused === null ? -1 : same().indexOf(focused);
+  work();
+  if (focused !== null) {
+    const next = same()[place];
+    (next === undefined || (name === 'dgkey' && !isTag(next, 'a')) ? page.querySelector<HTMLElement>('h2.title') : next)?.focus();
+  }
+}
+
+// The workspace of a cross-repository row, when the row was saved for one alone.
+function dgCrossWorkspace(row: DigestCross): string | null {
+  const names = Object.keys(row.by_workspace ?? {});
+  return names.length === 1 ? names[0]! : null;
+}
+
 // Measure waiting age at the digest start so reopening a saved brief shows the same ages.
 function dgWaitRows(record: DigestRecord, lang: DgLang): HTMLElement[] {
   const rows: HTMLElement[] = [];
@@ -31,32 +61,31 @@ function dgWaitRows(record: DigestRecord, lang: DgLang): HTMLElement[] {
   const waiting = (record.in_progress ?? []).filter((row) => DG_WAITING.includes(row.state)).sort((a, b) => DG_WAITING.indexOf(a.state) - DG_WAITING.indexOf(b.state));
   for (const job of waiting) {
     const row = el('li', 'dg-wait');
-    row.dataset.ticket = job.ticket;
     const side = el('span', 'dg-wside');
     side.append(el('span', 'dg-wstate', dgHead(record, dgStateWords(job), lang)));
     const days = Math.floor((start - Date.parse(job.since)) / DG_DAY_MS);
     if (Number.isFinite(days)) {
       side.append(el('span', days >= DG_OLD_DAYS ? 'dg-wage dg-old' : 'dg-wage', dgHead(record, dgAge(days), lang)));
     }
-    row.append(el('b', 'dg-wkey', job.ticket), el('span', 'dg-wtx', job.title), side);
-    rows.push(row);
+    row.append(dgKey('b', 'dg-wkey', job.ticket, job.workspace), el('span', 'dg-wtx', job.title), side);
+    rows.push(dgRow(row));
   }
-  const risk = (ticket: string | null, value: DigestText): HTMLElement => {
+  const risk = (cross: DigestCross | null, value: DigestText): HTMLElement => {
     const row = el('li', 'dg-wait dg-risk');
-    if (ticket !== null) {
-      row.append(el('b', 'dg-wkey', ticket));
+    if (cross !== null) {
+      row.append(dgKey('b', 'dg-wkey', cross.ticket, dgCrossWorkspace(cross)));
     }
     const text = el('span', 'dg-wtx');
     text.append(...dgText(value, lang));
     const side = el('span', 'dg-wside');
     side.append(el('span', 'dg-wstate', dgHead(record, DG_WORDS.risk, lang)));
     row.append(text, side);
-    return row;
+    return dgRow(row);
   };
   for (const repo of record.output?.repos ?? []) {
     rows.push(...(repo.impact_on_me ?? []).filter(dgFilled).map((value) => risk(null, value)));
   }
-  rows.push(...(record.output?.cross_repo ?? []).filter((row) => dgFilled(row.for_me)).map((row) => risk(row.ticket, row.for_me)));
+  rows.push(...(record.output?.cross_repo ?? []).filter((row) => dgFilled(row.for_me)).map((row) => risk(row, row.for_me)));
   return rows;
 }
 
@@ -88,8 +117,36 @@ function dgWorklogBar(record: DigestRecord | null): HTMLElement[] {
   return [panel];
 }
 
-function dgItemLine(record: DigestRecord, value: DigestItem | DigestText, lang: DgLang, id: string, done: boolean): HTMLElement {
+// Match TICKET_KEY in src/digest.ts.
+const DG_TICKET_KEY = /[A-Z][A-Z0-9]*(?:-[A-Z][A-Z0-9]*)*-\d+/;
+
+// The workspace of a ticket number that the model gave an item of a day. The landed commits and merged
+// jobs of that app and day decide, when they name one workspace that the daily does not rule out.
+// Without any of them it is the one workspace of the daily.
+function dgItemWorkspace(record: DigestRecord, daily: DigestDaily, day: DgDay, ticket: string): string | null {
+  const sources = (record.daily_sources ?? []).filter((source) => source.app === daily.app);
+  const commits = sources.flatMap((source) => source.commits).filter((commit) => commit.landed === true && dgOnDay(record, day, commit.date)
+    && (DG_TICKET_KEY.exec(commit.subject) ?? DG_TICKET_KEY.exec(commit.ref))?.[0] === ticket);
+  const jobs = sources.flatMap((source) => source.jobs ?? []).filter((job) => job.state === 'merged' && job.ticket === ticket && dgOnDay(record, day, job.at));
+  const found = [...new Set([...commits, ...jobs].map((entry) => entry.workspace))];
+  const named = [...new Set(daily.workspaces ?? [])];
+  const [only, ...more] = found.length > 0 ? found : named;
+  return only === undefined || more.length > 0 || (named.length > 0 && !named.includes(only)) ? null : only;
+}
+
+type DgWorkspaceOf = (ticket: string) => string | null;
+
+function dgItemLine(record: DigestRecord, value: DgDone, lang: DgLang, id: string, done: boolean, workspaceOf: DgWorkspaceOf): HTMLElement {
   const item = el('li', done ? 'dg-item dg-done' : 'dg-item');
+  if (dgIsRun(value)) {
+    const { workspace, ticket } = value.run;
+    const lines = dgText({ text: value.text.slice(ticket.length), en: value.en.slice(ticket.length) }, lang, 'dg-tx');
+    for (const line of lines) {
+      line.prepend(dgKey('span', '', ticket, workspace));
+    }
+    item.append(...lines);
+    return dgRow(item);
+  }
   if (!dgIsItem(value)) {
     item.append(...dgText(value, lang, 'dg-tx'));
     return item;
@@ -97,7 +154,9 @@ function dgItemLine(record: DigestRecord, value: DigestItem | DigestText, lang: 
   const keys = value.tickets;
   const line = (which: 'local' | 'en', className: string): HTMLElement => {
     const node = el(which === 'en' && lang === 'both' ? 'div' : 'span', className);
-    node.append(el('b', 'dg-topic', `${keys.length === 1 ? `${keys[0]}, ` : ''}${dgIn(value.topic, which)}`), document.createTextNode(`: ${dgIn(value.text, which)}`));
+    const topic = el('b', 'dg-topic');
+    topic.append(...(keys.length === 1 ? [dgKey('span', '', keys[0]!, workspaceOf(keys[0]!)), ', '] : []), dgIn(value.topic, which));
+    node.append(topic, document.createTextNode(`: ${dgIn(value.text, which)}`));
     return node;
   };
   item.append(line(lang === 'en' ? 'en' : 'local', 'dg-tx'));
@@ -114,18 +173,20 @@ function dgItemLine(record: DigestRecord, value: DigestItem | DigestText, lang: 
     });
     item.append(toggle);
     if (open) {
-      item.append(el('div', 'dg-keys mono fs12', keys.join(', ')));
+      const list = el('div', 'dg-keys mono fs12');
+      list.append(...keys.flatMap((key, index) => [...(index > 0 ? [', '] : []), dgKey('span', '', key, workspaceOf(key))]));
+      item.append(list);
     }
   }
   if (lang === 'both' && (dgIn(value.topic, 'en') !== dgIn(value.topic, 'local') || dgIn(value.text, 'en') !== dgIn(value.text, 'local'))) {
     item.append(line('en', 'dg-en muted fs12'));
   }
-  return item;
+  return dgRow(item);
 }
 
-function dgItems(record: DigestRecord, values: ReadonlyArray<DigestItem | DigestText>, lang: DgLang, id: string, done = false, className = 'dg-items'): HTMLElement {
+function dgItems(record: DigestRecord, values: readonly DgDone[], lang: DgLang, id: string, workspaceOf: DgWorkspaceOf = () => null, done = false, className = 'dg-items'): HTMLElement {
   const list = el('ul', className);
-  list.append(...values.map((value, index) => dgItemLine(record, value, lang, `${id} ${index}`, done)));
+  list.append(...values.map((value, index) => dgItemLine(record, value, lang, `${id} ${index}`, done, workspaceOf)));
   return list;
 }
 
@@ -145,12 +206,28 @@ function dgFold(id: string, summary: string, ...content: Node[]): HTMLElement {
       dgFoldsOpen.delete(id);
     }
   });
-  fold.append(el('summary', '', summary), ...content);
+  const head = el('summary', '', summary);
+  head.dataset.dgfold = id;
+  fold.append(head, ...content);
   return fold;
 }
 
-function dgFoldId(record: DigestRecord, fold: 'paused' | 'source' | 'more' | 'earlier', name: string): string {
+function dgFoldId(record: DigestRecord, fold: 'paused' | 'source' | 'more' | 'earlier' | 'left-out', name: string): string {
   return JSON.stringify([record.id, fold, name]);
+}
+
+// Match the note of capModelInput in src/digest.ts.
+const dgSaysLeftOut = (note: string): boolean => /^The Git data was over \d+ characters: .* were left out\.$/.test(note);
+
+// What did not fit into the digest, in plain words at the end of a tab. Every other note stays in sight.
+function dgLeftOut(record: DigestRecord, lang: DgLang): HTMLElement[] {
+  if (!(record.notes ?? []).some(dgSaysLeftOut)) {
+    return [];
+  }
+  const [english, bulgarian] = DG_WORDS.gitLeftOut;
+  const words = el('div', 'fs13');
+  words.append(...dgText({ text: dgBulgarian(record) ? bulgarian : english, en: english }, lang));
+  return [dgFold(dgFoldId(record, 'left-out', dg.tab), dgHead(record, DG_WORDS.leftOut, lang), words)];
 }
 
 function dgCard(record: DigestRecord, app: string, daily: DigestDaily | null, jobs: readonly DigestInProgress[], lang: DgLang): HTMLElement {
@@ -173,7 +250,7 @@ function dgCard(record: DigestRecord, app: string, daily: DigestDaily | null, jo
     const yesterday = dgDoneOn(record, daily, 'yesterday');
     if (yesterday.length > 0) {
       const part = dgPart(dgHead(record, dgYesterdayWords(record), lang), 'dg-yesterday');
-      part.append(dgItems(record, yesterday, lang, `${id} yesterday`));
+      part.append(dgItems(record, yesterday, lang, `${id} yesterday`, (ticket) => dgItemWorkspace(record, daily, 'yesterday', ticket)));
       card.append(part);
     }
     const done = dgDoneOn(record, daily, 'today');
@@ -181,7 +258,8 @@ function dgCard(record: DigestRecord, app: string, daily: DigestDaily | null, jo
     if (done.length > 0 || ahead.length > 0) {
       const part = dgPart(dgHead(record, DG_WORDS.today, lang), 'dg-today');
       if (done.length > 0) {
-        part.append(el('h5', '', dgHead(record, dgDoneBy(dgClock(new Date(record.ended_at))), lang)), dgItems(record, done, lang, `${id} today_done`, true, 'dg-items dg-checked'));
+        part.append(el('h5', '', dgHead(record, dgDoneBy(dgClock(new Date(record.ended_at))), lang)),
+          dgItems(record, done, lang, `${id} today_done`, (ticket) => dgItemWorkspace(record, daily, 'today', ticket), true, 'dg-items dg-checked'));
         if (ahead.length > 0) {
           part.append(el('h5', '', dgHead(record, DG_WORDS.next, lang)));
         }
@@ -272,7 +350,7 @@ function dgColleagues(record: DigestRecord, lang: DgLang): HTMLElement | null {
     }
     const lines = (entries: readonly DigestLanded[]): HTMLElement => {
       const list = el('ul', 'dg-lines');
-      list.append(...entries.map((entry) => dgLine(record, { kind: 'landed', entry, problem: dgProblem(repo, entry) }, lang)));
+      list.append(...entries.map((entry) => dgLine(record, { kind: 'landed', workspace: workspace.name, entry, problem: dgProblem(repo, entry) }, lang)));
       return list;
     };
     box.append(lines(landed.slice(0, DG_LANDINGS_SHOWN)));
@@ -297,9 +375,7 @@ function dgBriefTab(record: DigestRecord): HTMLElement[] {
   }
   if (cards === null && colleagues === null) {
     const empty = el('div', 'card2 dg-empty');
-    const words = el('p', 'fs13');
-    words.append('No daily in this digest: no workspace has My daily on (', dgSettingsLink(), '), or you have no commits, jobs or open branches there in the two days.');
-    empty.append(words);
+    empty.append(el('p', 'fs13', 'No daily in this digest: no workspace has My daily on in Digest settings, or you have no commits, jobs or open branches there in the two days.'));
     brief.append(empty);
   }
   return [brief];
@@ -334,17 +410,9 @@ function dgNextWords(now: Date): DgWords | null {
   return null;
 }
 
-function dgFooter(record: DigestRecord | null): HTMLElement {
-  const foot = el('p', 'dg-foot muted fs13');
+function dgFooter(record: DigestRecord | null): HTMLElement[] {
   const words = dgNextWords(new Date());
-  if (words !== null) {
-    foot.append(`${dgSay(record, words)}. `);
-  }
-  const link = el('a', 'linkish', dgSay(record, DG_WORDS.changeTime));
-  link.href = '#settings/digest';
-  link.dataset.dg = 'settings-time';
-  foot.append(link);
-  return foot;
+  return words === null ? [] : [el('p', 'dg-foot muted fs13', `${dgSay(record, words)}.`)];
 }
 
 function dgRepos(record: DigestRecord, lang: DgLang): HTMLElement[] {
@@ -356,9 +424,7 @@ function dgRepos(record: DigestRecord, lang: DgLang): HTMLElement[] {
   const followed = record.workspaces.filter((workspace) => workspace.track);
   if (followed.length === 0) {
     const empty = el('div', 'card2 dg-empty');
-    const words = el('p', 'fs13');
-    words.append('No workspace is followed in this digest. Follow one in ', dgSettingsLink(), '.');
-    empty.append(words);
+    empty.append(el('p', 'fs13', 'No workspace is followed in this digest. Follow one in Digest settings.'));
     nodes.push(empty);
   }
   for (const workspace of followed) {
@@ -388,9 +454,9 @@ function dgCross(rows: readonly DigestCross[], record: DigestRecord, lang: DgLan
   for (const row of rows) {
     const line = el('tr');
     const ticket = el('td', 'mono');
-    ticket.append(el('span', 'chipx', row.ticket));
+    ticket.append(dgKey('span', 'chipx', row.ticket, dgCrossWorkspace(row)));
     line.append(ticket, ...names.map((name) => dgCell(row.by_workspace?.[name], lang)), dgCell(row.for_me, lang, 'dg-forme'));
-    tbody.append(line);
+    tbody.append(dgRow(line));
   }
   table.append(thead, tbody);
   scroller.append(table);
@@ -439,7 +505,7 @@ function dgRepoCard(workspace: DigestWorkspace, repo: DigestRepo | null, record:
   }
   // Measure the last 24 hours from the end of the digest period.
   const recent = Date.parse(record.period.to) - 86400000;
-  const entries = git.landed.map((entry) => dgLanded(entry, repo, lang));
+  const entries = git.landed.map((entry) => dgLanded(workspace.name, entry, repo, lang));
   const shown = entries.filter((_, index) => Date.parse(git.landed[index]?.date ?? '') >= recent);
   const earlier = entries.filter((_, index) => Date.parse(git.landed[index]?.date ?? '') < recent);
   const landed: HTMLElement[] = [];
@@ -462,7 +528,7 @@ function dgRepoCard(workspace: DigestWorkspace, repo: DigestRepo | null, record:
   return card;
 }
 
-function dgLanded(entry: DigestLanded, repo: DigestRepo | null, lang: DgLang): HTMLElement {
+function dgLanded(workspace: string, entry: DigestLanded, repo: DigestRepo | null, lang: DgLang): HTMLElement {
   const item = el('li', entry.mine ? 'dg-entry mine' : 'dg-entry');
   const meta = el('div', 'dg-meta');
   meta.append(el('span', 'mono', dgTime(entry.date).slice(5)), el('span', 'dg-who', entry.author));
@@ -471,7 +537,7 @@ function dgLanded(entry: DigestLanded, repo: DigestRepo | null, lang: DgLang): H
   }
   const what = el('div', 'dg-what');
   if (entry.ticket) {
-    what.append(el('span', 'chipx', entry.ticket));
+    what.append(dgKey('span', 'chipx', entry.ticket, workspace));
   }
   const problem = dgProblem(repo, entry);
   what.append(...(problem === undefined ? [el('span', '', entry.subject)] : dgText(problem, lang)));
@@ -482,7 +548,7 @@ function dgLanded(entry: DigestLanded, repo: DigestRepo | null, lang: DgLang): H
   const where = el('div', 'muted fs12 dg-where');
   where.append(el('span', 'mono', entry.sha), el('span', '', entry.dirs.join(', ')), el('span', '', entry.stat));
   item.append(where);
-  return item;
+  return dgRow(item);
 }
 
 function dgBranches(branches: readonly DigestBranch[], repo: DigestRepo | null, lang: DgLang): HTMLElement {

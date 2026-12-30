@@ -605,7 +605,7 @@ test('setup client: Digest settings saves its times, weekdays, language and what
   posts(page)[2]!.respond(200, { ok: true, result: row103('web', { app: 'shop', digest: { track: false, my_work: true } }) });
   await page.flush();
   assert.match(page.$('digest-status').textContent, /^Saved \d\d:\d\d$/);
-  // The Digest page links its empty state here and has no schedule line.
+  // The Digest page names these settings in its empty state and links to them from its head.
   assert.equal(page.$('settings-open-digest').getAttribute('href'), '#digest');
 });
 

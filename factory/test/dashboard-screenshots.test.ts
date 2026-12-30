@@ -792,12 +792,22 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   const mr = PAGES.get('#fixture/SF-1/mr')!;
   assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6' }]), true);
   assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6', drawn: false }]), false);
-  // The Digest: once the Worklog's row with its failed days is in Waits on you (the worklog read after
-  // the digest); a page from before it, once its Brief's first section is drawn.
-  const digest = PAGES.get('#digest')!;
-  const worklogRow: Modelled = { selectors: ['#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]'], text: 'Open Worklog' };
-  assert.equal(holds(digest, [worklogRow]), true);
-  assert.equal(holds(digest, [{ ...worklogRow, text: 'Approve' }]), false);
+  // The Digest: once Waits on you has the links of both waiting tickets and the Worklog's row, which come
+  // with three reads; a page from before it, once its Brief's first section is drawn.
+  const digest = PAGES.get('#digest')! as ReadonlyArray<{ selector: string; text?: string }>;
+  const HAS_TICKET = /:has\(a\.dg-wkey\[href="#fixture\/(SF-\d+)"\]\)/gu;
+  const linked = [...digest[0]!.selector.matchAll(HAS_TICKET)].map((match) => match[1]!);
+  assert.deepEqual([linked, digest[0]!.selector.replace(HAS_TICKET, '')], [['SF-5', 'SF-1'], '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]']);
+  const waits = (tickets: readonly string[], text = 'Open Worklog'): Modelled[] => [
+    ...tickets.map((ticket) => ({ selectors: [`a.dg-wkey[href="#fixture/${ticket}"]`], text: ticket })),
+    { selectors: linked.every((ticket) => tickets.includes(ticket)) ? [digest[0]!.selector] : [], text },
+  ];
+  assert.equal(holds(digest, waits(linked)), true);
+  assert.equal(holds(digest, waits(linked).slice(0, -1)), false, 'the linked tickets alone');
+  for (const tickets of [[], ['SF-5'], ['SF-1']]) {
+    assert.equal(holds(digest, waits(tickets)), false, `the Worklog's row with ${tickets.length} of the two tickets`);
+  }
+  assert.equal(holds(digest, waits(linked, 'Approve')), false);
   assert.equal(holds(digest, []), false);
   assert.equal(holds(digest, [{ selectors: ['.dg-brief .dg-sec'], text: 'Yesterday' }]), true);
   // The Worklog: once the card of the failed days says their cause.

@@ -1,15 +1,15 @@
-// The Digest page in a real browser over stored records: the empty state (its link to Digest
-// settings) and Generate now (polled until the new digest appears); the Brief (the default:
-// Waits on you, a card per daily in two columns at 1440 px and stacked at 400 px, Copy for the
-// stand-up, Merged by colleagues, the links of the head and of the footer, which open Digest
-// settings); the Repositories tab (one ticket across the app, a card per followed workspace: the
-// headline, the effect on my work, what landed with the earlier entries folded, the live branches);
-// a digest whose model call failed; the earlier digests; and narrow widths without horizontal
-// overflow.
+// The Digest page in a real browser over stored records: the empty state and Generate now (polled
+// until the new digest appears); the Brief (the default: Waits on you, a card per daily in two
+// columns at 1440 px and stacked at 400 px, Copy for the stand-up, Merged by colleagues, the link of
+// the head, which opens Digest settings, and the footer); a row and its ticket number opened with the
+// mouse and with Enter; the Repositories tab (one ticket across the app, a card per followed
+// workspace: the headline, the effect on my work, what landed with the earlier entries folded, the
+// live branches); a digest whose model call failed; the earlier digests; and narrow widths without
+// horizontal overflow.
 import assert from 'node:assert/strict';
 import type { DigestRecord, DigestWorkspace } from '../../src/digest-run.js';
 import type { LandedEntry, LiveBranch } from '../../src/digest.js';
-import { browserTest, eventually, type Fixture } from './support.js';
+import { browserTest, eventually, type Fixture, JOBS, PLANNED, WS } from './support.js';
 
 const TO = '2026-11-06T07:00:00.000Z';
 const hoursBefore = (hours: number): string => new Date(Date.parse(TO) - hours * 3_600_000).toISOString();
@@ -99,8 +99,9 @@ browserTest('digest page: no digest yet; Generate now posts once, polls every 10
   await fx.open('digest');
   await fx.page.getByText('No digest yet').waitFor();
   assert.equal(await fx.page.locator('#digest .jhead .title').innerText(), 'Digest');
-  // The schedule is set in Digest settings: the empty state and the head link there.
-  assert.deepEqual(await fx.page.locator('#digest').getByRole('link', { name: 'Digest settings' }).evaluateAll((links) => links.map((link) => [link.closest('.jhead') !== null, link.getAttribute('href')])), [[true, '#settings/digest'], [false, '#settings/digest']]);
+  // The schedule is set in Digest settings: the empty state says so, the link stands in the head alone.
+  assert.match(await fx.page.locator('#digest .dg-empty').innerText(), /at each time set in Digest settings/);
+  assert.deepEqual(await fx.page.locator('#digest').getByRole('link', { name: 'Digest settings' }).evaluateAll((links) => links.map((link) => [link.closest('.jhead') !== null, link.getAttribute('href')])), [[true, '#settings/digest']]);
   const request = fx.posted('api/digests/run');
   await fx.page.getByRole('button', { name: 'Generate now' }).click();
   assert.deepEqual((await request).postDataJSON(), {});
@@ -118,7 +119,7 @@ browserTest('digest page: no digest yet; Generate now posts once, polls every 10
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two columns of daily cards, Copy for the stand-up as plain text, Merged by colleagues, and the links of the footer and the head, which open Digest settings', async (fx) => {
+browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two columns of daily cards, Copy for the stand-up as plain text, Merged by colleagues, the footer, and the link of the head, which opens Digest settings', async (fx) => {
   followed(fx);
   fx.digests.records.push(record('20261106T070000Z-scheduled'));
   await fx.page.setViewportSize({ width: 1440, height: 900 });
@@ -128,14 +129,15 @@ browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two co
   assert.deepEqual(await fx.page.locator('#digest [role="tab"]').allInnerTexts(), ['Brief', 'Repositories']);
   assert.equal(await fx.page.locator('#digest [role="tab"][aria-selected="true"]').innerText(), 'Brief');
   assert.match(await fx.page.locator('#digest .dg-period').innerText(), /^\w+day \d{1,2} November · covers \w+day \d{1,2} November \d\d:\d\d to \w+day \d{1,2} November \d\d:\d\d · made at \d\d:\d\d$/);
-  assert.equal(await fx.page.locator('#digest .dg-cost').innerText(), '$0.31');
+  assert.equal(await fx.page.locator('#digest .dg-cost').innerText(), 'cost $0.31');
+  assert.match(await fx.page.locator('#digest .dg-pick option').innerText(), /^\w{3} \d{1,2} Nov, \d\d:\d\d · scheduled$/);
   // An English record: no language switch; Earlier digests and a secondary Generate now on the right.
   assert.equal(await fx.page.locator('#digest .dg-lang').count(), 0);
   assert.equal(await fx.page.getByRole('button', { name: 'Generate now' }).getAttribute('class'), 'btn');
   // Waits on you: the job that waits for me, then the risks.
   const waits = fx.page.locator('#digest .dg-waits');
   assert.equal(await waits.locator('.dg-count').innerText(), '3');
-  assert.match(await waits.locator('.dg-wait').first().innerText(), /^SHOP-9\s+The payment form\s+Waits for you\s+today$/);
+  assert.match(await waits.locator('.dg-wait').first().innerText(), /^SHOP-9\s+The payment form\s+Decide\s+today$/);
   assert.deepEqual(await waits.locator('.dg-risk .dg-wstate').allInnerTexts(), ['Risk', 'Risk']);
   // Two columns: the cards side by side.
   const [shop, tools] = await Promise.all([daily(fx, 'shop').boundingBox(), daily(fx, 'tools').boundingBox()]);
@@ -148,7 +150,7 @@ browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two co
   assert.deepEqual(await shopCard.locator('h4').allInnerTexts(), ['Yesterday', 'Today', 'Problems', 'Working now']);
   assert.match(await shopCard.locator('.dg-today h5').first().innerText(), /^Done by \d\d:\d\d$/);
   assert.equal(await shopCard.locator('.dg-yesterday li').innerText(), 'SHOP-8, The orders: the shop lists the orders it took.');
-  assert.match(await shopCard.locator('.dg-working li').innerText(), /^SHOP-11\s+The receipts\s+Working, iteration 4\s+(\d\d:\d\d|\d{4}-\d\d-\d\d)$/);
+  assert.match(await shopCard.locator('.dg-working li').innerText(), /^SHOP-11\s+The receipts\s+Working, round 4\s+(\d\d:\d\d|\d{4}-\d\d-\d\d)$/);
   assert.equal(await shopCard.locator('details summary').last().innerText(), 'Made from 1 commit and 0 jobs');
   // Five keys behind "5 tickets", opened on a click.
   const keys = daily(fx, 'tools').getByRole('button', { name: '5 tickets' });
@@ -169,11 +171,10 @@ browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two co
   assert.deepEqual(await merged.locator('.dg-repo-group h4').allInnerTexts(), ['api', 'web']);
   assert.match(await merged.locator('li', { hasText: 'The page shows the orders.' }).innerText(), /^SHOP-7\s*The page shows the orders\.\s*Colleague · (\d\d:\d\d|\d{4}-\d\d-\d\d)$/);
   assert.equal(await merged.locator('li', { hasText: 'The shop can list its orders.' }).count(), 0);
-  // The footer: the next digest, and the link to its time in Settings.
-  const foot = fx.page.locator('#digest .dg-foot');
-  assert.match(await foot.innerText(), /^Next digest: \w+day \d{1,2} \w+ at 08:00 \(weekdays\)\. Change the time in Settings$/);
-  const link = foot.getByRole('link', { name: 'Change the time in Settings' });
-  assert.equal(await link.getAttribute('href'), '#settings/digest');
+  // The footer: the next digest alone. The page has one link to its time, in the head.
+  assert.match(await fx.page.locator('#digest .dg-foot').innerText(), /^Next digest: \w+day \d{1,2} \w+ at 08:00 \(weekdays\)\.$/);
+  const link = fx.page.locator('#digest a[href="#settings/digest"]');
+  assert.deepEqual(await link.evaluateAll((links) => links.map((node) => [node.textContent, node.closest('.jhead') !== null])), [['Digest settings', true]]);
   await link.click();
   await eventually(async () => new URL(fx.page.url()).hash, '#settings/digest');
   const heading = fx.page.locator('#settings #set-digest-title');
@@ -183,13 +184,60 @@ browserTest('digest page: the Brief at 1440 px: the header, Waits on you, two co
     const box = node.getBoundingClientRect();
     return node === document.activeElement && box.top >= 0 && box.bottom <= window.innerHeight;
   }), true);
-  // The head's link leads there too, and the page's own link back.
+  // The page's own link leads back.
   await fx.page.getByRole('link', { name: 'Open the Digest' }).click();
   await daily(fx, 'tools').waitFor();
   assert.equal(await fx.page.locator('#digest .jhead .title').innerText(), 'Digest');
-  await fx.page.locator('#digest .jhead').getByRole('link', { name: 'Digest settings' }).click();
-  await heading.waitFor();
-  assert.equal(new URL(fx.page.url()).hash, '#settings/digest');
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('digest page: a click on a row\'s text and Enter on its number open the ticket\'s page, a job or a plan; of several numbers each opens its own; the page uses the window down to its lower edge', async (fx) => {
+  const row = (ticket: string, title: string, state: 'ready_for_human_review' | 'working' | 'needs_human') => ({ workspace: WS, app: 'shop', ticket, title, state, stop_code: null, iteration: 2, since: hoursBefore(1) });
+  const base = record('20261106T070000Z-scheduled');
+  fx.digests.records.push(record('20261106T070000Z-scheduled', {
+    in_progress: [row(JOBS.ready, 'The greeting', 'ready_for_human_review'), row(PLANNED.unqueued, 'The plan', 'needs_human'), row(JOBS.working, 'The words', 'working')],
+    output: { ...base.output!, dailies: [{ ...base.output!.dailies[0]!, workspaces: [WS], yesterday: [theme('The greetings', 'two are ready.', [JOBS.working, 'SHOP-99', PLANNED.unqueued])] }] },
+  }));
+  await fx.open('digest');
+  const waits = fx.page.locator('#digest .dg-waits');
+  const page = (): string => new URL(fx.page.url()).hash;
+  const back = async (): Promise<void> => {
+    await fx.page.goBack();
+    await waits.waitFor();
+  };
+  await waits.locator(`a[href="#${WS}/${JOBS.ready}"]`).waitFor();
+  const scroller = await fx.page.locator('#digest .form2').boundingBox();
+  assert.equal(scroller!.y + scroller!.height, 900);
+  // The mouse, on the title.
+  await waits.getByText('The greeting', { exact: true }).click();
+  await fx.page.locator('#job').waitFor();
+  assert.equal(page(), `#${WS}/${JOBS.ready}`);
+  await back();
+  // The keys: the row shows the focus of its number, and Enter opens the plan, which has no job.
+  const plan = waits.getByRole('link', { name: PLANNED.unqueued });
+  await plan.focus();
+  await fx.page.keyboard.press('Shift+Tab');
+  await fx.page.keyboard.press('Tab');
+  assert.deepEqual(await plan.evaluate((node) => [node === document.activeElement, getComputedStyle(node.closest('li')!).outlineStyle]), [true, 'solid']);
+  await fx.page.keyboard.press('Enter');
+  await fx.page.locator('#ticket').waitFor();
+  assert.equal(page(), `#${WS}/${PLANNED.unqueued}/ticket`);
+  await back();
+  // The row of a running ticket, from its state at the right.
+  await daily(fx, 'shop').locator('.dg-working .dg-state').click();
+  await fx.page.locator('#job').waitFor();
+  assert.equal(page(), `#${WS}/${JOBS.working}`);
+  await back();
+  // Several numbers: the button opens the list, the text of the row nothing.
+  const item = daily(fx, 'shop').locator('.dg-yesterday li');
+  await item.getByRole('button', { name: '3 tickets' }).click();
+  await item.locator('.dg-keys').waitFor();
+  await item.getByText('two are ready.').click();
+  assert.equal(page(), '#digest');
+  assert.deepEqual(await item.locator('a').evaluateAll((links) => links.map((node) => node.getAttribute('href'))), [`#${WS}/${JOBS.working}`, `#${WS}/${PLANNED.unqueued}/ticket`]);
+  await item.getByRole('link', { name: PLANNED.unqueued }).click();
+  await fx.page.locator('#ticket').waitFor();
+  assert.equal(page(), `#${WS}/${PLANNED.unqueued}/ticket`);
   assert.deepEqual(fx.problems, []);
 });
 
@@ -232,7 +280,7 @@ browserTest('digest page: Repositories: the Worklog row\'s place, one ticket acr
   assert.equal(await branches.nth(1).locator('.tag', { hasText: 'local' }).count(), 1);
   assert.equal(await card(fx, 'tools').locator('.notline').innerText(), 'mirror not created: could not read from the remote');
   // Without a workspace that follows, the footer says no digest is scheduled.
-  assert.equal(await fx.page.locator('#digest .dg-foot').innerText(), 'No digest is scheduled. Change the time in Settings');
+  assert.equal(await fx.page.locator('#digest .dg-foot').innerText(), 'No digest is scheduled.');
   assert.deepEqual(fx.problems, []);
 });
 

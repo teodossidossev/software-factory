@@ -1,4 +1,4 @@
-// reports.js, renders the morning digest, and the tiles, tables, warnings and jobs of Stats. The page
+// reports.js, renders the morning digest, and the tiles, tables, warnings and runs of Stats. The page
 // of Stats itself, its state and its reads are in stats-page.js.
 'use strict';
 
@@ -269,13 +269,15 @@ function dgSection(title: string, ...content: Node[]): HTMLElement {
 
 type StSortKey = 'ticket' | 'state' | 'started' | 'rounds' | 'cost' | 'ready';
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const ST_JOBS_SHOWN = 25;
+const ST_JOBS_SHOWN = 8;
 const ST_KINDS: Readonly<Record<string, string>> = { job_unusual: 'Unusual job', review_churn: 'Review churn', cost_spike: 'Costly day', stage_failing: 'Stage failing' };
 const ST_OPENS: Readonly<Record<StatsTarget['kind'], string>> = { job: 'Open the job', ticket: 'Open the ticket', digest: 'Open the Digest' };
+// The words of the Board. A row does not know whether its stop is a question or a decision, so it has the
+// Board's heading over both.
 const ST_STATES: Readonly<Record<string, readonly [string, string]>> = {
-  starting: ['Starting', 'run'], working: ['Working', 'run'], running_step: ['Running a workflow step', 'run'], awaiting_review: ['In review', 'run'], preparing_mr: ['Preparing merge request', 'run'],
-  completed: ['Completed without a change', 'ok'], waiting_limit: ['Waiting for limits', 'you'], paused: ['Paused', 'off'], needs_human: ['Needs you', 'you'], ready_for_human_review: ['Ready for you', 'you'],
-  handed_over: ['Handed over', 'you'], pushed: ['Pushed', 'ok'], aborted: ['Aborted', 'bad'], failed: ['Failed', 'bad'],
+  starting: ['Working', 'run'], working: ['Working', 'run'], running_step: ['Working', 'run'], awaiting_review: ['Working', 'run'], preparing_mr: ['Working', 'run'],
+  completed: ['Results', 'ok'], waiting_limit: ['Waiting for limits', 'you'], paused: ['Paused', 'off'], needs_human: ['Needs you', 'you'], ready_for_human_review: ['Review', 'you'],
+  handed_over: ['In your checkout', 'you'], pushed: ['Pushed', 'ok'], aborted: ['Aborted', 'bad'], failed: ['Failed', 'bad'],
 };
 const ST_COLUMNS: ReadonlyArray<{ key: StSortKey; name: string; num: boolean }> = [
   { key: 'ticket', name: 'Ticket', num: false }, { key: 'state', name: 'State', num: false }, { key: 'started', name: 'Started', num: false },
@@ -385,14 +387,15 @@ function stHref(target: StatsTarget | null | undefined): string | null {
   return target.kind === 'digest' ? `#digest/${encodeURIComponent(target.id)}` : null;
 }
 
-function stCard(title: string, count: number, lede: string, id: string): HTMLElement {
+// A null count is not known and does not show.
+function stCard(title: string, count: number | null, lede: string, id: string): HTMLElement {
   const section = el('section', 'st-card');
   const head = el('div', 'st-card-head');
-  const heading = el('h3', '', `${title} `);
+  const heading = el('h3', '', count === null ? title : `${title} `);
   heading.id = id;
   heading.tabIndex = -1;
   heading.dataset.st = id;
-  heading.append(el('span', 'st-count', String(count)));
+  heading.append(...(count === null ? [] : [el('span', 'st-count', String(count))]));
   head.append(heading, el('span', 'muted fs13', lede));
   section.append(head);
   return section;
@@ -407,6 +410,13 @@ function stDisclosure(id: string, summary: string, ...content: Node[]): HTMLElem
   head.dataset.st = id;
   details.append(head, ...content);
   return details;
+}
+
+// Closed lines side by side. An open one takes the whole row.
+function stFolds(...folds: Node[]): HTMLElement {
+  const row = el('div', 'st-folds');
+  row.append(...folds);
+  return row;
 }
 
 type StWarning = StatsPayload['warnings'][number];
@@ -432,31 +442,32 @@ function stWarningRow(warning: StWarning): HTMLElement {
   return row;
 }
 
-const stOpen = (data: StatsPayload): StWarning[] => stNewest(data.warnings.filter((warning) => !stFolded(warning)));
+function stWarningList(warnings: readonly StWarning[]): HTMLElement {
+  const list = el('ul', 'st-warn');
+  list.append(...stNewest(warnings).map(stWarningRow));
+  return list;
+}
 
-function stWarnings(data: StatsPayload): HTMLElement {
-  const section = stCard('Warnings', data.warnings.length, 'Jobs and days far from the usual.', 'st-warnings');
-  const open = stOpen(data);
-  const folded = stNewest(data.warnings.filter(stFolded));
-  const list = (warnings: readonly StWarning[]): HTMLElement => {
-    const node = el('ul', 'st-warn');
-    node.append(...warnings.map(stWarningRow));
-    return node;
-  };
-  if (data.warnings.length === 0) {
-    section.append(el('p', 'muted fs13', 'No open warnings in this period: nothing is far from the usual.'));
-  } else if (open.length === 0) {
-    section.append(el('p', 'muted fs13', 'No open warnings in this period.'));
-  } else {
-    section.append(list(open));
-  }
-  if (folded.length > 0) {
-    section.append(stDisclosure('archived', `Show the ${folded.length} about archived jobs`, list(folded)));
-  }
+// They stand in the card of the warnings, or without one beside the tables (stats-page.js).
+function stWarningFolds(data: StatsPayload): HTMLElement[] {
+  const folded = data.warnings.filter(stFolded);
   const rules = el('ul', 'fs13');
   rules.append(...ST_RULES.map((rule) => el('li', '', rule)));
-  section.append(stDisclosure('rules', 'How warnings are found', rules));
-  return section;
+  return [
+    ...(folded.length === 0 ? [] : [stDisclosure('archived', `${folded.length} more, about ${folded.length === 1 ? 'an archived ticket' : 'archived tickets'}`, stWarningList(folded))]),
+    stDisclosure('rules', 'How warnings are found', rules),
+  ];
+}
+
+// The card is there only with an open warning and counts those alone.
+function stWarnings(data: StatsPayload): HTMLElement[] {
+  const open = data.warnings.filter((warning) => !stFolded(warning));
+  if (open.length === 0) {
+    return [];
+  }
+  const section = stCard('Warnings', open.length, 'Jobs and days far from the usual.', 'st-warnings');
+  section.append(stWarningList(open), stFolds(...stWarningFolds(data)));
+  return [section];
 }
 
 // Match the landing to this run's created_at as well as its workspace and ticket.
@@ -562,9 +573,9 @@ function stTicketCell(row: StatsJobRow, warned: boolean): HTMLElement {
 }
 
 function stJobs(data: StatsPayload): HTMLElement {
-  const section = stCard('Jobs', data.jobs.length, 'The jobs of the period and every job that has not ended, up to 200 with the highest recorded cost.', 'st-jobs');
+  const section = stCard('Tickets', data.jobs.length, 'Counts runs in the period and all unfinished runs, up to 200 by recorded cost.', 'st-jobs');
   if (data.jobs.length === 0) {
-    section.append(el('p', 'muted fs13', data.workspaces.length === 0 ? 'No jobs yet. The list fills in once the factory has run a job.' : 'No jobs in this period.'));
+    section.append(el('p', 'muted fs13', data.workspaces.length === 0 ? 'No tickets yet. The list fills in once the factory has run one.' : 'No tickets in this period.'));
     return section;
   }
   const warned = new Set(data.warnings.flatMap((warning) => (warning.target?.kind === 'job' && !warning.target.archived ? [`${warning.target.workspace}/${warning.target.ticket}`] : [])));

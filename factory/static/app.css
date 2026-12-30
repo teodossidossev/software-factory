@@ -1191,13 +1191,11 @@ pre.raw.doc .heading { font-weight: 700; }
 .wfs :is(input, select):disabled { opacity: .6; }
 .wfs-file { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; overflow-wrap: anywhere; }
 .wfs-rename .wfs { width: 100%; }
-/* The weekly delivery on Stats: four tiles, three charts (Factory beneath Product, the user's actions
-   in --a-you, and over the whole width the hours, with a plot for each group, dashed readiness and
-   solid landing lines with ringed markers), the lists and tables of the disclosure, and a week's Tasks
-   in a side panel that scrolls inside. */
-.gl-tiles .st-tile-sub b { color: var(--fg); }
+/* The weekly delivery on Stats: four tiles, three charts (software-factory beneath the other workspaces,
+   the user's actions in --a-you, and over the whole width the hours, with a plot for each group, dashed
+   readiness and solid landing lines with ringed markers), the lists and tables of the disclosure, and a
+   week's tickets in a side panel that scrolls inside. */
 #stats .gl-unknown .st-tile-value { font-size: 18px; line-height: 36px; font-weight: 600; color: var(--muted); }
-.gl-unit { font-size: 16px; font-weight: 600; margin-left: 2px; }
 .st-chart.gl-chart { padding: 12px 14px; gap: 4px; }
 .gl-chart h4, .gl-list h4 { margin: 0; font-size: 15px; font-weight: 600; }
 .gl-chart .gl-lede, .gl-empty { margin: 0; }
@@ -1504,18 +1502,17 @@ pre.raw.doc .heading { font-weight: 700; }
 .st-part { padding-left: 32px; }
 .st-notes p { margin: 0; }
 .st-link { color: var(--accent); }
-/* The Stats page: the title with the dates, the period and Refresh; how the weekly delivery was read,
-   the tile of the period's cost and the weekly ones (.gl-tiles, five in a row from 1000 px, two below,
-   one under 520 px), the line that counts the open warnings and the charts; then the same for the jobs,
-   the warnings and the jobs in cards, and the numbers behind a disclosure, whose tiles stand four in a
-   row from 1000 px. A table scrolls sideways inside its .st-scroll, the page never. */
+/* The Stats page, down to the lower edge of the window: the title with the dates, the read times, the
+   period and Refresh; the tile of the period's cost and the weekly ones (.gl-tiles, five in a row from
+   1000 px, two below, one under 520 px); the open warnings in a card; the charts; the numbers behind a
+   disclosure, whose tiles stand four in a row from 1000 px; then the watcher and the tickets in cards. A
+   table scrolls sideways inside its .st-scroll, the page never. */
+#stats { padding-bottom: env(safe-area-inset-bottom, 0px); }
 .st-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #stats .form2 { overflow-x: hidden; }
 #stats .st-body { max-width: 1240px; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .st-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
-.st-words { min-width: 0; }
 .st-title { margin: 0; font-size: 20px; font-weight: 700; }
-.st-lede { margin: 2px 0 0; color: var(--muted); }
 .st-tools { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; min-width: 0; }
 .st-period button { line-height: 30px; padding: 0 12px; font-size: 14px; }
 .st-period button.on { background: var(--selected); color: var(--accent); font-weight: 600; }
@@ -1527,13 +1524,15 @@ pre.raw.doc .heading { font-weight: 700; }
 #stats .gl-tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 @media (max-width: 999px) { #stats .st-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 519px) { #stats .st-tiles { grid-template-columns: minmax(0, 1fr); } }
-#stats .st-tile { padding: 12px 16px; display: grid; gap: 2px; align-content: start; }
+#stats .st-tile { padding: 10px 14px; display: grid; gap: 2px; align-content: start; }
 #stats .st-tile-label { font-size: 13px; font-weight: 600; }
 #stats .st-tile-value { font-size: 28px; line-height: 1.3; font-weight: 700; color: var(--fg); }
 #stats .st-tile-sub { font-size: 13px; }
-.st-warnline { justify-self: start; min-height: var(--control); padding: 0 12px; border: 1px solid var(--warn); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--fg); font-size: 14px; font-weight: 600; text-align: left; cursor: pointer; }
-.st-warnline:hover { text-decoration: underline; }
-.st-numbers > summary { cursor: pointer; color: var(--accent); font-size: 14px; }
+/* Closed lines side by side; an open one takes the whole row. */
+.st-folds { display: flex; flex-wrap: wrap; gap: 6px 20px; min-width: 0; }
+.st-folds > details { min-width: 0; }
+.st-folds > details[open] { flex: 1 1 100%; }
+.st-numbers > summary { cursor: pointer; color: var(--accent); font-size: 13px; padding: 2px 0; }
 .st-numbers-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; margin-top: 12px; min-width: 0; }
 .st-numbers-body .st-sec > p { margin: 0; }
 .st-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 20px; display: grid; gap: 10px; min-width: 0; }
@@ -1822,7 +1821,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 @media (max-width: 767px), (hover: none) {
   .btn, .btn.small, :is(#drawer, #ticket-confirm, #nt-discard, #new-ticket) .btn { min-height: 44px; min-width: 44px; height: auto; white-space: normal; max-width: 100%; }
   .switch button, .seg2 button { display: inline-flex; align-items: center; min-height: 44px; }
-  .st-warnline, .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
+  .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
   .step-file .linkish, #search-line .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }

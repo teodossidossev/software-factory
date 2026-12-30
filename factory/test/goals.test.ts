@@ -10,7 +10,8 @@
 // and USD (a classic copy's USD for a unique match, none for an ambiguous one, a measured zero), the user's actions (Say and Settle from user_action events, a legacy
 // job's decisions and ledger settlements, a legacy job's counts partial and so a job's with an
 // action not recorded or a malformed event-log line, Accepts once, quick fixes), confirmed merges without a landing time,
-// unreadable records and the workspace filter; the findings of human MR reviews and the linked bugs
+// unreadable records and the workspace filter; the last week up to the same local time, also across a
+// change of the clock; the findings of human MR reviews and the linked bugs
 // per week (first-run attribution and ties, workspace isolation, roots once per merge request,
 // every missing or invalid record, malformed link files, the window's ends, late links, maturity,
 // the scan limit); the facts an archived job keeps on disk (src/goals-facts.ts) over new starts: when
@@ -331,6 +332,65 @@ test('overview: 12 local Mondays newest first, each first landing in the factory
   // Nothing landed in the selection: still 12 empty Mondays.
   const none = await goals.compute({ workspace: 'nobody' });
   assert.deepEqual([none.weeks, none.overview.weeks.length, none.overview.weeks[0]!.week, none.overview.first_pointed_week], [[], 12, '2026-11-09', null]);
+});
+
+test('last week by now: the four measures over the landings from last Monday through the same local time a week before, one at that moment included and one a millisecond later not, which the full week keeps; the workspace filter; nothing landed is zero and three nulls, a measured zero is zero', async () => {
+  const env = await newEnv('goals-last-week-by-now');
+  const jobs = new JobStore(env.state);
+  const landed = async (workspace: string, ticket: string, points: NonNullable<Job['points']>, cost: number | null, start: string, landing: string, says = 0): Promise<void> => {
+    await makeJob(jobs, workspace, ticket, job(workspace, ticket, { user_actions: true, points, created_at: start }), [cost]);
+    for (let index = 0; index < says; index += 1) {
+      await event(jobs, workspace, ticket, start, { type: 'user_action', action: 'say' });
+    }
+    await event(jobs, workspace, ticket, landing, onTarget);
+  };
+  // NOW is a Thursday at 12:00 local time, 10:00 UTC, so a week before is 2026-11-05T10:00Z.
+  await landed('software-factory', 'S-1', 2, 1, '2026-11-05T07:59:59.999Z', '2026-11-05T09:59:59.999Z', 1);
+  await landed('software-factory', 'S-2', 3, 2, '2026-11-05T06:00:00.000Z', '2026-11-05T10:00:00.000Z', 2);
+  await landed('software-factory', 'S-3', 1, 50, '2026-11-05T00:00:00.000Z', '2026-11-05T10:00:00.001Z', 9);
+  // The first and the last moment of the Monday's side: local midnight is in the week, a millisecond before is not.
+  await landed('app', 'A-1', 5, null, on('2026-11-01', '20:00'), on('2026-11-02', '00:00'));
+  // Its cost is a measured zero: $0 beside the tokens of its last review.
+  await sidecar(join(jobs.iterationDir('app', 'A-1', 1), 'last-review.json'), 'last_review', 1, on('2026-11-01', '21:00'), { cost: 0, tokens: { input: 200, cached_input: 50, output: 20 } });
+  await landed('app', 'A-0', 5, 70, on('2026-11-01', '20:00'), '2026-11-01T21:59:59.999Z', 4);
+  // Points without a recorded cost.
+  await landed('web', 'W-1', 8, null, on('2026-11-03', '09:00'), on('2026-11-03', '10:00'));
+
+  const goals = new Goals(env.state, jobs, { now: () => NOW });
+  const all = (await goals.compute({ workspace: null })).overview;
+  assert.deepEqual(all.last_week_by_now, { completed: 4, actions_per_task: 3 / 4, cost_per_point: 3 / 10, factory_median_start_to_landed_h: 3 });
+  const full = all.weeks[1]!;
+  assert.deepEqual([full.week, full.factory, full.product.completed, full.actions_per_task, full.claude_usd.per_point], ['2026-11-02', { completed: 3, median_start_to_ready_h: null, median_start_to_landed_h: 4 }, 2, 12 / 5, 53 / 11]);
+  for (const [workspace, expected] of [
+    ['software-factory', { completed: 2, actions_per_task: 3 / 2, cost_per_point: 3 / 5, factory_median_start_to_landed_h: 3 }],
+    ['app', { completed: 1, actions_per_task: 0, cost_per_point: 0, factory_median_start_to_landed_h: null }],
+    ['web', { completed: 1, actions_per_task: 0, cost_per_point: null, factory_median_start_to_landed_h: null }],
+    ['nobody', { completed: 0, actions_per_task: null, cost_per_point: null, factory_median_start_to_landed_h: null }],
+  ] as const) {
+    assert.deepEqual((await goals.compute({ workspace })).overview.last_week_by_now, expected, workspace);
+  }
+});
+
+test('last week by now, across a change of the clock in Europe/Sofia: the earlier instant of a repeated local time, also asked from either occurrence, and a time in the spring gap moved on by the hour of the gap', async () => {
+  const cases: Array<[name: string, now: string, cutoff: string]> = [
+    // 2026-10-25 has 03:30 twice, at 00:30 and at 01:30 UTC. A week later it is 03:30 once.
+    ['a repeated cutoff', '2026-11-01T01:30:00.000Z', '2026-10-25T00:30:00.000Z'],
+    ['asked at the first 03:30', '2026-10-25T00:30:00.000Z', '2026-10-18T00:30:00.000Z'],
+    ['asked at the second 03:30', '2026-10-25T01:30:00.000Z', '2026-10-18T00:30:00.000Z'],
+    // 2026-03-29 has no 03:30: the clock goes from 03:00 to 04:00 at 01:00 UTC.
+    ['a cutoff in the gap', '2026-04-05T00:30:00.000Z', '2026-03-29T01:30:00.000Z'],
+  ];
+  for (const [index, [name, now, cutoff]] of cases.entries()) {
+    const env = await newEnv(`goals-clock-${index}`);
+    const jobs = new JobStore(env.state);
+    const at = Date.parse(cutoff);
+    for (const [ticket, landing] of [['T-1', at], ['T-2', at + 1], ['T-3', at + 3_600_000]] as const) {
+      await makeJob(jobs, 'app', ticket, job('app', ticket, { points: 1, created_at: new Date(at - 3_600_000).toISOString() }), [1]);
+      await event(jobs, 'app', ticket, new Date(landing).toISOString(), onTarget);
+    }
+    const { overview } = await new Goals(env.state, jobs, { now: () => new Date(now) }).compute({ workspace: null });
+    assert.deepEqual([overview.last_week_by_now.completed, overview.weeks[1]!.product.completed], [1, 3], name);
+  }
 });
 
 test('answers and approvals: a stop paired with the first linked Say of its own run, duplicates, malformed, missing and backwards pairs; tagged receipts through the landing, general ones left out; one approval per revision; unpointed counts and the denominators; the workspace filter', async () => {

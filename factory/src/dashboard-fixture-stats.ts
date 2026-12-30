@@ -96,6 +96,10 @@ export function goalsAnswer(workspace: string | null): GoalsPayload {
     const landed = tickets.filter((ticket) => mondayOf(ticket) === monday);
     return landed.length === 0 ? [] : [goalsWeek(monday, landed)];
   });
+  // The sample's days are of UTC, so a week before is seven times 24 hours.
+  const cutoff = Date.parse(GENERATED) - 7 * DAY_MS;
+  const byNow = tickets.filter((ticket) => mondayOf(ticket) === MONDAYS[1] && Date.parse(ticket.landed_at) <= cutoff);
+  const lastWeek = goalsWeek(MONDAYS[1]!, byNow);
   return {
     generated_at: GENERATED, local_date: DAY, workspace, workspaces: [WS, FACTORY_WORKSPACE], weeks,
     overview: {
@@ -109,6 +113,10 @@ export function goalsAnswer(workspace: string | null): GoalsPayload {
           claude_usd: week?.claude_usd ?? series(0, 0, 0), to_ready: week?.to_ready ?? interval(0, 0, 0), to_merge: week?.to_merge ?? interval(0, 0, 0),
         };
       }),
+      last_week_by_now: {
+        completed: byNow.length, actions_per_task: byNow.length === 0 ? null : lastWeek.actions.say / byNow.length, cost_per_point: lastWeek.claude_usd.per_point,
+        factory_median_start_to_landed_h: goalsGroup(byNow.filter((ticket) => ticket.workspace === FACTORY_WORKSPACE)).median_start_to_landed_h,
+      },
     },
     coverage: { completed: tickets.length, pointed: tickets.length, undated: workspace === FACTORY_WORKSPACE ? [] : [{ workspace: WS, ticket: 'SF-52' }] },
     notes: { truncated: 0, unreadable: 0, events_skipped: 0 }, budget_calibration: workspace === null ? null : calibration(workspace),

@@ -1491,7 +1491,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   type Group = { completed: number; median_start_to_ready_h: number | null; median_start_to_landed_h: number | null };
   const goals = jsonOf('/api/goals') as {
     weeks: Array<{ week: string; points: number; tickets: unknown[] }>;
-    overview: { first_pointed_week: string | null; weeks: Array<{ week: string; factory: Group; product: Group; actions_per_task: number | null }> };
+    overview: { first_pointed_week: string | null; last_week_by_now: GoalsPayload['overview']['last_week_by_now']; weeks: Array<{ week: string; factory: Group; product: Group; actions_per_task: number | null }> };
   };
   assert.deepEqual(goals.weeks.map((week) => [week.week, week.points, week.tickets.length]).slice(0, 3), [['2026-12-07', 5, 2], ['2026-11-30', 7, 2], ['2026-11-23', 10, 3]]);
   // The overview: 12 Mondays newest first, each week's Tasks split into the factory's and the product workspaces', with their medians.
@@ -1506,6 +1506,9 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     [{ completed: 2, median_start_to_ready_h: 3.5, median_start_to_landed_h: 9 }, { completed: 1, median_start_to_ready_h: 9, median_start_to_landed_h: 26 }, 5 / 3],
     [none, none, null],
   ]);
+  // The last week up to the same time has one of its two tickets, the factory's.
+  assert.deepEqual(goals.overview.last_week_by_now, { completed: 1, actions_per_task: 1, cost_per_point: 1.45, factory_median_start_to_landed_h: 9 });
+  assert.deepEqual((jsonOf('/api/goals', 'workspace=fixture') as GoalsPayload).overview.last_week_by_now, { completed: 0, actions_per_task: null, cost_per_point: null, factory_median_start_to_landed_h: null });
   // Both reads of Stats follow the asked workspace, and the jobs the asked weeks: results between week
   // six and twelve, a job from before both that has not ended, open warnings and one about an archived job.
   assert.equal(goals.overview.weeks.slice(6).some((week) => week.factory.completed + week.product.completed > 0), true);

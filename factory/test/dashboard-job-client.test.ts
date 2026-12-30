@@ -892,8 +892,8 @@ test('job client: Archive of a run completed without a change: the question says
     page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/archive').at(-1)!
       .respond(200, { ok: true, result: { branch: 'T-1-demo', completed: true, ...(archived === undefined ? {} : { archived }), ...saved } });
     await page.flush();
-    assert.equal(page.$('action-status').textContent, `Archived the job's record in ${archived ?? 'the state directory'}. Its results stay in Stats, under Jobs.${added}`);
-    assert.equal(page.$('toast-text').textContent, `Archived the job's record. Its results stay in Stats, under Jobs.${added}`);
+    assert.equal(page.$('action-status').textContent, `Archived the job's record in ${archived ?? 'the state directory'}. Its results stay in Stats, under Tickets.${added}`);
+    assert.equal(page.$('toast-text').textContent, `Archived the job's record. Its results stay in Stats, under Tickets.${added}`);
     assert.equal(page.location.hash.startsWith('#archive/'), false);
   }
 });

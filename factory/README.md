@@ -6848,7 +6848,7 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `ticket-images.js`: a ticket's images, on the planned ticket page and in New ticket.
 - `planner.js`: the planned ticket page's Planning block: Plan, Open the conversation, the planner
   session's line, End, the prototypes, the folded first message, and the session's read every 10 s while it runs.
-- `reports.js`: the Digest page, and the Warnings and Jobs on Stats. `digest-cards.js` draws the cards of
+- `reports.js`: the Digest page, and the Warnings and Tickets on Stats. `digest-cards.js` draws the cards of
   the Digest and its Repositories tab.
 - `stats-page.js`: the Stats page, its period and its reads. `goals.js` draws its weekly delivery.
 - `digest-brief.js`: the Digest's language switch, ticket links and copy for the stand-up, and Digest settings.
@@ -7185,36 +7185,55 @@ runs), the state checked before and after. Every check comes first; a refusal ch
 
 ### Stats
 
-Stats (`#stats`) shows weekly delivery, jobs and warnings for the last 6 or 12 weeks, including
+Stats (`#stats`) shows weekly delivery, tickets and warnings for the last 6 or 12 weeks, including
 this one, for the workspace chosen in the top bar or for all of them. A week starts on Monday in the time zone of
 `sf serve`. The page reads three parts, the weekly delivery (`GET api/goals`), the jobs with the
 warnings (`GET api/stats?weeks=6|12[&workspace=<name>]`) and the watcher's explanations
 (`GET api/watcher` with the same query, section Watcher), all under the dashboard token, and shows
 each as it arrives. A part that fails has its own Retry and keeps what it last read for that
-period and workspace. Refresh and new landings in the filter read all of them again.
+period and workspace. Refresh and new landings in the filter read all of them again. The head of the
+page says the period and when the weekly delivery and the tickets were read: one time when both were
+read in the same minute, otherwise each with its name, and with its day when the days differ.
 Everything is computed by `sf serve` from the state directory (`src/goals.ts`, `src/stats.ts`), which
 it only reads but for one file it keeps beside each archived job's event log (see Limits and caches
 below). The first two answers hold numbers, times, workspace names, tickets, job directory names, states,
 Task titles and the warnings' own sentences: never a review's text, a prompt, a message or a setting.
 The third quotes such texts, so it is an address of its own.
 
-At the top stands **Cost at API prices**, what the chosen period cost in the chosen workspace. It
-comes with the jobs: the sum of Claude's runs, then its parts by role (Implement, the plan checks, the
-reviews with the own steps, everything else), with "at least" where a run left no cost. Codex has no
-price and is not in it. Then come four tiles that compare this week so far with the week before (landed
-Tasks, actions per landed Task, dollars per story point, the factory's median from Start to landing); a
-line that counts the open warnings and leads to them; three charts, oldest week first (landed Tasks
-by group, actions per landed Task, median hours from Start to ready and to landed); the Warnings;
-**Proposals** and **Expensive and stopped jobs** (section Watcher); the Jobs; and the closed **Show the numbers as a table** with Jobs in the period, Reviews and checks, Weekly
-delivery, the measures, Coverage and Budget calibration (its own 90 days, for one workspace).
+The page stands in this order:
+
+- **Five tiles**, a number with one line each. **Cost at API prices** is what the chosen period cost in
+  the chosen workspace: the sum of Claude's runs, "At least" where a run left no cost, and the share
+  of Implement in it, a dash when the sum is not whole or is zero. It comes with the tickets. The other four
+  compare this week so far with the last week up to the same weekday and time: landed tickets, your
+  actions per landed ticket, dollars per story point, and the factory's median from Start to landing.
+  A dash stands for a measure that nothing supplies; what supplies one of this week stands in the
+  weekly delivery in the tables.
+- **Warnings**, with the number of the open ones. Those about an archived job do not count and stand in
+  a closed line, beside "How warnings are found". Without an open warning there is no card, and the
+  two lines stand beside the closed tables.
+- Three charts, oldest week first: landed tickets by group, your actions per landed ticket, and the
+  median hours from Start to ready and to landed.
+- The closed **All the numbers as tables**: Jobs in the period, Reviews and checks, the runs that
+  completed without a change, Weekly delivery, the measures, Coverage, Budget calibration (its own 90
+  days, for one workspace) and, closed in it, **What the cost went on**: Implement, the plan checks, the
+  reviews with the own steps, and the other costs. Codex has no price and is not in it.
+- **Proposals** and **Expensive and stopped tickets** (section Watcher).
+- **Tickets**: the runs of the period, the eight newest and then "Show all N". A sort counts for all of
+  them.
+
+The comparison is `overview.last_week_by_now` of `GET api/goals`: `completed`, `actions_per_task`,
+`cost_per_point` and `factory_median_start_to_landed_h` over the landings from last week's Monday
+through the weekday and the local time of `generated_at`, that moment included. A local time that the
+clock shows twice is its first occurrence, and one that the clock skips moves on by the length of the
+gap. A measure without anything to count is null. `overview.weeks` has the whole last week.
 
 `api/stats` also takes `days=7|30|90`, a period of that many local days ending today. A day is the
 local day of each record's own time, not of its job's start. The page shows the Warnings, the Jobs
 and some of the totals; the whole answer has these parts:
 
-- **Warnings**, newest first, the first 10 and then "Show all N" for the rest, with a link to the
-  job, the planned ticket or the digest each names (an archived job has none), and the rules under
-  "How warnings are found". The job and review-churn warnings are only of the jobs last updated on
+- **Warnings**, shown newest first, with a link to the job, the planned ticket or the digest each
+  names (an archived job has none). The job and review-churn warnings are only of the jobs last updated on
   the last 7 local days ending today, whatever the period: a warning is about what needs attention
   now.
   - **a job far above the usual** (`src/job-usual.ts`): its reference is the last 30 finished jobs
@@ -8051,8 +8070,8 @@ with the job. A new reading of the same run takes the place of the old one and k
 
 **The pages**: an explanation stands at the top of **Rounds and waiting** on the job's page (the field
 `watcher` of `GET api/jobs/<ws>/<ticket>`) and opens it. Stats has the card **Expensive and stopped
-jobs** with what the readings of the period cost and a closed row for each job, also for one whose
-reading failed.
+tickets** with a closed row for each job, also for one whose reading failed, and under the rows what
+the readings of the period cost.
 
 **The proposals** (SF-723, `src/watcher-proposals.ts`): once a local day at most, after the readings
 and when there is a new one, the same model puts the causes of the last 30 days of all workspaces
@@ -8069,7 +8088,9 @@ Yes on a change that needs a ticket opens New ticket with the workspace, the tit
 most ten causes of that workspace as proof. The ticket that is created from this form answers the
 proposal, whatever was edited in it. On a setting, and for a workspace that plans in Jira, Yes opens a
 line that says where the text goes, with *Copy* and *Done*. No answers at once. The answered ones stand
-in the closed part **Answered**, where a No can still become a Yes. A proposal is open while no answer
+in the closed part **Answered**, where a No can still become a Yes. Without an open proposal there is no
+card **Proposals**: Answered, and what there is to say about the proposals and their last renewal, stand
+in the card of the explanations. A proposal is open while no answer
 holds one of its causes. The next renewal gets the answered proposals and not their causes: what you
 refused does not come back, and what you accepted comes back only for a job that began after the change
 was made. The newest 100 answers stand in `watcher-answers.json` in the state folder, each with a copy of

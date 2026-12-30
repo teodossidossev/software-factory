@@ -227,7 +227,7 @@ counting rules:
 ## What to change: the proposals on Stats
 
 When a job was far above the usual or had stopped, the factory reads its records once it has ended and
-says why. **Stats** shows this under **Expensive and stopped jobs**. Once a day it puts the causes of the
+says why. **Stats** shows this under **Expensive and stopped tickets**. Once a day it puts the causes of the
 last 30 days together and proposes at most five changes under **Proposals**, the one that could have saved
 most first, each with its proof.
 
@@ -237,7 +237,9 @@ most first, each with its proof.
   change. In a workspace that plans in Jira it is the same with the text of an issue.
 - **No** puts the proposal away, and its causes do not come back.
 
-The answered ones stand in the closed part **Answered**. A No can become a Yes there.
+The answered ones stand in the closed part **Answered**, below the open ones. A No can become a Yes there.
+When no proposal is open, the card **Proposals** goes and **Answered** stands under **Expensive and stopped
+tickets**.
 
 ## Logs: where to look
 

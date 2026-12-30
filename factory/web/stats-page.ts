@@ -1,8 +1,8 @@
 // stats-page.js, the page of Stats: one period of weeks for the workspace of the top bar. It reads the
-// weekly delivery, the jobs with their warnings, and why jobs were expensive or had stopped apart, so each
-// part shows when it comes and fails alone. goals.js draws the first part, reports.js the second,
-// watcher.js the third with the proposals that come in the same answer. The tile of the period's cost comes from the jobs and stands first among the
-// weekly tiles, also before any answer.
+// weekly delivery, the runs with their warnings, and why tickets were expensive or had stopped apart, so each
+// part shows when it comes and fails alone. goals.js draws the first part, reports.js the second, watcher.js
+// the third with the proposals that come in the same answer. The tile of the period's cost comes from the
+// runs and stands first among the weekly tiles, also before any answer.
 'use strict';
 
 // One of the three reads. data and error belong to key, what the read asks for. reading: an answer is
@@ -18,7 +18,7 @@ interface StPart<T> {
 type StPartName = 'delivery' | 'jobs' | 'watcher';
 const stPart = <T>(): StPart<T> => ({ key: null, data: null, error: null, reading: false, auto: false, load: 0 });
 
-// panel: the week whose Tasks are open. proposals: those of the last answer of api/watcher, whatever it was
+// panel: the week whose tickets are open. proposals: those of the last answer of api/watcher, whatever it was
 // asked for, undefined before the first. again: the wait before the part of an older week is read once more. The period, the sort and the open disclosures stay while the dashboard is open.
 const st: {
   weeks: 6 | 12;
@@ -38,8 +38,8 @@ const st: {
 
 const ST_PARTS: Readonly<Record<StPartName, { title: string; waiting: string }>> = {
   delivery: { title: 'Weekly delivery', waiting: 'Reading weekly delivery records…' },
-  jobs: { title: 'Jobs and warnings', waiting: 'Reading jobs and warning history…' },
-  watcher: { title: 'Expensive and stopped jobs', waiting: 'Reading why jobs were expensive or had stopped…' },
+  jobs: { title: 'Tickets and warnings', waiting: 'Reading tickets and warnings…' },
+  watcher: { title: 'Expensive and stopped tickets', waiting: 'Reading why tickets were expensive or had stopped…' },
 };
 // A service keeps an answer for ten seconds.
 const ST_KEPT_MS = 11_000;
@@ -253,7 +253,7 @@ function stLandingRead(): void {
   loadStats();
 }
 
-// The panel with a week's Tasks
+// The panel with a week's tickets
 
 const statsPanelShown = (): boolean => ui.screen === 'stats' && st.panel !== null;
 
@@ -274,16 +274,24 @@ function closeStatsPanel(): void {
 
 const stFind = (key: string): HTMLElement | undefined => [...byId('stats-view').querySelectorAll<HTMLElement>('[data-st]')].find((node) => node.dataset.st === key);
 
-// Where the focus goes when a redraw took away what had it: to the heading of its part, or to the
-// summary of the disclosure that held it.
-const ST_FOCUS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/^(run-|sort-|jobs-all|scroll-jobs)/, 'st-jobs'], [/^(warn-|archived|rules|retry-jobs)/, 'st-warnings'], [/^prop-/, 'st-proposals'], [/^(watch-|retry-watcher)/, 'st-watcher'],
-  [/^(week-|panel-|scroll-|check-)/, 'tables'],
+// Where the focus goes when a redraw took away what had it, the first that is there: the heading of its
+// part, or the summary of the disclosure that held it or that stands in for the part's card.
+const ST_FOCUS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/^(run-|results-|sort-|jobs-all|scroll-jobs)/, ['st-jobs']], [/^(warn-|archived|rules|retry-jobs|st-warnings)/, ['st-warnings', 'rules']],
+  [/^(prop-|st-proposals)/, ['st-proposals', 'prop-answered', 'st-watcher']], [/^(watch-|retry-watcher)/, ['st-watcher']],
+  [/^(week-|panel-|scroll-|check-|cost$)/, ['tables']],
 ];
-function stRefocus(key: string): void {
-  const part = ST_FOCUS.find(([of]) => of.test(key))?.[1];
-  // With preventScroll both scroll positions stay when the control is out of sight.
-  (stFind(key) ?? (part === undefined ? undefined : stFind(part)) ?? stFind('title'))?.focus({ preventScroll: true });
+// The card that a control stands in, by its heading. Undefined outside the cards.
+const stCardOf = (node: Element | null | undefined): string | undefined => node?.closest('.st-card')?.querySelector('h3')?.id;
+
+// card: where the control stood before the redraw. While it stands there still, both scroll positions stay,
+// also when it is out of sight. A control in another card, or what takes the focus in its place, can be far
+// from it and comes into view. "Show all" goes with its click: the reader stays at the rows it added.
+function stRefocus(key: string, card?: string): void {
+  const instead = ST_FOCUS.find(([of]) => of.test(key))?.[1] ?? [];
+  const node = [key, ...instead, 'title'].map(stFind).find((one) => one !== undefined);
+  const stays = key === 'jobs-all' || key === 'watch-all' || (node?.dataset.st === key && stCardOf(node) === card);
+  node?.focus({ preventScroll: stays });
 }
 
 // The dates of the period, by the newest answer.
@@ -301,13 +309,31 @@ function stDates(): string {
   return span === undefined ? '' : `${glDay(span.from, span.from.slice(0, 4) !== span.to.slice(0, 4))} to ${glDay(span.to, true)}`;
 }
 
+// When the weekly delivery and the tickets on the page were read: one time when both show the same minute,
+// otherwise each with its name, and with its day when the days differ. A part that is read again says so
+// here, or in its own card after a failure.
+function stReadTimes(): string {
+  const parts = [{ name: 'weekly delivery', part: st.delivery }, { name: 'tickets', part: st.jobs }]
+    .flatMap(({ name, part }) => (part.data === null ? [] : [{ name, at: localTime(part.data.generated_at).slice(0, 16), again: part.reading && part.error === null }]));
+  const [first] = parts;
+  if (first === undefined) {
+    return '';
+  }
+  const again = parts.filter((part) => part.again);
+  const together = parts.length === 2 && parts.every(({ at }) => at === first.at);
+  const days = new Set(parts.map(({ at }) => at.slice(0, 10))).size > 1;
+  const time = (at: string): string => `${days ? `on ${glDay(at.slice(0, 10), true)} ` : ''}at ${at.slice(11)}`;
+  return [
+    together ? `read at ${first.at.slice(11)}` : parts.map(({ name, at }) => `${name} read ${time(at)}`).join(' and '),
+    ...(again.length === 0 ? [] : [`updating${again.length === parts.length ? '' : ` ${again[0]!.name}`}…`]),
+  ].join(' · ');
+}
+
 function stHead(): HTMLElement {
   const head = el('div', 'st-head');
-  const words = el('div', 'st-words');
   const title = el('h2', 'st-title', 'Stats');
   title.setAttribute('tabindex', '-1');
   title.dataset.st = 'title';
-  words.append(title, el('p', 'st-lede', 'Weekly delivery, jobs and warnings.'));
   const period = el('span', 'seg2 st-period');
   period.setAttribute('role', 'group');
   period.setAttribute('aria-label', 'Period');
@@ -320,21 +346,22 @@ function stHead(): HTMLElement {
   const refresh = button('btn', 'Refresh', { st: 'refresh' });
   refresh.addEventListener('click', loadStats);
   const tools = el('div', 'st-tools');
-  tools.append(el('span', 'st-dates', stDates()), period, refresh);
-  head.append(words, tools);
+  tools.append(el('span', 'st-dates', [stDates(), stReadTimes()].filter((text) => text !== '').join(' · ')), period, refresh);
+  head.append(title, tools);
   return head;
 }
 
-// How a part stands: it waits, it failed, or the day it was read through.
-function stStatus(name: StPartName): HTMLElement {
+// How a part stands: it waits, or it failed. The explanations also say when they were read; the times of
+// the other two stand in the head of the page.
+function stStatus(name: StPartName): HTMLElement[] {
   const { data, error, reading } = st[name];
   const { title, waiting } = ST_PARTS[name];
-  const day = name === 'delivery' ? st.delivery.data?.local_date : st[name].data?.period.to;
-  const through = day === undefined ? '' : glDay(day, true);
+  const read = name === 'watcher' ? st.watcher.data : null;
+  const through = read === null ? '' : glDay(read.period.to, true);
   if (error !== null) {
     const card = el('div', 'card2 st-failed');
     card.dataset.part = name;
-    const kept = data === null ? '' : ` What shows was read at ${localTime(data.generated_at).slice(0, 16)}, through ${through}.`;
+    const kept = data === null ? '' : read === null ? ' What shows is from the read before.' : ` What shows was read at ${localTime(read.generated_at).slice(0, 16)}, through ${through}.`;
     const retry = button('btn', 'Retry', { st: `retry-${name}` });
     retry.setAttribute('aria-label', `Retry: ${title}`);
     retry.addEventListener('click', () => {
@@ -342,48 +369,55 @@ function stStatus(name: StPartName): HTMLElement {
       renderStats();
     });
     card.append(el('p', 'err-text fs13', `${title} could not be read (${error}).${kept}${reading ? ` ${data === null ? waiting : 'Updating…'}` : ''}`), retry);
-    return card;
+    return [card];
   }
-  const line = el('p', 'muted fs13 st-status', data === null ? waiting : `${title}, read through ${through} at ${localTime(data.generated_at).slice(11, 16)}${reading ? ' · Updating…' : ''}`);
+  if (data !== null && read === null) {
+    return [];
+  }
+  const line = el('p', 'muted fs13 st-status', read === null ? waiting : `${title}, read through ${through} at ${localTime(read.generated_at).slice(11, 16)}${reading ? ' · Updating…' : ''}`);
   line.dataset.part = name;
-  return line;
+  return [line];
 }
 
 // The parts of the cost, by the roles that have a price. The own steps of a workflow are recorded as
 // last_review. The Codex gate has no price and stands in none.
 const ST_COSTS: ReadonlyArray<{ name: string; roles: readonly StatsRole[] }> = [
-  { name: 'Implement', roles: ['implementer'] }, { name: 'plan checks', roles: ['task_check'] },
-  { name: 'reviews and own steps', roles: ['claude_review', 'last_review'] }, { name: 'other', roles: ['simplify', 'digest', 'explanation', 'watcher'] },
+  { name: 'Implement', roles: ['implementer'] }, { name: 'Plan checks', roles: ['task_check'] },
+  { name: 'Reviews and own steps', roles: ['claude_review', 'last_review'] }, { name: 'Other costs', roles: ['simplify', 'digest', 'explanation', 'watcher'] },
 ];
 
-// What the chosen period cost in the chosen workspace. It comes with the jobs, whose status below says
-// the reason of a failure and has the Retry.
+interface StCost {
+  name: string;
+  usd: number;
+  whole: boolean;
+}
+
+const stCosts = (data: StatsPayload): StCost[] => ST_COSTS.map(({ name, roles }) => {
+  const rows = data.roles.filter((row) => roles.includes(row.role));
+  return { name, usd: glSum(rows, (row) => row.cost_usd ?? 0), whole: rows.every((row) => row.complete) };
+});
+const stAmount = (usd: number, whole: boolean): string => `${whole ? '' : 'At least '}${stMoney(usd)}`;
+
+// What the chosen period cost in the chosen workspace, and the share of Implement in it, which is known
+// only when every part is. It comes with the runs, whose status below says the reason of a failure and has
+// the Retry.
 function stCostTile(): HTMLElement {
   const { data, reading } = st.jobs;
   const label = 'Cost at API prices';
-  const span = `Last ${st.weeks} weeks, ${state.filter === '' ? 'all workspaces' : state.filter}`;
+  const span = `in ${st.weeks} weeks`;
   if (data === null) {
-    return glTile(label, null, '', [span], reading ? 'Reading…' : 'Not read');
+    return glTile(label, null, span, reading ? 'Reading…' : 'Not read');
   }
-  const parts = ST_COSTS.map(({ name, roles }) => {
-    const rows = data.roles.filter((row) => roles.includes(row.role));
-    return { name, usd: glSum(rows, (row) => row.cost_usd ?? 0), whole: rows.every((row) => row.complete) };
-  });
-  return glTile(label, `${parts.every((part) => part.whole) ? '' : 'At least '}${stMoney(data.totals.cost_usd)}`, '', [
-    `${span}: `,
-    ...parts.flatMap(({ name, usd, whole }, index): Array<string | [string]> => [`${index === 0 ? '' : ', '}${name} ${whole ? '' : 'at least '}`, [stMoney(usd)]]),
-    '. Codex has no price and is not in it.',
-  ]);
+  const parts = stCosts(data);
+  const whole = parts.every((part) => part.whole);
+  const total = data.totals.cost_usd;
+  const share = whole && total > 0 ? `${Math.round(parts[0]!.usd / total * 100)}%` : GL_UNKNOWN;
+  return glTile(label, stAmount(total, whole), `${span} · Implement ${share}`);
 }
 
-function stWarningLine(data: StatsPayload): HTMLElement[] {
-  const open = stOpen(data).length;
-  if (open === 0) {
-    return [];
-  }
-  const line = button('st-warnline', `${counted(open, 'open warning')} in this period`, { st: 'warn-line' });
-  line.addEventListener('click', () => stFind('st-warnings')?.focus());
-  return [line];
+function stCostTable(data: StatsPayload): HTMLElement {
+  const table = stTable('cost', ['Part', 'Cost at API prices'], stCosts(data).map(({ name, usd, whole }) => [name, stAmount(usd, whole)]));
+  return stDisclosure('cost', 'What the cost went on', table, el('p', 'muted fs13', 'Codex has no price and is not counted.'));
 }
 
 // The numbers of all jobs together but for their cost, which has a tile at the top of the page. A
@@ -446,7 +480,7 @@ function stCheckCells(name: Node, row: StCheckNumbers, cost: 'usd' | 'tokens', c
   ];
 }
 
-const stSizeName = (size: StatsReviewCheckRow['by_size'][number]['size']): string => (size === null ? 'No size recorded' : `${wpHuman(size)} Tasks`);
+const stSizeName = (size: StatsReviewCheckRow['by_size'][number]['size']): string => (size === null ? 'No size recorded' : `${wpHuman(size)} tickets`);
 
 // The row of a check, whose name opens and closes the rows of its sizes and weeks right under it.
 function stCheckRows(row: StatsReviewCheckRow, compared: boolean): Array<Array<string | Node>> {
@@ -495,12 +529,12 @@ function stReviewChecks(data: StatsPayload): HTMLElement {
     ...(without.length === 0 ? [] : [el('p', 'muted fs13', `No records in this period: ${without.join(', ')}.`)]),
     el('p', 'muted fs13', 'Serious means blocker or major. Inferred means that a later version was read and nobody raised the finding again.'),
     el('p', 'muted fs13', stComparedLine(rounds, plans)),
-    el('p', 'muted fs13', 'Defects found after a landing stand under Weekly delivery, in the column Recorded linked bugs. Only those count that somebody linked with a Task, and they do not say which check missed them.'),
+    el('p', 'muted fs13', 'Defects found after a landing stand under Weekly delivery, in the column Recorded linked bugs. Only those count that somebody linked with a ticket, and they do not say which check missed them.'),
   );
   return section;
 }
 
-// The runs that completed without a change, apart from the weekly delivery, which counts landed Tasks.
+// The runs that completed without a change, apart from the weekly delivery, which counts landed tickets.
 function stCompletedRuns(data: StatsPayload): HTMLElement[] {
   const { completed_runs: runs } = data;
   if (runs === undefined) {
@@ -569,7 +603,7 @@ function stNumbers(content: readonly Node[]): HTMLElement {
       renderStats();
     }
   });
-  const summary = el('summary', '', 'Show the numbers as a table');
+  const summary = el('summary', '', 'All the numbers as tables');
   summary.dataset.st = 'tables';
   const inner = el('div', 'st-numbers-body');
   inner.append(...content);
@@ -598,21 +632,19 @@ function renderStats(): void {
   const body = el('div', 'st-body');
   const tiles = stTiles(stCostTile(), ...(delivery === null ? [] : glTiles(delivery)));
   tiles.classList.add('gl-tiles');
-  body.append(stHead(), stStatus('delivery'), tiles);
-  if (jobs !== null) {
-    body.append(...stWarningLine(jobs));
-  }
-  if (delivery !== null) {
-    body.append(...glCharts(delivery, shown));
-  }
-  body.append(stStatus('jobs'));
-  body.append(...(jobs === null ? [] : [stWarnings(jobs)]), ...wtProposals(), wtCard(), ...(jobs === null ? [] : [stJobs(jobs)]));
+  const warnings = jobs === null ? [] : stWarnings(jobs);
+  // The status of a part stands under the tiles, so the tile of the cost keeps its place.
+  body.append(stHead(), tiles, ...stStatus('delivery'), ...stStatus('jobs'), ...warnings, ...(delivery === null ? [] : glCharts(delivery, shown)));
   if (delivery !== null || jobs !== null) {
-    body.append(stNumbers([...(jobs === null ? [] : [stPeriodJobs(jobs), stReviewChecks(jobs), ...stCompletedRuns(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown))]));
+    body.append(stFolds(
+      stNumbers([
+        ...(jobs === null ? [] : [stPeriodJobs(jobs), stReviewChecks(jobs), ...stCompletedRuns(jobs)]), ...(delivery === null ? [] : glDetails(delivery, shown)),
+        ...(jobs === null ? [] : [stCostTable(jobs)]),
+      ]),
+      ...(jobs === null || warnings.length > 0 ? [] : stWarningFolds(jobs)),
+    ));
   }
-  if (jobs !== null) {
-    body.append(...stNotes(jobs));
-  }
+  body.append(...wtCards(), ...(jobs === null ? [] : [stJobs(jobs), ...stNotes(jobs)]));
   const week = stPanelWeek(shown);
   if (week === undefined) {
     st.panel = null;
@@ -620,6 +652,7 @@ function renderStats(): void {
 
   const active = document.activeElement;
   const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.st : undefined;
+  const card = stCardOf(active);
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
   const inPanel = page.querySelector('.gl-panel-body')?.scrollTop ?? 0;
   const panelWas = page.querySelector<HTMLElement>('.gl-panel')?.dataset.week;
@@ -638,6 +671,6 @@ function renderStats(): void {
   if (closed) {
     stRefocus('tables');
   } else if (focused !== undefined) {
-    stRefocus(focused);
+    stRefocus(focused, card);
   }
 }

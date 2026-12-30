@@ -576,6 +576,13 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **On, off and refused (SF-720).** Turning a check on or off counts from the next version, also in jobs that already run. While it is on, its kind leaves the advice for the developer, and it comes back when the check is turned off; a job that has started keeps its list. A refused check is not proposed again for the same kind. Beside each check stands in how many jobs and files it caught something and how many times the user accepted that it was wrong.
 > - **Who decides.** The factory proposes checks; only the user turns one on or off. Approved checks stand in a file of their own, and the factory never writes `checks.json`.
 
+> Amendment 2026-12-30: A question can offer drafts to choose from (SF-748). The owner approved the look; the field is a technical choice of the coordinator.
+>
+> - **The field.** A step with `action: ask` can name the step whose comments it offers: `choose: drafts`. That is a step with `action: skill` of the same workflow, before the question. The page never guesses from the words of a question whether it asks for a choice: a question can follow a step with comments and still ask for something else.
+> - **What it offers.** The comments that ask for a change, from the last finished visit of that step before the question, each with a tick. A comment that reads “D1. <title> · 3 points. <sentence>” gives its name, title and points. Any other has its place in the list as its name.
+> - **The answer.** It stays the answer of today, Yes or No with words, and `sf answer` is as good as the page. The page writes the names of the ticked drafts first (“D1, D3”), or “none”, and then the words of the reader. What the answer leads to stays with the workflow.
+> - **Without it.** A question without the field, or one whose step has nothing to offer, shows its whole text, Yes, No and the field for words.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

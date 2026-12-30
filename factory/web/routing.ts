@@ -28,7 +28,6 @@ interface UiState {
     cursor: string | null;
     rows: TreeRow[];
     q: string;
-    flat: boolean;
     collapsed: Set<string>;
     mode: 'side' | 'uni';
     collapse: boolean;
@@ -39,7 +38,7 @@ interface UiState {
 }
 const ui: UiState = {
   screen: 'board', job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
-  cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', flat: false, collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, line: null },
+  cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, line: null },
 };
 
 function leavePages(): void {
@@ -357,7 +356,7 @@ function renderJobs(): void {
 function onClick(event: MouseEvent): void {
   const clicked = targetOf(event.target);
   const target = clicked !== null
-    ? clicked.closest<HTMLElement>('[data-group],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-archive],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-wc],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket')
+    ? clicked.closest<HTMLElement>('[data-group],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-archive],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-wc],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket')
     : null;
   if (clicked !== null && clicked.closest('#health-wrap') === null) {
     closeHealth(false);
@@ -477,9 +476,6 @@ function onClick(event: MouseEvent): void {
     ui.cx.mode = target.dataset.mode === 'uni' ? 'uni' : 'side';
     store.set(DIFF_MODE_KEY, ui.cx.mode);
     renderDiffPane();
-  } else if (target.dataset.flat !== undefined) {
-    ui.cx.flat = target.dataset.flat === '1';
-    renderChanges();
   } else if (target.dataset.toggle !== undefined) {
     toggle(target.dataset.toggle);
   } else if (target.dataset.act !== undefined) {
@@ -591,11 +587,6 @@ function onKey(event: KeyboardEvent): void {
     return;
   }
   if (jobMenuKeys(event, target) || tkKeys(event, target) || ntKey(event, target)) {
-    return;
-  }
-  if (target?.id === 'vdiv' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
-    event.preventDefault();
-    dividerKey(event);
     return;
   }
   // Handle save shortcuts before the field guard so they work inside editors.

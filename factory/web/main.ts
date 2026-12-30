@@ -386,7 +386,6 @@ function init(): void {
   byId('cols').addEventListener('mouseleave', () => relate(null));
   document.addEventListener('input', onInput);
   document.addEventListener('change', onChange);
-  document.addEventListener('pointerdown', onDividerDown);
   const mode = store.get(DIFF_MODE_KEY);
   if (mode === 'side' || mode === 'uni') {
     ui.cx.mode = mode;

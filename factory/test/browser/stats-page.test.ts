@@ -1,13 +1,16 @@
-// The Stats page in a real browser (SF-117, rebuilt by SF-430 and SF-654), every api/stats read
+// The Stats page in a real browser (SF-117, rebuilt by SF-430, SF-654 and SF-744), every api/stats read
 // answered with a populated payload (long titles and warning texts, every state chip, archived runs,
-// more than 25 jobs) and every api/goals read with twelve weeks of landings: its entry in the top bar
-// opens it (the page select below 1100 px), the bar on top; at 1280 px the five tiles share one row, at
-// 900 px they take three and at 390 x 844 they stack, the cost first and in its place before the weeks
-// come; the charts, Warnings, Jobs and the closed disclosure stand below them, oldest week first; at
-// 1280 and 390 px, with twelve weeks, the disclosure and a week's Tasks open, the page has no
-// horizontal overflow and no clipped chart (only the tables scroll sideways, each inside its box); the
-// table sorts from the keyboard with the focus kept on the header button; its text has a contrast of at
-// least 4.5:1 in the light and the dark scheme.
+// more than eight tickets) and every api/goals read with twelve weeks of landings: its entry in the top
+// bar opens it (the page select below 1100 px), the bar on top; at 1280 px the five tiles share one row,
+// at 900 px they take three and at 390 x 844 they stack, the cost first and in its place before the weeks
+// come; below them stand the open warnings with their closed lines, the charts, oldest week first, the
+// closed tables, the watcher's cards and the tickets, down to the lower edge of the window; without an
+// open warning its closed lines stand beside the tables and take the focus of the card, in sight, as Answered
+// does without an open proposal, while any other redraw leaves the page where it was scrolled; at 1280 and
+// 390 px, with twelve weeks, the tables and a week's tickets open, the page has no horizontal overflow
+// and no clipped chart (only the tables scroll sideways, each inside its box); the table sorts from the
+// keyboard with the focus kept on the header button; its text has a contrast of at least 4.5:1 in the
+// light and the dark scheme.
 import assert from 'node:assert/strict';
 import type { Page } from 'playwright';
 import { goalsAnswer, watcherAnswer } from '../../src/dashboard-fixture-stats.js';
@@ -132,7 +135,7 @@ browserTest('stats page: the top bar\'s Stats opens it under the bar; at 1280 px
   assert.equal(await fx.page.locator('#open-stats').getAttribute('aria-current'), 'page');
   const tops = await tileTops(fx);
   assert.deepEqual([tops.length, new Set(tops).size], [5, 1]);
-  assert.equal(await fx.page.locator('#stats .st-card tbody tr').count(), 25);
+  assert.equal(await fx.page.locator('#stats .st-jobtable tbody tr').count(), 8);
   assert.deepEqual(await overflow(fx.page), { page: 0, content: 0 });
   assert.deepEqual(fx.problems, []);
 });
@@ -148,7 +151,7 @@ for (const [width, rows] of [[1280, 1], [900, 3], [400, 5]] as const) {
       return [left, top, wide].map(Math.round);
     });
     assert.deepEqual([(await tileTops(fx)).length, await first.locator('.st-tile-label').innerText(), await first.locator('.st-tile-value').innerText()], [1, 'Cost at API prices', '$4,037']);
-    assert.equal(await first.locator('.st-tile-sub').innerText(), 'Last 6 weeks, all workspaces: Implement $2,400, plan checks $981, reviews and own steps $602, other $55.20. Codex has no price and is not in it.');
+    assert.equal(await first.locator('.st-tile-sub').innerText(), 'in 6 weeks · Implement 59%');
     const [before, narrow] = [await place(), await overflow(fx.page)];
     release();
     await fx.page.locator(WEEKS_CAME).waitFor();
@@ -159,30 +162,152 @@ for (const [width, rows] of [[1280, 1], [900, 3], [400, 5]] as const) {
   });
 }
 
-browserTest('stats page: below the tiles stand the line of the warnings, the three charts with their weeks oldest first, Warnings, the proposals, the explanations, Jobs and the closed disclosure; the line brings the Warnings heading into view with the focus', async (fx) => {
+browserTest('stats page: below the tiles stand the open warnings, the charts, the closed tables, the proposals, the explanations and the tickets, down to the lower edge; the two closed lines of the warnings open from the keyboard', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await openStats(fx);
   const parts = await partsOf(fx.page);
   assert.deepEqual(parts.map(([name]) => name), [
-    'Stats', 'Weekly delivery, read throu', 'Cost at API prices$4,037Las', '4 open warnings in this per', 'Landed Tasks per week', 'Your actions per landed Tas', 'Median hours from Start',
-    'Jobs and warnings, read thr', 'Warnings 5', 'Proposals 3', 'Expensive and stopped jobs', 'Jobs 30', 'Show the numbers as a table',
+    'Stats', 'Cost at API prices$4,037in', 'Warnings 4', 'Landed tickets per week', 'Your actions per landed tic', 'Median hours from Start',
+    'All the numbers as tables', 'Proposals 3', 'Expensive and stopped ticke', 'Tickets 30',
   ]);
   assert.deepEqual(await fx.page.locator('[data-chart="landed"] .gl-date').allTextContents(), ['2 Nov', '9 Nov', '16 Nov', '23 Nov', '30 Nov', '7 Dec']);
   assert.deepEqual([await fx.page.locator('#stats .gl-chart svg').count(), await clipped(fx.page), await crowded(fx.page)], [4, [], []]);
   assert.equal(await fx.page.locator('.st-numbers').getAttribute('open'), null);
   assert.equal(await fx.page.locator('.st-numbers-body').isVisible(), false);
-  await fx.page.locator('.st-warnline').focus();
+  assert.equal(await fx.page.locator('#stats').evaluate((node) => Math.round(window.innerHeight - node.getBoundingClientRect().bottom)), 0);
+
+  // The two closed lines share a row of the card. The open one takes the whole row.
+  const folds = fx.page.locator('.st-card:has(#st-warnings) .st-folds > details');
+  assert.deepEqual(await folds.locator('> summary').allTextContents(), ['1 more, about an archived ticket', 'How warnings are found']);
+  const boxes = (): Promise<Array<{ top: number; width: number }>> => folds.evaluateAll((nodes) => nodes.map((node) => {
+    const { top, width } = node.getBoundingClientRect();
+    return { top: Math.round(top), width: Math.round(width) };
+  }));
+  const closed = await boxes();
+  assert.equal(closed[0]!.top, closed[1]!.top);
+  await fx.page.locator('[data-st="archived"]').focus();
   await fx.page.keyboard.press('Enter');
-  const heading = await fx.page.locator('#st-warnings').evaluate((node) => ({ focused: node === document.activeElement, box: node.getBoundingClientRect().toJSON() as DOMRect, height: window.innerHeight }));
-  assert.ok(heading.focused && heading.box.top > 48 && heading.box.bottom < heading.height, JSON.stringify(heading));
+  await eventually(() => folds.first().locator('.st-warn-text').isVisible(), true);
+  const open = await boxes();
+  assert.ok(open[1]!.top > open[0]!.top && open[0]!.width > 2 * closed[1]!.width, JSON.stringify({ closed, open }));
+  await fx.page.keyboard.press('Tab');
+  assert.equal(await fx.page.evaluate(() => (document.activeElement as HTMLElement).dataset.st), 'rules');
+  await fx.page.keyboard.press('Space');
+  await eventually(() => folds.nth(1).locator('li').first().isVisible(), true);
+  assert.deepEqual(await overflow(fx.page), { page: 0, content: 0 });
+});
+
+browserTest('stats page: when no warning is open any more, a refresh takes the card away; its lines stand beside the closed tables, and the focus goes from the card to the rules', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 900 });
+  await openStats(fx);
+  await fx.page.route(/\/api\/stats\?/, (route) => route.fulfill({ json: { ...PAYLOAD, warnings: PAYLOAD.warnings.slice(4) } }));
+  await fx.page.locator('.st-card:has(#st-warnings) .st-link').first().focus();
+  // A read that the page starts by itself leaves the focus where it is, on the link of a warning.
+  await fx.page.evaluate(() => { (window as unknown as { loadStats: () => void }).loadStats(); });
+  await eventually(() => fx.page.locator('#st-warnings').count(), 0);
+  assert.deepEqual(await fx.page.locator('.st-body > .st-folds > details > summary').allTextContents(), ['All the numbers as tables', '1 more, about an archived ticket', 'How warnings are found']);
+  assert.equal(new Set(await fx.page.locator('.st-body > .st-folds > details').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)))).size, 1);
+  assert.equal(await fx.page.locator('[data-st="rules"]').evaluate((node) => node === document.activeElement), true);
+  assert.deepEqual(await overflow(fx.page), { page: 0, content: 0 });
+  assert.deepEqual(fx.problems, []);
+});
+
+// The control that has the focus, and whether all of it is in sight in the scrolling content.
+const focusedInSight = (page: Page): Promise<[string | undefined, boolean]> => page.evaluate(() => {
+  const active = document.activeElement as HTMLElement;
+  const [box, view] = [active.getBoundingClientRect(), document.querySelector('#stats .form2')!.getBoundingClientRect()];
+  return [active.dataset.st, box.height > 0 && box.top >= view.top && box.bottom <= Math.min(view.bottom, window.innerHeight)];
+});
+const scrolled = (page: Page): Promise<number> => page.locator('#stats .form2').evaluate((node) => Math.round(node.scrollTop));
+// The page reads all its parts by itself, as after a landing, and draws each answer.
+async function readAgain(page: Page): Promise<void> {
+  const answers = ['stats?', 'goals', 'watcher?'].map((path) => page.waitForResponse((response) => response.url().includes(`/api/${path}`)));
+  await page.evaluate(() => { (window as unknown as { loadStats: () => void }).loadStats(); });
+  await Promise.all(answers);
+  await settle(page);
+}
+const NO_OPEN_WARNING = { ...PAYLOAD, warnings: PAYLOAD.warnings.slice(4) };
+
+// The window is low, so what stands under the charts or the readings is far out of sight of the card above.
+browserTest('stats page: when the last open warning goes, "How warnings are found" is in sight with the focus: from a warning, from that line in the card, and from a Retry that succeeded', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 500 });
+  for (const from of ['.st-card:has(#st-warnings) .st-link', '.st-card [data-st="rules"]']) {
+    await openStats(fx);
+    await fx.page.locator(from).first().focus();
+    await fx.page.route(/\/api\/stats\?/, (route) => route.fulfill({ json: NO_OPEN_WARNING }));
+    await readAgain(fx.page);
+    assert.equal(await fx.page.locator('#st-warnings').count(), 0);
+    assert.deepEqual(await focusedInSight(fx.page), ['rules', true], from);
+    await fx.page.goto('about:blank');
+  }
+  await openStats(fx);
+  let broken = true;
+  await fx.page.route(/\/api\/stats\?/, (route) => (broken ? route.fulfill({ status: 503, body: '' }) : route.fulfill({ json: NO_OPEN_WARNING })));
+  await readAgain(fx.page);
+  broken = false;
+  await fx.page.locator('[data-st="retry-jobs"]').focus();
+  await fx.page.keyboard.press('Enter');
+  await eventually(() => fx.page.locator('[data-st="retry-jobs"]').count(), 0);
+  assert.deepEqual(await focusedInSight(fx.page), ['rules', true]);
+});
+
+browserTest('stats page: when the last open proposal is answered, "Answered" is in sight under the readings with the focus', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 400 });
+  await openStats(fx);
+  const answer = watcherAnswer(6, null);
+  assert.ok(answer.proposals !== null && answer.proposals !== 'unreadable');
+  const { proposals } = answer;
+  const [last, ...others] = proposals.proposals!;
+  const { open: _open, ...told } = last!;
+  let answered = false;
+  await fx.page.route(/\/api\/watcher\?/, (route) => route.fulfill({
+    json: {
+      ...answer, readings: Array.from({ length: 9 }, () => answer.readings).flat().slice(0, 9),
+      proposals: {
+        ...proposals, proposals: [{ ...last!, open: !answered }, ...others.map((one) => ({ ...one, open: false }))],
+        answered: [...(answered ? [{ ...told, answer: 'no', at: PAYLOAD.generated_at, ticket: null }] : []), ...proposals.answered],
+      },
+    },
+  }));
+  await fx.page.route(/\/api\/watcher\/answers$/, (route) => {
+    answered = true;
+    return route.fulfill({ json: { ok: true, result: { answer: 'no' } } });
+  });
+  await readAgain(fx.page);
+  await fx.page.locator(`[data-st="prop-no-${last!.id}"]`).focus();
+  await fx.page.keyboard.press('Enter');
+  await eventually(() => fx.page.locator('#st-proposals').count(), 0);
+  assert.equal(await fx.page.locator('.st-card:has(#st-watcher) [data-st="prop-answered"]').innerText(), 'Answered 3');
+  assert.deepEqual(await focusedInSight(fx.page), ['prop-answered', true]);
+});
+
+browserTest('stats page: a redraw leaves the page where the reader scrolled it while the focused control stands in its place, and "Show all" stays at the rows it added', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 500 });
+  await openStats(fx);
+  // In a card, and outside the cards.
+  for (const key of ['rules', 'tables']) {
+    await fx.page.locator(`[data-st="${key}"]`).focus();
+    await fx.page.locator('#stats .form2').evaluate((node) => { node.scrollTop = node.scrollHeight; });
+    const before = await scrolled(fx.page);
+    await readAgain(fx.page);
+    assert.deepEqual([await scrolled(fx.page), await focusedInSight(fx.page)], [before, [key, false]]);
+  }
+  const all = fx.page.locator('[data-st="jobs-all"]');
+  await all.focus();
+  const before = await scrolled(fx.page);
+  await fx.page.keyboard.press('Enter');
+  await eventually(() => all.count(), 0);
+  assert.deepEqual([await scrolled(fx.page), (await focusedInSight(fx.page))[0]], [before, 'st-jobs']);
 });
 
 for (const [width, height] of [[1280, 900], [390, 844]] as const) {
-  browserTest(`stats page: at ${width} px with twelve weeks, the disclosure and a week's Tasks open nothing overflows sideways and no chart is clipped; the week's table scrolls inside its box, and keeps its place and the page's when the week opens and closes`, async (fx) => {
+  browserTest(`stats page: at ${width} px with twelve weeks, the tables and a week's tickets open nothing overflows sideways and no chart is clipped; the week's table scrolls inside its box, and keeps its place and the page's when the week opens and closes`, async (fx) => {
     await fx.page.setViewportSize({ width, height });
     await openStats(fx);
     await fx.page.locator('[data-st="weeks-12"]').click();
-    await eventually(() => fx.page.locator('#stats .st-dates').innerText(), '21 Sep to 13 Dec 2026');
+    // Both reads are of the same minute, so the head says it once, in this machine's time.
+    const read = new Date(PAYLOAD.generated_at);
+    await eventually(() => fx.page.locator('#stats .st-dates').innerText(), `21 Sep to 13 Dec 2026 · read at ${String(read.getHours()).padStart(2, '0')}:${String(read.getMinutes()).padStart(2, '0')}`);
     await fx.page.locator('#stats .st-jobtable').waitFor();
     assert.equal(await fx.page.locator('[data-chart="landed"] .gl-week').count(), 12);
     assert.deepEqual([await clipped(fx.page), await crowded(fx.page), await overflow(fx.page)], [[], [], { page: 0, content: 0 }]);
@@ -226,7 +351,7 @@ for (const [width, height] of [[1280, 900], [390, 844]] as const) {
     assert.ok(before[0]! > 0 && before[3] === 30, JSON.stringify(before));
     await opener.evaluate((node) => (node as HTMLElement).click());
     const panel = fx.page.locator('.gl-panel');
-    await panel.getByRole('heading', { name: '3 Tasks landed in the week of 5 Oct 2026' }).waitFor();
+    await panel.getByRole('heading', { name: '3 tickets landed in the week of 5 Oct 2026' }).waitFor();
     const box = (await panel.boundingBox())!;
     assert.ok(box.x >= 0 && box.x + box.width <= width, JSON.stringify(box));
     assert.equal(await panel.evaluate((node) => [node, ...node.querySelectorAll('*')].every((one) => one.scrollWidth <= one.clientWidth + 1 || getComputedStyle(one).display === 'inline')), true);
@@ -239,7 +364,7 @@ for (const [width, height] of [[1280, 900], [390, 844]] as const) {
   });
 }
 
-// One action in the weeks with many Tasks gives the axis fractional ticks, and a Task that waited for
+// One action in the weeks with many tickets gives the axis fractional ticks, and a ticket that waited for
 // weeks gives it long ones.
 for (const width of [1280, 500, 390]) {
   browserTest(`stats page: at ${width} px the words of the charts stay inside their pictures, with fractional ticks and with hours of four digits`, async (fx) => {
@@ -306,7 +431,8 @@ browserTest('stats page: at 390 x 844 the tiles stack and only the jobs table sc
   const { page, content } = await overflow(fx.page);
   assert.ok(page <= 0, `the page is ${page} px too wide`);
   assert.ok(content <= 0, `the content scrolls ${content} px sideways`);
-  // A sort redraws the table; it stays scrolled sideways where it was.
+  // A sort redraws the table; it stays scrolled sideways where it was. With all its rows it keeps its width.
+  await fx.page.locator('#stats [data-st="jobs-all"]').click();
   const wrap = fx.page.locator('#stats [data-st="scroll-jobs"]');
   await wrap.evaluate((node) => { node.scrollLeft = node.scrollWidth; });
   const left = await wrap.evaluate((node) => node.scrollLeft);
@@ -395,24 +521,27 @@ for (const scheme of ['light', 'dark'] as const) {
     await openStats(fx);
     await fx.page.locator('#stats details summary').first().click();
     await fx.page.locator('.st-numbers > summary').click();
-    const checks = fx.page.locator('.st-numbers-body section').filter({ has: fx.page.getByRole('heading', { name: 'Reviews and checks', exact: true }) });
+    // What the cost went on is closed in the tables too. Its four groups are the rows of a small table.
+    await fx.page.locator('[data-st="cost"]').click();
+    assert.equal(await fx.page.locator('[data-more="cost"] table').isVisible(), true);
+    const checks =fx.page.locator('.st-numbers-body section').filter({ has: fx.page.getByRole('heading', { name: 'Reviews and checks', exact: true }) });
     // A check is open: its rows stand right under its own, and its button has the focus.
     const codex = checks.getByRole('button', { name: 'Codex gate', exact: true });
     await codex.click();
     assert.deepEqual([await codex.getAttribute('aria-expanded'), await codex.evaluate((node) => node === document.activeElement)], ['true', true]);
     assert.deepEqual((await checks.locator('tbody tr').evaluateAll((rows) => rows.map((row) => row.firstElementChild!.textContent))).slice(0, 12), [
-      'Codex gate', 'Small Tasks', 'Medium Tasks', 'Complex Tasks', 'No size recorded', 'Week of 7 Dec', 'Week of 30 Nov', 'Week of 23 Nov', 'Week of 16 Nov', 'Week of 9 Nov', 'Week of 2 Nov', 'Claude review',
+      'Codex gate', 'Small tickets', 'Medium tickets', 'Complex tickets','No size recorded', 'Week of 7 Dec', 'Week of 30 Nov', 'Week of 23 Nov', 'Week of 16 Nov', 'Week of 9 Nov', 'Week of 2 Nov', 'Claude review',
     ]);
-    for (const shown of [checks.getByRole('row', { name: /^Small Tasks/ }), checks.getByRole('row', { name: /^Week of 2 Nov/ }), checks.getByText('Defects found after a landing stand under Weekly delivery'), checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByRole('row', { name: /^Blast radius \(plan\)/ }), checks.getByRole('cell', { name: 'Not compared', exact: true }).first(), checks.getByText('Serious means blocker or major. Inferred means'),
+    for (const shown of [checks.getByRole('row', { name: /^Small tickets/ }), checks.getByRole('row', { name: /^Week of 2 Nov/ }), checks.getByText('Defects found after a landing stand under Weekly delivery'), checks.getByRole('row', { name: /^Codex gate/ }), checks.getByRole('row', { name: /^Claude review/ }), checks.getByRole('row', { name: /^Blast radius \(plan\)/ }), checks.getByRole('cell', { name: 'Not compared', exact: true }).first(), checks.getByText('Serious means blocker or major. Inferred means'),
       checks.getByRole('columnheader', { name: 'Only this one saw', exact: true }), checks.getByRole('cell', { name: '118 to 163', exact: true }).first(), checks.getByText('Both reviews read 219 rounds. 187 plan checks had more than one reader. The lower number counts findings')]) {
       assert.equal(await shown.isVisible(), true);
     }
-    const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-check', '.st-part', '.st-title', '.st-lede', '.st-dates', '.st-status', '.st-warnline', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
+    const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-check', '.st-part', '.st-title', '.st-dates', '.st-status', '.st-folds summary', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
       '.st-warn-text', '.st-when', '.st-link', '.st-more summary', '.st-table th button', '.st-tkey', '.st-jtitle', '.st-ws', '.st-chip', '.st-table td.num', '.st-table td:nth-child(3)', '.wt-title', '.wt-saving', '.wt-change', '.wt-place']
       .map((one) => `#stats ${one}`).join(', ');
     const colours = await coloursOf(fx.page, selector);
     assert.ok(colours.length > 100, `${colours.length} elements`);
-    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared', 'Small Tasks', 'Week of 2 Nov', 'Defects found after a landing', 'Could have saved up to', 'A ticket in software-factory']) {
+    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared', 'Small tickets', 'What the cost went on', '1 more, about an archived', 'Week of 2 Nov', 'Defects found after a landing', 'Could have saved up to', 'A ticket in software-factory']) {
       assert.ok(colours.some(({ text }) => text.startsWith(words)), `"${words}" is not among the checked texts`);
     }
     for (const { text, color, background } of colours) {

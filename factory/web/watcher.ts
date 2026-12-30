@@ -1,6 +1,6 @@
 // watcher.js, why a job was expensive or had stopped, and what to change: the explanation with its quotes, on
 // top of "Rounds and waiting" of the job page (round-causes.js), and the cards "Proposals" and "Expensive and
-// stopped jobs" of Stats (stats-page.js), with the user's answers to the proposals. Every text of it is shown
+// stopped tickets" of Stats (stats-page.js), with the user's answers to the proposals. Every text of it is shown
 // as text.
 'use strict';
 
@@ -40,7 +40,7 @@ function wtExplanation(shown: WatcherShown): HTMLElement {
   return block;
 }
 
-// The card "Expensive and stopped jobs" on Stats
+// The card "Expensive and stopped tickets" on Stats
 
 // What the readings cost and, when both sums are known in full, their share of what the jobs cost.
 function wtPrice({ cost, job, readings }: WatcherPayload): string {
@@ -62,7 +62,7 @@ function wtPrice({ cost, job, readings }: WatcherPayload): string {
 
 const wtFirstSentence = (text: string): string => /^.*?[.!?](?=\s|$)/su.exec(text)?.[0] ?? text;
 
-// It leads where the ticket of the table of the jobs leads: to the job, or to the archived ticket's Task. The
+// It leads where the ticket of the table Tickets leads: to the job, or to the archived ticket's plan. The
 // ticket of a run that is gone leads nowhere, because the ticket can have another run.
 function wtTicket({ workspace, ticket }: { workspace: string; ticket: string }, standing: WatcherProof['standing'], focus: string): HTMLElement {
   const key = `${workspace}/${ticket}`;
@@ -90,29 +90,36 @@ function wtRow(reading: WatcherReading): HTMLElement {
   return row;
 }
 
-// Before the first answer only the words of the wait or of the failure stand there.
-function wtCard(): HTMLElement {
+// proposals: what stands here about them while none of them is open. Without the readings, and with nothing
+// about the proposals, only the words of the wait or of the failure stand here.
+function wtReadings(proposals: readonly HTMLElement[]): HTMLElement[] {
   const { data } = st.watcher;
-  if (data === null) {
+  if (data === null && proposals.length === 0) {
     return stStatus('watcher');
   }
+  const card = stCard(ST_PARTS.watcher.title, data === null ? null : data.readings.length, 'Why tickets cost far more than usual, or had to wait for a person.', 'st-watcher');
+  card.append(...stStatus('watcher'), ...(data === null ? [] : wtReadingRows(data)), ...proposals);
+  return [card];
+}
+
+function wtReadingRows(data: WatcherPayload): HTMLElement[] {
   const { readings } = data;
-  const card = stCard(ST_PARTS.watcher.title, readings.length, 'Why jobs cost far more than usual, or had to wait for a person.', 'st-watcher');
-  card.append(stStatus('watcher'), ...(data.on ? [] : [el('p', 'fs13', 'Explanations are turned off.')]), el('p', 'fs13', readings.length === 0 ? 'No expensive or stopped job was read in this period.' : wtPrice(data)));
-  if (readings.length > 0) {
-    const list = el('ul', 'wt-rows');
-    list.append(...(st.watcherAll ? readings : readings.slice(0, WT_SHOWN)).map(wtRow));
-    card.append(list);
+  const off = data.on ? [] : [el('p', 'fs13', 'Explanations are turned off.')];
+  if (readings.length === 0) {
+    return [...off, el('p', 'fs13', 'No expensive or stopped job was read in this period.')];
   }
+  const list = el('ul', 'wt-rows');
+  list.append(...(st.watcherAll ? readings : readings.slice(0, WT_SHOWN)).map(wtRow));
+  const rows: HTMLElement[] = [...off, list];
   if (!st.watcherAll && readings.length > WT_SHOWN) {
     const more = button('btn small', `Show all ${readings.length}`, { st: 'watch-all' });
     more.addEventListener('click', () => {
       st.watcherAll = true;
       renderStats();
     });
-    card.append(more);
+    rows.push(more);
   }
-  return card;
+  return [...rows, el('p', 'fs13', wtPrice(data))];
 }
 
 // The answers to the proposals
@@ -153,7 +160,7 @@ async function wtAnswering(id: string, send: () => Promise<unknown>): Promise<un
 
 async function wtAnswer(proposal: string, answer: 'yes' | 'no'): Promise<void> {
   const sent = wtAnswering(proposal, () => post('api/watcher/answers', { proposal, answer }));
-  stFind('st-proposals')?.focus();
+  (stFind('st-proposals') ?? stFind('prop-answered'))?.focus();
   try {
     await sent;
   } catch (error) {
@@ -308,7 +315,7 @@ function wtNoProposal(kept: WatcherPayload['proposals'], shown: number): string 
     return 'No proposals yet. They come once a day, after an expensive or stopped job was read.';
   }
   if (kept.proposals.length === 0) {
-    return 'No proposal for the jobs of these days.';
+    return 'No proposal for the jobs of the 30 days up to the last renewal.';
   }
   if (!kept.proposals.some(({ open }) => open)) {
     return 'Every proposal is answered.';
@@ -329,40 +336,36 @@ function wtAnswered({ renewed_at: renewed, answered }: WatcherProposals): HTMLEl
   return [stDisclosure('prop-answered', `Answered ${shown.length}`, list)];
 }
 
-// The proposals are the same for all weeks and workspaces, so those of the last answer stay while another one
-// is awaited and when it does not come. Nothing stands here before the first.
-function wtProposals(): HTMLElement[] {
+// The cards of the watcher: "Proposals" while an open one shows, then the explanations. The proposals are the
+// same for all weeks and workspaces, so those of the last answer stay while another one is awaited and when
+// it does not come. Before the first nothing is said about them. Without an open one their notices, the
+// answered ones and the renewal stand in the card of the explanations.
+function wtCards(): HTMLElement[] {
   const kept = st.proposals;
   if (kept !== wt.drawn) {
     wt.drawn = kept;
     wt.saved.clear();
   }
   if (kept === undefined) {
-    return [];
+    return wtReadings([]);
   }
   const made = kept === null || kept === 'unreadable' ? null : kept;
   const shown = (made?.proposals ?? []).map((proposal, index) => ({ proposal, id: `prop-${made?.renewed_at}-${index}` }))
     .filter(({ proposal }) => proposal.open && wtOfFilter(proposal));
-  const card = stCard('Proposals', shown.length, `From the jobs of the 30 days up to the last renewal, whatever weeks are chosen.${state.filter === '' ? '' : ' The amounts include the jobs of other workspaces.'}`, 'st-proposals');
   const none = wtNoProposal(kept, shown.length);
-  if (kept === 'unreadable') {
-    card.querySelector('.st-count')?.remove();
-  }
-  if (made !== null && made.error !== null) {
-    card.append(el('p', 'err-text fs13 wt-tried', `Could not renew the proposals on ${localDay(made.tried_at)}: ${made.error}`));
-  }
+  const failed = made === null || made.error === null ? [] : [el('p', 'err-text fs13 wt-tried', `Could not renew the proposals on ${localDay(made.tried_at)}: ${made.error}`)];
+  const answered = made === null || made.proposals === null ? [] : wtAnswered(made);
+  const renewed = (start: 'Renewed' | 'Proposals renewed'): HTMLElement[] => (made === null || made.renewed_at === null ? []
+    : [el('p', 'muted fs13', `${start} ${localTime(made.renewed_at).slice(0, 16)} from ${counted(made.jobs ?? 0, 'job')} by ${made.model ?? ''} · ${wtAmount(made.cost ?? { usd: null, complete: false }, 'price not known')}`)]);
+  const others = state.filter === '' ? '' : ' The amounts include the jobs of other workspaces.';
   if (none !== undefined) {
-    card.append(el('p', 'fs13', none));
-  } else {
-    const list = el('ol', 'wt-proposals');
-    list.append(...shown.map(({ proposal, id }) => wtProposal(proposal, id, wtOpenButtons(proposal))));
-    card.append(list);
+    // An answered proposal can be of an earlier renewal than the last one.
+    const about = answered.length === 0 ? [] : [el('p', 'muted fs13', `Each answered proposal is from the jobs of the 30 days up to its renewal, whatever weeks are chosen.${others}`)];
+    return wtReadings([...failed, el('p', 'fs13', none), ...about, ...answered, ...renewed('Proposals renewed')]);
   }
-  if (made !== null && made.proposals !== null) {
-    card.append(...wtAnswered(made));
-  }
-  if (made !== null && made.renewed_at !== null) {
-    card.append(el('p', 'muted fs13', `Renewed ${localTime(made.renewed_at).slice(0, 16)} from ${counted(made.jobs ?? 0, 'job')} by ${made.model ?? ''} · ${wtAmount(made.cost ?? { usd: null, complete: false }, 'price not known')}`));
-  }
-  return [card];
+  const card = stCard('Proposals', shown.length, `From the jobs of the 30 days up to the last renewal, whatever weeks are chosen.${others}`, 'st-proposals');
+  const list = el('ol', 'wt-proposals');
+  list.append(...shown.map(({ proposal, id }) => wtProposal(proposal, id, wtOpenButtons(proposal))));
+  card.append(...failed, list, ...answered, ...renewed('Renewed'));
+  return [card, ...wtReadings([])];
 }

@@ -372,7 +372,7 @@ const actionResult = (result: unknown): ActionResult => (result !== null && type
 
 // The note of a completed job says what of it stays. Without one nothing is added.
 const withNote = (text: string, note: string | undefined): string => (typeof note === 'string' && note.trim() !== '' ? `${text} ${note}` : text);
-const RESULTS_STAY = 'Its results stay in Stats, under Jobs.';
+const RESULTS_STAY = 'Its results stay in Stats, under Tickets.';
 
 // A successful HTTP response can report a failed job action.
 function describeOutcome(action: string, result: unknown, earlyStep: boolean): Outcome {

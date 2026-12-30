@@ -511,7 +511,7 @@ the folder `$SF_OUT`, and a later one reads them in `$SF_FILES`, in a folder wit
 - **How you see them.** The job's page shows a picture, a player for a sound (WAV, MP3 or Ogg) and the
   beginning of a text, each under its step, and **Download** beside every file. A click on the
   picture opens it in a new tab. After **Archive** the same stands in the results of the run: in
-  **Stats**, under Jobs, a completed run has the link **View results**.
+  **Stats**, under Tickets, a completed run has the link **View results**.
 
 A step with skills can leave files too, for example a report. Name them in `files`, as for a command:
 

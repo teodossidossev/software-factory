@@ -166,6 +166,9 @@ export interface GoalsOverview {
   first_pointed_week: string | null;
   // Twelve Mondays through the current week, newest first.
   weeks: GoalsOverviewWeek[];
+  // The measures of the week before, from its Monday through the weekday and wall-clock time of
+  // generated_at. A landing at that moment counts. Null means that nothing supplies the measure.
+  last_week_by_now: { completed: number; actions_per_task: number | null; cost_per_point: number | null; factory_median_start_to_landed_h: number | null };
 }
 
 export interface GoalsPayload {
@@ -323,23 +326,39 @@ function groupWeek(tickets: readonly GoalsTicket[]): GoalsGroupWeek {
   return { completed: tickets.length, median_start_to_ready_h: hours((ticket) => ticket.first_ready), median_start_to_landed_h: hours((ticket) => ticket.landed_at) };
 }
 
-function overviewOf(now: Date, byWeek: ReadonlyMap<string, GoalsTicket[]>, week: (monday: string) => GoalsWeek): GoalsOverview {
+const factoryWeek = (tickets: readonly GoalsTicket[]): GoalsGroupWeek => groupWeek(tickets.filter((ticket) => ticket.workspace === FACTORY_WORKSPACE));
+const actionsPerTask = ({ actions, completed }: Pick<GoalsWeek, 'actions' | 'completed'>): number | null =>
+  (completed === 0 ? null : (actions.say + actions.settle + actions.accept + actions.quick_fix) / completed);
+
+// The same local weekday and wall-clock time a week before. Of a repeated local time a Date takes the
+// earlier instant, and a time in a clock gap moves on by the length of the gap.
+const weekBefore = (now: Date): Date =>
+  new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7, now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
+
+// week makes the numbers of the given Tasks of a Monday.
+function overviewOf(now: Date, byWeek: ReadonlyMap<string, GoalsTicket[]>, week: (monday: string, tickets: GoalsTicket[]) => GoalsWeek): GoalsOverview {
   const mondays = weeksBetween(firstMonday(now, OVERVIEW_WEEKS), mondayOf(now));
   const pointed = [...byWeek.entries()].filter(([, tickets]) => tickets.some((ticket) => ticket.points !== null)).map(([monday]) => monday).sort();
+  const last = firstMonday(now, 2);
+  const cutoff = weekBefore(now).getTime();
+  const byNow = week(last, (byWeek.get(last) ?? []).filter((ticket) => timeMs(ticket.landed_at) <= cutoff));
   return {
     first_pointed_week: pointed[0] ?? null,
     weeks: mondays.map((monday) => {
       const tickets = byWeek.get(monday) ?? [];
-      const all = week(monday);
-      const total = all.actions.say + all.actions.settle + all.actions.accept + all.actions.quick_fix;
+      const all = week(monday, tickets);
       return {
         week: monday,
-        factory: groupWeek(tickets.filter((ticket) => ticket.workspace === FACTORY_WORKSPACE)),
+        factory: factoryWeek(tickets),
         product: groupWeek(tickets.filter((ticket) => ticket.workspace !== FACTORY_WORKSPACE)),
-        actions: all.actions, actions_partial: all.actions_partial, actions_per_task: all.completed === 0 ? null : total / all.completed,
+        actions: all.actions, actions_partial: all.actions_partial, actions_per_task: actionsPerTask(all),
         claude_usd: all.claude_usd, to_ready: all.to_ready, to_merge: all.to_merge,
       };
     }),
+    last_week_by_now: {
+      completed: byNow.completed, actions_per_task: actionsPerTask(byNow), cost_per_point: byNow.claude_usd.per_point,
+      factory_median_start_to_landed_h: factoryWeek(byNow.tickets).median_start_to_landed_h,
+    },
   };
 }
 
@@ -432,7 +451,7 @@ export class Goals {
     const current = mondayOf(now);
     const mondays = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current);
     const weeks = mondays.map((week) => weekOf(week, byWeek.get(week) ?? [], delivery, now));
-    const overview = overviewOf(now, byWeek, (monday) => weeks.find((week) => week.week === monday) ?? weekOf(monday, [], delivery, now));
+    const overview = overviewOf(now, byWeek, (monday, landed) => weekOf(monday, landed, delivery, now));
     return {
       generated_at: now.toISOString(), local_date: dateOf(now), workspace, workspaces: await this.#jobs.workspaceNames(), weeks, overview,
       coverage: { completed: tickets.length, pointed: tickets.filter((ticket) => ticket.points !== null).length, undated: undated.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`)) },

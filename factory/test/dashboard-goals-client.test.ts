@@ -1,13 +1,14 @@
 // The weekly delivery on Stats, in goals.js, run under node:vm against the fake page of
 // test/support/fake-dom.ts: #goals opens Stats in the same history entry; api/goals is read with the
 // workspace of the top bar, and an older answer after a newer request is ignored; the period (6 or 12
-// weeks) reads it no second time; the four weekly tiles of this week beside the previous one, each kept
-// with what would supply it when its measure is missing; the three charts oldest first; the closed
-// disclosure with the tables of the weeks shown joined by week, the measured and the not measured yet
+// weeks) reads it no second time; the four weekly tiles of this week beside the last one up to the same
+// time, a dash for what is not known; the three charts oldest first; the closed disclosure with the tables
+// of the weeks shown joined by week, what the tiles are made of or what would supply a missing measure, the
+// measured and the not measured yet
 // lists (first-plan intervals with unpointed and estimated durations, cost per point with missing
 // points or usage and a measured zero, budget calibration sparse or usable, findings of human reviews
 // measured zero, linked bugs mature or incomplete), the coverage and the budget calibration; a week's
-// Tasks in a labelled side panel (timestamps, estimated first writes, what closes it and where the
+// tickets in a labelled side panel (timestamps, estimated first writes, what closes it and where the
 // focus goes then); a failed read, Retry and an empty selection. Script checks, not browser
 // acceptance. The page itself, its two reads, the tile of the cost and the jobs:
 // dashboard-stats-client.test.ts.
@@ -54,8 +55,10 @@ const group = (completed: number, ready: number | null = null, landed: number | 
 function overviewWeek(day: string, extra: Record<string, unknown> = {}) {
   return { week: day, factory: group(0), product: group(0), actions: NO_ACTIONS, actions_partial: 0, actions_per_task: null, claude_usd: series(), to_ready: interval(), to_merge: interval(), ...extra };
 }
+// The last week up to the same time: nothing landed in it.
+const NOTHING_BY_NOW: { completed: number; actions_per_task: number | null; cost_per_point: number | null; factory_median_start_to_landed_h: number | null } = { completed: 0, actions_per_task: null, cost_per_point: null, factory_median_start_to_landed_h: null };
 // The 12 weeks, the given ones replaced.
-const overview = (weeks: Record<string, Record<string, unknown>>, first: string | null = null) => ({ first_pointed_week: first, weeks: MONDAYS.map((day) => overviewWeek(day, weeks[day] ?? {})) });
+const overview = (weeks: Record<string, Record<string, unknown>>, first: string | null = null, byNow = NOTHING_BY_NOW) => ({ first_pointed_week: first, last_week_by_now: byNow, weeks: MONDAYS.map((day) => overviewWeek(day, weeks[day] ?? {})) });
 
 // A-2 landed on the target, without points or a first write.
 const A2 = ticket('A-2', {
@@ -76,7 +79,7 @@ function payload(extra: Record<string, unknown> = {}) {
   return {
     generated_at: '2026-11-12T12:05:00.000Z', local_date: '2026-11-12', workspace: null, workspaces: ['app', 'web'],
     weeks: [week('2026-11-09', []), EARLY],
-    // The same two app Tasks in the product group of 2026-11-02.
+    // The same two app tickets in the product group of 2026-11-02.
     overview: overview({ '2026-11-02': { product: group(2, 23, 24.5), actions: EARLY.actions, actions_partial: 1, actions_per_task: 2, claude_usd: EARLY.claude_usd, to_merge: EARLY.to_merge, to_ready: EARLY.to_ready } }),
     coverage: { completed: 2, pointed: 1, undated: [{ workspace: 'app', ticket: 'A-4' }] },
     notes: { truncated: 3, unreadable: 1, events_skipped: 0 },
@@ -202,8 +205,7 @@ test('goals client: #goals opens Stats with #stats in its place (no new history 
   goalsReads(page)[0]!.respond(200, payload());
   await page.flush();
   assert.deepEqual([page.document.activeElement, heading(page).getAttribute('tabindex'), heading(page).textContent], [heading(page), '-1', 'Stats']);
-  // One title, a one-line lede; the choice of a workspace is the bar's alone.
-  assert.equal(root(page).querySelector('.st-lede')!.textContent, 'Weekly delivery, jobs and warnings.');
+  // The choice of a workspace is the bar's alone.
   assert.deepEqual(root(page).querySelectorAll('select'), []);
   await pick(page, 'web');
   await pick(page, 'app');
@@ -214,13 +216,13 @@ test('goals client: #goals opens Stats with #stats in its place (no new history 
   await page.flush();
   reads[1]!.respond(200, payload({ workspace: 'web' }));
   await page.flush();
-  assert.match(body(page).textContent, /No recorded landings in app yet: the charts fill in once a Task lands\./);
+  assert.match(body(page).textContent, /No recorded landings in app yet: the charts fill in once a ticket lands\./);
   buttonOf(page, 'Refresh').click();
   await page.flush();
   assert.equal(goalsReads(page).at(-1)!.path, 'api/goals?workspace=app');
 });
 
-// This week: 44 factory and 2 product landings; last week 41 factory ones.
+// This week: 44 factory and 2 product landings; last week 41 factory ones, 30 of them up to the same time.
 const HEADLINE = overview({
   '2026-11-09': {
     factory: group(44, 1.2, 1.7), product: group(2, 1, 6.9), actions: { say: 24, settle: 15, accept: 26, quick_fix: 0 }, actions_partial: 3, actions_per_task: 65 / 46,
@@ -230,62 +232,82 @@ const HEADLINE = overview({
   '2026-10-26': { factory: group(10, null, 3) },
   '2026-10-19': { factory: group(20, 0.5, 2) },
   '2026-09-21': { factory: group(5, 1, 1), product: group(1, 4, 40) },
-}, '2026-11-09');
+}, '2026-11-09', { completed: 30, actions_per_task: 0.5, cost_per_point: 4.8, factory_median_start_to_landed_h: 9 });
+const CURRENT = 'This week so far';
+// The cell "Claude USD" of this week.
+const costCell = (page: Page): string => rowsOf(sectionOf(page, 'Weekly delivery').querySelector('table')!)[0]![5]!;
 
-test('goals client: the four weekly tiles, this week so far beside the previous week, in both periods: landings by group, actions per Task with their breakdown and partial counts, the recorded cost per point and the factory median', async () => {
-  const page = await openGoals(payload({ overview: HEADLINE }));
+test('goals client: the four weekly tiles, this week beside the last one up to the same time and not beside the whole of it, in both periods; what they are made of stands in the weekly details: landings by group, the actions with their partial counts, the subtotal, tickets and points of the cost with the note of the first week, the median to Review', async () => {
+  const weeks = [week('2026-11-09', [ticket('T-1')], { claude_usd: HEADLINE.weeks[0]!.claude_usd }), EARLY];
+  const page = await openGoals(payload({ weeks, overview: HEADLINE }));
   const shown = [
-    'Landed Tasks46This week so far: 44 in the factory, 2 in products; previous week 41',
-    'Your actions per landed Task1.41This week so far, 65 in all: 24 messages, 15 settled, 26 accepts; 3 of 46 Tasks with partial counts; previous week 0.66',
-    'Recorded cost per story point$5.97This week so far, $895 for 29 Tasks with 150 points; the first week with points; previous week $5.00',
-    'Start to landing, factory median1.7 hThis week so far; to ready 1.2 h; previous week 2.7 h',
+    'Landed tickets46this week · 30 last week by now', 'Your actions per landed ticket1.41this week · 0.50 last week', 'Cost per point$5.97this week · $4.80 last week', 'From Start to landing1.7 hthis week · 9.0 h last week',
   ];
   assert.deepEqual(tiles(page), shown);
+  const details = [
+    'Landed tickets. 44 in software-factory, 2 in other workspaces.',
+    'Your actions per landed ticket. 65 in all: 24 messages, 15 settled, 26 accepts, 0 quick fixes; 3 of 46 tickets with partial counts.',
+    'From Start to landing. The median of the tickets in software-factory; to Review 1.2 h.',
+  ];
+  assert.deepEqual(listOf(page, CURRENT), details);
+  assert.match(costCell(page), /^\$5\.97 \/ pt.*\$895 for 29 tickets with 150 points; the first week with points$/);
   await period(page, 12);
-  assert.deepEqual(tiles(page), shown);
-  // The group counts in bold.
-  assert.deepEqual(body(page).querySelectorAll('.st-tile-sub b').map((node) => node.textContent), ['44', '2']);
-  // A quick fix said once there is one.
-  const later = structuredClone(HEADLINE);
-  later.first_pointed_week = '2026-11-02';
-  later.weeks[0]!.actions = { say: 24, settle: 15, accept: 25, quick_fix: 1 };
-  const again = await openGoals(payload({ overview: later }));
-  assert.equal(tiles(again)[2], 'Recorded cost per story point$5.97This week so far, $895 for 29 Tasks with 150 points; previous week $5.00');
-  assert.equal(tiles(again)[1], 'Your actions per landed Task1.41This week so far, 65 in all: 24 messages, 15 settled, 25 accepts, 1 quick fixes; 3 of 46 Tasks with partial counts; previous week 0.66');
+  assert.deepEqual([tiles(page), listOf(page, CURRENT)], [shown, details]);
+  // The note goes with the first week; another week's cell has no subtotal.
+  const again = await openGoals(payload({ weeks, overview: { ...HEADLINE, first_pointed_week: '2026-11-02' } }));
+  assert.match(costCell(again), /\$895 for 29 tickets with 150 points$/);
+  assert.doesNotMatch(rowsOf(sectionOf(again, 'Weekly delivery').querySelector('table')!)[1]![5]!, / for /);
 });
 
-test('goals client: a tile stays when its measure is missing and says what would supply it, the known value of the previous week beside it; a measured zero shows as zero', async () => {
-  // Nothing landed this week, but in the previous one.
+test('goals client: a tile without its measure shows a dash and the weekly details say what would supply it; a comparison that is not known is a dash alone, also when a ticket landed later in that week; a measured zero shows as zero', async () => {
+  // Nothing landed this week, but in the last one.
   const before = structuredClone(HEADLINE);
   before.weeks[0] = overviewWeek('2026-11-09');
   const idle = await openGoals(payload({ overview: before }));
-  assert.deepEqual(tiles(idle), [
-    'Landed Tasks0This week so far: 0 in the factory, 0 in products; previous week 41',
-    'Your actions per landed TaskNot known yetNo Task has landed this week so far: the first one supplies this; previous week 0.66',
-    'Recorded cost per story pointNot known yetNo Task has landed this week so far: the first one with points and a recorded cost supplies this; previous week $5.00',
-    'Start to landing, factory medianNot known yetNo factory Task has landed this week so far: the first one supplies this; previous week 2.7 h',
+  assert.deepEqual(tiles(idle), ['Landed tickets0this week · 30 last week by now', 'Your actions per landed ticket–this week · 0.50 last week', 'Cost per point–this week · $4.80 last week', 'From Start to landing–this week · 9.0 h last week']);
+  assert.deepEqual(listOf(idle, CURRENT), [
+    'Landed tickets. 0 in software-factory, 0 in other workspaces.',
+    'Your actions per landed ticket. No ticket has landed this week so far: the first one supplies this.',
+    'Cost per point. No ticket has landed this week so far: the first one with points and a recorded cost supplies this.',
+    'From Start to landing. No ticket has landed in software-factory this week so far: the first one supplies this.',
   ]);
-  // A product Task alone, without points: zero actions are measured, the rest says what it needs.
+  // A ticket of another workspace alone, without points: zero actions are measured, the rest says what it needs.
   const zero = await openGoals(payload({
-    weeks: [week('2026-11-09', [ticket('A-1')], { pointed: 0 })], overview: overview({ '2026-11-09': { product: group(1, null, null), actions_per_task: 0 } }),
+    weeks: [week('2026-11-09', [ticket('A-1')], { pointed: 0, claude_usd: series({ covered: 0, unpointed: 1 }) })],
+    overview: overview({ '2026-11-09': { product: group(1, null, null), actions_per_task: 0 } }, null, { completed: 1, actions_per_task: 0, cost_per_point: 0, factory_median_start_to_landed_h: 0 }),
   }));
-  assert.deepEqual(tiles(zero), [
-    'Landed Tasks1This week so far: 0 in the factory, 1 in products; previous week 0',
-    'Your actions per landed Task0.00This week so far, 0 in all: 0 messages, 0 settled, 0 accepts',
-    'Recorded cost per story pointNot known yetNo Task that landed this week so far has points: points in its Task file at Start supply this',
-    'Start to landing, factory medianNot known yetNo factory Task has landed this week so far: the first one supplies this',
+  assert.deepEqual(tiles(zero), ['Landed tickets1this week · 1 last week by now', 'Your actions per landed ticket0.00this week · 0.00 last week', 'Cost per point–this week · $0.00 last week', 'From Start to landing–this week · 0.0 h last week']);
+  assert.deepEqual(listOf(zero, CURRENT)!.slice(1), [
+    'Your actions per landed ticket. 0 in all: 0 messages, 0 settled, 0 accepts, 0 quick fixes.',
+    'Cost per point. No ticket that landed this week so far has points: points in its plan at Start supply this.',
+    'From Start to landing. No ticket has landed in software-factory this week so far: the first one supplies this.',
   ]);
-  assert.doesNotMatch(body(zero).querySelector('.gl-tiles')!.textContent, /—|unknown/);
-  // Points without a cost, a factory Task without a valid time; a cost of zero is one.
-  const bare = await openGoals(payload({ weeks: [week('2026-11-09', [ticket('A-1')])], overview: overview({ '2026-11-09': { factory: group(1), actions_per_task: 1 } }) }));
-  assert.deepEqual(tiles(bare).slice(2), [
-    'Recorded cost per story pointNot known yetNo Task with points that landed this week so far has a recorded cost: the usage of its runs supplies this',
-    'Start to landing, factory medianNot known yetNo factory Task that landed this week so far has a valid time from its first Start: one that has supplies this',
+  // Points without a cost, a factory ticket without a valid time.
+  const bare = await openGoals(payload({ weeks: [week('2026-11-09', [ticket('A-1')], { claude_usd: series({ covered: 0, unknown: 1 }) })], overview: overview({ '2026-11-09': { factory: group(1), actions_per_task: 1 } }) }));
+  assert.deepEqual(tiles(bare).slice(2), ['Cost per point–this week · – last week', 'From Start to landing–this week · – last week']);
+  assert.deepEqual(listOf(bare, CURRENT)!.slice(2), [
+    'Cost per point. No ticket with points that landed this week so far has a recorded cost: the usage of its runs supplies this.',
+    'From Start to landing. No ticket that landed in software-factory this week so far has a valid time from its first Start: one that has supplies this.',
   ]);
-  const free = await openGoals(payload({ overview: overview({ '2026-11-09': { factory: group(1, 0, 0), actions_per_task: 1, claude_usd: series({ sum: 0, points: 3, tasks: 1, per_point: 0, covered: 1 }) } }) }));
-  assert.deepEqual(tiles(free).slice(2), [
-    'Recorded cost per story point$0.00This week so far, $0.00 for 1 Task with 3 points', 'Start to landing, factory median0.0 hThis week so far; to ready 0.0 h',
-  ]);
+  assert.doesNotMatch(costCell(bare), / for /);
+  // Everything of this week is known, a cost of zero too. Last week had two landings on its Friday, after this
+  // time of its Thursday.
+  const measured = (tasks: number) => ({ actions: { ...NO_ACTIONS, say: tasks }, claude_usd: series({ sum: 0, points: 3 * tasks, tasks, per_point: 0, covered: 1 }) });
+  const once = { claude_usd: measure(0, 1, 0), actions: { ...NO_ACTIONS, say: 1 }, actions_partial: false };
+  const friday = {
+    ...once, first_write: '2026-11-05T07:00:00.000Z', first_start: '2026-11-05T08:00:00.000Z', first_ready: '2026-11-06T07:00:00.000Z', landed_at: '2026-11-06T08:30:00.000Z',
+    merged_at: '2026-11-06T09:29:59.5+01:00', to_merge_s: 91_800, to_ready_s: 86_400, plan_approval_count: 0, plan_approval_times: [],
+  };
+  const late = { ...measured(2), to_merge: interval({ sum: 183_600, points: 6, tasks: 2, per_point: 30_600, covered: 1 }), to_ready: interval({ sum: 172_800, points: 6, tasks: 2, per_point: 28_800, covered: 1 }) };
+  const monday = { ...once, first_start: '2026-11-09T08:00:00.000Z', first_ready: '2026-11-09T08:00:00.000Z', landed_at: '2026-11-09T08:00:00.000Z', merged_at: '2026-11-09T08:00:00Z' };
+  const free = await openGoals(payload({
+    weeks: [week('2026-11-09', [ticket('A-1', monday)], measured(1)), week('2026-11-02', [ticket('A-5', friday), ticket('A-6', friday)], { ...late, actions_partial: 0 })],
+    overview: overview({ '2026-11-09': { factory: group(1, 0, 0), actions_per_task: 1, ...measured(1) }, '2026-11-02': { factory: group(2, 23, 24.5), actions_per_task: 1, ...late } }),
+  }));
+  assert.deepEqual(tiles(free), ['Landed tickets1this week · 0 last week by now', 'Your actions per landed ticket1.00this week · – last week', 'Cost per point$0.00this week · – last week', 'From Start to landing0.0 hthis week · – last week']);
+  assert.match(costCell(free), /\$0\.00 for 1 ticket with 3 points$/);
+  assert.doesNotMatch(tables(free).textContent, /supplies this|supply this/);
+  assert.deepEqual(rowsOf(sectionOf(free, 'Weekly delivery').querySelector('table')!)[1]![1], '2Show 2 tickets');
 });
 
 test('goals client: three charts for every selection, the median hours in a plot for each group; a group without a landing says so in words', async () => {
@@ -294,23 +316,21 @@ test('goals client: three charts for every selection, the median hours in a plot
     const page = await openGoals(payload({ workspace, overview: productOnly }));
     assert.equal(tiles(page).length, 4);
     assert.deepEqual(body(page).querySelectorAll('.gl-chart').map((box) => box.dataset.chart), ['landed', 'actions', 'time']);
-    assert.deepEqual(chart(page, 'time')!.querySelectorAll('h5').map((node) => node.textContent), ['Factory Tasks', 'Product Tasks']);
+    assert.deepEqual(chart(page, 'time')!.querySelectorAll('h5').map((node) => node.textContent), ['software-factory', 'Other workspaces']);
     assert.match(plot(page, 'product').textContent, /They wait for your review and merge, so they land later\./);
-    assert.match(plot(page, 'factory').textContent, /No factory Task landed in these weeks with a valid time from its first Start\./);
+    assert.match(plot(page, 'factory').textContent, /No ticket landed in software-factory in these weeks with a valid time from its first Start\./);
     assert.deepEqual([plot(page, 'factory').querySelector('svg'), plot(page, 'product').querySelector('svg') === null], [null, false]);
   }
 });
 
-test('goals client: the charts oldest first with weekly tooltips: Factory beneath Product with only the latest total labelled, actions as bars, each group\'s lines with gaps and their latest values; 12 weeks without a new read', async () => {
+test('goals client: the charts oldest first with weekly tooltips: software-factory beneath the other workspaces with only the latest total labelled, actions as bars, each group\'s lines with gaps and their latest values; 12 weeks without a new read', async () => {
   const page = await openGoals(payload({ overview: HEADLINE }));
   const landed = chart(page, 'landed')!;
-  assert.match(landed.querySelector('.st-legend')!.textContent, /^FactoryProduct workspaces$/);
-  assert.deepEqual(tips(landed), [
-    'Week of 5 Oct: 0 landed, 0 factory, 0 product', 'Week of 12 Oct: 0 landed, 0 factory, 0 product', 'Week of 19 Oct: 20 landed, 20 factory, 0 product',
-    'Week of 26 Oct: 10 landed, 10 factory, 0 product', 'Week of 2 Nov: 41 landed, 41 factory, 0 product', 'Week of 9 Nov: 46 landed, 44 factory, 2 product',
-  ]);
+  assert.deepEqual([...body(page).querySelectorAll('.gl-chart h4').map((node) => node.textContent), landed.querySelector('.st-legend')!.textContent], ['Landed tickets per week', 'Your actions per landed ticket', 'Median hours from Start', 'software-factoryOther workspaces']);
+  assert.deepEqual(tips(landed), [['5 Oct', 0, 0], ['12 Oct', 0, 0], ['19 Oct', 20, 0], ['26 Oct', 10, 0], ['2 Nov', 41, 0], ['9 Nov', 44, 2]]
+    .map(([day, own, other]) => `Week of ${day}: ${Number(own) + Number(other)} landed, ${own} in software-factory, ${other} in other workspaces`));
   assert.deepEqual(labels(landed), ['46']);
-  // The latest week: Factory first (beneath), then Product on top; earlier weeks Factory alone.
+  // The latest week: software-factory first (beneath), then the others on top; earlier weeks software-factory alone.
   const groups = landed.querySelectorAll('g');
   assert.deepEqual(groups.at(-1)!.querySelectorAll('path').map((path) => path.getAttribute('class')), ['gl-factory', 'gl-product']);
   assert.deepEqual(groups[2]!.querySelectorAll('path').map((path) => path.getAttribute('class')), ['gl-factory']);
@@ -318,12 +338,12 @@ test('goals client: the charts oldest first with weekly tooltips: Factory beneat
 
   const actions = chart(page, 'actions')!;
   assert.deepEqual(tips(actions).slice(-2), [
-    'Week of 2 Nov: 0.66 per landed Task · 27 actions: 27 messages, 0 settled, 0 accepts, 0 quick fixes',
-    'Week of 9 Nov: 1.41 per landed Task · 65 actions: 24 messages, 15 settled, 26 accepts, 0 quick fixes · 3 Tasks with partial counts',
+    'Week of 2 Nov: 0.66 per landed ticket · 27 actions: 27 messages, 0 settled, 0 accepts, 0 quick fixes',
+    'Week of 9 Nov: 1.41 per landed ticket · 65 actions: 24 messages, 15 settled, 26 accepts, 0 quick fixes · 3 tickets with partial counts',
   ]);
-  assert.equal(tips(actions)[0], 'Week of 5 Oct: no Task landed');
+  assert.equal(tips(actions)[0], 'Week of 5 Oct: no ticket landed');
   assert.deepEqual([actions.querySelectorAll('path').map((path) => path.getAttribute('class')), labels(actions)], [['gl-actions', 'gl-actions'], ['1.41']]);
-  assert.match(actions.textContent, /3 Tasks of these weeks have partial counts/);
+  assert.match(actions.textContent, /3 tickets of these weeks have partial counts/);
 
   // The factory: to landed measured in four of the six weeks, with a gap at 26 Oct for readiness.
   const factory = plot(page, 'factory');
@@ -332,9 +352,10 @@ test('goals client: the charts oldest first with weekly tooltips: Factory beneat
   assert.equal((lines[0]!.getAttribute('d')!.match(/M/g) ?? []).length, 1);
   assert.equal((lines[1]!.getAttribute('d')!.match(/M/g) ?? []).length, 2);
   assert.equal(factory.querySelectorAll('circle').length, 4 + 3);
-  assert.deepEqual(labels(factory), ['1.7 h to landed', '1.2 h to ready']);
-  assert.equal(tips(factory)[3], 'Week of 26 Oct: 10 factory Tasks · median 3.0 h to landed, unknown to ready');
-  assert.deepEqual(labels(plot(page, 'product')), ['6.9 h to landed', '1.0 h to ready']);
+  assert.deepEqual([labels(factory), factory.querySelector('.st-legend')!.textContent], [['1.7 h to landed', '1.2 h to Review'], 'to landedto Review']);
+  assert.equal(tips(factory)[3], 'Week of 26 Oct: 10 tickets in software-factory · median 3.0 h to landed, unknown to Review');
+  assert.deepEqual(tips(plot(page, 'product')).slice(-2), ['Week of 2 Nov: no ticket landed in other workspaces', 'Week of 9 Nov: 2 tickets in other workspaces · median 6.9 h to landed, 1.0 h to Review']);
+  assert.deepEqual(labels(plot(page, 'product')), ['6.9 h to landed', '1.0 h to Review']);
   const dates = (box: FakeElement): string[] => box.querySelectorAll('text').filter((text) => (text.getAttribute('class') ?? '').includes('gl-date')).map((text) => text.textContent);
   assert.deepEqual(dates(landed), ['5 Oct', '12 Oct', '19 Oct', '26 Oct', '2 Nov', '9 Nov']);
 
@@ -342,11 +363,11 @@ test('goals client: the charts oldest first with weekly tooltips: Factory beneat
   await period(page, 12);
   assert.equal(goalsReads(page).length, 1);
   assert.deepEqual([find(page, 'weeks-6').getAttribute('aria-pressed'), find(page, 'weeks-12').getAttribute('aria-pressed')], ['false', 'true']);
-  assert.equal(root(page).querySelector('.st-dates')!.textContent, '24 Aug to 12 Nov 2026');
+  assert.equal(root(page).querySelector('.st-dates')!.textContent, '24 Aug to 12 Nov 2026 · weekly delivery read at 14:05');
   assert.equal(tips(chart(page, 'landed')!).length, 12);
-  assert.equal(tips(chart(page, 'landed')!)[0], 'Week of 24 Aug: 0 landed, 0 factory, 0 product');
+  assert.equal(tips(chart(page, 'landed')!)[0], 'Week of 24 Aug: 0 landed, 0 in software-factory, 0 in other workspaces');
   assert.deepEqual(dates(chart(page, 'landed')!), ['31 Aug', '14 Sep', '28 Sep', '12 Oct', '26 Oct', '9 Nov']);
-  assert.deepEqual(labels(plot(page, 'product')), ['6.9 h to landed', '1.0 h to ready']);
+  assert.deepEqual(labels(plot(page, 'product')), ['6.9 h to landed', '1.0 h to Review']);
   assert.equal(plot(page, 'product').querySelectorAll('circle').length, 4);
   // No element of the page has a style attribute (the CSP has no unsafe-inline).
   assert.deepEqual(root(page).querySelectorAll('[style]'), []);
@@ -375,22 +396,24 @@ function measuredPayload(extra: Partial<Record<Parts, Record<string, unknown>>> 
   });
 }
 
+const NO_WRITE = '1 ticket without a recorded first plan write or a stored plan check (the factory records a write of the plan; a plan check stands in for an older one)';
+
 test('goals client: measured over the weeks shown: unpointed usable and estimated durations, a measured zero cost per point with Codex in tokens, findings of human reviews measured zero, linked bugs of the mature weeks with the open ones\' partial count', async () => {
   const page = await openGoals(measuredPayload());
   assert.deepEqual(listOf(page, 'Measured over these weeks'), [
-    'Time from the first plan to landing. 40m per point over 1 Task with points; 2 usable durations, 1 estimated from the first Task check; 1 Task without a recorded first Task write or a stored Task check (the factory records a write of the Task file; a Task check stands in for an older one).',
-    'Time from the first plan to ready. 40m per point over 1 Task with points; 1 usable duration; 1 Task without a recorded first Task write or a stored Task check (the factory records a write of the Task file; a Task check stands in for an older one); 1 Task never ready.',
-    'Claude cost per story point. $0.00 over 1 Task with 3 points; 2 unknown measurements; Codex tokens not measured for a Task with points yet.',
-    'Findings from human reviews. 0 on 1 of 3 merged Tasks; 1 pending (recorded once the merge request is merged and archived).',
+    `Time from the first plan to landing. 40m per point over 1 ticket with points; 2 usable durations, 1 estimated from the first plan check; ${NO_WRITE}.`,
+    `Time from the first plan to ready. 40m per point over 1 ticket with points; 1 usable duration; ${NO_WRITE}; 1 ticket never ready.`,
+    'Claude cost per story point. $0.00 over 1 ticket with 3 points; 2 unknown measurements; Codex tokens not measured for a ticket with points yet.',
+    'Findings from human reviews. 0 on 1 of 3 merged tickets; 1 pending (recorded once the merge request is merged and archived).',
     'Recorded linked bugs. 0 in 1 week whose 30-day windows have closed; 1 week whose 30-day bug window is still open; 1 known so far in those weeks.',
   ]);
   assert.deepEqual(listOf(page, 'Not measured yet'), ['Budget calibration. Choose a workspace in the top bar: thresholds are computed for one workspace at a time.']);
   // An unpointed duration alone is usable: measured, with no time per point yet.
   const unpointed = await openGoals(measuredPayload({ earlier: { to_merge: interval({ unpointed: 1, estimated: 1, covered: 0 }) } }));
-  assert.match(listOf(unpointed, 'Measured over these weeks')![0]!, /^Time from the first plan to landing\. no Task with points has one yet; 2 usable durations, 2 estimated from the first Task check;/);
+  assert.match(listOf(unpointed, 'Measured over these weeks')![0]!, /^Time from the first plan to landing\. no ticket with points has one yet; 2 usable durations, 2 estimated from the first plan check;/);
   // Points recorded only from 2026-11-09: the earlier week's cost per point is not measured.
   const before = await openGoals(measuredPayload({}, { overview: { ...measuredPayload().overview, first_pointed_week: '2026-11-09' } }));
-  assert.ok(listOf(before, 'Not measured yet')!.includes('Cost per story point before 9 Nov. Points are recorded from this week; 2 of 3 Tasks in these weeks have them.'));
+  assert.ok(listOf(before, 'Not measured yet')!.includes('Cost per story point before 9 Nov. Points are recorded from this week; 2 of 3 tickets in these weeks have them.'));
 });
 
 test('goals client: not measured yet with what is missing and how to get it: no usable first-plan duration, no points or no usage, no covered review, no mature week; budget calibration sparse or usable for the chosen workspace', async () => {
@@ -405,16 +428,16 @@ test('goals client: not measured yet with what is missing and how to get it: no 
   }));
   assert.equal(listOf(missing, 'Measured over these weeks'), undefined);
   assert.deepEqual(listOf(missing, 'Not measured yet'), [
-    'Time from the first plan to landing. No Task of these weeks has a usable duration: 1 Task without a recorded first Task write or a stored Task check (the factory records a write of the Task file; a Task check stands in for an older one); 2 Tasks whose first write comes after its end.',
-    'Time from the first plan to ready. No Task of these weeks has a usable duration: 1 Task without a recorded first Task write or a stored Task check (the factory records a write of the Task file; a Task check stands in for an older one); 1 Task never ready; 1 Task whose first write comes after its end.',
-    'Cost per story point. No Task of these weeks has points: a job freezes the points of its Task file when it starts.',
+    `Time from the first plan to landing. No ticket of these weeks has a usable duration: ${NO_WRITE}; 2 tickets whose first write comes after its end.`,
+    `Time from the first plan to ready. No ticket of these weeks has a usable duration: ${NO_WRITE}; 1 ticket never ready; 1 ticket whose first write comes after its end.`,
+    'Cost per story point. No ticket of these weeks has points: a job freezes the points of its plan when it starts.',
     'Budget calibration. Choose a workspace in the top bar: thresholds are computed for one workspace at a time.',
-    'Findings from human reviews. No merged Task of these weeks has its review threads recorded yet: 1 pending (recorded once the merge request is merged and archived); 1 without a readable record.',
-    'Recorded linked bugs. A week counts once every Task has a host merge time, readable links and a closed 30-day window: 1 Task without a host merge time; 1 links file that could not be read; 1 week whose 30-day bug window is still open; 2 known so far in those weeks.',
+    'Findings from human reviews. No merged ticket of these weeks has its review threads recorded yet: 1 pending (recorded once the merge request is merged and archived); 1 without a readable record.',
+    'Recorded linked bugs. A week counts once every ticket has a host merge time, readable links and a closed 30-day window: 1 ticket without a host merge time; 1 links file that could not be read; 1 week whose 30-day bug window is still open; 2 known so far in those weeks.',
   ]);
   // Points without usage.
   const unused = await openGoals(measuredPayload({ earlier: { claude_usd: series({ covered: 0, unknown: 1 }) } }));
-  assert.ok(listOf(unused, 'Not measured yet')!.includes('Cost per story point. No Task with points has recorded Claude usage: the SDK reports the cost of each run.'));
+  assert.ok(listOf(unused, 'Not measured yet')!.includes('Cost per story point. No ticket with points has recorded Claude usage: the SDK reports the cost of each run.'));
 
   // The chosen workspace's calibration: a usable cohort measured, its zero median kept in the table.
   const usable = await openGoals(measuredPayload());
@@ -440,21 +463,21 @@ test('goals client: not measured yet with what is missing and how to get it: no 
 test('goals client: the tables, closed at first, of the Mondays shown newest first joined by week: an empty Monday says so, nothing unavailable; no table by engine; open across a period change', async () => {
   const page = await openGoals();
   assert.equal(tables(page).open, false);
-  assert.equal(tables(page).querySelector('summary')!.textContent, 'Show the numbers as a table');
+  assert.equal(tables(page).querySelector('summary')!.textContent, 'All the numbers as tables');
   await openTables(page);
   const weekly = sectionOf(page, 'Weekly delivery');
   assert.match(weekly.textContent, /Weeks start on Monday, local time/);
   assert.match(weekly.textContent, /Claude USD is the SDK's API-equivalent cost; Codex usage is in tokens\./);
-  assert.match(weekly.textContent, /Elapsed time runs from the first recorded Task write before the first Start \(writes outside the factory included\); without one, from the start of the first stored Task check, counted as estimated\./);
+  assert.match(weekly.textContent, /Elapsed time runs from the first recorded plan write before the first Start \(writes outside the factory included\); without one, from the start of the first stored plan check, counted as estimated\./);
   const table = weekly.querySelector('table')!;
   assert.deepEqual(table.querySelectorAll('thead th').map((th) => th.textContent), [
-    'Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept',
+    'Week', 'Tickets', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept',
     'Implementer answers', 'Coordinator answers', 'Plan approvals', 'Findings of human MR reviews', 'Recorded linked bugs',
   ]);
   const rows = rowsOf(table);
-  // The six Mondays: 2026-11-09 without Tasks and four before the payload's first week.
-  const none = 'No Tasks landed';
-  assert.deepEqual(rows.map((cells) => cells.slice(0, 2)), [['2026-11-09', none], ['2026-11-02', '2Show 2 Tasks'], ['2026-10-26', none], ['2026-10-19', none], ['2026-10-12', none], ['2026-10-05', none]]);
+  // The six Mondays: 2026-11-09 without tickets and four before the payload's first week.
+  const none = 'No tickets landed';
+  assert.deepEqual(rows.map((cells) => cells.slice(0, 2)), [['2026-11-09', none], ['2026-11-02', '2Show 2 tickets'], ['2026-10-26', none], ['2026-10-19', none], ['2026-10-12', none], ['2026-10-05', none]]);
   assert.equal(rows[0]!.length, 2);
   assert.equal((table.querySelectorAll('tbody > tr')[0]!.children as FakeElement[])[1]!.getAttribute('colspan'), '14');
   assert.deepEqual(rows[1]!.slice(2), [
@@ -491,7 +514,7 @@ test('goals client: the estimated first writes: a positive count in each interva
   const [row] = rowsOf(sectionOf(page, 'Weekly delivery').querySelector('table')!);
   assert.deepEqual(row!.slice(3, 5), ['16.5h / pt6 pt · 100% covered · 3 estimated', '8.0h / pt3 pt · 50% covered · 1 unknown']);
   assert.equal(row![6], '4k / pt3 pt · 50% covered · 1 partial · 4 unknown');
-  // No Task with points among the usable ones: the count of the estimates stands without a value per point.
+  // No ticket with points among the usable ones: the count of the estimates stands without a value per point.
   const bare = await openGoals(payload({
     weeks: [week(day, [ticket('A-4', { points: null, first_write_estimated: true, to_ready_s: null })], {
       to_merge: interval({ covered: 0, unpointed: 1, estimated: 1 }), to_ready: interval({ covered: 0, unknown: 1, estimated: 0 }),
@@ -501,18 +524,18 @@ test('goals client: the estimated first writes: a positive count in each interva
   assert.deepEqual(rowsOf(sectionOf(bare, 'Weekly delivery').querySelector('table')!)[0]!.slice(3, 5), ['0 pt · 0% covered · 1 estimated · 1 without points', '0 pt · 0% covered · 1 unknown']);
 });
 
-test('goals client: "Show N Tasks" opens a labelled side panel of the week\'s Tasks with their fields as labelled values (estimated first write, host merge time verbatim); Close and Escape restore the toggle\'s focus; a second Escape goes back to the board', async () => {
+test('goals client: "Show N tickets" opens a labelled side panel of the week\'s tickets with their fields as labelled values (estimated first write, host merge time verbatim); Close and Escape restore the toggle\'s focus; a second Escape goes back to the board', async () => {
   const page = await openGoals(payload({ weeks: [week('2026-11-09', []), { ...EARLY, tickets: [ticket('A-1', { first_write_estimated: true, claude_usd: measure(0, 2, 0) }), A2] }] }));
   await openTables(page);
   assert.equal(root(page).querySelector('.gl-panel'), null);
-  const toggle = root(page).querySelectorAll('button').find((node) => node.textContent === 'Show 2 Tasks')!;
+  const toggle = root(page).querySelectorAll('button').find((node) => node.textContent === 'Show 2 tickets')!;
   assert.equal(toggle.getAttribute('aria-haspopup'), 'dialog');
   toggle.click();
   await page.flush();
   const panel = root(page).querySelector('.gl-panel')!;
   assert.deepEqual([panel.tagName, panel.getAttribute('role'), panel.getAttribute('aria-labelledby')], ['ASIDE', 'dialog', 'gl-panel-title']);
   assert.equal(panel.querySelector('h3')!.id, 'gl-panel-title');
-  assert.equal(panel.querySelector('h3')!.textContent, '2 Tasks landed in the week of 2 Nov 2026');
+  assert.equal(panel.querySelector('h3')!.textContent, '2 tickets landed in the week of 2 Nov 2026');
   assert.equal(page.document.activeElement?.textContent, 'Close');
   const items = panel.querySelectorAll('article');
   assert.deepEqual(items.map((item) => item.querySelector('h4')!.textContent), ['app/A-1', 'app/A-2']);
@@ -522,13 +545,13 @@ test('goals client: "Show N Tasks" opens a labelled side panel of the week\'s Ta
     return terms.map((term, index) => [term, values[index]!]);
   };
   assert.deepEqual(fields(items[0]!), [
-    ['Points', '3'], ['Runs', '2'], ['First Task write', '2026-11-02 09:00 (estimated: first Task check)'], ['First Start', '2026-11-02 10:00'], ['First ready', '2026-11-03 09:00'],
+    ['Points', '3'], ['Runs', '2'], ['First plan write', '2026-11-02 09:00 (estimated: first plan check)'], ['First Start', '2026-11-02 10:00'], ['First ready', '2026-11-03 09:00'],
     ['Observed landing', '2026-11-04 10:30 (merge request)'], ['Exact host merge time', '2026-11-04T09:29:59.5+01:00'], ['Write → ready', '1.0d'], ['Write → landing', '2.1d'],
     ['Claude USD', '$0.00'], ['Claude tokens', '1.5M'], ['Codex tokens', 'unknown'], ['Say / Settle / Accept / Quick fix', '2 / 1 / 1 / 0 (partial)'], ['Findings at Accept', '2'],
     ['Implementer answers', '2 · 1.5h'], ['Coordinator answers', '1 · time unavailable'], ['Plan approvals', '2 (2026-11-02 09:30, 2026-11-03 08:00)'],
   ]);
-  assert.deepEqual(fields(items[1]!).filter(([term]) => ['Points', 'First Task write', 'Observed landing', 'Exact host merge time', 'Write → landing', 'Findings at Accept'].includes(term)), [
-    ['Points', 'no points'], ['First Task write', 'unknown'], ['Observed landing', '2026-11-04 10:30 (on the target)'], ['Exact host merge time', 'Unknown'],
+  assert.deepEqual(fields(items[1]!).filter(([term]) => ['Points', 'First plan write', 'Observed landing', 'Exact host merge time', 'Write → landing', 'Findings at Accept'].includes(term)), [
+    ['Points', 'no points'], ['First plan write', 'unknown'], ['Observed landing', '2026-11-04 10:30 (on the target)'], ['Exact host merge time', 'Unknown'],
     ['Write → landing', 'unknown'], ['Findings at Accept', '2 (partial, 1 unknown)'],
   ]);
   assert.doesNotMatch(panel.textContent, /engine/i);
@@ -607,9 +630,9 @@ test('goals client: the coverage counts the landings of the shown weeks; the mer
   const page = await openGoals(payload({ weeks: [EARLY, week('2026-09-07', [ticket('A-9')])], coverage: { completed: 3, pointed: 2, undated: [{ workspace: 'app', ticket: 'A-4' }] } }));
   await openTables(page);
   const counts = (): string[] => sectionOf(page, 'Coverage').querySelectorAll('.st-tile').map((tile) => tile.textContent);
-  assert.deepEqual(counts(), ['Tasks landed2in these six weeks', 'With points2in these six weeks', 'Merged, landing time unknown1in the whole scan, outside the weeks']);
+  assert.deepEqual(counts(), ['Tickets landed2in these six weeks', 'With points2in these six weeks', 'Merged, landing time unknown1in the whole scan, outside the weeks']);
   await period(page, 12);
-  assert.deepEqual(counts(), ['Tasks landed3in these twelve weeks', 'With points3in these twelve weeks', 'Merged, landing time unknown1in the whole scan, outside the weeks']);
+  assert.deepEqual(counts(), ['Tickets landed3in these twelve weeks', 'With points3in these twelve weeks', 'Merged, landing time unknown1in the whole scan, outside the weeks']);
   const coverage = sectionOf(page, 'Coverage');
   assert.match(coverage.textContent, /Merged without an observed landing time, in the whole scan: app\/A-4\./);
   assert.match(coverage.textContent, /The whole scan, of every week: 3 older jobs left out \(scan limit\); 1 file could not be read\./);
@@ -676,7 +699,7 @@ test('goals client: the budget calibration: the prompt for every workspace; the 
   await page.flush();
   const empty = sectionOf(page, 'Budget calibration');
   assert.equal(empty.querySelector('table'), null);
-  assert.match(empty.textContent, /No run of web with story points landed in this window: give its Tasks points \(points: in the Task file\) and land them to fill this table\./);
+  assert.match(empty.textContent, /No run of web with story points landed in this window: give its tickets points \(points: in the plan\) and land them to fill this table\./);
   assert.match(empty.textContent, /2 runs without points · 1 merged run without a landing time/);
   assert.match(empty.textContent, /Scan complete\./);
   // Back to every workspace: the prompt.
@@ -697,17 +720,17 @@ test('goals client: a failed read with Retry; without a recorded landing the til
   assert.equal(goalsReads(page).length, 2);
   goalsReads(page)[1]!.respond(200, payload({ weeks: [], overview: overview({}), coverage: { completed: 0, pointed: 0, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 } }));
   await page.flush();
-  assert.match(body(page).textContent, /No recorded landings yet: the charts fill in once a Task lands\./);
+  assert.match(body(page).textContent, /No recorded landings yet: the charts fill in once a ticket lands\./);
   assert.deepEqual([tiles(page).length, body(page).querySelector('.gl-chart')], [4, null]);
   await openTables(page);
   assert.deepEqual((tables(page).querySelector('.st-numbers-body')!.children as FakeElement[]).map((child) => (child.querySelector('h3') ?? child.querySelector('h4'))!.textContent),
-    ['Weekly delivery', 'Not measured yet', 'Coverage', 'Budget calibration']);
-  assert.match(sectionOf(page, 'Weekly delivery').querySelector('.gl-empty')!.textContent, /^No Task has a recorded landing yet: a week fills in once one lands\.$/);
-  assert.equal(rowsOf(sectionOf(page, 'Weekly delivery').querySelector('table')!).every((cells) => cells[1] === 'No Tasks landed'), true);
+    ['Weekly delivery', CURRENT, 'Not measured yet', 'Coverage', 'Budget calibration']);
+  assert.match(sectionOf(page, 'Weekly delivery').querySelector('.gl-empty')!.textContent, /^No ticket has a recorded landing yet: a week fills in once one lands\.$/);
+  assert.equal(rowsOf(sectionOf(page, 'Weekly delivery').querySelector('table')!).every((cells) => cells[1] === 'No tickets landed'), true);
 
   const older = await openGoals(payload({ weeks: [week('2026-09-07', [ticket('A-9')])], overview: overview({ '2026-09-07': { product: group(1, 2, 3), actions_per_task: 1 } }) }));
   const empty = (): string[] => body(older).querySelectorAll('.gl-empty').map((node) => node.textContent);
-  assert.deepEqual(empty(), Array(2).fill('No Tasks landed in these six weeks: the last twelve weeks have some.'));
+  assert.deepEqual(empty(), Array(2).fill('No tickets landed in these six weeks: the last twelve weeks have some.'));
   assert.equal(body(older).querySelectorAll('.gl-chart').length, 3);
   await period(older, 12);
   assert.deepEqual(empty(), []);

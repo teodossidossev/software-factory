@@ -1528,6 +1528,8 @@ interface GoalsOverviewWeek {
 interface GoalsOverview {
   first_pointed_week: string | null;
   weeks: GoalsOverviewWeek[];
+  // The week before, from its Monday through the same local weekday and time as generated_at.
+  last_week_by_now: { completed: number; actions_per_task: number | null; cost_per_point: number | null; factory_median_start_to_landed_h: number | null };
 }
 
 interface GoalsPayload {

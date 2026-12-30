@@ -644,6 +644,10 @@ function onKey(event: KeyboardEvent): void {
     } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && (target.id === 'msg' || target.id === 'sf-note')) {
       event.preventDefault();
       act('say');
+    } else if (event.key === 'Escape' && !event.isComposing && skillTextShown()) {
+      // Also from the filter of Skills, which keeps its words.
+      event.preventDefault();
+      closeSkillText();
     } else if (event.key === 'Escape' && ui.screen !== 'board') {
       target.blur();
     } else if (target.id === 'cxq' && (event.key === 'ArrowDown' || event.key === 'Enter')) {

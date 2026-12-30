@@ -56,7 +56,7 @@ function openSettings(page: SettingsPage = 'workspaces'): void {
   } else if (opens) {
     closeNtAsk();
   }
-  dropSkillPanel();
+  leaveSkillText();
   stg.page = page;
   for (const each of SETTINGS_PAGES) {
     byId(`set-${each}`).hidden = each !== page;
@@ -78,19 +78,15 @@ function leaveSettings(): void {
     byId('settings').hidden = true;
     closeNtAsk();
   }
-  dropSkillPanel();
+  leaveSkillText();
 }
 
-// Every way to another page closes the panel of Skills. A SKILL.md response on its way is dropped.
-function dropSkillPanel(): void {
-  if (sk.panelSkill === null) {
-    return;
+// Every way to another page closes the SKILL.md that is open on Skills. A response on its way is dropped.
+function leaveSkillText(): void {
+  if (sk.reading !== null) {
+    dropSkillText();
+    renderSkills();
   }
-  sk.panelSkill = null;
-  sk.text = null;
-  sk.textError = null;
-  sk.textLoad += 1;
-  renderSkills();
 }
 
 const settingsShows = (page: SettingsPage): boolean => ui.screen === 'settings' && stg.page === page;

@@ -165,9 +165,9 @@ refused), and the factory's test command passed in a sandbox without network on 
     write by any session, is refused there.
     Without `bwrap` a job's turn stops; it never runs unwrapped. The agents also refuse to start
     with `SF_SANDBOX=off`.
-- **The coordinator's skills are only read.** The Coordinator column of Settings' Skills section
-  and of `sf skills` shows the skills of your own Claude Code session in the checkout
-  of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by default), from Claude Code's
+- **The coordinator's skills are only read.** The Skills page says at a skill when it is not `on`,
+  and the `coordinator` column of `sf skills` shows every skill's setting, for your own Claude Code
+  session in the checkout of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by default), from Claude Code's
   `skillOverrides` in `<checkout>/.claude/settings.local.json`. The factory writes nothing there; you
   change them with Claude Code's `/skills`. A file that is not a JSON object, or
   whose `skillOverrides` is not one, is not used (`coordinator_settings_unreadable`); a `.claude` or a

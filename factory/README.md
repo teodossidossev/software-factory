@@ -818,7 +818,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_REVIEW_EFFORT` | `high` | Reasoning effort of the Claude sessions that judge a job's code: the Claude review, the simplification pass, the last review and the Claude Task check, passed as the `effort` option of `query()`. One of `low`, `medium`, `high`, `xhigh`, `max`; unset or empty gives `high`, any other value stops the factory at start. The Implementer keeps the user's `effortLevel`, unless the workflow file sets an effort for the step (`implement`, `fix`, `mr_text`). |
 | `SF_REVIEW_MAX_TURNS` | `60` | `maxTurns` of the Claude review. |
 | `SF_REVIEW_SKILL` | `code-review/SKILL.md` of the skills snapshot's folder the job pinned at its start (`<state dir>/skills.d/<id>/`), for a reviewer whose step lists `code-review` | The code-review skill whose method both reviewers follow (the `<review_method>` block of the Claude review's and the Codex gate's prompt, section Jobs); set, it wins over the steps' lists; empty sends none. Read at each review; a missing or unreadable file sends none, and the record says `review_method: "none"`. |
-| `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Coordinator column of the Skills page and of `sf skills` shows, read from its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read. |
+| `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skill settings are read from its `.claude/settings.local.json` (section The agents' skills): the Skills page has a line at each skill whose setting is not `on`, and `sf skills` a `coordinator` column with every skill's setting. Not registered: no lines and no column, `no_coordinator_workspace`. Read by `sf serve` on each read. |
 | `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job is one `acted` line in its `events.jsonl` with the command and this sender, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `secrets.env` or `machine.env`, which every `sf` command reads. |
 | `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies a job's listed skills from into its skills snapshot, and reads the skills listed for the plan check, the plan revision and the planner from (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
@@ -7465,30 +7465,41 @@ are the same, so Stats opens at once after a restart too.
 ### Skills
 
 The Skills page (`#settings/skills`) shows the installed skills and the steps that use each (section
-The agents' skills), on the local and remote dashboard alike. Its link to Workflow settings leads to the
-page where the workflow's YAML chooses the skills. Skills reads `GET api/skills` on open and on
-*Refresh*. Install skills with `npx skills add` in a terminal. The Settings menu shows how many
+The agents' skills), on the local and remote dashboard alike. It opens on the skills in use. Skills
+reads `GET api/skills` on open and on *Refresh*; when a read fails, the last list stays under the reason
+and *Retry*. Install skills with `npx skills add` in a terminal. The Settings menu shows how many
 skills are in use.
 
-- **The table**: one row per installed skill, by name: the name (a link to its `SKILL.md`), the
-  first line of its description (the whole on hover), its source and updated date in muted text;
-  then **Used by**, a line for the steps that the same workspaces have ("Implement, Fix · all
-  workspaces"), or "Not in use"; then **Coordinator**, the skill's state in the coordinator's Claude
-  Code: `on`, `off`, `name-only` or `user-invocable-only`. Where that state could not be read (no
-  coordinator workspace, an unreadable or unsafe file) the column is left out and the line below the
-  table gives the reason. The table scrolls sideways in its own box.
+- **The table** has two columns. **Skill** has the name (a click opens its `SKILL.md`), the
+  first line of the description (the whole on hover), the source and updated date in muted text and,
+  for a skill that is not `on` in the coordinator's Claude Code, a small line: "The coordinator does not
+  use it" (`off`), "The coordinator sees its name alone" (`name-only`) or "Only the user can call it"
+  (`user-invocable-only`). **Used by** has a line for the steps that the same workspaces have
+  ("Implement, Fix · all workspaces"), or "Not in use". Where the coordinator's state could not be read
+  (no coordinator workspace, an unreadable or unsafe file) no skill has such a line, and a line below
+  the help gives the reason. The two columns share the page's width and wrap long words, so the table
+  does not scroll sideways.
 - **A step's name** is a link to `#workflow/<workspace>:<step>`, the step's details in that
   workspace's Workflow settings: the workspace last chosen there if the line has it, else the
   line's first. For screen readers the link names the workspace. Where that workspace is
   called `plan`, the steps have no link, because `#workflow/plan:<id>` is the address of a planning stage.
-- **Around the table**: above it the workspaces whose workflow cannot be loaded, which are not
-  counted, the filter by name or description, and All, In use and Not in use with their counts of all
-  the installed skills. Below it how a list is changed, the coordinator's line, and the skills that a
-  list in force names and that are not installed, with their steps.
+- **Above the table**: each skill that a list in force names and that is not installed, with the steps
+  that go without it and how to install it, on the warning's ground; the workspaces whose workflow cannot
+  be loaded, which are not counted; the filter by name or description, and All, In use and Not in use
+  with their counts of all the installed skills. In use is chosen at first, and the user's choice stays
+  while the dashboard is open.
+- **Below the table**, closed at first: "How to change the skills of a step". It says how a list is
+  changed, when a change counts, and which checkout the coordinator's lines are read from. It has two
+  links: one to `#workflow`, named after the settings that open there ("Classic in garden-app", "Default
+  workflow in garden-app" while its workflow is not known, "Workflow settings" while no workspace was
+  chosen), and "Shared settings". It is there without an installed skill too.
 - **Reading a skill**: a click on a skill's name opens its `SKILL.md` (`GET api/skills/<name>`) in
-  a side panel as plain text (set as text, never parsed as HTML, `white-space: pre-wrap`), with a
-  note when the file was cut at 256 KiB; Close or Esc closes it, the focus back on the name. The
-  next Esc goes back to the board.
+  a row under the skill, across both columns, as plain text (set as text, never parsed as HTML,
+  `white-space: pre-wrap`), with a note when the file was cut at 256 KiB. A long text scrolls in its own
+  box. One skill is open at a time. The name again, Close or Esc closes it, the focus on the name; the
+  next Esc goes back to the board. It closes too when the page is left, when a filter hides the skill and
+  when a new list does not have it. A redraw keeps the text's scroll position, the open help and the
+  focus.
 
 ### Checks
 

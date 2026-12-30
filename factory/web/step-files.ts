@@ -1,4 +1,5 @@
-// step-files.js, the files that a command left: their rows in the Stream and in Review results.
+// step-files.js, the files that a step left: their rows in the Stream, in Review results and in the Result
+// of a finished workflow. Each of the three has rows of its own.
 // Keep this a classic script so its top-level names are shared with the job page.
 'use strict';
 
@@ -10,7 +11,7 @@ interface StepFile {
   bytes: number;
 }
 type StepFileView = 'info' | 'preview' | 'download';
-type StepFileList = 'stream' | 'results';
+type StepFileList = 'stream' | 'results' | 'result';
 // What the page knows of a file: what it is, that it is gone, or that its first read failed.
 type StepFileAnswer = StepFileInfo | 'gone' | 'failed';
 // done gets nothing when the read was dropped before it began.
@@ -57,12 +58,12 @@ const STEP_FILE_FAILED = 'Could not read the file.';
 const STEP_FILE_URL_MS = 10_000;
 
 const newStepFiles = (job: string | null, run: string | null): StepFilesState =>
-  ({ job, run, answers: new Map(), asked: new Set(), queue: [], reading: 0, left: new AbortController(), rows: { stream: new Map(), results: new Map() } });
+  ({ job, run, answers: new Map(), asked: new Set(), queue: [], reading: 0, left: new AbortController(), rows: { stream: new Map(), results: new Map(), result: new Map() } });
 let stepFiles = newStepFiles(null, null);
 let stepFilesSettling = false;
 
 const stepFileKey = ({ attempt, iteration, path }: StepFile): string => JSON.stringify([attempt, iteration, path]);
-const stepFileRowsOf = ({ rows }: StepFilesState): StepFileRow[] => [...rows.stream.values(), ...rows.results.values()];
+const stepFileRowsOf = ({ rows }: StepFilesState): StepFileRow[] => Object.values(rows).flatMap((list) => [...list.values()]);
 const stepFileRowsFor = (key: string): StepFileRow[] => stepFileRowsOf(stepFiles).filter((row) => row.key === key);
 // Keep the sizes in sync with ownFilesLine of src/own-files.ts.
 const stepFileSize = (bytes: number): string => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
@@ -386,7 +387,7 @@ function settleStepFiles(): void {
   stepFilesSettling = true;
   void Promise.resolve().then(() => {
     stepFilesSettling = false;
-    for (const rows of [stepFiles.rows.stream, stepFiles.rows.results]) {
+    for (const rows of Object.values(stepFiles.rows)) {
       for (const [key, row] of rows) {
         if (!row.element.isConnected) {
           stopStepFile(row);

@@ -919,6 +919,74 @@ test('own workflow: before the end the detail has the mark without a result and 
   }
 });
 
+test('own workflow: the detail alone names the latest saved visit of each step in the order of the visits, with a mark on those with words; the row and the short read have neither', async () => {
+  const { jobs, own, digest, bind, save, row, detail } = await savedOwnJob('own-workflow-visits');
+  const completed: Job = { ...own, state: 'completed' };
+  await jobs.write(completed);
+  // draw ran twice, record said nothing, and a person's answer came last.
+  const visits: Array<[...OwnVisit, Said?]> = [
+    ['theme', 'pass', { summary: 'A theme.' }], ['draw', 'pass', { summary: 'The first drawing.' }], ['score', 'fail', { summary: 'one\n', exit_code: 3 }],
+    ['draw', 'pass', { summary: 'The second drawing.' }], ['record', 'pass', { summary: ' ' }], ['shorten', 'pass'], ['like_it', 'pass', { summary: 'Take it.', answer: 'yes' }],
+  ];
+  const checkpoint = ownCheckpoint('like_it', visits.map(([step, end]): OwnVisit => [step, end]), digest);
+  for (const [index, [, , said]] of visits.entries()) {
+    if (said !== undefined) {
+      await bind(checkpoint, index + 1, said);
+    }
+  }
+  await save(checkpoint);
+  const shown = await detail(completed);
+  const session = (n: number): string => checkpoint.attempts[ownAttempt(n)]!.adapterAttempt!;
+  assert.deepEqual([shown.own_steps!.alone, shown.own_steps!.current, shown.own_steps!.steps.length], [true, null, 6]);
+  assert.deepEqual(shown.own_steps!.visits, [
+    { step: 'theme', iteration: 0, attempt: session(1), said: true }, { step: 'score', iteration: 0, attempt: session(3), said: true }, { step: 'draw', iteration: 0, attempt: session(4), said: true },
+    { step: 'record', iteration: 0, attempt: session(5), said: false }, { step: 'like_it', iteration: 0, attempt: session(7), said: false },
+  ]);
+  assert.deepEqual(shown.job.own_workflow, { result: 'The second drawing.' });
+  // The same detail has the saved result of each of them.
+  const results = shown.review_results as Array<{ step_id?: string; attempt: string }>;
+  assert.deepEqual(shown.own_steps!.visits!.filter(({ step, attempt }) => !results.some((result) => result.step_id === step && result.attempt === attempt)), []);
+  const short = (await readOwnSteps(jobs, completed))!.view!;
+  assert.deepEqual([Object.hasOwn(short, 'alone'), Object.hasOwn(short, 'visits'), Object.hasOwn(await row(), 'own_steps')], [false, false, false]);
+});
+
+test('own workflow: a verified workflow without an Implementer has its mark also where no list can be shown; readers before Implement and a checkpoint that is missing or of another workflow have none', async () => {
+  const { jobs, own, dir, digest, save, row, detail } = await savedOwnJob('own-workflow-alone');
+  const nothing = { steps: [], current: null, alone: true, visits: [] };
+  const snapshot = async (workflow: Template): Promise<string> => {
+    const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+    const saved = workflowSnapshotDigest(payload);
+    await rm(join(dir, SNAPSHOT_FILE));
+    await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: saved, payload })));
+    return saved;
+  };
+  // At the root, before the first step.
+  await save(ownCheckpoint('root', [], digest));
+  for (const at of [{ state: 'running_step' }, { state: 'paused' }, { state: 'needs_human', error: { code: 'sandbox_unavailable', message: 'x' } }] as Array<Partial<Job>>) {
+    const job = { ...own, ...at };
+    await jobs.write(job);
+    const shown = await detail(job);
+    assert.deepEqual([shown.own_steps, shown.job.own_workflow, Object.hasOwn(shown.job, 'own_step'), Object.hasOwn(await row(), 'own_step')], [nothing, { result: null }, false, false], at.state);
+    assert.deepEqual(await readOwnSteps(jobs, job), { own_workflow: { result: null } }, at.state);
+  }
+  // Every step is off.
+  const empty = await snapshot(ownWorkflow([off('theme'), off('score')]));
+  await save(ownCheckpoint('root', [], empty));
+  for (const state of ['running_step', 'completed'] as const) {
+    assert.deepEqual((await detail({ ...own, state })).own_steps, nothing, state);
+  }
+  await save(ownCheckpoint('root', [], digest));
+  assert.equal(Object.hasOwn(await detail(own), 'own_steps'), false);
+  await rm(join(dir, CHECKPOINT_FILE));
+  assert.deepEqual([Object.hasOwn(await detail(own), 'own_steps'), (await detail(own)).job.own_workflow], [false, { result: null }]);
+  // A reader before Implement has the job: its list and its mark are what they are without an own workflow.
+  const plain = ownWorkflow([skill('theme'), { id: 'implement', action: 'implement', executor: 'claude' }]);
+  const before = await snapshot({ ...plain, bindings: { ...plain.bindings, actions: { ...plain.bindings.actions, implement: { executor: 'claude', handler: 'implement' } } } });
+  await save(ownCheckpoint('theme', [['theme', 'active']], before));
+  const read = await detail(own);
+  assert.deepEqual([read.job.own_workflow, read.own_steps], [{ result: null }, { steps: [{ id: 'theme', kind: 'skill', state: 'running', visits: 1, edges: [] }], current: 0 }]);
+});
+
 test('own steps: the follower tells the pages of the next step after a write of the checkpoint alone, once, and of nothing when the list is the same', async () => {
   const { jobs, own, digest, checkpoint, save, row } = await savedOwnJob('own-steps-follower');
   const [news, listened]: [string[], string[]] = [[], []];

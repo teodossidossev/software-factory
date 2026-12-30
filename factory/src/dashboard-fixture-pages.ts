@@ -48,7 +48,7 @@ const SYMPHONY_EDIT_PAGE = `${SYMPHONY_PAGE}&mode=edit`;
 const NEW_WORKFLOW_PAGE = `#workflows?ws=${WS}&mode=new`;
 const IMPORT_WORKFLOW_PAGE = `#workflows?ws=${WS}&mode=import`;
 const START_PAGES = [NEW_WORKFLOW_PAGE, IMPORT_WORKFLOW_PAGE];
-const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE, `${COMPLETED_PAGE}/changes`, `${COMPLETED_PAGE}/mr`];
+const OWN_WORKFLOW_PAGES = [RUNNING_STEP_PAGE, COMPLETED_PAGE];
 // A step of a job that Codex reads, in the settings of the second workspace.
 const CODEX_STEP_PAGE = `#workflow/${FACTORY_WORKSPACE}:change_wording`;
 // Its step that reads the Task before the Implementer begins.
@@ -133,12 +133,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
   [RUNNING_STEP_PAGE, { selector: '#job:has(#stream [data-own-step="check_tone"] .findings > li:nth-child(2)) #job-own-steps [aria-current="step"]', text: 'Read feedback' }],
-  // The files of its command are drawn after their reads, and the chart loads after that.
-  [COMPLETED_PAGE, { selector: `#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"])${[
-    'img[data-loaded]', 'audio', '[aria-label="Read text of letters.csv"]',
-  ].map((file) => `:has([data-own-step="count_letters"] ${file})`).join('')} li.e`, text: 'Workflow completed' }],
-  [`${COMPLETED_PAGE}/changes`, { selector: '#scrChanges .dempty', text: 'There are no published changes. Workflow step results appear in the Stream.' }],
-  [`${COMPLETED_PAGE}/mr`, { selector: '#scrMr .mr-none', text: 'This workflow ended without one. Its results are in the Stream.' }],
+  // The Result with both tagged comments, the link to the earlier step and the note, over the folded steps
+  // and Archive…. The link comes with the record, so both reads are drawn.
+  [COMPLETED_PAGE, { selector: '#job:not(:has([role="tab"])) #scrStream:has(#last-review[aria-label="Result"] li.of-kind ~ li.of-kind):has(#last-review .also [data-own-jump]):has(#last-review .also ~ .summary):has(#archive-button) #stream > .round:not(.open) .rsum', text: '4 of 5 steps done' }],
   [COMMAND_STOP_PAGES[0]!, { selector: '#stopblock:has(#retry-button)', text: 'Workflow command failed' }],
   [COMMAND_STOP_PAGES[1]!, { selector: '#stopblock:has(#answer-yes-button):has(#answer-no-button)', text: 'Workflow command has no result' }],
   [QUESTION_PAGE, { selector: '#stopblock:has(#msg:enabled):has(#answer-yes-button.primary):has(#answer-no-button)', text: 'Shall we write it on the front page?' }],
@@ -189,7 +186,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'job-stop.ts': [S5, ...STOP_PAGES], 'job-drafts.ts': [QUESTION_PAGE, DRAFTS_PAGE],
   'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, DRAFTS_PAGE, RESULTS_PAGE], 'job-page.ts': [J, S2, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES, DRAFTS_PAGE], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE, ...PLAN_PAGES],
   'job-own-steps.ts': ['#board', J, S6, `${J}/changes`, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, DRAFTS_PAGE, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
-  'job-rounds.ts': [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [S3, S5], 'watcher.ts': ['#stats', S3], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
+  'job-rounds.ts': [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [S3, S5], 'watcher.ts': ['#stats', S3], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
 

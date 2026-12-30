@@ -34,6 +34,10 @@ function renderComposer(): void {
   const working = job?.state === 'working';
   byId('composer').classList.toggle('one-line', working);
   byId('composer').classList.toggle('bare', false);
+  // A finished workflow has its state in the head and its end in the Result. Its one row says how much there
+  // is to read and what Archive does, with the button at the right.
+  const done = finishedOwn();
+  byId('composer').classList.toggle('done-row', done !== null);
   byId('composer-sentence').hidden = working;
   if (job === null) {
     placeHandoverPanel(null);
@@ -51,7 +55,7 @@ function renderComposer(): void {
   const said = headSentence(whole, reviewersNow(whole, state.detail));
   // The card of a stop says what happened. The row of a ready job has its state, and nothing stands above it:
   // what is known of its merge request is on the Merge request screen.
-  const cs = live !== null || ready ? [] : [el('b', '', /[?!]$/.test(said) ? said : `${said}.`)];
+  const cs = live !== null || ready ? [] : done !== null ? doneWords(done) : [el('b', '', /[?!]$/.test(said) ? said : `${said}.`)];
   if (job.state === 'paused' && job.task_changed === true) {
     cs.push(el('span', 'muted', TASK_CHANGED(job)));
   }
@@ -115,6 +119,13 @@ function renderComposer(): void {
   }
   renderJobTools();
   renderMrChecks();
+}
+
+function doneWords(detail: JobDetail): HTMLElement[] {
+  return [
+    el('b', '', readingCount(detail)),
+    ...(listedActions(detail.job).some(({ action }) => action === 'archive') ? [el('span', 'muted', 'Archive takes it off the Board. The results stay in Stats, under Tickets.')] : []),
+  ];
 }
 
 const PAUSE_NOTES: Readonly<Partial<Record<OwnStepView['kind'], string>>> = {
@@ -472,9 +483,10 @@ const JOB_MENU_ACTIONS: readonly string[] = ['pause', 'resume', 'abort', 'restar
 const jobActionLabel = (job: JobSummary | null, { action, label }: ShownAction): string =>
   (action === 'abort' && job?.state !== 'needs_human' ? 'Stop…' : action === 'archive' ? 'Archive…' : label);
 
-// A working, a stopped and a ready job have the planning chat in Job ▾. In every other state it stands where
-// the state has its controls.
-const plansInMenu = (job: JobRow): boolean => job.state === 'working' || job.state === 'needs_human' || job.state === 'ready_for_human_review';
+// A working, a stopped and a ready job have the planning chat in Job ▾, and so has a finished workflow whose
+// one row at the lower edge is Archive's. In every other state it stands where the state has its controls.
+const plansInMenu = (job: JobRow): boolean => job.state === 'working' || job.state === 'needs_human' || job.state === 'ready_for_human_review'
+  || (job.state === 'completed' && finishedOwn() !== null);
 // The job whose link editor stands open beside Job ▾.
 let jobChat: string | null = null;
 

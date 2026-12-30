@@ -422,6 +422,9 @@ test('stream client: the entries from before the first Implementer prompt are th
   assert.deepEqual(['b', 'c', 'v'].map((k) => whoOf(both, k)), ['Workflow step', 'Workflow step', 'Claude review']);
 });
 
+// A saved comment as it is drawn: the tag of its kind or its severity, and its text.
+const commentParts = (item: FakeElement): Array<string | undefined> => ['.kind', '.sev', '.problem'].map((selector) => item.querySelector(selector)?.textContent);
+
 test('stream client: in a workflow without an Implementer an entry has its step\'s name and how it ended, without a change or a fix, and an answer is what the reader said; the words follow the job\'s mark when it comes', async () => {
   const start: Entry = { k: 'a', ts: at(1), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null };
   const own = (k: string, extra: Record<string, unknown>): Entry => ({ k, ts: at(2), it: 0, who: 'claude', t: 'own_step', step: 'read_notes', summary: '', comments: 0, to_fix: 0, error: null, findings: [], ...extra } as unknown as Entry);
@@ -446,7 +449,7 @@ test('stream client: in a workflow without an Implementer an entry has its step\
     ['Read notes 2 comments', 'Two notes.', undefined], ['Read notes 1 comment', undefined, undefined], ['Read notes failed: The session ended: no answer.', undefined, undefined],
     ['Launch exit code 0', undefined, 'pad A\nis clear'], [`Launch failed: ${failure}`, undefined, 'pad B'], [`Launch failed: ${failure}`, undefined, undefined], ['Launch exit code 0', undefined, undefined],
   ]);
-  assert.deepEqual(entryOf(page, 'f').querySelectorAll('li.finding').map((item) => item.querySelector('.problem')!.textContent), ['[change] Say why.']);
+  assert.deepEqual(entryOf(page, 'f').querySelectorAll('li.finding').map(commentParts), [['Change', undefined, 'Say why.']]);
   // The mark comes and goes with the detail; the entries that stand there take the words with it.
   page.streams.at(-1)!.emit('job', detail(plain));
   await page.flush();
@@ -488,7 +491,7 @@ test('stream client (SF-528): a workspace\'s own step is a block in the round it
     prompt('a', 1, { kind: 'implement' }), { k: 'b', ts: at(2), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['src/a.ts'] },
     // The next round is open before the step's session of round 1 ended.
     prompt('c', 3, { kind: 'fix', fix_n: 1, fix: '## Fix 1' }),
-    own('d', 4, { summary: 'Two **things**.', comments: 3, to_fix: 2, findings: [comment('major', './src/a.ts', 3, '[change] Say why.'), comment('major', null, null, '[change] Shorter.'), comment('advice', 'README.md', 1, '[question] Why `here`?')] }),
+    own('d', 4, { summary: 'Two **things**.', comments: 3, to_fix: 2, findings: [comment('major', './src/a.ts', 3, '[change] Say why.'), comment('major', null, null, '[change] Shorter.'), comment('advice', 'README.md', 1, '[question] Why `here`?'), comment('nit', 'README.md', 2, 'A [change] later in the text is no mark.')] }),
     own('e', 5, { comments: 3 }), own('f', 6, { step: 'ui-check', comments: 1, to_fix: 1 }), own('g', 7, { comments: 3, to_fix: 1 }), own('h', 8, {}),
     own('i', 9, { error: 'The session ended: no answer.\nMore.' }),
   ];
@@ -499,8 +502,8 @@ test('stream client (SF-528): a workspace\'s own step is a block in the round it
     const block = byClass(entryOf(page, 'd'), 'block')[0]!;
     assert.equal(entryOf(page, 'd').children[1]!.textContent, 'Claude review');
     assert.deepEqual([block.children[0]!.textContent, byClass(block, 'light')[0]!.className, byClass(block, 'summary')[0]!.textContent], ['Human review · iteration 1 3 comments, 2 go to a fix', 'muted light', 'Two things.']);
-    assert.deepEqual(block.querySelectorAll('li.finding').map((item) => [item.querySelector('.sev')!.textContent, item.querySelector('.pathlink')?.dataset.cfile ?? null, item.querySelector('.pathlink')?.dataset.cline ?? null, item.querySelector('.problem')!.textContent]), [
-      ['major', 'src/a.ts', '3', '[change] Say why.'], ['major', null, null, '[change] Shorter.'], ['advice', 'README.md', '1', '[question] Why here?'],
+    assert.deepEqual(block.querySelectorAll('li.finding').map((item) => [...commentParts(item), item.querySelector('.pathlink')?.dataset.cfile ?? null, item.querySelector('.pathlink')?.dataset.cline ?? null]), [
+      ['Change', undefined, 'Say why.', 'src/a.ts', '3'], ['Change', undefined, 'Shorter.', null, null], ['Question', undefined, 'Why here?', 'README.md', '1'], [undefined, 'nit', 'A [change] later in the text is no mark.', 'README.md', '2'],
     ]);
     // The head names the step in words; its id is not written anywhere in the block.
     assert.ok(!block.textContent.includes('human_review'));
@@ -1023,6 +1026,139 @@ test('stream client: after a later page that cannot be read, what the live strea
   assert.deepEqual([shown(), run(), button.hidden], [['0', '1'], 'Tests passed after 2 min', true], 'a result that joins an entry already shown');
   live(page, 4, said('4'));
   assert.deepEqual([shown(), button.hidden, page.$('job-scroll').scrollTop], [['0', '1', '4'], false, 200]);
+});
+
+// ---------- The history of a finished workflow without an Implementer ----------
+
+const OWN_ATTEMPTS = ['20261101T100100000Z-00000001', '20261101T100200000Z-00000002', '20261101T100300000Z-00000003'] as const;
+const comment = (text: string) => ({ severity: 'advice', path: null, line: null, text, source: 'usability' });
+const OWN_COMMENTS = [comment('[change] Name the audience.'), comment('Two of them differ.')];
+// A visit of a step in the Stream, and its saved result in the detail.
+const ownVisit = (k: string, step: string, attempt: string, extra: Record<string, unknown> = {}): Entry =>
+  ({ k, ts: at(Number(k)), it: 0, who: 'claude', t: 'own_step', step, summary: `Visit ${k}.`, comments: 2, to_fix: 0, error: null, findings: OWN_COMMENTS, attempt, ...extra });
+const ownSaved = (step: string, attempt: string) => ({
+  schema_version: 1, step: 'skill', step_id: step, attempt, iteration: 0, status: 'pass', reason: null, classic_reason: null, reused_from: null, findings: OWN_COMMENTS, omissions: [], evidence: [],
+  metrics: { seconds: null, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'advisory' }, own: { error: null },
+});
+// usability ran twice and said nothing the second time, then structure gave the last words.
+const HISTORY: Entry[] = [
+  { k: '0', ts: at(0), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  ownVisit('1', 'usability', OWN_ATTEMPTS[0]), ownVisit('2', 'usability', OWN_ATTEMPTS[1], { summary: '' }), ownVisit('3', 'structure', OWN_ATTEMPTS[2]),
+];
+const FINISHED = job('completed', { iteration: 0, own_workflow: { result: 'It holds.' } });
+function finishedDetail(row: Row = FINISHED): ReturnType<typeof detail> {
+  const steps = ['usability', 'structure'].map((id, index) => ({ id, kind: 'skill', state: row.state === 'completed' || index === 0 ? 'passed' : 'running', visits: 2 - index, edges: [] }));
+  const visits = [{ step: 'usability', iteration: 0, attempt: OWN_ATTEMPTS[1], said: false }, { step: 'structure', iteration: 0, attempt: OWN_ATTEMPTS[2], said: true }];
+  return detail(row, { iterations: [], own_steps: { steps, current: row.state === 'completed' ? null : 1, alone: true, visits }, review_results: [ownSaved('usability', OWN_ATTEMPTS[1]), ownSaved('structure', OWN_ATTEMPTS[2])] });
+}
+const onePage = (entries: Entry[]): Record<number, unknown> => ({ 0: { entries, next: entries.length, end: true } });
+const stepsHead = (page: Page): FakeElement => headOf(page, 'Workflow steps');
+const stepsOpen = (page: Page): boolean => roundOf(page, 'Workflow steps').classList.contains('open');
+const cardHead = (page: Page): string => page.$('last-review').querySelector('.bh')!.textContent;
+const earlier = (page: Page): FakeElement => page.$('last-review').querySelector('.also')!;
+const everythingKept = (kept: Map<string, string>): Record<string, unknown> =>
+  ({ localStorage: { getItem: (name: string) => kept.get(name) ?? null, setItem: (name: string, value: string) => void kept.set(name, value), removeItem: (name: string) => void kept.delete(name) } });
+
+test('stream client: a finished workflow without an Implementer opens at its Result with its steps folded, and what the reader opens or folds stays on a redraw; the next opening folds them again', async () => {
+  const page = await openJob(FINISHED, finishedDetail(), onePage(HISTORY), undefined, undefined, undefined, longScroll);
+  assert.deepEqual([cardHead(page), stepsOpen(page), stepsHead(page).querySelector('.rsum')!.textContent, nodes(page).length, page.$('job-scroll').scrollTop], ['Result: Structurethe last of 1 step · 2 comments', false, '2 of 2 steps done', 0, 0]);
+  const redraw = (cost: number): Promise<void> => update(page, { ...FINISHED, cost_usd: cost }, finishedDetail({ ...FINISHED, cost_usd: cost, updated_at: at(5 + cost) }));
+  await redraw(1);
+  assert.equal(stepsOpen(page), false);
+  stepsHead(page).click();
+  assert.deepEqual([stepsOpen(page), keysIn(page, 'Workflow steps')], [true, ['0', '1', '2', '3']]);
+  // The comments of the history have the tag of their kind, and one without a mark what it had.
+  assert.deepEqual(entryOf(page, '1').querySelectorAll('li.finding').map(commentParts), [['Change', undefined, 'Name the audience.'], [undefined, 'advice', 'Two of them differ.']]);
+  await redraw(2);
+  live(page, 4, ownVisit('4', 'structure', '20261101T100400000Z-00000004'));
+  assert.equal(stepsOpen(page), true);
+  stepsHead(page).click();
+  await redraw(3);
+  assert.equal(stepsOpen(page), false);
+  stepsHead(page).click();
+  page.location.hash = '#board';
+  page.window.dispatch('hashchange');
+  page.location.hash = '#app/T-1';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  page.streams.at(-1)!.emit('job', finishedDetail());
+  await page.flush();
+  assert.deepEqual([cardHead(page).startsWith('Result: Structure'), stepsOpen(page)], [true, false]);
+});
+
+test('stream client: Show everything that was on before leaves the steps of a finished workflow folded; turned on it opens them, and turned off it leaves them as they are', async () => {
+  const page = await openJob(FINISHED, finishedDetail(), onePage(HISTORY), undefined, undefined, everythingKept(new Map([['sf-stream-show-everything', 'on']])));
+  const switched = (): string | null => page.$('rounds-bar').querySelector('[data-everything]')!.getAttribute('aria-checked');
+  const turned: Array<[string | null, boolean]> = [[switched(), stepsOpen(page)]];
+  for (const act of [() => showEverything(page), () => showEverything(page), () => stepsHead(page).click(), () => showEverything(page)]) {
+    act();
+    turned.push([switched(), stepsOpen(page)]);
+  }
+  // On and folded at the opening; off; on opens; folded by hand; off keeps the fold.
+  assert.deepEqual(turned, [['true', false], ['false', false], ['true', true], ['true', false], ['false', false]]);
+  await update(page, { ...FINISHED, cost_usd: 9 }, finishedDetail({ ...FINISHED, cost_usd: 9 }));
+  assert.equal(stepsOpen(page), false);
+});
+
+test('stream client: when a page of the Stream cannot be read the Result stands above what there is, and the record opens at its end', async () => {
+  for (const pages of [{ 0: { not: 'a page' } }, { 0: { entries: HISTORY.slice(0, 2), next: 2, end: false }, 2: { not: 'a page' } }] as Array<Record<number, unknown>>) {
+    const page = await openJob(FINISHED, finishedDetail(), pages, undefined, undefined, undefined, longScroll);
+    const what = `${Object.keys(pages).length} pages`;
+    assert.deepEqual([cardHead(page), page.$('last-review').hidden, opened(page), page.$('job-scroll').scrollTop], ['Result: Structurethe last of 1 step · 2 comments', false, true, LONG], what);
+    // What cannot be linked is named all the same.
+    assert.deepEqual([earlier(page).textContent, earlier(page).querySelector('a')], ['Usability: 2 comments', null], what);
+    assert.deepEqual(rounds(page).map((round) => round.classList.contains('open')), what === '1 pages' ? [] : [false], what);
+  }
+});
+
+test('stream client: a late detail of a finished workflow puts the Result above and folds the steps, but leaves a reader who has begun to read them where he is', async () => {
+  for (const reads of [false, true]) {
+    const pages = onePage(HISTORY);
+    const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [FINISHED] } : path.endsWith('/stream?from=0') ? pages[0] : undefined));
+    page.location.hash = '#app/T-1';
+    page.document.dispatch('DOMContentLoaded');
+    longScroll(page);
+    await page.flush();
+    page.streams.at(-1)!.emit('jobs', { jobs: [FINISHED] });
+    await page.flush();
+    assert.deepEqual([page.$('last-review').hidden, stepsOpen(page), opened(page)], [true, true, true]);
+    if (reads) {
+      scrollTo(page, 40);
+    }
+    page.streams.at(-1)!.emit('job', finishedDetail());
+    await page.flush();
+    assert.deepEqual([cardHead(page).startsWith('Result: Structure'), stepsOpen(page), page.$('job-scroll').scrollTop], [true, reads, reads ? 40 : 0], String(reads));
+  }
+});
+
+test('stream client: the steps of a workflow that ends while the page is open stay as they stood under its Result', async () => {
+  const running = job('running_step', { iteration: 0, early_step: true, own_workflow: { result: null } });
+  for (const folded of [false, true]) {
+    const page = await openJob(running, finishedDetail(running), onePage(HISTORY));
+    if (folded) {
+      stepsHead(page).click();
+    }
+    await update(page, FINISHED, finishedDetail());
+    assert.deepEqual([cardHead(page).startsWith('Result: Structure'), stepsOpen(page)], [true, !folded], String(folded));
+  }
+});
+
+test('stream client: the line of an earlier step is plain text until the Stream has exactly that visit, then a link that opens the steps and puts the focus on the visit', async () => {
+  const early = HISTORY.filter(({ k }) => k !== '2');
+  const page = await openJob(FINISHED, finishedDetail(), onePage(early));
+  // The other visit of the same step has the same number of comments.
+  assert.deepEqual([earlier(page).textContent, earlier(page).querySelector('a')], ['Usability: 2 comments', null]);
+  live(page, 4, ownVisit('4', 'usability', OWN_ATTEMPTS[1], { it: 1 }));
+  await page.flush();
+  assert.equal(earlier(page).querySelector('a'), null, 'the same visit of another round');
+  live(page, 5, ownVisit('5', 'usability', OWN_ATTEMPTS[1], { summary: '' }));
+  await page.flush();
+  const link = earlier(page).querySelector('a')!;
+  assert.deepEqual([link.textContent, link.href, stepsOpen(page)], ['Usability: 2 comments', '#app/T-1', false]);
+  link.focus();
+  link.click();
+  await page.flush();
+  assert.deepEqual([stepsOpen(page), page.document.activeElement === entryOf(page, '5'), page.location.hash], [true, true, '#app/T-1']);
 });
 
 test('stream client: the place of the Stream stays while another tab is open, also at the end, and what comes meanwhile stands behind New entries; the first visit is the opening', async () => {
@@ -2657,9 +2793,8 @@ test('stream client: only the visit whose drafts a question offers says that the
   const finding = (draft: SavedDraft) => ({ severity: 'advice', ...draft, source: 'drafts' });
   const drafts = [saved('D1. One · 1 point. A.', 'src/a.ts', 1), saved('D2. Two · 2 points. B.', 'src/b.ts', 2)];
   const others = [{ text: '[question] Is this used?', path: 'src/c.ts', line: 3 }, { text: '[follow-up] Tidy the tests.', path: null, line: null }];
-  const visit = (k: string, attempt: string | undefined, found: SavedDraft[]): Entry => ({
-    k, ts: at(Number(k)), it: 0, who: 'claude', t: 'own_step', step: 'drafts', summary: `Visit ${k}.`, comments: found.length, to_fix: 0, error: null, findings: found.map(finding),
-    ...(attempt === undefined ? {} : { attempt, files: [{ path: 'drafts.md', bytes: 12 }] }),
+  const visit = (k: string, attempt: string, found: SavedDraft[]): Entry => ({
+    k, ts: at(Number(k)), it: 0, who: 'claude', t: 'own_step', step: 'drafts', summary: `Visit ${k}.`, comments: found.length, to_fix: 0, error: null, findings: found.map(finding), attempt, files: [{ path: 'drafts.md', bytes: 12 }],
   }) as unknown as Entry;
   const [first, second] = [visit('2', OTHER_VISIT, drafts), visit('3', VISIT, [...drafts, ...others])];
   const start: Entry = { k: '1', ts: at(1), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null };
@@ -2668,7 +2803,8 @@ test('stream client: only the visit whose drafts a question offers says that the
   const problems = (k: string): string[] => entryOf(page, k).querySelectorAll('li.finding .problem').map((node) => node.textContent);
   const line = 'Its 2 drafts stand in the question below.';
   const says = (k: string): boolean => entryOf(page, k).querySelector('.body')!.textContent.includes('in the question below');
-  const all = [...drafts, ...others].map(({ text }) => text);
+  // Without their marks. A hyphen makes none.
+  const all = [...drafts, ...others].map(({ text }) => text.replace(/^\[(?:change|question)\] /u, ''));
   assert.deepEqual([says('2'), problems('2')], [false, all.slice(0, 2)]);
   assert.deepEqual([entryOf(page, '3').all().some((node) => node.textContent === line), problems('3')], [true, all.slice(2)]);
   assert.deepEqual([byClass(entryOf(page, '3'), 'summary')[0]!.textContent, entryOf(page, '3').textContent.includes('drafts.md')], ['Visit 3.', true]);
@@ -2682,9 +2818,12 @@ test('stream client: only the visit whose drafts a question offers says that the
   await update(page, row, plain as typeof shown);
   assert.deepEqual([says('3'), problems('3')], [false, all]);
 
-  // A visit without files has no name in the Stream: its comments stay there, and the card offers them too.
+  // The offered visit left no files. Its entry names it for its comments, which stay in the Stream while the
+  // card offers them too.
   const fileless = picking(drafts);
-  const other = await withEntries(fileless.row, fileless.shown, [start, visit('3', undefined, drafts), state('4', 'running_step', 'needs_human', 'workflow_question', PICK, 9)]);
+  const { files: _files, ...plainVisit } = visit('3', VISIT, drafts) as Entry & { files?: unknown };
+  assert.equal((plainVisit as { attempt?: string }).attempt, VISIT);
+  const other = await withEntries(fileless.row, fileless.shown, [start, plainVisit as Entry, state('4', 'running_step', 'needs_human', 'workflow_question', PICK, 9)]);
   assert.deepEqual([entryOf(other, '3').querySelectorAll('li.finding .problem').map((node) => node.textContent), rowParts(other).map(([name]) => name), entryOf(other, '3').textContent.includes('in the question below')], [all.slice(0, 2), ['D1', 'D2'], false]);
 });
 

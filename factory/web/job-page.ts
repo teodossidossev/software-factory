@@ -77,7 +77,7 @@ function ageText(ms: number): string {
 function roundLine(job: JobRow): string {
   const change = [...(shownDetail()?.history ?? [])].reverse().find((entry) => 'to' in entry && entry.to === job.state && !Number.isNaN(Date.parse(entry.ts)));
   const at = change?.ts ?? job.updated_at;
-  const round = outsideRounds(job) ? '' : `Round ${shownIteration(job)}`;
+  const round = outsideRounds(job) || tabless() ? '' : `Round ${shownIteration(job)}`;
   const waits = WAITING_STATES.includes(job.state);
   if (waits || ENDED_STATES.includes(job.state)) {
     const age = Date.now() - Date.parse(at);
@@ -119,19 +119,6 @@ function renderHead(): void {
   const title = el('span', 'title', titleOf(job));
   title.setAttribute('title', titleOf(job));
   t1.append(title);
-  const switcher = el('div', 'switch tabs');
-  switcher.setAttribute('role', 'tablist');
-  switcher.setAttribute('aria-label', 'Job screens');
-  for (const [screen, text, key] of [['stream', 'Stream', 's'], ['changes', typeof job.files === 'number' ? `Changes ${job.files}` : 'Changes', 'c'], ['mr', 'Merge request', 'm']] as const) {
-    const tab = button(ui.screen === screen ? 'on' : '', `${text} `, { goto: screen });
-    tab.setAttribute('role', 'tab');
-    tab.setAttribute('aria-selected', String(ui.screen === screen));
-    tab.append(el('span', 'kbd', key));
-    if (screen === 'mr') {
-      tab.setAttribute('title', mrAvailable() ? 'The merge request text' : job.state === 'completed' ? 'This workflow made no merge request' : 'No merge request yet: the text is written at Clean');
-    }
-    switcher.append(tab);
-  }
   const tools = el('div', 'tools');
   const line = el('span', 'sentence');
   // During MR preparation, prefer the detail's label because it can be newer than the board's.
@@ -144,13 +131,13 @@ function renderHead(): void {
   line.setAttribute('title', headSentence(named !== undefined ? newest : label === undefined ? job : { ...job, preparation_label: label }, reviewersNow(job, shownDetail())));
   line.append(el('span', 'dot'), el('b', '', groupWords(named === undefined ? job : newest) ?? named ?? label ?? STATE_HEAD[job.state] ?? job.state));
   const ownSteps = shownDetail()?.own_steps;
-  const strip = ownSteps !== undefined ? [ownStepStrip(ownSteps, newest)] : outsideRounds(job) ? [] : [progressStrip(job, shownDetail())];
+  const strip = ownSteps !== undefined ? (ownSteps.steps.length === 0 ? [] : [ownStepStrip(ownSteps, newest)]) : outsideRounds(job) ? [] : [progressStrip(job, shownDetail())];
   const facts = headFacts(job);
   const views = el('div', 'views');
   const [head, record] = [byId('jhead'), byId('jhead-record')];
   headDrawnInRecord = headInRecord();
   const inRecord = headDrawnInRecord ? [...strip, facts] : [];
-  views.append(switcher, ...(headDrawnInRecord ? [] : [facts]));
+  views.append(...jobTabs(job), ...(headDrawnInRecord ? [] : [facts]));
   const draw = (): void => {
     // The list of steps scrolls in its own frame.
     const scrolled = $('job-own-steps')?.scrollTop ?? 0;
@@ -193,8 +180,6 @@ window.addEventListener('resize', () => {
   }
 });
 
-const mrAvailable = (): boolean => shownDetail()?.mr === true;
-
 // A detail that comes late can be of the run before the one that the page or the Board shows already.
 const ofOlderRun = ({ job }: JobDetail): boolean => {
   const key = keyOf(job);
@@ -209,24 +194,12 @@ function renderDetail(detail: JobDetail): void {
   const before = shownDetail();
   state.detail = detail;
   dropHandoverRefusal(detail.job);
+  leaveTabs();
   renderHead();
-  // The head of the group "Workflow steps" counts the steps that are done, and the entries of a
-  // workflow without an Implementer have words of their own. The visit whose drafts a question offers
-  // does not show them itself.
-  const now = shownDetail();
-  if (JSON.stringify([before?.own_steps, before?.question?.source]) !== JSON.stringify([now?.own_steps, now?.question?.source]) || (before?.job.own_workflow === undefined) !== (now?.job.own_workflow === undefined)) {
+  if (roundFacts(before) !== roundFacts(shownDetail())) {
     renderRounds();
   }
-  // Keep the displayed Changes index until its replacement arrives.
-  if (ui.screen === 'changes') {
-    if (byId('scrChanges').children.length === 0) {
-      renderChanges();
-    } else {
-      cxIndex();
-    }
-  } else if (ui.screen === 'mr') {
-    showMr();
-  }
+  refreshTab();
   renderComposer();
   refreshStop();
   renderWorkflowConfirmation(detail);

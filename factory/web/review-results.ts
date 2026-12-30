@@ -47,6 +47,9 @@ function rrSeconds(seconds: number): string {
   return minutes < 60 ? `${minutes} min ${whole % 60} s` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
+const rrTokens = ({ input, cached_input: cached, output }: NonNullable<ReviewResultMetricsRow['tokens']>): string =>
+  `${input.toLocaleString('en-US')} in, ${cached.toLocaleString('en-US')} cached, ${output.toLocaleString('en-US')} out tokens`;
+
 function rrMetricsLine(metrics: ReviewResultMetricsRow, lead = ''): string {
   const parts: string[] = [];
   if (metrics.seconds !== null) {
@@ -56,8 +59,7 @@ function rrMetricsLine(metrics: ReviewResultMetricsRow, lead = ''): string {
     parts.push(`${money(metrics.cost_usd)} (est.)`);
   }
   if (metrics.tokens !== null) {
-    const { input, cached_input: cached, output } = metrics.tokens;
-    parts.push(`${input.toLocaleString('en-US')} in, ${cached.toLocaleString('en-US')} cached, ${output.toLocaleString('en-US')} out tokens`);
+    parts.push(rrTokens(metrics.tokens));
   }
   const model = [metrics.model, metrics.model_version].filter((name) => name !== null).join(' → ');
   parts.push(model === '' ? 'default model' : model);
@@ -77,13 +79,27 @@ function rrCounts(findings: readonly ReviewResultFindingRow[]): string {
 // Only a workflow step before the first change leaves a result in iteration 0.
 const rrIteration = (iteration: number): string => (iteration === 0 ? 'before the first change' : `iteration ${iteration}`);
 
+// The mark that commentFindings of src/review-results.ts puts before the text of a comment.
+const RR_KIND = /^\[(change|question|follow_up)\]\s*/u;
+const RR_KINDS: Readonly<Record<string, string>> = { change: 'Change', question: 'Question', follow_up: 'Follow-up' };
+
 // Display the recorded path. Strip leading ./ for the Changes lookup so it can find the file.
-// A workspace step's heading gives its name, so omit the step ID from its findings.
-function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, showSource = true): HTMLElement {
+// A workspace step's heading gives its name, so omit the step ID from its findings. kinds is for the
+// saved comments of a step or of the last review, whose text begins with the kind of the comment: the kind
+// stands as a tag in place of the severity, and the text without it.
+function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, showSource = true, kinds = !showSource): HTMLElement {
   const node = el('li', 'finding');
-  node.append(el('span', `sev sev-${finding.severity === 'advice' ? 'note' : finding.severity}`, finding.severity));
+  const mark = kinds ? RR_KIND.exec(finding.text) : null;
+  const kind = RR_KINDS[mark?.[1] ?? ''];
+  if (kind === undefined) {
+    node.append(el('span', `sev sev-${finding.severity === 'advice' ? 'note' : finding.severity}`, finding.severity));
+  } else {
+    node.classList.add('of-kind');
+    node.append(el('span', `kind kind-${mark?.[1]}`, kind));
+  }
   if (finding.path === null) {
-    node.append(el('span', 'muted', '—'));
+    // Beside a tag the text itself takes the free place.
+    node.append(...(kind === undefined ? [el('span', 'muted', '—')] : []));
   } else if (iteration === null || iteration === 0) {
     // A Task check is ticket-level and iteration 0 has no changes, so there is no Changes view to link to.
     node.append(el('span', 'path', finding.line === null ? finding.path : `${finding.path}:${finding.line}`));
@@ -93,7 +109,7 @@ function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, sh
     node.append(link);
   }
   const text = el('div', 'problem');
-  text.append(...prose(finding.text), ...(showSource ? [el('span', 'muted', ` (${finding.source})`)] : []));
+  text.append(...prose(kind === undefined ? finding.text : finding.text.slice(mark?.[0].length)), ...(showSource ? [el('span', 'muted', ` (${finding.source})`)] : []));
   node.append(text);
   return node;
 }
@@ -299,12 +315,12 @@ function ownEnd({ exit_code: code, answer }: { exit_code?: number | null; answer
   return code === undefined ? undefined : code === null ? 'no exit code' : `exit code ${code}`;
 }
 
-// In Review results the files stand on the last visit of their step alone, which the detail names. An
-// earlier visit keeps its result and shows none.
-function latestFileRows(result: ReviewResultRow): HTMLElement[] {
+// In Review results and in the Result the files stand on the last visit of their step alone, which the
+// detail names. An earlier visit keeps its result and shows none.
+function latestFileRows(result: ReviewResultRow, list: StepFileList = 'results'): HTMLElement[] {
   const latest = shownDetail()?.step_files?.latest ?? {};
   const id = result.step_id ?? '';
-  return Object.hasOwn(latest, id) && latest[id] === result.attempt ? stepFileRows('results', result.attempt, result.iteration, result.own?.files) : [];
+  return Object.hasOwn(latest, id) && latest[id] === result.attempt ? stepFileRows(list, result.attempt, result.iteration, result.own?.files) : [];
 }
 
 function rrAttempt(result: ReviewResultRow): HTMLElement {
@@ -337,7 +353,7 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
   if (result.findings.length > 0) {
     const list = el('ul', 'findings');
     const ordered = RR_SEVERITIES.flatMap((severity) => result.findings.filter((finding) => finding.severity === severity));
-    list.append(...ordered.map((finding) => rrFinding(finding, result.iteration, result.step !== 'skill')));
+    list.append(...ordered.map((finding) => rrFinding(finding, result.iteration, result.step !== 'skill', result.step === 'skill' || result.step === 'last_review')));
     const box = el('div', 'problem');
     box.append(list);
     node.append(box);
@@ -410,8 +426,9 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>, { inArchive
     block.append(summary);
   }
   block.append(...stepFileRows(inArchive ? 'results' : 'stream', entry.attempt, entry.it, entry.files));
-  // The question that offers the drafts of this visit shows them, so here they stand with Show everything alone.
-  const offered = inArchive ? [] : offeredOf(entry);
+  // The question that offers the drafts of a visit with files shows them, so here they stand with Show
+  // everything alone. Those of a visit without files stay here too.
+  const offered = inArchive || entry.files === undefined || entry.files.length === 0 ? [] : offeredOf(entry);
   if (offered.length > 0) {
     block.append(el('div', 'muted', offeredLine(offered)));
   }

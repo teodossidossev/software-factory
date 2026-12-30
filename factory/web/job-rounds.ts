@@ -292,8 +292,12 @@ function roundEntries(round: Round, everything: boolean): HTMLElement[] {
   return nodes.length > 0 || round.entries.some((entry) => entry.k === stop) ? nodes : [el('li', 'rempty muted', 'Nothing to read in this round yet. Show everything lists each step.')];
 }
 
-// ui.open records departures from the default, which opens only the last round.
-const roundOpen = (round: Round, current: boolean): boolean => ui.open.has(`round/${round.id}`) !== current;
+// ui.open records departures from the default, which opens only the last round. The steps of a finished
+// workflow have a fold of their own.
+function roundOpen(round: Round, current: boolean): boolean {
+  const open = ui.open.has(`round/${round.id}`) !== current;
+  return historyOpen(round, open) ?? open;
+}
 
 function roundNode(round: Round, current: boolean, everything: boolean): HTMLElement {
   const open = roundOpen(round, current);
@@ -321,7 +325,7 @@ function roundsBar(rounds: readonly Round[]): HTMLElement[] {
   const stops = all.filter((entry) => entry.t === 'state' && entry.to === 'needs_human').length;
   const messages = all.filter((entry) => entry.t === 'user').length;
   // Workflow steps alone have no rounds and take no messages, so only their stops count.
-  const counts = el('span', 'rcount', stepsAlone ? counted(stops, 'stop') : `${counted(numbered, 'round')}${state.streamEnd ? '' : ' loaded'} · ${counted(stops, 'stop')} · ${counted(messages, 'message')} to the job`);
+  const counts = el('span', 'rcount', stepsAlone ? stepStops(stops) : `${counted(numbered, 'round')}${state.streamEnd ? '' : ' loaded'} · ${counted(stops, 'stop')} · ${counted(messages, 'message')} to the job`);
   const allOpen = rounds.length > 0 && rounds.every((round, index) => roundOpen(round, index === rounds.length - 1));
   const groups = stepsAlone && shownDetail()?.own_steps !== undefined ? 'workflow steps' : 'all rounds';
   const openAll = button('linkish', `${allOpen ? 'Close' : 'Open'} ${groups}`, { rounds: allOpen ? 'close' : 'open' });
@@ -404,7 +408,7 @@ function renderRounds(redraw: Redraw = 'stick', pressed?: () => HTMLElement | nu
     keepLastRound(rounds);
     keepStreamFocus(byId('streamwrap'), () => {
       byId('rounds-bar').replaceChildren(...roundsBar(rounds));
-      drawStream(rounds.map((round, index) => roundNode(round, index === rounds.length - 1, everything)));
+      drawHistory(() => drawStream(rounds.map((round, index) => roundNode(round, index === rounds.length - 1, everything))));
     });
   }, redraw, pressed);
   state.stopSig = stopSignature();
@@ -432,6 +436,7 @@ function roundsAct(data: DOMStringMap): void {
     everything = !everythingShown();
     store.set(SHOW_EVERYTHING_KEY, everything ? 'on' : 'off');
   }
+  historyAct(data);
   renderRounds('keep', () => (data.round === undefined ? byId('rounds-bar')
     : [...byId('stream').querySelectorAll<HTMLElement>('.rhead')].find((head) => head.dataset.round === data.round) ?? null));
 }
@@ -474,6 +479,7 @@ const atEnd = (): boolean => beyond(jobScroll()) <= 8;
 
 function openReading(): void {
   reading = newReading();
+  ownHistory = null;
   delete byId('streamwrap').dataset.streamOpened;
   jobScroll().scrollTop = 0;
   byId('new-entries').hidden = true;

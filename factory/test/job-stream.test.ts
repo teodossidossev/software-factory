@@ -495,15 +495,16 @@ test('lineEntries (SF-528): a workspace\'s own step is one entry with its summar
   const record = { type: 'own_step', step: 'human_review', attempt: mine, summary: 'Two things.', comments: 2, to_fix: 1 };
   const entry = { t: 'own_step', who: 'claude', step: 'human_review', summary: 'Two things.', comments: 2, to_fix: 1, error: null, findings: stored.findings, k: '7', ts: TS, it: 2 };
   assert.equal(stored.findings.length, 2);
-  assert.deepEqual(await one(record, { results: { 2: [ownStepResult(2, 'copy_check', output, 'fix', metrics, scrub, other), stored] } }), entry);
+  // The saved comments name their session, also without files.
+  assert.deepEqual(await one(record, { results: { 2: [ownStepResult(2, 'copy_check', output, 'fix', metrics, scrub, other), stored] } }), { ...entry, attempt: mine });
   // A judgement: its comments come only from the result that asks for the same number of changes, and
   // the saved error does not hide them.
   const own = { workflow_attempt: other, started_at: TS, ended_at: TS, summary: '', error: 'Revise.', left_out: 0, routable: true, changes_requested: 1 };
   const judged: ReviewResult = { ...ownStepResult(2, 'human_review', output, 'comments', metrics, scrub, mine), status: 'fail', own };
   const asked = { ...record, summary: '', to_fix: 0, changes_requested: 1 };
   const shown = { ...entry, summary: '', to_fix: 0, changes_requested: 1, findings: judged.findings };
-  assert.deepEqual(await one(asked, { results: { 2: [judged] } }), shown);
-  assert.deepEqual(await one({ ...asked, error: own.error }, { results: { 2: [judged] } }), { ...shown, error: own.error });
+  assert.deepEqual(await one(asked, { results: { 2: [judged] } }), { ...shown, attempt: mine });
+  assert.deepEqual(await one({ ...asked, error: own.error }, { results: { 2: [judged] } }), { ...shown, attempt: mine, error: own.error });
   assert.deepEqual(await one({ ...asked, changes_requested: 2 }, { results: { 2: [judged] } }), { ...shown, changes_requested: 2, findings: [] });
   assert.deepEqual(await one(asked, { results: { 2: [stored] } }), { ...shown, findings: [] });
   // An event without a valid count is no judgement, and takes no comments of one.
@@ -569,8 +570,20 @@ test('streamContext (SF-528): the own step\'s comments come from the result reco
   const [entry] = await lineEntries(JSON.stringify({ ts: TS, iteration: 2, ...event }), 7, streamContext(jobs, 'app', 'T-1'));
   assert.deepEqual(entry, {
     t: 'own_step', who: 'claude', step: 'human_review', summary: 'One.', comments: 1, to_fix: 1, error: null, k: '7', ts: TS, it: 2,
-    findings: [{ severity: 'major', path: 'src/a.ts', line: 3, text: '[change] Say why.', source: 'human_review' }],
+    findings: [{ severity: 'major', path: 'src/a.ts', line: 3, text: '[change] Say why.', source: 'human_review' }], attempt: ref!.id,
   });
+  // The step runs again. Each entry has the comments and the session of its own visit, without any files.
+  // One whose result is not saved has neither.
+  const again = { ...outcome, output: { summary: 'Two.', comments: [{ path: 'src/b.ts', line: null, text: 'And why here?', kind: 'question' as const }] } };
+  const second = await recordOwnStep(jobs, job, 2, 'human_review', again as never, 'fix', { reviewModel: undefined, reviewEffort: undefined } as never);
+  assert.ok(second !== undefined && second.id !== ref!.id);
+  const lost = { ...second, id: '20261105T101100000Z-0000000f' };
+  const read = await Promise.all([[outcome, ref], [again, second], [again, lost]].map(async ([said, saved]) =>
+    (await lineEntries(JSON.stringify({ ts: TS, iteration: 2, ...ownStepEvent('human_review', said as never, 'fix', saved as never, new Redactor({ cwd: '/wt' })) }), 7, streamContext(jobs, 'app', 'T-1')))[0] as Record<string, unknown>));
+  assert.deepEqual(read.map((shown) => [shown.attempt, Object.hasOwn(shown, 'files'), (shown.findings as Array<{ text: string }>).map(({ text }) => text)]), [
+    [ref!.id, false, ['[change] Say why.']], [second.id, false, ['[question] And why here?']], [undefined, false, []],
+  ]);
+  assert.equal(Object.hasOwn(read[2]!, 'attempt'), false);
 });
 
 test('lineEntries (SF-550): an e2e run gives the entries of a test run with check e2e and its failing specs; its waiting line stays, its progress shows nothing; a test run\'s entries have no check', async () => {

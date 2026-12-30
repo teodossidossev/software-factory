@@ -215,8 +215,8 @@ function answerBody(action: string, job: JobRow, typed: string): Record<string, 
 
 // The visit in the Stream
 
-// The drafts that the question in sight offers from this visit. The Stream names a visit only when it left
-// files, so the comments of one without files stay where they are.
+// The drafts that the question in sight offers from this visit. The Stream asks only for a visit that left
+// files: the comments of one without files stay in the Stream too, also where its entry names its session.
 function offeredOf(entry: Extract<ShownEntry, { t: 'own_step' }>): readonly SavedDraft[] {
   const source = shownDetail()?.question?.source;
   return source !== undefined && entry.attempt === source.attempt && entry.step === source.step ? source.drafts : [];

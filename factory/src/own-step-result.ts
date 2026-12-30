@@ -83,7 +83,8 @@ export interface OwnStepShown {
   // Only on a command that left files, or on a session that passed or judged and did, in the order in
   // which the step names them.
   files?: OwnFileName[];
-  // Only with files: the session that left them, by which the pages ask for one.
+  // Only with files or with saved comments: the session that left them. The pages ask for a file by it,
+  // and a link to the visit of a saved result finds the entry by it.
   attempt?: string;
   // Only where a person answered.
   answer?: 'yes' | 'no';
@@ -124,11 +125,13 @@ export async function ownStepShown(record: Record<string, unknown>, iteration: n
     ? (await results()).find((result) => result.step === 'skill' && result.step_id === record.step && result.iteration === iteration
       && result.attempt === record.attempt && result.own?.changes_requested === changes) : undefined;
   const files = ownEventFiles(record);
+  const findings = named?.findings ?? [];
   return {
-    step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files, attempt: String(record.attempt) }),
+    step: text(record.step), summary: text(record.summary), comments: count(record.comments), to_fix: count(record.to_fix), ...(files.length === 0 ? {} : { files }),
+    ...(files.length === 0 && findings.length === 0 ? {} : { attempt: String(record.attempt) }),
     ...(changes === undefined ? {} : { changes_requested: changes }),
     ...(record.exit_code === undefined ? {} : { exit_code: typeof record.exit_code === 'number' ? record.exit_code : null }),
-    ...(record.answer === 'yes' || record.answer === 'no' ? { answer: record.answer } : {}), ...codexShown(record), error, findings: named?.findings ?? [],
+    ...(record.answer === 'yes' || record.answer === 'no' ? { answer: record.answer } : {}), ...codexShown(record), error, findings,
   };
 }
 

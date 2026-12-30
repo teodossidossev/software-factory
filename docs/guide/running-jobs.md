@@ -146,7 +146,7 @@ and stays in sight:
 2. The steps, each with how it stands. A step that is switched off has no cell. While the browser
    tests run, their cell says how far they are ("34 of 81, about 34 min left"); hover it for the
    whole sentence.
-3. The tabs of the three screens, and beside them the facts: the round, the estimated cost of Claude
+3. The tabs of the three screens, which a workflow without code does not have, and beside them the facts: the round, the estimated cost of Claude
    ("$1.23 so far": an estimate of the API price, not a charge), the times and the workspace. A job at
    work says how long it has run since the start. One that waits for you says how long it waits
    ("Round 2 · waits 3 days"), one that was completed, aborted or failed how long ago it ended ("ended
@@ -182,9 +182,17 @@ has its steps in a row above the Stream: what became of each and how many times 
 still to come says when it runs only under a condition, and where a pass or a fail leads. The name of a step brings its latest entry
 in the Stream into view. A long row is folded around the step in place, and **Show all** opens it. The
 card on the Board says which step it is ("Usability is running", "step 1 of 2"). In the row, a failed
-command shows its exit code when it is known. When the workflow completes, **Result** above the Stream
-shows how long it took, the result and any note. Its card stands under **Results to read** with the
-last line of the result.
+command shows its exit code when it is known. Such a job makes no change and no merge request, so its page
+has no tabs, and `c` and `m` do nothing there.
+
+When the workflow completes, its card stands under **Results to read** with the last line of the result,
+and its page opens at the **Result**: the name of the last step that said something, with how many
+comments it left, what it cost and how long it took, then its words, its comments and its files. A comment
+has the tag Change, Question or Follow-up when the step gave it one. Below stands a line for each other step
+with comments, such as "Usability: 3 comments", which leads to them, and then any note about what stayed
+behind. All the steps are folded under **Workflow steps**; open it for the whole history. The row at the
+bottom says how much there is to read and has **Archive…**, which asks first and takes the job off the
+Board. Its results stay in **Stats**, under Tickets.
 
 **Rounds and waiting**, a closed line above the Stream once the job has a round or a stop, says how
 many rounds there were, what began the later ones (review findings, failed tests, your message or
@@ -215,7 +223,7 @@ steps and the facts scroll away with the Stream, and the first row of the head a
 | Where | Keys |
 | --- | --- |
 | Board | `j` / `k` move between cards, Enter opens; Alt+↑ / Alt+↓ move a focused queued card |
-| Job page | `s` Stream, `c` Changes, `m` Merge request; Escape goes back (Changes or Merge request → Stream → board) |
+| Job page | `s` Stream, `c` Changes, `m` Merge request, where the page has these tabs; Escape goes back (Changes or Merge request → Stream → board) |
 | Stream | `j` / `k` select an entry, `G` the last one, Enter opens or closes it |
 | Changes | `/` filters the tree, `n` / `p` (or F7 / Shift+F7) the next or previous file, arrows and Enter in the tree |
 | Message box | Enter adds a line, Ctrl+Enter sends |

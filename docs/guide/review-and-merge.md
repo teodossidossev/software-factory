@@ -52,8 +52,8 @@ your IDE, so you read, run, debug and change it there.
   they still hold its values) when the job leaves `handed_over` or a hand-over is undone;
 - the job's own commit is kept as `refs/factory/APP-12`, so nothing is lost.
 
-The board says "In your checkout on `APP-12-export-the-report-as-csv`"; `sf status` and the
-notification say the same.
+The board says "In your checkout", and **Review** on the card opens the Merge request screen;
+`sf status` and the notification say "in your checkout on `APP-12-export-the-report-as-csv`".
 
 **When it does not happen.** The factory never overwrites your work. The hand-over is refused, and
 the job stays in `ready_for_human_review` with the reason, when your checkout has changes to
@@ -124,7 +124,8 @@ refuse there, as on any iteration without a clean review.
 
 From `ready_for_human_review` (and from `handed_over`) the factory can push for you.
 
-**The Merge request screen** (`m` on the job's page; *Review the MR and push* on the card): the
+**The Merge request screen** (`m` on the job's page, or **Review** on the card, both when it says
+"Ready to push" and when it says "In your checkout", also with comments not sent): the
 branch, the base, the MR title and the description, with a side panel showing the commit message,
 what the change carries (files, the last verdicts, the gate's tokens, the fix rounds, the target),
 the lines under `Not checked:` and the checks of the MR rules. The bar has:

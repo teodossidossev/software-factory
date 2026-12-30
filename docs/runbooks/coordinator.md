@@ -89,7 +89,8 @@ rule changes, change it here, through a pull request like any other change.
 - **Keep your status current** (the user follows the chat on another device). The Board counts
   you as connected while your status is at most 2 hours old and no newer request for a status has
   waited 2 minutes. While you are connected, stops and recent aborts of an `auto_land` workspace
-  stand under Working in With the coordinator. A stop only the user decides stays in Decide.
+  stand under Working in With the coordinator. A workflow step's question to the user stays in
+  Answer, and any other stop only the user decides stays in Decide.
   - Once per session, set the chat's link: `sf coordinator link https://claude.ai/chat/<id>`.
   - When you start a step that takes minutes, set your status, written as your answer to
     "status?": a first paragraph of one or two lines, then one "- " line per ticket in play, by its
@@ -105,7 +106,8 @@ rule changes, change it here, through a pull request like any other change.
     )"
     ```
 
-    `sf coordinator status --clear` when you are idle. Your stops and recent aborts stand in Decide.
+    `sf coordinator status --clear` when you are idle. An Implementer's question then stands in
+    Answer, and your other stops and recent aborts in Decide.
   - Each question you put to the user: `sf coordinator ask "<the question>"` (it prints the id,
     `q1`, `q2`, ...). The Board shows it under Answer. When the answer comes,
     `sf coordinator answered <id>`. For a question about one ticket, use
@@ -143,7 +145,8 @@ rule changes, change it here, through a pull request like any other change.
     come in the chat.
   - A request for a status (`POST api/coordinator/request`; the dashboard has no button for it)
     asks you for a status. After 2 minutes without an answer, the Board counts you as disconnected
-    and puts your stops and recent aborts in Decide. Keep `sf coordinator wait-request` running in
+    and puts an Implementer's question in Answer and your other stops and recent aborts in Decide.
+    Keep `sf coordinator wait-request` running in
     the background. Start it once per session, after
     `sf coordinator link`. When it exits 0 (a request), write the status with
     `sf coordinator status`, in the same plain, short form as a status in the chat (what landed,

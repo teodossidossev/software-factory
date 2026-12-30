@@ -790,7 +790,7 @@ test('own steps: a job\'s row has its step in place and the detail all steps wit
   }
 });
 
-test('own steps: the card of a used-up edge stays under Needs you with its question while a coordinator is connected in a workspace that lands by itself, where an ordinary stop is the coordinator\'s', async () => {
+test('own steps: the card of a used-up edge stays in Answer with its whole question while a coordinator is connected in a workspace that lands by itself, where an ordinary stop is the coordinator\'s', async () => {
   const { jobs, own, digest, bind, save, row } = await savedOwnJob('own-steps-capped');
   const checkpoint = ownCheckpoint('like_it', [['theme', 'pass'], ['like_it', 'fail'], ['theme', 'pass'], ['like_it', 'fail']], digest);
   await bind(checkpoint, 4, { summary: 'Too loud.', exit_code: 3 });
@@ -814,14 +814,16 @@ test('own steps: the card of a used-up edge stays under Needs you with its quest
     const found = (column: 'you' | 'working') => page.$(`list-${column}`).querySelectorAll('.card').filter((card) => card.dataset.key === 'app/T-2');
     const [mine, theirs] = [found('you'), found('working')];
     const card = mine[0] ?? theirs[0]!;
-    return { mine: mine.length, theirs: theirs.length, said: ['.say', '.asked'].map((part) => card.querySelector(part)?.textContent), buttons: card.querySelectorAll('.btn').map((node) => node.textContent), count: page.$('count-you').textContent };
+    const group = page.$('list-you').querySelectorAll('.grplabel').map((node) => node.textContent);
+    return { mine: mine.length, theirs: theirs.length, group, said: ['.say', '.facts'].map((part) => card.querySelector(part)?.textContent), buttons: card.querySelectorAll('.btn').map((node) => node.textContent), count: page.$('count-you').textContent };
   };
   const asked = await stop('workflow_edge_question', question);
   assert.deepEqual([asked.home_user_only, asked.own_step], [true, { id: 'like_it', kind: 'command', state: 'asks', visits: 2, capped: true, number: 2, total: 6 }]);
-  assert.deepEqual(await cardOf(asked), { mine: 1, theirs: 0, said: ['Like it waits for your answer, 2nd time', question], buttons: ['Open the decision'], count: '1' });
+  const { said: [words, facts], ...card } = await cardOf(asked);
+  assert.deepEqual([card, words, facts?.startsWith('step 2 of 6')], [{ mine: 1, theirs: 0, group: ['Answer1'], buttons: ['Answer'], count: '1' }, question, true]);
   const parked = await stop('workflow_edge_cap', 'Workflow edge again reached limit 1.');
   const other = await cardOf(parked);
-  assert.deepEqual([other.mine, other.theirs, other.said[1], other.count], [0, 1, undefined, '0']);
+  assert.deepEqual([other.mine, other.theirs, other.group, other.count], [0, 1, [], '0']);
 });
 
 test('own steps: an old run, a job past its first change and a checkpoint that is missing, unreadable or of another workflow leave the row and the detail as they are without steps', async () => {

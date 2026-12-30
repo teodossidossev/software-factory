@@ -508,7 +508,7 @@ browserTest('job page: a completed workflow of 20 steps shows its Result above t
     assert.ok(inner.x >= outer.x && inner.x + inner.width <= outer.x + outer.width && outer.x + outer.width <= width, `inside its card: ${where}`);
     assert.ok(line.cut && line.ellipsis === 'ellipsis' && line.lines < 2, `one line: ${where}`);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), where);
-    await card.getByRole('button', { name: 'Open the results' }).waitFor();
+    await card.getByRole('button', { name: 'Results' }).waitFor();
   }
   assert.deepEqual(fx.problems, []);
 });

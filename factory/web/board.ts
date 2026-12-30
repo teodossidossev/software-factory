@@ -256,8 +256,11 @@ function chainLinesOf(key: string): HTMLElement[] {
   });
 }
 
-const boardCards = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>('#cols .card')];
-const cardOf = (key: string): HTMLElement | null => boardCards().find((card) => card.dataset.key === key) ?? null;
+// The place of each ticket: its card, or its row in a card that several tickets share.
+const boardPlaces = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>('#cols .card:not(.shared), #cols .member')];
+const cardOf = (key: string): HTMLElement | null => boardPlaces().find((place) => place.dataset.key === key) ?? null;
+const placeAt = (target: EventTarget | null | undefined): HTMLElement | null => closestOf(target, '#cols .member') ?? closestOf(target, '#cols .card');
+const membersOf = (card: HTMLElement): HTMLElement[] => [...card.querySelectorAll<HTMLElement>('.member')];
 
 // A job and a plan of one ticket have the same key, so a card is known by its kind too.
 const jobCardId = (key: string): string => `job ${key}`;
@@ -266,7 +269,7 @@ function cardId({ dataset }: HTMLElement): string {
   const key = dataset.key ?? '';
   return dataset.question !== undefined ? `question ${key}` : dataset.ticket !== undefined ? planCardId(key) : dataset.open !== undefined ? jobCardId(key) : `landed ${key}`;
 }
-const cardById = (id: string): HTMLElement | null => boardCards().find((card) => cardId(card) === id) ?? null;
+const cardById = (id: string): HTMLElement | null => boardPlaces().find((place) => cardId(place) === id) ?? null;
 const groupButton = (id: string): HTMLElement | null => document.querySelector<HTMLElement>(`#cols [data-group="${id}"]`);
 
 function showCard(key: string): void {
@@ -305,11 +308,18 @@ function showRelated(): void {
   const graph = board.graph;
   const key = ui.related;
   const related = new Set(key === null ? [] : [...(graph.deps.get(key) ?? []).map(keyOf), ...(graph.needed.get(key) ?? [])]);
-  const on = related.size > 0;
+  const outlined = (place: HTMLElement): boolean => related.has(place.dataset.key ?? '');
+  const dimmed = (place: HTMLElement): boolean => related.size > 0 && place.dataset.key !== key && !outlined(place);
   for (const card of document.querySelectorAll<HTMLElement>('#cols .card')) {
-    const cardKey = card.dataset.key ?? '';
-    card.classList.toggle('rel', on && related.has(cardKey));
-    card.classList.toggle('dim', on && card.dataset.key !== key && !related.has(cardKey));
+    // A shared card is dimmed as a whole, or its rows are one by one.
+    const members = membersOf(card);
+    const dim = members.length === 0 ? dimmed(card) : members.every(dimmed);
+    card.classList.toggle('rel', outlined(card));
+    card.classList.toggle('dim', dim);
+    for (const member of members) {
+      member.classList.toggle('rel', outlined(member));
+      member.classList.toggle('dim', !dim && dimmed(member));
+    }
   }
 }
 
@@ -317,8 +327,7 @@ function onCardHover(event: Event): void {
   if (ui.screen !== 'board') {
     return;
   }
-  const card = closestOf(event.target, '#cols .card');
-  relate(card === null ? null : card.dataset.key ?? null);
+  relate(placeAt(event.target)?.dataset.key ?? null);
 }
 
 function onCardBlur(event: FocusEvent): void {
@@ -328,10 +337,13 @@ function onCardBlur(event: FocusEvent): void {
   }
 }
 
-function boardCard(key: string, workspace: string): HTMLLIElement {
+// Null for a card that several tickets share: its rows have the keys.
+function boardCard(key: string | null, workspace: string): HTMLLIElement {
   const item = el('li', `card ${wsClass(workspace)}`.trim());
   item.setAttribute('tabindex', '0');
-  item.dataset.key = key;
+  if (key !== null) {
+    item.dataset.key = key;
+  }
   return item;
 }
 
@@ -362,6 +374,9 @@ function searched(workspace: string, ticket: string, title: string): boolean {
 const jobOnBoard = (job: JobRow): boolean => visible(job.workspace) && searched(job.workspace, job.ticket, titleOf(job));
 const ticketOnBoard = (row: TicketRow): boolean => visible(row.workspace) && searched(row.workspace, row.ticket, row.title);
 
+// What stands in Answer: a question of the coordinator, a job whose stop is a question, or a plan.
+type AnswerEntry = CoordinatorQuestion | JobRow | TicketRow;
+
 interface Placed {
   next: QueuedRow[];
   blocked: QueuedRow[];
@@ -370,7 +385,7 @@ interface Placed {
   working: JobRow[];
   coordinator: JobRow[];
   paused: JobRow[];
-  answer: Array<CoordinatorQuestion | TicketRow>;
+  answer: AnswerEntry[];
   decide: JobRow[];
   review: JobRow[];
   checkout: JobRow[];
@@ -388,16 +403,23 @@ function byTime(a: string, b: string): number {
 }
 const oldestFirst = (a: JobRow, b: JobRow): number => byTime(a.updated_at, b.updated_at) || keyOf(a).localeCompare(keyOf(b));
 
-const isPlan = (entry: CoordinatorQuestion | TicketRow): entry is TicketRow => 'ticket' in entry;
+const isQuestion = (entry: AnswerEntry): entry is CoordinatorQuestion => !('ticket' in entry);
+const isJob = (entry: AnswerEntry): entry is JobRow => 'state' in entry;
 const questionNumber = (id: string): number => Number(/^q(\d+)$/.exec(id)?.[1] ?? Number.MAX_SAFE_INTEGER);
-function answerOrder(a: CoordinatorQuestion | TicketRow, b: CoordinatorQuestion | TicketRow): number {
-  const since = (entry: CoordinatorQuestion | TicketRow): string => (isPlan(entry) ? entry.planner_waiting_since ?? '' : entry.at);
-  const first = byTime(since(a), since(b));
-  if (first !== 0 || isPlan(a) !== isPlan(b)) {
-    return first || (isPlan(a) ? 1 : -1);
+// At the same time a question of the coordinator comes before a job, and a job before a plan.
+function answerOrder(a: AnswerEntry, b: AnswerEntry): number {
+  const since = (entry: AnswerEntry): string => (isQuestion(entry) ? entry.at : isJob(entry) ? entry.updated_at : entry.planner_waiting_since ?? '');
+  const rank = (entry: AnswerEntry): number => (isQuestion(entry) ? 0 : isJob(entry) ? 1 : 2);
+  const first = byTime(since(a), since(b)) || rank(a) - rank(b);
+  if (first !== 0) {
+    return first;
   }
-  return isPlan(a) && isPlan(b) ? keyOf(a).localeCompare(keyOf(b)) : !isPlan(a) && !isPlan(b) ? questionNumber(a.id) - questionNumber(b.id) || a.id.localeCompare(b.id) : 0;
+  return isQuestion(a) && isQuestion(b) ? questionNumber(a.id) - questionNumber(b.id) || a.id.localeCompare(b.id) : !isQuestion(a) && !isQuestion(b) ? keyOf(a).localeCompare(keyOf(b)) : 0;
 }
+
+// The stops that ask the user a question.
+const QUESTION_STOPS: readonly string[] = ['workflow_question', 'workflow_edge_question', 'implementer_question'];
+const asksUser = (job: JobRow): boolean => job.state === 'needs_human' && QUESTION_STOPS.includes(job.stop_code ?? '');
 
 // Where every card stands at the time now: with all for the counts, which no choice of a workspace and
 // no search changes. Questions pass both. Hide failed, aborted or completed jobs queued again. Put
@@ -427,8 +449,8 @@ function placeAll(now: number, all = false): Placed {
       continue;
     } else if (job.state === 'needs_human' || recentAbort(job, now)) {
       // A connected coordinator answers these where the factory lands by itself, but for the stops
-      // that only the user may decide.
-      (connected && autoLands(job.workspace) && job.home_user_only !== true ? placed.coordinator : placed.decide).push(job);
+      // that only the user may decide. What is the user's stands in Answer or Decide.
+      (connected && autoLands(job.workspace) && job.home_user_only !== true ? placed.coordinator : asksUser(job) ? placed.answer : placed.decide).push(job);
     } else if (RESTARTABLE.includes(job.state)) {
       placed.stopped.push(job);
     } else if (job.state === 'completed') {
@@ -808,10 +830,14 @@ function setSearch(text: string): void {
   setHash(true);
 }
 
+// The controls in a card that keep the focus through a redraw: its one action and its ticket number.
+const KEPT_CONTROLS = ['.actline .btn', 'a.key'] as const;
+
 // Notes what has the focus on the Board before a redraw and returns what gives it back: to the same
 // card, to the button of the group that has the card folded now, or to the same group's button. A
-// question also keeps it on its chat link and a queued row on its ticket number. The card takes it when
-// only the link is gone, and the Board's heading when the question is. From the line of the search it
+// ticket keeps it from its row in a shared card to a card of its own, and back. A card of Needs you
+// also keeps it on its one action and a queued row on its ticket number. The card takes it when only
+// that control is gone, and the Board's heading when a question is. From the line of the search it
 // goes to that line's Retry, or to the archive's group once the answer is there.
 function keepBoardFocus(): () => void {
   const active = document.activeElement;
@@ -825,21 +851,26 @@ function keepBoardFocus(): () => void {
       (line?.querySelector<HTMLElement>('button') ?? line ?? groupButton('landed:archive'))?.focus();
     };
   }
-  const card = closestOf(active, '#cols .card');
+  const card = placeAt(active);
   const question = card?.dataset.question !== undefined;
-  if (card === null || (card !== active && !question && closestOf(active, 'a.key') === null)) {
+  const control = KEPT_CONTROLS.find((selector) => closestOf(active, selector) !== null);
+  if (card === null || (card !== active && control === undefined)) {
     return () => undefined;
+  }
+  const focusIn = (shown: HTMLElement): void => ((control === undefined ? null : shown.querySelector<HTMLElement>(control)) ?? shown).focus();
+  const ids = membersOf(card).map(cardId);
+  if (ids.length > 0) {
+    return () => keepSharedFocus(ids, focusIn);
   }
   const id = cardId(card);
   const key = card.dataset.key ?? '';
-  const onLink = card !== active;
   // The ticket's only card can become one of another kind, as a queued plan that starts does.
-  const alone = boardCards().every((other) => other === card || other.dataset.key !== key);
+  const alone = boardPlaces().every((other) => other === card || other.dataset.key !== key);
   return () => {
     const shown = cardById(id);
     const fold = board.folded.get(id);
     if (shown !== null) {
-      ((onLink ? shown.querySelector<HTMLElement>('a') : null) ?? shown).focus();
+      focusIn(shown);
     } else if (fold !== undefined) {
       groupButton(fold)?.focus();
     } else if (question) {
@@ -848,6 +879,19 @@ function keepBoardFocus(): () => void {
       cardOf(key)?.focus();
     }
   };
+}
+
+// The focus of a shared card goes to the card that has one of its tickets now, first to one that is
+// still in Decide, else to the button of the group that has one folded.
+function keepSharedFocus(ids: readonly string[], focusIn: (card: HTMLElement) => void): void {
+  const cards = ids.flatMap((id) => cardById(id)?.closest<HTMLElement>('.card') ?? []);
+  const card = cards.find((each) => each.closest('.grp-decide') !== null) ?? cards[0];
+  const fold = ids.flatMap((id) => board.folded.get(id) ?? [])[0];
+  if (card !== undefined) {
+    focusIn(card);
+  } else if (fold !== undefined) {
+    groupButton(fold)?.focus();
+  }
 }
 
 // One time holds for the counts, the cards and the next cutoff, so that they always agree.

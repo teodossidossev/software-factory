@@ -200,7 +200,7 @@ secrets are denied to every tool. The planner writes only its prototypes, into
 are off in the copy.
 Your phone hears when the planner waits for you, or for a permission; a tap opens the session.
 The board shows it too: while the planner of a ticket waits for your answer, its plan moves to
-Needs you with "The planner waits for your answer" and **Open the plan**; your next message to the
+Answer, under Needs you, with "The planner asks" and **Answer**; your next message to the
 planner takes it back. Both come from the copy's hooks: after an update of the factory, run `sf
 planner setup <workspace>` again (it adds the hooks the update brings and keeps your own), then end
 and reopen the planner sessions that are open, so they load them.

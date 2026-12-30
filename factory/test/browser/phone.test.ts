@@ -320,11 +320,12 @@ browserTest('Workflows: at 1280, 390 and 360 px the rows fit, stacked on a phone
   }
 });
 
-// The board with a long question of the coordinator, a card in each group and every group open, then
-// with a search (Earlier landings and From the archive under Landed today): nothing scrolls sideways
-// at 1280 px and on a phone; at 1280 px the four columns stand in one row, Needs you as the widest.
+// The board with a long question of the coordinator and of a job, a card in each group, one card for two
+// stops and every group open, then with a search (Earlier landings and From the archive under Landed
+// today): nothing scrolls sideways at 1280 px and on a phone; at 1280 px the four columns stand in one row,
+// Needs you as the widest.
 for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
-  browserTest(`layout (SF-421): at ${width} px the board does not scroll sideways, with a long question and a card in every group, each group open, and with a search`, async (fx) => {
+  browserTest(`layout (SF-421): at ${width} px the board does not scroll sideways, with long questions, a shared card and a card in every group, each group open, and with a search`, async (fx) => {
     await fx.page.setViewportSize({ width, height });
     const ready = (await fx.jobs.read(WS, JOBS.ready))!;
     await fx.jobs.write({
@@ -334,12 +335,31 @@ for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
     await fx.jobs.write({ ...ready, ticket: 'SF-P1', branch: 'SF-P1-work', state: 'paused', prepared_commit: null, paused: { from: 'working', step: 'turn', at: ready.updated_at } });
     await fx.jobs.write({ ...ready, ticket: 'SF-F1', branch: 'SF-F1-work', state: 'failed', prepared_commit: null, error: { code: 'internal_error', message: 'The run ended.' } });
     await fx.jobs.write({ ...ready, ticket: 'SF-C1', branch: 'SF-C1-work', state: 'completed', prepared_commit: null });
+    const stop = { ...ready, state: 'needs_human' as const, prepared_commit: null };
+    // The longest keys that a ticket can have, with no place to break: on a card of its own and in a shared row.
+    const [asking, stopped] = [`SFQ${'1'.repeat(61)}`, `SFB${'2'.repeat(61)}`] as const;
+    await fx.jobs.write({ ...stop, ticket: asking, branch: 'SF-Q1-work', error: { code: 'workflow_question', message: `The step ask asks: Does the page ${'https://example.invalid/part-of-the-path/'.repeat(6)} stay?` } });
+    for (const ticket of ['SF-B1', stopped]) {
+      fx.setup.tasks.set(ticket, { ...fx.setup.tasks.get(JOBS.ready)!, title: `Say what the ${'reader of a long title '.repeat(6)}finds` });
+      await fx.jobs.write({ ...stop, ticket, branch: `${ticket}-work`, error: { code: 'tests_unavailable', message: 'The workspace names no test command.' } });
+    }
     await askQuestion(fx.state, `Which address does the import read?\nhttps://example.invalid/${'a-very-long-part-of-the-path-'.repeat(8)} or ${'x'.repeat(200)}?`);
     await setLink(fx.state, 'https://claude.ai/chat/fixture');
     await fx.open('board');
     await fx.page.locator('#cols .card').first().waitFor();
     await fx.page.locator('#list-you .card[data-question] .asked').waitFor();
-    const columns = ['#cols', '#cols .cols', '#cols .col', '#cols .colbody', '#list-you .card', '#list-you .asked', '#list-working .card', '.topbar'];
+    await fx.page.locator(`#list-you .grp-answer .card[data-key="${WS}/${asking}"] .say`).waitFor();
+    assert.equal(await fx.page.locator('#list-you .card.shared .member').count(), 2);
+    await fx.page.locator(`#list-you .card.shared .member[data-key="${WS}/${stopped}"] .key`).waitFor();
+    const columns = ['#cols', '#cols .cols', '#cols .col', '#cols .colbody', '#list-you .card', '#list-you .asked', '#list-you .actline', '#list-you .member', '#list-you .memberline', '#list-working .card', '.topbar'];
+    // What a card holds ends inside the card: a cut line or a button beyond its edge is not a sideways scroll.
+    const outside = (): Promise<string[]> => fx.page.locator('#list-you .card').evaluateAll((cards) => cards.flatMap((card) => {
+      const edge = card.getBoundingClientRect();
+      return [...card.querySelectorAll('.say, .asked, .facts, .name, .key, .btn')].filter((node) => {
+        const { left, right } = node.getBoundingClientRect();
+        return left < edge.left - 1 || right > edge.right + 1;
+      }).map((node) => `${card.getAttribute('data-open') ?? ''} ${node.className}: ${node.textContent}`);
+    }));
     if (width >= 1100) {
       const tops = await fx.page.locator('#cols .col').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)));
       assert.equal(new Set(tops).size, 1, JSON.stringify(tops));
@@ -359,6 +379,12 @@ for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
     await fx.page.locator('#queue-toggle').click();
     await fx.page.locator('#qctl').waitFor();
     assert.deepEqual(await sideScroll(fx, columns), [], 'the board');
+    assert.deepEqual(await outside(), [], 'the cards of Needs you');
+    if (width < 1100) {
+      // A row of the shared card is as easy to touch as a button.
+      const rows = await fx.page.locator('#list-you .member').evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().height));
+      assert.ok(rows.every((height) => height >= 44), JSON.stringify(rows));
+    }
     await fx.page.locator('#board-search').fill('the');
     await fx.page.locator('#list-landed [data-group="landed:archive"]').waitFor();
     assert.deepEqual(await sideScroll(fx, [...columns, '#list-landed']), [], 'the board with a search');

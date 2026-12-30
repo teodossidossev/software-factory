@@ -125,7 +125,7 @@ refuse there, as on any iteration without a clean review.
 From `ready_for_human_review` (and from `handed_over`) the factory can push for you.
 
 **The Merge request screen** (`m` on the job's page, or **Review** on the card, both when it says
-"Ready to push" and when it says "In your checkout", also with comments not sent): the
+"Review" and when it says "In your checkout", also with comments not sent): the
 branch, the base, the MR title and the description, with a side panel showing the commit message,
 what the change carries (files, the last verdicts, the gate's tokens, the fix rounds, the target),
 the lines under `Not checked:` and the checks of the MR rules. It offers:

@@ -3,6 +3,24 @@
 // actions, each card has at most one.
 'use strict';
 
+const pausedWords = (job: JobRow): string => `Paused by you during ${ownStepName(job) ?? (job.early_step === true ? 'a workflow step' : `round ${shownIteration(job)}`)}`;
+
+function nowLine(job: JobRow): { who: string; what: string } {
+  if (job.now !== null && typeof job.now === 'object' && typeof job.now.who === 'string') {
+    return { who: job.now.who, what: String(job.now.what ?? '') };
+  }
+  if (job.state === 'awaiting_review') {
+    return { who: !claudeOn(job) || job.review === 'clean' ? 'Codex check' : 'Claude\'s review', what: `reviewing round ${job.iteration}` };
+  }
+  if (job.state === 'preparing_mr') {
+    return { who: 'MR writer', what: 'writing the MR text' };
+  }
+  if (job.state === 'running_step') {
+    return { who: 'Factory', what: 'running a workflow step' };
+  }
+  return { who: 'Implementer', what: 'starting' };
+}
+
 function stepOf(job: JobRow): string {
   if (landingOf(job) !== null) {
     return 'Landing';
@@ -15,13 +33,13 @@ function stepOf(job: JobRow): string {
     case 'starting':
       return 'Starting';
     case 'working':
-      return 'Implementing';
+      return 'Working';
     case 'running_step':
       return 'Running a workflow step';
     case 'awaiting_review':
-      return 'Reviewing';
+      return 'In review';
     case 'preparing_mr':
-      return 'Preparing merge request';
+      return 'Writing the MR';
     case 'waiting_limit':
       return 'Waiting for limits';
     case 'paused':
@@ -33,13 +51,13 @@ function stepOf(job: JobRow): string {
 
 function limitWords(job: JobRow): string {
   if (job.limit?.reset_seen === true) {
-    return job.limit.kind === 'login' ? 'The Claude login retry is due. Open the job to resume.' : 'The usage limit reset. Open the job to resume.';
+    return job.limit.kind === 'login' ? 'The Claude login retry is due. Open the ticket to resume.' : 'The usage limit reset. Open the ticket to resume.';
   }
   if (job.limit?.kind === 'login') {
     return `The Claude login expired; the factory retries at ${limitClock(job) ?? 'its time'}.`;
   }
   const who = LIMIT_PROVIDERS[job.limit?.provider ?? ''] ?? 'The';
-  return `${who === 'The' ? 'The' : `The ${who}`} usage limit resets at ${limitClock(job) ?? 'its reset'}; the job holds its slot.`;
+  return `${who === 'The' ? 'The' : `The ${who}`} usage limit resets at ${limitClock(job) ?? 'its reset'}; the ticket holds its slot.`;
 }
 
 function thinProgress(job: JobRow): HTMLElement[] {
@@ -97,7 +115,7 @@ function workingCard(job: JobRow): HTMLLIElement {
   } else if (job.state === 'paused') {
     item.append(el('div', 'meta', pausedWords(job)));
     if (job.task_changed === true) {
-      item.append(el('div', 'meta note', 'Task file changed since the job started'));
+      item.append(el('div', 'meta note', 'The plan changed since the ticket started'));
     }
     if (job.actions.some((shown) => shown.action === 'resume')) {
       const act = el('div', 'act');
@@ -151,7 +169,7 @@ function noticesOf(job: JobRow): HTMLElement[] {
     notes.push(el('div', 'meta note', skipped));
   }
   if (job.task_changed === true) {
-    notes.push(el('div', 'meta note', 'Task file changed since the job started'));
+    notes.push(el('div', 'meta note', 'The plan changed since the ticket started'));
   }
   if (typeof job.turn_limit === 'string') {
     notes.push(el('div', 'meta note', job.turn_limit));
@@ -185,7 +203,7 @@ function nextStep(job: JobRow, place: CardPlace): { say: string; sayClass: strin
   const named = ownStepSentence(job);
   const label = (elsewhere: string): string => (place !== 'you' ? elsewhere : asksUser(job) ? 'Answer' : 'Decide');
   if (job.state === 'ready_for_human_review' || job.state === 'handed_over') {
-    return { say: job.state === 'handed_over' ? 'In your checkout' : 'Ready to push', sayClass: 'ready', action: button('btn primary small', 'Review', { open: key, screen: 'mr' }) };
+    return { say: job.state === 'handed_over' ? 'In your checkout' : 'Review', sayClass: 'ready', action: button('btn primary small', 'Review', { open: key, screen: 'mr' }) };
   }
   if (RESTARTABLE.includes(job.state)) {
     const say = named ?? (job.state === 'aborted' ? abortWords(job) : `Failed${typeof job.error?.message === 'string' ? `: ${job.error.message}` : '.'}`);
@@ -194,7 +212,7 @@ function nextStep(job: JobRow, place: CardPlace): { say: string; sayClass: strin
   if (job.state === 'completed') {
     // The last line of what the workflow said last, on one line of the card.
     const last = job.own_workflow?.result?.split('\n').findLast((line) => line.trim() !== '');
-    return { say: last?.trim() ?? 'Workflow completed.', sayClass: last === undefined ? '' : 'result', action: button('btn small', 'Results', { open: key }) };
+    return { say: last?.trim() ?? 'Results', sayClass: last === undefined ? '' : 'result', action: button('btn small', 'Results', { open: key }) };
   }
   if (job.state === 'pushed') {
     return { say: 'Pushed and waiting for merge', sayClass: '', action: discussAction(job) };
@@ -204,8 +222,8 @@ function nextStep(job: JobRow, place: CardPlace): { say: string; sayClass: strin
     return { say: stop.reason, sayClass: 'err', action: button('btn primary small', label('View merge request'), { open: key, screen: 'mr' }) };
   }
   if (job.stop_kind === 'error') {
-    // A stop before the first change cannot be archived, and only the job's page has all its choices.
-    return { say: named ?? stop.reason, sayClass: 'err', action: button('btn primary small', label(job.early_step === true ? 'Open the job' : 'Restart or archive'), { open: key, focus: 'composer' }) };
+    // A stop before the first change cannot be archived, and only the ticket's page has all its choices.
+    return { say: named ?? stop.reason, sayClass: 'err', action: button('btn primary small', label(job.early_step === true ? 'Open the ticket' : 'Restart or archive'), { open: key, focus: 'composer' }) };
   }
   const say = stepQuestion(job)?.asks ?? named ?? (job.stop_code === 'implementer_question' ? 'The Implementer waits for your answer.' : stop.reason);
   const focus = (stopCount(job) ?? 0) > 0 ? 'stop' : 'composer';
@@ -354,7 +372,7 @@ function sharedCard(jobs: readonly JobRow[]): HTMLLIElement {
   const steps = members.map((job) => nextStep(job, 'you'));
   const { say, sayClass, action } = steps[0]!;
   // Headlines that differ name each its own step or visit, so the card takes the reason of the code.
-  const reason = steps.every((step) => step.say === say) ? say : STOPS[isStopCode(first.stop_code) ? first.stop_code : 'other'].reason;
+  const reason = steps.every((step) => step.say === say) ? say : stopReason(first.stop_code);
   const item = boardCard(null, first.workspace);
   item.classList.add('you', 'shared');
   item.dataset.open = keyOf(first);
@@ -541,8 +559,8 @@ function waitingRow(row: TicketRow): HTMLLIElement {
   const unavailable = row.queue_reason === 'plan unavailable';
   if (queued && typeof row.queue_reason === 'string' && row.queue_reason !== '' && (row.queue_force !== true || approvalHeld || unavailable)) {
     const reason = el('div', 'waits qreason', row.queue_reason);
-    reason.title = approvalHeld ? 'Approve the saved Task revision to start.' : unavailable ? 'The queue could not read the saved Task file or its workflow; open the ticket to see why'
-      : 'The queue starts a ticket once the Task check of its current Task file is ready';
+    reason.title = approvalHeld ? 'Approve the saved plan to start.' : unavailable ? 'The queue could not read the saved plan or its workflow; open the ticket to see why'
+      : 'The queue starts a ticket once the plan check of its current plan is ready';
     item.append(reason);
     if (approvalHeld && row.queue_force === true) {
       item.append(el('div', 'waits qreason', 'plan check forced'));

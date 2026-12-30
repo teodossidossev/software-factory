@@ -205,7 +205,7 @@ function jobTabs(job: JobRow): HTMLElement[] {
   }
   const switcher = el('div', 'switch tabs');
   switcher.setAttribute('role', 'tablist');
-  switcher.setAttribute('aria-label', 'Job screens');
+  switcher.setAttribute('aria-label', 'Ticket screens');
   for (const [screen, text, key] of [['stream', 'Stream', 's'], ['changes', typeof job.files === 'number' ? `Changes ${job.files}` : 'Changes', 'c'], ['mr', 'Merge request', 'm']] as const) {
     const tab = button(ui.screen === screen ? 'on' : '', `${text} `, { goto: screen });
     tab.setAttribute('role', 'tab');

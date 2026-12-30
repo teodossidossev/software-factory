@@ -5,7 +5,7 @@
 const PLACEHOLDER: Readonly<Partial<Record<JobState, string>>> = {
   starting: 'Message the Implementer; it reads it at its next step (Ctrl+Enter sends)',
   working: 'Message the Implementer; it reads it after the command it runs now, and nothing is stopped (Ctrl+Enter sends)',
-  awaiting_review: 'Message the job; the Implementer reads it when the reviews end',
+  awaiting_review: 'Write a message; the Implementer reads it when the reviews end',
   ready_for_human_review: 'Ask the Implementer for a last change before you push',
   handed_over: 'What should the Implementer change? Your edits in the checkout go with the message.',
   preparing_mr: 'The factory takes no message while it writes the MR text',
@@ -44,7 +44,7 @@ function renderComposer(): void {
     renderReadyPanel(null);
     composerRow().hidden = false;
     renderPlanner(null);
-    byId('composer-sentence').replaceChildren(el('span', 'muted', 'Loading the job…'));
+    byId('composer-sentence').replaceChildren(el('span', 'muted', 'Loading the ticket…'));
     byId('acts').replaceChildren();
     msg.disabled = true;
     return;
@@ -74,7 +74,7 @@ function renderComposer(): void {
   const finished = TERMINAL_STATES.includes(job.state);
   const own = shownDetail()?.job.own_workflow !== undefined;
   if (finished && !own) {
-    cs.push(el('span', 'muted', 'The message box is hidden on a finished job.'));
+    cs.push(el('span', 'muted', 'The message box is hidden on a finished ticket.'));
   }
   const earlyStep = job.early_step === true;
   if (earlyStep && live === null) {
@@ -232,7 +232,7 @@ const listedActions = (job: JobRow): readonly ShownAction[] => (Array.isArray(jo
 const MR_SCREEN_ACTIONS: readonly string[] = ['review-mr', 'approve', 'mr-create', 'mr-merge', 'mr-status', 'merged-archive', 'handed-done'];
 
 function mrLinkButton(job: JobRow, className: string): HTMLButtonElement {
-  const label = job.state === 'ready_for_human_review' ? 'Review the merge request' : job.state === 'needs_human' ? 'Push again on the Merge request screen' : 'View merge request';
+  const label = job.state === 'ready_for_human_review' ? ACTION_LABELS['review-mr']! : job.state === 'needs_human' ? 'Push again on the Merge request screen' : 'View merge request';
   const node = button(className, label, { goto: 'mr' });
   node.id = 'mr-screen-button';
   return node;
@@ -359,7 +359,7 @@ function moreMenu(items: readonly HTMLElement[]): HTMLElement {
 
 function handoverMenu(job: JobRow): HTMLElement {
   const takeback = actionButton(job, 'takeback', 'Take it back', 'ho-item');
-  takeback.append(el('span', 'muted', 'Your checkout returns to how it was; the job stays ready.'));
+  takeback.append(el('span', 'muted', 'Your checkout returns to how it was; the ticket goes back to Review.'));
   return moreMenu([takeback]);
 }
 
@@ -434,7 +434,7 @@ function renderReadyPanel(job: JobRow | null): void {
     row.id = 'ready-panel';
     row.dataset.key = key;
     row.setAttribute('role', 'group');
-    row.setAttribute('aria-label', 'Ready to push');
+    row.setAttribute('aria-label', STATE_HEAD.ready_for_human_review);
     composerRow().after(row);
   }
   if (state.wantFocus === 'composer') {
@@ -446,7 +446,7 @@ function renderReadyPanel(job: JobRow | null): void {
   const ask = button('btn', 'Ask for a change', { act: 'ask' });
   ask.id = 'ask-button';
   ask.setAttribute('aria-expanded', String(readyAsk.has(key)));
-  const parts: HTMLElement[] = [el('span', 'ready-chip', 'Ready to push'), mrLinkButton(job, `btn${leads ? '' : ' primary'}`), ask];
+  const parts: HTMLElement[] = [el('span', 'ready-chip', STATE_HEAD.ready_for_human_review), mrLinkButton(job, `btn${leads ? '' : ' primary'}`), ask];
   if (handover !== undefined) {
     const node = actionButton(job, 'handover', ACTION_LABELS.handover!, `btn rd-hand${leads ? ' primary' : ''}`);
     // The actions card has the other button of this action.
@@ -550,7 +550,7 @@ function jobMenuControls(job: JobRow | null): HTMLElement[] {
   toggle.setAttribute('aria-expanded', String(state.jobMenu && !none));
   toggle.disabled = none;
   if (none) {
-    toggle.setAttribute('title', job === null ? availability('abort', null) : listed[0] === undefined ? 'Nothing to do on the job itself now.' : availability(listed[0].action, job));
+    toggle.setAttribute('title', job === null ? availability('abort', null) : listed[0] === undefined ? 'Nothing to do on the ticket itself now.' : availability(listed[0].action, job));
   }
   const menu = el('div', 'ho-menu job-menu');
   menu.setAttribute('role', 'menu');

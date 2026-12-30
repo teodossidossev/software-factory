@@ -4160,7 +4160,7 @@ SF-067. To change course without abort, reset and a branch deleted by hand.
   diff with its next prompt (the Fix section or `sf say`), taken before the factory appends its own
   Fix section. A paused MR preparation goes on with its previous copy: the change is only reported
   (`task_changed` in the reply, and the event with `applied: false`). The
-  board shows "Task file changed since the job started" on a paused job whose Task file differs
+  board shows "The plan changed since the ticket started" on a paused job whose Task file differs
   (`task_changed` in `api/jobs`).
 - **Restart** (`sf restart [--keep-files]`, the job's *Restart…*, confirmed with what is thrown
   away and a *Keep the files* checkbox) takes a `paused`, `waiting_limit`, `aborted`, `failed`
@@ -4243,7 +4243,7 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   Claude Code again, then Go on." (Go on, Restart, Abort). The automatic resume and Resume now keep
   the times; Go on or Send from that stop clears them, and Restart claims a job without any. The
   Working card says "The Claude login expired; the factory retries at HH:MM.", then under `wait`
-  "The Claude login retry is due. Open the job to resume.".
+  "The Claude login retry is due. Open the ticket to resume.".
   A Claude usage limit during the MR text turn parks the job at `mr_text` and records one
   interruption. `paused` holds only `from` (`preparing_mr`), `step` and `at`, and the `interrupted`
   event is on the job's iteration. The park is admitted under the lock only
@@ -4281,7 +4281,7 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   parked; `resume-only` resumes it and holds the queue by hand ("usage limit reset; release the
   queue to go on"); `wait` resumes nothing, marks the job `limit.reset_seen` (with
   `limit.notified_at`; the timer skips it from then on) and holds the queue by hand, and the card
-  says "The usage limit reset. Open the job to resume.". The resume is SF-067's Resume without a message (a turn goes on in
+  says "The usage limit reset. Open the ticket to resume.". The resume is SF-067's Resume without a message (a turn goes on in
   the same session, a round runs again, a parked MR preparation runs its cut step again); one that fails (`worktree_missing`, or a refusal above) hands the job to the
   user in `needs_human` with that error. A session that hits a limit again parks the job again.
   `sf queue on-limit <rule>` and the rules of the run queue under the board's Waiting heading set the rule (`invalid_rule` otherwise);
@@ -6024,7 +6024,7 @@ today share it:
 
 - **Waiting**: the planned tickets, the Task files of every usable workspace whose ticket has no
   job or whose last job is `failed` or `aborted`. First the run queue's tickets in their global
-  order, in two groups: **Next** (everything they land after is merged) and **After other Tasks
+  order, in two groups: **Next** (everything they land after is merged) and **After other tickets
   land** (the first eight, then *Show N more*, which becomes *Show fewer*); then, folded behind
   their heading and count, **Not in the queue** and **Drafts** (Tasks with a draft status line).
   The heading counts them without the drafts, which count at Drafts alone. At its right, with the run
@@ -6040,9 +6040,9 @@ today share it:
   the usage limit resets" with the queue's rule checked (*Resume parked jobs, then go on with the
   queue*, *Resume parked jobs only*, *Wait for me*); a choice posts `api/queue/rule` at once.
 - **Working**: the jobs the factory works on, each with its step: *Starting* (`starting`),
-  *Implementing* (`working`), *Running a workflow step* (`running_step`), *Reviewing*
-  (`awaiting_review`, the Claude review or the Codex gate), *Preparing merge request*
-  (`preparing_mr`), *Waiting for limits* (`waiting_limit`) and *Landing* (a job whose run and
+  *Working* (`working`), *Running a workflow step* (`running_step`), *In review*
+  (`awaiting_review`, Claude's review or the Codex check), *Writing the MR*
+  (`preparing_mr`, with what it runs under it), *Waiting for limits* (`waiting_limit`) and *Landing* (a job whose run and
   revision the factory's automatic landing owns, `landing` of `api/jobs`, whatever its state); then
   **With the coordinator** and, folded, **Paused**. The heading counts their cards, also while
   Paused is folded.
@@ -6174,14 +6174,14 @@ focus is on it, so the times move.
   steps), the step in bold and, while it runs, "ready around 14:20–14:45" (`progress` of
   `api/jobs`); then who acts now and what: "Implementer" with its last tool call (`Read
   factory/src/jobs.ts`) or the first line of its last text, "Factory" running a workflow step before
-  the first change, "Claude review" or, once the Claude verdict of the joint round is stored, "Codex
-  gate" reviewing iteration N, "MR writer" writing the MR text. A job parked on a usage limit
-  (SF-072) says "The Claude usage limit resets at 03:00; the job holds its slot.", on an expired
+  the first change, "Claude's review" or, once the Claude verdict of the joint round is stored, "Codex
+  check" reviewing round N, "MR writer" writing the MR text. A job parked on a usage limit
+  (SF-072) says "The Claude usage limit resets at 03:00; the ticket holds its slot.", on an expired
   Claude login "The Claude login expired; the factory retries at 03:00.", and once its reset passed
-  under `wait` "The usage limit reset. Open the job to resume." (or "The Claude login retry is due.
-  Open the job to resume."). A job being landed says "The factory pushes, merges and archives it by
-  itself." A **Paused** card says "Paused by you during iteration N", or "Paused by you during a
-  workflow step" before the first change (and "Task file changed since the job started" when it did,
+  under `wait` "The usage limit reset. Open the ticket to resume." (or "The Claude login retry is due.
+  Open the ticket to resume."). A job being landed says "The factory pushes, merges and archives it by
+  itself." A **Paused** card says "Paused by you during round N", or "Paused by you during a
+  workflow step" before the first change (and "The plan changed since the ticket started" when it did,
   SF-067) with *Resume*, sent at once (off, with the reason as its title, while it is unavailable).
 - A **Needs you** card has three lines. The first has the user's ring dot, the key, the workspace and
   at the right how long it waits, in one unit ("28 min", "1 h", "3 days"; "Waiting since <time>" as
@@ -6193,20 +6193,20 @@ focus is on it, so the times move.
   question at a used-up edge cap stands whole. On an error stop the reason is red, and *Decide* opens
   the same field, or the first choice of a card without one, or the job's Merge request screen after a failed or refused push. On an abort it is
   the headline of its step, else "Aborted by you. The branch stays." while the job has its worktree
-  and "Aborted by you." without one. `ready_for_human_review` says "Ready to push" and `handed_over`
+  and "Aborted by you." without one. `ready_for_human_review` says "Review" and `handed_over`
   "In your checkout", both with *Review* (the job's Merge request screen). A plan whose planner waits
   says "The planner asks", with *Answer* (the planned ticket's page). The stop's code stands on the
   job's page and not on the card. The notices that apply go under these lines: what became of the
-  last answer to a workflow question, why the automatic hand-over was refused (SF-073), "Task file
-  changed since the job started", SF-069's line about a turn that went on by itself after the turn
+  last answer to a workflow question, why the automatic hand-over was refused (SF-073), "The plan
+  changed since the ticket started", SF-069's line about a turn that went on by itself after the turn
   limit and the last review's "Review: N comments" (section Jobs, The last review).
 - A card **With the coordinator** has each of these on a line of its own, says "waiting 14 min", and
-  its button says where it leads: *Open the decision*, *Restart or archive*, *Open the job* (at a
+  its button says where it leads: *Open the decision*, *Restart or archive*, *Open the ticket* (at a
   workflow step before the first change) or *View merge request*.
 - A **Stopped** card says "Failed: <message>" or the words of an abort above in red, with
   *Restart or archive* (an outline button) at the job page's message box, where Restart… and Archive
   are (section Jobs, `sf reset` and Archive: the job leaves the board, its active Task file goes to
-  the archive, the branch stays). A **Completed** card shows the result's last line or "Workflow completed."
+  the archive, the branch stays). A **Completed** card shows the result's last line or "Results".
   It shows any note and has *Results*, the job's page at its Result. A **Pushed** card
   says "Pushed and waiting for merge", its merge request (`#N state` with the link), "N
   comments not sent" while the last review has comments neither sent nor dismissed
@@ -6304,7 +6304,10 @@ One table on the server decides each stop (SF-129, `STOPS` in `src/stops.ts`, se
 kind, the codes that share it, its group, its settlement and its actions; the page renders what
 the payloads send (`stop_code`, `stop_kind`, `stop_group`, `actions`, `availability`, the
 detail's `settle_ids`) and decides no rule of its own. `STOPS` in `web/stop-words.ts` keeps only the
-words of each row, keyed by `stop_code`. The last column is the word for what moves the stop on; the
+words of each row, keyed by `stop_code`. The cards and the job's pages take their headline from
+`stopEntry` there, which has page words of its own for `gate_failed`, `review_failed` and `publish_failed`;
+the pages of Workflows read the reasons of `STOPS` ("Codex gate gave no verdict", "Claude review could not
+run", "Iteration not published"). The last column is the word for what moves the stop on; the
 card's own button says *Answer* or *Decide*, as above:
 
 | Code | Kind | Reason on the card | Button |
@@ -6322,15 +6325,15 @@ card's own button says *Answer* or *Decide*, as above:
 | `e2e_unavailable` | error | E2E specs could not run | Retry when available, otherwise Decide |
 | `command_unavailable` | error | A command could not run | Retry |
 | `max_turns` | decision | Turn limit reached | Tell it to go on |
-| `gate_failed` | error | Codex gate gave no verdict | Decide |
-| `review_failed` | error | Claude review could not run; at a step after Implement, by its message, "*Step* could not run", "The answer of *Step* is saved" or "2 changes were not sent" | Retry review |
+| `gate_failed` | error | Codex check gave no verdict | Decide |
+| `review_failed` | error | Claude's review could not run; at a step after Implement, by its message, "*Step* could not run", "The answer of *Step* is saved" or "2 changes were not sent" | Retry review |
 | `serve_restarted` | error | Interrupted by a restart | Tell it to go on |
 | `mr_serve_restarted`, `mr_interrupted` | error | MR preparation interrupted | Retry (Tell it to go on after an unreviewed change) |
 | `session_failed` with the usage-limit message (a job stopped before SF-072) | error | Usage limit reached | Tell it to go on |
 | `session_failed`, `turn_failed`, `permission_mode_mismatch` | error | Implementer session failed | Tell it to go on |
 | `sandbox_unavailable` | error | Sandbox unavailable | Tell it to go on for an agent, Retry when offered for a command |
 | `workflow_route_unsupported`, `workflow_setting_unsupported` | error | Workflow cannot go on | Restart or abort |
-| `publish_failed` | error | Iteration not published | Tell it to go on |
+| `publish_failed` | error | Round not published | Tell it to go on |
 | `mr_conflict` | error | Rebase conflict | Tell it how |
 | `tool_stalled` | error | Command hung | Tell it how |
 | `implementer_question` | decision | Question for you before any change | Answer |
@@ -6389,15 +6392,15 @@ Job ▾ stand last.
 | `review_disputed` | how many contested findings a reviewer reopened; the findings with the reviewer's reason | the findings' controls, Accept the risk…, Send |
 | `review_churn` | how many findings are open; the findings, *Accept risk* / *Must fix* at those to settle (the settlement is only recorded, the job stays `needs_human`) | Accept the risk… ("Goes on to the merge request with the change as it is."), Send |
 | `gate_rounds` | "Codex kept asking for fixes that did not bring the open findings down."; the findings | the findings' controls, Accept the risk… (without the N open findings), Send, Tell it to go on (with a new count of rounds) |
-| `gate_budget` | "The Codex gate used the token budget of this change."; the findings | the findings' controls, Accept the risk… (with Claude's clean review, or with a change that no reviewer passed), Send, Tell it to go on (with a new budget) |
+| `gate_budget` | "The Codex check used the token budget of this change."; the findings | the findings' controls, Accept the risk… (with Claude's clean review, or with a change that no reviewer passed), Send, Tell it to go on (with a new budget) |
 | `iteration_limit` | "The last Fix rounds did not bring the open findings down."; the findings | the findings' controls, Accept the risk… (the open findings are listed on the Merge request screen), Send, Tell it to go on (with the held-back findings and a new count) |
 | `tests_failed`, `e2e_failed` | that the tests or e2e specs still fail after the Fix rounds, with the exit code | Accept and prepare MR (without passing tests or e2e specs), Send |
 | `tests_unavailable` | the cause; **1.** Fix it on this machine. | Try again, Send; after an unreviewed change no Retry |
 | `tests_unavailable` whose message begins with `NO_TEST_COMMAND_BEGINNING` | "The tests could not run" as the headline, and "\<workspace> has no test command, so the factory cannot check the change."; **1.** Give the workspace its test command, with the example line and *Copy the line* | Run the tests ("Runs the tests for this change.", and under it how many more tickets of the workspace wait for the same line), Send |
 | `e2e_unavailable`, `command_unavailable` | the cause; **1.** Fix it on this machine. | Try again; at the e2e specs also Send, and after an unreviewed change no Retry |
 | `builds_on_not_ready` | that the MR preparation waits for the part this one builds on, with the cause | Try again, Tell it to go on |
-| `max_turns` | that the Implementer used all its turns, with the iteration | Tell it to go on |
-| `gate_failed` | "The Codex gate stopped without a verdict." | Accept and prepare MR (as at `gate_budget`), Tell it to go on |
+| `max_turns` | that the Implementer used all its turns, with the round | Tell it to go on |
+| `gate_failed` | "The Codex check stopped without a verdict." | Accept and prepare MR (as at `gate_budget`), Tell it to go on |
 | `review_failed` | which review could not run; at the workspace's own step beside the reviews that this step could not run; at a step after Implement the full last line of the message, and where the sandbox did not start its command **1.** Fix it on this machine., with the cause | Try again, Send. At a step after Implement Retry review instead, whose line follows the sentence: it goes on with what comes next, or sends the changes |
 | `own_step_failed`, `own_command_failed` | the recorded message, of a step its first line | Retry |
 | `own_command_unknown` | the recorded message, or "Nobody knows what the step's command did."; **1.** Check what the command did. | Retry, It passed, It failed ("Records that the command passed or failed, with your words if you add any.") |
@@ -6410,20 +6413,20 @@ Job ▾ stand last.
 | `builtin_unavailable` | "The workflow builtin lacks the required capability." | Try again |
 | `hook_failed` | only the headline; the instruction "Check the hook configuration." and the ways in Job ▾ | none |
 | `decision_requested` | how to list the decision in the terminal, and how to answer it there. When the sandbox of an agent or a command could not start, or a builtin lacks a capability, that cause is the sentence, and the instruction has both; at a command's sandbox it begins with "Fix it on this machine." | none |
-| `serve_restarted` | "sf serve restarted while iteration N ran." | Tell it to go on |
-| `mr_serve_restarted`, `mr_interrupted` | "The MR preparation was interrupted." | Try again ("Prepares the MR again without a new review."), Tell it to go on (the iteration is reviewed again); after an unreviewed change (`mr_conflict_turn`) no Retry |
-| `publish_failed` | which iteration's Report and Patch could not be published | Tell it to go on (the factory tries to publish again) |
+| `serve_restarted` | "sf serve restarted while round N ran." | Tell it to go on |
+| `mr_serve_restarted`, `mr_interrupted` | "The MR preparation was interrupted." | Try again ("Prepares the MR again without a new review."), Tell it to go on (the round is reviewed again); after an unreviewed change (`mr_conflict_turn`) no Retry |
+| `publish_failed` | which round's Report and Patch could not be published | Tell it to go on (the factory tries to publish again) |
 | `session_failed` with the usage-limit message (before SF-072) | that the Claude usage limit was reached and when it resets, and to go on after that | Tell it to go on |
 | `session_failed`, `turn_failed`, `permission_mode_mismatch` | the cause, and that Restart… is in Job ▾ | Tell it to go on |
 | `sandbox_unavailable` | the cause; **1.** Fix it on this machine. | Tell it to go on for an agent, Try again for a command |
 | `mr_conflict` | "The change conflicts with \<base>.", and the conflicting files | Tell it how |
-| `tool_stalled` | that a command hung twice, with the iteration | Tell it how, Tell it to go on |
+| `tool_stalled` | that a command hung twice, with the round | Tell it how, Tell it to go on |
 | `implementer_question` | the whole recorded message, which is the question | Send |
 | `mr_text_missing`, `mr_text_invalid` | the rule it breaks | Send |
 | `mr_empty` | that nothing is there to commit against the base | Send |
 | `unreviewed_change` | "The worktree changes at every MR preparation, after the review." | Send |
 | `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | the cause | as at `mr_serve_restarted`; at `last_review_failed` the line of Try again is "Runs the last review again, then goes on with the MR preparation." |
-| `fetch_failed` | which branch could not be fetched; **1.** Wait until the network is back. | Try again ("Prepares the MR again without a new review."); after an unreviewed change Tell it to go on (the iteration is reviewed again) |
+| `fetch_failed` | which branch could not be fetched; **1.** Wait until the network is back. | Try again ("Prepares the MR again without a new review."); after an unreviewed change Tell it to go on (the round is reviewed again) |
 | `guard_hit`, `guard_terms_invalid`, `guard_failed` | the cause | Try again (as `sf retry`, SF-122), Send; after an unreviewed change no Retry |
 | `worktree_remove_failed` | the cause; **1.** Remove it by hand., with the worktree's path | Tell it to go on |
 | `mr_push_failed` | the branch and the cause; **1.** Fix the cause. | Push again on the Merge request screen, which sends nothing by itself |
@@ -6772,9 +6775,11 @@ a header, then one scroll with all that the job has to read, then the composer a
 
 - **Header**, three rows that stay in sight. The first: *Board* (Escape) › the key, the title, the
   state's dot with its words, and Job ▾. The words are "Answer: a question for you" at the codes
-  `workflow_question`, `workflow_edge_question`, `implementer_question` and `escalated`, "Decide: "
-  with the stop's headline at every other `needs_human`, "Review: ready to push", "Review: in your
-  checkout" and, at a completed workflow, "Results"; every other state has a short name of its own. A
+  `workflow_question`, `workflow_edge_question` and `implementer_question`, "Decide: "
+  with the stop's headline at every other `needs_human`, "Review" when the change is ready, "In your
+  checkout" and, at a completed workflow, "Results"; every other state has a short name of its own
+  (`STATE_HEAD` in `web/job-rounds.ts`), "Working", "In review" and "Writing the MR" as on the card. While the
+  MR preparation runs the tests or waits, that activity stands in place of "Writing the MR". A
   stop's code is not here: the decision card has it.
   The second: the steps, each with its name and how it stands. A step that is off has no cell, one
   that was skipped keeps it. While *Merge request* is the present step, its name is a link to that
@@ -6792,12 +6797,12 @@ a header, then one scroll with all that the job has to read, then the composer a
   of "since the start". That age has one unit and counts from the last recorded change into the
   state, or from the last update without one; "took" goes from the start to the last update. The title of
   the state's words has the whole sentence, and so has the composer except at a stop: for a stop, the
-  sentence of `STOPS` in `web/stop-words.ts`; else "The Implementer is working on iteration N", "Claude
-  and Codex are reviewing iteration N", "Writing the MR text", "Reviews are clean and the MR text is
+  sentence of `STOPS` in `web/stop-words.ts`; else "The Implementer is working on round N", "Claude
+  and Codex are reviewing round N", "Writing the MR text", "Reviews are clean and the MR text is
   written. Push when you are happy", "Pushed at 14:05", "Aborted by you. The branch stays"; for a
-  paused job "Paused by you during iteration N", or "during a workflow step", and what Resume and
+  paused job "Paused by you during round N", or "during a workflow step", and what Resume and
   Restart do; "Running a workflow step" and "Workflow completed". These two, and a job that is
-  paused, waits or has stopped before its first change, name no iteration and have no strip of
+  paused, waits or has stopped before its first change, name no round and have no strip of
   stages.
   A verified workflow without an Implementer has no switch, in any state: `c` and `m` do nothing, and an
   old address with `/changes` or `/mr` becomes the job's plain one in the same history entry once the
@@ -6895,7 +6900,7 @@ a header, then one scroll with all that the job has to read, then the composer a
   `waiting_limit`
   (SF-072): *Resume now* (with the box's text when the job was parked in a turn; no message waits for
   a parked job), Abort…;
-  `ready_for_human_review` (SF-286): one row instead of the box and the sentence: *Ready to push*,
+  `ready_for_human_review` (SF-286): one row instead of the box and the sentence: *Review*,
   *Review the merge request* (SF-080: the Merge request screen), *Ask for a change* and, at the right,
   *Hand over to my checkout* (SF-073). The hand-over is the primary button when the workspace's
   hand-over is on (its `handoff`, else `SF_HANDOFF`) and can be used now, otherwise the review. Why the
@@ -7081,7 +7086,7 @@ the `attempt` of its visit when it shows files or saved comments.
 
 | Path | Answer |
 |---|---|
-| `api/jobs` | `{jobs: [...], landings: [...]}`: workspace, ticket, branch, base, state, iteration, mr_attempts, fixes, gate_fixes, gate_tokens, updated_at, created_at, error, and for the board (SF-046) `title` (of the Task file, or `null`), `cost_usd` (the sum of what its ended Claude sessions have cost, as far as it is known, or `null`), `cost_complete` (whether every part of that sum is known), `review` and `gate` (the last iteration's verdicts: `clean`, `fix`, `failed` or `null`) and `review_ended_at` (the end of that clean or fix Claude review, or `null`); `mr` (the merge request on the Git host or `null`) and `mr_host` (`{host, reason}`: `github`, `gitlab` or `null`, and why the merge request actions are off or `null`); for the v3 card (SF-077) `now` (`{who, what, ts}` of a running job: the Implementer's last tool call in words or the first line of its last text, read from at most the last 256 KB of `events.jsonl`; the Claude review or the Codex gate reviewing iteration N; the MR writer; else `null`), `tool_calls` (the Implementer's tool calls in the job, counted incrementally: only the bytes added since the last count are read) and `stop` (for `needs_human`, `{items, saves_lines}`: the suggestions of the last simplification pass and the lines they save, the ledger entries to settle (`escalated`, `review_disputed`), the open ones (`review_churn`) or the last gate's items (`gate_rounds`, `gate_budget`), none for other codes; `null` otherwise); `progress` (`src/progress.ts`; the job detail's `job` has it too): for a running job (`starting`, `working`, `awaiting_review`, `preparing_mr`) `{steps, phase, fix_round, ready_from, ready_to}`, else `null` (`waiting_limit` and `paused` too). `steps` (`[{text, done}]`) are the checklist lines of the worktree's `.software-factory/<ticket>.steps.md`, read when the payload is built (none for a missing file, a link or a file without checklist lines; any number, each cut to 200 characters); `phase` is `code` (`starting`, `working`), `claude` (`awaiting_review` while the Claude review runs on the job and the iteration's `review.json` has no verdict yet), `codex` (else in `awaiting_review`) or `mr_text` (`preparing_mr`); `fix_round` is the job's `fixes`. The estimate reads the history of the finished jobs (pushed, aborted, failed, ready for review or handed over; current and archived) of the workspace, or of every workspace while it has fewer than 10, read again at most once an hour: per iteration the working turn (`meta.json` `ended_at − started_at`), the Claude review (`review.json` with a verdict) and the gate (`gate.json`), and the MR text (from the state change into `preparing_mr` to the next one in `events.jsonl`), each over the iterations that have it. Remaining from = (the steps left / the steps, 1 without steps, 0 outside `code`) × the working turn's p25 + the medians of the reviews still ahead (Claude's only on a job with it and until its verdict, the gate's until its verdict) + the MR text's median; to = the same with the p75, plus, while `fix_round` is 0, one fix round (the working turn's median and the medians of the job's reviews). `ready_from` and `ready_to` are now plus those (ISO strings). While the history has no working turn yet (a new installation), the estimate starts from the factory's own history when it was planned (`BASE_DURATIONS`: a working turn's p25, median and p75 10, 19 and 32 min, each review 2 min, the MR text 1 min); SF-129 (`src/stops.ts`): `stop_code`, `stop_kind` and `stop_group` (the canonical row of a `needs_human` job's stop, `null` otherwise), `actions` (`[{action, label, primary, danger}]`: the actions the job's page shows, in order) and `availability` (every action's `''` or why it is off; Accept from the real review); SF-309-3: `last_review: {comments} | null` (the count of the last review's comments the job's detail shows, `null` without its `last_review`); for the board's columns `merged` (a `pushed` job whose current run is merged: its merge request recorded `merged`, or its pushed commit found on its target, `merged_on_target`), `pending_review_comments` (the comments of the last review of the job's iteration neither sent nor dismissed, in any state; 0 without a record, before the first iteration and for a failed run) and `landing` (the status of the automatic landing that owns the job's run at its iteration and prepared commit, else `null`). `landings` (`src/dashboard-landings.ts`) are the Tasks landed in the last 72 hours, newest first, one row per workspace and ticket: `{workspace, ticket, title, created_at, merged_at, landing}`, the run shown (its `created_at`), its title (the Task file's, else that run's copy of the Task file, else the ticket), its merge time (the host's of its first dated landing mark, else its merged merge request's, else `null`) and its landing's status or `null`; a run is landed when its `events.jsonl` holds a landing mark; of a Task's landed runs the one merged last is shown, a dated one before an undated one, the newest `created_at` on a tie. The job directories, current and archived, are listed at most once a minute, and each `events.jsonl` read again only when it changed; a log that cannot be read leaves its run out, with its error on the console |
+| `api/jobs` | `{jobs: [...], landings: [...]}`: workspace, ticket, branch, base, state, iteration, mr_attempts, fixes, gate_fixes, gate_tokens, updated_at, created_at, error, and for the board (SF-046) `title` (of the Task file, or `null`), `cost_usd` (the sum of what its ended Claude sessions have cost, as far as it is known, or `null`), `cost_complete` (whether every part of that sum is known), `review` and `gate` (the last iteration's verdicts: `clean`, `fix`, `failed` or `null`) and `review_ended_at` (the end of that clean or fix Claude review, or `null`); `mr` (the merge request on the Git host or `null`) and `mr_host` (`{host, reason}`: `github`, `gitlab` or `null`, and why the merge request actions are off or `null`); for the v3 card (SF-077) `now` (`{who, what, ts}` of a running job: the Implementer's last tool call in words or the first line of its last text, read from at most the last 256 KB of `events.jsonl`; "Claude's review" or "Codex check", "reviewing round N"; the MR writer; else `null`), `tool_calls` (the Implementer's tool calls in the job, counted incrementally: only the bytes added since the last count are read) and `stop` (for `needs_human`, `{items, saves_lines}`: the suggestions of the last simplification pass and the lines they save, the ledger entries to settle (`escalated`, `review_disputed`), the open ones (`review_churn`) or the last gate's items (`gate_rounds`, `gate_budget`), none for other codes; `null` otherwise); `progress` (`src/progress.ts`; the job detail's `job` has it too): for a running job (`starting`, `working`, `awaiting_review`, `preparing_mr`) `{steps, phase, fix_round, ready_from, ready_to}`, else `null` (`waiting_limit` and `paused` too). `steps` (`[{text, done}]`) are the checklist lines of the worktree's `.software-factory/<ticket>.steps.md`, read when the payload is built (none for a missing file, a link or a file without checklist lines; any number, each cut to 200 characters); `phase` is `code` (`starting`, `working`), `claude` (`awaiting_review` while the Claude review runs on the job and the iteration's `review.json` has no verdict yet), `codex` (else in `awaiting_review`) or `mr_text` (`preparing_mr`); `fix_round` is the job's `fixes`. The estimate reads the history of the finished jobs (pushed, aborted, failed, ready for review or handed over; current and archived) of the workspace, or of every workspace while it has fewer than 10, read again at most once an hour: per iteration the working turn (`meta.json` `ended_at − started_at`), the Claude review (`review.json` with a verdict) and the gate (`gate.json`), and the MR text (from the state change into `preparing_mr` to the next one in `events.jsonl`), each over the iterations that have it. Remaining from = (the steps left / the steps, 1 without steps, 0 outside `code`) × the working turn's p25 + the medians of the reviews still ahead (Claude's only on a job with it and until its verdict, the gate's until its verdict) + the MR text's median; to = the same with the p75, plus, while `fix_round` is 0, one fix round (the working turn's median and the medians of the job's reviews). `ready_from` and `ready_to` are now plus those (ISO strings). While the history has no working turn yet (a new installation), the estimate starts from the factory's own history when it was planned (`BASE_DURATIONS`: a working turn's p25, median and p75 10, 19 and 32 min, each review 2 min, the MR text 1 min); SF-129 (`src/stops.ts`): `stop_code`, `stop_kind` and `stop_group` (the canonical row of a `needs_human` job's stop, `null` otherwise), `actions` (`[{action, label, primary, danger}]`: the actions the job's page shows, in order) and `availability` (every action's `''` or why it is off; Accept from the real review); SF-309-3: `last_review: {comments} | null` (the count of the last review's comments the job's detail shows, `null` without its `last_review`); for the board's columns `merged` (a `pushed` job whose current run is merged: its merge request recorded `merged`, or its pushed commit found on its target, `merged_on_target`), `pending_review_comments` (the comments of the last review of the job's iteration neither sent nor dismissed, in any state; 0 without a record, before the first iteration and for a failed run) and `landing` (the status of the automatic landing that owns the job's run at its iteration and prepared commit, else `null`). `landings` (`src/dashboard-landings.ts`) are the Tasks landed in the last 72 hours, newest first, one row per workspace and ticket: `{workspace, ticket, title, created_at, merged_at, landing}`, the run shown (its `created_at`), its title (the Task file's, else that run's copy of the Task file, else the ticket), its merge time (the host's of its first dated landing mark, else its merged merge request's, else `null`) and its landing's status or `null`; a run is landed when its `events.jsonl` holds a landing mark; of a Task's landed runs the one merged last is shown, a dated one before an undated one, the newest `created_at` on a tie. The job directories, current and archived, are listed at most once a minute, and each `events.jsonl` read again only when it changed; a log that cannot be read leaves its run out, with its error on the console |
 | `api/jobs/<ws>/<ticket>` | `{job, iterations: [{number, started_at, ended_at, cost_usd, changed_files, patch_truncated, denials, files, review, gate, gate_override, simplify}], mr, gate, history: [{ts, from, to, error?} or {ts, event: "gate_overridden", code, unapplied} or {ts, event: "merge_request", action, number, url, state} or {ts, event: "quick_fix", iteration} (a quick fix that stayed small: its iteration got no review)], mr_title, ledger, settle_ids, confirm_actions, explanation, lead: {size, target_hours, started_at, ready_at, done_at, seconds: {working, waiting_for_user, in_user_hands, parked, total}, returns, over_target}}`; `lead` is the job's lead time from `history` and its target by the Task's `size:` (SF-219, section Lead time); `job` has the fields of an `api/jobs` row's job part, `stop_code`, `stop_kind`, `stop_group`, `actions` and `availability` included (SF-129); `settle_ids` the ids of the ledger entries the stop block offers *Accept risk* / *Must fix* for (`[]` unless the stop's row has a settlement); `confirm_actions` the actions that need the job's ticket typed again on the remote port (SF-139: `approve`, `retry`, `mr-create`, `mr-merge`), on both ports; `mr_title` is the MR text's first line or `null`; `explanation` is the job's `explanation.json` while it is the current stop's (SF-106, section Stop explanations), else `null`; `ledger` is `ledger.json` as written (`[]` before the first Fix section, SF-052); `gate` is whether the Codex gate is on, `gate_override` the iteration's `gate-override.json` or `null`, `simplify` its `simplify.json` (SF-055) or `null`; `last_review` (SF-309-3) is the last review the job shows while it waits for the user at the iteration it read, `{iteration, summary, comments, sent, dismissed, error, timed_out, ended_at}` (section Jobs, **The last review**), else `null` |
 | `api/landings?ws=<name>&q=<text>` | the board's search beyond the jobs payload (`src/dashboard-landings.ts`): `{landings, archived}`, `landings` the landed Tasks outside the last 72 hours (older, or without a merge time) whose ticket, `<ws>/<ticket>` or title holds `q` in any case, as rows of the jobs payload's `landings`, newest first, undated last; `archived` the archived Task files that match, `[{workspace, ticket, title}]`, less the Tasks of any landed row: `Setup.searchArchivedTickets` reads the archive of the chosen workspace, or of all of them, where an archive that does not exist is empty, a workspace that cannot be resolved adds no archived Tasks, and an archive of a searched workspace that cannot be read fails the whole request with an empty 500; an empty `q` answers both empty; an empty or missing `ws` is every workspace; another key, a repeated one or a `ws` that is no workspace name is `400 invalid_request` |
 | `api/workspaces` | `{workspaces: [{name, path, liveJobs, problem, handoff, color, label?, app, description, derived_description, digest, vision?}], handoff_default, digest}`: the registry, the checkout's path, its non-terminal jobs, why the checkout cannot be used now or `null`, its own hand-over setting or `null`, and its colour on the board (SF-084: its `color`, else the one its name picks); SF-280: `label` when the workspace has one (its workspaces.json `label`), else no key; SF-103: its app (its own, else its name), its own description or `null`, the description derived from the repository or `null`, `digest: {track, my_work}`; `vision: true` when the workspace has a vision page (section Vision; the *Vision ↗* link on Workspaces), else no key; at the top `handoff_default` (`checkout` or `off`, from `SF_HANDOFF`) and the morning digest's `digest: {times, weekdays_only, language}` (SF-210: `times` sorted) |
@@ -7266,14 +7271,14 @@ IntelliJ does: the file tree on the left, the diff of the selected file on the r
   "⋯ N unchanged lines" with 3 lines of context around each change, none at the file's edges; a
   click unfolds). Changed words are highlighted. A new file says "New file: all added", a deleted
   one "Deleted file: the old content, all removed", a modified one side by side "Before (<base>)" or
-  "Before (iteration N−1)" and "After (iteration N)". A binary file, a file above 1 MiB and an
+  "Before (round N−1)" and "After (round N)". A binary file, a file above 1 MiB and an
   unavailable file say so instead of a diff. The line diff is computed in the page (the prototype's
   Myers with the common prefix and suffix trimmed first; beyond 2500 steps a file shows all lines
   removed and added).
-- **Views.** *All changes (final, after iteration N)* is the last iteration against its base;
-  *Iteration N (Fix N−1)* is iteration N − 1 against N (iteration 1 against its base). After a
-  conflict-resolved rebase between two iterations, Iteration N also shows the upstream changes and
-  says "The base moved from <old> to <new> before iteration N". A running iteration is not shown;
+- **Views.** *All changes* is the last round against its base; *Round 1* is round 1 against its
+  base, and *Round N (fixes)* is round N − 1 against N. After a
+  conflict-resolved rebase between two rounds, Round N also shows the upstream changes and
+  says "The base moved from <old> to <new> before round N". A running round is not shown;
   before the first one ends the screen says when the changes come.
 - **Keys.** `/` the filter (Arrow Down or Enter in it goes to the tree); in the tree Arrow Up and
   Down move, Left closes a folder or goes to its parent, Right opens it, Enter opens a folder or
@@ -7844,15 +7849,15 @@ end), in a browser:
    `#board?q=…`, a reload keeps it, and Earlier landings and From the archive show under Landed
    today; `/` puts the focus in the search. Dependencies: a Waiting row whose Task file has
    `lands_after:` an open ticket shows Waits for with its chip; queued, it is under After other
-   Tasks land; hovering it outlines that ticket's card and dims the rest; its chip scrolls to that
+   tickets land; hovering it outlines that ticket's card and dims the rest; its chip scrolls to that
    card. Narrow the window: no card overlaps the next column, keys do not wrap; below 768 px the
    search sits above one list, Needs you first. Landed today lists the Tasks merged today, and
    Zen's lamps at its right spell their count in binary.
 2. Start: click a queued Waiting row with a written Task file: it expands; *Start now…* names the
    Task, the workspace and the base branch, and how many queued tickets it passes; Cancel has the
    focus and sends nothing (`sf status` unchanged). Confirm: the toast at the top says the job
-   started and goes after 6 s, and the card appears under Working, its step going from Implementing
-   to Reviewing, then under Needs you as the job goes on, without a reload. A draft has no button; a
+   started and goes after 6 s, and the card appears under Working, its step going from Working
+   to In review, then under Needs you as the job goes on, without a reload. A draft has no button; a
    refused start (a branch that exists: `branch_exists`) shows the code and message
    in the toast, which stays until × or Escape. Run queue (SF-071): open *Queue* in
    Waiting's heading and set the limit to 1 with −; *Add to queue* on two written tickets under Not
@@ -7927,9 +7932,9 @@ end), in a browser:
    *Push branch only*: "Pushed …" with the title and the merge request link (or the note to open it
    by hand); the card moves to Pushed, waits for the merge, and once merged to Landed today. On the In your checkout
    card of a `handed_over` job *Review* opens the job's Merge request screen.
-9. Retry review (a fake review scripted to fail): the job is under Decide with "Claude review
+9. Retry review (a fake review scripted to fail): the job is under Decide with "Claude's review
    could not run" in red and *Decide* on its card. Open the job and click
-   *Retry review* there. The card moves to Working, Reviewing.
+   *Retry review* there. The card moves to the Working column with the step In review.
    A decision stop (`gate_rounds`, below) is never red.
 10. Switching: start a say or an approve and open another job before the answer: that job's
    controls, status and draft are untouched; open the first again: the outcome is there.
@@ -7983,7 +7988,7 @@ end), in a browser:
    `prototype-dashboard-v3`) and compare, in light and dark: the tree (folders compacted, M/A/D in
    blue, green and grey struck through, the counts, the filter), both diff layouts
    (side by side with Before/After, unified, the changed words, *Collapse unchanged* and a click on
-   "⋯ N unchanged lines"), the view selector (All changes, each iteration with its Fix) and the keys
+   "⋯ N unchanged lines"), the view selector (All changes, each round, the later ones with “(fixes)”) and the keys
    (`/`, the arrows and Enter in the tree, F7 / Shift+F7, `n` / `p`, Escape). Reload: the
    layout chosen stays. A binary file, a file above 1 MiB and, on a job whose Patch was cut, a
    file after the cut say so instead of a diff. List each difference from the prototype with its

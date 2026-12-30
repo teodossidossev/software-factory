@@ -73,8 +73,8 @@ function standingOverride(detail: JobDetail): GateOverride | null {
   return null;
 }
 
-// Resuming MR preparation keeps the Task copy that preparation began with.
-const TASK_CHANGED = (job: JobRow): string => `Task file changed since the job started: ${job.paused?.from === 'preparing_mr' ? 'MR preparation goes on with the previous copy'
+// Resuming MR preparation keeps the copy of the plan that preparation began with.
+const TASK_CHANGED = (job: JobRow): string => `The plan changed since the ticket started: ${job.paused?.from === 'preparing_mr' ? 'MR preparation goes on with the previous copy'
   : job.early_step === true ? 'the workflow step reads the new copy on Resume' : 'Resume hands the change to the Implementer and the reviewers'}.`;
 
 // A job at a workflow step before the first change, or one whose workflow ended without a delivery,
@@ -85,7 +85,7 @@ function pausedNext(job: JobRow): string {
   const step = job.paused?.step;
   const again = step === 'turn' ? 'Resume continues the same session (with your message, if you write one below)'
     : step !== undefined && step !== null && ['review', 'gate', 'simplify'].includes(step) ? 'Resume runs it again' : 'Resume goes on';
-  return `${again}; Restart starts the ticket again from its current Task file`;
+  return `${again}; Restart starts the ticket again from its current plan`;
 }
 
 function parkedNext(job: JobRow): string {
@@ -526,7 +526,7 @@ function renderTree(focus?: boolean): void {
   const node = [...byId('tlist').querySelectorAll<HTMLElement>('.trow')].find((row) => row.dataset.trow === ui.cx.cursor);
   if (node) { node.scrollIntoView({ block: 'nearest' }); if (focus || inTree) node.focus(); }
 }
-function iterLabel(v: CxView): string { const last = itersOf().at(-1); return v === 'all' ? `All changes (final${last ? ', after iteration ' + last.n : ''})` : `Iteration ${v}${v > 1 ? ` (Fix ${v - 1})` : ''}`; }
+const iterLabel = (v: CxView): string => (v === 'all' ? 'All changes' : `Round ${v}${v > 1 ? ' (fixes)' : ''}`);
 const shortCommit = (commit: string): string => commit.slice(0, 12);
 function renderDiffPane(): void {
   if ($('dtool') === null) return;
@@ -577,7 +577,7 @@ function renderDiffPane(): void {
   if (ui.cx.view !== 'all' && ui.cx.view > 1) {
     const view = ui.cx.view;
     const before = its.find((x) => x.n === view - 1)?.base_commit, after = its.find((x) => x.n === view)?.base_commit;
-    if (before && after && before !== after) notes.push(el('div', 'dnote', `The base moved from ${shortCommit(before)} to ${shortCommit(after)} before iteration ${view}: this view also shows those upstream changes.`));
+    if (before && after && before !== after) notes.push(el('div', 'dnote', `The base moved from ${shortCommit(before)} to ${shortCommit(after)} before round ${view}: this view also shows those upstream changes.`));
   }
   const [a, b] = sidesOf(ui.cx.view);
   const versions = [sideOf(a, f.path), sideOf(b, f.path)];
@@ -597,8 +597,8 @@ function renderDiffPane(): void {
     const index = cxIndexOf(state.cx);
     const baseRef = index === null || isCxError(index) ? '' : index.base?.ref ?? '';
     const split = el('div', 'dnote split');
-    split.append(el('span', '', `Before (${ui.cx.view === 'all' || ui.cx.view === 1 ? baseRef : 'iteration ' + (ui.cx.view - 1)})`),
-      el('span', '', `After (iteration ${ui.cx.view === 'all' ? cxLastIteration(its).n : ui.cx.view})`));
+    split.append(el('span', '', `Before (${ui.cx.view === 'all' || ui.cx.view === 1 ? baseRef : 'round ' + (ui.cx.view - 1)})`),
+      el('span', '', `After (round ${ui.cx.view === 'all' ? cxLastIteration(its).n : ui.cx.view})`));
     notes.push(split);
   }
   body.replaceChildren(...notes, diffHtml({ path: f.path, a: `${a}|${f.path}`, b: `${b}|${f.path}` }));
@@ -616,7 +616,7 @@ function renderChanges(focusTree?: boolean): void {
   if (isCxError(index)) return notice(`Could not load the changes: ${index.error}`);
   const its = itersOf();
   if (!its.length && outsideRounds(job)) return notice('There are no published changes. Workflow step results appear in the Stream.');
-  if (!its.length) return notice(`No iteration has ended yet. The changes appear here when the Implementer finishes iteration ${shownIteration(job) || 1}; until then its edits are in the stream.`);
+  if (!its.length) return notice(`No round has ended yet. The changes appear here when the Implementer finishes round ${shownIteration(job) || 1}; until then its edits are in the stream.`);
   if (ui.cx.view !== 'all' && !its.some((x) => x.n === ui.cx.view)) ui.cx.view = 'all';
   if (node.querySelector('#tlist') === null) {
     const q = el('input', 'ffq');
@@ -1318,35 +1318,6 @@ type StateEntry = Extract<ShownEntry, { t: 'state' }>;
 type PromptEntry = Extract<ShownEntry, { t: 'prompt' }>;
 
 const WHO: Readonly<Record<StreamWho, string>> = { implementer: 'Implementer', claude: "Claude's review", codex: 'Codex check', mr: 'MR writer', factory: 'Factory', you: 'You' };
-const STATE_WORD: Readonly<Record<string, string>> = {
-  starting: 'Starting', working: 'Implementing', running_step: 'Running a workflow step', awaiting_review: 'In review', preparing_mr: 'Writing the MR', needs_human: 'Waiting for you',
-  completed: 'Workflow completed', ready_for_human_review: 'Ready for you', handed_over: 'Handed over to your checkout', paused: 'Paused by you', waiting_limit: 'Waiting for limits', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
-};
-// When present, the factory's state text takes precedence over the generic label.
-const STATE_TEXT = (entry: StateEntry): string => {
-  if (typeof entry.text === 'string' && entry.text !== '') {
-    return entry.text;
-  }
-  if (entry.to === 'awaiting_review') {
-    return 'The Implementer finished; the reviews start';
-  }
-  if (entry.to === 'working' && entry.from === 'awaiting_review') {
-    return 'Back to the Implementer';
-  }
-  if (entry.to === 'working') {
-    return 'The Implementer starts';
-  }
-  if (entry.to === 'preparing_mr') {
-    return 'The merge request is being prepared';
-  }
-  if (entry.to === 'ready_for_human_review') {
-    return 'Ready for you';
-  }
-  if (entry.to === 'pushed') {
-    return 'Pushed';
-  }
-  return STATE_WORD[entry.to] ?? entry.to;
-};
 const CLAMP_LINES = 8;
 
 const splitPath = (path: string): [string, string] => {
@@ -1358,7 +1329,7 @@ function pathLink(path: unknown, it: unknown, line?: number): HTMLElement {
   const text = String(path ?? '');
   const [dir, name] = splitPath(text);
   const node = button('pathlink', '', { cfile: text, cit: it ? String(it) : '', ...(line === undefined ? {} : { cline: String(line) }) });
-  node.setAttribute('title', `Open ${text} in Changes${it ? ` at iteration ${it}` : ''}${line === undefined ? '' : ` at line ${line}`}`);
+  node.setAttribute('title', `Open ${text} in Changes${it ? ` at round ${it}` : ''}${line === undefined ? '' : ` at line ${line}`}`);
   if (dir !== '') {
     node.append(el('span', 'd', `${dir}/`));
   }
@@ -1459,7 +1430,7 @@ async function loadTaskView(): Promise<void> {
     try {
       text = await getText(`api/tickets/${jobPath(key)}/task?archived=1`);
     } catch { // The archive read failed too, so show the original error.
-      text = `Could not load the Task file: ${errorMessage(error)}`;
+      text = `Could not load the plan: ${errorMessage(error)}`;
       // Clear the stamp so the next toggle retries.
       view.stamp = null;
     }
@@ -1661,7 +1632,7 @@ function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
     case 'simplify': {
       const suggestions = Array.isArray(entry.suggestions) ? entry.suggestions : [];
       const block = el('div', 'block');
-      const head = el('div', 'bh', `Simplification pass · iteration ${entry.it} `);
+      const head = el('div', 'bh', `Simplification pass · round ${entry.it} `);
       head.append(el('span', 'muted light', suggestions.length > 0 ? `${counted(suggestions.length, 'suggestion')}, saves about ${counted(entry.saves_lines ?? 0, 'line')}` : 'no suggestion'));
       block.append(head);
       if (suggestions.length > 0) {

@@ -268,7 +268,7 @@ test('client: approve and abort need a confirmation that names the job; cancel s
     [{ state: 'pushed', branch: 'T-1-demo', title: 'feat(T-1): Demo' }, /No merge request link: the origin URL could not be parsed\. Open the merge request for branch T-1-demo by hand\./, 'ok'],
     [{ state: 'pushed', branch: 'T-1-demo', title: 't', link: 'javascript:alert(1)' }, /Merge request: javascript:alert\(1\)$/, 'ok'],
     [{ state: 'needs_human', branch: 'T-1-demo', error: { code: 'mr_push_failed', message: 'git push origin T-1-demo failed: rejected.' } }, /^Not pushed: the push failed \(mr_push_failed: git push origin T-1-demo failed: rejected\.\)\. Fix it, then approve again\./, 'error'],
-    [{ state: 'aborted', branch: 'T-1-demo' }, /^Not pushed: the job is aborted\./, 'warn'],
+    [{ state: 'aborted', branch: 'T-1-demo' }, /^Not pushed: the state is Aborted\./, 'warn'],
   ];
   for (const [result, expected, level] of outcomes) {
     approveOf(page).click();
@@ -350,7 +350,7 @@ test('client: abort keeps the files unless discard is explicitly checked; the ch
   await page.flush();
   posts(page)[2]!.respond(200, { ok: true, result: { state: 'aborted', branch: 'T-1-demo', discarded: false, error: { code: 'discard_failed', message: 'git branch -D T-1-demo failed: not found. The work checkout needs a look.' } } });
   await page.flush();
-  assert.match(status(page), /^The job ended \(aborted\), but discard failed: discard_failed: git branch -D T-1-demo failed: not found\. The work checkout needs a look\. The discard may be partial: look at the branch T-1-demo and the worktree by hand/);
+  assert.match(status(page), /^The ticket ended \(state Aborted\), but discard failed: discard_failed: git branch -D T-1-demo failed: not found\. The work checkout needs a look\. The discard may be partial: look at the branch T-1-demo and the worktree by hand/);
   assert.doesNotMatch(status(page), /were removed|were not removed/);
   assert.equal(page.$('action-status').className, 'status error');
   // A refusal of discard keeps the job and the draft choice visible as an error.
@@ -384,7 +384,7 @@ test('client: say sends the exact draft once per submission, keeps it on errors,
   input.dispatch('input');
   posts(page)[0]!.respond(200, { ok: true, result: { state: 'working', queued: true } });
   await page.flush();
-  assert.match(status(page), /^Queued: the message runs after the current turn ends \(state working\); it has not run yet\./);
+  assert.match(status(page), /^Queued: the message runs after the current turn ends \(state Working\); it has not run yet\./);
   assert.equal(input.value, `${message}and more`);
   assert.equal(control(page, 'say-button').disabled, false);
 
@@ -393,7 +393,7 @@ test('client: say sends the exact draft once per submission, keeps it on errors,
   await page.flush();
   posts(page)[1]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
   await page.flush();
-  assert.equal(status(page), 'Sent: the Implementer is working on it (state working).');
+  assert.equal(status(page), 'Sent: the Implementer is working on it (state Working).');
   assert.equal(input.value, '');
   assert.equal(control(page, 'say-button').disabled, true);
 
@@ -445,7 +445,7 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   assert.equal(approveOf(page).disabled, true);
   assert.equal(control(page, 'job-abort').disabled, true);
   assert.equal(input.disabled, true);
-  assert.deepEqual([page.$('acts').children.length, page.$('composer-sentence').textContent], [0, 'Loading the job…']);
+  assert.deepEqual([page.$('acts').children.length, page.$('composer-sentence').textContent], [0, 'Loading the ticket…']);
   const streamB = page.streams.at(-1)!;
   assert.ok(streamB.url.includes('job=app%2FT-2'));
   streamB.emit('job', detail(B));
@@ -679,12 +679,12 @@ test('client: an unknown outcome keeps abort for a known preparation, closes a s
   approve.respond(200, { ok: true, result: { state: 'aborted', branch: 'T-1-demo' } });
   await page.flush();
   // The definite answer and the unknown outcome are both shown, before and after the refresh.
-  assert.match(status(page), /^Not pushed: the job is aborted[^]*outcome is unknown: the state is being refreshed/);
+  assert.match(status(page), /^Not pushed: the state is Aborted[^]*outcome is unknown: the state is being refreshed/);
   for (const request of refreshes(page)) {
     request.respond(200, detail({ ...A, state: 'aborted' }));
   }
   await page.flush();
-  assert.match(status(page), /^Not pushed: the job is aborted[^]*outcome is unknown: it may have taken effect/);
+  assert.match(status(page), /^Not pushed: the state is Aborted[^]*outcome is unknown: it may have taken effect/);
 
   // A lost approve request with the preparation visible on the stream: abort stays reachable.
   stream.emit('job', detail(A));
@@ -820,7 +820,7 @@ test('client: Retry review shows only in needs_human after a failed review; one 
   assert.equal(reviewPosts(page).length, 1);
   sent.respond(200, { ok: true, result: { state: 'awaiting_review', iteration: 1 } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, 'The review of iteration 1 runs again (state awaiting_review).');
+  assert.equal(page.$('action-status').textContent, 'The review of round 1 runs again (state In review).');
   assert.deepEqual([page.$('action-status').className, page.$('msg').value], ['status ok', 'Look at a.ts.']);
   stream.emit('job', detail({ ...A, state: 'awaiting_review' }));
   assert.equal(button().hidden, true);
@@ -837,4 +837,26 @@ test('client: Retry review shows only in needs_human after a failed review; one 
   stream.emit('job', stuck('review_failed'));
   assert.deepEqual([button().hidden, button().disabled], [false, false]);
   assert.equal(reviewPosts(page).length, 2);
+});
+
+test('client: the outcome of an action says the state in the words of the head; a job that waits again says Answer or Decide only when the answer names its stop', async () => {
+  const page = await openPage();
+  const stopped = detail({ ...A, state: 'needs_human', error: { code: 'review_failed', message: 'The review failed.' } });
+  const saidAfter = async (result: Record<string, unknown>): Promise<string> => {
+    page.streams.at(-1)!.emit('job', stopped);
+    control(page, 'review-button').click();
+    await page.flush();
+    reviewPosts(page).at(-1)!.respond(200, { ok: true, result: { iteration: 1, ...result } });
+    await page.flush();
+    return page.$('action-status').textContent;
+  };
+  const again = (state: string): string => `The review of round 1 runs again (state ${state}).`;
+  const stop = (code: string): Record<string, unknown> => ({ state: 'needs_human', error: { code, message: 'Question for you' } });
+  for (const [result, state] of [
+    [{ state: 'needs_human' }, 'Waiting for you'], [stop('escalated'), 'Decide'], [stop('gate_failed'), 'Decide'],
+    [stop('workflow_question'), 'Answer'], [stop('workflow_edge_question'), 'Answer'], [stop('implementer_question'), 'Answer'],
+    [{ state: 'ready_for_human_review' }, 'Review'], [{ state: 'handed_over' }, 'In your checkout'], [{ state: 'completed' }, 'Results'], [{ state: 'preparing_mr' }, 'Writing the MR'],
+  ] as const) {
+    assert.equal(await saidAfter(result), again(state), JSON.stringify(result));
+  }
 });

@@ -1,5 +1,33 @@
-// job-rounds.js, the rounds of the Stream and the reader's place in it.
+// job-rounds.js, the words of a job's state, the rounds of the Stream and the reader's place in it.
 'use strict';
+
+// The state in the words of the Board, for the head, the Stream and the outcome of an action.
+const STATE_HEAD: Readonly<Record<JobState, string>> = {
+  starting: 'Starting', working: 'Working', running_step: 'Running a workflow step', awaiting_review: 'In review', needs_human: 'Waiting for you', paused: 'Paused', waiting_limit: 'Waiting for limits',
+  ready_for_human_review: 'Review', handed_over: 'In your checkout', preparing_mr: 'Writing the MR', pushed: 'Pushed', completed: 'Results', aborted: 'Aborted', failed: 'Failed',
+};
+
+// The word of the Board's group, for a job that the user has to do something about or that has its results.
+// A stop adds its reason. The step in place and its visit stand in the row of steps.
+function groupWords(job: JobRow): string | undefined {
+  if (job.state === 'needs_human') {
+    return asksUser(job) ? 'Answer: a question for you' : `Decide: ${jobStop(job).reason}`;
+  }
+  return ['ready_for_human_review', 'handed_over', 'completed'].includes(job.state) ? STATE_HEAD[job.state] : undefined;
+}
+
+const STATE_WORD: Readonly<Record<string, string>> = { ...STATE_HEAD, paused: 'Paused by you' };
+// When present, the factory's state text takes precedence over the generic label.
+const STATE_TEXT = (entry: StateEntry): string => {
+  if (typeof entry.text === 'string' && entry.text !== '') {
+    return entry.text;
+  }
+  const word = STATE_WORD[entry.to] ?? entry.to;
+  if (entry.to === 'awaiting_review') {
+    return `${word} · the Implementer finished`;
+  }
+  return entry.to !== 'working' ? word : `${word} · ${entry.from === 'awaiting_review' ? 'back to the Implementer' : 'the Implementer starts'}`;
+};
 
 // Stream rounds
 
@@ -126,11 +154,12 @@ function roundChips(round: Round, current: boolean): HTMLElement[] {
   }
   const live = stopKey();
   if (round.entries.some((entry) => entry.t === 'state' && entry.to === 'needs_human')) {
-    chips.push(el('span', 'rchip warn', round.entries.some((entry) => entry.k === live) ? 'waiting for you' : 'stopped'));
+    const stopped = round.entries.some((entry) => entry.k === live) ? liveStop() : null;
+    chips.push(el('span', 'rchip warn', stopped === null ? 'stopped' : asksUser(stopped.job) ? 'Answer' : 'Decide'));
   }
   const job = shownJob();
   if (current && job !== null && RUNNING.includes(job.state) && job.state !== 'waiting_limit') {
-    chips.push(el('span', 'rchip now', job.state === 'awaiting_review' ? 'in review' : 'working'));
+    chips.push(el('span', 'rchip now', STATE_HEAD[job.state]));
   }
   return chips;
 }
@@ -187,7 +216,7 @@ function roundEntries(round: Round, everything: boolean): HTMLElement[] {
     if (body !== 'same') {
       node.querySelector('.body')?.replaceChildren(...body);
     } else if (everything && isGateLevelNote(entry)) {
-      node.querySelector('.body')?.prepend(el('span', 'tag', 'gate level'), ' ');
+      node.querySelector('.body')?.prepend(el('span', 'tag', 'Codex check level'), ' ');
     }
     nodes.push(node);
   }
@@ -227,7 +256,7 @@ function roundsBar(rounds: readonly Round[]): HTMLElement[] {
   const stops = all.filter((entry) => entry.t === 'state' && entry.to === 'needs_human').length;
   const messages = all.filter((entry) => entry.t === 'user').length;
   // Workflow steps alone have no rounds and take no messages, so only their stops count.
-  const counts = el('span', 'rcount', stepsAlone ? stepStops(stops) : `${counted(numbered, 'round')}${state.streamEnd ? '' : ' loaded'} · ${counted(stops, 'stop')} · ${counted(messages, 'message')} to the job`);
+  const counts = el('span', 'rcount', stepsAlone ? stepStops(stops) : `${counted(numbered, 'round')}${state.streamEnd ? '' : ' loaded'} · ${counted(stops, 'stop')} · ${counted(messages, 'message')} to the ticket`);
   const allOpen = rounds.length > 0 && rounds.every((round, index) => roundOpen(round, index === rounds.length - 1));
   const groups = stepsAlone && shownDetail()?.own_steps !== undefined ? 'workflow steps' : 'all rounds';
   const openAll = button('linkish', `${allOpen ? 'Close' : 'Open'} ${groups}`, { rounds: allOpen ? 'close' : 'open' });

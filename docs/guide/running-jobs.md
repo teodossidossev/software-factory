@@ -11,7 +11,7 @@ A job needs a complete Task file and a running `sf serve`. There are three ways 
 A confirmation names the workspace, the ticket and the base branch, and adds the Task check's note
 when it is not ready ("Task check: not checked", "stale", "check failed", "not ready: N blocker,
 M major") and the tickets it waits for that are not merged yet. Once confirmed, the job's card
-appears under Implementing.
+appears under Working.
 
 **The queue.** Press **Add to queue** on the card (or `sf queue add my-app APP-12 [--at N]`, or ask
 the Context owner to `queue_add` it). For a workflow without an Implementer, **Create and start**
@@ -110,7 +110,7 @@ when the branch exists already (`branch_exists`), a worktree of the ticket is le
 **How far a running job is.** At the start of every turn the Implementer writes its steps as a
 checklist in `.software-factory/APP-12.steps.md` of the worktree (in a Fix turn, the fixes) and
 ticks each one when it is done; the file never reaches the commit, the Patch or a review. A running
-card (Implementing or Reviewing) shows, instead of a Now line: a ring with the steps done (`5/7`;
+card (Working or In review) shows, instead of a Now line: a ring with the steps done (`5/7`;
 hover it for the tool calls so far), **Now** (or **Fix round N · now**, or the reviewer's name) with
 the current step (the first not ticked) in words, the four phases as chips (Code, Claude, Codex, MR
 text: done, now, ahead; Claude struck through on a job without the Claude review), **Ready around
@@ -140,9 +140,10 @@ and stays in sight:
 1. *Board › APP-12*, the title, the state and **Job ▾**. The state says **Answer: a question for
    you** when a step of the workflow, a used-up limit of an edge or the Implementer asks you
    something, and **Decide:** with the reason at every other stop ("Decide: Codex round limit
-   reached"). A job that is ready says "Review: ready to push", one that was handed over "Review: in
+   reached"). A job that is ready says "Review", one that was handed over "In
    your checkout", and a completed workflow without code "Results". Every other state has its own
-   short name, such as "Working".
+   short name: "Working", "In review" and "Writing the MR" as on the card. While the tests run after the
+   reviews, that stands there instead ("Running the tests").
 2. The steps, each with how it stands. A step that is switched off has no cell. While the browser
    tests run, their cell says how far they are ("34 of 81, about 34 min left"); hover it for the
    whole sentence.
@@ -178,7 +179,7 @@ The code of a stop stands in the card of the stop, not in the head.
   review: 3 comments") that brings the panel into view, and the job's card says "Review: 3
   comments".
 - **Changes** (`c`): the changed files as a tree on the left, the diff of the selected file on the
-  right, per iteration; modified blue, added green, deleted grey. Every path in the
+  right, for *All changes* or for one round (*Round 1*, *Round 2 (fixes)*); modified blue, added green, deleted grey. Every path in the
   Stream links here, and a last review comment's `file:line` links to its line.
 - **Merge request** (`m`): the branch, the base, the MR title and description, editable before the
   push; available once Clean wrote the MR text ([Review and merge](review-and-merge.md#editing-the-mr-text)).
@@ -213,7 +214,7 @@ rounds**) and **Show everything**. In a narrow window the row takes several line
   has no price and is not in the amounts.
 
 There are two counts. Rounds counts the published rounds and the stops because of a problem. The words
-beside it, such as "3 rounds · 2 stops · 1 message to the job", count the rounds that the Stream shows and every
+beside it, such as "3 rounds · 2 stops · 1 message to the ticket", count the rounds that the Stream shows and every
 wait for you, so the two may differ.
 
 When a job is far above the usual before its end, its card on the Board and its page say so, with what
@@ -226,7 +227,7 @@ the primary action; one that is off says why when you hover it). While the Imple
 is one line beside **Send** and opens when you click into it. While the job waits on a stop, the box and
 the choices are in the decision card and not here, and *Restart…* and *Abort…* are in **Job ▾**. A
 workflow of your own without code has these two below the Stream as well. A job that is ready has one row
-here: **Ready to push**, **Review the merge request**, **Ask for a change** and, at the right, **Hand over
+here: **Review**, **Review the merge request**, **Ask for a change** and, at the right, **Hand over
 to my checkout**, with the reason beside it while the job is not in your checkout because of one. *Ask for
 a change* opens the message box above the row, where **Send** starts the next turn; press it again to
 close the box, which keeps your text. All that stands between the head
@@ -300,8 +301,8 @@ all jobs: more parallel jobs reach them sooner.
 
 When a Claude session (the Implementer, the review, the simplification pass) or the Codex gate hits
 your plan's usage limit ("You've hit your 5-hour limit · resets 3am"), the job does not fail: it is
-**parked** in `waiting_limit` (board: "Waiting for limits · resets at 03:00", "Iteration N · parked,
-holds its slot"). The interrupted turn or review round is thrown away and runs again later.
+**parked** in `waiting_limit` (board: "Waiting for limits", "The Claude usage limit resets at 03:00; the
+ticket holds its slot."). The interrupted turn or review round is thrown away and runs again later.
 
 - A parked job keeps its slot in `max_running`, and while any job is parked **the queue starts
   nothing** (the board says "Queue held: usage limit, resets at 03:00"). Jobs already running go on.

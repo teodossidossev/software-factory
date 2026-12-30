@@ -30,7 +30,7 @@ const hash = (fx: Fixture): string => new URL(fx.page.url()).hash;
 
 browserTest('board: the four columns show the cards by state, each job card with at most one button, with no console error and no failed request during load', async (fx) => {
   await fx.open();
-  await eventually(() => waitingColumn(fx), ['Next 1', `1 ${PLANNED.first}`, 'After other Tasks land 1', `2 ${PLANNED.second}`, 'Not in the queue 1', 'Drafts 1']);
+  await eventually(() => waitingColumn(fx), ['Next 1', `1 ${PLANNED.first}`, 'After other tickets land 1', `2 ${PLANNED.second}`, 'Not in the queue 1', 'Drafts 1']);
   assert.deepEqual((await keysIn(fx, '#list-working')).sort(), [JOBS.reviewing, JOBS.working].sort());
   assert.deepEqual((await keysIn(fx, '#list-you')).sort(), [JOBS.gate, JOBS.ready, JOBS.simplify].sort());
   // The pushed job, not merged yet, waits folded in Needs you; nothing landed today.
@@ -42,9 +42,9 @@ browserTest('board: the four columns show the cards by state, each job card with
   // Zen at the right end of Landed today's header spells today's count.
   assert.equal(await fx.page.locator('#col-landed .colhead #zen-slot .coord-zen').getAttribute('aria-label'), 'Zen: 0 landed today');
   const working = card(fx, JOBS.working);
-  assert.equal(await working.locator('.step b').innerText(), 'Implementing');
+  assert.equal(await working.locator('.step b').innerText(), 'Working');
   assert.equal(await working.locator('.now b').innerText(), 'Implementer');
-  assert.equal(await card(fx, JOBS.reviewing).locator('.step b').innerText(), 'Reviewing');
+  assert.equal(await card(fx, JOBS.reviewing).locator('.step b').innerText(), 'In review');
   const buttons = await fx.page.locator('#list-working .card, #list-you .card').evaluateAll((items) => items.map((item) => [item.querySelector('.key')?.textContent, item.querySelectorAll('.btn').length]));
   assert.deepEqual(buttons.filter(([, count]) => (count as number) > 1), [], JSON.stringify(buttons));
   assert.equal(await card(fx, JOBS.ready).getByRole('button', { name: 'Review' }).isVisible(), true);
@@ -569,7 +569,7 @@ browserTest('queue: Not in the queue opens; Add to queue on SF-T3 posts api/queu
   const request = fx.posted('api/queue/add');
   await card(fx, PLANNED.unqueued).getByRole('button', { name: 'Add to queue' }).click();
   assert.deepEqual((await request).postDataJSON(), { workspace: WS, ticket: PLANNED.unqueued });
-  await eventually(() => waitingColumn(fx), ['Next 2', `1 ${PLANNED.first}`, `3 ${PLANNED.unqueued}`, 'After other Tasks land 1', `2 ${PLANNED.second}`, 'Drafts 1']);
+  await eventually(() => waitingColumn(fx), ['Next 2', `1 ${PLANNED.first}`, `3 ${PLANNED.unqueued}`, 'After other tickets land 1', `2 ${PLANNED.second}`, 'Drafts 1']);
   assert.deepEqual(fx.queue.calls, [{ method: 'add', args: [WS, PLANNED.unqueued, undefined] }]);
 });
 
@@ -593,7 +593,7 @@ browserTest('queue: a click expands SF-T1; Remove from queue… asks first, Canc
   const request = fx.posted('api/queue/remove');
   await fx.page.locator('#ticket-ok').click();
   assert.deepEqual((await request).postDataJSON(), { workspace: WS, ticket: PLANNED.first });
-  await eventually(() => waitingColumn(fx), ['After other Tasks land 1', `1 ${PLANNED.second}`, 'Not in the queue 2', 'Drafts 1']);
+  await eventually(() => waitingColumn(fx), ['After other tickets land 1', `1 ${PLANNED.second}`, 'Not in the queue 2', 'Drafts 1']);
   assert.deepEqual(fx.queue.calls, [{ method: 'remove', args: [WS, PLANNED.first] }]);
 });
 

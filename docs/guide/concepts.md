@@ -71,14 +71,14 @@ plan ─► Task file ─► Task check ─► Start / queue ─► iteration �
 | **Context owner** | planner, Plan with (ChatGPT or Claude Code) | The model you plan with. It only plans: reads the repository, writes the Task file. It never starts, reviews or approves. |
 | **Task check** (`sf check-task`) | Check, Check again, Plan check | A fresh read-only Claude session that reads the Task file, the Tasks it builds on and the repository before Start and gives `ready`, `not_ready` or `failed`, with findings. Only advises; the queue waits for `ready`. |
 | **Queue** (`sf queue`) | the Queue column, "Run up to N jobs at once" | One ordered list of planned tickets over all workspaces and the limit `max_running`; `sf serve` starts the next one by itself when a slot is free. |
-| **Job** | a card in Implementing, Reviewing, Your turn or Done | One ticket being implemented on one branch. Its state is one of the states below. |
+| **Job** | a ticket's card in Working, Needs you or Landed today | One ticket being implemented on one branch. Its state is one of the states below. |
 | **Runner** (`sf run`) | | The process of one job, detached from `sf serve`, so restarting `sf serve` leaves the job running. |
 | **Worktree** | | The job's own Git worktree under the factory's state directory, where the Implementer works. |
 | **Implementer** | Implementer | The Claude Code session (Agent SDK, headless, sandboxed) that executes the Task file. |
-| **Iteration** | Iteration N | One run of one section of the Task file: the task first, then each Fix section. It produces a Report and a Patch. |
+| **Iteration** | Round N | One run of one section of the Task file: the task first, then each Fix section. It produces a Report and a Patch. |
 | **Report** | Report | The Implementer's account of an iteration: what was done, the checks run, open questions, an answer per Fix item. |
-| **Claude review** | Claude review | A fresh read-only Claude session that reviews each iteration against the Task file, the rules and the ledger. |
-| **Codex gate** | Codex gate | The review by the Codex CLI: in the same round as the Claude review, at the same time, or alone on a job without it. On a job with the Claude review, its **gate level** (`full`, `light`, `none`) decides how much of it an iteration gets; alone, it reviews every iteration. |
+| **Claude review** | Claude's review | A fresh read-only Claude session that reviews each iteration against the Task file, the rules and the ledger. |
+| **Codex gate** | Codex check | The review by the Codex CLI: in the same round as the Claude review, at the same time, or alone on a job without it. On a job with the Claude review, its **gate level** (`full`, `light`, `none`) decides how much of it an iteration gets; alone, it reviews every iteration. |
 | **Joint round** | | The review of an iteration by the Claude review and the Codex gate at the same time; their findings make one Fix section, and the iteration is clean only when both verdicts are. |
 | **Fix section** | Fix N | `## Fix N`, appended by the factory from a verdict with a blocker or major item; it starts the next iteration. |
 | **Round without progress** | | A review round that asks for a Fix while no fewer blocker and major findings are open than after any earlier round that asked for one, or that brings a fixed or left one back. The first round with a Fix sets the low and does not count. The round limits count only these; your message at the stop starts the count again. |
@@ -202,7 +202,7 @@ not count.
 | `needs_human` | Stopped for you, with a code (a decision or an error). | You | Depends on the code: Send, Accept and prepare MR (`sf accept`), Accept risk / Must fix (`sf settle`), Retry review (`sf review`), Retry (`sf retry`), Simplify (`sf simplify`), Push again (`sf approve`), Restart… (`sf restart`), Abort…. See [When a job stops](when-a-job-stops.md). |
 | `paused` | You paused it; nothing runs; worktree, branch and session stay. | You | Resume (`sf resume [message]`), Restart… (`sf restart`), Abort… |
 | `waiting_limit` | A session hit the plan's usage limit; parked until the reset, holding its queue slot. Board label "Waiting for limits". | The queue at the reset, or you | Resume now (`sf resume`), Restart… (`sf restart`), Abort…; `sf say` and `sf pause` are refused |
-| `ready_for_human_review` | Clean, MR text written, one commit on the branch; not handed over (hand-over off or refused). Board: "Ready to push". | You | In the row at the lower edge: Review the merge request (opens the Merge request screen), Ask for a change (the message box: Send is `sf say`, a further fix), Hand over to my checkout (`sf handover`; the primary button when the workspace's hand-over is on and can be used, else the review is). On the Merge request screen: Open merge request (`sf mr create --commit <full OID>`), or Push branch only (`sf approve [--as-is] --commit <full OID>`) while the factory cannot open one, Hand over to my checkout, Archive as merged… (`sf handed-done --merged`). In Job ▾: Stop… (`sf abort`), Discuss the result ↗ |
+| `ready_for_human_review` | Clean, MR text written, one commit on the branch; not handed over (hand-over off or refused). Board: "Review". | You | In the row at the lower edge: Review the merge request (opens the Merge request screen), Ask for a change (the message box: Send is `sf say`, a further fix), Hand over to my checkout (`sf handover`; the primary button when the workspace's hand-over is on and can be used, else the review is). On the Merge request screen: Open merge request (`sf mr create --commit <full OID>`), or Push branch only (`sf approve [--as-is] --commit <full OID>`) while the factory cannot open one, Hand over to my checkout, Archive as merged… (`sf handed-done --merged`). In Job ▾: Stop… (`sf abort`), Discuss the result ↗ |
 | `handed_over` | The branch is checked out in your checkout with the changes uncommitted. Board: "In your checkout", with **Review** (the Merge request screen). | You | Approve… (`sf approve --commit <full OID>`), Ask for changes (`sf say`), I opened the MR myself (`sf handed-done`), Merged — archive (`sf handed-done --merged`), Take it back (`sf takeback`), Open merge request (`sf mr create --commit <full OID>`), Abort… (`sf abort`, without `--discard`) |
 | `pushed` | Done: the branch is on `origin` (pushed by the factory or by you), or you pressed Merged — archive on a handed-over job and its Archive step failed (press it again). Terminal. | You (the merge request) | On the Merge request screen: Open merge request (`sf mr create`), Merge… (`sf mr merge`), Refresh MR status (`sf mr status`), Archive as merged… (`sf handed-done --merged`: you merged it; the job is archived without the factory asking `origin`) or, once its merge is recorded, Archive (`sf reset`). In Job ▾: Archive…. `sf serve` archives it by itself when its merge request is merged on the host or its commit is found on the base. |
 | `completed` | The workflow ended after the workspace's own steps, without a change to deliver. The factory removed the worktree and the branch, or the job's note says what stays and why. Terminal. | You | In Job ▾, Archive… (it puts the Task file away too), or `sf reset` (the Task file stays). What its steps said and left stays in Stats, under Tickets: View results |
@@ -210,11 +210,13 @@ not count.
 | `failed` | The job could not start (for example `rules_failed`, a failed worktree creation). Terminal. | You | Restart… (`sf restart`), Archive (`sf reset`) |
 
 Every command takes `<workspace> <ticket>`, for example `sf say my-app APP-12 "Use the existing
-date helper"`. The board's columns group the states: **Queue** (planned tickets, and tickets whose
-last job failed or was aborted), **Implementing** (`starting`, `working`, `waiting_limit`),
-**Reviewing** (`awaiting_review`, `preparing_mr`), **Your turn** (`needs_human`,
-`ready_for_human_review`, `handed_over`, `paused`) and **Done** (`pushed`, and `aborted` or
-`failed` when the ticket has no Queue card).
+date helper"`. The board's columns group the states: **Waiting** (planned tickets, and tickets whose
+last job failed or was aborted), **Working** (`starting`, `working`, `running_step`,
+`awaiting_review`, `preparing_mr`, `waiting_limit` and, folded, `paused`; the card says which it is,
+for example "Working", "In review" or "Writing the MR"), **Needs you** (`needs_human` under Answer or
+Decide, `ready_for_human_review` under Review, `handed_over` under In your checkout, a recent `aborted`
+under Decide and, folded, `failed` and older `aborted`, `completed` and `pushed` before its merge) and
+**Landed today** (`pushed` and merged).
 
 ## What the factory never does
 

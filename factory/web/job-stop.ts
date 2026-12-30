@@ -460,7 +460,7 @@ function messageNode({ job, detail }: LiveStop): HTMLElement {
   box.id = 'stop-message';
   box.open = messageOpen === stopId(job);
   box.append(el('summary', '', 'The factory’s message'),
-    ...(job.stop_code === 'gate_budget' ? [el('div', '', `The Codex gate used ${typeof job.gate_tokens === 'number' ? job.gate_tokens.toLocaleString('en-US') : 'its'} tokens.`)] : []),
+    ...(job.stop_code === 'gate_budget' ? [el('div', '', `The Codex check used ${typeof job.gate_tokens === 'number' ? job.gate_tokens.toLocaleString('en-US') : 'its'} tokens.`)] : []),
     ...(typeof cause === 'string' && cause !== message ? [el('pre', 'raw', cause)] : []),
     ...(message === '' ? [el('div', 'muted', 'The factory recorded no message.')] : [el('pre', 'raw', message)]),
     ...(job.error === null ? [] : [el('div', 'stop-code mono fs12', job.error.code)]));

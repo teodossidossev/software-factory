@@ -199,13 +199,13 @@ test('stream client: the entries in rounds, oldest first: each round one row (it
   assert.deepEqual(rounds(page).map((round) => [round.className, round.querySelector('.rname')!.textContent, round.querySelector('.rhead')!.getAttribute('aria-expanded')]), [
     ['round', 'Round 1', 'false'], ['round', 'Round 2', 'false'], ['round open current', 'MR preparation', 'true'],
   ]);
-  // The line above: the numbered rounds, the stops and the messages to the job.
-  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '2 rounds · 0 stops · 1 message to the job');
+  // The line above: the numbered rounds, the stops and the messages to the ticket.
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '2 rounds · 0 stops · 1 message to the ticket');
   // A row: the summary (the latest message, plain), each reviewer's verdict, the time and how long.
   const row = (name: string): string[] => ['.rsum', '.rchips', '.rtime'].map((part) => headOf(page, name).querySelector(part)!.textContent);
   assert.deepEqual(row('Round 1'), ['Working on it, now.', 'Claude: 1 to fix', '12:00–12:08 · 8 min']);
   assert.deepEqual(row('Round 2'), ['/implement .software-factory/T-1.md Fix 1', '', '12:09–12:12 · 3 min']);
-  assert.deepEqual(row('MR preparation'), ['', 'working', 'since 12:13']);
+  assert.deepEqual(row('MR preparation'), ['', 'Working', 'since 12:13']);
   // A closed round shows no entry; its row opens it.
   assert.deepEqual(nodes(page).map((node) => node.dataset.k), ['14']);
   headOf(page, 'Round 1').click();
@@ -246,7 +246,7 @@ test('stream client: the entries in rounds, oldest first: each round one row (it
   // Its links open the iteration the review was of.
   assert.equal(byClass(fix, 'finding')[0]!.querySelector('.pathlink')!.dataset.cit, '1');
   assert.deepEqual([byClass(entryOf(page, '11'), 'block')[0]!.className, parts('11')[2]], ['block you', 'Mind this.']);
-  assert.match(parts('12')[2]!, /^Simplification pass · iteration 2 1 suggestion, saves about 3 lines#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/);
+  assert.match(parts('12')[2]!, /^Simplification pass · round 2 1 suggestion, saves about 3 lines#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/);
   assert.equal(parts('14')[2], 'MR preparation started');
   // Close all and Open all.
   const all = (): FakeElement => page.$('rounds-bar').querySelector('[data-rounds]')!;
@@ -277,7 +277,7 @@ test('stream client: Show everything (off by default, kept in localStorage) show
   // Each entry: the local hh:mm, who (hidden for the same author's tool, text and result), the body.
   const parts = (k: string): string[] => (entryOf(page, k).children as FakeElement[]).map((child) => child.textContent);
   assert.deepEqual(parts('0'), ['12:00', 'Factory', 'Starting– → starting']);
-  assert.deepEqual(parts('1'), ['12:00', 'Factory','The Implementer starts' + 'starting → working']);
+  assert.deepEqual(parts('1'), ['12:00', 'Factory', 'Working · the Implementer starts' + 'starting → working']);
   assert.deepEqual((entryOf(page, '3.1').children[1] as FakeElement).className, 'who cont');
   assert.deepEqual((entryOf(page, '5').children[1] as FakeElement).className, 'who cont');
   assert.equal(parts('2')[2], 'The Implementer got the plan /implement .software-factory/T-1.md Open the plan prompt');
@@ -287,7 +287,7 @@ test('stream client: Show everything (off by default, kept in localStorage) show
     'Bash npm test → 12 lines', 'Bash', 'out', 'Bash npm test  → 12 lines',
   ]);
   assert.equal(parts('5')[2], 'Turn ended · 3 turns · 2 min · session $0.50');
-  assert.equal(parts('6.0')[2], 'The Implementer finished; the reviews startworking → awaiting_review');
+  assert.equal(parts('6.0')[2], 'In review · the Implementer finishedworking → awaiting_review');
   // The verdict as the reviewer wrote it: the summary clamped, every finding.
   const verdict = entryOf(page, '7');
   assert.deepEqual([byClass(verdict, 'block')[0]!.className, byClass(verdict, 'bh')[0]!.textContent, byClass(verdict, 'finding').length], ['block clamp', "Claude's review · round 1 asks for fixes2 notes", 2]);
@@ -327,7 +327,7 @@ test('stream client: a Fix opens the next round once the round is published, whi
   assert.deepEqual(rounds(page).map((round) => [round.querySelector('.rname')!.textContent, round.querySelectorAll('li.e').map((node) => node.dataset.k).join('')]), [
     ['Round 1', 'ab'], ['Round 2', 'cdef'], ['Round 3', 'ghijl'], ['Round 4', 'k'], ['MR preparation', 'mno'], ['Round 5', 'p'],
   ]);
-  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '5 rounds · 0 stops · 2 messages to the job');
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '5 rounds · 0 stops · 2 messages to the ticket');
   // Round 3's row: both verdicts of round 3.
   assert.equal(headOf(page, 'Round 3').querySelector('.rchips')!.textContent, 'Claude: 1 to fixCodex ✓');
   // The conflict turn's prompt, as the round shows it.
@@ -351,7 +351,7 @@ test('stream client: the entries from before the first Implementer prompt are th
   // From its first moment the group has the line of the entry.
   const fresh = await withEntries(row, detail(row), [started]);
   assert.deepEqual([rounds(fresh).length, keysIn(fresh, 'Workflow steps'), bodyOf(fresh, 'a'), count(fresh)], [1, ['a'], 'Running a workflow stepstarting → running_step', '0 stops']);
-  assert.deepEqual([headOf(fresh, 'Workflow steps').querySelector('.rchips')!.textContent, headOf(fresh, 'Workflow steps').querySelector('.rtime')!.textContent], ['working', 'since 12:01']);
+  assert.deepEqual([headOf(fresh, 'Workflow steps').querySelector('.rchips')!.textContent, headOf(fresh, 'Workflow steps').querySelector('.rtime')!.textContent], ['Running a workflow step', 'since 12:01']);
   assert.equal(fresh.$('rounds-bar').querySelector('[data-rounds]')!.textContent, 'Close all rounds');
 
   // The short view: the result by its step and the interruption. Show everything adds what the session said.
@@ -372,7 +372,7 @@ test('stream client: the entries from before the first Implementer prompt are th
   // The end of the workflow is a line of the short view.
   const completed = job('completed', { iteration: 0 });
   const over = await withEntries(completed, detail(completed), [started, said, read, step('e', 5, 'running_step', 'completed')]);
-  assert.deepEqual([keysIn(over, 'Workflow steps'), bodyOf(over, 'e'), count(over)], [['a', 'c', 'e'], 'Workflow completedrunning_step → completed', '0 stops']);
+  assert.deepEqual([keysIn(over, 'Workflow steps'), bodyOf(over, 'e'), count(over)], [['a', 'c', 'e'], 'Resultsrunning_step → completed', '0 stops']);
 
   // A stop that only a restart leads on from: its head has the reason of the board's card.
   const error = { code: 'workflow_edge_cap', message: 'Workflow edge repeat reached limit 1.' };
@@ -380,7 +380,7 @@ test('stream client: the entries from before the first Implementer prompt are th
   const held = job('needs_human', { ...early, error, updated_at: at(6) });
   const stoppedPage = await withEntries(held, detail(held), [started, read, stop]);
   assert.deepEqual([part(stoppedPage, 'stop-head'), part(stoppedPage, 'stop-sentence'), part(stoppedPage, 'stop-note'), part(stoppedPage, 'stop-code')],
-    ['Workflow stopped', 'The workflow stopped: Workflow edge repeat reached limit 1.', 'In Job ▾: restart the job from the beginning, or abort it.', 'workflow_edge_cap']);
+    ['Workflow stopped', 'The workflow stopped: Workflow edge repeat reached limit 1.', 'In Job ▾: restart the ticket from the beginning, or abort it.', 'workflow_edge_cap']);
   assert.equal(count(stoppedPage), '1 stop');
 
   // A command shows its exit code and the lines it left, also when it failed.
@@ -412,7 +412,7 @@ test('stream client: the entries from before the first Implementer prompt are th
   const review: Entry = { k: 'v', ts: at(8), it: 1, who: 'claude', t: 'text', text: 'Reading the change.' };
   const working = job('working', { iteration: 0 });
   const both = await withEntries(working, detail(working), [started, said, read, reset, stop, later, review]);
-  assert.deepEqual([rounds(both).map((round) => round.querySelector('.rname')!.textContent), count(both)], [['Workflow steps', 'Round 1'], '1 round · 1 stop · 0 messages to the job']);
+  assert.deepEqual([rounds(both).map((round) => round.querySelector('.rname')!.textContent), count(both)], [['Workflow steps', 'Round 1'], '1 round · 1 stop · 0 messages to the ticket']);
   headOf(both, 'Workflow steps').click();
   assert.deepEqual([keysIn(both, 'Workflow steps'), keysIn(both, 'Round 1')], [['a', 'c', 'r', 's'], ['p']]);
   // The server's own sentence comes before the page's; a stop that the job has left keeps the stop table's reason.
@@ -502,7 +502,7 @@ test('stream client (SF-528): a workspace\'s own step is a block in the round it
   const check = (): void => {
     const block = byClass(entryOf(page, 'd'), 'block')[0]!;
     assert.equal(entryOf(page, 'd').children[1]!.textContent, "Claude's review");
-    assert.deepEqual([block.children[0]!.textContent, byClass(block, 'light')[0]!.className, byClass(block, 'summary')[0]!.textContent], ['Human review · iteration 1 3 comments, 2 go to a fix', 'muted light', 'Two things.']);
+    assert.deepEqual([block.children[0]!.textContent, byClass(block, 'light')[0]!.className, byClass(block, 'summary')[0]!.textContent], ['Human review · round 1 3 comments, 2 go to a fix', 'muted light', 'Two things.']);
     assert.deepEqual(block.querySelectorAll('li.finding').map((item) => [...commentParts(item), item.querySelector('.pathlink')?.dataset.cfile ?? null, item.querySelector('.pathlink')?.dataset.cline ?? null]), [
       ['Change', undefined, 'Say why.', 'src/a.ts', '3'], ['Change', undefined, 'Shorter.', null, null], ['Question', undefined, 'Why here?', 'README.md', '1'], [undefined, 'nit', 'A [change] later in the text is no mark.', 'README.md', '2'],
     ]);
@@ -510,7 +510,7 @@ test('stream client (SF-528): a workspace\'s own step is a block in the round it
     assert.ok(!block.textContent.includes('human_review'));
     // A result that is gone leaves the head (and the summary) alone.
     assert.deepEqual(['e', 'f', 'g', 'h'].map((k) => byClass(entryOf(page, k), 'body')[0]!.textContent), [
-      'Human review · iteration 1 3 comments', 'Ui check · iteration 1 1 comment, it goes to a fix', 'Human review · iteration 1 3 comments, 1 goes to a fix', 'Human review · iteration 1 no comments',
+      'Human review · round 1 3 comments', 'Ui check · round 1 1 comment, it goes to a fix', 'Human review · round 1 3 comments, 1 goes to a fix', 'Human review · round 1 no comments',
     ]);
     assert.equal(byClass(entryOf(page, 'e'), 'finding').length + byClass(entryOf(page, 'e'), 'summary').length, 0);
     assert.equal(byClass(entryOf(page, 'i'), 'body')[0]!.textContent, 'Human review failed: The session ended: no answer.');
@@ -520,7 +520,7 @@ test('stream client (SF-528): a workspace\'s own step is a block in the round it
   check();
 });
 
-test('stream client: a stop in a round marks its row (waiting for you while it is the live one) and counts in the line above; a Report\'s Done section gives a published round its summary', async () => {
+test('stream client: a stop in a round marks its row (Decide while it is the live one, and Answer for a question) and counts in the line above; a Report\'s Done section gives a published round its summary', async () => {
   const report = '# Report: T-1, iteration 1\n\n## Done\n\nThe greeting names the reader. It also says hello.\n\n## Checks\n\nnpm test: pass';
   const entries: Entry[] = [IMPLEMENT, { k: '3', ts: at(5), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['README.md'] },
     { k: '4', ts: at(6), it: 1, who: 'factory', t: 'prompt', kind: 'fix', fix_n: 1, task_changed: false, text: 'Fix 1', first: 'Fix 1', fix: '## Fix 1' },
@@ -528,8 +528,8 @@ test('stream client: a stop in a round marks its row (waiting for you while it i
   const row = stopped('max_turns', { iteration: 1 });
   const page = await withEntries(row, detail(row), entries, (path) => (path === 'api/jobs/app/T-1/iterations/1/report' ? report : undefined));
   await page.flush();
-  assert.deepEqual([headOf(page, 'Round 1').querySelector('.rsum')!.textContent, headOf(page, 'Round 2').querySelector('.rchips')!.textContent], ['The greeting names the reader.', 'waiting for you']);
-  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '2 rounds · 1 stop · 0 messages to the job');
+  assert.deepEqual([headOf(page, 'Round 1').querySelector('.rsum')!.textContent, headOf(page, 'Round 2').querySelector('.rchips')!.textContent], ['The greeting names the reader.', 'Decide']);
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '2 rounds · 1 stop · 0 messages to the ticket');
   // The Report is read once. The card of the round's end offers it and does not repeat what it says.
   assert.equal(page.requests.filter((request) => request.path === 'api/jobs/app/T-1/iterations/1/report').length, 1);
   headOf(page, 'Round 1').click();
@@ -537,8 +537,17 @@ test('stream client: a stop in a round marks its row (waiting for you while it i
   // The job goes on: the stop is history, the row says stopped; the resolution shows in the round.
   page.streams.at(-1)!.emit('entries', { line: 4, entries: [state('6', 'needs_human', 'working', null, null, 10)] });
   await update(page, job('working', { iteration: 1 }));
-  assert.equal(headOf(page, 'Round 2').querySelector('.rchips')!.textContent, 'stoppedworking');
-  assert.equal((entryOf(page, '6').children[2] as FakeElement).textContent, 'After the stop: The Implementer starts');
+  assert.equal(headOf(page, 'Round 2').querySelector('.rchips')!.textContent, 'stoppedWorking');
+  assert.equal((entryOf(page, '6').children[2] as FakeElement).textContent, 'After the stop: Working · the Implementer starts');
+  // While the factory works, the row says the same three words as the card and the head.
+  for (const [now, word] of [['awaiting_review', 'In review'], ['preparing_mr', 'Writing the MR']] as const) {
+    await update(page, job(now, { iteration: 1 }));
+    assert.equal(headOf(page, 'Round 2').querySelector('.rchips')!.textContent, `stopped${word}`, now);
+  }
+  // A question of the Implementer asks for an answer.
+  const asked = stopped('implementer_question', { iteration: 1 });
+  const question = await withEntries(asked, detail(asked), [...entries.slice(0, 3), state('5', 'working', 'needs_human', 'implementer_question', 'Which one?', 9)]);
+  assert.equal(headOf(question, 'Round 2').querySelector('.rchips')!.textContent, 'Answer');
 });
 
 // The line in the row of a published round 1 whose Report's Done section is the text `done`. The card of
@@ -600,6 +609,8 @@ test('stream client (SF-550): "placeholders removed" shows only with Show everyt
   showEverything(page);
   assert.deepEqual(keysIn(page, 'Round 1'), ['2', '3', '4', '5']);
   assert.equal(byClass(entryOf(page, '3'), 'body')[0]!.textContent, 'placeholders removed: .claude');
+  // The recorded line keeps its words; the tag beside it has the page's name for the check.
+  assert.equal(byClass(entryOf(page, '4'), 'body')[0]!.textContent, 'Codex check level Codex gate: none, skipped (docs only)');
 });
 
 test('stream client: a job shown again reads its rounds\' Reports again: the page\'s cache is new, the Done summaries come back', async () => {
@@ -666,7 +677,7 @@ test('stream client: the pages are read from line 0 until the end, then the live
   assert.deepEqual(page.requests.filter((request) => request.path.includes('/stream?')).map((request) => request.path), ['api/jobs/app/T-1/stream?from=0', 'api/jobs/app/T-1/stream?from=2']);
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=5');
   // The last page came: the counts are no longer "loaded" ones. The tool calls show with Show everything.
-  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '1 round · 0 stops · 0 messages to the job');
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '1 round · 0 stops · 0 messages to the ticket');
   assert.deepEqual([nodes(page).length, roundOf(page, 'Round 1').querySelector('.rempty')!.textContent], [0, 'Nothing to read in this round yet. Show everything lists each step.']);
   showEverything(page);
   // No entry of its own for a result; a result without its tool is dropped.
@@ -1211,7 +1222,7 @@ test('stream client: a page that cannot be read leaves the rest to the live stre
   page.streams.at(-1)!.emit('entries', { line: 1, entries: [state('1', 'starting', 'working')] });
   assert.equal(wrap.scrollTop, 200);
   assert.deepEqual(nodes(page).map((node) => node.dataset.k), ['0', '1']);
-  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '1 round loaded · 0 stops · 0 messages to the job');
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '1 round loaded · 0 stops · 0 messages to the ticket');
 });
 
 test('stream client: j and k select an entry, G the last; Enter and a click toggle a tool line; a long text is clamped at 8 lines with Show all', async () => {
@@ -1365,7 +1376,7 @@ const GO_ON: [string, string] = ['Tell it to go on', WORKS_ON];
 const AGAIN: [string, string] = ['Try again', 'Runs this step again.'];
 const EARLY_AGAIN: [string, string] = ['Retry', 'Runs this step again.'];
 const PREPARES: [string, string] = ['Try again', 'Prepares the MR again without a new review.'];
-const REVIEWS: [string, string] = ['Tell it to go on', 'The Implementer works on from here, and the iteration is reviewed again.'];
+const REVIEWS: [string, string] = ['Tell it to go on', 'The Implementer works on from here, and the round is reviewed again.'];
 const RECORDS = 'Records that the command passed or failed, with your words if you add any.';
 const HERE = 'Fix it on this machine.';
 const STARTS_AGAIN = ['Restart…', 'Abort…'];
@@ -1384,34 +1395,34 @@ const refusedStep = (stepId: string): { code: string; message: string } => faile
 
 // Every needs_human code but the six whose findings the user settles (CARDS).
 const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, Told]> = [
-  ['decision_requested', {}, {}, { headline: 'Waiting for a decision', sentence: 'Waiting for a decision: sf decision list app T-1.', first: 'Answer it with sf decision resolve, or abort the job.' }],
+  ['decision_requested', {}, {}, { headline: 'Waiting for a decision', sentence: 'Waiting for a decision: sf decision list app T-1.', first: 'Answer it with sf decision resolve, or abort the ticket.' }],
   // The sandbox of a workflow's agent stops the job in two ways. The terminal answers one of them.
   ['decision_requested', { message: `${AGENT_SANDBOX}. Waiting for a decision: sf decision list app T-1` }, {}, {
     headline: 'Workflow agent sandbox could not start', sentence: 'The workflow agent sandbox could not start.',
-    first: 'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the job.',
+    first: 'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the ticket.',
   }],
   // A command or a builtin that could not start can ask for a decision too, in the server's own message.
   ['decision_requested', { message: refusedBefore('command_sandbox_unavailable') }, {}, {
     headline: 'Waiting for a decision', sentence: 'The workflow command sandbox could not start.',
-    first: 'Fix it on this machine. Then answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the job.',
+    first: 'Fix it on this machine. Then answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the ticket.',
   }],
   ['decision_requested', { message: refusedBefore('builtin_unavailable') }, {}, {
     headline: 'Waiting for a decision', sentence: 'The workflow builtin lacks the required capability.',
-    first: 'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the job.',
+    first: 'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the ticket.',
   }],
   ['sandbox_unavailable', { message: AGENT_SANDBOX }, {}, { headline: 'Workflow agent sandbox could not start', sentence: `${AGENT_SANDBOX}.`, first: HERE, choices: [GO_ON] }],
   ['simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } }, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, {
     headline: 'Simplification offered', sentence: 'The simplification pass suggests 1 change (saves about 3 lines).', note: 'To have them applied, run sf simplify.',
     shows: '#1src/guard.tsThe second guard.Why: The first one covers it.saves about 3 lines', choices: [['Skip', 'Goes on without these changes.'], SEND],
   }],
-  ['max_turns', {}, {}, { headline: 'Turn limit reached', sentence: 'The Implementer used all its turns on iteration 2.', choices: [GO_ON] }],
+  ['max_turns', {}, {}, { headline: 'Turn limit reached', sentence: 'The Implementer used all its turns on round 2.', choices: [GO_ON] }],
   ['gate_failed', {}, reviewedBy(CLEAN, GATE_FAILED), {
-    headline: 'Codex gate gave no verdict', sentence: 'The Codex gate stopped without a verdict.', choices: [['Accept and prepare MR', "Goes on to the merge request with Claude's clean review."], GO_ON],
+    headline: 'Codex check gave no verdict', sentence: 'The Codex check stopped without a verdict.', choices: [['Accept and prepare MR', "Goes on to the merge request with Claude's clean review."], GO_ON],
   }],
-  ['review_failed', {}, reviewedBy({ reviewer: 'claude', error: 'Overloaded.', ...times }), { headline: 'Claude review could not run', sentence: 'The Claude review of iteration 1 could not run.', choices: [AGAIN, SEND] }],
+  ['review_failed', {}, reviewedBy({ reviewer: 'claude', error: 'Overloaded.', ...times }), { headline: "Claude's review could not run", sentence: "Claude's review of round 1 could not run.", choices: [AGAIN, SEND] }],
   // Its error keeps a last line of its own, also one that begins like the server's.
-  ['review_failed', { message: 'Overloaded.\nRetry review runs it again.' }, {}, { headline: 'Claude review could not run', sentence: 'The Claude review of iteration 1 could not run.', choices: [AGAIN, SEND] }],
-  ['review_failed', { message: applying('git fetch origin failed') }, {}, { headline: 'Claude review could not run', sentence: 'The Claude review of iteration 1 could not run.', choices: [AGAIN, SEND] }],
+  ['review_failed', { message: 'Overloaded.\nRetry review runs it again.' }, {}, { headline: "Claude's review could not run", sentence: "Claude's review of round 1 could not run.", choices: [AGAIN, SEND] }],
+  ['review_failed', { message: applying('git fetch origin failed') }, {}, { headline: "Claude's review could not run", sentence: "Claude's review of round 1 could not run.", choices: [AGAIN, SEND] }],
   // A workspace's own step that failed: the last line of its message, and the button that it names.
   ['review_failed', { message: ownStepFailed('human_review', 'The session ended: no answer.') }, {}, {
     headline: 'Human review could not run', sentence: 'Retry review runs it again. A message goes to the Implementer, and the reviews follow without the step.', choices: [['Retry review', 'Runs the review again.'], SEND],
@@ -1423,7 +1434,7 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, To
   }],
   // The same message cut before its end, which says no more what Retry review and a message do.
   ['review_failed', { message: ownStepFailed('human_review', 'It timed out.').slice(0, -20) }, {}, {
-    headline: 'Human review could not run', sentence: 'The step Human review could not run on iteration 1.',
+    headline: 'Human review could not run', sentence: 'The step Human review could not run on round 1.',
     choices: [['Retry review', 'Runs the review again.'], ['Send', 'The Implementer gets your words and works on, and the reviews follow without the step.']],
   }],
   // The questions of a workflow, and a command whose outcome nobody knows.
@@ -1446,16 +1457,16 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, To
   }],
   ['workflow_auth_refresh_required', EARLY, {}, { headline: 'Agent sign-in required', first: 'Sign in to the agent on this machine.', choices: [EARLY_AGAIN] }],
   ['workflow_auth_refresh_required', {}, {}, { headline: 'Agent sign-in required', first: 'Sign in to the agent on this machine.', choices: [GO_ON] }],
-  ['skill_unavailable', {}, {}, { headline: 'Pinned skill unavailable', sentence: 'A skill pinned to this job is missing or corrupt.', note: 'In Job ▾: restart the job with the current selection, or abort it.', own: STARTS_AGAIN }],
-  ['workflow_route_unsupported', {}, {}, { headline: 'Workflow cannot go on', sentence: 'The first line.', note: 'In Job ▾: restart the job, or abort it.', own: STARTS_AGAIN }],
+  ['skill_unavailable', {}, {}, { headline: 'Pinned skill unavailable', sentence: 'A skill pinned to this ticket is missing or corrupt.', note: 'In Job ▾: restart the ticket with the current selection, or abort it.', own: STARTS_AGAIN }],
+  ['workflow_route_unsupported', {}, {}, { headline: 'Workflow cannot go on', sentence: 'The first line.', note: 'In Job ▾: restart the ticket, or abort it.', own: STARTS_AGAIN }],
   ['workflow_sandbox_unavailable', {}, {}, { headline: 'Workflow sandbox unavailable', sentence: 'The workflow command sandbox could not start.', first: HERE, choices: [AGAIN] }],
   ['sandbox_integrity_changed', {}, {}, {
     headline: 'Protected files changed', sentence: 'A workflow command changed a protected file (.git, the agent configuration, a workflow or skill file).', first: 'Check the worktree.', choices: [AGAIN],
   }],
   ['builtin_unavailable', {}, {}, { headline: 'Workflow builtin unavailable', sentence: 'The workflow builtin lacks the required capability.', choices: [AGAIN] }],
-  ['hook_failed', {}, {}, { headline: 'Workflow hook failed', first: 'Check the hook configuration.', note: 'In Job ▾: restart the job, or abort it.', own: STARTS_AGAIN }],
-  ['design_proof_required', {}, {}, { headline: 'Design proof required', sentence: 'The first line.', note: 'In Job ▾: restart the job, or abort it.', own: STARTS_AGAIN }],
-  ['serve_restarted', {}, {}, { headline: 'Interrupted by a restart', sentence: 'sf serve restarted while iteration 2 ran.', choices: [GO_ON], own: STARTS_AGAIN }],
+  ['hook_failed', {}, {}, { headline: 'Workflow hook failed', first: 'Check the hook configuration.', note: 'In Job ▾: restart the ticket, or abort it.', own: STARTS_AGAIN }],
+  ['design_proof_required', {}, {}, { headline: 'Design proof required', sentence: 'The first line.', note: 'In Job ▾: restart the ticket, or abort it.', own: STARTS_AGAIN }],
+  ['serve_restarted', {}, {}, { headline: 'Interrupted by a restart', sentence: 'sf serve restarted while round 2 ran.', choices: [GO_ON], own: STARTS_AGAIN }],
   ['mr_serve_restarted', {}, {}, { headline: 'MR preparation interrupted', sentence: 'The MR preparation was interrupted.', choices: [PREPARES, REVIEWS] }],
   ['mr_interrupted', {}, {}, { headline: 'MR preparation interrupted', sentence: 'The MR preparation was interrupted.', choices: [PREPARES, REVIEWS] }],
   ['mr_serve_restarted', { mr_conflict_turn: true }, {}, { headline: 'MR preparation interrupted', sentence: 'The MR preparation was interrupted.', choices: [REVIEWS] }],
@@ -1463,16 +1474,16 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, To
     headline: 'Usage limit reached', sentence: 'The Claude usage limit was reached; it resets at 3am (Europe/Sofia).', note: 'Tell the Implementer to go on after that.', choices: [GO_ON],
   }],
   ...['session_failed', 'turn_failed', 'permission_mode_mismatch'].map((code): [string, Record<string, unknown>, Record<string, unknown>, Told] => [code, {}, {}, {
-    headline: 'Implementer session failed', sentence: "The Implementer's session failed: The first line.", note: 'You can also restart the job in Job ▾.', choices: [GO_ON], own: STARTS_AGAIN,
+    headline: 'Implementer session failed', sentence: "The Implementer's session failed: The first line.", note: 'You can also restart the ticket in Job ▾.', choices: [GO_ON], own: STARTS_AGAIN,
   }]),
   ['sandbox_unavailable', {}, {}, { headline: 'Sandbox unavailable', sentence: "The Implementer's sandbox could not start: The first line.", first: HERE, choices: [GO_ON] }],
   ['publish_failed', {}, {}, {
-    headline: 'Iteration not published', sentence: 'The factory could not publish the Report and Patch of iteration 2.', choices: [['Tell it to go on', 'The Implementer works on from here, and the factory tries to publish again.']],
+    headline: 'Round not published', sentence: 'The factory could not publish the Report and Patch of round 2.', choices: [['Tell it to go on', 'The Implementer works on from here, and the factory tries to publish again.']],
   }],
   ['mr_conflict', { base: 'develop', message: 'The rebase had conflicts in a.ts, lib/b.ts; the Implementer left markers. The rebase was aborted.' }, {}, {
     headline: 'Rebase conflict', sentence: 'The change conflicts with develop.', shows: 'a.tslib/b.ts', choices: [['Tell it how', SEND[1]]],
   }],
-  ['tool_stalled', {}, {}, { headline: 'Command hung', sentence: 'A command of the Implementer hung twice in iteration 2.', choices: [['Tell it how', SEND[1]], GO_ON] }],
+  ['tool_stalled', {}, {}, { headline: 'Command hung', sentence: 'A command of the Implementer hung twice in round 2.', choices: [['Tell it how', SEND[1]], GO_ON] }],
   ['implementer_question', { message: 'Which language?\nThe Task names two.' }, {}, { headline: 'Question for you before any change', sentence: 'Which language?\nThe Task names two.', choices: [SEND] }],
   ['implementer_question', { message: '' }, {}, { headline: 'Question for you before any change', sentence: 'The Implementer changed nothing and asks you something. Read the question and answer with Send.', choices: [SEND] }],
   ...['mr_text_missing', 'mr_text_invalid'].map((code): [string, Record<string, unknown>, Record<string, unknown>, Told] => [code, {}, {}, {
@@ -1529,7 +1540,7 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, To
     headline: 'A command could not run', sentence: 'A command of the workspace could not run: the dependencies are not installed (exit 127).', first: HERE, choices: [AGAIN],
   }],
   // A code that the page does not know gets no action of the page's own.
-  ['odd_code', {}, {}, { headline: 'Stopped', sentence: 'The job stopped: The first line.', choices: [SEND] }],
+  ['odd_code', {}, {}, { headline: 'Stopped', sentence: 'The ticket stopped: The first line.', choices: [SEND] }],
 ];
 
 // The stop of the entry of 10:09 with this code: the Stream's entry and the detail are of one stop by their
@@ -1587,7 +1598,7 @@ test('stream client: the card of every needs_human code: its headline, its sente
     assert.deepEqual([(page.$('stop-message') as unknown as { open: boolean }).open, page.$('stop-message').querySelectorAll('pre').at(-1)?.textContent, part(page, 'stop-code')], [false, recorded === '' ? undefined : recorded, code], name);
     // An earlier stop is a plain stop block with its message and what became of it, never the live one.
     assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock'), entryOf(page, '0').querySelectorAll('button, input, textarea').length],
-      ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: The Implementer starts.', null, 0], name);
+      ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: Working · the Implementer starts.', null, 0], name);
     // A decision shows no error anywhere on the page.
     if (row.stop_kind === 'decision') {
       assert.equal(page.$('stream').all().filter((element) => element.classList.contains('verdict') && element.classList.contains('stop')).length, 1, name);
@@ -1656,13 +1667,13 @@ test('stream client: an earlier stop at a step after Implement has the headline 
   const cases: Array<[string, string]> = [
     ...NEXT_STOPS.map(([message, reason]): [string, string] => [message, reason]),
     // Cut: a failure at the beginning still names its step, one behind an error and a saved answer do not.
-    [failure.slice(0, -20), 'Human review could not run'], [long, 'Claude review could not run'], [saved.slice(0, -20), 'Claude review could not run'], ['Overloaded.', 'Claude review could not run'],
+    [failure.slice(0, -20), 'Human review could not run'], [long, "Claude's review could not run"], [saved.slice(0, -20), "Claude's review could not run"], ['Overloaded.', "Claude's review could not run"],
   ];
   const row = job('working');
   for (const [message, reason] of cases) {
     const page = await withEntries(row, detail(row), [state('0', 'awaiting_review', 'needs_human', 'review_failed', message), state('1', 'needs_human', 'working')]);
     const [block] = byClass(entryOf(page, '0'), 'stop');
-    assert.deepEqual(children(block!).map((child) => [child.className, child.textContent]), [['bh', `Stopped${reason}review_failed`], ['muted', message], ['muted', 'Then: The Implementer starts.']], message);
+    assert.deepEqual(children(block!).map((child) => [child.className, child.textContent]), [['bh', `Stopped${reason}review_failed`], ['muted', message], ['muted', 'Then: Working · the Implementer starts.']], message);
   }
 });
 
@@ -1701,7 +1712,7 @@ const CARD_WORDS: Readonly<Record<string, [string, string]>> = {
   review_disputed: ['A reviewer disputes a contest', 'A reviewer reopened 1 finding the Implementer contested.'],
   review_churn: ['Fixes keep making findings', 'The fixes keep making new findings (1 open).'],
   gate_rounds: ['Codex round limit reached', 'Codex kept asking for fixes that did not bring the open findings down.'],
-  gate_budget: ['Codex token budget used up', 'The Codex gate used the token budget of this change.'],
+  gate_budget: ['Codex token budget used up', 'The Codex check used the token budget of this change.'],
   iteration_limit: ['Fix round limit reached', 'The last Fix rounds did not bring the open findings down.'],
 };
 
@@ -1730,7 +1741,7 @@ test('stop card: each of the six stops says its reason and recorded limit, Claud
     assert.deepEqual([page.$('msg').hidden, page.$('acts').children.length, page.$('composer').querySelector('.crow')!.hidden], [true, 0, true], code);
     assert.deepEqual(jobItems(page).filter((label) => STARTS_AGAIN.includes(label)), own, code);
     // An earlier stop shows its reason, its message and what became of it, never the card.
-    assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock')], ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: The Implementer starts.', null], code);
+    assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock')], ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: Working · the Implementer starts.', null], code);
   }
 });
 
@@ -1894,7 +1905,7 @@ test('stop card: Accept the risk… asks "Continue with N unapplied findings?" w
   accept().click();
   await page.flush();
   assert.deepEqual([page.$('confirm').hidden, page.$('confirm-title').textContent, page.$('confirm-text').textContent, page.$('confirm-ok').textContent],
-    [false, 'Accept the risk on app/T-1?', 'Continue with 2 unapplied findings? The job will continue to tests and prepare the merge request text.', 'Accept the risk']);
+    [false, 'Accept the risk on app/T-1?', 'Continue with 2 unapplied findings? The ticket will continue to tests and prepare the merge request text.', 'Accept the risk']);
   // While it is open the card's actions are off.
   assert.equal(page.$('sf-batch').disabled, true);
   page.$('confirm-cancel').click();
@@ -1972,7 +1983,7 @@ test('stream client (SF-128): a test run is one entry, running and then its resu
     'Tests accepted by you without passing (exit 1)', 'Tests could not run (the command was not found (exit 127))', 'Tests passed after 12 s', 'Tests timed out after 30 min',
   ]);
   act(page, 'Accept and prepare MR').click();
-  assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the job records it, and so does the merge request\'s text where it lists the checks.');
+  assert.equal(page.$('confirm-text').textContent, 'Accepts round 1 without passing tests (`npm test`); the ticket records it, and so does the merge request\'s text where it lists the checks.');
   assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR');
 });
 
@@ -1992,7 +2003,7 @@ test('stream client (SF-550): an e2e run shows as a test run does, in its own wo
     ends.forEach((entry, index) => page.streams.at(-1)!.emit('entries', { line: 2 + index, entries: [entry] }));
     assert.deepEqual([nodes(page).length, text(page, '0'), text(page, '1')], [2, ['Tests failed (exit 1) after 2 min', 'npm test'], ['E2E specs passed after 12 min', 'bash e2e.sh']]);
     act(page, 'Accept and prepare MR').click();
-    assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the job records it, and so does the merge request\'s text where it lists the checks.');
+    assert.equal(page.$('confirm-text').textContent, 'Accepts round 1 without passing tests (`npm test`); the ticket records it, and so does the merge request\'s text where it lists the checks.');
     // With Show everything the line opens the output's last lines, as text.
     assert.equal(entryOf(page, '1').querySelector('button.line'), null);
     showEverything(page);
@@ -2137,7 +2148,7 @@ test('stream client (SF-326): an e2e stop\'s Accept confirmation says without pa
   const row = stopped('e2e_failed', { message: E2E_FAILED_MESSAGE });
   const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN })] }), []);
   act(page, 'Accept and prepare MR').click();
-  assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing e2e specs; the job records it, and so does the merge request\'s text where it lists the checks.');
+  assert.equal(page.$('confirm-text').textContent, 'Accepts round 1 without passing e2e specs; the ticket records it, and so does the merge request\'s text where it lists the checks.');
   assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR');
 });
 
@@ -2279,13 +2290,13 @@ test('stream client: the composer per state: its sentence, its message box and i
   const mr = (state: string) => ({ number: 7, url: 'https://github.com/o/r/pull/7', state });
   const cases: Array<[Row, string[], string[], 'shown' | 'hidden' | 'disabled', string]> = [
     [job('starting', { iteration: 0 }), ['Send'], ['Stop…'], 'disabled', 'The worktree is being created and the Implementer starts.'],
-    [job('working'), ['Send'], ['Pause', 'Stop…'], 'shown', 'The Implementer is working on iteration 2.'],
-    [job('awaiting_review'), [], ['Pause', 'Stop…'], 'disabled', 'Claude and Codex are reviewing iteration 1.'],
+    [job('working'), ['Send'], ['Pause', 'Stop…'], 'shown', 'The Implementer is working on round 2.'],
+    [job('awaiting_review'), [], ['Pause', 'Stop…'], 'disabled', 'Claude and Codex are reviewing round 1.'],
     [job('preparing_mr'), [], ['Pause', 'Stop…'], 'disabled', 'Writing the MR text.'],
     [job('paused', { paused: { from: 'working', step: 'turn', at: at(5) }, task_changed: true }), [], ['Resume', 'Restart…', 'Stop…'], 'shown',
-      'Paused by you during iteration 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current Task file.'],
+      'Paused by you during round 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current plan.'],
     [job('paused', { paused: { from: 'awaiting_review', step: 'review', at: at(5) } }), [], ['Resume', 'Restart…', 'Stop…'], 'disabled',
-      'Paused by you during iteration 1. Resume runs it again; Restart starts the ticket again from its current Task file.'],
+      'Paused by you during round 1. Resume runs it again; Restart starts the ticket again from its current plan.'],
     // A pushed job's merge request actions are the Merge request screen's: one button leads there.
     [job('pushed'), ['View merge request'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
     [job('pushed', { mr: mr('closed') }), ['View merge request'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
@@ -2347,7 +2358,7 @@ test('stream client: the composer per state: its sentence, its message box and i
   assert.deepEqual([page.$('composer-sentence').hidden, page.$('composer-sentence').children.length], [true, 0]);
   assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, page.$('composer').querySelector('.crow')!.hidden], [false, false, true]);
   const row = page.$('ready-panel').children as FakeElement[];
-  assert.deepEqual([row[0]!.className, row[0]!.textContent], ['ready-chip', 'Ready to push']);
+  assert.deepEqual([row[0]!.className, row[0]!.textContent], ['ready-chip', 'Review']);
   assert.deepEqual([row[1]!.textContent, row[1]!.className, row[1]!.dataset.goto], ['Review the merge request', 'btn primary', 'mr']);
   assert.equal(page.$('ready-panel').all().filter((node) => node.classList.contains('primary')).length, 1);
   // SF-107: a handed-over job's actions are in its hand-over panel; the bar's row is empty and hidden.
@@ -2355,15 +2366,15 @@ test('stream client: the composer per state: its sentence, its message box and i
   assert.equal(page.$('composer-sentence').children[0]!.textContent, 'In your checkout on T-1-demo.');
   assert.deepEqual([labels(page), page.$('composer').querySelector('.crow')!.hidden, page.$('msg').disabled], [[], true, false]);
   assert.deepEqual(page.$('handover-panel').querySelectorAll('button').map((node) => node.textContent),
-    ['More ▾', 'Take it backYour checkout returns to how it was; the job stays ready.', 'View merge request', 'Ask for changes']);
+    ['More ▾', 'Take it backYour checkout returns to how it was; the ticket goes back to Review.', 'View merge request', 'Ask for changes']);
   assert.deepEqual(jobItems(page), ['Stop…']);
   // The merge request line of a pushed job, a link to its https URL.
   await update(page, job('pushed', { mr: mr('open') }));
   assert.equal(page.$('mr-line').textContent, 'Merge request #7 (open): https://github.com/o/r/pull/7');
   assert.equal(page.$('mr-line').querySelector('a')!.href, 'https://github.com/o/r/pull/7');
-  // The paused job's Task file notice.
+  // The paused job's notice of a changed plan.
   await update(page, cases[4]![0]);
-  assert.equal(page.$('composer-sentence').children[1]!.textContent, 'Task file changed since the job started: Resume hands the change to the Implementer and the reviewers.');
+  assert.equal(page.$('composer-sentence').children[1]!.textContent, 'The plan changed since the ticket started: Resume hands the change to the Implementer and the reviewers.');
   // Disabled actions say why in their title: Send without text; Pause of a starting job; Approve off.
   await update(page, job('working'));
   assert.deepEqual([act(page, 'Send').disabled, act(page, 'Send').getAttribute('title')], [true, 'write a message first.']);
@@ -2423,12 +2434,12 @@ test('stream client: each confirmation opens at the end of the record, immediate
       // Neither a fix the user decided nor a disputed contest is an open entry (SF-131, rule 5).
       ledger: [ledgerEntry('R1', 'open'), ledgerEntry('R2', 'fixed'), ledgerEntry('R3', 'user_fix'), ledgerEntry('R4', 'contested', { dispute: { reviewer: 'codex', iteration: 1, reason: 'Still wrong.' } })],
     }, 'Accept and prepare MR', 'Accept and prepare MR app/T-1?', 'Accept and prepare the MR', [['accept', {}]], (page) => {
-      assert.match(page.$('confirm-text').textContent, /^Accepts iteration \d+ at the Fix round limit with its open findings unapplied \(listed on the Merge request screen\)\. The factory commits it/);
+      assert.match(page.$('confirm-text').textContent, /^Accepts round \d+ at the Fix round limit with its open findings unapplied \(listed on the Merge request screen\)\. The factory commits it/);
       assert.doesNotMatch(page.$('confirm-text').textContent, /Claude reviewed clean/);
       assert.equal(page.$('confirm-items-title').textContent, 'Open findings that will not be applied (1):');
     }],
     [stopped('gate_rounds', { claude_review: false }), { stop_findings: null, iterations:[iteration(1, { gate: GATE_FIX })] }, 'Accept and prepare MR', 'Accept and prepare MR app/T-1?', 'Accept and prepare the MR', [['accept', {}]], (page) => {
-      assert.match(page.$('confirm-text').textContent, /^Accepts iteration \d+, which only the Codex gate reviewed, over gate_rounds\. The factory commits it and rebases it onto main, and the branch comes back to you to approve\. The override is recorded in the job's history\.$/);
+      assert.match(page.$('confirm-text').textContent, /^Accepts round \d+, which only the Codex check reviewed, over gate_rounds\. The factory commits it and rebases it onto main, and the branch comes back to you to approve\. The override is recorded in the ticket's history\.$/);
       assert.equal(page.$('confirm-items-title').textContent, 'Codex items that will not be applied (1):');
     }],
     [stopped('simplify_offered', {}), { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, 'Skip', 'Accept and prepare MR app/T-1?', 'Skip and prepare the MR', [['accept', {}]], (page) => {
@@ -2495,7 +2506,7 @@ test('stream client: Send, Tell it to go on ("Go on." for an empty box where the
   assert.deepEqual(sent(page)[2], ['say', { message: 'Look at a.ts.' }]);
   posts(page)[2]!.respond(200, { ok: true, result: { state: 'working', queued: true } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, 'Queued: the message runs after the current turn ends (state working); it has not run yet.');
+  assert.equal(page.$('action-status').textContent, 'Queued: the message runs after the current turn ends (state Working); it has not run yet.');
   assert.equal(page.$('toast-text').textContent, 'Message sent');
 
   act(page, 'Pause').click();
@@ -2529,7 +2540,7 @@ test('stream client: Send, Tell it to go on ("Go on." for an empty box where the
   // Archive asks first (SF-192): posted from its confirmation only.
   act(page, 'Archive…').click();
   await page.flush();
-  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-text').textContent, sent(page)[6]], [false, 'Archives the job: its worktree is removed and T-1 leaves the board. The branch T-1-demo and its commits stay.', undefined]);
+  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-text').textContent, sent(page)[6]], [false, 'Archives the ticket: its worktree is removed and T-1 leaves the board. The branch T-1-demo and its commits stay.', undefined]);
   page.$('confirm-ok').click();
   await page.flush();
   assert.deepEqual(sent(page)[6], ['archive', {}]);

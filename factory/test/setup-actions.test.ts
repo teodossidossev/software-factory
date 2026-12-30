@@ -482,7 +482,7 @@ test('dashboard: a finished job is archived from its card; a live one is refused
   assert.deepEqual([post.length, post[0]!.path, post[0]!.body], [1, 'api/jobs/app/T-1/archive', '{}']);
   post[0]!.respond(200, { ok: true, result: { archived: 'jobs/app/T-1.20261103T100000Z', branch: 'T-1-x' } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, 'Archived: the job left the list (its history is in jobs/app/T-1.20261103T100000Z); the branch T-1-x is untouched.');
+  assert.equal(page.$('action-status').textContent, 'Archived: the ticket left the board (its history is in jobs/app/T-1.20261103T100000Z); the branch T-1-x is untouched.');
   // A live job: Job ▾ offers Stop…, not Archive.
   stream.emit('jobs', { jobs: [shape('working')] });
   stream.emit('job', { job: shape('working'), iterations: [], mr: false, history: [] });

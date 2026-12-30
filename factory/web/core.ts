@@ -16,7 +16,7 @@ const ACTION_LABELS: Readonly<Record<string, string>> = {
   'mr-create': 'Open merge request', 'mr-merge': 'Merge', 'mr-status': 'Refresh MR status', pause: 'Pause', resume: 'Resume', restart: 'Restart',
   handover: 'Hand over to my checkout', takeback: 'Take it back', 'handed-done': 'I opened the MR myself',
   'merged-archive': 'Merged — archive', 'screenshots-confirm': 'Confirm screenshots',
-  'review-mr': 'Review the MR and push',
+  'review-mr': 'Review the merge request',
 };
 const PENDING_REASONS: Readonly<Record<string, string>> = {
   accept: 'the override was requested; waiting for its outcome.',
@@ -27,11 +27,11 @@ const PENDING_REASONS: Readonly<Record<string, string>> = {
   review: 'the review is being restarted.',
   retry: 'the MR preparation is being started again.',
   answer: 'the answer is being sent.',
-  archive: 'the job is being archived.',
+  archive: 'the ticket is being archived.',
   'mr-create': 'the merge request was requested; waiting for its outcome.',
   'mr-merge': 'the merge was requested; waiting for its outcome.',
   'mr-status': 'the merge request is being read from the host.',
-  pause: 'the pause was requested; waiting for the job to stop.',
+  pause: 'the pause was requested; waiting for the ticket to stop.',
   resume: 'the resume was requested; waiting for its outcome.',
   restart: 'the restart was requested; waiting for its outcome.',
   handover: 'the hand-over was requested; waiting for its outcome.',
@@ -41,20 +41,20 @@ const PENDING_REASONS: Readonly<Record<string, string>> = {
   'screenshots-confirm': 'a confirmation was requested; waiting for its outcome.',
 };
 const PENDING_TEXT: Readonly<Record<string, string>> = {
-  accept: 'Accepting over the gate…',
+  accept: 'Accepting the change…',
   settle: 'Settling the finding…',
   approve: 'Pushing the branch…',
-  abort: 'Abort requested; waiting for the job to end.',
+  abort: 'Abort requested; waiting for the ticket to end.',
   say: 'Sending the message…',
   review: 'Restarting the review…',
   retry: 'Preparing the MR again…',
   answer: 'Sending the answer…',
-  archive: 'Archiving the job…',
+  archive: 'Archiving the ticket…',
   'mr-create': 'Opening the merge request…',
   'mr-merge': 'Merging the merge request…',
   'mr-status': 'Reading the merge request from the host…',
-  pause: 'Pausing: stopping the job…',
-  resume: 'Resuming the job…',
+  pause: 'Pausing: stopping the ticket…',
+  resume: 'Resuming the ticket…',
   restart: 'Restarting the ticket…',
   handover: 'Handing the branch over to your checkout…',
   takeback: 'Taking the branch back from your checkout…',
@@ -667,7 +667,7 @@ function cxData(): CxData {
 
 const PROGRESS_PHASES: readonly ProgressPhase[] = ['code', 'claude', 'codex', 'mr_text'];
 const PHASE_CHIPS: Readonly<Record<ProgressPhase, string>> = { code: 'Code', claude: 'Claude', codex: 'Codex', mr_text: 'MR text' };
-const PHASE_NOW: Readonly<Record<ProgressPhase, string>> = { code: 'Now', claude: 'Claude review', codex: 'Codex gate', mr_text: 'MR text' };
+const PHASE_NOW: Readonly<Record<ProgressPhase, string>> = { code: 'Now', claude: 'Claude\'s review', codex: 'Codex check', mr_text: 'MR text' };
 const openSteps = new Set<string>();
 
 function stepsRing(done: number, total: number, calls: string): SVGElement {

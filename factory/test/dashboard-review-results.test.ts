@@ -312,7 +312,7 @@ test('Stream shows design verdicts and rationales: the ready fixture job\'s Desi
   const page = await openJob({ ...detail(ready.review_results.map((each) => ({ ...each, iteration: 2 }))), visual_confirmation: ready.visual_confirmation });
   assert.equal((section(page) as unknown as { open: boolean }).open, true);
   const block = (page.$('review-results-body').children as FakeElement[]).find((each) => each.dataset.step === 'design_review')!;
-  assert.equal(block.querySelector('.bh')!.textContent, 'Design review1 attempt');
+  assert.equal(block.querySelector('.bh')!.textContent, 'Design review1 run');
   assert.deepEqual(block.querySelectorAll('.verdict').map((each) => each.textContent), ['findings']);
   const rationales = block.querySelectorAll('.problem li.finding').map((each) => each.textContent);
   assert.equal(rationales.length, 2);
@@ -329,17 +329,17 @@ test('the Review results section: folded by default, the steps in the pipeline\'
   assert.equal(page.$('review-results-title').textContent, 'Reviews (3)');
   const blocks = page.$('review-results-body').children as FakeElement[];
   assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
-    ['claude_review', 'Claude review2 attempts'], ['codex_gate', 'Codex gate1 attempt'],
+    ['claude_review', 'Claude\'s review2 runs'], ['codex_gate', 'Codex check1 run'],
   ]);
   const attempts = (block: FakeElement) => (block.querySelector('ul.findings')!.children as FakeElement[]).map((item) => [
     item.dataset.attempt, item.querySelector('.verdict')!.className, item.querySelector('.verdict')!.textContent, item.querySelector('.fid')!.textContent,
     (item.children as FakeElement[])[2]!.textContent, item.querySelectorAll('.expected').map((line) => line.textContent),
   ]);
   assert.deepEqual(attempts(blocks[0]!), [
-    ['20261211T101500123Z-00000002', 'verdict stop', 'failed', 'iteration 1', 'no findings', ['1 min 31 s · default model · only']],
-    ['20261211T102000000Z-00000004', 'verdict fix', 'findings', 'iteration 2', '1 blocker · 1 nit', ['1 min 31 s · $0.05 (est.) · opus → claude-opus-x · effort high · joint']],
+    ['20261211T101500123Z-00000002', 'verdict stop', 'failed', 'round 1', 'no findings', ['1 min 31 s · default model · only']],
+    ['20261211T102000000Z-00000004', 'verdict fix', 'findings', 'round 2', '1 blocker · 1 nit', ['1 min 31 s · $0.05 (est.) · opus → claude-opus-x · effort high · joint']],
   ]);
-  assert.deepEqual(attempts(blocks[1]!), [['20261211T101500200Z-00000003', 'verdict clean', 'pass', 'iteration 1', '1 nit', ['1 min 31 s · 1,200 in, 800 cached, 90 out tokens · gpt-x · effort high · joint']]]);
+  assert.deepEqual(attempts(blocks[1]!), [['20261211T101500200Z-00000003', 'verdict clean', 'pass', 'round 1', '1 nit', ['1 min 31 s · 1,200 in, 800 cached, 90 out tokens · gpt-x · effort high · joint']]]);
   // The findings of an attempt by severity, blocker first: a file of the change opens in Changes at
   // its line.
   const findings = (block: FakeElement, index: number) => ((block.querySelector('ul.findings')!.children as FakeElement[])[index]!.querySelector('.problem ul.findings')!.children as FakeElement[]).map((item) => [
@@ -351,6 +351,11 @@ test('the Review results section: folded by default, the steps in the pipeline\'
     ['sev sev-nit', 'nit', 'src/b.ts', '3', 'src/b.ts', 'Rename. (claude)'],
   ]);
   assert.equal((blocks[0]!.querySelector('ul.findings')!.children as FakeElement[])[0]!.querySelector('.problem'), null);
+  // A review that ran again in its round: two runs of round 1.
+  const [again] = RESULTS.filter((result) => result.step === 'claude_review' && result.iteration === 1);
+  await emit(page, detail([again, { ...again, attempt: '20261211T101900000Z-00000009' }]));
+  const [twice, ...none] = page.$('review-results-body').children as FakeElement[];
+  assert.deepEqual([none.length, twice!.querySelector('.bh')!.textContent, twice!.querySelectorAll('.fid').map((each) => each.textContent)], [0, 'Claude\'s review2 runs', ['round 1', 'round 1']]);
   // A job whose only result is the Task check has no section at all.
   await emit(page, detail([RESULTS[0]]));
   assert.equal(section(page).hidden, true);
@@ -367,12 +372,12 @@ test('a workspace\'s own steps (SF-528): a group per step before the Claude revi
   ], { copy_check: '20261211T101700000Z-00000022' }));
   const blocks = page.$('review-results-body').children as FakeElement[];
   assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
-    ['skill', 'Human review2 attempts'], ['skill', 'Copy check1 attempt'], ['claude_review', 'Claude review1 attempt'], ['codex_gate', 'Codex gate1 attempt'],
+    ['skill', 'Human review2 runs'], ['skill', 'Copy check1 run'], ['claude_review', 'Claude\'s review1 run'], ['codex_gate', 'Codex check1 run'],
   ]);
   assert.deepEqual(blocks[1]!.querySelectorAll('.step-file').map((row) => row.textContent), ['route.txt (2 KB)', 'art/cover.png (140 KB)']);
   const attempts = blocks[0]!.querySelector('ul.findings')!.children as FakeElement[];
   assert.deepEqual(attempts.map((item) => [item.dataset.attempt, item.querySelector('.verdict')!.textContent, item.querySelector('.fid')!.textContent]), [
-    ['20261211T101600000Z-00000021', 'findings', 'iteration 1'], ['20261211T102100000Z-00000023', 'pass', 'iteration 2'],
+    ['20261211T101600000Z-00000021', 'findings', 'round 1'], ['20261211T102100000Z-00000023', 'pass', 'round 2'],
   ]);
   assert.deepEqual(attempts[0]!.querySelectorAll('.problem li.finding').map((item) => [item.querySelector('.kind')?.textContent, item.querySelector('.sev'), item.querySelector('.problem')!.textContent]), [
     ['Change', null, 'Say why.'], ['Question', null, 'Why?'],
@@ -387,7 +392,7 @@ test('a workflow step\'s result from before the first change says so in the plac
   const page = await openJob(detail([own('20261211T101600000Z-00000021', 0), own('20261211T101700000Z-00000022', 1)]));
   const attempts = page.$('review-results-body').querySelectorAll('[data-attempt]');
   assert.deepEqual(attempts.map((attempt) => [attempt.querySelector('.fid')!.textContent, attempt.querySelector('.path')?.textContent, attempt.querySelector('.pathlink')?.textContent]), [
-    ['before the first change', 'src/a.ts:3', undefined], ['iteration 1', undefined, 'src/a.ts'],
+    ['before the first change', 'src/a.ts:3', undefined], ['round 1', undefined, 'src/a.ts'],
   ]);
 });
 
@@ -601,11 +606,11 @@ test('the command steps\' groups after the review steps: each attempt with its i
     item.querySelector('.problem')?.textContent ?? null, item.querySelectorAll('.expected').map((line) => line.textContent),
   ]);
   assert.deepEqual(rows(blocks[1]!), [
-    ['failed', 'iteration 2', '1 min 31 s', 'exit 1', ["output.log (the command's combined stdout and stderr, redacted)"]],
-    ['pass', 'iteration 2', '1 min 31 s · reused the pass of iteration 1', null, []],
+    ['failed', 'round 2', '1 min 31 s', 'exit 1', ["output.log (the command's combined stdout and stderr, redacted)"]],
+    ['pass', 'round 2', '1 min 31 s · reused the pass of round 1', null, []],
   ]);
-  assert.deepEqual(rows(blocks[2]!), [['failed', 'iteration 2', '1 min 31 s', 'timed out after 30 min', ['Reason in the record: 127.0.0.1:3000 stopped answering during the run', 'No log: output withheld']]]);
-  assert.deepEqual(rows(blocks[3]!), [['needs you', 'iteration 2', 'duration unknown', 'the sandbox could not be built: no registry', ['No log: redaction unavailable']]]);
+  assert.deepEqual(rows(blocks[2]!), [['failed', 'round 2', '1 min 31 s', 'timed out after 30 min', ['Reason in the record: 127.0.0.1:3000 stopped answering during the run', 'No log: output withheld']]]);
+  assert.deepEqual(rows(blocks[3]!), [['needs you', 'round 2', 'duration unknown', 'the sandbox could not be built: no registry', ['No log: redaction unavailable']]]);
   const link = blocks[1]!.querySelector('a')!;
   assert.deepEqual([link.href, link.target, link.rel, link.textContent], [
     `api/jobs/app/T-1/evidence?attempt=${tests}&path=${encodeURIComponent(`evidence/tests/${tests}/output.log`)}`, '_blank', 'noopener noreferrer', 'output.log',
@@ -722,7 +727,7 @@ test('the Dashboard screenshots group: after the command steps\' checks, each at
     { ...result('dashboard_screenshots', attempt, 2, 'pass', []), evidence: [file(1, '#board [light]'), file(2, '#board [dark]'), file(3, '#fixture/SF-1/mr [light]'), file(4, '#fixture/SF-1/mr [dark]')] },
   ]));
   const blocks = page.$('review-results-body').children as FakeElement[];
-  assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [['tests', 'Workspace tests1 attempt'], ['dashboard_screenshots', 'Dashboard screenshots1 attempt']]);
+  assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [['tests', 'Workspace tests1 run'], ['dashboard_screenshots', 'Dashboard screenshots1 run']]);
   const [shot] = blocks[1]!.querySelector('ul.findings')!.children as FakeElement[];
   assert.deepEqual(shot!.querySelectorAll('.expected').map((line) => line.textContent), ['#board [light]', '#board [dark]', '#fixture/SF-1/mr [light]', '#fixture/SF-1/mr [dark]']);
   const href = (n: number): string => `api/jobs/app/T-1/evidence?attempt=${attempt}&path=${encodeURIComponent(`evidence/dashboard_screenshots/${attempt}/dashboard-${n}.png`)}`;
@@ -830,10 +835,10 @@ test('Paired screenshots: right after the last review, each case with pairs by i
   ]));
   const blocks = page.$('review-results-body').children as FakeElement[];
   assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
-    ['last_review', 'Last review1 attempt'], ['visual', 'Paired screenshots1 attempt'], ['tests', 'Workspace tests1 attempt'],
+    ['last_review', 'Last review1 run'], ['visual', 'Paired screenshots1 run'], ['tests', 'Workspace tests1 run'],
   ]);
   const [item] = blocks[1]!.querySelector('ul.findings')!.children as FakeElement[];
-  assert.deepEqual([item!.querySelector('.verdict')!.textContent, item!.querySelector('.fid')!.textContent, item!.querySelector('.problem')!.textContent], ['needs you', 'iteration 2', 'Visual capture is incomplete.']);
+  assert.deepEqual([item!.querySelector('.verdict')!.textContent, item!.querySelector('.fid')!.textContent, item!.querySelector('.problem')!.textContent], ['needs you', 'round 2', 'Visual capture is incomplete.']);
   assert.deepEqual(caseLines(item!), [
     ['1', 'Board: differs · Base · Change · Diff', ['Base', 'Change', 'Diff']],
     ['3', 'Job page: the same on both sides · Base · Change', ['Base', 'Change']],
@@ -902,7 +907,7 @@ test('Paired screenshots\' confirmation: Confirm screenshots on the current resu
   assert.equal(page.$('action-status').textContent, CONFIRMED);
   // The detail with the confirmation: Confirmed with its local time and who confirmed, no button.
   await emit(page, { ...open, visual_confirmation: { sha256, confirmed: { at: END, actor: 'dashboard' } } });
-  assert.deepEqual(confirmations().map((line) => [line.dataset.confirmation, line.textContent, line.querySelector('button')]), [['confirmed', 'Confirmed 2026-12-11 12:16:30 (on the job page)', null]]);
+  assert.deepEqual(confirmations().map((line) => [line.dataset.confirmation, line.textContent, line.querySelector('button')]), [['confirmed', 'Confirmed 2026-12-11 12:16:30 (on the ticket page)', null]]);
   assert.equal(page.$('review-results-title').textContent, 'Reviews (2)');
   await emit(page, { ...open, visual_confirmation: { sha256, confirmed: { at: END, actor: 'cli' } } });
   assert.equal(confirmations()[0]!.textContent, 'Confirmed 2026-12-11 12:16:30 (from sf)');
@@ -941,7 +946,7 @@ test('Paired screenshots\' confirmation is left out without one in the detail, o
   assert.deepEqual([confirmations(page), section(page).hasAttribute('open')], [[], false]);
 });
 
-const CONFIRMED = 'Screenshots confirmed: automatic landing may merge this job once nothing else holds it.';
+const CONFIRMED = 'Screenshots confirmed: automatic landing may merge this ticket once nothing else holds it.';
 const confirmButton = (page: Page): FakeElement => page.$('review-results-body').querySelectorAll('button').find((node) => node.textContent === 'Confirm screenshots' || node.textContent === 'Confirming the screenshots…')!;
 const LAST_REVIEW = {
   iteration: 2, summary: 'One thing.', comments: [{ id: 'C1', path: 'src/a.ts', line: 3, text: 'Rename it', kind: 'change' }], sent: 0, dismissed: 0, error: null, timed_out: false, ended_at: '2026-11-01T10:06:00.000Z',
@@ -971,7 +976,7 @@ test('Confirm screenshots from another device asks for the ticket first (it lets
   button().click();
   await page.flush();
   assert.deepEqual([page.$('remote-confirm').hidden, page.$('remote-confirm-title').textContent, page.$('remote-confirm-text').textContent],
-    [false, 'Type T-1 to continue', 'Confirm screenshots from another device: it lets automatic landing merge this job.']);
+    [false, 'Type T-1 to continue', 'Confirm screenshots from another device: it lets automatic landing merge this ticket.']);
   page.$('remote-confirm-cancel').click();
   await page.flush();
   assert.deepEqual([confirmations().length, button().textContent, button().disabled], [0, 'Confirm screenshots', false]);

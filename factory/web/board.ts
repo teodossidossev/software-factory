@@ -35,13 +35,12 @@ function shownIteration(job: JobRow): number {
 }
 
 const ownStepName = (job: JobRow): string | undefined => (job.own_step === undefined ? undefined : wpHuman(job.own_step.id));
-const pausedWords = (job: JobRow): string => `Paused by you during ${ownStepName(job) ?? (job.early_step === true ? 'a workflow step' : `iteration ${shownIteration(job)}`)}`;
 
 function reviewSentence(it: number, { review, gate }: ReviewersNow): string {
   if (review === null || gate === null || (!review && !gate)) {
-    return `Awaiting review of iteration ${it}`;
+    return `Awaiting review of round ${it}`;
   }
-  return `${review && gate ? 'Claude and Codex are' : review ? 'Claude is' : 'The Codex gate is'} reviewing iteration ${it}`;
+  return `${review && gate ? 'Claude and Codex are' : review ? 'Claude is' : 'The Codex check is'} reviewing round ${it}`;
 }
 
 // Without detail, assume Codex reviews and use the job's Claude setting.
@@ -51,7 +50,7 @@ function sentence(job: JobRow, reviewers?: ReviewersNow): string {
     case 'starting':
       return 'The worktree is being created and the Implementer starts';
     case 'working':
-      return `The Implementer is working on iteration ${it}`;
+      return `The Implementer is working on round ${it}`;
     case 'running_step':
       return ownStepSentence(job) ?? 'Running a workflow step';
     case 'paused':
@@ -59,13 +58,13 @@ function sentence(job: JobRow, reviewers?: ReviewersNow): string {
     case 'waiting_limit': {
       const name = ownStepName(job);
       const early = job.early_step === true;
-      const place = name ?? (early ? 'workflow step' : `iteration ${it}`);
+      const place = name ?? (early ? 'workflow step' : `round ${it}`);
       if (job.limit?.kind === 'login') {
         return job.limit.reset_seen === true ? `The Claude login retry is due (${place})` : `Waiting for the Claude login to renew (retry at ${limitClock(job) ?? 'its time'}, ${place})`;
       }
       const who = LIMIT_PROVIDERS[job.limit?.provider ?? ''] ?? 'The';
       if (job.limit?.reset_seen === true) {
-        return `The ${who} usage limit reset during ${early && name === undefined ? 'a ' : ''}${place}; the job waits for you`;
+        return `The ${who} usage limit reset during ${early && name === undefined ? 'a ' : ''}${place}; the ticket waits for you`;
       }
       return `Waiting for limits: the ${who} usage limit resets at ${limitClock(job) ?? 'its reset'} (${place})`;
     }
@@ -88,22 +87,6 @@ function sentence(job: JobRow, reviewers?: ReviewersNow): string {
     default:
       return job.state === 'failed' ? 'Failed' : job.state;
   }
-}
-
-function nowLine(job: JobRow): { who: string; what: string } {
-  if (job.now !== null && typeof job.now === 'object' && typeof job.now.who === 'string') {
-    return { who: job.now.who, what: String(job.now.what ?? '') };
-  }
-  if (job.state === 'awaiting_review') {
-    return { who: !claudeOn(job) || job.review === 'clean' ? 'Codex gate' : 'Claude review', what: `reviewing iteration ${job.iteration}` };
-  }
-  if (job.state === 'preparing_mr') {
-    return { who: 'MR writer', what: 'writing the MR text' };
-  }
-  if (job.state === 'running_step') {
-    return { who: 'Factory', what: 'running a workflow step' };
-  }
-  return { who: 'Implementer', what: 'starting' };
 }
 
 const jobByKey = (key: string | null): JobRow | null => state.jobs.find((job) => keyOf(job) === key) ?? null;
@@ -149,7 +132,7 @@ function wsChip(name: string): HTMLElement {
 
 // The title spells out the state because some dependency marks are shared.
 const DEP_MARK: Readonly<Record<DependencyState, string>> = { merged: '✓', pushed: '⧗', running: '⧗', completed: '✓', planned: '⧗', missing: '✗' };
-const DEP_WORD: Readonly<Record<DependencyState, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', completed: 'completed without a change', planned: 'planned, not started', missing: 'no Task file and no job' };
+const DEP_WORD: Readonly<Record<DependencyState, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', completed: 'completed without a change', planned: 'planned, not started', missing: 'no plan and not started' };
 const depState = (dep: DependencyRow): DependencyState => (Object.hasOwn(DEP_MARK, dep.state) ? dep.state : 'missing');
 // Match fulfilsLandsAfter in src/setup-dependencies.ts.
 const depOpen = (dep: DependencyRow): boolean => !['merged', 'completed'].includes(depState(dep));
@@ -288,7 +271,7 @@ function showCard(key: string): void {
   }
   board.reveal = null;
   if (card === null) {
-    toast({ level: 'info', text: `${key} has no card on the board: no Task file and no job.` });
+    toast({ level: 'info', text: `${key} has no card on the board: no plan and not started.` });
     return;
   }
   card.scrollIntoView({ block: 'nearest' });
@@ -704,7 +687,7 @@ function groupOf(column: BoardColumn, name: string, label: string | null, cards:
 function blockedGroup(rows: QueuedRow[]): HTMLElement {
   const id = 'waiting:blocked-all';
   const all = state.groupsOpen.has(id) || rows.slice(BLOCKED_SHOWN).some((row) => keyOf(row) === board.reveal);
-  const box = groupOf('waiting', 'blocked', 'After other Tasks land', (all ? rows : rows.slice(0, BLOCKED_SHOWN)).map(waitingRow), false, rows.length);
+  const box = groupOf('waiting', 'blocked', 'After other tickets land', (all ? rows : rows.slice(0, BLOCKED_SHOWN)).map(waitingRow), false, rows.length);
   if (!all) {
     rows.slice(BLOCKED_SHOWN).forEach((row) => board.folded.set(planCardId(keyOf(row)), id));
   }

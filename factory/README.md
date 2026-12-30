@@ -5263,7 +5263,7 @@ action, the same on the board and in the CLI:
 |---|---|---|
 | Hand over to my checkout | `sf handover <ws> <ticket>` | `ready_for_human_review` |
 | Ask for changes | `sf say <ws> <ticket> <message>` | `handed_over` (and today's states) |
-| Quick fix | `sf quickfix <ws> <ticket> <message>` | `ready_for_human_review`, `handed_over` |
+| none, in the terminal alone | `sf quickfix <ws> <ticket> <message>` | `ready_for_human_review`, `handed_over` |
 | Take it back | `sf takeback <ws> <ticket>` | `handed_over` |
 | I opened the MR myself | `sf handed-done <ws> <ticket>` | `handed_over` |
 | Merged — archive | `sf handed-done <ws> <ticket> --merged` | `handed_over`, `pushed` |
@@ -5289,9 +5289,7 @@ same actions, confirmations and availability rules as before:
   and open the MR…** (Create merge request, with its confirmation) when the workspace's Git host
   takes merge requests, else **Push…** (Approve, with its confirmation).
 - **Ask for changes** under the paths: the message box and its button (off while the box is empty);
-  the job takes your checkout's edits back with the message. **Quick fix** beside it (`sf quickfix`,
-  off while the box is empty) sends the same message for one turn and the checks, with no review
-  while the change stays small; the muted line beside the two buttons says so.
+  the job takes your checkout's edits back with the message.
 - **More ▾**: **Take it back** (your checkout returns to how it was; the job stays ready) and
   **Abort the job…**. It opens with Enter or Space, the arrow keys move between its items, and a
   choice, a click outside or Esc closes it (Esc only closes it; the focus goes back to More).
@@ -6683,8 +6681,7 @@ a header, then the Stream with the composer pinned at the bottom.
   the automatic hand-over did not happen, when it did not; then one row: *Hand over to my checkout*
   (SF-073) first when the workspace's hand-over is on (its `handoff`, else `SF_HANDOFF`), else
   *Review the MR and push* (SF-080: the Merge request screen); *Ask for a change*, which opens the
-  message box with Send and *Quick fix* (SF-313-3: `sf quickfix` with the box's text, off while it
-  is empty) under the row and closes it again; *More ▾*; and *Abort…*, quiet, at the
+  message box with Send under the row and closes it again; *More ▾*; and *Abort…*, quiet, at the
   far right. More ▾ holds the other of the two, *Approve without review…*, Create merge request
   (when it can be created), Refresh MR status (SF-200), *Discuss the result ↗* (or *Copy the
   message for the planner*; for a ticket Claude Code plans, SF-308-3, the items of the planner
@@ -6695,8 +6692,7 @@ a header, then the Stream with the composer pinned at the bottom.
   opens the field under the row; an item that is off says why under its label. It
   opens upward, below 768 px as a sheet across the bottom of the screen; the arrows move through
   it and Esc closes it, the focus back on More ▾; `handed_over` (SF-073): Approve… (primary), *Ask for changes*
-  (the message, with the edits in the user's checkout), *Quick fix* beside it (SF-313-3: the same
-  message as `sf quickfix`), *I opened the MR myself*, *Merged — archive* (confirmed in place by a second click), *Take it back*,
+  (the message, with the edits in the user's checkout), *I opened the MR myself*, *Merged — archive* (confirmed in place by a second click), *Take it back*,
   Refresh MR status (in the hand-over panel's More ▾, SF-200), Create merge request, Abort…;
   `needs_human`: the stop table; `pushed`: no message box, the merge request (`#N`, its
   state and link) and its status last read, Create merge request (no merge request yet, or a closed
@@ -6932,7 +6928,6 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/jobs/<ws>/<ticket>/approve` | `{"as_is"?: boolean, "run": string, "commit": string, "confirm"?: string}` | `Execution.approve(ws, ticket, as_is)`: pushes the approved full commit OID for the run. Send the ticket as `confirm` on the remote port. `as_is` pushes a tip edited by hand; it waits up to 10 s for the job's runner to end and is refused with `409 runner_active` while the runner runs or a request (`sf say`, a fix) waits for it (SF-042) |
 | `POST api/jobs/<ws>/<ticket>/abort` | `{"discard": false}`; `discard` optional, default false | `Execution.abort(ws, ticket, discard)` |
 | `POST api/jobs/<ws>/<ticket>/say` | `{"message": "<text>"}` | `Execution.say(ws, ticket, message)`; the text goes as it is (nothing trimmed or split); answered by the job's runner (SF-042), so `500 runner_failed` or `500 runner_timeout` can come back |
-| `POST api/jobs/<ws>/<ticket>/quickfix` | `{"message": "<text>"}` | `Execution.quickFix(ws, ticket, message)` (`sf quickfix`); the text goes as it is (nothing trimmed or split), as `say`'s; `409 invalid_state` on any state but `ready_for_human_review` and `handed_over`, `400 invalid_content` for an empty message, `409 quick_fix_unavailable` when the job has no commit to measure the fix against |
 | `POST api/jobs/<ws>/<ticket>/last-review-send` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.sendLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): `409 review_changed` when the job shows no comments of a last review at that iteration (it moved on or never had one, or shows another iteration's: the page is older than the job and is to be reloaded); `400 invalid_content` for no ids, an id not shown now (sent, dismissed, unknown, any id of a failed run, which shows none) or given twice, and for a message over 4,000 characters; else `say` with the stored texts of those comments as one message (section Jobs, **The last review**) and its result and refusals; the ids are recorded sent once `say` answered, and while it runs `last-review-send.json` in the job directory names the message, so the job's runner refuses it with `409 invalid_state` when another message moved the job out of its waiting state or to another iteration first; the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/last-review-dismiss` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.dismissLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): the refusals of `last-review-send` but the length; records the ids dismissed, so they are no longer shown; result `{dismissed}` (the number of ids recorded); the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/retry` | `{"confirm"?: string}` (the ticket on the remote port) | `Execution.retryMr(ws, ticket)` (`sf retry`): MR preparation again without a new review. After `mr_push_failed` use Approve with the full commit OID (`push_approval_required`). Ordinary Retry needs `needs_human` with an eligible code, an existing worktree, the required verdict or override, and no prepared commit, unreviewed change or interrupted hand-over. Guarded and quality-floor retries have their own checks. The runner returns `{state, iteration, branch}`, `500 runner_failed` or `500 runner_timeout`. |

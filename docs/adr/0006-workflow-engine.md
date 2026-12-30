@@ -583,6 +583,15 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **The answer.** It stays the answer of today, Yes or No with words, and `sf answer` is as good as the page. The page writes the names of the ticked drafts first (“D1, D3”), or “none”, and then the words of the reader. What the answer leads to stays with the workflow.
 > - **Without it.** A question without the field, or one whose step has nothing to offer, shows its whole text, Yes, No and the field for words.
 
+> Amendment 2026-12-30: A targeted revision answers small questions itself (SF-752, the user's yes of that day). It changes what SF-704 and SF-705 say about waiting and about protected decisions.
+>
+> - **Why.** From the evening of 29 December to the morning of 30 December the revision closed 38 of 45 findings. The other seven waited for a person, although the answer stood in the picture of the Task, in a recorded rule or in the product.
+> - **What gives the answer.** The first of these that settles it: a recorded rule (an ADR, `factory/HANDBOOK.md`, the rules of the workspace, for the dashboard `factory/web/DESIGN.md`), the picture of the Task, what the product does today. That holds for every choice that is missing, also for one about what the user sees or does.
+> - **A decision of the Task against a recorded rule.** Where the last word on the text is a planner's, the revision changes it so far that it agrees with the rule. A decision that says that the user or the owner decided, said, answered, wanted, chose, agreed or confirmed it, or that holds a word of approval, waiver or grant, stays word for word, and the finding waits. Quotation marks alone protect nothing in such a text any more: most of them hold the words of a page.
+> - **What is told.** Every choice and every changed decision gets an item in “Decisions taken without asking”, with the place that the answer comes from. A revision that changes a decision without such an item is refused.
+> - **What waits as before.** An answer that can lose or delete data, that touches security, permissions or money, that changes the steps of a workflow or who reviews and decides, or that splits the Task. Also recorded rules that contradict each other, and a question that none of the three settles.
+> - **Where.** In every workspace whose settings choose `targeted: true`. A text whose last word is not a planner's, or of which no planner is known, keeps its protection. A missing choice can be added there too.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

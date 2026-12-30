@@ -18,7 +18,9 @@ import { markedAnswer } from '../src/execution/workflow-gate-reads.js';
 import { jobSkills, lastReviewSkills, turnSkills } from '../src/skills.js';
 import { checkStateVersion, type Migration, MIGRATIONS, STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { parseCheckpoint, parseDecision } from '../src/workflow-checkpoint-schema.js';
+import { place } from '../src/workflow-graph.js';
 import { readersAfter } from '../src/workflow-readers.js';
+import type { Step } from '../src/workflow-schema.js';
 import { prepareWorkflowSnapshot, readVerifiedSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { newEnv, runCli } from './support/harness.js';
 
@@ -34,7 +36,7 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 49);
+    assert.equal(STATE_VERSION, 50);
     const result = await checkStateVersion(dir);
     assert.deepEqual(result, { found: undefined, version: STATE_VERSION, migrated: [] });
     assert.equal(await versionIn(dir), String(STATE_VERSION));
@@ -915,7 +917,7 @@ test('the migration 34 → 35 keeps an unmarked own attempt and its binding', as
   }
 });
 
-test('the migrations 35 → 49 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
+test('the migrations 35 → 50 rewrite nothing: the saved answer of a workflow step\'s session has no exit code, no person\'s answer and no count of changes, and a pickup still follows it', async () => {
   const dir = await stateDir();
   try {
     const at = '2026-12-26T10:00:00.000Z';
@@ -940,11 +942,12 @@ test('the migrations 35 → 49 rewrite nothing: the saved answer of a workflow s
     // (40), read an answer at a used-up edge (41), hand a job from its readers to the Implementer (42),
     // load a command or a question before Implement (43), go through a row of readers after it (44),
     // run a command and ask a question there (45), hold a plan that waits for a decision (46), read a
-    // note that allows a follow-up (47) or return a marked rule's finding before the reviews (48).
-    for (const current of [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48]) {
+    // note that allows a follow-up (47), return a marked rule's finding before the reviews (48) or
+    // load a question that offers drafts (49).
+    for (const current of [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]) {
       await assert.rejects(checkStateVersion(dir, { current }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new', String(current));
     }
-    assert.equal(await versionIn(dir), '49');
+    assert.equal(await versionIn(dir), '50');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1118,6 +1121,48 @@ test('the migration 48 → 49 rewrites nothing: a version\'s record without a ma
     assert.deepEqual((await jobs.readMeta('app', 'T-1', 1)).rule_checks?.findings, [{ ...finding, early: true }]);
     await assert.rejects(checkStateVersion(dir, { current: 48 }), { code: 'state_too_new' });
     assert.equal(await versionIn(dir), '49');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the migration 49 → 50 rewrites nothing: a workflow saved with a job reads as before, one whose question names the step of its drafts keeps the name, and a runner at 49 refuses the new state', async () => {
+  const dir = await stateDir();
+  try {
+    const [settings, jobDir] = [join(dir, 'settings'), join(dir, 'jobs', 'app', 'T-1')];
+    await mkdir(join(settings, 'workflows'), { recursive: true });
+    await mkdir(jobDir, { recursive: true });
+    const config = { review: true, gate: { on: true, codexPath: '/bin/codex' }, claudeReview: 'ticket', sources: {} } as unknown as Config;
+    const claimed = async (choose: string): Promise<Buffer> => {
+      await writeFile(join(settings, 'workflows', 'app.yaml'), `schema_version: 1
+extends: classic
+insert_before:
+  - {before: implement, step: {id: drafts, action: skill, skills: [tdd]}}
+  - {before: implement, step: {id: pick, action: ask, text: Which drafts?${choose}}}
+`);
+      return prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, settings, { members: async () => new Set(['tdd']) });
+    };
+    const read = async (): Promise<unknown> => {
+      const { digest, payload } = (await readVerifiedSnapshot(jobDir, 'workflow'))!;
+      return { digest, payload };
+    };
+    const chosen = async (): Promise<string | undefined> => {
+      const { payload } = (await readVerifiedSnapshot(jobDir, 'workflow'))!;
+      return place(payload.workflow.flow).map(({ node }) => node as Step).find(({ id }) => id === 'pick')?.choose;
+    };
+    const path = join(jobDir, SNAPSHOT_FILE);
+    const old = await claimed('');
+    await writeWorkflowSnapshot(jobDir, old);
+    await writeFile(join(dir, STATE_VERSION_FILE), '49\n');
+    assert.deepEqual(await checkStateVersion(dir, { current: 50 }), { found: 49, version: 50, migrated: [49] });
+    assert.deepEqual(await readFile(path), old);
+    assert.deepEqual([await read(), await chosen()], [JSON.parse(old.toString('utf8')), undefined]);
+    // What version 50 adds.
+    const choosing = await claimed(', choose: drafts');
+    await writeFile(path, choosing);
+    assert.deepEqual([await read(), await chosen()], [JSON.parse(choosing.toString('utf8')), 'drafts']);
+    await assert.rejects(checkStateVersion(dir, { current: 49 }), { code: 'state_too_new' });
+    assert.equal(await versionIn(dir), '50');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

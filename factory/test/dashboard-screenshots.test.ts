@@ -98,6 +98,8 @@ const COMPLETED = '#fixture/SF-18';
 // The two stops of a workflow step's command.
 const COMMANDS = ['#fixture/SF-19', '#fixture/SF-20'];
 const QUESTION = '#fixture/SF-23';
+// The question that offers the drafts of a step.
+const DRAFTS = '#fixture/SF-47';
 // The stop at a judgement, which the stop words and the step in place draw.
 const JUDGED = '#fixture/SF-30';
 // The question at a used-up edge.
@@ -183,8 +185,10 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // running step's, the completed job's, a command's two stops and the question's. All three also the
     // stop after Implement, whose words, block and button they draw. The composer also draws the panel of
     // a handed-over job. The card of a stop is its own script's, on the page of each kind of stop.
-    ['job-stop.ts', [S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]],
-    ['composer.ts', [J, S2, S5, UNTESTED, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, RESULTS]],
+    // A question's words are the card's own, with drafts and without.
+    ['job-stop.ts', [S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, DRAFTS, JUDGED, CAPPED, ANSWER_SAVED]],
+    ['job-drafts.ts', [QUESTION, DRAFTS]],
+    ['composer.ts', [J, S2, S5, UNTESTED, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, DRAFTS, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, DRAFTS, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, DRAFTS, RESULTS]],
     // What an archived run of own steps left, on the page that the script of the merge request opens.
     ['archived-results.ts', [RESULTS]],
     // The preparing job's strip shows how far the e2e run is (SF-6), and the job at work a long record
@@ -192,11 +196,11 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
     // what they draw of the jobs of own steps.
-    ['job-page.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]],
+    ['job-page.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, DRAFTS, ...LANDING_MR]],
     ['job-screens.ts', [...PLANS, J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ANSWER_SAVED, ...LANDING_MR, ...PREVIEW_MR]],
     // The row of steps in the head of every job, those of a workflow without an Implementer, and the
     // Board, whose cards say the step.
-    ['job-own-steps.ts', ['#board', J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED, CAPPED]],
+    ['job-own-steps.ts', ['#board', J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED, ...COMMANDS, DRAFTS, JUDGED, CAPPED]],
     // The files of the completed job's command, and of the archived run's.
     ['step-files.ts', [COMPLETED, RESULTS]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
@@ -226,7 +230,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const kinds = ['#board', GARDEN, J, `${J}/changes`, `${J}/mr`, PLANS[0]!, LANDING_MR[1]!, '#stats', '#settings/checks', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
   assert.deepEqual(kinds.filter((hash) => !dashboardHashesOf(pages).includes(hash)), []);
   // Each page once, in PAGES order, whatever the order of the files.
-  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', GARDEN, '#stats', J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
+  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', GARDEN, '#stats', J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, DRAFTS, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared, '#settings/skills'].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
   // Recurring findings stands right after #stats in PAGES, ready with the chips of its three kinds beside
@@ -510,7 +514,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', GARDEN, J, S2, S5, UNTESTED, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER];
+  const hashes = ['#board', GARDEN, J, S2, S5, UNTESTED, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, DRAFTS, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -1275,7 +1279,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     '/api/jobs/fixture/SF-3', '/api/jobs/fixture/SF-3/stream', '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
     '/api/jobs/fixture/SF-17', '/api/jobs/fixture/SF-17/stream', '/api/jobs/fixture/SF-18', '/api/jobs/fixture/SF-18/stream', '/api/jobs/fixture/SF-18/changes',
     '/api/jobs/fixture/SF-19', '/api/jobs/fixture/SF-19/stream', '/api/jobs/fixture/SF-20', '/api/jobs/fixture/SF-20/stream',
-    '/api/jobs/fixture/SF-23', '/api/jobs/fixture/SF-23/stream', '/api/jobs/fixture/SF-30', '/api/jobs/fixture/SF-30/stream',
+    '/api/jobs/fixture/SF-23', '/api/jobs/fixture/SF-23/stream', '/api/jobs/fixture/SF-47', '/api/jobs/fixture/SF-47/stream', '/api/jobs/fixture/SF-30', '/api/jobs/fixture/SF-30/stream',
     '/api/jobs/fixture/SF-31', '/api/jobs/fixture/SF-31/stream', '/api/jobs/fixture/SF-43', '/api/jobs/fixture/SF-43/stream',
     '/api/jobs/fixture/SF-11', '/api/jobs/fixture/SF-11/stream',
   ];
@@ -1336,7 +1340,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const [compared] = (jsonOf('/api/jobs/fixture/SF-18/stream', 'from=0') as StreamPage).entries.flatMap((entry) => (entry.t === 'own_step' && entry.step === 'compare_greetings' ? [entry.summary] : []));
   assert.ok(compared);
   assert.deepEqual(own.map((row) => row.own_workflow), [undefined, { result: compared }]);
-  assert.deepEqual(['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-23', 'SF-30', 'SF-31', 'SF-1'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).job.own_workflow), [{ result: null }, { result: compared }, { result: null }, { result: null }, { result: null }, { result: null }, { result: null }, undefined]);
+  assert.deepEqual(['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-23', 'SF-47', 'SF-30', 'SF-31', 'SF-1'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).job.own_workflow), [{ result: null },{ result: compared }, { result: null }, { result: null }, { result: null }, { result: null }, { result: null }, { result: null }, undefined]);
   assert.deepEqual([Date.parse(own[1]!.updated_at) - Date.parse(own[1]!.created_at), PAGES.get(COMPLETED)], [2 * 3600_000, {
     selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"])'
       + ':has([data-own-step="count_letters"] img[data-loaded]):has([data-own-step="count_letters"] audio):has([data-own-step="count_letters"] [aria-label="Read text of letters.csv"]) li.e',
@@ -1373,13 +1377,41 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // The two jobs at a command's stop, with Retry and Abort, and where nobody knows how the command
   // ended with a person's two answers between them. The question offers the two answers and Abort, and
   // the judgement Retry and Abort. The used-up edge offers the answers, Restart and Abort.
-  const stops = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => [...COMMANDS, QUESTION, JUDGED, CAPPED].includes(`#fixture/${row.ticket}`));
+  const stops = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => [...COMMANDS, QUESTION, DRAFTS, JUDGED, CAPPED].includes(`#fixture/${row.ticket}`));
   assert.deepEqual(stops.map((row) => [row.ticket, row.state, row.early_step, row.error?.code, row.stop_code, row.actions.map(({ action }) => action)]), [
     ['SF-19', 'needs_human', true, 'own_command_failed', 'own_command_failed', ['retry', 'abort']], ['SF-20', 'needs_human', true, 'own_command_unknown', 'own_command_unknown', ['retry', 'answer-yes', 'answer-no', 'abort']],
     ['SF-23', 'needs_human', true, 'workflow_question', 'workflow_question', ['answer-yes', 'answer-no', 'abort']],
-    ['SF-30', 'needs_human', true, 'own_step_failed', 'own_step_failed', ['retry', 'abort']],
+    ['SF-47', 'needs_human', true, 'workflow_question', 'workflow_question', ['answer-yes', 'answer-no', 'abort']],
+    ['SF-30','needs_human', true, 'own_step_failed', 'own_step_failed', ['retry', 'abort']],
     ['SF-31', 'needs_human', true, 'workflow_edge_question', 'workflow_edge_question', ['answer-yes', 'answer-no', 'restart', 'abort']],
   ]);
+  // The question with drafts offers the comments of the visit before it, each one a change that the Stream
+  // and the result of the visit have too. The visit left one file, whose address answers with its kind and
+  // its text, and any other address with nothing. Its page is ready with the six drafts unticked, the first
+  // answer off and the file's row read.
+  const choosing = jsonOf('/api/jobs/fixture/SF-47') as JobDetail;
+  const { step: picks, source: offered, again } = choosing.question!;
+  const wrote = (jsonOf('/api/jobs/fixture/SF-47/stream', 'from=0') as StreamPage).entries.flatMap((entry) => (entry.t === 'own_step' && entry.step === offered!.step ? [entry] : []));
+  assert.deepEqual([wrote.length, wrote[0]!.attempt, wrote[0]!.findings.map(({ text, path, line }) => ({ text, path, line }))], [1, offered!.attempt, offered!.drafts]);
+  assert.deepEqual([offered!.drafts.length, offered!.drafts.every(({ text }) => text.startsWith('[change] ')), again], [6, true, { cap: 3, spent: false }]);
+  assert.deepEqual([choosing.own_steps!.current, choosing.own_steps!.steps.map(({ id }) => id)], [4, ['facts', 'interface', 'tests', offered!.step, picks]]);
+  assert.ok(choosing.job.error!.message.startsWith(`The step ${picks} asks: `));
+  assert.ok(choosing.job.updated_at > board.find((row) => row.ticket === 'SF-43')!.updated_at);
+  const drafted = wrote[0]!.files![0]!;
+  assert.deepEqual([choosing.step_files, wrote[0]!.files!.length], [{ latest: { [offered!.step]: offered!.attempt } }, 1]);
+  const draftReply = (view: string, changed: Record<string, string> = {}): ReturnType<typeof fixtureReply> =>
+    fixtureReply('/api/jobs/fixture/SF-47/step-file', new URLSearchParams({ run: choosing.job.created_at, attempt: offered!.attempt, iteration: '0', path: drafted.path, view, ...changed }));
+  assert.deepEqual(draftReply('info'), { kind: 'json', body: { kind: 'text', type: 'text/plain; charset=utf-8' } });
+  const draftText = draftReply('preview');
+  assert.deepEqual([draftText?.kind === 'text' && draftText.contentType, Buffer.byteLength(draftText!.body as string)], ['text/plain; charset=utf-8', drafted.bytes]);
+  for (const [name, value] of [['run', '2026-12-10T08:00:00.000Z'], ['attempt', counted!.attempt!], ['iteration', '1'], ['path', 'letters.csv'], ['view', 'x']] as const) {
+    assert.equal(draftReply('info', { [name]: value }), undefined, name);
+  }
+  assert.deepEqual(PAGES.get(DRAFTS), {
+    selector: '#streamwrap[data-stream-opened] #stream:has([data-own-step="drafts"] [aria-label="Read text of drafts.md"]) '
+      + '#stopblock:has(#draft-question:not([open])):has(.dr-row:nth-child(6) input:not(:checked)):has(#msg:enabled):has(#answer-yes-button:disabled):has(#answer-none-button:enabled):has(#answer-no-button:enabled)',
+    text: 'Which drafts become tickets?',
+  });
   // The used-up edge as the server sends it: the user's alone, with the sentence of its step, edge and
   // cap, in the row, in the detail and in the Stream. The row and the detail mark the step in place.
   const capped = stops.find((row) => row.ticket === 'SF-31')!;

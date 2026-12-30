@@ -539,7 +539,7 @@ export function ownSequence({ flow, bindings }: Pick<Template, 'flow' | 'binding
 // The longest delay that a timer takes.
 const MAX_COMMAND_MS = 2 ** 31 - 1;
 const MAX_QUESTION_CHARS = 500;
-const QUESTION_FIELDS: ReadonlySet<string> = new Set(['id', 'action', 'executor', 'text', 'when', 'optional', 'enabled']);
+const QUESTION_FIELDS: ReadonlySet<string> = new Set(['id', 'action', 'executor', 'text', 'choose', 'when', 'optional', 'enabled']);
 
 function executorKindProblems({ executors = {}, actions = {} }: Template['bindings'], { action, executor }: Step, kind: 'command' | 'builtin', path: Path): Problem[] {
   // The step can name another executor than its action is bound to. Only the fields that name one of a
@@ -578,6 +578,24 @@ export function questionProblems(bindings: Template['bindings'], step: Step, pat
   ];
 }
 
+// The step whose drafts a question offers has finished before it, so it stands earlier in the flow. A step
+// that is off stands there too: the question is a plain one then.
+function choiceProblems(workflow: Template, step: Step, placed: Placed, nodes: readonly Placed[]): Problem[] {
+  if (step.choose === undefined) {
+    return [];
+  }
+  const path = [...placed.path, 'choose'];
+  if (handlerOf(workflow, step) !== OWN_QUESTION_HANDLER) {
+    return [{ path, message: 'Only a step with the action ask takes choose.', alternatives: [[...placed.path, 'action'], ['bindings', 'actions', step.action, 'handler']] }];
+  }
+  const source = nodes.find(({ node }) => node.id === step.choose);
+  if (source !== undefined && source.entry < placed.entry && handlerOf(workflow, source.node) === OWN_STEP_HANDLER) {
+    return [];
+  }
+  const alternatives: Path[] = source === undefined ? [] : [[...source.path, 'id'], ...(isGroup(source.node) ? [] : [[...source.path, 'action'], ['bindings', 'actions', source.node.action, 'handler']])];
+  return [{ path, message: 'Name an earlier step with the action skill.', alternatives }];
+}
+
 const NOT_ON_OWN_STEP = {
   session: 'it always runs in a session of its own',
   hooks: 'put them on the implement step',
@@ -595,7 +613,8 @@ export function ownStepProblems(workflow: Template): Problem[] {
   const sequence = ownSequence(workflow);
   const readers = new Map(readersBefore(workflow).map((reader) => [reader.step, reader]));
   const ended = [...readers.keys(), ...standing.keys()].filter((step) => handlerOf(workflow, step) === OWN_STEP_HANDLER).map(({ id }) => id);
-  return [...readerEdgeProblems(workflow), ...rowProblems(workflow), ...place(workflow.flow).flatMap((placed): Problem[] => {
+  const nodes = place(workflow.flow);
+  return [...readerEdgeProblems(workflow), ...rowProblems(workflow), ...nodes.flatMap((placed): Problem[] => {
     const step = placed.node;
     if (isGroup(step)) {
       return [];
@@ -603,7 +622,10 @@ export function ownStepProblems(workflow: Template): Problem[] {
     const at = (field: string): Path => [...placed.path, field];
     const byAction: Path[] = [at('action'), ['bindings', 'actions', step.action, 'handler']];
     const handler = handlerOf(workflow, step);
-    const problems: Problem[] = mrFormProblems(step, handler === 'mr_text').map(({ field, message }) => ({ path: at(field), message, alternatives: byAction }));
+    const problems: Problem[] = [
+      ...mrFormProblems(step, handler === 'mr_text').map(({ field, message }) => ({ path: at(field), message, alternatives: byAction })),
+      ...choiceProblems(workflow, step, placed, nodes),
+    ];
     if (step.files !== undefined && handler === OWN_STEP_HANDLER) {
       problems.push(...sessionFileProblems(step.files, sequence).map(({ at: entry, message }) => ({ path: [...at('files'), ...entry], message, alternatives: byAction })));
     } else if (step.files !== undefined && handler !== OWN_COMMAND_HANDLER) {

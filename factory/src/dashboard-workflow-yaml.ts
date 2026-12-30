@@ -18,7 +18,7 @@ function stepDefinition(value: Step): Definition {
     ['budget', value.budget === undefined ? undefined : Object.fromEntries(Object.entries(budgetCopy(value.budget)).filter(([, amount]) => amount !== null))],
     ['optional', value.optional], ['enabled', value.enabled], ['floor', value.floor], ['command', value.command], ['lock', plainOrNull(value.lock)],
     ['ports', value.ports === undefined ? undefined : [...value.ports]], ['findings', value.findings],
-    ['title', value.title], ['template', value.template],
+    ['title', value.title], ['template', value.template], ['choose', value.choose],
   ];
   return Object.fromEntries(fields.filter(([, field]) => field !== undefined));
 }

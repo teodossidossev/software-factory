@@ -1,16 +1,20 @@
 // The steps of a workflow that has only the workspace's own steps, or its own steps before Implement
 // while they have the job, as the pages show them. They are read from the saved workflow and its
-// checkpoint. The states and visits are those of ADR 0006.
-import { latestResults } from './execution/earlier-results.js';
+// checkpoint. The states and visits are those of ADR 0006. And the question of a workflow that offers the
+// drafts of an earlier step, wherever it stands.
+import { boundResult, latestResults } from './execution/earlier-results.js';
+import { ownEndFits } from './execution/workflow-gate-reads.js';
 import { type Job, type JobState, type JobStore, oldRun } from './jobs.js';
-import type { ReviewResult } from './review-results.js';
-import { WorkflowCheckpointStore } from './workflow-checkpoint.js';
-import { READ_ONLY_SCRUB } from './workflow-checkpoint-budget.js';
+import type { ResultFinding, ReviewResult } from './review-results.js';
+import { positionOf, WorkflowCheckpointStore } from './workflow-checkpoint.js';
+import { budgetOf, READ_ONLY_SCRUB } from './workflow-checkpoint-budget.js';
 import type { WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
 import { effectiveStatus, own } from './workflow-conditions.js';
+import { evaluateSequential, type WorkflowResult, WorkflowRouter } from './workflow-evaluator.js';
 import { handlerIn, isBackward, ownSequence, place, type Placed } from './workflow-graph.js';
 import { handedOver, type Reader, runningReaders } from './workflow-readers.js';
-import { isGroup, type Predicate, type Step, type Template } from './workflow-schema.js';
+import { contextOf } from './workflow-recovery.js';
+import { isGroup, OWN_QUESTION_HANDLER, OWN_STEP_HANDLER, type Predicate, type Step, type Template } from './workflow-schema.js';
 import { readVerifiedSnapshot } from './workflow-snapshot.js';
 
 export interface OwnStepView {
@@ -41,7 +45,8 @@ const KINDS: Readonly<Record<string, OwnStepView['kind']>> = { skill: 'skill', r
 const STEP_STATES: readonly JobState[] = ['running_step', 'needs_human', 'paused', 'waiting_limit', 'aborted'];
 const FAILED_STOPS: readonly string[] = ['own_step_failed', 'own_command_failed'];
 const CAP_STOP = 'workflow_edge_question';
-const ASKING_STOPS: readonly string[] = ['workflow_question', 'own_command_unknown', CAP_STOP];
+const QUESTION_STOP = 'workflow_question';
+const ASKING_STOPS: readonly string[] = [QUESTION_STOP, 'own_command_unknown', CAP_STOP];
 
 // Only a look at the pass or the fail of one step has words, and one `not` around it the opposite ones.
 function conditionOf(when: Predicate | undefined): OwnStepView['condition'] {
@@ -239,4 +244,100 @@ export async function readOwnSteps(jobs: JobStore, job: Job, detail = false): Pr
   } catch { // A saved result cannot be read: the job has no list and no result.
   }
   return { own_workflow: { result: null } };
+}
+
+// The question at which a job stands and that offers drafts to choose from. The step and the number of
+// its saved answers name the visit: a stop that comes again after an answer that was not saved is the
+// same one. source is the visit whose drafts are on offer, by its session, with its comments that ask
+// for a change. Without one the question is a plain one. again is there only where a No sends the work
+// back to the step that wrote them: how often its route may, and whether that is used up.
+export interface OwnQuestionView {
+  step: string;
+  answers: number;
+  source?: { step: string; attempt: string; drafts: Pick<ResultFinding, 'text' | 'path' | 'line'>[] };
+  again?: { cap: number; spent: boolean };
+}
+
+const DRAFT_MARK = '[change] ';
+
+// Only the last finished visit counts, also where its result cannot be read: an earlier one had other
+// drafts.
+async function draftSource(jobs: JobStore, job: Job, workflow: Template, { attempts, position }: WorkflowCheckpointV1, choose: string): Promise<OwnQuestionView['source']> {
+  const visits = Object.entries(attempts);
+  const asked = visits.findIndex(([visit]) => visit === position.attempt);
+  const last = visits.slice(0, asked === -1 ? visits.length : asked).findLast(([, { stepId, disposition }]) => stepId === choose && disposition === 'completed');
+  if (last === undefined) {
+    return undefined;
+  }
+  const step = place(workflow.flow).find(({ node }) => node.id === choose)?.node;
+  const result = await boundResult(jobs, job, ...last);
+  if (result === undefined || step === undefined || isGroup(step) || !ownEndFits(OWN_STEP_HANDLER, step, result.own)) {
+    return undefined;
+  }
+  const drafts = result.findings.filter(({ text }) => text.startsWith(DRAFT_MARK)).map(({ text, path, line }) => ({ text, path, line }));
+  return drafts.length === 0 ? undefined : { step: choose, attempt: result.attempt, drafts };
+}
+
+// Where a No would lead from this visit, by the workflow's own evaluator. Nothing is saved. A route whose
+// uses are spent asks a question of its own only in a workflow of own steps alone.
+function wayOfNo(snapshot: Awaited<ReturnType<typeof readVerifiedSnapshot>> & {}, checkpoint: WorkflowCheckpointV1, choose: string): OwnQuestionView['again'] {
+  const { workflow } = snapshot.payload;
+  const saved = positionOf(checkpoint);
+  const position = { ...saved, attempt: saved.attempt ?? 'no' };
+  const no: WorkflowResult = { stepId: position.stepId, attempt: position.attempt, status: 'fail', findings: [] };
+  const context = contextOf(checkpoint, Date.now(), budgetOf(snapshot));
+  const decision = evaluateSequential(workflow, position, no, context);
+  if (decision.kind === 'needs_human' && decision.reason.code === 'edge_cap' && ownSequence(workflow)) {
+    const { edgeIndex, cap } = decision.reason;
+    const router = new WorkflowRouter(workflow, position, context, { facts: context.facts, results: { ...context.results, [no.stepId]: no } }, []);
+    return router.resolve(router.placed(workflow.transitions![edgeIndex]!.to).node)?.id === choose ? { cap, spent: true } : undefined;
+  }
+  if (decision.kind !== 'back' || decision.to !== choose || decision.rule.kind !== 'edge') {
+    return undefined;
+  }
+  const cap = workflow.transitions?.[decision.rule.edgeIndex]?.cap;
+  const limit = typeof cap === 'object' && cap !== null ? own(context.edgeCapSettings, cap.setting) : cap;
+  return typeof limit === 'number' ? { cap: limit, spent: false } : undefined;
+}
+
+// The checkpoint does not say which stop it belongs to. A job leaves its stop before its checkpoint goes
+// on, so a job that is still at this stop after the checkpoint was read had that checkpoint there.
+async function standsAt(jobs: JobStore, job: Job): Promise<boolean> {
+  const saved = await jobs.read(job.workspace, job.ticket);
+  return saved !== undefined && saved.created_at === job.created_at && saved.updated_at === job.updated_at && saved.state === job.state && saved.error?.code === job.error?.code;
+}
+
+// Never throws. Undefined at every other stop, at a question whose workflow or place cannot be read, and
+// when the job has left the given stop meanwhile: the next read has the new one.
+export async function readOwnQuestion(jobs: JobStore, job: Job): Promise<OwnQuestionView | undefined> {
+  if (oldRun(job) || job.state !== 'needs_human' || job.error?.code !== QUESTION_STOP) {
+    return undefined;
+  }
+  const dir = jobs.dir(job.workspace, job.ticket);
+  try {
+    const snapshot = await readVerifiedSnapshot(dir, job.engine);
+    const checkpoint = snapshot === undefined ? undefined : await new WorkflowCheckpointStore(dir, job, READ_ONLY_SCRUB).load();
+    if (snapshot === undefined || checkpoint === undefined || checkpoint.snapshot_digest !== snapshot.digest) {
+      return undefined;
+    }
+    const { workflow } = snapshot.payload;
+    const { stepId } = checkpoint.position;
+    const step = place(workflow.flow).find(({ node }) => node.id === stepId)?.node;
+    if (step === undefined || isGroup(step) || step.choose === undefined || handlerIn(workflow.bindings.actions, step.action) !== OWN_QUESTION_HANDLER) {
+      return undefined;
+    }
+    const answers = Object.values(checkpoint.attempts).filter((visit) => visit.stepId === stepId && visit.disposition === 'completed').length;
+    const source = await draftSource(jobs, job, workflow, checkpoint, step.choose).catch(() => undefined);
+    let again: OwnQuestionView['again'];
+    try {
+      again = source === undefined ? undefined : wayOfNo(snapshot, checkpoint, step.choose);
+    } catch { // The evaluator refuses the saved place: nothing says where a No leads.
+    }
+    if (!(await standsAt(jobs, job))) {
+      return undefined;
+    }
+    return { step: stepId, answers, ...(source === undefined ? {} : { source }), ...(again === undefined ? {} : { again }) };
+  } catch { // The saved workflow, its checkpoint or the job cannot be read or is invalid: the page shows the plain question.
+    return undefined;
+  }
 }

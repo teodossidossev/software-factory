@@ -424,6 +424,15 @@ interface JobDetail {
   watcher?: WatcherShown;
   // Only for a workflow without an Implementer, also after its end.
   own_steps?: OwnStepsView;
+  // Only at a question that offers drafts. Its step and the number of its saved answers name the visit.
+  // source is the visit that wrote the drafts, by its session, and is absent while none can be shown.
+  // again is there where a No runs that step again, with the most returns that its route takes.
+  question?: {
+    step: string;
+    answers: number;
+    source?: { step: string; attempt: string; drafts: Array<{ text: string; path: string | null; line: number | null }> };
+    again?: { cap: number; spent: boolean };
+  };
   // Only for a workflow where a step leaves files: from a step's ID to the session of its last
   // visit, for the visits that left some.
   step_files?: { latest: Record<string, string> };

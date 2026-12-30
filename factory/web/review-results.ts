@@ -410,9 +410,15 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>, { inArchive
     block.append(summary);
   }
   block.append(...stepFileRows(inArchive ? 'results' : 'stream', entry.attempt, entry.it, entry.files));
-  if (entry.findings.length > 0) {
+  // The question that offers the drafts of this visit shows them, so here they stand with Show everything alone.
+  const offered = inArchive ? [] : offeredOf(entry);
+  if (offered.length > 0) {
+    block.append(el('div', 'muted', offeredLine(offered)));
+  }
+  const findings = offered.length === 0 || everythingShown() ? entry.findings : entry.findings.filter((finding) => !isOffered(offered, finding));
+  if (findings.length > 0) {
     const list = el('ul', 'findings');
-    list.append(...entry.findings.map((finding) => rrFinding(finding, inArchive ? null : entry.it, false)));
+    list.append(...findings.map((finding) => rrFinding(finding, inArchive ? null : entry.it, false)));
     block.append(list);
   }
   return block;

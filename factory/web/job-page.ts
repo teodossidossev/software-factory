@@ -211,9 +211,10 @@ function renderDetail(detail: JobDetail): void {
   dropHandoverRefusal(detail.job);
   renderHead();
   // The head of the group "Workflow steps" counts the steps that are done, and the entries of a
-  // workflow without an Implementer have words of their own.
+  // workflow without an Implementer have words of their own. The visit whose drafts a question offers
+  // does not show them itself.
   const now = shownDetail();
-  if (JSON.stringify(before?.own_steps) !== JSON.stringify(now?.own_steps) || (before?.job.own_workflow === undefined) !== (now?.job.own_workflow === undefined)) {
+  if (JSON.stringify([before?.own_steps, before?.question?.source]) !== JSON.stringify([now?.own_steps, now?.question?.source]) || (before?.job.own_workflow === undefined) !== (now?.job.own_workflow === undefined)) {
     renderRounds();
   }
   // Keep the displayed Changes index until its replacement arrives.

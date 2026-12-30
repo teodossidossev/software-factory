@@ -2510,6 +2510,184 @@ test('stream client: on the sample SF-5 the card ends the Stream, then the panel
   assert.deepEqual(bodies(fixing), [['settle', { offer_id: offer.offer_id, selected_ids: offer.findings.filter((each) => each.initially_ticked).map(({ id }) => id) }]]);
 });
 
+// A question that offers the drafts of an earlier step.
+interface SavedDraft { text: string; path: string | null; line: number | null }
+const PICK = 'The step pick asks: Which drafts should go on? Each of them becomes a ticket.';
+const saved = (text: string, path: string | null = 'src/a.ts', line: number | null = 3): SavedDraft => ({ text: `[change] ${text}`, path, line });
+const [VISIT, OTHER_VISIT] = ['20261101T100000000Z-00000101', '20261101T100000000Z-00000102'];
+const picking = (drafts: SavedDraft[], { message = PICK, again = { cap: 3, spent: false }, ...extra }: Record<string, unknown> & { again?: { cap: number; spent: boolean } | null } = {}) => {
+  const row = stopped('workflow_question', { ...EARLY, own_workflow: { result: null }, message, ...extra });
+  return { row, shown: detail(row, { iterations: [], question: { step: 'pick', answers: 0, source: { step: 'drafts', attempt: VISIT, drafts }, ...(again === null ? {} : { again }) } }) };
+};
+const draftRows = (page: Page): FakeElement[] => page.$('stopblock').querySelectorAll('.dr-row');
+// Each row: its name, its title, its points, its reason and its place.
+const rowParts = (page: Page): Array<Array<string | undefined>> => draftRows(page).map((row) =>
+  ['.dr-title .mono', '.dr-title b', '.dr-points', '.dr-reason', '.dr-place'].map((selector) => row.querySelector(selector)?.textContent || undefined));
+const wholeQuestion = (page: Page): FakeElement | null => page.document.getElementById('draft-question');
+const tickDraft = async (page: Page, index: number, checked: boolean): Promise<void> => {
+  const box = page.$(`draft-tick-${index}`);
+  box.checked = checked;
+  box.dispatch('change');
+  await page.flush();
+};
+const yesButton = (page: Page): [string, boolean] => [page.$('answer-yes-button').textContent, page.$('answer-yes-button').disabled];
+
+test('stream client: the card of a question with drafts has the question up to its question mark as headline, the whole one closed under it, how the last answer ended in sight, then the drafts, the field and the three answers', async () => {
+  const drafts = [saved('D1. One greeting · 1 point. Two of them differ.'), saved('A plain one.', null, null)];
+  const { row, shown } = picking(drafts, { own_step: { id: 'pick', kind: 'question', state: 'asks', visits: 1, number: 2, total: 5 } });
+  const page = await openJob(row, shown);
+  const block = page.$('stopblock');
+  assert.deepEqual([page.$('stop-title').textContent, part(page, 'stop-head')], ['Which drafts should go on?', 'Which drafts should go on?Step 2 of 5']);
+  const whole = wholeQuestion(page)!;
+  assert.deepEqual([(whole as unknown as { open: boolean }).open, children(whole).map((node) => node.textContent)], [false, ['The whole question', 'Which drafts should go on? Each of them becomes a ticket.']]);
+  assert.deepEqual(byClass(block, 'stop-sentence').map((node) => node.closest('#draft-question') !== null), [true]);
+  assert.deepEqual(rowParts(page), [['D1', 'One greeting', '1 point', 'Two of them differ.', 'src/a.ts:3'], ['2', 'A plain one.', undefined, undefined, undefined]]);
+  // A tick has the name and the title as its label, and the reason with the place as its description.
+  const [first, second] = draftRows(page).map((each) => each.querySelector('input')!);
+  assert.deepEqual([first!.checked, second!.checked, (first!.closest('.dr-row')!.querySelector('label') as unknown as { htmlFor: string }).htmlFor === first!.id, page.$(first!.getAttribute('aria-describedby')!).textContent, second!.getAttribute('aria-describedby')], [false, false, true, 'Two of them differ.src/a.ts:3', null]);
+  const order = [...block.all()].filter((node) => ['draft-question', 'msg', 'answer-yes-button', 'answer-none-button', 'answer-no-button', 'stop-message'].includes(node.id) || node.classList.contains('dr-list')).map((node) => node.id || node.className);
+  assert.deepEqual(order, ['draft-question', 'dr-list', 'msg', 'answer-yes-button', 'answer-none-button', 'answer-no-button', 'stop-message']);
+  assert.deepEqual([page.$('msg').getAttribute('aria-label'), page.$('answer-no-button').textContent, page.$('answer-no-button-does').textContent],
+    ['Words with your answer, if you like', 'No, write them again', 'No runs the step Drafts again with your words. This route can return automatically up to 3 times.']);
+  // How the last answer ended, with the disclosure closed.
+  for (const status of ['The last answer could not be saved.', 'The last answer was No, and this workflow has no transition for it.']) {
+    const next = picking(drafts, { message: `${PICK}\n${status}` });
+    await update(page, next.row, next.shown);
+    assert.deepEqual([(wholeQuestion(page) as unknown as { open: boolean }).open, byClass(page.$('stopblock'), 'stop-sentence').filter((node) => node.closest('#draft-question') === null).map((node) => node.textContent)], [false, [status]], status);
+    assert.equal(byClass(wholeQuestion(page)!, 'stop-sentence')[0]!.textContent, 'Which drafts should go on? Each of them becomes a ticket.');
+  }
+  // A question that is its own headline has nothing to open.
+  for (const question of ['Tick what goes on', 'Which drafts should go on?']) {
+    const next = picking(drafts, { message: `The step pick asks: ${question}` });
+    await update(page, next.row, next.shown);
+    assert.deepEqual([page.$('stop-title').textContent, wholeQuestion(page)], [question, null]);
+  }
+});
+
+test('stream client: a redraw of the same stop keeps “The whole question” and “The factory’s message” of a question with drafts open or closed, each by itself', async () => {
+  const drafts = [saved('D1. One · 1 point. A.')];
+  const start = picking(drafts);
+  const page = await openJob(start.row, start.shown);
+  const boxes = (): Array<FakeElement & { open: boolean }> => ['draft-question', 'stop-message'].map((id) => page.$(id) as FakeElement & { open: boolean });
+  const isOpen = (): boolean[] => boxes().map(({ open }) => open);
+  assert.deepEqual(isOpen(), [false, false]);
+  let cap = 3;
+  for (const wanted of [[true, false], [false, true], [true, true], [false, false]]) {
+    const before = boxes();
+    before.forEach((box, index) => {
+      if (box.open !== wanted[index]) {
+        box.open = wanted[index]!;
+        box.dispatch('toggle');
+      }
+    });
+    // Twice, because a state that one drawing took from the wrong place shows in the next.
+    for (let drawn = 0; drawn < 2; drawn += 1) {
+      cap += 1;
+      const next = picking(drafts, { again: { cap, spent: false } });
+      assert.equal(next.row.updated_at, start.row.updated_at);
+      await update(page, next.row, next.shown);
+      assert.match(page.$('answer-no-button-does').textContent, new RegExp(`up to ${cap} times`));
+      assert.deepEqual([isOpen(), boxes().some((box) => before.includes(box))], [wanted, false], JSON.stringify(wanted));
+    }
+  }
+});
+
+test('stream client: the No of a question with drafts says where it leads: again, at the used-up limit to a question of its own, and nothing about the step that wrote them otherwise', async () => {
+  const drafts = [saved('One.')];
+  const start = picking(drafts, { again: { cap: 1, spent: false } });
+  const page = await openJob(start.row, start.shown);
+  const no = (): string[] => ['answer-no-button', 'answer-no-button-does'].map((id) => page.$(id).textContent);
+  assert.deepEqual(no(), ['No, write them again', 'No runs the step Drafts again with your words. This route can return automatically up to 1 time.']);
+  for (const [again, line] of [[{ cap: 3, spent: true }, 'The limit of 3 automatic returns to Drafts is reached. No opens another question.'], [null, 'The workflow goes where it sends a no, or the step asks again.']] as const) {
+    const next = picking(drafts, { again });
+    await update(page, next.row, next.shown);
+    assert.deepEqual(no(), ['No', line]);
+  }
+  // The question at the used-up limit is another stop, with its own card.
+  const asked = 'The step pick sent the work back to drafts 3 times, the most this workflow allows. Is its result good enough to go on?';
+  const capped = stopped('workflow_edge_question', { ...EARLY, own_workflow: { result: null }, message: asked });
+  await update(page, capped, detail(capped, { iterations: [] }));
+  assert.deepEqual([part(page, 'stop-sentence'), choices(page).map(([label]) => label), draftRows(page).length, page.$('msg').getAttribute('aria-label')], [asked, ['Yes', 'No'], 0, 'Words with your answer, if you write any']);
+});
+
+test('stream client: a saved comment in the form of a draft gives its name, title, points and reason; any other, and a name that would not be its own on the one line of the answer, has its position', async () => {
+  const drafts = [
+    saved('D1. One greeting · 1 point. Two of them differ.'), saved('D2. A field · 3 points. Nobody reads it. Take it out.', 'src/b.ts', null), saved('Д3. Поле · 2 т. Никой не го чете.'),
+    saved('D4. Without an estimate. It stands alone.'), saved('D5. Without a reason · 2 points.'), saved('Just a remark'), saved('D6. Half · 2 points and more. Why.'),
+    saved('Same 1. Twice · 1 point. A.'), saved('Same 1. Twice more · 1 point. B.'), saved('A, 1. A comma · 1 point. C.'), saved('New\n1. A break · 1 point. D.'), saved('1. Another position · 1 point. E.'),
+    saved(`${'n'.repeat(20)}1. Too long a name · 1 point. F.`), saved('Name. No digit · 1 point. G.'),
+  ];
+  const { row, shown } = picking(drafts);
+  const page = await openJob(row, shown);
+  assert.deepEqual(rowParts(page).map((parts) => parts.slice(0, 4)), [
+    ['D1', 'One greeting', '1 point', 'Two of them differ.'], ['D2', 'A field', '3 points', 'Nobody reads it. Take it out.'], ['Д3', 'Поле', '2 points', 'Никой не го чете.'],
+    ['4', 'D4. Without an estimate. It stands alone.', undefined, undefined], ['5', 'D5. Without a reason · 2 points.', undefined, undefined], ['6', 'Just a remark', undefined, undefined], ['7', 'D6. Half · 2 points and more. Why.', undefined, undefined],
+    ['8', 'Twice', '1 point', 'A.'], ['9', 'Twice more', '1 point', 'B.'], ['10', 'A comma', '1 point', 'C.'], ['11', 'A break', '1 point', 'D.'], ['12', 'Another position', '1 point', 'E.'],
+    ['13', `${'n'.repeat(20)}1. Too long a name · 1 point. F.`, undefined, undefined], ['14', 'Name. No digit · 1 point. G.', undefined, undefined],
+  ]);
+  assert.deepEqual(rowParts(page)[1]![4], 'src/b.ts');
+  // The answer has the names that the card shows, each once and all on its first line.
+  const names = rowParts(page).map(([name]) => name!);
+  assert.equal(new Set(names).size, names.length);
+  for (const index of drafts.keys()) {
+    await tickDraft(page, index, true);
+  }
+  page.$('answer-yes-button').click();
+  await page.flush();
+  assert.deepEqual(sent(page), [['answer', { answer: 'yes', at: row.updated_at, text: names.join(', ') }]]);
+});
+
+test('stream client: a tick changes the first answer in place: how many, their points where each has some, and off without one', async () => {
+  const { row, shown } = picking([saved('D1. One · 1 point. A.'), saved('D2. Two · 2 points. B.'), saved('D3. Three · 3 points. C.'), saved('No estimate.')]);
+  const page = await openJob(row, shown);
+  const field = page.$('msg');
+  const steps: Array<[number, boolean, string, boolean]> = [
+    [2, true, 'Yes, this one: 3 points', false], [0, true, 'Yes, these 2: 4 points', false], [0, false, 'Yes, this one: 3 points', false], [3, true, 'Yes, these 2', false],
+    [2, false, 'Yes, this one', false], [3, false, 'Yes, the ticked ones', true], [0, true, 'Yes, this one: 1 point', false],
+  ];
+  assert.deepEqual(yesButton(page), ['Yes, the ticked ones', true]);
+  for (const [index, checked, label, off] of steps) {
+    await tickDraft(page, index, checked);
+    assert.deepEqual([yesButton(page), page.$('answer-yes-button-does').hidden, page.$('answer-yes-button').getAttribute('aria-describedby')], [[label, off], !off, off ? 'answer-yes-button-does' : null], label);
+  }
+  assert.equal(page.$('msg'), field);
+});
+
+test('stream client: only the visit whose drafts a question offers says that they stand below: it keeps its summary, its files and its other comments, and shows the drafts with Show everything alone', async () => {
+  const finding = (draft: SavedDraft) => ({ severity: 'advice', ...draft, source: 'drafts' });
+  const drafts = [saved('D1. One · 1 point. A.', 'src/a.ts', 1), saved('D2. Two · 2 points. B.', 'src/b.ts', 2)];
+  const others = [{ text: '[question] Is this used?', path: 'src/c.ts', line: 3 }, { text: '[follow-up] Tidy the tests.', path: null, line: null }];
+  const visit = (k: string, attempt: string | undefined, found: SavedDraft[]): Entry => ({
+    k, ts: at(Number(k)), it: 0, who: 'claude', t: 'own_step', step: 'drafts', summary: `Visit ${k}.`, comments: found.length, to_fix: 0, error: null, findings: found.map(finding),
+    ...(attempt === undefined ? {} : { attempt, files: [{ path: 'drafts.md', bytes: 12 }] }),
+  }) as unknown as Entry;
+  const [first, second] = [visit('2', OTHER_VISIT, drafts), visit('3', VISIT, [...drafts, ...others])];
+  const start: Entry = { k: '1', ts: at(1), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null };
+  const { row, shown } = picking(drafts);
+  const page = await withEntries(row, shown, [start, first, second, state('4', 'running_step', 'needs_human', 'workflow_question', PICK, 9)]);
+  const problems = (k: string): string[] => entryOf(page, k).querySelectorAll('li.finding .problem').map((node) => node.textContent);
+  const line = 'Its 2 drafts stand in the question below.';
+  const says = (k: string): boolean => entryOf(page, k).querySelector('.body')!.textContent.includes('in the question below');
+  const all = [...drafts, ...others].map(({ text }) => text);
+  assert.deepEqual([says('2'), problems('2')], [false, all.slice(0, 2)]);
+  assert.deepEqual([entryOf(page, '3').all().some((node) => node.textContent === line), problems('3')], [true, all.slice(2)]);
+  assert.deepEqual([byClass(entryOf(page, '3'), 'summary')[0]!.textContent, entryOf(page, '3').textContent.includes('drafts.md')], ['Visit 3.', true]);
+  showEverything(page);
+  await page.flush();
+  assert.deepEqual([says('2'), says('3'), problems('3')], [false, true, all]);
+  showEverything(page);
+  await page.flush();
+  // Once the question offers them no more, they stand with their visit.
+  const { question: _question, ...plain } = shown as typeof shown & { question?: unknown };
+  await update(page, row, plain as typeof shown);
+  assert.deepEqual([says('3'), problems('3')], [false, all]);
+
+  // A visit without files has no name in the Stream: its comments stay there, and the card offers them too.
+  const fileless = picking(drafts);
+  const other = await withEntries(fileless.row, fileless.shown, [start, visit('3', undefined, drafts), state('4', 'running_step', 'needs_human', 'workflow_question', PICK, 9)]);
+  assert.deepEqual([entryOf(other, '3').querySelectorAll('li.finding .problem').map((node) => node.textContent), rowParts(other).map(([name]) => name), entryOf(other, '3').textContent.includes('in the question below')], [all.slice(0, 2), ['D1', 'D2'], false]);
+});
+
 test('stream client (SF-072): the park on a usage limit and the resume from it show the factory\'s line with the change as a tag', async () => {
   const row = job('waiting_limit', { paused: { from: 'working', step: 'turn', at: at(1) }, limit: { provider: 'claude', resets_at: at(30) } });
   const page = await withEntries(row, detail(row), [

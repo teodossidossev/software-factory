@@ -39,7 +39,7 @@ const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const distinct = (values: readonly unknown[]): boolean => new Set(values).size === values.length;
 
 // Register IDs for recursive schemas here so the generated JSON Schema can reuse them in $defs.
-const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1; maxLength?: number; default?: number; type?: 'string' }>();
+const definitions = z.registry<{ id?: string; uniqueItems?: true; minProperties?: 1; maxLength?: number; default?: number; type?: 'string'; description?: string }>();
 
 // Keep the severities worst first. A findings result without either counts as a pass.
 export const BLOCKING_SEVERITIES = ['blocker', 'major'] as const;
@@ -147,6 +147,11 @@ const stepFields = {
   template: z.string(),
 };
 
+// Only a question takes it. choiceProblems in workflow-graph.ts checks which step it names.
+const choose = z.string().regex(ID_PATTERN).register(definitions, {
+  description: 'Only for a step with the action ask: the ID of an earlier step with the action skill. The page of the job offers the comments of its last visit that ask for a change as drafts to choose from.',
+});
+
 const stepSchema =z.strictObject({
   id,
   executor: stepFields.executor,
@@ -173,6 +178,7 @@ const stepSchema =z.strictObject({
   // The to field stores the settings key. The address itself stays in the environment file.
   to: messageText,
   text: messageText,
+  choose: choose.optional(),
 });
 
 // The files that a command leaves for the steps after it. The byte limit is checked here: the

@@ -26,10 +26,10 @@ import { coordinatorView } from '../src/dashboard-reads.js';
 import { Landings, LANDINGS_READ_MS } from '../src/dashboard-landings.js';
 import { landingId, type LandingRecord, type LandingStatus, listLandings, writeLanding } from '../src/execution/auto-land.js';
 import { archivedDelivery, type DeliveryView, deliveryView } from '../src/dashboard-delivery.js';
-import { projectOwnSteps } from '../src/own-steps-view.js';
+import { projectOwnSteps, readOwnQuestion } from '../src/own-steps-view.js';
 import { judgementStop } from '../src/own-step-result.js';
-import { commandClassic, readCommandAttempt, writeResultAt } from '../src/review-result-store.js';
-import { visualResult } from '../src/review-results.js';
+import { commandClassic, readCommandAttempt, recordLaunchedResult, writeResultAt } from '../src/review-result-store.js';
+import { skillResult, visualResult } from '../src/review-results.js';
 import { type VisualCase, visualFolder } from '../src/visual-result.js';
 import type { ArchivedMrView } from '../src/dashboard-reads.js';
 import { attachCommandResult, recordCommandRun } from '../src/execution/test-result-hooks.js';
@@ -73,7 +73,7 @@ import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { batchId, requestId } from '../src/workflow-decision-records.js';
-import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { prepareWorkflowSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor, wholeFlow } from './support/harness.js';
 import { request as httpRequest } from 'node:http';
@@ -188,8 +188,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // the page Recurring findings and its row on Stats, checks.js, right after skills.js and before
     // settings.js, which starts its controls;
     // the job page's Rounds and waiting, round-causes.js, and the explanation in it, watcher.js, right
-    // before job-page.js; the card of a stopped job, job-stop.js, right after composer.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'round-causes.js', 'watcher.js', 'job-page.js', 'composer.js', 'job-stop.js', 'last-review.js', 'step-files.js', 'review-results.js', 'archived-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'checks.js', 'settings.js', 'health.js', 'main.js']);
+    // before job-page.js; the card of a stopped job, job-stop.js, right after composer.js, and that of a
+    // question with drafts, job-drafts.js, right after it).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'test-entries.js', 'landing-messages.js', 'job-delivery.js', 'push-approval.js', 'job-rounds.js', 'job-own-steps.js', 'workflow-confirmation.js', 'round-causes.js', 'watcher.js', 'job-page.js', 'composer.js', 'job-stop.js', 'job-drafts.js', 'last-review.js', 'step-files.js', 'review-results.js', 'archived-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'coordinator.js', 'ticket-page.js', 'ticket-images.js', 'planner.js', 'planning-source.js', 'reports.js', 'stats-page.js', 'goals.js', 'workflow-stops.js', 'workflow-planning.js', 'workflow-landing.js', 'workflow-settings.js', 'workflow-details.js', 'workflow-view.js', 'workflow-editor.js', 'workflow-form.js', 'workflow-yaml.js', 'workflow-step.js', 'workflow-compare.js', 'workflows.js', 'workflow-default.js', 'workflow-file.js', 'workflow-file-editor.js', 'workflow-file-start.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'digest-cards.js', 'setup.js', 'skills.js', 'checks.js', 'settings.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -6201,6 +6202,230 @@ test('dashboard: settings that another writer changes, makes or removes while th
     syncBuiltinESMExports();
     await world.dashboard.close();
   }
+});
+
+// A question that offers drafts
+
+type DraftFinding = readonly [text: string, path?: string, line?: number];
+interface DraftVisit { step: string; end: 'pass' | 'fail' | 'active' | 'interrupted'; found?: readonly DraftFinding[]; answer?: 'yes' | 'no'; judged?: boolean }
+const DRAFT_STEPS = ['{id: drafts, action: skill, skills: [tdd]}', '{id: look, action: skill, skills: [tdd]}', '{id: pick, action: ask, text: Which drafts?, choose: drafts}'];
+const ownFlow = (steps: readonly string[], ...transitions: string[]): string =>
+  `schema_version: 1\nid: audit\nflow:\n  id: root\n  kind: sequential\n  children:\n${steps.map((step) => `    - ${step}\n`).join('')}${transitions.length === 0 ? '' : `transitions:\n${transitions.map((edge) => `  - ${edge}\n`).join('')}`}`;
+const besideImplement = (where: 'before' | 'after'): string =>
+  `schema_version: 1\nextends: classic\ninsert_${where}:\n${DRAFT_STEPS.map((step) => `  - {${where}: implement, step: ${step}}\n`).join('')}`;
+const ASKED = 'The step pick asks: Which drafts?';
+
+// A job at its question pick, with the saved workflow of these settings and the visits as the engine saves them.
+async function choosingWorld(name: string, workflow: string, iteration = 0) {
+  const { state, jobs, job } = await fixture(name);
+  const settings = join(state, 'settings');
+  await mkdir(join(settings, 'workflows', 'app'), { recursive: true });
+  await writeFile(join(settings, 'workflows', 'app', 'audit.yaml'), workflow);
+  const task = '---\nticket: T-3\ntitle: Audit\nbase: main\nworkflow: audit\n---\n\n# T-3: Audit\n';
+  const config = { ...loadConfig({ HOME: temp }), review: true, gate: { on: true, codexPath: '/bin/codex' } } as Config;
+  const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, task, undefined, settings, { members: async () => new Set(['tdd']) });
+  const { digest } = JSON.parse(bytes.toString('utf8')) as { digest: string };
+  const asking: Job = { ...job, ticket: 'T-3', engine: 'workflow', iteration, state: 'needs_human', error: { code: 'workflow_question', message: ASKED } };
+  await jobs.write(asking);
+  for (let number = 1; number <= iteration; number += 1) {
+    await jobs.writeIteration('app', 'T-3', { report: '# Report\n', patch: Buffer.from(''), meta: { ...(await jobs.readMeta('app', 'T-1', 1)), iteration: number } });
+  }
+  const dir = jobs.dir('app', 'T-3');
+  await writeWorkflowSnapshot(dir, bytes);
+  const id = (n: number): string => `20261101T100000000Z-${String(n).padStart(8, '0')}`;
+  const ts = job.created_at;
+  let sessions = 100;
+  // Saves the checkpoint after these visits, with the question in place: at none of its visits, or at one that has
+  // ended. Gives the session and the file of each saved result.
+  const visit = async (visits: readonly DraftVisit[], { at = null, uses = {}, caps = {} }: { at?: number | null; uses?: Record<string, number>; caps?: Record<string, number> } = {}) => {
+    const attempts: WorkflowCheckpointV1['attempts'] = {};
+    const results: WorkflowCheckpointV1['results'] = {};
+    const saved: Array<{ session: string; file: string }> = [];
+    for (const [index, { step, end, found = [], answer, judged = false }] of visits.entries()) {
+      sessions += 1;
+      const [attempt, session] = [id(index + 1), id(sessions)];
+      const ended = end === 'pass' || end === 'fail';
+      attempts[attempt] = { stepId: step, startedAt: ts, usageKeys: [], disposition: ended ? 'completed' : end, artifacts: [] };
+      if (!ended) {
+        continue;
+      }
+      results[step] = { stepId: step, attempt, status: end, findings: [] };
+      if (step === 'implement') {
+        continue;
+      }
+      const findings = found.map(([text, path = null, line = null]) => ({ severity: 'advice' as const, text, path, line, source: step }));
+      const published = await recordLaunchedResult(jobs, asking, iteration, session, (_scrub, launched) => ({
+        ...skillResult(iteration, step, { status: end, reason: null, findings }, { model: null, model_version: null, effort: null, seconds: 1, cost_usd: 0, tokens: null, role: 'advisory' }, launched),
+        own: {
+          workflow_attempt: attempt, started_at: ts, ended_at: ts, summary: 'Read.', error: judged ? 'It asks for changes.' : null, left_out: 0, routable: true,
+          ...(answer === undefined ? {} : { answer }), ...(judged ? { changes_requested: found.length } : {}),
+        },
+      }));
+      const file = join(dir, published!.path);
+      Object.assign(attempts[attempt]!, {
+        own_launch: { session, iteration }, adapterAttempt: session, ...(judged ? { judged: true } : {}),
+        resultRef: { path: published!.path, attempt: session, iteration, step: 'skill', sha256: createHash('sha256').update(await readFile(file)).digest('hex') },
+      });
+      saved[index] = { session, file };
+    }
+    const none = { total: 0, complete: true };
+    const checkpoint: WorkflowCheckpointV1 = {
+      schema_version: 1, workspace: 'app', ticket: 'T-3', created_at: ts, snapshot_digest: digest, position: { stepId: 'pick', attempt: at === null ? null : id(at + 1) }, attempts, results,
+      counters: { iterations: iteration, edgeUses: uses }, context: { facts: {}, edgeCapSettings: caps }, usage: { claude_usd: none, codex_tokens: none },
+      decisions: { pending: null, last: null, applied: [] }, effects: {}, sessions: {},
+    };
+    await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(checkpoint));
+    return saved;
+  };
+  // The job as it is saved with this change, which the next call takes back.
+  const detail = async (change: Partial<Job> = {}) => {
+    const shown = { ...asking, ...change };
+    await jobs.write(shown);
+    return jobDetail(jobs, shown, true, fakeActions(), fakeSetup());
+  };
+  return { jobs, asking, visit, detail, question: async (change: Partial<Job> = {}) => (await detail(change)).question };
+}
+const FIRST: DraftVisit = { step: 'drafts', end: 'pass', found: [['[change] D1. An old draft · 1 point. Gone.', 'old.ts', 1]] };
+const SECOND: DraftVisit = { step: 'drafts', end: 'pass', found: [
+  ['[change] D2. Second · 2 points. Why.', 'b.ts', 7], ['[question] Is this used?', 'c.ts', 2], ['[change] D1. First · 1 point. Why.', 'a.ts'], ['A plain remark.'], ['[change] One without a place.'],
+] };
+const OFFERED = [
+  { text: '[change] D2. Second · 2 points. Why.', path: 'b.ts', line: 7 }, { text: '[change] D1. First · 1 point. Why.', path: 'a.ts', line: null }, { text: '[change] One without a place.', path: null, line: null },
+];
+const LOOK: DraftVisit = { step: 'look', end: 'pass', found: [['[change] Not a draft.', 'look.ts', 1]] };
+
+test('a question that offers drafts: the detail has the comments of the named step\'s last finished visit that ask for a change, in their order, before Implement, after it and without an Implementer', async () => {
+  const implemented: DraftVisit[] = [{ step: 'implement', end: 'pass' }];
+  for (const [where, workflow, iteration, before] of [['before', besideImplement('before'), 0, []], ['after', besideImplement('after'), 1, implemented], ['alone', ownFlow(DRAFT_STEPS), 0, []]] as const) {
+    const world = await choosingWorld(`choose-${where}`, workflow, iteration);
+    const saved = await world.visit([...before, FIRST, { step: 'drafts', end: 'interrupted' }, SECOND, LOOK]);
+    const shown = await world.detail();
+    const source = { step: 'drafts', attempt: saved.at(before.length + 2)!.session, drafts: OFFERED };
+    assert.deepEqual(shown.question, { step: 'pick', answers: 0, source }, where);
+    // After Implement the row of steps is the usual one, and no step of the job's own is in place.
+    assert.deepEqual([Object.hasOwn(shown, 'own_steps'), Object.hasOwn(shown.job, 'own_step')], where === 'after' ? [false, false] : [true, true], where);
+    // At any other stop, and in another state, nothing is offered.
+    assert.deepEqual([await world.question({ error: { code: 'own_step_failed', message: ASKED } }), await world.question({ state: 'running_step' })], [undefined, undefined], where);
+    // A result that cannot be read offers nothing, and no earlier visit in its place.
+    await writeFile(saved.at(before.length + 2)!.file, '{');
+    assert.deepEqual(await world.question(), { step: 'pick', answers: 0 }, where);
+  }
+});
+
+test('a question that offers drafts: without a finished visit, without a comment that asks for a change and with a source that is off it is a plain one; a judge\'s comments count too', async () => {
+  const world = await choosingWorld('choose-plain', ownFlow([DRAFT_STEPS[0]!.replace('}', ', optional: true, enabled: false}'), ...DRAFT_STEPS.slice(1)]));
+  const plain = { step: 'pick', answers: 0 };
+  for (const visits of [[LOOK], [{ step: 'drafts', end: 'interrupted' }, LOOK], [{ step: 'drafts', end: 'pass' }, LOOK], [FIRST, { step: 'drafts', end: 'pass', found: [['A remark.'], ['[question] Why?']] }]] as DraftVisit[][]) {
+    await world.visit(visits);
+    assert.deepEqual(await world.question(), plain, JSON.stringify(visits));
+  }
+  const judge = await choosingWorld('choose-judge', ownFlow([DRAFT_STEPS[0]!.replace('}', ', findings: fail}'), ...DRAFT_STEPS.slice(1)], '{id: on, from: {node: drafts, status: fail}, to: look}'));
+  const saved = await judge.visit([{ ...SECOND, end: 'fail', judged: true }, LOOK]);
+  assert.deepEqual((await judge.question())?.source, { step: 'drafts', attempt: saved[0]!.session, drafts: OFFERED });
+  // A question without the field has no such data.
+  const without = await choosingWorld('choose-without', ownFlow([...DRAFT_STEPS.slice(0, 2), '{id: pick, action: ask, text: Which drafts?}']));
+  await without.visit([SECOND]);
+  assert.equal(Object.hasOwn(await without.detail(), 'question'), false);
+});
+
+test('a question that offers drafts: its saved answers count its visits, and a stop that comes again is the same visit', async () => {
+  const world = await choosingWorld('choose-visits', ownFlow(DRAFT_STEPS, '{id: again, from: {node: pick, status: fail}, to: drafts, cap: 3}'));
+  const no: DraftVisit = { step: 'pick', end: 'fail', answer: 'no' };
+  const answers = async (...change: Parameters<typeof world.question>) => {
+    const { answers: count, source } = (await world.question(...change))!;
+    return [count, source?.drafts.length];
+  };
+  await world.visit([FIRST, LOOK]);
+  assert.deepEqual([await answers(), await answers({ updated_at: '2026-11-01T11:00:00.000Z', error: { code: 'workflow_question', message: `${ASKED}\nThe last answer could not be saved.` } })], [[0, 1], [0, 1]]);
+  // An answer that was cut off before it was saved is no answer.
+  await world.visit([FIRST, LOOK, { step: 'pick', end: 'interrupted' }]);
+  assert.deepEqual(await answers(), [0, 1]);
+  await world.visit([FIRST, LOOK, no, SECOND, LOOK]);
+  assert.deepEqual(await answers(), [1, 3]);
+  // After a No that leads nowhere the checkpoint still names the visit that ended: the next answer opens another.
+  await world.visit([SECOND, LOOK, no], { at: 2 });
+  assert.deepEqual(await answers(), [1, 3]);
+});
+
+test('a question that offers drafts: a detail that is read while the job leaves its stop has no question, so the old stop never gets the drafts or the answers of the next visit', async () => {
+  const world = await choosingWorld('choose-moved', ownFlow(DRAFT_STEPS, '{id: again, from: {node: pick, status: fail}, to: drafts, cap: 3}'));
+  const { jobs, asking } = world;
+  const no: DraftVisit = { step: 'pick', end: 'fail', answer: 'no' };
+  const later = '2026-11-01T11:00:00.000Z';
+  const readMrText = jobs.readMrText.bind(jobs);
+  // Another device answers after the detail has its job and before the question is read.
+  const during = async (visits: readonly DraftVisit[], next: Partial<Job>) => {
+    await world.visit([FIRST, LOOK]);
+    await jobs.write(asking);
+    let moved = false;
+    jobs.readMrText = async (...args) => {
+      if (!moved) {
+        moved = true;
+        await world.visit(visits);
+        await jobs.write({ ...asking, ...next });
+      }
+      return readMrText(...args);
+    };
+    try {
+      const shown = await jobDetail(jobs, asking, true, fakeActions(), fakeSetup());
+      assert.deepEqual([moved, shown.job.updated_at], [true, asking.updated_at]);
+      return shown;
+    } finally {
+      jobs.readMrText = readMrText;
+    }
+  };
+  // The same question again in this run, a job that is still on its way there, and the same visit at a new stop.
+  for (const [name, visits, next] of [
+    ['next question', [FIRST, LOOK, no, SECOND, LOOK], { updated_at: later }], ['running', [FIRST, LOOK, no], { state: 'running_step', updated_at: later, error: undefined }],
+    ['unsaved', [FIRST, LOOK], { updated_at: later, error: { code: 'workflow_question', message: `${ASKED}\nThe last answer could not be saved.` } }],
+  ] as Array<[string, DraftVisit[], Partial<Job>]>) {
+    assert.equal(Object.hasOwn(await during(visits, next), 'question'), false, name);
+  }
+  // The read that follows has the new stop with the drafts of its own visit.
+  await world.visit([FIRST, LOOK, no, SECOND, LOOK]);
+  const { answers, source } = (await world.question({ updated_at: later }))!;
+  assert.deepEqual([answers, source?.drafts], [1, OFFERED]);
+  // A job that is gone or cannot be read says nothing about the stop.
+  await writeFile(join(jobs.dir('app', 'T-3'), 'job.json'), '{');
+  assert.equal(await readOwnQuestion(jobs, { ...asking, updated_at: later }), undefined);
+  await rm(join(jobs.dir('app', 'T-3'), 'job.json'));
+  assert.equal(await readOwnQuestion(jobs, { ...asking, updated_at: later }), undefined);
+});
+
+test('a question that offers drafts: the way of a No is that of the workflow\'s own evaluator, with the limit that holds', async () => {
+  const wayOf = async (name: string, steps: readonly string[], transitions: readonly string[], options: { uses?: Record<string, number>; caps?: Record<string, number> } = {}) => {
+    const world = await choosingWorld(`choose-way-${name}`, ownFlow(steps, ...transitions));
+    await world.visit([SECOND, LOOK], options);
+    const { source, again } = (await world.question())!;
+    assert.equal(source?.drafts.length, 3, name);
+    return again;
+  };
+  const back = (id: string, to: string, more = ''): string => `{id: ${id}, from: {node: pick, status: fail}, to: ${to}, cap: 3${more}}`;
+  assert.equal(await wayOf('none', DRAFT_STEPS, []), undefined);
+  assert.deepEqual(await wayOf('back', DRAFT_STEPS, [back('again', 'drafts')]), { cap: 3, spent: false });
+  assert.equal(await wayOf('elsewhere', DRAFT_STEPS, [back('again', 'look')]), undefined);
+  // Several routes: the first whose condition holds.
+  const [never, always] = [', when: {result: look, status: fail}', ', when: {result: look, status: pass}'];
+  assert.deepEqual(await wayOf('first', DRAFT_STEPS, [back('one', 'look', never), back('two', 'drafts', always), back('three', 'look')]), { cap: 3, spent: false });
+  assert.equal(await wayOf('other', DRAFT_STEPS, [back('one', 'look', always), back('two', 'drafts')]), undefined);
+  // A group is entered at its first step that is on.
+  const grouped = (first: string): string[] => [`{id: looks, kind: sequential, children: [${first}, ${DRAFT_STEPS[0]}]}`, ...DRAFT_STEPS.slice(1)];
+  assert.deepEqual(await wayOf('group', grouped('{id: silent, action: skill, skills: [tdd], optional: true, enabled: false}'), [back('again', 'looks')]), { cap: 3, spent: false });
+  assert.equal(await wayOf('group-other', grouped('{id: before, action: skill, skills: [tdd]}'), [back('again', 'looks')]), undefined);
+  // A limit that a setting gives, as the job froze it.
+  const bySetting = back('again', 'drafts').replace('cap: 3', 'cap: {setting: SF_MAX_ITERATIONS}');
+  assert.deepEqual(await wayOf('setting', DRAFT_STEPS, [bySetting], { caps: { SF_MAX_ITERATIONS: 5 } }), { cap: 5, spent: false });
+  // At the last use the workflow asks a question of its own.
+  assert.deepEqual(await wayOf('last', DRAFT_STEPS, [back('again', 'drafts')], { uses: { 0: 2 } }), { cap: 3, spent: false });
+  assert.deepEqual(await wayOf('spent', DRAFT_STEPS, [back('again', 'drafts')], { uses: { 0: 3 } }), { cap: 3, spent: true });
+  assert.equal(await wayOf('spent-elsewhere', DRAFT_STEPS, [back('again', 'look')], { uses: { 0: 3 } }), undefined);
+});
+
+test('dashboard: the YAML view of the Workflow page has choose on a question', async () => {
+  const text = 'schema_version: 1\nextends: classic\ninsert_before:\n  - {before: implement, step: {id: drafts, action: skill, skills: [tdd]}}\n  - {before: implement, step: {id: pick, action: ask, text: Which drafts?, choose: drafts}}\n';
+  const loaded = buildWorkflow('classic', await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8'), { workspace: 'app', text });
+  const { yaml } = projectWorkflowView('app', loaded, { read_checkout: temp }, loadConfig({ HOME: temp }));
+  assert.match(yaml, /- id: pick(?:\n +\w+: .*)*\n +choose: drafts\n/);
 });
 
 test('dashboard: a changed default gives a waiting Task that names no workflow another check key, and Undo gives the old one back; the Task, a Task that names its workflow and the frozen workflow of a job stay', async () => {

@@ -29,6 +29,8 @@ const RUNNING_STEP_PAGE = `#${WS}/SF-17`;
 const COMPLETED_PAGE = `#${WS}/SF-18`;
 const COMMAND_STOP_PAGES = [`#${WS}/SF-19`, `#${WS}/SF-20`];
 const QUESTION_PAGE = `#${WS}/SF-23`;
+// A question that offers the drafts of an earlier step.
+const DRAFTS_PAGE = `#${WS}/SF-47`;
 const JUDGED_PAGE = `#${WS}/SF-30`;
 const CAP_PAGE = `#${WS}/SF-31`;
 const ANSWER_SAVED_PAGE = `#${WS}/SF-43`;
@@ -140,6 +142,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [COMMAND_STOP_PAGES[0]!, { selector: '#stopblock:has(#retry-button)', text: 'Workflow command failed' }],
   [COMMAND_STOP_PAGES[1]!, { selector: '#stopblock:has(#answer-yes-button):has(#answer-no-button)', text: 'Workflow command has no result' }],
   [QUESTION_PAGE, { selector: '#stopblock:has(#msg:enabled):has(#answer-yes-button.primary):has(#answer-no-button)', text: 'Shall we write it on the front page?' }],
+  // The Stream has moved to the card, whose six drafts, field and answers stand in it, and the file of the
+  // step that wrote them is read.
+  [DRAFTS_PAGE, { selector: '#streamwrap[data-stream-opened] #stream:has([data-own-step="drafts"] [aria-label="Read text of drafts.md"]) #stopblock:has(#draft-question:not([open])):has(.dr-row:nth-child(6) input:not(:checked)):has(#msg:enabled):has(#answer-yes-button:disabled):has(#answer-none-button:enabled):has(#answer-no-button:enabled)', text: 'Which drafts become tickets?' }],
   [JUDGED_PAGE, { selector: '#job:has(#stream [data-own-step="idea"] .findings > li:nth-child(2)) #stopblock:has(#retry-button)', text: 'Idea asks for 2 changes' }],
   [CAP_PAGE, { selector: '#job:has(#job-own-steps [aria-current="step"]) #stopblock:has(#msg:enabled):has(#answer-yes-button.primary):has(#answer-no-button)', text: 'Is its result good enough to go on?' }],
   // The live stop stands with its way on and with the button that its sentence names.
@@ -161,7 +166,7 @@ const PLAN_PAGES = [`#${WS}/SF-4/ticket`, `#${WS}/SF-52/ticket`];
 const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`, `#${WS}/SF-15`, `#${WS}/SF-16`];
 const PREVIEW_PAGES = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#${WS}/${ticket}/mr`);
 // The decision card of each kind of stop, beside the one with findings that S5 shows.
-const STOP_PAGES = [...HELD_PAGES, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, UNTESTED_PAGE];
+const STOP_PAGES = [...HELD_PAGES, ...COMMAND_STOP_PAGES, QUESTION_PAGE, DRAFTS_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, UNTESTED_PAGE];
 
 // Use SHARED for unmapped web files and every static file. All hashes must be in PAGES.
 export const SHARED: readonly string[] = ['#board', '#workflow', '#stats', J, S2, S5, S6, `${J}/changes`, `${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
@@ -180,10 +185,10 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'], 'checks.ts': ['#stats', '#settings/checks'],
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': PLAN_PAGES, 'ticket-images.ts': [...PLAN_PAGES, '#new-ticket'], 'planner.ts': PLAN_PAGES,
-  'composer.ts': [J, S2, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, UNTESTED_PAGE, HANDED_OVER_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...STOP_PAGES],
-  'job-stop.ts': [S5, ...STOP_PAGES],
-  'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, RESULTS_PAGE], 'job-page.ts': [J, S2, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE, ...PLAN_PAGES],
-  'job-own-steps.ts': ['#board', J, S6, `${J}/changes`, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
+  'composer.ts': [J, S2, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, DRAFTS_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, UNTESTED_PAGE, HANDED_OVER_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...STOP_PAGES],
+  'job-stop.ts': [S5, ...STOP_PAGES], 'job-drafts.ts': [QUESTION_PAGE, DRAFTS_PAGE],
+  'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, DRAFTS_PAGE, RESULTS_PAGE], 'job-page.ts': [J, S2, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES, DRAFTS_PAGE], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE, ...PLAN_PAGES],
+  'job-own-steps.ts': ['#board', J, S6, `${J}/changes`, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, DRAFTS_PAGE, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
   'job-rounds.ts': [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [S3, S5], 'watcher.ts': ['#stats', S3], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };

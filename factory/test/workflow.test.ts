@@ -4501,6 +4501,71 @@ insert_after:
   assert.ok(mixed.some((line) => line.startsWith('workflows/demo.yaml:7:') && line.endsWith(elsewhere('ask'))), mixed.join('\n'));
 });
 
+test('a question names in choose an earlier step with the action skill, whose drafts it offers: the field stays in the printed workflow, and any other use of it is refused where it stands', async () => {
+  const { root, validate } = await ownWorld();
+  const load = async (text: string) => (await putOwn(root, text), loadLook(root));
+  const file = (...children: string[]): string => `schema_version: 1\nid: quick-look\nflow:\n  id: audit\n  kind: sequential\n  children:\n${children.map((child) => `    - {${child}}\n`).join('')}`;
+  const drafts = 'id: drafts, action: skill, skills: [tdd]';
+  const listing = 'id: listing, action: run, shell: ls';
+  const asks = (choose: string): string => `id: pick, action: ask, text: Which drafts?, choose: ${choose}`;
+  // It need not stand right before the question, and one that is off leaves a plain question.
+  for (const first of [drafts, `${drafts}, optional: true, enabled: false`]) {
+    const { workflow } = await load(file(first, listing, asks('drafts')));
+    assert.deepEqual(workflow.flow.children[2], { id: 'pick', action: 'ask', executor: 'builtin', text: 'Which drafts?', choose: 'drafts' });
+    const { status, stdout } = validate('quick-look');
+    assert.equal(status, 0);
+    assert.match(stdout, /\n\s+choose: drafts\n/);
+    assert.deepEqual((await load(stdout)).workflow, workflow);
+    assert.deepEqual((await load(workflowYaml(workflow))).workflow, workflow);
+  }
+  // A step in an earlier group stands before the question too.
+  const group = 'id: looks, kind: sequential, children: [{id: drafts, action: skill, skills: [tdd]}]';
+  assert.equal(((await load(file(group, asks('drafts')))).workflow.flow.children[1] as Step).choose, 'drafts');
+
+  const [EARLIER, ONLY_ASK] = ['Name an earlier step with the action skill.', 'Only a step with the action ask takes choose.'];
+  for (const [children, index, problem] of [
+    [[drafts, asks('draft')], 1, EARLIER],
+    [[drafts, asks('pick')], 1, EARLIER],
+    [[asks('drafts'), drafts], 0, EARLIER],
+    [[listing, asks('listing')], 1, EARLIER],
+    [[group, asks('looks')], 1, EARLIER],
+    [['id: ready, action: ask, text: Ready?', asks('ready')], 1, EARLIER],
+    [[drafts, `${listing}, choose: drafts`], 1, ONLY_ASK],
+    [[drafts, 'id: score, action: skill, skills: [tdd], choose: drafts'], 1, ONLY_ASK],
+  ] as const) {
+    const text = file(...children);
+    assert.deepEqual(await failure(() => load(text)), [`${LOOK_FILE}:${at(text, 'choose')}: flow.children.${index}.choose: ${problem}`], text);
+  }
+  const shapeless = file(drafts, asks('"The drafts"'));
+  assert.ok((await failure(() => load(shapeless))).every((line) => line.startsWith(`${LOOK_FILE}:${at(shapeless, 'choose')}: flow.children.1.choose: `)));
+});
+
+test('choose at a question before Implement and after it, in each of the three files: a reader of the row counts, a step of the factory does not', async () => {
+  const [reader, asks] = ['id: drafts, action: skill, skills: [tdd]', (choose: string): string => `id: pick, action: ask, text: Which drafts?, choose: ${choose}`];
+  for (const [list, key, step] of [[readersOf, 'insert_before', entryOf], [inserts, 'insert_after', behind]] as const) {
+    await inEachFile(async (_file, _text, load) => {
+      const workflow = await load();
+      assert.equal(stepOf(workflow, 'pick').choose, 'drafts');
+      assert.deepEqual(validateEffectiveWorkflow(parseYaml(workflowYaml(workflow))).flow, workflow.flow);
+    }, ...list(step(reader), step(asks('drafts'))));
+    for (const other of ['implement', 'claude_review']) {
+      await inEachFile(async (file, text, load) => {
+        const said = await failure(load);
+        assert.ok(said.includes(`${file}:${at(text, 'choose')}: ${key}.1.step.choose: Name an earlier step with the action skill.`), said.join('\n'));
+      }, ...list(step(reader), step(asks(other))));
+    }
+  }
+});
+
+test('the JSON Schema has choose on a step as a step ID and says what it is for', () => {
+  const defs = workflowJsonSchema().$defs as Record<string, { oneOf: { properties: Record<string, Record<string, unknown>> }[] }>;
+  for (const name of ['node', 'own_node']) {
+    const { choose, id } = defs[name]!.oneOf.at(-1)!.properties;
+    assert.deepEqual([choose!.type, choose!.pattern], ['string', id!.pattern ?? choose!.pattern], name);
+    assert.match(String(choose!.description), /^Only for a step with the action ask: the ID of an earlier step with the action skill\./);
+  }
+});
+
 test('a question is shown on one line without a secret that a line break splits, or that has one itself', () => {
   const scrub = new Redactor({ cwd: '', env: { SF_TEST_LINES: 'first-line\nsecond-line' } });
   for (const [text, shown] of [

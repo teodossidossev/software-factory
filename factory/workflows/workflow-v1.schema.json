@@ -1831,6 +1831,11 @@
                   "text": {
                     "type": "string"
                   },
+                  "choose": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$",
+                    "description": "Only for a step with the action ask: the ID of an earlier step with the action skill. The page of the job offers the comments of its last visit that ask for a change as drafts to choose from."
+                  },
                   "files": {
                     "minItems": 1,
                     "maxItems": 20,
@@ -2069,6 +2074,11 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "choose": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$",
+                    "description": "Only for a step with the action ask: the ID of an earlier step with the action skill. The page of the job offers the comments of its last visit that ask for a change as drafts to choose from."
                   },
                   "files": {
                     "minItems": 1,
@@ -2985,6 +2995,11 @@
             },
             "text": {
               "type": "string"
+            },
+            "choose": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]*$",
+              "description": "Only for a step with the action ask: the ID of an earlier step with the action skill. The page of the job offers the comments of its last visit that ask for a change as drafts to choose from."
             }
           },
           "required": [
@@ -3351,6 +3366,11 @@
             },
             "text": {
               "type": "string"
+            },
+            "choose": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]*$",
+              "description": "Only for a step with the action ask: the ID of an earlier step with the action skill. The page of the job offers the comments of its last visit that ask for a change as drafts to choose from."
             },
             "files": {
               "minItems": 1,

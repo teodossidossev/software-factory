@@ -1629,9 +1629,8 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 
 /* The settings pages (settings.js), one at a time in one scrolling box: the heading and its line with
    the page's action beside them, which wraps below on a narrow page, and one card. The workspaces and
-   What it follows are grids of rows, each row's cells stacked below 760 px; the skills' table scrolls
-   sideways in its own box. Nothing in the page scrolls sideways. #settings itself shares the rules of
-   #stats. */
+   What it follows are grids of rows, each row's cells stacked below 760 px. Nothing in the page scrolls
+   sideways. #settings itself shares the rules of #stats. */
 #settings .set-scroll { overflow-x: hidden; }
 #settings .set-wrap { max-width: 1040px; margin: 0 auto; }
 #settings .set-page { display: grid; gap: 14px; min-width: 0; }
@@ -1717,31 +1716,40 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
   #settings .set-remove { margin-left: 0; }
 }
 
-/* The page Skills: the table scrolls sideways in its own box (the page does not), a
-   skill's SKILL.md opens in a side panel as plain text. Under it the listed skills that are not
-   installed, on the warning's ground. */
+/* The page Skills: above the filters the listed skills that are not installed, on the warning's ground.
+   The two columns of the table share the page's width and wrap long words. A skill's SKILL.md opens as
+   plain text in a row under it, where a long one scrolls in its own box. Below the table the folded
+   help. */
 .sk-body { display: grid; gap: 10px; min-width: 0; }
 .sk-body > p { margin: 0; }
 .sk-filter { min-height: var(--control); max-width: 360px; width: 100%; box-sizing: border-box; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: inherit; font: inherit; }
-.sk-scroll { overflow-x: auto; min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); }
-.sk-table { border-collapse: collapse; width: 100%; font-size: 13px; }
-.sk-table th, .sk-table td { text-align: left; vertical-align: top; padding: 6px 10px; border-bottom: 1px solid var(--border); }
-.sk-table tbody tr:last-child td { border-bottom: 0; }
-.sk-table th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.sk-table .sk-role { width: 100px; text-align: center; }
-.sk-skill { min-width: 220px; max-width: 420px; }
-.sk-uses { min-width: 220px; }
+.sk-box { min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); }
+.sk-table { border-collapse: collapse; table-layout: fixed; width: 100%; font-size: 13px; overflow-wrap: anywhere; }
+.sk-table th, .sk-table td { text-align: left; vertical-align: top; padding: 6px 10px; }
+.sk-table td { border-top: 1px solid var(--border); }
+.sk-table th { font-size: 12px; color: var(--muted); font-weight: 600; }
+.sk-table th.sk-skill { width: 42%; }
 .sk-use { line-height: 20px; }
-:is(.sk-uses, .sk-unread, .sk-missing) .linkish { font-size: 13px; }
+:is(.sk-uses, .sk-unread, .sk-missing, .sk-help) .linkish { font-size: 13px; }
 .sk-name { font-size: 13px; font-weight: 600; }
+.sk-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sk-desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sk-meta { font-size: 12px; }
-.sk-missing { list-style: none; margin: 0; padding: 6px 10px; display: grid; gap: 4px; font-size: 13px; background: var(--warn-bg); border-left: 3px solid var(--warn); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
-.sk-panel { position: fixed; top: var(--topbar-h); right: 0; bottom: 0; width: min(720px, 100vw); box-sizing: border-box; z-index: 7; display: flex; flex-direction: column; gap: 10px; padding: 12px 16px 16px; background: var(--bg); border-left: 1px solid var(--border); box-shadow: -4px 0 24px rgba(16, 24, 40, 0.15); }
-.sk-panel-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
-.sk-panel-head .title { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
-.sk-panel p { margin: 0; }
-.sk-text { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 10px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.sk-missing { padding: 6px 10px; display: grid; gap: 4px; font-size: 13px; background: var(--warn-bg); border-left: 3px solid var(--warn); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.sk-missing ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.sk-missing p { margin: 0; font-size: 12px; }
+.sk-table .sk-read td { border-top: 0; padding: 0 10px 10px; }
+.sk-read-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12px; }
+.sk-read p { margin: 0; }
+.sk-text { max-height: min(60vh, 560px); box-sizing: border-box; overflow: auto; margin: 0; padding: 10px 12px; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-sm); font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.sk-text:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sk-text + p { margin-top: 6px; }
+.sk-help { font-size: 13px; }
+.sk-help > summary { width: fit-content; cursor: pointer; color: var(--accent); }
+.sk-help > p { margin: 6px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+@media (max-width: 759px) {
+  .sk-desc { white-space: normal; }
+}
 
 /* The page Checks (checks.js): a card for each workspace, its kinds one under the other, each with its
    examples in the open beside a vertical line. Tickets and examples can be one long word. */
@@ -1798,6 +1806,8 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 .wl-logfold summary { width: fit-content; cursor: pointer; font-size: 13px; color: var(--accent); }
 .wl-logfold p { margin: 6px 0; overflow-wrap: anywhere; }
 .wl-log { margin: 0; max-height: 240px; overflow: auto; font: 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The box of the day's table: its six columns scroll sideways in it on a narrow page, and the page does not. */
+#worklog .sk-scroll { overflow-x: auto; min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); }
 .wl-table { border-collapse: collapse; width: 100%; font-size: 13px; }
 .wl-table th, .wl-table td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .wl-table tbody tr:last-child td { border-bottom: 0; }
@@ -1883,7 +1893,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   :is(input, select, textarea) { font-size: 16px !important; }
   /* The layer behind such a field has the same letters. */
   .wy-text { font-size: 16px; }
-  :is(.wy-fold, .wl-logfold) > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
+  :is(.wy-fold, .wl-logfold, .sk-help) > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
 }
 
 /* What stands in the top bar (web/header.ts): the name, the pages as links, Settings and its menu,

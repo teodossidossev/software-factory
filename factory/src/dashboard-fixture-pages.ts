@@ -96,7 +96,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn):has(.wt-rows > li) .st-jobtable tbody tr', min: 2 }],
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/workspaces', { selector: `#set-workspaces [data-workspace="${WS}"] [data-ws-edit]` }],
-  ['#settings/skills', { selector: '#set-skills .sk-use', text: WS, min: 2 }],
+  // The rows of the skills in use, which show at first, over the closed help.
+  ['#settings/skills', { selector: '#set-skills-body:has([data-sk="used:used"][aria-pressed="true"]):has(.sk-help:not([open])) .sk-use', text: WS, min: 2 }],
   // The three sorts of kinds, and the second workspace, which has none.
   ['#settings/checks', { selector: '#set-checks-body:has(.ck-sec + .ck-sec code) .ck-kind', min: 3 }],
   ['#settings/digest', { selector: '#set-digest #digest-at', value: true }],

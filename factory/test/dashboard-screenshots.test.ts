@@ -228,11 +228,13 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   assert.deepEqual([ALL.includes('#skills') || ALL.includes('#goals'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
     [false, true, { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' }]);
   // Its pages right after it, in the menu's order: Workspaces ready with the fixture workspace's Edit,
-  // Skills with the lines of the fixture's two skills in use, Checks with its three kinds and the section
-  // without kinds, the two forms once a saved value fills them.
+  // Skills with the lines of the fixture's two skills in use, which it shows at first, and its help
+  // closed, Checks with its three kinds and the section without kinds, the two forms once a saved value
+  // fills them.
   assert.deepEqual(ALL.slice(ALL.indexOf('#settings') + 1, ALL.indexOf('#settings') + 6), SETTINGS);
   assert.deepEqual(SETTINGS.map((hash) => PAGES.get(hash)), [
-    { selector: '#set-workspaces [data-workspace="fixture"] [data-ws-edit]' }, { selector: '#set-skills .sk-use', text: 'fixture', min: 2 },
+    { selector: '#set-workspaces [data-workspace="fixture"] [data-ws-edit]' },
+    { selector: '#set-skills-body:has([data-sk="used:used"][aria-pressed="true"]):has(.sk-help:not([open])) .sk-use', text: 'fixture', min: 2 },
     { selector: '#set-checks-body:has(.ck-sec + .ck-sec code) .ck-kind', min: 3 },
     { selector: '#set-digest #digest-at', value: true }, { selector: '#set-worklog #worklog-hours', value: true },
   ]);

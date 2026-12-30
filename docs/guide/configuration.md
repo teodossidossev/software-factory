@@ -202,7 +202,7 @@ runs; `npm test` of the factory's own package still caps its test files at 4096 
 | `SF_PLANNING_DIR` | `~/planning` | absolute path | Where `sf planner setup` keeps each workspace's planning copy, `<dir>/<workspace>`, and the planners' prototypes, `<dir>/prototypes/<workspace>/<ticket>/`; a workspace named `prototypes` gets no planning copy. Under your home directory the factory's job sandboxes cannot read it. `sf serve` reads it too, for the prototypes it serves: set it in `machine.env`, since the service copies none from your shell. |
 | `SF_PLANNER_TRUST` | `ask` | `ask`, `auto`, empty | Who accepts Claude Code's trust dialog for a planning copy. `ask`: you do, once per copy, with `sf planner trust <workspace>`; `sf planner start` refuses a copy Claude Code does not trust yet. `auto` is your consent, given once: `sf planner setup`, and `sf planner start` for a copy not trusted yet, open Claude Code in the factory's own planning copy in a terminal of their own and accept the dialog as you would, so Claude Code saves the answer itself; only for the folder `sf planner setup` made, and only while it holds none of the repository's Claude Code configuration. Read by those two commands; anything else stops them (`invalid_config`). |
 | `SF_CONFIG_DIR` | `${XDG_CONFIG_HOME:-~/.config}/software-factory` | path | The folder of `workspaces.json`, `secrets.env`, `machine.env` and `rules/`. Set it in the environment only: a line in a settings file is refused. |
-| `SF_COORDINATOR_WORKSPACE` | `software-factory` | a workspace name | The workspace whose checkout holds your coordinating Claude Code session: the Coordinator column of the Skills page and of `sf skills` shows its skills from `<checkout>/.claude/settings.local.json` ([The Skills page](#the-skills-page)). Not registered: no column (`no_coordinator_workspace`). |
+| `SF_COORDINATOR_WORKSPACE` | `software-factory` | a workspace name | The workspace whose checkout holds your coordinating Claude Code session. Its skill settings are read from `<checkout>/.claude/settings.local.json`: the Skills page has a line at each skill that is not `on` there ([The Skills page](#the-skills-page)), and `sf skills` a column with the setting of every skill. Not registered: no lines and no column (`no_coordinator_workspace`). |
 | `SF_ACTOR` | `chat` in a shell that Claude Code started (`CLAUDECODE` set and not empty), else `user` | `chat`, `user`, empty | Who sends what your `sf` commands ask of `sf serve`: `user`, you yourself, or `chat`, your coordinating Claude Code session. Each accepted request that acts on a job leaves the command and this sender in the job's log, but for Reset, Archive and Merged — archive, which archive the job; what the dashboard sends is always the user's. It is only recorded: it allows and refuses nothing. Unset or empty: `CLAUDECODE` decides, as the default says. Any other value that is not empty: the command is refused before anything is sent (`invalid_config`); `sf info`, `sf watch` and `sf update` do not read it. Set it in the shell or before one command (`SF_ACTOR=user sf pause <workspace> <ticket>`), never in `secrets.env` or `machine.env`, which every `sf` command reads. |
 | `SF_ENV_FILE` | unset: `secrets.env` and `machine.env` in `<config dir>` | path, or empty for none | The one file to read in the place of [the two settings files](#the-settings-files-secretsenv-machineenv). Set it in the environment only: a line in a settings file is refused. |
 | `SF_HANDBOOK` | `factory/HANDBOOK.md` | path | The Handbook served to the Context owner. |
@@ -819,23 +819,31 @@ sf skills                      # the installed skills, the steps that use each, 
 ### The Skills page
 
 The **Skills** page (`#settings/skills`) shows the skills installed on this machine and where each
-is used, on the local and remote dashboard alike. A step's skills are chosen in the workflow files.
-A click on a skill's name shows its `SKILL.md` as plain text in a side panel (Close or Esc).
-Install skills with `npx skills add <source>` in a terminal.
+is used, on the local and remote dashboard alike. It opens on the skills in use; **All** and **Not in
+use** show the others. A click on a skill's name opens its `SKILL.md` as plain text in a row under it,
+one skill at a time. The name again, Close or Esc closes it. Install skills with
+`npx skills add <source>` in a terminal.
 
 The column **Used by** shows the steps that have the skill in the list they go by, with their
 workspaces. A click on a step opens it in Workflow settings, where **YAML** changes its list. A step
 that is off does not count, and neither does a skill that a setting names by its path
-(`last_review_skill`, `SF_PLAN_SKILL`, `SF_REVIEW_SKILL`). Above the table stands the name of a
-workspace whose workflow has a problem, because its steps are not counted. Below it stand the skills
-that a list names and that you have not installed.
+(`last_review_skill`, `SF_PLAN_SKILL`, `SF_REVIEW_SKILL`). Above the filter stand the skills that a
+list names and that you have not installed, each with the steps that go without it, and the name of a
+workspace whose workflow has a problem, because its steps are not counted.
 
-The column **Coordinator** is your own Claude Code session in the factory's
-checkout: the checkout of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by
-default). It is no agent of the workflow. The column shows what Claude Code has on there: its own
-per-project switch, `skillOverrides` in that checkout's `.claude/settings.local.json` (personal,
-not committed). You change it there with Claude Code's `/skills`, and **Refresh** reads it again. When
-the factory cannot read it, the column is left out and the line below the table says why.
+A step's skills are chosen in the workflow files. **How to change the skills of a step**, closed below
+the table, says how. It has a link to the settings of the workspace you last chose there, and
+**Shared settings** for the list that all workspaces share.
+
+A small line at a skill is about your own Claude Code session in the factory's checkout, the
+coordinator: the checkout of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by default).
+It is no agent of the workflow. The line says what Claude Code's own per-project switch does there,
+`skillOverrides` in that checkout's `.claude/settings.local.json` (personal, not committed): "The
+coordinator does not use it" for `off`, "The coordinator sees its name alone" for `name-only`, "Only the
+user can call it" for `user-invocable-only`. A skill that is `on` has no line. You change it there with
+Claude Code's `/skills`, and **Refresh** reads it again. When the factory cannot read it, no skill has
+such a line, and a line below the help says why. `sf skills` shows the setting of every skill in its
+column `coordinator`.
 
 ## Coding rules
 

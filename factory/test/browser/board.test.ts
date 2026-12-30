@@ -481,11 +481,18 @@ browserTest('board: at 1280 px Waiting is narrow with closed Drafts alone and Ne
     await button.click();
     assert.ok(same(await widths(), narrow), JSON.stringify(await widths()));
   }
+  // A search changes the address, and a moment later the browser asks for the tab's icon again. The reload
+  // below would cut that request off, which counts as a failed one, so each search waits for its end.
+  const searchFor = async (words: string): Promise<void> => {
+    const icon = fx.page.waitForEvent('requestfinished', (request) => request.url() === `${fx.url}favicon.svg`);
+    await fx.page.locator('#board-search').fill(words);
+    await icon;
+  };
   // A search that hides all of Needs you leaves it wide.
-  await fx.page.locator('#board-search').fill('a new idea');
+  await searchFor('a new idea');
   await eventually(async () => [(await keysIn(fx, '#list-you')).length, await fx.page.locator('#count-you').innerText()], [0, '0 of 3']);
   assert.ok((await widths())[2]! > you, JSON.stringify(await widths()));
-  await fx.page.locator('#board-search').fill('');
+  await searchFor('');
   // Nothing waits for the user: the other two share the room.
   for (const ticket of [JOBS.gate, JOBS.ready, JOBS.simplify]) {
     const { error: _stop, ...job } = (await fx.jobs.read(WS, ticket))!;
@@ -1155,8 +1162,9 @@ browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the
 });
 
 for (const width of [1280, 360] as const) {
-  browserTest(`top bar: at ${width} px it stays in sight over the week panel of Stats and the panel of Skills; another page or part, chosen in it or reached by Back, closes them, and Stats opens again on its heading`, async (fx) => {
+  browserTest(`top bar: at ${width} px it stays in sight over the week panel of Stats and a SKILL.md open in its row on Skills, which redraws leave as it was read; another page, chosen in it or reached by Back, closes them, and Stats opens on its heading`, async (fx) => {
     await fixtureData(fx);
+    await fx.page.route(/\/api\/skills\/fixture-skill$/, (route) => route.fulfill({ json: { name: 'fixture-skill', text: `# Fixture skill\n\nWhat the fixture skill says.\n${`${'x'.repeat(200)}\n`.repeat(200)}`, truncated: false } }));
     await fx.page.setViewportSize({ width, height: 800 });
     await fx.open('digest');
     const choose = (address: string, item: string): Promise<unknown> => (width < 1100 ? fx.page.locator('#page-select').selectOption(address)
@@ -1198,15 +1206,54 @@ for (const width of [1280, 360] as const) {
     await fx.page.goForward();
     await onHeading();
 
-    const text = fx.page.locator('.sk-panel');
+    const text = fx.page.locator('.sk-read');
     const openText = async (): Promise<void> => {
       await fx.page.locator('[data-sk-open="fixture-skill"]').click();
-      // The panel is drawn anew when its text arrives.
+      // The row is drawn anew when its text arrives.
       await text.getByText('What the fixture skill says.').waitFor();
-      await eventually(async () => [await topOf(fx, '.sk-panel') === await barEnd(fx), await onTop(fx, '#open-new-ticket')], [true, true]);
+      // Right under the skill and as wide as the table, in a page that fits; the bar is over all of it.
+      const measured = await fx.page.evaluate(() => {
+        const [row, table, box] = ['.sk-read', '.sk-table', '.sk-text'].map((selector) => document.querySelector(selector)!);
+        const { left, right } = table!.getBoundingClientRect();
+        const cell = row!.querySelector('td')!.getBoundingClientRect();
+        const skill = document.querySelector('[data-sk-row="fixture-skill"]')!;
+        return {
+          under: row!.previousElementSibling === skill && Math.abs(row!.getBoundingClientRect().top - skill.getBoundingClientRect().bottom) <= 1,
+          across: Math.abs(cell.left - left) <= 1 && Math.abs(cell.right - right) <= 1, scrolls: box!.scrollHeight > box!.clientHeight,
+          sideways: [document.documentElement, ...document.querySelectorAll('#settings, #settings-scroll, #set-skills, #set-skills-body, .sk-box, .sk-table, .sk-text')].filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.id || node.className),
+        };
+      });
+      assert.deepEqual(measured, { under: true, across: true, scrolls: true, sideways: [] });
+      assert.deepEqual([await focus(fx), await onTop(fx, '#open-new-ticket'), await topOf(fx, '#settings') === await barEnd(fx)], ['BUTTON', true, true]);
+    };
+    // The text's scroll, the help and which control has the focus.
+    const reading = (): Promise<unknown[]> => fx.page.evaluate(() => [
+      document.querySelector('.sk-text')!.scrollTop, document.querySelector<HTMLDetailsElement>('.sk-help')!.open, (document.activeElement as HTMLElement).dataset.sk, document.getElementById('settings-scroll')!.scrollTop,
+    ]);
+    const redrawn = async (redraw: () => Promise<void>): Promise<void> => {
+      const old = (await fx.page.locator('.sk-text').elementHandle())!;
+      await redraw();
+      await eventually(() => old.evaluate((node) => node.isConnected), false);
+      await fx.page.locator('.sk-text').waitFor();
     };
     await fx.open('settings/workspaces');
     await choose('settings/skills', 'Skills');
+    await openText();
+    await fx.page.locator('.sk-help > summary').click();
+    await fx.page.locator('.sk-text').focus();
+    // The keys scroll the text. The scroll glides, so what is compared is the text's end.
+    await fx.page.keyboard.press('End');
+    await eventually(() => fx.page.locator('.sk-text').evaluate((node) => node.scrollTop > 0 && node.scrollTop + node.clientHeight >= node.scrollHeight - 1), true);
+    const kept = await reading();
+    assert.deepEqual(kept.slice(1, 3), [true, 'text']);
+    // The server sends the workspaces and the tickets again.
+    await redrawn(async () => fx.dashboard.refreshSetup());
+    assert.deepEqual(await reading(), kept);
+    // A Refresh by the page's own button leaves the focus on it.
+    await redrawn(() => fx.page.locator('#skills-refresh').evaluate((node: HTMLElement) => node.click()));
+    assert.deepEqual(await reading(), kept);
+    await fx.page.keyboard.press('Escape');
+    assert.deepEqual([await text.count(), await fx.page.evaluate(() => (document.activeElement as HTMLElement).dataset.skOpen)], [0, 'fixture-skill']);
     await openText();
     await choose('settings/digest', 'Digest settings');
     assert.deepEqual([await text.count(), hash(fx)], [0, '#settings/digest']);
@@ -1217,6 +1264,28 @@ for (const width of [1280, 360] as const) {
     assert.deepEqual(fx.problems, []);
   });
 }
+
+browserTest('Worklog: at 360 px the table of a day scrolls sideways in its own box to its last column, and the page around it does not', async (fx) => {
+  await fixtureData(fx);
+  await fx.page.setViewportSize({ width: 360, height: 800 });
+  await fx.open('worklog');
+  // The day that waits for approval; the others failed and have no table.
+  await fx.page.locator('#worklog [data-wl="day:2026-12-09"]').click();
+  await fx.page.locator('#worklog .wl-table').waitFor();
+  const measured = await fx.page.evaluate(() => {
+    const table = document.querySelector('#worklog .wl-table')!;
+    const box = table.parentElement!;
+    const wide = box.scrollWidth > box.clientWidth;
+    box.scrollLeft = box.scrollWidth;
+    const inside = Math.round(table.getBoundingClientRect().right) <= Math.round(box.getBoundingClientRect().right);
+    const around: Element[] = [];
+    for (let node = box.parentElement; node !== null; node = node.parentElement) {
+      around.push(node);
+    }
+    return { wide, scrolled: box.scrollLeft > 0, inside, sideways: around.filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.id || node.className || node.tagName) };
+  });
+  assert.deepEqual(measured, { wide: true, scrolled: true, inside: true, sideways: [] });
+});
 
 browserTest('top bar: the menu Settings and the panel about the factory\'s health lie over a page and over the picture of a plan, which begins 8 px under the bar', async (fx) => {
   const tickets = fx.setup.tickets.bind(fx.setup);

@@ -81,8 +81,9 @@ limits:
   technical_failure_retries: 0
 ```
 
-The number counts for jobs started afterwards; a running job keeps the one it started with. The
-Workflow settings page shows it in its **YAML** view, under **The whole workflow in force**.
+The number counts for jobs started afterwards; a running job keeps the one it started with. To see
+it, open the workspace's default workflow from **Settings** › **Workflows**, a page called "Classic in
+garden-app" for example, and choose **YAML**: it stands under **The whole workflow in force**.
 
 ## Decisions: the factory needs your choice
 

@@ -84,13 +84,17 @@ function wfeLink(className: string, text: string, leave: () => void = () => unde
 const wfeAim = (link: HTMLAnchorElement, workspace: string, id: string): void => link.setAttribute('href', `#${wfeHash(workspace, id)}`);
 
 // Once the page that opened the editor has settled, its link takes the focus that is still where the
-// page put it: on the first crumb, or on the heading of the list.
+// page put it: on the first crumb, or on the heading of the list. The list starts anew with its first
+// workspace, so its New workflow or Import can have another address than the one that was opened.
 function wfeReturned(): void {
-  if (wfe.back === null) {
+  const { back } = wfe;
+  if (back === null) {
     return;
   }
   const page = byId(ui.screen === 'workflow' || ui.screen === 'workflows' ? ui.screen : 'workflow-file');
-  const link = [...page.querySelectorAll<HTMLAnchorElement>('a')].find((node) => node.getAttribute('href') === wfe.back && !node.hidden);
+  const mode = ui.screen === 'workflows' && wfe.from === '#workflows' ? new URLSearchParams(back.slice(back.indexOf('?'))).get('mode') : null;
+  const link = [...page.querySelectorAll<HTMLAnchorElement>('a')].find((node) => node.getAttribute('href') === back && !node.hidden)
+    ?? (mode === 'new' || mode === 'import' ? page.querySelector<HTMLAnchorElement>(`[data-wfl="${mode}"]`) ?? undefined : undefined);
   if (link === undefined) {
     return;
   }

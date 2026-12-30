@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Request } from 'playwright';
+import { loadRegistry, saveRegistry } from '../../src/registry.js';
 import { browserTest, eventually, type Fixture, WS } from './support.js';
 
 const BAD_FILE = 'Choose a UTF-8 .yaml file of at most 65,536 bytes.';
@@ -59,7 +60,9 @@ async function withFolder(files: Record<string, string>, work: () => Promise<voi
 browserTest('Import: the chooser gives the name and the exact text, which stays in the browser until Check; Check names the id that differs from the name at its line; Save creates the file, and the page becomes its editor', async (fx) => {
   await withFolder({}, async () => {
     await fx.open('workflows');
-    await fx.page.locator(`#workflows [data-wfl="import ${WS}"]`).click();
+    // With one workspace its name is plain text.
+    assert.deepEqual([await fx.page.locator('#workflows .wfl-for').innerText(), await fx.page.locator('#workflows [data-wfl="pick"]').count()], [WS, 0]);
+    await fx.page.locator('#workflows [data-wfl="import"]').click();
     await part(fx, 'choose').waitFor();
     await eventually(() => focus(fx), 'choose');
     assert.equal(await fx.page.locator('#workflow-file input[type="file"]').getAttribute('accept'), '.yaml');
@@ -89,8 +92,41 @@ browserTest('Import: the chooser gives the name and the exact text, which stays 
     await eventually(() => words(fx), [`Saved workflows/${WS}/my-review.yaml.`]);
     await fx.page.goBack();
     await fx.page.locator(`#workflows [data-wfl="open ${WS} my-review"]`).waitFor();
-    await eventually(() => fx.page.evaluate(() => (document.activeElement as HTMLElement).dataset.wfl ?? ''), `import ${WS}`);
+    await eventually(() => fx.page.evaluate(() => (document.activeElement as HTMLElement).dataset.wfl ?? ''), 'import');
   });
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('Import: the toolbar opens it for the workspace chosen there, whose folder gets the file; back on the list Import has the focus and the choice is the first workspace again', async (fx) => {
+  const other = 'web-shop';
+  const configDir = process.env.SF_CONFIG_DIR!;
+  const registry = await loadRegistry(configDir);
+  const [row] = await fx.setup.workspaces();
+  fx.setup.workspaces = async () => [row!, { ...row!, name: other }];
+  await saveRegistry({ ...registry, workspaces: { ...registry.workspaces, [other]: registry.workspaces[WS]! } }, configDir);
+  try {
+    await fx.open('workflows');
+    const pick = fx.page.locator('#workflows').getByLabel('Workspace for New workflow and Import');
+    assert.deepEqual([await pick.inputValue(), await pick.locator('option').allInnerTexts()], [WS, [WS, other]]);
+    await pick.selectOption(other);
+    assert.deepEqual([await fx.page.locator('#workspace-filter').inputValue(), await fx.page.locator('#workflows .wfl-entry .wfl-row').count()], ['', 2]);
+    await fx.page.getByRole('link', { name: `Import a workflow into ${other}` }).click();
+    await eventually(() => focus(fx), 'choose');
+    assert.deepEqual([hash(fx), await fx.page.locator('#workflow-file .jhead .t2').innerText()], [`#workflows?ws=${other}&mode=import`, other]);
+    await choose(fx, 'mine.yaml', steps('mine'));
+    await eventually(() => setup(fx), ['mine.yaml', 'mine', []]);
+    await part(fx, 'go').click();
+    await part(fx, 'save').click();
+    await eventually(() => words(fx), [`Saved workflows/${other}/mine.yaml.`]);
+    assert.equal(await readFile(join(configDir, 'workflows', other, 'mine.yaml'), 'utf8'), steps('mine'));
+    await fx.page.goBack();
+    await fx.page.locator(`#workflows [data-wfl="open ${other} mine"]`).waitFor();
+    await eventually(() => fx.page.evaluate(() => (document.activeElement as HTMLElement).dataset.wfl ?? ''), 'import');
+    assert.deepEqual([await pick.inputValue(), await fx.page.locator('#workflows [data-wfl="import"]').getAttribute('href')], [WS, `#${IMPORT}`]);
+  } finally {
+    await saveRegistry(registry, configDir);
+    await rm(join(configDir, 'workflows', other), { recursive: true, force: true });
+  }
   assert.deepEqual(fx.problems, []);
 });
 

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { Page } from 'playwright';
 import type { DigestRecord } from '../../src/digest-run.js';
 import type { EventRecord } from '../../src/jobs.js';
+import { loadRegistry, saveRegistry } from '../../src/registry.js';
 import { browserTest, contrast, eventually, type Fixture, JOBS, WS } from './support.js';
 
 interface Colours {
@@ -125,7 +126,43 @@ const DIGEST: DigestRecord = {
   cost_usd: 0.31, error: null, notes: [], counts: { landed: 0, live_branches: 0, impact: 0 }, in_progress: [],
 };
 
-browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the tools of Digest, Worklog and Workflow settings stay in the window, and so do the crumbs of Workflow settings', async (fx) => {
+browserTest('page heads: a long name of a workspace and of its default, with words or without a place to break, is there in full in the heading and the crumbs of the settings, at 320, 375, 767, 1280 and 2000 px', async (fx) => {
+  const configDir = process.env.SF_CONFIG_DIR!;
+  const registry = await loadRegistry(configDir);
+  const other = `workspace-${'long-'.repeat(8)}name`;
+  await saveRegistry({ ...registry, workspaces: { ...registry.workspaces, [other]: registry.workspaces[WS]! } }, configDir);
+  const folder = join(configDir, 'workflows');
+  await mkdir(join(folder, other), { recursive: true });
+  try {
+    for (const id of [`read-${'the-very-long-guide-'.repeat(4)}twice`, `r${'x'.repeat(95)}`]) {
+      await writeFile(join(folder, other, `${id}.yaml`), `schema_version: 1\nid: ${id}\nflow:\n  id: steps\n  kind: sequential\n  children:\n    - {id: ready, action: ask, text: "Is this ready?"}\n`);
+      await writeFile(join(folder, `${other}.yaml`), `schema_version: 1\nextends: ${id}\n`);
+      const name = `R${id.slice(1).replaceAll('-', ' ')} in ${other}`;
+      for (const width of [320, 375, 767, 1280, 2000] as const) {
+        await fx.page.setViewportSize({ width, height: 900 });
+        await fx.page.goto('about:blank');
+        await fx.open(`workflow?ws=${other}`);
+        await eventually(() => fx.page.locator('#workflow .jhead .title').textContent(), name);
+        const head = await fx.page.evaluate(() => {
+          const node = document.querySelector<HTMLElement>('#workflow .jhead')!;
+          const parts = ['.title', '.crumbs > :last-child', '.t2 > span', '.tools'].map((selector) => node.querySelector<HTMLElement>(selector)!);
+          return {
+            crumb: parts[1]!.textContent, page: document.documentElement.scrollWidth <= innerWidth && node.scrollWidth <= node.clientWidth,
+            whole: parts.map((part) => part.scrollWidth <= part.clientWidth + 1 || getComputedStyle(part).display === 'inline'),
+            inside: parts.map((part) => part.getBoundingClientRect()).every(({ left, right }) => left >= 0 && right <= innerWidth),
+          };
+        });
+        assert.deepEqual(head, { crumb: name, page: true, whole: [true, true, true, true], inside: true }, `${id} at ${width} px`);
+      }
+    }
+  } finally {
+    await saveRegistry(registry, configDir);
+    await rm(join(folder, other), { recursive: true, force: true });
+    await rm(join(folder, `${other}.yaml`), { force: true });
+  }
+});
+
+browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the tools of Digest, Worklog and the settings of a workflow stay in the window, and so do the crumbs of these settings', async (fx) => {
   fx.digests.records.push(DIGEST);
   for (const width of [320, 375, 767, 1440, 2000] as const) {
     await fx.page.setViewportSize({ width, height: 900 });

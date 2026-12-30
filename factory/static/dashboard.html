@@ -241,8 +241,8 @@
        warnings and the jobs (reports.js). -->
   <section id="stats" hidden aria-label="Stats"><div id="stats-view" class="st-view"></div></section>
 
-  <!-- The page Workflows (workflows.js): the settings for all workspaces, then each registered workspace
-       with its workflows, for the workspace of the bar. -->
+  <!-- The page Workflows (workflows.js), for the workspace of the bar: the ways to a new workflow and to
+       the shared settings, the user's own workflows by workspace, then each one of the factory once. -->
   <section id="workflows" hidden aria-label="Workflows">
     <header class="jhead">
       <div class="t1"><h2 class="title" tabindex="-1">Workflows</h2></div>
@@ -259,14 +259,15 @@
        file (workflow-file-editor.js), and two begin a new one (workflow-file-start.js). -->
   <section id="workflow-file" hidden></section>
 
-  <!-- The page Workflow settings (workflow-view.js), which belongs to Workflows, in three views: Steps, how a ticket reaches main, one rail
+  <!-- The settings of a workspace's default workflow and the shared settings (workflow-view.js, which names
+       the page), a page that belongs to Workflows, in three views: Steps, how a ticket reaches main, one rail
        from the planning through the Start rule and the job (workflow-planning.js) to the part after
        it, the merge and the workspace's messages (workflow-landing.js); Compare workspaces, a table
        with a column for each (workflow-compare.js); and YAML, the workspace's file as text
        (workflow-yaml.js). Beside each the selected step's details (workflow-settings.js) with the
        controls that choose a value (workflow-form.js). All change one draft of the file
        (workflow-editor.js), which one bar saves or undoes. -->
-  <section id="workflow" hidden aria-label="Workflow settings"></section>
+  <section id="workflow" hidden></section>
 
   <!-- The pages of the menu Settings that settings.js shows, one at a time, each from its own heading:
        Workspaces (the rows, Add and Edit), Skills (skills.js), Checks (checks.js), Digest settings

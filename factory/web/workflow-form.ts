@@ -236,7 +236,7 @@ function fmLocked(shown: WfShown, rows: readonly WfSettingRow[]): HTMLElement[] 
   return [el('p', 'err-text fm-note', `These values cannot be changed now: ${ED_TARGET.file(wf.workspace ?? '')} ${line === undefined ? 'does not pass its checks.' : `has an error on line ${line}.`}`)];
 }
 
-// A null key means the inspector is showing “Where you act”.
+// A null key means the inspector is showing “Choose a step”.
 function fmNoteApart(shown: WfShown, key: string | null): HTMLElement[] {
   if (fm.note === null || (key !== null && (fm.note.at === wsRemoveAt(key) || fmPlace(shown, fm.note.at)?.key === key))) {
     return [];

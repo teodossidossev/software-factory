@@ -209,7 +209,7 @@ async function openWithHistory(hash: string, globals: Record<string, unknown> = 
 
 const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/workflows'));
 const root = (page: Page): FakeElement => page.$('workflow');
-// Settings opened from the top bar, then the bare address of Workflow settings, as the link on Skills has it.
+// Settings opened from the top bar, then the bare address of Workflow settings, as the link of that name on Skills has it.
 async function openFromSettings(page: Page): Promise<void> {
   await openSettings(page);
   assert.equal(page.$('settings').hidden, false);
@@ -316,7 +316,7 @@ async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}, overlay: 
   }
 }
 
-test('workflow client: #workflow is Workflow settings: it opens with the focus on its crumb Workflows, which leads to the list, and reads api/workflows; the bar has the one entry Workflows for both; the bar\'s Board and Escape go to the board', async () => {
+test('workflow client: #workflow is the settings of a workspace\'s default: it opens with the focus on its crumb Workflows, which leads to the list, and reads api/workflows; it has no name of a workspace before one is known; the bar has the one entry Workflows for both; the bar\'s Board and Escape go to the board', async () => {
   const page = await openPage('#workflow');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('stats').hidden], [false, true, true]);
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
@@ -372,6 +372,45 @@ test('workflow client: #workflow is Workflow settings: it opens with the focus o
   }
 });
 
+// What the settings are called: in the heading, the crumbs, the label of the page, the narrow select and the tab.
+const settingsNames = (page: Page): unknown[] => [root(page).querySelector('.jhead .title')!.textContent, root(page).querySelector('.crumbs')!.textContent, root(page).getAttribute('aria-label'), page.$('page-none').textContent, page.document.title];
+const namesOf = (name: string): unknown[] => [name, `Workflows›${name}`, name, `Workflows › ${name}`, `${name} · Software Factory`];
+
+test('workflow client: the settings are named by the default that was read: "Default workflow in <workspace>" while it is read, after a failed read and where it cannot be told; the shared page is "Shared settings"; a late answer names nothing', async () => {
+  const page = await openPage('#workflow?ws=app');
+  assert.deepEqual(settingsNames(page), namesOf('Default workflow in app'));
+  reads(page)[0]!.respond(200, answer(appSelection()));
+  await page.flush();
+  assert.deepEqual(settingsNames(page), namesOf('Classic in app'));
+  // Another workspace: its name at once, and the older answer changes nothing.
+  await pickEntry(page, 'web');
+  const late = reads(page).at(-1)!;
+  assert.deepEqual(settingsNames(page), namesOf('Default workflow in web'));
+  await pickEntry(page, '_shared');
+  assert.deepEqual(settingsNames(page), namesOf('Shared settings'));
+  late.respond(200, answer(webSelection()));
+  await page.flush();
+  assert.deepEqual(settingsNames(page), namesOf('Shared settings'));
+  reads(page).at(-1)!.respond(200, answer({ ...appSelection(), workspace: '_shared' }));
+  await page.flush();
+  assert.deepEqual(settingsNames(page), namesOf('Shared settings'));
+  // An own file names itself and not the template that it extends.
+  await pickEntry(page, 'app');
+  reads(page).at(-1)!.respond(200, answer({ ...appSelection(), own_file: 'workflows/app/my_review.yaml' }));
+  await page.flush();
+  assert.deepEqual(settingsNames(page), namesOf('My review in app'));
+
+  const failed = await openPage('#workflow?ws=web');
+  reads(failed)[0]!.respond(500, '');
+  await failed.flush();
+  assert.deepEqual([settingsNames(failed), body(failed).querySelectorAll('button').map((node) => node.textContent)], [namesOf('Default workflow in web'), ['Retry']]);
+  body(failed).querySelector('button')!.click();
+  await failed.flush();
+  reads(failed).at(-1)!.respond(200, answer({ workspace: 'web', state: 'invalid', diagnostic: { message: 'Unknown template step.', file: 'workflows/web.yaml', line: 4, column: 3, problems: 1 } }));
+  await failed.flush();
+  assert.deepEqual(settingsNames(failed), namesOf('Default workflow in web'));
+});
+
 // The list of the workflows (workflows.js).
 const CLASSIC_ROW = { id: 'classic', description: 'Implement, Fix', code: true, default: true, problem: null as string | null, source: 'template', changed_at: null as string | null, exportable: false, follows_shared: false, follows_default: false };
 // Noon of that day in the test's own time zone, which is the page's too.
@@ -389,7 +428,23 @@ const LISTED = [
 const listReads = (page: Page): FetchRequest[] => page.requests.filter(({ path }) => path === 'api/workflow-list');
 const list = (page: Page): FakeElement => page.$('workflows');
 const listStatus = (page: Page): string | null => (page.$('workflows-status').hidden ? null : page.$('workflows-status').textContent);
-const sectionNames = (page: Page): string[] => list(page).querySelectorAll('.wfl-sec h3').map((title) => title.textContent);
+// Each card with its workspaces: those that have a group, or a line under a workflow of the factory.
+const sectionNames = (page: Page): string[] => list(page).querySelectorAll('.wfl-sec')
+  .map((card) => `${card.querySelector('h3')!.textContent}: ${[...new Set(card.querySelectorAll('h4, .wfl-entry .wfl-about a').map((each) => each.textContent))].join(', ')}`);
+const LISTED_NAMES = ['Your own: app', 'Comes with the factory: web, app'];
+// What a row says, in order, and its controls by their accessible names; the ones in More follow it.
+const rowSays = (row: FakeElement): unknown[] => [
+  row.querySelector('.wfl-about')!.children.map((part) => (part as FakeElement).textContent),
+  row.querySelectorAll('.wfl-acts button, .wfl-acts a').map((action) => [action.textContent, action.getAttribute('aria-label')]),
+];
+const rowsIn = (page: Page, card: 'own' | 'factory'): FakeElement[] => list(page).querySelectorAll('.wfl-sec').filter((section) => section.dataset.card === card).flatMap((section) => section.querySelectorAll('.wfl-row'));
+const inBar = (page: Page, key: string): FakeElement | undefined => list(page).querySelector('.wfl-bar')?.querySelectorAll('[data-wfl]').find((node) => node.dataset.wfl === key);
+// The workspace that New workflow and Import are for: how it is named, and where the two lead.
+const targetOf = (page: Page): unknown[] => [
+  inBar(page, 'pick') === undefined ? list(page).querySelector('.wfl-for')!.textContent : [inBar(page, 'pick')!.value, ...inBar(page, 'pick')!.querySelectorAll('option').map((option) => option.textContent)],
+  ...['new', 'import'].map((key) => [inBar(page, key)!.getAttribute('aria-label'), inBar(page, key)!.getAttribute('href')]),
+];
+const waysTo = (name: string): unknown[] => [[`New workflow in ${name}`, `#workflows?ws=${name}&mode=new`], [`Import a workflow into ${name}`, `#workflows?ws=${name}&mode=import`]];
 const answerList = async (page: Page, workspaces: unknown = LISTED, read: FetchRequest = listReads(page).at(-1)!): Promise<void> => {
   read.respond(200, { workspaces });
   await page.flush();
@@ -422,33 +477,35 @@ async function openEarly(): Promise<Page> {
   return page;
 }
 
-test('workflow list: Workflows of the menu and of the page select opens #workflows with the focus on its heading and reads the workflows; a row says its name, mark, description, problem and source, and offers New ticket, Export, Make default when it can be used and Delete for a file of the workspace, neither of them for the default', async () => {
+test('workflow list: Workflows of the menu and of the page select opens #workflows with the focus on its heading and reads the workflows; the user\'s own stand first under their workspace, then those of the factory; a row says its name, mark, description and problem, and offers New ticket, and in More Export, Make default when it can be used and Delete for a file of the workspace, neither of them for the default; one action without New ticket stands in the row', async () => {
   const page = await openList();
   assert.deepEqual([page.location.hash, list(page).hidden, root(page).hidden, page.document.activeElement?.textContent, page.document.title], ['#workflows', false, true, 'Workflows', 'Workflows · Software Factory']);
   assert.equal(list(page).querySelector('.t2')!.textContent, 'The steps a ticket goes through. Each workspace has a default and can have others.');
   assert.deepEqual([listStatus(page), listReads(page).length, sectionNames(page)], ['Reading workflows…', 1, []]);
   await answerList(page);
-  assert.deepEqual([listStatus(page), sectionNames(page), page.document.activeElement?.textContent], [null, ['All workspaces', 'app', 'web'], 'Workflows']);
-  const [shared, app, web] = list(page).querySelectorAll('.wfl-sec') as [FakeElement, FakeElement, FakeElement];
-  assert.deepEqual([shared.querySelector('p')!.textContent, shared.querySelector('a')!.getAttribute('href')], ['Settings for all workspacesThese settings hold for workspaces that use them.', '#workflow?ws=_shared']);
-  // Name and mark, then what the row says of it, then its actions by their accessible names.
-  const rows = (section: FakeElement): unknown[] => section.querySelectorAll('.wfl-row').map((row) => [
-    row.querySelector('.wfl-about')!.children.map((part) => (part as FakeElement).textContent), row.querySelectorAll('.wfl-acts button, .wfl-acts a').map((action) => [action.textContent, action.getAttribute('aria-label')]),
-  ]);
-  assert.deepEqual(rows(app), [
-    [['Classic', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in app'], ['Make default', 'Make default: Classic in app']]],
-    [['My review default', 'Reads it.', 'Changed 4 Dec 2026'], [['New ticket', 'New ticket with My review in app'], ['Export', 'Export My review from app']]],
-    [['Broken', 'This workflow could not be loaded.', 'Changed 4 Dec 2026'], [['Export', 'Export Broken from app'], ['Delete', 'Delete Broken from app']]],
+  assert.deepEqual([listStatus(page), sectionNames(page), page.document.activeElement?.textContent], [null, LISTED_NAMES, 'Workflows']);
+  assert.deepEqual([inBar(page, 'shared')!.textContent, inBar(page, 'shared')!.getAttribute('href'), list(page).querySelectorAll('.wfl-bar').length], ['Shared settings', '#workflow?ws=_shared', 1]);
+  const more = (name: string): string[] => ['More', `More for ${name}`];
+  assert.deepEqual(rowsIn(page, 'own').map(rowSays), [
+    [['My review default', 'Reads it.'], [['New ticket', 'New ticket with My review in app'], more('My review in app'), ['Export', 'Export My review from app']]],
+    [['Broken', 'This workflow could not be loaded.'], [more('Broken in app'), ['Export', 'Export Broken from app'], ['Delete', 'Delete Broken from app']]],
     [['Linked', 'This workflow could not be loaded.'], [['Delete', 'Delete Linked from app']]],
     [['My Notes.yaml', 'This workflow file has an invalid name.'], []],
   ]);
-  assert.deepEqual(rows(web), [[['Classic default', 'Implement, Fix', 'comes with the factory'], [['New ticket', 'New ticket with Classic in web']]]]);
-  // The default's name leads to the settings of its workspace, every other one to its page, also one
-  // that cannot be used. An invalid name is no link.
-  assert.deepEqual([app, web].map((section) => section.querySelectorAll('.wfl-about a').map((link) => [link.textContent, link.getAttribute('href')])), [
-    [['Classic', '#workflows?ws=app&id=classic'], ['My review', '#workflow?ws=app'], ['Broken', '#workflows?ws=app&id=broken'], ['Linked', '#workflows?ws=app&id=linked']], [['Classic', '#workflow?ws=web']],
+  // Both workspaces under the one name and description, the one that has it as the default first.
+  const [entry] = list(page).querySelectorAll('.wfl-entry') as [FakeElement];
+  assert.deepEqual([list(page).querySelectorAll('.wfl-entry').length, entry.children.slice(0, 2).map((part) => (part as FakeElement).textContent)], [1, ['Classic', 'Implement, Fix']]);
+  assert.deepEqual(rowsIn(page, 'factory').map(rowSays), [
+    [['Its settings in web default'], [['New ticket', 'New ticket with Classic in web']]],
+    [['In app'], [['New ticket', 'New ticket with Classic in app'], more('Classic in app'), ['Make default', 'Make default: Classic in app']]],
   ]);
-  assert.deepEqual(app.querySelectorAll('[download]').map((link) => link.getAttribute('href')), ['api/workflow-export?workspace=app&id=my_review', 'api/workflow-export?workspace=app&id=broken']);
+  // The default leads to the settings of its workspace and has their name, every other one leads to its
+  // page, also one that cannot be used. An invalid name is no link.
+  assert.deepEqual((['own', 'factory'] as const).map((card) => rowsIn(page, card).flatMap((row) => row.querySelectorAll('.wfl-about a')).map((link) => [link.textContent, link.getAttribute('aria-label'), link.getAttribute('href')])), [
+    [['My review', 'My review in app', '#workflow?ws=app'], ['Broken', null, '#workflows?ws=app&id=broken'], ['Linked', null, '#workflows?ws=app&id=linked']],
+    [['web', 'Classic in web', '#workflow?ws=web'], ['app', 'Classic in app', '#workflows?ws=app&id=classic']],
+  ]);
+  assert.deepEqual(list(page).querySelectorAll('[download]').map((link) => link.getAttribute('href')), ['api/workflow-export?workspace=app&id=my_review', 'api/workflow-export?workspace=app&id=broken']);
 
   const narrow = await openPage('#stats');
   narrow.$('page-select').value = 'workflows';
@@ -457,37 +514,107 @@ test('workflow list: Workflows of the menu and of the page select opens #workflo
   assert.deepEqual([narrow.location.hash, narrow.document.activeElement?.textContent, narrow.$('page-select').value], ['#workflows', 'Workflows', 'workflows']);
 });
 
-test('workflow list: a workflow that starts from the default says so in front of the day it changed and offers no Make default; with a fault its row keeps the words, the reason and Delete', async () => {
+test('workflow list: a workflow that starts from the default says so and offers no Make default; with a fault its row keeps the words, the reason and Delete; no row says where a workflow comes from or when it changed', async () => {
   const page = await openList();
   const quick = { ...CLASSIC_ROW, id: 'quick_check', default: false, source: 'own', changed_at: FILE_CHANGED, exportable: true, follows_default: true };
   await answerList(page, [{ workspace: 'app', rows: [CLASSIC_ROW, quick, { ...quick, id: 'faulty', description: '', problem: 'This workflow could not be loaded.' }] }, LISTED[1]]);
-  const [, app] = list(page).querySelectorAll('.wfl-sec') as [FakeElement, FakeElement];
-  assert.deepEqual(app.querySelectorAll('.wfl-row').slice(1).map((row) => [
-    row.querySelector('.wfl-about')!.children.map((part) => (part as FakeElement).textContent), row.querySelectorAll('.wfl-acts button, .wfl-acts a').map((action) => action.textContent),
-  ]), [
-    [['Quick check', 'Implement, Fix', 'Starts from the default · Changed 4 Dec 2026'], ['New ticket', 'Export', 'Delete']],
-    [['Faulty', 'This workflow could not be loaded.', 'Starts from the default · Changed 4 Dec 2026'], ['Export', 'Delete']],
+  assert.deepEqual(rowsIn(page, 'own').map((row) => [row.querySelector('.wfl-about')!.children.map((part) => (part as FakeElement).textContent), row.querySelectorAll('.wfl-acts button, .wfl-acts a').map((action) => action.textContent)]), [
+    [['Quick check', 'Implement, Fix', 'Starts from the default'], ['New ticket', 'More', 'Export', 'Delete']],
+    [['Faulty', 'This workflow could not be loaded.', 'Starts from the default'], ['More', 'Export', 'Delete']],
   ]);
+  assert.doesNotMatch(page.$('workflows-list').textContent, /comes with the factory|Changed|2026/);
 });
 
-test('workflow list: the day of a changed file is the one of the browser\'s own calendar, also where UTC has another', async () => {
-  const zone = process.env.TZ;
-  try {
-    for (const [tz, changed_at, day] of [
-      ['Pacific/Kiritimati', '2026-12-04T12:00:00.000Z', '5 Dec 2026'], ['America/Los_Angeles', '2026-12-05T02:00:00.000Z', '4 Dec 2026'], ['UTC', '2026-12-04T12:00:00.000Z', '4 Dec 2026'],
-    ] as const) {
-      process.env.TZ = tz;
-      const page = await openList();
-      await answerList(page, [{ workspace: 'app', rows: [{ ...CLASSIC_ROW, id: 'my_review', source: 'own', changed_at, exportable: true }] }, LISTED[1]]);
-      assert.equal(list(page).querySelector('.wfl-about .muted')!.textContent, `Changed ${day}`, tz);
-    }
-  } finally {
-    if (zone === undefined) {
-      delete process.env.TZ;
-    } else {
-      process.env.TZ = zone;
-    }
-  }
+test('workflow list: a workflow of the factory stands once with the first description that the list gives and is marked once when it is every default, else at each workspace that has it so; the line of a workspace says its own description and fault', async () => {
+  const page = await openList();
+  const row = (id: string, isDefault: boolean, extra: object = {}): object => ({ ...CLASSIC_ROW, id, default: isDefault, description: `The words of ${id}.`, ...extra });
+  await registered(page, 'app', 'web', 'more');
+  await answerList(page, [
+    { workspace: 'app', rows: [row('audit', false, { description: '' }), row('classic', false), row('nobodys', false)] },
+    { workspace: 'web', rows: [row('audit', false, { description: 'Reads the code.' }), row('classic', true, { description: 'Other words.' }), row('nobodys', false, { problem: 'This workflow names a skill that is not installed.' })] },
+    { workspace: 'more', rows: [row('all', true)] },
+  ]);
+  const says = (): unknown[] => list(page).querySelectorAll('.wfl-entry').map((entry) => [
+    ...entry.children.slice(0, -1).map((part) => (part as FakeElement).textContent), entry.querySelectorAll('.wfl-about').map((about) => about.children.map((part) => (part as FakeElement).textContent)),
+  ]);
+  // The default of app is of no workflow in its list: its settings cannot be read, so it has a group.
+  assert.deepEqual(sectionNames(page), ['Your own: app', 'Comes with the factory: app, web, more']);
+  assert.deepEqual(says(), [
+    ['Audit', 'Reads the code.', [['In app'], ['In web']]],
+    ['Classic', 'The words of classic.', [['Its settings in web default', 'Other words.'], ['In app']]],
+    ['Nobodys', 'The words of nobodys.', [['In app'], ['In web', 'This workflow names a skill that is not installed.']]],
+    ['All default', 'The words of all.', [['Its settings in more']]],
+  ]);
+  // A line that has only a fault and no action has no empty place for one.
+  assert.deepEqual(rowsIn(page, 'factory').map((line) => line.querySelectorAll('.wfl-acts').length), [1, 1, 1, 1, 1, 0, 1]);
+  // Every default among the workspaces that the page shows: the mark goes to the name.
+  await filterTo(page, 'web');
+  assert.deepEqual(says()[1], ['Classic default', 'Other words.', [['Its settings in web']]]);
+  assert.deepEqual(sectionNames(page), ['Comes with the factory: web']);
+});
+
+test('workflow list: an own workflow with the ID of one of the factory stands in the group of its workspace; a workspace without a default in its list, or without a list, has a group with the link to its settings', async () => {
+  const page = await openList();
+  await registered(page, 'app', 'web', 'more');
+  await answerList(page, [
+    { workspace: 'app', rows: [{ ...CLASSIC_ROW, source: 'own', description: 'Mine.', exportable: true }] }, { workspace: 'web', rows: [{ ...CLASSIC_ROW, default: false }] }, { workspace: 'more', rows: null },
+  ]);
+  assert.deepEqual(sectionNames(page), ['Your own: app, web, more', 'Comes with the factory: web']);
+  const groups = list(page).querySelectorAll('.wfl-group').map((group) => group.children.map((part) => (part as FakeElement).textContent));
+  assert.deepEqual([groups[0]!.length, groups.slice(1)], [2, [['web', 'Default workflow in web'], ['more', 'Default workflow in more', 'This workspace\'s workflows could not be read.']]]);
+  assert.deepEqual([['web'], ['more']].map(([name]) => list(page).querySelectorAll('a').find((link) => link.dataset.wfl === `settings ${name}`)!.getAttribute('href')), ['#workflow?ws=web', '#workflow?ws=more']);
+  assert.deepEqual(rowSays(rowsIn(page, 'own')[0]!)[0], ['Classic default', 'Mine.']);
+  // Without an own workflow and with a default everywhere there is no "Your own".
+  await filterTo(page, 'web');
+  assert.deepEqual(sectionNames(page), ['Your own: web', 'Comes with the factory: web']);
+});
+
+test('workflow list: the toolbar is for the workspace of the bar, and offers a choice while the bar shows several; the choice starts with the first of the list, changes no filter, and lasts until the bar changes, the page is left or the workspace is gone', async () => {
+  const page = await openList();
+  await answerList(page);
+  await filterTo(page, 'web');
+  assert.deepEqual([targetOf(page), sectionNames(page)], [['web', ...waysTo('web')], ['Comes with the factory: web']]);
+  await filterTo(page, '');
+  assert.deepEqual(targetOf(page), [['app', 'app', 'web'], ...waysTo('app')]);
+  const choose = async (name: string): Promise<void> => {
+    const pick = inBar(page, 'pick')!;
+    pick.focus();
+    pick.value = name;
+    pick.dispatch('change');
+    await page.flush();
+  };
+  await choose('web');
+  assert.deepEqual([targetOf(page), sectionNames(page), page.$('workspace-filter').value, page.document.activeElement === inBar(page, 'pick'), listReads(page).length], [[['web', 'app', 'web'], ...waysTo('web')], LISTED_NAMES, '', true, 1]);
+  // A redraw keeps it, with the focus; a list without the workspace starts anew.
+  await registered(page, 'api', 'app', 'web');
+  await answerList(page, [{ workspace: 'api', rows: [CLASSIC_ROW] }, ...LISTED]);
+  assert.deepEqual(targetOf(page), [['web', 'api', 'app', 'web'], ...waysTo('web')]);
+  await registered(page, 'api', 'app');
+  await answerList(page, [{ workspace: 'api', rows: [CLASSIC_ROW] }, LISTED[0]]);
+  assert.deepEqual(targetOf(page), [['api', 'api', 'app'], ...waysTo('api')]);
+  await choose('app');
+  await filterTo(page, 'api');
+  assert.deepEqual(targetOf(page), ['api', ...waysTo('api')]);
+  await filterTo(page, '');
+  assert.deepEqual(targetOf(page), [['api', 'api', 'app'], ...waysTo('api')]);
+  await choose('app');
+  page.$('open-board').click();
+  page.$('menu-workflows').closest('a')!.click();
+  await page.flush();
+  await answerList(page, [{ workspace: 'api', rows: [CLASSIC_ROW] }, LISTED[0]]);
+  assert.deepEqual(targetOf(page), [['api', 'api', 'app'], ...waysTo('api')]);
+  // An answer without any workspace drops the choice too.
+  await choose('app');
+  await registered(page);
+  await answerList(page, []);
+  assert.equal(inBar(page, 'pick'), undefined);
+  await registered(page, 'api', 'app');
+  await answerList(page, [{ workspace: 'api', rows: [CLASSIC_ROW] }, LISTED[0]]);
+  assert.deepEqual(targetOf(page), [['api', 'api', 'app'], ...waysTo('api')]);
+  // One registered workspace is no choice, also when the bar shows all.
+  await registered(page, 'app');
+  await answerList(page, [LISTED[0]]);
+  assert.deepEqual([targetOf(page), page.$('workspace-filter').value], [['app', ...waysTo('app')], '']);
 });
 
 test('workflow list: the links to the settings of the default and of all workspaces open that page, whose crumb leads back; each entry reads again, also with Back', async () => {
@@ -511,7 +638,7 @@ test('workflow list: the links to the settings of the default and of all workspa
   assert.equal(page.location.hash, '#board');
 });
 
-test('workflow list: it shows the workspace that the bar has chosen, on entry and while it is open, without another read; an unreadable section stands beside the others', async () => {
+test('workflow list: it shows the workspace that the bar has chosen, on entry and while it is open, without another read; a workspace that could not be read stands beside the others', async () => {
   const page = await openPage('#board');
   await registered(page, 'app', 'web');
   await filterTo(page, 'web');
@@ -519,12 +646,12 @@ test('workflow list: it shows the workspace that the bar has chosen, on entry an
   page.window.dispatch('hashchange');
   await page.flush();
   await answerList(page, [{ workspace: 'app', rows: null }, LISTED[1]]);
-  assert.deepEqual([sectionNames(page), page.$('workspace-filter').hidden, page.$('workspace-filter').value], [['web'], false, 'web']);
+  assert.deepEqual([sectionNames(page), page.$('workspace-filter').hidden, page.$('workspace-filter').value], [['Comes with the factory: web'], false, 'web']);
   await filterTo(page, '');
-  assert.deepEqual(list(page).querySelectorAll('.wfl-sec').map((section) => section.querySelectorAll('.err-text').map((line) => line.textContent)), [[], ['This workspace\'s workflows could not be read.'], []]);
-  assert.deepEqual([sectionNames(page), list(page).querySelectorAll('.wfl-row').length], [['All workspaces', 'app', 'web'], 1]);
+  assert.deepEqual(list(page).querySelectorAll('.wfl-sec').map((section) => section.querySelectorAll('.err-text').map((line) => line.textContent)), [['This workspace\'s workflows could not be read.'], []]);
+  assert.deepEqual([sectionNames(page), list(page).querySelectorAll('.wfl-row').length], [['Your own: app', 'Comes with the factory: web'], 1]);
   await filterTo(page, 'app');
-  assert.deepEqual([sectionNames(page), listReads(page).length, page.location.hash], [['app'], 1, '#workflows']);
+  assert.deepEqual([sectionNames(page), listReads(page).length, page.location.hash], [['Your own: app'], 1, '#workflows']);
   // A redraw of the bar leaves the list and the focus in it alone.
   await filterTo(page, 'web');
   const button = list(page).querySelector('.wfl-acts button')!;
@@ -559,7 +686,64 @@ test('workflow list: a failed read, also one of another shape, offers Try again;
   page.$('menu-workflows').closest('a')!.click();
   await registered(page);
   await answerList(page, []);
-  assert.deepEqual([listStatus(page), page.$('workflows-list').textContent], [null, 'No workspace is registered: add one under Workspaces.']);
+  assert.deepEqual([listStatus(page), page.$('workflows-list').textContent, list(page).querySelector('.wfl-bar')], [null, 'No workspace is registered: add one under Workspaces.', null]);
+});
+
+// The key and what it leaves: whether the browser may do its own part, the open menu and the focus.
+const pressKey = (page: Page, key: string): boolean => page.key(key).defaultPrevented;
+const openMenus = (page: Page): string[] => list(page).querySelectorAll('.wfl-more').filter((more) => !more.querySelector('.navmenu')!.hidden).map((more) => more.querySelector('button')!.dataset.wfl!);
+
+test('workflow list: More opens with a click, Down and Up, its keys are those of the bar\'s menu, and Tab, Escape, another menu and a click outside close it; Export leaves the focus on More, or on itself where it stands in the row', async () => {
+  const page = await openList();
+  await answerList(page, [{ workspace: 'app', rows: [CLASSIC_ROW, { ...CLASSIC_ROW, id: 'mine', default: false, source: 'own', exportable: true }, { ...CLASSIC_ROW, id: 'worn', default: false, source: 'template', problem: 'No.', exportable: true }] }, { workspace: 'web', rows: [CLASSIC_ROW, { ...CLASSIC_ROW, id: 'notes', default: false, source: 'own' }] }]);
+  const at = (): string | undefined => page.document.activeElement?.dataset.wfl;
+  const more = (): FakeElement => list(page).querySelectorAll('button').find((node) => node.dataset.wfl === 'more app mine')!;
+  const menu = more().parentElement!.querySelector('.navmenu')!;
+  assert.deepEqual([more().getAttribute('aria-haspopup'), more().getAttribute('aria-expanded'), menu.getAttribute('role'), menu.children.map((node) => [(node as FakeElement).getAttribute('role'), (node as FakeElement).getAttribute('tabindex')])], ['menu', 'false', 'menu', Array(3).fill(['menuitem', '-1'])]);
+  // Enter and Space are the button's own click.
+  more().focus();
+  more().click();
+  assert.deepEqual([openMenus(page), more().getAttribute('aria-expanded'), at()], [['more app mine'], 'true', 'export app mine']);
+  for (const [key, focus] of [['ArrowDown', 'default app mine'], ['ArrowDown', 'delete app mine'], ['ArrowDown', 'export app mine'], ['ArrowUp', 'delete app mine'], ['Home', 'export app mine'], ['End', 'delete app mine']] as const) {
+    assert.deepEqual([pressKey(page, key), at()], [true, focus], key);
+  }
+  pressKey(page, 'Escape');
+  assert.deepEqual([openMenus(page), more().getAttribute('aria-expanded'), at(), page.location.hash], [[], 'false', 'more app mine', '#workflows']);
+  for (const [key, focus] of [['ArrowDown', 'export app mine'], ['ArrowUp', 'delete app mine']] as const) {
+    assert.deepEqual([pressKey(page, key), openMenus(page), at()], [true, ['more app mine'], focus], key);
+    // Tab goes on from the button by the browser's own step.
+    assert.deepEqual([pressKey(page, 'Tab'), openMenus(page), at()], [false, [], 'more app mine'], key);
+  }
+  more().click();
+  page.$('workflows-status').click();
+  assert.deepEqual(openMenus(page), []);
+  more().click();
+  list(page).querySelectorAll('button').find((node) => node.dataset.wfl === 'more web notes')!.click();
+  assert.deepEqual([openMenus(page), at()], [['more web notes'], 'default web notes']);
+  // A redraw keeps the menu with its focus, and a list without the row closes it.
+  await registered(page, 'app', 'web', 'more');
+  const again = [{ workspace: 'app', rows: [CLASSIC_ROW] }, { workspace: 'web', rows: [CLASSIC_ROW] }, { workspace: 'more', rows: [CLASSIC_ROW] }];
+  await answerList(page, again);
+  assert.deepEqual([openMenus(page), page.document.activeElement?.textContent], [[], 'Workflows']);
+
+  // Space chooses, as Enter does by itself on a link or a button.
+  const next = await openList();
+  await answerList(next, [{ workspace: 'app', rows: [CLASSIC_ROW, { ...CLASSIC_ROW, id: 'mine', default: false, source: 'own', exportable: true }, { ...CLASSIC_ROW, id: 'worn', default: false, problem: 'No.', source: 'template', exportable: true }] }, LISTED[1]]);
+  const own = list(next).querySelectorAll('button').find((node) => node.dataset.wfl === 'more app mine')!;
+  own.focus();
+  pressKey(next, 'ArrowDown');
+  assert.deepEqual([pressKey(next, ' '), openMenus(next), next.document.activeElement === own], [true, [], true]);
+  const direct = list(next).querySelectorAll('a').find((node) => node.dataset.wfl === 'export app worn')!;
+  assert.deepEqual([direct.getAttribute('role'), direct.closest('.wfl-more')], [null, null]);
+  direct.focus();
+  direct.click();
+  assert.ok(next.document.activeElement === direct);
+  // A choice of a question closes it, and the question has the focus.
+  own.focus();
+  pressKey(next, 'ArrowUp');
+  pressKey(next, ' ');
+  await next.flush();
+  assert.deepEqual([openMenus(next), next.document.activeElement?.dataset.wfl], [[], 'ask app mine']);
 });
 
 test('workflow list: a workspace that is added or removed is read again, under All workspaces and under its own choice; the choice that is gone follows the bar to All workspaces, and the older reply is dropped', async () => {
@@ -569,7 +753,7 @@ test('workflow list: a workspace that is added or removed is read again, under A
   await registered(page, 'api', 'app', 'web');
   assert.deepEqual([listReads(page).length, listStatus(page)], [2, 'Reading workflows…']);
   await answerList(page, [api, ...LISTED]);
-  assert.deepEqual(sectionNames(page), ['All workspaces', 'api', 'app', 'web']);
+  assert.deepEqual(sectionNames(page), ['Your own: app', 'Comes with the factory: api, web, app']);
   // Another workspace goes while one is chosen: the choice stays.
   await filterTo(page, 'web');
   await registered(page, 'app', 'web');
@@ -581,14 +765,14 @@ test('workflow list: a workspace that is added or removed is read again, under A
   await answerList(page, LISTED, older);
   assert.deepEqual([listStatus(page), sectionNames(page)], ['Reading workflows…', []]);
   await answerList(page, [LISTED[0]]);
-  assert.deepEqual(sectionNames(page), ['All workspaces', 'app']);
+  assert.deepEqual(sectionNames(page), ['Your own: app', 'Comes with the factory: app']);
   await registered(page, 'app', 'web');
   await answerList(page);
-  assert.deepEqual([listReads(page).length, sectionNames(page)], [5, ['All workspaces', 'app', 'web']]);
+  assert.deepEqual([listReads(page).length, sectionNames(page)], [5, LISTED_NAMES]);
 });
 
 test('workflow list: opened before the page knows the registered workspaces, it reads again once when its answer and the first names differ, whichever comes first, and not when they agree', async () => {
-  const names = ['All workspaces', 'app', 'web'];
+  const names = LISTED_NAMES;
   // The answer first, of a registry before or after the page's: the names that follow ask for a new one.
   for (const older of [[], [LISTED[0]], [...LISTED, { workspace: 'gone', rows: [CLASSIC_ROW] }]]) {
     const page = await openEarly();
@@ -846,7 +1030,7 @@ test('workflow page: the address of the default opens the settings of its worksp
     await answerFile(page, { default: true });
     assert.deepEqual([entries(), filePage(page).hidden, root(page).hidden, reads(page).at(-1)!.path, page.document.activeElement?.dataset.wf], [['#stats', '> #workflow?ws=app'], true, false, 'api/workflows?workspace=app', 'list']);
     await answerEntry(page);
-    assert.deepEqual([viewShown(page), page.document.title], ['steps', 'Workflow settings · Software Factory']);
+    assert.deepEqual([viewShown(page), page.document.title], ['steps', 'Classic in app · Software Factory']);
     await go(-1);
     assert.equal(page.$('stats').hidden, false);
   }
@@ -913,7 +1097,7 @@ test('workflow client (SF-435): the dashboard screenshots\' browser shows only w
 test('workflow client (SF-416): the classic workflow on one rail: the title, the lede and the tools; the planning, the Start rule and the job in order, groups flattened or as cards with their join, the classic names, actors, dots and settings lines', async () => {
   const page = await openWorkflow(await classic());
   const head = root(page).querySelector('.jhead')!;
-  assert.equal(head.querySelector('.t2')!.textContent, 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.');
+  assert.equal(head.querySelector('.t2')!.textContent, 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged.');
   assert.deepEqual(head.querySelectorAll('.tools button, .tools select').map((node) => node.dataset.wf), ['workspace', 'steps', 'compare', 'yaml']);
   // The first sentence is the workflow's own line, as text; one that says nothing of itself has the page's words.
   // A line without an end of a sentence gets a full stop.
@@ -925,11 +1109,8 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
     ...['.', '!', '?', '…'].map((end) => [{ ...silent, description: `Reads two pages${end}` }, `Reads two pages${end}`]),
   ] as Array<[unknown, string]>) {
     const opened = await openWorkflow(shown);
-    assert.equal(lede(opened), `${first} You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.`);
-    assert.deepEqual(root(opened).querySelectorAll('.jhead .t2 b'), [], first);
-    // One long word breaks inside the header.
-    assert.equal(root(opened).querySelector('.jhead .t2 span')!.style.getPropertyValue('overflow-wrap'), 'anywhere');
-  }
+    assert.equal(lede(opened), first);
+    assert.deepEqual(root(opened).querySelectorAll('.jhead .t2 b'), [], first);  }
   // The three views, one of them pressed.
   const view = head.querySelector('.tools .seg2')!;
   assert.deepEqual([view.getAttribute('role'), view.getAttribute('aria-label')], ['group', 'View']);
@@ -1022,10 +1203,12 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   // No setting named on the canvas; no IDs shown.
   assert.doesNotMatch(shownText(rail), /SF_|plan_revision\.|workspaces\.json/);
   assert.deepEqual(rail.querySelectorAll('.wp-id').filter((node) => !node.hidden), []);
-  // "Who does what" and "Where you act".
+  // "Who does what" and "Choose a step".
   assert.deepEqual(root(page).querySelectorAll('.wf-who .wp-chip').map((chip) => chip.textContent), ['You', 'ChatGPT', 'Claude', 'Implementer', 'Codex', 'Factory']);
-  assert.equal(inspector(page).getAttribute('aria-label'), 'Where you act');
-  assert.deepEqual(inspector(page).querySelectorAll('.wf-act').map((link) => link.textContent), ['Request', 'Planner session', 'Approve the plan', 'Review stop', 'Merge']);
+  assert.equal(inspector(page).getAttribute('aria-label'), 'Choose a step');
+  assert.deepEqual(inspector(page).children.map((node) => (node as FakeElement).className), ['', 'fs13', 'wf-acts']);
+  assert.equal(inspector(page).querySelector('p')!.textContent, 'Everything else runs by itself. Select a step to see what drives it.');
+  assert.deepEqual(inspector(page).querySelectorAll('.wf-acts li').map((item) => item.textContent), ['Request','Planner session', 'Approve the plan', 'Review stop', 'Merge']);
 });
 
 test('workflow client: the factory\'s own page, and it alone, has the capture of its dashboard between the checks and the merge request text: the name, when it runs, the Factory\'s tag, no model; the triage\'s return passes it', async () => {
@@ -1386,15 +1569,15 @@ test('workflow client (SF-416): "Who does what" highlights an actor\'s rows and 
   assert.deepEqual([page.document.activeElement?.dataset.wfstep, detailsTitle(page)], ['tests', 'Tests']);
   page.key('Home');
   assert.equal(detailsTitle(page), 'Implement');
-  // Close: back to "Where you act", the focus on the step's name.
+  // Close: back to "Choose a step", the focus on the step's name.
   control(page, 'close')!.click();
-  assert.deepEqual([inspector(page).getAttribute('aria-label'), detailsTitle(page), page.document.activeElement?.dataset.wfstep], ['Where you act', 'Where you act', 'implement']);
+  assert.deepEqual([inspector(page).getAttribute('aria-label'), detailsTitle(page), page.document.activeElement?.dataset.wfstep], ['Choose a step', 'Choose a step', 'implement']);
   // Escape closes the details first, then leaves the page.
   stepButton(page, 'lint').click();
   stepButton(page, 'lint').focus();
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, detailsTitle(page), page.document.activeElement?.dataset.wfstep], [false, 'Where you act', 'lint']);
-  // A "Where you act" link selects its step and focuses its name.
+  assert.deepEqual([root(page).hidden, detailsTitle(page), page.document.activeElement?.dataset.wfstep], [false, 'Choose a step', 'lint']);
+  // A "Choose a step" link selects its step and focuses its name.
   const web = await openWorkflow(webSelection());
   inspector(web).querySelectorAll('.wf-act').find((node) => node.textContent === 'Ship')!.click();
   assert.deepEqual([detailsTitle(web), web.document.activeElement?.dataset.wfstep], ['Ship', 'ship']);
@@ -1504,8 +1687,8 @@ test('workflow client (SF-416): without edit access YAML is the whole workflow i
   const page = await openWorkflow();
   assert.equal(root(page).querySelector('.wf-def'), null);
   await pickView(page, 'yaml');
-  // Nothing chosen: "Where you act" beside it.
-  assert.deepEqual([viewShown(page), lede(page), detailsTitle(page), marked(page)], ['yaml', 'The workflow in force in app, as text.', 'Where you act', []]);
+  // Nothing chosen: "Choose a step" beside it.
+  assert.deepEqual([viewShown(page), lede(page), detailsTitle(page), marked(page)], ['yaml', 'The workflow in force in app, as text.', 'Choose a step', []]);
   assert.equal(page.document.activeElement, control(page, 'yaml'));
   const main = root(page).querySelector('.wf-main')!;
   assert.deepEqual((main.children as FakeElement[]).map((node) => node.className), ['wf-def', 'wf-inspector']);
@@ -1577,13 +1760,13 @@ test('workflow client (SF-416): the workspace: the default read without a query,
   assert.match(body(empty).textContent, /api\/workflows: HTTP 404/);
 });
 
-test('workflow client: "All workspaces" is the list\'s first entry, never chosen by itself; it is remembered as a workspace is, and forgotten after a 404; no entry without a registered workspace', async () => {
+test('workflow client: "Shared settings" is the list\'s first entry, never chosen by itself; it is remembered as a workspace is, and forgotten after a 404; no entry without a registered workspace', async () => {
   const stored = new Map<string, string>();
   const page = await openPage('#workflow', { localStorage: storageOf(stored) });
   const options = (of: Page): string[] => root(of).querySelectorAll('.dg-pick option').map((option) => `${option.value}: ${option.textContent}`);
   reads(page)[0]!.respond(200, answer(appSelection()));
   await page.flush();
-  const list = ['_shared: All workspaces', 'app: app', 'web: web'];
+  const list = ['_shared: Shared settings', 'app: app', 'web: web'];
   assert.deepEqual([options(page), root(page).querySelector('select')!.value, stored.size], [list, 'app', 0]);
   const pick = root(page).querySelector('select')!;
   pick.value = '_shared';
@@ -1604,9 +1787,9 @@ test('workflow client: "All workspaces" is the list\'s first entry, never chosen
   assert.deepEqual([options(next), root(next).querySelector('select')!.disabled], [[], true]);
 });
 
-test('workflow client: #workflow/_shared and #workflow?ws=_shared open the page on "All workspaces", the first with :<step> or :plan:<stage> on its details; the address is not remembered, the page opened again shows the one that is, and a 404 of it leaves that one', async () => {
+test('workflow client: #workflow/_shared and #workflow?ws=_shared open the page on "Shared settings", the first with :<step> or :plan:<stage> on its details; the address is not remembered, the page opened again shows the one that is, and a 404 of it leaves that one', async () => {
   const shared = await classic('_shared');
-  for (const [hash, title] of [['#workflow/_shared', 'Where you act'], ['#workflow/_shared:implement', 'Implement'], ['#workflow/_shared:plan:task_check', 'Plan check'], ['#workflow/_shared:unknown', 'Where you act'], ['#workflow?ws=_shared', 'Where you act']] as const) {
+  for (const [hash, title] of [['#workflow/_shared', 'Choose a step'], ['#workflow/_shared:implement', 'Implement'], ['#workflow/_shared:plan:task_check', 'Plan check'], ['#workflow/_shared:unknown', 'Choose a step'], ['#workflow?ws=_shared', 'Choose a step']] as const) {
     const stored = new Map([['sf-workflow-workspace', 'web']]);
     const { page, entries } = await openWithHistory(hash, { localStorage: storageOf(stored) });
     // The entry of history takes the page's own address.
@@ -1621,7 +1804,7 @@ test('workflow client: #workflow/_shared and #workflow?ws=_shared open the page 
     assert.deepEqual([reads(page).at(-1)!.path, stored.get('sf-workflow-workspace'), page.location.hash], ['api/workflows?workspace=web', 'web', '#workflow?ws=web'], hash);
     reads(page).at(-1)!.respond(200, answer(webSelection()));
     await page.flush();
-    assert.deepEqual([detailsTitle(page), root(page).querySelector('select')!.value], ['Where you act', 'web'], hash);
+    assert.deepEqual([detailsTitle(page), root(page).querySelector('select')!.value], ['Choose a step', 'web'], hash);
   }
   // A workspace chosen while the address shows is remembered.
   const stored = new Map([['sf-workflow-workspace', 'web']]);
@@ -1647,7 +1830,7 @@ test('workflow client: #workflow/_shared and #workflow?ws=_shared open the page 
 test('workflow client: #workflow/<workspace>:<step> opens Steps with that step\'s details in that workspace and takes the address with ws in the same history entry, beside the remembered one; a workspace not registered is dropped with its step, which opens nowhere; plan before the colon stays the planning\'s', async () => {
   const template = await classic('app');
   for (const [hash, entry, title] of [
-    ['#workflow/app:fix', 'app', 'Fix'], ['#workflow/app:plan:task_check', 'app', 'Plan check'], ['#workflow/app:plan:fix', 'app', 'Where you act'], ['#workflow/web:implement', 'web', 'Implement'], ['#workflow/app:unknown', 'app', 'Where you act'],
+    ['#workflow/app:fix', 'app', 'Fix'], ['#workflow/app:plan:task_check', 'app', 'Plan check'], ['#workflow/app:plan:fix', 'app', 'Choose a step'], ['#workflow/web:implement', 'web', 'Implement'], ['#workflow/app:unknown', 'app', 'Choose a step'],
     ['#workflow/2nd-app:implement', '2nd-app', 'Implement'], ['#workflow/plan-b:implement', 'plan-b', 'Implement'], ['#workflow/implement:implement', 'implement', 'Implement'],
   ] as const) {
     const stored = new Map([['sf-workflow-workspace', 'web']]);
@@ -1671,10 +1854,10 @@ test('workflow client: #workflow/<workspace>:<step> opens Steps with that step\'
     reads(page)[0]!.respond(404, '');
     await page.flush();
     await answerEntry(page);
-    assert.deepEqual([reads(page).map((request) => request.path), entries(), detailsTitle(page)], [paths.map((query) => `api/workflows${query}`), [`> ${entry}`], 'Where you act']);
+    assert.deepEqual([reads(page).map((request) => request.path), entries(), detailsTitle(page)], [paths.map((query) => `api/workflows${query}`), [`> ${entry}`], 'Choose a step']);
     await pickEntry(page, 'app');
     await answerEntry(page);
-    assert.equal(detailsTitle(page), 'Where you act');
+    assert.equal(detailsTitle(page), 'Choose a step');
   }
   // A remembered workspace that is gone keeps the step of an address without one.
   const page = await openPage('#workflow/fix', { localStorage: storageOf(new Map([['sf-workflow-workspace', 'gone']])) });
@@ -1691,11 +1874,11 @@ test('workflow client: #workflow/<workspace>:<step> opens Steps with that step\'
   }
 });
 
-test('workflow client: #settings/workflow, the old address, opens Workflow settings with the remembered workspace, else the default one, in the same history entry; it opens it from another page too', async () => {
+test('workflow client: #settings/workflow, the old address, opens the settings of the default with the remembered workspace, else the default one, in the same history entry; it opens it from another page too', async () => {
   for (const [remembered, path, entry] of [['web', 'api/workflows?workspace=web', '#workflow?ws=web'], [null, 'api/workflows', '#workflow']] as const) {
     const { page, entries } = await openWithHistory('#settings/workflow', { localStorage: storageOf(new Map(remembered === null ? [] : [['sf-workflow-workspace', remembered]])) });
     assert.equal(await answerEntry(page), path);
-    assert.deepEqual([root(page).hidden, page.$('settings').hidden, entries(), viewShown(page), page.document.activeElement?.dataset.wf, page.document.title], [false, true, [`> ${entry}`], 'steps', 'list', 'Workflow settings · Software Factory']);
+    assert.deepEqual([root(page).hidden, page.$('settings').hidden, entries(), viewShown(page), page.document.activeElement?.dataset.wf, page.document.title], [false, true, [`> ${entry}`], 'steps', 'list', `Classic in ${remembered ?? 'app'} · Software Factory`]);
   }
   // In a page that shows already, as the address bar opens it.
   const page = await openPage('#stats');
@@ -1847,7 +2030,7 @@ test('workflow client: an address is read beside the remembered workspace, which
     }
     await answerEntry(page);
     assert.deepEqual([reads(page).map((request) => request.path), entries(), viewShown(page), stored.get('sf-workflow-workspace')], [paths.map((query) => `api/workflows${query}`), [`> ${entry}`], view, keeps], hash);
-    assert.equal(detailsTitle(page), hash.endsWith('/tests') ? 'Tests' : 'Where you act', hash);
+    assert.equal(detailsTitle(page), hash.endsWith('/tests') ? 'Tests' : 'Choose a step', hash);
   }
   // Turned to by hand while the page is open: the same rules.
   const stored = new Map([['sf-workflow-workspace', 'web']]);
@@ -1883,7 +2066,7 @@ test('workflow client: a workspace change reads again and clears the rail and th
   reads(page)[1]!.respond(200, answer(webSelection()));
   await page.flush();
   assert.deepEqual(railKeys(page), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
-  assert.deepEqual([detailsTitle(page), root(page).querySelectorAll('button[aria-pressed="true"][data-wfstep]').length], ['Where you act', 0]);
+  assert.deepEqual([detailsTitle(page), root(page).querySelectorAll('button[aria-pressed="true"][data-wfstep]').length], ['Choose a step', 0]);
 
   // web's own rail, details and lines.
   const third = root(page).querySelector('select')!;
@@ -1939,7 +2122,7 @@ test('workflow client: loading, empty, failed and invalid states, the same in bo
   await page.flush();
   assert.match(body(page).textContent, /^The workflow does not pass its checks\. Run sf workflow validate with the workspace for the details\.First problem at workflows\/bad\.yaml:5:7\. 2 problems\.Retry$/);
   const pick = root(page).querySelector('select')!;
-  assert.deepEqual([pick.value, pick.disabled, pick.querySelectorAll('option').map((option) => option.textContent)], ['bad', false, ['All workspaces', 'app', 'bad']]);
+  assert.deepEqual([pick.value, pick.disabled, pick.querySelectorAll('option').map((option) => option.textContent)], ['bad', false, ['Shared settings', 'app', 'bad']]);
   // The workspace is known, so both views are there; without edit access each has the same card.
   const card = body(page).textContent;
   await pickView(page, 'yaml');
@@ -3115,7 +3298,7 @@ test('workflow text: each workspace keeps its draft in memory, marked in the lis
   const page = await openText(STARTER);
   await typeInto(page, `${STARTER}# app draft\n`);
   await pickEntry(page, 'web');
-  assert.deepEqual(root(page).querySelectorAll('.dg-pick option').map((option) => option.textContent), ['All workspaces', 'app · not saved', 'web']);
+  assert.deepEqual(root(page).querySelectorAll('.dg-pick option').map((option) => option.textContent), ['Shared settings', 'app · not saved', 'web']);
   reads(page).at(-1)!.respond(200, editable(webSelection()));
   await page.flush();
   assert.equal(overlayReads(page, 'web').length, 1);
@@ -3283,7 +3466,7 @@ test('workflow text: a Save under way while the workspace changes: its answer is
   assert.deepEqual([control(page, 'save')!.disabled, status(page)], [false, 'The draft passes its checks; it is not saved yet.']);
   savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: 'b'.repeat(64), projection: appSelection() } });
   await page.flush();
-  assert.deepEqual([source(page).value, status(page), root(page).querySelectorAll('.dg-pick option').map((option) => option.textContent)], [`${STARTER}# web draft\n`, 'The draft passes its checks; it is not saved yet.', ['All workspaces', 'app', 'web']]);
+  assert.deepEqual([source(page).value, status(page), root(page).querySelectorAll('.dg-pick option').map((option) => option.textContent)], [`${STARTER}# web draft\n`, 'The draft passes its checks; it is not saved yet.', ['Shared settings', 'app', 'web']]);
   // app again: saved, so its file is read anew.
   await pickEntry(page, 'app');
   reads(page).at(-1)!.respond(200, editable());
@@ -3387,14 +3570,14 @@ test('workflow keys: Escape in the panel, its fields too, closes the details in 
   field().focus();
   page.key('Escape');
   await page.flush();
-  assert.deepEqual([root(page).hidden, detailsTitle(page), page.document.activeElement?.dataset.wf, page.location.hash], [false, 'Where you act', 'rail:steps.implement.effort', '#workflow']);
+  assert.deepEqual([root(page).hidden, detailsTitle(page), page.document.activeElement?.dataset.wf, page.location.hash], [false, 'Choose a step', 'rail:steps.implement.effort', '#workflow']);
   // The step's name led there: from a button and from a field alike.
   for (const from of [() => control(page, 'fm:steps.implement.effort=high')!, field]) {
     stepButton(page, 'implement').click();
     from().focus();
     page.key('Escape');
     await page.flush();
-    assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'implement')], ['Where you act', true]);
+    assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'implement')], ['Choose a step', true]);
   }
   // The value of a step that was left for another one does not lead back.
   valueButton(page, 'steps.implement.effort')!.click();
@@ -3408,7 +3591,7 @@ test('workflow keys: Escape in the panel, its fields too, closes the details in 
   stepButton(page, 'implement').focus();
   page.key('Escape');
   await page.flush();
-  assert.deepEqual([root(page).hidden, detailsTitle(page)], [false, 'Where you act']);
+  assert.deepEqual([root(page).hidden, detailsTitle(page)], [false, 'Choose a step']);
 
   // YAML: from the panel to the text at its line; from the text, a field, only out of it.
   stepButton(page, 'implement').click();
@@ -3478,7 +3661,7 @@ test('workflow text: a text whose Save is under way is an unsaved change until t
   await press(page, 'save');
   assert.equal(asksToLeave(page), true);
   await pickEntry(page, 'web');
-  assert.deepEqual([asksToLeave(page), listed()], [true, ['All workspaces', 'app · not saved', 'web']]);
+  assert.deepEqual([asksToLeave(page), listed()], [true, ['Shared settings', 'app · not saved', 'web']]);
   reads(page).at(-1)!.respond(200, editable(webSelection()));
   await page.flush();
   overlayReads(page, 'web')[0]!.respond(200, fileOf(STARTER, webSelection()));
@@ -3493,7 +3676,7 @@ test('workflow text: a text whose Save is under way is an unsaved change until t
   await pickEntry(page, 'app');
   reads(page).at(-1)!.respond(200, editable());
   await page.flush();
-  assert.deepEqual([listed(), root(page).querySelector('.fm-bar')], [['All workspaces', 'app', 'web'], null]);
+  assert.deepEqual([listed(), root(page).querySelector('.fm-bar')], [['Shared settings', 'app', 'web'], null]);
 });
 
 test('workflow text: after a Save without an answer the text from before it, typed again, is an unsaved change too: it stays through the views, the workspaces and the pages, the bar offers Reload and the browser asks until then', async () => {
@@ -3599,7 +3782,7 @@ test('workflow step: "Add a step" is a row at each place that the answer names, 
   const through = lanes(rows[at - 1]!).filter((lane) => lanes(rows[at + 1]!).includes(lane));
   assert.deepEqual([lanes(rows[at]!), through.length > 1], [through, true]);
   assert.ok(own(rows[at]!, 'wp-br').every((piece) => piece.classList.contains('wp-br-through')));
-  // It is no step: nothing to select, and "Where you act" and the arrows pass it.
+  // It is no step: nothing to select, and "Choose a step" and the arrows pass it.
   stepButton(page, 'implement').focus();
   page.key('End');
   page.key('Home');
@@ -3734,7 +3917,7 @@ test('workflow step: "Cancel" and Escape lead back to "Add a step", and drop an 
       assert.equal(focusOn(page), 'step:search');
       leave();
       await page.flush();
-      assert.deepEqual(closed(), ['Where you act', add, '#workflow']);
+      assert.deepEqual(closed(), ['Choose a step', add, '#workflow']);
     }
   }
   await press(page, 'step:add:implement');
@@ -3743,7 +3926,7 @@ test('workflow step: "Cancel" and Escape lead back to "Add a step", and drop an 
   const late = skillReads(page).at(-1)!;
   late.respond(200, { skills: SKILLS });
   await page.flush();
-  assert.deepEqual(closed(), ['Where you act', 'step:add:implement', '#workflow']);
+  assert.deepEqual(closed(), ['Choose a step', 'step:add:implement', '#workflow']);
   // Opened again before an older answer: only its own counts.
   await press(page, 'step:add:implement');
   await press(page, 'step:cancel');
@@ -3763,10 +3946,10 @@ test('workflow step: "Cancel" and Escape lead back to "Add a step", and drop an 
   const asked = checksOf(page).at(-1)!;
   assert.deepEqual(JSON.parse(asked.body!), { content: STARTER, add: { after: 'implement', id: 'look', skill: 'look' } });
   await press(page, 'step:cancel');
-  assert.deepEqual(closed(), ['Where you act', 'step:add:implement', '#workflow']);
+  assert.deepEqual(closed(), ['Choose a step', 'step:add:implement', '#workflow']);
   asked.respond(200, { ok: true, result: { ...passes(STARTER, selection), content: `${STARTER}# added\n` } });
   await page.flush();
-  assert.deepEqual([detailsTitle(page), root(page).querySelector('.fm-bar') === null], ['Where you act', true]);
+  assert.deepEqual([detailsTitle(page), root(page).querySelector('.fm-bar') === null], ['Choose a step', true]);
 
   // The same where the read of the file, or the check of the text it read, fails only then: nothing is said
   // of the addition, and the choice begun meanwhile stays under way.
@@ -3808,7 +3991,7 @@ test('workflow step: "Cancel" and Escape lead back to "Add a step", and drop an 
         page.key('Escape');
         await page.flush();
       } else {
-        assert.deepEqual([...closed(), root(page).querySelectorAll('.err-text').map((node) => node.textContent)], ['Where you act', 'step:add:implement', '#workflow', []], at);
+        assert.deepEqual([...closed(), root(page).querySelectorAll('.err-text').map((node) => node.textContent)], ['Choose a step', 'step:add:implement', '#workflow', []], at);
       }
     }
   }
@@ -3829,7 +4012,7 @@ test('workflow step: "Cancel" and Escape lead back to "Add a step", and drop an 
   await page.flush();
   skillReads(page).at(-1)!.respond(200, { skills: SKILLS });
   await page.flush();
-  assert.deepEqual([detailsTitle(page), listed(page)], ['Where you act', []]);
+  assert.deepEqual([detailsTitle(page), listed(page)], ['Choose a step', []]);
 });
 
 test('workflow step: a skill clicked adds the step, numbered on where the workflow has the ID as a step or a group; then it is open with the focus on "What it finds"; a refusal keeps the panel and says why; where another step was opened meanwhile, that stays', async () => {
@@ -4179,7 +4362,7 @@ test('workflow plan step: Plan check\'s details name each one that is on as a li
   assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'plan_security')], ['Plan security', true]);
   control(page, 'close')!.focus();
   control(page, 'close')!.click();
-  assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'plan_security')], ['Where you act', true]);
+  assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'plan_security')], ['Choose a step', true]);
   // The step has an address of its own.
   assert.equal(detailsTitle(await openSteps(selection, {}, '#workflow/plan_words')), 'Plan words');
   for (const lines of [[], [...PLANNED.slice(0, 6), ...PLANNED.slice(8)]]) {
@@ -4201,7 +4384,7 @@ test('workflow plan step: Plan check\'s details name each one that is on as a li
   assert.deepEqual([detailsTitle(seen), focusOn(seen)], ['Plan security', 'title']);
 });
 
-test('workflow step: an added step\'s details name the file that adds it, a job\'s step and one that reads the plan alike, in the workspace\'s view and in the one of all workspaces', async () => {
+test('workflow step: an added step\'s details name the settings that add it, a job\'s step and one that reads the plan alike, in the workspace\'s view and in the one of all workspaces', async () => {
   const entries = (after: string, id: string): string[] => ['insert_after:', `  - {after: ${after}, step: {id: ${id}, executor: claude, action: skill, skills: [tdd]}}`];
   // The words and the link in them, "<text> → <address>", for whoever can edit.
   const originAt = (page: Page, key: string): string[] => {
@@ -4209,21 +4392,21 @@ test('workflow step: an added step\'s details name the file that adds it, a job\
     const origin = inspector(page).querySelector('.wf-origin')!;
     return [origin.textContent, ...origin.querySelectorAll('a').map((link) => `${link.textContent} → ${link.href}`)];
   };
-  const linked = (entry: string, id: string): string[] => [`Added in workflows/${entry}.yaml`, `workflows/${entry}.yaml → #workflow?ws=${entry}&view=yaml&step=${id}`];
+  const linked = (entry: string, name: string, id: string): string[] => [`Added in ${name}`, `${name} → #workflow?ws=${entry}&view=yaml&step=${id}`];
   const READER = { can_edit_overlay: false };
   const template = await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8');
   const show = (workspace: string, lines: string[]) => projectWorkflowView(workspace, buildWorkflow('classic', template, { workspace, text: `${STARTER}${lines.join('\n')}\n` }), workspace === '_shared' ? undefined : { read_checkout: '/srv/app' }, loadConfig({ HOME: '/srv/home' }));
   for (const [after, id] of [['implement', 'reads_change'], ['task_check', 'reads_plan']] as const) {
     const lines = entries(after, id);
-    assert.deepEqual(originAt(await openSteps(show('app', lines)), id), linked('app', id));
-    assert.deepEqual(originAt(await openSteps(show('app', lines), READER), id), ['Added in workflows/app.yaml']);
+    assert.deepEqual(originAt(await openSteps(show('app', lines)), id), linked('app', 'Classic in app', id));
+    assert.deepEqual(originAt(await openSteps(show('app', lines), READER), id), ['Added in Classic in app']);
     const shared = show('app', lines);
     // As the answer has a step of the shared file (test/workflow-shared-page.test.ts reads one from the disk).
     const from = <Step extends object>(step: Step): Step => ({ ...step, added_in: 'shared' });
     const ofAll = { ...shared, planning: { ...shared.planning!, ...(shared.planning!.steps === undefined ? {} : { steps: shared.planning!.steps.map(from) }) }, nodes: shared.nodes.map((node) => (node.id === id ? from(node) : node)) };
     for (const [selection, given] of [[ofAll, {}], [{ ...ofAll, workspace: '_shared' }, { workspaces: ['app'] }]] as const) {
-      assert.deepEqual(originAt(await openSteps(selection, given), id), linked('_shared', id));
-      assert.deepEqual(originAt(await openSteps(selection, { ...given, ...READER }), id), ['Added in workflows/_shared.yaml']);
+      assert.deepEqual(originAt(await openSteps(selection, given), id), linked('_shared', 'Shared settings', id));
+      assert.deepEqual(originAt(await openSteps(selection, { ...given, ...READER }), id), ['Added in Shared settings']);
     }
     assert.deepEqual(originAt(await openSteps(show('app', lines)), 'implement'), ['Template step']);
     // An older answer does not say which file adds the step.
@@ -4273,7 +4456,7 @@ test('workflow after the job: the line Done and the stages with the messages bet
     ['archive', 'Archive', 'wp-dot wp-fill wp-a-factory', ['Factory'], archive!.when, archive!.does, [], undefined, false],
   ]);
   assert.deepEqual(railKeys(page).slice(-5), ['after_job:merge_check', 'after_job:merge', 'tell_boss', 'tell_team', 'after_job:archive']);
-  // No control, and no name of an address or of a setting, on the rail; none in "Where you act" either.
+  // No control, and no name of an address or of a setting, on the rail; none in "Choose a step" either.
   const settings = selection.landing!.stages.flatMap((stage) => stage.settings.map(({ name }) => name));
   assert.ok(settings.includes('auto_land') && settings.includes('test_command'));
   assert.deepEqual([band.querySelectorAll('.wp-value, .ws-add'), /SF_/.test(shownText(band))], [[], false]);
@@ -4295,8 +4478,8 @@ test('workflow after the job: the line Done and the stages with the messages bet
   assert.deepEqual((root(without).querySelector('.wp-railcard')!.children as FakeElement[]).map((node) => node.getAttribute('aria-label')), ['Planning', 'Start: the queue starts the job in its own worktree', 'The job']);
   assert.deepEqual(acts(without), acts(await openSteps(selection)).slice(0, -1));
   assert.deepEqual([page, without].map(lede), [
-    'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.',
-    'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling and the plan approval; after Start only when the factory asks.',
+    'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged.',
+    'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged.',
   ]);
   // The rows before are the same with this part and without it.
   for (const name of ['Planning', 'The job']) {
@@ -4313,7 +4496,7 @@ test('workflow after the job: #workflow/after_job:<id> opens a stage alone, in a
       ['What the workspace overlay may change', 'A message after it, in the workspace\'s own file.'], 'Template step',
     ]], hash);
     control(page, 'close')!.click();
-    assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'after_job:merge')], ['Where you act', true], hash);
+    assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'after_job:merge')], ['Choose a step', true], hash);
   }
   const page = await openSteps(selection);
   const mayChange = (key: string): string => {
@@ -4327,7 +4510,7 @@ test('workflow after the job: #workflow/after_job:<id> opens a stage alone, in a
   const all = await openSteps({ ...await withFile(), workspace: '_shared' }, { workspaces: ['app'] }, '#workflow/_shared:after_job:merge');
   assert.deepEqual([detailsTitle(all), partOf(all, 'What the shared settings may change')!.children[1]!.textContent], ['Merge', TEMPLATES]);
   // A stage that the template lacks selects nothing.
-  assert.equal(detailsTitle(await openSteps(selection, {}, '#workflow/after_job:nope')), 'Where you act');
+  assert.equal(detailsTitle(await openSteps(selection, {}, '#workflow/after_job:nope')), 'Choose a step');
 });
 
 test('workflow after the job: an address of this part brings the whole row into view, one of the planning or of the job the name alone', async () => {
@@ -4355,12 +4538,12 @@ test('workflow details: a plan revision that also reads settings of the stages a
   assert.deepEqual(await rowsWith({ ...selection.planning!, stages }), { ...before, 'Check command': 'not set (test_command, default)', 'The factory merges by itself': 'no (auto_land, default)' });
 });
 
-test('workflow after the job: a message\'s details: what it sends with a sample, where to and whether that address is there, what happens when it fails and the file that adds it; the same beside the YAML at any of its lines; Close leads the focus back to its name', async () => {
+test('workflow after the job: a message\'s details: what it sends with a sample, where to and whether that address is there, what happens when it fails and the settings that add it; the same beside the YAML at any of its lines; Close leads the focus back to its name', async () => {
   const selection = await withFile(MESSAGES);
   const TEXTS = { tell_boss: ['{ticket} is merged.', 'APP-12 is merged.'], tell_team: ['{ticket} is merged: {title}\n{link}', 'APP-12 is merged: Greet the whole world\nhttps://git.example/app/12'] } as const;
   const said = (id: keyof typeof TEXTS, to: string, ...address: string[]): unknown[] => [
     `Factory ${AT_MERGE}`, ['Text', TEXTS[id][0], 'It knows {ticket}, {title} and {link}.', 'Like this:', TEXTS[id][1]],
-    ['Sent to', `the address in ${to}, a line of secrets.env or machine.env`, ...address], TRIED, 'Added in workflows/app.yaml',
+    ['Sent to', `the address in ${to}, a line of secrets.env or machine.env`, ...address], TRIED, 'Added in Classic in app',
   ];
   const page = await openSteps(selection, { addresses: ADDRESSES }, '#workflow/tell_team');
   assert.deepEqual([detailsTitle(page), saysAll(page)], ['Tell team', said('tell_team', 'SF_TEAM_SECRET', 'The address is set.')]);
@@ -4368,7 +4551,7 @@ test('workflow after the job: a message\'s details: what it sends with a sample,
   assert.deepEqual([detailsTitle(page), saysAll(page)], ['Tell boss', said('tell_boss', 'SF_BOSS_SECRET', NO_BOSS)]);
   // The file's name is a link to the message's lines, for whoever can edit.
   const links = (of: Page): string[] => inspector(of).querySelectorAll('.wf-origin a').map((link) => `${link.textContent} → ${link.href}`);
-  assert.deepEqual(links(page), ['workflows/app.yaml → #workflow?ws=app&view=yaml&step=tell_boss']);
+  assert.deepEqual(links(page), ['Classic in app → #workflow?ws=app&view=yaml&step=tell_boss']);
   const reader = await openSteps(selection, { addresses: ADDRESSES, can_edit_overlay: false }, '#workflow/tell_boss');
   assert.deepEqual([saysAll(reader), links(reader)], [said('tell_boss', 'SF_BOSS_SECRET', NO_BOSS), []]);
   // Its ID with Show step IDs alone, and no control.
@@ -4379,7 +4562,7 @@ test('workflow after the job: a message\'s details: what it sends with a sample,
   assert.equal(inspector(page).children.at(-1)!.textContent, 'Step ID tell_boss');
   control(page, 'close')!.focus();
   control(page, 'close')!.click();
-  assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'tell_boss')], ['Where you act', true]);
+  assert.deepEqual([detailsTitle(page), page.document.activeElement === stepButton(page, 'tell_boss')], ['Choose a step', true]);
   // A name that the answer does not have: not a word of the address.
   assert.deepEqual(saysAll(await openSteps(selection, { addresses: { SF_BOSS_SECRET: false } }, '#workflow/tell_team')), said('tell_team', 'SF_TEAM_SECRET'));
 
@@ -4394,7 +4577,7 @@ test('workflow after the job: a message\'s details: what it sends with a sample,
     cursorAt(line);
     assert.equal(detailsTitle(beside), name, `line ${line + 1}`);
   }
-  assert.deepEqual([saysAll(beside).slice(-5), links(beside)], [said('tell_team', 'SF_TEAM_SECRET'), ['workflows/app.yaml → #workflow?ws=app&view=yaml&step=tell_team']]);
+  assert.deepEqual([saysAll(beside).slice(-5), links(beside)], [said('tell_team', 'SF_TEAM_SECRET'), ['Classic in app → #workflow?ws=app&view=yaml&step=tell_team']]);
 });
 
 // A last result of tell_team, tried at that hour of a day of November 2026 in the browser's zone.
@@ -4420,7 +4603,7 @@ test('workflow after the job: a message\'s last results stand between where it g
   const page = await openPage('#workflow/tell_team', { Date: Noon });
   reads(page).at(-1)!.respond(200, { ...editable(selection), form: OWN, addresses: ADDRESSES, last_messages: { tell_team: results, tell_boss: [] } });
   await page.flush();
-  assert.deepEqual(saysAll(page).slice(2), [['Sent to', 'the address in SF_TEAM_SECRET, a line of secrets.env or machine.env', 'The address is set.'], ['Last messages', ...lines], TRIED, 'Added in workflows/app.yaml']);
+  assert.deepEqual(saysAll(page).slice(2), [['Sent to', 'the address in SF_TEAM_SECRET, a line of secrets.env or machine.env', 'The address is set.'], ['Last messages', ...lines], TRIED, 'Added in Classic in app']);
   const links = partOf(page, 'Last messages')!.querySelectorAll('a');
   const runOf = ({ run }: MessageHistoryItem): string => new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'medium' }).format(new Date(run));
   assert.deepEqual(links.map((link) => [link.textContent, link.href, link.getAttribute('aria-label')]), [
@@ -4614,13 +4797,13 @@ const MODEL = 'steps.implement.model';
 const FOR_ALL = `${effortFile('medium', STARTER)}planning:\n  task_check:\n    claude:\n      model: claude-sonnet-5-5\n`;
 const FOR_APP = `${effortFile('max')}insert_after:\n  - after: task_check\n    step: {id: plan_security, executor: claude, action: skill, skills: [tdd]}\n  - after: implement\n    step:\n      id: human-review\n      executor: claude\n      action: skill\n      skills: [tdd]\n      findings: comments\n`;
 
-test('workflow comparison: a column for each workspace, "All workspaces" first, and a row for each value in the order of the rail under its step\'s name; "only here", "no such step", "each workspace\'s own" and the plan check\'s value in their words; the unsaved ones "not saved"; a table with a caption and head cells', async () => {
+test('workflow comparison: a column for each workspace, "Shared settings" first, and a row for each value in the order of the rail under its step\'s name; "only here", "no such step", "each workspace\'s own" and the plan check\'s value in their words; the unsaved ones "not saved"; a table with a caption and head cells', async () => {
   await withWorld({ _shared: FOR_ALL, app: FOR_APP }, async (world) => {
     const page = await openCompare(world);
     assert.deepEqual([viewShown(page), lede(page)], ['compare', 'The values of all workspaces side by side. Choose one to change it.']);
     // No list of workspaces, and none of what belongs to the rail.
     assert.deepEqual([selected(page), root(page).querySelector('.wf-who'), root(page).querySelector('.wp-railcard')], [undefined, null, null]);
-    assert.deepEqual(columnsOf(page), ['Value', 'All workspaces', 'app', 'web']);
+    assert.deepEqual(columnsOf(page), ['Value', 'Shared settings', 'app', 'web']);
     const same = (name: string, value: string): string => `  ${[name, value, value, value].join(' | ')}`;
     const MODEL_OF_CLAUDE = same('Model', 'Claude Code default');
     assert.deepEqual(tableRows(page), [
@@ -4654,11 +4837,11 @@ test('workflow comparison: a column for each workspace, "All workspaces" first, 
     // With unsaved changes a column has its text's values, those that differ from the file marked.
     await clicked(world, page, `cell:web:${EFFORT}`);
     await clicked(world, page, `fm:${EFFORT}=high`);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), cellAt(page, 'web', EFFORT)!.getAttribute('aria-label')], [['Value', 'All workspaces', 'app', 'web · not saved'], ['medium', 'max only here', 'high only here, not saved'], 'Implement, Effort in web: high, only here, not saved']);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), cellAt(page, 'web', EFFORT)!.getAttribute('aria-label')], [['Value', 'Shared settings', 'app', 'web · not saved'], ['medium', 'max only here', 'high only here, not saved'], 'Implement, Effort in web: high, only here, not saved']);
     // The value given back to the shared one is not the workspace's own any more, and not saved either.
     await clicked(world, page, `cell:app:${EFFORT}`);
     await clicked(world, page, `fm:${EFFORT}:back`);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'web · not saved'], ['medium', 'medium not saved', 'high only here, not saved']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app · not saved', 'web · not saved'], ['medium', 'medium not saved', 'high only here, not saved']]);
     // A text with an error: the column has what is saved, and its head still says that there is more.
     await pickView(page, 'yaml');
     await typeInto(page, `${STARTER}steps: 7\n`);
@@ -4666,7 +4849,7 @@ test('workflow comparison: a column for each workspace, "All workspaces" first, 
     await world.settle(page);
     await pickView(page, 'compare');
     await world.settle(page);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'web · not saved'], ['medium', 'max only here', 'high only here, not saved']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app · not saved', 'web · not saved'], ['medium', 'max only here', 'high only here, not saved']]);
   }, { entries: { app: { plan_revision: { rounds: 2 } } } });
 });
 
@@ -4680,7 +4863,7 @@ test('workflow comparison: a step that no column before it has stands right afte
   });
 });
 
-test('workflow comparison: "Only where they differ" goes by the values that hold, "All workspaces" among them, not by their words; a step that one lacks is a difference, a value that each workspace decides is not compared; the open row stays until its panel closes; the choice stays with the page', async () => {
+test('workflow comparison: "Only where they differ" goes by the values that hold, "Shared settings" among them, not by their words; a step that one lacks is a difference, a value that each workspace decides is not compared; the open row stays until its panel closes; the choice stays with the page', async () => {
   const differing = async (files: Record<string, string>, given: Parameters<typeof withWorld>[2] = {}): Promise<string[]> => {
     let found: string[] = [];
     await withWorld(files, async (world) => {
@@ -4735,7 +4918,7 @@ test('workflow comparison: "Only where they differ" goes by the values that hold
     // In the view opened again it is on as before, and until two columns are read every row is there.
     await pickView(page, 'steps');
     await pickView(page, 'compare');
-    assert.deepEqual([control(page, 'compare:only')!.checked, columnsOf(page)], [true, ['Value', 'All workspacesReading…', 'app', 'webReading…']]);
+    assert.deepEqual([control(page, 'compare:only')!.checked, columnsOf(page)], [true, ['Value', 'Shared settingsReading…', 'app', 'webReading…']]);
     assert.ok(tableRows(page).length > 20);
     assert.deepEqual(valuesAt(page, EFFORT), ['-', 'max only here', '-']);
     await world.next(page);
@@ -4751,16 +4934,16 @@ test('workflow comparison: up to six columns stand side by side, with more each 
     await withWorld({ w2: effortFile('max', STARTER) }, async (world) => {
       const page = await openCompare(world);
       const of = names.slice(0, count);
-      assert.deepEqual([columnsOf(page), table(page)!.classList.contains('cw-blocks')], [['Value', 'All workspaces', ...of], blocks], String(count));
+      assert.deepEqual([columnsOf(page), table(page)!.classList.contains('cw-blocks')], [['Value', 'Shared settings', ...of], blocks], String(count));
       const row = table(page)!.querySelectorAll('tbody tr').find((node) => node.dataset.at === EFFORT)!;
-      assert.deepEqual(row.querySelectorAll('td').map((cell) => cell.textContent), ['All workspacesClaude Code default', ...of.map((name) => `${name}${name === 'w2' ? 'max only here' : 'Claude Code default'}`)]);
+      assert.deepEqual(row.querySelectorAll('td').map((cell) => cell.textContent), ['Shared settingsClaude Code default', ...of.map((name) => `${name}${name === 'w2' ? 'max only here' : 'Claude Code default'}`)]);
       // The name is there for the eyes: the head cell says it to a screen reader. Both with the mark of
       // unsaved changes, since a block shows no head.
       assert.ok(row.querySelectorAll('.cw-col').every((node) => node.getAttribute('aria-hidden') === 'true'));
       await clicked(world, page, `cell:w1:${EFFORT}`);
       await clicked(world, page, `fm:${EFFORT}=low`);
       const marked = table(page)!.querySelectorAll('tbody tr').find((node) => node.dataset.at === MODEL)!.querySelectorAll('.cw-col').map((node) => node.textContent);
-      assert.deepEqual([marked, columnsOf(page)], [['All workspaces', 'w1 · not saved', ...of.slice(1)], ['Value', 'All workspaces', 'w1 · not saved', ...of.slice(1)]]);
+      assert.deepEqual([marked, columnsOf(page)], [['Shared settings', 'w1 · not saved', ...of.slice(1)], ['Value', 'Shared settings', 'w1 · not saved', ...of.slice(1)]]);
     }, { names: names.slice(0, count) });
   }
   await withWorld({}, async (world) => {
@@ -4775,9 +4958,9 @@ test('workflow comparison: the view reads the workspaces that the page does not 
     assert.deepEqual([world.waiting(page), body(page).textContent], [['GET'], 'Loading the workflow…']);
     await world.next(page);
     // app, the page's own, is there; the others one after another.
-    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [['GET _shared'], ['Value', 'All workspacesReading…', 'app', 'webReading…'], ['-', 'medium', '-']]);
+    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [['GET _shared'], ['Value', 'Shared settingsReading…', 'app', 'webReading…'], ['-', 'medium', '-']]);
     await world.next(page);
-    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [['GET web'], ['Value', 'All workspaces', 'app', 'webReading…'], ['medium', 'medium', '-']]);
+    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [['GET web'], ['Value', 'Shared settings', 'app', 'webReading…'], ['medium', 'medium', '-']]);
 
     const { selection: app } = await world.view('app');
     assert.ok(app?.state === 'ok');
@@ -4790,7 +4973,7 @@ test('workflow comparison: the view reads the workspaces that the page does not 
     for (const [index, failure] of failures.entries()) {
       failure(world.take(page));
       await page.flush();
-      assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [[], ['Value', 'All workspaces', 'app', 'webCould not be readRetry'], ['medium', 'medium', '-']], String(index));
+      assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [[], ['Value', 'Shared settings', 'app', 'webCould not be readRetry'], ['medium', 'medium', '-']], String(index));
       // The page still is app's, for whoever can edit.
       assert.deepEqual([lede(page), root(page).querySelector('.err-text')?.textContent], ['The values of all workspaces side by side. Choose one to change it.', 'Could not be read'], String(index));
       assert.equal(control(page, 'compare:retry:web')!.getAttribute('aria-label'), 'Retry: read web');
@@ -4798,11 +4981,11 @@ test('workflow comparison: the view reads the workspaces that the page does not 
       assert.deepEqual([world.waiting(page), columnsOf(page).at(-1), focusOn(page)], [['GET web'], 'webReading…', 'compare:only'], String(index));
     }
     await world.settle(page);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'medium', 'medium']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app', 'web'], ['medium', 'medium', 'medium']]);
     await clicked(world, page, `cell:app:${EFFORT}`);
     assert.deepEqual([detailsTitle(page), page.location.hash], ['app: Implement', '#workflow?ws=app&view=compare']);
     await pickView(page, 'steps');
-    assert.deepEqual([selected(page), lede(page), detailsTitle(page)], ['app', 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.', 'Implement']);
+    assert.deepEqual([selected(page), lede(page), detailsTitle(page)], ['app', 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged.', 'Implement']);
 
     // Left with a read under way: its answer, which is from before, is not taken by the view opened anew.
     await pickView(page, 'compare');
@@ -4814,12 +4997,12 @@ test('workflow comparison: the view reads the workspaces that the page does not 
     assert.deepEqual(world.waiting(page), ['GET _shared']);
     reading.respond(200, before);
     await page.flush();
-    assert.deepEqual([columnsOf(page)[1], valuesAt(page, EFFORT)[0], world.waiting(page)], ['All workspacesReading…', '-', ['GET _shared']]);
+    assert.deepEqual([columnsOf(page)[1], valuesAt(page, EFFORT)[0], world.waiting(page)], ['Shared settingsReading…', '-', ['GET _shared']]);
     await world.settle(page);
     assert.deepEqual(valuesAt(page, EFFORT), ['low', 'medium', 'low']);
     // The page's own read failed: its column says so, with a Retry of its own beside the others, in the
     // view opened after that and in the one that the page was turned to.
-    const FAILED = ['Value', 'All workspaces', 'app', 'webCould not be readRetry'];
+    const FAILED = ['Value', 'Shared settings', 'app', 'webCould not be readRetry'];
     await pickView(page, 'steps');
     await pickEntry(page, 'web');
     world.take(page).respond(500, '');
@@ -4829,7 +5012,7 @@ test('workflow comparison: the view reads the workspaces that the page does not 
     await press(page, 'compare:retry:web');
     assert.deepEqual([world.waiting(page), columnsOf(page).at(-1)], [['GET web'], 'webReading…']);
     await world.settle(page);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['low', 'low', 'low']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app', 'web'], ['low', 'low', 'low']]);
     await clicked(world, page, `cell:app:${EFFORT}`);
     page.location.hash = '#workflow?ws=web&view=compare';
     page.window.dispatch('hashchange');
@@ -4872,7 +5055,7 @@ test('workflow comparison: a malformed answer is a failed read with "Retry", and
       assert.deepEqual(world.waiting(page), ['GET _shared'], String(index));
       world.take(page).respond(200, answer);
       await page.flush();
-      const FAILED = 'All workspacesCould not be readRetry';
+      const FAILED = 'Shared settingsCould not be readRetry';
       assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)], [['GET web'], ['Value', FAILED, 'app', 'webReading…'], ['-', 'max only here', '-']], String(index));
       await world.settle(page);
       assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', FAILED, 'app', 'web'], ['-', 'max only here', 'medium']], String(index));
@@ -4883,7 +5066,7 @@ test('workflow comparison: a malformed answer is a failed read with "Retry", and
     world.take(page).respond(200, malformed('_shared')[0]);
     await world.settle(page);
     await clicked(world, page, 'compare:retry:_shared');
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'max only here', 'medium']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app', 'web'], ['medium', 'max only here', 'medium']]);
 
     // The check of a column's unsaved changes, with a column behind it.
     await clicked(world, page, `cell:app:${EFFORT}`);
@@ -4896,7 +5079,7 @@ test('workflow comparison: a malformed answer is a failed read with "Retry", and
       assert.deepEqual([await world.next(page), await world.next(page), world.waiting(page)], ['GET _shared', 'GET app', ['check app']], String(index));
       world.take(page).respond(200, { ok: true, result });
       await page.flush();
-      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not savedCould not be readRetry', 'web'], ['medium', '-', 'medium']], String(index));
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app · not savedCould not be readRetry', 'web'], ['medium', '-', 'medium']], String(index));
       await clicked(world, page, 'compare:retry:app');
       assert.deepEqual(valuesAt(page, EFFORT), ['medium', 'low only here, not saved', 'medium'], String(index));
     }
@@ -4927,7 +5110,7 @@ test('workflow comparison: a malformed answer is a failed read with "Retry", and
       world.take(page).respond(200, answer);
       await page.flush();
       assert.deepEqual(world.waiting(page), [], String(index));
-      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'webCould not be readRetry'], ['medium', 'low only here, not saved', '-']], String(index));
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app · not saved', 'webCould not be readRetry'], ['medium', 'low only here, not saved', '-']], String(index));
     }
     await clicked(world, page, 'compare:retry:web');
     assert.deepEqual(valuesAt(page, EFFORT), ['medium', 'low only here, not saved', 'medium']);
@@ -4939,7 +5122,7 @@ test('workflow comparison: the page\'s own read answered for another workspace, 
     // Opened without a workspace of its own, so the first answer names it.
     const page = await openCompare(world);
     const [app, web] = [await world.view('app'), await world.view('web')];
-    const FAILED = ['Value', 'All workspaces', 'appCould not be readRetry', 'web'];
+    const FAILED = ['Value', 'Shared settings', 'appCould not be readRetry', 'web'];
     const isApps = (at: string): void => assert.deepEqual([page.location.hash, lede(page)], ['#workflow?ws=app&view=compare', 'The values of all workspaces side by side. Choose one to change it.'], at);
 
     // Reload after a file changed by hand, answered with web's workflow, and with none.
@@ -4956,7 +5139,7 @@ test('workflow comparison: the page\'s own read answered for another workspace, 
       assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT), inspector(page).textContent], [[], FAILED, ['medium', '-', 'medium'], hint], String(index));
       isApps(String(index));
       await clicked(world, page, 'compare:retry:app');
-      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'max only here', 'medium']], String(index));
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app', 'web'], ['medium', 'max only here', 'medium']], String(index));
     }
 
     // A Save of the shared settings, with app's cell open and unsaved when its answer comes. The read after
@@ -4988,12 +5171,12 @@ test('workflow comparison: the page\'s own read answered for another workspace, 
       }
       assert.deepEqual([wrong, said.filter((item) => item === 'GET app').length], [twice ? 2 : 1, twice ? 0 : 1], said.join(', '));
       if (twice) {
-        assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not savedCould not be readRetry', 'web'], [level, '-', level]]);
+        assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app · not savedCould not be readRetry', 'web'], [level, '-', level]]);
         await clicked(world, page, 'compare:retry:app');
         await clicked(world, page, `cell:app:${EFFORT}`);
       }
       isApps(level);
-      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), detailsTitle(page)], [['Value', 'All workspaces', 'app · not saved', 'web'], [level, 'low only here, not saved', level], 'app: Implement'], level);
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), detailsTitle(page)], [['Value', 'Shared settings', 'app · not saved', 'web'], [level, 'low only here, not saved', level], 'app: Implement'], level);
     }
     await clicked(world, page, 'save');
     assert.deepEqual([await world.text('app'), await world.text('web')], [effortFile('low', `# by hand 1\n${READS_SHARED}`), null]);
@@ -5024,7 +5207,7 @@ test('workflow comparison: the page\'s own read answered for another workspace, 
     await page.flush();
     assert.deepEqual([table(page), root(page).querySelector('.err-text')?.textContent.startsWith('The workflow could not be read'), control(page, 'retry') !== undefined], [null, true, true]);
     await clicked(world, page, 'retry');
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['xhigh', 'low only here', 'xhigh']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app', 'web'], ['xhigh', 'low only here', 'xhigh']]);
   });
 });
 
@@ -5054,7 +5237,7 @@ test('workflow comparison: a Save answered for another workspace, or without a w
       assert.deepEqual(world.waiting(page), ['save app'], String(index));
       world.take(page).respond(200, { ok: true, result });
       await page.flush();
-      const heads = ['Value', 'All workspaces', 'app · not saved', 'web'];
+      const heads = ['Value', 'Shared settings', 'app · not saved', 'web'];
       assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [heads, ['medium', `${level} only here, not saved`, 'high only here']], String(index));
       assert.deepEqual([(await sequence(world, page)).sort(), columnsOf(page), valuesAt(page, EFFORT)], [['GET _shared', 'GET app', 'check app'], heads, ['medium', `${level} only here, not saved`, 'high only here']], String(index));
       assert.deepEqual([asksToLeave(page), await world.text('app'), await world.text('web')], [true, effortFile(before), effortFile('high')], String(index));
@@ -5069,7 +5252,7 @@ test('workflow comparison: a Save answered for another workspace, or without a w
       await world.put('app', effortFile(level));
       await press(page, 'reload');
       await clicked(world, page, 'reload');
-      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), asksToLeave(page)], [['Value', 'All workspaces', 'app', 'web'], ['medium', `${level} only here`, 'high only here'], false], String(index));
+      assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), asksToLeave(page)], [['Value', 'Shared settings', 'app', 'web'], ['medium', `${level} only here`, 'high only here'], false], String(index));
     }
 
     // The file that the first change begins from, read with the check of web's.
@@ -5117,7 +5300,7 @@ test('workflow comparison: a Save answered for another workspace, or without a w
   });
 });
 
-test('workflow comparison: after a Save the columns that go by that file are read again, all others after one for all workspaces and "All workspaces" after one for a workspace; its own too where the answer did not come; none after a refused one; after Reload its own; until then each keeps what it shows', async () => {
+test('workflow comparison: after a Save the columns that go by that file are read again, all others after one for all workspaces and "Shared settings" after one for a workspace; its own too where the answer did not come; none after a refused one; after Reload its own; until then each keeps what it shows', async () => {
   await withWorld({ _shared: FOR_ALL, app: effortFile('max') }, async (world) => {
     const page = await openCompare(world);
     const choose = async (name: string, level: string): Promise<void> => {
@@ -5132,7 +5315,7 @@ test('workflow comparison: after a Save the columns that go by that file are rea
     await save();
     assert.equal(await world.next(page), 'save web');
     // The column keeps its values while it is read again.
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'max only here', 'high only here']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app', 'web'], ['medium', 'max only here', 'high only here']]);
     assert.deepEqual(await sequence(world, page), ['GET _shared']);
     assert.equal(await world.text('web'), effortFile('high'));
 
@@ -5145,9 +5328,9 @@ test('workflow comparison: after a Save the columns that go by that file are rea
     await choose('app', 'xhigh');
     await save();
     await press(page, `cell:web:${EFFORT}`);
-    assert.deepEqual([columnsOf(page), detailsTitle(page)], [['Value', 'All workspaces', 'app · not saved', 'web'], 'web: Implement']);
+    assert.deepEqual([columnsOf(page), detailsTitle(page)], [['Value', 'Shared settings', 'app · not saved', 'web'], 'web: Implement']);
     assert.deepEqual(await sequence(world, page), ['save app', 'GET _shared']);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), detailsTitle(page), await world.text('app')], [['Value', 'All workspaces', 'app', 'web'], ['low', 'xhigh only here', 'high only here'], 'web: Implement', effortFile('xhigh')]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), detailsTitle(page), await world.text('app')], [['Value', 'Shared settings', 'app', 'web'], ['low', 'xhigh only here', 'high only here'], 'web: Implement', effortFile('xhigh')]);
 
     // Refused: nothing is read, and the changes stay.
     await choose('web', 'max');
@@ -5165,7 +5348,7 @@ test('workflow comparison: after a Save the columns that go by that file are rea
     await world.put('web', effortFile('medium'));
     await press(page, 'reload');
     await press(page, 'reload');
-    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)[2]], [['GET web'], ['Value', 'All workspaces', 'app', 'web'], 'high only here']);
+    assert.deepEqual([world.waiting(page), columnsOf(page), valuesAt(page, EFFORT)[2]], [['GET web'], ['Value', 'Shared settings', 'app', 'web'], 'high only here']);
     assert.deepEqual([await sequence(world, page), valuesAt(page, EFFORT)], [['GET web'], ['low', 'xhigh only here', 'medium only here']]);
     assert.deepEqual([detailsTitle(page), focusOn(page)], ['web: Implement', `cell:web:${EFFORT}`]);
 
@@ -5193,7 +5376,7 @@ test('workflow comparison: after a Save the columns that go by that file are rea
     await press(page, `cell:web:${EFFORT}`);
     world.take(page).fail();
     assert.deepEqual(await sequence(world, page), ['GET _shared', 'GET app', 'check app']);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'web'], ['low', 'max only here, not saved', 'medium only here']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app · not saved', 'web'], ['low', 'max only here, not saved', 'medium only here']]);
   });
 });
 
@@ -5328,7 +5511,7 @@ test('workflow comparison: a cell opens its value in the panel for the workspace
     assert.equal(inspector(page).textContent, hint);
     // "Change it for" while the other column is not read yet.
     await press(page, `cell:app:${EFFORT}`);
-    assert.deepEqual([columnsOf(page)[1], control(page, 'pair:other')!.disabled], ['All workspacesReading…', true]);
+    assert.deepEqual([columnsOf(page)[1], control(page, 'pair:other')!.disabled], ['Shared settingsReading…', true]);
     await world.settle(page);
     assert.equal(control(page, 'pair:other')!.disabled, false);
 
@@ -5352,26 +5535,26 @@ test('workflow comparison: a choice changes the text of its column alone and Sav
     await clicked(world, page, `fm:${EFFORT}=low`);
     const changes = (): string[] => root(page).querySelectorAll('.fm-changes li').map((node) => node.textContent);
     const ofApp = ['Implement, Effort: max · set for this workspace → low · set for this workspace'];
-    assert.deepEqual([changes(), columnsOf(page)], [ofApp, ['Value', 'All workspaces', 'app · not saved', 'web']]);
+    assert.deepEqual([changes(), columnsOf(page)], [ofApp, ['Value', 'Shared settings', 'app · not saved', 'web']]);
     // Another column: no bar of app's, whose changes the browser still asks about.
     await clicked(world, page, `cell:web:${EFFORT}`);
     assert.deepEqual([root(page).querySelector('.fm-bar'), columnsOf(page)[2], valuesAt(page, EFFORT), asksToLeave(page)], [null, 'app · not saved', ['medium', 'low only here, not saved', 'medium'], true]);
     await clicked(world, page, `fm:${EFFORT}=high`);
-    assert.deepEqual([changes(), columnsOf(page), valuesAt(page, EFFORT)], [['Implement, Effort: medium · from the shared settings → high · set for this workspace'], ['Value', 'All workspaces', 'app · not saved', 'web · not saved'], ['medium', 'low only here, not saved', 'high only here, not saved']]);
+    assert.deepEqual([changes(), columnsOf(page), valuesAt(page, EFFORT)], [['Implement, Effort: medium · from the shared settings → high · set for this workspace'], ['Value', 'Shared settings', 'app · not saved', 'web · not saved'], ['medium', 'low only here, not saved', 'high only here, not saved']]);
     await clicked(world, page, 'save');
     assert.deepEqual([await world.text('web'), await world.text('app'), await world.text('_shared')], [effortFile('high'), effortFile('max'), FOR_ALL]);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'All workspaces', 'app · not saved', 'web'], ['medium', 'low only here, not saved', 'high only here']]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT)], [['Value', 'Shared settings', 'app · not saved', 'web'], ['medium', 'low only here, not saved', 'high only here']]);
     await clicked(world, page, `cell:app:${EFFORT}`);
     assert.deepEqual([changes(), focusOn(page)], [ofApp, `fm:${EFFORT}=low`]);
     await clicked(world, page, 'save');
     assert.deepEqual([await world.text('web'), await world.text('app'), await world.text('_shared')], [effortFile('high'), effortFile('low'), FOR_ALL]);
-    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), asksToLeave(page)], [['Value', 'All workspaces', 'app', 'web'], ['medium', 'low only here', 'high only here'], false]);
+    assert.deepEqual([columnsOf(page), valuesAt(page, EFFORT), asksToLeave(page)], [['Value', 'Shared settings', 'app', 'web'], ['medium', 'low only here', 'high only here'], false]);
 
     // The answer to a choice that comes after a cell of another column was opened changes nothing.
     await press(page, `fm:${EFFORT}=max`);
     await press(page, `cell:web:${EFFORT}`);
     await world.settle(page);
-    assert.deepEqual([valuesAt(page, EFFORT), columnsOf(page), detailsTitle(page), root(page).querySelector('.fm-bar .fm-changes')], [['medium', 'low only here', 'high only here'], ['Value', 'All workspaces', 'app', 'web'], 'web: Implement', null]);
+    assert.deepEqual([valuesAt(page, EFFORT), columnsOf(page), detailsTitle(page), root(page).querySelector('.fm-bar .fm-changes')], [['medium', 'low only here', 'high only here'], ['Value', 'Shared settings', 'app', 'web'], 'web: Implement', null]);
   });
 });
 
@@ -5404,7 +5587,7 @@ test('workflow comparison: its address opens it, with one workspace the steps in
     // Forward: the comparison, all columns read anew, with web the page's own.
     await go(1);
     assert.deepEqual(await sequence(world, page), ['GET web', 'GET _shared', 'GET app']);
-    assert.deepEqual([viewShown(page), columnsOf(page), inspector(page).textContent], ['compare', ['Value', 'All workspaces', 'app', 'web'], hint]);
+    assert.deepEqual([viewShown(page), columnsOf(page), inspector(page).textContent], ['compare', ['Value', 'Shared settings', 'app', 'web'], hint]);
     // Steps and YAML show the workspace of the last cell.
     await press(page, `cell:_shared:${EFFORT}`);
     await pickView(page, 'steps');
@@ -5493,7 +5676,7 @@ test('workflow comparison: a cell of another column chosen and then one of the f
 test('workflow comparison: somebody who cannot edit sees the values and opens them, without a control', async () => {
   await withWorld({ _shared: FOR_ALL, app: FOR_APP }, async (world) => {
     const page = await openCompare(world);
-    assert.deepEqual([lede(page), columnsOf(page), valuesAt(page, EFFORT)], ['The values of all workspaces side by side. Choose one to see where it comes from.', ['Value', 'All workspaces', 'app', 'web'], ['medium', 'max only here', 'medium']]);
+    assert.deepEqual([lede(page), columnsOf(page), valuesAt(page, EFFORT)], ['The values of all workspaces side by side. Choose one to see where it comes from.', ['Value', 'Shared settings', 'app', 'web'], ['medium', 'max only here', 'medium']]);
     await press(page, `cell:app:${EFFORT}`);
     assert.deepEqual([detailsTitle(page), settingRows(page).Effort, focusOn(page), offered(page, EFFORT), control(page, 'pair:other'), control(page, 'save')], ['app: Implement', 'max · set for this workspace', `row:${EFFORT}`, [], undefined, undefined]);
     page.key('Escape');
@@ -5530,6 +5713,8 @@ async function openAdded(world: World, hash: string): Promise<Awaited<ReturnType
   return opened;
 }
 const addedIn = (page: Page): FakeElement => inspector(page).querySelector('.wf-origin a')!;
+// The name of the settings that add it.
+const addedBy = (id: Added): string => (ADDED[id].entry === '_shared' ? 'Shared settings' : `Classic in ${ADDED[id].entry}`);
 // The view, the entry, the marks of the text's lines and the panel's title.
 const nowAt = (page: Page): unknown[] => [viewShown(page), selected(page), layerMarks(page), panel(page)];
 const atLines = (id: Added): unknown[] => ['yaml', ADDED[id].entry, [`cursor ${ADDED[id].line}`], ADDED[id].name];
@@ -5584,7 +5769,7 @@ test('workflow link: "Added in" leads from Steps, the YAML and the comparison to
     for (const { from, id, workspace, open, before } of cases) {
       const said = `${id} from ${from}, ${workspace}`;
       const { page, entries, go, follow } = await open();
-      assert.deepEqual([addedIn(page).textContent, addedIn(page).href], [`workflows/${ADDED[id].entry}.yaml`, linkTo(id)], said);
+      assert.deepEqual([addedIn(page).textContent, addedIn(page).href], [addedBy(id), linkTo(id)], said);
       await follow(addedIn(page));
       await world.settle(page);
       const left = `#workflow?ws=${workspace}&step=${id}`;
@@ -5607,7 +5792,7 @@ test('workflow link: an address with a step opens it in its view, directly or wh
       ['#workflow?ws=app&view=yaml&step=fix', ['yaml', 'app', ['cursor 1'], 'Fix']],
       // The first line of any step.
       ['#workflow?ws=app&view=yaml&step=gone', ['yaml', 'app', ['cursor 4'], 'Implement']],
-      ['#workflow?ws=app&step=gone', ['steps', 'app', [], 'Where you act']],
+      ['#workflow?ws=app&step=gone', ['steps', 'app', [], 'Choose a step']],
     ];
     for (const [hash, there] of cases) {
       const { page, entries } = await openAdded(world, hash);
@@ -5643,9 +5828,9 @@ test('workflow link: an address with a step opens it in its view, directly or wh
   // With one workspace that address shows Steps, without the step.
   await withAdded(async (world) => {
     const { page, entries } = await openAdded(world, '#workflow?ws=app&view=compare&step=human-review');
-    assert.deepEqual([nowAt(page), entries()], [['steps', 'app', [], 'Where you act'], ['> #workflow?ws=app']]);
+    assert.deepEqual([nowAt(page), entries()], [['steps', 'app', [], 'Choose a step'], ['> #workflow?ws=app']]);
     await turnTo(world, page, '#workflow?ws=app&view=compare&step=human-review');
-    assert.deepEqual([nowAt(page), entries()], [['steps', 'app', [], 'Where you act'], ['> #workflow?ws=app']]);
+    assert.deepEqual([nowAt(page), entries()], [['steps', 'app', [], 'Choose a step'], ['> #workflow?ws=app']]);
   }, { names: ['app'] });
 });
 
@@ -5656,7 +5841,7 @@ test('workflow link: whoever cannot edit gets the workflow in force at such an a
       const { page, entries } = await openAdded(world, hash);
       const origin = inspector(page).querySelector('.wf-origin')!;
       assert.deepEqual([viewShown(page), source(page), detailsTitle(page), entries()], ['yaml', null, ADDED[id].name, [`> ${hash}`]], id);
-      assert.deepEqual([origin.textContent, origin.querySelectorAll('a')], [`Added in workflows/${ADDED[id].entry}.yaml`, []], id);
+      assert.deepEqual([origin.textContent, origin.querySelectorAll('a')], [`Added in ${addedBy(id)}`, []], id);
       // The answer's text is of the job: it has neither a step that reads the plan nor a message.
       const lines = root(page).querySelectorAll('.wf-yaml li.hl');
       assert.deepEqual([lines[0], lines.at(-1)].map((line) => [line?.querySelector('code')!.textContent.trim(), line?.scrolledIntoView]), id !== 'human-review' ? [[undefined, undefined], [undefined, undefined]]
@@ -6288,7 +6473,7 @@ test('a reader before Implement in the YAML and in the comparison: its details l
     const page = await openCompare(world, '#workflow?ws=app');
     stepButton(page, 'early').click();
     await page.flush();
-    assert.equal(addedIn(page).textContent, 'workflows/app.yaml');
+    assert.equal(addedIn(page).textContent, 'Classic in app');
     await pickView(page, 'yaml');
     await world.settle(page);
     assert.deepEqual([panel(page), layerMarks(page)], ['Early', ['cursor 4']]);
@@ -6307,7 +6492,7 @@ test('a reader before Implement in the YAML and in the comparison: its details l
     await clicked(world, compared, `cell:web:${FINDS}`);
     assert.deepEqual([detailsTitle(compared), offered(compared, FINDS)], ['web: Early', ['Goes to the first prompt*', 'A comment asking for a change stops the job']]);
     await clicked(world, compared, `fm:${FINDS}=fail`);
-    assert.deepEqual([columnsOf(compared), valuesAt(compared, FINDS)[2]], [['Value', 'All workspaces', 'app', 'web · not saved'], 'a comment asking for a change stops the job only here, not saved']);
+    assert.deepEqual([columnsOf(compared), valuesAt(compared, FINDS)[2]], [['Value', 'Shared settings', 'app', 'web · not saved'], 'a comment asking for a change stops the job only here, not saved']);
     await clicked(world, compared, 'save');
     assert.deepEqual([await world.text('web'), await world.text('app')], [`${STARTER}${reader('      findings: fail\n')}`, `${STARTER}${reader('      findings: fail\n')}`]);
   });
@@ -6969,20 +7154,18 @@ async function setupWithHistory(hash: string): Promise<Awaited<ReturnType<typeof
   return opened;
 }
 
-test('new workflow: each workspace of the list has "New workflow" and "Import", also one whose workflows could not be read, and only the chosen workspace while the bar has one; each opens its setup, and Back, Escape, the crumb and the browser\'s Back give the link the focus; an entry of the top bar goes to the heading', async () => {
+test('new workflow: "New workflow" and "Import" of the toolbar open the setup of the workspace chosen there, also one whose workflows could not be read; Back, Escape, the crumb and the browser\'s Back give the link the focus, and the toolbar has its first workspace again; an entry of the top bar goes to the heading', async () => {
   const { page, entries, go } = await setupWithHistory('#workflows');
   await registered(page, 'app', 'web');
-  await answerList(page, [LISTED[0], { workspace: 'web', rows: null }]);
-  const links = (): unknown[] => list(page).querySelectorAll('.wfl-new').map((ways) => ways.querySelectorAll('a').map((link) => [link.textContent, link.getAttribute('aria-label'), link.getAttribute('href')]));
-  const linksOf = (name: string): unknown[] => [['New workflow', `New workflow in ${name}`, `#workflows?ws=${name}&mode=new`], ['Import', `Import a workflow into ${name}`, `#workflows?ws=${name}&mode=import`]];
-  assert.deepEqual(links(), [linksOf('app'), linksOf('web')]);
-  assert.equal(list(page).querySelector('.wfl-sec')!.querySelector('.wfl-new'), null, 'the shared settings have no such action');
-  await filterTo(page, 'web');
-  assert.deepEqual(links(), [linksOf('web')]);
-  await filterTo(page, '');
+  const rows = [LISTED[0], { workspace: 'web', rows: null }];
+  await answerList(page, rows);
+  assert.deepEqual(targetOf(page), [['app', 'app', 'web'], ...waysTo('app')]);
 
-  const linkNamed = (key: string): FakeElement => list(page).querySelectorAll('a').find((node) => node.dataset.wfl === key)!;
-  for (const [key, hash, title, first] of [['new app', NEW, 'New workflow', 'name'], ['import app', IMPORT, 'Import workflow', 'choose']] as const) {
+  const linkNamed = (key: string): FakeElement => inBar(page, key)!;
+  for (const [key, title, first, workspace] of [
+    ['new', 'New workflow', 'name', 'app'], ['import', 'Import workflow', 'choose', 'app'], ['new', 'New workflow', 'name', 'web'], ['import', 'Import workflow', 'choose', 'web'],
+  ] as const) {
+    const hash = `#workflows?ws=${workspace}&mode=${key}`;
     const ways: ReadonlyArray<readonly [string, () => Promise<void>]> = [
       ['Back', () => editPress(page, 'back')], ['Escape', async () => {
         page.key('Escape');
@@ -6994,21 +7177,24 @@ test('new workflow: each workspace of the list has "New workflow" and "Import", 
       }], ['the browser', () => go(-1)],
     ];
     for (const [way, leave] of ways) {
+      const pick = inBar(page, 'pick')!;
+      pick.value = workspace;
+      pick.dispatch('change');
       await clickLink(page, linkNamed(key));
       assert.deepEqual([entries().at(-1), focusAt(page), fileBody(page), editRow(page)], [`> ${hash}`, 'list', 'Reading the workflow names…', ['Back']], way);
       assert.deepEqual([filePage(page).querySelector('.title')!.textContent, filePage(page).querySelector('.crumbs')!.textContent, filePage(page).querySelector('.t2')!.textContent, filePage(page).getAttribute('aria-label'), page.$('page-none').textContent, page.document.title],
-        [title, `Workflows›${title}`, 'app', title, `Workflows › ${title}`, `${title} · Software Factory`]);
+        [title, `Workflows›${title}`, workspace, title, `Workflows › ${title}`, `${title} · Software Factory`]);
       assert.deepEqual(page.$('settings-menu').querySelectorAll('[aria-current]').map((node) => node.dataset.page), ['workflows']);
       await answerList(page);
       assert.equal(page.document.activeElement?.dataset.wfe, first, way);
       await leave();
       assert.equal(page.document.activeElement?.textContent, 'Workflows', way);
-      await answerList(page);
-      assert.deepEqual([page.location.hash, page.document.activeElement === linkNamed(key)], ['#workflows', true], way);
+      await answerList(page, rows);
+      assert.deepEqual([page.location.hash, page.document.activeElement === linkNamed(key), targetOf(page)], ['#workflows', true, [['app', 'app', 'web'], ...waysTo('app')]], `${way} ${workspace}`);
     }
   }
   // The setup asks nothing and keeps nothing.
-  await clickLink(page, linkNamed('new app'));
+  await clickLink(page, linkNamed('new'));
   await answerList(page);
   await typeName(page, 'mine');
   await startWith(page, 'steps');
@@ -7019,7 +7205,7 @@ test('new workflow: each workspace of the list has "New workflow" and "Import", 
   await page.flush();
   await answerList(page);
   assert.equal(page.document.activeElement?.textContent, 'Workflows', 'an entry of the bar goes to the heading');
-  await clickLink(page, linkNamed('new app'));
+  await clickLink(page, linkNamed('new'));
   await answerList(page);
   assert.deepEqual([nameInput(page).value, chosenStart(page), setupSays(page), factoryPosts(page).length], ['', ['default'], [], 0]);
 });
@@ -7715,17 +7901,24 @@ test('new workflow: a name under which this tab holds an unsaved text of Edit is
 
 const inList = (page: Page, key: string): FakeElement | undefined => list(page).querySelectorAll('[data-wfl]').find((node) => node.dataset.wfl === key);
 const listFocus = (page: Page): string | undefined => page.document.activeElement?.dataset.wfl ?? page.document.activeElement?.textContent;
+// An action in the menu More is pressed there, after More.
 async function pressRow(page: Page, key: string): Promise<void> {
   const node = inList(page, key);
   assert.ok(node !== undefined, `the list has ${key}`);
+  if (node.closest('[hidden]') !== null) {
+    node.closest('.wfl-more')!.querySelector('button')!.click();
+  }
+  assert.equal(node.closest('[hidden]'), null, `${key} is in sight`);
   node.click();
   await page.flush();
 }
-// The row that an element of the list stands under.
+// The row that an element of the list stands under, by the name of the workflow, with its mark in that
+// workspace: the line of a workspace has the name above it.
 function rowOver(node: FakeElement): string {
   const items = node.closest('li')!.parentNode!.children as FakeElement[];
   const row = items.slice(0, items.indexOf(node.closest('li')!)).findLast((item) => item.classList.contains('wfl-row'));
-  return row === undefined ? 'no row' : row.querySelector('b')!.textContent;
+  const entry = row?.closest('.wfl-entry')?.querySelector('b');
+  return row === undefined ? 'no row' : entry == null ? row.querySelector('b')!.textContent : `${entry.textContent}${row.querySelector('.nt-default') === null ? '' : ' default'}`;
 }
 const shownIn = (node: FakeElement, selector: string): FakeElement[] => node.querySelectorAll(selector).filter((each) => !each.hidden);
 const controlsOf = (node: FakeElement): string[] => shownIn(node, 'button, a').map((each) => (each.disabled || each.getAttribute('aria-disabled') === 'true' ? `(${each.textContent})` : each.textContent));
@@ -7768,7 +7961,7 @@ async function askClassic(page: Page): Promise<void> {
 test('make default: the question stands under its row with its effect and has the focus; it can be confirmed once the settings were read; another row takes it over, and Cancel, Escape, a filter without the row and leaving close it, with the focus back on the row\'s action', async () => {
   const page = await openList();
   await answerList(page, [{ workspace: 'app', rows: [{ ...CLASSIC_ROW, default: false, follows_shared: true }, ...LISTED[0]!.rows.slice(1), { ...CLASSIC_ROW, id: 'quick', default: false, source: 'own' }] }, LISTED[1]!]);
-  assert.deepEqual(list(page).querySelectorAll('button').map((node) => node.dataset.wfl).filter((key) => key?.startsWith('default ')), ['default app classic', 'default app quick']);
+  assert.deepEqual(list(page).querySelectorAll('button').map((node) => node.dataset.wfl).filter((key) => key?.startsWith('default ')), ['default app quick', 'default app classic']);
   await pressRow(page, 'default app classic');
   const node = theQuestion(page)!;
   const title = node.querySelector('b')!;
@@ -7792,11 +7985,11 @@ test('make default: the question stands under its row with its effect and has th
   assert.deepEqual([questionSays(page), listFocus(page)], [['Quick', [], ['Make default', 'Cancel']], 'ask app quick']);
 
   await pressRow(page, 'cancel app quick');
-  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'default app quick', '#workflows']);
+  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'more app quick', '#workflows']);
   await pressRow(page, 'default app classic');
   page.key('Escape');
   await page.flush();
-  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'default app classic', '#workflows']);
+  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'more app classic', '#workflows']);
   await answerRequest(page, overlayReads(page).at(-1)!, fileOf(REVIEWED, REVIEW));
   assert.deepEqual([theQuestion(page), defaultPosts(page).length], [null, 0]);
 
@@ -7822,7 +8015,7 @@ test('make default: settings that cannot be read, do not pass or name another de
   const page = await openList();
   await answerList(page);
   await pressRow(page, 'default app classic');
-  const says = (...words: string[]): unknown[] => ['Classic', words, ['(Make default)', ...(words.length === 1 ? ['Try again'] : ['Workflow settings']), 'Cancel']];
+  const says = (...words: string[]): unknown[] => ['Classic', words, ['(Make default)', ...(words.length === 1 ? ['Try again'] : ['Default workflow in app']), 'Cancel']];
   const blocked = (): void => {
     inList(page, 'confirm app classic')!.click();
     assert.equal(defaultPosts(page).length, 0);
@@ -7874,11 +8067,12 @@ test('make default: settings that cannot be read, do not pass or name another de
   }
   const count = listReads(page).length;
   await pressRow(page, 'reload app classic');
-  assert.deepEqual([theQuestion(page), listReads(page).length, listStatus(page), listFocus(page)], [null, count + 1, 'Reading workflows…', 'default app classic']);
+  assert.deepEqual([theQuestion(page), listReads(page).length, listStatus(page), listFocus(page)], [null, count + 1, 'Reading workflows…', 'more app classic']);
   // The rows of before stay, and nothing starts from them.
   await pressRow(page, 'default app classic');
   assert.equal(theQuestion(page), null);
   await answerList(page);
+  // The action that did nothing is still in sight in its menu.
   assert.deepEqual([listStatus(page), listFocus(page)], [null, 'default app classic']);
   await askClassic(page);
   await pressRow(page, 'confirm app classic');
@@ -7891,7 +8085,7 @@ test('make default: a confirmed change sends one write over the digest, says so 
   confirm.click();
   confirm.click();
   await page.flush();
-  assert.deepEqual([theQuestion(page), postedDefaults(page), listNotes(page), listFocus(page)], [null, [['app', { id: 'classic', sha256: DIGEST }]], [['Classic', 'Saving default workflow…']], 'default app classic']);
+  assert.deepEqual([theQuestion(page), postedDefaults(page), listNotes(page), listFocus(page)], [null, [['app', { id: 'classic', sha256: DIGEST }]], [['Classic', 'Saving default workflow…']], 'more app classic']);
   assert.equal(inList(page, 'default app classic')!.getAttribute('aria-disabled'), 'true');
   await pressRow(page, 'default app classic');
   assert.deepEqual([theQuestion(page), overlayReads(page).length], [null, 1]);
@@ -7929,7 +8123,7 @@ test('make default: only the last confirmed change has Undo, in whatever workspa
   await answerRequest(page, overlayReads(page, 'web')[0]!, fileOf(null, webSelection()));
   // The earlier one stays while the new write can still be refused.
   await pressRow(page, 'confirm web notes');
-  assert.deepEqual([listNotes(page), postedDefaults(page)[1]], [[['Classic default', 'Classic is now the default of app.', '(Undo)'], ['Notes', 'Saving default workflow…']], ['web', { id: 'notes', sha256: null }]]);
+  assert.deepEqual([listNotes(page), postedDefaults(page)[1]], [[['Notes', 'Saving default workflow…'], ['Classic default', 'Classic is now the default of app.', '(Undo)']], ['web', { id: 'notes', sha256: null }]]);
   await pressRow(page, 'undo app classic');
   assert.equal(defaultPosts(page).length, 2);
   await answerRequest(page, defaultPosts(page)[1]!, changedTo('notes', 'shared'));
@@ -7939,14 +8133,14 @@ test('make default: only the last confirmed change has Undo, in whatever workspa
   await pressRow(page, 'undo web notes');
   assert.deepEqual(postedDefaults(page)[2], ['web', { extends: 'shared', sha256: NEXT }]);
   await answerRequest(page, defaultPosts(page)[2]!, refusedAs('overlay_invalid', 'workflows/_shared.yaml:4:3: Unknown template step.'), 400);
-  assert.deepEqual([listNotes(page), inList(page, 'repair web notes')!.getAttribute('href'), listReads(page).length], [[['Notes default', 'workflows/_shared.yaml:4:3: Unknown template step.', 'Workflow settings']], '#workflow?ws=web&view=yaml', 3]);
+  assert.deepEqual([listNotes(page), inList(page, 'repair web notes')!.getAttribute('href'), listReads(page).length], [[['Notes default', 'workflows/_shared.yaml:4:3: Unknown template step.', 'Notes in web']], '#workflow?ws=web&view=yaml', 3]);
   // A refusal holds nothing, and a fault that is not one of the settings has no link to them.
   await pressRow(page, 'default web classic');
   assert.deepEqual(listNotes(page), []);
   await answerRequest(page, overlayReads(page, 'web').at(-1)!, fileOf(REVIEWED, { ...webSelection(), own_file: 'workflows/web/notes.yaml' }));
   await pressRow(page, 'confirm web classic');
   await answerRequest(page, defaultPosts(page)[3]!, refusedAs('update_in_progress', 'The factory is being updated.'), 409);
-  assert.deepEqual([listNotes(page), listFocus(page)], [[['Classic', 'The factory is being updated.']], 'default web classic']);
+  assert.deepEqual([listNotes(page), listFocus(page)], [[['Classic', 'The factory is being updated.']], 'more web classic']);
 
   // Lists without any default, without the workspace, without its rows and with another writer's default.
   const other = await openAsked();
@@ -8103,7 +8297,7 @@ test('make default: a page that is left during the write sends nothing more and 
   // The reply on another page: it stays there, reads no list and moves no focus.
   for (const [answered, status, note, listed] of [
     [changedTo('classic', 'my_review'), 200, ['Classic default', 'Classic is now the default of app.', 'Undo'], listedWith('classic')], [CHANGED, 409, ['Classic', SETTINGS_CHANGED, 'Reload'], LISTED],
-    [{}, 200, ['Classic', DEFAULT_UNKNOWN, 'Reload'], LISTED], [refusedAs('overlay_invalid', 'No.'), 400, ['Classic', 'No.', 'Workflow settings'], LISTED],
+    [{}, 200, ['Classic', DEFAULT_UNKNOWN, 'Reload'], LISTED], [refusedAs('overlay_invalid', 'No.'), 400, ['Classic', 'No.', 'My review in app'], LISTED],
   ] as const) {
     const page = await leave();
     const [at, reads] = [page.document.activeElement, listReads(page).length];
@@ -8237,6 +8431,24 @@ test('make default over the real files: a file of differences is named after its
   });
 });
 
+test('workflow settings over the real files: the page keeps the name of the saved default while another one waits to be saved, and has the new name everywhere after the Save', async () => {
+  await withOwn('names', { app: 'schema_version: 1\nextends: classic\n', 'app/two': ownYaml('two', 'The second.') }, async (world) => {
+    const page = await openPage('#workflow?ws=app&view=yaml');
+    await world.settle(page);
+    assert.deepEqual(settingsNames(page), namesOf('Classic in app'));
+    await typeInto(page, 'schema_version: 1\nextends: two\n');
+    page.tick(300);
+    await world.settle(page);
+    assert.deepEqual([status(page), settingsNames(page)], ['The draft passes its checks; it is not saved yet.', namesOf('Classic in app')]);
+    await pickView(page, 'steps');
+    await world.settle(page);
+    assert.deepEqual(settingsNames(page), namesOf('Classic in app'));
+    await press(page, 'save');
+    await world.settle(page);
+    assert.deepEqual([(await world.bytes('app')).toString('utf8'), settingsNames(page)], ['schema_version: 1\nextends: two\n', namesOf('Two in app')]);
+  });
+});
+
 test('make default over the real files: from shared Classic to an own workflow and back, by Undo and by the row of Classic, the settings say shared; an unsaved draft of them stays and its Save meets the conflict; New ticket opens with the saved default', async () => {
   await withOwn('default', { _shared: 'schema_version: 1\nextends: classic\n', app: 'schema_version: 1\nextends: shared\n', 'app/two': ownYaml('other', 'The second.').replace('id: other', 'id: two') }, async (world) => {
     const base = async (): Promise<string> => /^extends: (.*)$/m.exec((await world.bytes('app')).toString('utf8'))![1]!;
@@ -8258,7 +8470,7 @@ test('make default over the real files: from shared Classic to an own workflow a
       await world.settle(page);
     };
     await make('two');
-    assert.deepEqual([await base(), listNotes(page), listFocus(page)], ['two', [['Two default', 'Two is now the default of app.', 'Undo']], 'settings app two']);
+    assert.deepEqual([await base(), listNotes(page), listFocus(page)], ['two', [['Two default', 'Two is now the default of app.', 'Undo']], 'more app two'], 'the row still has Export');
     await pressRow(page, 'undo app two');
     await world.settle(page);
     assert.deepEqual([await base(), listNotes(page)], ['shared', [['Classic default', 'Classic is now the default of app.']]]);
@@ -8334,11 +8546,20 @@ test('delete a workflow: every file of the workspace that is not the default has
   assert.ok(theQuestion(page) === node);
 
   await pressRow(page, 'cancel app broken');
-  assert.deepEqual([theQuestion(page), listFocus(page)], [null, 'delete app broken']);
+  assert.deepEqual([theQuestion(page), listFocus(page)], [null, 'more app broken']);
+  // An action that stands in the row itself takes the focus back.
+  for (const close of [() => pressRow(page, 'cancel app linked'), async () => {
+    page.key('Escape');
+    await page.flush();
+  }]) {
+    await pressRow(page, 'delete app linked');
+    await close();
+    assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'delete app linked', '#workflows']);
+  }
   await pressRow(page, 'delete app quick');
   page.key('Escape');
   await page.flush();
-  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'delete app quick', '#workflows']);
+  assert.deepEqual([theQuestion(page), listFocus(page), page.location.hash], [null, 'more app quick', '#workflows']);
   await pressRow(page, 'delete app quick');
   await filterTo(page, 'app');
   assert.equal(theQuestion(page)!.querySelector('b')!.textContent, 'Delete Quick?');
@@ -8371,7 +8592,7 @@ test('delete a workflow: one question of either kind is open; each takes the oth
   assert.deepEqual([questionSays(page), list(page).querySelectorAll('.wfl-ask').length], [['Notes', [], ['Delete', 'Keep it']], 1]);
   await askClassic(page);
   await pressRow(page, 'cancel app classic');
-  assert.deepEqual([listFocus(page), movePosts(page).length, defaultPosts(page).length], ['default app classic', 0, 0]);
+  assert.deepEqual([listFocus(page), movePosts(page).length, defaultPosts(page).length], ['more app classic', 0, 0]);
 });
 
 test('waiting Tasks: each question names those of its workspace that it concerns, five of six in the order of the rows and one more; drafts, other workspaces, a Task with a job at work or ended and one whose workflow is unknown are left out, and a later event does not redraw it', async () => {
@@ -8440,20 +8661,21 @@ test('waiting Tasks: the question of "Make default" also names those on a workfl
   assert.deepEqual(await asked([q1, ...on('A', 6, null)]), [effect + sentence, ['A-1: A', 'A-2: A', 'A-3: A', 'A-4: A', 'A-5: A', 'and 2 more']]);
 });
 
-test('delete a workflow: one write goes, the row says so and then that it is deleted, with Undo; when the row is gone this stands in the section, whose heading takes the focus; Undo sends the digest once, and the workflow is back without a further Undo', async () => {
+test('delete a workflow: one write goes, the row says so and then that it is deleted, with Undo; when the row is gone this stands above the groups, and the heading of its workspace takes the focus, or that of the page when it is gone too; Undo sends the digest once, and the workflow is back without a further Undo', async () => {
   const page = await openNoted();
   await pressRow(page, 'delete app quick');
   const confirm = inList(page, 'confirm app quick')!;
   confirm.click();
   confirm.click();
   await page.flush();
-  assert.deepEqual([theQuestion(page), postedMoves(page), listNotes(page), listFocus(page)], [null, [['app', 'delete', { id: 'quick' }]], [['Quick', 'Deleting Quick…']], 'delete app quick']);
+  assert.deepEqual([theQuestion(page), postedMoves(page), listNotes(page), listFocus(page)], [null, [['app', 'delete', { id: 'quick' }]], [['Quick', 'Deleting Quick…']], 'more app quick']);
   assert.deepEqual(['delete app quick', 'default app quick', 'delete web notes'].map((key) => inList(page, key)!.getAttribute('aria-disabled')), ['true', 'true', 'true']);
   await answerRequest(page, movePosts(page)[0]!, movedAs('quick'));
-  assert.deepEqual([listNotes(page), listReads(page).length, listFocus(page)], [[['Quick', 'Quick is deleted.', 'Undo']], 2, 'delete app quick']);
+  assert.deepEqual([listNotes(page), listReads(page).length, listFocus(page)], [[['Quick', 'Quick is deleted.', 'Undo']], 2, 'more app quick']);
   await answerList(page, listedWithout('quick'));
-  assert.deepEqual([listNotes(page), listFocus(page), page.document.activeElement?.tagName], [[['no row', 'Quick is deleted.', 'Undo']], 'section app', 'H3']);
-  assert.equal(inList(page, 'undo app quick')!.closest('.wfl-sec')!.querySelector('h3')!.textContent, 'app');
+  assert.deepEqual([listNotes(page), listFocus(page), page.document.activeElement?.tagName], [[['no row', 'Quick is deleted.', 'Undo']], 'section app', 'H4']);
+  const parts = page.$('workflows-list').children as FakeElement[];
+  assert.deepEqual([parts.map((part) => part.className), parts[1]!.contains(inList(page, 'undo app quick')!)], [['wfl-bar', 'wfl-rows', 'wfl-sec', 'wfl-sec'], true]);
 
   inList(page, 'undo app quick')!.focus();
   const undo = inList(page, 'undo app quick')!;
@@ -8479,6 +8701,36 @@ test('delete a workflow: one write goes, the row says so and then that it is del
     await answerList(moved, listedWithout('quick'));
     assert.ok(moved.document.activeElement === move(moved));
   }
+
+  // The only own workflow of web: its group goes with it, and the focus to the page's heading.
+  const only = await openNoted();
+  await pressRow(only, 'delete web notes');
+  await pressRow(only, 'confirm web notes');
+  await answerRequest(only, movePosts(only)[0]!, movedAs('notes'));
+  await answerList(only, [NOTED[0], { workspace: 'web', rows: [CLASSIC_ROW] }]);
+  assert.deepEqual([listNotes(only), listFocus(only), inList(only, 'section web')], [[['no row', 'Notes is deleted.', 'Undo']], 'Workflows', undefined]);
+});
+
+test('delete a workflow: one with the ID of a workflow of the factory gives way to that one, whose line in the workspace has the receipt with Undo, and the focus goes to its link; Undo brings the own row back with the focus on its name', async () => {
+  const own = { ...CLASSIC_ROW, id: 'audit', default: false, source: 'own', description: 'Mine.', exportable: true };
+  const theirs = { ...own, source: 'template', description: 'Reads the code.', exportable: false };
+  const listed = (row: object): unknown[] => [{ workspace: 'app', rows: [CLASSIC_ROW, row] }, { workspace: 'web', rows: [CLASSIC_ROW, theirs] }];
+  const page = await openList();
+  await answerList(page, listed(own));
+  await pressRow(page, 'delete app audit');
+  await pressRow(page, 'confirm app audit');
+  assert.equal(listFocus(page), 'more app audit');
+  await answerRequest(page, movePosts(page)[0]!, movedAs('audit'));
+  await answerList(page, listed(theirs));
+  const card = (): string | undefined => page.document.activeElement?.closest('.wfl-sec')?.dataset.card;
+  assert.deepEqual([listNotes(page), listFocus(page), page.document.activeElement?.getAttribute('aria-label'), card()], [[['Audit', 'Audit is deleted.', 'Undo']], 'open app audit', 'Audit in app', 'factory']);
+  assert.deepEqual(rowsIn(page, 'own'), []);
+  inList(page, 'undo app audit')!.focus();
+  await pressRow(page, 'undo app audit');
+  assert.equal(listFocus(page), 'open app audit');
+  await answerRequest(page, movePosts(page)[1]!, movedAs('audit'));
+  await answerList(page, listed(own));
+  assert.deepEqual([listNotes(page), listFocus(page), page.document.activeElement?.textContent, card()], [[['Audit', 'Audit is back.']], 'open app audit', 'Audit', 'own']);
 });
 
 test('delete a workflow: a click during a write of the other kind does nothing, and the newest confirmed change of either kind owns the one Undo; a refused one leaves the former', async () => {
@@ -8503,7 +8755,7 @@ test('delete a workflow: a click during a write of the other kind does nothing, 
   assert.deepEqual([theQuestion(page), defaultPosts(page).length], [null, 1]);
   // A refusal takes the Undo of the change before it from nobody.
   await answerRequest(page, movePosts(page)[1]!, refusedAs('workflow_file_unsafe', 'A link.'), 409);
-  assert.deepEqual(listNotes(page), [['Classic default', 'Classic is now the default of app.', 'Undo'], ['Notes', 'A link.']]);
+  assert.deepEqual(listNotes(page), [['Notes', 'A link.'], ['Classic default', 'Classic is now the default of app.', 'Undo']]);
   await pressRow(page, 'delete web notes');
   await pressRow(page, 'confirm web notes');
   await answerRequest(page, movePosts(page)[2]!, movedAs('notes', NEXT));
@@ -8554,9 +8806,9 @@ test('delete a workflow: a conflict and an unknown outcome of the deletion and o
   }
 });
 
-test('delete a workflow: another refusal of the deletion stands under its row and one of the Undo in the section, with the reason of the server and, when the default cannot be told, the link to the settings; it stays until it was seen and the page is left', async () => {
+test('delete a workflow: another refusal of the deletion stands under its row and one of the Undo above the groups, with the reason of the server and, when the default cannot be told, the link to the settings; it stays until it was seen and the page is left', async () => {
   const refusals: Array<[string, string, number, string[]]> = [
-    ['workflow_is_default', 'This workflow is the default. Make another workflow the default first.', 409, []], ['workflow_default_unknown', 'The default cannot be told. Repair the workspace\'s settings first.', 409, ['Workflow settings']],
+    ['workflow_is_default', 'This workflow is the default. Make another workflow the default first.', 409, []], ['workflow_default_unknown', 'The default cannot be told. Repair the workspace\'s settings first.', 409, ['Default workflow in app']],
     ['workflow_file_too_large', 'Too large.', 413, []], ['workflow_file_unsafe', 'A link.', 409, []], ['update_in_progress', 'The factory is being updated.', 409, []],
   ];
   for (const undo of [false, true]) {

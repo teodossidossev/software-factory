@@ -5,7 +5,7 @@
 // never quoted; the text a workspace starts from extends the shared file wherever its entry exists. Then the
 // form: a step's and the planning's model and effort, the switches, who checks a plan and the rounds
 // chosen on the page, from the click to the file on the disk, with the sentences that say what a
-// value takes away. Then the entry "All workspaces", which shows and changes the shared file alone:
+// value takes away. Then the entry "Shared settings", which shows and changes the shared file alone:
 // who gets a value, the pair that leads there and back, unsaved changes in both files, a Save that ends
 // while another entry is shown, the first shared file and the one that is mended, a value that
 // would break a workspace, what each workspace has of its own in workspaces.json, and its words beside a
@@ -1959,7 +1959,7 @@ test('the address of one step: #workflow/<step> and #workflow/plan:<id> open the
   await withSite(async (site) => {
     await site.put(undefined);
     const heading = (page: Page): string => root(page).querySelector('.wf-inspector h3')!.textContent;
-    for (const [hash, title] of [['#workflow/implement', 'Implement'], ['#workflow/plan:task_check', 'Plan check'], ['#workflow/unknown', 'Where you act'], ['#workflow/fix-login', 'Where you act']] as const) {
+    for (const [hash, title] of [['#workflow/implement', 'Implement'], ['#workflow/plan:task_check', 'Plan check'], ['#workflow/unknown', 'Choose a step'], ['#workflow/fix-login', 'Choose a step']] as const) {
       const { page } = await openForm(site, hash);
       assert.deepEqual([root(page).hidden, page.location.hash, heading(page), page.pushed], [false, '#workflow', title, []], hash);
     }
@@ -1986,7 +1986,7 @@ test('a step that only the unsaved draft has: its address, and the page opened a
       page.location.hash = hash;
       page.window.dispatch('hashchange');
       await form.pass(await form.next());
-      assert.deepEqual([heading(), barSays(page)], ['Where you act', 'Checking the draft…'], hash);
+      assert.deepEqual([heading(), barSays(page)], ['Choose a step', 'Checking the draft…'], hash);
       return form.next();
     };
     named(page, 'yaml')!.click();
@@ -2010,11 +2010,11 @@ test('a step that only the unsaved draft has: its address, and the page opened a
     assert.equal(heading(), 'Fix');
     check = await reopen('#workflow/unknown');
     await form.pass(check);
-    assert.equal(heading(), 'Where you act');
+    assert.equal(heading(), 'Choose a step');
     check = await reopen('#workflow/polish');
     check.fail('cut');
     await page.flush();
-    assert.deepEqual([heading(), barSays(page)], ['Where you act', 'The draft could not be checked (cut).']);
+    assert.deepEqual([heading(), barSays(page)], ['Choose a step', 'The draft could not be checked (cut).']);
 
     // A step both have is open at once, and closed before the answer it stays closed.
     page.$('open-board').click();
@@ -2024,7 +2024,7 @@ test('a step that only the unsaved draft has: its address, and the page opened a
     assert.equal(heading(), 'Implement');
     root(page).querySelector('.wf-inspector [data-wf="close"]')!.click();
     await form.settle();
-    assert.equal(heading(), 'Where you act');
+    assert.equal(heading(), 'Choose a step');
 
     // A Save under way when the page was left, answered before the check: its answer decides.
     named(page, 'save')!.click();
@@ -2034,7 +2034,7 @@ test('a step that only the unsaved draft has: its address, and the page opened a
     page.window.dispatch('hashchange');
     await form.pass(await form.next());
     check = await form.next();
-    assert.equal(heading(), 'Where you act');
+    assert.equal(heading(), 'Choose a step');
     await form.pass(save);
     assert.deepEqual([heading(), barSays(page)], ['Polish', 'Saved workflows/app.yaml.']);
     await form.pass(check);
@@ -2759,7 +2759,7 @@ test('All workspaces: a value chosen there is a line of the bar with who gets it
     await writeFile(site.path('docs'), over('low'));
     const form = await openForm(site, '#workflow/_shared:implement');
     const { page } = form;
-    assert.deepEqual([entries(page), heading(page), page.location.hash], [['All workspaces*', 'app', 'docs'], 'Implement', '#workflow?ws=_shared']);
+    assert.deepEqual([entries(page), heading(page), page.location.hash], [['Shared settings*', 'app', 'docs'], 'Implement', '#workflow?ws=_shared']);
     assert.deepEqual([valueOf(rows(page).Effort!), onRail(page, IMPLEMENT_EFFORT), offered(page, IMPLEMENT_EFFORT)], ['high · set for all workspaces', 'Effort high', ['low', 'medium', 'high*', 'xhigh', 'max']]);
     const says = 'Changes 1 of 2 workspaces: app. docs has its own value.';
     assert.equal(reached(page, 'Effort'), says);
@@ -2924,7 +2924,7 @@ test('a workspace\'s Save that ends under All workspaces: who gets the values is
         // Until the answers are there the steps stay as they are drawn.
         assert.deepEqual([onRail(page, IMPLEMENT_EFFORT), barLines(page)], ['Effort max not saved', [line(both)]]);
         await form.settle();
-        assert.deepEqual([barLines(page), reached(page, 'Effort'), onRail(page, IMPLEMENT_EFFORT), entries(page)], [[line(one)], one, 'Effort max not saved', ['All workspaces*', 'app', 'docs']]);
+        assert.deepEqual([barLines(page), reached(page, 'Effort'), onRail(page, IMPLEMENT_EFFORT), entries(page)], [[line(one)], one, 'Effort max not saved', ['Shared settings*', 'app', 'docs']]);
         assert.deepEqual([focused(page), partOfRow(page, IMPLEMENT_MODEL, 'name')!.value], [`fm:${IMPLEMENT_MODEL}:name`, 'half a na']);
       } else if (way === 'yaml') {
         named(page, 'yaml')!.click();
@@ -3066,7 +3066,7 @@ test('the shared Save that ends under a workspace: the value it takes is shown a
         }
         await form.settle();
       }
-      assert.deepEqual([valueOf(rows(page).Effort!), onRail(page, IMPLEMENT_EFFORT), entries(page)], ['max · from the shared settings', 'Effort max', ['All workspaces', 'app*']], way);
+      assert.deepEqual([valueOf(rows(page).Effort!), onRail(page, IMPLEMENT_EFFORT), entries(page)], ['max · from the shared settings', 'Effort max', ['Shared settings', 'app*']], way);
       assert.deepEqual(way === 'draft' ? barLines(page) : barShown(page), way === 'draft' ? ['Claude review, Effort: high · the factory\'s own → low · set for this workspace'] : false);
       assert.deepEqual([await textIn(site, 'app'), await textIn(site, '_shared')], [EXTENDS_SHARED, effort('max')]);
     });
@@ -3522,7 +3522,7 @@ test('from one workspace to all and back by the pair, at a step and at the plan 
     assert.deepEqual(pair(page), ['Only app', 'All workspaces*']);
     other(page).click();
     await form.settle();
-    assert.deepEqual([heading(page), focused(page)], ['Where you act', 'title']);
+    assert.deepEqual([heading(page), focused(page)], ['Choose a step', 'title']);
     // Where the person moved the focus meanwhile it stays.
     select(page, 'implement');
     other(page).click();
@@ -3618,7 +3618,7 @@ test('a step that only the unsaved draft of the other entry has: the pair waits 
     assert.deepEqual(pair(page), ['Only app · not saved', 'All workspaces*']);
     other(page).click();
     await form.pass(await form.next());
-    assert.deepEqual([heading(page), focused(page)], ['Where you act', 'title']);
+    assert.deepEqual([heading(page), focused(page)], ['Choose a step', 'title']);
     await form.settle();
     assert.deepEqual([heading(page), focusedStep(page)], ['Polish', 'polish']);
   });
@@ -3630,19 +3630,19 @@ test('unsaved changes in both files at once: the entry not shown says so in the 
     const form = await openForm(site, '#workflow/implement');
     const { page } = form;
     await choose(form, IMPLEMENT_EFFORT, 'low');
-    assert.deepEqual([entries(page), pair(page)], [['All workspaces', 'app*'], ['Only app*', 'All workspaces']]);
+    assert.deepEqual([entries(page), pair(page)], [['Shared settings', 'app*'], ['Only app*', 'All workspaces']]);
     other(page).click();
     await form.settle();
-    assert.deepEqual([entries(page), pair(page), barShown(page), onRail(page, IMPLEMENT_EFFORT)], [['All workspaces*', 'app · not saved'], ['Only app · not saved', 'All workspaces*'], false, 'Effort high']);
+    assert.deepEqual([entries(page), pair(page), barShown(page), onRail(page, IMPLEMENT_EFFORT)], [['Shared settings*', 'app · not saved'], ['Only app · not saved', 'All workspaces*'], false, 'Effort high']);
     await choose(form, IMPLEMENT_EFFORT, 'max');
     const all = 'Implement, Effort: high · set for all workspaces → max · set for all workspaces. Changes 1 of 1 workspace: app.';
     assert.deepEqual(barLines(page), [all]);
     other(page).click();
     await form.settle();
-    assert.deepEqual([entries(page), pair(page), barLines(page)], [['All workspaces · not saved', 'app*'], ['Only app*', 'All workspaces · not saved'], ['Implement, Effort: high · from the shared settings → low · set for this workspace']]);
+    assert.deepEqual([entries(page), pair(page), barLines(page)], [['Shared settings · not saved', 'app*'], ['Only app*', 'All workspaces · not saved'], ['Implement, Effort: high · from the shared settings → low · set for this workspace']]);
     named(page, 'save')!.click();
     await form.settle();
-    assert.deepEqual([await textIn(site, 'app'), await textIn(site, '_shared'), entries(page)], [over('low'), effort('high'), ['All workspaces · not saved', 'app*']]);
+    assert.deepEqual([await textIn(site, 'app'), await textIn(site, '_shared'), entries(page)], [over('low'), effort('high'), ['Shared settings · not saved', 'app*']]);
 
     // The other one's Save under way while this one is shown, in the steps and in YAML.
     let level = 'max';
@@ -3664,9 +3664,9 @@ test('unsaved changes in both files at once: the entry not shown says so in the 
       if (view === 'steps') {
         select(page, 'implement');
       }
-      assert.deepEqual([entries(page), pair(page)[1]], [['All workspaces · not saved', 'app*'], 'All workspaces · not saved']);
+      assert.deepEqual([entries(page), pair(page)[1]], [['Shared settings · not saved', 'app*'], 'All workspaces · not saved']);
       await form.pass(save);
-      assert.deepEqual([entries(page), await textIn(site, '_shared'), await textIn(site, 'app')], [['All workspaces', 'app*'], effort(level), over('low')]);
+      assert.deepEqual([entries(page), await textIn(site, '_shared'), await textIn(site, 'app')], [['Shared settings', 'app*'], effort(level), over('low')]);
       assert.deepEqual([pair(page), barShown(page)], [['Only app*', 'All workspaces'], false]);
     }
     named(page, 'steps')!.click();
@@ -3681,7 +3681,7 @@ test('unsaved changes in both files at once: the entry not shown says so in the 
     other(page).click();
     await form.pass(first);
     await form.settle();
-    assert.deepEqual([entries(page), pair(page), barShown(page), onRail(page, IMPLEMENT_EFFORT)], [['All workspaces', 'app*'], ['Only app*', 'All workspaces'], false, 'Effort low only here']);
+    assert.deepEqual([entries(page), pair(page), barShown(page), onRail(page, IMPLEMENT_EFFORT)], [['Shared settings', 'app*'], ['Only app*', 'All workspaces'], false, 'Effort low only here']);
     assert.equal(await textIn(site, '_shared'), effort('medium'));
   });
 });
@@ -3884,7 +3884,7 @@ test('the words of All workspaces beside a workspace\'s own: the lede, the rows,
       text: [SHARED, 'These values hold for every workspace that does not set its own. Everything else comes from what this file extends.', asText, `Unsaved changes in ${SHARED}`], waits, failed,
     });
     assert.deepEqual(await words('app'), {
-      steps: 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged. You act at the request, the grilling, the plan approval and the merge; else only when the factory asks.', names: ['Automatic checks in this workspace', 'Who checks', 'Revision in this workspace', 'Rounds'], controls: [2, 2],
+      steps: 'Changes the code: an Implementer writes it, the reviews and the tests check it, and it is merged.', names: ['Automatic checks in this workspace', 'Who checks', 'Revision in this workspace', 'Rounds'], controls: [2, 2],
       simplify: 'off · set for this workspace', rule: 'What the workspace overlay may change', may: `A workspace overlay ${may}`, without: without('app'), tags: ['off in this workspace'], checks: true,
       yaml: yaml('with the workspace overlay'), others: ['Hand-over in this workspace', 'The workspace\'s end-to-end ports'],
       line: 'Claude review, Effort: high · the factory\'s own, as this workspace\'s file says → low · set for this workspace', rail: 'Effort low only here, not saved',
@@ -5352,7 +5352,7 @@ test('a step removed: before its Save nothing unsaved is left and the bar still 
       // The step's details, in YAML by the cursor on its line.
       const open = (): void => (view === 'yaml' ? cursorTo(page, 7) : select(page, 'tdd'));
       const inText = (): string | null => (view === 'yaml' ? source(page).value : null);
-      const after = view === 'yaml' ? 'This line' : 'Where you act';
+      const after = view === 'yaml' ? 'This line' : 'Choose a step';
 
       open();
       await clickNamed(form, REMOVE);
@@ -5599,10 +5599,10 @@ test('the steps that read the plan: the shared file\'s and the workspace\'s own,
     assert.deepEqual(details(page, 'plan_words'), {
       Model: 'Opus 5.6 · from the shared settings', Effort: 'medium · as the plan check', Skills: 'tdd · from the shared settings', 'What it finds': 'stays as comments · from the shared settings', Enabled: 'on · the factory\'s own',
     });
-    assert.equal(originOf(page), 'Added in workflows/_shared.yaml');
+    assert.equal(originOf(page), 'Added in Shared settings');
     const mine = { Skills: 'grilling · set for this workspace', 'What it finds': 'fixed before the start · the factory\'s own', Optional: 'yes: a workspace may turn it off', Enabled: 'on · the factory\'s own' };
     assert.deepEqual(details(page, 'plan_security'), { Model: 'Sonnet 5.5 · as the plan check', Effort: 'medium · as the plan check', ...mine });
-    assert.equal(originOf(page), 'Added in workflows/app.yaml');
+    assert.equal(originOf(page), 'Added in Classic in app');
 
     // The plan check's own values, changed in the draft: those of the steps without one follow.
     await choose(form, 'planning.task_check.claude.model', 'claude-opus-5-6');
@@ -5953,7 +5953,7 @@ test('the comparison over one shared file: each column has the words that the ra
     await writeFile(site.path('beta'), file('shared', { steps: { simplify: { enabled: false }, claude_review: { model: 'a/b/c' } } }));
     const form = await openForm(site, COMPARE);
     const { page } = form;
-    assert.deepEqual(heads(page), ['All workspaces', 'app', 'beta']);
+    assert.deepEqual(heads(page), ['Shared settings', 'app', 'beta']);
     // What the table says of a value beside the rail's words: that it is the plan check's.
     const table = Object.fromEntries(['_shared', 'app', 'beta'].map((name) => [name, new Map(root(page).querySelectorAll('.cw-cell').filter((node) => node.dataset.wf!.startsWith(`cell:${name}:`))
       .map((node) => [node.dataset.wf!.slice(`cell:${name}:`.length), node.textContent.replace(' · as the plan check', '')]))]));
@@ -5990,17 +5990,17 @@ test('the comparison: a value chosen from a cell and saved changes one line of t
     await clickNamed(form, cell('beta', 'steps.fix.effort'));
     await pick(form, 'steps.fix.effort', 'high');
     await clickNamed(form, cell('app', IMPLEMENT_EFFORT));
-    assert.deepEqual([heading(page), focused(page), barShown(page), heads(page)], ['app: Implement', `fm:${IMPLEMENT_EFFORT}=low`, false, ['All workspaces', 'app', 'beta · not saved']]);
+    assert.deepEqual([heading(page), focused(page), barShown(page), heads(page)], ['app: Implement', `fm:${IMPLEMENT_EFFORT}=low`, false, ['Shared settings', 'app', 'beta · not saved']]);
     await pick(form, IMPLEMENT_EFFORT, 'max');
     assert.deepEqual([barLines(page), across(page, IMPLEMENT_EFFORT)], [['Implement, Effort: low · set for this workspace → max · set for this workspace'], ['Claude Code default', 'max only here, not saved', 'medium only here']]);
     assert.deepEqual([await ownText(site), await textIn(site, 'beta'), await textIn(site, '_shared')], [own, over('medium'), HEAD]);
     await clickNamed(form, 'save');
     assert.deepEqual([await ownText(site), await textIn(site, 'beta'), await textIn(site, '_shared')], [own.replace('effort: low', 'effort: max'), over('medium'), HEAD]);
-    assert.deepEqual([heads(page), across(page, 'steps.fix.effort')], [['All workspaces', 'app', 'beta · not saved'], ['Claude Code default', 'Claude Code default', 'high only here, not saved']]);
+    assert.deepEqual([heads(page), across(page, 'steps.fix.effort')], [['Shared settings', 'app', 'beta · not saved'], ['Claude Code default', 'Claude Code default', 'high only here, not saved']]);
     await clickNamed(form, cell('beta', 'steps.fix.effort'));
     assert.deepEqual(barLines(page), ['Fix, Effort: Claude Code default → high · set for this workspace']);
     await clickNamed(form, 'save');
-    assert.deepEqual([await textIn(site, 'beta'), await ownText(site), heads(page)], [`${over('medium')}  fix:\n    effort: high\n`, own.replace('effort: low', 'effort: max'), ['All workspaces', 'app', 'beta']]);
+    assert.deepEqual([await textIn(site, 'beta'), await ownText(site), heads(page)], [`${over('medium')}  fix:\n    effort: high\n`, own.replace('effort: low', 'effort: max'), ['Shared settings', 'app', 'beta']]);
 
     // A step has its way out in Steps, where the workspace of the cell shows.
     await clickNamed(form, cell('app', TDD_EFFORT));
@@ -6010,17 +6010,17 @@ test('the comparison: a value chosen from a cell and saved changes one line of t
     await clickNamed(form, REMOVE);
     // Unsaved the column has the text's steps, and no other workspace has this one: its rows are gone.
     await clickNamed(form, 'compare');
-    assert.deepEqual([heads(page), named(page, cell('app', TDD_EFFORT))], [['All workspaces', 'app · not saved', 'beta'], undefined]);
+    assert.deepEqual([heads(page), named(page, cell('app', TDD_EFFORT))], [['Shared settings', 'app · not saved', 'beta'], undefined]);
     await clickNamed(form, 'save');
     assert.equal((await ownText(site))!.includes('tdd'), false);
     await writeFile(site.path('beta'), withTdd(EXTENDS_SHARED));
     await clickNamed(form, 'steps');
     await clickNamed(form, 'compare');
-    assert.deepEqual([heads(page), across(page, TDD_EFFORT)], [['All workspaces', 'app', 'beta'], ['no such step', 'no such step', 'high']]);
+    assert.deepEqual([heads(page), across(page, TDD_EFFORT)], [['Shared settings', 'app', 'beta'], ['no such step', 'no such step', 'high']]);
   }, { others: ['beta'] });
 });
 
-test('the comparison: a value chosen under "All workspaces" and saved shows in the column of the workspace that takes it, not in that of one with its own', async () => {
+test('the comparison: a value chosen under "Shared settings" and saved shows in the column of the workspace that takes it, not in that of one with its own', async () => {
   await withSite(async (site) => {
     await site.put(COMMON, over('low'));
     await writeFile(site.path('beta'), EXTENDS_SHARED);
@@ -6031,9 +6031,9 @@ test('the comparison: a value chosen under "All workspaces" and saved shows in t
     assert.equal(heading(page), 'All workspaces: Implement');
     await pick(form, IMPLEMENT_EFFORT, 'max');
     // Before the Save the others have what their files give.
-    assert.deepEqual([heads(page), across(page, IMPLEMENT_EFFORT)], [['All workspaces · not saved', 'app', 'beta'], ['max not saved', 'low only here', 'high']]);
+    assert.deepEqual([heads(page), across(page, IMPLEMENT_EFFORT)], [['Shared settings · not saved', 'app', 'beta'], ['max not saved', 'low only here', 'high']]);
     await clickNamed(form, 'save');
     assert.deepEqual([await textIn(site, '_shared'), await ownText(site), await textIn(site, 'beta')], [COMMON.replace('effort: high', 'effort: max'), over('low'), EXTENDS_SHARED]);
-    assert.deepEqual([heads(page), across(page, IMPLEMENT_EFFORT), heading(page)], [['All workspaces', 'app', 'beta'], ['max', 'low only here', 'max'], 'All workspaces: Implement']);
+    assert.deepEqual([heads(page), across(page, IMPLEMENT_EFFORT), heading(page)], [['Shared settings', 'app', 'beta'], ['max', 'low only here', 'max'], 'All workspaces: Implement']);
   }, { others: ['beta'] });
 });

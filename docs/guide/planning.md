@@ -350,8 +350,9 @@ Jira site is no longer the saved one, and on a Task without a saved Jira source.
 edits on the page, Refresh keeps your text and shows the refreshed file in Preview. Save waits
 for Reload, so copy your edits before reloading.
 
-In **Settings** › **Workflows**, choose the workspace's **default** workflow to open
-**Workflow settings**. It has three views for planning and job settings. **Steps**
+In **Settings** › **Workflows**, open the workspace's **default** workflow: choose its name under **Your
+own**, or the workspace in its line under **Comes with the factory**. Its Workflow settings open, called
+after both, "Classic in garden-app" for example. They have three views for planning and job settings. **Steps**
 shows how a ticket reaches main in one workspace: a click on a step or on a value opens a form that
 changes the model and the effort, whether an optional step, the plan check or the plan revision runs,
 who checks a plan, in how many rounds it is revised, and what becomes of what a step of your own
@@ -364,8 +365,7 @@ workspace that it is made for, and nothing is written before **Save**.
 
 To set the plan check, the plan revision, the approval, the plan source, the budget of the rule files
 ([`rules_max_bytes`](configuration.md#coding-rules)), a step's model or a limit once for all
-workspaces, choose **All workspaces** in the top bar on **Workflows**, then **Settings for all
-workspaces**. The buttons, **YAML** view and **Save** work as for one workspace. The page says
+workspaces, choose **Shared settings** above the list on **Workflows**. The buttons, **YAML** view and **Save** work as for one workspace. The page says
 before Save which workspaces a value reaches, and refuses a value that would break one of them.
 
 The page writes `workflows/_shared.yaml` in the settings folder (`~/.config/software-factory`), which
@@ -606,7 +606,7 @@ Claude or Codex can read by a skill of your choice at two places: every change r
 before the reviews, and the Task with the code
 [before the Implementer begins](#before-the-implementer-begins). For either one choose "Add a step"
 right before or right after Implement in **Steps** in Workflow settings and pick a skill. For all
-workspaces that use the shared settings, choose "All workspaces" first.
+workspaces that use the shared settings, choose "Shared settings" in the page's picker first.
 
 Or add the step to a workspace's file, or to the shared file for all workspaces:
 

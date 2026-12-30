@@ -274,7 +274,7 @@ browserTest('phone (SF-421): at 360 px the page select lists the pages and the p
 
 // Own workflows with a long name, a long description and a broken file: at 1280 px the actions stand on
 // the right of what a row says, on a phone under it, and nothing scrolls sideways. A download is the file.
-browserTest('Workflows: at 1280, 390 and 360 px the rows fit, stacked on a phone; Export downloads the file; New ticket opens with the row\'s workflow, and Back returns to the list; the default leads to its settings', async (fx) => {
+browserTest('Workflows: at 1280, 390 and 360 px the rows fit, stacked on a phone; Export downloads the file; More holds Export; New ticket opens with the row\'s workflow, and Back returns to the list; the workspace of the default leads to its settings, which have its name', async (fx) => {
   const folder = join(process.env.SF_CONFIG_DIR!, 'workflows', WS);
   const long = `read-${'the-very-long-guide-'.repeat(2)}twice`;
   const own = `# Mine\r\nschema_version: 1\r\nid: ${long}\r\ndescription: ${'Reads what the workspace says about itself. '.repeat(3).trim()}\r\nflow:\r\n  id: read\r\n  kind: sequential\r\n  children:\r\n    - {id: like_it, action: run, shell: "./ask.sh"}`;
@@ -293,7 +293,12 @@ browserTest('Workflows: at 1280, 390 and 360 px the rows fit, stacked on a phone
       assert.ok(actions.x + actions.width <= width);
     }
     const row = fx.page.locator('#workflows .wfl-row', { has: fx.page.locator(`[data-wfl="export ${WS} ${long}"]`) });
-    const [download] = await Promise.all([fx.page.waitForEvent('download'), row.getByRole('link', { name: /^Export / }).click()]);
+    // More opens under its button, inside the window, with entries of a finger's height.
+    await row.getByRole('button', { name: /^More for / }).click();
+    const entries = await row.getByRole('menuitem').evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect()).map(({ left, right, height }) => [left >= 0 && right <= 360, height >= 44]));
+    assert.deepEqual(entries, Array(3).fill([true, true]));
+    assert.deepEqual(await sideScroll(fx, ['#workflows', '#workflows .form2', '#workflows .wfl-bar']), []);
+    const [download] = await Promise.all([fx.page.waitForEvent('download'), row.getByRole('menuitem', { name: /^Export / }).click()]);
     assert.equal(download.suggestedFilename(), `${long}.yaml`);
     assert.equal(await readFile(await download.path(), 'utf8'), own);
     assert.equal(new URL(fx.page.url()).hash, '#workflows');
@@ -301,8 +306,9 @@ browserTest('Workflows: at 1280, 390 and 360 px the rows fit, stacked on a phone
     await eventually(() => fx.page.locator('#ticket-workflows input:checked').evaluateAll((nodes) => nodes.map((node) => (node as HTMLInputElement).value)), [long]);
     await fx.page.goBack();
     await fx.page.locator('#workflows .wfl-row').first().waitFor();
-    await fx.page.locator(`[data-wfl="settings ${WS} classic"]`).click();
-    await fx.page.locator('#workflow .crumbs .back').waitFor();
+    await fx.page.getByRole('link', { name: `Classic in ${WS}`, exact: true }).click();
+    await eventually(() => fx.page.locator('#workflow .jhead .title').innerText(), `Classic in ${WS}`);
+    assert.equal(await fx.page.locator('#page-select option:checked').innerText(), `Workflows › Classic in ${WS}`);
     assert.equal(new URL(fx.page.url()).hash, `#workflow?ws=${WS}`);
     await fx.page.locator('#workflow .crumbs .back').click();
     await fx.page.locator('#workflows .wfl-row').first().waitFor();

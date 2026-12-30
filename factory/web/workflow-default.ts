@@ -1,6 +1,6 @@
-// workflow-default.js, "Make default" and "Delete" in the rows of the page Workflows (workflows.ts): the
-// question under a row, with the read that a new default needs and the waiting Tasks that the change
-// concerns, the write, the way back, and what each of them says there.
+// workflow-default.js, the menu More in the rows of the page Workflows (workflows.ts), and two of its
+// actions, "Make default" and "Delete": the question under a row, with the read that a new default needs
+// and the waiting Tasks that the change concerns, the write, the way back, and what each of them says there.
 'use strict';
 
 // The question under one row, of either action. action names the button that opened it. node stays the
@@ -45,15 +45,19 @@ type WfdReceipt = WorkflowPair & { text: string; undo: WfdWrite | null };
 //   list takes an Undo away: when the settings or the file changed since, its digest meets the conflict.
 // problems: the server's refusals. One that was seen goes with the next question or write. One that came
 //   while the page or its workspace was not shown waits for that place, whatever is done elsewhere.
+//   settings: whether the way on is in the settings of the workspace, 'unread' when their default cannot
+//   be told.
 // seen: the page showed it, so it goes when the page is left. An Undo stays.
+// more: the row whose menu is open. It stays open over a redraw while its row has one.
 const wfd: {
   question: WfdQuestion | null;
   reads: number;
   writing: WfdWrite | null;
   hold: { workspace: string; text: string; at: WorkflowPair } | null;
   receipt: (WfdReceipt & { seen: boolean }) | null;
-  problems: Array<WorkflowPair & { text: string; settings: boolean; seen: boolean }>;
-} = { question: null, reads: 0, writing: null, hold: null, receipt: null, problems: [] };
+  problems: Array<WorkflowPair & { text: string; settings: boolean | 'unread'; seen: boolean }>;
+  more: WorkflowPair | null;
+} = { question: null, reads: 0, writing: null, hold: null, receipt: null, problems: [], more: null };
 
 const WFD_CONFLICT = 'The settings changed meanwhile. Reload the workflows and choose again.';
 const WFD_UNKNOWN = 'The default may have changed. Reload the workflows before trying again.';
@@ -101,9 +105,106 @@ function wfdAction(action: WfdQuestion['action'], workspace: string, row: Workfl
   return [wfdWaiting(node, wfdWaits())];
 }
 
-function wfdSettingsLink(workspace: string, key: string): HTMLAnchorElement {
-  return wflLink('Workflow settings', `${wflSettings(workspace)}&view=yaml`, key);
+// The way to the YAML of settings that need a repair. id is their default, undefined while it cannot be told.
+function wfdSettingsLink(workspace: string, id: string | undefined, key: string): HTMLAnchorElement {
+  return wflLink(wfSettingsName(workspace, id), `${wflSettings(workspace)}&view=yaml`, key);
 }
+
+// The menu More
+
+// The menu of a row, which a redraw replaces, and its button. Undefined when the row is gone or has none.
+type WfdMore = { toggle: HTMLElement; menu: HTMLElement };
+function wfdMoreOf({ workspace, id }: WorkflowPair): WfdMore | undefined {
+  const toggle = [...byId('workflows-list').querySelectorAll<HTMLElement>('.wfl-more > button')].find((node) => node.dataset.wfl === `more ${workspace} ${id}`);
+  return toggle === undefined ? undefined : { toggle, menu: toggle.parentElement!.querySelector<HTMLElement>('[role="menu"]')! };
+}
+const wfdMoreItems = ({ menu }: WfdMore): HTMLElement[] => [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+function wfdMoreShow({ toggle, menu }: WfdMore, open: boolean): void {
+  toggle.setAttribute('aria-expanded', String(open));
+  menu.hidden = !open;
+}
+
+// These actions of a row in a menu under its button.
+function wfdMore(place: WorkflowPair, actions: readonly HTMLElement[]): HTMLElement {
+  const { workspace, id } = place;
+  const name = `More for ${workflowName(place)} in ${workspace}`;
+  const wrap = el('span', 'wfl-more');
+  const toggle = wfdButton('btn small', 'More', `more ${workspace} ${id}`, () => void (wfdAt(wfd.more, place) ? wfdMoreClose(true) : wfdMoreOpen(place)));
+  toggle.setAttribute('aria-haspopup', 'menu');
+  toggle.setAttribute('aria-label', name);
+  const menu = el('span', 'navmenu');
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', name);
+  for (const action of actions) {
+    action.className = '';
+    action.setAttribute('role', 'menuitem');
+    action.setAttribute('tabindex', '-1');
+    menu.append(action);
+  }
+  wrap.append(toggle, menu);
+  wfdMoreShow({ toggle, menu }, wfdAt(wfd.more, place));
+  wrap.addEventListener('keydown', (event) => wfdMoreKey(event, place));
+  return wrap;
+}
+
+function wfdMoreOpen(place: WorkflowPair, last = false): void {
+  wfdMoreClose(false);
+  const more = wfdMoreOf(place);
+  if (more !== undefined) {
+    wfd.more = place;
+    wfdMoreShow(more, true);
+    wfdMoreItems(more).at(last ? -1 : 0)?.focus();
+  }
+}
+
+// Returns whether a menu was open. With focus its button takes the focus.
+function wfdMoreClose(focus: boolean): boolean {
+  const more = wfd.more === null ? undefined : wfdMoreOf(wfd.more);
+  wfd.more = null;
+  if (more === undefined) {
+    return false;
+  }
+  if (focus) {
+    more.toggle.focus();
+  }
+  wfdMoreShow(more, false);
+  return true;
+}
+
+// The keys are those of the menu in the bar. Escape is with the page's other keys (wfdEscape).
+function wfdMoreKey(event: KeyboardEvent, place: WorkflowPair): void {
+  const { key } = event;
+  const more = wfdMoreOf(place);
+  if (more === undefined || event.altKey || event.ctrlKey || event.metaKey) {
+    return;
+  }
+  const items = wfdMoreItems(more);
+  const at = items.findIndex((item) => item === document.activeElement);
+  if (!wfdAt(wfd.more, place)) {
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      event.preventDefault();
+      wfdMoreOpen(place, key === 'ArrowUp');
+    }
+  } else if (key === 'Tab') {
+    // From the button the browser's own step goes on.
+    wfdMoreClose(true);
+  } else if (key === ' ' && at >= 0) {
+    event.preventDefault();
+    items[at]!.click();
+  } else {
+    const to = menuStep(key, at);
+    if (to !== null) {
+      event.preventDefault();
+      items.at(to % items.length)?.focus();
+    }
+  }
+}
+
+document.addEventListener('click', (event) => {
+  if (wfd.more !== null && closestOf(event.target, '.wfl-more') === null) {
+    wfdMoreClose(false);
+  }
+});
 
 // The question
 
@@ -112,6 +213,7 @@ function wfdOpen(action: WfdQuestion['action'], workspace: string, row: Workflow
   if (wfdWaits()) {
     return;
   }
+  wfdMoreClose(true);
   if (wfd.hold !== null) {
     wfd.hold.at = place;
     drawWorkflowList();
@@ -186,7 +288,8 @@ function wfdDefaultQuestion(place: WorkflowPair, row: WorkflowListRow): WfdDefau
     confirm: wfdButton('btn primary small', 'Make default', key('confirm'), wfdConfirm),
     again: wfdButton('btn small', 'Try again', key('reread'), () => void wfdRead(question)),
     reload: wfdButton('btn small', 'Reload', key('reload'), wfdReload),
-    settings: wfdSettingsLink(workspace, key('repair')),
+    // It shows only for settings that do not pass their check, which name no default.
+    settings: wfdSettingsLink(workspace, undefined, key('repair')),
   };
   const actions = el('div');
   actions.append(question.confirm, question.again, question.reload, question.settings, wfdButton('btn small', 'Cancel', key('cancel'), wfdCancel));
@@ -290,7 +393,7 @@ function wfdForget(): void {
   wfd.problems = wfd.problems.filter(({ seen }) => !seen);
 }
 
-// Closes the question. Its row's action takes the focus.
+// Closes the question. What opened it takes the focus: the row's action, or More where that is in the menu.
 function wfdCancel(): void {
   const { question } = wfd;
   if (question === null) {
@@ -301,8 +404,12 @@ function wfdCancel(): void {
   wflFocus(`${question.action} ${question.workspace} ${question.id}`);
 }
 
-// Escape closes the question before it leaves the page. What lies over the page comes first.
+// Escape closes the menu, then the question, before it leaves the page. What lies over the page comes
+// before the question.
 function wfdEscape(): boolean {
+  if (wfdMoreClose(true)) {
+    return true;
+  }
   if (wfd.question === null || ui.screen !== 'workflows' || state.drawer !== null || state.ticketConfirm !== null || state.confirm !== null || !byId('toast').hidden) {
     return false;
   }
@@ -373,7 +480,7 @@ async function wfdSend(write: WfdWrite): Promise<void> {
   const { workspace, id } = write;
   const at = { workspace, id };
   const settings = write.kind === 'default';
-  // What Workflow settings has to check again after a change that is certain or possible.
+  // What the page of the settings has to check again after a change that is certain or possible.
   const wrote = settings ? edWrote : edOwnWrote;
   wfdDrop();
   wfdForget();
@@ -391,11 +498,11 @@ async function wfdSend(write: WfdWrite): Promise<void> {
     } else if (error.code === (settings ? 'overlay_changed' : 'workflow_file_conflict')) {
       wfdHold(at, settings ? WFD_CONFLICT : WFD_FILE_CONFLICT);
     } else {
-      wfd.problems.push({ ...at, text: error.message, settings: error.code.startsWith('overlay_') || error.code === 'workflow_default_unknown', seen: false });
+      wfd.problems.push({ ...at, text: error.message, settings: error.code === 'workflow_default_unknown' ? 'unread' : error.code.startsWith('overlay_'), seen: false });
     }
   }
   wfd.writing = null;
-  // Workflow settings that were opened during the write read again what it changed.
+  // Settings that were opened during the write read again what it changed.
   void edFollow();
   if (ui.screen !== 'workflows') {
     return;
@@ -444,6 +551,7 @@ function wfdListRead(asked: boolean): void {
 
 // The page is left.
 function wfdLeave(): void {
+  wfdMoreClose(false);
   wfdDrop();
   wfdForget();
   if (wfd.receipt?.seen === true && wfd.receipt.undo === null) {
@@ -481,7 +589,8 @@ function wfdUnder(meant: (place: WorkflowPair) => boolean): HTMLElement[] {
   }
   for (const problem of problems.filter(meant)) {
     problem.seen = true;
-    items.push(wfdNote('err-text', 'alert', problem.text, ...(problem.settings ? [wfdSettingsLink(problem.workspace, `repair ${problem.workspace} ${problem.id}`)] : [])));
+    const { workspace, id, settings } = problem;
+    items.push(wfdNote('err-text', 'alert', problem.text, ...(settings === false ? [] : [wfdSettingsLink(workspace, settings === 'unread' ? undefined : wfdListed(workspace), `repair ${workspace} ${id}`)])));
   }
   if (receipt !== null && meant(receipt)) {
     const { workspace, id, text, undo } = receipt;

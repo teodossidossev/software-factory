@@ -399,7 +399,7 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
       noteMrRead(key, runAt, actionResult(result));
     }
     // Clear the sent draft only if it matches the message that was sent.
-    const words = action === 'answer' ? body.text : MESSAGE_ACTIONS.includes(action) || action === 'resume' ? body.message : undefined;
+    const words = action === 'answer' ? body.text : action === 'say' || action === 'resume' ? body.message : undefined;
     if (typeof words === 'string' && state.drafts.get(key) === words) {
       state.drafts.delete(key);
       if (key === state.key) {
@@ -702,15 +702,6 @@ function sendSay(): void {
   void run('say', key, { message: text.trim() === '' ? 'Go on.' : text });
 }
 
-function sendQuickFix(): void {
-  const key = state.key;
-  const text = byIdAs('msg', 'textarea').value;
-  if (key === null || text.trim() === '' || availability('quickfix', state.detail?.job ?? null) !== '') {
-    return;
-  }
-  void run('quickfix', key, { message: text });
-}
-
 // Merged — archive uses a second click on the same action and job.
 const POSTED_AT_ONCE: readonly string[] = ['pause', 'review', 'retry', 'mr-status', 'handover', 'takeback', 'handed-done', 'merged-archive'];
 
@@ -722,8 +713,6 @@ function act(action: string): void {
   const key = keyOf(job);
   if (action === 'say' || action === 'goon') {
     sendSay();
-  } else if (action === 'quickfix') {
-    sendQuickFix();
   } else if (COMPOSER_ACTS.includes(action)) {
     composerAct(action, job);
   } else if (action === 'review-mr') {

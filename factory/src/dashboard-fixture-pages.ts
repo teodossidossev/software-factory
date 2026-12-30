@@ -22,6 +22,7 @@ const J = `#${WS}/SF-1`;
 const S3 = `#${WS}/SF-3`;
 const S5 = `#${WS}/SF-5`;
 const S6 = `#${WS}/SF-6`;
+const HANDED_OVER_PAGE = `#${WS}/SF-11`;
 const RUNNING_STEP_PAGE = `#${WS}/SF-17`;
 const COMPLETED_PAGE = `#${WS}/SF-18`;
 const COMMAND_STOP_PAGES = [`#${WS}/SF-19`, `#${WS}/SF-20`];
@@ -130,7 +131,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [RESULTS_PAGE, { selector: `#archived-mr:has([data-own-step="read_greetings"] .findings):has([data-own-step="read_greetings"] [aria-label="Read text of greetings.md"])${[
     'img[data-loaded]', 'audio', '[aria-label="Read text of letters.csv"]',
   ].map((file) => `:has([data-own-step="count_letters"] ${file})`).join('')} [data-own-step="shorten"]`, text: 'Left out.' }],
-  [`#${WS}/SF-11/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],
+  // The hand-over panel takes a message, and "Ask for changes" stands alone under the field.
+  [HANDED_OVER_PAGE, { selector: '#handover-panel:has(#msg:enabled) .ho-askrow > #say-button:only-child', text: 'Ask for changes' }],
+  [`${HANDED_OVER_PAGE}/mr`, { selector: '[data-preview="ready"] a', text: 'Open preview' }],
   [`#${WS}/SF-12/mr`, { selector: '[data-preview="ready"] .hint', text: 'Available on the factory machine' }],
   [`#${WS}/SF-13/mr`, { selector: '[data-preview="starting"] .hint', text: 'Starting preview…' }],
   [`#${WS}/SF-14/mr`, { selector: '[data-preview="unavailable"] .hint', text: 'The preview port is already in use.' }],
@@ -156,7 +159,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/checks', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'], 'checks.ts': ['#settings/checks'],
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'ticket-images.ts': [`#${WS}/SF-4/ticket`, '#new-ticket'], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE],
+  'composer.ts': [J, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, HANDED_OVER_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE],
   'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, RESULTS_PAGE], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE],
   'job-own-steps.ts': ['#board', RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [S3, S5], 'watcher.ts': ['#stats', S3], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,

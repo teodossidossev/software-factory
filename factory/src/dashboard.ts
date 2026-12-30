@@ -77,7 +77,7 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
 };
 const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 
-export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | 'say' | 'quickFix' | 'retryReview' | 'retryMr' | 'answerStep' | 'acceptGate' | 'settle' | 'archiveFinished'
+export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | 'say' | 'retryReview' | 'retryMr' | 'answerStep' | 'acceptGate' | 'settle' | 'archiveFinished'
   | 'createMergeRequest' | 'mergeMergeRequest' | 'mergeRequestStatus' | 'mergeRequestHost' | 'pause' | 'resumePaused' | 'restart'
   | 'handover' | 'takeback' | 'handedDone' | 'markMerged' | 'checkHandedOver' | 'mergeRequestView' | 'saveMr' | 'resetMr'
   | 'sendLastReview' | 'dismissLastReview' | 'confirmScreenshots' | 'confirmDecisionBatch'>;

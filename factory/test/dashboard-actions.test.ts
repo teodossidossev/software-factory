@@ -54,8 +54,6 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   approve: { body: { as_is: true, run: '2026-11-01T10:00:00.000Z', commit: 'a'.repeat(40) }, call: ['approve', 'app', 'T-1', { run: '2026-11-01T10:00:00.000Z', commit: 'a'.repeat(40) }], command: 'approve', confirm: true },
   abort: { body: { discard: true }, call: ['abort', 'app', 'T-1', true], command: 'abort' },
   say: { body: { message: 'hi' }, call: ['say', 'app', 'T-1', 'hi'], command: 'say' },
-  // SF-313-2: sf quickfix.
-  quickfix: { body: { message: 'm' }, call: ['quickFix', 'app', 'T-1', 'm'], command: 'quickfix' },
   // SF-309-3: the last review's comments, on the dashboard only.
   'last-review-send': { body: { iteration: 3, ids: ['C1', 'C3'], shown_ids: ['C1', 'C2', 'C3'] }, call: ['sendLastReview', 'app', 'T-1', 3, ['C1', 'C3'], ['C1', 'C2', 'C3']], refresh: 'job' },
   'last-review-dismiss': { body: { iteration: 2, ids: ['C2'] }, call: ['dismissLastReview', 'app', 'T-1', 2, ['C2']], refresh: 'job' },
@@ -98,7 +96,7 @@ const routePath = (name: RouteName): string => (POST_ROUTES[name].kind === 'job'
 test('POST_ROUTES (SF-139): every route as before: its kind, what the pages get again, its body bound, its socket command (an entry of commands.ts), the update gate (pause and mr-status open) and the confirm routes', () => {
   assert.deepEqual(ROUTE_NAMES, Object.keys(ROUTES));
   assert.deepEqual(JOB_ROUTES, [
-    'approve', 'abort', 'say', 'quickfix', 'last-review-send', 'last-review-dismiss', 'decide', 'review', 'retry', 'answer', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
+    'approve', 'abort', 'say', 'last-review-send', 'last-review-dismiss', 'decide', 'review', 'retry', 'answer', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
     'merged-archive', 'mr-save', 'mr-reset', 'screenshots-confirm',
   ]);
   for (const name of ROUTE_NAMES) {
@@ -1069,6 +1067,42 @@ test('dashboard planner suggestion (SF-427): suggestion-send and suggestion-dism
     }
     assert.deepEqual(fake.calls, []);
   });
+});
+
+test('dashboard quickfix (SF-738): no action any more (sf quickfix only): on the local and on the remote port a GET and a POST are an empty 404 for a ready and a handed-over job, nothing is dispatched and the job\'s files stay as they are', async () => {
+  const remoteOrigin = 'https://pc.tail1234.ts.net';
+  const store = await fixture('dash-act-quickfix');
+  const fake = fakeActions({ state: 'working', queued: false });
+  const dashboard = await startDashboard(0, store.state, store.jobs, fake, undefined, { remoteOrigins: [remoteOrigin], remoteLogins: ['alice@github'], remotePort: 0 });
+  try {
+    assert.equal(Object.hasOwn(POST_ROUTES, 'quickfix'), false);
+    const token = dashboard.url.pathname.split('/')[2]!;
+    const remote = { host: 'pc.tail1234.ts.net', headers: { origin: remoteOrigin, 'tailscale-user-login': 'alice@github' } };
+    const ports = [['local', dashboard.url, {}], ['remote', new URL(`http://127.0.0.1:${dashboard.remotePort}/d/${token}/`), remote]] as const;
+    const path = 'api/jobs/app/T-1/quickfix';
+    const files = (): Promise<string[]> => Promise.all(['job.json', 'events.jsonl'].map((name) => readFile(join(store.jobs.dir('app', 'T-1'), name), 'utf8')));
+    for (const state of ['ready_for_human_review', 'handed_over'] as const) {
+      await store.jobs.write({ ...store.job, state, prepared_commit: 'a'.repeat(40) });
+      const before = await files();
+      for (const [port, base, options] of ports) {
+        for (const method of ['GET', 'POST']) {
+          for (const body of [{ message: 'm' }, {}]) {
+            const reply = await act(base, path, body, { ...options, method });
+            assert.deepEqual([reply.status, reply.headers.allow, reply.body], [404, undefined, ''], `${port} ${method} ${state} ${JSON.stringify(body)}`);
+          }
+        }
+      }
+      assert.deepEqual(fake.calls, [], state);
+      assert.deepEqual(await files(), before, state);
+    }
+    // The same request reaches an action that is still there, on both ports.
+    for (const [port, base, options] of ports) {
+      assert.equal((await act(base, 'api/jobs/app/T-1/say', { message: 'm' }, options)).status, 200, port);
+      assert.deepEqual(fake.calls.splice(0), [['say', 'app', 'T-1', 'm']], port);
+    }
+  } finally {
+    await dashboard.close();
+  }
 });
 
 test('dashboard hand-over (SF-073): handover, takeback and handed-done POST {} only, one Execution call each, the new codes answered 409; a handed-over job\'s detail starts the push check', async () => {

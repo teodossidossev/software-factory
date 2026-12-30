@@ -17,9 +17,10 @@ const cwOffered = (): boolean => wf.workspaces.length >= 2;
 const cwNames = (): string[] => [WP_ALL, ...wf.workspaces];
 const cwName = (workspace: string): string => (workspace === WP_ALL ? 'All workspaces' : workspace);
 const cwCellName = ({ workspace, at }: CwPlace): string => `cell:${workspace}:${at}`;
+// A column has the name of the settings that it holds.
 const cwHeading = (workspace: string): string => {
   const draft = ed.drafts.get(workspace);
-  return `${cwName(workspace)}${draft !== undefined && edDirty(draft) ? ' · not saved' : ''}`;
+  return `${workspace === WP_ALL ? WF_SHARED_NAME : workspace}${draft !== undefined && edDirty(draft) ? ' · not saved' : ''}`;
 };
 
 function cwOpening(): void {

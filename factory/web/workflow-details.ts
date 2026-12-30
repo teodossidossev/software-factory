@@ -60,11 +60,12 @@ function wfStepId(step: string): HTMLElement {
   return id;
 }
 
+// The line names the settings that add the step and leads to their YAML, which names the file.
 // A plain click records the Steps panel in history so Back reopens it after viewing YAML.
 // Modified clicks keep the current history entry.
 function wfFileOrigin(shown: WfShown, id: string, file: 'shared' | 'overlay'): HTMLElement {
   const entry = file === 'shared' ? WP_ALL : shown.workspace;
-  const name = ED_TARGET.file(entry);
+  const name = wfSettingsName(entry, wfDefaultOf(entry));
   if (!wf.canEdit) {
     return el('p', 'wf-origin', `Added in ${name}`);
   }
@@ -82,13 +83,14 @@ function wfFileOrigin(shown: WfShown, id: string, file: 'shared' | 'overlay'): H
   return origin;
 }
 
-function wfLinks(links: ReadonlyArray<{ key: string; name: string; when: string }>, open: (key: string) => void): HTMLElement {
+type WfLink = { key: string; name: string };
+function wfLinks(links: readonly WfLink[], open: (key: string) => void): HTMLElement {
   const list = el('ul', 'wf-acts');
-  for (const { key, name, when } of links) {
+  for (const { key, name } of links) {
     const item = el('li');
     const pick = button('wf-act', name, { wfact: key });
     pick.addEventListener('click', () => open(key));
-    item.append(pick, ...(when === '' ? [] : [el('span', 'muted', ` ${when}`)]));
+    item.append(pick);
     list.append(item);
   }
   return list;
@@ -96,7 +98,7 @@ function wfLinks(links: ReadonlyArray<{ key: string; name: string; when: string 
 
 // In Steps, focus the page's heading if there is no button for the linked step.
 function wfAlsoReads(shown: WfShown, stage: WorkflowViewPlanningStage, onSelect?: (key: string) => void): HTMLElement[] {
-  const links = (shown.planning?.steps ?? []).filter((step) => step.parent === stage.id && step.enabled).map((step) => ({ key: step.id, name: wpStepWords(step).name, when: '' }));
+  const links = (shown.planning?.steps ?? []).filter((step) => step.parent === stage.id && step.enabled).map((step) => ({ key: step.id, name: wpStepWords(step).name }));
   return links.length === 0 ? [] : [wfPart('Also reads this plan', wfLinks(links, onSelect ?? ((key) => {
     if (cwShows()) {
       cwStep(key);
@@ -195,27 +197,29 @@ function wfDetails(shown: WfShown, found: WfFound, onSelect?: (key: string) => v
   return step === null || wf.view === 'compare' ? parts : [...parts, ...wsRemoval(shown, step)];
 }
 
-function wfWhereYouAct(shown: WfShown): HTMLElement[] {
-  const links: Array<{ key: string; name: string; when: string }> = [];
+const WF_CHOOSE = 'Choose a step';
+// What the panel shows until a step is chosen: links to the steps where the user acts.
+function wfChooseStep(shown: WfShown): HTMLElement[] {
+  const links: WfLink[] = [];
   for (const row of wpPlanningRows(shown)) {
     const stage = shown.planning!.stages.find((item) => item.id === row.id)!;
     if (row.key !== null && (stage.user || row.subs.some((sub) => 'stage' in sub && sub.stage.user))) {
-      links.push({ key: row.key, name: row.name, when: row.when });
+      links.push({ key: row.key, name: row.name });
     }
   }
   for (const row of wpJobRows(shown).rows) {
-    const subs = row.subs.flatMap((sub) => ('step' in sub ? [[sub.key, wpStepActor(sub.step), wpStepWords(sub.step).name, wpStepWords(sub.step).when] as const] : []));
-    for (const [key, actor, name, when] of row.key !== null ? [[row.key, row.actors[0], row.name, row.when] as const, ...subs] : row.cards.map((card) => [card.key, card.actor, card.name, card.when] as const)) {
+    const subs = row.subs.flatMap((sub) => ('step' in sub ? [[sub.key, wpStepActor(sub.step), wpStepWords(sub.step).name] as const] : []));
+    for (const [key, actor, name] of row.key !== null ? [[row.key, row.actors[0], row.name] as const, ...subs] : row.cards.map((card) => [card.key, card.actor, card.name] as const)) {
       if (actor?.token === 'you') {
-        links.push({ key, name, when });
+        links.push({ key, name });
       }
     }
   }
-  for (const { key, name, when, actors } of wlRows(shown)) {
+  for (const { key, name, actors } of wlRows(shown)) {
     if (key !== null && actors.some((actor) => actor.token === 'you')) {
-      links.push({ key, name, when });
+      links.push({ key, name });
     }
   }
   const lede = el('p', 'fs13', links.length === 0 ? 'Everything runs by itself. Select a step to see what drives it.' : 'Everything else runs by itself. Select a step to see what drives it.');
-  return [el('h3', '', 'Where you act'), lede, wfLinks(links, (key) => selectWorkflowStep(key, true))];
+  return [el('h3', '', WF_CHOOSE), lede, wfLinks(links, (key) => selectWorkflowStep(key, true))];
 }

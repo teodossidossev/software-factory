@@ -12,10 +12,12 @@ const WP_FIELDS: readonly WpField[] = ['model', 'effort'];
 // Matches SHARED_FILE on the server. This key is reserved for shared settings.
 const WP_ALL = '_shared';
 const wpAll = (): boolean => wf.workspace === WP_ALL;
-function wpEntryName(workspace: string): string {
+function wpMarked(workspace: string, name: string): string {
   const draft = workspace === wf.workspace ? undefined : ed.drafts.get(workspace);
-  return `${workspace === WP_ALL ? 'All workspaces' : workspace}${draft !== undefined && edDirty(draft) ? ' · not saved' : ''}`;
+  return `${name}${draft !== undefined && edDirty(draft) ? ' · not saved' : ''}`;
 }
+// An entry of the picker names the settings that it opens.
+const wpEntryName = (workspace: string): string => wpMarked(workspace, workspace === WP_ALL ? WF_SHARED_NAME : workspace);
 // Whether a value says where it comes from. Only the page of a complete workflow leaves that out.
 const wpSay = { sources: true };
 const wpSourced = (value: string, source: string): string => (wpSay.sources ? `${value}${source}` : value);
@@ -72,7 +74,8 @@ function wpReach(shown: WfShown, at: string): string | null {
 }
 
 const wpOther = (): string | null => (!wpAll() ? WP_ALL : wf.before !== null && wf.workspaces.includes(wf.before) ? wf.before : null);
-const wpPairName = (workspace: string): string => `${workspace === WP_ALL ? '' : 'Only '}${wpEntryName(workspace)}`;
+// The choice says where a change applies, so for the shared settings it names the workspaces.
+const wpPairName = (workspace: string): string => wpMarked(workspace, workspace === WP_ALL ? 'All workspaces' : `Only ${workspace}`);
 
 // A save can finish in the background, so refresh unsaved markers for other workspaces too.
 function wpUnsaved(): void {

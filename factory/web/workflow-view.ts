@@ -1,5 +1,6 @@
-// workflow-view.js, the page Workflow settings shows the effective workflow in Steps, Compare workspaces
-// and YAML. It belongs to the list Workflows (workflows.ts), where its first crumb leads.
+// workflow-view.js, the settings of a workspace's default workflow, or the shared ones. The page shows the
+// effective workflow in Steps, Compare workspaces and YAML and has the name of what it holds. It belongs
+// to the list Workflows (workflows.ts), where its first crumb leads.
 // Steps and YAML share one draft per workspace (workflow-editor.ts).
 // Insert server strings as text so the browser cannot interpret them as HTML.
 'use strict';
@@ -38,6 +39,23 @@ const wf: {
 type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
 
 const wfAsked = (): string | null => wf.visiting ?? wf.chosen ?? null;
+
+const WF_SHARED_NAME = 'Shared settings';
+// What the settings of a workspace are called, on their page and in a link to them. id is the workflow
+// that is saved as its default, undefined while that is not known.
+const wfSettingsName = (workspace: string, id: string | undefined): string =>
+  (workspace === WP_ALL ? WF_SHARED_NAME : `${id === undefined ? 'Default workflow' : workflowName({ id })} in ${workspace}`);
+// The page's selection is the saved one, also beside a draft. It can still be that of another workspace.
+function wfDefaultOf(workspace: string): string | undefined {
+  const { selection } = wf;
+  return selection?.state !== 'ok' || selection.workspace !== workspace ? undefined
+    : selection.own_file === undefined ? selection.template_id : yamlOwnId(selection.own_file);
+}
+// The page's name, in its head, the bar and the browser's tab.
+function wfPageName(): string {
+  const workspace = wfAsked() ?? wf.workspace;
+  return workspace === null ? 'Workflow settings' : wfSettingsName(workspace, wfDefaultOf(workspace));
+}
 
 // An address replaces the current history entry and leaves the saved workspace choice alone.
 function openWorkflow(step: string | null = null, visiting: string | null = null, view: typeof wf.view = 'steps', address = false, linked: string | null = null): void {
@@ -509,8 +527,8 @@ function wfSync(scroll = false): void {
       inspector.setAttribute('aria-label', 'Step details');
       inspector.append(head, ...wfDetails(shown, found));
     } else {
-      inspector.setAttribute('aria-label', 'Where you act');
-      inspector.append(...fmNoteApart(shown, null), ...wfWhereYouAct(shown));
+      inspector.setAttribute('aria-label', WF_CHOOSE);
+      inspector.append(...fmNoteApart(shown, null), ...wfChooseStep(shown));
     }
   }
   const range = shown !== null && wf.step !== null && Object.hasOwn(shown.lines, wf.step) ? shown.lines[wf.step] : undefined;
@@ -582,7 +600,7 @@ function wfPanes(shown: WfShown): HTMLElement[] {
   const rail = wpRail(shown, (key, at) => (at === undefined ? selectWorkflowStep(key) : fmGo(key, at)));
   rail.addEventListener('keydown', (event) => wfKey(event, rail, (key) => selectWorkflowStep(key, true)));
   const inspector = el('aside', 'wf-inspector');
-  inspector.setAttribute('aria-label', 'Where you act');
+  inspector.setAttribute('aria-label', WF_CHOOSE);
   main.append(rail, inspector);
   return [wfWho(shown), main];
 }
@@ -621,10 +639,8 @@ function wfLede(): string {
   if (wpAll()) {
     return 'The shared settings: these values hold for every workspace that does not set its own.';
   }
-  const shown = wfShown();
-  const purpose = shown?.description?.trimEnd() ?? `From your request to a merge${wf.workspace === null ? '' : ` in ${wf.workspace}`}`;
-  return `${purpose}${/[.!?…]$/.test(purpose) ? '' : '.'} You act at the request, the grilling${shown?.landing === undefined
-    ? ' and the plan approval; after Start only when the factory asks.' : ', the plan approval and the merge; else only when the factory asks.'}`;
+  const purpose = wfShown()?.description?.trimEnd() ?? `From your request to a merge${wf.workspace === null ? '' : ` in ${wf.workspace}`}`;
+  return `${purpose}${/[.!?…]$/.test(purpose) ? '' : '.'}`;
 }
 
 type WfFocus = { by: 'wf' | 'wfstep' | 'wfact'; name: string; caret: Parameters<HTMLInputElement['setSelectionRange']> | null };
@@ -681,13 +697,18 @@ function renderWorkflow(): void {
     wf.compared = null;
   }
   const page = byId('workflow');
+  const name = wfPageName();
+  setAttr(page, 'aria-label', name);
+  // A read or a Save can change the name that the bar and the browser's tab have.
+  renderPlace();
+  renderTitle();
   const crumbs = el('nav', 'crumbs');
   crumbs.setAttribute('aria-label', 'Breadcrumb');
   const list = button('linkish back', 'Workflows', { wf: 'list' });
   list.addEventListener('click', () => openWorkflows());
-  crumbs.append(list, el('span', 'muted', '›'), el('span', '', 'Workflow settings'));
+  crumbs.append(list, el('span', 'muted', '›'), el('span', '', name));
   const t1 = el('div', 't1');
-  const title = el('h2', 'title', 'Workflow settings');
+  const title = el('h2', 'title', name);
   title.setAttribute('tabindex', '-1');
   title.dataset.wf = 'title';
   t1.append(title);
@@ -719,8 +740,6 @@ function renderWorkflow(): void {
   }
   const t2 = el('div', 't2');
   const lede = el('span', '', wfLede());
-  // A workflow's description can be one long word: it breaks inside the header instead of leaving it.
-  lede.style.setProperty('overflow-wrap', 'anywhere');
   t2.append(lede);
   const head = el('header', 'jhead');
   head.append(crumbs, t1, tools, t2);

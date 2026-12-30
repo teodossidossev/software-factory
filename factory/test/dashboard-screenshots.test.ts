@@ -904,7 +904,7 @@ test('with the real browser: once the comparison at the step before Implement is
     assert.deepEqual(seen, {
       words: ['What it finds', 'no such step', 'no such step', 'a comment asking for a change stops the job only here'],
       cells: [true, true, true, true],
-      columns: [['Value', true], ['All workspaces', true], ['fixture', true], ['software-factory', true]],
+      columns: [['Value', true], ['Shared settings', true], ['fixture', true], ['software-factory', true]],
       sideways: [],
     }, colorScheme);
     await page.close();
@@ -1584,8 +1584,9 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.deepEqual((jsonOf('/api/workflows', `workspace=${workspace}`) as WorkflowViewPayload).ticket_workflows, rows!.map(({ id, description, code, default: usual, problem }) => ({ id, description, code, default: usual, problem })), workspace);
   }
   assert.deepEqual(PAGES.get('#workflows'), {
-    selector: '#workflows:has([data-wfl="shared"]):has([data-wfl="default fixture symphony"]):has([data-wfl="delete fixture symphony"]):has([data-wfl="delete fixture read-guide"]):has([data-wfl="settings fixture classic"]):has([data-wfl="settings software-factory classic"]) .wfl-row .nt-err', text: 'names a skill that is not installed',
+    selector: '#workflows:has(.wfl-bar [data-wfl="pick"]):has(.wfl-bar > [data-wfl="shared"]):has([data-card="own"] .wfl-more [data-wfl="default fixture symphony"]):has([data-card="own"] + [data-card="factory"]):has([data-wfl="settings fixture classic"]):has([data-wfl="settings software-factory classic"]) .wfl-row:has([data-wfl="more fixture read-guide"]) .nt-err', text: 'names a skill that is not installed',
   });
+  assert.deepEqual(PAGES.get('#workflow'), { selector: '#workflow:has([data-wfstep="plan_security"]) .jhead .title', text: 'Classic in fixture' });
   assert.equal(ALL.indexOf('#workflows') + 1, ALL.indexOf('#workflow'));
   assert.equal(fixtureReply('/api/workflow-export', new URLSearchParams('workspace=fixture&id=symphony')), undefined);
   // The page of one of them: the first waits for the details of its first step and its last step on the

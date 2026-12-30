@@ -1029,9 +1029,9 @@ pre.raw.doc .heading { font-weight: 700; }
    1000 px, Merged by colleagues, the footer; the English text in a muted line below in Both. */
 #digest .dg-body { max-width: 1232px; }
 #digest .jhead .tools.dg-tools { flex-wrap: wrap; }
-/* The head of Digest, Worklog and Workflow settings. From 768 px up the title's line is under the
+/* The head of Digest, Worklog and the settings of a workflow. From 768 px up the title's line is under the
    title and the tools are on the right; below that the tools have the next line and the title's line
-   the one after them, both over the whole width. Workflow settings and the page of one workflow have
+   the one after them, both over the whole width. These settings and the page of one workflow have
    their crumbs in a row above, so their other rows stand one further down. Workflows has the same head
    without tools and crumbs. */
 :is(#digest, #worklog, #workflow, #workflow-file, #workflows) .jhead { padding-bottom: 8px; }
@@ -1052,8 +1052,9 @@ pre.raw.doc .heading { font-weight: 700; }
 }
 :is(#workflow, #workflow-file) .jhead > .crumbs { grid-row: 1; }
 :is(#workflow, #workflow-file) .jhead > .t1 { grid-row: 2; }
-/* A workflow's name, its ID with spaces, and its description can be one long word. */
-#workflow-file .jhead :is(.crumbs, .t2) > span { min-width: 0; overflow-wrap: anywhere; }
+/* A workflow's name, its ID with spaces, that of its workspace and its description can be one long word. */
+:is(#workflow, #workflow-file) .jhead :is(.crumbs, .t2) > span { min-width: 0; overflow-wrap: anywhere; }
+#workflow .jhead .t1 .title { white-space: normal; overflow-wrap: anywhere; }
 /* Steps is off for a file that cannot be used. */
 #workflow-file .seg2 button:disabled { opacity: .5; cursor: not-allowed; }
 #workflows .jhead > .t2 { grid-column: 1 / -1; }
@@ -1131,17 +1132,25 @@ pre.raw.doc .heading { font-weight: 700; }
 #stats, #workflows, #workflow, #workflow-file, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
 :is(#workflows, #workflow, #workflow-file) .jhead .t1 .title { margin: 0; font-size: 16px; font-weight: 600; }
 #workflow .jhead .tools { flex-wrap: wrap; }
-/* Workflows: a card for the shared settings and for each workspace, with a row for each workflow, its
-   actions on the right. On a phone the actions stand under what the row says. */
+/* Workflows: the ways to a new workflow and to the shared settings, then a card for the user's own
+   workflows, grouped by workspace, and one for those of the factory, each with a line per workspace. A
+   row has its actions on the right. On a phone they stand under what the row says. */
 #workflows .wfl-list { max-width: 1040px; margin: 0 auto; display: grid; gap: 14px; justify-items: start; min-width: 0; }
 #workflows-status { max-width: 1040px; margin: 0 auto 14px; }
 #workflows .wfl-list > p { margin: 0; }
-.wfl-sec { justify-self: stretch; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 20px; display: grid; gap: 4px; min-width: 0; }
-.wfl-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; min-width: 0; }
-.wfl-new { display: flex; flex-wrap: wrap; gap: 8px; }
-.wfl-sec h3 { margin: 0; display: flex; gap: 8px; align-items: center; font-size: 15px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
-.wfl-sec > p { margin: 0; font-size: 13px; }
-.wfl-shared { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.wfl-bar { justify-self: stretch; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px; min-width: 0; }
+.wfl-bar > :last-child { margin-left: auto; }
+.wfl-in { display: inline-flex; gap: 8px; align-items: center; color: var(--muted); min-width: 0; }
+.wfl-for { color: var(--fg); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.wfl-sec { justify-self: stretch; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.wfl-sec h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.wfl-group p { margin: 4px 0; font-size: 13px; overflow-wrap: anywhere; }
+.wfl-group h4 { margin: 0; display: flex; gap: 8px; align-items: center; font-size: 13px; font-weight: 600; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.wfl-group + .wfl-group { margin-top: 8px; }
+.wfl-entry { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; font-size: 13px; overflow-wrap: anywhere; }
+.wfl-entry + .wfl-entry { border-top: 1px solid var(--border); padding-top: 12px; }
+.wfl-entry > b { font-size: 14px; font-weight: 600; }
+.wfl-entry .wfl-row { padding: 6px 0; }
 .wfl-rows { list-style: none; margin: 0; padding: 0; display: grid; }
 .wfl-row { display: flex; gap: 8px 16px; align-items: center; padding: 10px 0; min-width: 0; }
 :is(.wfl-row, .wfl-under, .wfl-note) + .wfl-row { border-top: 1px solid var(--border); }
@@ -1156,14 +1165,19 @@ pre.raw.doc .heading { font-weight: 700; }
 .wfl-ask > div { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
 .wfl-ask [hidden] { display: none; }
 .wfl-note { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; padding: 0 0 10px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
-.wfl-list .btn[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
+.wfl-list :is(.btn, [role="menuitem"])[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
 .wfl-about { flex: 1 1 auto; display: grid; gap: 2px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
 .wfl-about > b { font-size: 14px; font-weight: 600; }
 .wfl-acts { flex: none; display: flex; flex-wrap: wrap; gap: 8px; }
-:is(.wfl-acts, .wfl-new) .btn { display: inline-flex; align-items: center; justify-content: center; color: inherit; text-decoration: none; }
+:is(.wfl-acts, .wfl-bar) .btn { display: inline-flex; align-items: center; justify-content: center; color: inherit; text-decoration: none; }
+/* The menu More of a row looks like that of the bar. */
+.wfl-more { position: relative; display: inline-flex; }
+.wfl-more .navmenu { left: auto; right: 0; width: 160px; margin-top: 4px; }
+.wfl-more .navmenu [role="menuitem"] { align-content: center; }
 @media (max-width: 767px) {
   .wfl-sec { padding: 12px 14px; }
   .wfl-row { flex-direction: column; align-items: stretch; }
+  .wfl-more .navmenu { left: 0; right: auto; }
 }
 /* The setup of a new workflow and "Change name" above its text (workflow-file-start.js), with the
    choices, the errors and the actions of New ticket. */
@@ -1811,7 +1825,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .st-warnline, .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
   .step-file .linkish, #search-line .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
-  .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"] { min-height: 44px; }
+  .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }
   /* iOS zooms into a field whose text is smaller than 16 px. */

@@ -1,15 +1,17 @@
-// workflows.js, the page Workflows at #workflows: the registered workspaces with the workflows that
-// their tickets can have. A name leads to the page of that workflow (workflow-file.ts). New ticket
-// shows the same names and marks, so its choices are read and drawn here, and so is what it does with
-// the workflow that a row of the page asks for. The next steps that it says from them are here too.
+// workflows.js, the page Workflows at #workflows: the workflows that the tickets of the registered
+// workspaces can have, the user's own under their workspaces and then each one of the factory once. A
+// name leads to the page of that workflow (workflow-file.ts). New ticket shows the same names and marks,
+// so its choices are read and drawn here, and so is what it does with the workflow that a row of the page
+// asks for. The next steps that it says from them are here too.
 'use strict';
 
 // reads numbers the reads, so that a reply is dropped once another read began or the page was left.
 // registered: the registered names that the last read goes with, null while the page did not know them.
 // filter: the workspace choice that the page shows.
+// target: the workspace chosen for New workflow and Import, null for the first one that the page shows.
 // kept: a read is under way behind the rows of the last one. asked: a person asked for the read under way.
-const wfl: { data: WorkflowListPayload | 'reading' | 'failed'; reads: number; registered: string | null; filter: string; kept: boolean; asked: boolean } = {
-  data: 'reading', reads: 0, registered: null, filter: '', kept: false, asked: false,
+const wfl: { data: WorkflowListPayload | 'reading' | 'failed'; reads: number; registered: string | null; filter: string; target: string | null; kept: boolean; asked: boolean } = {
+  data: 'reading', reads: 0, registered: null, filter: '', target: null, kept: false, asked: false,
 };
 
 const wflNames = (names: readonly string[]): string => [...names].sort().join('\n');
@@ -56,6 +58,7 @@ function leaveWorkflows(): void {
   wfl.reads += 1;
   wfl.kept = false;
   wfl.asked = false;
+  wfl.target = null;
   wfdLeave();
 }
 
@@ -128,7 +131,10 @@ function followWorkflows(): void {
 // What had the focus keeps it when it is still there.
 function drawWorkflowList(): void {
   const { data } = wfl;
-  wfl.filter = state.filter;
+  if (wfl.filter !== state.filter) {
+    wfl.filter = state.filter;
+    wfl.target = null;
+  }
   wfdFollow();
   const status = byId('workflows-status');
   setText(status, data === 'reading' || (wfl.kept && wfl.asked) ? 'Reading workflows…' : data === 'failed' ? 'Workflows could not be read.' : '');
@@ -136,27 +142,50 @@ function drawWorkflowList(): void {
   status.className = data === 'failed' ? 'err-text fs13' : 'muted fs13';
   const list = byId('workflows-list');
   const active = document.activeElement;
-  const held = active !== null && list.contains(active) && hasDataset(active) ? active.dataset.wfl ?? '' : null;
+  const held = active !== null && list.contains(active) && hasDataset(active) ? active : null;
+  const card = held === null || held.closest('.wfl-row') === null ? null : wflCardOf(held);
+  const beside = held === null ? null : wflBeside(held);
   list.replaceChildren(...(typeof data === 'object' ? wflSections(data) : data === 'failed' ? [...wfdLoose(() => true), wflRetry()] : []));
+  if (wfd.more !== null && wfdMoreOf(wfd.more) === undefined) {
+    wfd.more = null;
+  }
   if (held !== null) {
-    wflFocus(held);
+    wflFocus(held.dataset.wfl ?? '', card, beside);
   }
 }
 
-// Focuses what has this key, else the name of the workflow in the same row, else the heading of its
-// workspace, else the page's. A new default moves to the top of its list, so its name is scrolled into
-// view, and so is a heading.
-function wflFocus(key: string): void {
-  const keyed = [...byId('workflows-list').querySelectorAll<HTMLElement>('[data-wfl]')];
+// The rows right before and after the one that a control stands in or under. Outside the rows both are ''.
+function wflBeside(control: HTMLElement): [string | undefined, string | undefined] {
+  const nodes = [...byId('workflows-list').querySelectorAll<HTMLElement>('.wfl-row, .wfl-rows [data-wfl]')];
+  const isRow = (node: HTMLElement): boolean => node.classList.contains('wfl-row');
+  const count = nodes.slice(0, nodes.indexOf(control) + 1).filter(isRow).length;
+  const rows = nodes.filter(isRow);
+  return count === 0 ? ['', ''] : [rows[count - 2]?.dataset.place, rows[count]?.dataset.place];
+}
+
+// The card that a control stands in: the user's own workflows or those of the factory.
+const wflCardOf = (node: HTMLElement): string | null => node.closest<HTMLElement>('.wfl-sec')?.dataset.card ?? null;
+// The actions that stand in the menu More of a row, unless one is the only one there.
+const WFL_MENU: readonly string[] = ['export', 'default', 'delete'];
+
+// Focuses what has this key and is in sight, for an action in a closed menu its More. Else the name of the
+// workflow in the same row, else the heading of its workspace, else the page's. card is the one that the
+// focused row stood in: a row in the other card is another workflow with the same ID, so its name takes
+// the focus. beside names the rows that were beside the focused one before a redraw. When both are other
+// ones, the row moved and is scrolled into view. When one is the same, the scroll position stays.
+function wflFocus(key: string, card: string | null = null, beside: ReturnType<typeof wflBeside> | null = null): void {
+  const keyed = [...byId('workflows-list').querySelectorAll<HTMLElement>('[data-wfl]')].filter((node) => node.closest('[hidden]') === null);
   const find = (wanted: string): HTMLElement | undefined => keyed.find((node) => node.dataset.wfl === wanted);
   const row = key.slice(key.indexOf(' '));
-  const [, workspace = ''] = key.split(' ');
-  const same = find(key);
-  if (same !== undefined) {
-    same.focus({ preventScroll: true });
-  } else {
-    (find(`settings${row}`) ?? find(`open${row}`) ?? find(`section ${workspace}`) ?? byId('workflows').querySelector<HTMLElement>('h2'))?.focus();
+  const [what = '', workspace = ''] = key.split(' ');
+  const same = find(key) ?? (WFL_MENU.includes(what) ? find(`more${row}`) : undefined);
+  if (same !== undefined && (card === null || wflCardOf(same) === card)) {
+    const [before, after] = wflBeside(same);
+    same.focus({ preventScroll: beside === null || before === beside[0] || after === beside[1] });
+    return;
   }
+  wfdMoreClose(false);
+  (find(`settings${row}`) ?? find(`open${row}`) ?? find(`section ${workspace}`) ?? byId('workflows').querySelector<HTMLElement>('h2'))?.focus();
 }
 
 function wflRetry(): HTMLElement {
@@ -165,15 +194,71 @@ function wflRetry(): HTMLElement {
   return again;
 }
 
+type WflPlace = WorkflowListPayload['workspaces'][number];
+
 function wflSections({ workspaces }: WorkflowListPayload): HTMLElement[] {
   const { filter } = wfl;
-  if (filter === '' || workspaces.length === 0) {
-    // What a change of a default or a deletion left to say or to reload stays there when its workspace is not in the answer.
-    const omitted = wfdLoose((place) => !workspaces.some(({ workspace }) => workspace === place.workspace));
-    return [...omitted, ...(workspaces.length === 0 ? [el('p', '', 'No workspace is registered: add one under Workspaces.')] : [wflShared(), ...workspaces.map(wflSection)])];
+  if (!workspaces.some(({ workspace }) => workspace === wfl.target)) {
+    wfl.target = null;
+  }
+  if (workspaces.length === 0) {
+    return [...wfdLoose(() => true), el('p', '', 'No workspace is registered: add one under Workspaces.')];
   }
   // An answer without the chosen workspace says nothing about its workflows.
-  return [wflSection(workspaces.find(({ workspace }) => workspace === filter) ?? { workspace: filter, rows: null })];
+  const shown = filter === '' ? workspaces : [workspaces.find(({ workspace }) => workspace === filter) ?? { workspace: filter, rows: null }];
+  // What a change of a default or a deletion left to say or to reload stands above the groups when its row is gone.
+  const loose = wfdLoose((place) => (filter === '' || filter === place.workspace)
+    && !shown.some(({ workspace, rows }) => workspace === place.workspace && rows?.some(({ id }) => id === place.id) === true));
+  return [wflBar(shown.map(({ workspace }) => workspace)), ...loose, ...wflOwn(shown), ...wflFactory(shown)];
+}
+
+// The ways to a new workflow with the workspace that they are for, and the shared settings.
+function wflBar(names: readonly string[]): HTMLElement {
+  const bar = el('div', 'wfl-bar');
+  const ways = ([['new', 'New workflow', 'New workflow in'], ['import', 'Import', 'Import a workflow into']] as const).map(([mode, text, name]) => {
+    const link = wfsLink('btn', text, '', mode);
+    link.dataset.wfl = mode;
+    return { link, mode, name };
+  });
+  const aim = (workspace: string): void => {
+    for (const { link, mode, name } of ways) {
+      link.setAttribute('href', `#${wfsHash(workspace, mode)}`);
+      link.setAttribute('aria-label', `${name} ${workspace}`);
+    }
+  };
+  const target = wfl.target ?? names[0]!;
+  aim(target);
+  const place = el('span', 'wfl-in', 'in');
+  bar.append(...ways.map(({ link }) => link), place, wflLink(WF_SHARED_NAME, wflSettings(WP_ALL), 'shared'));
+  if (names.length === 1) {
+    place.append(el('span', 'wfl-for', target));
+  } else {
+    const pick = el('select', 'dg-pick');
+    pick.setAttribute('aria-label', 'Workspace for New workflow and Import');
+    pick.dataset.wfl = 'pick';
+    pick.append(...names.map((name) => {
+      const option = el('option', '', name);
+      option.value = name;
+      return option;
+    }));
+    pick.value = target;
+    pick.addEventListener('change', () => {
+      wfl.target = pick.value;
+      aim(pick.value);
+    });
+    place.append(pick);
+  }
+  return bar;
+}
+
+function wflCard(card: 'own' | 'factory', title: string, content: readonly HTMLElement[]): HTMLElement[] {
+  if (content.length === 0) {
+    return [];
+  }
+  const section = el('section', 'wfl-sec');
+  section.dataset.card = card;
+  section.append(el('h3', '', title), ...content);
+  return [section];
 }
 
 function wflLink(text: string, address: string, key: string): HTMLAnchorElement {
@@ -185,86 +270,129 @@ function wflLink(text: string, address: string, key: string): HTMLAnchorElement 
 const wflSettings = (workspace: string): string => `#workflow?${new URLSearchParams({ ws: workspace }).toString()}`;
 const wflFile = (workspace: string, id: string): string => `#workflows?${new URLSearchParams({ ws: workspace, id }).toString()}`;
 
-function wflShared(): HTMLElement {
-  const section = el('section', 'wfl-sec');
-  const line = el('p', 'wfl-shared');
-  line.append(wflLink('Settings for all workspaces', wflSettings(WP_ALL), 'shared'), el('span', 'muted', 'These settings hold for workspaces that use them.'));
-  section.append(el('h3', '', 'All workspaces'), line);
-  return section;
+// The user's own workflows under their workspaces. A workspace of which no row is the default, because
+// its settings or its list cannot be read, stands here too, with the way to its settings.
+function wflOwn(shown: readonly WflPlace[]): HTMLElement[] {
+  return wflCard('own', 'Your own', shown.flatMap(({ workspace, rows }) => {
+    const own = rows?.filter(({ source }) => source !== 'template') ?? [];
+    const unread = rows?.some((row) => row.default) !== true;
+    if (own.length === 0 && !unread) {
+      return [];
+    }
+    const group = el('div', 'wfl-group');
+    const title = el('h4');
+    title.setAttribute('tabindex', '-1');
+    title.dataset.wfl = `section ${workspace}`;
+    title.append(wsDot(workspace), workspace);
+    group.append(title);
+    if (unread) {
+      const line = el('p');
+      line.append(wflLink(wfSettingsName(workspace, undefined), wflSettings(workspace), `settings ${workspace}`));
+      group.append(line);
+    }
+    if (rows === null) {
+      group.append(el('p', 'err-text', 'This workspace\'s workflows could not be read.'));
+    } else if (own.length > 0) {
+      group.append(wflLines(own.map((row) => ({ workspace, row, about: wflAbout(workspace, row) }))));
+    }
+    return [group];
+  }));
 }
 
-function wflSection({ workspace, rows }: WorkflowListPayload['workspaces'][number]): HTMLElement {
-  const section = el('section', 'wfl-sec');
-  const title = el('h3');
-  title.setAttribute('tabindex', '-1');
-  title.dataset.wfl = `section ${workspace}`;
-  title.append(wsDot(workspace), workspace);
-  const ways = el('div', 'wfl-new');
-  for (const [mode, text, name] of [['new', 'New workflow', `New workflow in ${workspace}`], ['import', 'Import', `Import a workflow into ${workspace}`]] as const) {
-    const link = wfsLink('btn small', text, workspace, mode);
-    link.setAttribute('aria-label', name);
-    link.dataset.wfl = `${mode} ${workspace}`;
-    ways.append(link);
-  }
-  const head = el('div', 'wfl-head');
-  head.append(title, ways);
-  section.append(head);
-  if (rows === null) {
-    section.append(el('p', 'err-text', 'This workspace\'s workflows could not be read.'), ...wfdLoose((place) => place.workspace === workspace));
-    return section;
-  }
+// Each workflow of the factory once, with the first description that the list gives, and a line for each
+// workspace that offers it.
+function wflFactory(shown: readonly WflPlace[]): HTMLElement[] {
+  const offers = shown.flatMap(({ workspace, rows }) => (rows ?? []).filter(({ source }) => source === 'template').map((row) => ({ workspace, row })));
+  return wflCard('factory', 'Comes with the factory', [...new Set(offers.map(({ row }) => row.id))].map((id) => {
+    const lines = offers.filter(({ row }) => row.id === id);
+    const everywhere = lines.every(({ row }) => row.default);
+    const description = lines.find(({ row }) => row.description !== '')?.row.description ?? '';
+    const entry = el('div', 'wfl-entry');
+    entry.append(workflowTitle({ ...lines[0]!.row, default: everywhere }, workflowName({ id })));
+    if (description !== '') {
+      entry.append(el('span', '', description));
+    }
+    const byDefault = [...lines.filter(({ row }) => row.default), ...lines.filter(({ row }) => !row.default)];
+    entry.append(wflLines(byDefault.map(({ workspace, row }) => ({ workspace, row, about: wflOffer(workspace, row, everywhere, description) }))));
+    return entry;
+  }));
+}
+
+// The rows with their actions, and under each what its actions ask and say.
+function wflLines(lines: ReadonlyArray<{ workspace: string; row: WorkflowListRow; about: HTMLElement }>): HTMLElement {
   const list = el('ul', 'wfl-rows');
-  list.append(...rows.flatMap((row) => [wflRow(workspace, row), ...wfdUnder((place) => wfdAt(place, { workspace, id: row.id }))]));
-  section.append(...wfdLoose((place) => place.workspace === workspace && !rows.some(({ id }) => id === place.id)), list);
-  return section;
+  list.append(...lines.flatMap(({ workspace, row, about }) => {
+    const item = el('li', 'wfl-row');
+    item.dataset.place = `${workspace} ${row.id}`;
+    item.append(about, ...wflActs(workspace, row));
+    return [item, ...wfdUnder((place) => wfdAt(place, { workspace, id: row.id }))];
+  }));
+  return list;
 }
 
-// Where a workflow comes from. A file that cannot be read has no day, and one with an invalid name
-// has only its problem.
-function wflSource({ source, changed_at, follows_default }: WorkflowListRow): string | null {
-  if (source === 'template') {
-    return 'comes with the factory';
+// The way to one workflow: a default opens the settings of its workspace, whose name the link then has for
+// a screen reader.
+function wflWay(workspace: string, row: WorkflowListRow, text: string): HTMLElement {
+  const link = row.default ? wflLink(text, wflSettings(workspace), `settings ${workspace} ${row.id}`) : wflLink(text, wflFile(workspace, row.id), `open ${workspace} ${row.id}`);
+  if (row.default || text === workspace) {
+    link.setAttribute('aria-label', wfSettingsName(workspace, row.id));
   }
-  return changed_at === null ? null : `${follows_default ? 'Starts from the default · ' : ''}Changed ${glDay(localTime(changed_at).slice(0, 10), true)}`;
+  return link;
 }
 
-function wflRow(workspace: string, row: WorkflowListRow): HTMLElement {
-  const item = el('li', 'wfl-row');
+function wflAbout(workspace: string, row: WorkflowListRow): HTMLElement {
   const about = el('div', 'wfl-about');
   const name = workflowName(row);
-  const key = (what: string): string => `${what} ${workspace} ${row.id}`;
-  about.append(workflowTitle(row, row.default ? wflLink(name, wflSettings(workspace), key('settings')) : row.source === 'invalid-name' ? name : wflLink(name, wflFile(workspace, row.id), key('open'))));
-  if (row.description !== '') {
-    about.append(el('span', '', row.description));
+  about.append(workflowTitle(row, row.source === 'invalid-name' ? name : wflWay(workspace, row, name)), ...wflSays(row, row.description));
+  if (row.follows_default) {
+    about.append(el('span', 'muted fs12', 'Starts from the default'));
   }
-  if (row.problem !== null) {
-    about.append(el('span', 'nt-err', row.problem));
+  return about;
+}
+
+// The line of a workspace under a workflow of the factory. description is the one that stands above.
+function wflOffer(workspace: string, row: WorkflowListRow, everywhere: boolean, description: string): HTMLElement {
+  const about = el('div', 'wfl-about');
+  const way = el('span', '', row.default ? 'Its settings in ' : 'In ');
+  way.append(wflWay(workspace, row, workspace));
+  if (row.default && !everywhere) {
+    way.append(' ', el('span', 'nt-default', 'default'));
   }
-  const source = wflSource(row);
-  if (source !== null) {
-    about.append(el('span', 'muted fs12', source));
-  }
-  item.append(about);
-  const actions = el('div', 'wfl-acts');
+  about.append(way, ...wflSays(row, row.description === description ? '' : row.description));
+  return about;
+}
+
+const wflSays = ({ problem }: WorkflowListRow, description: string): HTMLElement[] =>
+  [...(description === '' ? [] : [el('span', '', description)]), ...(problem === null ? [] : [el('span', 'nt-err', problem)])];
+
+// New ticket stands in the row. The other actions stand behind More, one that is alone in the row too.
+function wflActs(workspace: string, row: WorkflowListRow): HTMLElement[] {
+  const place = { workspace, id: row.id };
+  const actions = [...wflExport(workspace, row), ...wfdAction('default', workspace, row), ...wfdAction('delete', workspace, row)];
+  const node = el('div', 'wfl-acts');
   if (row.problem === null) {
-    const create = button('btn small', 'New ticket', { wfl: key('ticket') });
-    create.setAttribute('aria-label', `New ticket with ${name} in ${workspace}`);
-    create.addEventListener('click', () => openNewTicket({ workspace, id: row.id }));
-    actions.append(create, ...wfdAction('default', workspace, row));
+    const create = button('btn small', 'New ticket', { wfl: `ticket ${workspace} ${row.id}` });
+    create.setAttribute('aria-label', `New ticket with ${workflowName(row)} in ${workspace}`);
+    create.addEventListener('click', () => openNewTicket(place));
+    node.append(create);
   }
-  if (row.exportable) {
-    const link = el('a', 'btn small', 'Export');
-    link.setAttribute('href', `api/workflow-export?${new URLSearchParams({ workspace, id: row.id }).toString()}`);
-    link.setAttribute('download', '');
-    link.setAttribute('aria-label', `Export ${name} from ${workspace}`);
-    link.dataset.wfl = key('export');
-    actions.append(link);
+  if (actions.length > 0) {
+    node.append(...(row.problem === null || actions.length > 1 ? [wfdMore(place, actions)] : actions));
   }
-  actions.append(...wfdAction('delete', workspace, row));
-  if (actions.children.length > 0) {
-    item.append(actions);
+  return node.children.length === 0 ? [] : [node];
+}
+
+function wflExport(workspace: string, row: WorkflowListRow): HTMLElement[] {
+  if (!row.exportable) {
+    return [];
   }
-  return item;
+  const link = wflLink('Export', `api/workflow-export?${new URLSearchParams({ workspace, id: row.id }).toString()}`, `export ${workspace} ${row.id}`);
+  link.className = 'btn small';
+  link.setAttribute('download', '');
+  link.setAttribute('aria-label', `Export ${workflowName(row)} from ${workspace}`);
+  // The browser downloads after this. In the row itself no menu is open and the link keeps the focus.
+  link.addEventListener('click', () => void wfdMoreClose(true));
+  return [link];
 }
 
 // The names and marks of the pages. The ID of a file with an invalid name is that file name.

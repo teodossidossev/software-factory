@@ -21,9 +21,10 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
 };
 
 // A page's name in the browser's tab, by its screen, for one of Settings by its address. A job, a plan
-// and an archived merge request have their ticket's.
+// and an archived merge request have their ticket's, and the settings of a workflow and the page of one
+// their own.
 const PAGE_NAMES: Readonly<Record<string, string>> = {
-  board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflows: 'Workflows', workflow: 'Workflow settings', 'new-ticket': 'New ticket',
+  board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflows: 'Workflows', 'new-ticket': 'New ticket',
   'settings/workspaces': 'Workspaces', 'settings/skills': 'Skills', 'settings/checks': 'Checks', 'settings/digest': 'Digest settings', 'settings/worklog': 'Worklog settings',
 };
 const ENTRY_OF: Readonly<Record<string, string>> = {
@@ -118,14 +119,11 @@ function placeShown(): PlaceShown {
   if (screen === 'settings' || screen === 'workflows') {
     return { entry: 'settings', value: address, line: name, name };
   }
-  // The settings of a workflow belong to the list, which is their entry.
-  if (screen === 'workflow') {
-    return { entry: 'settings', value: '', menu: 'workflows', line: `${PAGE_NAMES.workflows} › ${name}`, name };
-  }
-  // So does the page of one workflow, which has its name.
-  if (screen === 'workflow-file') {
-    const file = workflowFileName();
-    return { entry: 'settings', value: '', menu: 'workflows', line: `${PAGE_NAMES.workflows} › ${file}`, name: file };
+  // The settings of a workflow and the page of one belong to the list, which is their entry. Each has the
+  // name of what it holds.
+  if (screen === 'workflow' || screen === 'workflow-file') {
+    const held = screen === 'workflow' ? wfPageName() : workflowFileName();
+    return { entry: 'settings', value: '', menu: 'workflows', line: `${PAGE_NAMES.workflows} › ${held}`, name: held };
   }
   // The Worklog page can be open while its entry is not there.
   if (screen === 'new-ticket' || (screen === 'worklog' && !wlOn())) {
@@ -344,6 +342,11 @@ function closeSettingsMenu(focus: boolean): boolean {
   return true;
 }
 
+// The entry of an open menu that a key goes to from the one at this place, -1 for its button: a negative
+// one counts from the end, and one past the end is the first again. Null for any other key.
+const menuStep = (key: string, at: number): number | null =>
+  (key === 'ArrowDown' ? at + 1 : key === 'ArrowUp' ? Math.max(at, 0) - 1 : key === 'Home' ? 0 : key === 'End' ? -1 : null);
+
 // Returns true when the key is the menu's. Enter follows the link as the browser does it.
 function settingsMenuKey(event: KeyboardEvent): boolean {
   const { key } = event;
@@ -372,7 +375,7 @@ function settingsMenuKey(event: KeyboardEvent): boolean {
     }
     return at >= 0;
   }
-  const to = key === 'ArrowDown' ? at + 1 : key === 'ArrowUp' ? Math.max(at, 0) - 1 : key === 'Home' ? 0 : key === 'End' ? -1 : null;
+  const to = menuStep(key, at);
   if (to === null) {
     // A key of the page would take the focus out of the open menu.
     return byId('settings-wrap').contains(document.activeElement);

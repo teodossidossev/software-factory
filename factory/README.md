@@ -5987,7 +5987,8 @@ menu, and Escape or a click outside closes it. Below 1100 px a page select lists
 with Board first and a Settings group at the end, beside the workspace filter, and on the Board the
 search has the row under them. Below 420 px the name keeps its icon only, and
 nothing scrolls sideways. The addresses `#settings`, `#settings/workflow`, `#skills`, `#goals`
-and `#merge-requests` open Workspaces, Workflow settings, Skills, Stats and Board respectively.
+and `#merge-requests` open Workspaces, the settings of a workspace's default workflow
+("<workflow> in <workspace>"), Skills, Stats and Board respectively.
 
 In the bar the Board's **search** ("Search"; `/` outside a text field puts the focus in it, Escape
 there clears it) keeps the tickets whose key (`<ws>/<ticket>` or the ticket alone) or title holds
@@ -6488,23 +6489,28 @@ choose a name that is free, as for `sf workspace add`. Leaving a form with chang
 "Discard unsaved settings?". *Keep editing* stays on the form, and *Discard* drops the changes
 and goes on.
 
-**Workflows** lists the workflows by workspace and follows the workspace filter. Rows show the name,
-description, source or last change, and any reason the workflow cannot be used.
-**Export** downloads a workspace's readable workflow file, even if it has errors.
-**New ticket** on a usable row opens the form with that workspace and workflow. **Make default** on a
+**Workflows** follows the workspace filter. It lists **Your own** first, the workspaces' own workflows
+under their workspace, then **Comes with the factory**, where each workflow stands once with a line for
+each workspace that offers it. Rows show the name, description and any reason the workflow cannot be used.
+Above the list stand **New workflow**, **Import**, the workspace that both are for, and **Shared settings**.
+That workspace is the filter's; while the filter shows all of them, it is chosen there.
+**New ticket** on a usable row opens the form with that workspace and workflow. The row's other actions
+are in its **More** menu; one alone, in a row without New ticket, stands in the row.
+**Export** downloads a workspace's readable workflow file, even if it has errors. **Make default** on a
 usable row that neither is the default nor starts from it asks in place, names the waiting Tasks that
 change with it, and then changes `extends` in the workspace's settings file; **Undo** in the line that confirms it puts the former value back. **Delete** on a
 workspace's own row that is not the default asks in place, names the waiting Tasks that use the
 workflow, and renames `<id>.yaml` to `<id>.yaml.deleted` in the same folder; its **Undo** renames it back.
 **New workflow** (`#workflows?ws=<workspace>&mode=new`, with `&from=<id>` for one that comes with the
-factory) and **Import** (`&mode=import`) of a workspace ask for a name and for the start or a local
+factory) and **Import** (`&mode=import`) ask for a name and for the start or a local
 YAML file, then open the editor. Its Save creates the file only when none has that name.
-Choose a name to open its page (`#workflows?ws=<workspace>&id=<id>`), to read: the steps, the details of
+Choose the name of your own workflow, or a workspace in the line of one that comes with the factory, to
+open its page (`#workflows?ws=<workspace>&id=<id>`), to read: the steps, the details of
 the chosen step and the file itself. For a file that holds only differences each value also says which
 file it comes from. A workspace's own file has **Edit** there (`&mode=edit`), which
-checks and saves its text. The name marked **default** opens **Workflow settings**
-(`#workflow`) for that workspace.
-Under **All workspaces**, choose **Settings for all workspaces** for the shared settings.
+checks and saves its text. For the workspace's default the same link opens Workflow settings
+(`#workflow`), which the page calls "<workflow> in <workspace>", such as "Classic in garden-app".
+**Shared settings** opens the settings that all workspaces share.
 The **Workflows** breadcrumb returns to the list.
 
 **New ticket** opens its own page (`#new-ticket`) and takes the workspace (by

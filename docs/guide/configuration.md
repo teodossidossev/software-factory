@@ -500,15 +500,24 @@ says `workspace_exists`. `sf workspace remove my-api` removes the registration o
 changes). The dashboard's **Settings** menu and the page select open **Workspaces**
 (`#settings/workspaces`), **Workflows** (`#workflows`), **Skills** (`#settings/skills`),
 **Digest settings** (`#settings/digest`) and **Worklog settings** (`#settings/worklog`).
-`#settings` opens Workspaces, `#settings/workflow` opens Workflow settings, and `#skills` opens Skills.
+`#settings` opens Workspaces, `#settings/workflow` opens the settings of a workspace's default workflow,
+called "<workflow> in <workspace>", and `#skills` opens Skills.
 Leaving a form with changes on Workspaces, Digest settings or Worklog settings asks
 "Discard unsaved settings?".
 
-**Workflows** follows the workspace filter. Choose the **default** workflow's name to open
-**Workflow settings** (`#workflow`). For shared settings, choose **Settings for all workspaces** under **All workspaces**.
-Use **Export** to download a workspace's workflow file or **New ticket** to use a workflow.
+**Workflows** follows the workspace filter. **Your own** workflows come first, under their workspaces.
+Below them, **Comes with the factory** has each of the factory's workflows once, with a line for each
+workspace that offers it. **New workflow**, **Import** and **Shared settings** stand above the list.
 
-**Make default** stands at every other workflow of the workspace that can be used, but not at one that
+The **default** workflow opens Workflow settings (`#workflow`): choose its name under Your own, or the
+workspace in its line under Comes with the factory. The page is called after both, "Classic in
+garden-app" for example. **Shared settings** opens the settings that all workspaces share.
+
+**New ticket** in a row uses that workflow. **More** beside it has the other actions: **Export**, which
+downloads a workspace's workflow file, **Make default** and **Delete**. A row that has only one of them
+and no New ticket shows it without More.
+
+**Make default** is there for every other workflow of the workspace that can be used, but not for one that
 starts from the default. It asks first:
 
 - **New ticket** then opens with that workflow chosen, and the workspace's settings apply to it.
@@ -523,7 +532,7 @@ chosen workflow does not have, nothing is written and the page says why. **Class
 settings for all workspaces where they build on it. **Undo** puts the former default back; it stays
 until you use it, change a default again, delete a workflow or close this browser tab.
 
-**Delete** stands at every workflow of your own that is not the default, also at one with a fault. To
+**Delete** is there for every workflow of your own that is not the default, also for one with a fault. To
 delete the default, make another workflow the default first. It asks first, and names the Tasks that
 use the workflow and have not started: they cannot start until they name another one. Running jobs
 keep their steps. The factory's own workflows have no Delete.
@@ -535,7 +544,7 @@ keep their steps. The factory's own workflows have no Delete.
 - After that you bring it back by hand: rename the file to `<name>.yaml`.
 
 The page of a workflow of your own has **Edit**, which opens its file as text. For the workspace's
-default, **Edit this workflow** stands in the YAML view of Workflow settings.
+default, **Edit this workflow** stands in the YAML view of its settings.
 
 - **Check** says whether the text passes, and marks the line of a fault. It writes nothing.
 - **Save** checks the text again and writes the file. A text that does not pass is not saved.
@@ -547,7 +556,8 @@ default, **Edit this workflow** stands in the YAML view of Workflow settings.
 
 A file that is not UTF-8 or larger than 65,536 bytes is changed in the settings folder.
 
-**New workflow** and **Import** stand at each workspace. Both open the same editor, and both only
+**New workflow** and **Import** stand once above the list, with the workspace that they are for. While
+the top bar shows all workspaces, choose it there. Both open the same editor, and both only
 create: a name in use is refused, also when its file appears before you save. **Change name** then
 keeps your text.
 

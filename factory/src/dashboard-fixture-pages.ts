@@ -63,10 +63,11 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once,
   // and closed Drafts alone in Waiting.
   ['#board?q=garden', { selector: '#cols:has(#col-waiting.narrow [data-group="waiting:drafts"][aria-expanded="false"]):has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
-  // The shared link, the sections of both workspaces, "Make default" of a usable workflow and "Delete" of
-  // both own ones stand beside the workflow with a problem.
-  ['#workflows', { selector: `#workflows:has([data-wfl="shared"]):has([data-wfl="default ${WS} symphony"]):has([data-wfl="delete ${WS} symphony"]):has([data-wfl="delete ${WS} read-guide"]):has([data-wfl="settings ${WS} classic"]):has([data-wfl="settings ${FACTORY_WORKSPACE} classic"]) .wfl-row .nt-err`, text: 'names a skill that is not installed' }],
-  ['#workflow', { selector: '[data-wfstep="plan_security"]' }],
+  // The toolbar, the user's own workflows above the one of the factory with a line for each workspace, and
+  // "Make default" in the menu of a usable workflow stand beside the workflow with a problem, which has More.
+  ['#workflows', { selector: `#workflows:has(.wfl-bar [data-wfl="pick"]):has(.wfl-bar > [data-wfl="shared"]):has([data-card="own"] .wfl-more [data-wfl="default ${WS} symphony"]):has([data-card="own"] + [data-card="factory"]):has([data-wfl="settings ${WS} classic"]):has([data-wfl="settings ${FACTORY_WORKSPACE} classic"]) .wfl-row:has([data-wfl="more ${WS} read-guide"]) .nt-err`, text: 'names a skill that is not installed' }],
+  // The settings are named by the default that was read.
+  ['#workflow', { selector: '#workflow:has([data-wfstep="plan_security"]) .jhead .title', text: `Classic in ${WS}` }],
   ['#workflow/implement', { selector: '.wf-inspector .fm:has([data-wf^="fm:steps.implement.effort="]) [data-wf="fm:steps.implement.effort:back"]' }],
   ['#workflow/plan:task_check', { selector: '.wf-inspector:has([data-wfact="plan_security"]) .fm:has([data-wf^="fm:planning.task_check.executor="]) [data-wf="fm:planning.task_check.executor:back"]' }],
   ['#workflow/_shared:implement', { selector: '.wf-inspector [data-wf="row:steps.implement.effort"] > p:last-child', text: 'Changes 1 of 2 workspaces' }],

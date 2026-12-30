@@ -170,7 +170,7 @@ the reason below, for example "Count letters failed".
 | `own_step_failed` | Workflow step failed · Decide | The step gave no answer that fits, ended with an error or reached its time limit, or its answer could not be saved, and its workflow names no step to go on with. Or the step asks for changes (`findings: fail`) and the workflow names no step that makes them; the headline then says how many, and the comments stand in Review results. | Read the message, then Retry (`sf retry`) or Abort…. |
 | `own_command_failed` | Workflow command failed · Decide | The step's command ended with an exit code other than 0, or did not leave the files that the step names, and the workflow names no step to go on with. Or it did not start, because a file that an earlier step left is missing or was changed; the message names it. | Read the message and the lines of the step on the job's page, then Retry (`sf retry`) or Abort…. |
 | `own_command_unknown` | Workflow command has no result · Decide | The command was killed, reached its time limit or was cut off, by a pause or a restart of the machine for example. Nobody knows what it did. | Check first what it did. Retry (`sf retry`) runs it again from the start. **It passed** and **It failed** (`sf answer <workspace> <ticket> yes` or `no`) go on without running it. Or Abort…. |
-| `workflow_question` | The first sentence of the question · Answer | A step of the workflow asks you something. | **Yes** or **No**, with words if you like, on the job's page or with `sf answer`. Yes goes on. No goes where the workflow says, or the step asks again. Or Abort…. |
+| `workflow_question` | The first sentence of the question · Answer | A step of the workflow asks you something. | **Yes** or **No**, with words if you like, on the job's page or with `sf answer`. Yes goes on. No goes where the workflow says, or the step asks again. With drafts to tick there are [three answers](#a-question-that-offers-drafts). Or Abort…. |
 | `workflow_edge_question` | The whole question · Answer | A step sent the work back as often as the workflow allows, and its last result is still a failure. The workflow asks whether that result is good enough. | **Yes** or **No**, with words if you like, on the job's page or with `sf answer`. Yes goes on as after a pass. No sends the work back once more. Or Restart… or Abort…. |
 | `workflow_auth_refresh_required` | Agent sign-in required · Decide | The agent's sign-in ran out. | Sign in to the agent on this machine, then Retry. |
 | `sandbox_unavailable` | Workflow agent sandbox could not start · Decide | The step's agent or command could not start in bubblewrap. The message names the cause. | Fix the cause, then Retry. |
@@ -179,6 +179,33 @@ the reason below, for example "Count letters failed".
 The buttons are on the job's page. Retry, and Resume of a paused job, first follow an answer that was
 saved and not followed yet; otherwise the step runs again. Retry gives it the job's own copy of the
 Task file, Resume the Task file as it is then.
+
+### A question that offers drafts
+
+A question can offer the drafts of an earlier step ([how a workflow asks for
+it](planning.md#a-workflow-of-your-own)). Its card has a tick at each draft, with the name, the title, the
+points, the reason and the file. The question stands above them up to its question mark; when it goes on
+after that, its whole text opens under **The whole question**. There are three answers, each with words of
+your own if you like:
+
+- **Yes, these 2: 4 points** goes on with the ticked drafts. The button counts them and adds up their
+  points; when one of them has none, it leaves the points out. Before the first tick it is off.
+- **Yes, but none of them** goes on without a draft.
+- **No, write them again** runs the step that wrote them again, with your words. The line beside it says
+  how often the workflow does that by itself. When this number is used up, the button says **No**, and the
+  job then asks you a question of its own (`workflow_edge_question`). It says **No** too where the workflow
+  does not go back to that step.
+
+The names of the ticked drafts, or `none`, stand before your words in the answer. In the terminal you write
+them yourself: `sf answer <workspace> <ticket> yes "D1, D3"`.
+
+While the question stands, the row of steps has the number of drafts at the step that wrote them ("6
+drafts"). In the Stream that step keeps its summary and its files and says "Its 6 drafts stand in the
+question below." With **Show everything** the comments stand there too. A step that left no files shows its
+comments in the Stream as always.
+
+When the step has not run, its result cannot be read or it proposes nothing, the card is that of any other
+question: the whole text, **Yes**, **No** and the field for your words.
 
 ## Errors of the reviewers
 

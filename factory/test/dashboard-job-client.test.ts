@@ -402,6 +402,7 @@ test('job client: a question of a workflow step has Yes and No in its card and A
   assert.equal(said(page, 'stop-sentence'), 'The step go asks: The route is ready. Do we fly?');
   assert.deepEqual(choiceLines(page), [['Yes', 'The workflow goes on.'], ['No', 'The workflow goes where it sends a no, or the step asks again.']]);
   assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, choiceButtons(page), actButtons(page), page.$('composer-sentence').textContent.includes('takes no messages')], [false, false, [['Yes', 'btn primary'], ['No', 'btn']], [['Abort…', 'btn danger']], false]);
+  assert.deepEqual([wordsLabel(page), page.$('stopblock').querySelector('.stop-label')!.textContent], ['Words with your answer, if you like', 'Words with your answer, if you like']);
   // Where the step stands is said beside the headline, when the server knows it.
   const place = (): string[] => texts(page.$('stopblock').querySelector('.stop-head')!);
   assert.deepEqual(place(), ['Question']);
@@ -3087,6 +3088,153 @@ const PLACED = [
   ownStep('shorten', 'skill', 'left_out', { condition: { id: 'under_two_minutes', status: 'fail' }, edges: [{ to: 'part_1', back: false, status: 'pass' }] }),
   ...Array.from({ length: 14 }, (_, index) => ownStep(`part_${index + 1}`, 'skill', 'waiting', index === 0 ? { condition: { id: 'shorten', status: 'pass' }, edges: [{ to: 'part_3', back: false, status: 'fail' }, { to: 'score', back: true, status: 'pass', cap: 2 }] } : {})),
 ];
+
+// A question that offers the drafts of an earlier step.
+interface Offer { step: string; answers: number; source?: { step: string; attempt: string; drafts: Array<{ text: string; path: string | null; line: number | null }> }; again?: { cap: number; spent: boolean } }
+const PICK = 'The step pick asks: Which drafts go on? The next step writes a ticket for each.';
+const DRAFTS = ['D1. One greeting · 1 point. Two of them differ.', 'D2. A field · 2 points. Nobody reads it.', 'D3. A store · 3 points. It is read twice.', 'No estimate stands here.']
+  .map((text, index) => ({ text: `[change] ${text}`, path: 'src/a.ts', line: index + 1 }));
+const SOURCE = { step: 'drafts', attempt: '20261101T100000000Z-00000101', drafts: DRAFTS };
+const OFFER: Offer = { step: 'pick', answers: 0, source: SOURCE, again: { cap: 3, spent: false } };
+const UNREAD: Offer = { step: 'pick', answers: 0 };
+const picking = (question: Offer = OFFER, extra: Record<string, unknown> = {}): Detail => ({
+  ...ownDetail('needs_human', [ownStep('drafts', 'skill', 'passed'), ownStep('pick', 'question', 'asks')], 1, { error: { code: 'workflow_question', message: PICK }, ...extra }), question,
+}) as Detail;
+const draftBoxes = (page: Page): FakeElement[] => page.$('stopblock').querySelectorAll('.dr-row input[type="checkbox"]');
+const tickedDrafts = (page: Page): boolean[] => draftBoxes(page).map((box) => box.checked);
+async function tick(page: Page, number: number, checked = true): Promise<void> {
+  const box = draftBoxes(page)[number - 1]!;
+  box.checked = checked;
+  box.dispatch('change');
+  await page.flush();
+}
+const draftButtons = (page: Page): Array<[string, boolean]> => ['answer-yes-button', 'answer-none-button', 'answer-no-button'].map((id) => [page.$(id).textContent, page.$(id).disabled]);
+const press = async (page: Page, id: string): Promise<void> => {
+  page.$(id).click();
+  await page.flush();
+};
+// The job as the live stream brings it, and as a read of it answers from then on.
+async function moveTo(page: Page, shown: Detail, next: Detail): Promise<void> {
+  Object.assign(shown, next);
+  await follow(page, next.job, next as unknown as Record<string, unknown>);
+}
+const TAKEN = { ok: true, result: { state: 'running_step' } };
+const UNSAVED = { ok: false, error: { code: 'answer_unsaved', message: 'The last answer could not be saved. Answer again.' } };
+const SAID_NOWHERE = 'The last answer was No, and this workflow has no transition for it.';
+
+test('job client: a question with drafts answers with the names of the ticked ones in their order, with “none” or with a No, each with the words of the reader on a line of their own', async () => {
+  const shown = picking();
+  const at = shown.job.updated_at;
+  for (const [id, words, body] of [
+    ['answer-yes-button', 'Keep the tests.', { answer: 'yes', at, text: 'D1, D3\nKeep the tests.' }], ['answer-yes-button', '', { answer: 'yes', at, text: 'D1, D3' }],
+    ['answer-none-button', 'Keep the tests.', { answer: 'yes', at, text: 'none\nKeep the tests.' }], ['answer-none-button', ' ', { answer: 'yes', at, text: 'none' }],
+    ['answer-no-button', 'Keep the tests.', { answer: 'no', at, text: 'Keep the tests.' }], ['answer-no-button', '', { answer: 'no', at }],
+  ] as const) {
+    const page = await openJob(shown);
+    assert.deepEqual([page.$('stop-title').textContent, wordsLabel(page), draftButtons(page)], ['Which drafts go on?', 'Words with your answer, if you like', [['Yes, the ticked ones', true], ['Yes, but none of them', false], ['No, write them again', false]]]);
+    await tick(page, 3);
+    await tick(page, 1);
+    assert.equal(page.$('answer-yes-button').textContent, 'Yes, these 2: 4 points');
+    typeMessage(page, words);
+    await press(page, id);
+    assert.deepEqual(answersSent(page), [body], id);
+    // One answer at a time, whichever button.
+    assert.deepEqual(draftButtons(page).map(([, off]) => off), [true, true, true], id);
+    for (const other of ['answer-yes-button', 'answer-none-button', 'answer-no-button']) {
+      await press(page, other);
+    }
+    assert.equal(answersSent(page).length, 1, id);
+    await replyAnswer(page, 200, TAKEN);
+    assert.deepEqual([page.$('msg').value, page.$('action-status').textContent], ['', 'Answered. The workflow goes on.'], id);
+  }
+});
+
+test('job client: without a tick the first answer of a question with drafts is off and sends nothing, and the step that wrote them has their number in its cell', async () => {
+  const page = await openJob(picking());
+  assert.deepEqual([page.$('answer-yes-button').getAttribute('title'), page.$('answer-yes-button-does').textContent, page.$('answer-yes-button-does').hidden], ['Tick a draft first.', 'Tick a draft first.', false]);
+  await press(page, 'answer-yes-button');
+  assert.deepEqual(answersSent(page), []);
+  assert.deepEqual([texts(ownCell(page, 'Drafts')!), texts(ownCell(page, 'Pick')!)], [['Drafts', '4 drafts'], ['Pick', 'your answer']]);
+  await show(page, picking({ ...OFFER, source: { ...SOURCE, drafts: DRAFTS.slice(0, 1) } }));
+  assert.deepEqual(texts(ownCell(page, 'Drafts')!), ['Drafts', '1 draft']);
+  await show(page, picking(UNREAD));
+  assert.deepEqual(texts(ownCell(page, 'Drafts')!), ['Drafts', 'done']);
+  // After Implement the head has the usual row of steps.
+  await follow(page, job('needs_human', { error: { code: 'workflow_question', message: PICK } }), { question: OFFER });
+  assert.deepEqual([page.$('jhead').querySelector('[aria-label="Progress"]') !== null, page.document.getElementById('job-own-steps'), draftBoxes(page).length], [true, null, 4]);
+});
+
+test('job client: a refused, an unsaved and an overlong answer leave the ticks and the words of a question with drafts, and the stop that comes again is answered with its own time', async () => {
+  const shown = picking();
+  const page = await openJob(shown);
+  await tick(page, 2);
+  const long = 'x'.repeat(2000);
+  typeMessage(page, long);
+  await press(page, 'answer-yes-button');
+  // The limit counts the words that are sent, so the server refuses these.
+  assert.deepEqual((answersSent(page)[0] as { text: string }).text, `D2\n${long}`);
+  await replyAnswer(page, 400, { ok: false, error: { code: 'bad_request', message: 'Write at most 2000 characters with the answer.' } });
+  assert.deepEqual([tickedDrafts(page), page.$('msg').value, page.$('answer-yes-button').disabled], [[false, true, false, false], long, false]);
+  assert.match(page.$('action-status').textContent, /at most 2000 characters/);
+  typeMessage(page, 'Soon.');
+  await press(page, 'answer-yes-button');
+  await replyAnswer(page, 500, UNSAVED);
+  await moveTo(page, shown, picking(OFFER, { updated_at: '2026-11-01T10:06:00.000Z', error: { code: 'workflow_question', message: `${PICK}\nThe last answer could not be saved.` } }));
+  assert.deepEqual([tickedDrafts(page), page.$('msg').value, page.$('answer-yes-button').textContent], [[false, true, false, false], 'Soon.', 'Yes, this one: 2 points']);
+  await press(page, 'answer-yes-button');
+  assert.deepEqual(answersSent(page).at(-1), { answer: 'yes', at: '2026-11-01T10:06:00.000Z', text: 'D2\nSoon.' });
+});
+
+test('job client: a saved No that leads nowhere asks again with empty controls, and a reply that comes later leaves what was ticked and typed at the next visit', async () => {
+  const shown = picking();
+  const page = await openJob(shown);
+  await tick(page, 1);
+  typeMessage(page, 'None of these.');
+  await press(page, 'answer-no-button');
+  await replyAnswer(page, 200, TAKEN);
+  await moveTo(page, shown, picking({ ...OFFER, answers: 1 }, { updated_at: '2026-11-01T10:07:00.000Z', error: { code: 'workflow_question', message: `${PICK}\n${SAID_NOWHERE}` } }));
+  assert.deepEqual([tickedDrafts(page), page.$('msg').value, page.$('answer-yes-button').disabled], [[false, false, false, false], '', true]);
+  // This answer is on its way when another one is saved: the question comes a third time.
+  await tick(page, 2);
+  await press(page, 'answer-yes-button');
+  await moveTo(page, shown, picking({ ...OFFER, answers: 2 }, { updated_at: '2026-11-01T10:08:00.000Z' }));
+  await tick(page, 3);
+  typeMessage(page, 'The third.');
+  await replyAnswer(page, 409, { ok: false, error: { code: 'invalid_state', message: 'The job has moved on since the page showed this stop. Look at it again.' } });
+  assert.deepEqual([tickedDrafts(page), page.$('msg').value], [[false, false, true, false], 'The third.']);
+  await press(page, 'answer-yes-button');
+  assert.deepEqual(answersSent(page).at(-1), { answer: 'yes', at: '2026-11-01T10:08:00.000Z', text: 'D3\nThe third.' });
+  // Also a reply that took an answer ends its own visit alone.
+  await moveTo(page, shown, picking({ ...OFFER, answers: 3 }, { updated_at: '2026-11-01T10:09:00.000Z' }));
+  await tick(page, 4);
+  typeMessage(page, 'The fourth.');
+  await replyAnswer(page, 200, { ok: true, result: { state: 'needs_human' } });
+  assert.deepEqual([tickedDrafts(page), page.$('msg').value], [[false, false, false, true], 'The fourth.']);
+});
+
+test('job client: while the drafts of a question cannot be read its plain card has the words; the same offer brings the ticks back, another one starts without, and an answer from the plain card ends them', async () => {
+  const page = await openJob(picking());
+  await tick(page, 1);
+  await tick(page, 4);
+  typeMessage(page, 'Keep the tests.');
+  await show(page, picking(UNREAD));
+  assert.deepEqual([said(page, 'stop-sentence'), choiceLabels(page), draftBoxes(page), page.$('msg').value, wordsLabel(page)], [PICK, ['Yes', 'No'], [], 'Keep the tests.', 'Words with your answer, if you like']);
+  await show(page, picking());
+  assert.deepEqual([tickedDrafts(page), page.$('msg').value, page.$('answer-yes-button').textContent], [[true, false, false, true], 'Keep the tests.', 'Yes, these 2']);
+  // Another list, also from the same visit, and the same list from another visit.
+  for (const source of [{ ...SOURCE, drafts: DRAFTS.slice(0, 3) }, { ...SOURCE, attempt: '20261101T100000000Z-00000102' }]) {
+    await show(page, picking({ ...OFFER, source }));
+    assert.deepEqual([tickedDrafts(page).includes(true), page.$('msg').value], [false, 'Keep the tests.']);
+    await tick(page, 2);
+  }
+  // The answer from the plain card has no names, and the ticks end with the visit.
+  await show(page, picking(UNREAD));
+  await press(page, 'answer-yes-button');
+  assert.deepEqual(answersSent(page), [{ answer: 'yes', at: picking().job.updated_at, text: 'Keep the tests.' }]);
+  await replyAnswer(page, 200, TAKEN);
+  await show(page, picking({ ...OFFER, source: { ...SOURCE, attempt: '20261101T100000000Z-00000102' } }));
+  assert.deepEqual([tickedDrafts(page), page.$('msg').value], [[false, false, false, false], '']);
+});
 
 test('job client: the row of a workflow\'s own steps says how each stands, on a step still to come also its condition and its edges, takes 7, 5 or 3 cells by the width, and opens to every step', async () => {
   const page = await openJob(ownDetail('running_step', PLACED, 2));

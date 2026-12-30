@@ -133,7 +133,7 @@ function ownStepCell(step: OwnStepView, inPlace: boolean, job: JobSummary, k: st
     });
     cell.append(link);
   }
-  cell.append(el('span', 'wrap', ownStepNote(step, inPlace ? HELD_WORDS[job.state] : undefined)), ...ownStepFacts(step).map((fact) => el('span', 'wrap fact', fact)));
+  cell.append(el('span', 'wrap', draftCount(step) ?? ownStepNote(step, inPlace ? HELD_WORDS[job.state] : undefined)), ...ownStepFacts(step).map((fact) => el('span', 'wrap fact', fact)));
   return cell;
 }
 

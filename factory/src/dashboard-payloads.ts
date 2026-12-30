@@ -38,7 +38,7 @@ import { visualJudgement } from './execution/screenshot-judgement.js';
 import { visualConfirmation } from './execution/visual-confirm.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
 import { atEarlyOwnStep, rowCommand } from './execution/workflow-step-control.js';
-import { type OwnStepSummary, ownStepSummary, readOwnSteps } from './own-steps-view.js';
+import { type OwnStepSummary, ownStepSummary, readOwnQuestion, readOwnSteps } from './own-steps-view.js';
 import { stepFiles } from './dashboard-step-files.js';
 import { stepsFacts } from './dashboard-strip.js';
 import { usualsOf } from './dashboard-usual.js';
@@ -661,6 +661,7 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
   const progress = await progressFor(jobs, job);
   const preparation = job.state === 'preparing_mr' ? preparationOf(job, events, Date.now()) : undefined;
   const own = await readOwnSteps(jobs, job, true);
+  const question = await readOwnQuestion(jobs, job);
   const files = await stepFiles(jobs, job);
   // When the causes cannot be counted, the page has the rest of the detail.
   const causes = await roundCauses(jobs, job.workspace, job.ticket, job, events).catch((error: unknown) => {
@@ -676,6 +677,8 @@ async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: Dashb
       ...(unusual === undefined ? {} : { unusual }),
     },
     ...(own?.view === undefined ? {} : { own_steps: own.view }),
+    // Only at a question that offers drafts, also while none can be shown.
+    ...(question === undefined ? {} : { question }),
     iterations,
     mr: mrText !== undefined,
     // The title comes from the saved MR text, which can differ from the title on the host.

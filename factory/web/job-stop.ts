@@ -80,10 +80,17 @@ interface SentWords {
   edits: number;
   // The stop whose findings the words stood under. Null for the message field.
   findings: string | null;
+  // The visit of a question whose ticks a saved answer ends.
+  visit?: string | null;
 }
 function wordsSent(action: string, key: string, body: Readonly<Record<string, unknown>>): SentWords | null {
+  if (action === 'answer') {
+    // An answer can begin with the names of drafts, so the words of the reader are those of the field.
+    const visit = state.detail !== null && keyOf(state.detail.job) === key ? questionVisit(state.detail) : null;
+    return { key, words: state.drafts.get(key) ?? '', edits: draftEdits.get(key) ?? 0, findings: null, visit };
+  }
   const offer = key === state.key && (action === 'say' || action === 'settle') ? cardOffer() : null;
-  const words = action === 'answer' ? body.text : action === 'say' || action === 'resume' ? body.message : action === 'settle' ? body.note : undefined;
+  const words = action === 'say' || action === 'resume' ? body.message : action === 'settle' ? body.note : undefined;
   if (typeof words !== 'string') {
     return null;
   }
@@ -93,6 +100,9 @@ function wordsSent(action: string, key: string, body: Readonly<Record<string, un
 function clearSent(sent: SentWords | null): void {
   if (sent === null) {
     return;
+  }
+  if (typeof sent.visit === 'string') {
+    forgetTicks(sent.visit);
   }
   if (sent.findings !== null) {
     const card = findingsDrafts.get(sent.findings);
@@ -188,7 +198,7 @@ function refreshSend(job: JobRow): void {
 const MESSAGE_LABEL = 'Message to the Implementer';
 function wordsNode(job: JobRow, words: readonly ShownAction[], alone: boolean): HTMLElement {
   const answers = takesAnswer(job);
-  const label = el('label', 'stop-label', answers ? 'Words with your answer, if you write any' : !alone ? 'Or tell the Implementer what to do instead'
+  const label = el('label', 'stop-label', job.stop_code === 'workflow_question' ? 'Words with your answer, if you like' : answers ? 'Words with your answer, if you write any' : !alone ? 'Or tell the Implementer what to do instead'
     : job.stop_code === 'implementer_question' ? 'Your answer to the Implementer' : 'Tell the Implementer what to do');
   label.htmlFor = 'msg';
   const choices = el('div', 'stop-choices');
@@ -199,7 +209,7 @@ function wordsNode(job: JobRow, words: readonly ShownAction[], alone: boolean): 
   msg.placeholder = !answers && goOnOffered(job) ? 'Without words it gets “Go on.”' : '';
   msg.setAttribute('aria-label', label.textContent ?? '');
   const box = el('div', `stop-words${words.length === 1 ? ' one' : ''}`);
-  box.append(label, msg, choices);
+  box.append(label, msg, ...(words.length === 0 ? [] : [choices]));
   return box;
 }
 
@@ -381,11 +391,10 @@ function stopAct(action: string, job: JobRow): boolean {
     copyValue(EXAMPLE_LINE, byIdAs('stop-copy-text', 'textarea'), (text) => toast({ level: 'info', text: `${text} The line for workspaces.json.` }));
     return true;
   }
-  if (action === 'answer-yes' || action === 'answer-no') {
-    // The time names the stop that these buttons were drawn from.
-    const text = byIdAs('msg', 'textarea').value;
-    if (availability(action, job) === '') {
-      void run('answer', keyOf(job), { answer: action === 'answer-yes' ? 'yes' : 'no', at: job.updated_at, ...(text.trim() === '' ? {} : { text }) });
+  if (action === 'answer-yes' || action === 'answer-none' || action === 'answer-no') {
+    const body = availability(action === 'answer-none' ? 'answer-yes' : action, job) === '' ? answerBody(action, job, byIdAs('msg', 'textarea').value) : undefined;
+    if (body !== undefined) {
+      void run('answer', keyOf(job), body);
     }
     return true;
   }
@@ -447,12 +456,16 @@ function cardNodes(live: LiveStop): HTMLElement[] {
   const { job, detail } = live;
   const words = cardWords(job);
   const text = (className: string, said: string | undefined): HTMLElement[] => (said === undefined || said === '' ? [] : [el('div', className, said)]);
+  const choice = draftNodes(live);
   const head = el('div', 'stop-head');
-  const title = el('h3', '', jobStop(job).reason);
+  const title = el('h3', '', choice?.headline ?? jobStop(job).reason);
   title.id = 'stop-title';
   const position = ownStepPosition(job);
   head.append(title, ...(position === undefined ? [] : [el('span', 'muted fs12', upperFirst(position))]));
   const explained = stopExplanation(job, detail);
+  if (choice !== undefined) {
+    return [head, ...choice.nodes, ...(explained === null ? [] : [explanationBox(explained)]), byId('action-status'), doubtLine(), messageNode(live)];
+  }
   const offer = detail.stop_findings ?? null;
   const aside = text('stop-note', words.aside?.(job));
   // Without a choice in the card the way on is the one elsewhere, after what has to be done first.
@@ -468,7 +481,8 @@ let stopDrawn: string | null = null;
 let messageOpen: string | null = null;
 
 const STOP_CONTROLS = 'button, input, textarea, summary, a[href]';
-const controlName = (node: HTMLElement): string => (node.id !== '' ? node.id : JSON.stringify([node.tagName, { ...node.dataset }, node.closest<HTMLElement>('[data-id]')?.dataset.id, node.getAttribute('href')]));
+const controlName = (node: HTMLElement): string => (node.id !== '' ? node.id
+  : JSON.stringify([node.tagName, { ...node.dataset }, node.closest<HTMLElement>('[data-id]')?.dataset.id, node.getAttribute('href'), node.closest('details')?.id]));
 
 // A control that a new drawing takes away or turns off gives the focus to the card.
 function keepCardFocus(block: HTMLElement, work: () => void): void {
@@ -477,10 +491,10 @@ function keepCardFocus(block: HTMLElement, work: () => void): void {
     work();
     return;
   }
-  const name = active.tagName === 'SUMMARY' ? 'SUMMARY' : controlName(active);
+  const name = controlName(active);
   const { selectionStart, selectionEnd } = active as Partial<HTMLTextAreaElement>;
   work();
-  const again = [...block.querySelectorAll<HTMLElement>(STOP_CONTROLS)].find((node) => (node.tagName === 'SUMMARY' ? 'SUMMARY' : controlName(node)) === name);
+  const again = [...block.querySelectorAll<HTMLElement>(STOP_CONTROLS)].find((node) => controlName(node) === name);
   if (again === undefined || isDisabled(again) || again.hidden) {
     block.focus({ preventScroll: true });
     return;
@@ -513,7 +527,7 @@ function drawCard(live: LiveStop): HTMLElement {
   anchor.tabIndex = -1;
   const signature = stopSignature();
   if (stopDrawn !== signature) {
-    const before = anchor.querySelector<HTMLDetailsElement>('.stop-message');
+    const before = anchor.querySelector<HTMLDetailsElement>('#stop-message');
     if (before !== null) {
       messageOpen = before.open ? anchor.dataset.stop ?? null : null;
     }
@@ -569,7 +583,7 @@ function stopSignature(): string {
   return JSON.stringify([stopKey(), shownJob()?.state, detail?.ledger, last?.simplify, last?.review, last?.gate,
     job === undefined ? null : [stopId(job), job.error, job.stop, job.stop_code, job.gate_tokens, job.worktree, job.iteration, job.branch, job.base, job.own_step, job.early_step, job.own_workflow !== undefined,
       job.actions, job.availability, ['settle', 'say', ...listedActions(job).map(({ action }) => action)].map((action) => availability(action, job)), waitingBeside(job)],
-    detail?.explanation ?? null, detail?.stop_findings ?? null, detail?.settle_ids ?? null, state.confirm !== null]);
+    detail?.explanation ?? null, detail?.stop_findings ?? null, detail?.settle_ids ?? null, detail?.question ?? null, state.confirm !== null]);
 }
 
 function refreshStop(): void {

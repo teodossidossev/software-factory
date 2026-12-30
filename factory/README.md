@@ -1033,6 +1033,18 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   answer is saved: when a runner ends in between, or the save fails, the step asks again and says so,
   and a runner that ends after it goes on from the saved answer. At `own_command_unknown` the same two
   answers say how the command ended, and the workflow follows them without running it.
+  With `choose` the question names an earlier step with `action: skill` of the same workflow
+  (`choiceProblems` in `src/workflow-graph.ts`), whose drafts the page offers. `readOwnQuestion` in
+  `src/own-steps-view.ts` gives the job's detail `question`: the step, the number of its saved
+  answers, which with the run and the step names the visit, `source` with the session of the named
+  step's last finished visit and its comments that ask for a change, and `again` where the
+  evaluator leads a No back to that step, with the cap of the edge and whether it is spent. `source`
+  is absent when that visit is missing, cannot be read or has no such comment, and the page shows
+  the plain question. The whole `question` is absent when the job has left the stop while it was read:
+  the next detail has the new stop. The page sends the same request as without `choose`: for a Yes the names of
+  the ticked drafts in their order ("D1, D3") or "none" on the first line of `text` and the person's
+  words after it, for a No the words alone. The limit of 2,000 characters holds for the whole
+  `text`. The engine reads neither the field nor the names.
 - **What the earlier steps left** (`src/execution/earlier-results.ts`). Each reader and command
   gets the latest saved results of the steps before it, in visit order. After Implement,
   `src/execution/own-step.ts` takes the results from before Implement and those left by preceding
@@ -1720,6 +1732,10 @@ of the whole plan.
 Version 49 (SF-717): a finding of `rule_checks` in a version's `meta.json` may hold `early`, the mark of its
 rule. An older runner does not read it and would leave that finding to the reviews. Its migration from 48
 changes nothing.
+
+Version 50 (SF-748): a question in a job's `workflow.snapshot.json` may hold `choose`, the step whose drafts it
+offers. An older factory refuses such a snapshot. Its migration from 49 changes nothing: no question had the
+field.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -6386,6 +6402,7 @@ Job ▾ stand last.
 | `own_step_failed`, `own_command_failed` | the recorded message, of a step its first line | Retry |
 | `own_command_unknown` | the recorded message, or "Nobody knows what the step's command did."; **1.** Check what the command did. | Retry, It passed, It failed ("Records that the command passed or failed, with your words if you add any.") |
 | `workflow_question` | the whole question | Yes ("The workflow goes on."), No ("The workflow goes where it sends a no, or the step asks again.") |
+| `workflow_question` with drafts to offer | the question up to its question mark as the headline, *The whole question* when there is more, and how the last answer ended; then the drafts, each with a tick | Yes, these N ("Tick a draft first." without one), Yes, but none of them, No, write them again (or No, where it does not run the step of the drafts again; its line says what a No does) |
 | `workflow_edge_question` | the whole question | Yes ("Goes on with the last result as it is."), No ("Sends the work back once more.") |
 | `workflow_auth_refresh_required` | only the headline, "Agent sign-in required"; **1.** Sign in to the agent on this machine. | Tell it to go on, or Retry at a workflow step before the first change |
 | `skill_unavailable`, `workflow_route_unsupported`, `workflow_setting_unsupported`, `design_proof_required` | what is missing or unsupported, and which ways are in Job ▾ | none |
@@ -6427,7 +6444,9 @@ row stands at the same stop. The Stream's entry of the stop is the one with its 
 record does not have it, the card stands at the end without it. A confirmation is bound to the stop, the
 run and the action it was opened for. When the job stands at another stop by then, it sends nothing and
 says so. An answer clears only the words that it sent; words of a refused or unsaved one stay, and unsent
-words of the message field also survive the next stop.
+words of the message field also survive the next stop. The ticks of a question with drafts belong to its
+visit and to the list that it offers. A redraw, a refused answer and one that was not saved keep them. While
+the drafts cannot be read they wait, and a saved answer or another list ends them.
 
 **Full pages.** The Board opens first. An empty hash and `#home` open `#board` in the same history
 entry. `#board?ws=<name>&q=<text>` keeps the workspace and search. One view shows at a time under
@@ -6965,6 +6984,9 @@ naming the type, when a type of `web/types.d.ts` has neither.
   with the planning chat, and the link editor beside it.
 - `job-stop.js`: the decision card of a stopped job (its choices, findings, drafts and the binding of its
   confirmations), the stops of the past, the plain explanation and *Go to it ↓*.
+- `job-drafts.js`: the decision card of a question that offers the drafts of an earlier step (its headline,
+  ticks and answers, and the words that an answer sends), and what the Stream and the row of steps say of the
+  visit that wrote them.
 - `last-review.js`: the job page's last review panel at the top of the Stream (its note, its
   comments by kind, Send, Send chosen, Dismiss and Dismiss all), drawn again only when what it shows
   changed.

@@ -40,11 +40,13 @@ export const latestFiles = (stream: readonly StreamEntry[]): Pick<JobDetail, 'st
   const visits = stream.flatMap((entry) => (entry.t === 'own_step' && entry.attempt !== undefined ? [[entry.step, entry.attempt]] : []));
   return visits.length === 0 ? {} : { step_files: { latest: Object.fromEntries(visits) } };
 };
-// A read of one of these files. The run is the job's own, which the caller compares.
-export function letterFile(query: URLSearchParams): { info: StepFileInfo } | { preview: readonly [body: string, contentType: string] } | undefined {
-  const file = query.get('attempt') === LETTERS_SESSION && query.get('iteration') === '0' ? LETTER_FILES.find(({ path }) => path === query.get('path')) : undefined;
+// A read of one of a visit's files. The run is the job's own, which the caller compares.
+type StepFileReply = { info: StepFileInfo } | { preview: readonly [body: string, contentType: string] } | undefined;
+const fileOf = (session: string, files: readonly StepFileFixture[]) => (query: URLSearchParams): StepFileReply => {
+  const file = query.get('attempt') === session && query.get('iteration') === '0' ? files.find(({ path }) => path === query.get('path')) : undefined;
   return file === undefined ? undefined : query.get('view') === 'info' ? { info: file.info } : query.get('view') === 'preview' && file.preview !== undefined ? { preview: file.preview } : undefined;
-}
+};
+export const letterFile = fileOf(LETTERS_SESSION, LETTER_FILES);
 
 // An answer of several lines, as a user writes one with a list.
 const GO_ON_WORDS = [
@@ -108,6 +110,10 @@ export const OWN_STEPS: Readonly<Record<string, OwnStepsView>> = {
   'SF-19': { current: 0, steps: [ownStep('count_letters', 'command', 'failed', { exit_code: 2 })] },
   'SF-20': { current: 0, steps: [ownStep('publish_page', 'command', 'asks')] },
   'SF-23': { current: 1, steps: [ownStep('compare_greetings', 'skill', 'passed'), ownStep('go_on', 'question', 'asks')] },
+  'SF-47': { current: 4, steps: [
+    ...['facts', 'interface', 'tests'].map((id) => ownStep(id, 'skill', 'passed')), ownStep('drafts', 'skill', 'passed'),
+    ownStep('choose', 'question', 'asks', { edges: [{ to: 'drafts', back: true, status: 'fail', cap: 3 }] }),
+  ] },
   'SF-30': { current: 0, steps: [ownStep('idea', 'skill', 'failed', { changes: true }), ownStep('like_it', 'question'), ownStep('score', 'skill')] },
   'SF-31': { current: 1, steps: [
     ownStep('score', 'command', 'passed', { visits: 2, exit_code: 0 }),
@@ -154,6 +160,35 @@ export const QUESTION_STREAM: StreamEntry[] = [
   { k: '0', ts: at('10:49'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
   { k: '1', ts: at('11:00'), it: 0, who: 'claude', t: 'own_step', step: 'compare_greetings', summary: 'Readers remember the short greeting. The long one says the same twice.', comments: 0, to_fix: 0, error: null, findings: [] },
   { k: '2', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code: 'workflow_question', msg: QUESTION, stop_code: 'workflow_question', stop_kind: 'decision' },
+];
+// A question that offers the drafts of the step before it, which left a file too.
+const DRAFTS_MD = '# Drafts for the start page\n\nSix drafts, 10 points, in the order in which they can land.\n';
+const DRAFTS_SESSION = '20261210T105300000Z-00000004';
+const DRAFT_FILES: readonly StepFileFixture[] = [
+  { path: 'drafts.md', bytes: Buffer.byteLength(DRAFTS_MD), info: { kind: 'text', type: 'text/plain; charset=utf-8' }, preview: [DRAFTS_MD, 'text/plain; charset=utf-8'] },
+];
+export const draftFile = fileOf(DRAFTS_SESSION, DRAFT_FILES);
+const DRAFTS: NonNullable<NonNullable<JobDetail['question']>['source']>['drafts'] = ([
+  ['src/start/start-page.ts', 118, 'D1. Show the new name when the reader changes · 1 point. The page reads the name once and keeps it, so a change of the reader is seen only after a reload.'],
+  ['src/start/greeting-card.ts', 44, 'D2. Take the unused field “name” out of the card · 1 point. Nothing sets it since the card reads the reader itself.'],
+  ['src/greeting/store.ts', 73, 'D3. Keep one copy of the greeting instead of three · 3 points. The start page, the card and the footer each hold their own, and two of them can differ.'],
+  ['src/greeting/store.ts', 141, 'D4. Say when the greeting could not be read · 2 points. A failed read shows an empty line today.'],
+  ['test/start-page.test.ts', 20, 'D5. Test a change of the reader · 1 point. Goes with D1.'],
+  ['src/start/start-page.ts', 260, 'D6. Split the start page in two files · 2 points. The upper half does not need the lower one.'],
+] as const).map(([path, line, text]) => ({ path, line, text: `[change] ${text}` }));
+export const DRAFTS_QUESTION = 'The step choose asks: Which drafts become tickets? The next step writes one ticket for each of them, in this order.';
+export const DRAFTS_ASKED_AT = at('11:03');
+export const DRAFTS_OFFER: NonNullable<JobDetail['question']> = { step: 'choose', answers: 0, source: { step: 'drafts', attempt: DRAFTS_SESSION, drafts: DRAFTS }, again: { cap: 3, spent: false } };
+const looked = (k: string, time: string, step: string, summary: string): StreamEntry => ({ k, ts: at(time), it: 0, who: 'claude', t: 'own_step', step, summary, comments: 0, to_fix: 0, error: null, findings: [] });
+export const DRAFTS_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('10:53'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
+  looked('1', '10:56', 'facts', 'The start page reads the greeting in three places.'), looked('2', '10:58', 'interface', 'The card and the footer show the same greeting in different words.'),
+  looked('3', '11:00', 'tests', 'No test changes the reader while the page is open.'),
+  {
+    k: '4', ts: DRAFTS_ASKED_AT, it: 0, who: 'claude', t: 'own_step', step: 'drafts', summary: 'Six drafts, 10 points. D1 and D5 belong together. D3 makes D2 needless if it goes first.', comments: 6, to_fix: 0, error: null,
+    files: DRAFT_FILES.map(({ path, bytes }) => ({ path, bytes })), attempt: DRAFTS_SESSION, findings: DRAFTS.map((draft) => ({ severity: 'advice', ...draft, source: 'drafts' })),
+  },
+  { k: '5', ts: DRAFTS_ASKED_AT, it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code: 'workflow_question', msg: DRAFTS_QUESTION, stop_code: 'workflow_question', stop_kind: 'decision' },
 ];
 // A check has sent the work back as often as its workflow allows, and has failed again. The Stream is
 // short, so that its stop stays in sight above the message box.

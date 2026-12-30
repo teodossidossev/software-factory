@@ -496,6 +496,25 @@ A step can also ask you something, and the job waits for your answer:
 - **What it means.** Yes is a pass. No is a failure: the workflow follows the step's failure
   transition, and without one the step asks again.
 
+A question can offer what an earlier step proposed, for you to tick. Name that step in `choose`:
+
+```yaml
+    - {id: drafts, action: skill, skills: [code-review]}
+    - {id: pick, action: ask, text: "Which drafts become tickets?", choose: drafts}
+```
+
+- **Which step.** One with `action: skill` that stands before the question in the same workflow. The
+  file is refused when it names another one, or when another step than a question has `choose`.
+- **What you can tick.** The comments of its last run that ask for a change, in their order. One that
+  reads `D1. Keep one copy of the greeting · 3 points. The page and the card each hold their own.` shows
+  its name, its title, its points and the sentence after them. Any other has its place in the list as its
+  name. Without such a comment you get the question with **Yes** and **No**.
+- **What the next step gets.** Your answer with the names of the ticked drafts on its first line, as in
+  `D1, D3`, or `none`, and your words after it. [The three answers](when-a-job-stops.md#a-question-that-offers-drafts)
+  are in the card of the question. What follows from them is up to your workflow.
+
+It works the same in a question before or after Implement.
+
 A completed workflow shows the last text that one of its steps left: a skill's summary, or the last
 lines of a command, at most four. A failed step counts too, your answers do not.
 

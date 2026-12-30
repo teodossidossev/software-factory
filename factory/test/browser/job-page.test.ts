@@ -1205,6 +1205,79 @@ browserTest('job page: a question of the card opens in sight with the focus and 
   assert.deepEqual(fx.actions.calls.filter(({ method }) => method === 'accept'), []);
 });
 
+browserTest('job page: the drafts of a question are ticked and its words written with the keyboard, and a redraw of the card keeps the ticks, the words and the focus with its selection', async (fx) => {
+  const { page } = fx;
+  // The first drawing stays until the test lets the next one come.
+  let redraw = (): void => undefined;
+  const held = new Promise<void>((resolve) => {
+    redraw = resolve;
+  });
+  await openFixtureJob(fx, 'SF-47', { width: 1280, height: 900 }, () => held);
+  const card = page.locator('#stopblock');
+  const [yes, field] = [card.locator('#answer-yes-button'), card.getByRole('textbox', { name: 'Words with your answer, if you like' })];
+  const box = (name: string) => card.getByRole('checkbox', { name, exact: false });
+  assert.deepEqual([await card.locator('.dr-row').count(), await card.locator('input:checked').count(), await yes.isDisabled(), await yes.innerText()], [6, 0, true, 'Yes, the ticked ones']);
+  // From the disclosure Tab goes through the ticks to the field, and Space ticks.
+  await card.getByText('The whole question').focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await card.locator('#draft-question').getAttribute('open'), '');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Space');
+  assert.deepEqual([await activeId(fx), await yes.innerText()], ['draft-tick-0', 'Yes, this one: 1 point']);
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Space');
+  assert.deepEqual([await activeId(fx), await yes.innerText(), await yes.isDisabled()], ['draft-tick-2', 'Yes, these 2: 4 points', false]);
+  for (const id of ['draft-tick-3', 'draft-tick-4', 'draft-tick-5', 'msg']) {
+    await page.keyboard.press('Tab');
+    assert.equal(await activeId(fx), id);
+  }
+  await page.keyboard.type('Keep the tests.');
+  await field.evaluate((node) => (node as HTMLTextAreaElement).setSelectionRange(5, 8));
+
+  // The same question comes again, because an answer from another device was not saved.
+  const status = 'The last answer could not be saved.';
+  const again = (row: { ticket: string; error: unknown; updated_at: string }): object =>
+    (row.ticket === 'SF-47' ? { ...row, updated_at: '2026-12-10T11:30:00.000Z', error: { ...(row.error as object), message: `${(row.error as { message: string }).message}\n${status}` } } : row);
+  await page.route('**/api/stream*', (route) => route.fulfill({
+    contentType: 'text/event-stream',
+    body: streamEvents(new URL(route.request().url()).searchParams.get('job')).map(({ event, data }) => {
+      const changed = event === 'jobs' ? { ...(data as object), jobs: (data as { jobs: Array<Parameters<typeof again>[0]> }).jobs.map(again) } : event === 'job' ? { ...(data as object), job: again((data as { job: Parameters<typeof again>[0] }).job) } : data;
+      return `event: ${event}\ndata: ${JSON.stringify(changed)}\n\n`;
+    }).join(''),
+  }));
+  redraw();
+  await card.getByText(status, { exact: true }).first().waitFor();
+  assert.deepEqual([await box('D1').isChecked(), await box('D2').isChecked(), await box('D3').isChecked(), await card.locator('input:checked').count()], [true, false, true, 2]);
+  assert.deepEqual([await yes.innerText(), await field.inputValue(), await activeId(fx), await card.locator('#draft-question').getAttribute('open')], ['Yes, these 2: 4 points', 'Keep the tests.', 'msg', '']);
+  assert.deepEqual(await field.evaluate((node) => [(node as HTMLTextAreaElement).selectionStart, (node as HTMLTextAreaElement).selectionEnd]), [5, 8]);
+  // The answer names the stop of this drawing.
+  await page.route('**/answer', (route) => route.fulfill({ json: { ok: true, result: { state: 'running_step' } } }));
+  const sent = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/answer'));
+  await yes.press('Enter');
+  assert.deepEqual(JSON.parse((await sent).postData()!), { answer: 'yes', at: '2026-12-10T11:30:00.000Z', text: 'D1, D3\nKeep the tests.' });
+});
+
+browserTest('job page: on a phone the drafts of a question, its field and its three answers are reached by scrolling down alone', async (fx) => {
+  const { page } = fx;
+  await openFixtureJob(fx, 'SF-47', { width: 390, height: 844 }, () => new Promise(() => undefined));
+  const card = page.locator('#stopblock');
+  for (const width of [390, 360]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.deepEqual(await tooWide(fx, '#stopblock'), [], `at ${width}`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true, `at ${width}`);
+    const frame = (await page.locator('#job-scroll').boundingBox())!;
+    for (const node of [...await card.locator('.dr-row label, .dr-row input').all(), card.locator('#msg'), ...['#answer-yes-button', '#answer-none-button', '#answer-no-button'].map((id) => card.locator(id))]) {
+      await node.scrollIntoViewIfNeeded();
+      const at = (await node.boundingBox())!;
+      assert.ok(at.x >= 0 && at.x + at.width <= width && at.y >= frame.y - 1 && at.y + at.height <= frame.y + frame.height + 1, `${JSON.stringify([at, frame])} at ${width}`);
+    }
+  }
+  // A tap on the title ticks its draft too.
+  await card.getByText('Show the new name when the reader changes').click();
+  assert.equal(await card.locator('#answer-yes-button').innerText(), 'Yes, this one: 1 point');
+});
+
 // Walks with j to the first entry of the Stream that opens, and answers with what that entry shows.
 async function selectOpening(fx: Fixture): Promise<() => Promise<string>> {
   const { page } = fx;

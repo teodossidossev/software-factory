@@ -8,7 +8,7 @@ import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
-export const STATE_VERSION = 49;
+export const STATE_VERSION = 50;
 
 export interface Migration {
   from: number; // The step migrates from this version to the next.
@@ -82,6 +82,8 @@ export const MIGRATIONS: readonly Migration[] = [
   // A runner at 48 does not read the mark of a rule's finding in meta.json, and would leave that
   // finding to the reviews.
   { from: 48, run: async () => undefined },
+  // A runner at 49 refuses a workflow with a question that names the step whose drafts it offers.
+  { from: 49, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

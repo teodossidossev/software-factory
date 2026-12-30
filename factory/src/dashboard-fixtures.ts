@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT, WORKING_STREAM } from './dashboard-fixture-streams.js';
+import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, draftFile, DRAFTS_ASKED_AT, DRAFTS_OFFER, DRAFTS_QUESTION, DRAFTS_STREAM, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT, WORKING_STREAM } from './dashboard-fixture-streams.js';
 import { ARCHIVED_RESULTS, archivedFile, RESULTS_FILE_PATH } from './dashboard-fixture-archive.js';
 import { PUSHED_CAUSES, PUSHED_EXPLANATION, STOPPED_CAUSES } from './dashboard-fixture-causes.js';
 import { CHECKS } from './dashboard-fixture-checks.js';
@@ -126,6 +126,10 @@ const ASKING = jobRow('SF-23', 'Choose the greeting for the front page', 'needs_
   actions: [{ action: 'answer-yes', label: 'Yes', primary: true, danger: false }, { action: 'answer-no', label: 'No', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
   availability: { 'answer-yes': '', 'answer-no': '', abort: '' },
 });
+const CHOOSING: JobRow = {
+  ...ASKING, ticket: 'SF-47', title: 'Look over the code of the start page', branch: 'SF-47-fixture', cost_usd: SESSION_COST * 4, ...ownStepOf('SF-47'), worktree: '/fixture/SF-47', updated_at: DRAFTS_ASKED_AT,
+  error: { code: 'workflow_question', message: DRAFTS_QUESTION },
+};
 const AT_CAP = jobRow('SF-31', 'Write a waltz for the summer party', 'needs_human', {
   iteration: 0, files: 0, review: null, cost_usd: 0, early_step: true, home_user_only: true, ...ownStepOf('SF-31'), worktree: '/fixture/SF-31', updated_at: CAP_ASKED_AT,
   error: { code: 'workflow_edge_question', message: CAP_QUESTION }, stop_code: 'workflow_edge_question', stop_kind: 'decision',
@@ -205,14 +209,14 @@ const JOBS: JobRow[] = [
   READY, GARDEN_READY, GARDEN_USER_STOP, GARDEN_STOP, ...GARDEN_UNTESTED, ...FOLDED_JOBS, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Factory', what: 'running the tests' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, COMMAND_FAILED, COMMAND_UNKNOWN, ASKING, JUDGED, AT_CAP, ANSWER_SAVED, LANDING, ...PREVIEW_JOBS,
+  LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, COMMAND_FAILED, COMMAND_UNKNOWN, ASKING, CHOOSING, JUDGED, AT_CAP, ANSWER_SAVED, LANDING, ...PREVIEW_JOBS,
 ];
 const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = {
   ...Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, ...GARDEN_UNTESTED].map((row) => [row.ticket, heldStream(row, row.updated_at)])), [ANSWER_SAVED.ticket]: heldStream(ANSWER_SAVED, ANSWER_SAVED_AT),
 };
 const OWN_STREAMS: ReadonlyMap<JobRow, StreamEntry[]> = new Map([
   [RUNNING_STEP, RUNNING_STEP_STREAM], [COMPLETED, COMPLETED_STREAM], [COMMAND_FAILED, commandStream(COMMAND_FAILED_STOP)], [COMMAND_UNKNOWN, commandStream(COMMAND_UNKNOWN_STOP)],
-  [ASKING, QUESTION_STREAM], [JUDGED, JUDGED_STREAM], [AT_CAP, CAP_STREAM],
+  [ASKING, QUESTION_STREAM], [CHOOSING, DRAFTS_STREAM], [JUDGED, JUDGED_STREAM], [AT_CAP, CAP_STREAM],
 ]);
 
 const WORKSPACES: WorkspacesPayload = {
@@ -417,7 +421,7 @@ function detail(row: JobRow): JobDetail {
     job: steps === undefined ? row : { own_workflow: { result: null }, ...row }, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing || previewed,
     mr_title: ready || previewed ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
-    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps), own_steps: OWN_STEPS[row.ticket]!, ...latestFiles(steps) }), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
+    ...(ready ? { review_results: [...RESULTS, VISUAL_RESULT, DESIGN_RESULT], visual_confirmation: VISUAL_CONFIRMATION, visual_judgement: VISUAL_JUDGEMENT } : {}), ...(steps === undefined ? {} : { review_results: ownResults(steps), own_steps: OWN_STEPS[row.ticket]!, ...latestFiles(steps) }), ...(is(CHOOSING) ? { question: DRAFTS_OFFER } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
     ...(previewed ? { ready_to_test: PREVIEW_READY, preview: PREVIEWS[row.ticket]! } : {}), workflow_confirmation: stopped ? STOP_CONFIRMATION : null,
     ...(stopped ? { round_causes: STOPPED_CAUSES } : {}), ...(is(PUSHED) ? { round_causes: PUSHED_CAUSES, watcher: PUSHED_EXPLANATION } : {}),
   };
@@ -628,8 +632,9 @@ export const text = (body: string, contentType: string): FixtureReply => ({ kind
 
 // path excludes the query. Undefined makes the fixture server return 404.
 export function fixtureReply(path: string, query: URLSearchParams): FixtureReply | undefined {
-  if ([`/api/jobs/${WS}/${COMPLETED.ticket}/step-file`, RESULTS_FILE_PATH].includes(path)) {
-    const file = path === RESULTS_FILE_PATH ? archivedFile(query) : query.get('run') === COMPLETED.created_at ? letterFile(query) : undefined;
+  const own = ([[COMPLETED, letterFile], [CHOOSING, draftFile]] as const).find(([{ ticket }]) => path === `/api/jobs/${WS}/${ticket}/step-file`);
+  if (own !== undefined || path === RESULTS_FILE_PATH) {
+    const file = own === undefined ? archivedFile(query) : query.get('run') === own[0].created_at ? own[1](query) : undefined;
     return file === undefined ? undefined : 'info' in file ? json(file.info) : text(...file.preview);
   }
   const found = jsonReply(path, query);

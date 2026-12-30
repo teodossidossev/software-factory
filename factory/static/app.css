@@ -456,6 +456,22 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .stop-message > * + * { margin-top: 6px; }
 .stop-code { color: var(--muted); }
 .stop-card .status:not(:empty) { border: 1px solid currentColor; }
+/* The drafts that a question offers (job-drafts.js): a tick with the name, the title and the points, under
+   it the reason and the place. The answers stand in one row, with their lines after them. */
+.dr-list { list-style: none; margin: 0; padding: 0 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.dr-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 10px; padding: 9px 0; font-size: 13px; line-height: 1.45; }
+.dr-row + .dr-row { border-top: 1px dashed var(--border-strong); }
+.dr-row > input { width: 16px; height: 16px; margin: 1px 0 0; }
+.dr-title { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; cursor: pointer; }
+.dr-title > .mono { margin-right: 4px; font-weight: 600; }
+.dr-points { color: var(--muted); white-space: nowrap; }
+.dr-why { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 2px 16px; justify-content: space-between; min-width: 0; }
+.dr-reason { flex: 1 1 320px; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dr-reason:empty { display: none; }
+.dr-place { min-width: 0; margin-left: auto; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.dr-answers { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; }
+.dr-answers > .btn { flex: none; max-width: 100%; white-space: normal; }
+.dr-answers > .stop-does { display: grid; gap: 2px; }
 .sf-lead { font-size: 13.5px; }
 .sf-findings { list-style: none; margin: 0; padding: 0 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .sf-finding { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; padding: 8px 0; }
@@ -1938,6 +1954,9 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .stop-parts { grid-template-columns: minmax(0, 1fr); }
   .block.stop-card { padding: 12px; }
   .stop-words.one { grid-template-columns: minmax(0, 1fr); justify-items: start; }
+  .dr-reason { flex-basis: 100%; }
+  .dr-place { margin-left: 0; }
+  .dr-answers > .btn, .dr-answers > .stop-does { flex: 1 1 100%; }
   .composer { max-height: 60vh; overflow-y: auto; }
   /* The state and the title take a line of their own under the crumb and Job ▾. */
   #jhead .tools { order: 1; margin-left: auto; }
@@ -1958,7 +1977,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .stepper button { width: 44px; line-height: 44px; }
   .step-file .linkish, #search-line .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
   .card .member { min-height: 44px; align-content: center; }
-  .grphead, .qsum, .trow, .stop-message > summary, :is(.handover, .job-more) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
+  .grphead, .qsum, .trow, .dr-title, .stop-message > summary, :is(.handover, .job-more) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
   .composer.one-line #msg:placeholder-shown:not(:focus) { height: 44px; max-height: 44px; padding-block: 9px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }

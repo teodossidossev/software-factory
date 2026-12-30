@@ -228,7 +228,10 @@ browserTest('job page (SF-308-3): Claude Code plans the ticket: Discuss the resu
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(fx.url).origin });
   await context.route('https://claude.ai/**', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>The planner session</title>' }));
   await fx.open(`${WS}/${JOBS.gate}`);
-  const discuss = fx.page.locator('#planner-discuss-link');
+  const menu = fx.page.locator('#jhead [data-jobmenu]');
+  const discuss = fx.page.locator('#jhead .job-menu #planner-discuss-link');
+  await discuss.waitFor({ state: 'attached' });
+  await menu.click();
   await discuss.waitFor();
   assert.deepEqual([await discuss.innerText(), await discuss.getAttribute('target'), await discuss.getAttribute('rel')], ['Discuss the result ↗', '_blank', 'noopener noreferrer']);
   const opened = context.waitForEvent('page');
@@ -244,13 +247,17 @@ browserTest('job page (SF-308-3): Claude Code plans the ticket: Discuss the resu
   await fx.page.reload();
   await fx.page.waitForFunction(() => document.getElementById('health-light')?.dataset.stream === 'live');
   const start = fx.page.locator('#planner-discuss-button');
+  await start.waitFor({ state: 'attached' });
+  await menu.click();
   await start.waitFor();
   const request = fx.posted(`api/tickets/${WS}/${JOBS.gate}/planner/discuss`);
   await start.click();
   assert.deepEqual((await request).postDataJSON(), {});
-  await eventually(() => fx.page.locator('#planner [role="status"]').filter({ hasText: 'Planner session' }).innerText().catch(() => ''), `Planner session "sf-plan-${WS}-${JOBS.gate}" runs; its link shows here once it first waits for you, or find it under that name in the Claude app or on claude.ai/code.`);
+  const running = fx.page.locator('#jhead .job-menu [role="menuitem"] .muted').filter({ hasText: 'Planner session' });
+  await eventually(() => running.textContent().catch(() => ''), `Planner session "sf-plan-${WS}-${JOBS.gate}" runs; its link shows here once it first waits for you, or find it under that name in the Claude app or on claude.ai/code.`);
   assert.deepEqual(fx.planner.starts, [[WS, JOBS.gate, { iteration }]]);
-  assert.equal(await fx.page.locator('#planner [data-act="planner-copy"]').count(), 0);
+  assert.equal(await fx.page.locator('#jhead [data-act="planner-copy"]').count(), 0);
+  assert.equal(await fx.page.locator('#planner').isVisible(), false);
   assert.deepEqual(fx.problems, []);
 });
 
@@ -811,11 +818,13 @@ browserTest('job page: while a job works its message row is one line beside Send
   await eventually(() => field.inputValue(), '');
   await page.locator('#streamwrap').focus();
   await eventually(high, low.height);
-  // A press on a button above the field, which moves when the field closes, is a click all the same.
-  await page.locator('#planner input').fill('https://claude.ai/code/session_01Ab');
+  // The link editor beside Job ▾ stays open while the field below the Stream is used, and its Save is one click.
+  await page.locator('#jhead [data-jobmenu]').click();
+  await page.locator('#job-chat-edit').click();
+  await page.locator('#job-chat-input').fill('https://claude.ai/code/session_01Ab');
   await field.focus();
   await eventually(async () => (await high()) > low.height + 10, true);
-  const save = (await page.locator('#planner').getByRole('button', { name: 'Save' }).boundingBox())!;
+  const save = (await page.locator('#job-chat').getByRole('button', { name: 'Save' }).boundingBox())!;
   const sent = page.waitForRequest((request) => request.method() === 'POST');
   await page.mouse.move(save.x + save.width / 2, save.y + save.height / 2);
   await page.mouse.down();
@@ -851,7 +860,7 @@ async function openFixtureJob(fx: Fixture, ticket: string, size: { width: number
   await opened(fx);
 }
 
-browserTest('job page: on a phone a long question is answered with Yes below the record without a scroll; when the job asks again later, the first question stays where it is and New entries leads to the new one', async (fx) => {
+browserTest('job page: on a phone a long question is read from its first line and answered with Yes below it in its card; when the job asks again later, the first question stays where it is and New entries leads to the new one', async (fx) => {
   const { page } = fx;
   await page.setViewportSize({ width: 390, height: 844 });
   await writeOwnSteps(fx);
@@ -867,15 +876,14 @@ browserTest('job page: on a phone a long question is answered with Yes below the
   await ask(1, first);
   await fx.open(`${WS}/${OWN_TICKET}`);
   await opened(fx);
-  const yes = page.locator('#acts').getByRole('button', { name: 'Yes', exact: true });
+  const yes = page.locator('#stopblock').getByRole('button', { name: 'Yes', exact: true });
   await yes.waitFor();
   await page.waitForTimeout(400);
   const asked = page.locator('#stream li.e', { hasText: 'Is this greeting the right one' });
   const top = async (): Promise<number> => (await asked.boundingBox())!.y;
-  const stood = await top();
   const record = (await page.locator('#job-scroll').boundingBox())!;
-  assert.ok(Math.abs(stood - record.y) <= 20 && await fromEnd(fx) > 100, `the question fills the window from its first line: ${stood} in ${JSON.stringify(record)}`);
-
+  const begins = await top();
+  assert.ok(Math.abs(begins - record.y) <= 20 && await fromEnd(fx) > 100, `the question fills the window from its first line: ${begins} in ${JSON.stringify(record)}`);
   // The browser fixture has no engine, so the answer is taken here and the job goes on by itself.
   await page.route('**/answer', (route) => route.fulfill({ json: { state: 'running_step' } }));
   const sent = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/answer'));
@@ -889,6 +897,9 @@ browserTest('job page: on a phone a long question is answered with Yes below the
   fx.dashboard.refreshJob(WS, OWN_TICKET);
   await page.locator('#stream li.e', { hasText: 'Reading 14.' }).waitFor({ state: 'attached' });
   await eventually(() => page.locator('#stopblock').count(), 0);
+  // The choices went with the card. The place where the reader is after that is kept.
+  await page.waitForTimeout(400);
+  const stood = await top();
   await ask(20, second);
   await page.locator('#stopblock', { hasText: 'Shall the second greeting go out too?' }).waitFor({ state: 'attached' });
   await yes.waitFor();
@@ -901,6 +912,53 @@ browserTest('job page: on a phone a long question is answered with Yes below the
   await eventually(() => newEntries(fx).isVisible(), false);
   assert.deepEqual(fx.problems, []);
 });
+
+// The step asks again before the page saw the job at work, so the next card takes the place of the first at once.
+for (const elsewhere of [false, true]) {
+  browserTest(`job page: a reader partway through the card of a long question stays at that question when the job asks a later one ${elsewhere ? 'while another tab is open' : 'at once'}; Go to it leads to the later one`, async (fx) => {
+    const { page } = fx;
+    await page.setViewportSize({ width: 390, height: 844 });
+    await writeOwnSteps(fx);
+    const running = (await fx.jobs.read(WS, OWN_TICKET))!;
+    const time = (minute: number): string => `2026-11-01T11:${String(minute).padStart(2, '0')}:00.000Z`;
+    const ask = async (minute: number, message: string): Promise<void> => {
+      const error = { code: 'workflow_question', message };
+      await fx.jobs.appendEvent(WS, OWN_TICKET, { ts: time(minute), iteration: 0, state: { from: 'running_step', to: 'needs_human', error } });
+      await fx.jobs.write({ ...running, state: 'needs_human', error, updated_at: time(minute) });
+      fx.dashboard.refreshJob(WS, OWN_TICKET);
+    };
+    await ask(1, `The step asks: ${'Is this greeting the right one for a reader who is new here? '.repeat(60)}`);
+    await fx.open(`${WS}/${OWN_TICKET}`);
+    await opened(fx);
+    const card = page.locator('#stopblock');
+    await card.getByRole('button', { name: 'Yes', exact: true }).waitFor();
+    await page.waitForTimeout(400);
+    await wheel(fx, 250);
+    const first = page.locator('#stream li.e', { hasText: 'Is this greeting the right one' });
+    const top = async (): Promise<number> => (await first.boundingBox())!.y;
+    const record = (await page.locator('#job-scroll').boundingBox())!;
+    const stood = await top();
+    assert.ok(stood < record.y - 200 && await fromEnd(fx) > 100, `the reader is inside the card: ${stood} in ${JSON.stringify(record)}`);
+    if (elsewhere) {
+      await page.locator('#jhead .switch [data-goto="changes"]').click();
+      await eventually(() => page.locator('#scrChanges').isVisible(), true);
+    }
+    await fx.jobs.appendEvent(WS, OWN_TICKET, { ts: time(2), iteration: 0, state: { from: 'needs_human', to: 'running_step' } });
+    await ask(20, `The step asks: ${'Shall the second greeting go out too? '.repeat(60)}`);
+    await page.locator('#stopblock', { hasText: 'Shall the second greeting go out too?' }).waitFor({ state: 'attached' });
+    if (elsewhere) {
+      await page.locator('#jhead .switch [data-goto="stream"]').click();
+    }
+    // The page keeps a place when the new sizes come too, so some frames pass first.
+    await page.waitForTimeout(400);
+    assert.equal(await first.locator('#stopblock').count(), 0, 'the first question is one of the past');
+    assert.ok(Math.abs((await top()) - stood) <= 1, `the first question moved: ${await top()} and ${stood}`);
+    await page.getByRole('button', { name: 'Go to it ↓' }).click();
+    await eventually(() => activeId(fx), 'stopblock');
+    assert.equal(await beginsInSight(fx, '#stopblock'), true);
+    assert.deepEqual(fx.problems, []);
+  });
+}
 
 // The stopped one in a short window: a long review above the stop, and under it the proposals of the workflow.
 const openStoppedFixture = (fx: Fixture, mayRedraw = atOnce): Promise<void> => openFixtureJob(fx, 'SF-5', { width: 1280, height: 520 }, mayRedraw);
@@ -979,6 +1037,241 @@ browserTest('job page: in a short window the long review and the open question a
   await eventually(() => inSight('#confirm-cancel:focus'), true);
   await page.keyboard.press('Enter');
   await page.locator('#confirm').waitFor({ state: 'hidden' });
+});
+
+const focusInCard = (fx: Fixture): Promise<boolean> => fx.page.evaluate(() => document.getElementById('stopblock')?.contains(document.activeElement) === true);
+const beginsInSight = (fx: Fixture, selector: string): Promise<boolean> => fx.page.evaluate((target) => {
+  const [node, frame] = [document.querySelector(target)?.getBoundingClientRect(), document.getElementById('job-scroll')!.getBoundingClientRect()];
+  return node !== undefined && node.top >= frame.top - 1 && node.top < frame.bottom;
+}, selector);
+
+browserTest('job page: away from the decision “Go to it” leads back to its card and focuses it, beside New entries with its own way to the end; it stands only while no part of the card is in sight', async (fx) => {
+  const { page } = fx;
+  const stoppedAt = '2026-11-01T14:00:00.000Z';
+  const error = { code: 'gate_rounds', message: 'Codex asked for fixes 2 times, the limit.' };
+  await writeLong(fx, 'SF-L2', JOBS.gate, { error, updated_at: stoppedAt }, [{ ts: stoppedAt, iteration: 0, state: { from: 'awaiting_review', to: 'needs_human', error } }]);
+  await fx.open(`${WS}/SF-L2`);
+  await opened(fx);
+  const toStop = page.getByRole('button', { name: 'Go to it ↓' });
+  await page.locator('#stopblock').waitFor();
+  assert.deepEqual([await page.locator('.stop-card').count(), await toStop.isVisible(), await page.locator('#composer .crow').isVisible()], [1, false, false]);
+  await wheel(fx, -1500);
+  await toStop.waitFor();
+  await fx.jobs.appendEvent(WS, 'SF-L2', textEvent('2026-11-01T14:01:00.000Z', 'A word after the stop.', 0));
+  await newEntries(fx).waitFor();
+  assert.equal(await toStop.isVisible(), true);
+  // Both stand in the window, one beside the other, and over nothing of the head.
+  const boxes = [(await toStop.boundingBox())!, (await newEntries(fx).boundingBox())!];
+  assert.ok(boxes.every(({ y, height }) => y > 0 && y + height <= 900) && boxes[0]!.x + boxes[0]!.width <= boxes[1]!.x, JSON.stringify(boxes));
+  await toStop.press('Enter');
+  await eventually(() => activeId(fx), 'stopblock');
+  assert.equal(await beginsInSight(fx, '#stopblock'), true);
+  await eventually(() => toStop.isVisible(), false);
+  await wheel(fx, -1500);
+  await toStop.waitFor();
+  await fx.jobs.appendEvent(WS, 'SF-L2', textEvent('2026-11-01T14:02:00.000Z', 'Another word after the stop.', 0));
+  await newEntries(fx).waitFor();
+  await newEntries(fx).click();
+  await eventually(() => atEnd(fx), true);
+  assert.deepEqual([await activeId(fx), await page.locator('.stop-card').count()], ['streamwrap', 1]);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: a question of the card opens in sight with the focus and takes the choices away until it is answered', async (fx) => {
+  const { page } = fx;
+  await fx.open(`${WS}/${JOBS.gate}`);
+  await opened(fx);
+  const accept = page.locator('#stopblock').getByRole('button', { name: 'Accept the risk…' });
+  await accept.click();
+  await page.locator('#confirm').waitFor();
+  assert.equal(await page.evaluate(() => document.getElementById('confirm')!.contains(document.activeElement)), true);
+  assert.deepEqual([await accept.isDisabled(), await page.locator('#stopblock #sf-send').isDisabled()], [true, true]);
+  // The order of the record's end: the card, then the question.
+  assert.equal(await page.evaluate(() => (document.getElementById('stopblock')!.compareDocumentPosition(document.getElementById('confirm')!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0), true);
+  await page.locator('#confirm-cancel').click();
+  await page.locator('#confirm').waitFor({ state: 'hidden' });
+  await eventually(() => accept.isDisabled(), false);
+  assert.deepEqual(fx.actions.calls.filter(({ method }) => method === 'accept'), []);
+});
+
+// Walks with j to the first entry of the Stream that opens, and answers with what that entry shows.
+async function selectOpening(fx: Fixture): Promise<() => Promise<string>> {
+  const { page } = fx;
+  const selected = page.locator('#stream li.e.sel');
+  await page.locator('#streamwrap').focus();
+  for (let presses = 0; await selected.locator('[data-toggle]').count() === 0; presses += 1) {
+    assert.ok(presses < 100, 'the record has an entry that opens');
+    await page.keyboard.press('j');
+  }
+  // A click into another entry moves the selection, so the entry is found by its key.
+  const entry = page.locator(`#stream li.e[data-k="${await selected.getAttribute('data-k')}"]`);
+  const shown = (): Promise<string> => entry.innerText();
+  const before = await shown();
+  // While no control has the focus, Enter does open and close it.
+  await page.keyboard.press('Enter');
+  await eventually(async () => await shown() !== before, true);
+  await page.keyboard.press('Enter');
+  await eventually(shown, before);
+  return shown;
+}
+
+browserTest('job page: with an earlier entry selected that opens, Enter on the focused “The factory’s message” opens and closes the message and leaves that entry as it is', async (fx) => {
+  const { page } = fx;
+  await openFixtureJob(fx, 'SF-5', { width: 1280, height: 900 });
+  const entry = await selectOpening(fx);
+  const before = await entry();
+  assert.equal(await page.locator('#stream li.e.sel #stopblock').count(), 0);
+  const message = page.locator('#stop-message');
+  const isOpen = (): Promise<boolean> => message.evaluate((node) => (node as HTMLDetailsElement).open);
+  const onSummary = (): Promise<boolean> => page.evaluate(() => document.activeElement?.matches('#stop-message > summary') === true);
+  await page.locator('#stopblock #sf-note').focus();
+  for (let tabs = 0; !(await onSummary()); tabs += 1) {
+    assert.ok(tabs < 20, 'Tab reaches the disclosure from the field');
+    await page.keyboard.press('Tab');
+  }
+  assert.equal(await isOpen(), false);
+  for (const open of [true, false]) {
+    await page.keyboard.press('Enter');
+    await eventually(isOpen, open);
+    assert.deepEqual([await entry(), await onSummary()], [before, true]);
+  }
+});
+
+browserTest('job page: with an entry selected that opens, Enter on the focused link of a step follows the link and leaves that entry as it is', async (fx) => {
+  const { page } = fx;
+  await writeOwnSteps(fx);
+  await fx.jobs.appendEvent(WS, OWN_TICKET, textEvent('2026-11-01T11:00:00.000Z', Array.from({ length: 30 }, (_, line) => `Line ${line + 1} of a long word.`).join('\n\n')));
+  await fx.open(`${WS}/${OWN_TICKET}`);
+  await opened(fx);
+  const long = await selectOpening(fx);
+  const before = await long();
+  const link = page.locator('#job-own-steps a.step-jump').last();
+  await link.focus();
+  await page.keyboard.press('Enter');
+  await eventually(() => page.evaluate(() => document.activeElement?.id.startsWith('workflow-entry-') === true), true);
+  assert.deepEqual(await long(), before);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: the link of a step whose only entry is its stop leads to the decision card', async (fx) => {
+  const { page } = fx;
+  await openFixtureJob(fx, 'SF-23', { width: 1280, height: 420 });
+  await page.locator('#job-scroll').evaluate((node) => node.scrollTo(0, 0));
+  await page.locator('#job-own-steps').getByRole('link', { name: 'Go on' }).click();
+  await eventually(() => page.evaluate(() => document.activeElement?.querySelector('#stopblock') !== null), true);
+  assert.equal(await beginsInSight(fx, '#stopblock'), true);
+});
+
+browserTest('job page: Job ▾ opens, moves and closes with the keys of a menu, its links too, and the link editor beside it is a form: arrows, Home, End and Tab stay in it, Escape closes it and keeps what was typed', async (fx) => {
+  const { page } = fx;
+  const chat = 'https://chatgpt.com/c/one';
+  await page.context().route('https://chatgpt.com/**', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>The planning chat</title>' }));
+  // The fixture's server saves no link.
+  await page.route(`**/api/tickets/${WS}/${JOBS.gate}/chat`, (route) => route.fulfill({ json: { ok: true, result: { planning_chat: (route.request().postDataJSON() as { url: string | null }).url } } }));
+  const saved = fx.page.locator('#jhead [data-jobmenu]');
+  await fx.open(`${WS}/${JOBS.gate}`);
+  await opened(fx);
+  const menu = page.locator('#jhead .job-menu');
+  const items = menu.locator('[role="menuitem"]');
+  // Its link is stored first, so that the menu has one.
+  await saved.click();
+  await page.locator('#job-chat-edit').click();
+  await eventually(() => activeId(fx), 'job-chat-input');
+  assert.equal(await menu.isVisible(), false);
+  await page.keyboard.type(chat);
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Save');
+  await page.keyboard.press('Enter');
+  await page.locator('#job-chat').getByRole('button', { name: 'Remove' }).waitFor();
+  assert.equal(await page.locator('#job-chat').isVisible(), true);
+  await page.locator('#job-chat').getByRole('button', { name: 'Close' }).click();
+  assert.deepEqual([await page.locator('#job-chat').count(), await page.evaluate(() => (document.activeElement as HTMLElement).dataset.jobmenu)], [0, '']);
+
+  const focused = (): Promise<string> => page.evaluate(() => (document.activeElement?.closest('.job-menu') === null ? '' : document.activeElement?.textContent ?? ''));
+  const names = await items.allTextContents();
+  assert.deepEqual(names.slice(-2), ['Open the planning chat ↗', 'Planning chat link…']);
+  for (const [key, at] of [['Enter', 0], ['Space', 0], ['ArrowDown', 0], ['ArrowUp', names.length - 1]] as const) {
+    await saved.focus();
+    await page.keyboard.press(key);
+    await eventually(focused, names.at(at)!);
+    await page.keyboard.press('Escape');
+    assert.deepEqual([await menu.isVisible(), await page.evaluate(() => (document.activeElement as HTMLElement).dataset.jobmenu)], [false, ''], key);
+  }
+  await page.keyboard.press('ArrowDown');
+  const walked = [await focused()];
+  for (let index = 0; index < names.length; index += 1) {
+    await page.keyboard.press('ArrowDown');
+    walked.push(await focused());
+  }
+  assert.deepEqual(walked, [...names, names[0]]);
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await focused(), names.at(-1));
+  await page.keyboard.press('Home');
+  assert.equal(await focused(), names[0]);
+  await page.keyboard.press('End');
+  assert.equal(await focused(), names.at(-1));
+  // The link opens with Enter like every entry, and the menu closes.
+  await page.keyboard.press('ArrowUp');
+  const tab = page.context().waitForEvent('page');
+  await page.keyboard.press('Enter');
+  const chatPage = await tab;
+  await chatPage.waitForLoadState();
+  assert.equal(chatPage.url(), chat);
+  await chatPage.close();
+  await eventually(() => menu.isVisible(), false);
+  await saved.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  assert.deepEqual([await menu.isVisible(), await page.evaluate(() => document.activeElement?.closest('.job-menu') === null)], [false, true]);
+
+  // In the editor the keys are those of a form.
+  await saved.focus();
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('Enter');
+  await eventually(() => activeId(fx), 'job-chat-input');
+  const input = page.locator('#job-chat-input');
+  const caret = (): Promise<number | null> => input.evaluate((node) => (node as HTMLInputElement).selectionStart);
+  await page.keyboard.press('Home');
+  assert.equal(await caret(), 0);
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await caret(), 1);
+  await page.keyboard.press('End');
+  assert.equal(await caret(), chat.length);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowUp');
+  assert.deepEqual([await activeId(fx), await menu.isVisible()], ['job-chat-input', false]);
+  await page.keyboard.press('Control+A');
+  await page.keyboard.type('https://evil.example/c/1');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Save');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Remove');
+  await page.keyboard.press('Escape');
+  assert.deepEqual([await page.locator('#job-chat').count(), await page.evaluate(() => (document.activeElement as HTMLElement).dataset.jobmenu), await page.locator('#job').isVisible()], [0, '', true]);
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('Enter');
+  await eventually(() => input.inputValue(), 'https://evil.example/c/1');
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: what is typed at a stop stays with its focus and its caret when the page is drawn again', async (fx) => {
+  const { page } = fx;
+  await fx.open(`${WS}/${JOBS.simplify}`);
+  await opened(fx);
+  const field = page.locator('#stopblock #msg');
+  await eventually(() => field.isEnabled(), true);
+  await field.click();
+  await page.keyboard.type('Keep the helper.');
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Shift+End');
+  const job = (await fx.jobs.read(WS, JOBS.simplify))!;
+  await fx.jobs.write({ ...job, gate_tokens: job.gate_tokens + 1 });
+  const card = (await page.locator('#stopblock .stop-head').elementHandle())!;
+  fx.dashboard.refreshJob(WS, JOBS.simplify);
+  await eventually(() => card.evaluate((node) => node.isConnected), false);
+  const { value, start, end } = await field.evaluate((node) => ({ value: (node as HTMLTextAreaElement).value, start: (node as HTMLTextAreaElement).selectionStart, end: (node as HTMLTextAreaElement).selectionEnd }));
+  assert.deepEqual([value, start, end, await activeId(fx), await focusInCard(fx)], ['Keep the helper.', 0, 16, 'msg', true]);
+  assert.deepEqual(fx.problems, []);
 });
 
 browserTest('job page: a sound that a command left plays on, and its time advances, after a new entry draws the Stream again; leaving for the Board stops it. A picture opens whole in a new tab, and a download has its own name', async (fx) => {

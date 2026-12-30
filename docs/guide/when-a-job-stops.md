@@ -24,16 +24,24 @@ A job that stops for you is in `needs_human` with a **code**; a job that could n
 - on the job's page: the state in the head, which says **Answer: a question for you** when a step of
   the workflow, a used-up limit of an edge or the Implementer asks you something (`workflow_question`,
   `workflow_edge_question`, `implementer_question`, `escalated`), and **Decide:** with the reason at
-  every other stop ("Decide: Codex round limit reached"); the stop block in the Stream ("Your
-  decision" or "Stopped") with the code, where the Stream opens; and the actions in the composer, the
-  first one primary;
+  every other stop ("Decide: Codex round limit reached"); and the **decision card** at the end of the
+  Stream, where the Stream opens. You read and answer the stop there;
 - in the terminal: `sf status` (the `ERROR` column) and `sf status my-app APP-12` (the message below
   the table); you also get a desktop or ntfy notification.
 
-Always read the message first: it names the findings, the files, the limit or Git's own words.
+The decision card says what happened, what you have to do first on the factory's machine where that is
+needed ("1. Fix it on this machine.", then "2. Go on"), and what each choice does. Where a stop takes
+words, their field stands with the choices. *Restart…* and *Abort…* are in **Job ▾**. A stop of the past
+stays in the Stream with its words and what became of it, and has no buttons.
+
+**The factory's message** at the end of the card is closed at first. It holds the recorded message and the
+code. Read it when the card does not say enough: it names the findings, the files, the limit or Git's own
+words.
 
 In the tables below, "Card says" gives the reason and the button of the card in Needs you. The buttons
-under "What to do" are on the job's page, or on the Merge request screen after a failed or refused push.
+under "What to do" are in the decision card or in Job ▾, or on the Merge request screen after a failed or
+refused push. Once the Implementer has begun, the card calls a Retry *Try again*, and *Run the tests* when
+the workspace had no test command. The *Retry review* of the Claude review is *Try again* there too.
 
 One table in the factory decides each stop: its kind (decision or error), the codes that share it
 (for example `mr_rebase_failed` is shown as `mr_failed`), and the actions it offers, each shown only
@@ -43,12 +51,11 @@ factory's own checks all read it, so a button you see is one the command takes; 
 checks every action again when you press it.
 A code the table does not know shows as "Stopped" with Send and Abort.
 
-When the plain explanation is written, it sits at the top of the stop block, and what you act on
-stays right under it: each finding to settle in one line (its id, severity, file and problem) with
-a note box and *Accept risk* / *Must fix*, the other findings of the stop (a churn's open ones, a
-round or Fix limit's) in one line each with their file, or the simplification's suggestions. The explanation names those
-buttons the same way ("the Must fix button next to R5"). *Details* holds only the technical text:
-the sentence, the full finding texts and the factory's raw message.
+While the plain explanation is written, the card says "Explaining…" under its sentence. When it is there,
+it stands in that place, and what you act on stays in sight under it: the findings with their ticks or
+with *Accept risk* / *Must fix*, one field for a note or a message, or the simplification's suggestions.
+The explanation names those buttons the same way ("the Must fix button next to R5"). The sentence and
+the findings stay also when the explanation failed or is turned off.
 
 ## The actions
 

@@ -6,12 +6,18 @@
 // Enter, the toggles, the path links to Changes, the implement prompt's Task; the stop block of
 // every needs_human code (its label, sentence and what it shows inline) and the composer: its
 // actions per state, its inline confirmations, the posts and their bodies, Ctrl+Enter, Escape,
-// Refresh state and the reasons of disabled buttons. Script checks, not browser acceptance: the
-// manual steps are in factory/README.md.
+// Refresh state and the reasons of disabled buttons. A stopped job has its choices, its words and its
+// outcome in the decision card (static/job-stop.js). Script checks, not browser acceptance: the manual
+// steps are in factory/README.md.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
+import { sandboxStopMessage } from '../src/execution/agent-holds.js';
+import { failedStop } from '../src/execution/own-step-recovery.js';
 import { answerNext, type RowEnd, waitingStop } from '../src/execution/reader-fix.js';
 import { iterationLimitMessage } from '../src/execution/turns.js';
+import { decisionMessage } from '../src/execution/workflow-decisions.js';
+import type { Job } from '../src/jobs.js';
 import { ownStepFailed } from '../src/own-step-result.js';
 import { budgetMessage, gateRoundsMessage, overBudgetMessage } from '../src/round.js';
 import { ACTION_IDS, canonicalStop, STOPS as STOP_ROWS } from '../src/stops.js';
@@ -145,11 +151,12 @@ async function openJob(row: Row, shown: ReturnType<typeof detail> = detail(row),
 const withEntries = (row: Row, shown: ReturnType<typeof detail>, entries: Entry[], get?: (path: string) => unknown): Promise<Page> =>
   openJob(row, shown, { 0: { entries, next: entries.length, end: true } }, get);
 
-// The entries shown in the open rounds, in order; one by its key.
-const nodes = (page: Page): FakeElement[] => page.$('stream').querySelectorAll('li.e');
+// The entries shown in the open rounds and the one of the decision card, in order; one by its key. A card
+// whose entry is not in the record has no key of an entry.
+const nodes = (page: Page): FakeElement[] => page.$('stream').querySelectorAll('li.e').filter((node) => node.dataset.k !== 'stop');
 const entryOf = (page: Page, k: string): FakeElement => nodes(page).find((node) => node.dataset.k === k)!;
 // The rounds, each as its li; one by the name on its row; its row's button.
-const rounds = (page: Page): FakeElement[] => page.$('stream').children as FakeElement[];
+const rounds = (page: Page): FakeElement[] => (page.$('stream').children as FakeElement[]).filter((node) => node.classList.contains('round'));
 const roundOf = (page: Page, name: string): FakeElement => rounds(page).find((round) => round.querySelector('.rname')!.textContent === name)!;
 const headOf = (page: Page, name: string): FakeElement => roundOf(page, name).querySelector('.rhead')!;
 // The keys of the entries a round shows.
@@ -157,9 +164,14 @@ const keysIn = (page: Page, name: string): string[] => roundOf(page, name).query
 // Show everything: on with one click of its switch.
 const showEverything = (page: Page): void => page.$('rounds-bar').querySelector('[data-everything]')!.click();
 const sel = (page: Page): string[] => nodes(page).filter((node) => node.classList.contains('sel')).map((node) => node.dataset.k!);
-const acts = (page: Page): FakeElement[] => page.$('acts').children as FakeElement[];
+// The choices of the decision card, each with its line. A job that is not stopped has none.
+const choices = (page: Page): Array<[string, string]> => (page.document.getElementById('stopblock')?.querySelectorAll('.stop-choice') ?? []).map((row) => [row.children[0]!.textContent, row.querySelector('.stop-does')!.textContent]);
+const inCard = (page: Page): FakeElement[] => (page.document.getElementById('stopblock')?.querySelectorAll('.stop-choice') ?? []).map((row) => row.children[0] as FakeElement);
+const part = (page: Page, className: string): string | undefined => page.$('stopblock').querySelector(`.${className}`)?.textContent;
+// The decision's own buttons: those of the card, and those of the row below the Stream.
+const acts = (page: Page): FakeElement[] => [...inCard(page), ...page.$('acts').children as FakeElement[]];
 const labels = (page: Page): string[] => acts(page).map((node) => node.textContent);
-// An action's button: in #acts by its exact text, else in the ready panel by the start of its text
+// An action's button: in the card or in #acts by its exact text, else in the ready panel by the start of its text
 // (a menu item's text holds its second line), else in the header (Job ▾'s items, Resume beside it).
 const act = (page: Page, label: string): FakeElement => acts(page).find((node) => node.textContent === label)
   ?? page.document.getElementById('ready-panel')?.all().find((node) => node.tagName === 'BUTTON' && node.textContent.startsWith(label))
@@ -364,10 +376,10 @@ test('stream client: the entries from before the first Implementer prompt are th
   // A stop that only a restart leads on from: its head has the reason of the board's card.
   const error = { code: 'workflow_edge_cap', message: 'Workflow edge repeat reached limit 1.' };
   const stop = step('s', 6, 'running_step', 'needs_human', { code: error.code, msg: error.message, stop_code: 'other', stop_kind: 'error' });
-  const held = job('needs_human', { ...early, error });
+  const held = job('needs_human', { ...early, error, updated_at: at(6) });
   const stoppedPage = await withEntries(held, detail(held), [started, read, stop]);
-  assert.equal(byClass(stoppedPage.$('stopblock'), 'bh')[0]!.textContent, 'StoppedWorkflow stoppedworkflow_edge_cap');
-  assert.match(stoppedPage.$('stopblock').textContent, /The workflow stopped: Workflow edge repeat reached limit 1\. Restart it from the beginning, or abort\./);
+  assert.deepEqual([part(stoppedPage, 'stop-head'), part(stoppedPage, 'stop-sentence'), part(stoppedPage, 'stop-note'), part(stoppedPage, 'stop-code')],
+    ['Workflow stopped', 'The workflow stopped: Workflow edge repeat reached limit 1.', 'In Job ▾: restart the job from the beginning, or abort it.', 'workflow_edge_cap']);
   assert.equal(count(stoppedPage), '1 stop');
 
   // A command shows its exit code and the lines it left, also when it failed.
@@ -444,27 +456,27 @@ test('stream client: in a workflow without an Implementer an entry has its step\
   assert.deepEqual([shown('d')[0], shown('g')[0]], ['Go: You said Yes', 'Read notes 1 comment']);
 });
 
-test('stream client: a stop whose sentence is the job\'s message holds it once, also in the Details of an explanation; a stop with a sentence of its own keeps the message under it', async () => {
+test('stream client: the recorded message and its code stand in the closed “The factory’s message” of every stop, with an explanation too; the visible sentence is the message only where the step wrote it for the user', async () => {
   const early = { iteration: 0, early_step: true };
   const message = 'The step launch has no edge for its end.';
-  // The code, where the job stands, its message, and whether the message stands below the sentence.
+  // The code, where the job stands, its message, and whether the visible sentence is that message.
   const signIn = 'Sign in to the agent on this machine, then retry the step.';
   const cases: Array<[string, Record<string, unknown>, string, boolean]> = [
-    ['own_step_failed', early, message, false], ['own_command_failed', early, message, false], ['own_command_unknown', early, message, false],
-    ['workflow_auth_refresh_required', early, signIn, false], ['workflow_auth_refresh_required', early, message, true], ['workflow_sandbox_unavailable', {}, message, true],
+    ['own_step_failed', early, message, true], ['own_command_failed', early, message, true], ['own_command_unknown', early, message, true],
+    ['workflow_auth_refresh_required', early, signIn, false], ['workflow_auth_refresh_required', early, message, false], ['workflow_sandbox_unavailable', {}, message, false],
   ];
-  for (const [code, where, said, below] of cases) {
-    const row = job('needs_human', { ...where, error: { code, message: said } });
+  for (const [code, where, said, visible] of cases) {
+    const row = job('needs_human', { ...where, error: { code, message: said }, updated_at: at(6) });
     const entries: Entry[] = [
       { k: 'a', ts: at(1), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
       { k: 's', ts: at(6), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'needs_human', code, msg: said, stop_code: code, stop_kind: 'error' },
     ];
-    const stop = (await withEntries(row, detail(row), entries)).$('stopblock');
-    assert.deepEqual([stop.textContent.split(said).length - 1, byClass(stop, 'raw').length], [1, below ? 1 : 0], `${code}: ${stop.textContent}`);
-    const explained = await withEntries(row, detail(row, { explanation: explanationOf(row) }), entries);
-    buttonIn(explained.$('stopblock'), 'Details').click();
-    const [details] = byClass(explained.$('stopblock'), 'stop-details');
-    assert.deepEqual([details!.textContent.split(said).length - 1, byClass(details!, 'raw').length], [1, below ? 1 : 0], `${code}, explained: ${details!.textContent}`);
+    for (const shown of [detail(row), detail(row, { explanation: explanationOf(row) })]) {
+      const page = await withEntries(row, shown, entries);
+      const folded = page.$('stop-message');
+      assert.deepEqual([folded.tagName, (folded as unknown as { open: boolean }).open, folded.children.map((child) => child.textContent)], ['DETAILS', false, ['The factory’s message', said, code]], code);
+      assert.equal(part(page, 'stop-sentence') === said, visible, code);
+    }
   }
 });
 
@@ -722,13 +734,13 @@ const live = (page: Page, line: number, ...entries: Entry[]): void => page.strea
 test('stream client: the Stream opens at its end while the job works or waits for a limit, at the card of the present stop, and at the top otherwise; a record that cannot be read opens at its end', async () => {
   const limit = { limit: { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' }, paused: { from: 'working', step: 'turn', at: at(4) } };
   const moved = [state('0', null, 'starting'), state('1', 'starting', 'working'), said('2')];
-  const stop = [...moved, state('3', 'working', 'needs_human', 'max_turns', 'x', 5)];
+  const stop = [...moved, state('3', 'working', 'needs_human', 'max_turns', 'x', 9)];
   const STOP = 'the stop';
   for (const [row, entries, expected] of [
     [job('working'), moved, LONG], [job('awaiting_review'), moved, LONG], [job('waiting_limit', limit), moved, LONG],
-    [stopped('max_turns', {}), stop, STOP], [stopped('implementer_question', {}), [...moved, state('3', 'working', 'needs_human', 'implementer_question', 'Which one?', 5)], STOP],
-    // The present stop is not among the pages, or they could not be read.
-    [stopped('max_turns', {}), moved, LONG], [stopped('max_turns', {}), null, LONG], [job('paused', { paused: limit.paused }), null, LONG],
+    [stopped('max_turns', {}), stop, STOP], [stopped('implementer_question', {}), [...moved, state('3', 'working', 'needs_human', 'implementer_question', 'Which one?', 9)], STOP],
+    // The present stop is not among the pages, or they could not be read: its card stands there from the detail.
+    [stopped('max_turns', {}), moved, STOP], [stopped('max_turns', {}), null, STOP], [job('paused', { paused: limit.paused }), null, LONG],
     [job('paused', { paused: limit.paused }), moved, 0], [job('ready_for_human_review'), moved, 0], [job('handed_over'), moved, 0], [job('pushed'), moved, 0], [job('aborted'), moved, 0], [job('failed'), moved, 0],
   ] as Array<[Row, Entry[] | null, number | string]>) {
     const held = new HeldPage();
@@ -742,7 +754,9 @@ test('stream client: the Stream opens at its end while the job works or waits fo
     }
     assert.equal(opened(page), true, name);
     if (expected === STOP) {
-      assert.deepEqual([page.$('stopblock').scrolledIntoView > 0, page.$('job-scroll').scrollTop], [true, 0], name);
+      // The detail comes with the job's own live stream, which opens when the record is read.
+      page.streams.at(-1)!.emit('job', detail(row));
+      assert.deepEqual([page.$('stopblock').scrolledIntoView > 0, page.$('stream').children.at(-1) === page.$('stopblock').closest('li')], [true, true], name);
     } else {
       assert.equal(page.$('job-scroll').scrollTop, expected, name);
     }
@@ -784,7 +798,7 @@ test('stream client: Decide on the Board leads to a stop that comes late, from t
   const row = stopped('gate_rounds', { gate_fixes: 3, stop: { items: [{}], saves_lines: null } });
   const shown = detail(row, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] });
   const before = [state('0', null, 'starting'), state('1', 'starting', 'working'), said('2')];
-  const stop = state('3', 'working', 'needs_human', 'gate_rounds', 'x', 5);
+  const stop = state('3', 'working', 'needs_human', 'gate_rounds', 'x', 9);
   // The click on the Board, and then what the stop waits for.
   const press = (page: Page): void => page.$('cols').querySelector('[data-focus="stop"]')!.click();
   const board = (page: Page): void => {
@@ -808,8 +822,10 @@ test('stream client: Decide on the Board leads to a stop that comes late, from t
       const page = await openJob(row, shown, { 0: { entries: before, next: 3, end: true } }, () => undefined, undefined, undefined, board);
       press(page);
       await page.flush();
+      jumps.mock.resetCalls();
       page.streams.at(-1)!.emit('job', shown);
-      assert.equal(page.$('job-scroll').scrollTop, LONG, 'without the stop the page opens at the end');
+      // The detail brings the card. The entry that comes later is no second move.
+      assert.ok(jumps.mock.calls.some((call) => (call.this as FakeElement).id === 'stopblock'));
       return [page, () => live(page, 3, stop)];
     }],
     ['the detail', async () => {
@@ -836,9 +852,43 @@ test('stream client: Decide on the Board leads to a stop that comes late, from t
       jumps.mock.resetCalls();
       await come();
       await page.flush();
-      // A redraw makes the stop's block again, so the jumps are counted over all of them.
       const jumped = jumps.mock.calls.some((call) => (call.this as FakeElement).id === 'stopblock');
-      assert.deepEqual([jumped, page.$('job-scroll').scrollTop], [way === 'nothing', top], name);
+      // Until the detail brings the card, the page waits for it at the end of the record.
+      assert.deepEqual([jumped, page.$('job-scroll').scrollTop], [way === 'nothing' && late !== 'the live stream', way === 'nothing' && late === 'the record' ? LONG : top], name);
+    }
+  }
+});
+
+test('stream client: Answer or Decide on the Board leads to the field of a question or an ordinary error when the detail comes late; a reader who scrolls, presses a key or clicks into a field before it comes keeps the place and the focus', async (t) => {
+  const jumps = t.mock.method(FakeElement.prototype, 'scrollIntoView');
+  const before = [state('0', null, 'starting'), state('1', 'starting', 'working'), said('2')];
+  const ways: Array<[string, (page: Page) => void]> = [
+    ['nothing', () => undefined],
+    ['a scroll', (page) => scrollTo(page, 40)],
+    ['a scroll without its event yet', (page) => (page.$('job-scroll').scrollTop = 40)],
+    ['a key that types nothing', (page) => page.key('Shift')],
+    ['a press in a field', (page) => page.$('msg').dispatch('pointerdown')],
+  ];
+  for (const [code, message] of [['workflow_question', 'Shall it go out?'], ['serve_restarted', 'The first line.']] as const) {
+    for (const [way, act] of ways) {
+      const name = `${code}, ${way}`;
+      const row = stopped(code, { message });
+      const entries = [...before, state('3', 'working', 'needs_human', code, message, 9)];
+      const page = await openJob(row, detail(row), { 0: { entries, next: 4, end: true } }, () => undefined, { held: true }, undefined, (each) => {
+        longScroll(each);
+        each.location.hash = '#board';
+      });
+      page.$('cols').querySelector('[data-focus="composer"]')!.click();
+      await page.flush();
+      assert.deepEqual([page.location.hash, opened(page), page.document.getElementById('stopblock')], ['#app/T-1', true, null], name);
+      act(page);
+      const [top, focused] = [page.$('job-scroll').scrollTop, page.document.activeElement];
+      jumps.mock.resetCalls();
+      page.streams.at(-1)!.emit('job', detail(row));
+      await page.flush();
+      const jumped = jumps.mock.calls.some((call) => (call.this as FakeElement).id === 'stopblock');
+      const untouched = way === 'nothing';
+      assert.deepEqual([jumped, page.$('job-scroll').scrollTop, page.document.activeElement === (untouched ? page.$('msg') : focused)], [untouched, top, true], name);
     }
   }
 });
@@ -847,7 +897,7 @@ test('stream client: a redraw keeps the decision in sight after its opening, als
   const STOP_TOP = 500;
   const row = stopped('gate_rounds', { gate_fixes: 3, stop: { items: [{}], saves_lines: null } });
   const shown = detail(row, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] });
-  const entries = [state('0', null, 'starting'), state('1', 'starting', 'working'), said('2'), state('3', 'working', 'needs_human', 'gate_rounds', 'x', 5)];
+  const entries = [state('0', null, 'starting'), state('1', 'starting', 'working'), said('2'), state('3', 'working', 'needs_human', 'gate_rounds', 'x', 9)];
   const ways: Array<[string, (page: Page) => void, number]> = [
     ['nothing', () => undefined, STOP_TOP],
     // The browser puts the scroll at the new end by itself.
@@ -894,23 +944,26 @@ test('stream client: the page holds the stop of its opening alone: when the job 
       tell(page, asks(5));
       live(page, 5, question('5'));
     }],
-    ['all of it comes at once', (page) => live(page, 3, ...goesOn, question('5'))],
+    ['the record comes before the detail', (page) => {
+      live(page, 3, ...goesOn, question('5'));
+      // The card stands for the stop of the detail, so the new one is only to read until the detail names it.
+      assert.deepEqual([page.$('stopblock').closest('li.e')!.dataset.k, entryOf(page, '5').querySelector('button')], ['2', null]);
+      tell(page, asks(5));
+    }],
   ];
   for (const [way, goOn] of ways) {
     for (const [top, expected] of [[500, 500], [LONG - WINDOW, LONG]] as const) {
       const name = `${way}, from ${top}`;
       const page = await openJob(asks(2), detail(asks(2)), { 0: { entries, next: 3, end: true } }, () => undefined, undefined, undefined, longScroll);
       const scroll = page.$('job-scroll');
-      let stopTop: number = top;
+      // The new stop stands elsewhere, and the reader has touched nothing.
       const jumps = t.mock.method(FakeElement.prototype, 'scrollIntoView', function (this: FakeElement) {
         if (this.id === 'stopblock') {
-          scroll.scrollTop = stopTop;
+          scroll.scrollTop = this.closest('li.e')!.querySelector('.ts')!.textContent === '12:02' ? top : 700;
         }
       });
       tell(page, asks(2));
       assert.equal(scroll.scrollTop, top, `the page holds the first stop: ${name}`);
-      // The new stop stands elsewhere, and the reader has touched nothing.
-      stopTop = 700;
       goOn(page);
       assert.equal(page.$('stream').querySelector('#stopblock')!.closest('li.e')!.dataset.k, '5', name);
       assert.deepEqual([scroll.scrollTop, page.$('new-entries').hidden], [expected, expected === LONG], name);
@@ -1136,8 +1189,6 @@ test("stream client: the implement prompt's Task toggle shows the Task text, rea
   assert.equal(page.requests.filter((request) => request.path === 'api/tickets/app/T-1/task').length, 1);
 });
 
-// For every needs_human code: the job, its detail, the stop block's label, the sentence, what it
-// shows inline, and the composer's buttons in order.
 // The messages of the test step's stops (SF-128), as src/execution/test-step.ts writes them.
 const TESTS_FAILED_MESSAGE = "The workspace's tests still fail after 2 Tests Fix rounds: `npm test` (exit 1) on iteration 1. Accept the iteration without passing tests (sf accept), or tell the Implementer what to do (sf say).";
 // The messages of the e2e step's stops (SF-326), in the form of the test step's.
@@ -1150,84 +1201,213 @@ const COMMAND_UNAVAILABLE_MESSAGE = "the dependencies are not installed (exit 12
 // What the factory puts in front of an error that stopped the review round.
 const applying = (message: string): string => `The review's verdict could not be applied: ${message}`;
 
-const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Your decision' | 'Stopped', string, RegExp, string[]]> = [
-  ['simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } }, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, 'Your decision',
-    'The simplification pass suggests 1 change (saves about 3 lines). Skip here, or run sf simplify.', /^#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/, ['Skip', 'Send', 'Abort…']],
-  ['max_turns', {}, {}, 'Your decision', 'The Implementer used all its turns on iteration 2. Tell it to go on.', /^$/, ['Tell it to go on', 'Abort…']],
-  ['gate_failed', {}, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FAILED })] }, 'Stopped',
-    "The Codex gate stopped without a verdict. Accept with Claude's clean review, or tell the Implementer to go on.", /^Codex wrote no output\.$/, ['Accept and prepare MR', 'Tell it to go on', 'Abort…']],
-  ['review_failed', {}, { iterations: [iteration(1, { review: { reviewer: 'claude', error: 'Overloaded.', ...times } })] }, 'Stopped',
-    'The Claude review of iteration 1 could not run. Retry it.', /^Overloaded\.$/, ['Try again', 'Send', 'Abort…']],
+// What the card says of one stop: its headline, its visible sentence, what comes first, what is said beside
+// it, what it shows for the decision, each choice with its line, and what stands in Job ▾.
+interface Told {
+  headline: string;
+  sentence?: string;
+  first?: string;
+  note?: string;
+  shows?: string;
+  choices?: Array<[string, string]>;
+  own?: string[];
+}
+const WORKS_ON = 'The Implementer works on from here.';
+const SEND: [string, string] = ['Send', 'The Implementer gets your words and works on.'];
+const GO_ON: [string, string] = ['Tell it to go on', WORKS_ON];
+const AGAIN: [string, string] = ['Try again', 'Runs this step again.'];
+const EARLY_AGAIN: [string, string] = ['Retry', 'Runs this step again.'];
+const PREPARES: [string, string] = ['Try again', 'Prepares the MR again without a new review.'];
+const REVIEWS: [string, string] = ['Tell it to go on', 'The Implementer works on from here, and the iteration is reviewed again.'];
+const RECORDS = 'Records that the command passed or failed, with your words if you add any.';
+const HERE = 'Fix it on this machine.';
+const STARTS_AGAIN = ['Restart…', 'Abort…'];
+const EARLY = { iteration: 0, early_step: true };
+const reviewedBy = (review: unknown, gate: unknown = null): Record<string, unknown> => ({ iterations: [iteration(1, { review, gate })] });
+const AGENT_SANDBOX = 'The workflow agent sandbox could not start: bubblewrap is not installed';
+const NO_TESTS = 'The workspace has no test command, so the required tests check cannot be met. Add a test_command to the workspace and run sf retry.';
+const LAST_REVIEW_FAILED = 'The last review of iteration 2 did not pass. The MR was not prepared. Retry runs it again with the MR preparation.';
+// The message of a decision about a launch that was refused before it started.
+const refusedBefore = (code: 'command_sandbox_unavailable' | 'builtin_unavailable'): string => decisionMessage({ workspace: 'app', ticket: 'T-1' }, {
+  stop_code: code === 'builtin_unavailable' ? code : 'sandbox_unavailable',
+  cause: { kind: 'infrastructure', code, phase: 'prelaunch', reason: code === 'builtin_unavailable' ? 'capability_missing' : 'bwrap_missing' },
+});
+// The stop of a step after Implement whose command the sandbox refused.
+const refusedStep = (stepId: string): { code: string; message: string } => failedStop({ state: 'awaiting_review' } as Job, stepId, sandboxStopMessage('bwrap_missing'));
+
+// Every needs_human code but the six whose findings the user settles (CARDS).
+const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, Told]> = [
+  ['decision_requested', {}, {}, { headline: 'Waiting for a decision', sentence: 'Waiting for a decision: sf decision list app T-1.', first: 'Answer it with sf decision resolve, or abort the job.' }],
+  // The sandbox of a workflow's agent stops the job in two ways. The terminal answers one of them.
+  ['decision_requested', { message: `${AGENT_SANDBOX}. Waiting for a decision: sf decision list app T-1` }, {}, {
+    headline: 'Workflow agent sandbox could not start', sentence: 'The workflow agent sandbox could not start.',
+    first: 'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the job.',
+  }],
+  // A command or a builtin that could not start can ask for a decision too, in the server's own message.
+  ['decision_requested', { message: refusedBefore('command_sandbox_unavailable') }, {}, {
+    headline: 'Waiting for a decision', sentence: 'The workflow command sandbox could not start.',
+    first: 'Fix it on this machine. Then answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the job.',
+  }],
+  ['decision_requested', { message: refusedBefore('builtin_unavailable') }, {}, {
+    headline: 'Waiting for a decision', sentence: 'The workflow builtin lacks the required capability.',
+    first: 'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the job.',
+  }],
+  ['sandbox_unavailable', { message: AGENT_SANDBOX }, {}, { headline: 'Workflow agent sandbox could not start', sentence: `${AGENT_SANDBOX}.`, first: HERE, choices: [GO_ON] }],
+  ['simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } }, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, {
+    headline: 'Simplification offered', sentence: 'The simplification pass suggests 1 change (saves about 3 lines).', note: 'To have them applied, run sf simplify.',
+    shows: '#1src/guard.tsThe second guard.Why: The first one covers it.saves about 3 lines', choices: [['Skip', 'Goes on without these changes.'], SEND],
+  }],
+  ['max_turns', {}, {}, { headline: 'Turn limit reached', sentence: 'The Implementer used all its turns on iteration 2.', choices: [GO_ON] }],
+  ['gate_failed', {}, reviewedBy(CLEAN, GATE_FAILED), {
+    headline: 'Codex gate gave no verdict', sentence: 'The Codex gate stopped without a verdict.', choices: [['Accept and prepare MR', "Goes on to the merge request with Claude's clean review."], GO_ON],
+  }],
+  ['review_failed', {}, reviewedBy({ reviewer: 'claude', error: 'Overloaded.', ...times }), { headline: 'Claude review could not run', sentence: 'The Claude review of iteration 1 could not run.', choices: [AGAIN, SEND] }],
   // Its error keeps a last line of its own, also one that begins like the server's.
-  ['review_failed', { message: 'Overloaded.\nRetry review runs it again.' }, {}, 'Stopped',
-    'The Claude review of iteration 1 could not run. Retry it.', /^Overloaded\.\nRetry review runs it again\.$/, ['Try again', 'Send', 'Abort…']],
-  ['review_failed', { message: applying('git fetch origin failed') }, {}, 'Stopped',
-    'The Claude review of iteration 1 could not run. Retry it.', /^The review's verdict could not be applied: git fetch origin failed$/, ['Try again', 'Send', 'Abort…']],
-  // A workspace's own step that failed: the last line of its message, the line before it, and the button of that sentence.
-  ['review_failed', { message: ownStepFailed('human_review', 'The session ended: no answer.') }, {}, 'Stopped',
-    'Retry review runs it again. A message goes to the Implementer, and the reviews follow without the step.',
-    /^The step human_review failed: The session ended: no answer\.$/, ['Retry review', 'Send', 'Abort…']],
+  ['review_failed', { message: 'Overloaded.\nRetry review runs it again.' }, {}, { headline: 'Claude review could not run', sentence: 'The Claude review of iteration 1 could not run.', choices: [AGAIN, SEND] }],
+  ['review_failed', { message: applying('git fetch origin failed') }, {}, { headline: 'Claude review could not run', sentence: 'The Claude review of iteration 1 could not run.', choices: [AGAIN, SEND] }],
+  // A workspace's own step that failed: the last line of its message, and the button that it names.
+  ['review_failed', { message: ownStepFailed('human_review', 'The session ended: no answer.') }, {}, {
+    headline: 'Human review could not run', sentence: 'Retry review runs it again. A message goes to the Implementer, and the reviews follow without the step.', choices: [['Retry review', 'Runs the review again.'], SEND],
+  }],
+  // The sandbox refused the command of such a step, as own-step.ts stops the job for it.
+  ['review_failed', { message: refusedStep('setup').message }, {}, {
+    headline: 'Setup could not run', sentence: 'Retry review runs it again. A message goes to the Implementer, and the reviews follow without the step.',
+    first: `${HERE}The workflow agent sandbox could not start: bubblewrap (bwrap) is not installed.`, choices: [['Retry review', 'Runs the review again.'], SEND],
+  }],
   // The same message cut before its end, which says no more what Retry review and a message do.
-  ['review_failed', { message: ownStepFailed('human_review', 'It timed out.').slice(0, -20) }, {}, 'Stopped',
-    'The step Human review could not run on iteration 1. Retry it, or send a message to go on without it.', /^The step human_review failed: It timed out\.\nRetry review runs it again\./, ['Try again', 'Send', 'Abort…']],
-  // A question that waits for its answer, and a command whose outcome nobody knows.
-  ['workflow_question', { message: 'The step publish_greeting asks: Shall it go out?' }, {}, 'Your decision', 'The step publish_greeting asks: Shall it go out?', /^$/, ['Yes', 'No', 'Abort…']],
-  ['own_command_unknown', { message: 'The step count_letters has no result. What its command did is not known.' }, {}, 'Stopped',
-    'The step count_letters has no result. What its command did is not known.', /^$/, ['Try again', 'It passed', 'It failed', 'Abort…']],
-  ['serve_restarted', {}, {}, 'Stopped', 'sf serve restarted while iteration 2 ran. Tell the Implementer to go on.', /^$/, ['Tell it to go on', 'Restart…', 'Abort…']],
-  ['mr_serve_restarted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Try again', 'Tell it to go on', 'Abort…']],
-  ['mr_interrupted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Try again', 'Tell it to go on', 'Abort…']],
-  ['mr_serve_restarted', { mr_conflict_turn: true }, {}, 'Stopped', 'The MR preparation was interrupted. Tell the Implementer to go on: the iteration is reviewed again and the MR is prepared again.', /^$/, ['Tell it to go on', 'Abort…']],
-  ['session_failed', { message: "You've hit your limit · resets 3am (Europe/Sofia)" }, {}, 'Stopped',
-    'The Claude usage limit was reached; it resets at 3am (Europe/Sofia). Tell the Implementer to go on after that.', /^You've hit your limit · resets 3am \(Europe\/Sofia\)$/, ['Tell it to go on', 'Abort…']],
-  ['session_failed', {}, {}, 'Stopped', "The Implementer's session failed: The first line. Tell it to go on, or restart.", /^The first line\.\nThe second line\.$/, ['Tell it to go on', 'Restart…', 'Abort…']],
-  ['turn_failed', {}, {}, 'Stopped', "The Implementer's session failed: The first line. Tell it to go on, or restart.", /^The first line\.\nThe second line\.$/, ['Tell it to go on', 'Restart…', 'Abort…']],
-  ['permission_mode_mismatch', {}, {}, 'Stopped', "The Implementer's session failed: The first line. Tell it to go on, or restart.", /^The first line\./, ['Tell it to go on', 'Restart…', 'Abort…']],
-  ['sandbox_unavailable', {}, {}, 'Stopped', "The Implementer's sandbox could not start: The first line. Fix it on this machine, then tell it to go on.", /^The first line\.\nThe second line\.$/, ['Tell it to go on', 'Abort…']],
-  ['publish_failed', {}, {}, 'Stopped', 'The factory could not publish the Report and Patch of iteration 2. Tell it to go on to try again.', /^$/, ['Tell it to go on', 'Abort…']],
-  ['mr_conflict', { base: 'develop', message: 'The rebase had conflicts in a.ts, lib/b.ts; the Implementer left markers. The rebase was aborted.' }, {}, 'Stopped',
-    'The change conflicts with develop. Tell the Implementer how to go on, or abort.', /^a\.tslib\/b\.ts$/, ['Tell it how', 'Abort…']],
-  ['mr_text_missing', {}, {}, 'Stopped', "The Implementer's MR text is missing or breaks a rule: The first line. Tell it to write it again.", /^The first line\.\nThe second line\.$/, ['Send', 'Abort…']],
-  ['mr_text_invalid', {}, {}, 'Stopped', "The Implementer's MR text is missing or breaks a rule: The first line. Tell it to write it again.", /^The first line\./, ['Send', 'Abort…']],
-  ['mr_empty', {}, {}, 'Stopped', 'The reviewed change has nothing to commit against main. Tell the Implementer what is missing, or abort.', /^$/, ['Send', 'Abort…']],
-  ['mr_commit_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Try again', 'Tell it to go on', 'Abort…']],
-  ['mr_rebase_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Try again', 'Tell it to go on', 'Abort…']],
-  ['mr_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Try again', 'Tell it to go on', 'Abort…']],
-  ['mr_failed', { mr_conflict_turn: true }, {}, 'Stopped', 'The MR preparation failed: The first line. Tell the Implementer to go on (the iteration is reviewed again), or abort.', /^The first line\./, ['Tell it to go on', 'Abort…']],
-  ['fetch_failed', {}, {}, 'Stopped', 'Git could not fetch main from origin after the clean review. Retry when the network is back.', /^The first line\./, ['Try again', 'Abort…']],
-  ['worktree_remove_failed', { worktree: '/wt/T-1' }, {}, 'Stopped',
-    'The branch is prepared, but its worktree could not be removed: The first line. Remove it by hand, then tell the Implementer to go on.', /^\/wt\/T-1$/, ['Tell it to go on', 'Abort…']],
-  ['mr_push_failed', { prepared_commit: 'b'.repeat(40), worktree: null }, {}, 'Stopped', 'The push of T-1-demo failed: The first line. Fix the cause, then push again.', /^The first line\.\nThe second line\.$/, ['Push again on the Merge request screen', 'Abort…']],
-  ['mr_push_protected', {}, {}, 'Stopped', 'The factory never pushes to T-1-demo. Rename the branch on the Merge request screen, or abort.', /^$/, ['Abort…']],
-  ['tests_failed', { message: TESTS_FAILED_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Your decision',
-    "The workspace's tests still fail after the Tests Fix rounds (exit 1). Accept the change without passing tests, or tell the Implementer what to do.", /^The workspace's tests still fail/, ['Accept and prepare MR', 'Send', 'Abort…']],
-  ['tests_failed', { message: TESTS_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Your decision',
-    "The workspace's tests still fail after the Tests Fix rounds (timed out after 30 min). Accept the change without passing tests, or tell the Implementer what to do.", /^The workspace's tests still fail/, ['Send', 'Abort…']],
-  // The sentence offers what the job takes: a message where no Retry applies.
-  ['tests_unavailable', { message: TESTS_UNAVAILABLE_ON_WORKFLOW, mr_conflict_turn: true }, {}, 'Stopped',
-    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and send a message.", /^bwrap is not installed\./, ['Send', 'Abort…']],
-  ['tests_unavailable', { message: TESTS_UNAVAILABLE_ON_WORKFLOW }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry.", /^bwrap is not installed\.\nThe workspace's test command .* run sf retry\.$/, ['Try again', 'Send', 'Abort…']],
-  ['e2e_failed', { message: E2E_FAILED_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Your decision',
-    "The workspace's e2e specs still fail after the E2E Fix rounds (exit 1). Accept the change without passing e2e specs, or tell the Implementer what to do.", /^The workspace's e2e specs still fail/, ['Accept and prepare MR', 'Send', 'Abort…']],
-  ['e2e_failed', { message: E2E_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Your decision',
-    "The workspace's e2e specs still fail after the E2E Fix rounds (timed out after 30 min). Accept the change without passing e2e specs, or tell the Implementer what to do.", /^The workspace's e2e specs still fail/, ['Send', 'Abort…']],
-  ['e2e_unavailable', { message: E2E_UNAVAILABLE_ON_WORKFLOW, mr_conflict_turn: true }, {}, 'Stopped',
-    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and send a message.", /^the backend did not answer on port 8080\./, ['Send', 'Abort…']],
-  ['e2e_unavailable', { message: E2E_UNAVAILABLE_ON_WORKFLOW }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry.", /^the backend did not answer on port 8080\.\nThe workspace's e2e command .* run sf retry\.$/, ['Try again', 'Send', 'Abort…']],
-  ['command_unavailable', { message: COMMAND_UNAVAILABLE_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    'A command of the workspace could not run: the dependencies are not installed (exit 127). Fix it on this machine, then Retry.', /^the dependencies are not installed \(exit 127\)\.\nThe workspace's e2e command/, ['Try again', 'Abort…']],
-  ['odd_code', {}, {}, 'Stopped', 'The job stopped: The first line. Tell the Implementer what to do, or abort.', /^The first line\.\nThe second line\.$/, ['Send', 'Abort…']],
+  ['review_failed', { message: ownStepFailed('human_review', 'It timed out.').slice(0, -20) }, {}, {
+    headline: 'Human review could not run', sentence: 'The step Human review could not run on iteration 1.',
+    choices: [['Retry review', 'Runs the review again.'], ['Send', 'The Implementer gets your words and works on, and the reviews follow without the step.']],
+  }],
+  // The questions of a workflow, and a command whose outcome nobody knows.
+  ['workflow_question', { message: 'The step publish_greeting asks: Shall it go out?' }, {}, {
+    headline: 'Question', sentence: 'The step publish_greeting asks: Shall it go out?', choices: [['Yes', 'The workflow goes on.'], ['No', 'The workflow goes where it sends a no, or the step asks again.']],
+  }],
+  ['workflow_edge_question', { ...EARLY, message: 'The step score has used up its 3 rounds. Is its result good enough to go on?' }, {}, {
+    headline: 'Question', sentence: 'The step score has used up its 3 rounds. Is its result good enough to go on?', choices: [['Yes', 'Goes on with the last result as it is.'], ['No', 'Sends the work back once more.']], own: STARTS_AGAIN,
+  }],
+  ['own_command_unknown', { message: 'The step count_letters has no result. What its command did is not known.' }, {}, {
+    headline: 'Workflow command has no result', sentence: 'The step count_letters has no result. What its command did is not known.', first: 'Check what the command did.', choices: [AGAIN, ['It passed', RECORDS], ['It failed', RECORDS]],
+  }],
+  ['own_command_unknown', { ...EARLY, message: '' }, {}, {
+    headline: 'Workflow command has no result', sentence: 'Nobody knows what the step’s command did.', first: 'Check what the command did.', choices: [EARLY_AGAIN, ['It passed', RECORDS], ['It failed', RECORDS]],
+  }],
+  ['own_command_failed', { ...EARLY, message: 'The step launch failed: exit code 3.\nThe pad is cold.' }, {}, { headline: 'Workflow command failed', sentence: 'The step launch failed: exit code 3.\nThe pad is cold.', choices: [EARLY_AGAIN] }],
+  ['own_step_failed', EARLY, {}, { headline: 'Workflow step failed', sentence: 'The first line.', choices: [EARLY_AGAIN] }],
+  ['own_step_failed', { ...EARLY, message: 'The step idea asks for 2 changes. The comments are in Review results. Run sf retry to let it judge again.' }, {}, {
+    headline: 'Idea asks for 2 changes', sentence: 'Idea asks for 2 changes. The comments are in Review results.', choices: [['Retry', 'Lets the step judge again.']],
+  }],
+  ['workflow_auth_refresh_required', EARLY, {}, { headline: 'Agent sign-in required', first: 'Sign in to the agent on this machine.', choices: [EARLY_AGAIN] }],
+  ['workflow_auth_refresh_required', {}, {}, { headline: 'Agent sign-in required', first: 'Sign in to the agent on this machine.', choices: [GO_ON] }],
+  ['skill_unavailable', {}, {}, { headline: 'Pinned skill unavailable', sentence: 'A skill pinned to this job is missing or corrupt.', note: 'In Job ▾: restart the job with the current selection, or abort it.', own: STARTS_AGAIN }],
+  ['workflow_route_unsupported', {}, {}, { headline: 'Workflow cannot go on', sentence: 'The first line.', note: 'In Job ▾: restart the job, or abort it.', own: STARTS_AGAIN }],
+  ['workflow_sandbox_unavailable', {}, {}, { headline: 'Workflow sandbox unavailable', sentence: 'The workflow command sandbox could not start.', first: HERE, choices: [AGAIN] }],
+  ['sandbox_integrity_changed', {}, {}, {
+    headline: 'Protected files changed', sentence: 'A workflow command changed a protected file (.git, the agent configuration, a workflow or skill file).', first: 'Check the worktree.', choices: [AGAIN],
+  }],
+  ['builtin_unavailable', {}, {}, { headline: 'Workflow builtin unavailable', sentence: 'The workflow builtin lacks the required capability.', choices: [AGAIN] }],
+  ['hook_failed', {}, {}, { headline: 'Workflow hook failed', first: 'Check the hook configuration.', note: 'In Job ▾: restart the job, or abort it.', own: STARTS_AGAIN }],
+  ['design_proof_required', {}, {}, { headline: 'Design proof required', sentence: 'The first line.', note: 'In Job ▾: restart the job, or abort it.', own: STARTS_AGAIN }],
+  ['serve_restarted', {}, {}, { headline: 'Interrupted by a restart', sentence: 'sf serve restarted while iteration 2 ran.', choices: [GO_ON], own: STARTS_AGAIN }],
+  ['mr_serve_restarted', {}, {}, { headline: 'MR preparation interrupted', sentence: 'The MR preparation was interrupted.', choices: [PREPARES, REVIEWS] }],
+  ['mr_interrupted', {}, {}, { headline: 'MR preparation interrupted', sentence: 'The MR preparation was interrupted.', choices: [PREPARES, REVIEWS] }],
+  ['mr_serve_restarted', { mr_conflict_turn: true }, {}, { headline: 'MR preparation interrupted', sentence: 'The MR preparation was interrupted.', choices: [REVIEWS] }],
+  ['session_failed', { message: "You've hit your limit · resets 3am (Europe/Sofia)" }, {}, {
+    headline: 'Usage limit reached', sentence: 'The Claude usage limit was reached; it resets at 3am (Europe/Sofia).', note: 'Tell the Implementer to go on after that.', choices: [GO_ON],
+  }],
+  ...['session_failed', 'turn_failed', 'permission_mode_mismatch'].map((code): [string, Record<string, unknown>, Record<string, unknown>, Told] => [code, {}, {}, {
+    headline: 'Implementer session failed', sentence: "The Implementer's session failed: The first line.", note: 'You can also restart the job in Job ▾.', choices: [GO_ON], own: STARTS_AGAIN,
+  }]),
+  ['sandbox_unavailable', {}, {}, { headline: 'Sandbox unavailable', sentence: "The Implementer's sandbox could not start: The first line.", first: HERE, choices: [GO_ON] }],
+  ['publish_failed', {}, {}, {
+    headline: 'Iteration not published', sentence: 'The factory could not publish the Report and Patch of iteration 2.', choices: [['Tell it to go on', 'The Implementer works on from here, and the factory tries to publish again.']],
+  }],
+  ['mr_conflict', { base: 'develop', message: 'The rebase had conflicts in a.ts, lib/b.ts; the Implementer left markers. The rebase was aborted.' }, {}, {
+    headline: 'Rebase conflict', sentence: 'The change conflicts with develop.', shows: 'a.tslib/b.ts', choices: [['Tell it how', SEND[1]]],
+  }],
+  ['tool_stalled', {}, {}, { headline: 'Command hung', sentence: 'A command of the Implementer hung twice in iteration 2.', choices: [['Tell it how', SEND[1]], GO_ON] }],
+  ['implementer_question', { message: 'Which language?\nThe Task names two.' }, {}, { headline: 'Question for you before any change', sentence: 'Which language?\nThe Task names two.', choices: [SEND] }],
+  ['implementer_question', { message: '' }, {}, { headline: 'Question for you before any change', sentence: 'The Implementer changed nothing and asks you something. Read the question and answer with Send.', choices: [SEND] }],
+  ...['mr_text_missing', 'mr_text_invalid'].map((code): [string, Record<string, unknown>, Record<string, unknown>, Told] => [code, {}, {}, {
+    headline: 'MR text missing or invalid', sentence: "The Implementer's MR text is missing or breaks a rule: The first line.", note: 'Tell the Implementer to write it again.', choices: [SEND],
+  }]),
+  ['mr_empty', {}, {}, { headline: 'Nothing to commit', sentence: 'The reviewed change has nothing to commit against main.', note: 'Tell the Implementer what is missing.', choices: [SEND] }],
+  ['unreviewed_change', {}, {}, { headline: 'Changed after review', sentence: 'The worktree changes at every MR preparation, after the review.', note: 'Tell the Implementer how to leave it as reviewed.', choices: [SEND] }],
+  ...['mr_commit_failed', 'mr_rebase_failed', 'mr_failed'].map((code): [string, Record<string, unknown>, Record<string, unknown>, Told] => [code, {}, {}, {
+    headline: 'MR preparation failed', sentence: 'The MR preparation failed: The first line.', choices: [PREPARES, REVIEWS],
+  }]),
+  // It shares the row of mr_failed, and its Retry is a new review: the line and the server's message agree.
+  ['last_review_failed', { message: LAST_REVIEW_FAILED }, {}, {
+    headline: 'MR preparation failed', sentence: `The MR preparation failed: ${LAST_REVIEW_FAILED}`, choices: [['Try again', 'Runs the last review again, then goes on with the MR preparation.'], REVIEWS],
+  }],
+  ['mr_failed', { mr_conflict_turn: true }, {}, { headline: 'MR preparation failed', sentence: 'The MR preparation failed: The first line.', choices: [REVIEWS] }],
+  ['builds_on_not_ready', {}, {}, { headline: 'The part it builds on is being changed', sentence: 'The MR preparation waits for the part this one builds on: The first line.', choices: [AGAIN, GO_ON] }],
+  ['guard_hit', {}, {}, { headline: 'Guard stopped the MR', sentence: 'The guard stopped MR preparation: The first line.', choices: [AGAIN, SEND] }],
+  ['fetch_failed', {}, {}, { headline: 'Fetch failed', sentence: 'Git could not fetch main from origin after the clean review.', first: 'Wait until the network is back.', choices: [PREPARES] }],
+  ['fetch_failed', { mr_conflict_turn: true }, {}, { headline: 'Fetch failed', sentence: 'Git could not fetch main from origin after the clean review.', first: 'Wait until the network is back.', choices: [REVIEWS] }],
+  ['worktree_remove_failed', { worktree: '/wt/T-1' }, {}, {
+    headline: 'Worktree not removed', sentence: 'The branch is prepared, but its worktree could not be removed: The first line.', first: 'Remove it by hand./wt/T-1', choices: [GO_ON],
+  }],
+  ['mr_push_failed', { prepared_commit: 'b'.repeat(40), worktree: null }, {}, {
+    headline: 'Push failed', sentence: 'The push of T-1-demo failed: The first line.', first: 'Fix the cause.', choices: [['Push again on the Merge request screen', 'Opens Merge request so you can review and push again.']],
+  }],
+  ['mr_push_protected', {}, {}, { headline: 'Push refused', sentence: 'The factory never pushes to T-1-demo.', first: 'Rename the branch on the Merge request screen, or abort.' }],
+  ['tests_failed', { message: TESTS_FAILED_MESSAGE }, reviewedBy(CLEAN), {
+    headline: 'Tests keep failing', sentence: "The workspace's tests still fail after the Tests Fix rounds (exit 1).", choices: [['Accept and prepare MR', 'Goes on to the merge request without passing tests.'], SEND],
+  }],
+  ['tests_failed', { message: TESTS_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, reviewedBy(CLAUDE_FIX), {
+    headline: 'Tests keep failing', sentence: "The workspace's tests still fail after the Tests Fix rounds (timed out after 30 min).", choices: [SEND],
+  }],
+  // A check that could not run says its cause. Without a Retry the card has no such button.
+  ['tests_unavailable', { message: TESTS_UNAVAILABLE_ON_WORKFLOW, mr_conflict_turn: true }, {}, { headline: 'Tests could not run', sentence: "The workspace's tests could not run: bwrap is not installed.", first: HERE, choices: [SEND] }],
+  ['tests_unavailable', { message: TESTS_UNAVAILABLE_ON_WORKFLOW }, reviewedBy(CLEAN), { headline: 'Tests could not run', sentence: "The workspace's tests could not run: bwrap is not installed.", first: HERE, choices: [AGAIN, SEND] }],
+  ['tests_unavailable', { message: NO_TESTS }, reviewedBy(CLEAN), {
+    headline: 'The tests could not run', sentence: 'app has no test command, so the factory cannot check the change.',
+    first: 'Give the workspace its test commandAdd a test_command for app to workspaces.json on the factory’s machine."test_command": "npm test"Copy the line',
+    choices: [['Run the tests', 'Runs the tests for this change.'], SEND],
+  }],
+  ['e2e_failed', { message: E2E_FAILED_MESSAGE }, reviewedBy(CLEAN), {
+    headline: 'E2E specs keep failing', sentence: "The workspace's e2e specs still fail after the E2E Fix rounds (exit 1).", choices: [['Accept and prepare MR', 'Goes on to the merge request without passing e2e specs.'], SEND],
+  }],
+  ['e2e_failed', { message: E2E_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, reviewedBy(CLAUDE_FIX), {
+    headline: 'E2E specs keep failing', sentence: "The workspace's e2e specs still fail after the E2E Fix rounds (timed out after 30 min).", choices: [SEND],
+  }],
+  ['e2e_unavailable', { message: E2E_UNAVAILABLE_ON_WORKFLOW, mr_conflict_turn: true }, {}, {
+    headline: 'E2E specs could not run', sentence: "The workspace's e2e specs could not run: the backend did not answer on port 8080.", first: HERE, choices: [SEND],
+  }],
+  ['e2e_unavailable', { message: E2E_UNAVAILABLE_ON_WORKFLOW }, reviewedBy(CLEAN), {
+    headline: 'E2E specs could not run', sentence: "The workspace's e2e specs could not run: the backend did not answer on port 8080.", first: HERE, choices: [AGAIN, SEND],
+  }],
+  ['command_unavailable', { message: COMMAND_UNAVAILABLE_MESSAGE }, reviewedBy(CLEAN), {
+    headline: 'A command could not run', sentence: 'A command of the workspace could not run: the dependencies are not installed (exit 127).', first: HERE, choices: [AGAIN],
+  }],
+  // A code that the page does not know gets no action of the page's own.
+  ['odd_code', {}, {}, { headline: 'Stopped', sentence: 'The job stopped: The first line.', choices: [SEND] }],
 ];
 
+// The stop of the entry of 10:09 with this code: the Stream's entry and the detail are of one stop by their
+// time and their recorded code.
 function stopped(code: string, extra: Record<string, unknown>): Row {
   const { message, ...rest } = extra;
-  return job('needs_human', { error: { code, message: typeof message === 'string' ? message : 'The first line.\nThe second line.' }, ...rest });
+  return job('needs_human', { error: { code, message: typeof message === 'string' ? message : 'The first line.\nThe second line.' }, updated_at: at(9), ...rest });
 }
 
-test('stream client: the stop block of every needs_human code: its label (a decision never as an error), the reason and the code, the sentence, what it shows inline and the composer\'s buttons', async () => {
-  for (const [code, jobExtra, detailExtra, label, sentence, inline, buttons] of STOPS) {
+// The part of the card with the prerequisites: the first of its two parts, or the one instruction alone.
+function firstPart(page: Page): string | undefined {
+  const parts = page.$('stopblock').querySelectorAll('.stop-part');
+  if (parts.length === 0) {
+    return part(page, 'stop-first');
+  }
+  assert.deepEqual([parts.length, parts[1]!.children[0]!.textContent], [2, '2. Go on']);
+  const [title, ...rest] = parts[0]!.children.map((child) => child.textContent);
+  assert.match(title!, /^1\. /);
+  return `${title!.slice(3)}${rest.join('')}`;
+}
+
+test('stream client: the card of every needs_human code: its headline, its sentence, what comes first, what each choice does in the server\'s order, and the folded message with the code; Restart… and Abort… are in Job ▾', async () => {
+  const covered = new Set([...STOPS, ...CARDS].map(([code, extra]) => canonicalStop(code, typeof extra.message === 'string' ? extra.message : 'x', new Date())));
+  assert.deepEqual(Object.keys(STOP_ROWS).filter((code) => !covered.has(code as keyof typeof STOP_ROWS)), []);
+  for (const [code, jobExtra, detailExtra, told] of STOPS) {
     // The jobs payload and the detail as the server sends them: the same availability, with the detail's
     // reviews.
     const given = detail(stopped(code, jobExtra), detailExtra);
@@ -1236,28 +1416,33 @@ test('stream client: the stop block of every needs_human code: its label (a deci
     const page = await withEntries(row, given, entries);
     const block = page.$('stopblock');
     const name = `${code} ${JSON.stringify(jobExtra)}`;
-    assert.equal(block.parentNode!.parentNode, entryOf(page, '2'), name);
-    assert.equal(block.className, 'block stop', name);
-    const pill = byClass(block, 'verdict')[0]!;
-    assert.deepEqual([pill.textContent, pill.className], [label, label === 'Your decision' ? 'verdict fix' : 'verdict stop'], name);
-    assert.equal((block.children[0] as FakeElement).children.at(-1)!.textContent, code, name);
-    if (code === 'command_unavailable') {
-      assert.equal(block.children[0]!.textContent, 'StoppedA command could not runcommand_unavailable', name);
+    // The last of the Stream, after the rounds, and the one card of this stop.
+    assert.deepEqual([block.closest('li.e') === entryOf(page, '2'), page.$('stream').children.at(-1) === entryOf(page, '2'), nodes(page).filter((node) => node.dataset.k === '2').length], [true, true, 1], name);
+    assert.deepEqual([part(page, 'stop-head'), part(page, 'stop-sentence'), firstPart(page)], [told.headline, told.sentence, told.first], name);
+    assert.equal(children(block).find((child) => child.className === 'stop-note')?.textContent, told.note, name);
+    assert.equal(children(block).find((child) => child.className === 'findings' || child.className === 'flinks')?.textContent, told.shows, name);
+    // The choices with their lines, the first one primary. A line is the description of its button.
+    assert.deepEqual(choices(page), told.choices ?? [], name);
+    assert.equal(inCard(page).filter((node) => node.className.includes('primary')).length, told.choices === undefined ? 0 : 1, name);
+    assert.equal(inCard(page)[0]?.className, told.choices === undefined ? undefined : 'btn primary', name);
+    for (const node of inCard(page).filter((each) => each.id !== '')) {
+      assert.equal(page.$(node.getAttribute('aria-describedby')!).textContent, choices(page).find(([label]) => label === node.textContent)![1], name);
     }
-    assert.equal((block.children[1] as FakeElement).textContent, sentence, name);
-    assert.match((block.children as FakeElement[]).slice(2).map((child) => child.textContent).join(''), inline, name);
-    // Restart… and Abort… are the header's Job ▾, in the stop's own words; the composer has the rest, the first primary.
-    const own: string[] = buttons.filter((label) => label === 'Restart…' || label === 'Abort…');
-    assert.deepEqual(labels(page), buttons.filter((label) => !own.includes(label)), name);
-    assert.equal(acts(page)[0]?.className, own.length === buttons.length ? undefined : 'btn primary', name);
-    assert.deepEqual(page.$('jhead').querySelectorAll('.job-menu [role="menuitem"]').map((item) => [item.textContent, item.className]),
-      own.map((label) => [label, label === 'Abort…' ? 'ho-item danger' : 'ho-item']), name);
-    // The composer says the sentence too; the header the code beside the title.
-    assert.equal(page.$('composer-sentence').children[0]!.textContent, sentence, name);
+    // The field stands with the choices that take words, and nowhere without one.
+    const takesWords = (told.choices ?? []).some(([label]) => ['Send', 'Tell it how', 'Tell it to go on', 'Yes', 'It passed'].includes(label));
+    assert.deepEqual([block.contains(page.$('msg')), page.$('msg').hidden], [takesWords, !takesWords], name);
+    // Below the Stream stands no second decision: no sentence, field or choice.
+    assert.deepEqual([page.$('composer').querySelector('.crow')!.hidden, page.$('acts').children.length, page.$('composer-sentence').textContent], [true, 0, ''], name);
+    assert.deepEqual(page.$('jhead').querySelectorAll('.job-menu [role="menuitem"][data-act]').filter((item) => ['restart', 'abort'].includes(item.dataset.act!)).map((item) => [item.textContent, item.className]),
+      (told.own ?? ['Abort…']).map((label) => [label, label === 'Abort…' ? 'ho-item danger' : 'ho-item']), name);
+    // The folded message has what was recorded, with the code.
+    const recorded = (row.error as { message: string }).message;
+    assert.deepEqual([(page.$('stop-message') as unknown as { open: boolean }).open, page.$('stop-message').querySelectorAll('pre').at(-1)?.textContent, part(page, 'stop-code')], [false, recorded === '' ? undefined : recorded, code], name);
     // An earlier stop is a plain stop block with its message and what became of it, never the live one.
-    assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock')], ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: The Implementer starts.', null], name);
+    assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock'), entryOf(page, '0').querySelectorAll('button, input, textarea').length],
+      ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: The Implementer starts.', null, 0], name);
     // A decision shows no error anywhere on the page.
-    if (label === 'Your decision') {
+    if (row.stop_kind === 'decision') {
       assert.equal(page.$('stream').all().filter((element) => element.classList.contains('verdict') && element.classList.contains('stop')).length, 1, name);
       assert.ok(page.$('list-you').all().every((element) => !element.classList.contains('err')), name);
     }
@@ -1271,55 +1456,50 @@ const explanationOf = (row: Row) => ({
 });
 const children = (node: FakeElement): FakeElement[] => node.children as FakeElement[];
 
-// Stops at a step after Implement: the server's message, its headline, and the lines before the last one.
+// Stops at a step after Implement: the server's message and its headline.
 const ENOSPC = new Error('ENOSPC: no space left on device, write');
 const LINES = new Error('The checkpoint could not be written:\n  the disk is full\n\n  at open');
-const TIMED_OUT = 'The step human_review failed: It timed out.';
 const rowEnds = (extra: Partial<RowEnd> = {}): RowEnd => ({ left: [], asked: [], changes: 0, mixed: false, halted: false, ...extra });
-const NEXT_STOPS: ReadonlyArray<readonly [message: string, reason: string, before: string]> = [
-  [ownStepFailed('human_review', 'It timed out.', { asked: true, left: true }), 'Human review could not run', TIMED_OUT],
-  [ownStepFailed('count_letters', 'The workflow command sandbox could not start.', { left: true, mixed: true }), 'Count letters could not run', 'The step count_letters failed: The workflow command sandbox could not start.'],
-  [applying(waitingStop(ENOSPC, ownStepFailed('human_review', 'It timed out.')).message), 'Human review could not run', `${applying(ENOSPC.message)}\n${TIMED_OUT}`],
-  [applying(waitingStop(LINES, ownStepFailed('human_review', 'It timed out.', { mixed: true, asked: true })).message), 'Human review could not run', `${applying(LINES.message)}\n${TIMED_OUT}`],
-  [applying(waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ left: ['ui-check'], mixed: true }))).message), 'The answer of Publish greeting is saved', applying(ENOSPC.message)],
-  [waitingStop(LINES, answerNext('human_review', 2, rowEnds({ left: ['ui-check'], asked: ['human_review'], changes: 2 }))).message, 'The answer of Human review is saved', LINES.message],
-  [waitingStop(ENOSPC, answerNext('human_review', 0)).message, 'The answer of Human review is saved', ENOSPC.message],
-  [waitingStop(LINES, answerNext('human_review', 0, rowEnds())).message, 'The answer of Human review is saved', LINES.message],
-  [applying(waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ mixed: true }))).message), 'The answer of Publish greeting is saved', applying(ENOSPC.message)],
-  [waitingStop(ENOSPC, answerNext('count_letters', 0, rowEnds({ left: ['publish_greeting'], asked: ['count_letters'], changes: 1, mixed: true }))).message, 'The answer of Count letters is saved', ENOSPC.message],
-  [applying(waitingStop(LINES, answerNext('human_review', 1)).message), '1 change was not sent', applying(LINES.message)],
-  [waitingStop(ENOSPC, answerNext('ui-check', 0, rowEnds({ asked: ['human_review'], changes: 3 }))).message, '3 changes were not sent', ENOSPC.message],
-  [applying(waitingStop(LINES, answerNext('publish_greeting', 0, rowEnds({ asked: ['count_letters', 'publish_greeting'], changes: 2, mixed: true }))).message), '2 changes were not sent', applying(LINES.message)],
+const NEXT_STOPS: ReadonlyArray<readonly [message: string, reason: string]> = [
+  [ownStepFailed('human_review', 'It timed out.', { asked: true, left: true }), 'Human review could not run'],
+  [ownStepFailed('count_letters', 'The workflow command sandbox could not start.', { left: true, mixed: true }), 'Count letters could not run'],
+  [applying(waitingStop(ENOSPC, ownStepFailed('human_review', 'It timed out.')).message), 'Human review could not run'],
+  [applying(waitingStop(LINES, ownStepFailed('human_review', 'It timed out.', { mixed: true, asked: true })).message), 'Human review could not run'],
+  [applying(waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ left: ['ui-check'], mixed: true }))).message), 'The answer of Publish greeting is saved'],
+  [waitingStop(LINES, answerNext('human_review', 2, rowEnds({ left: ['ui-check'], asked: ['human_review'], changes: 2 }))).message, 'The answer of Human review is saved'],
+  [waitingStop(ENOSPC, answerNext('human_review', 0)).message, 'The answer of Human review is saved'],
+  [waitingStop(LINES, answerNext('human_review', 0, rowEnds())).message, 'The answer of Human review is saved'],
+  [applying(waitingStop(ENOSPC, answerNext('publish_greeting', 0, rowEnds({ mixed: true }))).message), 'The answer of Publish greeting is saved'],
+  [waitingStop(ENOSPC, answerNext('count_letters', 0, rowEnds({ left: ['publish_greeting'], asked: ['count_letters'], changes: 1, mixed: true }))).message, 'The answer of Count letters is saved'],
+  [applying(waitingStop(LINES, answerNext('human_review', 1)).message), '1 change was not sent'],
+  [waitingStop(ENOSPC, answerNext('ui-check', 0, rowEnds({ asked: ['human_review'], changes: 3 }))).message, '3 changes were not sent'],
+  [applying(waitingStop(LINES, answerNext('publish_greeting', 0, rowEnds({ asked: ['count_letters', 'publish_greeting'], changes: 2, mixed: true }))).message), '2 changes were not sent'],
 ];
 
-test('stream client: a stop at a step after Implement says what happened, then the last line of the server\'s message and once the lines before it, in the block and in the Details of an explanation, without the error of the iteration\'s own review; the button under the message box is Retry review and asks for that', async () => {
+test('stream client: a stop at a step after Implement says what happened, then the last line of the server\'s message, with and without an explanation; the folded message is the whole one, without the error of the iteration\'s own review; the button is Retry review, its line says what it does there, and it asks for that', async () => {
   // The review of the same iteration failed earlier, with an error of its own.
   const failed = { iterations: [iteration(1, { review: { reviewer: 'claude', error: 'Overloaded.', ...times } })] };
-  for (const [message, reason, before] of NEXT_STOPS) {
+  const does = (sentence: string): string => (sentence.includes('runs it again') ? 'Runs the review again.' : sentence.includes('sends them') ? 'Sends the changes to the Implementer.'
+    : `Goes on with ${/goes on with ([^.]+)\./.exec(sentence)![1]!}.`);
+  for (const [message, reason] of NEXT_STOPS) {
     const sentence = message.split('\n').at(-1)!;
     const row = stopped('review_failed', { message });
     const entries = [state('1', 'starting', 'working'), state('2', 'awaiting_review', 'needs_human', 'review_failed', message, 9)];
-    const page = await withEntries(row, detail(row, failed), entries);
-    const block = page.$('stopblock');
-    assert.deepEqual(children(block).map((child) => [child.className, child.textContent]), [['bh', `Stopped${reason}review_failed`], ['', sentence], ['raw', before]], message);
-    assert.deepEqual([page.$('composer-sentence').children[0]!.textContent, labels(page)], [sentence, ['Retry review', 'Send']], message);
-    // An explanation takes the place of these words, and its Details have them.
-    const explained = await withEntries(row, detail(row, { ...failed, explanation: explanationOf(row) }), entries);
-    assert.deepEqual([byClass(explained.$('stopblock'), 'raw').length, explained.$('stopblock').textContent.includes(sentence)], [0, false], message);
-    buttonIn(explained.$('stopblock'), 'Details').click();
-    const [details] = byClass(explained.$('stopblock'), 'stop-details');
-    assert.deepEqual(children(details!).map((child) => [child.className, child.textContent]), [['', sentence], ['raw', before]], message);
-    assert.deepEqual(labels(explained), ['Retry review', 'Send'], message);
+    for (const shown of [detail(row, failed), detail(row, { ...failed, explanation: explanationOf(row) })]) {
+      const page = await withEntries(row, shown, entries);
+      assert.deepEqual([part(page, 'stop-head'), part(page, 'stop-sentence')], [reason, sentence], message);
+      // Only a sandbox that did not start needs the reader on the factory's machine first.
+      const refusal = /The workflow \w+ sandbox could not start[^\n]*/.exec(message)?.[0];
+      assert.equal(firstPart(page), refusal === undefined ? undefined : `${HERE}${refusal}`, message);
+      assert.deepEqual(page.$('stop-message').children.map((child) => child.textContent), ['The factory’s message', message, 'review_failed'], message);
+      assert.deepEqual(choices(page), [['Retry review', does(sentence)], SEND], message);
+    }
   }
   const row = stopped('review_failed', { message: NEXT_STOPS[4]![0] });
   const page = await withEntries(row, detail(row), [state('2', 'awaiting_review', 'needs_human', 'review_failed', NEXT_STOPS[4]![0], 9)]);
   act(page, 'Retry review').click();
   await page.flush();
   assert.deepEqual(sent(page).map(([path]) => path), ['review']);
-  // An answer without an error in front of it leaves no empty lines under the sentence.
-  const bare = stopped('review_failed', { message: waitingStop('', answerNext('human_review', 0)).message });
-  const alone = await withEntries(bare, detail(bare), [state('2', 'awaiting_review', 'needs_human', 'review_failed', 'x', 9)]);
-  assert.deepEqual(byClass(alone.$('stopblock'), 'raw').length, 0);
 });
 
 test('stream client: an earlier stop at a step after Implement has the headline of what happened with its saved message and what became of it; one whose message was cut before its end keeps the words from before', async () => {
@@ -1368,30 +1548,40 @@ const CARDS: Array<[string, Record<string, unknown>, Record<string, unknown>, st
     ['Fix ticked (2)', 'Accept the risk…', 'Send', 'Tell it to go on'], ['Restart…', 'Abort…']],
 ];
 
+// Their headline and their sentence.
+const CARD_WORDS: Readonly<Record<string, [string, string]>> = {
+  escalated: ['Question for you', 'The Implementer asks you about 1 finding.'],
+  review_disputed: ['A reviewer disputes a contest', 'A reviewer reopened 1 finding the Implementer contested.'],
+  review_churn: ['Fixes keep making findings', 'The fixes keep making new findings (1 open).'],
+  gate_rounds: ['Codex round limit reached', 'Codex kept asking for fixes that did not bring the open findings down.'],
+  gate_budget: ['Codex token budget used up', 'The Codex gate used the token budget of this change.'],
+  iteration_limit: ['Fix round limit reached', 'The last Fix rounds did not bring the open findings down.'],
+};
+
 const card = (page: Page): FakeElement => page.$('stopblock');
-const cardButtons = (page: Page): string[] => card(page).querySelector('.sf-acts')!.children.map((node) => node.textContent);
+const cardButtons = (page: Page): string[] => labels(page);
 const findingRows = (page: Page): Array<[string, boolean | null]> => card(page).querySelectorAll('li.sf-finding').map((item) => {
   const box = item.querySelector('input[type="checkbox"]');
   return [item.querySelector('.sf-body')!.textContent, box === null ? null : box.checked === true];
 });
 
-test('stop card: each of the six stops ends its round with "Stopped: needs your call", its reason and recorded limit, Claude\'s clean review, each offered finding once, the card\'s actions; the composer\'s field, Send and Accept are the card\'s; Job ▾ keeps Abort and Restart', async () => {
+test('stop card: each of the six stops says its reason and recorded limit, Claude\'s clean review, each offered finding once and the card\'s actions with their lines; no field and no choice stand below the Stream; Job ▾ keeps Abort and Restart', async () => {
   for (const [code, jobExtra, detailExtra, lead, findings, buttons, own] of CARDS) {
     const row = stopped(code, jobExtra);
     const entries = [state('0', 'working', 'needs_human', 'serve_restarted', 'An earlier stop.'), state('1', 'starting', 'working'), state('2', 'working', 'needs_human', code, 'x', 9)];
     const page = await withEntries(row, detail(row, detailExtra), entries);
-    assert.equal(card(page).parentNode!.parentNode, entryOf(page, '2'), code);
-    assert.equal(card(page).className, 'block stop sf-card', code);
-    assert.equal(card(page).querySelector('.bh')!.textContent, 'Stopped: needs your call', code);
+    assert.equal(card(page).closest('li.e'), entryOf(page, '2'), code);
+    assert.deepEqual([part(page, 'stop-head'), part(page, 'stop-sentence')], CARD_WORDS[code], code);
     assert.equal(card(page).querySelector('.sf-lead')!.textContent, lead, code);
     assert.deepEqual(findingRows(page), findings, code);
     assert.deepEqual(cardButtons(page), buttons, code);
     // Unticked findings become accepted risks: said on the five Fix stops, not on a churn stop.
     assert.equal(card(page).all().some((node) => node.textContent === 'Unticked findings become accepted risks.'), code !== 'review_churn', code);
-    assert.equal((card(page).querySelector('#sf-note') as unknown as { placeholder: string }).placeholder, code === 'review_churn' ? 'Note (optional)' : 'How to fix them (optional)', code);
-    // The composer: no field, no Send, no Accept; its row hidden; Job ▾ holds the job's own actions.
-    assert.deepEqual([page.$('msg').hidden, labels(page), page.$('composer').querySelector('.crow')!.hidden], [true, [], true], code);
-    assert.deepEqual(jobItems(page), own, code);
+    assert.ok(choices(page).every(([, line]) => line !== ''), code);
+    assert.equal(card(page).querySelector('label[for="sf-note"], .stop-label')!.textContent, code === 'review_churn' ? 'A note for the settlement, or a message for Send' : 'How to fix them, or a message for Send', code);
+    // Below the Stream: no field, no Send, no Accept; Job ▾ holds the job's own actions.
+    assert.deepEqual([page.$('msg').hidden, page.$('acts').children.length, page.$('composer').querySelector('.crow')!.hidden], [true, 0, true], code);
+    assert.deepEqual(jobItems(page).filter((label) => STARTS_AGAIN.includes(label)), own, code);
     // An earlier stop shows its reason, its message and what became of it, never the card.
     assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock')], ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: The Implementer starts.', null], code);
   }
@@ -1579,22 +1769,31 @@ test('stop card: Accept the risk… asks "Continue with N unapplied findings?" w
   assert.deepEqual(sent(page), [['accept', {}]]);
 });
 
-test('stream client (SF-203): a simplify_offered stop under a written explanation keeps its suggestions (with their file buttons) in sight and Skip, primary, in the composer (no Simplify: sf simplify only); Details holds the sentence and the raw message', async () => {
+test('stream client (SF-203): a simplify_offered stop keeps its sentence and its suggestions (with their file buttons) in sight under a written explanation, and Skip, primary (no Simplify: sf simplify only)', async () => {
   const row = stopped('simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } });
   const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })], explanation: explanationOf(row) }), [state('2', 'working', 'needs_human', 'simplify_offered', 'x', 9)]);
   const block = page.$('stopblock');
-  assert.deepEqual(children(block).map((child) => child.className), ['bh', 'explain', 'findings', 'linkish']);
-  assert.match(children(block)[2]!.textContent, /^#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/);
+  assert.deepEqual(children(block).map((child) => child.className).slice(0, 6), ['stop-head', 'stop-sentence', 'explain', 'findings', 'stop-note', 'stop-choice']);
+  assert.equal(part(page, 'stop-sentence'), 'The simplification pass suggests 1 change (saves about 3 lines).');
+  assert.match(children(block)[3]!.textContent, /^#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/);
   assert.ok(byClass(block, 'pathlink').length === 1);
   assert.deepEqual(acts(page).map((node) => [node.textContent, node.className]), [['Skip', 'btn primary'], ['Send', 'btn']]);
   // Skip asks first, its suggestions listed for a follow-up.
   act(page, 'Skip').click();
   assert.deepEqual([page.$('confirm-ok').textContent, page.$('confirm-items-title').textContent], ['Skip and prepare the MR', 'Suggestions of the simplification pass (1):']);
   page.$('confirm-cancel').click();
-  buttonIn(page.$('stopblock'), 'Details').click();
-  await page.flush();
-  const more = byClass(page.$('stopblock'), 'stop-details')[0]!;
-  assert.deepEqual(children(more).map((child) => child.textContent), ['The simplification pass suggests 1 change (saves about 3 lines). Skip here, or run sf simplify.', 'The first line.\nThe second line.']);
+  // The count and the savings are the Board row's, for the stop that the detail stands at alone.
+  for (const [other, sentence] of [
+    [{}, 'The simplification pass suggests 1 change (saves about 3 lines).'], [{ updated_at: at(20) }, 'The simplification pass suggests changes.'],
+    [{ error: { code: 'simplify_other', message: 'x' } }, 'The simplification pass suggests changes.'],
+  ] as const) {
+    const { stop: _stop, ...bare } = row;
+    const shown = await withEntries({ ...row, ...other }, detail(bare as Row, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }), []);
+    assert.equal(part(shown, 'stop-sentence'), sentence, JSON.stringify(other));
+  }
+  // A row of another run of the ticket takes the detail of the old one away, and its card with it.
+  const rerun = await withEntries({ ...row, created_at: at(1) }, detail(row, {}), []);
+  assert.equal(rerun.document.getElementById('stopblock'), null);
 });
 
 test('stream client (SF-128): a test run is one entry, running and then its result joined by run, its output behind the toggle; an Accept shows on its own; the Accept confirmation names the command', async () => {
@@ -1829,8 +2028,8 @@ test('stream client: the stop moves with the job: it is live only while the job 
   assert.match(byClass(entryOf(page, '2'), 'stop')[0]!.textContent, /You had R2 fixed\.$/);
   // A later stop is the live one; the earlier stays plain.
   page.streams.at(-1)!.emit('entries', { line: 3, entries: [state('3', 'working', 'needs_human', 'max_turns', 'Turns.', 20)] });
-  await update(page, stopped('max_turns', {}));
-  assert.equal(page.$('stopblock').parentNode!.parentNode, entryOf(page, '3'));
+  await update(page, stopped('max_turns', { updated_at: at(20) }));
+  assert.equal(page.$('stopblock').closest('li.e'), entryOf(page, '3'));
   assert.equal(entryOf(page, '2').querySelector('#stopblock'), null);
 });
 
@@ -1839,7 +2038,7 @@ test('stream client: a live redraw keeps the focus on the Stream\'s control it w
   const ledger = [ledgerEntry('R1', 'contested', { response: 'Done.' }), ledgerEntry('R2', 'contested', { response: 'Done.' })];
   const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN })], ledger }), [state('2', 'working', 'needs_human', 'review_churn', 'x', 9)]);
   const finding = (id: string): FakeElement => page.$('stopblock').all().find((element) => element.dataset.id === id)!;
-  // The focus as its finding's id and its text or field, so a failure prints a string.
+  // The focus as its finding's id ("-" outside of one) and its text or field, so a failure prints a string.
   const focused = (): string => {
     const active = page.document.activeElement;
     return active === null ? '' : `${active.closest('[data-id]')?.dataset.id ?? '-'} ${active.tagName} ${active.id || (active.dataset.cfile ?? active.textContent)}`;
@@ -1869,17 +2068,21 @@ test('stream client: a live redraw keeps the focus on the Stream\'s control it w
     Object.assign(note, { selectionStart: 3, selectionEnd: 7 });
     await live();
     const box = page.$('sf-note') as FakeElement & { selectionStart?: number; selectionEnd?: number };
-    assert.deepEqual([focused(), box.value, box.selectionStart, box.selectionEnd, page.document.activeElement === note], ['r1 TEXTAREA sf-note', 'English only.', 3, 7, false]);
+    assert.deepEqual([focused(), box.value, box.selectionStart, box.selectionEnd, page.document.activeElement === note], ['- TEXTAREA sf-note', 'English only.', 3, 7, true]);
+    // A new drawing of the card itself makes its nodes again.
+    await update(page, row, detail(row, { iterations: [iteration(1, { review: CLEAN })], ledger, explanation: explanationOf(row) }));
+    const drawn = page.$('sf-note') as FakeElement & { selectionStart?: number; selectionEnd?: number };
+    assert.deepEqual([focused(), drawn.value, drawn.selectionStart, drawn.selectionEnd, drawn === note], ['- TEXTAREA sf-note', 'English only.', 3, 7, false]);
   } finally {
     delete proto.setSelectionRange;
   }
   assert.equal(entryOf(page, String(line)) !== undefined, true);
 });
 
-test('stream client (SF-129): the composer shows the actions it receives, in their order, off with the received reason; the stop block offers settling for settle_ids only; pending and unresolved win over a received \'\'', async () => {
-  // A row whose actions no rule of the page would give a working job: the page renders them.
+test('stream client (SF-129): the card shows the actions it receives, in their order, off with the received reason, and offers settling for settle_ids only; pending and unresolved win over a received \'\'', async () => {
+  // A row whose actions no rule of the page would give this stop: the page renders them.
   const fed = (extra: Record<string, unknown> = {}): Row => ({
-    ...job('working'),
+    ...stopped('max_turns', {}),
     actions: [{ action: 'retry', label: 'Retry', primary: true, danger: false }, { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
     availability: { ...Object.fromEntries(ACTION_IDS.map((id) => [id, 'not from the page.'])), retry: '', say: '', abort: 'the server says no.' },
     ...extra,
@@ -2064,12 +2267,13 @@ test('stream client: each confirmation opens at the end of the record, immediate
     // The push, the merge request's creation and its merge confirm on the Merge request screen
     // (test/merge-request-client.test.ts); a ready job's Stop… still confirms here.
     [job('ready_for_human_review'), {}, 'Stop…', 'Stop app/T-1?', 'Stop, keep the worktree', [['abort', { discard: false }]], () => undefined],
-    [stopped('gate_rounds', {}), { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] }, 'Accept and prepare MR', 'Accept and prepare MR app/T-1?', 'Accept and prepare the MR', [['accept', {}]], (page) => {
+    // Without an offer of findings the card has the accept of the stop itself.
+    [stopped('gate_rounds', {}), { stop_findings: null, iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] }, 'Accept and prepare MR', 'Accept and prepare MR app/T-1?', 'Accept and prepare the MR', [['accept', {}]], (page) => {
       assert.equal(page.$('confirm-items-title').textContent, 'Codex items that will not be applied (1):');
     }],
     // SF-131: after a fix verdict of Claude's too; the ledger's open findings alone go unapplied.
     [stopped('iteration_limit', {}), {
-      iterations: [iteration(1, { review: CLAUDE_FIX, gate: GATE_FIX })],
+      stop_findings: null, iterations: [iteration(1, { review: CLAUDE_FIX, gate: GATE_FIX })],
       // Neither a fix the user decided nor a disputed contest is an open entry (SF-131, rule 5).
       ledger: [ledgerEntry('R1', 'open'), ledgerEntry('R2', 'fixed'), ledgerEntry('R3', 'user_fix'), ledgerEntry('R4', 'contested', { dispute: { reviewer: 'codex', iteration: 1, reason: 'Still wrong.' } })],
     }, 'Accept and prepare MR', 'Accept and prepare MR app/T-1?', 'Accept and prepare the MR', [['accept', {}]], (page) => {
@@ -2077,7 +2281,7 @@ test('stream client: each confirmation opens at the end of the record, immediate
       assert.doesNotMatch(page.$('confirm-text').textContent, /Claude reviewed clean/);
       assert.equal(page.$('confirm-items-title').textContent, 'Open findings that will not be applied (1):');
     }],
-    [stopped('gate_rounds', { claude_review: false }), { iterations: [iteration(1, { gate: GATE_FIX })] }, 'Accept and prepare MR', 'Accept and prepare MR app/T-1?', 'Accept and prepare the MR', [['accept', {}]], (page) => {
+    [stopped('gate_rounds', { claude_review: false }), { stop_findings: null, iterations:[iteration(1, { gate: GATE_FIX })] }, 'Accept and prepare MR', 'Accept and prepare MR app/T-1?', 'Accept and prepare the MR', [['accept', {}]], (page) => {
       assert.match(page.$('confirm-text').textContent, /^Accepts iteration \d+, which only the Codex gate reviewed, over gate_rounds\. The factory commits it and rebases it onto main, and the branch comes back to you to approve\. The override is recorded in the job's history\.$/);
       assert.equal(page.$('confirm-items-title').textContent, 'Codex items that will not be applied (1):');
     }],
@@ -2192,8 +2396,8 @@ test('stream client: Send, Tell it to go on ("Go on." for an empty box where the
   assert.deepEqual(sent(offered), [['say', { message: 'Go on.' }]]);
   posts(offered)[0]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
   await offered.flush();
-  offered.$('msg').focus();
-  offered.key('Enter', { ctrlKey: true });
+  offered.$('sf-note').focus();
+  offered.key('Enter', { metaKey: true });
   await offered.flush();
   assert.deepEqual(sent(offered)[1], ['say', { message: 'Go on.' }]);
 });
@@ -2243,6 +2447,68 @@ test('stream client: an unknown outcome shows its warning; Refresh state shows o
   assert.equal(page.$('refresh-button').hidden, true);
   assert.match(page.$('action-doubt').textContent, /: it may have taken effect\. The state shown is current/);
   assert.deepEqual([act(page, 'Pause').disabled, posts(page).length], [false, 1]);
+});
+
+test('stream client: at a stop the warning of an unknown outcome and Refresh state stand in the card and the words stay; a refresh brings the choices back and sends nothing again', async () => {
+  const control = { held: false };
+  const row = stopped('max_turns', {});
+  const page = await openJob(row, detail(row), { 0: { entries: [], next: 0, end: true } }, () => undefined, control);
+  control.held = true;
+  const reads = (): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === 'api/jobs/app/T-1');
+  page.$('msg').value = 'Look at a.ts.';
+  page.$('msg').dispatch('input');
+  act(page, 'Tell it to go on').click();
+  await page.flush();
+  posts(page)[0]!.fail();
+  await page.flush();
+  reads().at(-1)!.fail();
+  await page.flush();
+  assert.match(page.$('action-doubt').textContent, /the current state could not be loaded/);
+  assert.deepEqual([card(page).contains(page.$('action-doubt')), card(page).contains(page.$('refresh-button')), page.$('refresh-button').hidden, page.$('msg').value], [true, true, false, 'Look at a.ts.']);
+  assert.deepEqual([act(page, 'Tell it to go on').disabled, posts(page).length], [true, 1]);
+  page.$('refresh-button').click();
+  await page.flush();
+  reads().at(-1)!.respond(200, detail(row));
+  await page.flush();
+  assert.deepEqual([act(page, 'Tell it to go on').disabled, page.$('refresh-button').hidden, page.$('msg').value, posts(page).length], [false, true, 'Look at a.ts.', 1]);
+});
+
+test('stream client: on the sample SF-5 the card ends the Stream, then the panel of the proposals stands, then an open question; an answer to the proposals posts their batch to decide, and the fix of ticked findings posts the offer to settle', async () => {
+  const sample = async (): Promise<Page> => {
+    const read = (path: string): unknown => {
+      const url = new URL(path, 'http://sample/');
+      const reply = fixtureReply(url.pathname, url.searchParams);
+      return reply?.kind === 'json' ? reply.body : undefined;
+    };
+    const page = await loadPage(STATIC_DIR, read);
+    page.location.hash = '#fixture/SF-5';
+    page.document.dispatch('DOMContentLoaded');
+    await page.flush();
+    for (const { event, data } of streamEvents('fixture/SF-5')) {
+      page.streams.at(-1)!.emit(event, data);
+    }
+    await page.flush();
+    return page;
+  };
+  const page = await sample();
+  const offer = (fixtureReply('/api/jobs/fixture/SF-5', new URLSearchParams()) as { body: { stop_findings: { offer_id: string; findings: Array<{ id: string; initially_ticked: boolean }> } } }).body.stop_findings;
+  assert.equal((page.$('stream').children.at(-1) as FakeElement).contains(card(page)), true);
+  act(page, 'Accept the risk…').click();
+  await page.flush();
+  const order = page.$('scrStream').all().map((node) => node.id).filter((id) => ['stopblock', 'workflow-confirmation', 'confirm'].includes(id));
+  assert.deepEqual([order, page.$('workflow-confirmation').hidden, page.$('confirm').hidden], [['stopblock', 'workflow-confirmation', 'confirm'], false, false]);
+  assert.equal(card(page).contains(page.$('workflow-confirmation')), false);
+  page.$('confirm-cancel').click();
+  const answers = page.$('workflow-confirmation').querySelectorAll('[data-wc]');
+  assert.deepEqual(answers.map((node) => node.textContent), ['Yes', 'No']);
+  answers[0]!.click();
+  await page.flush();
+  const bodies = (from: Page): Array<[string, unknown]> => posts(from).map((request) => [request.path.replace('api/jobs/fixture/SF-5/', ''), JSON.parse(request.body!)]);
+  assert.deepEqual(bodies(page), [['decide', { batch_id: 'b'.repeat(64), answer: 'yes' }]]);
+  const fixing = await sample();
+  fixing.$('sf-batch').click();
+  await fixing.flush();
+  assert.deepEqual(bodies(fixing), [['settle', { offer_id: offer.offer_id, selected_ids: offer.findings.filter((each) => each.initially_ticked).map(({ id }) => id) }]]);
 });
 
 test('stream client (SF-072): the park on a usage limit and the resume from it show the factory\'s line with the change as a tag', async () => {

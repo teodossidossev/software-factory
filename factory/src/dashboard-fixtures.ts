@@ -49,7 +49,7 @@ const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
   mr: { host: 'github', number: 42, url: 'https://example.invalid/fixture/pull/42', state: 'merged', merge_commit: BASE, merged_at: at('16:00', '2026-12-09') },
 });
 const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'needs_human', {
-  gate_tokens: 2_100_000, unusual: 'Out of the usual for its size: 2.1M Codex gate tokens (usual 600k) · 2 review findings', iteration: 3, claude_review: true, review: null, error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_kind: 'decision', stop_group: 'gate',
+  gate_tokens: 2_100_000, unusual: 'Out of the usual for its size: 2.1M Codex gate tokens (usual 600k) · 2 review findings', updated_at: STOP_STREAM.at(-1)!.ts!, iteration: 3, claude_review: true, review: null, error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_kind: 'decision', stop_group: 'gate',
   actions: [
     { action: 'accept', label: 'Accept and prepare MR', primary: true, danger: false }, { action: 'goon', label: 'Tell it to go on', primary: false, danger: false },
     { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true },
@@ -203,8 +203,7 @@ const JOBS: JobRow[] = [
   LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, COMMAND_FAILED, COMMAND_UNKNOWN, ASKING, JUDGED, AT_CAP, ANSWER_SAVED, LANDING, ...PREVIEW_JOBS,
 ];
 const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = {
-  ...Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD].map((row) => [row.ticket, heldStream(row)])), [ANSWER_SAVED.ticket]: heldStream(ANSWER_SAVED, ANSWER_SAVED_AT),
-  ...Object.fromEntries(GARDEN_UNTESTED.map((row) => [row.ticket, heldStream(row, row.updated_at)])),
+  ...Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, ...GARDEN_UNTESTED].map((row) => [row.ticket, heldStream(row, row.updated_at)])), [ANSWER_SAVED.ticket]: heldStream(ANSWER_SAVED, ANSWER_SAVED_AT),
 };
 const OWN_STREAMS: ReadonlyMap<JobRow, StreamEntry[]> = new Map([
   [RUNNING_STEP, RUNNING_STEP_STREAM], [COMPLETED, COMPLETED_STREAM], [COMMAND_FAILED, commandStream(COMMAND_FAILED_STOP)], [COMMAND_UNKNOWN, commandStream(COMMAND_UNKNOWN_STOP)],

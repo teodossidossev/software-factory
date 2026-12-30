@@ -262,6 +262,226 @@ interface StopWords {
   sentence: (job: JobRow) => string;
 }
 const isStopCode = (code: unknown): code is keyof typeof STOPS => typeof code === 'string' && Object.hasOwn(STOPS, code);
+
+// Keep in sync with src/execution/workflow-dispatch-pickup.ts. A saved stop can go on in other words.
+const NO_TEST_COMMAND_BEGINNING = 'The workspace has no test command, so the required tests check cannot be met';
+const isNoTestCommand = (message: string): boolean => message.startsWith(NO_TEST_COMMAND_BEGINNING);
+const missingTestCommand = (job: JobRow): boolean => job.stop_code === 'tests_unavailable' && isNoTestCommand(job.error?.message ?? '');
+const NO_TEST_WORDS: StopWords = { ...STOPS.tests_unavailable, reason: 'The tests could not run' };
+
+// The card of a stopped job says the parts of a stop's sentence in different places.
+interface CardWords {
+  // Empty where the headline says it.
+  happened: (job: JobRow) => string;
+  // What has to be done before the job can go on.
+  first?: (job: JobRow) => string;
+  // What the reader can do elsewhere: in the terminal, in Job ▾ or on the Merge request screen.
+  aside?: (job: JobRow) => string;
+  // What a choice does at this stop, by its action, where that is more than its usual line.
+  effects?: Readonly<Partial<Record<string, (job: JobRow) => string>>>;
+}
+const offers = (job: JobRow, action: string): boolean => listedActions(job).some((shown) => shown.action === action);
+const orNothing = (text: string): string => (text === '' ? '' : `${text}.`);
+const headlineSays = (): string => '';
+const FIX_HERE = (): string => 'Fix it on this machine.';
+const PREPARE_AGAIN = (): string => 'Prepares the MR again without a new review.';
+const REVIEW_AGAIN = (): string => 'The Implementer works on from here, and the iteration is reviewed again.';
+const ACCEPT_UNREVIEWED = (job: JobRow): string => (claudeOn(job) ? "Goes on to the merge request with Claude's clean review." : 'Goes on to the merge request with the change, which no reviewer passed.');
+// Restart and Abort are in the Job menu, so the card names only the ones that are there.
+function jobMenuWays(job: JobRow, how = ''): string {
+  const ways = [offers(job, 'restart') ? `restart the job${how}` : '', offers(job, 'abort') ? 'abort it' : ''].filter((way) => way !== '').join(', or ');
+  return ways === '' ? '' : `In Job ▾: ${ways}.`;
+}
+
+const CARD_WORDS = {
+  decision_requested: {
+    happened: (job) => `Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}.`,
+    first: () => 'Answer it with sf decision resolve, or abort the job.',
+  },
+  simplify_offered: {
+    happened: (job) => (stopCount(job) !== null && typeof job.stop?.saves_lines === 'number'
+      ? `The simplification pass suggests ${counted(stopCount(job) ?? 0, 'change')} (saves about ${counted(job.stop.saves_lines, 'line')}).` : 'The simplification pass suggests changes.'),
+    aside: () => 'To have them applied, run sf simplify.',
+  },
+  escalated: { happened: (job) => `The Implementer asks you about ${stopCount(job) ? counted(stopCount(job) ?? 0, 'finding') : 'findings'}.` },
+  review_disputed: { happened: (job) => `A reviewer reopened ${stopCount(job) ? counted(stopCount(job) ?? 0, 'finding') : 'findings'} the Implementer contested.` },
+  review_churn: {
+    happened: (job) => `The fixes keep making new findings${stopCount(job) !== null ? ` (${stopCount(job)} open)` : ''}.`,
+    effects: { accept: () => 'Goes on to the merge request with the change as it is.' },
+  },
+  gate_rounds: {
+    happened: () => 'Codex kept asking for fixes that did not bring the open findings down.',
+    effects: {
+      accept: (job) => `Goes on to the merge request without the ${stopCount(job) !== null ? counted(stopCount(job) ?? 0, 'open finding') : 'open findings'}.`,
+      goon: () => 'The Implementer works on from here, with a new count of rounds.',
+    },
+  },
+  gate_budget: {
+    happened: () => 'The Codex gate used the token budget of this change.',
+    effects: { accept: ACCEPT_UNREVIEWED, goon: () => 'The Implementer works on from here, with a new budget.' },
+  },
+  iteration_limit: {
+    happened: () => 'The last Fix rounds did not bring the open findings down.',
+    effects: {
+      accept: () => 'Goes on to the merge request, with the open findings listed on the Merge request screen.',
+      goon: () => 'The Implementer works on from here, with the held-back findings and a new count.',
+    },
+  },
+  tests_failed: {
+    happened: (job) => `The workspace's tests still fail after the Tests Fix rounds${testsEnding(job) !== null ? ` (${testsEnding(job)})` : ''}.`,
+    effects: { accept: () => 'Goes on to the merge request without passing tests.' },
+  },
+  e2e_failed: {
+    happened: (job) => `The workspace's e2e specs still fail after the E2E Fix rounds${testsEnding(job) !== null ? ` (${testsEnding(job)})` : ''}.`,
+    effects: { accept: () => 'Goes on to the merge request without passing e2e specs.' },
+  },
+  tests_unavailable: {
+    happened: (job) => `The workspace's tests could not run${said(job)}.`, first: FIX_HERE,
+    effects: { accept: () => 'Goes on to the merge request without tests.' },
+  },
+  e2e_unavailable: {
+    happened: (job) => `The workspace's e2e specs could not run${said(job)}.`, first: FIX_HERE,
+    effects: { accept: () => 'Goes on to the merge request without e2e specs.' },
+  },
+  builds_on_not_ready: { happened: (job) => `The MR preparation waits for the part this one builds on${said(job)}.` },
+  max_turns: { happened: (job) => `The Implementer used all its turns on iteration ${shownIteration(job)}.` },
+  gate_failed: { happened: () => 'The Codex gate stopped without a verdict.', effects: { accept: ACCEPT_UNREVIEWED } },
+  review_failed: { happened: (job) => `The Claude review of iteration ${shownIteration(job)} could not run.` },
+  own_step_failed: { happened: (job) => firstLine(job.error?.message) || 'The workflow step failed.' },
+  own_command_failed: { happened: (job) => job.error?.message || "The step's command failed." },
+  own_command_unknown: { happened: (job) => job.error?.message || 'Nobody knows what the step’s command did.', first: () => 'Check what the command did.' },
+  serve_restarted: { happened: (job) => `sf serve restarted while iteration ${shownIteration(job)} ran.` },
+  mr_serve_restarted: { happened: () => 'The MR preparation was interrupted.', effects: { retry: PREPARE_AGAIN, goon: REVIEW_AGAIN } },
+  usage_limit: {
+    happened: (job) => `The Claude usage limit was reached${resetTime(job) !== null ? `; it resets at ${resetTime(job)}` : ''}.`,
+    aside: () => 'Tell the Implementer to go on after that.',
+  },
+  session_failed: {
+    happened: (job) => `The Implementer's session failed${said(job)}.`,
+    aside: (job) => (offers(job, 'restart') ? 'You can also restart the job in Job ▾.' : ''),
+  },
+  sandbox_unavailable: { happened: (job) => `The Implementer's sandbox could not start${said(job)}.`, first: FIX_HERE },
+  workflow_question: { happened: (job) => STOPS.workflow_question.sentence(job) },
+  workflow_edge_question: { happened: (job) => STOPS.workflow_edge_question.sentence(job) },
+  workflow_auth_refresh_required: { happened: headlineSays, first: () => 'Sign in to the agent on this machine.' },
+  skill_unavailable: { happened: () => 'A skill pinned to this job is missing or corrupt.', aside: (job) => jobMenuWays(job, ' with the current selection') },
+  workflow_route_unsupported: { happened: (job) => firstLine(job.error?.message), aside: (job) => jobMenuWays(job) },
+  workflow_sandbox_unavailable: { happened: () => 'The workflow command sandbox could not start.', first: FIX_HERE },
+  sandbox_integrity_changed: {
+    happened: () => 'A workflow command changed a protected file (.git, the agent configuration, a workflow or skill file).', first: () => 'Check the worktree.',
+  },
+  command_unavailable: { happened: (job) => `A command of the workspace could not run${said(job)}.`, first: FIX_HERE },
+  builtin_unavailable: { happened: () => 'The workflow builtin lacks the required capability.' },
+  hook_failed: { happened: headlineSays, first: () => 'Check the hook configuration.', aside: (job) => jobMenuWays(job) },
+  design_proof_required: { happened: (job) => firstLine(job.error?.message) || 'The delivery needs a passing design review of its exact change.', aside: (job) => jobMenuWays(job) },
+  publish_failed: {
+    happened: (job) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}.`,
+    effects: { goon: () => 'The Implementer works on from here, and the factory tries to publish again.' },
+  },
+  mr_conflict: { happened: (job) => `The change conflicts with ${job.base}.` },
+  tool_stalled: { happened: (job) => `A command of the Implementer hung twice in iteration ${shownIteration(job)}.` },
+  // The message is the question, so all of it stands there.
+  implementer_question: { happened: (job) => job.error?.message?.trim() || STOPS.implementer_question.sentence() },
+  mr_text_missing: { happened: (job) => `The Implementer's MR text is missing or breaks a rule${said(job)}.`, aside: () => 'Tell the Implementer to write it again.' },
+  mr_empty: { happened: (job) => `The reviewed change has nothing to commit against ${job.base}.`, aside: () => 'Tell the Implementer what is missing.' },
+  unreviewed_change: { happened: () => 'The worktree changes at every MR preparation, after the review.', aside: () => 'Tell the Implementer how to leave it as reviewed.' },
+  mr_failed: {
+    happened: (job) => `The MR preparation failed${said(job)}.`,
+    effects: {
+      // A failed last review shares this stop, and only the recorded code tells it. Its Retry is a new review.
+      retry: (job) => (job.error?.code === 'last_review_failed' ? 'Runs the last review again, then goes on with the MR preparation.' : PREPARE_AGAIN()),
+      goon: REVIEW_AGAIN,
+    },
+  },
+  fetch_failed: {
+    happened: (job) => `Git could not fetch ${job.base} from origin after the clean review.`, first: () => 'Wait until the network is back.',
+    effects: { retry: PREPARE_AGAIN, goon: REVIEW_AGAIN },
+  },
+  guard_hit: { happened: (job) => `The guard stopped MR preparation${said(job)}.` },
+  worktree_remove_failed: { happened: (job) => `The branch is prepared, but its worktree could not be removed${said(job)}.`, first: () => 'Remove it by hand.' },
+  mr_push_failed: { happened: (job) => `The push of ${job.branch} failed${said(job)}.`, first: () => 'Fix the cause.' },
+  mr_push_protected: { happened: (job) => `The factory never pushes to ${job.branch}.`, first: () => 'Rename the branch on the Merge request screen, or abort.' },
+  other: { happened: (job) => `The job stopped${said(job)}.` },
+} satisfies Readonly<Record<keyof typeof STOPS, CardWords>>;
+
+// The usual line of a choice. Buttons of one action can have different labels, so the label decides first.
+const LABEL_EFFECTS: Readonly<Record<string, string>> = {
+  Skip: 'Goes on without these changes.',
+  'Retry review': 'Runs the review again.',
+};
+const ACTION_EFFECTS: Readonly<Record<string, string>> = {
+  say: 'The Implementer gets your words and works on.',
+  goon: 'The Implementer works on from here.',
+  retry: 'Runs this step again.',
+  review: 'Runs this step again.',
+  accept: 'Goes on to the merge request with the results as they are.',
+  approve: 'Opens Merge request so you can review and push again.',
+};
+const COMMAND_ANSWER = 'Records that the command passed or failed, with your words if you add any.';
+const ANSWER_EFFECTS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  workflow_question: { 'answer-yes': 'The workflow goes on.', 'answer-no': 'The workflow goes where it sends a no, or the step asks again.' },
+  workflow_edge_question: { 'answer-yes': 'Goes on with the last result as it is.', 'answer-no': 'Sends the work back once more.' },
+  own_command_unknown: { 'answer-yes': COMMAND_ANSWER, 'answer-no': COMMAND_ANSWER },
+};
+const choiceEffect = (job: JobRow, action: string, label: string): string => cardWords(job).effects?.[action]?.(job)
+  ?? ANSWER_EFFECTS[job.stop_code ?? '']?.[action] ?? LABEL_EFFECTS[label] ?? ACTION_EFFECTS[action] ?? '';
+
+// The words of the card, chosen like those of jobStop.
+function cardWords(job: JobRow): CardWords {
+  const judged = judgedStop(job);
+  if (judged !== undefined) {
+    return { happened: () => judged.sentence(job).replace(/ Retry to let it judge again\.$/, ''), effects: { retry: () => 'Lets the step judge again.' } };
+  }
+  const words = codeWords(job);
+  if (!restartOnly(job)) {
+    return words;
+  }
+  // Only Restart leads on. What has to be done before it stays, with the sentence that says why.
+  const { first } = words;
+  const fact = first === undefined ? '' : words.happened(job);
+  return { happened: () => fact || `The workflow stopped${said(job)}.`, ...(first === undefined ? {} : { first }), aside: () => jobMenuWays(job, ' from the beginning') };
+}
+
+// A command or a builtin that was refused before it started can ask for a decision. Its message begins with
+// the cause. Keep both in sync with WORKFLOW_COMMAND_SANDBOX_STOP and WORKFLOW_BUILTIN_STOP in src/stops.ts.
+const REFUSED_LAUNCHES: ReadonlyArray<{ cause: string; fixHere: boolean }> = [
+  { cause: 'The workflow command sandbox could not start.', fixHere: true },
+  { cause: 'The workflow builtin lacks the required capability.', fixHere: false },
+];
+const RETRY_OR_STOP = (job: JobRow): string => `the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the job.`;
+
+// The words of the recorded code and message, wherever the job stands.
+function codeWords(job: JobRow): CardWords {
+  const message = job.error?.message;
+  const after = afterImplement(job.stop_code, message);
+  if (after !== undefined) {
+    return { happened: () => after.sentence, ...(refusedCommand(job) === undefined ? {} : { first: FIX_HERE }), effects: afterEffects(after.sentence) };
+  }
+  const step = ownStepOf(job.stop_code, message);
+  if (step !== undefined) {
+    return {
+      happened: () => `The step ${wpHuman(step)} could not run on iteration ${shownIteration(job)}.`,
+      effects: { say: () => 'The Implementer gets your words and works on, and the reviews follow without the step.' },
+    };
+  }
+  const sandbox = workflowSandboxOf(job.stop_code, message);
+  if (sandbox !== undefined) {
+    return sandbox === 'native' ? { happened: () => orNothing(firstLine(message).replace(/\.$/, '')), first: FIX_HERE }
+      : { happened: () => `${WORKFLOW_SANDBOX_STOP}.`, first: () => `Answer ${RETRY_OR_STOP(job)}` };
+  }
+  const refused = job.stop_code === 'decision_requested' ? REFUSED_LAUNCHES.find(({ cause }) => message?.startsWith(cause)) : undefined;
+  if (refused !== undefined) {
+    return { happened: () => refused.cause, first: () => (refused.fixHere ? `${FIX_HERE()} Then answer ${RETRY_OR_STOP(job)}` : `Answer ${RETRY_OR_STOP(job)}`) };
+  }
+  if (missingTestCommand(job)) {
+    return {
+      happened: () => `${job.workspace} has no test command, so the factory cannot check the change.`, first: () => 'Give the workspace its test command',
+      effects: { retry: () => 'Runs the tests for this change.' },
+    };
+  }
+  return CARD_WORDS[isStopCode(job.stop_code) ? job.stop_code : 'other'];
+}
+
 // Match the prefix in workflow-agent-launch.ts for both native stops and decision requests.
 const WORKFLOW_SANDBOX_STOP = 'The workflow agent sandbox could not start';
 const WORKFLOW_SANDBOX: Readonly<Record<'native' | 'request', StopWords>> = {
@@ -279,7 +499,7 @@ const WORKFLOW_SANDBOX: Readonly<Record<'native' | 'request', StopWords>> = {
 // what Retry review and a message do there, and an error can stand before that on lines of its own. Keep
 // the first one in sync with ownStepFailed in src/own-step-result.ts, and the others with answerNext in
 // src/execution/reader-fix.ts.
-const STEP_FAILED_END = /(?:^|\n)The step ([a-z][a-z0-9_-]*) failed: [^\n]*\nRetry review runs it again\. A message goes to the Implementer,(?: with what the (?:readers|steps) before it asked for,)? and the reviews follow without the step(?: and the (?:readers|steps) after it)?\.$/;
+const STEP_FAILED_END = /(?:^|\n)The step ([a-z][a-z0-9_-]*) failed: ([^\n]*)\nRetry review runs it again\. A message goes to the Implementer,(?: with what the (?:readers|steps) before it asked for,)? and the reviews follow without the step(?: and the (?:readers|steps) after it)?\.$/;
 const ANSWER_SAVED_END = /(?:^|\n)The answer of the step ([a-z][a-z0-9_-]*) is saved\. Retry review goes on with the next (?:reader|step)\. A message goes to the Implementer,(?: with what the (?:readers|steps) asked for,)? and the reviews follow without the (?:readers|steps) that are left\.$/;
 const NO_CHANGE_END = /(?:^|\n)The step ([a-z][a-z0-9_-]*) has no change for the Implementer\. Retry review goes on with the reviews\. A message goes to the Implementer, and the reviews follow\.$/;
 const UNSENT_END = /(?:^|\n)The changes the (?:step [a-z][a-z0-9_-]* asks|readers asked|steps asked) for \(([1-9]\d*)\) were not sent to the Implementer\. Retry review sends them, and so does a message, before your text\.$/;
@@ -295,11 +515,10 @@ function afterImplementReason(message: string): string | undefined {
   const unsent = Number(UNSENT_END.exec(message)?.[1] ?? 0);
   return unsent === 0 ? undefined : `${counted(unsent, 'change')} ${unsent === 1 ? 'was' : 'were'} not sent`;
 }
-// What such a message says: what happened, its last line, and the lines before that.
+// What such a message says: what happened, and its last line.
 interface AfterImplement {
   reason: string;
   sentence: string;
-  before: string;
 }
 function afterImplement(code: unknown, message: unknown): AfterImplement | undefined {
   if (code !== 'review_failed' || typeof message !== 'string') {
@@ -307,16 +526,28 @@ function afterImplement(code: unknown, message: unknown): AfterImplement | undef
   }
   const reason = afterImplementReason(message);
   const last = message.lastIndexOf('\n') + 1;
-  return reason === undefined ? undefined : { reason, sentence: message.slice(last), before: message.slice(0, last).trim() };
+  return reason === undefined ? undefined : { reason, sentence: message.slice(last) };
+}
+// Why the sandbox did not start the command of such a step. The last line of the message does not say it. The
+// words are those of sandboxStopMessage in src/execution/agent-holds.ts, or WORKFLOW_COMMAND_SANDBOX_STOP.
+function refusedCommand(job: JobRow): string | undefined {
+  const error = job.stop_code === 'review_failed' ? STEP_FAILED_END.exec(job.error?.message ?? '')?.[2] : undefined;
+  return error !== undefined && /^The workflow (?:agent|command) sandbox could not start[.:]/.test(error) ? error : undefined;
+}
+// The sentence says what Retry review does there. After a failed step it runs it again, which is its usual line.
+function afterEffects(sentence: string): CardWords['effects'] {
+  const next = /Retry review goes on with (the next (?:reader|step)|the reviews)\./.exec(sentence)?.[1];
+  return next !== undefined ? { review: () => `Goes on with ${next}.` } : UNSENT_END.test(sentence) ? { review: () => 'Sends the changes to the Implementer.' } : {};
 }
 // A failure whose message was cut before that end still names its step where it stands at the beginning.
 const OWN_STEP_STOP = /^The step ([a-z][a-z0-9_-]*) failed: /;
+const ownStepOf = (code: unknown, message: unknown): string | undefined => (code === 'review_failed' && typeof message === 'string' ? OWN_STEP_STOP.exec(message)?.[1] : undefined);
 function ownStepWords(code: unknown, message: unknown): StopWords | undefined {
   const after = afterImplement(code, message);
   if (after !== undefined) {
     return { reason: after.reason, button: STOPS.review_failed.button, sentence: () => after.sentence };
   }
-  const id = code === 'review_failed' && typeof message === 'string' ? OWN_STEP_STOP.exec(message)?.[1] : undefined;
+  const id = ownStepOf(code, message);
   if (id === undefined) {
     return undefined;
   }
@@ -332,10 +563,18 @@ function stopEntry(code: unknown, message?: unknown): StopWords {
   if (told !== undefined) {
     return told;
   }
-  if (typeof message === 'string' && message.startsWith(WORKFLOW_SANDBOX_STOP) && (code === 'sandbox_unavailable' || code === 'decision_requested')) {
-    return code === 'sandbox_unavailable' ? WORKFLOW_SANDBOX.native : WORKFLOW_SANDBOX.request;
+  const sandbox = workflowSandboxOf(code, message);
+  if (sandbox !== undefined) {
+    return WORKFLOW_SANDBOX[sandbox];
+  }
+  if (code === 'tests_unavailable' && typeof message === 'string' && isNoTestCommand(message)) {
+    return NO_TEST_WORDS;
   }
   return isStopCode(code) ? STOPS[code] : STOPS.other;
+}
+function workflowSandboxOf(code: unknown, message: unknown): keyof typeof WORKFLOW_SANDBOX | undefined {
+  const refused = typeof message === 'string' && message.startsWith(WORKFLOW_SANDBOX_STOP);
+  return !refused ? undefined : code === 'sandbox_unavailable' ? 'native' : code === 'decision_requested' ? 'request' : undefined;
 }
 
 // The three messages of judgementStop in src/own-step-result.ts. One of them has no count.

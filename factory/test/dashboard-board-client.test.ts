@@ -630,14 +630,17 @@ test('board client: Decide opens the job page at the message box, or at the stop
   page.streams.at(-1)!.emit('job', detail(turns));
   assert.equal(page.document.activeElement, page.$('msg'));
   page.$('jhead').querySelector('[data-back]')!.click();
-  // The stop block comes with the Stream: its needs_human state entry.
-  const stop = { k: '0', ts: minutesAgo(1), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: 'review_churn', msg: 'x' };
+  // The card comes with the detail. The record's entry of the stop takes its place without a second jump.
+  const stop = { k: '0', ts: churn.updated_at, it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: 'review_churn', msg: 'x' };
   button(card(page, 'app/C'), 'Decide')!.click();
   await page.flush();
-  page.streams.at(-1)!.emit('job', detail(churn));
   assert.equal(page.document.getElementById('stopblock'), null);
+  page.streams.at(-1)!.emit('job', detail(churn));
+  const block = page.$('stopblock');
+  const jumps = block.scrolledIntoView;
+  assert.deepEqual([jumps > 0, page.document.activeElement], [true, block]);
   page.streams.at(-1)!.emit('entries', { line: 0, entries: [stop] });
-  assert.equal(page.$('stopblock').scrolledIntoView, 1);
+  assert.deepEqual([page.$('stopblock'), block.scrolledIntoView, page.document.activeElement], [block, jumps, block]);
   // The menu Settings, opened while the job is still read, keeps the focus.
   page.$('jhead').querySelector('[data-back]')!.click();
   button(card(page, 'app/M'), 'Decide')!.click();
@@ -2790,7 +2793,8 @@ test('board client: Answer holds the questions of jobs too, by the time of their
     await page.flush();
     page.streams.at(-1)!.emit('job', detail(jobs[index]!));
     assert.deepEqual([page.location.hash, page.document.activeElement], [`#${key}`, page.$('msg')], key);
-    const labels = page.$('acts').querySelectorAll('button').map((item) => item.textContent);
+    assert.equal(page.$('stopblock').contains(page.$('msg')), true, key);
+    const labels = page.$('stopblock').querySelectorAll('button').map((item) => item.textContent);
     assert.deepEqual(['Yes', 'No', 'Send'].map((label) => labels.includes(label)), index === 2 ? [false, false, true] : [true, true, false], key);
     page.$('jhead').querySelector('[data-back]')!.click();
     assert.equal(page.document.activeElement, card(page, key));

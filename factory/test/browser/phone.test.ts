@@ -79,7 +79,12 @@ for (const width of [360, 390, 768] as const) {
 
     await fx.open(`${WS}/${JOBS.gate}`);
     await fx.page.locator('#stopblock .explain').waitFor();
-    assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#jhead-record', '#job-scroll', '#streamwrap', '#stream', '#stopblock', '#stopblock .explain', '#composer']), []);
+    // The card is whole: the explanation, the findings with their choices, the note and the message, open too.
+    await fx.page.locator('#stop-message > summary').click();
+    await fx.page.locator('#sf-note').waitFor();
+    assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#jhead-record', '#job-scroll', '#streamwrap', '#stream', '#stopblock', '#stopblock .explain', '#stopblock .sf-findings', '#stopblock .stop-choices', '#stop-message', '#composer']), []);
+    const [card, note] = [await box(fx, '#stopblock'), await box(fx, '#sf-note')];
+    assert.ok(note.x >= card.x && note.x + note.width <= card.x + card.width && note.width > card.width / 2, JSON.stringify([card, note]));
 
     await fx.open(`${WS}/${JOBS.ready}/changes`);
     await eventually(() => fx.page.locator('#tlist .trow').count(), 3);
@@ -571,22 +576,27 @@ browserTest('top bar: on a touchscreen of 1100 px and more it stays one row of a
   }
 }));
 
-browserTest('phone (SF-119, SF-432): at 390 px the composer\'s box is full width with the buttons under it, primary first, each at least 44 x 44; an open confirmation\'s buttons too; a disabled button keeps its reason as its title, no reasons line', async (fx) => {
+browserTest('phone (SF-119, SF-432): at 390 px the card of a stop has its field over the full width with Send under it, primary first, each button at least 44 x 44; an open confirmation\'s buttons too; a disabled button keeps its reason as its title, no reasons line', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
-  // The simplification: Skip and Send in the composer (Abort… is Job ▾'s).
+  // The simplification: Skip and Send in the card (Abort… is Job ▾'s).
   await fx.open(`${WS}/${JOBS.simplify}`);
-  await eventually(() => fx.page.locator('#msg').isEnabled(), true);
-  const [msg, crow] = await Promise.all([box(fx, '#msg'), box(fx, '#composer .crow')]);
-  assert.ok(Math.abs(msg.width - crow.width) <= 1, `${msg.width} and ${crow.width}`);
-  const acts = await fx.page.locator('#acts .btn').evaluateAll((nodes) => nodes.map((node) => {
+  await eventually(() => fx.page.locator('#stopblock #msg').isEnabled(), true);
+  const [msg, words] = await Promise.all([box(fx, '#msg'), box(fx, '#stopblock .stop-words')]);
+  assert.ok(Math.abs(msg.width - words.width) <= 1, `${msg.width} and ${words.width}`);
+  const acts = await fx.page.locator('#stopblock .stop-choice .btn').evaluateAll((nodes) => nodes.map((node) => {
     const rect = node.getBoundingClientRect();
     return { text: (node as HTMLElement).innerText.trim(), primary: node.classList.contains('primary'), top: rect.top, width: rect.width, height: rect.height };
   }));
-  assert.ok(acts.length >= 2, JSON.stringify(acts));
-  assert.deepEqual(acts.filter((act) => act.height < 44 || act.width < 44 || act.top < msg.y + msg.height), []);
-  assert.deepEqual([acts[0]!.primary, acts[0]!.text], [true, 'Skip']);
+  assert.deepEqual(acts.map(({ text, primary }) => [text, primary]), [['Skip', true], ['Send', false]]);
+  assert.deepEqual(acts.filter((act) => act.height < 44 || act.width < 44), []);
+  assert.ok(acts[1]!.top >= msg.y + msg.height, JSON.stringify([msg, acts]));
+  // The folded message is a target for a thumb too, and opens without a scroll sideways.
+  const message = fx.page.locator('#stop-message > summary');
+  assert.ok((await message.boundingBox())!.height >= 44);
+  await message.click();
+  assert.deepEqual(await sideScroll(fx, ['#stopblock', '#stopblock .stop-words', '#stop-message', '#job-scroll']), []);
 
-  const skip = fx.page.locator('#acts').getByRole('button', { name: 'Skip' });
+  const skip = fx.page.locator('#stopblock').getByRole('button', { name: 'Skip' });
   await skip.click();
   await fx.page.locator('#confirm').waitFor();
   for (const id of ['#confirm-ok', '#confirm-cancel']) {

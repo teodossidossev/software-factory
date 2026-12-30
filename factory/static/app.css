@@ -180,6 +180,9 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .job-more { position: relative; }
 .job-more .job-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(240px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
 .job-more .job-menu[hidden] { display: none; }
+/* The editor of the planning chat link stands where the menu opened. */
+.job-chat { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(420px, calc(100vw - 32px)); display: grid; gap: 8px; justify-items: start; padding: 10px 12px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
+.job-chat .chat-field { width: 100%; }
 /* The progress strip: the seven steps, each its name and its note; done green, the current one
    blue on the selection's tint, a stop in the stop's colour, the waiting ones plain. */
 .strip { grid-column: 1 / -1; list-style: none; margin: 4px 0 0; padding: 0; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-top: 3px solid var(--border); }
@@ -238,6 +241,9 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .rchip.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
 .rchip.now { color: var(--fg); }
 .rbody { list-style: none; margin: 0; padding: 8px 8px 10px; }
+/* The only entry of the round is the stop that the card after the rounds shows. */
+.round.open:has(> .rbody:empty) > .rhead { border-bottom: 0; }
+.rbody:empty { display: none; }
 .rbody .rempty { padding: 4px 6px; font-size: 13px; }
 .rbody .rdone { margin-top: 4px; }
 .rdone .ritem { padding-left: 12px; text-indent: -12px; }
@@ -254,12 +260,15 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .streamwrap { padding-block: 8px 24px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 /* It takes the focus so that the keys scroll the record. It is no control. */
 #streamwrap:focus-visible { outline: none; }
-#stopblock { scroll-margin-block: 12px; }
+/* The card of a stop is the last of the record, so it brings the end with it. */
+#stopblock { scroll-margin-block: 12px 48px; }
+#stopblock:focus-visible, .stop-now:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* The last entry brings the end of the record with it. */
 #stream > li:last-child li.e:last-child { scroll-margin-bottom: 48px; }
 /* Over the lower edge of the record, without a height of its own. */
 .new-entries { position: relative; flex: none; height: 0; z-index: 2; }
-.new-entries .btn { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); border-color: var(--accent); color: var(--accent); font-weight: 600; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
+.new-entries .ways { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; width: max-content; max-width: calc(100vw - 32px); }
+.new-entries .btn { border-color: var(--accent); color: var(--accent); font-weight: 600; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
 
 /* Stream */
 #stream { list-style: none; margin: 0; padding: 0; font-size: 13px; }
@@ -306,9 +315,6 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .finding .path { font: 12px var(--mono); color: var(--accent); cursor: pointer; overflow-wrap: anywhere; }
 .finding .problem, .finding .expected, .finding .decide { grid-column: 2 / -1; }
 .finding .problem { font-size: 13px; }
-/* Under a stop's explanation: the problem's first line next to the id, severity and file. */
-.finding.compact { grid-template-columns: auto auto auto minmax(0, 1fr); }
-.finding.compact .problem { grid-column: 4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .finding .expected { font-size: 12px; color: var(--muted); }
 /* The files that a command left (step-files.js): each with its path and Download, then what it shows. */
 .step-files { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; font-size: 12px; color: var(--muted); }
@@ -406,11 +412,46 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .sev-major { color: var(--warn); background: var(--warn-bg); }
 .sev-minor, .sev-nit, .sev-note { color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); }
 .block.stop { border-color: var(--s-human); border-width: 2px; }
-/* The stop card (composer.js stopCard): one decision on a warm panel; its findings in one list, a
-   tick each; the field and the actions under them. */
-.block.stop.sf-card { background: var(--warn-bg); border-color: var(--warn); border-width: 1px; gap: 8px; }
-.sf-card .sf-title { font-size: 15px; }
-.sf-card .sf-lead { font-size: 13.5px; }
+/* The card of a stopped job (job-stop.js) at the end of the Stream, on a warm panel: what happened, what
+   comes first, the findings with a tick each, the choices with their lines, and the folded message. */
+.stop-now { margin: 12px 9px 0; }
+/* A click into its field selects the entry. The bar at the side says so, without a second panel around the card. */
+.stop-now.sel { background: none; }
+.stop-now > .body { display: block; color: var(--fg); font-size: 13px; }
+.block.stop-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; max-width: 980px; padding: 14px 16px; background: var(--warn-bg); border-color: var(--warn); }
+.stop-head { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; }
+.stop-head h3 { margin: 0; font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
+.stop-sentence { max-width: 76ch; font-size: 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stop-card .flinks { display: flex; flex-wrap: wrap; gap: 4px 12px; overflow-wrap: anywhere; }
+.stop-card .explain { margin: 0; background: var(--panel); }
+.stop-card > .findings { margin: 0; padding: 8px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.stop-parts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.stop-part, .stop-first { display: grid; align-content: start; gap: 8px; min-width: 0; padding: 10px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.stop-part h4 { margin: 0; font-size: 13px; line-height: 1.4; }
+.stop-first { font-weight: 600; }
+.stop-first > * { font-weight: 400; }
+.stop-note { overflow-wrap: anywhere; }
+.stop-part .stop-note { color: var(--muted); }
+.stop-line { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.stop-line code { padding: 4px 8px; font-size: 12.5px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; overflow-wrap: anywhere; }
+.stop-choice { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; min-width: 0; }
+.stop-choice .btn { flex: none; max-width: 100%; }
+.stop-does { flex: 1 1 200px; min-width: 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.stop-choices { display: grid; gap: 8px; min-width: 0; }
+.stop-words { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.stop-label { font-weight: 600; }
+.stop-words > textarea { box-sizing: border-box; width: 100%; min-height: 54px; max-height: 240px; resize: vertical; font: 13px/1.45 var(--sans); padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--panel); color: var(--fg); }
+/* One choice stands beside the field, with its line under both. */
+.stop-words.one { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.stop-words.one > .stop-label { grid-column: 1 / -1; }
+.stop-words.one :is(.stop-choices, .stop-choice) { display: contents; }
+.stop-words.one .stop-does { grid-column: 1 / -1; }
+.stop-message { min-width: 0; }
+.stop-message > summary { width: max-content; max-width: 100%; color: var(--accent); cursor: pointer; }
+.stop-message > * + * { margin-top: 6px; }
+.stop-code { color: var(--muted); }
+.stop-card .status:not(:empty) { border: 1px solid currentColor; }
+.sf-lead { font-size: 13.5px; }
 .sf-findings { list-style: none; margin: 0; padding: 0 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .sf-finding { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; padding: 8px 0; }
 .sf-finding + .sf-finding { border-top: 1px dashed var(--border); }
@@ -423,14 +464,12 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .sf-ask { font-size: 12.5px; overflow-wrap: anywhere; }
 .sf-finding .decide { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .sf-note { box-sizing: border-box; width: 100%; min-height: 56px; resize: vertical; font: inherit; padding: 6px 8px; color: var(--fg); background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); }
-.sf-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-/* The plain explanation above the stop panel; the technical content under Details. */
+/* The plain explanation under the sentence of a stop. */
 .explain { margin: 6px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); display: grid; gap: 6px; }
 .explain-choices { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
 .explain-choices li > span { margin-right: 6px; }
 .explain-choice { font-weight: 600; }
 .tag.rec { color: var(--add); border-color: var(--add); }
-.stop-details { margin-top: 6px; display: grid; gap: 6px; }
 .block.fixsec { border-style: dashed; }
 .block.you { border-color: var(--a-you); }
 .inline-diff { margin-top: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
@@ -712,6 +751,7 @@ ul.attention .proof.accepted { color: var(--fg); }
 .card .act .linkish { margin-left: auto; }
 /* Composer */
 .composer { background: var(--panel); border-top: 1px solid var(--border); padding-block: 10px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: grid; gap: 8px; }
+.composer.bare { padding-block: 0; border-top: 0; }
 .composer .cs { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 13px; overflow-wrap: anywhere; }
 .composer .cs b { font-weight: 600; }
 .composer .crow { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
@@ -887,8 +927,8 @@ button.tag:hover { border-color: var(--accent); }
 .confirm-slot .confirm ol { margin: 4px 0 0; padding-left: 22px; font-size: 12px; overflow-wrap: anywhere; }
 .confirm-slot .confirm #confirm-text { color: var(--fg); }
 .composer .status { padding: 4px 10px; }
-.composer .doubt { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.composer .doubt:has(#action-doubt:empty):has(#refresh-button[hidden]) { display: none; }
+.doubt { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.doubt:has(#action-doubt:empty):has(#refresh-button[hidden]) { display: none; }
 /* The hand-over panel of a handed-over job (variant A of its prototype): the heading with
    More ▾, the facts, the two paths side by side (stacked below 720 px), Ask for changes and the
    outcome with its × or the muted "Earlier" note. */
@@ -906,13 +946,13 @@ button.tag:hover { border-color: var(--accent); }
 .handover .ho-askrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 :is(.handover, .ready) .ho-more { position: relative; flex: none; }
 :is(.handover, .ready) .ho-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(300px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
-:is(.handover, .ready, .tk-menu) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
-:is(.handover, .ready, .tk-menu) .ho-item .muted { font-size: 12px; }
-:is(.handover, .ready, .tk-menu) .ho-item:hover, :is(.handover, .ready, .tk-menu) .ho-item:focus-visible { background: var(--selected); }
-:is(.handover, .ready, .tk-menu) .ho-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-:is(.handover, .ready, .tk-menu) .ho-item.danger { color: var(--del); }
-:is(.handover, .ready, .tk-menu) .ho-item[disabled] { opacity: .5; cursor: not-allowed; }
-:is(.handover, .ready) .ho-sep { height: 1px; margin: 4px 0; background: var(--border); }
+:is(.handover, .ready, .tk-menu, .job-more) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
+:is(.handover, .ready, .tk-menu, .job-more) .ho-item .muted { font-size: 12px; }
+:is(.handover, .ready, .tk-menu, .job-more) .ho-item:hover, :is(.handover, .ready, .tk-menu, .job-more) .ho-item:focus-visible { background: var(--selected); }
+:is(.handover, .ready, .tk-menu, .job-more) .ho-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:is(.handover, .ready, .tk-menu, .job-more) .ho-item.danger { color: var(--del); }
+:is(.handover, .ready, .tk-menu, .job-more) .ho-item[disabled] { opacity: .5; cursor: not-allowed; }
+:is(.handover, .ready, .job-more) .ho-sep { height: 1px; margin: 4px 0; background: var(--border); }
 .handover .status.dismissable, .handover .status.earlier { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .handover .status.earlier { background: var(--panel); border: 1px dashed var(--border-strong); }
 .handover .ho-x { all: unset; flex: none; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 4px; cursor: pointer; font-size: 16px; color: inherit; }
@@ -984,12 +1024,12 @@ pre.raw.doc .heading { font-weight: 700; }
 #drawer .owner legend { font-size: 13px; font-weight: 500; padding: 0 4px; }
 
 /* Status lines under a form or an action. */
-:is(#drawer, #composer, #new-ticket) .status { padding: 8px 12px; border-radius: var(--radius-sm); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
-:is(#drawer, #composer, #new-ticket) .status:empty { display: none; }
-:is(#drawer, #composer, #new-ticket) .status.pending { background: var(--selected); }
-:is(#drawer, #composer, #new-ticket) .status.ok { background: var(--add-bg); color: var(--add); }
-:is(#drawer, #composer, #new-ticket) .status.warn { background: var(--warn-bg); color: var(--warn); }
-:is(#drawer, #composer, #new-ticket) .status.error { background: var(--del-bg); color: var(--del); }
+:is(#drawer, #composer, #stopblock, #new-ticket) .status { padding: 8px 12px; border-radius: var(--radius-sm); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+:is(#drawer, #composer, #stopblock, #new-ticket) .status:empty { display: none; }
+:is(#drawer, #composer, #stopblock, #new-ticket) .status.pending { background: var(--selected); }
+:is(#drawer, #composer, #stopblock, #new-ticket) .status.ok { background: var(--add-bg); color: var(--add); }
+:is(#drawer, #composer, #stopblock, #new-ticket) .status.warn { background: var(--warn-bg); color: var(--warn); }
+:is(#drawer, #composer, #stopblock, #new-ticket) .status.error { background: var(--del-bg); color: var(--del); }
 
 /* Confirmations: a boxed dialog in place; the Start or Delete one of a Queue card above the page.
    align-items, flex-wrap, font-size and color undo the prototype's .confirm (the composer's line). */
@@ -1889,6 +1929,9 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .e > .who { grid-column: 2; grid-row: 1; line-height: 16px; }
   .e > .who.cont { display: none; }
   .e > .body { grid-column: 1 / -1; grid-row: 2; }
+  .stop-parts { grid-template-columns: minmax(0, 1fr); }
+  .block.stop-card { padding: 12px; }
+  .stop-words.one { grid-template-columns: minmax(0, 1fr); justify-items: start; }
   .composer { max-height: 60vh; overflow-y: auto; }
   /* The state and the title take a line of their own under the crumb and Job ▾. */
   #jhead .tools { order: 1; margin-left: auto; }
@@ -1909,7 +1952,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .stepper button { width: 44px; line-height: 44px; }
   .step-file .linkish, #search-line .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
   .card .member { min-height: 44px; align-content: center; }
-  .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
+  .grphead, .qsum, .trow, .stop-message > summary, :is(.handover, .ready, .job-more) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
   .composer.one-line #msg:placeholder-shown:not(:focus) { height: 44px; max-height: 44px; padding-block: 9px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }

@@ -268,9 +268,11 @@ function roundEntries(round: Round, everything: boolean): HTMLElement[] {
   const nodes: HTMLElement[] = [];
   let prev: string | null = null;
   const jumps = round.n === 0 && shownDetail()?.own_steps !== undefined;
+  // The stop that the job stands at is the card after the rounds.
+  const stop = stopKey();
   for (const entry of round.entries) {
     const body = everything ? 'same' : readBody(entry);
-    if (body === null) {
+    if (body === null || entry.k === stop) {
       continue;
     }
     const { node, label } = entryHtml(entry, prev, round.n === 0);
@@ -287,7 +289,7 @@ function roundEntries(round: Round, everything: boolean): HTMLElement[] {
     }
     nodes.push(node);
   }
-  return nodes.length > 0 ? nodes : [el('li', 'rempty muted', 'Nothing to read in this round yet. Show everything lists each step.')];
+  return nodes.length > 0 || round.entries.some((entry) => entry.k === stop) ? nodes : [el('li', 'rempty muted', 'Nothing to read in this round yet. Show everything lists each step.')];
 }
 
 // ui.open records departures from the default, which opens only the last round.
@@ -359,10 +361,11 @@ function askReports(rounds: readonly Round[]): void {
 const STREAM_CONTROLS = 'button, input, textarea, select, a[href]';
 const STREAM_HOLDERS = 'li.e[data-k], li.round[data-id], #rounds-bar';
 
-// Restore focus to the same entry, round or toolbar control, with its text selection.
+// Restore focus to the same entry, round or toolbar control, with its text selection. The card of a stop
+// keeps its own.
 function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   const active = document.activeElement;
-  const holder = active !== null && active !== undefined && isElement(active) && wrap.contains(active) ? active.closest<HTMLElement>(STREAM_HOLDERS) : null;
+  const holder = active !== null && active !== undefined && isElement(active) && wrap.contains(active) && !inStopCard(active) ? active.closest<HTMLElement>(STREAM_HOLDERS) : null;
   if (active === null || active === undefined || holder === null) {
     work();
     return;
@@ -401,7 +404,7 @@ function renderRounds(redraw: Redraw = 'stick', pressed?: () => HTMLElement | nu
     keepLastRound(rounds);
     keepStreamFocus(byId('streamwrap'), () => {
       byId('rounds-bar').replaceChildren(...roundsBar(rounds));
-      byId('stream').replaceChildren(...rounds.map((round, index) => roundNode(round, index === rounds.length - 1, everything)));
+      drawStream(rounds.map((round, index) => roundNode(round, index === rounds.length - 1, everything)));
     });
   }, redraw, pressed);
   state.stopSig = stopSignature();
@@ -440,8 +443,9 @@ function roundsAct(data: DOMStringMap): void {
 // record for a reader who stands at its end.
 
 // What stands in the window, first the entries and then the rounds, each with its distance to the upper
-// edge. A redraw makes new nodes, so a mark names its entry or round.
-interface Mark { of: 'k' | 'id'; name: string; offset: number }
+// edge. A redraw makes new nodes, so a mark names its entry, its round or the stop of the card. The next stop
+// has the same card, and the entry of a stop comes late, so the card is marked by its stop alone.
+interface Mark { of: 'k' | 'id' | 'stop'; name: string; offset: number }
 interface Place { top: number; marks: Mark[] }
 interface Reading {
   read: 'no' | 'yes' | 'failed';
@@ -451,7 +455,7 @@ interface Reading {
   // What the page keeps in sight after its move, until the reader does something: the detail of the job
   // and the parts above the Stream come later than the record and change how high everything is. A record
   // that fits the window has its top and its end in sight at once, so the top is held too. A stop is held
-  // by the key of its entry: a later one has the same block and is no part of the opening.
+  // by its identity: a later one has the same card and is no part of the opening.
   held: 'end' | 'top' | { stop: string } | null;
   // Where the scroll stood when the page looked at it last, and whether that was the end.
   top: number;
@@ -487,10 +491,11 @@ function markOpened(): void {
 }
 
 // The reader, or a place that the reader asked for, goes before every move that the page still has to
-// make: the one of the opening, and the jump to a stop that has not come yet.
+// make: the one of the opening, and the jump to a stop that has not come yet. Every wish for the focus at
+// a stopped job leads to its card, the one for its field too.
 function endOpening(): void {
   markOpened();
-  if (state.wantFocus === 'stop') {
+  if (state.wantFocus === 'stop' || openingStop() !== null) {
     state.wantFocus = null;
   }
 }
@@ -510,6 +515,7 @@ function noteScroll(): void {
   if (reading.opened && reading.end) {
     showNewEntries(false);
   }
+  noteStop();
 }
 
 // The scroll stands elsewhere than the page left it. A record that became shorter puts it further up, at
@@ -530,18 +536,20 @@ const toEnd = (): void => {
   jobScroll().scrollTop = jobScroll().scrollHeight;
 };
 
+const MARKED = 'li.e[data-k], li.round[data-id]';
 function placeNow(): Place {
   const scroll = jobScroll();
   const { top: edge, bottom } = scroll.getBoundingClientRect();
-  const marks = [...byId('stream').querySelectorAll<HTMLElement>('li.e[data-k], li.round[data-id]')].flatMap((node): Mark[] => {
+  const marks = [...byId('stream').querySelectorAll<HTMLElement>(MARKED)].flatMap((node): Mark[] => {
     const box = node.getBoundingClientRect();
-    const { k, id } = node.dataset;
-    return box.bottom <= edge || box.top >= bottom ? [] : [{ of: k !== undefined ? 'k' : 'id', name: k ?? id ?? '', offset: box.top - edge }];
+    const { k, id, stop } = node.dataset;
+    return box.bottom <= edge || box.top >= bottom ? [] : [{ of: stop !== undefined ? 'stop' : id !== undefined ? 'id' : 'k', name: stop ?? id ?? k ?? '', offset: box.top - edge }];
   });
-  return { top: scroll.scrollTop, marks: [...marks.filter(({ of }) => of === 'k'), ...marks.filter(({ of }) => of === 'id')] };
+  return { top: scroll.scrollTop, marks: [...marks.filter(({ of }) => of === 'k'), ...marks.filter(({ of }) => of !== 'k')] };
 }
 
-const roundsIn = ({ marks }: Place): string[] => marks.filter(({ of }) => of === 'id').map(({ name }) => name);
+// The rounds in the window. The card stands after the last one, which holds the entry of its stop.
+const roundsIn = ({ marks }: Place, last: string | null): string[] => marks.flatMap(({ of, name }) => (of === 'id' ? [name] : of === 'stop' && last !== null ? [last] : []));
 
 // At the very top, and while a part above the Stream crosses the upper edge, the reader is not in the
 // Stream yet, and the scroll itself is the place.
@@ -552,11 +560,17 @@ function placeToKeep(place: Place): Place {
 
 function restorePlace({ top, marks }: Place): void {
   const scroll = jobScroll();
-  const nodes = marks.length === 0 ? [] : [...byId('stream').querySelectorAll<HTMLElement>('li.e[data-k], li.round[data-id]')];
+  const nodes = marks.length === 0 ? [] : [...byId('stream').querySelectorAll<HTMLElement>(MARKED)];
   for (const { of, name, offset } of marks) {
     const node = nodes.find((each) => each.dataset[of] === name);
-    if (node !== undefined) {
-      scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - offset;
+    const past = node === undefined && of === 'stop' ? stopEntryOf(name)?.k : undefined;
+    const found = node ?? (past === undefined ? undefined : nodes.find((each) => each.dataset.k === past));
+    if (found !== undefined) {
+      const { top: at, height } = found.getBoundingClientRect();
+      // Without its choices a past stop can end above the place where the reader stood in its card, so as
+      // much of it as fits stays in the window.
+      const kept = node === undefined ? Math.max(offset, Math.min(0, scroll.clientHeight - height)) : offset;
+      scroll.scrollTop += at - scroll.getBoundingClientRect().top - kept;
       return;
     }
   }
@@ -579,15 +593,14 @@ function hold(): boolean {
   } else if (held === 'top') {
     jobScroll().scrollTop = 0;
   } else {
-    const block = $('stopblock');
-    if (held.stop !== stopKey()) {
+    if (held.stop !== openingStop()) {
       letGo();
       return false;
     }
-    if (block === null) {
-      return false;
+    // The detail brings the card. Until then its place is the end.
+    if (!showStop()) {
+      toEnd();
     }
-    bringToView(block);
   }
   return true;
 }
@@ -634,8 +647,8 @@ function arrive(): void {
   if (reading.opened || job === null) {
     return;
   }
-  const stop = reading.read === 'yes' && $('stopblock') !== null ? stopKey() : null;
-  const held = stop !== null ? { stop } : reading.read === 'failed' || job.state === 'needs_human' || RUNNING.includes(job.state) ? 'end' : 'top';
+  const stop = openingStop();
+  const held = stop !== null ? { stop } : reading.read === 'failed' || RUNNING.includes(job.state) ? 'end' : 'top';
   // This move is the page's own, so a wanted stop that comes later is still gone to.
   markOpened();
   reading.held = held;
@@ -681,14 +694,15 @@ function streamLeft(): void {
   if (reading.opened) {
     endOpening();
     const place = placeNow();
-    reading.left = { ...placeToKeep(place), end: standsAtEnd(), rounds: roundsIn(place) };
+    reading.left = { ...placeToKeep(place), end: standsAtEnd(), rounds: roundsIn(place, reading.lastRound) };
   }
 }
 
-// An entry is new when it is drawn: one that the switch filters out or that a folded round holds is not.
+// An entry is new when it is drawn: one that the switch filters out or that a folded round holds is not,
+// nor is the one of the card, which the detail brought before and which has its own way back.
 function noteNewEntries(added: readonly ShownEntry[]): void {
   const keys = new Set(added.map((entry) => entry.k));
-  const drawn = entries().some((node) => keys.has(node.dataset.k ?? ''));
+  const drawn = entries().some((node) => keys.has(node.dataset.k ?? '') && !inStopCard(node));
   if (reading.opened && drawn && !(streamShown() && atEnd())) {
     showNewEntries(true);
   }
@@ -706,7 +720,7 @@ function keepLastRound(rounds: readonly Round[]): void {
   if (ui.open.delete(`round/${before}`) || !reading.opened) {
     return;
   }
-  if ((reading.left?.rounds ?? roundsIn(placeNow())).includes(before)) {
+  if ((reading.left?.rounds ?? roundsIn(placeNow(), before)).includes(before)) {
     ui.open.add(`round/${before}`);
   }
 }

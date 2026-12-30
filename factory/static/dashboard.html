@@ -20,6 +20,7 @@
   <script src="watcher.js" defer></script>
   <script src="job-page.js" defer></script>
   <script src="composer.js" defer></script>
+  <script src="job-stop.js" defer></script>
   <script src="last-review.js" defer></script>
   <script src="step-files.js" defer></script>
   <script src="review-results.js" defer></script>
@@ -183,7 +184,8 @@
         <!-- The open confirmation of an action stands here (job-page.js); closed, it waits in the composer. -->
         <div class="confirm-slot" id="stream-confirm-slot"></div>
       </div>
-      <div class="new-entries"><button id="new-entries" type="button" class="btn small" hidden>New entries</button></div>
+      <!-- The way to the card of a stop (job-stop.js) and to the end of the record (job-rounds.js). -->
+      <div class="new-entries"><div class="ways"><button id="to-stop" type="button" class="btn small" hidden>Go to it ↓</button><button id="new-entries" type="button" class="btn small" hidden>New entries</button></div></div>
       <div class="composer" id="composer">
         <div class="cs" id="composer-sentence"></div>
         <div class="planner" id="planner" aria-label="Planner" hidden></div>

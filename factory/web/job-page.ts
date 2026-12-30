@@ -19,8 +19,12 @@ function keepFocus(container: HTMLElement, work: () => void, beside: HTMLElement
   const inside = active !== null && active !== undefined && (container.contains(active) || beside?.contains(active) === true);
   const data: Readonly<DOMStringMap> = inside && hasDataset(active) ? active.dataset ?? {} : {};
   const name = ['act', 'goto', 'back', 'tk', 'tktab', 'homenu', 'jobmenu', 'ownSteps', 'ownJump'].find((key) => data[key] !== undefined);
+  // A link of a menu has only its ID.
+  const id = inside && name === undefined ? active.id : '';
   work();
-  if (name !== undefined) {
+  if (id !== '' && document.activeElement !== active) {
+    $(id)?.focus({ preventScroll: true });
+  } else if (name !== undefined) {
     const all = (selector: string): HTMLElement[] => [container, beside].flatMap((node) => (node === null ? [] : [...node.querySelectorAll<HTMLElement>(selector)]));
     const attribute = name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
     const same = all(`[data-${attribute}]`).find((node) => node.dataset[name] === data[name]);
@@ -123,7 +127,6 @@ function renderHead(): void {
     switcher.append(tab);
   }
   const tools = el('div', 'tools');
-  tools.append(...jobMenuControls(shownDetail()?.job ?? null));
   const line = el('span', 'sentence');
   // During MR preparation, prefer the detail's label because it can be newer than the board's.
   const followed = shownDetail()?.job;
@@ -145,11 +148,13 @@ function renderHead(): void {
   const draw = (): void => {
     // The list of steps scrolls in its own frame.
     const scrolled = $('job-own-steps')?.scrollTop ?? 0;
-    keepFocus(head, () => {
+    keepToolsFocus(() => keepFocus(head, () => {
+      // The link editor beside Job ▾ keeps its field, which leaves the page here.
+      tools.append(...jobMenuControls(shownDetail()?.job ?? null));
       head.replaceChildren(crumbs, t1, line, tools, ...(headDrawnInRecord ? [] : strip), views);
       record.replaceChildren(...inRecord);
       record.hidden = !headDrawnInRecord;
-    }, record);
+    }, record));
     const list = $('job-own-steps');
     if (list !== null) {
       list.scrollTop = scrolled;
@@ -442,9 +447,15 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
     return;
   }
   const earlyStep = jobByKey(key)?.early_step === true;
+  const sent = wordsSent(action, key, body);
+  const stop = boundStop(key);
   if (state.remote && (await confirmActions(key)).includes(action)) {
     const ticket = key.slice(key.indexOf('/') + 1);
     if (state.pending.has(id) || !(await askTicket(action, ticket, earlyStep)) || state.pending.has(id)) {
+      return;
+    }
+    if (stop !== undefined && boundStop(key) !== stop) {
+      setOutcome(key, { level: 'warn', text: `Not sent: ${STOP_CHANGED}` });
       return;
     }
     body = { ...body, confirm: ticket };
@@ -471,17 +482,7 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
     if (action === 'mr-status') {
       noteMrRead(key, runAt, actionResult(result));
     }
-    // Clear the sent draft only if it matches the message that was sent.
-    const words = action === 'answer' ? body.text : action === 'say' || action === 'resume' ? body.message : undefined;
-    if (typeof words === 'string' && state.drafts.get(key) === words) {
-      state.drafts.delete(key);
-      if (key === state.key) {
-        byIdAs('msg', 'textarea').value = '';
-      }
-    }
-    if (key === state.key && (action === 'say' || action === 'settle')) {
-      cardSent(String(body.message ?? body.note ?? ''));
-    }
+    clearSent(sent);
   } catch (error) {
     // Clear a failed read’s cached status so it cannot authorize Merge.
     if (action === 'mr-status') {
@@ -641,6 +642,7 @@ function openConfirm(action: string): void {
   const key = keyOf(job);
   // Bind Accept to the offer shown so it cannot accept a replacement offer.
   const offer = action === 'accept' ? cardOffer() : null;
+  bindConfirm(action, key);
   state.confirm = { action, key, ...(offer === null ? {} : { offer: offer.offer_id }) };
   byId('confirm-title').textContent = offer === null ? `${confirmWord(action, job)} ${key}?` : `Accept the risk on ${key}?`;
   const host = job.mr_host?.host === 'gitlab' ? 'GitLab' : 'GitHub';
@@ -775,7 +777,7 @@ function submitConfirm(): void {
   // The job may have moved on during confirmation. Check the current offer and availability.
   const job = state.detail?.job ?? null;
   const off = job === null || keyOf(job) !== confirm.key ? 'the job is not loaded.'
-    : confirm.offer !== undefined && cardOffer()?.offer_id !== confirm.offer ? 'the stop changed while the confirmation was open; choose again.'
+    : confirmOutdated(confirm) || (confirm.offer !== undefined && cardOffer()?.offer_id !== confirm.offer) ? STOP_CHANGED
       // Push and MR creation use the saved text.
       : (confirm.action === 'approve' || confirm.action === 'mr-create') && mrUnsaved(confirm.key) ? 'the MR text has unsaved changes: save them first.'
         : availability(confirm.action, job);
@@ -787,19 +789,6 @@ function submitConfirm(): void {
   void run(confirm.action, confirm.key, confirm.action === 'abort' ? { discard } : confirm.action === 'restart' ? { keep_files: keepFiles } : { ...(confirm.approval ?? {}), ...(asIs ? { as_is: true } : {}) });
 }
 
-const goOnOffered = (job: JobRow | null): boolean => job !== null && listedActions(job).some((shown) => shown.action === 'goon');
-
-// Only jobs offering Tell it to go on get the default message from an empty draft.
-function sendSay(): void {
-  const key = state.key;
-  const job = state.detail?.job ?? null;
-  const text = cardOffer() === null ? byIdAs('msg', 'textarea').value : cardText();
-  if (key === null || (text.trim() === '' && !goOnOffered(job)) || availability('say', job) !== '') {
-    return;
-  }
-  void run('say', key, { message: text.trim() === '' ? 'Go on.' : text });
-}
-
 // Merged — archive uses a second click on the same action and job.
 const POSTED_AT_ONCE: readonly string[] = ['pause', 'review', 'retry', 'mr-status', 'handover', 'takeback', 'handed-done', 'merged-archive'];
 
@@ -809,8 +798,14 @@ function act(action: string): void {
     return;
   }
   const key = keyOf(job);
-  if (action === 'say' || action === 'goon') {
-    sendSay();
+  if (stopAct(action, job)) {
+    return;
+  }
+  if (action === 'say') {
+    const message = byIdAs('msg', 'textarea').value;
+    if (message.trim() !== '' && availability('say', job) === '') {
+      void run('say', key, { message });
+    }
   } else if (COMPOSER_ACTS.includes(action)) {
     composerAct(action, job);
   } else if (action === 'review-mr') {
@@ -825,12 +820,6 @@ function act(action: string): void {
     const message = byIdAs('msg', 'textarea').value;
     if (availability('resume', job) === '') {
       void run('resume', key, pausedTurn(job) && message.trim() !== '' ? { message } : {});
-    }
-  } else if (action === 'answer-yes' || action === 'answer-no') {
-    // The time names the stop that these buttons were drawn from.
-    const text = byIdAs('msg', 'textarea').value;
-    if (availability(action, job) === '') {
-      void run('answer', key, { answer: action === 'answer-yes' ? 'yes' : 'no', at: job.updated_at, ...(text.trim() === '' ? {} : { text }) });
     }
   } else if (POSTED_AT_ONCE.includes(action) && availability(action, job) === '') {
     armOrRun(action, key);

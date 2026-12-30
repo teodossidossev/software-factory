@@ -1350,13 +1350,13 @@ interface FindingLike {
   problem?: unknown;
   expected?: unknown;
 }
-function findingHtml(item: FindingLike, index: number, it: unknown, compact = false): HTMLElement {
-  const node = el('li', compact ? 'finding compact' : 'finding');
+function findingHtml(item: FindingLike, index: number, it: unknown): HTMLElement {
+  const node = el('li', 'finding');
   node.append(el('span', 'fid', typeof item.id === 'string' && item.id !== '' ? item.id : `#${index + 1}`), severityTag(item.severity), pathLink(item.path, it));
   const problem = el('div', 'problem');
-  problem.append(...prose(compact ? firstLine(item.problem) : item.problem));
+  problem.append(...prose(item.problem));
   node.append(problem);
-  if (!compact && typeof item.expected === 'string' && item.expected !== '') {
+  if (typeof item.expected === 'string' && item.expected !== '') {
     const expected = el('div', 'expected');
     expected.append('Expected: ', ...prose(item.expected));
     node.append(expected);
@@ -1541,17 +1541,6 @@ function suggestionItems(suggestions: readonly SuggestionLike[], it: unknown): H
   return list;
 }
 
-// Attribute settlements to a stop by time, through the next state entry if one is loaded.
-function stopOutcome(entry: StateEntry, detail: JobDetail | null): string {
-  const entries = shownEntries();
-  const next = entries.slice(entries.indexOf(entry) + 1).find((later): later is StateEntry => later.t === 'state');
-  const until = next?.ts ?? '￿';
-  const settled = (detail?.ledger ?? []).filter((item) => item.settled !== null && item.settled !== undefined && item.settled.at >= String(entry.ts) && item.settled.at <= until);
-  const ids = (decision: 'accept' | 'fix'): string[] => settled.filter((item) => item.settled?.decision === decision).map((item) => item.id);
-  return [next === undefined ? '' : `Then: ${STATE_TEXT(next)}.`, ids('fix').length > 0 ? `You had ${ids('fix').join(', ')} fixed.` : '',
-    ids('accept').length > 0 ? `Accepted risks: ${ids('accept').join(', ')}.` : ''].filter((part) => part !== '').join(' ');
-}
-
 const REVIEWER_NAMES: Readonly<Record<string, string>> = { claude: 'Claude', codex: 'Codex', user: 'You' };
 
 // A null tick omits the checkbox. Null settleOff omits settlement buttons, and '' enables them.
@@ -1576,200 +1565,6 @@ function cardFinding(finding: StopFindings['findings'][number], it: number, tick
   }
   node.append(...(ticked === null ? [] : [box]), body);
   return node;
-}
-
-const offButton = (node: HTMLButtonElement, reason: string): HTMLButtonElement => (lastReviewOff(node, reason), node);
-
-function cardInput(text: string): void {
-  const offer = cardOffer();
-  const job = shownDetail()?.job ?? null;
-  const send = $('sf-send');
-  if (offer !== null && job !== null) {
-    cardState(offer).draft = text;
-    if (send !== null && isTag(send, 'button')) {
-      offButton(send, cardSendOff(job));
-    }
-  }
-}
-
-// Clear a sent note only if the user hasn't edited it while the request was pending.
-function cardSent(text: string): void {
-  const offer = cardOffer();
-  const note = $('sf-note');
-  if (offer !== null && cardState(offer).draft === text) {
-    cardState(offer).draft = '';
-    if (note !== null && isTag(note, 'textarea')) {
-      note.value = '';
-    }
-  }
-}
-
-function settle(id: string, decision: string): void {
-  const job = state.detail?.job ?? null;
-  if (job === null || availability('settle', job) !== '') {
-    return;
-  }
-  void run('settle', keyOf(job), { id, decision, note: cardText() });
-}
-
-// The sentence of some stops is the job's message itself, and that of a judgement says all of it in the
-// page's own words. At a step after Implement it is the last line, and stopInline has the lines before
-// it. So the stop's block shows no whole message under any of these sentences.
-const saysMessage = (job: JobRow, message: string): boolean => judgedStop(job) !== undefined || afterImplement(job.stop_code, message) !== undefined || jobStop(job).sentence(job).trim() === message.trim();
-
-// With a stop explanation, keep actionable content visible and put full details behind the toggle.
-function stopInline(job: JobRow, detail: JobDetail | null, shown: 'all' | 'controls' | 'text' = 'all'): HTMLElement[] {
-  const code = job.stop_code ?? 'other';
-  const buttons = ['simplify_offered', 'gate_rounds', 'iteration_limit'].includes(code);
-  if ((shown === 'controls' && !buttons) || (shown === 'text' && code === 'simplify_offered')) {
-    return [];
-  }
-  const message = typeof job.error?.message === 'string' ? job.error.message : '';
-  const whole = (): HTMLElement[] => (message === '' || saysMessage(job, message) ? [] : [el('pre', 'raw', message)]);
-  const last = detail === null ? null : iterationOf(detail, job.iteration);
-  const findings = (items: readonly FindingLike[]): HTMLElement[] => {
-    const list = el('ul', 'findings');
-    list.append(...items.map((item, index) => findingHtml(item, index, job.iteration, shown === 'controls')));
-    return items.length === 0 ? [] : [list];
-  };
-  switch (code) {
-    case 'simplify_offered': {
-      const items = detail === null ? (job.stop?.items ?? []) : offeredSuggestions(detail).items;
-      return items.length === 0 ? [] : [suggestionItems(items, job.iteration)];
-    }
-    case 'escalated':
-    case 'review_disputed':
-    case 'review_churn':
-      // The stop card owns these findings.
-      return [];
-    case 'gate_rounds':
-      return findings(Array.isArray(last?.gate?.items) ? last.gate.items : (job.stop?.items ?? []));
-    case 'gate_budget':
-      return [el('div', '', `The Codex gate used ${typeof job.gate_tokens === 'number' ? job.gate_tokens.toLocaleString('en-US') : 'its'} tokens.`)];
-    case 'iteration_limit':
-      // Prefer the stop's recorded items over the latest verdicts.
-      return findings(Array.isArray(job.stop?.items) ? job.stop.items : [...(last?.review?.items ?? []), ...(last?.gate?.items ?? [])]);
-    case 'gate_failed':
-      return typeof last?.gate?.error === 'string' ? [el('pre', 'raw', last.gate.error)] : whole();
-    case 'review_failed': {
-      // At a step after Implement the error of the iteration's own review is not what stopped the job.
-      const before = afterImplement(code, message)?.before;
-      if (before !== undefined) {
-        return before === '' ? [] : [el('pre', 'raw', before)];
-      }
-      return typeof last?.review?.error === 'string' ? [el('pre', 'raw', last.review.error)] : whole();
-    }
-    case 'mr_conflict': {
-      const files = /conflicts in (.+?);/.exec(message)?.[1];
-      if (files === undefined) {
-        return whole();
-      }
-      const list = el('div', 'flinks');
-      list.append(...files.split(', ').map((path) => el('span', 'mono fs12', path)));
-      return [list];
-    }
-    case 'worktree_remove_failed':
-      return typeof job.worktree === 'string' ? [el('div', 'mono fs12', job.worktree)] : whole();
-    case 'max_turns':
-    case 'serve_restarted':
-    case 'mr_serve_restarted':
-    case 'publish_failed':
-    case 'mr_empty':
-    case 'mr_push_protected':
-      return [];
-    default:
-      return whole();
-  }
-}
-
-// Use live job data for the current stop and saved Stream entries for earlier stops.
-function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
-  const job = live ? shownJob() : null;
-  const detail = shownDetail();
-  const offer = job === null ? null : cardOffer();
-  const stop = job === null ? stopEntry(entry.stop_code, entry.msg) : jobStop(job);
-  const decision = (job === null ? entry.stop_kind : job.stop_kind) === 'decision';
-  const block = el('div', offer === null ? 'block stop' : 'block stop sf-card');
-  const head = el('div', 'bh');
-  if (offer !== null) {
-    head.append(el('b', 'sf-title', 'Stopped: needs your call'));
-  } else {
-    head.append(el('span', decision ? 'verdict fix' : 'verdict stop', decision ? 'Your decision' : 'Stopped'), stop.reason);
-  }
-  if (typeof entry.code === 'string' && offer === null) {
-    head.append(el('span', 'tag', entry.code));
-  }
-  block.append(head);
-  if (job === null) {
-    const outcome = stopOutcome(entry, detail);
-    block.append(...[entry.msg, outcome].filter((text): text is string => typeof text === 'string' && text !== '').map((text) => el('div', 'muted', text)));
-    return block;
-  }
-  block.id = 'stopblock';
-  const explained = stopExplanation(job, detail);
-  block.append(...(explained === null ? [] : [explanationBox(explained)]));
-  if (offer !== null && detail !== null) {
-    // Read actions from the same detail row as the composer.
-    block.append(...stopCard(detail.job, detail, offer), ...(typeof entry.code === 'string' ? [el('div', 'muted fs12', entry.code)] : []));
-    return block;
-  }
-  if (explained === null || explained.output === null) {
-    // Keep the stop's original details visible while the explanation is pending.
-    block.append(el('div', '', stop.sentence(job)), ...stopInline(job, detail));
-    return block;
-  }
-  const key = `${entry.k}/details`;
-  block.append(...stopInline(job, detail, 'controls'), toggleButton(key, ui.open.has(key) ? 'Hide details' : 'Details'));
-  if (ui.open.has(key)) {
-    const more = el('div', 'stop-details');
-    const text = stopInline(job, detail, 'text');
-    const message = String(job.error?.message ?? '');
-    more.append(el('div', '', stop.sentence(job)), ...text, ...(message === '' || saysMessage(job, message) || text.some((node) => node.textContent === message) ? [] : [el('pre', 'raw', message)]));
-    block.append(more);
-  }
-  return block;
-}
-
-// An explanation belongs to the stop with the same timestamp and code.
-// Null means none is usable. A null output with no error or end time is pending.
-function stopExplanation(job: JobRow, detail: JobDetail | null): ExplanationRecord | null {
-  const explained = detail?.explanation;
-  if (explained === null || explained === undefined || typeof explained !== 'object' || job.state !== 'needs_human') {
-    return null;
-  }
-  if (explained.stop?.at !== job.updated_at || explained.stop?.code !== (job.error?.code ?? '')) {
-    return null;
-  }
-  if (explained.output === null || explained.output === undefined) {
-    return typeof explained.error === 'string' || explained.ended_at !== null ? null : { ...explained, output: null };
-  }
-  return explained;
-}
-
-function explanationBox(explained: ExplanationRecord): HTMLElement {
-  const box = el('div', 'explain');
-  if (explained.output === null) {
-    box.append(el('div', 'muted', 'Explaining…'));
-    return box;
-  }
-  const { headline, explanation, choices, recommendation } = explained.output;
-  box.append(el('b', 'explain-head', String(headline ?? '')), el('div', 'explain-text', String(explanation ?? '')));
-  const list = el('ul', 'explain-choices');
-  for (const choice of Array.isArray(choices) ? choices : []) {
-    const item = el('li', '');
-    item.append(el('span', 'explain-choice', String(choice.choice ?? '')));
-    if (choice.recommended === true) {
-      item.append(el('span', 'tag rec', 'Recommended'));
-    }
-    item.append(el('span', 'explain-effect', String(choice.effect ?? '')));
-    list.append(item);
-  }
-  box.append(list);
-  if (typeof recommendation === 'string' && recommendation !== '') {
-    box.append(el('div', 'explain-rec', recommendation));
-  }
-  box.append(el('div', 'muted fs12', `Explained by ${String(explained.model ?? '')} · ${money(explained.cost_usd)}`));
-  return box;
 }
 
 function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
@@ -1804,7 +1599,7 @@ function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
         `session ${money(entry.cost)}`].filter((part) => part !== null).join(' · ')];
     case 'state': {
       if (entry.to === 'needs_human') {
-        return [stopBlock(entry, entry.k === stopKey())];
+        return [pastStop(entry)];
       }
       const nodes = [el('b', '', STATE_TEXT(entry)), el('span', 'tag', `${entry.from ?? '–'} → ${entry.to}`)];
       if (typeof entry.msg === 'string' && entry.msg !== '') {
@@ -1898,39 +1693,6 @@ function shownDetail(): JobDetail | null {
   return ui.job !== null && state.detail !== null && keyOf(state.detail.job) === ui.job ? state.detail : null;
 }
 
-function stopKey(): string | null {
-  if (shownJob()?.state !== 'needs_human') {
-    return null;
-  }
-  for (let index = state.entries.length - 1; index >= 0; index -= 1) {
-    const entry = shownEntries()[index];
-    if (entry?.t === 'state' && entry.to === 'needs_human') {
-      return entry.k;
-    }
-  }
-  return null;
-}
-
-// Include explanation and action changes so the stop redraws even if the job row is unchanged.
-function stopSignature(): string {
-  const job = shownJob();
-  const detail = state.detail;
-  const last = detail === null ? null : iterationOf(detail, detail.job.iteration);
-  return JSON.stringify([stopKey(), job?.state, job?.error, job?.stop, job?.gate_tokens, job?.worktree, job?.iteration, detail?.ledger, last?.simplify, last?.review, last?.gate,
-    detail === null ? '' : ['settle', 'accept', 'say'].map((action) => availability(action, detail.job)), detail?.explanation ?? null, detail?.stop_findings ?? null,
-    detail?.settle_ids ?? null, state.confirm !== null, detail?.job.actions ?? null]);
-}
-
-// Refresh the composer when the stop card takes over or gives back its message field and actions.
-function refreshStop(): void {
-  const signature = stopSignature();
-  if (signature !== state.stopSig) {
-    state.stopSig = signature;
-    redrawWhere((entry) => entry.t === 'state' && entry.to === 'needs_human');
-    syncCardOwner();
-  }
-}
-
 function toolOf(id: string): ToolEntry | null {
   for (let index = state.entries.length - 1; index >= 0; index -= 1) {
     const entry = shownEntries()[index];
@@ -2002,9 +1764,6 @@ function showEntries(list: unknown, live = true): void {
   if (shownDetail()?.own_steps !== undefined && added.some((entry) => ownEntryStep(entry) !== undefined)) {
     renderHead();
   }
-  // A newly loaded stop can take over the composer's message field and actions.
-  syncCardOwner();
-  // Retry focus after the stop block has rendered.
   applyWantedFocus();
 }
 

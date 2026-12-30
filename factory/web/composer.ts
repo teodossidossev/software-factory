@@ -1,12 +1,11 @@
-// composer.js, draws the job composer, its panels and the live stop's controls.
-// The live stop card supplies its own message field and takes over shared actions.
+// composer.js, draws the message row at the lower edge with its panels, and Job ▾ with the planning chat.
+// A stopped job is decided in its card (job-stop.js), which takes the message field while it stands.
 'use strict';
 
 const PLACEHOLDER: Readonly<Partial<Record<JobState, string>>> = {
   starting: 'Message the Implementer; it reads it at its next step (Ctrl+Enter sends)',
   working: 'Message the Implementer; it reads it after the command it runs now, and nothing is stopped (Ctrl+Enter sends)',
   awaiting_review: 'Message the job; the Implementer reads it when the reviews end',
-  needs_human: 'Or tell the Implementer what to do instead',
   ready_for_human_review: 'Ask the Implementer for a last change before you push',
   handed_over: 'What should the Implementer change? Your edits in the checkout go with the message.',
   preparing_mr: 'The factory takes no message while it writes the MR text',
@@ -29,11 +28,16 @@ function renderComposer(): void {
     closeConfirm();
     return;
   }
+  const live = liveStop();
+  if (live === null) {
+    stopFieldsHome();
+  }
   const msg = byIdAs('msg', 'textarea');
   byId('refresh-button').hidden = state.key === null || state.unresolved.get(state.key)?.failed !== true;
   // While the Implementer works, the lower edge is the message row alone, in one line.
   const working = job?.state === 'working';
   byId('composer').classList.toggle('one-line', working);
+  byId('composer').classList.toggle('bare', false);
   byId('composer-sentence').hidden = working;
   if (job === null) {
     renderReadyPanel(null);
@@ -49,7 +53,8 @@ function renderComposer(): void {
   // Detail takes precedence. The jobs row supplies stop counts missing from detail.
   const whole = { ...(shownJob() ?? {}), ...job };
   const said = headSentence(whole, reviewersNow(whole, state.detail));
-  const cs = [ready ? readyStatus() : el('b', '', /[?!]$/.test(said) ? said : `${said}.`)];
+  // The card of a stop says what happened.
+  const cs = live !== null ? [] : [ready ? readyStatus() : el('b', '', /[?!]$/.test(said) ? said : `${said}.`)];
   if (job.state === 'paused' && job.task_changed === true) {
     cs.push(el('span', 'muted', TASK_CHANGED(job)));
   }
@@ -74,28 +79,28 @@ function renderComposer(): void {
     cs.push(el('span', 'muted', 'The message box is hidden on a finished job.'));
   }
   const earlyStep = job.early_step === true;
-  // At a stop that a person answers, the box holds the words that go with the answer.
-  const answers = takesAnswer(job);
-  if (earlyStep && !answers) {
+  if (earlyStep && live === null) {
     cs.push(el('span', 'muted', 'A workflow step takes no messages.'));
   }
   byId('composer-sentence').replaceChildren(...cs);
   renderPlanner(job);
-  const card = cardOffer() !== null;
-  cardOwned = card;
-  msg.hidden = finished || card || ((earlyStep || own) && !answers);
-  msg.disabled = !(job.availability?.say === '' || pausedTurn(job) || answers);
-  const resumeWord = job.state === 'waiting_limit' ? 'Resume now' : 'Resume';
-  msg.placeholder = answers ? 'Words with your answer, if you write any' : job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
-    : (msg.disabled ? PLACEHOLDER_OFF[job.state] : undefined) ?? PLACEHOLDER[job.state] ?? 'Message';
-  const offered = listedActions(job).filter((shown) => !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''));
+  if (live === null) {
+    msg.hidden = finished || earlyStep || own;
+    msg.disabled = !(job.availability?.say === '' || pausedTurn(job));
+    const resumeWord = job.state === 'waiting_limit' ? 'Resume now' : 'Resume';
+    msg.placeholder = job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
+      : (msg.disabled ? PLACEHOLDER_OFF[job.state] : undefined) ?? PLACEHOLDER[job.state] ?? 'Message';
+  } else if (inStopCard(msg)) {
+    refreshSend(live.job);
+  } else {
+    msg.hidden = true;
+  }
+  // The card has the choices of a stop. The buttons of the Job menu stand below the Stream too in a workflow without an Implementer.
+  const offered = listedActions(job).filter((shown) => live === null || JOB_MENU_ACTIONS.includes(shown.action));
   const shownHere = offered.filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || shown.action === 'say'));
   const delivery = own ? undefined : shownHere.find((shown) => MR_SCREEN_ACTIONS.includes(shown.action));
-  // The server's label stands at a step before the first change, and on Retry review at a step after
-  // Implement, where the sentence names the button by it.
-  const keepsLabel = (action: string): boolean => earlyStep || (action === 'review' && afterImplement(job.stop_code, job.error?.message) !== undefined);
-  const buttons: HTMLElement[] = own ? ownWorkflowActs(job, offered, answers) : shownHere.filter((shown) => !MR_SCREEN_ACTIONS.includes(shown.action))
-    .map((shown) => actionButton(job, shown.action, TRY_AGAIN.includes(shown.action) && !keepsLabel(shown.action) ? 'Try again' : shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
+  const buttons: HTMLElement[] = own ? ownWorkflowActs(job, offered, live !== null && stopChoices(live.job).length > 0) : shownHere.filter((shown) => !MR_SCREEN_ACTIONS.includes(shown.action))
+    .map((shown) => actionButton(job, shown.action, shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
   if (delivery !== undefined) {
     buttons.unshift(mrLinkButton(job, `btn${delivery.primary ? ' primary' : ''}`));
   }
@@ -107,7 +112,11 @@ function renderComposer(): void {
   } else {
     placeHandoverPanel(null);
   }
-  composerRow().hidden = job.state === 'handed_over' || (ready && !readyAsk.has(keyOf(job))) || (card && buttons.length === 0);
+  composerRow().hidden = job.state === 'handed_over' || (ready && !readyAsk.has(keyOf(job))) || (live !== null && buttons.length === 0);
+  if (live !== null) {
+    byId('composer-sentence').hidden = cs.length === 0;
+    byId('composer').classList.toggle('bare', cs.length === 0 && buttons.length === 0);
+  }
   renderJobTools();
   renderMrChecks();
 }
@@ -117,13 +126,11 @@ const PAUSE_NOTES: Readonly<Partial<Record<OwnStepView['kind'], string>>> = {
   command: 'Pause cuts off a running command. Resume then starts it or asks you how to go on.',
 };
 
-// All that is offered on a workflow without an Implementer, in the server's order but for two things:
-// what leads on from a stop comes first, and Abort last. Restart gives way to the answers of a stop,
-// which lead on without starting again. No session is there to read a message.
-function ownWorkflowActs(job: JobSummary, offered: readonly ShownAction[], answers: boolean): HTMLElement[] {
-  const rank = ({ action }: ShownAction): number => (action === 'abort' ? 2 : job.state === 'needs_human' && (action === 'retry' || (action === 'restart' && !answers)) ? 0 : 1);
-  const shown = offered.filter(({ action }) => answers || (action !== 'goon' && action !== 'say')).sort((a, b) => rank(a) - rank(b));
-  const lead = shown.find(({ danger }) => !danger);
+// All that is offered on a workflow without an Implementer, in the server's order with Abort last. No
+// session is there to read a message. Beside a card with choices none of these leads on.
+function ownWorkflowActs(job: JobSummary, offered: readonly ShownAction[], card: boolean): HTMLElement[] {
+  const shown = offered.filter(({ action }) => action !== 'goon' && action !== 'say').sort((a, b) => Number(a.action === 'abort') - Number(b.action === 'abort'));
+  const lead = card ? undefined : shown.find(({ danger }) => !danger);
   const note = job.state === 'running_step' && job.own_step !== undefined ? PAUSE_NOTES[job.own_step.kind] : undefined;
   return shown.flatMap((each) => {
     const node = actionButton(job, each.action, jobActionLabel(job, each), `btn${each === lead ? ' primary' : ''}${each.danger ? ' danger' : ''}`);
@@ -140,13 +147,29 @@ function ownWorkflowActs(job: JobSummary, offered: readonly ShownAction[], answe
 function renderJobTools(): void {
   const tools = byId('jhead').querySelector<HTMLElement>('.tools');
   if (tools !== null && shownJob() !== null) {
-    keepFocus(tools, () => tools.replaceChildren(...jobMenuControls(shownDetail()?.job ?? null)));
+    keepToolsFocus(() => keepFocus(tools, () => tools.replaceChildren(...jobMenuControls(shownDetail()?.job ?? null))));
+  }
+}
+
+// Another entry can stand in the menu after a new drawing, and a button of the link editor can be off or
+// gone. The focus stays in the menu or in the editor.
+function keepToolsFocus(work: () => void): void {
+  const inside = (selector: string): boolean => closestOf(document.activeElement, selector) !== null;
+  const [inMenu, inEditor] = [inside('.job-menu'), inside('.job-chat')];
+  withChatFocus(work);
+  if (inMenu && state.jobMenu && !inside('.job-menu')) {
+    (jobMenuItems()[0] ?? jobMenuToggle())?.focus();
+  } else if (inEditor && jobChat !== null && !inside('.job-chat')) {
+    $('job-chat-input')?.focus();
   }
 }
 
 function renderPlanner(job: JobRow | null): void {
   const block = byId('planner');
   const planner = job?.planner;
+  if (job === null || !plansInMenu(job)) {
+    jobChat = null;
+  }
   if (job === null || planner === undefined || planner === null) {
     jobPlannerLeave();
     withChatFocus(() => block.replaceChildren());
@@ -163,6 +186,11 @@ function renderPlanner(job: JobRow | null): void {
     jobPlannerWatch(job);
   } else {
     jobPlannerLeave();
+  }
+  if (plansInMenu(job)) {
+    block.replaceChildren();
+    block.hidden = true;
+    return;
   }
   if (claude && !ready) {
     links.append(...jobPlannerControls(job, false));
@@ -209,14 +237,7 @@ function mrLinkButton(job: JobRow, className: string): HTMLButtonElement {
 function actionButton(job: JobRow, action: string, label: string, className: string): HTMLButtonElement {
   const node = button(className, label, { act: action });
   node.id = `${action}-button`;
-  let reason = availability(action === 'goon' ? 'say' : action, job);
-  if (reason === '' && state.confirm !== null) {
-    reason = 'a confirmation is open: confirm or cancel it first.';
-  }
-  // Send may use an empty box only when it means “Go on.”
-  if (reason === '' && action === 'say' && byIdAs('msg', 'textarea').value.trim() === '' && !goOnOffered(job)) {
-    reason = 'write a message first.';
-  }
+  const reason = choiceOff(job, action, byIdAs('msg', 'textarea').value);
   node.disabled = reason !== '';
   if (reason !== '') {
     node.setAttribute('title', reason);
@@ -422,6 +443,18 @@ function renderReadyPanel(job: JobRow | null): void {
   withChatFocus(() => keepFocus(drawn, () => drawn.replaceChildren(...parts)));
 }
 
+// The ways to discuss the result, as entries of a menu.
+function discussItems(job: JobRow): HTMLElement[] {
+  if (job.planner?.owner === 'claude_code' && job.planner.discuss !== null) {
+    return jobPlannerControls(job, true);
+  }
+  if (typeof job.planner?.discuss?.message !== 'string') {
+    return [];
+  }
+  const url = chatGptLink(job);
+  return [url !== null ? Object.assign(tabLink('ho-item', 'Discuss the result ↗', url), { id: 'planner-chatgpt-link' }) : button('ho-item', 'Copy the message for the planner', { act: 'planner-copy' })];
+}
+
 function readyMenuItems(job: JobRow): HTMLElement[] {
   const items: HTMLElement[] = [];
   for (const shown of listedActions(job)) {
@@ -435,12 +468,7 @@ function readyMenuItems(job: JobRow): HTMLElement[] {
     }
     items.push(item);
   }
-  if (job.planner?.owner === 'claude_code' && job.planner.discuss !== null) {
-    items.push(...jobPlannerControls(job, true));
-  } else if (typeof job.planner?.discuss?.message === 'string') {
-    const url = chatGptLink(job);
-    items.push(url !== null ? tabLink('ho-item', 'Discuss the result ↗', url) : button('ho-item', 'Copy the message for the planner', { act: 'planner-copy' }));
-  }
+  items.push(...discussItems(job));
   if (takesChatLink(job)) {
     const open = button('ho-item', 'Planning chat link…', { act: 'chat-open' });
     open.id = 'chat-open-button';
@@ -449,104 +477,66 @@ function readyMenuItems(job: JobRow): HTMLElement[] {
   return items;
 }
 
-// Keep the draft and ticks per stop. Apply initial ticks only the first time a finding appears.
-const stopCards = new Map<string, { draft: string; ticked: Set<string>; seen: Set<string> }>();
-const CARD_ACTIONS: readonly string[] = ['say', 'goon', 'accept'];
-const TRY_AGAIN: readonly string[] = ['review', 'retry'];
-
-// Keep the message controls in the composer until the Stream has a stop entry to host the card.
-function cardOffer(): StopFindings | null {
-  const detail = shownDetail();
-  return detail?.job.state === 'needs_human' && detail.stop_findings !== null && detail.stop_findings !== undefined && stopKey() !== null ? detail.stop_findings : null;
-}
-let cardOwned = false;
-
-function syncCardOwner(): void {
-  if ((cardOffer() !== null) !== cardOwned && shownDetail() !== null) {
-    renderComposer();
-  }
-}
-
-function cardState(offer: StopFindings): { draft: string; ticked: Set<string>; seen: Set<string> } {
-  const card = stopCards.get(offer.stop_id) ?? { draft: '', ticked: new Set<string>(), seen: new Set<string>() };
-  stopCards.set(offer.stop_id, card);
-  const offered = new Set(offer.findings.map((finding) => finding.id));
-  offer.findings.filter((each) => !card.seen.has(each.id) && each.initially_ticked).forEach((each) => card.ticked.add(each.id));
-  offer.findings.forEach((each) => card.seen.add(each.id));
-  [...card.ticked].filter((id) => !offered.has(id)).forEach((id) => card.ticked.delete(id));
-  return card;
-}
-
-const cardText = (): string => (cardOffer() === null ? '' : cardState(cardOffer()!).draft);
-
-function stopCard(job: JobRow, detail: JobDetail, offer: StopFindings): HTMLElement[] {
-  const card = cardState(offer);
-  const fixes = job.stop_code !== 'review_churn';
-  const review = iterationOf(detail, job.iteration)?.review;
-  const clean = claudeOn(job) && review?.verdict === 'clean' && !(review.items ?? []).some((item) => item.severity !== 'nit');
-  const lead = el('div', 'sf-lead', cardLead(job, clean));
-  const list = el('ul', 'sf-findings');
-  const settleOff = availability('settle', job) || (state.confirm === null ? '' : 'a confirmation is open: confirm or cancel it first.');
-  list.append(...offer.findings.map((finding) => cardFinding(finding, job.iteration, fixes && !offer.saved_fix ? card.ticked.has(finding.id) : null,
-    !fixes && detail.settle_ids.includes(finding.id) ? settleOff : null)));
-  const note = el('textarea', 'sf-note');
-  Object.assign(note, { id: 'sf-note', rows: 2, value: card.draft, placeholder: fixes ? 'How to fix them (optional)' : 'Note (optional)' });
-  note.setAttribute('aria-label', fixes ? 'How to fix them, or a message for Send' : 'A note for the settlement, or a message for Send');
-  const acts = el('div', 'sf-acts');
-  if (fixes) {
-    const fix = button('btn primary', batchLabel(offer, card.ticked.size, job.stop_code), { sf: 'batch' });
-    acts.append(offButton(Object.assign(fix, { id: 'sf-batch' }), settleOff || batchTickOff(offer, card.ticked.size, job.stop_code)));
-  }
-  const listed = listedActions(job).map((shown) => shown.action);
-  if (listed.includes('accept') && job.availability?.accept === '') {
-    acts.append(actionButton(job, 'accept', 'Accept the risk…', 'btn'));
-  }
-  acts.append(offButton(Object.assign(button('btn', 'Send', { sf: 'send' }), { id: 'sf-send' }), cardSendOff(job)), ...(listed.includes('goon') ? [actionButton(job, 'goon', 'Tell it to go on', 'btn')] : []));
-  const acceptOff = job.availability?.accept;
-  const why = typeof acceptOff === 'string' && acceptOff !== '' ? [el('div', 'muted fs12', `Accept the risk is off: ${acceptOff}`)] : [];
-  return [lead, list, ...(fixes ? [el('div', 'muted fs12', batchNote(offer))] : []), note, acts, ...why];
-}
-
-const cardSendOff = (job: JobRow): string => availability('say', job) || (state.confirm !== null ? 'a confirmation is open: confirm or cancel it first.'
-  : cardText().trim() === '' && !goOnOffered(job) ? 'write a message first.' : '');
-
-// Redraw the escalation card when the first finding is ticked or the last is unticked.
-// With none ticked, the button accepts remaining findings and applies any earlier fixes.
-function cardAct(target: HTMLElement): void {
-  const offer = cardOffer();
-  const job = shownDetail()?.job ?? null;
-  const card = offer === null ? null : cardState(offer);
-  const fix = $('sf-batch');
-  if (offer === null || job === null || card === null) {
-    return;
-  }
-  if (target.dataset.sfpick !== undefined) {
-    const was = card.ticked.size;
-    card.ticked[isTag(target, 'input') && target.checked ? 'add' : 'delete'](target.dataset.sfpick);
-    if (job.stop_code === 'escalated' && (was === 0) !== (card.ticked.size === 0)) {
-      state.stopSig = null;
-      refreshStop();
-    } else if (fix !== null && isTag(fix, 'button')) {
-      offButton(Object.assign(fix, { textContent: batchLabel(offer, card.ticked.size, job.stop_code) }), availability('settle', job) || batchTickOff(offer, card.ticked.size, job.stop_code));
-    }
-  } else if (target.dataset.sf === 'send') {
-    sendSay();
-  } else if (target.dataset.sf === 'batch' && availability('settle', job) === '' && state.confirm === null && batchTickOff(offer, card.ticked.size, job.stop_code) === '') {
-    // Send no finding IDs when applying the saved fix. The server uses the saved selection.
-    const ids = offer.saved_fix ? [] : offer.findings.map((finding) => finding.id).filter((id) => card.ticked.has(id));
-    void run('settle', keyOf(job), { offer_id: offer.offer_id, selected_ids: ids, ...(card.draft.trim() === '' ? {} : { note: card.draft }) });
-  }
-}
-
 const JOB_MENU_ACTIONS: readonly string[] = ['pause', 'resume', 'abort', 'restart', 'archive'];
 
 // The words of the Job menu, also for the buttons below the Stream.
 const jobActionLabel = (job: JobSummary | null, { action, label }: ShownAction): string =>
   (action === 'abort' && job?.state !== 'needs_human' ? 'Stop…' : action === 'archive' ? 'Archive…' : label);
 
+// A working and a stopped job have the planning chat in Job ▾. In every other state it stands where the
+// state has its controls.
+const plansInMenu = (job: JobRow): boolean => job.state === 'working' || job.state === 'needs_human';
+// The job whose link editor stands open beside Job ▾.
+let jobChat: string | null = null;
+
+function planningItems(job: JobRow): HTMLElement[] {
+  const { planner } = job;
+  if (!plansInMenu(job) || planner === undefined || planner === null) {
+    return [];
+  }
+  const items = discussItems(job);
+  const chat = planningChatHref(planner.chat);
+  if (chat !== null) {
+    items.push(Object.assign(tabLink('ho-item', 'Open the planning chat ↗', chat), { id: 'job-chat-open' }));
+  }
+  items.push(Object.assign(button('ho-item', 'Planning chat link…', { act: 'job-chat' }), { id: 'job-chat-edit' }));
+  return items;
+}
+
+function jobChatEditor(job: JobRow): HTMLElement[] {
+  const key = keyOf(job);
+  if (jobChat !== key || !plansInMenu(job) || job.planner === undefined || job.planner === null) {
+    return [];
+  }
+  const box = el('div', 'job-chat');
+  box.id = 'job-chat';
+  box.setAttribute('role', 'group');
+  box.setAttribute('aria-label', 'Planning chat link');
+  box.append(chatLinkField('job', key, typeof job.planner.chat === 'string' ? job.planner.chat : null, (what) => ({ act: `chat-${what}` })), button('btn small', 'Close', { act: 'job-chat-close' }));
+  return [box];
+}
+
+function closeJobChat(): void {
+  jobChat = null;
+  renderJobTools();
+  jobMenuToggle()?.focus();
+}
+
+// The menu and the editor close with the page of their job. The field keeps what was typed there.
+function leaveJobTools(): void {
+  if (jobChat !== ui.job) {
+    jobChat = null;
+  }
+  if (ui.job === null) {
+    state.jobMenu = false;
+  }
+}
+
 function jobMenuControls(job: JobRow | null): HTMLElement[] {
   const listed = job === null ? [] : listedActions(job).filter((item) => JOB_MENU_ACTIONS.includes(item.action));
   const shown = listed.filter((item) => availability(item.action, job) === '');
+  const planning = job === null ? [] : planningItems(job);
+  const none = shown.length === 0 && planning.length === 0;
   const nodes: HTMLElement[] = [];
   const resume = shown.find((item) => item.action === 'resume');
   // A workflow without an Implementer has its Resume below the Stream.
@@ -556,15 +546,15 @@ function jobMenuControls(job: JobRow | null): HTMLElement[] {
   const wrap = el('div', 'job-more');
   const toggle = button('btn small', 'Job ▾', { jobmenu: '' });
   toggle.setAttribute('aria-haspopup', 'menu');
-  toggle.setAttribute('aria-expanded', String(state.jobMenu && shown.length > 0));
-  toggle.disabled = shown.length === 0;
-  if (shown.length === 0) {
+  toggle.setAttribute('aria-expanded', String(state.jobMenu && !none));
+  toggle.disabled = none;
+  if (none) {
     toggle.setAttribute('title', job === null ? availability('abort', null) : listed[0] === undefined ? 'Nothing to do on the job itself now.' : availability(listed[0].action, job));
   }
   const menu = el('div', 'ho-menu job-menu');
   menu.setAttribute('role', 'menu');
   menu.setAttribute('aria-label', 'Job');
-  menu.hidden = !state.jobMenu || shown.length === 0;
+  menu.hidden = !state.jobMenu || none;
   for (const item of shown) {
     const entry = button(`ho-item${item.action === 'abort' ? ' danger' : ''}`, jobActionLabel(job, item), { act: item.action });
     entry.id = `job-${item.action}`;
@@ -575,31 +565,41 @@ function jobMenuControls(job: JobRow | null): HTMLElement[] {
     }
     menu.append(entry);
   }
-  wrap.append(toggle, menu);
+  if (shown.length > 0 && planning.length > 0) {
+    const line = el('div', 'ho-sep');
+    line.setAttribute('role', 'separator');
+    menu.append(line);
+  }
+  planning.forEach((item) => item.setAttribute('role', 'menuitem'));
+  menu.append(...planning);
+  wrap.append(toggle, menu, ...(job === null ? [] : jobChatEditor(job)));
   nodes.push(wrap);
   return nodes;
 }
 
-const jobMenuItems = (): HTMLButtonElement[] => [...byId('jhead').querySelectorAll<HTMLButtonElement>('.job-menu [role="menuitem"]')];
+const jobMenuToggle = (): HTMLElement | null => byId('jhead').querySelector<HTMLElement>('[data-jobmenu]');
+const jobMenuItems = (): HTMLElement[] => [...byId('jhead').querySelectorAll<HTMLElement>('.job-menu [role="menuitem"]')].filter((item) => !isDisabled(item));
 
-function setJobMenu(open: boolean, focusToggle = false): void {
+function setJobMenu(open: boolean, focus: 'first' | 'last' | 'toggle' | null = open ? 'first' : null): void {
   if (state.jobMenu === open) {
     return;
   }
   state.jobMenu = open;
+  // The menu opens where the link editor stands. What was typed there stays in its field.
+  jobChat = open ? null : jobChat;
   renderHead();
-  if (open) {
-    jobMenuItems()[0]?.focus();
-  } else if (focusToggle) {
-    byId('jhead').querySelector<HTMLElement>('[data-jobmenu]')?.focus();
+  if (focus === 'toggle') {
+    jobMenuToggle()?.focus();
+  } else if (focus !== null) {
+    jobMenuItems().at(focus === 'first' ? 0 : -1)?.focus();
   }
 }
 
 // Return true only for the toggle click so routing can stop handling it.
 function jobMenuClick(clicked: HTMLElement | null, target: HTMLElement | null): boolean {
-  if (state.jobMenu && clicked !== null && clicked.closest('[data-jobmenu]') === null
-    && (clicked.closest('.job-menu') === null || clicked.closest('[role="menuitem"]') !== null)) {
-    setJobMenu(false);
+  const chosen = clicked?.closest('.job-menu [role="menuitem"]') ?? null;
+  if (state.jobMenu && clicked !== null && clicked.closest('[data-jobmenu]') === null && (clicked.closest('.job-menu') === null || chosen !== null)) {
+    setJobMenu(false, chosen === null ? null : 'toggle');
   }
   if (target?.dataset.jobmenu === undefined) {
     return false;
@@ -608,29 +608,81 @@ function jobMenuClick(clicked: HTMLElement | null, target: HTMLElement | null): 
   return true;
 }
 
+// The keys of a menu (DESIGN.md, The pages and the top bar). In the link editor only Escape is the page's.
 function jobMenuKeys(event: KeyboardEvent, target: HTMLElement | null): boolean {
-  const arrow = event.key === 'ArrowDown' || event.key === 'ArrowUp';
-  if (!state.jobMenu || !(event.key === 'Escape' || (arrow && target?.closest('.job-more') !== null && target !== null))) {
+  const { key } = event;
+  if (ui.job === null || event.altKey || event.ctrlKey || event.metaKey) {
     return false;
   }
-  event.preventDefault();
-  if (!arrow) {
-    setJobMenu(false, true);
+  const inEditor = closestOf(target, '.job-chat') !== null;
+  if (jobChat === ui.job && !state.jobMenu && key === 'Escape' && (inEditor || !isField(target))) {
+    event.preventDefault();
+    closeJobChat();
+    return true;
+  }
+  if (inEditor) {
+    return false;
+  }
+  const inside = closestOf(target, '.job-more') !== null;
+  if (!state.jobMenu) {
+    if (!inside || (key !== 'ArrowDown' && key !== 'ArrowUp')) {
+      return false;
+    }
+    event.preventDefault();
+    setJobMenu(true, key === 'ArrowUp' ? 'last' : 'first');
+    return true;
+  }
+  if (key === 'Escape') {
+    event.preventDefault();
+    setJobMenu(false, 'toggle');
+    return true;
+  }
+  if (!inside) {
+    return false;
+  }
+  if (key === 'Tab') {
+    // From the toggle the browser's own step goes to what stands before or after it.
+    setJobMenu(false, 'toggle');
     return true;
   }
   const items = jobMenuItems();
   const at = items.findIndex((item) => item === document.activeElement);
-  const step = event.key === 'ArrowDown' ? 1 : -1;
-  items[at < 0 ? (step === 1 ? 0 : items.length - 1) : (at + step + items.length) % items.length]?.focus();
+  if (key === ' ' && at >= 0) {
+    event.preventDefault();
+    items[at]!.click();
+    return true;
+  }
+  const to = menuStep(key, at);
+  if (to !== null && items.length > 0) {
+    event.preventDefault();
+    items.at(to % items.length)?.focus();
+  }
   return true;
 }
 
-const COMPOSER_ACTS: readonly string[] = ['planner-copy', 'planner-discuss', 'chat-save', 'chat-remove', 'ask', 'chat-open'];
+// Opens Job ▾ at the way to discuss the result. False where the job has none.
+function focusDiscuss(job: JobRow): boolean {
+  if (!plansInMenu(job) || (job.planner?.discuss ?? null) === null) {
+    return false;
+  }
+  setJobMenu(true);
+  const [discuss] = planningItems(job).map((item) => jobMenuItems().find((each) => item.id !== '' && each.id === item.id)).filter((item) => item !== undefined);
+  discuss?.focus();
+  return true;
+}
+
+const COMPOSER_ACTS: readonly string[] = ['planner-copy', 'planner-discuss', 'chat-save', 'chat-remove', 'ask', 'chat-open', 'job-chat', 'job-chat-close'];
 
 function composerAct(action: string, job: JobRow): void {
   const key = keyOf(job);
   const planner = job.planner;
-  if (action === 'ask' || action === 'chat-open') {
+  if (action === 'job-chat-close') {
+    closeJobChat();
+  } else if (action === 'job-chat') {
+    jobChat = key;
+    renderJobTools();
+    $('job-chat-input')?.focus();
+  } else if (action === 'ask' || action === 'chat-open') {
     const open = action === 'ask' ? readyAsk : readyChat;
     const opened = !open.delete(key);
     if (opened) {

@@ -161,8 +161,13 @@ test('mr screen: a pushed job without a merge request opens one without pushing 
   page.$('confirm-cancel').click();
   await page.flush();
   assert.deepEqual([posts(page, 'mr-create').length, page.$('confirm').hidden, page.$('confirm').parentNode === page.$('composer')], [0, true, true]);
+  // In the composer it stands after the text of the planner, in no slot. Opened again it is back on this screen.
+  const home = page.$('composer').children as FakeElement[];
+  assert.equal(home[home.indexOf(page.$('confirm')) - 1]!.id, 'planner-copy-text');
+  assert.deepEqual([page.$('mrConfirmSlot').children.length, page.$('stream-confirm-slot').children.length], [0, 0]);
   action(page, 'Open merge request').click();
   await page.flush();
+  assert.deepEqual([confirmInSlot(page), page.$('scrMr').hidden, page.$('stream-confirm-slot').children.length], [true, false, 0]);
   page.$('confirm-ok').click();
   await page.flush();
   // The request carries the run and the full commit the page shows.

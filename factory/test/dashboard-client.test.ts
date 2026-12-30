@@ -117,7 +117,7 @@ function approveOf(page: Page): FakeElement {
   return control(page, APPROVE);
 }
 // The key in the job page's header.
-const headKey = (page: Page): string => ((page.$('jhead').children[1] as FakeElement).children[0] as FakeElement).textContent;
+const headKey = (page: Page): string => page.$('jhead').querySelector('.crumbs .key')!.textContent;
 
 async function sendDraft(page: Page, text: string): Promise<void> {
   page.$('msg').value = text;
@@ -614,7 +614,8 @@ test('client: after an unknown outcome the controls wait for a current state; a 
   assert.equal(page.$('refresh-button').hidden, true);
   refreshes(page)[3]!.respond(200, detail({ ...A, state: 'working' }));
   await page.flush();
-  assert.match(page.$('composer-sentence').textContent, /^The Implementer is working on iteration 2\./);
+  // The message row of a job at work: the field alone, which can be written in again.
+  assert.deepEqual([page.$('composer-sentence').hidden, page.$('composer').classList.contains('one-line'), page.$('msg').hidden, page.$('msg').disabled], [true, true, false, false]);
   assertControls(page, 'resolved', false, true, true);
   assert.match(status(page), /outcome is unknown.*state shown is current/s);
   assert.equal(page.$('msg').value, 'once');

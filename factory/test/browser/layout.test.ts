@@ -8,7 +8,7 @@ import type { Page } from 'playwright';
 import type { DigestRecord } from '../../src/digest-run.js';
 import type { EventRecord } from '../../src/jobs.js';
 import { loadRegistry, saveRegistry } from '../../src/registry.js';
-import { browserTest, contrast, eventually, type Fixture, JOBS, WS } from './support.js';
+import { browserTest, contrast, eventually, type Fixture, JOBS, PLANNED, WS } from './support.js';
 
 interface Colours {
   color: string;
@@ -182,6 +182,49 @@ browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the to
   }
 });
 
+// The pages that lie under the top bar, each with what shows that it is drawn.
+const LOW_PAGES = [
+  [`${WS}/${JOBS.working}`, '#job', '#stream li.e'], [`${WS}/${JOBS.ready}/changes`, '#job', '#tlist .trow'], [`${WS}/${JOBS.ready}/mr`, '#job', '#mrTitle'],
+  [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket', '#ticket h2'], ['stats', '#stats', '#stats h2'], ['digest', '#digest', '#digest h2'], ['worklog', '#worklog', '#worklog h2'],
+  ['workflows', '#workflows', '.wfl-row'], ['workflow', '#workflow', '[data-wfstep="implement"]'], [`workflows?ws=${WS}&mode=new`, '#workflow-file', '#wfs-name'],
+  ['settings/workspaces', '#settings', '#set-workspaces'], [`archive/${WS}/SF-X/2026-11-01T10%3A00%3A00.000Z/mr`, '#archived-mr', '#archived-mr h2'],
+] as const;
+
+browserTest('pages: each one uses the window down to its lower edge at 1280 and 390 px, and keeps clear only what the phone keeps for itself', async (fx) => {
+  const device = await fx.page.context().newCDPSession(fx.page);
+  for (const [width, height] of [[1280, 900], [390, 844]] as const) {
+    await fx.page.setViewportSize({ width, height });
+    for (const inset of [0, 34]) {
+      await device.send('Emulation.setSafeAreaInsetsOverride' as 'Emulation.clearDeviceMetricsOverride', { insets: { bottom: inset } } as never);
+      for (const [address, page, drawn] of LOW_PAGES) {
+        await fx.open(address);
+        await fx.page.locator(drawn).first().waitFor();
+        const at = await fx.page.evaluate((selector) => {
+          const node = document.querySelector(selector)!;
+          const parts = [...node.children].filter((part) => part.getClientRects().length > 0 && getComputedStyle(part).position === 'static');
+          return { bottom: node.getBoundingClientRect().bottom, free: Number.parseFloat(getComputedStyle(node).paddingBottom), last: Math.max(...parts.map((part) => part.getBoundingClientRect().bottom)) };
+        }, page);
+        const where = `#${address} at ${width} px, ${inset} px kept: ${JSON.stringify(at)}`;
+        assert.deepEqual([at.bottom, at.free], [height, inset], where);
+        assert.ok(Math.abs(at.last - (height - inset)) <= 1, where);
+      }
+      // New ticket is only as high as its fields, so a low window shows its edge. The space that the phone
+      // keeps is under the buttons there: inside their bar on a narrow window, below the form on a wide one.
+      await fx.page.setViewportSize({ width, height: 460 });
+      await fx.open('new-ticket');
+      await fx.page.locator('#nt-rail li').first().waitFor();
+      const form = await fx.page.evaluate(() => {
+        const foot = document.querySelector('.nt-foot')!;
+        const { bottom } = foot.getBoundingClientRect();
+        return { page: document.querySelector('#new-ticket')!.getBoundingClientRect().bottom, form: document.querySelector('#ticket-form')!.getBoundingClientRect().bottom, foot: bottom, buttons: bottom - Number.parseFloat(getComputedStyle(foot).paddingBottom) };
+      });
+      const [foot, buttons] = width === 1280 ? [448 - inset, 438 - inset] : [460, 450 - inset];
+      assert.deepEqual(form, { page: 460, form: 460, foot, buttons }, `New ticket at ${width} px, ${inset} px kept`);
+      await fx.page.setViewportSize({ width, height });
+    }
+  }
+});
+
 // The workspace's settings file in the Workflow page's YAML view, with two lines of 300 characters,
 // one of words and one without a space: the text wraps instead of scrolling, the field is as high as
 // its text and as the layer behind it, and each of the layer's lines has the height its text takes in
@@ -338,7 +381,7 @@ for (const width of [1280, 375] as const) {
 // its line about 250 characters long and a Codex gate command of about 130. The Stream spans its
 // scroller, the lines are as wide as their rows (cut with an ellipsis where they do not fit), the
 // opened calls' Input and Output wrap inside their rows, and neither the document, #job nor
-// #streamwrap (the scroller, which the document's check alone does not see) scrolls sideways.
+// #job-scroll (the scroller, which the document's check alone does not see) scrolls sideways.
 const command = `/bin/bash -lc "sed -n '1,400p' ${'factory/src/'.repeat(30)}x.ts"`;
 const bashCommand = `sed -n '1,400p' ${'src/very/long/path/'.repeat(20)}file.ts`;
 const bashResult = `${'x'.repeat(300)}\n${'y'.repeat(3000)}`;
@@ -406,7 +449,7 @@ for (const width of [600, 1200, 2000] as const) {
       return {
         innerWidth,
         documentScroll: document.documentElement.scrollWidth,
-        overflowing: [document.documentElement, document.getElementById('job')!, wrap]
+        overflowing: [document.documentElement, document.getElementById('job')!, document.getElementById('job-scroll')!, wrap]
           .filter((node) => node.scrollWidth > node.clientWidth)
           .map((node) => `${node.id || node.nodeName}: ${node.scrollWidth} > ${node.clientWidth}`),
         stream: { left: box.left, width: box.width, expectedLeft: wrap.getBoundingClientRect().left + padLeft, expectedWidth: wrap.clientWidth - padLeft - padRight },

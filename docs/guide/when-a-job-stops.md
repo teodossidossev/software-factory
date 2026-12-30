@@ -21,8 +21,12 @@ A job that stops for you is in `needs_human` with a **code**; a job that could n
     that lands by itself. A stop that only you may decide stays in Answer or Decide;
   - **Needs you, Stopped, restart or archive** (folded): a `failed` job. **Restart or archive** opens
     the job, where these actions are;
-- on the job's page: the stop block in the Stream ("Your decision" or "Stopped") with the code, the
-  sentence in the header, and the actions in the composer, the first one primary;
+- on the job's page: the state in the head, which says **Answer: a question for you** when a step of
+  the workflow, a used-up limit of an edge or the Implementer asks you something (`workflow_question`,
+  `workflow_edge_question`, `implementer_question`, `escalated`), and **Decide:** with the reason at
+  every other stop ("Decide: Codex round limit reached"); the stop block in the Stream ("Your
+  decision" or "Stopped") with the code, where the Stream opens; and the actions in the composer, the
+  first one primary;
 - in the terminal: `sf status` (the `ERROR` column) and `sf status my-app APP-12` (the message below
   the table); you also get a desktop or ntfy notification.
 

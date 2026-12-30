@@ -10,8 +10,6 @@ const NO_DELIVERY: DeliveryView = {
 };
 const deliveryOf = (detail: JobDetail): DeliveryView => detail.delivery ?? NO_DELIVERY;
 
-const MR_CONFIRMS: readonly string[] = ['approve', 'mr-create', 'mr-merge', 'archive'];
-
 const MR_INPUTS: ReadonlyMap<string, MrField> = new Map([['mrTitle', 'title'], ['mrBranch', 'branch'], ['mrBase', 'base'], ['mrBody', 'body']]);
 
 function mrTyped(target: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): boolean {
@@ -443,22 +441,6 @@ function mrTab(target: HTMLElement): void {
       m.showChanges = target.dataset.mrdiff === 'on' ? true : !m.showChanges;
     }
     renderMr();
-  }
-}
-
-// Keep the confirmation element because a redraw detaches it before it can be placed again.
-let confirmBox: HTMLElement | null = null;
-function placeConfirm(): void {
-  const confirm = (confirmBox ??= byId('confirm'));
-  const slot = $('mrConfirmSlot');
-  if (state.confirm !== null && ui.screen === 'mr' && slot !== null && MR_CONFIRMS.includes(state.confirm.action)) {
-    if (confirm.parentNode !== slot) {
-      slot.append(confirm);
-    }
-    return;
-  }
-  if (confirm.parentNode !== byId('composer')) {
-    byId('planner-copy-text').after(confirm);
   }
 }
 

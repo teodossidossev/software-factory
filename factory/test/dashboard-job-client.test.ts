@@ -80,20 +80,24 @@ async function show(page: Page, shown: Detail): Promise<void> {
 const texts = (node: FakeElement): string[] => (node.children as FakeElement[]).map((child) => child.textContent);
 const gets = (page: Page, path: string): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === path);
 
-// The header's parts: the key and the title (t1), the switch's tabs, and the facts line (t2).
-const t1 = (page: Page): FakeElement => page.$('jhead').children[1] as FakeElement;
+// The header's parts: the crumb with the ticket and the title beside it, the state, the switch's tabs,
+// and the facts line (t2).
+const headName = (page: Page): string => `${page.$('jhead').querySelector('.crumbs .key')!.textContent}: ${page.$('jhead').querySelector('.t1')!.textContent}`;
+const headWord = (page: Page): string => page.$('jhead').querySelector('.sentence b')!.textContent;
 const tabs = (page: Page): FakeElement[] => page.$('jhead').querySelectorAll('[role="tab"]');
 const tabOf = (page: Page, screen: string): FakeElement => tabs(page).find((tab) => tab.dataset.goto === screen)!;
-const facts = (page: Page): string[] => texts(page.$('jhead').children[3] as FakeElement);
+const facts = (page: Page): string[] => texts(page.$('jhead').querySelector('.t2')!);
 const shownScreens = (page: Page): string[] => ['scrStream', 'scrChanges', 'scrMr'].filter((id) => !page.$(id).hidden);
 const minutesAgo = (minutes: number): string => new Date(Date.now() - minutes * 60000).toISOString();
+// The age of the rows' fixed times, which are days ago.
+const daysSince = (ts: string): string => `${Math.floor((Date.now() - Date.parse(ts)) / 86_400_000)} days`;
 
 test('job client: the hash opens the job as its full page on the Stream; a hash change opens another; its crumb goes to the Board', async () => {
   const other = { ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' };
   const page = await openJob(detail(job('working')), () => undefined, undefined, [other]);
   assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.$('drawer').hidden], [false, true, true]);
   assert.deepEqual(shownScreens(page), ['scrStream']);
-  assert.deepEqual([t1(page).textContent, page.location.hash], ['T-1Demo', '#app/T-1']);
+  assert.deepEqual([headName(page), page.location.hash], ['T-1: Demo', '#app/T-1']);
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=0');
   // No element of the old job detail is left.
   for (const id of ['detail', 'job-tabs', 'job-stepper', 'next-panel', 'job-facts', 'history', 'events', 'ledger-panel', 'say-form', 'action-reasons', 'job-task']) {
@@ -104,7 +108,7 @@ test('job client: the hash opens the job as its full page on the Stream; a hash 
   page.window.dispatch('hashchange');
   await page.flush();
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-2&from=0');
-  assert.equal(t1(page).textContent, 'T-2Other');
+  assert.equal(headName(page), 'T-2: Other');
 
   // The crumb leads to the Board: Board › T-2.
   const back = (page.$('jhead').children[0] as FakeElement).querySelector('[data-back]')!;
@@ -113,8 +117,9 @@ test('job client: the hash opens the job as its full page on the Stream; a hash 
   assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 });
 
-test('job client: the header for each state: the state in a word beside its dot (the sentence its title), the round and since when, the cost, the time since the start and the workspace; no checkout command', async () => {
+test('job client: the header for each state: the state in a word beside its dot (the sentence its title), the round and since when, or how long it waits or ago it ended, the cost, the time since the start or what it took, and the workspace; no checkout command and no code of a stop', async () => {
   const page = await openJob(detail(job('starting', { iteration: 0 })));
+  const age = daysSince('2026-11-01T10:05:00.000Z');
   const cases: Array<[Job, string, string[]]> = [
     [job('starting', { iteration: 0, cost_usd: null, created_at: minutesAgo(3) }), 'The worktree is being created and the Implementer starts',
       ['Starting', 'Round 1, since 12:00', '3 min since the start', 'app']],
@@ -127,31 +132,35 @@ test('job client: the header for each state: the state in a word beside its dot 
       ['In review', 'Round 1, since 12:05', '$2.00 so far', '10 min since the start', 'app']],
     [job('preparing_mr', { iteration: 2, created_at: minutesAgo(10) }), 'Writing the MR text', ['Writing the MR', 'Round 2, since 12:05', '10 min since the start', 'app']],
     [job('ready_for_human_review', { iteration: 2, cost_usd: 3.5 }), 'Reviews are clean and the MR text is written. Push when you are happy',
-      ['Ready for you', 'Round 2, since 12:05', '$3.50', '5 min since the start', 'app']],
+      ['Review: ready to push', `Round 2 · waits ${age}`, '$3.50', 'took 5 min', 'app']],
     // A cost with a part that is not known, on a running and on a ready job; the cases around have no such field.
     [job('working', { iteration: 1, cost_usd: 1.234, cost_complete: false, created_at: minutesAgo(65) }), 'The Implementer is working on iteration 2',
       ['Working', 'Round 2, since 12:05', 'at least $1.23 so far', '1 h 5 min since the start', 'app']],
     [job('ready_for_human_review', { iteration: 2, cost_usd: 3.5, cost_complete: false }), 'Reviews are clean and the MR text is written. Push when you are happy',
-      ['Ready for you', 'Round 2, since 12:05', 'at least $3.50', '5 min since the start', 'app']],
+      ['Review: ready to push', `Round 2 · waits ${age}`, 'at least $3.50', 'took 5 min', 'app']],
+    [job('handed_over', { iteration: 2, created_at: '2026-11-01T08:05:00.000Z' }), 'In your checkout on T-1-demo', ['Review: in your checkout', `Round 2 · waits ${age}`, 'took 2 h', 'app']],
     [job('pushed', { iteration: 2, cost_usd: 3.5 }), 'Pushed at 12:05', ['Pushed', 'Round 2, since 12:05', '$3.50', '5 min since the start', 'app']],
-    [job('aborted'), 'Aborted by you. The branch stays', ['Aborted', 'Round 1, since 12:05', '5 min since the start', 'app']],
+    [job('aborted'), 'Aborted by you. The branch stays', ['Aborted', `Round 1 · ended ${age} ago`, 'took 5 min', 'app']],
+    [job('waiting_limit', { created_at: minutesAgo(65), limit: { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' }, paused: { from: 'awaiting_review', step: 'gate', at: '2026-11-01T10:04:00.000Z' } }),
+      'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 1). The factory resumes it then; Resume now goes on before the reset', ['Waiting for limits', 'Round 1, since 12:05', '1 h 5 min since the start', 'app']],
     [job('paused', { paused: { from: 'working', step: 'turn', at: '2026-11-01T10:04:00.000Z' } }),
       'Paused by you during iteration 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current Task file',
       ['Paused', 'Round 2, since 12:05', '5 min since the start', 'app']],
     [job('paused', { paused: { from: 'awaiting_review', step: 'gate', at: '2026-11-01T10:04:00.000Z' } }),
       'Paused by you during iteration 1. Resume runs it again; Restart starts the ticket again from its current Task file', ['Paused', 'Round 1, since 12:05', '5 min since the start', 'app']],
     [job('needs_human', { iteration: 2, error: { code: 'max_turns', message: 'x' } }), 'The Implementer used all its turns on iteration 3. Tell it to go on',
-      ['Waiting for you', 'Round 3, since 12:05', '5 min since the start', 'app']],
+      ['Decide: Turn limit reached', `Round 3 · waits ${age}`, 'took 5 min', 'app']],
   ];
   for (const [row, title, expected] of cases) {
     page.streams.at(-1)!.emit('jobs', { jobs: [row] });
     await show(page, detail(row));
-    assert.deepEqual(facts(page), expected, row.state);
+    assert.deepEqual([headWord(page), ...facts(page)], expected, row.state);
     assert.equal(page.$('job').className, `st-${row.state}`, row.state);
-    const sentence = (page.$('jhead').children[3] as FakeElement).children[0] as FakeElement;
-    assert.deepEqual([sentence.className, (sentence.children[0] as FakeElement).className, sentence.getAttribute('title')], ['sentence', 'dot', title], row.state);
-    // The code of a stop as a tag beside the title, only while the job waits.
-    assert.deepEqual(t1(page).all().filter((element) => element.className === 'tag').map((element) => element.textContent), row.state === 'needs_human' ? ['max_turns'] : [], row.state);
+    const sentence = page.$('jhead').querySelector('.sentence')!;
+    assert.deepEqual([(sentence.children[0] as FakeElement).className, sentence.getAttribute('title')], ['dot', title], row.state);
+    // The three rows: the ticket once, the title, the state and the menu; the steps; the tabs with the facts.
+    assert.deepEqual((page.$('jhead').children as FakeElement[]).map((node) => node.className), ['crumbs', 't1', 'sentence', 'tools', 'strip', 'views'], row.state);
+    assert.deepEqual([page.$('jhead').textContent.split('T-1').length - 1, page.$('jhead').textContent.includes('max_turns')], [1, false], row.state);
     // The checkout command is gone: no branch button, no copy box.
     assert.deepEqual([page.$('jhead').querySelectorAll('[data-copy-branch]').length, page.document.getElementById('checkout-text') === null], [0, true], row.state);
   }
@@ -160,7 +169,44 @@ test('job client: the header for each state: the state in a word beside its dot 
   const running = job('working', { iteration: 1, created_at: minutesAgo(1), progress: { steps: [], phase: 'code', fix_round: 0, ready_from: '2026-11-01T10:40:00.000Z', ready_to: '2026-11-01T10:40:00.000Z' } });
   page.streams.at(-1)!.emit('jobs', { jobs: [running] });
   await show(page, detail(running, { history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }, { ts: '2026-11-01T10:20:00.000Z', from: 'awaiting_review', to: 'working' }] }));
-  assert.deepEqual(facts(page).slice(0, 3), ['Working', 'Round 2, since 12:20', 'Ready around 12:40']);
+  assert.deepEqual([headWord(page), ...facts(page).slice(0, 2)], ['Working', 'Round 2, since 12:20', 'Ready around 12:40']);
+});
+
+test('job client: a job that waits says how long since its last change into that state, one that ended how long ago, and both what they took up to their last update; without that change in the history the update counts', async () => {
+  const [created, updated] = [minutesAgo(5 * 60), minutesAgo(3 * 60 + 5)];
+  const twice = (state: string, latest: number): Array<Record<string, unknown>> => [
+    { ts: created, from: null, to: 'starting' }, { ts: minutesAgo(4 * 60 + 30), from: 'awaiting_review', to: state },
+    { ts: minutesAgo(4 * 60), from: state, to: 'working' }, { ts: minutesAgo(latest), from: 'working', to: state },
+  ];
+  // The order of the two that are read: the latest change, then the later update.
+  const times = { created_at: created, updated_at: updated };
+  const [stopped, ended] = [job('needs_human', { ...times, error: { code: 'max_turns', message: 'x' } }), job('aborted', times)];
+  const page = await openJob(detail(stopped));
+  for (const [row, words, latest, expected] of [
+    [stopped, 'waits', 3 * 60 + 40, '3 h'], [stopped, 'waits', 3 * 24 * 60 + 100, '3 days'], [stopped, 'waits', 25 * 60, '1 day'], [stopped, 'waits', 59, '59 min'], [ended, 'ended', 3 * 60 + 40, '3 h'],
+  ] as const) {
+    await follow(page, row, { history: twice(row.state as string, latest) });
+    assert.deepEqual(facts(page).slice(0, 2), [`Round ${row.state === 'aborted' ? 1 : 2} · ${words} ${expected}${words === 'ended' ? ' ago' : ''}`, 'took 1 h 55 min'], `${words} ${expected}`);
+  }
+  for (const [row, words] of [[stopped, 'waits 3 h'], [ended, 'ended 3 h ago']] as const) {
+    await follow(page, row, { history: [{ ts: created, from: null, to: 'starting' }] });
+    assert.deepEqual([facts(page)[0]!.split(' · ')[1], facts(page)[1]], [words, 'took 1 h 55 min'], words);
+  }
+});
+
+test('job client: four stops ask something and the head says Answer; every other one says Decide and its headline, also one whose ledger has an escalated finding', async () => {
+  const stop = (code: string, message = 'What now?'): Job => job('needs_human', { error: { code, message } });
+  const page = await openJob(detail(stop('escalated')));
+  for (const [code, words] of [
+    ['workflow_question', 'Answer: a question for you'], ['workflow_edge_question', 'Answer: a question for you'], ['implementer_question', 'Answer: a question for you'], ['escalated', 'Answer: a question for you'],
+    ['gate_rounds', 'Decide: Codex round limit reached'], ['gate_failed', 'Decide: Codex gate gave no verdict'],['max_turns', 'Decide: Turn limit reached'],
+  ] as const) {
+    await follow(page, stop(code));
+    assert.equal(headWord(page), words, code);
+  }
+  const churn = stop('review_churn');
+  await follow(page, churn, { ledger: [{ id: 'R1', status: 'escalated', severity: 'major', path: 'src/a.ts', line: 1, problem: 'Two answers fit.', expected: 'One answer.' }] });
+  assert.equal(headWord(page), 'Decide: Fixes keep making findings');
 });
 
 test('job client: a workflow command\'s sandbox refusal at stored iteration 2 shows round 2 (no session stopped); a workflow agent\'s shows round 3 (its turn was under way)', async () => {
@@ -169,10 +215,11 @@ test('job client: a workflow command\'s sandbox refusal at stored iteration 2 sh
   assert.equal((command as { stop_code?: unknown }).stop_code, 'workflow_sandbox_unavailable');
   assert.equal((agent as { stop_code?: unknown }).stop_code, 'sandbox_unavailable');
   const page = await openJob(detail(command));
-  assert.deepEqual(facts(page).slice(0, 2), ['Waiting for you', 'Round 2, since 12:05']);
+  const waits = `waits ${daysSince('2026-11-01T10:05:00.000Z')}`;
+  assert.equal(facts(page)[0], `Round 2 · ${waits}`);
   page.streams.at(-1)!.emit('jobs', { jobs: [agent] });
   await show(page, detail(agent));
-  assert.deepEqual(facts(page).slice(0, 2), ['Waiting for you', 'Round 3, since 12:05']);
+  assert.equal(facts(page)[0], `Round 3 · ${waits}`);
 });
 
 // A job at a workflow step before the first change, and where a pause, a limit or a sign-in cut it.
@@ -394,23 +441,24 @@ test('job client: a job at a workflow step before the first change and a complet
   const parked = (extra: Record<string, unknown>): Job => job('waiting_limit', { ...EARLY, paused: CUT_STEP, limit: { ...limit, ...extra } });
   const inStream = 'There are no published changes. Workflow step results appear in the Stream.';
   const page = await openJob(detail(job('running_step', EARLY)), (path) => (path === 'api/jobs/app/T-1/changes' ? { base: { ref: 'main', commit: null }, iterations: [] } : undefined), undefined, [], '/changes');
-  for (const [row, word, sentence] of [
+  const age = daysSince('2026-11-01T10:05:00.000Z');
+  for (const [row, word, sentence, since = 'Since 12:05'] of [
     [job('running_step', EARLY), 'Running a workflow step', 'Running a workflow step'],
     [job('paused', { ...EARLY, paused: CUT_STEP }), 'Paused', 'Paused by you during a workflow step. Resume goes on; Restart starts the ticket again from its current Task file'],
     [parked({}), 'Waiting for limits', 'Waiting for limits: the Claude usage limit resets at 03:00 (workflow step). The factory resumes it then; Resume now goes on before the reset'],
     [parked({ reset_seen: true }), 'Waiting for limits', 'The Claude usage limit reset during a workflow step; the job waits for you. Resume now goes on'],
     [parked({ kind: 'login' }), 'Waiting for limits', 'Waiting for the Claude login to renew (retry at 03:00, workflow step). Resume now goes on'],
     [parked({ kind: 'login', reset_seen: true }), 'Waiting for limits', 'The Claude login retry is due (workflow step). Resume now goes on'],
-    [earlyStop('own_step_failed', 'The step read failed.'), 'Waiting for you', 'The step read failed'],
-    [job('completed', { iteration: 0 }), 'Workflow completed', 'Workflow completed'],
-  ] as const) {
+    [earlyStop('own_step_failed', 'The step read failed.'), 'Decide: Workflow step failed', 'The step read failed', `waits ${age}`],
+    [job('completed', { iteration: 0 }), 'Results', 'Workflow completed', `ended ${age} ago`],
+  ] as Array<[Job, string, string, string?]>) {
     await follow(page, row);
     assert.equal(headTitle(page), sentence);
-    assert.deepEqual([facts(page).slice(0, 2), page.$('jhead').querySelectorAll('.strip').length, page.$('scrChanges').textContent], [[word, 'Since 12:05'], 0, inStream], sentence);
+    assert.deepEqual([headWord(page), facts(page)[0], page.$('jhead').querySelectorAll('.strip').length, page.$('scrChanges').textContent], [word, since, 0, inStream], sentence);
     assert.equal(page.$('job').className, `st-${row.state}`);
   }
   await follow(page, job('working', { iteration: 0 }));
-  assert.deepEqual([headTitle(page), facts(page).slice(0, 2), page.$('jhead').querySelectorAll('.strip').length], ['The Implementer is working on iteration 1', ['Working', 'Round 1, since 12:05'], 1]);
+  assert.deepEqual([headTitle(page), headWord(page), facts(page)[0], page.$('jhead').querySelectorAll('.strip').length], ['The Implementer is working on iteration 1', 'Working', 'Round 1, since 12:05', 1]);
   assert.match(page.$('scrChanges').textContent, /^No iteration has ended yet\. The changes appear here when the Implementer finishes iteration 1;/);
   // The Merge request view: a step may still lead to a change, a completed workflow has ended.
   tabOf(page, 'mr').click();
@@ -465,7 +513,7 @@ test('job client: a job that stopped at a judgement says how many changes the st
   ] as const) {
     const page = await openStop(atStep(message, visits), [stopLine('0', message)]);
     const words = visits === 2 ? `${headline}, 2nd time` : headline;
-    assert.deepEqual([facts(page)[0], headTitle(page), texts(page.$('composer-sentence'))[0], actLabels(page), menuLabels(page)], [words, sentence.replace(/\.$/, ''), sentence, ['Retry', 'Abort…'], ['Abort…']], message);
+    assert.deepEqual([headWord(page), headTitle(page), texts(page.$('composer-sentence'))[0], actLabels(page), menuLabels(page)], [`Decide: ${reason}`, sentence.replace(/\.$/, ''), sentence, ['Retry', 'Abort…'], ['Abort…']], message);
     // The block of the stop has nothing below its sentence.
     assert.deepEqual(texts(page.$('stopblock')), [`Stopped${reason}own_step_failed`, sentence], message);
     assert.equal(await cardSays(page), words, message);
@@ -482,7 +530,7 @@ test('job client: a job that stopped at a judgement says how many changes the st
   assert.deepEqual(page.$('stopblock').querySelectorAll('.stop-details').map(texts), [[`Read aloud asks for 2 changes. The comments are in Review results. ${RETRY}`]]);
   // Only a job that waits at the judgement has its words.
   const aborted = await openStop(atStep(message, 1, { state: 'aborted' }), []);
-  assert.equal(facts(aborted)[0], 'Aborted at Read aloud');
+  assert.equal(headWord(aborted), 'Aborted at Read aloud');
 });
 
 test('job client: after Retry the earlier stop at a judgement keeps the reason of the stop table and its saved message in the Stream, beside the words of the stop where the job stands', async () => {
@@ -495,7 +543,7 @@ test('job client: after Retry the earlier stop at a judgement keeps the reason o
   assert.deepEqual([shown.length, shown[0]!.slice(0, 2), shown[1]], [2, earlier, ['StoppedRead aloud asks for 1 changeown_step_failed', 'Read aloud asks for 1 change. The comments are in Review results. Retry to let it judge again.']]);
   // While the step judges again, only the earlier stop is there.
   const running = await openStop(job('running_step', { ...EARLY, own_step: { id: 'read_aloud', kind: 'skill', state: 'running', visits: 2, number: 2, total: 3 } }), [stopLine('0', first), again]);
-  assert.deepEqual([blocks(running).map((block) => block.slice(0, 2)), facts(running)[0]], [[earlier], 'Read aloud is running, 2nd time']);
+  assert.deepEqual([blocks(running).map((block) => block.slice(0, 2)), headWord(running)], [[earlier], 'Read aloud is running, 2nd time']);
 });
 
 test('job client: Retry, Pause and Resume of a workflow step say what they do to it, while the request is out, after it and in the question from another device; Restart and Abort name no Implementer there', async () => {
@@ -614,7 +662,7 @@ test('job client: the progress strip shows the seven steps from the detail: Test
   assert.deepEqual(strip(page)[6], ['Merge request', 'current', 'yours to open']);
 });
 
-test('job client: in MR preparation the chip and the title say what runs, the followed detail\'s label first; the Tests step shows the Cypress note whole, rounded, with its limit; all clear after the e2e run', async () => {
+test('job client: in MR preparation the chip and the title say what runs, the followed detail\'s label first; the Tests step shows how far Cypress is and about how long it still takes, with the whole note as its hint, and the whole note where one of the two is missing; all clear after the e2e run', async () => {
   // The notes as the server builds them (src/dashboard-preparation.ts) from a log: the run started
   // 30.9 minutes ago and reached spec 34 of 81 after 23 minutes.
   const at = Date.parse('2026-11-01T11:00:00.000Z');
@@ -633,8 +681,11 @@ test('job client: in MR preparation the chip and the title say what runs, the fo
   const shown = (label: string | undefined, extra: Record<string, unknown>): Detail => detail(job('preparing_mr', label === undefined ? {} : { preparation_label: label }), {
     iterations: [iteration(1, { review: CLEAN_REVIEW, gate: { ...CLEAN_REVIEW, reviewer: 'codex' } })], steps_facts: stepsFacts(extra),
   } as unknown as Partial<Omit<Detail, 'job'>>);
-  const chip = (page: Page): FakeElement => (page.$('jhead').children[3] as FakeElement).children[0] as FakeElement;
-  const chipText = (page: Page): string[] => [(chip(page).children[1] as FakeElement).textContent, chip(page).getAttribute('title')!];
+  const chipText = (page: Page): string[] => [headWord(page), headTitle(page)];
+  const testsCell = (page: Page): Array<string | null> => {
+    const tests = (page.$('jhead').querySelector('.strip')!.children as FakeElement[])[4]!;
+    return [texts(tests)[1]!, tests.className, (tests.children[1] as FakeElement).className, tests.getAttribute('title')];
+  };
   // The board's row still says the MR writer; the followed detail is newer and wins.
   const board = job('preparing_mr', { preparation_label: 'Writing the MR text' });
   const first = note(75 * 60_000);
@@ -643,14 +694,17 @@ test('job client: in MR preparation the chip and the title say what runs, the fo
   page.streams.at(-1)!.emit('jobs', { jobs: [board] });
   await page.flush();
   assert.deepEqual(chipText(page), ['Running the end-to-end tests', 'Running the end-to-end tests']);
-  const tests = (page.$('jhead').querySelector('.strip')!.children as FakeElement[])[4]!;
-  assert.deepEqual([texts(tests)[1], tests.className, (tests.children[1] as FakeElement).className], [first.cypress, 'step current', 'wrap']);
-  assert.equal(page.$('jhead').querySelector('.strip .step.current')!.textContent, `Tests${first.cypress!}`);
+  assert.deepEqual(testsCell(page), ['34 of 81, about 34 min left', 'step current', 'wrap', `Tests: ${first.cypress!} (current)`]);
   // The limit in seconds, in milliseconds, or none when the run's start has none.
   for (const [timeout, words] of [[90_000, ' (limit 90 s)'], [1500, ' (limit 1500 ms)'], [undefined, '']] as const) {
     const next = note(timeout);
     await show(page, shown(next.label, { ...running, cypress_progress: next.cypress }));
-    assert.equal(strip(page)[4]![2], `Cypress: 34 of 81 specs, 30 min so far, about 34 min left${words}`);
+    assert.deepEqual(testsCell(page), ['34 of 81, about 34 min left', 'step current', 'wrap', `Tests: Cypress: 34 of 81 specs, 30 min so far, about 34 min left${words} (current)`]);
+  }
+  // The server sends the count alone while no time is known; other words are shown as they are.
+  for (const cypress of ['Cypress: 34 of 81 specs, 30 min so far (limit 75 min)', 'Cypress: about 34 min left', 'Cypress: half of the specs, about 3.5 min left']) {
+    await show(page, shown(first.label, { ...running, cypress_progress: cypress }));
+    assert.deepEqual(testsCell(page).slice(0, 3), [cypress, 'step current', 'wrap']);
   }
   // A detail of another state does not lend its label: the board's.
   await show(page, detail(job('needs_human', { preparation_label: 'Running the end-to-end tests' })));
@@ -666,7 +720,7 @@ test('job client: in MR preparation the chip and the title say what runs, the fo
   assert.deepEqual(strip(page)[4], ['Tests', 'current', 'tests running']);
 });
 
-test('job client: the strip\'s reviewers and tests: a step the job does not run is done "Off", a gate level of none "Skipped"; findings wait for the rework with their count; a reviewer\'s stop or a test stop shows stopped; without the facts the steps wait', async () => {
+test('job client: the strip\'s reviewers and tests: a step the job does not run has no cell, a gate level of none is "Skipped"; findings wait for the rework with their count; a reviewer\'s stop or a test stop shows stopped; without the facts the steps wait', async () => {
   const working = job('working', { iteration: 1 });
   const withFacts = (row: Job, facts: Record<string, unknown> | null, gate: unknown = GATE_FIX) => detail(row, {
     iterations: [iteration(1, { review: CLEAN_REVIEW, gate })], ...(facts === null ? {} : { steps_facts: stepsFacts(facts) }) } as unknown as Partial<Omit<Detail, 'job'>>);
@@ -675,7 +729,9 @@ test('job client: the strip\'s reviewers and tests: a step the job does not run 
   assert.deepEqual(strip(page).slice(1, 5), [['Implement', 'current', 'round 2'], ["Claude's review", 'waiting', 'round 1: clean'], ['Codex check', 'waiting', 'round 1: 1 to fix'], ['Tests', 'waiting', 'after the reviews']]);
   // The tests are never off: without a test command (or a step) they stay required and wait, with no credit.
   await show(page, withFacts(working, { enabled: { claude_review: false, codex_gate: true, tests: false, e2e: false, mr_text: true }, gate_level: 'none' }));
-  assert.deepEqual(strip(page).slice(2, 5), [["Claude's review", 'done', 'Off'], ['Codex check', 'done', 'Skipped'], ['Tests', 'waiting', 'after the reviews']]);
+  assert.deepEqual(strip(page).slice(1, 4), [['Implement', 'current', 'round 2'], ['Codex check', 'done', 'Skipped'], ['Tests', 'waiting', 'after the reviews']]);
+  await show(page, withFacts(working, { enabled: { claude_review: false, codex_gate: false, tests: true, e2e: false, mr_text: false } }));
+  assert.deepEqual(strip(page).map((step) => step[0]), ['Plan', 'Implement', 'Tests', 'Merge request']);
   const ready = job('ready_for_human_review', { iteration: 1 });
   page.streams.at(-1)!.emit('jobs', { jobs: [ready] });
   await show(page, withFacts(ready, { enabled: { claude_review: true, codex_gate: true, tests: false, e2e: false, mr_text: true }, checks: { tests: 'unavailable', e2e: null } }));
@@ -688,16 +744,16 @@ test('job client: the strip\'s reviewers and tests: a step the job does not run 
   assert.deepEqual(strip(page).slice(2, 4), [["Claude's review", 'done', 'round 1: clean'], ['Codex check', 'waiting', 'not known']]);
   await show(page, withFacts(reviewing, { enabled: { claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null } }, { ...CLEAN_REVIEW, reviewer: 'codex' }));
   assert.deepEqual(strip(page).slice(2, 6), [["Claude's review", 'waiting', 'not known'], ['Codex check', 'waiting', 'not known'], ['Tests', 'waiting', 'not known'], ['MR text', 'waiting', 'not known']]);
-  // A workflow job whose classic claude_review is false: its unreadable facts still win, not Off.
+  // A workflow job whose classic claude_review is false: its unreadable facts still win, and its cell stays.
   const flagged = { ...reviewing, claude_review: false };
   page.streams.at(-1)!.emit('jobs', { jobs: [flagged] });
   await show(page, withFacts(flagged, { enabled: { claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null } }));
   assert.deepEqual(strip(page)[2], ["Claude's review", 'waiting', 'not known']);
-  // Known facts decide Off as before; without any facts the job's claude_review does.
+  // Known facts take the cell away; without any facts the job's claude_review does.
   await show(page, withFacts(flagged, { enabled: { claude_review: false, codex_gate: true, tests: true, e2e: false, mr_text: true } }));
-  assert.deepEqual(strip(page)[2], ["Claude's review", 'done', 'Off']);
+  assert.equal(strip(page)[2]![0], 'Codex check');
   await show(page, withFacts(flagged, null));
-  assert.deepEqual(strip(page)[2], ["Claude's review", 'done', 'Off']);
+  assert.equal(strip(page)[2]![0], 'Codex check');
   // The gate's stop: Codex check stopped; a test stop: Tests stopped; the Implementer's own stop: Implement stopped.
   const gateStop = job('needs_human', { iteration: 1, error: { code: 'gate_rounds', message: 'x' } });
   page.streams.at(-1)!.emit('jobs', { jobs: [gateStop] });
@@ -738,16 +794,16 @@ test('job client: the strip shows a reviewer without a record of the job\'s roun
   const reviewers = async (row: Job, iterations: Array<Record<string, unknown>>, facts: Record<string, unknown> | null = { gate_level: 'light' }): Promise<string[][]> => {
     page.streams.at(-1)!.emit('jobs', { jobs: [row] });
     await show(page, detail(row, { iterations, ...(facts === null ? {} : { steps_facts: stepsFacts(facts) }) } as unknown as Partial<Omit<Detail, 'job'>>));
-    return strip(page).slice(2, 4);
+    return strip(page).filter(([name]) => name === "Claude's review" || name === 'Codex check');
   };
   for (const row of past) {
     assert.deepEqual(await reviewers(row, small), [["Claude's review", 'done', 'round 2: clean'], ['Codex check', 'done', 'Skipped']], row.state);
     assert.deepEqual(await reviewers(row, quick), [["Claude's review", 'done', 'Skipped'], ['Codex check', 'done', 'Skipped']], row.state);
   }
   const ready = past[1]!;
-  // Without the facts (an older detail) too; off and not known stay.
+  // Without the facts (an older detail) too; one that is off has no cell, and not known stays.
   assert.deepEqual(await reviewers(ready, small, null), [["Claude's review", 'done', 'round 2: clean'], ['Codex check', 'done', 'Skipped']]);
-  assert.deepEqual(await reviewers(ready, quick, { enabled: { claude_review: false, codex_gate: null, tests: true, e2e: false, mr_text: true } }), [["Claude's review", 'done', 'Off'], ['Codex check', 'waiting', 'not known']]);
+  assert.deepEqual(await reviewers(ready, quick, { enabled: { claude_review: false, codex_gate: null, tests: true, e2e: false, mr_text: true } }), [['Codex check', 'waiting', 'not known']]);
   // A check that failed left a record: it was not skipped.
   assert.deepEqual((await reviewers(ready, [iteration(1), iteration(2, { review: CLEAN_REVIEW, gate: { reviewer: 'codex', error: 'No answer.' } })]))[1], ['Codex check', 'waiting', 'round 2: failed']);
   // While the job is reviewed, or stopped, the review may still come.
@@ -775,18 +831,18 @@ test('job client: while the reviews are awaited, the header\'s tooltip and the c
   const said = async (listed: Job, read: Job, facts: Record<string, unknown> | null): Promise<{ tooltip: string | null; composer: string; notes: string[] }> => {
     page.streams.at(-1)!.emit('jobs', { jobs: [listed] });
     await show(page, detail(read, (facts === null ? {} : { steps_facts: stepsFacts(facts) }) as unknown as Partial<Omit<Detail, 'job'>>));
-    return { tooltip: page.$('jhead').querySelector('.sentence')!.getAttribute('title'), composer: page.$('composer-sentence').textContent, notes: strip(page).slice(2, 4).map((step) => step[2]!) };
+    return { tooltip: page.$('jhead').querySelector('.sentence')!.getAttribute('title'), composer: page.$('composer-sentence').textContent, notes: strip(page).filter(([name]) => name === "Claude's review" || name === 'Codex check').map((step) => step[2]!) };
   };
   const [both, claude, gate, awaiting] = ['Claude and Codex are reviewing iteration 2', 'Claude is reviewing iteration 2', 'The Codex gate is reviewing iteration 2', 'Awaiting review of iteration 2'];
   const cases: Array<[string, Record<string, unknown> | null, string, string[]]> = [
     ['both', {}, both, ['not yet', 'not yet']],
     ['one handler active', { active: ['claude_review'] }, both, ['round 2', 'not yet']],
-    ['Claude off', steps(false, true), gate, ['Off', 'not yet']],
-    ['gate off', steps(true, false), claude, ['not yet', 'Off']],
+    ['Claude off', steps(false, true), gate, ['not yet']],
+    ['gate off', steps(true, false), claude, ['not yet']],
     ['level none', { gate_level: 'none' }, claude, ['not yet', 'Skipped']],
     ['level not read', { gate_level: null }, both, ['not yet', 'not yet']],
-    ['neither: both off', steps(false, false), awaiting, ['Off', 'Off']],
-    ['neither: Claude off, level none', { ...steps(false, true), gate_level: 'none' }, awaiting, ['Off', 'Skipped']],
+    ['neither: both off', steps(false, false), awaiting, []],
+    ['neither: Claude off, level none', { ...steps(false, true), gate_level: 'none' }, awaiting, ['Skipped']],
     ['Claude not known', steps(null, true), awaiting, ['not known', 'not yet']],
     ['gate not known', steps(true, null), awaiting, ['not yet', 'not known']],
     ['without facts', null, both, ['not yet', 'not yet']],
@@ -796,7 +852,7 @@ test('job client: while the reviews are awaited, the header\'s tooltip and the c
   }
   // Without facts, the job's own setting; with them, the facts over it.
   const withoutClaude = job('awaiting_review', { iteration: 2, claude_review: false });
-  assert.deepEqual(await said(withoutClaude, withoutClaude, null), { tooltip: gate, composer: `${gate}.`, notes: ['Off', 'not yet'] });
+  assert.deepEqual(await said(withoutClaude, withoutClaude, null), { tooltip: gate, composer: `${gate}.`, notes: ['not yet'] });
   assert.deepEqual(await said(withoutClaude, withoutClaude, {}), { tooltip: both, composer: `${both}.`, notes: ['not yet', 'not yet'] });
   // The board's row is an iteration ahead of the detail: its facts say nothing of the new iteration.
   const earlier = job('awaiting_review', { iteration: 1 });
@@ -1072,7 +1128,7 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   const page = await openJob(detail(handed, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
   const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];
   const posted = (action: string): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/jobs/app/T-1/${action}`);
-  assert.deepEqual([facts(page)[0], page.$('jhead').querySelector('.sentence')!.getAttribute('title')], ['In your checkout', 'In your checkout on T-1-demo']);
+  assert.deepEqual([headWord(page), headTitle(page)], ['Review: in your checkout', 'In your checkout on T-1-demo']);
   // Only the bold sentence stays above the panel; the bar's row is empty.
   assert.deepEqual(texts(page.$('composer-sentence')), ['In your checkout on T-1-demo.']);
   assert.deepEqual([acts().length, page.$('msg').disabled, panelOf(page).contains(page.$('msg'))], [0, false, true]);
@@ -1558,7 +1614,7 @@ test('job client (SF-072): a job waiting for limits offers Resume now beside Job
   const page = await openJob(detail(turn));
   const posted = (): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/resume');
   const placeholder = (): string => (page.$('msg') as unknown as { placeholder: string }).placeholder;
-  assert.deepEqual([facts(page).slice(0, 2), page.$('jhead').querySelector('.sentence')!.getAttribute('title')], [['Waiting for limits', 'Round 2, since 12:05'],
+  assert.deepEqual([headWord(page), facts(page)[0], headTitle(page)], ['Waiting for limits', 'Round 2, since 12:05',
     'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 2). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)']);
   assert.equal(page.$('job').className, 'st-waiting_limit');
   assert.deepEqual([page.$('acts').children.length, page.$('resume-button').textContent, page.$('resume-button').className], [0, 'Resume now', 'btn small primary']);
@@ -1805,12 +1861,21 @@ test('job client (SF-432): a disabled button keeps its reason as its title, in a
 test('job client (SF-432): a click on the workspace chip or the title shows no toast, in a narrow window, without hover and with a mouse alike; their titles stay', async () => {
   for (const narrow of [true, false]) {
     const page = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(narrow) });
-    const chip = page.$('jhead').querySelector('.t2 .wschip')!;
+    // On a phone the steps and the facts are the beginning of the record.
+    const chip = page.$(narrow ? 'jhead-record' : 'jhead').querySelector('.t2 .wschip')!;
     const title = page.$('jhead').querySelector('.t1 .title')!;
     chip.click();
     title.click();
     await page.flush();
     assert.deepEqual([page.$('toast').hidden, chip.getAttribute('title'), title.getAttribute('title'), page.$('job').hidden], [true, 'Workspace app', 'Demo', false], String(narrow));
+    const places = (): Array<[number, number]> => ['jhead', 'jhead-record'].map((id) => [page.$(id).querySelectorAll('.strip').length, page.$(id).querySelectorAll('.t2').length]);
+    assert.deepEqual([places(), page.$('jhead-record').hidden], [narrow ? [[0, 0], [1, 1]] : [[1, 1], [0, 0]], !narrow], String(narrow));
+    // The other tabs keep the whole head in sight.
+    for (const screen of ['changes', 'mr']) {
+      tabOf(page, screen).click();
+      await page.flush();
+      assert.deepEqual([places(), page.$('jhead-record').hidden], [[[1, 1], [0, 0]], true], `${screen} ${narrow}`);
+    }
   }
 });
 
@@ -2291,11 +2356,11 @@ test('job client (SF-467): switching jobs hides and empties the confirmation pan
   assert.deepEqual([panel.hidden, panel.querySelectorAll('[data-wc]').length, panel.querySelector('.wc-history') !== null, panel.querySelector('.wc-followup') !== null], [false, 2, true, true]);
   // T-2 opens; its detail is held back: nothing of T-1 is left.
   await goTo(page, '#app/T-2');
-  assert.equal(t1(page).textContent, 'T-2Other');
+  assert.equal(headName(page), 'T-2: Other');
   assert.deepEqual([panel.hidden, panel.children.length, panel.textContent], [true, 0, '']);
   // Its detail without decision bindings: still hidden and empty.
   await show(page, detail(other));
-  assert.deepEqual([t1(page).textContent, panel.hidden, panel.children.length, panel.textContent], ['T-2Other', true, 0, '']);
+  assert.deepEqual([headName(page), panel.hidden, panel.children.length, panel.textContent], ['T-2: Other',true, 0, '']);
 });
 
 test('job client: a proposal is named by its resolved handler, never by its local action ID: an action named stop that retries asks to retry, one named retry that reruns the review asks for the review; the local ID is under Details', async () => {
@@ -2457,7 +2522,7 @@ test('job client (SF-467): the read after a refusal ends it even when it answers
   // T-2 opens; T-1's held read then answers with the batch marked stale.
   await goTo(page, '#app/T-2', detail(other));
   await heldRead(page, reads, offered('stale'));
-  assert.deepEqual([t1(page).textContent, page.$('workflow-confirmation').hidden], ['T-2Other', true]);
+  assert.deepEqual([headName(page), page.$('workflow-confirmation').hidden], ['T-2: Other', true]);
   // Back on T-1, the same batch pending again: Yes and No, nothing sent yet.
   await goTo(page, '#app/T-1', offered('pending'));
   const controls = page.$('workflow-confirmation').querySelectorAll('[data-wc]');
@@ -2519,25 +2584,21 @@ const PLACED = [
   ownStep('score', 'skill', 'running', { visits: 2 }), ownStep('listen', 'skill', 'failed', { changes: true, edges: [{ to: 'score', back: true, status: 'fail', cap: 1 }] }),
   ownStep('under_two_minutes', 'command', 'failed', { exit_code: 3, edges: [{ to: 'shorten', back: false, status: 'fail' }, { to: 'theme', back: true, status: 'fail' }] }),
   ownStep('shorten', 'skill', 'left_out', { condition: { id: 'under_two_minutes', status: 'fail' }, edges: [{ to: 'part_1', back: false, status: 'pass' }] }),
-  ...Array.from({ length: 14 }, (_, index) => ownStep(`part_${index + 1}`, 'skill', 'waiting', index === 0 ? { condition: { id: 'shorten', status: 'pass' } } : {})),
+  ...Array.from({ length: 14 }, (_, index) => ownStep(`part_${index + 1}`, 'skill', 'waiting', index === 0 ? { condition: { id: 'shorten', status: 'pass' }, edges: [{ to: 'part_3', back: false, status: 'fail' }, { to: 'score', back: true, status: 'pass', cap: 2 }] } : {})),
 ];
 
-test('job client: the row of a workflow\'s own steps says how each stands, its condition and its edges, takes 7, 5 or 3 cells by the width, and opens to every step', async () => {
+test('job client: the row of a workflow\'s own steps says how each stands, on a step still to come also its condition and its edges, takes 7, 5 or 3 cells by the width, and opens to every step', async () => {
   const page = await openJob(ownDetail('running_step', PLACED, 2));
   const list = page.$('job-own-steps');
   assert.deepEqual([list.tagName, list.getAttribute('aria-label')], ['OL', 'Workflow progress']);
   // In the place of the strip of stages, above the switch of the screens.
   assert.equal(page.$('jhead').querySelector('[aria-label="Progress"]'), null);
   const parts = page.$('jhead').children as FakeElement[];
-  assert.deepEqual(parts.slice(-2).map((node) => node.className), ['job-own-strip', 'switch tabs']);
+  assert.deepEqual(parts.slice(-2).map((node) => node.className), ['job-own-strip', 'views']);
   const names = (): string[] => ownRow(page).map((cell) => cell.querySelector('b')?.textContent ?? cell.textContent);
   assert.deepEqual(names(), ['1 earlier', 'Like it', 'Score', 'Listen', 'Under two minutes', 'Shorten', '14 more']);
   assert.deepEqual(['Like it', 'Score', 'Listen', 'Under two minutes', 'Shorten'].map((name) => texts(ownCell(page, name)!)), [
-    ['Like it', 'you said Yes, 2nd time', 'No goes back to Theme, at most 3 times', 'Yes goes to Listen'],
-    ['Score', 'running, 2nd time'],
-    ['Listen', 'asked for changes', 'A fail goes back to Score, at most 1 time'],
-    ['Under two minutes', 'failed, exit code 3', 'A fail goes to Shorten', 'A fail goes back to Theme'],
-    ['Shorten', 'left out', 'Only when Under two minutes fails', 'A pass goes to Part 1'],
+    ['Like it', 'you said Yes, 2nd time'], ['Score', 'running, 2nd time'], ['Listen', 'asked for changes'], ['Under two minutes', 'failed, exit code 3'], ['Shorten', 'left out'],
   ]);
   assert.deepEqual(ownRow(page).map((cell) => cell.getAttribute('aria-current')), [null, null, 'step', null, null, null, null]);
   widen(page, 1000);
@@ -2551,7 +2612,7 @@ test('job client: the row of a workflow\'s own steps says how each stands, its c
   ownToggle(page)!.click();
   assert.deepEqual([ownToggle(page)!.textContent, ownToggle(page)!.getAttribute('aria-expanded'), ownRow(page).length], ['Show fewer steps', 'true', 20]);
   assert.equal(page.document.activeElement, ownToggle(page));
-  assert.deepEqual(['Theme', 'Part 1', 'Part 14'].map((name) => texts(ownCell(page, name)!)), [['Theme', 'done, 2nd time'], ['Part 1', 'not yet', 'Only when Shorten passes'], ['Part 14', 'not yet']]);
+  assert.deepEqual(['Theme', 'Part 1', 'Part 14'].map((name) => texts(ownCell(page, name)!)), [['Theme', 'done, 2nd time'], ['Part 1', 'not yet', 'Only when Shorten passes', 'A fail goes to Part 3', 'A pass goes back to Score, at most 2 times'], ['Part 14', 'not yet']]);
   // News of the job leaves it open, at the place where the reader is in it.
   page.$('job-own-steps').scrollTop = 120;
   await show(page, ownDetail('paused', PLACED, 2, { paused: { from: 'running_step', step: 'workflow_step', at: minutesAgo(1) } }));
@@ -2636,7 +2697,7 @@ test('job client: a long completed workflow is folded around its last visited st
   assert.deepEqual((await shown(looped)).map(([name]) => name), ['7 earlier', 'Record', 'Shorten', 'Draw']);
   assert.deepEqual((await shown(steps.map(({ id }) => ownStep(id, 'skill', 'left_out')))).map(([name]) => name), ['Part 1', 'Part 2', 'Part 3', 'Part 4', '6 more']);
   const page = await openJob(ownDetail('completed', steps, null));
-  assert.equal(facts(page)[0], 'Workflow completed');
+  assert.equal(headWord(page), 'Results');
 });
 
 test('job client: the head says the step in one sentence and the row what holds it; the message box and the hint keep the reset time, what Resume does and the stop\'s whole words', async () => {
@@ -2651,26 +2712,26 @@ test('job client: the head says the step in one sentence and the row what holds 
     ['waiting_limit', ownStep('score', 'skill', 'running'), { paused: cut, limit: { ...limit, reset_seen: true } }, 'Waiting for limits at Score', 'waiting for limits', /^The Claude usage limit reset during Score; the job waits for you\. Resume now goes on/],
     ['waiting_limit', ownStep('score', 'skill', 'running'), { paused: cut, limit: { ...limit, kind: 'login' } }, 'Waiting for limits at Score', 'waiting for limits', /^Waiting for the Claude login to renew \(retry at .*03:00.*, Score\)\. Resume now goes on/],
     ['aborted', ownStep('score', 'skill', 'running'), {}, 'Aborted at Score', 'aborted', /^Aborted by you\. The branch stays/],
-    ['needs_human', ownStep('launch', 'command', 'asks'), stop('own_command_unknown', 'The step launch has no result. Check that first.'), 'Launch has no result', 'no result', /^The step launch has no result\. Check that first\./],
-    ['needs_human', ownStep('like_it', 'question', 'asks', { visits: 2 }), stop('workflow_question', 'Do you like it?'), 'Like it waits for your answer, 2nd time', 'your answer, 2nd time', /./],
+    ['needs_human', ownStep('launch', 'command', 'asks'), stop('own_command_unknown', 'The step launch has no result. Check that first.'), 'Decide: Workflow command has no result', 'no result', /^The step launch has no result\. Check that first\./],
+    ['needs_human', ownStep('like_it', 'question', 'asks', { visits: 2 }), stop('workflow_question', 'Do you like it?'), 'Answer: a question for you', 'your answer, 2nd time', /./],
     // A step of every kind asks at its used-up edge.
     ...(['skill', 'command', 'question'] as const).map((kind, index): (typeof cases)[number] => ['needs_human', ownStep('listen', kind, 'asks', { visits: 4 - index, capped: true }), stop('workflow_edge_question', AT_CAP),
-      `Listen waits for your answer, ${['4th', '3rd', '2nd'][index]} time`, `your answer, ${['4th', '3rd', '2nd'][index]} time`, /^The step listen sent the work back to score 3 times, the most this workflow allows\. Is its result good enough to go on\?/]),
-    ['needs_human', ownStep('score', 'command', 'failed', { exit_code: 2 }), stop('own_command_failed', 'The step score failed. It ended with exit code 2.'), 'Score failed', 'failed, exit code 2', /^The step score failed\. It ended with exit code 2\./],
+      'Answer: a question for you', `your answer, ${['4th', '3rd', '2nd'][index]} time`, /^The step listen sent the work back to score 3 times, the most this workflow allows\. Is its result good enough to go on\?/]),
+    ['needs_human', ownStep('score', 'command', 'failed', { exit_code: 2 }), stop('own_command_failed', 'The step score failed. It ended with exit code 2.'), 'Decide: Workflow command failed', 'failed, exit code 2', /^The step score failed\. It ended with exit code 2\./],
     // A command that did not write its file: its exit code gives no reason, and the stop does.
-    ['needs_human', ownStep('score', 'command', 'failed', { exit_code: 0 }), stop('own_command_failed', 'The step score failed. It did not write report.md.'), 'Score failed', 'failed', /^The step score failed\. It did not write report\.md\./],
-    ['needs_human', ownStep('score', 'skill', 'failed'), stop('own_step_failed', 'The step score failed. No answer. Run sf retry to run it again.'), 'Score failed', 'failed', /^The step score failed\. No answer\./],
-    ['needs_human', ownStep('like_it', 'question', 'failed', { answer: 'no' }), stop('workflow_edge_cap', 'An edge reached its cap.'), 'Like it failed', 'you said No', /./],
-    ['needs_human', ownStep('read_notes', 'skill', 'passed'), stop('workflow_state_invalid', 'The state cannot be read.'), 'Stopped at Read notes', 'done', /./],
-    ['needs_human', ownStep('read_notes', 'skill', 'running'), stop('workflow_auth_refresh_required', 'Sign in to the agent.'), 'Stopped at Read notes', 'stopped', /./],
+    ['needs_human', ownStep('score', 'command', 'failed', { exit_code: 0 }), stop('own_command_failed', 'The step score failed. It did not write report.md.'), 'Decide: Workflow command failed', 'failed', /^The step score failed\. It did not write report\.md\./],
+    ['needs_human', ownStep('score', 'skill', 'failed'), stop('own_step_failed', 'The step score failed. No answer. Run sf retry to run it again.'), 'Decide: Workflow step failed', 'failed', /^The step score failed\. No answer\./],
+    ['needs_human', ownStep('like_it', 'question', 'failed', { answer: 'no' }), stop('workflow_edge_cap', 'An edge reached its cap.'), 'Decide: Workflow stopped', 'you said No', /./],
+    ['needs_human', ownStep('read_notes', 'skill', 'passed'), stop('workflow_state_invalid', 'The state cannot be read.'), 'Decide: Workflow stopped', 'done', /./],
+    ['needs_human', ownStep('read_notes', 'skill', 'running'), stop('workflow_auth_refresh_required', 'Sign in to the agent.'), 'Decide: Agent sign-in required', 'stopped', /./],
   ];
   for (const [state, step, extra, sentence, note, words] of cases) {
     const page = await openJob(ownDetail(state, [step], 0, extra));
     const label = `${state} ${step.state}`;
-    assert.deepEqual([facts(page)[0], ownRow(page)[0]!.children[1]!.textContent, ownRow(page)[0]!.getAttribute('aria-current')], [sentence, note, 'step'], label);
+    assert.deepEqual([headWord(page), ownRow(page)[0]!.children[1]!.textContent, ownRow(page)[0]!.getAttribute('aria-current')], [sentence, note, 'step'], label);
     assert.match(page.$('composer-sentence').textContent, new RegExp(words.source.replace(/\\\.\$$/, '\\.')), label);
     assert.match(`${page.$('jhead').querySelector('.sentence')!.getAttribute('title')}.`, words, label);
-    assert.doesNotMatch(facts(page)[1]!, /Round/, label);
+    assert.doesNotMatch(facts(page)[0]!, /Round/, label);
   }
 });
 
@@ -2678,11 +2739,11 @@ test('job client: the head takes the step from the detail when the list of jobs 
   const page = await openJob(ownDetail('running_step', PLACED, 2));
   const onward = PLACED.map((step, index) => (index === 2 ? { ...step, state: 'passed' } : index === 3 ? { ...step, state: 'running', visits: 1 } : step));
   await show(page, ownDetail('running_step', onward, 3));
-  assert.equal(facts(page)[0], 'Listen is running');
+  assert.equal(headWord(page), 'Listen is running');
   const paused = ownDetail('paused', onward, 3, { updated_at: '2026-11-01T10:06:00.000Z', paused: { from: 'running_step', step: 'workflow_step', at: '2026-11-01T10:06:00.000Z' } }).job;
   page.streams.at(-1)!.emit('jobs', { jobs: [paused] });
   await page.flush();
-  assert.deepEqual([facts(page)[0], ownCell(page, 'Listen')!.children[1]!.textContent], ['Paused at Listen', 'paused']);
+  assert.deepEqual([headWord(page), ownCell(page, 'Listen')!.children[1]!.textContent], ['Paused at Listen', 'paused']);
 });
 
 const DONE = [ownStep('read_notes', 'skill', 'passed'), ownStep('compare', 'command', 'passed', { exit_code: 0 })];
@@ -2734,10 +2795,10 @@ test('job client: the Result comes with the end of the workflow while the page i
   page.window.dispatch('hashchange');
   await page.flush();
   // At once, before the other job's detail is there, and with it.
-  const left = (): unknown[] => [t1(page).textContent, panel.hidden, panel.getAttribute('aria-label'), panel.getAttribute('role'), panel.getAttribute('tabindex'), panel.classList.contains('result')];
-  assert.deepEqual(left(), ['T-2Demo', true, 'Last review', null, null, false]);
+  const left = (): unknown[] => [headName(page), panel.hidden, panel.getAttribute('aria-label'), panel.getAttribute('role'), panel.getAttribute('tabindex'), panel.classList.contains('result')];
+  assert.deepEqual(left(), ['T-2: Demo', true, 'Last review', null, null, false]);
   await show(page, detail(other));
-  assert.deepEqual(left(), ['T-2Demo', true, 'Last review', null, null, false]);
+  assert.deepEqual(left(), ['T-2: Demo', true, 'Last review', null, null, false]);
   assert.deepEqual([actLabels(page), menuLabels(page)], [[], ['Archive…']]);
 });
 
@@ -2853,7 +2914,7 @@ test('job client: Rounds and waiting stands closed between Review results and th
     before: { usd: 0.2, complete: true }, outside: { usd: 0.4, complete: false },
     stops: [stopOf(hourOf(8), hourOf(8, 12), 'review_failed'), stopOf(hourOf(10), hourOf(12, 30)), stopOf(hourOf(17), null, 'session_failed')],
   }));
-  const screen = page.$('scrStream').children as FakeElement[];
+  const screen = page.$('job-scroll').children as FakeElement[];
   const place = screen.findIndex((node) => node.id === 'round-causes');
   assert.deepEqual([screen[place - 2]!.id, screen[place - 1]!.id, screen[place + 1]!.id], ['review-results', 'job-unusual', 'streamwrap']);
   assert.deepEqual([page.$('round-causes').hidden, page.$('round-causes').open], [false, false]);

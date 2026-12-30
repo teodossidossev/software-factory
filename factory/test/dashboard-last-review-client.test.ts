@@ -106,8 +106,9 @@ async function tick(page: Page, id: string): Promise<void> {
 
 test('last review panel (LR4-1): the note first, then the changes and the questions, each comment with its box, id, file:line and text, no button of its own', async () => {
   const page = await openJob(detail(job(), view()));
-  const scr = page.$('scrStream');
-  assert.equal(scr.children[0], panel(page));
+  // The first panel of the record's shared scroll, after the place of the head's steps and facts.
+  assert.deepEqual((page.$('job-scroll').children as FakeElement[]).slice(0, 2).map((node) => node.id), ['jhead-record', 'last-review']);
+  assert.equal(page.$('scrStream').children[0], page.$('job-scroll'));
   assert.deepEqual([panel(page).hidden, panel(page).className, panel(page).children.length], [false, 'lastreview', 1]);
   const shown = block(page);
   assert.equal(shown.className, 'block');
@@ -230,21 +231,25 @@ test('last review panel (LR4-5): the dismiss outcome counts the comments dismiss
   assert.equal(page.$('toast-text').textContent, 'Comments dismissed');
 });
 
-test('last review panel (LR4-6): a jobs event that changes nothing it shows keeps its node and scroll; a new view or a request going out draws it again', async () => {
+test('last review panel (LR4-6): a jobs event that changes nothing it shows keeps its node; a new view or a request going out draws it again; neither moves the shared scroll', async () => {
   const shown = detail(job(), view());
   const page = await openJob(shown);
   const first = block(page);
-  panel(page).scrollTop = 40;
+  const scroll = page.$('job-scroll');
+  Object.assign(scroll, { scrollHeight: 1000, clientHeight: 300 });
+  scroll.scrollTop = 40;
+  scroll.dispatch('scroll');
   await emit(page, 'jobs', { jobs: [shown.job] });
   await emit(page, 'job', shown);
-  assert.deepEqual([block(page) === first, panel(page).scrollTop], [true, 40]);
+  assert.deepEqual([block(page) === first, scroll.scrollTop], [true, 40]);
   await emit(page, 'job', detail(job(), view({ comments: COMMENTS.slice(1), dismissed: 1 })));
   const second = block(page);
   assert.notEqual(second, first);
-  assert.equal(panel(page).scrollTop, 40);
+  assert.equal(scroll.scrollTop, 40);
   lr(page, 'dismiss-all').click();
   await page.flush();
   assert.notEqual(block(page), second);
+  assert.equal(scroll.scrollTop, 40);
 });
 
 test('last review panel (LR4-7): a box ticked under iteration 1 is not ticked when iteration 2 shows a comment with the same id', async () => {

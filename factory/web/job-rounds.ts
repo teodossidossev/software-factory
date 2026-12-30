@@ -1,4 +1,4 @@
-// job-rounds.js, stream rounds and the job's progress strip.
+// job-rounds.js, the rounds of the Stream and the reader's place in it.
 'use strict';
 
 // Stream rounds
@@ -387,25 +387,23 @@ function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   if (control === undefined || control === document.activeElement) {
     return;
   }
-  control.focus();
+  control.focus({ preventScroll: true });
   const input = control as Partial<HTMLInputElement>;
   if (selection !== null && typeof input.setSelectionRange === 'function') {
     input.setSelectionRange(selection[0], selection[1]);
   }
 }
 
-// Stay at the bottom if the user was there, otherwise keep the scroll position.
-function renderRounds(): void {
-  const wrap = byId('streamwrap');
-  const bottom = wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 8;
-  const top = wrap.scrollTop;
+function renderRounds(redraw: Redraw = 'stick', pressed?: () => HTMLElement | null): void {
   const rounds = groupRounds(shownEntries());
   const everything = everythingShown();
-  keepStreamFocus(wrap, () => {
-    byId('rounds-bar').replaceChildren(...roundsBar(rounds));
-    byId('stream').replaceChildren(...rounds.map((round, index) => roundNode(round, index === rounds.length - 1, everything)));
-  });
-  wrap.scrollTop = bottom ? wrap.scrollHeight : top;
+  keepPlace(() => {
+    keepLastRound(rounds);
+    keepStreamFocus(byId('streamwrap'), () => {
+      byId('rounds-bar').replaceChildren(...roundsBar(rounds));
+      byId('stream').replaceChildren(...rounds.map((round, index) => roundNode(round, index === rounds.length - 1, everything)));
+    });
+  }, redraw, pressed);
   state.stopSig = stopSignature();
   markSel(false);
   askReports(rounds);
@@ -431,270 +429,340 @@ function roundsAct(data: DOMStringMap): void {
     everything = !everythingShown();
     store.set(SHOW_EVERYTHING_KEY, everything ? 'on' : 'off');
   }
-  renderRounds();
+  renderRounds('keep', () => (data.round === undefined ? byId('rounds-bar')
+    : [...byId('stream').querySelectorAll<HTMLElement>('.rhead')].find((head) => head.dataset.round === data.round) ?? null));
 }
 
-// Progress strip
+// The place in the record
 
-type StripState = 'done' | 'current' | 'waiting' | 'stopped';
-// Cypress progress can wrap so the full note stays visible.
-interface StripStep {
-  name: string;
-  state: StripState;
-  note: string;
-  wrap?: true;
+// All that stands between the head and the message row scrolls as one, in #job-scroll. The page moves
+// it once for each opening of a job, keeps the reader's place when it draws again, and follows the
+// record for a reader who stands at its end.
+
+// What stands in the window, first the entries and then the rounds, each with its distance to the upper
+// edge. A redraw makes new nodes, so a mark names its entry or round.
+interface Mark { of: 'k' | 'id'; name: string; offset: number }
+interface Place { top: number; marks: Mark[] }
+interface Reading {
+  read: 'no' | 'yes' | 'failed';
+  // The opening is over: the page has moved, or the reader or a link went first.
+  opened: boolean;
+  shown: boolean;
+  // What the page keeps in sight after its move, until the reader does something: the detail of the job
+  // and the parts above the Stream come later than the record and change how high everything is. A record
+  // that fits the window has its top and its end in sight at once, so the top is held too. A stop is held
+  // by the key of its entry: a later one has the same block and is no part of the opening.
+  held: 'end' | 'top' | { stop: string } | null;
+  // Where the scroll stood when the page looked at it last, and whether that was the end.
+  top: number;
+  end: boolean;
+  // The place from when another tab was chosen, and the rounds that were in the window.
+  left: (Place & { end: boolean; rounds: string[] }) | null;
+  lastRound: string | null;
 }
-// These groups use canonical stop codes from src/stops.ts.
-const TURN_STOPS: readonly string[] = ['max_turns', 'session_failed', 'usage_limit', 'serve_restarted', 'sandbox_unavailable', 'tool_stalled', 'implementer_question', 'publish_failed', 'unreviewed_change'];
-const CLAUDE_STOPS: readonly string[] = ['review_failed'];
-const CODEX_STOPS: readonly string[] = ['gate_failed', 'gate_rounds', 'gate_budget'];
-const LEDGER_STOPS: readonly string[] = ['escalated', 'review_disputed', 'review_churn', 'iteration_limit'];
-const MR_STOPS: readonly string[] = ['mr_failed', 'mr_serve_restarted', 'guard_hit', 'mr_text_missing', 'mr_empty', 'mr_conflict', 'builds_on_not_ready', 'fetch_failed', 'worktree_remove_failed', 'simplify_offered'];
-const PUSH_STOPS: readonly string[] = ['mr_push_failed', 'mr_push_protected'];
-const OFF: Omit<StripStep, 'name'> = { state: 'done', note: 'Off' };
-const UNKNOWN: Omit<StripStep, 'name'> = { state: 'waiting', note: 'not known' };
+const newReading = (): Reading => ({ read: 'no', opened: false, shown: false, held: null, top: 0, end: true, left: null, lastRound: null });
+let reading = newReading();
 
-// Strip punctuation to compare an ISO UTC time with the timestamp prefix of an attempt ID.
-const attemptTime = (iso: string): string => iso.replace(/[-:.]/g, '');
+const jobScroll = (): HTMLElement => byId('job-scroll');
+const streamShown = (): boolean => reading.shown && ui.job !== null && ui.screen === 'stream';
+const beyond = (scroll: HTMLElement): number => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop;
+const atEnd = (): boolean => beyond(jobScroll()) <= 8;
 
-// Only Task checks started before the job count toward its Plan step.
-function planStep(job: JobRow, detail: JobDetail | null): StripStep {
-  const start = attemptTime(String(job.created_at ?? ''));
-  const check = (detail?.review_results ?? []).filter((result) => result.step === 'task_check' && result.attempt < start).at(-1);
-  const note = detail === null ? 'not known' : check === undefined ? 'not checked' : check.status === 'pass' ? 'checked' : check.status === 'findings' ? `checked: ${counted(check.findings.length, 'finding')}`
-    : check.status === 'fail' ? 'check failed' : 'check waited for you';
-  return { name: 'Plan', state: 'done', note };
+function openReading(): void {
+  reading = newReading();
+  delete byId('streamwrap').dataset.streamOpened;
+  jobScroll().scrollTop = 0;
+  byId('new-entries').hidden = true;
 }
 
-function implementStep(job: JobRow): StripStep {
-  const round = `round ${shownIteration(job)}`;
-  const stopped = (job.state === 'needs_human' && TURN_STOPS.includes(job.stop_code ?? ''))
-    || ((job.state === 'paused' || job.state === 'waiting_limit') && job.paused?.from === 'working');
-  if (job.state === 'starting' || job.state === 'working') {
-    return { name: 'Implement', state: 'current', note: round };
+function letGo(): void {
+  reading.held = null;
+  jobScroll().classList.remove('held');
+}
+
+function markOpened(): void {
+  reading.opened = true;
+  letGo();
+  byId('streamwrap').dataset.streamOpened = '';
+}
+
+// The reader, or a place that the reader asked for, goes before every move that the page still has to
+// make: the one of the opening, and the jump to a stop that has not come yet.
+function endOpening(): void {
+  markOpened();
+  if (state.wantFocus === 'stop') {
+    state.wantFocus = null;
   }
-  return stopped ? { name: 'Implement', state: 'stopped', note: `${round}: stopped` } : job.iteration > 0 ? { name: 'Implement', state: 'done', note: `round ${job.iteration}` } : { name: 'Implement', state: 'waiting', note: 'not yet' };
 }
 
-type Reviewer = 'review' | 'gate';
-const REVIEWERS: Readonly<Record<Reviewer, { handler: 'claude_review' | 'codex_gate'; name: string; subject: string }>> = {
-  review: { handler: 'claude_review', name: "Claude's review", subject: "Claude's review" },
-  gate: { handler: 'codex_gate', name: 'Codex check', subject: 'The Codex check' },
+function showNewEntries(shown: boolean): void {
+  const node = byId('new-entries');
+  // A button that goes must not take the focus with it.
+  if (!shown && document.activeElement === node) {
+    byId('streamwrap').focus({ preventScroll: true });
+  }
+  node.hidden = !shown;
+}
+
+function noteScroll(): void {
+  reading.top = jobScroll().scrollTop;
+  reading.end = atEnd();
+  if (reading.opened && reading.end) {
+    showNewEntries(false);
+  }
+}
+
+// The scroll stands elsewhere than the page left it. A record that became shorter puts it further up, at
+// the new end; everything else is the reader, also a way down that stops at the end.
+function checkScroll(): void {
+  const { scrollTop } = jobScroll();
+  if (scrollTop === reading.top) {
+    return;
+  }
+  if (!reading.opened || scrollTop > reading.top || beyond(jobScroll()) > 1) {
+    endOpening();
+  }
+  noteScroll();
+}
+
+const standsAtEnd = (): boolean => atEnd() || (reading.end && jobScroll().scrollTop === reading.top);
+const toEnd = (): void => {
+  jobScroll().scrollTop = jobScroll().scrollHeight;
 };
-// Null means unknown. Without step facts, assume the gate runs and use the job's Claude setting.
-const reviewerRuns = (job: JobRow, detail: JobDetail | null, kind: Reviewer): boolean | null =>
-  (detail?.steps_facts !== undefined ? detail.steps_facts.enabled[REVIEWERS[kind].handler] : kind === 'gate' || claudeOn(job));
 
-interface ReviewersNow {
-  review: boolean | null;
-  gate: boolean | null;
-}
-// Review facts apply only to the same job and iteration as the row.
-function reviewersNow(job: JobRow, detail: JobDetail | null): ReviewersNow {
-  const own = detail !== null && keyOf(detail.job) === keyOf(job) && detail.job.iteration === job.iteration ? detail : null;
-  const gate = reviewerRuns(job, own, 'gate');
-  return { review: reviewerRuns(job, own, 'review'), gate: gate === true && own?.steps_facts?.gate_level === 'none' ? false : gate };
+function placeNow(): Place {
+  const scroll = jobScroll();
+  const { top: edge, bottom } = scroll.getBoundingClientRect();
+  const marks = [...byId('stream').querySelectorAll<HTMLElement>('li.e[data-k], li.round[data-id]')].flatMap((node): Mark[] => {
+    const box = node.getBoundingClientRect();
+    const { k, id } = node.dataset;
+    return box.bottom <= edge || box.top >= bottom ? [] : [{ of: k !== undefined ? 'k' : 'id', name: k ?? id ?? '', offset: box.top - edge }];
+  });
+  return { top: scroll.scrollTop, marks: [...marks.filter(({ of }) => of === 'k'), ...marks.filter(({ of }) => of === 'id')] };
 }
 
-const PAST_REVIEWS: readonly string[] = ['preparing_mr', 'ready_for_human_review', 'handed_over', 'pushed'];
-// A detail read before reviews finished may be missing a verdict that will arrive.
-function passedOver(job: JobRow, detail: JobDetail | null, kind: Reviewer): boolean {
-  if (detail === null || !PAST_REVIEWS.includes(job.state) || !PAST_REVIEWS.includes(detail.job.state)) {
+const roundsIn = ({ marks }: Place): string[] => marks.filter(({ of }) => of === 'id').map(({ name }) => name);
+
+// At the very top, and while a part above the Stream crosses the upper edge, the reader is not in the
+// Stream yet, and the scroll itself is the place.
+function placeToKeep(place: Place): Place {
+  const inStream = place.top > 0 && byId('streamwrap').getBoundingClientRect().top <= jobScroll().getBoundingClientRect().top;
+  return inStream ? place : { top: place.top, marks: [] };
+}
+
+function restorePlace({ top, marks }: Place): void {
+  const scroll = jobScroll();
+  const nodes = marks.length === 0 ? [] : [...byId('stream').querySelectorAll<HTMLElement>('li.e[data-k], li.round[data-id]')];
+  for (const { of, name, offset } of marks) {
+    const node = nodes.find((each) => each.dataset[of] === name);
+    if (node !== undefined) {
+      scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - offset;
+      return;
+    }
+  }
+  scroll.scrollTop = top;
+}
+
+// What is higher than the window shows its beginning, from wherever the scroll comes.
+function bringToView(node: HTMLElement): void {
+  node.scrollIntoView?.({ block: node.getBoundingClientRect().height > jobScroll().clientHeight ? 'start' : 'nearest' });
+}
+
+// False when there is nothing to hold. A stop that the job has left is let go for good.
+function hold(): boolean {
+  const { held } = reading;
+  if (held === null) {
     return false;
   }
-  const round = iterationOf(detail, job.iteration);
-  return round !== null && (round[kind] ?? null) === null;
-}
-
-function reviewerStep(job: JobRow, detail: JobDetail | null, kind: Reviewer): StripStep {
-  const { name, handler } = REVIEWERS[kind];
-  const facts = detail?.steps_facts;
-  const runs = reviewerRuns(job, detail, kind);
-  if (runs === null) {
-    return { name, ...UNKNOWN };
-  }
-  if (runs === false) {
-    return { name, ...OFF };
-  }
-  if (kind === 'gate' && facts?.gate_level === 'none') {
-    return { name, state: 'done', note: 'Skipped' };
-  }
-  const latest = [...(detail?.iterations ?? [])].reverse().find((iteration) => iteration[kind] !== null);
-  const record = latest?.[kind] ?? null;
-  const verdict = verdictOf(record);
-  const items = record !== null && 'items' in record && Array.isArray(record.items) ? record.items : [];
-  const note = latest === undefined || verdict === null ? 'not yet'
-    : `round ${latest.number}: ${verdict === 'clean' ? 'clean' : verdict === 'failed' ? 'failed' : `${items.filter(isSerious).length || items.length} to fix`}`;
-  // Use the progress phase only when the detail lacks step facts.
-  const phase = job.progress?.phase;
-  const active = facts !== undefined ? facts.active.includes(handler) : job.state === 'awaiting_review' && phase === (kind === 'review' ? 'claude' : 'codex');
-  if (active) {
-    return { name, state: 'current', note: `round ${job.iteration}` };
-  }
-  if (passedOver(job, detail, kind)) {
-    return { name, state: 'done', note: 'Skipped' };
-  }
-  const code = job.state === 'needs_human' ? job.stop_code ?? '' : '';
-  const own = kind === 'review' ? CLAUDE_STOPS : CODEX_STOPS;
-  const ledger = LEDGER_STOPS.includes(code) && verdict === 'fix' && (kind === 'gate' || verdictOf(latest?.gate ?? null) !== 'fix');
-  if (own.includes(code) || ledger) {
-    return { name, state: 'stopped', note };
-  }
-  // A clean verdict from an earlier round leaves the new round waiting for review.
-  return { name, state: verdict === 'clean' && latest?.number === shownIteration(job) ? 'done' : 'waiting', note };
-}
-
-const REVIEWER_KINDS: readonly Reviewer[] = ['review', 'gate'];
-// Null covers missing and failed reviews.
-function verdictIn(round: IterationRow | undefined, kind: Reviewer): 'clean' | 'fix' | null {
-  const verdict = verdictOf(round?.[kind]);
-  return verdict === 'clean' || verdict === 'fix' ? verdict : null;
-}
-
-// The recorded gate level applies only to the job's latest published iteration.
-function noVerdictReason(detail: JobDetail, round: IterationRow, kind: Reviewer): string {
-  const { subject } = REVIEWERS[kind];
-  if (reviewerRuns(detail.job, detail, kind) === false) {
-    return `${subject} is off for this job.`;
-  }
-  if (kind === 'gate') {
-    if (['gate_failed', 'gate_budget'].includes(round.gate_override?.code ?? '')) {
-      return 'The change was accepted without a verdict of the Codex check.';
+  if (held === 'end') {
+    toEnd();
+  } else if (held === 'top') {
+    jobScroll().scrollTop = 0;
+  } else {
+    const block = $('stopblock');
+    if (held.stop !== stopKey()) {
+      letGo();
+      return false;
     }
-    const level = round.number === detail.job.iteration ? detail.steps_facts?.gate_level : null;
-    if (level === 'none') {
-      return 'The Codex check was skipped: only documents changed.';
+    if (block === null) {
+      return false;
     }
-    if (level === 'light') {
-      return 'The Codex check was skipped: it had already asked for a fix, and a small change gets one round of it.';
+    bringToView(block);
+  }
+  return true;
+}
+
+// follow: new entries, which a reader at the end goes on to. stick: a redraw, after which a reader at
+// the end stands at the end again. keep: older pages and what the reader opened, which move nobody.
+// pressed finds the control that the reader pressed, before and after the work. It stays where it is and
+// in sight, and not the entry that is read: what a round opens stands between its header and that entry.
+type Redraw = 'follow' | 'stick' | 'keep';
+function keepPlace(work: () => void, redraw: Redraw = 'keep', pressed: () => HTMLElement | null = () => null): void {
+  if (!streamShown()) {
+    work();
+    return;
+  }
+  checkScroll();
+  const place = placeToKeep(placeNow());
+  const stood = pressed()?.getBoundingClientRect().top;
+  const end = reading.opened && reading.read !== 'no' && standsAtEnd();
+  work();
+  if (redraw === 'follow' && end && reading.held !== null) {
+    reading.held = 'end';
+  }
+  if (!hold()) {
+    const control = pressed();
+    if (control !== null && stood !== undefined) {
+      jobScroll().scrollTop += control.getBoundingClientRect().top - stood;
+      bringToView(control);
+    } else if (end && redraw !== 'keep') {
+      toEnd();
+    } else {
+      restorePlace(place);
     }
   }
-  return `${subject} did not run.`;
+  noteScroll();
 }
 
-// Skip only iterations marked as quick fixes. If the review record is missing for the
-// resulting iteration, older verdicts cannot stand in for it.
-// A request for fixes takes precedence over a clean verdict from the other reviewer.
-function reviewsParagraph(detail: JobDetail, testsPassedAt: string | null): HTMLElement {
-  const quick = (detail.history ?? []).filter((entry) => entry.event === 'quick_fix').map((entry) => entry.iteration);
-  let number = detail.job.iteration;
-  while (quick.includes(number)) {
-    number -= 1;
+// The one move of an opening: when the pages of the record are read and the Stream is in sight.
+function arrive(): void {
+  if (reading.read === 'no' || !streamShown()) {
+    return;
   }
-  const round = iterationOf(detail, number) ?? undefined;
-  const earlier = detail.iterations.filter((iteration) => iteration.number < number).sort((a, b) => a.number - b.number);
-  if (REVIEWER_KINDS.some((kind) => verdictIn(round, kind) === 'fix')) {
-    return el('p', '', 'The last review of this iteration is not clean: its findings are in the Stream.');
+  checkScroll();
+  const job = shownJob();
+  if (reading.opened || job === null) {
+    return;
   }
-  const clean = REVIEWER_KINDS.filter((kind) => verdictIn(round, kind) === 'clean');
-  if (round === undefined || clean.length === 0) {
-    const last = earlier.findLast((iteration) => REVIEWER_KINDS.some((kind) => verdictIn(iteration, kind) === 'clean'));
-    return el('p', '', `Neither Claude's review nor the Codex check has passed ${last === undefined ? 'this change' : `the change since round ${last.number}`}.`);
-  }
-  const who = clean.length === 2 ? 'both reviews are' : clean[0] === 'review' ? "Claude's review is" : 'the Codex check is';
-  const sentences = [`Nothing needs your attention: ${who} clean${typeof testsPassedAt === 'string' ? ` and the tests passed at ${clock(testsPassedAt)}` : ''}.`];
-  const missing = REVIEWER_KINDS.find((kind) => !clean.includes(kind));
-  if (missing !== undefined) {
-    const latest = earlier.findLast((iteration) => verdictIn(iteration, missing) !== null);
-    sentences.push(noVerdictReason(detail, round, missing), ...(latest !== undefined && verdictIn(latest, missing) === 'clean' ? [`${REVIEWERS[missing].subject} was clean in round ${latest.number}.`] : []));
-  }
-  if (number < detail.job.iteration) {
-    sentences.push(`The change since round ${number} is a quick fix, which gets no review.`);
-  }
-  return el('p', 'calm', sentences.join(' '));
+  const stop = reading.read === 'yes' && $('stopblock') !== null ? stopKey() : null;
+  const held = stop !== null ? { stop } : reading.read === 'failed' || job.state === 'needs_human' || RUNNING.includes(job.state) ? 'end' : 'top';
+  // This move is the page's own, so a wanted stop that comes later is still gone to.
+  markOpened();
+  reading.held = held;
+  jobScroll().classList.add('held');
+  hold();
+  noteScroll();
 }
 
-// ADR 0006, Quality floor. Tests are required, plus e2e when configured.
-// Credit comes from a proved pass or your Accept over a proved failure.
-function testsStep(job: JobRow, detail: JobDetail | null): StripStep {
-  const facts = detail?.steps_facts;
-  const name = 'Tests';
-  if (facts === undefined) {
-    return { name, state: 'waiting', note: 'after the reviews' };
+function recordRead(failed: boolean): void {
+  reading.read = failed ? 'failed' : 'yes';
+  arrive();
+}
+
+// The Stream comes into sight. The first time is the opening, later the reader finds the place again.
+function streamSeen(): void {
+  if (reading.shown) {
+    return;
   }
-  const kinds = (['tests', 'e2e'] as const);
-  if (kinds.some((kind) => facts.enabled[kind] === null)) {
-    return { name, ...UNKNOWN };
+  reading.shown = true;
+  watchSizes();
+  const { left } = reading;
+  reading.left = null;
+  if (!reading.opened || left === null) {
+    jobScroll().scrollTop = 0;
+    reading.top = 0;
+    arrive();
+    return;
   }
-  const label = (kind: 'tests' | 'e2e'): string => (kind === 'tests' ? 'tests' : 'e2e');
-  if (kinds.some((kind) => facts.checks[kind] === 'running' || facts.active.includes(kind))) {
-    const cypress = facts.cypress_progress;
-    if (typeof cypress === 'string' && cypress !== '' && (facts.checks.e2e === 'running' || facts.active.includes('e2e'))) {
-      return { name, state: 'current', note: cypress, wrap: true };
+  restorePlace(left);
+  if (left.end && byId('new-entries').hidden) {
+    toEnd();
+  }
+  noteScroll();
+}
+
+// Another tab was chosen. A hidden scroll cannot be measured, so its place is read before.
+function streamLeft(): void {
+  if (!reading.shown || ui.screen === 'stream') {
+    return;
+  }
+  checkScroll();
+  reading.shown = false;
+  if (reading.opened) {
+    endOpening();
+    const place = placeNow();
+    reading.left = { ...placeToKeep(place), end: standsAtEnd(), rounds: roundsIn(place) };
+  }
+}
+
+// An entry is new when it is drawn: one that the switch filters out or that a folded round holds is not.
+function noteNewEntries(added: readonly ShownEntry[]): void {
+  const keys = new Set(added.map((entry) => entry.k));
+  const drawn = entries().some((node) => keys.has(node.dataset.k ?? ''));
+  if (reading.opened && drawn && !(streamShown() && atEnd())) {
+    showNewEntries(true);
+  }
+}
+
+// ui.open turns the default of a round around, and the default changes when a round is the last one no
+// more. The round in which the reader stands stays open, and one that the reader folded stays folded.
+function keepLastRound(rounds: readonly Round[]): void {
+  const last = rounds.at(-1)?.id ?? null;
+  const before = reading.lastRound;
+  reading.lastRound = last;
+  if (before === null || before === last || !rounds.some((round) => round.id === before)) {
+    return;
+  }
+  if (ui.open.delete(`round/${before}`) || !reading.opened) {
+    return;
+  }
+  if ((reading.left?.rounds ?? roundsIn(placeNow())).includes(before)) {
+    ui.open.add(`round/${before}`);
+  }
+}
+
+// What changes the height without a redraw of the Stream: the parts above it, pictures, and the message
+// row, which grows and shrinks at the lower edge.
+let sizes: ResizeObserver | null = null;
+function watchSizes(): void {
+  if (sizes !== null || typeof ResizeObserver !== 'function') {
+    return;
+  }
+  const scroll = jobScroll();
+  let height = scroll.clientHeight;
+  sizes = new ResizeObserver(() => {
+    const resized = scroll.clientHeight !== height;
+    height = scroll.clientHeight;
+    if (!streamShown()) {
+      return;
     }
-    return { name, state: 'current', note: `${kinds.filter((kind) => facts.checks[kind] === 'running' || facts.active.includes(kind)).map(label).join(' and ')} running` };
-  }
-  if (job.state === 'needs_human' && job.stop_group === 'tests') {
-    return { name, state: 'stopped', note: job.stop_code?.endsWith('_unavailable') === true ? 'could not run' : 'failed' };
-  }
-  // The published round's checks cannot give credit to the next round.
-  if (shownIteration(job) !== job.iteration) {
-    return { name, state: 'waiting', note: 'after the reviews' };
-  }
-  const credited = (kind: 'tests' | 'e2e'): boolean => facts.checks[kind] === 'passed' || facts.checks[kind] === 'accepted_failing';
-  const required = kinds.filter((kind) => kind === 'tests' || facts.enabled[kind] === true);
-  if (required.every(credited)) {
-    return { name, state: 'done', note: required.some((kind) => facts.checks[kind] === 'accepted_failing') ? 'accepted by you' : 'passed' };
-  }
-  const failed = required.find((kind) => facts.checks[kind] === 'failed' || facts.checks[kind] === 'unavailable');
-  return { name, state: 'waiting', note: failed !== undefined ? `${label(failed)} ${facts.checks[failed] === 'failed' ? 'failed' : 'could not run'}` : 'after the reviews' };
-}
-
-function mrTextStep(job: JobRow, detail: JobDetail | null): StripStep {
-  const name = 'MR text';
-  const facts = detail?.steps_facts;
-  if (facts?.enabled.mr_text === false) {
-    return { name, ...OFF };
-  }
-  if (facts !== undefined && facts.enabled.mr_text === null) {
-    return { name, ...UNKNOWN };
-  }
-  if (job.state === 'preparing_mr' && (facts?.mr_prompt === true || facts?.active.includes('mr_text') === true)) {
-    return { name, state: 'current', note: 'being written' };
-  }
-  if (job.state === 'needs_human' && MR_STOPS.includes(job.stop_code ?? '')) {
-    return { name, state: 'stopped', note: 'stopped' };
-  }
-  return detail?.mr === true && ['ready_for_human_review', 'handed_over', 'pushed'].includes(job.state) ? { name, state: 'done', note: 'written' } : { name, state: 'waiting', note: 'after the tests' };
-}
-
-// An automatic landing can remain held or refused after the queue releases the job.
-function lastStep(job: JobRow, detail: JobDetail | null): StripStep {
-  const workspace = (state.workspaces ?? []).find((row) => row.name === job.workspace);
-  if (workspace?.auto_land === true) {
-    const landing = detail?.steps_facts?.landing;
-    const name = 'Landing';
-    return landing?.outcome === 'held' ? { name, state: 'stopped', note: 'Update held' }
-      : landing?.outcome === 'refused' ? { name, state: 'stopped', note: 'Land by hand' }
-      : landing?.outcome === 'updated' || (hasMr(job) && job.mr.state === 'merged') ? { name, state: 'done', note: 'landed' }
-      : landing?.ownership === 'owned' ? { name, state: 'current', note: 'landing' }
-      : { name, state: 'waiting', note: landing?.ownership === 'unresolved' ? 'not known' : 'not yet' };
-  }
-  const name = 'Merge request';
-  if (hasMr(job) && (job.mr.state === 'open' || job.mr.state === 'merged')) {
-    return { name, state: 'done', note: `#${job.mr.number} ${job.mr.state}` };
-  }
-  if (job.state === 'needs_human' && PUSH_STOPS.includes(job.stop_code ?? '')) {
-    return { name, state: 'stopped', note: 'push failed' };
-  }
-  return ['ready_for_human_review', 'handed_over', 'pushed'].includes(job.state) ? { name, state: 'current', note: job.state === 'pushed' ? 'pushed, no MR yet' : 'yours to open' } : { name, state: 'waiting', note: 'not yet' };
-}
-
-function stripSteps(job: JobRow, detail: JobDetail | null): StripStep[] {
-  return [planStep(job, detail), implementStep(job), reviewerStep(job, detail, 'review'), reviewerStep(job, detail, 'gate'), testsStep(job, detail), mrTextStep(job, detail), lastStep(job, detail)];
-}
-
-function progressStrip(job: JobRow, detail: JobDetail | null): HTMLElement {
-  const strip = el('ol', 'strip');
-  strip.setAttribute('aria-label', 'Progress');
-  for (const step of stripSteps(job, detail)) {
-    const cell = el('li', `step ${step.state}`);
-    cell.append(el('b', '', step.name), el('span', step.wrap === true ? 'wrap' : '', step.note));
-    cell.setAttribute('title', `${step.name}: ${step.note} (${step.state})`);
-    if (step.state === 'current') {
-      cell.setAttribute('aria-current', 'step');
+    if (!hold() && resized && reading.opened && reading.end) {
+      toEnd();
     }
-    strip.append(cell);
+    noteScroll();
+  });
+  for (const node of [scroll, ...scroll.children]) {
+    sizes.observe(node);
   }
-  return strip;
 }
+
+const FIELD = 'textarea, input, select, [contenteditable="true"]';
+function onReaderPress(event: Event): void {
+  if (!streamShown()) {
+    return;
+  }
+  if (closestOf(event.target, '#new-entries') !== null) {
+    if (event.type === 'click') {
+      endOpening();
+      toEnd();
+      noteScroll();
+      byId('streamwrap').focus({ preventScroll: true });
+    }
+  } else if (closestOf(event.target, FIELD) !== null || (reading.opened && closestOf(event.target, '#job-scroll') !== null)) {
+    endOpening();
+  }
+}
+// Each of these comes before the page acts on it, so a key that leads to the Stream does not count there.
+// A scroll does not bubble.
+document.addEventListener('keydown', () => {
+  if (streamShown()) {
+    endOpening();
+  }
+}, true);
+document.addEventListener('pointerdown', onReaderPress, true);
+document.addEventListener('click', onReaderPress, true);
+document.addEventListener('scroll', (event) => {
+  if (streamShown() && event.target === jobScroll()) {
+    checkScroll();
+  }
+}, true);

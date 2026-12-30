@@ -31,6 +31,10 @@ function renderComposer(): void {
   }
   const msg = byIdAs('msg', 'textarea');
   byId('refresh-button').hidden = state.key === null || state.unresolved.get(state.key)?.failed !== true;
+  // While the Implementer works, the lower edge is the message row alone, in one line.
+  const working = job?.state === 'working';
+  byId('composer').classList.toggle('one-line', working);
+  byId('composer-sentence').hidden = working;
   if (job === null) {
     renderReadyPanel(null);
     placeHandoverPanel(null);

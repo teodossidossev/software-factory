@@ -134,20 +134,35 @@ again; a ticket with `important: true` is never stopped by these three limits. S
 
 ## The job's page
 
-A click on a job's card opens its page (the URL becomes `#my-app/APP-12`). The header has a
-*Board › APP-12* breadcrumb, the key, the title, the stop code while it waits on a stop, the switch
-between the three screens, and one sentence of where the job is ("The Implementer is working on iteration 2", "Claude and
-Codex are reviewing iteration 2", "Writing the MR text", "Reviews are clean and the MR text is
-written. Push when you are happy"), the iteration, the estimated cost ("$1.23 so far (Claude,
-est.)": an estimate of the API price, not a charge), the elapsed time and the branch with a button
-that copies `git checkout <branch>`.
+A click on a job's card opens its page (the URL becomes `#my-app/APP-12`). The head has three rows
+and stays in sight:
+
+1. *Board › APP-12*, the title, the state and **Job ▾**. The state says **Answer: a question for
+   you** when a step of the workflow, a used-up limit of an edge or the Implementer asks you
+   something, and **Decide:** with the reason at every other stop ("Decide: Codex round limit
+   reached"). A job that is ready says "Review: ready to push", one that was handed over "Review: in
+   your checkout", and a completed workflow without code "Results". Every other state has its own
+   short name, such as "Working".
+2. The steps, each with how it stands. A step that is switched off has no cell. While the browser
+   tests run, their cell says how far they are ("34 of 81, about 34 min left"); hover it for the
+   whole sentence.
+3. The tabs of the three screens, and beside them the facts: the round, the estimated cost of Claude
+   ("$1.23 so far": an estimate of the API price, not a charge), the times and the workspace. A job at
+   work says how long it has run since the start. One that waits for you says how long it waits
+   ("Round 2 · waits 3 days"), one that was completed, aborted or failed how long ago it ended ("ended
+   3 days ago"), and both how long they took ("took 1 h").
+
+The code of a stop stands in the card of the stop, not in the head.
 
 - **Stream** (`s`): one chronological list of everything: the prompts (with *Task* to see the Task
   file and its check), the Implementer's text and each tool call with its result (Enter or a click
   shows input and output), your messages, each Fix section, the Claude review's and the Codex gate's
   verdicts with their findings (ledger id, severity, path, problem, what is expected), the state
-  changes, the end of each iteration with its files and its *Report*, and the factory's notes. New
-  entries come in live. While the job waits on a stop, its **stop block** says what it waits on.
+  changes, the end of each iteration with its files and its *Report*, and the factory's notes. It
+  opens at its end while the job works or waits for a usage limit, at the card of the stop when the
+  job waits for your answer or decision, and at the top otherwise. New entries come in live: at the
+  end you follow them, and further up you keep your place and the button **New entries** at the
+  lower edge leads to them. Changes and Merge request and back keeps your place too. While the job waits on a stop, its **stop block** says what it waits on.
   While the job waits for you after a last review, the **last review's panel** is at the top of the
   Stream with its comments, Send and Dismiss; in the list the last review is one line ("Last
   review: 3 comments") that brings the panel into view, and the job's card says "Review: 3
@@ -159,8 +174,8 @@ that copies `git checkout <branch>`.
   push; available once Clean wrote the MR text ([Review and merge](review-and-merge.md#editing-the-mr-text)).
 
 **A workflow of your own without code** ([A workflow of your own](planning.md#a-workflow-of-your-own))
-has its steps in a row above the Stream: what became of each, how many times it ran, when it runs
-only under a condition, and where a pass or a fail leads. The name of a step brings its latest entry
+has its steps in a row above the Stream: what became of each and how many times it ran. A step that is
+still to come says when it runs only under a condition, and where a pass or a fail leads. The name of a step brings its latest entry
 in the Stream into view. A long row is folded around the step in place, and **Show all** opens it. The
 card on the Board says which step it is ("Usability is running", "step 1 of 2"). In the row, a failed
 command shows its exit code when it is known. When the workflow completes, **Result** above the Stream
@@ -180,7 +195,10 @@ review findings". Its size is its story points, and the usual comes from the las
 workspace with the same points. It is only a sign for you: nothing stops and nothing is asked.
 
 At the bottom, the **composer**: the message box and the actions that apply now (the first one is
-the primary action; one that is off says why when you hover it).
+the primary action; one that is off says why when you hover it). While the Implementer works, the box
+is one line beside **Send** and opens when you click into it. All that stands between the head and the
+composer scrolls together, also the question before an action, which opens at the end. On a phone the
+steps and the facts scroll away with the Stream, and the first row of the head and the tabs stay.
 
 **Keys.**
 

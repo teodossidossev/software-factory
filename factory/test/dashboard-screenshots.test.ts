@@ -79,6 +79,7 @@ const J = '#fixture/SF-1';
 // The Board with a search that leaves a card in each group of Needs you and one with the coordinator.
 const GARDEN = '#board?q=garden';
 const ALL = [...PAGES.keys()];
+const S2 = '#fixture/SF-2';
 const S3 = '#fixture/SF-3';
 const S5 = '#fixture/SF-5';
 const S6 = '#fixture/SF-6';
@@ -104,9 +105,10 @@ const OWN_WORKFLOW = [RUNNING_STEP, COMPLETED, `${COMPLETED}/changes`, `${COMPLE
 const HANDED_OVER = '#fixture/SF-11';
 // The Merge request screens of the four managed previews, in PAGES order.
 const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixture/${ticket}/mr`);
-// The shared pages: the preparing job's page (S6) too, as app.css wraps its strip's Cypress note, and
-// every Merge request screen, so a change of factory/static/ shows each.
-const SHARED = ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
+// The shared pages: the job at work (S2) and the preparing one (S6) too, as app.css draws the message
+// row of the one and the Tests cell of the other, and every Merge request screen, so a change of
+// factory/static/ shows each.
+const SHARED = ['#board', '#workflow', '#stats', J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 // The pages of two workflows of the list: one that can be used, and one that names a missing skill.
 const SYMPHONY = '#workflows?ws=fixture&id=symphony';
 const READ_GUIDE = '#workflows?ws=fixture&id=read-guide';
@@ -173,17 +175,19 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // running step's, the completed job's, a command's two stops and the question's. All three also the
     // stop after Implement, whose words, block and button they draw. The composer also draws the panel of
     // a handed-over job.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, RESULTS]],
+    ['composer.ts', [J, S2, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, RESULTS]],
     // What an archived run of own steps left, on the page that the script of the merge request opens.
     ['archived-results.ts', [RESULTS]],
-    // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
+    // The preparing job's strip shows how far the e2e run is (SF-6), and the job at work a long record
+    // at its end with the message row in one line (SF-2); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
     // what they draw of the jobs of own steps.
-    ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]],
+    ['job-page.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]],
     ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ANSWER_SAVED, ...LANDING_MR, ...PREVIEW_MR]],
-    // The steps of a workflow without an Implementer: its jobs, and the Board, whose cards say the step.
-    ['job-own-steps.ts', ['#board', RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED, CAPPED]],
+    // The row of steps in the head of every job, those of a workflow without an Implementer, and the
+    // Board, whose cards say the step.
+    ['job-own-steps.ts', ['#board', J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED, CAPPED]],
     // The files of the completed job's command, and of the archived run's.
     ['step-files.ts', [COMPLETED, RESULTS]],
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
@@ -193,8 +197,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['round-causes.ts', [S3, S5]], ['watcher.ts', ['#stats', S3]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
     ['test-entries.ts', [S6]],
-    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, RESULTS, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
-    ['routing.ts', ['#board', '#workflow', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
+    ['job-rounds.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, RESULTS, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
+    ['routing.ts', ['#board', '#workflow', '#stats', J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
   for (const [name, hashes] of cases) {
     assert.deepEqual(dashboardHashesOf([`factory/web/${name}`]), hashes, name);
@@ -213,7 +217,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const kinds = ['#board', GARDEN, J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#stats', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
   assert.deepEqual(kinds.filter((hash) => !dashboardHashesOf(pages).includes(hash)), []);
   // Each page once, in PAGES order, whatever the order of the files.
-  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', GARDEN, '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
+  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', GARDEN, '#stats', J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared, '#settings/skills'].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
   // #settings stands right after #stats in PAGES, ready once the fixture workspace's row has its Edit.
@@ -492,7 +496,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', GARDEN, J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER];
+  const hashes = ['#board', GARDEN, J, S2, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -789,9 +793,16 @@ test('Stats is ready once the charts of its first read stand beside the warnings
     assert.equal(holds(garden, heading(asked.filter((name) => name !== missing))), false, `no card in ${missing}`);
   }
   assert.equal(holds(garden, heading(asked, '17')), false);
-  // The preparing job's page: its running Tests step with the whole note.
+  // The job at work and the stopped one: drawn once the Stream has moved to where it opens, and not
+  // while the same record stands at its top.
+  const { text: lastWords } = PAGES.get(S2)! as { text: string };
+  for (const [hash, part, text] of [[S2, '#stream li.e:last-child', lastWords], [S5, '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', 'Claude and Codex']] as const) {
+    assert.equal(holds(PAGES.get(hash)!, [{ selectors: [part, `#streamwrap[data-stream-opened] ${part}`], text }]), true, hash);
+    assert.equal(holds(PAGES.get(hash)!, [{ selectors: [part], text }]), false, `${hash} before its opening`);
+  }
+  // The preparing job's page: its running Tests step with how far the specs are.
   const strip = PAGES.get('#fixture/SF-6')!;
-  const step: Modelled = { selectors: ['#jhead .strip .step.current'], text: 'Tests\nCypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)' };
+  const step: Modelled = { selectors: ['#jhead .strip .step.current'], text: 'Tests\n34 of 81, about 34 min left' };
   assert.equal(holds(strip, [step]), true);
   assert.equal(holds(strip, [{ ...step, text: 'Tests\ne2e running' }]), false);
   // The ready job's Merge request screen: drawn once its bar shows the commit its push buttons approve.
@@ -826,7 +837,7 @@ test('Stats is ready once the charts of its first read stand beside the warnings
 // Why the real capture test skips.
 const realSkip = (): string | false => (!bubblewrapStarts() ? BWRAP_CANNOT_START : browserSkip());
 
-test('with the real browser (through a pass-through bwrap): every page of this checkout\'s dashboard is drawn on the fixture and captured in both themes, in two captures, Stats and Workflow included', { skip: browserSkip(), timeout: 300_000 }, async (t) => {
+test('with the real browser (through a pass-through bwrap): every page of this checkout\'s dashboard is drawn on the fixture and captured in both themes, in three captures, Stats and Workflow included', { skip: browserSkip(), timeout: 300_000 }, async (t) => {
   const factory = realpathSync(fileURLToPath(PACKAGE_ROOT));
   const tree = join(realpathSync(root), 'wt-pages');
   for (const name of ['web', 'static', 'tsconfig.web.json']) {
@@ -837,13 +848,14 @@ test('with the real browser (through a pass-through bwrap): every page of this c
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
   // Every file WEB_PAGES names: every page but #settings, which no file shows; its four pages stand
-  // for it. In two captures of half the files each, because the pictures of every page together can be
-  // more than one capture's answer holds; a page of both halves is in both.
+  // for it. In three captures of a third of the files each, because the pictures of every page together
+  // are more than one capture's answer holds, and those of the job pages alone nearly fill it; a page
+  // that several thirds name is in each of them.
   const paths = Object.keys(INSTALLED_MAPPING.WEB_PAGES).map((name) => `factory/web/${name}`);
-  const half = Math.ceil(paths.length / 2);
+  const third = Math.ceil(paths.length / 3);
   const bwrap = await passThroughBwrap();
   const taken = new Set<string>();
-  for (const files of [paths.slice(0, half), paths.slice(half)]) {
+  for (const files of [paths.slice(0, third), paths.slice(third, 2 * third), paths.slice(2 * third)]) {
     const { shots } = await captureDashboard({ worktree: tree, paths: files, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap });
     assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(dashboardHashesOf(files)));
     for (const shot of shots) {

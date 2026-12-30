@@ -1415,7 +1415,7 @@ async function loadTaskView(): Promise<void> {
   }
   view.text = text;
   if (state.key === key && state.taskView === view) {
-    redrawWhere((entry) => entry.t === 'prompt' && entry.kind === 'implement');
+    redrawWhere((entry) => entry.t === 'prompt' && entry.kind === 'implement', 'keep');
   }
 }
 
@@ -1696,7 +1696,7 @@ function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
   block.append(...(explained === null ? [] : [explanationBox(explained)]));
   if (offer !== null && detail !== null) {
     // Read actions from the same detail row as the composer.
-    block.append(...stopCard(detail.job, detail, offer));
+    block.append(...stopCard(detail.job, detail, offer), ...(typeof entry.code === 'string' ? [el('div', 'muted fs12', entry.code)] : []));
     return block;
   }
   if (explained === null || explained.output === null) {
@@ -1859,14 +1859,16 @@ function entryHtml(entry: ShownEntry, prevWho: string | null, inSteps: boolean):
   return { node, label };
 }
 
+// The Stream of a job that was just chosen, before any of its record is read.
 function renderStream(): void {
+  openReading();
   renderRounds();
 }
 
 // Redraw only if the affected entry is loaded.
-function redrawWhere(test: (entry: ShownEntry) => boolean): void {
+function redrawWhere(test: (entry: ShownEntry) => boolean, redraw: Redraw = 'stick'): void {
   if (shownEntries().some(test)) {
-    renderRounds();
+    renderRounds(redraw);
   }
 }
 
@@ -1972,12 +1974,16 @@ function takeEntries(list: unknown): { added: ShownEntry[]; joined: ShownEntry[]
   return { added, joined };
 }
 
-function showEntries(list: unknown): void {
+// live is false for the pages of the record, which are older than the opening of the job.
+function showEntries(list: unknown, live = true): void {
   const { added, joined } = takeEntries(list);
   if (added.length === 0 && joined.length === 0) {
     return;
   }
-  renderRounds();
+  renderRounds(live ? 'follow' : 'keep');
+  if (live) {
+    noteNewEntries(added);
+  }
   // The entries come after the detail, and the first one of a step makes its name a link.
   if (shownDetail()?.own_steps !== undefined && added.some((entry) => ownEntryStep(entry) !== undefined)) {
     renderHead();
@@ -1992,6 +1998,7 @@ function showEntries(list: unknown): void {
 async function loadStream(key: string): Promise<void> {
   const token = {};
   state.streamLoad = token;
+  let failed = false;
   for (;;) {
     let page: StreamPage | null;
     try {
@@ -2003,30 +2010,30 @@ async function loadStream(key: string): Promise<void> {
       return;
     }
     if (page === null) {
+      failed = true;
       break;
     }
     const ended = page.end === true && !state.streamEnd;
     state.streamEnd = page.end === true;
-    showEntries(page.entries);
+    showEntries(page.entries, false);
     // Redraw the counts as final even if the last page added no entries.
     if (ended) {
-      renderRounds();
+      renderRounds('keep');
     }
     const next = Number(page.next);
     const moved = Number.isInteger(next) && next > state.lastLine;
     if (moved) {
       state.lastLine = next;
     }
+    // A page that is not the last one and leads nowhere leaves the rest unread too.
+    failed = page.end !== true && !moved;
     if (page.end === true || !moved) {
       break;
     }
   }
   state.streamLoad = null;
   openStream();
-  if (ui.screen === 'stream' && ui.job === key) {
-    const wrap = byId('streamwrap');
-    wrap.scrollTop = wrap.scrollHeight;
-  }
+  recordRead(failed);
 }
 
 const entries = (): HTMLElement[] => [...byId('stream').querySelectorAll<HTMLElement>('li.e')];
@@ -2054,14 +2061,14 @@ function toggle(key: string): void {
   if (entry === undefined) {
     return;
   }
-  redrawWhere((candidate) => candidate === entry);
+  redrawWhere((candidate) => candidate === entry, 'keep');
   if (part === 'task' && ui.open.has(key)) {
     void loadTaskView();
   } else if (part === 'report' && ui.open.has(key) && state.key !== null) {
     const shown = state.key;
     void iterationText(shown, entry.it, 'report').then((text) => {
       if (text !== undefined && state.key === shown) {
-        redrawWhere((candidate) => candidate === entry);
+        redrawWhere((candidate) => candidate === entry, 'keep');
       }
     });
   }

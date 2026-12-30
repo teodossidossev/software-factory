@@ -1673,9 +1673,11 @@ test('board client: a job card opens the job as a full page, following it on the
   // Board › T-1, Board going back; the key and the title.
   const back = (head.children[0] as FakeElement).querySelector('[data-back]')!;
   assert.deepEqual([head.children[0]!.textContent, (head.children[0] as FakeElement).className, back.textContent, back.getAttribute('title')], ['Board›T-1', 'crumbs', 'Board', 'Back to the board (Esc)']);
-  assert.equal(head.children[1]!.textContent, 'T-1Title of T-1');
+  assert.equal(head.children[1]!.textContent, 'Title of T-1');
   page.streams.at(-1)!.emit('job', detail(job('T-1', 'working')));
-  assert.match(page.$('composer-sentence').textContent, /^The Implementer is working on iteration 2\./);
+  // While the Implementer works the lower edge has the message row alone: the head says the rest.
+  assert.deepEqual([page.$('composer-sentence').hidden, page.$('composer').classList.contains('one-line')], [true, true]);
+  assert.equal(head.querySelector('.sentence')!.getAttribute('title'), 'The Implementer is working on iteration 2');
   assert.equal(page.$('job').className, 'st-working');
   // The header was drawn again by the detail: its Board now.
   page.$('jhead').querySelector('[data-back]')!.click();
@@ -2084,7 +2086,7 @@ test('board client: the job page\'s header says when a running job is ready arou
 });
 
 test('board client: the job page says the sentence of the stop with the numbers of the job', async () => {
-  const sentences: Array<[Record<string, unknown>, string]> = [
+  const sentences: Array<[Record<string, unknown> & { error: { code: string; message: string } }, string]> = [
     [{ error: { code: 'simplify_offered', message: 'x' }, stop: { items: [{}, {}], saves_lines: 15 } }, 'The simplification pass suggests 2 changes (saves about 15 lines). Skip here, or run sf simplify'],
     [{ error: { code: 'simplify_offered', message: 'x' } }, 'The simplification pass suggests changes. Skip here, or run sf simplify'],
     [{ error: { code: 'escalated', message: 'x' }, stop: { items: [{}, {}], saves_lines: null } }, 'The Implementer asks you about 2 findings. Answer each: Accept risk or Must fix'],
@@ -2104,7 +2106,8 @@ test('board client: the job page says the sentence of the stop with the numbers 
   for (const [extra, text] of sentences) {
     const page = await openBoard([job('S', 'needs_human', extra)], [], { hash: '#app/S' });
     const sentence = page.$('jhead').all().find((element) => element.className === 'sentence')!;
-    assert.deepEqual([sentence.textContent, sentence.getAttribute('title')], ['Waiting for you', text]);
+    assert.match(sentence.textContent, extra.error.code === 'escalated' ? /^Answer: a question for you$/ : /^Decide: \S/, text);
+    assert.equal(sentence.getAttribute('title'), text);
   }
 });
 
@@ -2127,7 +2130,8 @@ test('board client: the job page numbers the round from 1', async () => {
     page.location.hash = `#app/${row.ticket}`;
     page.window.dispatch('hashchange');
     await page.flush();
-    assert.ok(page.$('jhead').all().some((element) => new RegExp(`^${text}, since \\d\\d:\\d\\d$`).test(element.textContent)), row.ticket);
+    const waits = row.state === 'needs_human' || row.state === 'ready_for_human_review';
+    assert.match(page.$('jhead').querySelector('.t2')!.children[0]!.textContent, new RegExp(waits ? `^${text} · waits \\d+ min$` : `^${text}, since \\d\\d:\\d\\d$`), row.ticket);
   }
 });
 

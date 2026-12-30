@@ -451,7 +451,7 @@ const TICKET_PAGE: TicketPage = {
 const en = (text: string): { text: string; en: string } => ({ text, en: text });
 const theme = (topic: string, text: string, tickets: string[]): DigestItem => ({ topic: en(topic), text: en(text), tickets });
 const colleague = (n: number, time: string, day: string, subject: string): DigestLanded => ({
-  sha: `c0ffee${n}0`, full_sha: `c0ffee${n}0${'0'.repeat(30)}`, author: 'Colleague', mine: false, date: at(time, day), subject, ticket: `SF-${30 + n}`, dirs: ['src'], stat: '2 files, +10 −2',
+  sha: `c0ffee${n}0`, full_sha: `c0ffee${n}0${'0'.repeat(30)}`, author: 'Colleague', mine: false, date: at(time, day), subject, ticket: `SF-${50 + n}`, dirs: ['src'], stat: '2 files, +10 −2',
 });
 const progress = (ticket: string, title: string, state: JobState, since: string, workspace = WS): DigestInProgress => ({ workspace, app: workspace, ticket, title, state, stop_code: null, iteration: 2, since });
 const DIGEST: DigestRecord = {
@@ -463,9 +463,9 @@ const DIGEST: DigestRecord = {
       main: 'main', notes: [], branches: [],
       landed: [
         { sha: BASE.slice(0, 8), full_sha: BASE, author: 'Fixture', mine: true, date: at('16:00', '2026-12-09'), subject: 'feat(SF-3): Say goodbye', ticket: 'SF-3', dirs: ['src'], stat: '1 file, +3 −1' },
-        colleague(1, '07:30', DAY, 'feat(SF-31): Reuse the form components'), colleague(2, '06:10', DAY, 'fix(SF-32): Open a project without an error'),
-        colleague(3, '18:20', '2026-12-09', 'fix(SF-33): Follow the chosen language'), colleague(4, '15:00', '2026-12-09', 'feat(SF-34): Report slow queries'),
-        colleague(5, '11:45', '2026-12-09', 'feat(SF-35): Configure the query limits'),
+        colleague(1, '07:30', DAY, 'feat(SF-51): Reuse the form components'), colleague(2, '06:10', DAY, 'fix(SF-52): Open a project without an error'),
+        colleague(3, '18:20', '2026-12-09', 'fix(SF-53): Follow the chosen language'), colleague(4, '15:00', '2026-12-09', 'feat(SF-54): Report slow queries'),
+        colleague(5, '11:45', '2026-12-09', 'feat(SF-55): Configure the query limits'),
       ],
     },
   }],
@@ -496,13 +496,14 @@ const DIGEST: DigestRecord = {
       },
     ],
   },
-  cost_usd: 0.12, error: null, notes: [],
+  cost_usd: 0.12, error: null, notes: ['The Git data was over 150000 characters: 14 item(s) at the end of the longest lists were left out.'],
+  // The first three have a page here, the paused ones have none.
   in_progress: [
-    progress('SF-11', 'The job page shows the job round by round', 'handed_over', at('08:00', '2026-12-04')),
-    progress('SF-12', 'Add the workflow arbiter', 'handed_over', at('07:00'), FACTORY_WORKSPACE),
-    progress('SF-14', 'A command\'s effects survive a crash', 'working', at('07:40'), FACTORY_WORKSPACE),
-    progress('SF-15', 'An older idea', 'paused', at('09:00', '2026-11-20')),
-    progress('SF-16', 'Another older idea', 'paused', at('09:00', '2026-11-25')),
+    progress('SF-5', 'Hold the run queue while a landing updates', 'needs_human', at('10:20')),
+    progress('SF-1', 'Greet the whole world', 'ready_for_human_review', at('09:00', '2026-12-04')),
+    progress('SF-2', 'Show the greeting on the start page', 'working', at('09:40')),
+    progress('SF-61', 'An older idea', 'paused', at('09:00', '2026-11-20')),
+    progress('SF-62', 'Another older idea', 'paused', at('09:00', '2026-11-25')),
   ],
 };
 const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger: 'manual', ended_at: DIGEST.ended_at }] };

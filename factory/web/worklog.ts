@@ -257,16 +257,15 @@ function worklogDigestLine(record: DigestRecord | null): HTMLElement | null {
   const row = el('li', 'dg-wait dg-wait-worklog');
   row.append(el('b', 'dg-wkey', dgSay(record, DG_WORDS.worklog)), el('span', 'dg-wtx', dgSay(record, words)));
   const side = el('span', 'dg-wside');
-  const approve = failed === 0;
-  const link = el('a', 'dg-wlink', dgSay(record, approve ? DG_WORDS.approve : DG_WORDS.openWorklog));
+  const link = el('a', 'dg-wlink', dgSay(record, DG_WORDS.openWorklog));
   link.href = '#worklog';
   link.dataset.wl = 'digest-link';
   side.append(link);
-  if (approve) {
+  if (failed === 0) {
     side.append(el('span', 'dg-wage', dgSay(record, dgSince(wlDateOf(pending[0]!), true))));
   }
   row.append(side);
-  return row;
+  return dgRow(row);
 }
 
 function openWorklog(): void {

@@ -1,4 +1,5 @@
-// digest-brief.js, the Digest's language switch, shared Brief text and clipboard copy, and the page Digest settings.
+// digest-brief.js, the Digest's language switch, shared Brief text, ticket links and clipboard copy, and the page
+// Digest settings.
 'use strict';
 
 type DgLang = 'local' | 'en' | 'both';
@@ -24,19 +25,22 @@ const DG_WORDS = {
   nothing: ['Nothing waits on you', 'Нищо не чака теб'],
   risk: ['Risk', 'Риск'],
   worklog: ['Worklog', 'Дневник'],
-  approve: ['Approve', 'Одобри'],
   openWorklog: ['Open Worklog', 'Отвори дневника'],
   next: ['Next', 'Следва'],
   working: ['Working now', 'В момента'],
   problems: ['Problems', 'Проблеми'],
   unscheduled: ['No digest is scheduled', 'Няма насрочен обзор'],
-  changeTime: ['Change the time in Settings', 'Смени часа в Настройки'],
   ageToday: ['today', 'днес'],
   completed: ['completed without a change', 'завърши без промяна'],
+  cost: ['cost', 'цена'],
+  manual: ['by hand', 'на ръка'],
+  scheduled: ['scheduled', 'по график'],
+  leftOut: ['What was left out', 'Какво беше пропуснато'],
+  gitLeftOut: ['Some Git details were shortened or left out to fit the Digest.', 'Някои подробности от Git бяха съкратени или пропуснати, за да се поберат в обзора.'],
 } as const satisfies Record<string, DgWords>;
 const dgLandedOn = (main: string): DgWords => [`Landed on ${main}`, `Слято в ${main}`];
 const dgPendingDays = (n: number): DgWords => (n === 1 ? ['1 day waits for your approval', '1 ден чака твоето одобрение'] : [`${n} days wait for your approval`, `${n} дни чакат твоето одобрение`]);
-const dgFailedDays = (n: number): DgWords => (n === 1 ? ['1 day’s proposal failed', 'Предложението за 1 ден е неуспешно'] : [`${n} days’ proposals failed`, `Предложенията за ${n} дни са неуспешни`]);
+const dgFailedDays = (n: number): DgWords => (n === 1 ? ['1 day could not be filled in', '1 ден не можа да бъде попълнен'] : [`${n} days could not be filled in`, `${n} дни не можаха да бъдат попълнени`]);
 const dgAge = (days: number): DgWords => (days <= 0 ? DG_WORDS.ageToday : days === 1 ? ['1 day', '1 ден'] : [`${days} days`, `${days} дни`]);
 const dgTicketCount = (n: number): DgWords => [`${n} ${n === 1 ? 'ticket' : 'tickets'}`, `${n} ${n === 1 ? 'задача' : 'задачи'}`];
 const dgMore = (n: number): DgWords => [`${n} more`, `още ${n}`];
@@ -50,24 +54,35 @@ const dgWeekday = (date: Date, locale: 'en-GB' | 'bg'): string => new Intl.DateT
 const dgSince = (date: Date, lower = false): DgWords => [`${lower ? 'since' : 'Since'} ${dgWeekday(date, 'en-GB')}`, `${lower ? 'от' : 'От'} ${dgWeekday(date, 'bg')}`];
 const dgDate = (date: Date, locale: 'en-GB' | 'bg'): string => new Intl.DateTimeFormat(locale, { weekday: 'long', day: 'numeric', month: 'long' }).format(date);
 const dgClock = (date: Date): string => `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+// A digest in the picker: its short local date and time, then what started it. In Both it is in the
+// record's language alone, because two languages do not fit the picker on a phone.
+function dgPickText(record: DigestRecord | null, digest: DigestSummary): string {
+  const at = new Date(digest.ended_at);
+  const bulgarian = record !== null && dgBulgarian(record) && dgLang(record) !== 'en';
+  const locale = bulgarian ? 'bg' : 'en-GB';
+  const started = (digest.trigger === 'scheduled' ? DG_WORDS.scheduled : DG_WORDS.manual)[bulgarian ? 1 : 0];
+  return Number.isNaN(at.getTime()) ? started
+    : `${new Intl.DateTimeFormat(locale, { weekday: 'short', day: 'numeric', month: 'short' }).format(at)}, ${dgClock(at)} · ${started}`;
+}
 const dgNextDigest = (slot: Date, weekdays: boolean): DgWords => [
   `Next digest: ${dgDate(slot, 'en-GB')} at ${dgClock(slot)}${weekdays ? ' (weekdays)' : ''}`,
   `Следващ обзор: ${dgDate(slot, 'bg')} в ${dgClock(slot)}${weekdays ? ' (в делнични дни)' : ''}`,
 ];
 
+// The words of the Board for the same states.
 const DG_STATE_WORDS: Readonly<Partial<Record<JobState, DgWords>>> = {
   running_step: ['Running a workflow step', 'Изпълнява стъпка от процеса'],
   awaiting_review: ['In review', 'В преглед'],
   preparing_mr: ['Writing the MR text', 'Пише текста на MR'],
-  needs_human: ['Waits for you', 'Чака теб'],
-  ready_for_human_review: ['Ready for your review', 'Готово за твоя преглед'],
+  needs_human: ['Decide', 'Реши'],
+  ready_for_human_review: ['Review', 'Преглед'],
   handed_over: ['In your checkout', 'В твоето копие'],
   paused: ['Paused', 'На пауза'],
   waiting_limit: ['Waits for the usage limit', 'Чака лимита'],
 };
 function dgStateWords(row: DigestInProgress): DgWords {
   if (row.state === 'starting' || row.state === 'working') {
-    return [`Working, iteration ${row.iteration}`, `Работи, итерация ${row.iteration}`];
+    return [`Working, round ${row.iteration}`, `Работи, кръг ${row.iteration}`];
   }
   return DG_STATE_WORDS[row.state] ?? [String(row.state), String(row.state)];
 }
@@ -152,9 +167,53 @@ function dgSwitch(record: DigestRecord): HTMLElement | null {
   return group;
 }
 
+// The pages that the last drawing asked for, by "<workspace>/<ticket>", so that a redraw of the Board can
+// tell when one of them came or went.
+const dgPages = new Map<string, string | null>();
+
+// The page of a saved ticket: of its job, else of its plan. Null without either.
+function dgPageOf(key: string): string | null {
+  const plan = ticketByKey(key);
+  return jobByKey(key) !== null ? `#${jobPath(key)}` : plan !== null && isPlanned(plan) ? `#${jobPath(key)}/ticket` : null;
+}
+
+// A saved ticket number: a link where its workspace and its page are known, else text in the given tag.
+// Both have the mark by which a redraw finds the same place again.
+function dgKey(tag: 'b' | 'span', className: string, ticket: string, workspace: string | null): HTMLElement {
+  const key = keyOf({ workspace: workspace ?? '', ticket });
+  const page = workspace === null ? null : dgPageOf(key);
+  let node: HTMLElement = el(tag, className, ticket);
+  if (page !== null) {
+    const link = el('a', className, ticket);
+    link.href = page;
+    node = link;
+  }
+  if (workspace !== null) {
+    dgPages.set(key, page);
+  }
+  node.dataset.dgkey = key;
+  return node;
+}
+
+// A row whose links all lead to one place, with no other control in it, opens that place from everywhere on it.
+function dgRow<T extends HTMLElement>(row: T): T {
+  const controls = [...row.querySelectorAll<HTMLElement>('a, button')];
+  const link = controls[0];
+  if (link === undefined || controls.some((node) => !isTag(node, 'a') || node.getAttribute('href') !== link.getAttribute('href'))) {
+    return row;
+  }
+  row.classList.add('dg-open');
+  row.addEventListener('click', (event) => {
+    if (!browserClick(event) && closestOf(event.target, 'a') === null) {
+      link.click();
+    }
+  });
+  return row;
+}
+
 type DgEntry =
   | { kind: 'job'; row: DigestInProgress }
-  | { kind: 'landed'; entry: DigestLanded; problem: DigestText | undefined };
+  | { kind: 'landed'; workspace: string; entry: DigestLanded; problem: DigestText | undefined };
 
 const dgFilled = (value: DigestText | undefined): boolean => dgPair(value).text.trim() !== '' || (dgPair(value).en ?? '').trim() !== '';
 
@@ -177,54 +236,58 @@ function dgLine(record: DigestRecord, entry: DgEntry, lang: DgLang): HTMLElement
   const item = el('li', `dg-line dg-${entry.kind}`);
   if (entry.kind === 'job') {
     const { row } = entry;
-    item.append(el('b', 'dg-key', row.ticket), el('span', 'dg-tx', row.title), el('span', 'muted fs12 dg-state', dgHead(record, dgStateWords(row), lang)));
+    item.append(dgKey('b', 'dg-key', row.ticket, row.workspace), el('span', 'dg-tx', row.title), el('span', 'muted fs12 dg-state', dgHead(record, dgStateWords(row), lang)));
     if (row.state === 'needs_human' && row.stop_code !== null) {
       item.append(el('span', 'mono dg-code', row.stop_code));
     }
     item.append(el('span', 'muted fs12 dg-at', dgWhen(row.since, record)));
-    return item;
+    return dgRow(item);
   }
   if (entry.kind === 'landed') {
     if (entry.entry.ticket) {
-      item.append(el('span', 'chipx', entry.entry.ticket));
+      item.append(dgKey('span', 'chipx', entry.entry.ticket, entry.workspace));
     }
     // Keep the author and time with the primary line before the translation.
     const [text, ...english] = entry.problem === undefined ? [el('span', 'dg-tx', entry.entry.subject)] : dgText(entry.problem, lang, 'dg-tx');
     item.append(text!, el('span', 'muted fs12 dg-at', `${entry.entry.author} · ${dgWhen(entry.entry.date, record)}`), ...english);
   }
-  return item;
+  return dgRow(item);
 }
 
 type DgDay = 'yesterday' | 'today';
+// A run that completed without a change. Both texts begin with its ticket number.
+type DgRun = { text: string; en: string; run: { workspace: string; ticket: string } };
+type DgDone = DigestItem | DigestText | DgRun;
+const dgIsRun = (value: DgDone): value is DgRun => value !== null && typeof value === 'object' && 'run' in value;
+
+// Whether a moment is in the saved window of a day. The midnight between the days is in both windows
+// and counts for today, as in backedTickets of src/digest-run.ts.
+function dgOnDay(record: DigestRecord, day: DgDay, ts: string): boolean {
+  const span = record.daily_days?.[day];
+  const at = Date.parse(ts);
+  return span !== undefined && at >= Date.parse(span.from) && (day === 'today' ? at <= Date.parse(span.to) : at < Date.parse(span.to));
+}
 
 // The digest's Yesterday can begin days back, so a run from before the last calendar day has its date.
-function dgCompletedLine(record: DigestRecord, job: { ticket: string; title: string; at: string }): DigestText {
+function dgCompletedLine(record: DigestRecord, job: { workspace: string; ticket: string; title: string; at: string }): DgRun {
   const at = new Date(job.at);
   const start = new Date(record.started_at);
   const early = at < new Date(start.getFullYear(), start.getMonth(), start.getDate() - 1);
   const [, month, day] = localTime(job.at).slice(0, 10).split('-');
   const line = (words: string): string => `${job.ticket} ${job.title} · ${words} · ${early ? `${day}.${month} ` : ''}${dgClock(at)}`;
   const [english, bulgarian] = DG_WORDS.completed;
-  return { text: line(dgBulgarian(record) ? bulgarian : english), en: line(english) };
+  return { text: line(dgBulgarian(record) ? bulgarian : english), en: line(english), run: { workspace: job.workspace, ticket: job.ticket } };
 }
 
-// The app's runs that completed without a change on one of the digest's two days, oldest first. The
-// midnight between the days is in both saved windows and counts for today.
-function dgCompleted(record: DigestRecord, app: string, day: DgDay): DigestText[] {
-  const span = record.daily_days?.[day];
-  if (span === undefined) {
-    return [];
-  }
-  const [from, to] = [Date.parse(span.from), Date.parse(span.to)];
-  const runs = (record.daily_sources ?? []).filter((source) => source.app === app).flatMap((source) => source.jobs ?? []).filter((job) => {
-    const at = Date.parse(job.at);
-    return job.state === 'completed' && at >= from && (day === 'today' ? at <= to : at < to);
-  });
+// The app's runs that completed without a change on one of the digest's two days, oldest first.
+function dgCompleted(record: DigestRecord, app: string, day: DgDay): DgRun[] {
+  const runs = (record.daily_sources ?? []).filter((source) => source.app === app).flatMap((source) => source.jobs ?? [])
+    .filter((job) => job.state === 'completed' && dgOnDay(record, day, job.at));
   return runs.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).map((job) => dgCompletedLine(record, job));
 }
 
 // What is done on a day, in the card and in the copy: the model's items, then the completed runs.
-function dgDoneOn(record: DigestRecord, daily: DigestDaily, day: DgDay): Array<DigestItem | DigestText> {
+function dgDoneOn(record: DigestRecord, daily: DigestDaily, day: DgDay): DgDone[] {
   return [...((day === 'yesterday' ? daily.yesterday : daily.today_done) ?? []), ...dgCompleted(record, daily.app, day)];
 }
 

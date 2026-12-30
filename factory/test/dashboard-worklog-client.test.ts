@@ -149,15 +149,15 @@ async function bulgarianDigest(lang: 'local' | 'en' | 'both', open: unknown[]): 
 test('worklog client: the Digest\'s Worklog row of a Bulgarian digest: in Bulgarian, in English, or both ("bg · en") as the switch shows', async () => {
   const pending = summary('2026-11-24', 'pending', 0);
   const failed = [summary('2026-11-25', 'failed', 0), summary('2026-11-26', 'failed', 0)];
-  assert.deepEqual(digestRow(await bulgarianDigest('both', [pending])), { label: 'Дневник · Worklog', words: '1 ден чака твоето одобрение · 1 day waits for your approval', link: 'Одобри · Approve', href: '#worklog', age: 'от вторник · since Tuesday' });
-  assert.deepEqual(digestRow(await bulgarianDigest('local', [pending, summary('2026-11-26', 'pending', 0), summary('2026-11-23', 'pending', 0)])), { label: 'Дневник', words: '3 дни чакат твоето одобрение', link: 'Одобри', href: '#worklog', age: 'от понеделник' });
-  assert.deepEqual(digestRow(await bulgarianDigest('local', [failed[0]])), { label: 'Дневник', words: 'Предложението за 1 ден е неуспешно', link: 'Отвори дневника', href: '#worklog', age: null });
-  assert.deepEqual(digestRow(await bulgarianDigest('local', [pending, ...failed]))?.words, '1 ден чака твоето одобрение · Предложенията за 2 дни са неуспешни');
-  assert.deepEqual(digestRow(await bulgarianDigest('en', [pending, ...failed])), { label: 'Worklog', words: '1 day waits for your approval · 2 days’ proposals failed', link: 'Open Worklog', href: '#worklog', age: null });
-  assert.equal(digestRow(await bulgarianDigest('both', [pending, ...failed]))?.words, '1 ден чака твоето одобрение · Предложенията за 2 дни са неуспешни · 1 day waits for your approval · 2 days’ proposals failed');
+  assert.deepEqual(digestRow(await bulgarianDigest('both', [pending])), { label: 'Дневник · Worklog', words: '1 ден чака твоето одобрение · 1 day waits for your approval', link: 'Отвори дневника · Open Worklog', href: '#worklog', age: 'от вторник · since Tuesday' });
+  assert.deepEqual(digestRow(await bulgarianDigest('local', [pending, summary('2026-11-26', 'pending', 0), summary('2026-11-23', 'pending', 0)])), { label: 'Дневник', words: '3 дни чакат твоето одобрение', link: 'Отвори дневника', href: '#worklog', age: 'от понеделник' });
+  assert.deepEqual(digestRow(await bulgarianDigest('local', [failed[0]])), { label: 'Дневник', words: '1 ден не можа да бъде попълнен', link: 'Отвори дневника', href: '#worklog', age: null });
+  assert.deepEqual(digestRow(await bulgarianDigest('local', [pending, ...failed]))?.words, '1 ден чака твоето одобрение · 2 дни не можаха да бъдат попълнени');
+  assert.deepEqual(digestRow(await bulgarianDigest('en', [pending, ...failed])), { label: 'Worklog', words: '1 day waits for your approval · 2 days could not be filled in', link: 'Open Worklog', href: '#worklog', age: null });
+  assert.equal(digestRow(await bulgarianDigest('both', [pending, ...failed]))?.words, '1 ден чака твоето одобрение · 2 дни не можаха да бъдат попълнени · 1 day waits for your approval · 2 days could not be filled in');
   // In Waits on you, first.
   const page = await bulgarianDigest('local', [pending]);
-  assert.deepEqual([page.$('digest').querySelector('.dg-waits .dg-wait')!.className, page.$('digest').querySelector('.dg-waits .dg-count')!.textContent], ['dg-wait dg-wait-worklog', '1']);
+  assert.deepEqual([page.$('digest').querySelector('.dg-waits .dg-wait')!.className, page.$('digest').querySelector('.dg-waits .dg-count')!.textContent], ['dg-wait dg-wait-worklog dg-open', '1']);
 });
 
 // The list again after a workspaces event (as the server sends one after every worklog change).
@@ -171,19 +171,19 @@ test('worklog client: the tab, the page select and the Digest\'s Worklog row sho
   // 2026-11-24 is a Tuesday. Pending and failed days: both counts, Open Worklog, no age.
   const page = await openPage('#digest');
   assert.deepEqual([page.$('open-worklog').hidden, page.$('worklog-count').textContent, page.$('page-worklog').hidden, page.$('page-worklog').textContent], [false, '(3)', false, 'Worklog (3)']);
-  assert.deepEqual(digestRow(page), { label: 'Worklog', words: '2 days wait for your approval · 1 day’s proposal failed', link: 'Open Worklog', href: '#worklog', age: null });
+  assert.deepEqual(digestRow(page), { label: 'Worklog', words: '2 days wait for your approval · 1 day could not be filled in', link: 'Open Worklog', href: '#worklog', age: null });
   // Without a digest yet (the record still loading), the row stands alone above the loading line.
   assert.deepEqual(page.$('digest').querySelector('.dg-body')!.children.slice(0, 2).map((node) => (node as FakeElement).className), ['card2 dg-waits dg-solo', 'muted fs13']);
-  // Pending only: Approve, since the weekday of the oldest pending day.
+  // Pending only: the same link, since the weekday of the oldest pending day.
   await relist(page, [summary('2026-11-26', 'pending', 0), summary('2026-11-24', 'pending', 0)]);
-  assert.deepEqual(digestRow(page), { label: 'Worklog', words: '2 days wait for your approval', link: 'Approve', href: '#worklog', age: 'since Tuesday' });
+  assert.deepEqual(digestRow(page), { label: 'Worklog', words: '2 days wait for your approval', link: 'Open Worklog', href: '#worklog', age: 'since Tuesday' });
   await relist(page, [summary('2026-11-26', 'pending', 0), summary('2026-11-27', 'partly_logged', 0)]);
   assert.deepEqual([digestRow(page)?.words, digestRow(page)?.age, page.$('worklog-count').textContent], ['1 day waits for your approval', 'since Thursday', '(2)']);
   // Failed only: one or more.
   await relist(page, [summary('2026-11-25', 'failed', 0)]);
-  assert.deepEqual(digestRow(page), { label: 'Worklog', words: '1 day’s proposal failed', link: 'Open Worklog', href: '#worklog', age: null });
+  assert.deepEqual(digestRow(page), { label: 'Worklog', words: '1 day could not be filled in', link: 'Open Worklog', href: '#worklog', age: null });
   await relist(page, [summary('2026-11-25', 'failed', 0), summary('2026-11-26', 'failed', 0)]);
-  assert.equal(digestRow(page)?.words, '2 days’ proposals failed');
+  assert.equal(digestRow(page)?.words, '2 days could not be filled in');
   // Every day approved: no row. A day partly logged alone: no row, though the tab counts it.
   await relist(page, []);
   assert.deepEqual([digestRow(page), page.$('worklog-count').textContent], [null, '(0)']);

@@ -134,7 +134,6 @@ async function generateNow(): Promise<void> {
 }
 
 const dgTime = (ts: unknown): string => localTime(ts).slice(0, 16);
-const dgCost = (cost: unknown): string => (typeof cost === 'number' ? `$${cost.toFixed(2)}` : 'cost unknown');
 const dgMoment = (ts: string, locale: 'en-GB' | 'bg'): string => `${dgDate(new Date(ts), locale)} ${dgClock(new Date(ts))}`;
 // The tuple is English then Bulgarian. Times are local.
 const dgPeriodWords = (record: DigestRecord): DgWords => {
@@ -149,7 +148,7 @@ function dgPeriodNodes(record: DigestRecord): HTMLElement[] {
   const lang = dgLang(record);
   const nodes = [el('span', 'dg-period', dgHead(record, words, lang === 'both' ? 'local' : lang))];
   if (typeof record.cost_usd === 'number') {
-    nodes.push(el('span', 'dg-cost', dgCost(record.cost_usd)));
+    nodes.push(el('span', 'dg-cost', `${dgHead(record, DG_WORDS.cost, lang)} $${record.cost_usd.toFixed(2)}`));
   }
   if (lang === 'both' && dgBulgarian(record)) {
     nodes.push(el('span', 'dg-period dg-en muted fs12', words[0]));
@@ -157,17 +156,11 @@ function dgPeriodNodes(record: DigestRecord): HTMLElement[] {
   return nodes;
 }
 
-function dgSettingsLink(): HTMLElement {
-  const link = el('a', 'linkish', 'Digest settings');
-  link.href = '#settings/digest';
-  link.dataset.dg = 'settings';
-  return link;
-}
-
 function renderDigest(): void {
   if (ui.screen !== 'digest') {
     return;
   }
+  dgPages.clear();
   const page = byId('digest');
   const list = dg.list;
   const record = list !== null && list.digests.length > 0 ? dg.record : null;
@@ -185,8 +178,9 @@ function renderDigest(): void {
   if (list !== null && newest !== undefined) {
     const pick = el('select', 'dg-pick');
     pick.setAttribute('aria-label', 'Earlier digests');
+    pick.dataset.dg = 'pick';
     for (const digest of list.digests) {
-      const option = el('option', '', `${dgTime(digest.ended_at)} · ${digest.trigger}`);
+      const option = el('option', '', dgPickText(record, digest));
       option.value = digest.id;
       pick.append(option);
     }
@@ -198,7 +192,10 @@ function renderDigest(): void {
   generate.disabled = running;
   generate.setAttribute('title', 'Make a digest now from the latest Git data; it does not replace the day\'s scheduled one');
   generate.addEventListener('click', () => void generateNow());
-  tools.append(generate, dgSettingsLink());
+  const settings = el('a', 'linkish', 'Digest settings');
+  settings.href = '#settings/digest';
+  settings.dataset.dg = 'settings';
+  tools.append(generate, settings);
   const t2 = el('div', 't2');
   if (record !== null) {
     t2.append(...dgPeriodNodes(record));
@@ -217,9 +214,7 @@ function renderDigest(): void {
     body.append(...dgWorklogBar(null), ...messages, el('p', 'muted fs13', dg.error === null ? 'Loading the digests…' : ''));
   } else if (list.digests.length === 0) {
     const empty = el('div', 'card2 dg-empty');
-    const words = el('p', 'fs13');
-    words.append('Generate now makes one from the followed workspaces. sf serve makes one at each time set in ', dgSettingsLink(), ', when a workspace is followed or has My daily on.');
-    empty.append(el('h3', '', 'No digest yet'), words);
+    empty.append(el('h3', '', 'No digest yet'), el('p', 'fs13', 'Generate now makes one from the followed workspaces. sf serve makes one at each time set in Digest settings, when a workspace is followed or has My daily on.'));
     body.append(...dgWorklogBar(null), ...messages, empty);
   } else if (record === null) {
     body.append(...dgWorklogBar(null), ...messages, el('p', 'muted fs13', dg.error === null ? 'Loading the digest…' : ''));
@@ -242,21 +237,15 @@ function renderDigest(): void {
     if (record.error !== null && record.error !== undefined) {
       body.append(el('p', 'notline bad', `The model call failed (${record.error}); the Git data is shown without its summary.`));
     }
-    for (const note of record.notes ?? []) {
-      body.append(el('p', 'notline', note));
-    }
-    body.append(...(dg.tab === 'brief' ? dgBriefTab(record) : dgRepos(record, lang)));
+    body.append(...(record.notes ?? []).filter((note) => !dgSaysLeftOut(note)).map((note) => el('p', 'notline', note)));
+    body.append(...(dg.tab === 'brief' ? dgBriefTab(record) : dgRepos(record, lang)), ...dgLeftOut(record, lang));
   }
-  body.append(dgFooter(record));
+  body.append(...dgFooter(record));
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
   const wrap = el('div', 'form2');
   wrap.append(body);
-  const onTitle = document.activeElement !== null && document.activeElement === page.querySelector('h2.title');
-  keepFocus(page, () => page.replaceChildren(head, wrap));
+  keepDigestFocus(page, () => page.replaceChildren(head, wrap));
   wrap.scrollTop = scroll;
-  if (onTitle) {
-    title.focus();
-  }
 }
 
 function dgList(items: readonly DigestText[], lang: DgLang): HTMLElement {

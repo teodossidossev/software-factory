@@ -1080,7 +1080,8 @@ interface DigestBranch {
 interface DigestDailySource {
   app: string;
   workspaces: string[];
-  commits: Array<{ sha: string; ref: string; date: string; subject: string; workspace: string }>;
+  // A saved commit without landed does not say whether it reached the main branch.
+  commits: Array<{ sha: string; ref: string; date: string; subject: string; workspace: string; landed?: boolean }>;
   // Read a missing list as empty.
   jobs?: Array<{ workspace: string; ticket: string; title: string; state: 'handed_over' | 'pushed' | 'merged' | 'completed'; at: string }>;
 }

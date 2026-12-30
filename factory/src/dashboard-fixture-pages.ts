@@ -86,7 +86,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [SYMPHONY_EDIT_PAGE, { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' }],
   [NEW_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 4 }],
   [IMPORT_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' }],
-  ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Open Worklog' }, { selector: '.dg-brief .dg-sec' }]],
+  // The digest, the jobs and the worklog are three reads, so one selector asks for the linked tickets and the Worklog's row together.
+  ['#digest', [{ selector: `#digest .dg-waits:has(a.dg-wkey[href="#${WS}/SF-5"]):has(a.dg-wkey[href="#${WS}/SF-1"]) .dg-wait-worklog [data-wl="digest-link"]`, text: 'Open Worklog' }, { selector: '.dg-brief .dg-sec' }]],
   // The three reads come apart, so one selector asks for the charts of the first beside both parts of the second and a row of the third.
   ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn):has(.wt-rows > li) .st-jobtable tbody tr', min: 2 }],
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],

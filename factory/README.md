@@ -6838,7 +6838,7 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `reports.js`: the Digest page, and the Warnings and Jobs on Stats. `digest-cards.js` draws the cards of
   the Digest and its Repositories tab.
 - `stats-page.js`: the Stats page, its period and its reads. `goals.js` draws its weekly delivery.
-- `digest-brief.js`: the Digest's language switch and copy for the stand-up, and Digest settings.
+- `digest-brief.js`: the Digest's language switch, ticket links and copy for the stand-up, and Digest settings.
 - `setup.js`: ticket creation, ticket actions and their confirmations, and the archived Task drawer.
 - `settings.js`: the Settings menu's status lines, settings pages, workspace registration and unsaved changes.
 - `skills.js`: the Skills page, with the installed skills, the steps that use them and the coordinator's state.
@@ -7885,27 +7885,42 @@ landed, live branches not landed, and mine needing attention: not landed with sh
 than 10 commits behind), `GET api/digests/<id>` reads one, `POST api/digests/run` (`{}`) starts a
 manual run.
 
-**The page** (`#digest`, Digest in the top bar) shows the period, the cost, *Generate now* (the
-page polls every 10 s while a run goes and opens the new digest) and the earlier digests. The footer
-shows when the next digest is due and links to *Digest settings*.
+**The page** (`#digest`, Digest in the top bar) has in its head the period, when the digest was made
+and "cost $0.12" when `cost_usd` is known, the earlier digests ("Thu 10 Dec, 14:02 · by hand", or
+"scheduled"), *Generate now* (the page polls every 10 s while a run goes and opens the new digest) and
+its one link to *Digest settings*. The footer shows when the next digest is due.
 
-Two tabs. **Brief** (the default): one line per item, in this order: Yesterday (or "Since
-<weekday>": "Yesterday" when the daily's span starts the day before the digest, local dates, else
-"Since Friday" on a Monday) from the dailies' `yesterday`; In progress now from `in_progress`,
-"<ticket> <title>: <state words>", the stop code for `needs_human`, and the time of `since` (HH:MM,
-or the date when not the digest's day); Today, the dailies' `next` then `plan`; Merged by colleagues,
-per followed workspace the landed entries not mine with the model's problem (else the subject), the
-author and the time, those older than 24 hours before the period's end folded ("Earlier in the
-period (N)"); Waiting on me, the effect on my work of each followed workspace, the dailies'
-`problems`, and each `cross_repo` row with a `for_me` as "<ticket>: <for_me>". A section with no
-items is left out; with more than one app (workspace, for Merged by colleagues) the lines are
-grouped under it. Below the sections, per app with an item: **Copy for the stand-up** and the fold
-"The commits it was made from (N)". Copy gives that app's lines of Yesterday, In progress now (without
-the time and stop code), Today and Waiting on me as plain text ("Heading:" then "- " items) in the
-language shown; in Both the local block, an empty line, then the English block. A Brief without
-any item shows "No daily in this digest". **Repositories**: "One ticket across the app", then a card
-per followed workspace (the headline, Effect on my work, Landed on main with the older entries
-folded, Live branches).
+Two tabs. **Brief** (the default) begins with Waits on you and its count: the Worklog's row (the days
+that wait for approval and those that could not be filled in, *Open Worklog*), the jobs of
+`in_progress` that wait for the user as "Decide" (`needs_human`), "Review" (`ready_for_human_review`)
+and "In your checkout" (`handed_over`), each with its age at the digest's start, and the risks: the
+effect on my work of each workspace and each `cross_repo` row with a `for_me`. Then a card per app:
+Yesterday (or "Since <weekday>": "Yesterday" when the daily's span starts the day before the digest,
+local dates, else "Since Friday" on a Monday) from the daily's `yesterday`; Today, `today_done` under
+"Done by <time>", then `next` and `plan` under Next; both days also have the app's runs that completed
+without a change; Problems; Working now, the other jobs of `in_progress` with their state ("Working,
+round 2") and the time of `since` (HH:MM, or the date when not the digest's day), those paused for
+more than a week folded; and the fold "Made from N commits and M jobs". **Copy for the stand-up** on
+the card gives its Yesterday, Today and Problems as plain text ("Heading:" then "- " items) in the
+language shown; in Both the local block, an empty line, then the English block. Last, Merged by
+colleagues: per followed workspace the landed entries not mine, the newest three and the others
+folded, with the model's problem (else the subject), the author and the time. A part with no items is
+left out, and a Brief with neither a card nor a landing shows "No daily in this digest".
+**Repositories**: "One ticket across the app", then a card per followed workspace (the headline,
+Effect on my work, Landed on main with the entries older than 24 hours before the period's end folded,
+Live branches).
+
+A saved ticket number is a link when its workspace is known and the page has a job for it, else a plan
+(`#<ws>/<ticket>`, `#<ws>/<ticket>/ticket`); a number in a sentence stays text. The links follow the
+jobs and the plans as they come and go, while the states and ages stay as saved. The rows of
+`in_progress`, the landings and the completed runs have their workspace. A `cross_repo` row has one
+when its `by_workspace` names one alone. An item of a day takes the one workspace that the landed
+commits (`landed`) and merged jobs of its app and day name for that ticket, when the daily does not
+name others only; without such a commit or job, the daily's only workspace. A row whose links lead to
+one page opens it from anywhere on the row; an item of several tickets opens them from its list.
+
+At the end of both tabs the fold "What was left out" stands for the note that the Git data was over the
+size limit of the model's input. Every other note stays above the tab's content as it was saved.
 
 **Two languages** (SF-210): for a record not in English (`english` or `en`, any case) the header has
 the switch "<language> · English · Both" (default Both, kept in the browser as `sf-digest-lang`).
@@ -7913,12 +7928,13 @@ Both shows each model text and, when it differs, its English in a muted line bel
 language shows `text`, English shows `en`. A record of before the switch, with plain strings, shows
 them in every mode. The headings (the tabs and sections) are in English and Bulgarian: for a
 Bulgarian record (`Bulgarian`, `bg` or `български`, any case) "<Bulgarian> · <English>" in Both, one
-of them otherwise (Обзор, Хранилища, Вчера / От <weekday>, В момента, Днес, Слято от колегите, Чака
-мен, Една задача в приложението, Ефект върху моята работа, Слято в <main>, Живи клонове); for any
-other language in English. The state words of In progress now follow the same rule ("Чака теб ·
-Waits for you"). The rest of the page stays in English. The prompt asks for the digest's language
-in `text`: a guess is marked with its word for "likely", and no English word appears in any script
-(a transliteration counts) but ticket keys, people's names and product names.
+of them otherwise (Обзор, Хранилища, Чака теб, Вчера / От <weekday>, Днес, Проблеми, В момента, Слято
+от колегите, Една задача в приложението, Ефект върху моята работа, Слято в <main>, Живи клонове, Какво
+беше пропуснато); for any other language in English. The state words, the cost and the footer follow
+the same rule ("Реши · Decide"); the picker shows Bulgarian alone in Both. The rest of the page stays
+in English. The prompt asks for the digest's language in `text`: a guess is marked with its word for "likely", and no
+English word appears in any script (a transliteration counts) but ticket keys, people's names and
+product names.
 
 **Notification**: a scheduled digest sends one, with counts only ("Morning digest ready: N landed, M
 of mine need attention"), through the configured channels; a manual run sends none. The digest's

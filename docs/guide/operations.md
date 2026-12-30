@@ -265,10 +265,16 @@ workspaces that are followed (`digest.track`) or have My daily on (`digest.my_wo
 the period from the earliest time of the previous digest day, so a later run refreshes the whole
 brief. Each time runs at most once a day: a machine that slept through several runs once on
 waking, for the latest. The dashboard's **Digest** (in the header) shows it in two tabs: **Brief**
-(Waits on you: the worklog's days to approve, the jobs waiting for you and the risks to your work;
+(Waits on you: the worklog's days to approve or to fill in, the jobs that wait for you to decide or
+review or are in your checkout, and the risks to your work;
 a card per app with what merged since the last working day, today and the problems, its jobs
-working now and **Copy for the stand-up**; merged by colleagues) and **Repositories**. Its footer
-says when the next digest comes and links to **Digest settings**, where the times are set. A digest
+working now and **Copy for the stand-up**; merged by colleagues) and **Repositories**. A ticket
+number is a link to the ticket's job or plan while the dashboard has a page for it, and a row about
+one such ticket opens it from anywhere on the row. A number stays text without such a page, in
+running text, and where the digest does not say which workspace it belongs to. When Git details were
+shortened or left out to fit, **What was left out** at the end of both tabs says so, folded. The head
+says when the digest was made and, when it is known, what it cost, and links to **Digest settings**,
+where the times are set; the footer says when the next digest comes. A digest
 in another language than English carries every text in English too. The switch
 "<language> · English · Both" chooses what the page shows and copies. **Generate now**
 makes one at once, and so does `sf digest --now` (it prints the record's path and the cost); `sf

@@ -990,8 +990,10 @@ pre.raw.doc .heading { font-weight: 700; }
 /* The morning digest: a full page like the planned ticket's, the Repositories and My daily
    tabs, the cards of the followed workspaces and the dailies; the workspace card's app, description
    and digest line, and its Edit form in the drawer. */
-#digest { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#digest { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: env(safe-area-inset-bottom, 0px); }
 #digest .jhead .t1 .title { font-size: 16px; font-weight: 600; margin: 0; }
+/* The picker is as wide as its date, time and word for the start, up to the window's width. */
+#digest .dg-pick { max-width: 100%; }
 .dg-pick { font: 13px var(--sans); height: 30px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--panel); color: var(--fg); padding: 0 6px; max-width: 220px; }
 .dg-body { max-width: 1100px; margin: 0 auto; display: grid; gap: 14px; min-width: 0; }
 .dg-tabs { margin-bottom: 2px; }
@@ -1108,6 +1110,13 @@ pre.raw.doc .heading { font-weight: 700; }
 .dg-repo-group + .dg-repo-group { border-top: 1px solid var(--border); padding-top: 10px; }
 .dg-repo-group h4 { margin: 0; font-size: 14px; font-weight: 600; }
 .dg-foot { margin: 0; }
+/* A row with one place to go: the whole row is the target, and it shows the focus of its link. */
+.dg-open { cursor: pointer; }
+.dg-open:has(a:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.dgx .dg-open:has(a:focus-visible) { outline-offset: -2px; }
+.dg-open a:focus-visible { outline: none; }
+:is(.dg-line, .dg-item) a { font-weight: 600; }
+.dg-line a.chipx { font-weight: 400; }
 #drawer .ws-app { margin-left: 8px; font-weight: 400; }
 #drawer .ws-description { font-size: 13px; overflow-wrap: anywhere; }
 #drawer input[type="time"] { min-height: var(--control); padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: inherit; font: inherit; width: 9em; }

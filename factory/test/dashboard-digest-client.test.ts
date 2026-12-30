@@ -137,6 +137,9 @@ interface Open {
   // The list's digests; the record is read unless pending.
   digests?: unknown[];
   pending?: boolean;
+  // The jobs of every read of api/jobs, as the array stands then, and the plans of the tickets event.
+  jobs?: unknown[];
+  plans?: unknown[];
 }
 
 // The digest page with the record on its default tab (the Brief); Copy writes to the returned
@@ -148,7 +151,7 @@ async function openDigest(data: Record<string, unknown>, options: Open = {}): Pr
   const digests = options.digests ?? [{ id: ID, trigger: 'scheduled', period: data.period, ended_at: data.ended_at, counts: data.counts, cost_usd: 0.2, error: null }];
   const page = await loadPage(STATIC_DIR, (path) => {
     if (path === 'api/jobs') {
-      return { jobs: [] };
+      return { jobs: options.jobs ?? [], landings: [] };
     }
     if (path === 'api/digests') {
       return { running: false, digests };
@@ -166,8 +169,28 @@ async function openDigest(data: Record<string, unknown>, options: Open = {}): Pr
   if (settings !== null) {
     page.streams.at(-1)!.emit('workspaces', { workspaces: options.workspaces ?? FOLLOWED, handoff_default: 'checkout', digest: settings });
   }
+  if (options.plans !== undefined) {
+    page.streams.at(-1)!.emit('tickets', ticketsEvent(options.plans));
+  }
   await page.flush();
   return { page, copied };
+}
+
+const ticketsEvent = (tickets: unknown[]) => ({
+  tickets, archived: [], chains: [], job_lands_after: [],
+  queue: { max_running: 2, running: 0, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null },
+});
+// A job and a plan that the dashboard has pages for, by "<workspace>/<ticket>".
+function live(key: string, state = 'awaiting_review') {
+  const [name, ticket] = key.split('/') as [string, string];
+  return { workspace: name, ticket, branch: `${ticket}-demo`, base: 'main', state, iteration: 1, mr_attempts: 0, updated_at: '2026-11-09T04:05:00.000Z', created_at: '2026-11-09T04:00:00.000Z', error: null };
+}
+function plan(key: string, extra: Record<string, unknown> = {}) {
+  const [name, ticket] = key.split('/') as [string, string];
+  return {
+    workspace: name, ticket, title: `Plan ${ticket}`, base: 'main', draft: false, owner: 'claude_code', job: null, lands_after: [], attachments: [], planning_chat: null, queue_position: null,
+    queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null, conversation: { message: ticket, url: null }, ...extra,
+  };
 }
 
 const digest = (page: Page): FakeElement => page.$('digest');
@@ -181,7 +204,11 @@ const part = (page: Page, app: string, name: string): FakeElement => card(page, 
 const texts = (nodes: FakeElement[]): string[] => nodes.map((node) => node.textContent);
 // The last fold of the shop card: what its daily was made from.
 const sourceFold = (page: Page): FakeElement => card(page, 'shop').querySelectorAll('details').at(-1)!;
-const foot = (page: Page): string => digest(page).querySelector('.dg-foot')!.textContent;
+const foot = (page: Page): string | null => digest(page).querySelector('.dg-foot')?.textContent ?? null;
+// Every link of the page to Digest settings, with whether it stands in the head: one, there.
+const settingsLinks = (page: Page): unknown[] => digest(page).querySelectorAll('a').filter((node) => hrefOf(node) === '#settings/digest').map((node) => [node.textContent, node.closest('.jhead') !== null]);
+const HEAD_LINK = [['Digest settings', true]];
+const hrefOf = (node: FakeElement | null | undefined): string | null => node?.getAttribute('href') ?? node?.href ?? null;
 const langButtons = (page: Page): FakeElement[] => digest(page).querySelectorAll('[data-dglang]');
 const classOf = (node: FakeElement | null | undefined): string => node?.className ?? '';
 
@@ -204,15 +231,15 @@ test('digest client: the header: the local day, the period it covers, made at an
   const english = 'Monday 9 November · covers Friday 6 November 08:00 to Monday 9 November 07:00 · made at 07:02';
   const bulgarian = 'понеделник, 9 ноември · обхваща петък, 6 ноември 08:00 до понеделник, 9 ноември 07:00 · съставен в 07:02';
   const line = (node: FakeElement): string[] => node.querySelector('.t2')!.children.map((child) => `${classOf(child as FakeElement)}: ${(child as FakeElement).textContent}`);
-  assert.deepEqual(line(head), [`dg-period: ${bulgarian}`, 'dg-cost: $0.20', `dg-period dg-en muted fs12: ${english}`]);
+  assert.deepEqual(line(head), [`dg-period: ${bulgarian}`, 'dg-cost: цена · cost $0.20', `dg-period dg-en muted fs12: ${english}`]);
   // Bulgarian alone, English alone; another language's record in English.
   await choose(page, 'local');
-  assert.deepEqual(line(digest(page).querySelector('.jhead')!), [`dg-period: ${bulgarian}`, 'dg-cost: $0.20']);
+  assert.deepEqual(line(digest(page).querySelector('.jhead')!), [`dg-period: ${bulgarian}`, 'dg-cost: цена $0.20']);
   await choose(page, 'en');
-  assert.deepEqual(line(digest(page).querySelector('.jhead')!), [`dg-period: ${english}`, 'dg-cost: $0.20']);
+  assert.deepEqual(line(digest(page).querySelector('.jhead')!), [`dg-period: ${english}`, 'dg-cost: cost $0.20']);
   await choose(page, 'both');
   const german = await openDigest(record({ language: 'Deutsch' }));
-  assert.deepEqual(line(digest(german.page).querySelector('.jhead')!), [`dg-period: ${english}`, 'dg-cost: $0.20']);
+  assert.deepEqual(line(digest(german.page).querySelector('.jhead')!), [`dg-period: ${english}`, 'dg-cost: cost $0.20']);
   const tools = head.querySelector('.tools')!;
   assert.deepEqual(tools.children.map((node) => classOf(node as FakeElement)), ['dg-lang seg2', 'dg-pick', 'btn', 'linkish']);
   assert.deepEqual([tools.querySelector('a')!.textContent, tools.querySelector('a')!.href], ['Digest settings', '#settings/digest']);
@@ -239,8 +266,8 @@ test('digest client: Waits on you: its count, the jobs waiting on me with state 
   const rows = waitRows(page);
   assert.deepEqual(rows.map((row) => row.querySelector('.dg-wkey')?.textContent ?? ''), ['SHOP-9', 'SHOP-11', 'SHOP-12', 'SHOP-13', '', 'SHOP-7']);
   assert.deepEqual(rows.slice(0, 4).map((row) => [row.querySelector('.dg-wtx')!.textContent, row.querySelector('.dg-wstate')!.textContent, row.querySelector('.dg-wage')!.textContent, classOf(row.querySelector('.dg-wage'))]), [
-    ['The SHOP-9 work', 'Waits for you', '4 days', 'dg-wage dg-old'],
-    ['The SHOP-11 work', 'Ready for your review', '3 days', 'dg-wage'],
+    ['The SHOP-9 work', 'Decide', '4 days', 'dg-wage dg-old'],
+    ['The SHOP-11 work', 'Review', '3 days', 'dg-wage'],
     ['The SHOP-12 work', 'In your checkout', 'today', 'dg-wage'],
     ['The SHOP-13 work', 'In your checkout', '1 day', 'dg-wage'],
   ]);
@@ -255,6 +282,7 @@ test('digest client: Waits on you: its count, the jobs waiting on me with state 
   assert.deepEqual([waitRows(page)[0]!.querySelector('.dg-wage')!.textContent, waitRows(page)[4]!.querySelector('.dg-wstate')!.textContent], ['4 дни · 4 days', 'Риск · Risk']);
   await choose(page, 'local');
   assert.deepEqual([waitRows(page)[2]!.querySelector('.dg-wage')!.textContent, waitRows(page)[3]!.querySelector('.dg-wage')!.textContent], ['днес', '1 ден']);
+  assert.deepEqual(texts(waits(page).querySelectorAll('.dg-wstate')).slice(0, 4), ['Реши', 'Преглед', 'В твоето копие', 'В твоето копие']);
 
   // Nothing waits: the panel says so, no count and no rows.
   const none = await openDigest(record({ in_progress: [job('SHOP-10', 'working', '2026-11-08T10:00:00.000Z')], output: { ...record().output, repos: [], cross_repo: [] } }));
@@ -266,7 +294,7 @@ test('digest client: the Worklog row goes first in Waits on you and counts; alon
   const { page } = await openDigest(record(), { worklog });
   assert.equal(waits(page).querySelector('.dg-count')!.textContent, '7');
   const first = waitRows(page)[0]!;
-  assert.equal(first.textContent, 'Дневник · Worklog1 ден чака твоето одобрение · 1 day waits for your approvalОдобри · Approveот петък · since Friday');
+  assert.equal(first.textContent, 'Дневник · Worklog1 ден чака твоето одобрение · 1 day waits for your approvalОтвори дневника · Open Worklogот петък · since Friday');
   assert.equal(first.querySelector('a')!.getAttribute('href') ?? first.querySelector('a')!.href, '#worklog');
   // The Repositories tab: the Worklog row alone, above the cards.
   tab(page, 1).click();
@@ -276,7 +304,7 @@ test('digest client: the Worklog row goes first in Waits on you and counts; alon
 
   // Loading the record: the row (in English, without a record), then the loading line.
   const loading = await openDigest(record(), { worklog, pending: true });
-  assert.deepEqual(body(loading.page).children.slice(0, 2).map((node) => (node as FakeElement).textContent), ['Worklog1 day waits for your approvalApprovesince Friday', 'Loading the digest…']);
+  assert.deepEqual(body(loading.page).children.slice(0, 2).map((node) => (node as FakeElement).textContent), ['Worklog1 day waits for your approvalOpen Worklogsince Friday', 'Loading the digest…']);
   // No digest yet.
   const empty = await openDigest(record(), { worklog, digests: [] });
   assert.deepEqual(body(empty.page).children.slice(0, 2).map((node) => classOf(node as FakeElement)), ['card2 dg-waits dg-solo', 'card2 dg-empty']);
@@ -339,7 +367,7 @@ test('digest client: Working now on the app\'s card (state words and when), the 
   assert.equal(working.querySelector('h4')!.textContent, 'Working now');
   const shown = working.querySelector('.dg-lines')!.querySelectorAll('li');
   assert.deepEqual(shown.map((row) => [row.querySelector('.dg-key')!.textContent, row.querySelector('.dg-tx')!.textContent, row.querySelector('.dg-state')!.textContent, row.querySelector('.dg-at')!.textContent]), [
-    ['SHOP-10', 'The SHOP-10 work', 'Working, iteration 3', '2026-11-08'],
+    ['SHOP-10', 'The SHOP-10 work', 'Working, round 3', '2026-11-08'],
     ['SHOP-15', 'The SHOP-15 work', 'Paused', '2026-11-02'],
   ]);
   const fold = working.querySelector('details')!;
@@ -348,7 +376,7 @@ test('digest client: Working now on the app\'s card (state words and when), the 
   assert.equal(digest(page).querySelectorAll('.dg-working .dg-key').some((node) => ['SHOP-9', 'SHOP-11', 'SHOP-12', 'SHOP-13'].includes(node.textContent)), false);
   // The apps with only jobs: their own cards, in the order of their first job.
   assert.deepEqual(texts(card(page, 'docs').querySelectorAll('.dg-key')), ['DOC-1', 'DOC-2']);
-  assert.deepEqual([card(page, 'docs').querySelector('.dg-at')!.textContent, card(page, 'tools').querySelector('.dg-state')!.textContent], ['05:00', 'Working, iteration 3']);
+  assert.deepEqual([card(page, 'docs').querySelector('.dg-at')!.textContent, card(page, 'tools').querySelector('.dg-state')!.textContent], ['05:00', 'Working, round 3']);
   assert.deepEqual([card(page, 'tools').querySelector('[data-dg="copy"]'), card(page, 'tools').querySelector('.dg-yesterday')], [null, null]);
   // The daily's source: commits and jobs counted, the commits listed.
   const source = sourceFold(page);
@@ -534,53 +562,52 @@ test('digest client: an older record: its plain and {text, en} texts as they are
 test('digest client: a digest with neither a card nor a colleague\'s landing says what is missing and where to turn it on', async () => {
   const { page } = await openDigest(record({ output: null, in_progress: [], workspaces: [workspace('api', 'shop', { git: git([]) })], daily_sources: [] }));
   const empty = digest(page).querySelector('.dg-brief .dg-empty')!;
-  assert.match(empty.textContent, /^No daily in this digest: no workspace has My daily on \(Digest settings\)/);
-  assert.equal(empty.querySelector('a')!.getAttribute('href') ?? empty.querySelector('a')!.href, '#settings/digest');
+  assert.match(empty.textContent, /^No daily in this digest: no workspace has My daily on in Digest settings, or /);
+  assert.deepEqual(settingsLinks(page), HEAD_LINK);
 });
 
-test('digest client: the footer: the next digest from the stream\'s workspaces event, the first and a later one, whatever the worklog does; kept when the stream is lost; the link to the time in Settings', async () => {
-  // Before any event: the link only.
+test('digest client: the footer: the next digest from the stream\'s workspaces event, the first and a later one, whatever the worklog does; kept when the stream is lost; without a link', async () => {
+  // Before any event: no footer.
   const { page } = await openDigest(record({ language: 'English' }), { settings: null });
-  assert.equal(foot(page), 'Change the time in Settings');
-  const link = digest(page).querySelector('.dg-foot a')!;
-  assert.equal(link.getAttribute('href') ?? link.href, '#settings/digest');
+  assert.equal(foot(page), null);
   // The first event (api/worklog never answers): the earliest time after now, 07:00 on Monday.
   page.streams.at(-1)!.emit('workspaces', { workspaces: FOLLOWED, handoff_default: 'checkout', digest: SETTINGS });
   await page.flush();
-  assert.equal(foot(page), 'Next digest: Monday 9 November at 08:30 (weekdays). Change the time in Settings');
+  assert.equal(foot(page), 'Next digest: Monday 9 November at 08:30 (weekdays).');
+  assert.deepEqual(settingsLinks(page), HEAD_LINK);
   // A later event moves it.
   page.streams.at(-1)!.emit('workspaces', { workspaces: FOLLOWED, handoff_default: 'checkout', digest: { ...SETTINGS, times: ['07:30'], weekdays_only: false } });
   await page.flush();
-  assert.equal(foot(page), 'Next digest: Monday 9 November at 07:30. Change the time in Settings');
+  assert.equal(foot(page), 'Next digest: Monday 9 November at 07:30.');
   // The stream is lost: the schedule stays.
   page.streams.at(-1)!.emit('error');
   tab(page, 1).click();
   await page.flush();
-  assert.equal(foot(page), 'Next digest: Monday 9 November at 07:30. Change the time in Settings');
+  assert.equal(foot(page), 'Next digest: Monday 9 November at 07:30.');
   // In the record's language as the switch shows it.
   const bulgarian = await openDigest(record());
-  assert.equal(foot(bulgarian.page), 'Следващ обзор: понеделник, 9 ноември в 08:30 (в делнични дни) · Next digest: Monday 9 November at 08:30 (weekdays). Смени часа в Настройки · Change the time in Settings');
+  assert.equal(foot(bulgarian.page), 'Следващ обзор: понеделник, 9 ноември в 08:30 (в делнични дни) · Next digest: Monday 9 November at 08:30 (weekdays).');
   await choose(bulgarian.page, 'local');
-  assert.equal(foot(bulgarian.page), 'Следващ обзор: понеделник, 9 ноември в 08:30 (в делнични дни). Смени часа в Настройки');
+  assert.equal(foot(bulgarian.page), 'Следващ обзор: понеделник, 9 ноември в 08:30 (в делнични дни).');
   // No digest yet: in English.
-  assert.equal(foot((await openDigest(record(), { digests: [] })).page), 'Next digest: Monday 9 November at 08:30 (weekdays). Change the time in Settings');
+  assert.equal(foot((await openDigest(record(), { digests: [] })).page), 'Next digest: Monday 9 November at 08:30 (weekdays).');
 });
 
-test('digest client: the footer: unreadable settings give the link only; no time or no workspace that follows: no digest is scheduled; weekdays roll over the weekend', async () => {
+test('digest client: the footer: unreadable settings give none; no time or no workspace that follows: no digest is scheduled; weekdays roll over the weekend', async () => {
   const english = record({ language: 'English' });
   for (const settings of [{ times: ['8:30'], weekdays_only: true }, { times: ['24:00'], weekdays_only: true }, { times: ['08:30', 7], weekdays_only: true }, { times: ['08:30'] }, 'broken']) {
-    assert.equal(foot((await openDigest(english, { settings })).page), 'Change the time in Settings', JSON.stringify(settings));
+    assert.equal(foot((await openDigest(english, { settings })).page), null, JSON.stringify(settings));
   }
-  // A later event whose times are not a list: the footer drops to the link, and the worklog is
+  // A later event whose times are not a list: the footer goes, and the worklog is
   // read again (Settings' index and form do not stop the event).
   const later = await openDigest(english);
-  assert.match(foot(later.page), /^Next digest:/);
+  assert.match(foot(later.page) ?? '',/^Next digest:/);
   const worklogReads = (): number => later.page.requests.filter((request) => request.path === 'api/worklog').length;
   const before = worklogReads();
   for (const times of ['08:30', { first: '08:30' }, null]) {
     later.page.streams.at(-1)!.emit('workspaces', { workspaces: FOLLOWED, handoff_default: 'checkout', digest: { ...SETTINGS, times } });
     await later.page.flush();
-    assert.equal(foot(later.page), 'Change the time in Settings', JSON.stringify(times));
+    assert.equal(foot(later.page), null, JSON.stringify(times));
   }
   assert.equal(worklogReads(), before + 3);
   for (const [settings, workspaces] of [
@@ -589,34 +616,34 @@ test('digest client: the footer: unreadable settings give the link only; no time
     [SETTINGS, [{ ...FOLLOWED[0], digest: undefined }]],
     [SETTINGS, []],
   ] as const) {
-    assert.equal(foot((await openDigest(english, { settings, workspaces })).page), 'No digest is scheduled. Change the time in Settings');
+    assert.equal(foot((await openDigest(english, { settings, workspaces })).page), 'No digest is scheduled.');
   }
   // My daily alone follows too.
-  assert.match(foot((await openDigest(english, { workspaces: [{ ...FOLLOWED[0], digest: { track: false, my_work: true } }] })).page), /^Next digest:/);
+  assert.match(foot((await openDigest(english, { workspaces: [{ ...FOLLOWED[0], digest: { track: false, my_work: true } }] })).page) ?? '', /^Next digest:/);
   // Friday 19:00, after the last time: Monday with weekdays only, else Saturday; Sunday: Monday.
   const friday = '2026-11-13T17:00:00.000Z';
-  assert.equal(foot((await openDigest(english, { now: friday })).page), 'Next digest: Monday 16 November at 08:30 (weekdays). Change the time in Settings');
-  assert.equal(foot((await openDigest(english, { now: friday, settings: { ...SETTINGS, weekdays_only: false } })).page), 'Next digest: Saturday 14 November at 08:30. Change the time in Settings');
-  assert.equal(foot((await openDigest(english, { now: '2026-11-15T09:00:00.000Z' })).page), 'Next digest: Monday 16 November at 08:30 (weekdays). Change the time in Settings');
+  assert.equal(foot((await openDigest(english, { now: friday })).page), 'Next digest: Monday 16 November at 08:30 (weekdays).');
+  assert.equal(foot((await openDigest(english, { now: friday, settings: { ...SETTINGS, weekdays_only: false } })).page), 'Next digest: Saturday 14 November at 08:30.');
+  assert.equal(foot((await openDigest(english, { now: '2026-11-15T09:00:00.000Z' })).page), 'Next digest: Monday 16 November at 08:30 (weekdays).');
   // A time exactly now is not after it: the next one.
-  assert.equal(foot((await openDigest(english, { now: '2026-11-09T06:30:00.000Z' })).page), 'Next digest: Monday 9 November at 10:45 (weekdays). Change the time in Settings');
-  // With no digest yet, the empty card links to Digest settings too.
+  assert.equal(foot((await openDigest(english, { now: '2026-11-09T06:30:00.000Z' })).page), 'Next digest: Monday 9 November at 10:45 (weekdays).');
+  // With no digest yet, the empty card says where the times are set; the link stands in the head alone.
   const empty = await openDigest(english, { digests: [] });
-  const emptyLink = digest(empty.page).querySelector('.dg-empty a')!;
-  assert.deepEqual([emptyLink.textContent, emptyLink.getAttribute('href') ?? emptyLink.href], ['Digest settings', '#settings/digest']);
+  assert.match(digest(empty.page).querySelector('.dg-empty')!.textContent, /sf serve makes one at each time set in Digest settings, when/);
+  assert.deepEqual(settingsLinks(empty.page), HEAD_LINK);
   empty.page.location.hash = '#settings/digest';
   empty.page.window.dispatch('hashchange');
   await empty.page.flush();
   assert.deepEqual([empty.page.$('settings').hidden, empty.page.$('digest').hidden, empty.page.$('set-digest').hidden], [false, true, false]);
 });
 
-test('digest client: the Repositories tab of a digest that follows no workspace says so and links to Digest settings', async () => {
+test('digest client: the Repositories tab of a digest that follows no workspace says so and names Digest settings', async () => {
   const { page } = await openDigest(record({ workspaces: [workspace('api', 'shop', { track: false })] }));
   tab(page, 1).click();
   await page.flush();
   const line = digest(page).querySelectorAll('.dg-empty p').find((node) => node.textContent.startsWith('No workspace'))!;
   assert.equal(line.textContent, 'No workspace is followed in this digest. Follow one in Digest settings.');
-  assert.deepEqual(line.querySelectorAll('a').map((node) => [node.textContent, node.href]), [['Digest settings', '#settings/digest']]);
+  assert.deepEqual(settingsLinks(page), HEAD_LINK);
 });
 
 test('digest client: the Repositories tab: its headings and the model texts through the switch', async () => {
@@ -634,4 +661,252 @@ test('digest client: the Repositories tab: its headings and the model texts thro
   assert.equal(digest(page).querySelector('.dg-repo[data-ws="api"] .dg-impact li')!.textContent, 'SHOP-8 needs the latest changes.');
   // The schedule is not on the page: no schedule line or Edit.
   assert.deepEqual([digest(page).querySelector('.dg-sched'), digest(page).querySelector('[data-dg="sched-edit"]')], [null, null]);
+});
+
+const english = () => storage(new Map([['sf-digest-lang', 'en']]));
+// The ticket numbers under a node as "<key>" or "<key> -> <page>".
+const ticketsIn = (node: FakeElement): string[] => node.querySelectorAll('[data-dgkey]').map((key) => (key.tagName === 'A' ? `${key.textContent} -> ${hrefOf(key)}` : key.textContent));
+// How often a click on the node reaches the first link of its row.
+function opens(row: FakeElement, node: FakeElement): number {
+  let count = 0;
+  row.querySelector('a')?.addEventListener('click', () => { count += 1; });
+  node.click();
+  return count;
+}
+
+test('digest client: a ticket number of two workspaces opens the page of the saved one: its job, else its plan, else no page; a number in a sentence stays text', async () => {
+  const rows = (state: string, since: string) => ['api', 'web'].map((name) => job('SHOP-1', state, since, 'shop', { workspace: name }));
+  const data = record({
+    language: 'English',
+    in_progress: [...rows('needs_human', '2026-11-08T05:00:00.000Z'), ...rows('working', '2026-11-09T04:00:00.000Z'), ...rows('paused', '2026-10-20T05:00:00.000Z')],
+    daily_sources: [sourceOf('shop', [{ ...completedRun('SHOP-1', '2026-11-09T04:10:00.000Z'), workspace: 'api' }, { ...completedRun('SHOP-1', '2026-11-09T04:20:00.000Z'), workspace: 'web' }])],
+    output: { ...record().output, cross_repo: [], repos: [{ name: 'api', headline: 'SHOP-1 landed.', merged: [], branches: [], impact_on_me: ['SHOP-1 needs the latest changes.'] }], dailies: [{ ...SHOP_DAILY, yesterday: ['SHOP-1: done.'], today_done: [], problems: ['SHOP-1 is behind.'], plan: [], next: ['SHOP-1: finish.'] }] },
+  });
+  for (const [name, jobs, plans, first] of [
+    ['the job alone', [live('api/SHOP-1')], [], 'SHOP-1 -> #api/SHOP-1'],
+    ['the plan alone', [], [plan('api/SHOP-1')], 'SHOP-1 -> #api/SHOP-1/ticket'],
+    ['both', [live('api/SHOP-1', 'failed')], [plan('api/SHOP-1', { job: 'failed' })], 'SHOP-1 -> #api/SHOP-1'],
+    ['neither', [], [], 'SHOP-1'],
+    ['a plan whose job was pushed', [], [plan('api/SHOP-1', { job: 'pushed' })], 'SHOP-1'],
+  ] as const) {
+    const { page } = await openDigest(data, { jobs: [live('web/SHOP-1'), ...jobs], plans: [...plans] });
+    const both = [first, 'SHOP-1 -> #web/SHOP-1'];
+    const working = part(page, 'shop', 'working');
+    assert.deepEqual([ticketsIn(waits(page)), ticketsIn(working.querySelector('.dg-lines')!), ticketsIn(working.querySelector('details')!), ticketsIn(part(page, 'shop', 'today'))], [both, both, both, both], name);
+    // The risk, the headline, the next step, the problem and the plain item name it in a sentence alone.
+    assert.equal(ticketsIn(digest(page)).filter((ticket) => ticket.startsWith('SHOP-1')).length, 8, name);
+  }
+});
+
+test('digest client: a number of a day\'s item opens the page of the workspace that the day\'s landed commits and merged jobs name, else of the daily\'s only one; what conflicts or is not known stays text', async () => {
+  const MORNING = '2026-11-09T04:00:00.000Z';
+  const commit = (workspaceName: string, extra: Record<string, unknown> = {}) => ({ sha: 'abc1', ref: 'main', date: MORNING, subject: 'SHOP-1: Orders', why: '', stat: '', workspace: workspaceName, landed: true, ...extra });
+  const merged = (workspaceName: string, extra: Record<string, unknown> = {}) => ({ ...completedRun('SHOP-1', MORNING), state: 'merged', workspace: workspaceName, ...extra });
+  const evidence = (commits: unknown[], jobs: unknown[] = [], app = 'shop') => ({ ...sourceOf(app, jobs, commits), workspaces: ['api', 'web'] });
+  const TWO = ['api', 'web'];
+  const MIDNIGHT = '2026-11-08T22:00:00.000Z';
+  const everyPage = ['api/SHOP-1', 'web/SHOP-1', 'ops/SHOP-1'];
+  const cases: Array<[name: string, workspaces: string[], source: unknown, expected: string | null, pages?: string[]]> = [
+    ['one workspace and no evidence', ['api'], evidence([]), 'api'],
+    ['a landed commit', TWO, evidence([commit('web')]), 'web'],
+    ['a merged job', TWO, evidence([], [merged('web')]), 'web'],
+    ['a commit and a job of one workspace', TWO, evidence([commit('web')], [merged('web')]), 'web'],
+    ['the number in the ref of a subject without one', TWO, evidence([commit('web', { subject: 'Orders', ref: 'feat/SHOP-1-orders' })]), 'web'],
+    ['another number in the subject before the ref', TWO, evidence([commit('web', { subject: 'SHOP-2: after SHOP-1', ref: 'SHOP-1' })]), null],
+    ['a commit at midnight', TWO, evidence([commit('web', { date: MIDNIGHT })]), 'web'],
+    ['a commit of the day before', TWO, evidence([commit('web', { date: '2026-11-08T21:59:00.000Z' })]), null],
+    ['an unlanded commit', TWO, evidence([commit('web', { landed: false })]), null],
+    ['an old commit without the flag', TWO, evidence([commit('web', { landed: undefined })]), null],
+    ['a job that is not merged', TWO, evidence([], [merged('web', { state: 'pushed' })]), null],
+    ['the evidence of another app', TWO, evidence([commit('web')], [], 'docs'), null],
+    ['evidence in a third workspace alone', TWO, evidence([commit('ops')]), null],
+    ['evidence in both', TWO, evidence([commit('web')], [merged('api')]), null],
+    ['evidence against the only workspace', ['api'], evidence([commit('web')]), null],
+    ['no workspace and evidence in one', [], evidence([commit('web')]), 'web'],
+    ['no workspace and no evidence', [], evidence([]), null],
+    ['several workspaces, no evidence and one page', TWO, evidence([]), null, ['web/SHOP-1']],
+    ['one workspace without a page', ['api'], evidence([]), null, ['web/SHOP-1']],
+  ];
+  const open = async (workspaces: string[], source: unknown, pages: string[], at: 'yesterday' | 'today_done') => {
+    const daily = { ...SHOP_DAILY, workspaces, yesterday: [], today_done: [], problems: [], plan: [], next: [], [at]: [item(['Поръчки', 'Orders'], ['Готови.', 'Ready.'], ['SHOP-1'])] };
+    const { page } = await openDigest(record({ in_progress: [], daily_sources: [source], output: { ...record().output, dailies: [daily] } }), { jobs: pages.map((key) => live(key)) });
+    return ticketsIn(part(page, 'shop', at === 'yesterday' ? 'yesterday' : 'today'));
+  };
+  for (const [name, workspaces, source, expected, pages = everyPage] of cases) {
+    // The number stands in the Bulgarian line and in the English one below.
+    const shown = expected === null ? 'SHOP-1' : `SHOP-1 -> #${expected}/SHOP-1`;
+    assert.deepEqual(await open(workspaces, source, pages, 'today_done'), [shown, shown], name);
+  }
+  // The midnight between the days is evidence for today alone, and a day has its own.
+  assert.deepEqual(await open(TWO, evidence([commit('web', { date: MIDNIGHT })]), everyPage, 'yesterday'), ['SHOP-1', 'SHOP-1']);
+  assert.deepEqual(await open(TWO, evidence([commit('web', { date: '2026-11-08T21:59:00.000Z' })]), everyPage, 'yesterday'), ['SHOP-1 -> #web/SHOP-1', 'SHOP-1 -> #web/SHOP-1']);
+});
+
+test('digest client: a risk across the app opens its ticket when it was saved for one workspace, in the Brief and in the table; so does a landing with a page, on both tabs', async () => {
+  const cross = (ticket: string, names: string[]) => ({ ticket, by_workspace: Object.fromEntries(names.map((name) => [name, `In ${name}.`])), for_me: `See ${ticket}.` });
+  const { page } = await openDigest(record({
+    language: 'English', in_progress: [], workspaces: [workspace('api', 'shop', { git: git([landedEntry('aaa1', '2026-11-09T03:00:00.000Z', { ticket: 'SHOP-5' }), landedEntry('bbb2', '2026-11-09T02:00:00.000Z', { ticket: 'SHOP-99' })]) }), workspace('web', 'shop', { git: null })],
+    output: { repos: [], dailies: [], cross_repo: [cross('SHOP-6', ['api']), cross('SHOP-7', ['api', 'web']), cross('SHOP-8', ['api'])] },
+  }), { jobs: [live('api/SHOP-5'), live('api/SHOP-6'), live('web/SHOP-7')] });
+  const rowsOpen = (rows: FakeElement[], text: string): number[] => rows.map((row) => opens(row, row.querySelector(text)!));
+  assert.deepEqual(ticketsIn(waits(page)), ['SHOP-6 -> #api/SHOP-6', 'SHOP-7', 'SHOP-8']);
+  assert.deepEqual(rowsOpen(waitRows(page), '.dg-wtx'), [1, 0, 0]);
+  const colleagues = digest(page).querySelector('.dg-colleagues')!;
+  assert.deepEqual([ticketsIn(colleagues), rowsOpen(colleagues.querySelectorAll('li'), '.dg-tx')], [['SHOP-5 -> #api/SHOP-5', 'SHOP-99'], [1, 0]]);
+  tab(page, 1).click();
+  await page.flush();
+  const table = digest(page).querySelector('.dgx tbody')!;
+  assert.deepEqual([ticketsIn(table), rowsOpen(table.querySelectorAll('tr'), '.dg-forme')], [['SHOP-6 -> #api/SHOP-6', 'SHOP-7', 'SHOP-8'], [1, 0, 0]]);
+  const landings = digest(page).querySelector('.dg-landed')!;
+  assert.deepEqual([ticketsIn(landings), rowsOpen(landings.querySelectorAll('li'), '.dg-where')], [['SHOP-5 -> #api/SHOP-5', 'SHOP-99'], [1, 0]]);
+});
+
+test('digest client: a row of one ticket opens from its text, once from its link, and not for a click that is the browser\'s; a row with several opens them from its list alone', async () => {
+  const jobs = ['SHOP-8', 'SHOP-1', 'SHOP-3', 'SHOP-9', 'SHOP-10'].map((ticket) => live(`api/${ticket}`));
+  const { page } = await openDigest(record(), { store: english(), jobs, worklog: worklogOf(day('2026-11-06', 'pending')) });
+  const items = (): FakeElement[] => part(page, 'shop', 'yesterday').querySelectorAll('li');
+  const [worklogRow, waiting] = waitRows(page);
+  for (const [name, row] of [['the Worklog', worklogRow!], ['a waiting ticket', waiting!], ['an item of a day', items()[0]!], ['a working ticket', part(page, 'shop', 'working').querySelector('li')!]] as const) {
+    assert.deepEqual([opens(row, row.querySelector('.dg-wtx, .dg-tx')!), row.classList.contains('dg-open')], [1, true], name);
+    assert.equal(opens(row, row.querySelector('a')!), 1, `${name}: its link`);
+  }
+  let count = 0;
+  waiting!.querySelector('a')!.addEventListener('click', () => { count += 1; });
+  waiting!.querySelector('.dg-wtx')!.dispatch('click', { ctrlKey: true });
+  assert.equal(count, 0, 'with a key held');
+  // Several numbers: the row opens nothing, the button only the list, and each known number its own page.
+  assert.deepEqual([opens(items()[1]!, items()[1]!.querySelector('.dg-tx')!), items()[1]!.classList.contains('dg-open')], [0, false]);
+  const hash = page.location.hash;
+  items()[1]!.querySelector('.dg-keys-btn')!.click();
+  await page.flush();
+  assert.deepEqual([ticketsIn(items()[1]!), items()[1]!.classList.contains('dg-open'), page.location.hash], [['SHOP-1 -> #api/SHOP-1', 'SHOP-2', 'SHOP-3 -> #api/SHOP-3', 'SHOP-4'], false, hash]);
+  assert.equal(items()[1]!.querySelector('.dg-keys')!.textContent, 'SHOP-1, SHOP-2, SHOP-3, SHOP-4');
+  assert.equal(opens(items()[1]!, items()[1]!.querySelector('.dg-tx')!), 0, 'with its list open');
+  items()[1]!.querySelector('.dg-keys-btn')!.click();
+  await page.flush();
+  assert.deepEqual([items()[1]!.querySelector('.dg-keys'), page.location.hash], [null, hash]);
+});
+
+test('digest client: the links follow the jobs and the plans of the stream, of a poll and of the read after an uncertain Start; what was saved, the open lists and the folds stay', async () => {
+  const jobs: unknown[] = [live('api/SHOP-9', 'working')];
+  const { page } = await openDigest(record(), { store: english(), jobs, plans: [plan('api/SHOP-11'), plan('api/SHOP-20', { queue_position: 1 })] });
+  const stream = page.streams.at(-1)!;
+  const said = (): string[] => [...texts(waitRows(page)), ...texts(part(page, 'shop', 'working').querySelectorAll('li'))];
+  const before = said();
+  assert.deepEqual(ticketsIn(waits(page)).slice(0, 3), ['SHOP-9 -> #api/SHOP-9', 'SHOP-11 -> #api/SHOP-11/ticket', 'SHOP-12']);
+  part(page, 'shop', 'yesterday').querySelector('.dg-keys-btn')!.click();
+  const fold = (): FakeElement => part(page, 'shop', 'working').querySelector('details')!;
+  fold().open = true;
+  fold().dispatch('toggle');
+  // The poll, while a job runs. Its first turn was set before the jobs were read, at the idle pace.
+  jobs.push(live('api/SHOP-12'), live('api/SHOP-2'));
+  assert.equal(page.tick(60000), 1);
+  await page.flush();
+  assert.equal(ticketsIn(waits(page))[2], 'SHOP-12 -> #api/SHOP-12');
+  assert.deepEqual(ticketsIn(part(page, 'shop', 'yesterday')).slice(1), ['SHOP-1', 'SHOP-2 -> #api/SHOP-2', 'SHOP-3', 'SHOP-4']);
+  // The stream: another list of jobs, then another of plans.
+  stream.emit('jobs', { jobs: [live('api/SHOP-9', 'working'), live('api/SHOP-11')], landings: [] });
+  assert.deepEqual(ticketsIn(waits(page)).slice(0, 3), ['SHOP-9 -> #api/SHOP-9', 'SHOP-11 -> #api/SHOP-11', 'SHOP-12']);
+  stream.emit('tickets', ticketsEvent([plan('api/SHOP-12'), plan('api/SHOP-20', { queue_position: 1 })]));
+  assert.equal(ticketsIn(waits(page))[2], 'SHOP-12 -> #api/SHOP-12/ticket');
+  // A list that changes no page of the Digest draws nothing again.
+  const row = waitRows(page)[0]!;
+  stream.emit('jobs', { jobs: [live('api/SHOP-9', 'needs_human'), live('api/SHOP-11'), live('api/SHOP-77')], landings: [] });
+  assert.equal(waitRows(page)[0], row);
+  // A Start from the Board whose answer is lost: the read after it brings the job.
+  const go = async (hash: string): Promise<void> => {
+    page.location.hash = hash;
+    page.window.dispatch('hashchange');
+    await page.flush();
+  };
+  await go('#board');
+  page.$('list-waiting').querySelector('.card[data-ticket="api/SHOP-20"]')!.click();
+  page.$('list-waiting').querySelector('[data-qact="start"]')!.click();
+  page.$('ticket-ok').click();
+  await page.flush();
+  await go('#digest');
+  const post = page.requests.filter((request) => request.method === 'POST').at(-1)!;
+  assert.equal(post.path, 'api/tickets/api/SHOP-20/start');
+  jobs.splice(0, jobs.length, live('api/SHOP-9', 'working'), live('api/SHOP-13'));
+  assert.equal(ticketsIn(waits(page))[3], 'SHOP-13');
+  post.fail();
+  await page.flush();
+  assert.equal(ticketsIn(waits(page))[3], 'SHOP-13 -> #api/SHOP-13');
+  assert.deepEqual([said(), fold().open, part(page, 'shop', 'yesterday').querySelector('.dg-keys-btn')!.getAttribute('aria-expanded')], [before, true, 'true']);
+});
+
+test('digest client: a redraw keeps the focus on the same place of a number that repeats, on a fold and on the picker; without a page for it the heading takes the focus', async () => {
+  // SHOP-8 stands in an item of Yesterday, in Bulgarian and in English.
+  const { page } = await openDigest(record(), { jobs: [live('api/SHOP-8')] });
+  const stream = page.streams.at(-1)!;
+  const places = (): FakeElement[] => digest(page).querySelectorAll('[data-dgkey="api/SHOP-8"]');
+  const focused = (): FakeElement | null => page.document.activeElement;
+  assert.equal(places().length, 2);
+  const old = places()[1]!;
+  old.focus();
+  stream.emit('tickets', ticketsEvent([plan('api/SHOP-9')]));
+  assert.notEqual(places()[1], old);
+  assert.equal(focused(), places()[1]);
+  stream.emit('jobs', { jobs: [], landings: [] });
+  assert.deepEqual([places().map((node) => node.tagName), focused()], [['SPAN', 'SPAN'], digest(page).querySelector('h2')]);
+  // The heading keeps it, and so do the other controls.
+  for (const selector of ['h2', '.dg-pick', '[data-dgtab="repos"]', '[data-dglang="en"]', '.dg-keys-btn', '.dg-colleagues summary', '[data-dg="settings"]']) {
+    digest(page).querySelector(selector)!.focus();
+    stream.emit('workspaces', { workspaces: FOLLOWED, handoff_default: 'checkout', digest: SETTINGS });
+    assert.equal(focused(), digest(page).querySelector(selector), selector);
+  }
+  // Outside the Digest it stays where it is.
+  page.$('open-board').focus();
+  stream.emit('jobs', { jobs: [live('api/SHOP-8')], landings: [] });
+  assert.deepEqual([places()[0]!.tagName, focused()], ['A', page.$('open-board')]);
+});
+
+test('digest client: the note that the Git data did not fit stands folded in plain words at the end of both tabs; every other note stays in sight as it was saved; without it there is no fold', async () => {
+  const others = ['Removed SHOP-3 from shop yesterday: no merged source in that window', 'The factory\'s jobs could not be read: EACCES', 'Some other note about the Git data.'];
+  const cut = 'The Git data was over 150000 characters: 12 item(s) at the end of the longest lists, then half of the 3 longest text(s) were left out.';
+  const { page } = await openDigest(record({ notes: [others[0], cut, others[1], others[2]] }), { store: english() });
+  const notes = (): string[] => body(page).querySelectorAll('p.notline').map((node) => node.textContent);
+  const fold = (): FakeElement => body(page).children.at(-2) as FakeElement;
+  const WORDS = 'Some Git details were shortened or left out to fit the Digest.';
+  for (const index of [0, 1]) {
+    tab(page, index).click();
+    await page.flush();
+    assert.deepEqual(notes(), others, `tab ${index}`);
+    // After the tab's own content, before the footer.
+    assert.deepEqual([fold().tagName, fold().open, fold().querySelector('summary')!.textContent, fold().querySelector('div')!.textContent, classOf(body(page).children.at(-1) as FakeElement)], ['DETAILS', false, 'What was left out', WORDS, 'dg-foot muted fs13'], `tab ${index}`);
+    assert.equal(digest(page).textContent.includes(cut), false);
+  }
+  fold().open = true;
+  fold().dispatch('toggle');
+  page.streams.at(-1)!.emit('workspaces', { workspaces: FOLLOWED, handoff_default: 'checkout', digest: SETTINGS });
+  assert.equal(fold().open, true);
+  const bulgarian = 'Някои подробности от Git бяха съкратени или пропуснати, за да се поберат в обзора.';
+  await choose(page, 'local');
+  assert.deepEqual([fold().querySelector('summary')!.textContent, fold().querySelector('div')!.textContent], ['Какво беше пропуснато', bulgarian]);
+  await choose(page, 'both');
+  assert.deepEqual([fold().querySelector('summary')!.textContent, fold().querySelector('div')!.textContent], ['Какво беше пропуснато · What was left out', `${bulgarian}${WORDS}`]);
+  for (const kept of [[], others]) {
+    const none = await openDigest(record({ notes: kept }));
+    assert.equal(digest(none.page).textContent.includes('What was left out'), false);
+  }
+});
+
+test('digest client: the picker says when each digest was made and what started it, in the language of the open one; a manual digest with its cost, a scheduled one without', async () => {
+  const digests = [{ id: ID, trigger: 'manual', ended_at: '2026-11-09T05:02:00.000Z' }, { id: 'older', trigger: 'scheduled', ended_at: '2026-11-08T22:30:00.000Z' }];
+  const options = (page: Page): string[] => texts(digest(page).querySelectorAll('.dg-pick option'));
+  const manual = await openDigest(record({ language: 'English', trigger: 'manual', cost_usd: 0.12 }), { digests });
+  assert.deepEqual([options(manual.page), digest(manual.page).querySelector('.dg-cost')!.textContent], [['Mon 9 Nov, 07:02 · by hand', 'Mon 9 Nov, 00:30 · scheduled'], 'cost $0.12']);
+  const scheduled = await openDigest(record({ language: 'English', cost_usd: null }));
+  assert.deepEqual([options(scheduled.page), digest(scheduled.page).querySelector('.dg-cost')], [['Mon 9 Nov, 07:02 · scheduled'], null]);
+  const { page } = await openDigest(record(), { digests });
+  // Both, as Bulgarian alone.
+  for (const lang of ['both', 'local'] as const) {
+    await choose(page, lang);
+    assert.deepEqual(options(page), ['пн, 9.11, 07:02 · на ръка', 'пн, 9.11, 00:30 · по график'], lang);
+  }
+  await choose(page, 'en');
+  assert.equal(options(page)[0], 'Mon 9 Nov, 07:02 · by hand');
+  // Before the record is read: in English.
+  assert.equal(options((await openDigest(record(), { digests, pending: true })).page)[0], 'Mon 9 Nov, 07:02 · by hand');
+  assert.deepEqual(settingsLinks(page), HEAD_LINK);
 });

@@ -3950,17 +3950,20 @@ const answersWith = (edited: boolean, results: Array<RevisionAnswer['result']> =
 });
 
 // The real run of a revision (runRevision) with a Codex that gives the output through the run's own
-// parse. The run's sandbox reads the Claude settings of the home, so the home is the test's own.
-function realRun(t: TestContext, rig: RevisionRig, output: (target: RevisionTarget) => unknown, prepare?: (target: RevisionTarget) => Promise<RevisionCheckout>): (target: RevisionTarget) => Promise<RevisionOutcome> {
-  const { HOME } = process.env;
-  t.after(() => {
-    if (HOME === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = HOME;
-    }
-  });
-  process.env.HOME = rig.env.home;
+// parse. The run's sandbox reads the Claude settings of the home, so the home is the test's own:
+// set and restored here, or by the test itself with setsHome: false.
+function realRun(t: TestContext, rig: RevisionRig, output: (target: RevisionTarget) => unknown, prepare?: (target: RevisionTarget) => Promise<RevisionCheckout>, { setsHome = true }: { setsHome?: boolean } = {}): (target: RevisionTarget) => Promise<RevisionOutcome> {
+  if (setsHome) {
+    const { HOME } = process.env;
+    t.after(() => {
+      if (HOME === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = HOME;
+      }
+    });
+    process.env.HOME = rig.env.home;
+  }
   return (target) => {
     const { settings, signal } = rig.revises.at(-1)!;
     return runRevision({
@@ -5233,6 +5236,18 @@ const stopsBehindIntent = (self: RevisionRig): ConstructorParameters<typeof Plan
 test('a changed scope is saved with the front matter as it is: beside a finding about a sensitive file that waits, whose row and question quote the new line, also after a restart; after a stop behind the saved intent the staged text is written and the round counts once; an ordinary revision keeps the front matter of the checked text', async (t) => {
   t.mock.method(console, 'error', () => undefined);
   const extra = '# Jira estimate W-1: 3\npoints: 3\nscope: [README.md]\nsize: small\n';
+  // prepareRevision makes its checkouts below the temporary folder, where the machine's running factory
+  // has its own. One cleanup for all rigs: a later rig would save the values of the one before it.
+  const before = (['HOME', 'TMPDIR'] as const).map((key) => [key, process.env[key]] as const);
+  t.after(() => {
+    for (const [key, value] of before) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  });
   for (const targeted of [true, false]) {
     for (const cut of [false, true]) {
       const what = `${targeted ? 'targeted' : 'ordinary'}${cut ? ', cut' : ''}`;
@@ -5246,10 +5261,12 @@ test('a changed scope is saved with the front matter as it is: beside a finding 
         output: { ...base.output!, findings: [about('src/new.ts'), about('package.json')], files: [{ path: 'src/new.ts', action: 'create' }, { path: 'package.json', action: 'modify' }] },
       });
       const body = 'Change the README.\nSee README.md.';
+      process.env.HOME = rig.env.home;
+      process.env.TMPDIR = processEnv(rig.env).TMPDIR;
       rig.outcome = realRun(t, rig, () => (targeted ? {
         edits: [{ findings: [1], old: 'Change the README.', new: body }], scope_add: [{ findings: [1], path: 'src/new.ts' }], scope_remove: [],
         answers: [{ finding: 1, result: 'fixed', reason: 'It is needed.', line: null }, { finding: 2, result: 'waits', reason: 'The file is sensitive.', line: 'scope: [README.md]' }],
-      } : { task: planText('W-1', body, 'scope: [README.md, src/new.ts]\n') }), prepareRevision);
+      } : { task: planText('W-1', body, 'scope: [README.md, src/new.ts]\n') }), prepareRevision, { setsHome: false });
       // Queued once the record is the last one: a look can start the revision at any time from here.
       await rig.queue.add('app', 'W-1');
       await rig.settle();

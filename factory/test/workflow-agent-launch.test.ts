@@ -351,7 +351,11 @@ async function withHome<T>(home: string, work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } finally {
-    process.env.HOME = saved;
+    if (saved === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = saved;
+    }
   }
 }
 
@@ -791,7 +795,7 @@ test('a session that leaves files has Write and Edit for its folder alone, loads
   }, { schema: {}, output: {} as never, noun: 'own step', outputNoun: 'answer' });
   const neverSpawned = (): never => assert.fail('a provider starts');
   for (const more of [{}, { pathDenials: denialsFor(guarded) }, { spawnClaudeCodeProcess: neverSpawned }, { spawnClaudeCodeProcess: neverSpawned, pathDenials: denialsFor(other) }]) {
-    await assert.rejects(unwrapped(more), /its mounts or the file-tool guard of its folder are missing/);
+    await assert.rejects(withHome(env.home, () => unwrapped(more)), /its mounts or the file-tool guard of its folder are missing/);
   }
 });
 

@@ -1,6 +1,7 @@
 // job-own-steps.js, the steps of a job in one row of its head: the progress strip of a job with an
-// Implementer, the row of a workflow without one, the step in place in one sentence, and the jump to a
-// step's latest entry in the Stream.
+// Implementer, the row of a workflow without one, the step in place in one sentence, and the jump to an
+// entry of a step in the Stream. And the tabs of a job, which a workflow without an Implementer has not,
+// with the fold of its steps once it is finished.
 'use strict';
 
 // A question asks the user, and so does a step of any kind that has used up its rounds. The user's
@@ -57,7 +58,8 @@ function ownStepFacts({ kind, condition, edges, state: at, visits }: OwnStepView
   ];
 }
 
-const ownStepsDone = ({ steps }: OwnStepsView): string => `${steps.filter((step) => step.state === 'passed').length} of ${steps.length} steps done`;
+// Empty where the job has no list of steps to count.
+const ownStepsDone = ({ steps }: OwnStepsView): string => (steps.length === 0 ? '' : `${steps.filter((step) => step.state === 'passed').length} of ${steps.length} steps done`);
 
 // The cells of one row. Keep the widths in sync with the columns of .job-own-strip in app.css.
 const ownStepRoom = (width: number): number => (width >= 1160 ? 7 : width >= 768 ? 5 : 3);
@@ -110,6 +112,21 @@ function openOwnEntry(k: string): void {
   }
 }
 
+// Leads to an entry of the Stream. Its address is the job's Stream, for a click that opens a new tab.
+function ownJumpLink(job: JobSummary, step: string, text: string, k: string): HTMLElement {
+  const link = el('a', 'step-jump', text);
+  link.href = `#${keyOf(job).split('/').map(encodeURIComponent).join('/')}`;
+  link.dataset.ownJump = step;
+  link.addEventListener('click', (event) => {
+    if (browserClick(event)) {
+      return;
+    }
+    event.preventDefault();
+    openOwnEntry(k);
+  });
+  return link;
+}
+
 function ownStepCell(step: OwnStepView, inPlace: boolean, job: JobSummary, k: string | undefined): HTMLElement {
   const look = step.state === 'failed' ? 'stopped' : inPlace ? 'current' : step.state === 'passed' ? 'done' : step.state === 'left_out' ? 'left-out' : 'waiting';
   const cell = el('li', `step ${look}${inPlace ? ' in-place' : ''}`);
@@ -117,22 +134,7 @@ function ownStepCell(step: OwnStepView, inPlace: boolean, job: JobSummary, k: st
     cell.setAttribute('aria-current', 'step');
   }
   const name = wpHuman(step.id);
-  if (k === undefined) {
-    cell.append(el('b', '', name));
-  } else {
-    // Its address is the job's Stream, for a click that opens a new tab.
-    const link = el('a', 'step-jump', name);
-    link.href = `#${keyOf(job).split('/').map(encodeURIComponent).join('/')}`;
-    link.dataset.ownJump = step.id;
-    link.addEventListener('click', (event) => {
-      if (browserClick(event)) {
-        return;
-      }
-      event.preventDefault();
-      openOwnEntry(k);
-    });
-    cell.append(link);
-  }
+  cell.append(k === undefined ? el('b', '', name) : ownJumpLink(job, step.id, name, k));
   cell.append(el('span', 'wrap', draftCount(step) ?? ownStepNote(step, inPlace ? HELD_WORDS[job.state] : undefined)), ...ownStepFacts(step).map((fact) => el('span', 'wrap fact', fact)));
   return cell;
 }
@@ -179,10 +181,147 @@ function ownStepStrip(view: OwnStepsView, job: JobSummary): HTMLElement {
 }
 
 window.addEventListener('resize', () => {
-  if (shownDetail()?.own_steps !== undefined && ownStepRoom(window.innerWidth) !== ownStepsDrawn) {
+  if ((shownDetail()?.own_steps?.steps.length ?? 0) > 0 && ownStepRoom(window.innerWidth) !== ownStepsDrawn) {
     renderHead();
   }
 });
+
+// The screens of a job
+
+// A verified workflow without an Implementer has no changes and no merge request, so its one screen is the
+// Stream. Without the mark, and while the detail is of a run before the one that the Board shows, nothing
+// is known of that and the job has its tabs.
+function tabless(): boolean {
+  const detail = shownDetail();
+  return detail?.own_steps?.alone === true && !((shownJob()?.created_at ?? '') > detail.job.created_at);
+}
+const jobScreen = (key: string, screen: string): string => (ui.job === key && tabless() ? 'stream' : screen);
+const tabKeyOff = (key: string): boolean => (key === 'c' || key === 'm') && tabless();
+const mrAvailable = (): boolean => shownDetail()?.mr === true;
+
+function jobTabs(job: JobRow): HTMLElement[] {
+  if (tabless()) {
+    return [];
+  }
+  const switcher = el('div', 'switch tabs');
+  switcher.setAttribute('role', 'tablist');
+  switcher.setAttribute('aria-label', 'Job screens');
+  for (const [screen, text, key] of [['stream', 'Stream', 's'], ['changes', typeof job.files === 'number' ? `Changes ${job.files}` : 'Changes', 'c'], ['mr', 'Merge request', 'm']] as const) {
+    const tab = button(ui.screen === screen ? 'on' : '', `${text} `, { goto: screen });
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', String(ui.screen === screen));
+    tab.append(el('span', 'kbd', key));
+    if (screen === 'mr') {
+      tab.setAttribute('title', mrAvailable() ? 'The merge request text' : job.state === 'completed' ? 'This workflow made no merge request' : 'No merge request yet: the text is written at Clean');
+    }
+    switcher.append(tab);
+  }
+  return [switcher];
+}
+
+// An old address of a tab was opened before the detail said that the job has none. The Stream takes its
+// place in the same entry of the browser's history. A read of the tab that still runs finds another screen.
+function leaveTabs(): void {
+  if (!tabless() || (ui.screen !== 'changes' && ui.screen !== 'mr')) {
+    return;
+  }
+  const active = document.activeElement;
+  const lost = holdsFocus(byId('scrChanges')) || holdsFocus(byId('scrMr')) || (active !== null && isElement(active) && active.closest('.switch.tabs') !== null);
+  ui.screen = 'stream';
+  byId('scrChanges').replaceChildren();
+  byId('scrMr').replaceChildren();
+  renderJobScreen();
+  setHash(true);
+  if (lost) {
+    byId('streamwrap').focus({ preventScroll: true });
+  }
+}
+
+// The displayed index of Changes stays until its replacement arrives.
+function refreshTab(): void {
+  if (ui.screen === 'changes') {
+    if (byId('scrChanges').children.length === 0) {
+      renderChanges();
+    } else {
+      cxIndex();
+    }
+  } else if (ui.screen === 'mr') {
+    showMr();
+  }
+}
+
+// The history of a finished workflow
+
+const finishedOwn = (): JobDetail | null => {
+  const detail = tabless() ? shownDetail() : null;
+  return detail?.job.state === 'completed' ? detail : null;
+};
+
+// What the rounds of the Stream show of a detail: the steps, the end of their workflow, the words of its
+// entries, and the visit whose drafts a question offers, which does not show them itself.
+const roundFacts = (detail: JobDetail | null): string =>
+  JSON.stringify([detail?.own_steps, detail?.job.own_workflow === undefined, detail?.own_steps !== undefined && detail.job.state === 'completed', detail?.question?.source]);
+
+// Whether the steps of this run are open. Null while the page has seen the run only before its end.
+let ownHistory: { run: string; open: boolean | null } | null = null;
+
+// The steps of a finished workflow open folded, because the Result stands above them. They stay as they
+// stood for a reader who has read there before the detail came, or who saw the workflow end. stood says
+// how the round would stand otherwise. Undefined for every other round.
+function historyOpen(round: Round, stood: boolean): boolean | undefined {
+  const detail = shownDetail();
+  if (round.id !== 'steps' || detail === null || !tabless()) {
+    return undefined;
+  }
+  const run = detail.job.created_at;
+  if (finishedOwn() === null) {
+    ownHistory = { run, open: null };
+    return undefined;
+  }
+  if (ownHistory?.run === run && ownHistory.open !== null) {
+    return ownHistory.open;
+  }
+  const followed = ownHistory === null ? reading.opened && reading.held === null : ownHistory.run === run;
+  const open = stood && followed;
+  ownHistory = { run, open };
+  return open;
+}
+
+// What the reader does with the fold: the head of the round, the button for all rounds, and Show everything,
+// which opens the steps when it is turned on and leaves them as they are when it is turned off.
+function historyAct({ round, rounds }: DOMStringMap): void {
+  const detail = finishedOwn();
+  if (detail === null) {
+    return;
+  }
+  const open = ownHistory?.open === true;
+  const next = round !== undefined ? (round === 'steps' ? !open : open) : rounds !== undefined ? rounds === 'open' : open || everythingShown();
+  ownHistory = { run: detail.job.created_at, open: next };
+}
+
+// A finished workflow without a stop has nothing to count above its steps.
+const stepStops = (stops: number): string => (stops === 0 && finishedOwn() !== null ? '' : counted(stops, 'stop'));
+
+// Draws the Stream. Review results of a finished workflow stand in its opened steps and are out of sight
+// while these are folded. Without such a group they stand in their usual place. The element is the same,
+// so what is open in it stays open.
+function drawHistory(draw: () => void): void {
+  const panel = byId('review-results');
+  const active = document.activeElement;
+  const inside = active !== null && panel.contains(active);
+  draw();
+  const group = finishedOwn() === null ? null : byId('stream').querySelector<HTMLElement>('li.round[data-id="steps"]');
+  const body = group?.querySelector<HTMLElement>('.rbody') ?? null;
+  if (body !== null) {
+    body.before(panel);
+  } else if (panel.parentElement !== jobScroll()) {
+    byId('last-review').after(panel);
+  }
+  panel.classList.toggle('folded', group !== null && body === null);
+  if (inside && document.activeElement !== active) {
+    (active as HTMLElement).focus({ preventScroll: true });
+  }
+}
 
 // Progress strip
 

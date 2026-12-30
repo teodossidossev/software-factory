@@ -376,8 +376,10 @@ browserTest('job page (SF-308-3): Claude Code plans the ticket: Discuss the resu
 // back to the step `here`, which is in place. Each visit has its entry in the Stream.
 const OWN_TICKET = 'SF-O1';
 const OWN_IDS = Array.from({ length: 20 }, (_, index) => (index === 19 ? 'compare_translations_of_greeting' : `read_part_${index + 1}`));
-// With seen only so many of the first steps have run, and the last of these sent it back.
-interface OwnSteps { ids: readonly string[]; here: string; when: Readonly<Record<string, Predicate>>; transitions: NonNullable<Template['transitions']>; seen?: number }
+// With seen only so many of the first steps have run, and the last of these sent it back. With
+// implementer the steps stand before Implement, where they have no condition and no edge, and the job has
+// its three tabs.
+interface OwnSteps { ids: readonly string[]; here: string; when: Readonly<Record<string, Predicate>>; transitions: NonNullable<Template['transitions']>; seen?: number; implementer?: boolean }
 const TWENTY_STEPS: OwnSteps = {
   ids: OWN_IDS, here: OWN_IDS[2]!, when: { [OWN_IDS[3]!]: { result: OWN_IDS[1]!, status: 'pass' } },
   transitions: [{ id: 'again', from: { node: OWN_IDS[19]!, status: 'fail' }, to: OWN_IDS[2]!, cap: 3 }],
@@ -397,8 +399,9 @@ function longSteps(count: number): OwnSteps {
     ],
   };
 }
-// With said the workflow has completed after its last step, which said that.
-async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions, seen = ids.length }: OwnSteps = TWENTY_STEPS, said?: string): Promise<void> {
+// With said the workflow has completed after its last step, which said that. The first step left comments
+// and no words of its own.
+async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions, seen = ids.length, implementer = false }: OwnSteps = TWENTY_STEPS, said?: string, comments: readonly string[] = []): Promise<void> {
   const ran = ids.slice(0, seen);
   const lastId = ran.at(-1)!;
   const at = (minutes: number): string => new Date(Date.parse('2026-11-01T10:00:00.000Z') + minutes * 60_000).toISOString();
@@ -409,13 +412,16 @@ async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions, seen =
     created_at: start, updated_at: said === undefined ? start : at(ids.length + 1), ...(said === undefined ? {} : { completion_note: 'The branch stays: it has settings of its own.' }),
   };
   await fx.jobs.write(job);
-  const steps = ids.map((id): Step => ({ id, executor: 'claude', action: 'skill', skills: ['read'], findings: 'comments', ...(when[id] === undefined ? {} : { when: when[id] }) }));
+  const steps = ids.map((id): Step => ({ id, executor: 'claude', action: 'skill', skills: ['read'], findings: 'comments', ...(when[id] === undefined || implementer ? {} : { when: when[id] }) }));
+  if (implementer) {
+    steps.push({ id: 'implement', executor: 'claude', action: 'implement' });
+  }
   const payload: WorkflowSnapshotV1 = {
     schema_version: 1, template_id: 'greetings', required_check_ids: [], floor_gaps: [], command_fingerprints: {},
     workflow: {
       schema_version: 1, id: 'greetings', limits: { iterations: null, cost_usd: null, codex_tokens: null, calibrated_budget: false },
-      bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { skill: { executor: 'claude', handler: 'skill' } } },
-      flow: { id: 'root', kind: 'sequential', children: steps }, transitions,
+      bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { skill: { executor: 'claude', handler: 'skill' }, ...(implementer ? { implement: { executor: 'claude', handler: 'implement' } } : {}) } },
+      flow: { id: 'root', kind: 'sequential', children: steps }, ...(implementer ? {} : { transitions }),
     },
   };
   const digest = workflowSnapshotDigest(payload);
@@ -431,23 +437,31 @@ async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions, seen =
     counters: { iterations: 0, edgeUses: {} }, context: { facts: {}, edgeCapSettings: {} }, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } },
     decisions: { pending: null, last: null, applied: [] }, effects: {}, sessions: {},
   };
-  if (said !== undefined) {
-    // The last visit is bound to what its session saved, as the engine binds it.
-    const [visit, session] = [attempt(visits.length), attempt(visits.length + 100)];
+  // A visit is bound to what its session saved, as the engine binds it.
+  const bind = async (n: number, summary: string, texts: readonly string[]): Promise<void> => {
+    const [visit, session] = [attempt(n), attempt(n + 100)];
     const published = (await recordLaunchedResult(fx.jobs, job, 0, session, (_scrub, id) => ({
-      ...skillResult(0, lastId, { status: 'pass', reason: null, findings: [] }, { model: null, model_version: null, effort: null, seconds: 1, cost_usd: 0, tokens: null, role: 'advisory' }, id),
-      own: { workflow_attempt: visit, started_at: start, ended_at: start, summary: said, left_out: 0, routable: true, error: null },
+      ...skillResult(0, visits[n - 1]!, { status: 'pass', reason: null, findings: texts.map((text) => ({ severity: 'advice', path: null, line: null, text, source: visits[n - 1]! })) },
+        { model: null, model_version: null, effort: null, seconds: 1, cost_usd: 0, tokens: null, role: 'advisory' }, id),
+      own: { workflow_attempt: visit, started_at: start, ended_at: start, summary, left_out: 0, routable: true, error: null },
     })))!;
     Object.assign(checkpoint.attempts[visit]!, {
       own_launch: { session, iteration: 0 }, adapterAttempt: session,
       resultRef: { path: published.path, attempt: session, iteration: 0, step: 'skill', sha256: createHash('sha256').update(await readFile(join(dir, published.path))).digest('hex') },
     });
+  };
+  if (comments.length > 0) {
+    await bind(1, '', comments);
+  }
+  if (said !== undefined) {
+    await bind(visits.length, said, []);
   }
   await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(checkpoint));
   await fx.jobs.appendEvent(WS, OWN_TICKET, { ts: start, iteration: 0, state: { from: 'starting', to: 'running_step' } });
   for (const [index, step] of ran.entries()) {
+    const count = index === 0 ? comments.length : 0;
     await fx.jobs.appendEvent(WS, OWN_TICKET, {
-      ts: at(index + 1), iteration: 0, type: 'own_step', step, attempt: null, summary: `What ${step} read.`, comments: 0, to_fix: 0, ...(status(step) === 'fail' ? { error: 'The translations differ.' } : {}),
+      ts: at(index + 1), iteration: 0, type: 'own_step', step, attempt: count > 0 ? attempt(index + 101) : null, summary: `What ${step} read.`, comments: count, to_fix: 0, ...(status(step) === 'fail' ? { error: 'The translations differ.' } : {}),
     });
   }
   if (said !== undefined) {
@@ -466,7 +480,7 @@ async function buttonsInReach(fx: Fixture, names: readonly string[], where: stri
 }
 const PAUSE_LINE = 'Pause stops the step; Resume runs it again.';
 
-browserTest('job page: the steps of a workflow without an Implementer stand in one row above the Stream at 1280, 1000 and 390 px, open to all 20 with the tabs and the Stream in reach, and lead to their entries', async (fx) => {
+browserTest('job page: the steps of a workflow without an Implementer stand in one row above the Stream at 1280, 1000 and 390 px, open to all 20 with the Stream in reach and no tabs, and lead to their entries', async (fx) => {
   await writeOwnSteps(fx);
   const { page } = fx;
   const list = page.getByRole('list', { name: 'Workflow progress' });
@@ -495,9 +509,10 @@ browserTest('job page: the steps of a workflow without an Implementer stand in o
     if (width >= 768) {
       assert.ok((await box('#job-own-steps')).height <= height * 0.36 + 1, `the open list keeps its frame at ${width}`);
     }
-    // The switch of the screens and a part of the record stay in the window.
-    const [tabs, record] = [await box('#jhead .switch'), await box('#job-scroll')];
-    assert.ok(tabs.y + tabs.height <= record.y + 1 && record.y + record.height <= height && record.height >= 100, `tabs ${JSON.stringify(tabs)}, record ${JSON.stringify(record)} at ${width}`);
+    // The head, which has no tabs, and a part of the record stay in the window.
+    const [head, record] = [await box('#jhead'), await box('#job-scroll')];
+    assert.ok(head.y + head.height <= record.y + 1 && record.y + record.height <= height && record.height >= 100, `head ${JSON.stringify(head)}, record ${JSON.stringify(record)} at ${width}`);
+    assert.equal(await page.getByRole('tab').count(), 0, `at ${width}`);
     await buttonsInReach(fx, ['Pause', 'Stop…'], `at ${width}`);
     assert.equal(await page.locator('#pause-note').innerText(), PAUSE_LINE);
     await list.getByRole('link', { name: 'Compare translations of greeting' }).click();
@@ -530,7 +545,7 @@ const tooWide = (fx: Fixture, selector: string): Promise<string[]> => fx.page.lo
   .filter((node) => node.clientWidth > 0 && node.scrollWidth > node.clientWidth).map((node) => `${node.className}: ${node.scrollWidth} in ${node.clientWidth}`));
 
 for (const count of [3, 20]) {
-  browserTest(`job page: ${count} steps with long names, conditions and edges scroll in the frame of their row, or on a phone with the record, with the tabs and the record in reach`, async (fx) => {
+  browserTest(`job page: ${count} steps with long names, conditions and edges scroll in the frame of their row, or on a phone with the record, with the record in reach`, async (fx) => {
     await writeOwnSteps(fx, longSteps(count));
     const { page } = fx;
     const row = page.locator('#job-own-steps');
@@ -555,23 +570,20 @@ for (const count of [3, 20]) {
         const edges = (part: Element): { top: number; bottom: number } => (({ top, bottom }) => ({ top, bottom }))(part.getBoundingClientRect());
         return {
           whole: node.scrollHeight, frame: edges(node), end: Math.max(...[...node.querySelectorAll('li > :last-child')].map((line) => edges(line).bottom)),
-          tabs: edges(document.querySelector('#jhead .switch')!), record: edges(document.getElementById('job-scroll')!),
+          head: edges(document.getElementById('jhead')!), record: edges(document.getElementById('job-scroll')!),
         };
       });
-      const { whole, frame, end, tabs, record } = at;
+      const { whole, frame, end, head, record } = at;
       const where = `${JSON.stringify(at)} at ${width} x ${height}`;
       const high = frame.bottom - frame.top;
-      assert.ok(phone ? Math.abs(whole - high) <= 1 && frame.top >= record.top : high <= height * 0.36 + 1 && tabs.top >= frame.bottom, `the row in its place: ${where}`);
+      assert.ok(phone ? Math.abs(whole - high) <= 1 && frame.top >= record.top : high <= height * 0.36 + 1 && head.bottom >= frame.bottom, `the row in its place: ${where}`);
       if (count === 20) {
         assert.ok(phone ? frame.bottom > record.bottom : whole > high + 1, `the open list scrolls: ${where}`);
       }
       assert.ok(end <= frame.bottom, `its last line: ${where}`);
-      assert.ok(tabs.bottom <= record.top + 1 && record.bottom <= height && record.bottom - record.top >= 100, `the tabs and the record: ${where}`);
+      assert.ok(head.bottom <= record.top + 1 && record.bottom <= height && record.bottom - record.top >= 100, `the head and the record: ${where}`);
       await buttonsInReach(fx, ['Pause', 'Stop…'], where);
       assert.equal(await page.locator('#pause-note').innerText(), PAUSE_LINE);
-      // Both take a click: the other screen, and from there the entry of a step.
-      await page.locator('#jhead .switch [data-goto="changes"]').click();
-      await eventually(() => page.locator('#scrChanges').isVisible(), true);
       await row.getByRole('link').first().click();
       await eventually(() => page.evaluate(() => document.activeElement?.id.startsWith('workflow-entry-') ?? false), true);
       const entry = (await page.locator('#stream li.e:focus').boundingBox())!;
@@ -588,9 +600,9 @@ for (const count of [3, 20]) {
 const LAST_LINE = `The second greeting is the warmest of the three, ${'and it is as short as the first one '.repeat(8)}with ${'translations'.repeat(8)}.`;
 const LONG_RESULT = `${'What the three greetings say to a reader who is new here. '.repeat(40).slice(0, 1998 - LAST_LINE.length)}\n\n${LAST_LINE}`;
 
-browserTest('job page: a completed workflow of 20 steps opens at its Result of 2,000 characters; one scroll reaches its end by keyboard, the Stream and the question before Archive; its card on the Board says the last line on one line', async (fx) => {
+browserTest('job page: a completed workflow of 20 steps opens at its Result of 2,000 characters without tabs; one scroll reaches its end by keyboard, the folded steps and the question before Archive; the line of an earlier step leads to its visit; its card on the Board says the last line on one line', async (fx) => {
   assert.equal(LONG_RESULT.length, 2000);
-  await writeOwnSteps(fx, TWENTY_STEPS, LONG_RESULT);
+  await writeOwnSteps(fx, TWENTY_STEPS, LONG_RESULT, ['[change] Name the reader.', 'The first one is short.']);
   const { page } = fx;
   const panel = page.getByRole('region', { name: 'Result' });
   for (const [width, height] of [[1280, 900], [1280, 720], [390, 800], [360, 800]] as const) {
@@ -600,8 +612,9 @@ browserTest('job page: a completed workflow of 20 steps opens at its Result of 2
     await fx.open(`${WS}/${OWN_TICKET}`);
     await panel.waitFor();
     assert.deepEqual([await panel.locator('.bh').innerText(), await panel.locator('.summary').allInnerTexts()].flat().map((text) => text.replace(/\s+/g, ' ')), [
-      'Result Workflow completed in 21 min.', LONG_RESULT.replace(/\s+/g, ' '), 'The branch stays: it has settings of its own.',
+      'Result: Compare translations of greeting the last of 1 step · no comments · $0.00 · 1 s', LONG_RESULT.replace(/\s+/g, ' '), 'The branch stays: it has settings of its own.',
     ]);
+    assert.deepEqual([await panel.locator('.also').allInnerTexts(), await page.getByRole('tab').count(), await page.locator('#jhead .sentence').innerText()], [['Read part 1: 2 comments'], 0, 'Results']);
     // The Result is what the reader sees first, whole in the scroll that the Stream shares.
     await page.locator('#streamwrap[data-stream-opened]').waitFor();
     const scroll = page.locator('#job-scroll');
@@ -612,13 +625,19 @@ browserTest('job page: a completed workflow of 20 steps opens at its Result of 2
       if (steps === 'open') {
         await page.getByRole('button', { name: 'Show all 20 steps' }).click();
       }
-      const at = await page.evaluate(() => Object.fromEntries(['#jhead', '#jhead .switch', '#last-review', '#streamwrap', '#job-scroll', '#composer'].map((selector) => {
+      const at = await page.evaluate(() => Object.fromEntries(['#jhead', '#last-review', '#streamwrap', '#job-scroll', '#composer', '#composer-sentence', '#acts'].map((selector) => {
         const { top, bottom } = document.querySelector(selector)!.getBoundingClientRect();
         return [selector, [top, bottom] as [number, number]];
       })));
       const where = `${JSON.stringify(at)} ${steps} at ${width} x ${height}`;
       const record = at['#job-scroll']!;
-      assert.ok(at['#jhead .switch']![1] <= at['#jhead']![1] + 1 && at['#jhead']![1] <= record[0] + 1, `the tabs: ${where}`);
+      assert.ok(at['#jhead']![1] <= record[0] + 1, `the head: ${where}`);
+      // Archive stands beside what it does, at the right, at every width.
+      assert.ok(at['#acts']![0] < at['#composer-sentence']![1] && at['#composer-sentence']![0] < at['#acts']![1], `one row: ${where}`);
+      const [words, archive] = [(await page.locator('#composer-sentence').boundingBox())!, (await page.locator('#archive-button').boundingBox())!];
+      assert.ok(archive.x >= words.x + words.width && archive.x + archive.width <= width, `Archive at the right: ${JSON.stringify([words, archive])} ${where}`);
+      assert.deepEqual(await tooWide(fx, '#composer'), [], where);
+      assert.equal(await page.locator('#planner').isVisible(), false, `the planning chat is in Job ▾: ${where}`);
       assert.ok(record[1] - record[0] >= 100 && record[1] <= at['#composer']![0] + 1 && at['#composer']![1] <= height, `the record: ${where}`);
       assert.ok(at['#last-review']![1] <= at['#streamwrap']![0] + 1, `the Result above the Stream: ${where}`);
       assert.deepEqual(await tooWide(fx, '#last-review'), [], where);
@@ -629,6 +648,9 @@ browserTest('job page: a completed workflow of 20 steps opens at its Result of 2
       const [node, box] = [document.querySelector(target)!.getBoundingClientRect(), document.getElementById('job-scroll')!.getBoundingClientRect()];
       return node.bottom > box.top && node.bottom <= box.bottom + 1;
     }, selector);
+    // The steps are folded, and the row says how much there is to read.
+    const steps = page.locator('#stream .rhead');
+    assert.deepEqual([await steps.getAttribute('aria-expanded'), await page.locator('#stream li.e').count(), await page.locator('#composer-sentence b').innerText()], ['false', 0, 'Read: 2 comments in 1 step.']);
     // The keyboard goes on from the Result to its end, and to the end of the Stream.
     await panel.focus();
     for (let presses = 0; presses < 30 && !(await endsInSight('#last-review .summary:last-child')); presses += 1) {
@@ -637,13 +659,22 @@ browserTest('job page: a completed workflow of 20 steps opens at its Result of 2
     }
     assert.equal(await endsInSight('#last-review .summary:last-child'), true, `the end of the Result at ${width} x ${height}`);
     await page.keyboard.press('End');
-    await eventually(() => endsInSight('#stream li.e:last-child'), true);
+    await eventually(() => endsInSight('#streamwrap'), true);
     // The question before Archive stands at the end of the record, with both answers in its window.
     await page.locator('#archive-button').click();
     await eventually(() => endsInSight('#confirm-ok'), true);
     await eventually(() => endsInSight('#confirm-cancel'), true);
     assert.equal(await page.locator('#job-scroll > #stream-confirm-slot > #confirm').count(), 1);
     await page.locator('#confirm-cancel').click();
+    // The line of the first step opens the steps by keyboard and leads to its visit.
+    await panel.getByRole('link', { name: 'Read part 1: 2 comments' }).focus();
+    await page.keyboard.press('Enter');
+    await eventually(() => page.evaluate(() => document.activeElement?.querySelector('[data-own-step]')?.getAttribute('data-own-step') ?? ''), OWN_IDS[0]!);
+    assert.equal(await steps.getAttribute('aria-expanded'), 'true');
+    const [visit, frame] = [page.locator('#stream li.e:focus'), (await page.locator('#job-scroll').boundingBox())!];
+    const place = (await visit.boundingBox())!;
+    assert.ok(place.y >= frame.y - 1 && place.y < frame.y + frame.height, `the visit is in sight: ${JSON.stringify([place, frame])} at ${width} x ${height}`);
+    assert.deepEqual(await visit.locator('.finding .kind').allTextContents(), ['Change']);
     // The list stays open for the next size otherwise.
     await page.getByRole('button', { name: 'Show fewer steps' }).click();
   }
@@ -664,6 +695,30 @@ browserTest('job page: a completed workflow of 20 steps opens at its Result of 2
     assert.ok(line.cut && line.ellipsis === 'ellipsis' && line.lines < 2, `one line: ${where}`);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), where);
     await card.getByRole('button', { name: 'Results' }).waitFor();
+  }
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: the old addresses of the tabs of a running workflow without an Implementer lead to its one view in the same entry of the history, and c and m do nothing there', async (fx) => {
+  await writeOwnSteps(fx);
+  const { page } = fx;
+  const entries = (): Promise<number> => page.evaluate(() => history.length);
+  for (const screen of ['changes', 'mr']) {
+    await fx.open('board');
+    await fx.open(`${WS}/${OWN_TICKET}`);
+    await eventually(() => page.getByRole('tab').count(), 0);
+    await fx.open('board');
+    const before = await entries();
+    await fx.open(`${WS}/${OWN_TICKET}/${screen}`);
+    await eventually(() => page.evaluate(() => location.hash), `#${WS}/${OWN_TICKET}`);
+    await eventually(() => page.locator('#scrStream').isVisible(), true);
+    assert.deepEqual([await page.getByRole('tab').count(), await page.locator('#scrChanges').isVisible(), await page.locator('#scrMr').isVisible(), await entries() - before], [0, false, false, 1], screen);
+    await page.keyboard.press('c');
+    await page.keyboard.press('m');
+    assert.deepEqual([await page.evaluate(() => location.hash), await page.locator('#scrStream').isVisible()], [`#${WS}/${OWN_TICKET}`, true], screen);
+    // Back does not visit the old address.
+    await page.goBack();
+    await eventually(() => page.evaluate(() => location.hash), '#board');
   }
   assert.deepEqual(fx.problems, []);
 });
@@ -709,7 +764,7 @@ browserTest('job page: a long record opens at its end while the job works, at th
   await writeLong(fx, 'SF-L1', JOBS.working);
   await writeLong(fx, 'SF-L2', JOBS.gate, {}, [{ ts: '2026-11-01T14:00:00.000Z', iteration: 0, state: { from: 'awaiting_review', to: 'needs_human', error: { code: 'gate_rounds', message: 'Codex asked for fixes 2 times, the limit.' } } }]);
   await writeLong(fx, 'SF-L3', JOBS.working, { state: 'paused' }, [{ ts: '2026-11-01T14:00:00.000Z', iteration: 0, state: { from: 'working', to: 'paused' } }]);
-  await writeOwnSteps(fx);
+  await writeOwnSteps(fx, { ...TWENTY_STEPS, implementer: true });
   await fx.open(`${WS}/SF-L1`);
   await opened(fx);
   assert.deepEqual([await atEnd(fx), await scrollTop(fx) > 0, await newEntries(fx).isVisible()], [true, true, false]);
@@ -1029,7 +1084,7 @@ for (const elsewhere of [false, true]) {
   browserTest(`job page: a reader partway through the card of a long question stays at that question when the job asks a later one ${elsewhere ? 'while another tab is open' : 'at once'}; Go to it leads to the later one`, async (fx) => {
     const { page } = fx;
     await page.setViewportSize({ width: 390, height: 844 });
-    await writeOwnSteps(fx);
+    await writeOwnSteps(fx, { ...TWENTY_STEPS, implementer: elsewhere });
     const running = (await fx.jobs.read(WS, OWN_TICKET))!;
     const time = (minute: number): string => `2026-11-01T11:${String(minute).padStart(2, '0')}:00.000Z`;
     const ask = async (minute: number, message: string): Promise<void> => {

@@ -1226,18 +1226,21 @@ test('archived run: the page of results shows each step open in its order, with 
   assert.equal(shown.getAttribute('aria-label'), 'Archived run');
   await answer(asked()[0]!, 200, resultsOf([
     saved('theme', { summary: 'A **calm** letter.', status: 'fail', error: 'It asks for 2 changes.', changes_requested: 2, findings: [says('[change] Shorten it.'), says('[change] Name the place.')], left_out: 1, files: [{ path: 'letter.md', bytes: 12 }] }),
-    saved('read_it', { summary: 'Fine.', findings: [says('[question] Who reads it?')], left_out: 3 }), saved('like_it', { summary: 'Too loud.', status: 'fail', error: 'The answer is No.', answer: 'no' }), saved('send_it', { answer: 'yes' }),
+    saved('read_it', { summary: 'Fine.', findings: [says('[question] Who reads it?'), says('[follow_up] Name the reader.'), says('No mark here.')], left_out: 3 }), saved('like_it', { summary: 'Too loud.', status: 'fail', error: 'The answer is No.', answer: 'no' }), saved('send_it', { answer: 'yes' }),
     gap('extra', 'left_out'), saved('draw', { summary: 'one\ntwo', exit_code: 0, files: [{ path: 'art/cover.png', bytes: 2048 }] }), saved('count', { summary: 'Not found.', status: 'fail', error: 'It ended with exit code 3.', exit_code: 3 }),
     saved('stop_it', { status: 'fail', error: 'It was cut off.', exit_code: null }), gap('listen', 'unavailable'), gap('ending', 'not_run'),
   ]));
   assert.deepEqual([shown.querySelector('h2')!.textContent, shown.querySelector('.crumbs')!.textContent, /^The run started 2026-11-01 \d\d:\d\d.* in app; the job is archived\.$/u.test(shown.querySelector('.lede')!.textContent)], ['T-1: results of an archived run', 'Board›T-1', true]);
   assert.deepEqual(stepsShown(shown), [
-    ['theme', 'Theme asks for 2 changes'], ['read_it', 'Read it 1 comment'], ['like_it', 'Like it You said No'], ['send_it', 'Send it You said Yes'], ['extra', 'Extra Left out.'], ['draw', 'Draw exit code 0'],
+    ['theme', 'Theme asks for 2 changes'], ['read_it', 'Read it 3 comments'], ['like_it', 'Like it You said No'], ['send_it', 'Send it You said Yes'], ['extra', 'Extra Left out.'], ['draw', 'Draw exit code 0'],
     ['count', 'Count failed: It ended with exit code 3. · exit code 3'], ['stop_it', 'Stop it failed: It was cut off. · no exit code'], ['listen', 'Listen Result is unavailable.'], ['ending', 'Ending Did not run.'],
   ]);
   const block = (step: string): FakeElement => shown.querySelector(`[data-own-step="${step}"]`)!;
   assert.deepEqual([block('theme').querySelector('.summary')!.textContent, block('like_it').querySelector('.summary')!.textContent, block('draw').querySelector('pre.raw')!.textContent, block('count').querySelector('pre.raw')!.textContent], ['A calm letter.', 'Too loud.', 'one\ntwo', 'Not found.']);
-  assert.deepEqual([block('theme').querySelectorAll('.findings .problem').map((node) => node.textContent), block('theme').querySelector('.path')!.textContent], [['[change] Shorten it.', '[change] Name the place.'], 'src/letter.ts:3']);
+  // The kind of a comment is a tag, in place of the mark and the severity.
+  const comments = (step: string): Array<Array<string | undefined>> => block(step).querySelectorAll('li.finding').map((node) => ['.kind', '.sev', '.problem'].map((selector) => node.querySelector(selector)?.textContent));
+  assert.deepEqual([comments('theme'), block('theme').querySelector('.path')!.textContent], [[['Change', undefined, 'Shorten it.'], ['Change', undefined, 'Name the place.']], 'src/letter.ts:3']);
+  assert.deepEqual(comments('read_it'), [['Question', undefined, 'Who reads it?'], ['Follow-up', undefined, 'Name the reader.'], [undefined, 'advice', 'No mark here.']]);
   assert.deepEqual([block('theme'), block('read_it'), block('draw')].map((node) => /\d+ more .*$/u.exec(node.textContent)?.[0]), ['1 more comment was left out.', '3 more comments were left out.', undefined]);
   // Each file is read of this run and this visit.
   assert.deepEqual(files().map((query) => [query.get('run'), query.get('attempt'), query.get('iteration'), query.get('path')]), [[RUN, VISIT, '0', 'letter.md'], [RUN, VISIT, '0', 'art/cover.png']]);

@@ -374,7 +374,9 @@ test('a workspace\'s own steps (SF-528): a group per step before the Claude revi
   assert.deepEqual(attempts.map((item) => [item.dataset.attempt, item.querySelector('.verdict')!.textContent, item.querySelector('.fid')!.textContent]), [
     ['20261211T101600000Z-00000021', 'findings', 'iteration 1'], ['20261211T102100000Z-00000023', 'pass', 'iteration 2'],
   ]);
-  assert.deepEqual(attempts[0]!.querySelectorAll('.problem li.finding').map((item) => item.querySelector('.problem')!.textContent), ['[change] Say why.', '[question] Why?']);
+  assert.deepEqual(attempts[0]!.querySelectorAll('.problem li.finding').map((item) => [item.querySelector('.kind')?.textContent, item.querySelector('.sev'), item.querySelector('.problem')!.textContent]), [
+    ['Change', null, 'Say why.'], ['Question', null, 'Why?'],
+  ]);
   // The heading names the step in words; its id is not written anywhere in the group.
   assert.ok(!blocks[0]!.textContent.includes('human_review'));
   assert.equal(page.$('review-results-title').textContent, 'Review results (5 attempts)');
@@ -553,6 +555,18 @@ test('a last-review finding at "./src/b.ts" is shown as stored, and its link ope
   const page = await openJob(detail([result('last_review', '20261211T103000000Z-00000005', 2, 'pass', [finding('advice', './src/b.ts', 7, '[change] Rename.', 'last_review')], { role: 'advisory' })]));
   const link = section(page).querySelector('.pathlink')!;
   assert.deepEqual([link.dataset.cfile, link.dataset.cit, link.dataset.cline, link.textContent], ['src/b.ts', '2', '7', './src/b.ts']);
+});
+
+test('a saved comment of a step or of the last review shows its kind once as a tag, without the mark and the severity; one without a mark and the findings of the other steps stay as they are', async () => {
+  const texts = [finding('major', 'src/b.ts', 7, '[follow_up] Rename.'), finding('advice', null, null, '[other] No kind.'), finding('nit', null, null, 'Plain [change] text.'), finding('advice', null, null, '[question] Why [question]?')];
+  const own = { ...result('skill', '20261211T102900000Z-00000004', 2, 'pass', texts, { role: 'advisory' }), step_id: 'read' };
+  const page = await openJob(detail([own, result('last_review', '20261211T103000000Z-00000005', 2, 'pass', texts, { role: 'advisory' }), result('claude_review', '20261211T103100000Z-00000006', 2, 'findings', texts)]));
+  const drawnIn = (step: string): Array<Array<string | undefined>> => section(page).querySelector(`[data-step="${step}"]`)!.querySelectorAll('.problem li.finding')
+    .map((item) => [item.querySelector('.kind')?.textContent, item.querySelector('.sev')?.textContent, item.querySelector('.problem')!.textContent]);
+  // By severity, as before.
+  assert.deepEqual(drawnIn('skill'), [['Follow-up', undefined, 'Rename.'], [undefined, 'nit', 'Plain [change] text.'], [undefined, 'advice', '[other] No kind.'], ['Question', undefined, 'Why [question]?']]);
+  assert.deepEqual(drawnIn('last_review'), drawnIn('skill').map(([kind, severity, text]) => [kind, severity, `${text} (claude)`]));
+  assert.deepEqual(drawnIn('claude_review'), [[undefined, 'major', '[follow_up] Rename. (claude)'], [undefined, 'nit', 'Plain [change] text. (claude)'], [undefined, 'advice', '[other] No kind. (claude)'], [undefined, 'advice', '[question] Why [question]? (claude)']]);
 });
 
 test('the Review results section is hidden for a legacy detail without results and for a job with none; a detail event that changes nothing leaves it as drawn', async () => {
@@ -2231,6 +2245,49 @@ test('a new entry of the Stream and a new result redraw the lists around the sam
   await answer(files, files.reads('download')[0]!, 200, new Blob(['RIFF'], { type: 'application/octet-stream' }));
   assert.deepEqual(files.saved.map((link) => [link.download, link.href, files.page.objectUrls.has(link.href)]), [['tone.wav', 'blob:fake/1', true]]);
   assert.deepEqual([files.page.revokedUrls, files.page.tick(10_000), files.page.revokedUrls], [files.page.revokedUrls, 1, ['blob:fake/1']]);
+});
+
+test('the Result, the opened steps and Review results each have controls of their own for one file: text opened in one place opens nowhere else, and all keep what is open over a redraw', async () => {
+  const saved = drawn(FIRST, [TONE, WORDS]);
+  const finished = (extra: object = {}): FilesDetail => {
+    const base = filesDetail(RUN, FIRST, [TONE, WORDS], { state: 'completed' });
+    return {
+      ...base, job: { ...base.job, iteration: 0, own_workflow: { result: 'Drawn.' }, ...extra }, review_results: [saved],
+      own_steps: { steps: [{ id: 'draw', kind: 'command', state: 'passed', visits: 1, edges: [] }], current: null, alone: true, visits: [{ step: 'draw', iteration: 0, attempt: FIRST, said: true }] },
+    } as unknown as FilesDetail;
+  };
+  const files = await openFiles(finished());
+  const { page } = files;
+  await files.entries(drawnEntry('0', FIRST, [TONE, WORDS]));
+  await answer(files, files.reads('info')[0]!, 200, TONES);
+  await answer(files, files.reads('info')[1]!, 200, TEXT);
+  // Review results stand in the Stream here, so the entry's own row is the one in the entry.
+  const places = (path: string): FakeElement[] => [page.$('last-review'), page.$('stream').querySelector('li.e'), page.$('review-results-body')]
+    .map((place) => place!.querySelectorAll('.step-file').find((one) => one.dataset.file === path)!);
+  // Review results stand folded with the steps, in front of their entries once these are open.
+  const group = (): FakeElement => page.$('stream').querySelector('li.round')!;
+  assert.deepEqual([group().classList.contains('open'), page.$('review-results').classList.contains('folded')], [false, true]);
+  group().querySelector('.rhead')!.click();
+  assert.deepEqual([page.$('review-results').classList.contains('folded'), page.$('review-results').parentNode === group(), page.$('review-results').hidden], [false, true, false]);
+
+  const [tones, texts] = [places(TONE.path), places(WORDS.path)];
+  assert.deepEqual([new Set(tones).size, new Set(texts).size, texts.map(controls)], [3, 3, Array.from({ length: 3 }, () => ['Download notes.txt', 'Read text of notes.txt'])]);
+  control(texts[0]!, 'Read text of notes.txt')!.click();
+  await answer(files, files.reads('preview')[0]!, 200, 'Hello');
+  player(tones[2]!).paused = false;
+  const open = (): Array<string | undefined> => places(WORDS.path).map((one) => one.querySelector('pre')?.textContent);
+  assert.deepEqual(open(), ['Hello', undefined, undefined]);
+  // A new entry and a new detail draw all three places again.
+  const card = page.$('last-review').children[0];
+  await files.entries(wordsEntry('1'));
+  await emit(page, finished({ completion_note: 'It stays.' }));
+  assert.notEqual(page.$('last-review').children[0], card, 'the Result was drawn again');
+  assert.deepEqual([open(), places(TONE.path).map((one, index) => one === tones[index]), places(WORDS.path).map((one, index) => one === texts[index]), player(tones[2]!).paused], [
+    ['Hello', undefined, undefined], [true, true, true], [true, true, true], false,
+  ]);
+  control(places(WORDS.path)[1]!, 'Read text of notes.txt')!.click();
+  await answer(files, files.reads('preview')[1]!, 200, 'Hello again');
+  assert.deepEqual(open(), ['Hello', 'Hello again', undefined]);
 });
 
 test('a download that finds the file gone changes the rows of both lists, also after a redraw, and saves nothing; after another failure only the row that asked says so and keeps its controls', async () => {

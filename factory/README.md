@@ -6207,7 +6207,7 @@ focus is on it, so the times move.
   *Restart or archive* (an outline button) at the job page's message box, where Restart… and Archive
   are (section Jobs, `sf reset` and Archive: the job leaves the board, its active Task file goes to
   the archive, the branch stays). A **Completed** card shows the result's last line or "Workflow completed."
-  It shows any note and has *Results*, the job's Stream. A **Pushed** card
+  It shows any note and has *Results*, the job's page at its Result. A **Pushed** card
   says "Pushed and waiting for merge", its merge request (`#N state` with the link), "N
   comments not sent" while the last review has comments neither sent nor dismissed
   (`pending_review_comments`), and *Discuss the result* while the planner can discuss it: the
@@ -6460,7 +6460,7 @@ the page goes back to the Board. **Keys** on the board: `j` and `k` move between
 once at a shared card, whose rows Tab reaches. Enter opens the focused card or row, expands or folds
 a queued row, or follows a question's chat link when it has one. The way back puts the focus on the
 card or the row that opened the job. `/` puts the focus in the search. On a job's page `s`, `c` and `m` switch to the Stream,
-Changes and Merge request. On the Stream `j` and `k` select an entry and `G` selects the last one.
+Changes and Merge request, except in a workflow without an Implementer, which has the Stream alone. On the Stream `j` and `k` select an entry and `G` selects the last one.
 Enter opens or closes it. Ctrl+Enter in the message box sends it. Escape closes an open confirmation.
 It goes back one level from Changes or Merge request to the job's Stream, or from the Stream or
 a planned ticket to the Board.
@@ -6799,8 +6799,23 @@ a header, then one scroll with all that the job has to read, then the composer a
   Restart do; "Running a workflow step" and "Workflow completed". These two, and a job that is
   paused, waits or has stopped before its first change, name no iteration and have no strip of
   stages.
-- **Result** appears above the Stream when a workflow without code completes. It shows how long the
-  workflow took, the result if there is one, and any completion note.
+  A verified workflow without an Implementer has no switch, in any state: `c` and `m` do nothing, and an
+  old address with `/changes` or `/mr` becomes the job's plain one in the same history entry once the
+  detail is there. Without a readable workflow and checkpoint the job keeps the switch.
+- **Result** appears above the Stream when a workflow without an Implementer completes. Its heading names
+  the step whose latest result has the last words ("Result: Structure"), with the facts of that visit: "the
+  last of N steps" with words, its comments, its cost, how long it ran, and for Codex its tokens in place of
+  dollars. What is not known is left out. Then come the words, the comments and the files of the same visit,
+  a line for each other step whose latest visit left comments ("Usability: 3 comments"), in the order of
+  the visits, and any completion note. The line is a link once the Stream has exactly that visit: it opens
+  "Workflow steps" and puts the focus on the entry. When no step has words, the card is called "Result" and
+  has the lines and the note. Without the verified workflow it shows how long the workflow took, the result
+  if there is one, and the note.
+  "Workflow steps" is folded when such a job is opened, and Review results stand in it. Turning Show
+  everything on opens it, turning it off leaves it as it is, and a redraw keeps the choice.
+- **The kind of a comment**: a saved comment of a workflow step or of the last review that begins with
+  `[change]`, `[question]` or `[follow_up]` shows the tag Change, Question or Follow-up in place of its
+  severity, and its text without the mark: in the Result, the Stream, Review results and an archived run.
 - **Stream**: one chronological list of the job, from SF-082's entries: the page reads
   `api/jobs/<ws>/<ticket>/stream?from=0`, then each `next` until `end`, and then follows the
   stream's `entries` events from the last `next`; a reconnect resumes at the next line to read, and
@@ -6873,7 +6888,9 @@ a header, then one scroll with all that the job has to read, then the composer a
   the branch, SF-200; the found line, or "No open merge request for branch …" alone, shows with the
   status), *Archive as merged…* and Archive (each asks first); `aborted`,
   `failed`: no message box, Restart… and Archive; `completed`: Archive… in Job ▾. A workflow without code also
-  shows its actions below the Stream. Before the first change the message box appears only for an answer. A confirmation opens
+  shows its actions below the Stream. Completed, it has one row there: "Read: 5 comments in 2 steps." ("Read: no
+  comments." without any; a saved result that cannot be read adds nothing), what Archive does and where the
+  results stay, and *Archive…* at the right. Its planning chat is in Job ▾. Before the first change the message box appears only for an answer. A confirmation opens
   at the end of the scroll, right above the composer (one of the Merge request screen in that
   screen), before anything is sent;
   under the composer's row, at a stop under the choices of the decision card, the outcome line and the warning
@@ -6894,7 +6911,7 @@ a header, then one scroll with all that the job has to read, then the composer a
   whose link is not recorded yet, the line "Planner session "…" runs; its link shows here once it
   first waits for you, …" and *Copy the message for the planner* unless it was started on this
   result. Then *Open the planning chat ↗* with a stored link, and the field *Planning chat link*.
-  On a ready job all of this is in Job ▾ too. There, *Planning chat link…* opens the field beside the menu with the
+  On a ready job, and on a completed verified workflow without an Implementer, all of this is in Job ▾ too. There, *Planning chat link…* opens the field beside the menu with the
   focus in it, and with Save, Remove (with a stored link) and Close. Its keys are those of a form. Escape
   closes it, gives the focus back to Job ▾ and keeps what was typed. Leaving the job's page closes it too and
   keeps the text. A pushed job's card offers *Discuss the result* (section Dashboard,
@@ -7028,7 +7045,12 @@ Endpoints under `/d/<token>/`. The read endpoints are GET only (anything else `4
 HEAD and OPTIONS never act); `api/workspaces` and `api/tickets` list on GET and act on
 POST (anything else `405` with `Allow: GET, POST`). A verified workflow without an Implementer has
 `own_workflow: {result: string | null}` on `job` in the detail in any state. The `api/jobs` row has
-it only when completed. `result` is `null` when there is no text to show.
+it only when completed. `result` is `null` when there is no text to show. With a checkpoint of the same
+workflow the detail's `own_steps` has `alone: true` beside `steps` and `current` (`[]` and `null` where no
+list can be shown), and `visits`, the latest visit of each step that has a readable saved result, in the
+order in which they ran: `{step, iteration, attempt, said}`, where `said` is whether the result has last
+words. A job with workflow steps before Implement has neither field. An `own_step` entry of the Stream has
+the `attempt` of its visit when it shows files or saved comments.
 
 | Path | Answer |
 |---|---|

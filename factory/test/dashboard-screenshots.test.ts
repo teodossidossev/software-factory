@@ -91,8 +91,8 @@ const S6 = '#fixture/SF-6';
 const LANDING_MR = ['#software-factory/SF-6/mr', '#archive/software-factory/SF-6/2026-12-09T09%3A00%3A00.000Z/mr'];
 // The archived run of own steps, whose page shows their results.
 const RESULTS = '#archive/fixture/SF-36/2026-12-10T09%3A00%3A00.000Z/mr';
-// The jobs of a workspace's own steps, in PAGES order: the Stream of the running step, then the
-// completed workflow's Stream, Changes and Merge request view.
+// The jobs of a workspace's own steps, in PAGES order: the Stream of the running step, then the Result of
+// the completed workflow.
 const RUNNING_STEP = '#fixture/SF-17';
 const COMPLETED = '#fixture/SF-18';
 // The two stops of a workflow step's command.
@@ -106,7 +106,7 @@ const JUDGED = '#fixture/SF-30';
 const CAPPED = '#fixture/SF-31';
 // The stop after Implement whose step has saved its answer.
 const ANSWER_SAVED = '#fixture/SF-43';
-const OWN_WORKFLOW = [RUNNING_STEP, COMPLETED, `${COMPLETED}/changes`, `${COMPLETED}/mr`];
+const OWN_WORKFLOW = [RUNNING_STEP, COMPLETED];
 // The Stream of a handed-over job, whose panel takes a message.
 const HANDED_OVER = '#fixture/SF-11';
 // The Merge request screens of the four managed previews, in PAGES order.
@@ -194,8 +194,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The preparing job's strip shows how far the e2e run is (SF-6), and the job at work a long record
     // at its end with the message row in one line (SF-2); the job's screens and the
     // Merge request screen's layout also the Merge request screens of the four managed previews
-    // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
-    // what they draw of the jobs of own steps.
+    // (SF-11 to SF-14). The page's head, its screens and its rounds each show what they draw of the jobs
+    // of own steps, which have no Changes and no Merge request view.
     ['job-page.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, DRAFTS, ...LANDING_MR]],
     ['job-screens.ts', [...PLANS, J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ANSWER_SAVED, ...LANDING_MR, ...PREVIEW_MR]],
     // The row of steps in the head of every job, those of a workflow without an Implementer, and the
@@ -210,7 +210,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['round-causes.ts', [S3, S5]], ['watcher.ts', ['#stats', S3]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
     ['test-entries.ts', [S6]],
-    ['job-rounds.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, `${COMPLETED}/mr`, ...LANDING_MR, RESULTS, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
+    ['job-rounds.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, RESULTS, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
     ['routing.ts', ['#board', '#workflow', '#stats', J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
   for (const [name, hashes] of cases) {
@@ -1334,18 +1334,24 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   ]);
   assert.deepEqual(own.map((row) => typeof row.completion_note), ['undefined', 'string']);
   // The completed one has the last words of its last step, on the Board and on its page, which is
-  // ready once the Result, Archive and both steps of the Stream stand there, and the files of its
-  // command: the chart that has loaded, the player and the closed text. The others have the mark of a
-  // workflow without an Implementer on their page alone.
+  // ready once the Result with its two tagged comments, the link to the earlier step and the note stands
+  // over the folded steps and Archive, without tabs. The others have the mark of a workflow without an
+  // Implementer on their page alone.
   const [compared] = (jsonOf('/api/jobs/fixture/SF-18/stream', 'from=0') as StreamPage).entries.flatMap((entry) => (entry.t === 'own_step' && entry.step === 'compare_greetings' ? [entry.summary] : []));
   assert.ok(compared);
   assert.deepEqual(own.map((row) => row.own_workflow), [undefined, { result: compared }]);
   assert.deepEqual(['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-23', 'SF-47', 'SF-30', 'SF-31', 'SF-1'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).job.own_workflow), [{ result: null },{ result: compared }, { result: null }, { result: null }, { result: null }, { result: null }, { result: null }, { result: null }, undefined]);
   assert.deepEqual([Date.parse(own[1]!.updated_at) - Date.parse(own[1]!.created_at), PAGES.get(COMPLETED)], [2 * 3600_000, {
-    selector: '#scrStream:has(#last-review[aria-label="Result"] .summary ~ .summary):has(#archive-button) #stream:has([data-own-step="read_greetings"]):has([data-own-step="compare_greetings"])'
-      + ':has([data-own-step="count_letters"] img[data-loaded]):has([data-own-step="count_letters"] audio):has([data-own-step="count_letters"] [aria-label="Read text of letters.csv"]) li.e',
-    text: 'Workflow completed',
+    selector: '#job:not(:has([role="tab"])) #scrStream:has(#last-review[aria-label="Result"] li.of-kind ~ li.of-kind):has(#last-review .also [data-own-jump])'
+      + ':has(#last-review .also ~ .summary):has(#archive-button) #stream > .round:not(.open) .rsum',
+    text: '4 of 5 steps done',
   }]);
+  // Each of these details has the mark and, beside a job with an Implementer, the latest saved visit of
+  // each step: of the completed one the answer said nothing, and every visit has its result.
+  const finished = jsonOf('/api/jobs/fixture/SF-18') as JobDetail;
+  assert.deepEqual(finished.own_steps!.visits!.map(({ step, said }) => [step, said]), [['read_greetings', true], ['count_letters', true], ['go_on', false], ['compare_greetings', true]]);
+  assert.deepEqual(finished.own_steps!.visits!.map(({ step, attempt }) => finished.review_results!.find((row) => row.step_id === step && row.attempt === attempt)?.findings.length), [3, 0, 0, 2]);
+  assert.deepEqual(['SF-17', 'SF-18', 'SF-19', 'SF-20', 'SF-23', 'SF-47', 'SF-30', 'SF-31', 'SF-1'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).own_steps?.alone), [...Array.from({ length: 8 }, () => true), undefined]);
   // Its command's files: the Stream, the result and step_files name one session, under which each file
   // says what it is; the chart and the text open, and the text has the size that the row says. The
   // sound's bytes and any other address have no reply.

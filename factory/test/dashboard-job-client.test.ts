@@ -3453,6 +3453,203 @@ test('job client: the Result comes with the end of the workflow while the page i
   assert.deepEqual([actLabels(page), menuLabels(page)], [[], ['Archive…']]);
 });
 
+// ---------- The Result of a verified workflow without an Implementer ----------
+
+// One saved visit of a step: its attempt number, its comments, and what else its result has. words says
+// whether the visit left last words; lost: the detail has no saved result of it.
+interface SavedVisit { step: string; n: number; words?: boolean; comments?: string[]; files?: string[]; command?: boolean; metrics?: Record<string, unknown>; lost?: boolean }
+const attemptOf = (n: number): string => `20261101T10${String(n).padStart(2, '0')}00000Z-${String(n).padStart(8, '0')}`;
+const visitResult = ({ step, n, comments = [], files, command = false, metrics = {} }: SavedVisit): Record<string, unknown> => ({
+  schema_version: 1, step: 'skill', step_id: step, attempt: attemptOf(n), iteration: 0, status: 'pass', reason: null, classic_reason: null, reused_from: null,
+  findings: comments.map((text) => ({ severity: 'advice', path: 'notes.md', line: 2, text, source: step })), omissions: [], evidence: [],
+  metrics: { seconds: null, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'advisory', ...metrics },
+  own: { error: null, ...(command ? { exit_code: 0 } : {}), ...(files === undefined ? {} : { files: files.map((path) => ({ path, bytes: 5 })) }) },
+});
+// The detail of such a workflow. visits are the latest ones of their steps in the order they ran, and
+// older are saved results that the server names no visit for.
+function aloneDetail(state: string, visits: SavedVisit[], result: string | null, extra: Record<string, unknown> = {}, older: Array<Record<string, unknown>> = []): Detail {
+  const shown = ownDetail(state, visits.map(({ step }) => ownStep(step, 'skill', 'passed')), null, { own_workflow: { result }, ...extra }) as unknown as { own_steps: Record<string, unknown> };
+  Object.assign(shown.own_steps, { alone: true, visits: visits.map(({ step, n, words = false }) => ({ step, iteration: 0, attempt: attemptOf(n), said: words })) });
+  const latest = Object.fromEntries(visits.filter(({ files, lost }) => files !== undefined && lost !== true).map(({ step, n }) => [step, attemptOf(n)]));
+  return Object.assign(shown, { review_results: [...older, ...visits.filter(({ lost }) => lost !== true).map(visitResult)], step_files: { latest } }) as unknown as Detail;
+}
+const resultHead = (page: Page): string[] => ['.bh', '.bh .light'].map((selector) => resultPanel(page).querySelector(selector)?.textContent ?? '');
+const resultComments = (page: Page): Array<Array<string | undefined>> => resultPanel(page).querySelectorAll('li.finding').map((item) => [item.querySelector('.kind')?.textContent, item.querySelector('.sev')?.textContent, item.querySelector('.problem')!.textContent]);
+const resultFiles = (page: Page): Array<string | undefined> => resultPanel(page).querySelectorAll('.step-file').map((row) => row.dataset.file);
+const alsoLines = (page: Page): string[] => resultPanel(page).querySelectorAll('.also').map((line) => line.textContent);
+const row = (page: Page): string[] => texts(page.$('composer-sentence'));
+const ARCHIVE_LINE = 'Archive takes it off the Board. The results stay in Stats, under Tickets.';
+
+test('job client: the Result of a workflow without an Implementer is the latest visit with last words, with its own comments and files; an older visit of the step and an answer after it add nothing', async () => {
+  const older = visitResult({ step: 'draw', n: 1, comments: ['[change] An old one.', '[change] Another old one.', '[question] And one more?'] });
+  const page = await openJob(aloneDetail('completed', [
+    { step: 'theme', n: 2, words: true, comments: ['[change] Name it.'] },
+    { step: 'draw', n: 3, words: true, comments: ['[follow_up] Draw a second one.', 'A plain remark.'], files: ['sketch.txt'], metrics: { cost_usd: 0.51, seconds: 118 } },
+    { step: 'like_it', n: 4 },
+  ], 'The second drawing.\n\nIt is lighter.', {}, [older]));
+  assert.deepEqual(resultHead(page), ['Result: Drawthe last of 2 steps · 2 comments · $0.51 · 2 min', 'the last of 2 steps · 2 comments · $0.51 · 2 min']);
+  assert.deepEqual([resultPanel(page).querySelectorAll('.summary').map((node) => node.textContent), resultComments(page), resultFiles(page), alsoLines(page)], [
+    ['The second drawing.\n\nIt is lighter.'], [['Follow-up', undefined, 'Draw a second one.'], [undefined, 'advice', 'A plain remark.']], ['sketch.txt'], ['Theme: 1 comment'],
+  ]);
+  assert.deepEqual(row(page), ['Read: 3 comments in 2 steps.', ARCHIVE_LINE]);
+  assert.doesNotMatch(page.$('job').textContent, /Workflow completed in/u);
+  assert.equal(headWord(page), 'Results');
+});
+
+test('job client: the facts beside the Result are those of its visit, and what is not known is left out; Codex has its tokens and no dollars', async () => {
+  const tokens = { input: 1050, cached_input: 640, output: 150 };
+  for (const [visit, facts] of [
+    [{}, 'the last of 1 step · no comments'],
+    [{ comments: ['One.'], metrics: { seconds: 20 } }, 'the last of 1 step · 1 comment · 20 s'],
+    [{ metrics: { executor: 'codex', tokens, cost_usd: 0.4, seconds: 420 } }, 'the last of 1 step · no comments · 7 min · Codex: 1,050 in, 640 cached, 150 out tokens'],
+    [{ metrics: { executor: 'codex' } }, 'the last of 1 step · no comments · Codex'],
+    // A command gives neither comments nor a cost.
+    [{ command: true, metrics: { seconds: 60 } }, 'the last of 1 step · 1 min'],
+    // The Board has the words, and the saved result cannot be read any more.
+    [{ lost: true }, 'the last of 1 step'],
+  ] as Array<[Partial<SavedVisit>, string]>) {
+    const page = await openJob(aloneDetail('completed', [{ step: 'draw', n: 1, words: true, ...visit }], 'Drawn.'));
+    assert.equal(resultHead(page)[1], facts);
+    // Without the saved result there is no comment that can be read.
+    assert.deepEqual(row(page), [visit.comments === undefined ? 'Read: no comments.' : 'Read: 1 comment in 1 step.', ARCHIVE_LINE], facts);
+  }
+});
+
+test('job client: when the latest step left no words the one before it is the Result; every other step with comments has its line in the order of the visits, and together they are the reading count', async () => {
+  const words: SavedVisit = { step: 'theme', n: 1, words: true, comments: ['Name it.'] };
+  for (const [last, lines, read] of [
+    [{ step: 'draw', n: 2, files: ['a.txt'] }, [], 'Read: 1 comment in 1 step.'],
+    [{ step: 'draw', n: 2, comments: ['One.', 'Two.'] }, ['Draw: 2 comments'], 'Read: 3 comments in 2 steps.'],
+    // The comments of the other visits still count when the saved result of one cannot be read.
+    [{ step: 'draw', n: 2, comments: ['One.'], lost: true }, [], 'Read: 1 comment in 1 step.'],
+  ] as Array<[SavedVisit, string[], string]>) {
+    const page = await openJob(aloneDetail('completed', [words, last], 'A theme.'));
+    assert.deepEqual([resultHead(page)[1], resultComments(page).length, resultFiles(page), alsoLines(page), row(page)], ['the last of 1 step · 1 comment', 1, [], lines, [read, ARCHIVE_LINE]], JSON.stringify(last));
+  }
+  // So do those behind a line when the result of the shown visit is the one that cannot be read.
+  const gone = await openJob(aloneDetail('completed', [words, { step: 'draw', n: 2, words: true, comments: ['One.'], lost: true }], 'Drawn.'));
+  assert.deepEqual([resultHead(gone)[1], resultComments(gone).length, alsoLines(gone), row(gone)], ['the last of 2 steps', 0, ['Theme: 1 comment'], ['Read: 1 comment in 1 step.', ARCHIVE_LINE]]);
+  const three: SavedVisit[] = [{ step: 'usability', n: 1, words: true, comments: ['A.', 'B.', 'C.'] }, { step: 'structure', n: 2, words: true, comments: ['D.', 'E.'] }, { step: 'tone', n: 3, comments: ['F.'] }];
+  const page = await openJob(aloneDetail('completed', three, 'It holds.'));
+  assert.deepEqual([resultHead(page)[0], resultComments(page).length, alsoLines(page), row(page)[0]], ['Result: Structurethe last of 2 steps · 2 comments', 2, ['Usability: 3 comments', 'Tone: 1 comment'], 'Read: 6 comments in 3 steps.']);
+  // No step said anything: the card has a line for each step with comments, and then the note.
+  const note = completedStays('/wt/T-1', 'T-1-demo', 'the worktree has local files or changes');
+  const silent = await openJob(aloneDetail('completed', [{ step: 'usability', n: 1, comments: ['A.'] }, { step: 'structure', n: 2 }, { step: 'tone', n: 3, comments: ['B.', 'C.'] }], null, { completion_note: note }));
+  assert.deepEqual([resultTexts(silent), row(silent)[0]], [['Result', 'Usability: 1 comment', 'Tone: 2 comments', note], 'Read: 3 comments in 2 steps.']);
+  assert.equal(silent.$('job-scroll').scrollTop, 0);
+});
+
+test('job client: the row of a finished workflow says what there is to read and what Archive does; Archive asks first, its outcome says where the results are, and no page of them opens by itself', async () => {
+  const visits = [{ step: 'usability', n: 1, words: true, comments: ['A.', 'B.', 'C.'] }, { step: 'structure', n: 2, words: true, comments: ['D.', 'E.'] }];
+  const page = await openJob(aloneDetail('completed', visits, 'It holds.'));
+  assert.deepEqual([row(page), actButtons(page), page.$('composer').classList.contains('done-row'), page.$('msg').hidden], [['Read: 5 comments in 2 steps.', ARCHIVE_LINE], [['Archive…', 'btn primary']], true, true]);
+  assert.deepEqual(menuLabels(page), ['Archive…']);
+  page.$('archive-button').click();
+  await page.flush();
+  assert.deepEqual([page.$('confirm').hidden, posts(page, 'archive').length], [false, 0]);
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.equal(posts(page, 'archive').length, 1);
+  posts(page, 'archive')[0]!.respond(200, { ok: true, result: { branch: 'T-1-demo', completed: true, archived: 'jobs/app/T-1.20261101T110000Z' } });
+  await page.flush();
+  assert.equal(page.$('action-status').textContent, "Archived the job's record in jobs/app/T-1.20261101T110000Z. Its results stay in Stats, under Tickets.");
+  assert.equal(page.location.hash.startsWith('#archive/'), false);
+  // A job in any other state has its own row.
+  const running = await openJob(aloneDetail('running_step', visits, null));
+  assert.deepEqual([running.$('composer').classList.contains('done-row'), /Read:/u.test(running.$('composer').textContent)], [false, false]);
+});
+
+test('job client: a finished workflow has its planning chat in Job ▾, whose editor saves, and nothing of it at the lower edge; without the mark of a verified workflow it stays below the Stream', async () => {
+  const planner = { owner: 'chatgpt', chat: 'https://chatgpt.com/c/abc', discuss: null };
+  const visits = [{ step: 'usability', n: 1, words: true, comments: ['A.'] }];
+  const page = await openJob(aloneDetail('running_step', visits, null, { planner }));
+  assert.deepEqual([page.$('planner').hidden, menuLabels(page).includes('Planning chat link…')], [false, false]);
+  await show(page, aloneDetail('completed', visits, 'It holds.', { planner }));
+  assert.deepEqual([page.$('planner').hidden, page.$('planner').children.length, row(page), actLabels(page)], [true, 0, ['Read: 1 comment in 1 step.', ARCHIVE_LINE], ['Archive…']]);
+  assert.deepEqual([menuLabels(page), links(jobMenu(page)).map(([text, href]) => [text, href])], [['Archive…', 'Open the planning chat ↗', 'Planning chat link…'], [['Open the planning chat ↗', 'https://chatgpt.com/c/abc']]]);
+  openEditor(page);
+  assert.deepEqual([page.document.activeElement, page.$('job-chat-input').value], [page.$('job-chat-input'), 'https://chatgpt.com/c/abc']);
+  page.$('job-chat-input').value = 'https://chatgpt.com/c/ok';
+  chatEditor(page)!.querySelector('[data-act="chat-save"]')!.click();
+  await page.flush();
+  assert.deepEqual(posted(page), [['api/tickets/app/T-1/chat', { url: 'https://chatgpt.com/c/ok' }]]);
+  page.requests.find((request) => request.method === 'POST')!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-1', planning_chat: 'https://chatgpt.com/c/ok' } });
+  await page.flush();
+  assert.deepEqual([links(jobMenu(page)).map(([, href]) => href), page.$('planner').hidden], [['https://chatgpt.com/c/ok'], true]);
+  const unverified = await openJob(ownDetail('completed', DONE, null, { own_workflow: { result: 'Both are warm.' }, planner }));
+  assert.deepEqual([unverified.$('planner').hidden, unverified.$('planner').querySelector('#job-chat-input') !== null, menuLabels(unverified)], [false, true, ['Archive…']]);
+});
+
+const noTabs = (page: Page): unknown[] => [tabs(page).length, page.$('jhead').querySelector('[role="tablist"]'), shownScreens(page), page.location.hash];
+const NO_TABS = [0, null, ['scrStream'], '#app/T-1'];
+
+test('job client: a verified workflow without an Implementer has no tabs in any state, and its tab keys do nothing; at its root, or with every step off, it has no steps to show or to count', async () => {
+  const running = [ownStep('theme', 'skill', 'passed'), ownStep('draw', 'skill', 'running')];
+  const paused = { paused: { from: 'running_step', step: 'workflow_step', at: '2026-11-01T10:04:00.000Z' } };
+  const stopped = { error: { code: 'own_command_failed', message: 'It stopped.' } };
+  const entries = [{ k: '0', ts: '2026-11-01T10:00:00.000Z', it: 0, who: 'factory', t: 'note', text: 'The workflow begins.' }];
+  for (const [state, extra] of [['running_step', {}], ['paused', paused], ['needs_human', stopped], ['completed', {}]] as Array<[string, Record<string, unknown>]>) {
+    for (const steps of [running, []]) {
+      const current = steps.length === 0 || state === 'completed' ? null : 1;
+      const shown = ownDetail(state, steps, current, extra) as unknown as { own_steps: Record<string, unknown> };
+      Object.assign(shown.own_steps, { alone: true, visits: [] });
+      const page = await openJob(shown as unknown as Detail, (path) => (/\/stream\?from=0$/u.test(path) ? { entries, next: 1, end: true } : undefined));
+      const what = `${state} with ${steps.length} steps`;
+      assert.deepEqual(noTabs(page), NO_TABS, what);
+      const reads = page.requests.length;
+      page.key('c');
+      page.key('m');
+      await page.flush();
+      assert.deepEqual([noTabs(page), page.pushed.length, page.requests.length], [NO_TABS, 0, reads], what);
+      const groups = page.$('stream').querySelectorAll('.rname').map((node) => node.textContent);
+      if (steps.length === 0) {
+        assert.deepEqual([page.document.getElementById('job-own-steps'), page.$('jhead').querySelector('.strip'), facts(page).filter((fact) => /Round|step/u.test(fact)), page.$('stream').querySelector('.rsum')?.textContent ?? ''], [null, null, [], ''], what);
+        assert.doesNotMatch(page.$('job').textContent, /\d+ of \d+ steps/u, what);
+      } else {
+        assert.deepEqual([ownRow(page).length, ownGroup(page)], [2, '1 of 2 steps done'], what);
+      }
+      assert.deepEqual(groups, ['Workflow steps'], what);
+    }
+  }
+});
+
+test('job client: without the mark of a verified workflow a finished one keeps the ordinary page: its tabs, its Result with the time it took and the notice on its merge request address; so does a workflow with a reader before Implement', async () => {
+  const page = await openJob(ownDetail('completed', DONE, null, { own_workflow: { result: 'Both are warm.' } }), undefined, undefined, [], '/mr');
+  assert.deepEqual([tabs(page).map((tab) => tab.dataset.goto), shownScreens(page), page.location.hash, page.$('scrMr').querySelector('.mr-none b')!.textContent], [['stream', 'changes', 'mr'], ['scrMr'], '#app/T-1/mr', 'No merge request']);
+  tabOf(page, 'stream').click();
+  assert.deepEqual([resultTexts(page), row(page), page.$('composer').classList.contains('done-row')], [['ResultWorkflow completed in 5 min.', 'Both are warm.'], ['Workflow completed.'], false]);
+  // A checkpoint that cannot be read gives no steps at all.
+  const bare = await openJob(detail(job('completed', { iteration: 0, own_workflow: { result: null } })));
+  assert.deepEqual([tabs(bare).length, resultTexts(bare)], [3, ['ResultWorkflow completed in 5 min.']]);
+  const reader = await openJob(ownDetail('running_step', [ownStep('read_notes', 'skill', 'running')], 0), (path) => (path.endsWith('/changes') ? { base: { ref: 'main', commit: null }, iterations: [] } : undefined), undefined, [], '/changes');
+  assert.deepEqual([tabs(reader).map((tab) => tab.dataset.goto), shownScreens(reader)], [['stream', 'changes', 'mr'], ['scrChanges']]);
+  reader.key('m');
+  assert.deepEqual([shownScreens(reader), reader.location.hash], [['scrMr'], '#app/T-1/mr']);
+});
+
+test('job client: an old address of a tab of a workflow without an Implementer leads to its one view in the same entry of the history once the detail is there, and the read of the tab that still runs shows nothing', async () => {
+  for (const [screen, read] of [['/changes', 'changes'], ['/mr', 'mr-view']] as const) {
+    // The Board's row has no mark yet, so the tab opens first; for the merge request the job says that it has one.
+    const shown = aloneDetail('running_step', [{ step: 'theme', n: 1, words: true }], null);
+    const before = detail(shown.job, { mr: true, iterations: [iteration(1)] });
+    const page = await openJob(before, undefined, undefined, [], screen);
+    assert.deepEqual([shownScreens(page), page.location.hash, tabs(page).length], [[screen === '/mr' ? 'scrMr' : 'scrChanges'], `#app/T-1${screen}`, 3]);
+    const pending = page.requests.filter((request) => request.method === 'GET' && request.path.includes(`/${read}`)).at(-1);
+    assert.notEqual(pending, undefined, `the tab ${read} is being read`);
+    await show(page, shown);
+    assert.deepEqual([noTabs(page), page.pushed], [NO_TABS, []], screen);
+    assert.deepEqual([page.$('scrChanges').children.length, page.$('scrMr').children.length], [0, 0]);
+    pending!.respond(200, read === 'changes' ? { base: { ref: 'main', commit: null }, iterations: [{ number: 1, commit: null, files: [] }] } : { title: 'An old title', body: 'An old text' });
+    await page.flush();
+    assert.deepEqual([noTabs(page), page.$('scrChanges').textContent, page.$('scrMr').textContent], [NO_TABS, '', ''], screen);
+    // The address typed again while the page is open.
+    page.location.hash = `#app/T-1${screen}`;
+    page.window.dispatch('hashchange');
+    await page.flush();
+    assert.deepEqual([noTabs(page), page.pushed], [NO_TABS, []], screen);
+  }
+});
+
 test('job client: the actions of a workflow of own steps stand below the Stream in their order, the first one that is not dangerous as the main one and Abort last; at a stop its choices are in the card and the row has those of the Job menu, which keeps its own', async () => {
   const page = await openJob(ownDetail('running_step', PLACED, 2));
   const place = [ownStep('launch', 'command', 'running')];

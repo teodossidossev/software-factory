@@ -37,7 +37,7 @@ const LETTER_FILES: readonly StepFileFixture[] = [
 const LETTERS_SESSION = '20261210T104800000Z-00000002';
 // The last visit of each step that left files, for the detail of the job with this Stream.
 export const latestFiles = (stream: readonly StreamEntry[]): Pick<JobDetail, 'step_files'> => {
-  const visits = stream.flatMap((entry) => (entry.t === 'own_step' && entry.attempt !== undefined ? [[entry.step, entry.attempt]] : []));
+  const visits = stream.flatMap((entry) => (entry.t === 'own_step' && entry.attempt !== undefined && (entry.files ?? []).length > 0 ? [[entry.step, entry.attempt]] : []));
   return visits.length === 0 ? {} : { step_files: { latest: Object.fromEntries(visits) } };
 };
 // A read of one of a visit's files. The run is the job's own, which the caller compares.
@@ -55,10 +55,17 @@ const GO_ON_WORDS = [
 ].join('\n');
 export const COMPLETED_STREAM: StreamEntry[] = [
   { k: '0', ts: at('10:42'), it: 0, who: 'factory', t: 'state', from: 'starting', to: 'running_step', code: null, msg: null },
-  { k: '1', ts: at('10:48'), it: 0, who: 'claude', t: 'own_step', step: 'read_greetings', summary: 'The three greetings are a formal one, a casual one and one with the reader’s name.', comments: 0, to_fix: 0, error: null, findings: [] },
+  { k: '1', ts: at('10:48'), it: 0, who: 'claude', t: 'own_step', step: 'read_greetings', summary: 'The three greetings are a formal one, a casual one and one with the reader’s name.', comments: 3, to_fix: 0, attempt: '20261210T104200000Z-00000001', error: null, findings: [
+    { severity: 'advice', path: 'docs/greetings.md', line: 4, text: '[change] The formal greeting has two sentences. Keep the first one.', source: 'read_greetings' },
+    { severity: 'advice', path: 'docs/greetings.md', line: 9, text: '[question] Is the casual greeting meant for a letter too?', source: 'read_greetings' },
+    { severity: 'advice', path: null, line: null, text: '[follow_up] The list does not say which greeting is the oldest.', source: 'read_greetings' },
+  ] },
   { k: '2', ts: at('10:49'), it: 0, who: 'factory', t: 'own_step', step: 'count_letters', summary: LETTERS.map((row) => row.join(' ')).join('\n'), comments: 0, to_fix: 0, files: LETTER_FILES.map(({ path, bytes }) => ({ path, bytes })), attempt: LETTERS_SESSION, exit_code: 0, error: null, findings: [] },
   { k: '3', ts: at('10:52'), it: 0, who: 'you', t: 'own_step', step: 'go_on', summary: GO_ON_WORDS, comments: 0, to_fix: 0, answer: 'yes', error: null, findings: [] },
-  { k: '4', ts: at('10:59'), it: 0, who: 'codex', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 0, to_fix: 0, executor: 'codex', tokens: { input: 1050, cached_input: 640, output: 150 }, error: null, findings: [] },
+  { k: '4', ts: at('10:59'), it: 0, who: 'codex', t: 'own_step', step: 'compare_greetings', summary: 'The greeting with the reader’s name is the warmest and as short as the casual one.', comments: 2, to_fix: 0, attempt: '20261210T105200000Z-00000004', executor: 'codex', tokens: { input: 1050, cached_input: 640, output: 150 }, error: null, findings: [
+    { severity: 'advice', path: 'src/start/greeting-card.ts', line: 12, text: '[change] Say “Hello” alone when the name is missing. The card shows a comma with nothing after it.', source: 'compare_greetings' },
+    { severity: 'advice', path: 'src/menu.ts', line: 40, text: '[follow_up] The menu still has the formal greeting. Use the same one there.', source: 'compare_greetings' },
+  ] },
   { k: '5', ts: at('11:00'), it: 0, who: 'factory', t: 'state', from: 'running_step', to: 'completed', code: null, msg: null },
 ];
 
@@ -93,7 +100,7 @@ export const JUDGED_STREAM: StreamEntry[] = [
 // The steps of these jobs' workflows, by ticket, as the streams above leave them.
 const ownStep = (id: string, kind: OwnStepView['kind'], state: OwnStepView['state'] = 'waiting', extra: Partial<OwnStepView> = {}): OwnStepView =>
   ({ id, kind, state, visits: state === 'waiting' || state === 'left_out' ? 0 : 1, edges: [], ...extra });
-export const OWN_STEPS: Readonly<Record<string, OwnStepsView>> = {
+const OWN_STEPS: Readonly<Record<string, OwnStepsView>> = {
   'SF-17': { current: 0, steps: [
     ownStep('read_feedback', 'skill', 'running', { visits: 2 }),
     ownStep('check_tone', 'skill', 'failed', { changes: true, edges: [{ to: 'read_feedback', back: true, status: 'fail', cap: 3 }] }),
@@ -153,6 +160,16 @@ export function ownResults(stream: readonly StreamEntry[]): NonNullable<JobDetai
       },
     }];
   });
+}
+// What the detail of such a job says of its steps. None of these workflows has an Implementer.
+export function ownStepsView(ticket: string, stream: readonly StreamEntry[]): OwnStepsView {
+  const visits = new Map<string, NonNullable<OwnStepsView['visits']>[number]>();
+  for (const { step_id: step = '', iteration, attempt, own } of ownResults(stream)) {
+    // The latest visit of a step takes its place in the order of the visits.
+    visits.delete(step);
+    visits.set(step, { step, iteration, attempt, said: own?.answer === undefined && own?.summary.trim() !== '' });
+  }
+  return { ...OWN_STEPS[ticket]!, alone: true, visits: [...visits.values()] };
 }
 // A workflow step that asks, after the one before it has left its result.
 export const QUESTION = 'The step go_on asks: The short greeting came out best. Shall we write it on the front page?';

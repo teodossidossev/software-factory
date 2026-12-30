@@ -417,7 +417,9 @@ Label example:
   and the words.
 - A finished workflow without an Implementer opens at its result: what its last step found, with its comments and
   files, then the earlier steps folded. The kind of a comment is a tag. Such a workflow has no tabs, because it has
-  no changes and no merge request.
+  no changes and no merge request. Between the result and the folded steps each other step with comments has one
+  line, “Usability: 3 comments”. It is a link that opens the steps and leads to that visit, and plain text while
+  the Stream does not have the visit.
 - A job that is ready has one row at the lower edge: “Ready to push”, “Review the merge request”, “Ask for a
   change” and “Hand over to my checkout”, with the reason beside it when the hand-over did not happen. The action
   that the workspace prefers is the primary one; while its hand-over cannot be used, the review is. The row stays on
@@ -444,7 +446,7 @@ Label example:
 - A step's picture uses the Task picture's thumbnail and size limit and opens in a new tab, as the
   evidence of the job page does. Sound uses the browser's named player. Text starts closed and opens
   as plain text, with a word when some was left out. A file that is there has Download beside its
-  name. A file that is gone keeps its name and says so, in both places, until the job's page is
+  name. A file that is gone keeps its name and says so, in every place, until the job's page is
   opened again. A file that cannot be read for another reason says that and keeps its controls; when
   the page could not learn what the file is, it offers Download and Try again. When the page draws
   them again while the job runs, a sound plays on, opened text stays open and a download goes on.
@@ -479,7 +481,7 @@ Label example:
   every step and folds them again.
 - Changes shows the changed files as one tree by folder beside the diff. There is no list without folders, and
   the tree keeps one width: the full path of a file stands in the hint of its row and above the diff.
-- A job's tabs (Stream, Changes, Merge request) show at every width, from 360 px in one row. The line under the
+- The tabs of a job with an Implementer (Stream, Changes, Merge request) show at every width, from 360 px in one row. The line under the
   active tab lies on the head's lower edge.
 
 ## Process

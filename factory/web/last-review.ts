@@ -158,15 +158,81 @@ function lastReviewBlock(key: string, job: JobRow, view: LastReviewView): HTMLEl
   return block;
 }
 
-// The texts are the workflow's own words, so they stand as they are, without links or headings.
-function workflowResultBlock(job: JobSummary, { result }: OwnWorkflowView): HTMLElement {
-  const took = Date.parse(job.updated_at) - Date.parse(job.created_at);
+// The latest visit of a step with its saved result, which Review results shows too, and the Stream entry
+// of exactly this visit once that is loaded. Without the result nothing says how many comments it left.
+type OwnVisit = NonNullable<OwnStepsView['visits']>[number] & { saved: ReviewResultRow | undefined; k: string | undefined };
+const ownVisits = (detail: JobDetail): OwnVisit[] => (detail.own_steps?.visits ?? []).map((visit) => {
+  const { step, iteration, attempt } = visit;
+  return {
+    ...visit, saved: detail.review_results?.find((result) => result.step === 'skill' && result.step_id === step && result.iteration === iteration && result.attempt === attempt),
+    k: shownEntries().findLast((entry) => entry.t === 'own_step' && entry.step === step && entry.it === iteration && entry.attempt === attempt)?.k,
+  };
+});
+
+// How much there is to read: the comments that the Result shows and those behind its lines. A visit whose
+// saved result cannot be read has neither, so it adds nothing.
+function readingCount(detail: JobDetail): string {
+  const counts = ownVisits(detail).map(({ saved }) => saved?.findings.length ?? 0).filter((count) => count > 0);
+  const comments = counts.reduce((sum, count) => sum + count, 0);
+  return comments === 0 ? 'Read: no comments.' : `Read: ${counted(comments, 'comment')} in ${counted(counts.length, 'step')}.`;
+}
+
+// What is known of the visit whose words are the result. A command has neither comments nor a cost, and
+// what Codex read has tokens and no price.
+function resultFacts({ saved }: OwnVisit, steps: number): string {
+  const facts = [`the last of ${counted(steps, 'step')}`];
+  if (saved === undefined) {
+    return facts.join(' · ');
+  }
+  const { findings, metrics, own } = saved;
+  const codex = metrics.executor === 'codex';
+  if (own?.exit_code === undefined) {
+    facts.push(findings.length === 0 ? 'no comments' : counted(findings.length, 'comment'));
+    if (!codex && metrics.cost_usd !== null) {
+      facts.push(money(metrics.cost_usd));
+    }
+  }
+  if (metrics.seconds !== null) {
+    facts.push(Math.round(metrics.seconds) < 60 ? rrSeconds(metrics.seconds) : dur(metrics.seconds * 1000));
+  }
+  if (codex) {
+    facts.push(metrics.tokens === null ? 'Codex' : `Codex: ${rrTokens(metrics.tokens)}`);
+  }
+  return facts.join(' · ');
+}
+
+// The summary is the workflow's own words, so it stands as it is, without links or headings.
+function workflowResultBlock({ job, own_steps: ownSteps }: JobDetail, { result }: OwnWorkflowView, visits: readonly OwnVisit[]): HTMLElement {
   const block = el('div', 'block');
   const head = el('div', 'bh', RESULT_LABEL);
-  head.append(el('span', 'muted light', Number.isFinite(took) ? `Workflow completed in ${dur(took)}.` : 'Workflow completed.'));
   block.append(head);
+  const shown = visits.findLast(({ said }) => said);
+  if (ownSteps?.alone !== true) {
+    const took = Date.parse(job.updated_at) - Date.parse(job.created_at);
+    head.append(el('span', 'muted light', Number.isFinite(took) ? `Workflow completed in ${dur(took)}.` : 'Workflow completed.'));
+  } else if (shown !== undefined) {
+    head.replaceChildren(`${RESULT_LABEL}: ${wpHuman(shown.step)}`, el('span', 'muted light', resultFacts(shown, visits.filter(({ said }) => said).length)));
+  }
   if (result !== null) {
     block.append(el('div', 'summary', result));
+  }
+  if (shown?.saved !== undefined) {
+    const { findings, iteration } = shown.saved;
+    if (findings.length > 0) {
+      const list = el('ul', 'findings');
+      list.append(...findings.map((finding) => rrFinding(finding, iteration, false)));
+      block.append(list);
+    }
+    block.append(...latestFileRows(shown.saved, 'result'));
+  }
+  for (const visit of visits) {
+    const count = visit.saved?.findings.length ?? 0;
+    if (visit !== shown && count > 0) {
+      const text = `${wpHuman(visit.step)}: ${counted(count, 'comment')}`;
+      const line = el('div', 'also');
+      line.append(visit.k === undefined ? text : ownJumpLink(job, visit.step, text, visit.k));
+      block.append(line);
+    }
   }
   if (typeof job.completion_note === 'string' && job.completion_note.trim() !== '') {
     block.append(el('div', 'summary muted', job.completion_note));
@@ -174,11 +240,15 @@ function workflowResultBlock(job: JobSummary, { result }: OwnWorkflowView): HTML
   return block;
 }
 
+// The files of the card belong to the job and the run that step-files.js showed when it was drawn.
+let resultFiles: StepFilesState | null = null;
+
 // False when the shown job has no such result. The panel then belongs to the last review again, with
 // its label and without the tab stop that leads the keyboard to a long result.
 function renderWorkflowResult(panel: HTMLElement): boolean {
-  const job = shownDetail()?.job;
-  if (job?.state !== 'completed' || job.own_workflow === undefined) {
+  const detail = shownDetail();
+  const job = detail?.job;
+  if (detail === null || job?.state !== 'completed' || job.own_workflow === undefined) {
     if (panel.getAttribute('role') !== null) {
       panel.setAttribute('aria-label', LR_LABEL);
       panel.removeAttribute('role');
@@ -192,15 +262,18 @@ function renderWorkflowResult(panel: HTMLElement): boolean {
     lrChosen.delete(lrDrawnKey);
     lrDrawnKey = null;
   }
-  const signature = JSON.stringify([keyOf(job), job.created_at, job.updated_at, job.own_workflow, job.completion_note]);
-  if (signature !== lrDrawn || panel.hidden) {
-    panel.replaceChildren(workflowResultBlock(job, job.own_workflow));
+  const own = job.own_workflow;
+  const visits = ownVisits(detail);
+  const signature = JSON.stringify([keyOf(job), job.created_at, job.updated_at, own, job.completion_note, detail.own_steps?.alone, visits, detail.step_files?.latest]);
+  if (signature !== lrDrawn || panel.hidden || resultFiles !== stepFiles) {
+    keepPlace(() => keepFocus(panel, () => panel.replaceChildren(workflowResultBlock(detail, own, visits))));
     panel.setAttribute('aria-label', RESULT_LABEL);
     panel.setAttribute('role', 'region');
     panel.setAttribute('tabindex', '0');
     panel.classList.add('result');
     panel.hidden = false;
     lrDrawn = signature;
+    resultFiles = stepFiles;
   }
   return true;
 }

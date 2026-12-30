@@ -31,8 +31,11 @@ export interface OwnStepView {
   edges: { to: string; back: boolean; status: 'pass' | 'fail'; cap?: number }[];
 }
 
-// The step in place is counted from 0. A completed workflow has none.
-export interface OwnStepsView { steps: OwnStepView[]; current: number | null }
+// The step in place is counted from 0. A completed workflow has none. Only the job's detail has alone and
+// visits, and only for a verified workflow without an Implementer whose checkpoint belongs to it. Its
+// steps are empty where no list can be shown. visits are the latest saved results of the steps, in the
+// order of the visits: said marks those with words, and the last of these gave the workflow's result.
+export interface OwnStepsView { steps: OwnStepView[]; current: number | null; alone?: true; visits?: { step: string; iteration: number | null; attempt: string; said: boolean }[] }
 
 // The step in place in a job's row. Its number is counted from 1.
 export type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits' | 'capped'> & { number: number; total: number };
@@ -156,22 +159,24 @@ export function ownStepSummary(view: OwnStepsView | undefined): OwnStepSummary |
 
 const COMMAND_LINES = 4;
 
-// The last thing that a step said, from its latest result alone: the summary of a skill, or the last
-// lines of a command's output without the blank ones at its end, also of a command that failed. A
-// person's answer is no result. The results come in the order of the visits.
-export function lastWords(results: ReadonlyMap<string, ReviewResult>): string | null {
-  for (const { own: said } of [...results.values()].reverse()) {
-    if (said === undefined || said.answer !== undefined || said.summary.trim() === '') {
-      continue;
-    }
-    if (said.exit_code === undefined) {
-      return said.summary;
-    }
-    const lines = said.summary.split('\n');
-    const end = lines.findLastIndex((line) => line.trim() !== '') + 1;
-    return lines.slice(Math.max(0, end - COMMAND_LINES), end).join('\n');
+// What a visit said: the summary of a skill, or the last lines of a command's output without the blank
+// ones at its end, also of a command that failed. A person's answer is no result.
+function wordsOf({ own: said }: ReviewResult): string | null {
+  if (said === undefined || said.answer !== undefined || said.summary.trim() === '') {
+    return null;
   }
-  return null;
+  if (said.exit_code === undefined) {
+    return said.summary;
+  }
+  const lines = said.summary.split('\n');
+  const end = lines.findLastIndex((line) => line.trim() !== '') + 1;
+  return lines.slice(Math.max(0, end - COMMAND_LINES), end).join('\n');
+}
+
+// The last thing that a step said, from its latest result alone. The results come in the order of the
+// visits.
+export function lastWords(results: ReadonlyMap<string, ReviewResult>): string | null {
+  return [...results.values()].map(wordsOf).findLast((words) => words !== null) ?? null;
 }
 
 // The mark of a job whose verified workflow has the workspace's own steps alone, or whose own steps
@@ -179,7 +184,7 @@ export function lastWords(results: ReadonlyMap<string, ReviewResult>): string | 
 // said anything.
 export interface OwnWorkflowView { result: string | null }
 
-// Without a view the job's list of steps cannot be shown.
+// Without a view, or with one that has no steps, the job's list of steps cannot be shown.
 export interface OwnWorkflow { view?: OwnStepsView; own_workflow: OwnWorkflowView }
 
 // Whether the enabled steps before Implement still have the job. An aborted one stays with them only where it
@@ -238,7 +243,11 @@ export async function readOwnSteps(jobs: JobStore, job: Job, detail = false): Pr
   try {
     if (checkpoint !== undefined) {
       const saved = detail || completed ? await latestResults(jobs, job, checkpoint) : undefined;
-      const view = projectOwnSteps(workflow, checkpoint, job, saved);
+      const list = projectOwnSteps(workflow, checkpoint, job, saved);
+      const view = !detail || saved === undefined || readers.length > 0 ? list : {
+        ...(list ?? { steps: [], current: null }), alone: true as const,
+        visits: [...saved].map(([step, result]) => ({ step, iteration: result.iteration, attempt: result.attempt, said: wordsOf(result) !== null })),
+      };
       return { ...(view === undefined ? {} : { view }), own_workflow: { result: completed && saved !== undefined ? lastWords(saved) : null } };
     }
   } catch { // A saved result cannot be read: the job has no list and no result.

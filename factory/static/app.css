@@ -343,6 +343,13 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .lastreview .lr-note { font-weight: 400; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .lastreview .lr-acts { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; }
 .lastreview .lr-kind { margin: 4px 0 0; font-size: 12px; font-weight: 600; }
+/* The Result of a finished workflow (last-review.js): a line for each other step with comments. Review
+   results then stand in the opened steps (job-own-steps.js), and out of sight while these are folded. */
+.lastreview .also { font-size: 13px; }
+.lastreview .also .step-jump { display: inline; color: var(--accent); }
+.lastreview .also .step-jump:hover { text-decoration: underline; }
+.lastreview.folded { display: none; }
+.round > .lastreview { padding: 0 14px; }
 /* The line of a job that is out of the usual before its end, on its card (board-cards.js) and above Rounds
    and waiting (round-causes.js). It wraps inside both. */
 .unusual { min-width: 0; margin: 0; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--warn); overflow-wrap: anywhere; }
@@ -416,6 +423,13 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .sev-blocker { color: var(--del); background: var(--del-bg); }
 .sev-major { color: var(--warn); background: var(--warn-bg); }
 .sev-minor, .sev-nit, .sev-note { color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); }
+/* The kind of a saved comment (review-results.js). The tags of a list have one width, so the places and
+   the texts beside them stand on one line. */
+.finding.of-kind { grid-template-columns: 5rem minmax(0, 1fr); }
+.kind { font: 600 11px/1.5 var(--sans); border-radius: 999px; padding: 0 7px; text-align: center; white-space: nowrap; }
+.kind-change { color: var(--warn); background: var(--warn-bg); }
+.kind-question { color: var(--accent); background: var(--selected); }
+.kind-follow_up { color: var(--muted); background: var(--panel-2); }
 .block.stop { border-color: var(--s-human); border-width: 2px; }
 /* The card of a stopped job (job-stop.js) at the end of the Stream, on a warm panel: what happened, what
    comes first, the findings with a tick each, the choices with their lines, and the folded message. */
@@ -785,6 +799,12 @@ ul.attention .proof.accepted { color: var(--fg); }
 .composer .pause-note { flex: 1 1 11rem; min-width: 0; max-width: max-content; font-size: 12px; }
 .confirm { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--del); }
 .confirm-slot > .confirm { margin: 0 max(16px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); scroll-margin-block: 12px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); }
+/* A finished workflow without an Implementer: one row with what there is to read and Archive… at the right,
+   at every width. What opens beside it takes a row of its own. */
+.composer.done-row { grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; align-items: center; }
+.composer.done-row > * { grid-column: 1 / -1; }
+.composer.done-row > .cs { grid-area: 1 / 1; }
+.composer.done-row > .crow { grid-area: 1 / 2; }
 /* While the Implementer works, the field and Send are one line. The field opens when it has the focus or
    holds text. An empty one closes a moment after it lost the focus: the press that takes the focus
    away is a click only when what it hit has not moved before the button is let go. */
@@ -1985,7 +2005,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   :is(input, select, textarea) { font-size: 16px !important; }
   /* The layer behind such a field has the same letters. */
   .wy-text { font-size: 16px; }
-  .st-findings > a, .ck-wrap .crumbs .back { display: inline-flex; align-items: center; min-height: 44px; }
+  .st-findings > a, .ck-wrap .crumbs .back, .lastreview .also .step-jump { display: inline-flex; align-items: center; min-height: 44px; }
   :is(.wy-fold, .wl-logfold, .sk-help, .ck-help) > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
 }
 

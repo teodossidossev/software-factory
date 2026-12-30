@@ -183,6 +183,7 @@ function go(key: string, screen = 'stream', focus: WantedFocus | undefined = und
   if (jobByKey(key) === null) {
     return;
   }
+  screen = jobScreen(key, screen);
   if (state.drawer !== null) {
     hideDrawer();
   }
@@ -358,9 +359,11 @@ function route(): void {
       return;
     }
   } else if (jobByKey(key) !== null) {
-    const screen = sub ?? 'stream';
+    const screen = jobScreen(key, sub ?? 'stream');
     if (ui.job !== key || ui.screen !== screen) {
       go(key, screen);
+    } else if (sub !== undefined && screen === 'stream') {
+      setHash(true);
     }
     return;
   }
@@ -761,7 +764,7 @@ function onKey(event: KeyboardEvent): void {
     }
     return;
   }
-  if (ui.job === null) {
+  if (ui.job === null || tabKeyOff(event.key)) {
     return;
   }
   if (event.key === 'c' && ui.screen !== 'changes') {

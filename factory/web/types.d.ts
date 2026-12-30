@@ -42,8 +42,10 @@ interface OwnStepView {
   condition?: { id: string; status: 'pass' | 'fail' };
   edges: { to: string; back: boolean; status: 'pass' | 'fail'; cap?: number }[];
 }
-// The step in place is counted from 0. A completed workflow has none.
-interface OwnStepsView { steps: OwnStepView[]; current: number | null }
+// The step in place is counted from 0. A completed workflow has none. alone marks a verified workflow
+// without an Implementer, whose steps are empty where no list can be shown. visits are the latest saved
+// results of its steps in the order of the visits, and the last one that said something is the result.
+interface OwnStepsView { steps: OwnStepView[]; current: number | null; alone?: true; visits?: { step: string; iteration: number | null; attempt: string; said: boolean }[] }
 // The step in place. Its number is counted from 1.
 type OwnStepSummary = Pick<OwnStepView, 'id' | 'kind' | 'state' | 'visits' | 'capped'> & { number: number; total: number };
 // Marks a job whose workflow has no Implementer. The result is the last thing that one of its steps

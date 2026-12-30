@@ -1154,13 +1154,12 @@ the check; its confirmation only says "Task check: not ready …".
 **How a returned plan is revised.** Where the plan revision is on (`planning.plan_revision` in a settings
 file, or **Plan revision** in Workflow settings), a queued ticket whose check says `not_ready` is revised by
 Codex, and the new text is checked again, for as many rounds as `rounds` says. A plan that you approved is
-never revised. The lines of a decisions section stay as they are, and so does each list item or paragraph
-that holds a quotation or a word of approval. Blockers and majors left after the last round come to you as a
-question; with `force_majors` in the workspace's `plan_revision` in `workspaces.json`, a plan that has only
-majors left starts anyway.
+never revised. Blockers and majors left after the last round come to you as a question; with `force_majors` in
+the workspace's `plan_revision` in `workspaces.json`, a plan that has only majors left starts anyway.
 
-Codex returns the whole Task file. A workspace, or the shared settings, can choose that it changes only what
-a finding names:
+Codex returns the whole Task file. The lines of a decisions section then stay as they are, and so does each
+list item or paragraph that holds a quotation or a word of approval. A workspace, or the shared settings, can
+choose that Codex changes only what a finding names:
 
 ```yaml
 planning:
@@ -1170,21 +1169,29 @@ planning:
 
 - Each change then names the findings it answers, and each finding gets an answer: fixed, dropped because it
   does not hold, or waiting for a person. All other lines stay as they are.
-- The planner's own technical choices can change: the items of the list "Decisions taken without asking" that
-  hold no quotation and no word of approval, while the last word on the text is the planner's. After your own
-  save on the ticket's page the list stays as it is. A Task that no planner wrote with `write_task` only gets
-  lines added.
-- A technical choice that is missing, and that the code or a recorded rule answers, goes into that list with
-  its reason.
+- A choice that is missing gets its answer from the first of these that settles it: a recorded rule (an ADR,
+  the handbook, your rules and those of the repository, for the factory's dashboard its design rules), the
+  picture of the Task, what the product does today. That holds also for what you see or do. The choice goes
+  into the list "Decisions taken without asking", with its reason and the place that the answer comes from.
+- While the last word on the text is the planner's, the items of that list can change. Another decision can
+  change where it goes against a recorded rule, so far that it agrees with the rule. The list then gets an item
+  that says what is decided now and which rule the old decision went against. An answer without that is refused.
+- What you decided stays word for word: a decision that says that the user or the owner decided, said,
+  answered, wanted, chose, agreed or confirmed it, or that names their yes. So does each list item or paragraph
+  with a word of approval, waiver or grant, and each heading of a decisions section. A quotation alone
+  protects nothing there.
+- After your own save on the ticket's page all lines of the decisions sections stay as they are, and each list
+  item or paragraph with a quotation or a word of approval. A Task that no planner wrote with `write_task` only
+  gets lines added. A missing choice can be added in both.
 - A file that a finding names as missing goes into `scope`, when it is an exact path and not a sensitive one.
   An entry that a finding calls unneeded goes out, but never the last one from before. The list has to stand
   on one line, `scope: [a, b]`, and a Task that no planner wrote with `write_task` keeps its list.
-- A finding waits when its answer would change what you see or do, or would split the Task. It also waits when
-  it needs a change of a protected line or of another line of the front matter, or a choice that nothing
-  settles. If it is a
-  blocker or a major, the plan waits with it: no revision and no automatic check of
-  that text starts. The queue says what is to decide ("plan needs you: [major] …"), and one question about it
-  is asked.
+- A finding waits when its answer can lose or delete data, touches security, permissions or money, changes the
+  steps of a workflow or who reviews and decides, or splits the Task. It also waits when recorded rules
+  contradict each other, when none of the three sources settles the question, and when it needs a change of a
+  line that has to stay or of another line of the front matter. If it is a blocker or a major, the plan waits
+  with it: no revision and no automatic check of that text starts. The queue says what is to decide ("plan
+  needs you: [major] …"), and one question about it is asked.
 - The plan goes on when its text changes, when you start it anyway (**Start now…** or `sf queue force`), or
   when a check that you start finds the same text ready. An answer to the question alone does not move it.
 - The check after such a revision reads only the changes and the earlier findings, under the conditions of

@@ -255,13 +255,10 @@ function cutAtCharacter(buffer: Buffer, maxBytes: number): Buffer {
 
 type Decision = { given: Buffer; cutFrom?: number } | { leftOut: number };
 
-// User files can be cut at the byte budget. Repository files fit whole or are skipped.
-// Keep trying later repository files because a smaller one may fit.
-export async function collectRules(repo: string, commit: string, options: RulesOptions): Promise<CollectedRules> {
-  const { found: repository, skipped } = await repositoryFiles(repo, commit, options.skip);
-  const user = await factoryFiles(options.configDir, options.workspace);
+// User files can be cut at the byte budget.
+async function decideUserFiles(user: readonly Found[], maxBytes: number): Promise<{ decisions: Map<Found, Decision>; remainder: number }> {
   const decisions = new Map<Found, Decision>();
-  let remainder = options.maxBytes;
+  let remainder = maxBytes;
   for (const file of user) {
     // User files can change between stat and read. Charge the bytes actually read.
     const content = await file.read();
@@ -276,18 +273,10 @@ export async function collectRules(repo: string, commit: string, options: RulesO
       decisions.set(file, { leftOut: content.length });
     }
   }
-  for (const file of repository) {
-    if (file.bytes <= remainder) {
-      const content = await file.read();
-      if (content.length <= remainder) {
-        decisions.set(file, { given: content });
-        remainder -= content.length;
-        continue;
-      }
-    }
-    decisions.set(file, { leftOut: file.bytes });
-  }
-  const found = [...repository, ...user];
+  return { decisions, remainder };
+}
+
+function decidedFiles(found: readonly Found[], decisions: ReadonlyMap<Found, Decision>): { given: Array<RulesFile & { text: string }>; leftOut: LeftOutFile[] } {
   const given: Array<RulesFile & { text: string }> = [];
   const leftOut: LeftOutFile[] = [];
   for (const file of found) {
@@ -302,6 +291,37 @@ export async function collectRules(repo: string, commit: string, options: RulesO
       ...(decision.cutFrom === undefined ? {} : { cut_from: decision.cutFrom }), text: content.toString('utf8'),
     });
   }
+  return { given, leftOut };
+}
+
+// The block with the user's files alone, for a reader that opens the repository's itself. Empty when
+// there is none.
+export async function collectUserRules({ workspace, configDir, maxBytes }: Pick<RulesOptions, 'workspace' | 'configDir' | 'maxBytes'>): Promise<string> {
+  const user = await factoryFiles(configDir, workspace);
+  const { given, leftOut } = decidedFiles(user, (await decideUserFiles(user, maxBytes)).decisions);
+  return user.length === 0 ? '' : rulesBlock(given, leftOut);
+}
+
+// The user's files take the budget first. Repository files fit whole or are skipped.
+// Keep trying later repository files because a smaller one may fit.
+export async function collectRules(repo: string, commit: string, options: RulesOptions): Promise<CollectedRules> {
+  const { found: repository, skipped } = await repositoryFiles(repo, commit, options.skip);
+  const user = await factoryFiles(options.configDir, options.workspace);
+  const { decisions, ...left } = await decideUserFiles(user, options.maxBytes);
+  let { remainder } = left;
+  for (const file of repository) {
+    if (file.bytes <= remainder) {
+      const content = await file.read();
+      if (content.length <= remainder) {
+        decisions.set(file, { given: content });
+        remainder -= content.length;
+        continue;
+      }
+    }
+    decisions.set(file, { leftOut: file.bytes });
+  }
+  const found = [...repository, ...user];
+  const { given, leftOut } = decidedFiles(found, decisions);
   const list: RulesList = { commit, max_bytes: options.maxBytes, files: given.map(({ text: _text, ...file }) => file), left_out: leftOut, skipped };
   return { list, block: found.length === 0 ? '' : rulesBlock(given, leftOut) };
 }

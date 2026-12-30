@@ -880,6 +880,10 @@ link order, each whole if it fits what is left, else left out (never cut). A cut
 `[cut at the budget: N of M bytes given]`; the files left out are named in a closing line,
 `Not included, read them if relevant: …`, so the checker can read them.
 
+A [targeted plan revision](planning.md#the-task-check) gets your two files too, within the same budget and
+with the same cuts, and reads the repository's files itself. It cannot open a file of yours that is left out.
+If one of the two, or the budget, cannot be read, the revision fails with the reason before Codex runs.
+
 **`rules_skip`** (in `workspaces.json`) leaves repository files out: exact paths or globs (`*` and
 `?` within one path segment, `**` across, `{a,b}`). It never affects your own rules files.
 Skipping `AGENTS.md` does not fall back to `CLAUDE.md`.

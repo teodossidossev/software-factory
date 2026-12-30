@@ -90,7 +90,7 @@ plan ─► Task file ─► Task check ─► Start / queue ─► iteration �
 | **MR text** | Merge request | `.software-factory/<ticket>.mr.md`, then `mr.md` of the job: the title (also the commit header) and the description by the MR template. Editable on the Merge request screen before the push. |
 | **Hand-over** | Hand over to my checkout, In your checkout on `<branch>` | The job's branch checked out in your checkout, its changes uncommitted, the commit message prefilled. |
 | **Approve** (`sf approve`) | Approve, Push branch only | The push of the branch prepared at Clean. |
-| **Rules** (coding rules) | | `AGENTS.md` (and the Markdown files it links to) in the repository plus your own `rules/<workspace>.md` and `rules/global.md`, handed to the Implementer, the reviewers and the Task check ([Configuration](configuration.md#coding-rules)). |
+| **Rules** (coding rules) | | `AGENTS.md` (and the Markdown files it links to) in the repository plus your own `rules/<workspace>.md` and `rules/global.md`, handed to the Implementer, the reviewers and the Task check; a targeted plan revision gets your own two and reads the repository's itself ([Configuration](configuration.md#coding-rules)). |
 | **Handbook** | | [factory/HANDBOOK.md](../../factory/HANDBOOK.md): what the Context owner is told, including the Task file format, the review rules and the Git rules. |
 
 ## The job states

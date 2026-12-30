@@ -121,9 +121,10 @@ tokens and settings file values are never printed, and the dashboard URL is show
 ### Zen: what landed today
 
 The Board opens first. Needs you shows what waits for you in Answer, Decide, Review and In your
-checkout. The coordinator's questions stand in Answer. While the coordinator is connected, stops
-and recent aborts of an `auto_land` workspace stand under Working in With the coordinator. A stop
-only you decide stays in Decide. The coordinator's status stays current for 2 hours. A newer request
+checkout. Every question to you stands in Answer: the coordinator's, a planner's, a workflow step's,
+and the Implementer's. While the coordinator is connected, stops and recent aborts of an `auto_land`
+workspace stand under Working in With the coordinator. A question of a workflow step stays in Answer
+and any other stop only you decide in Decide. The coordinator's status stays current for 2 hours. A newer request
 unanswered for 2 minutes also ends the connection. Zen's lamps sit at the right end of the
 Board's Landed today heading and show how many Tasks landed today.
 

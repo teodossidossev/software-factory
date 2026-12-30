@@ -150,8 +150,9 @@ const previewedJob = (row: JobRow): boolean => row.workspace === WS && Object.ha
 const PREVIEW_JOBS = PREVIEW_CASES.map(({ ticket, title }) => jobRow(ticket, title, 'handed_over', {
   prepared_commit: BASE, handover: { at: PREVIEW_OF.at }, mr_host: { host: 'github', reason: 'the fixture reads no Git host' }, availability: { say: '' },
 }));
-// The search for "garden" leaves one card in each group of Needs you, with the handed-over job and the
-// waiting plan below, and one with the coordinator. In the software-factory workspace the coordinator takes a stop,
+// The search for "garden" leaves a card in each group of Needs you, with the handed-over job and the
+// waiting plan below, and one with the coordinator. Decide has the garden gate on its own card and one that
+// the garden path and the garden fence share. In the software-factory workspace the coordinator takes a stop,
 // but not one that only the user may decide.
 const GARDEN_READY = jobRow('SF-25', 'Greet the visitors of the garden', 'ready_for_human_review', {
   prepared_commit: BASE, iteration: 2, cost_usd: 3.4, pending_review_comments: 2,
@@ -169,6 +170,15 @@ const GARDEN_USER_STOP = factoryStop('SF-41', 'Test the garden gate', {
 const GARDEN_STOP = factoryStop('SF-42', 'Water the garden after each landing', {
   error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_group: 'gate',
 });
+// Two stops of one workspace with the same code and message share one card. Keep the message in sync with
+// NO_TEST_COMMAND in execution/workflow-dispatch-pickup.ts, which this build does not import.
+const NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met. Add a test_command to the workspace and run sf retry.';
+const untestedStop = (ticket: string, title: string, extra: Partial<JobRow>): JobRow => jobRow(ticket, title, 'needs_human', {
+  error: { code: 'tests_unavailable', message: NO_TEST_COMMAND }, stop_code: 'tests_unavailable', stop_kind: 'error', stop_group: 'tests',
+  actions: [{ action: 'retry', label: 'Retry', primary: true, danger: false }, { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  availability: { retry: '', say: '', abort: '' }, ...extra,
+});
+const GARDEN_UNTESTED = [untestedStop('SF-45', 'Test the garden path', { cost_usd: 3.31 }), untestedStop('SF-46', 'Test the garden fence', { iteration: 2, cost_usd: 1.92 })];
 // The folded groups beside the completed job.
 const FOLDED_JOBS = [
   jobRow('SF-26', 'Greet in the evening', 'paused', {
@@ -184,13 +194,14 @@ const FOLDED_JOBS = [
   }),
 ];
 const JOBS: JobRow[] = [
-  READY, GARDEN_READY, GARDEN_USER_STOP, GARDEN_STOP, ...FOLDED_JOBS, WORKING, PUSHED, STOPPED, E2E_RUNNING,
+  READY, GARDEN_READY, GARDEN_USER_STOP, GARDEN_STOP, ...GARDEN_UNTESTED, ...FOLDED_JOBS, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Factory', what: 'running the tests' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
   LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD, RUNNING_STEP, COMPLETED, COMMAND_FAILED, COMMAND_UNKNOWN, ASKING, JUDGED, AT_CAP, ANSWER_SAVED, LANDING, ...PREVIEW_JOBS,
 ];
 const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = {
   ...Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD, SKILL_HOLD, HOOK_HOLD].map((row) => [row.ticket, heldStream(row)])), [ANSWER_SAVED.ticket]: heldStream(ANSWER_SAVED, ANSWER_SAVED_AT),
+  ...Object.fromEntries(GARDEN_UNTESTED.map((row) => [row.ticket, heldStream(row, row.updated_at)])),
 };
 const OWN_STREAMS: ReadonlyMap<JobRow, StreamEntry[]> = new Map([
   [RUNNING_STEP, RUNNING_STEP_STREAM], [COMPLETED, COMPLETED_STREAM], [COMMAND_FAILED, commandStream(COMMAND_FAILED_STOP)], [COMMAND_UNKNOWN, commandStream(COMMAND_UNKNOWN_STOP)],

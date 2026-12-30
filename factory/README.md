@@ -5272,8 +5272,8 @@ action, the same on the board and in the CLI:
 | Merged — archive | `sf handed-done <ws> <ticket> --merged` | `handed_over`, `pushed` |
 | Approve | `sf approve <ws> <ticket> --commit <full OID>` | `handed_over` too |
 
-The board shows "In your checkout on <branch>" for a `handed_over` job, `sf status` and the
-notification "in your checkout on <branch>" with the MR title and the file lines.
+The board shows "In your checkout" for a `handed_over` job, `sf status` and the notification
+"in your checkout on <branch>" with the MR title and the file lines.
 
 **The hand-over panel** (SF-107). On the job page of a `handed_over` job, under the bold sentence
 "In your checkout on <branch>.", the composer is a panel that says what to do next, built from the
@@ -6024,8 +6024,8 @@ today share it:
   **With the coordinator** and, folded, **Paused**. The heading counts their cards, also while
   Paused is folded.
 - **Needs you**: **Answer**, **Decide**, **Review** and **In your checkout** (below); then, folded,
-  **Stopped, waiting for restart or archive** (failed jobs and older aborts), **Results to read**
-  (`completed` workflows) and **Pushed, waiting for merge** (`pushed` and not merged).
+  **Stopped, restart or archive** (failed jobs and older aborts), **Results to read**
+  (`completed` workflows) and **Pushed, waits for the merge** (`pushed` and not merged).
   The folded groups have their own counts.
 - **Landed today**: the pushed jobs whose current run is merged (`merged` of `api/jobs`) and the
   landings of the jobs payload (the last 72 hours) whose merge time is today by the browser's clock,
@@ -6044,37 +6044,50 @@ today share it:
 **Needs you and With the coordinator.** Each of these open groups shows only with cards, the
 oldest wait first.
 
-- **Answer**: the coordinator's questions and the plans whose planner waits for the user's answer
-  (the tickets row's `planner_waiting_since`). A plan has *Open the plan*. A question says "The
-  coordinator asks", with its text as plain text and the age of its wait. At the same time a
-  question comes before a plan. The number in the question's id (q2 before q10), or the workspace
-  and ticket key of a plan, breaks a tie of its kind. A question with no time that can be read
-  says "waiting" and follows those with one. *Answer in the chat* opens the coordinator's chat
-  in a new tab when its link passes the same check as at the server (section Coordinator state).
-  Without such a link the card says "Answer in the chat where the coordinator asked."
-- **Decide**: stops (`needs_human`) and jobs aborted at most 7 days ago. *Open the decision* opens
-  the stop or the message box. *Restart or archive* opens the composer on an abort. An older
-  abort stands with the folded stopped jobs.
+- **Answer**: every question to the user: the coordinator's, those of the plans whose planner waits
+  for an answer (the tickets row's `planner_waiting_since`), and the stops that ask something (a
+  workflow step's `workflow_question`, the `workflow_edge_question` at a used-up edge cap and
+  `implementer_question`). *Answer* opens the job at its question or message box, or the plan. A
+  coordinator's question says "The coordinator asks", with its text as plain text. At the same time
+  it comes before a job's question, and a plan comes last. The number in the question's id (q2
+  before q10), or the workspace and ticket key of a job or a plan, breaks a tie of its kind. A
+  question with no time that can be read says "waiting" and follows those with one. *Answer ↗* opens
+  the coordinator's chat in a new tab when its link passes the same check as at the server (section
+  Coordinator state). Without such a link the card says "Answer in the chat where the coordinator
+  asked."
+- **Decide**: the other stops (`needs_human`) and jobs aborted at most 7 days ago. *Decide* opens
+  the stop or the message box, the Merge request screen after a failed or refused push, and the
+  message box on an abort. Stops of one workspace with the same recorded code and message share one
+  card (below). An older abort stands with the folded stopped jobs.
 - **Review**: the branches ready for review (`ready_for_human_review`). *Review* opens the Merge
-  request screen.
-- **In your checkout**: the handed-over branches (`handed_over`). *View merge request* opens the
-  Merge request screen.
+  request screen, also with comments not sent.
+- **In your checkout**: the handed-over branches (`handed_over`). *Review* opens the Merge request
+  screen.
 - **With the coordinator**: in an `auto_land` workspace, the connected coordinator takes stops
   and recent aborts under Working (section Coordinator state, **Connected**). A stop only the
-  user decides stays in Decide whatever the connection (the jobs payload's `home_user_only`: a
-  waiting workflow decision or question, failed tests or e2e, the workflow's unmet quality floor,
-  ledger entries to settle). The workspaces payload reads `auto_land` from the registry at each call.
+  user decides stays in Answer or Decide whatever the connection (the jobs payload's
+  `home_user_only`: a waiting workflow decision or question, failed tests or e2e, the workflow's
+  unmet quality floor, ledger entries to settle). The workspaces payload reads `auto_land` from the
+  registry at each call.
   The visible page reads `api/workspaces` again on its minute tick, and a newer workspace event
   wins over an outstanding read.
 
 The job groups use the last update for the age and the workspace and ticket key to break a tie.
-Their cards show the rounds or the workflow step in their place, the measured cost and review
-comments not sent. The cost shows also at zero, as in "2 rounds · $0.00", and starts with "at least"
+Their cards show the comments not sent ("2 comments not sent"), the rounds or the workflow step in
+their place, and the measured cost. The cost shows also at zero, as in "2 rounds · $0.00", and starts with "at least"
 when a part is unknown. A workflow step before the first change with no step in place has no
 rounds line. The note of a refused hand-over and the job's last outcome also show.
 
-Needs you counts the cards in its four open groups. The heading says "2 of 5" when a workspace
-choice or search hides some. The bar's badge and the tab count have the whole. Each coordinator
+**A shared card** says the headline once and "3 tickets wait for the same thing". When the headlines
+differ, because each names its own step or visit, it says the reason that the stop table gives for
+the code. A stop with no code or no message has a card of its own. The card has one row for each
+ticket, with its key, its title, its facts and its own notices, in the order of the keys (SF-2 before
+SF-10). A row opens its own job, and the card and its *Decide* lead to the job of the first row. The
+card stands where the ticket that waits longest would stand and shows that ticket's age. A search or
+a workspace choice applies to each ticket, and one that is left alone shows as a card of its own.
+
+Needs you counts what waits in its four open groups: a shared card counts once for each of its
+tickets. The heading says "2 of 5" when a workspace choice or search hides some. The bar's badge and the tab count have the whole. Each coordinator
 question counts once by its id and shows under every workspace choice and search, whatever the
 connection. It stays until a fresh reply leaves it out. Needs you says
 "Loading coordinator questions…" while the first read is out. A failed read says
@@ -6089,7 +6102,8 @@ For other plans, a job's card stands for the ticket, or its queued row stands in
 
 The Board draws again at the next cutoff, also with another page open. A status just past
 2 hours old or a newer request unanswered for 2 minutes returns the coordinator's cards to
-Decide. An abort just past 7 days old goes to the folded stopped group.
+Needs you: a question to Answer, the others to Decide. An abort just past 7 days old goes to the
+folded stopped group.
 
 While a job runs and the page is visible the board reads `api/jobs` again every 15 s, so the steps
 and the costs move. While the board is shown and nothing runs, it reads every 60 s, so Landed
@@ -6146,27 +6160,32 @@ focus is on it, so the times move.
   itself." A **Paused** card says "Paused by you during iteration N", or "Paused by you during a
   workflow step" before the first change (and "Task file changed since the job started" when it did,
   SF-067) with *Resume*, sent at once (off, with the reason as its title, while it is unavailable).
-- A **Needs you** card has the user's ring dot before the key, the stop code as a tag on a
-  `needs_human` job and at the right how long it waits ("waiting 14 min", "Waiting since <time>" as
-  its title); under the title what it waits for, in the colour of its kind, and its one primary
-  button: on a decision stop the stop's reason ("The Implementer waits for your answer." for
-  `implementer_question`) and *Open the decision*, which opens the job's page at the stop block when
-  the stop has findings or suggestions to decide, else at the message box; on an error stop its
-  reason in red and *Restart or archive*, at the message box (*Open the job* at a workflow step
-  before the first change, which takes no messages); on `ready_for_human_review` "Reviews are clean
-  and the MR text is written." and *Review* (the job's Merge request screen); on `handed_over` "In
-  your checkout. Review it there and push when you are ready." and *View merge request* (the
-  job's Merge request screen); for a plan whose planner waits, "The planner waits for your answer"
-  and *Open the plan* (the planned ticket's page). The notices that apply go under it: why the
-  automatic hand-over was refused (SF-073), "Task file changed since the job started", SF-069's line
-  about a turn that went on by itself after the turn limit and the last review's "Review: N
-  comments" (section Jobs, The last review).
-- A **Stopped** card says "Failed: <message>" or "Aborted by you. The branch stays." in red, with
+- A **Needs you** card has three lines. The first has the user's ring dot, the key, the workspace and
+  at the right how long it waits, in one unit ("28 min", "1 h", "3 days"; "Waiting since <time>" as
+  its title). The second has the title. The third has the reason in the colour of its kind, the
+  facts, and at the right the one primary button, named after the group. On a decision stop the
+  reason is the stop's ("The Implementer waits for your answer." for `implementer_question`), and
+  *Decide* opens the job's page at the stop block when the stop has findings or suggestions to
+  decide, else at the message box. A workflow step's question shows its first sentence, and the
+  question at a used-up edge cap stands whole. On an error stop the reason is red, and *Decide* opens
+  the message box, or the job's Merge request screen after a failed or refused push. On an abort it is
+  the headline of its step, else "Aborted by you. The branch stays." while the job has its worktree
+  and "Aborted by you." without one. `ready_for_human_review` says "Ready to push" and `handed_over`
+  "In your checkout", both with *Review* (the job's Merge request screen). A plan whose planner waits
+  says "The planner asks", with *Answer* (the planned ticket's page). The stop's code stands on the
+  job's page and not on the card. The notices that apply go under these lines: what became of the
+  last answer to a workflow question, why the automatic hand-over was refused (SF-073), "Task file
+  changed since the job started", SF-069's line about a turn that went on by itself after the turn
+  limit and the last review's "Review: N comments" (section Jobs, The last review).
+- A card **With the coordinator** has each of these on a line of its own, says "waiting 14 min", and
+  its button says where it leads: *Open the decision*, *Restart or archive*, *Open the job* (at a
+  workflow step before the first change) or *View merge request*.
+- A **Stopped** card says "Failed: <message>" or the words of an abort above in red, with
   *Restart or archive* (an outline button) at the job page's message box, where Restart… and Archive
   are (section Jobs, `sf reset` and Archive: the job leaves the board, its active Task file goes to
   the archive, the branch stays). A **Completed** card shows the result's last line or "Workflow completed."
-  It shows any note and has *Open the results*, the job's Stream. A **Pushed** card
-  says "Pushed and waiting for merge", its merge request (`#N state` with the link), "N review
+  It shows any note and has *Results*, the job's Stream. A **Pushed** card
+  says "Pushed and waiting for merge", its merge request (`#N state` with the link), "N
   comments not sent" while the last review has comments neither sent nor dismissed
   (`pending_review_comments`), and *Discuss the result* while the planner can discuss it: the
   ChatGPT link *Discuss the result ↗*, for a ticket Claude Code plans the job's page at the planner
@@ -6205,8 +6224,8 @@ or completed without a change (the success colour), ⧗ pushed, running or plann
 other Tasks land (the run queue starts it only once none is open; Start now… still starts it).
 An expanded queued row of a ticket others wait for has **Needed by** with their keys, and a cycle
 (A waits for B, B for A, at any length) as "Dependency cycle: A → B → A" in the error colour.
-Hovering or focusing a card outlines its dependencies and dependents in the accent colour and dims
-the other cards; leaving the card, or Escape, clears it. A chip's click scrolls to that card and
+Hovering or focusing a card, or a ticket's row in a shared card, outlines its dependencies and
+dependents in the accent colour and dims the others; leaving it, or Escape, clears it. A chip's click scrolls to that card and
 focuses it (lifting a workspace filter or a search that hides it and opening the folded group that
 holds it; a ticket without a card says so in the toast). The job page header shows the workspace
 chip, Waits for, Needed by and a cycle the same way. The
@@ -6256,13 +6275,14 @@ search sits above one list, Needs you first, then Working, Waiting and Landed to
 
 **The stop table.** A stop is a **decision** (the factory needs the user's choice; nothing failed:
 never red, never "Stopped") or an **error** (its reason in red). The board's Needs you card shows
-the reason with *Open the decision* or *Restart or archive*. The job's page (SF-078) says the
-sentence in its header, its stop block and its composer.
+the reason, without the code, with *Answer* on a question and *Decide* on any other stop. The job's
+page (SF-078) says the sentence in its header, its stop block and its composer.
 One table on the server decides each stop (SF-129, `STOPS` in `src/stops.ts`, section Jobs): its
 kind, the codes that share it, its group, its settlement and its actions; the page renders what
 the payloads send (`stop_code`, `stop_kind`, `stop_group`, `actions`, `availability`, the
 detail's `settle_ids`) and decides no rule of its own. `STOPS` in `web/stop-words.ts` keeps only the
-words of each row, keyed by `stop_code`:
+words of each row, keyed by `stop_code`. The last column is the word for what moves the stop on; the
+card's own button says *Answer* or *Decide*, as above:
 
 | Code | Kind | Reason on the card | Button |
 |---|---|---|---|
@@ -6357,18 +6377,19 @@ address's workspace and search. `#<workspace>/<ticket>` is the job's page on its
 `#<workspace>/<ticket>/ticket` is the planned ticket's page (SF-081, below). An unknown hash or one
 for a job or ticket the board does not have shows the Board. A click on a job card opens its
 page (below), and the stream follows that job. If the open job's ticket is archived or deleted,
-the page goes back to the Board. **Keys** on the board: `j` and `k` move between the cards. Enter
-opens the focused card, expands or folds a queued row, or follows a question's chat link when
-it has one. `/` puts the focus in the search. On a job's page `s`, `c` and `m` switch to the Stream,
+the page goes back to the Board. **Keys** on the board: `j` and `k` move between the cards and stop
+once at a shared card, whose rows Tab reaches. Enter opens the focused card or row, expands or folds
+a queued row, or follows a question's chat link when it has one. The way back puts the focus on the
+card or the row that opened the job. `/` puts the focus in the search. On a job's page `s`, `c` and `m` switch to the Stream,
 Changes and Merge request. On the Stream `j` and `k` select an entry and `G` selects the last one.
 Enter opens or closes it. Ctrl+Enter in the message box sends it. Escape closes an open confirmation.
 It goes back one level from Changes or Merge request to the job's Stream, or from the Stream or
 a planned ticket to the Board.
 A way back from a job or plan keeps the Board's workspace and search and focuses the card that
 opened it if shown, else the Board's heading. The Board entry in the bar keeps the workspace and
-search and focuses the heading. A redraw keeps the focus on the same card or its chat link. If
-the card goes into a closed group, the group's button takes it. If just the chat link goes, the
-card takes it. If the question goes, the heading takes it. Alt+Up and Alt+Down move the focused
+search and focuses the heading. A redraw keeps the focus on the same card, and in Needs you
+on the card's button or chat link too. If the card goes into a closed group, the group's button
+takes it. If just the button or the chat link goes, the card takes it. If the question goes, the heading takes it. Alt+Up and Alt+Down move the focused
 queued row to the place of the queued row shown above or below it (SF-071).
 
 **The planned ticket page** (SF-081). A planned ticket opens as a full page with everything about
@@ -6860,8 +6881,8 @@ naming the type, when a type of `web/types.d.ts` has neither.
 
 The dashboard screenshots use the pages in `PAGES` in `src/dashboard-fixture-pages.ts`. For
 `board.ts`, `board-cards.ts` and `coordinator.ts`, the pages are `#board` and `#board?q=garden`,
-both in light and dark. The search leaves a card in each of the four Needs you groups and a
-card With the coordinator in sight.
+both in light and dark. The search leaves a card in each of the four Needs you groups, one that two
+stops share, and a card With the coordinator in sight.
 
 Endpoints under `/d/<token>/`. The read endpoints are GET only (anything else `405` with
 `Allow: GET`); the action endpoints are POST only (anything else `405` with `Allow: POST`; GET,
@@ -7555,7 +7576,7 @@ in the states the tests need, the planned tickets SF-T1 to SF-T4 with their queu
 with fake actions, setup and run queue that record each call and answer as the real ones do, and a
 temporary Git repository registered under a temporary `SF_CONFIG_DIR` (your registry is never
 read). They cover the board (the four columns and the cards by state, each job card with at most
-one button, a stop that is a decision and its *Open the decision*, a dependency chip, no console
+one button, a stop that is a decision and its *Decide*, a dependency chip, no console
 error or failed request while it loads), the run queue's controls (Waiting's *Queue* and
 its stepper, Add to queue, Remove from queue… with its confirmation, Alt+Up and Alt+Down, drag and
 drop), the top bar (the page links, the Settings menu and its pages, and the Board count), the search
@@ -7570,9 +7591,9 @@ every group open, the board as one list and two by two at 768 px, 44 px buttons,
 with its Settings group, Changes unified, SF-119), the ready panel at 360 and 390 px (its row wraps with 44 px
 buttons and no sideways scroll; More ▾ a sheet inside the screen that Escape closes) and at 768 and
 1200 px (More ▾ above its toggle). In `test/browser/board.test.ts`, the empty hash and `#home`
-open the Board in the same history entry, with Decide and Review. *Review* and *View merge request*
-open the Merge request screen. A Board crumb, Escape and Back return to the opening card or the
-heading, and the bar's Board focuses the heading. The entry keeps the workspace and search, and
+open the Board in the same history entry, with Decide and Review. *Review* opens the Merge request
+screen of a ready and of a handed-over job. A Board crumb, Escape and Back return to the opening
+card, the opening row of a shared card or the heading, and the bar's Board focuses the heading. The entry keeps the workspace and search, and
 Back and Forward restore both from the address. An abort older than 7 days is folded with the
 stopped jobs. A question and its chat link keep focus through a redraw, and Enter opens the chat
 in a new tab. Shift+P changes nothing, and no page asks for `/point`, the four former Point scripts
@@ -7683,11 +7704,11 @@ end), in a browser:
 8. Approve: on the board's Review card of a job in `ready_for_human_review` click *Review*.
    The job's Merge request screen opens.
    *Push branch only*: "Pushed …" with the title and the merge request link (or the note to open it
-   by hand); the card moves to Pushed, waiting for merge, and once merged to Landed today. In the
+   by hand); the card moves to Pushed, waits for the merge, and once merged to Landed today. In the
    ready panel's More ▾ *Approve without review…* opens the approve dialog. On the In your checkout
-   card of a `handed_over` job *View merge request* opens the job's Merge request screen.
-9. Retry review (a fake review scripted to fail): the job is under Needs you with "Claude review
-   could not run" in red and *Restart or archive* on its card. Open the job and click
+   card of a `handed_over` job *Review* opens the job's Merge request screen.
+9. Retry review (a fake review scripted to fail): the job is under Decide with "Claude review
+   could not run" in red and *Decide* on its card. Open the job and click
    *Retry review* there. The card moves to Working, Reviewing.
    A decision stop (`gate_rounds`, below) is never red.
 10. Switching: start a say or an approve and open another job before the answer: that job's
@@ -7717,8 +7738,7 @@ end), in a browser:
    `sf planner trust app`), its *Create and plan* shows "Starting the planner…", then the running
    session with End, and once the planner first waits for you *Open the conversation ↗* in the
    Planning block opens it on claude.ai, from the phone too (nothing of it in the header), and the
-   plan is under the board's Needs you with "The planner waits for your answer" until you write to
-   the planner; End asks, then the block says "The planner session ended.". Under Plan the block
+   plan is under the board's Answer with "The planner asks" until you write to the planner; End asks, then the block says "The planner session ended.". Under Plan the block
    says the planner's new version replaces the Task and how it is checked (automatically, or
    "Use Check again to check it." with the workspace's automatic checks off). Remove on a workspace with a live job is off with the reason. Nowhere on
    the page is there a Reviewer line, a reviewer setup, Nudge, Send test event or Subscriptions.
@@ -7762,7 +7782,7 @@ end), in a browser:
    least 44 px high. On a phone a ready job's row wraps with *Abort…* at the right end of its last
    line; More ▾ opens as a sheet and Esc closes it.
 18. Accept and prepare MR (a fake Codex scripted to ask for fixes past `SF_GATE_MAX_ROUNDS=1`): the
-   job is under Decide with "Codex round limit reached", `gate_rounds` and *Open the decision*.
+   job is under Decide with "Codex round limit reached" and *Decide*, without its code.
    Its page's stop block says "Your decision" (never red) with the last gate's findings, and the
    composer offers *Accept and prepare MR* first; its confirmation lists the Codex items; Cancel
    sends nothing; confirm: the job goes to MR preparation and Needs you, the Stream shows the state

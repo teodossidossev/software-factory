@@ -49,6 +49,7 @@ import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
 import { type DashboardScreenshotsPorts, DashboardScreenshotsStep } from '../src/execution/dashboard-screenshots-step.js';
 import { answerNext, waitingStop } from '../src/execution/reader-fix.js';
 import type { RunningReview } from '../src/execution/shared.js';
+import { NO_TEST_COMMAND } from '../src/execution/workflow-dispatch-pickup.js';
 import { judgementStop } from '../src/own-step-result.js';
 import { parseResult, type ReviewResult } from '../src/review-results.js';
 import { type DashboardShot, MAX_DASHBOARD_ATTEMPT_BYTES, saveDashboardScreenshots } from '../src/result-evidence.js';
@@ -772,12 +773,17 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   const asked = [...garden.selector.matchAll(/:has\(\.grp-([a-z]+) \.card\)/gu)].map((match) => match[1]!);
   // It asks for the closed Drafts in a narrow Waiting, too.
   const drafts = ':has(#col-waiting.narrow [data-group="waiting:drafts"][aria-expanded="false"])';
-  assert.deepEqual([asked, garden.selector.replace(/:has\(\.grp-[a-z]+ \.card\)/gu, '')], [['answer', 'decide', 'review', 'checkout', 'coordinator'], `#cols${drafts} #count-you`]);
-  const heading = (groups: readonly string[], text = '5 of 17', closed = true): Modelled[] => {
-    const drawn = `#cols${closed ? drafts : ''}${groups.map((name) => `:has(.grp-${name} .card)`).join('')} #count-you`;
+  // And for the card of the two matching stops, with the row of each.
+  const pair = ['SF-45', 'SF-46'].map((ticket) => `:has(.card.shared .member[data-open="fixture/${ticket}"])`);
+  assert.deepEqual([asked, garden.selector.replace(/:has\(\.grp-[a-z]+ \.card\)/gu, '')], [['answer', 'decide', 'review', 'checkout', 'coordinator'], `#cols${drafts}${pair.join('')} #count-you`]);
+  const heading = (groups: readonly string[], text = '5 of 17', closed = true, rows = pair): Modelled[] => {
+    const drawn = `#cols${closed ? drafts : ''}${groups.map((name) => `:has(.grp-${name} .card)`).join('')}${rows.join('')} #count-you`;
     return [{ selectors: [drawn], text }];
   };
   assert.equal(holds(garden, heading(asked)), true);
+  for (const row of pair) {
+    assert.equal(holds(garden, heading(asked, '5 of 17', true, pair.filter((other) => other !== row))), false, `without ${row}`);
+  }
   assert.equal(holds(garden, heading(asked, '5 of 17', false)), false, 'no closed Drafts in a narrow Waiting');
   for (const missing of asked) {
     assert.equal(holds(garden, heading(asked.filter((name) => name !== missing))), false, `no card in ${missing}`);
@@ -1227,14 +1233,20 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // Point is gone (SF-431): the fixture answers no pins read.
   assert.equal(fixtureReply('/api/pins', new URLSearchParams()), undefined);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
-  // The Board's groups: a question with the chat's link, a status of this moment, and the search's one
-  // card of each group; in the workspace that lands by itself one stop is the coordinator's and one the user's.
+  // The Board's groups: a question with the chat's link, a status of this moment, and the search's cards
+  // of each group; in the workspace that lands by itself one stop is the coordinator's and one the user's,
+  // and two in the other one stopped for the same thing, in the factory's words.
   const asks = jsonOf('/api/coordinator') as CoordinatorState;
   assert.deepEqual([asks.questions.length, chatLink(asks.link!), Date.now() - Date.parse(asks.status!.at) < 60_000], [1, asks.link, true]);
   const board = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs;
-  assert.deepEqual(board.filter((row) => row.title?.includes('garden')).map((row) => [row.workspace, row.state, row.home_user_only]).sort(), [
-    ['fixture', 'handed_over', false], ['fixture', 'ready_for_human_review', false], ['software-factory', 'needs_human', false], ['software-factory', 'needs_human', true],
+  assert.deepEqual(board.filter((row) => row.title?.includes('garden')).map((row) => [row.workspace, row.ticket, row.state, row.home_user_only]).sort(), [
+    ['fixture', 'SF-11', 'handed_over', false], ['fixture', 'SF-25', 'ready_for_human_review', false], ['fixture', 'SF-45', 'needs_human', false], ['fixture', 'SF-46', 'needs_human', false],
+    ['software-factory', 'SF-41', 'needs_human', true], ['software-factory', 'SF-42', 'needs_human', false],
   ]);
+  for (const row of board.filter(({ ticket }) => ticket === 'SF-45' || ticket === 'SF-46')) {
+    const { stop_code, stop_kind, stop_group, actions } = served({ ...row });
+    assert.deepEqual([row.error, row.stop_code, row.stop_kind, row.stop_group, row.actions], [{ code: 'tests_unavailable', message: NO_TEST_COMMAND }, stop_code, stop_kind, stop_group, actions], row.ticket);
+  }
   // The Worklog: each open day can be read, the four that failed for one reason before the one that waits.
   const { open } = jsonOf('/api/worklog') as WorklogList;
   assert.deepEqual(open.map((day) => [day.state, day.cause?.server]), [...Array.from({ length: 4 }, () => ['failed', 'atlassian']), ['pending', undefined]]);

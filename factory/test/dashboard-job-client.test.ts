@@ -371,10 +371,10 @@ test('job client: a used-up edge asks in its own words, with the message box ope
   assert.deepEqual([page.$('msg').value, page.$('action-status').textContent], ['', 'Answered. The workflow goes on.']);
 });
 
-test('job client: the card of a question on the board says Question and has the button Open the decision; that of a command without a result has Open the job', async () => {
+test('job client: the card of a question on the board says what it asks and has the button Answer; that of a command without a result has Decide; both open the job at the message box', async () => {
   for (const [row, say, button] of [
-    [earlyStop('workflow_question', 'The step go asks: Do we fly?'), 'Question', 'Open the decision'], [capStop(), 'Question', 'Open the decision'],
-    [capStop({ own_step: { id: 'listen', kind: 'skill', state: 'asks', visits: 4, capped: true, number: 4, total: 5 } }),'Listen waits for your answer, 4th time', 'Open the decision'], [noResult(), 'Workflow command has no result', 'Open the job'],
+    [earlyStop('workflow_question', 'The step go asks: Do we fly?'), 'Do we fly?', 'Answer'], [capStop(), AT_CAP, 'Answer'],
+    [capStop({ own_step: { id: 'listen', kind: 'skill', state: 'asks', visits: 4, capped: true, number: 4, total: 5 } }), AT_CAP, 'Answer'], [noResult(), 'Workflow command has no result', 'Decide'],
   ] as const) {
     const page = await openJob(detail(row));
     page.location.hash = '#board';
@@ -382,6 +382,10 @@ test('job client: the card of a question on the board says Question and has the 
     await page.flush();
     const cards = page.$('cols').querySelectorAll('.card').filter((card) => [card.dataset.key, card.dataset.open].includes('app/T-1'));
     assert.deepEqual(cards.map((card) => [card.querySelector('.say')?.textContent, card.querySelectorAll('.btn').map((node) => node.textContent)]), [[say, [button]]], say);
+    cards[0]!.querySelector('.btn')!.click();
+    await page.flush();
+    page.streams.at(-1)!.emit('job', detail(row));
+    assert.deepEqual([page.location.hash, page.document.activeElement], ['#app/T-1', page.$('msg')], say);
   }
 });
 
@@ -1075,8 +1079,8 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   // The card on the board says where the job is, with one button to its Merge request screen.
   const card = page.$('list-you').querySelectorAll('.card').find((node) => node.dataset.key === 'app/T-1')!;
   assert.equal(card.querySelector('.say')!.className, 'say ready');
-  assert.equal(card.querySelector('.say')!.textContent, 'In your checkout. Review it there and push when you are ready.');
-  assert.deepEqual(card.querySelectorAll('button').map((node) => [node.textContent, node.dataset.screen, node.dataset.focus]), [['View merge request', 'mr', undefined]]);
+  assert.equal(card.querySelector('.say')!.textContent, 'In your checkout');
+  assert.deepEqual(card.querySelectorAll('button').map((node) => [node.textContent, node.dataset.screen, node.dataset.focus]), [['Review', 'mr', undefined]]);
 
   // Take it back (in More) goes at once.
   inPanel(page, 'More ▾').click();

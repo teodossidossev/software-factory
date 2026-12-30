@@ -34,7 +34,7 @@ browserTest('board: the four columns show the cards by state, each job card with
   assert.deepEqual((await keysIn(fx, '#list-working')).sort(), [JOBS.reviewing, JOBS.working].sort());
   assert.deepEqual((await keysIn(fx, '#list-you')).sort(), [JOBS.gate, JOBS.ready, JOBS.simplify].sort());
   // The pushed job, not merged yet, waits folded in Needs you; nothing landed today.
-  assert.equal(await fx.page.locator('#list-you [data-group="you:pushed"]').innerText().then((text) => text.replace(/\s+/g, ' ').trim()), 'Pushed, waiting for merge 1');
+  assert.equal(await fx.page.locator('#list-you [data-group="you:pushed"]').innerText().then((text) => text.replace(/\s+/g, ' ').trim()), 'Pushed, waits for the merge 1');
   assert.equal(await fx.page.locator('#col-landed').evaluate((node) => node.classList.contains('empty')), true);
   // The draft counts at Drafts alone.
   const headings = await fx.page.locator('#cols .col h2').allTextContents();
@@ -53,14 +53,14 @@ browserTest('board: the four columns show the cards by state, each job card with
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('board: a simplify_offered card is a decision, not an error: Open the decision opens the job at its stop', async (fx) => {
+browserTest('board: a simplify_offered card is a decision, not an error: Decide opens the job at its stop', async (fx) => {
   await fx.open();
   const simplify = card(fx, JOBS.simplify);
   await simplify.waitFor();
   const say = simplify.locator('.say');
   assert.equal(await say.innerText(), 'Simplification offered');
   assert.equal(await say.evaluate((node) => node.classList.contains('err')), false, 'the reason is not shown as an error');
-  const open = simplify.getByRole('button', { name: 'Open the decision' });
+  const open = simplify.getByRole('button', { name: 'Decide' });
   assert.equal(await open.isVisible(), true);
   await open.click();
   await fx.page.locator('#job').waitFor();
@@ -68,12 +68,12 @@ browserTest('board: a simplify_offered card is a decision, not an error: Open th
   await fx.page.locator('#stopblock').waitFor();
 });
 
-browserTest('board: the gate_rounds card says the round limit and Open the decision points at its two findings', async (fx) => {
+browserTest('board: the gate_rounds card says the round limit and Decide points at its two findings', async (fx) => {
   await fx.open();
   const gate = card(fx, JOBS.gate);
   await gate.waitFor();
   assert.equal(await gate.locator('.say').innerText(), 'Codex round limit reached');
-  const open = gate.getByRole('button', { name: 'Open the decision' });
+  const open = gate.getByRole('button', { name: 'Decide' });
   assert.equal(await open.getAttribute('data-focus'), 'stop');
   await open.click();
   assert.equal(hash(fx), `#${WS}/${JOBS.gate}`);
@@ -91,11 +91,12 @@ browserTest('board: SF-T2 waits for SF-T9, pushed and not merged yet', async (fx
 
 // The keys of the cards in one group of Needs you.
 const groupKeys = (fx: Fixture, group: string): Promise<string[]> => keysIn(fx, `#list-you .grp-${group}`);
-// Where the focus is: the card's question or key with "link" when it is on a control in it, else the id.
+// Where the focus is: the card's question or key, that of the row in a shared card, or "shared" for such a
+// card itself; with "link" when it is on a control in it, else the id.
 const cardFocus = (fx: Fixture): Promise<string> => fx.page.evaluate(() => {
   const node = document.activeElement;
-  const item = node?.closest<HTMLElement>('#cols .card') ?? null;
-  return item === null ? node?.id ?? '' : `${item.dataset.question ?? item.dataset.key ?? ''}${item === node ? '' : ' link'}`;
+  const item = node?.closest<HTMLElement>('#cols .member') ?? node?.closest<HTMLElement>('#cols .card') ?? null;
+  return item === null ? node?.id ?? '' : `${item.dataset.question ?? item.dataset.key ?? 'shared'}${item === node ? '' : ' link'}`;
 });
 
 browserTest('board: the empty address and #home open it as #board in the same entry of the history: Decide with the stops, then Review with the ready branch', async (fx) => {
@@ -135,7 +136,7 @@ browserTest('board: the way back from a job, by its crumb, Escape or the browser
   await eventually(async () => [hash(fx), await cardFocus(fx)], ['#board', `${WS}/${JOBS.ready}`]);
 
   const openDecision = async (): Promise<void> => {
-    await card(fx, JOBS.gate).getByRole('button', { name: 'Open the decision' }).click();
+    await card(fx, JOBS.gate).getByRole('button', { name: 'Decide' }).click();
     await fx.page.locator('#job').waitFor();
     assert.equal(hash(fx), `#${WS}/${JOBS.gate}`);
   };
@@ -163,7 +164,120 @@ browserTest('board: the way back from a job, by its crumb, Escape or the browser
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('board: In your checkout\'s View merge request opens the Merge request screen; an abort older than 7 days is folded with the stopped ones, and Restart or archive opens its composer', async (fx) => {
+browserTest('board: two jobs that stopped for the same thing share one card: `j` and `k` stop at it once, Tab reaches its rows, and Back returns to the row that opened its job, also after a redraw', async (fx) => {
+  const ready = (await fx.jobs.read(WS, JOBS.ready))!;
+  const stop = (ticket: string, minute: number): Promise<void> => fx.jobs.write({
+    ...ready, ticket, branch: `${ticket}-work`, state: 'needs_human', prepared_commit: null, updated_at: new Date(Date.parse(ready.updated_at) + minute * 60_000).toISOString(),
+    error: { code: 'tests_unavailable', message: 'The workspace names no test command.' },
+  });
+  // The one that waits longer stands second: the rows go by the ticket.
+  await stop('SF-B10', 5);
+  await stop('SF-B9', 6);
+  await fx.open();
+  const shared = fx.page.locator('#list-you .grp-decide .card.shared');
+  await shared.waitFor();
+  assert.deepEqual([await shared.count(), await shared.locator('.member .key').allTextContents(), await shared.getByText('2 tickets wait for the same thing').count()], [1, ['SF-B9', 'SF-B10'], 1]);
+  assert.equal(await fx.page.locator('#list-you .grp-decide .grplabel').innerText().then((text) => text.replace(/\s+/g, ' ').trim()), 'Decide 4');
+  assert.equal(await fx.page.locator('#count-you').innerText(), '5');
+
+  // The cards of Needs you in the order that `j` visits them: the shared one is one of three stops.
+  const visited: string[] = [];
+  await fx.page.locator('#list-you .card').first().focus();
+  for (let index = 0; index < 4; index += 1) {
+    visited.push(await cardFocus(fx));
+    await fx.page.keyboard.press('j');
+  }
+  assert.deepEqual([visited.filter((place) => place === 'shared').length, visited.filter((place) => place.includes('SF-B')).length, new Set(visited).size], [1, 0, 4], JSON.stringify(visited));
+
+  // Tab goes from the card over its button to the rows; from a row the keys go on from the card.
+  await shared.focus();
+  for (const place of ['shared link', `${WS}/SF-B9`, `${WS}/SF-B10`]) {
+    await fx.page.keyboard.press('Tab');
+    assert.equal(await cardFocus(fx), place);
+  }
+  await fx.page.keyboard.press('k');
+  assert.equal(await cardFocus(fx), visited[visited.indexOf('shared') - 1]);
+
+  const second = shared.locator('.member').nth(1);
+  await second.focus();
+  await fx.page.keyboard.press('Enter');
+  await fx.page.locator('#job').waitFor();
+  assert.equal(hash(fx), `#${WS}/SF-B10`);
+  await fx.page.goBack();
+  await fx.page.locator('#cols').waitFor();
+  await eventually(async () => [hash(fx), await cardFocus(fx)], ['#board', `${WS}/SF-B10`]);
+
+  // The other ticket goes on: the row becomes a card of its own and keeps the focus.
+  await fx.jobs.write({ ...ready, ticket: 'SF-B9', branch: 'SF-B9-work', state: 'working', prepared_commit: null });
+  fx.dashboard.refreshJob(WS, 'SF-B9');
+  await eventually(async () => [await shared.count(), await card(fx, 'SF-B10').count(), await cardFocus(fx)], [0, 1, `${WS}/SF-B10`]);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('board: a jobs refresh leaves the focus on Decide of a shared card, from where Tab, `j` and Enter go on, then on Decide of the one ticket that is left, and on the button of any other card', async (fx) => {
+  const ready = (await fx.jobs.read(WS, JOBS.ready))!;
+  const stop = (ticket: string, minute: number) => ({
+    ...ready, ticket, branch: `${ticket}-work`, state: 'needs_human' as const, prepared_commit: null, updated_at: new Date(Date.parse(ready.updated_at) + minute * 60_000).toISOString(),
+    error: { code: 'tests_unavailable', message: 'The workspace names no test command.' },
+  });
+  await fx.jobs.write(stop('SF-B9', 5));
+  await fx.jobs.write(stop('SF-B10', 6));
+  await fx.open();
+  const shared = fx.page.locator('#list-you .grp-decide .card.shared');
+  await shared.waitFor();
+  // A job without a title shows its branch. Each refresh changes it, so that the page shows when it has
+  // drawn the cards again.
+  let drawn = 0;
+  const refresh = async (): Promise<void> => {
+    drawn += 1;
+    const branch = `SF-B10-refreshed-${drawn}`;
+    await fx.jobs.write({ ...stop('SF-B10', 6), branch });
+    fx.dashboard.refreshJob(WS, 'SF-B10');
+    await fx.page.locator('#list-you').getByText(branch, { exact: true }).waitFor();
+  };
+  const focused = (): Promise<[string, string]> => cardFocus(fx).then(async (place) => [place, await fx.page.evaluate(() => (document.activeElement?.matches('button') === true ? document.activeElement.textContent : ''))]);
+  const toDecide = async (): Promise<void> => {
+    await shared.focus();
+    await fx.page.keyboard.press('Tab');
+    assert.deepEqual(await focused(), ['shared link', 'Decide']);
+    await refresh();
+    assert.deepEqual(await focused(), ['shared link', 'Decide']);
+  };
+
+  await toDecide();
+  await fx.page.keyboard.press('Tab');
+  assert.equal(await cardFocus(fx), `${WS}/SF-B9`);
+
+  await shared.focus();
+  await fx.page.keyboard.press('j');
+  const next = await cardFocus(fx);
+  await toDecide();
+  await fx.page.keyboard.press('j');
+  assert.equal(await cardFocus(fx), next);
+
+  await toDecide();
+  await fx.page.keyboard.press('Enter');
+  await fx.page.locator('#job').waitFor();
+  assert.equal(hash(fx), `#${WS}/SF-B9`);
+  await fx.page.goBack();
+  await shared.waitFor();
+
+  // One of the two goes on: the other has a card of its own, with the same button.
+  await toDecide();
+  await fx.jobs.write({ ...ready, ticket: 'SF-B9', branch: 'SF-B9-work', state: 'working', prepared_commit: null });
+  fx.dashboard.refreshJob(WS, 'SF-B9');
+  await shared.waitFor({ state: 'detached' });
+  assert.deepEqual(await focused(), [`${WS}/SF-B10 link`, 'Decide']);
+  await refresh();
+  assert.deepEqual(await focused(), [`${WS}/SF-B10 link`, 'Decide']);
+
+  await card(fx, JOBS.ready).getByRole('button', { name: 'Review' }).focus();
+  await refresh();
+  assert.deepEqual(await focused(), [`${WS}/${JOBS.ready} link`, 'Review']);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('board: In your checkout\'s Review opens the Merge request screen; an abort younger than 7 days stands in Decide, an older one is folded with the stopped ones, and Restart or archive opens its composer', async (fx) => {
   const ready = (await fx.jobs.read(WS, JOBS.ready))!;
   const commit = 'a'.repeat(40);
   await fx.jobs.write({
@@ -176,9 +290,14 @@ browserTest('board: In your checkout\'s View merge request opens the Merge reque
   await fx.open();
   await card(fx, 'SF-H1').waitFor();
   assert.deepEqual([await groupKeys(fx, 'checkout'), (await groupKeys(fx, 'decide')).sort(), await card(fx, 'SF-A1').count()], [['SF-H1'], ['SF-A2', JOBS.gate, JOBS.simplify], 0]);
-  await card(fx, 'SF-H1').getByRole('button', { name: 'View merge request' }).click();
+  assert.equal(await card(fx, 'SF-H1').locator('.say').innerText(), 'In your checkout');
+  await card(fx, 'SF-H1').getByRole('button', { name: 'Review' }).click();
   await fx.page.locator('#scrMr').waitFor();
   assert.equal(hash(fx), `#${WS}/SF-H1/mr`);
+  await fx.page.locator('#open-board').click();
+  await card(fx, 'SF-A2').getByRole('button', { name: 'Decide' }).click();
+  await fx.page.locator('#composer').waitFor();
+  assert.equal(hash(fx), `#${WS}/SF-A2`);
   await fx.page.locator('#open-board').click();
   await fx.page.locator('[data-group="you:stopped"]').click();
   await card(fx, 'SF-A1').getByRole('button', { name: 'Restart or archive' }).click();
@@ -248,7 +367,7 @@ browserTest('board: a coordinator\'s question keeps the focus on its card and on
   const question = fx.page.locator('#list-you .card[data-question="q2"]');
   assert.equal(await question.locator('.asked').textContent(), 'Which\n<b>colour</b>?');
   assert.deepEqual([await fx.page.locator('#count-you').innerText(), await fx.page.locator('#board-count').innerText()], ['5', '5']);
-  const link = question.getByRole('link', { name: 'Answer in the chat' });
+  const link = question.getByRole('link', { name: 'Answer' });
   assert.deepEqual([await link.getAttribute('href'), await link.getAttribute('target'), await link.getAttribute('rel')], [chat, '_blank', 'noopener noreferrer']);
 
   // The keys reach it as any other card, and Enter opens the chat while the Board stays.

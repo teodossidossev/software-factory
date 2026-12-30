@@ -666,6 +666,27 @@ ul.attention .proof.accepted { color: var(--fg); }
 .card .say.ready { color: var(--a-you); }
 .card .say.result { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card .age { margin-left: auto; }
+/* The last main line of a card of Needs you: the reason with the facts, and the one action at the
+   right, which goes under them when they have no room beside it. */
+.card .actline { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; min-width: 0; }
+.card .said { flex: 1 1 11rem; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.card .said .asked { font-size: 14px; }
+.card .said .say.result { display: block; }
+.card .actline > .btn { flex: none; margin-left: auto; }
+.card .facts { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.card .said .facts { margin-left: 4px; }
+/* The tickets that share a card: a row for each, from edge to edge under one line. */
+.card .members { gap: 0; margin: 4px -12px -10px; padding: 4px 0; border-top: 1px solid var(--border); }
+.card .member { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 4px 12px; font-size: 13px; cursor: pointer; }
+.card .member:last-child { border-radius: 0 0 var(--radius) 0; }
+.card .member:hover { background: var(--panel-2); }
+.card .member:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.card .memberline { display: flex; flex-wrap: wrap; gap: 0 10px; align-items: baseline; min-width: 0; }
+.card .memberline .key { flex: none; min-width: 48px; max-width: 100%; overflow-wrap: anywhere; }
+.card .memberline .name { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
+.card .memberline .facts { flex: 0 1 auto; margin-left: auto; text-align: right; }
+.card .member.rel { box-shadow: inset 0 0 0 2px var(--accent); }
+.card .member.dim { opacity: .45; }
 .youdot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--a-you); box-shadow: inset 0 0 0 2px var(--panel); background: var(--a-you); flex: none; align-self: center; }
 .card.landed .meta.landing { color: var(--a-factory); }
 .zen-slot { margin-left: auto; display: inline-flex; }
@@ -809,7 +830,7 @@ button.tag:hover { border-color: var(--accent); }
 .card { min-width: 0; border-left: 4px solid var(--ws, var(--border-strong)); container-type: inline-size; }
 .card:hover, .card:focus-visible, .card.hl { border-left-color: var(--ws, var(--accent)); }
 .card .row1 { min-width: 0; flex-wrap: wrap; row-gap: 4px; }
-.card .row1 .key { white-space: nowrap; flex: none; }
+.card .row1 .key { flex: none; max-width: 100%; overflow-wrap: anywhere; }
 .card .row1 .tag { flex: none; }
 .wschip { display: inline-block; max-width: 100%; padding: 0 7px; border: 1px solid var(--ws, var(--border-strong)); border-radius: 999px;
   background: color-mix(in srgb, var(--ws, var(--s-ended)) 20%, var(--panel)); color: var(--fg); font: 600 11px/16px var(--mono); overflow-wrap: anywhere; }
@@ -1824,6 +1845,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
   .step-file .linkish, #search-line .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+  .card .member { min-height: 44px; align-content: center; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }

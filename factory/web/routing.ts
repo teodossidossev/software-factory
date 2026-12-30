@@ -12,12 +12,14 @@ const isField = (node: Element | null): node is Field => isTag(node, 'input') ||
 // Views and routing
 
 // pending lets the jobs and tickets events retry an unresolved route. opener is the key of the job or
-// the plan that was opened last.
+// the plan that was opened last, and openerShared says that a card of several tickets opened that job,
+// and not the job's row in it.
 interface UiState {
   screen: string;
   job: string | null;
   ticket: string | null;
   opener: string | null;
+  openerShared: boolean;
   pending: boolean;
   sel: number;
   open: Set<string>;
@@ -37,7 +39,7 @@ interface UiState {
   };
 }
 const ui: UiState = {
-  screen: 'board', job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
+  screen: 'board', job: null, ticket: null, opener: null, openerShared: false, pending: false, sel: -1, open: new Set(), related: null,
   cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, line: null },
 };
 
@@ -58,8 +60,8 @@ function leavePages(): void {
   leaveNewTicket();
 }
 
-// The card of the page that is open: of a job, a plan or an archived merge request. Null on a page
-// that no card opens.
+// The card or the row of the page that is open: of a job, a plan or an archived merge request. Null on a
+// page that no card opens.
 function openedCard(): string | null {
   if (ui.screen === 'archive-mr' && archived !== null) {
     return `landed ${archived.workspace}/${archived.ticket}`;
@@ -67,8 +69,8 @@ function openedCard(): string | null {
   return ui.opener === null ? null : ui.job !== null ? jobCardId(ui.opener) : ui.ticket !== null ? planCardId(ui.opener) : null;
 }
 
-// The Board with its search and workspace, from any page. A way back focuses the card that opened the
-// page while the Board shows it, else the Board's heading. The entry Board in the bar always takes the
+// The Board with its search and workspace, from any page. A way back focuses the card or the row that
+// opened the page while the Board shows it, else the Board's heading. The entry Board in the bar always takes the
 // heading, also when the Board is open already. replace is for an address that is in the history
 // already: the page writes it its own way in the same entry, so Forward keeps what follows.
 function showMain(view: 'board', entry = false, replace = false): void {
@@ -90,7 +92,8 @@ function showMain(view: 'board', entry = false, replace = false): void {
   renderBoard();
   setHash(replace);
   if (returning || entry) {
-    const card = entry || opened === null ? null : cardById(opened);
+    const place = entry || opened === null ? null : cardById(opened);
+    const card = ui.openerShared ? place?.closest<HTMLElement>('.card') : place;
     (card ?? byId('board-title')).focus();
   }
 }
@@ -177,6 +180,7 @@ function go(key: string, screen = 'stream', focus: WantedFocus | undefined = und
   }
   const fresh = ui.job !== key;
   if (fresh) {
+    ui.openerShared = false;
     ui.sel = -1;
     ui.open.clear();
     ui.cx = { ...ui.cx, view: screen === 'changes' ? ui.cx.view : 'all', sel: screen === 'changes' ? ui.cx.sel : null, q: '', collapsed: new Set(), unfolded: new Set(), cursor: null, check: screen === 'changes' ? ui.cx.check : null, line: null };
@@ -207,6 +211,15 @@ function go(key: string, screen = 'stream', focus: WantedFocus | undefined = und
     const row = document.querySelector<HTMLElement>('#tlist .trow.sel');
     state.cx.focusTree = row === null;
     row?.focus();
+  }
+}
+
+// Opens the job that a card of the Board, its row of one ticket or its button names.
+function openFrom(node: HTMLElement): void {
+  const shared = node.closest('.card.shared') !== null && node.closest('.member') === null;
+  go(node.dataset.open ?? '', node.dataset.screen ?? 'stream', focusOf(node.dataset.focus), node.dataset.confirm);
+  if (shared) {
+    ui.openerShared = true;
   }
 }
 
@@ -440,7 +453,7 @@ function onClick(event: MouseEvent): void {
   } else if (target.dataset.run !== undefined) {
     cardRun(target.dataset.run, target.dataset.key ?? '');
   } else if (target.dataset.open !== undefined) {
-    go(target.dataset.open, target.dataset.screen ?? 'stream', focusOf(target.dataset.focus), target.dataset.confirm);
+    openFrom(target);
   } else if (target.dataset.ticket !== undefined) {
     openTicket(target.dataset.ticket);
   } else if (target.hasAttribute('data-back')) {
@@ -665,17 +678,19 @@ function onKey(event: KeyboardEvent): void {
   }
   if (ui.screen === 'board') {
     const cards = [...document.querySelectorAll<HTMLElement>('#cols .card:not(.static)')];
-    const at = cards.findIndex((card) => card === document.activeElement);
+    // From a row or a button in a card the keys move on from that card.
+    const on = closestOf(document.activeElement, '#cols .card');
+    const at = cards.findIndex((card) => card === on);
     if (event.key === 'j' || event.key === 'k') {
       event.preventDefault();
       cards[Math.min(cards.length - 1, Math.max(0, at + (event.key === 'j' ? 1 : -1)))]?.focus();
-    } else if (event.key === 'Enter' && document.activeElement?.classList?.contains('card')) {
+    } else if (event.key === 'Enter' && (document.activeElement?.classList?.contains('card') || document.activeElement?.classList?.contains('member'))) {
       const card = targetOf(document.activeElement);
       if (card === null) {
         return;
       }
       if (card.dataset.open !== undefined) {
-        go(card.dataset.open, 'stream');
+        openFrom(card);
       } else if (card.dataset.expand !== undefined) {
         toggleExpanded(card.dataset.expand);
       } else if (card.dataset.archive !== undefined && card.dataset.archiveRun !== undefined) {

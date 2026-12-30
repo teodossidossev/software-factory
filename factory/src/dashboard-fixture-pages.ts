@@ -61,8 +61,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // the card of the saved answer too, because any one check of a list is enough.
   ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"] .judgement):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed):has(.card[data-open="${WS}/SF-43"]) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once,
-  // and closed Drafts alone in Waiting.
-  ['#board?q=garden', { selector: '#cols:has(#col-waiting.narrow [data-group="waiting:drafts"][aria-expanded="false"]):has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
+  // and closed Drafts alone in Waiting. In Decide two tickets share a card, with a row for each.
+  ['#board?q=garden', { selector: `#cols:has(#col-waiting.narrow [data-group="waiting:drafts"][aria-expanded="false"]):has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card):has(.card.shared .member[data-open="${WS}/SF-45"]):has(.card.shared .member[data-open="${WS}/SF-46"]) #count-you`, text: ' of ' }],
   // The toolbar, the user's own workflows above the one of the factory with a line for each workspace, and
   // "Make default" in the menu of a usable workflow stand beside the workflow with a problem, which has More.
   ['#workflows', { selector: `#workflows:has(.wfl-bar [data-wfl="pick"]):has(.wfl-bar > [data-wfl="shared"]):has([data-card="own"] .wfl-more [data-wfl="default ${WS} symphony"]):has([data-card="own"] + [data-card="factory"]):has([data-wfl="settings ${WS} classic"]):has([data-wfl="settings ${FACTORY_WORKSPACE} classic"]) .wfl-row:has([data-wfl="more ${WS} read-guide"]) .nt-err`, text: 'names a skill that is not installed' }],

@@ -308,26 +308,35 @@ async function openBoard(rows: Job[]): Promise<Page> {
   return page;
 }
 
-const cardOf = (page: Page, key: string): FakeElement => page.$('cols').all().find((item) => item.tagName === 'LI' && item.classList.contains('card') && item.dataset.open === key)!;
+// A job's own card, or its row in the card that it shares with the jobs that stopped for the same thing.
+const cardOf = (page: Page, key: string, kind: 'card' | 'member'): FakeElement => page.$('cols').all().find((item) => item.tagName === 'LI' && item.classList.contains(kind) && item.dataset.key === key)!;
 const reviewLines = (item: FakeElement): string[] => item.all().filter((node) => node.className === 'meta note' && node.textContent.startsWith('Review:')).map((node) => node.textContent);
 
-test('job card (LR5-1): a waiting job counts the last review\'s comments shown, "Review: N comment(s)"; none at 0, without a review, or while it runs; a click opens the job', async () => {
-  const rows = [
-    job({ ticket: 'T-1', last_review: { comments: 3 } }),
-    job({ ticket: 'T-2', state: 'handed_over', error: undefined, last_review: { comments: 1 } }),
-    job({ ticket: 'T-3', last_review: { comments: 0 } }),
-    job({ ticket: 'T-4', last_review: null }),
-    job({ ticket: 'T-5' }),
-    job({ ticket: 'T-6', state: 'working', error: undefined, last_review: { comments: 3 } }),
-  ];
-  const page = await openBoard(rows);
-  assert.deepEqual(['T-1', 'T-2', 'T-3', 'T-4', 'T-5', 'T-6'].map((ticket) => reviewLines(cardOf(page, `app/${ticket}`))), [
-    ['Review: 3 comments'], ['Review: 1 comment'], [], [], [], [],
-  ]);
-  cardOf(page, 'app/T-1').all().find((node) => node.textContent === 'Review: 3 comments')!.click();
-  await page.flush();
-  assert.equal(page.location.hash, '#app/T-1');
-});
+for (const kind of ['card', 'member'] as const) {
+  test(`job card (LR5-1), ${kind === 'card' ? 'each stop on its own card' : 'the stops as rows of a shared card'}: a waiting job counts the last review's comments shown, "Review: N comment(s)"; none at 0, without a review, or while it runs; a click opens the job`, async () => {
+    // Stops share a card when their recorded messages match.
+    const stopped = (ticket: string, extra: Record<string, unknown> = {}): Job => job({ ticket, error: { code: 'iteration_limit', message: kind === 'card' ? `Three Fix sections in ${ticket}.` : 'Three Fix sections.' }, ...extra });
+    const rows = [
+      stopped('T-1', { last_review: { comments: 3 } }),
+      job({ ticket: 'T-2', state: 'handed_over', error: undefined, last_review: { comments: 1 } }),
+      stopped('T-3', { last_review: { comments: 0 } }),
+      stopped('T-4', { last_review: null }),
+      stopped('T-5'),
+      job({ ticket: 'T-6', state: 'working', error: undefined, last_review: { comments: 3 } }),
+      stopped('T-7', { last_review: { comments: 2 } }),
+    ];
+    const page = await openBoard(rows);
+    assert.deepEqual(rows.map((row) => reviewLines(cardOf(page, `app/${row.ticket}`, row.state === 'needs_human' ? kind : 'card'))), [
+      ['Review: 3 comments'], ['Review: 1 comment'], [], [], [], [], ['Review: 2 comments'],
+    ]);
+    for (const [ticket, words] of [['T-1', 'Review: 3 comments'], ['T-7', 'Review: 2 comments']] as const) {
+      const board = await openBoard(rows);
+      cardOf(board, `app/${ticket}`, kind).all().find((node) => node.textContent === words)!.click();
+      await board.flush();
+      assert.equal(board.location.hash, `#app/${ticket}`);
+    }
+  });
+}
 
 // A Stream entry of the last review of iteration it.
 const lastReviewEntry = (k: string, it: number, comments: number, error: string | null = null) => ({ k, ts: '2026-11-01T10:06:00.000Z', it, who: 'claude', t: 'last_review', comments, error });

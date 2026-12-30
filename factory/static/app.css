@@ -1919,19 +1919,28 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 .rules label { display: flex; gap: 8px; align-items: baseline; cursor: pointer; }
 @media (max-width: 560px) { .hpanel { position: fixed; top: calc(var(--topbar-h) + 6px); left: 16px; right: 16px; width: auto; max-height: calc(100vh - var(--topbar-h) - 22px); } }
 
-/* New ticket (planning-source.js): a full page under the top bar, up to 1072 px wide; the form in
-   a panel on the left, What happens next beside it (under it below 900 px), Cancel at the top
-   right. Who plans it is two cards, the chosen one outlined; the rail numbers each step in its
+/* New ticket (planning-source.js): a page as high as the window under the top bar, up to 1072 px
+   wide, Cancel at the top right. The fields and the buttons under them (.nt-foot) are one panel on
+   the left. The fields scroll and the buttons do not, so the last row of the grid takes only what is
+   free. What happens next stands beside them and scrolls by itself. Below 900 px the title, the
+   fields and What happens next scroll as one above the buttons. The rail numbers each step in its
    actor's colour (.wp-a-* tokens), the user's own steps ringed. */
-#new-ticket { position: fixed; inset: var(--topbar-h) 0 0; overflow-y: auto; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#new-ticket { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; }
 #new-ticket[hidden] { display: none; }
-.nt-wrap { max-width: 1072px; margin: 0 auto; padding: 20px 16px 32px; display: grid; gap: 16px; min-width: 0; }
-.nt-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+#new-ticket .nt-wrap { flex: 0 1 auto; width: 100%; max-width: 1072px; min-height: 0; margin: 0 auto; padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 340px); grid-template-rows: auto minmax(0, auto) auto minmax(0, 1fr); column-gap: 20px; }
+#new-ticket .nt-scroll { display: contents; }
+#new-ticket .nt-head { grid-column: 1 / -1; margin-bottom: 12px; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 #new-ticket .nt-head h2 { font-size: 20px; }
 .nt-lede { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
-.nt-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 340px); gap: 20px; align-items: start; }
-.nt-form, .nt-next { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; min-width: 0; }
+#new-ticket :is(.nt-fields, .nt-foot, .nt-next) { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 20px; min-width: 0; }
+#new-ticket .nt-fields { grid-area: 2 / 1; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; overflow-y: auto; border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
+#new-ticket .nt-fields :is(.field, fieldset) { scroll-margin-block: 10px; }
+#new-ticket .nt-foot { grid-area: 3 / 1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding-block: 10px; border-radius: 0 0 var(--radius) var(--radius); }
+#new-ticket .nt-foot #ticket-status { max-height: calc(100vh / 3); overflow-y: auto; }
 .nt-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 16px; }
+/* The key below a Jira issue has the whole row, so its hint takes one line. */
+#ticket-issue-field:not([hidden]) + #ticket-key-field { grid-column: 1 / -1; }
+@media (min-width: 561px) { #ticket-issue-field:not([hidden]) + #ticket-key-field input { max-width: calc(50% - 8px); } }
 .nt-inline { display: flex; gap: 8px; min-width: 0; }
 .nt-inline input { flex: 1 1 auto; min-width: 0; }
 .nt-err { margin: 0; color: var(--del); font-size: 13px; overflow-wrap: anywhere; }
@@ -1939,17 +1948,15 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 #new-ticket [aria-invalid="true"] { border-color: var(--del); }
 .nt-label { font-size: 13px; font-weight: 500; }
 .nt-opt { color: var(--muted); font-weight: 400; }
-.nt-drop { display: flex; align-items: center; gap: 12px; text-align: left; padding: 12px 14px; }
-.nt-drop-text { flex: 1 1 auto; display: grid; gap: 2px; min-width: 0; color: var(--muted); }
-.nt-drop-text b { color: var(--fg); }
+#new-ticket .nt-drop { display: flex; align-items: center; gap: 8px 12px; text-align: left; padding: 6px 12px; }
+#new-ticket .nt-drop-text { flex: 1 1 200px; min-width: 0; color: var(--muted); }
+#new-ticket .nt-drop-text b { color: var(--fg); margin-right: 6px; }
 .nt-planner { margin: 0; padding: 0; border: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; min-width: 0; }
-.nt-planner.nt-workflows, #ticket-workflows { grid-template-columns: minmax(0, 1fr); }
-#ticket-workflows { display: grid; gap: 6px; overflow-wrap: anywhere; }
+.nt-planner.nt-workflows { grid-template-columns: minmax(0, 1fr); }
 .nt-workflows .nt-choice { padding-block: 6px; }
 .nt-workflows .nt-choice:has(input:disabled) { cursor: default; }
 .nt-workflows .nt-choice:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .nt-default { color: var(--muted); font-size: 12px; font-weight: 400; border: 1px solid var(--border-strong); border-radius: 999px; padding: 0 5px; }
-.nt-workflows .nt-choice .nt-err { color: var(--del); }
 .nt-planner legend { font-size: 13px; font-weight: 600; padding: 0; margin-bottom: 6px; }
 .nt-choice { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); cursor: pointer; min-width: 0; }
 .nt-choice:has(input:checked) { border-color: var(--accent); background: var(--selected); box-shadow: inset 0 0 0 1px var(--accent); }
@@ -1957,8 +1964,19 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 .nt-choice > span { display: grid; gap: 2px; min-width: 0; }
 .nt-choice > span > span { color: var(--muted); font-size: 13px; }
 .nt-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); }
-.nt-kbd { margin-left: auto; color: var(--muted); font-size: 12.5px; }
-.nt-next { display: grid; gap: 10px; font-size: 13px; }
+/* New ticket has the choices in a row that wraps. A new workflow has them as cards, one under the other. */
+#new-ticket .nt-workflows { gap: 8px; }
+#new-ticket :is(#ticket-workflows, #ticket-planner) { display: flex; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; }
+#new-ticket #ticket-workflows:empty, #new-ticket .nt-reading:not(:has(> :not([hidden]))) { display: none; }
+#new-ticket .nt-choice { align-items: center; padding: 5px 12px; }
+#new-ticket .nt-choice input { flex: none; margin: 0; }
+#new-ticket .nt-choice:has(input:disabled) { cursor: default; }
+#new-ticket .nt-choice > input:disabled + b { color: var(--muted); }
+#new-ticket .nt-choice:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+#new-ticket .nt-choice > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+#new-ticket .nt-actions { padding-top: 0; border-top: 0; }
+#new-ticket .nt-actions > .hint { flex: 1 1 200px; }
+#new-ticket .nt-next { grid-area: 2 / 2 / -1 / 3; align-self: start; max-height: 100%; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 10px; font-size: 13px; }
 #new-ticket .nt-next h3 { font-size: 15px; }
 .nt-rail { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; position: relative; }
 .nt-rail::before { content: ""; position: absolute; left: 10px; top: 10px; bottom: 10px; width: 2px; background: var(--border); }
@@ -1968,10 +1986,19 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 .nt-step-body { display: grid; gap: 3px; min-width: 0; }
 .nt-step-body p { color: var(--muted); overflow-wrap: anywhere; }
 .nt-tags { display: flex; flex-wrap: wrap; gap: 4px; }
-.nt-links { padding-top: 10px; border-top: 1px solid var(--border); color: var(--muted); }
+#new-ticket .nt-links { padding-top: 10px; border-top: 1px solid var(--border); color: var(--muted); overflow-wrap: anywhere; }
 #new-ticket .linkbtn { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
-@media (max-width: 899px) { .nt-body { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 560px) { .nt-row, .nt-planner { grid-template-columns: minmax(0, 1fr); } .nt-drop { flex-wrap: wrap; } }
+@media (max-width: 899px) {
+  #new-ticket .nt-wrap { flex: 1 1 auto; max-width: none; padding: 0; display: flex; flex-direction: column; }
+  #new-ticket .nt-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 16px 16px; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 16px; }
+  #new-ticket .nt-head { margin: 0; }
+  #new-ticket :is(.nt-fields, .nt-next) { grid-area: auto; max-height: none; overflow: visible; border: 1px solid var(--border); border-radius: var(--radius); }
+  #new-ticket .nt-foot { flex: none; padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px)); border-width: 1px 0 0; border-radius: 0; }
+  /* The buttons stay where they are when the status comes. */
+  #new-ticket .nt-foot #ticket-status { order: -1; }
+}
+@media (max-width: 767px), (hover: none) { #new-ticket .nt-choice { min-height: 44px; } }
+@media (max-width: 560px) { .nt-row, .nt-planner { grid-template-columns: minmax(0, 1fr); } #new-ticket .nt-drop { flex-wrap: wrap; } }
 
 /* The planned ticket page: the status line's queue dot, the four stages (Checked a button
    to the Plan check, in the warning colour while the plan is not ready), the folds, the files by

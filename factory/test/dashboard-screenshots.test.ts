@@ -732,15 +732,15 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   assert.deepEqual(PAGES.get(S3), { selector: READ_BY, text: 'Read by claude-sonnet-5-5 after round 2' });
   assert.equal(holds(PAGES.get(S3)!, [{ selectors: [READ_BY], text: 'Read by claude-sonnet-5-5 after round 2 · $0.12' }]), true);
   assert.equal(holds(PAGES.get(S3)!, [{ selectors: ['#round-causes .wt p'], text: 'Read by claude-sonnet-5-5 after round 2 · $0.12' }]), false, 'the part is closed');
-  // New ticket: drawn once the plan checker under its workspace names Claude (the fixture's classic workflow)
-  // and a workflow that cannot be used says why.
-  const CHECKER = '#new-ticket form:has(#ticket-workflows .nt-err) #new-ticket-checker';
-  assert.deepEqual(PAGES.get('#new-ticket'), { selector: CHECKER, text: 'Claude' });
-  const checker = (text: string, drawn = true): Modelled => ({ selectors: [CHECKER], text, drawn });
-  assert.equal(holds(PAGES.get('#new-ticket')!, [{ selectors: ['#new-ticket form #new-ticket-checker'], text: 'Claude checks its plans.' }]), false);
-  assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval is optional. The queue can start without it.')]), true);
-  assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Reading the workspace\'s workflow…')]), false);
-  assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans.', false)]), false);
+  // New ticket: drawn once the step of the plan check names Claude (the fixture's classic workflow), the
+  // choices stand there and the workflow that cannot be used says why.
+  const STEP = '#new-ticket form:has(#ticket-workflows .nt-choice):has(#ticket-workflow-about .nt-off) #nt-rail .nt-step b';
+  assert.deepEqual(PAGES.get('#new-ticket'), { selector: STEP, text: 'Claude checks the plan' });
+  const steps = (check: string, drawn = true): Modelled[] => ['You and ChatGPT talk it through', check, 'It waits in the queue'].map((text) => ({ selectors: [STEP], text, drawn }));
+  assert.equal(holds(PAGES.get('#new-ticket')!, [{ selectors: ['#new-ticket form:has(#ticket-workflows .nt-choice) #nt-rail .nt-step b'], text: 'Claude checks the plan' }]), false, 'no reason');
+  assert.equal(holds(PAGES.get('#new-ticket')!, steps('Claude checks the plan')), true);
+  assert.equal(holds(PAGES.get('#new-ticket')!, steps('The plan is checked')), false, 'the step while the workflow is read');
+  assert.equal(holds(PAGES.get('#new-ticket')!, steps('Claude checks the plan', false)), false, 'hidden');
   // The planned ticket: drawn once the plan check's card says what Plan security took.
   const planned = PAGES.get('#fixture/SF-4/ticket')!;
   assert.deepEqual(planned, { selector: '#tk-check p.muted', text: 'gpt-5.6-codex · 2 min' });

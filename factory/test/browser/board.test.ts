@@ -1194,6 +1194,59 @@ browserTest('search: typing keeps #board?ws=…&q=… in the URL without new his
   assert.deepEqual(fx.problems, []);
 });
 
+browserTest('New ticket: with several workflows and a planner the whole form, its buttons and What happens next stand in a window of 1280 × 900; the link under the steps opens the workflow, asks when there is a draft, and a click for a new tab does not', async (fx) => {
+  const choice = (id: string, description: string, problem: string | null = null) => ({ id, description, code: true, default: id === 'classic', problem });
+  const ticket_workflows = [
+    choice('classic', 'Implement, Review round, Prepare merge request'), choice('symphony', 'Writes a symphony.'),
+    choice('read-guide', 'Reads the guide.', 'This workflow names a skill that is not installed.'), choice('quick-check', 'Checks quickly.'),
+  ];
+  await fx.page.setViewportSize({ width: 1280, height: 900 });
+  await fx.open('board');
+  await fx.page.locator('#cols').waitFor();
+  const view = await fx.page.evaluate(async (path) => await (await fetch(path)).json() as Record<string, unknown>, `api/workflows?workspace=${WS}`);
+  await fx.page.route('**/api/workflows?*', (route) => route.fulfill({ json: { ...view, ticket_workflows } }));
+  await fx.page.locator('#open-new-ticket').click();
+  const link = fx.page.locator('#nt-flow-link');
+  await eventually(() => link.innerText(), `Classic in ${WS}`);
+  for (const planner of ['chatgpt', 'claude']) {
+    await fx.page.locator(`#owner-${planner}`).check();
+    // Nothing is cut off: neither part scrolls, and both end above the window's lower edge.
+    assert.deepEqual(await fx.page.evaluate(() => ['.nt-fields', '.nt-next', '.nt-foot'].map((selector) => {
+      const node = document.querySelector(selector)!;
+      const { top, bottom } = node.getBoundingClientRect();
+      return node.scrollHeight <= node.clientHeight && top > 0 && bottom <= window.innerHeight;
+    })), [true, true, true], planner);
+    for (const part of ['#ticket-workflows', '#ticket-workflow-about', '#ticket-title', '#ticket-request', '#ticket-drop', `#owner-${planner}-line`, '#ticket-plan', '#ticket-create', '#ticket-actions-hint', '#nt-flow']) {
+      assert.equal(await onTop(fx, part), true, `${planner}: ${part}`);
+    }
+  }
+
+  await fx.page.locator('#ticket-workflows input[value="symphony"]').check();
+  assert.equal(await link.innerText(), 'Symphony');
+  const symphony = `#workflows?ws=${WS}&id=symphony`;
+  await link.click();
+  await fx.page.locator('#workflow-file').waitFor();
+  assert.equal(hash(fx), symphony);
+  await fx.page.goBack();
+  await eventually(async () => [hash(fx), await link.innerText()], ['#new-ticket', `Classic in ${WS}`]);
+  await fx.page.locator('#ticket-title').fill('Half a thought');
+  for (const how of [{ modifiers: ['Control' as const] }, { button: 'middle' as const }]) {
+    const tab = fx.page.context().waitForEvent('page');
+    await link.click(how);
+    const other = await tab;
+    await eventually(async () => new URL(other.url()).hash, `#workflow?ws=${WS}`);
+    await other.close();
+    assert.deepEqual([hash(fx), await fx.page.locator('#nt-discard').isHidden()], ['#new-ticket', true], JSON.stringify(how));
+  }
+  await link.click();
+  await fx.page.locator('#nt-keep').click();
+  assert.deepEqual([hash(fx), await focus(fx), await fx.page.locator('#ticket-title').inputValue()], ['#new-ticket', 'nt-flow-link', 'Half a thought']);
+  await link.click();
+  await fx.page.locator('#nt-discard-ok').click();
+  await eventually(async () => hash(fx), `#workflow?ws=${WS}`);
+  await fx.page.locator('#workflow').waitFor();
+});
+
 browserTest('board: New ticket opens as its page from the filtered board and fits 1280 px; a draft holds Back and Forward (Keep editing puts the page\'s entry back, Discard follows), and a closing tab asks; Cancel goes back with the filter', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await fx.open(`board?ws=${WS}`);
@@ -1205,7 +1258,7 @@ browserTest('board: New ticket opens as its page from the filtered board and fit
   const held = (): Promise<boolean> => fx.page.locator('#nt-discard').isVisible();
   await openPage();
   assert.equal(hash(fx), '#new-ticket');
-  // The suggested key, the plan checker under the workspace, What happens next; no horizontal overflow.
+  // The suggested key, What happens next; no horizontal overflow.
   assert.equal(await fx.page.locator('#ticket-key').inputValue(), 'SF-10');
   await fx.page.locator('#nt-rail li').first().waitFor();
   assert.deepEqual(await fx.page.evaluate(() => [document.documentElement.scrollWidth, document.getElementById('new-ticket')!.scrollWidth, window.innerWidth]), [1280, 1280, 1280]);

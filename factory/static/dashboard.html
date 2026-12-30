@@ -475,26 +475,27 @@
     </div>
   </section>
 
-  <!-- New ticket (planning-source.js): the title and Cancel, the form on the left, What happens
-       next on the right (the workspace's workflow). A workspace that reads Jira issues shows the Jira
-       issue (its key becomes the ticket's; Key shows while it is empty); a Jira plan asks for the
-       issue. A workflow without code takes the goal and outcome here. -->
+  <!-- New ticket (planning-source.js): the title and Cancel, the fields on the left, What happens
+       next on the right (the workspace's workflow), and under the fields the buttons with their
+       status, which do not scroll. On a narrow window all but the buttons scrolls as one (.nt-scroll).
+       A workspace that reads Jira issues shows the Jira issue (its key becomes the ticket's; Key
+       shows while it is empty); a Jira plan asks for the issue. A workflow without code takes the
+       goal and outcome here. -->
   <section id="new-ticket" class="nt" hidden aria-labelledby="nt-title">
-    <div class="nt-wrap">
-      <div class="nt-head">
-        <div>
-          <h2 id="nt-title" tabindex="-1">New ticket</h2>
-          <p id="nt-lede" class="nt-lede">Say what you want. A planner talks it through with you and writes the plan.</p>
+    <form id="ticket-form" class="nt-wrap" novalidate>
+      <div class="nt-scroll">
+        <div class="nt-head">
+          <div>
+            <h2 id="nt-title" tabindex="-1">New ticket</h2>
+            <p id="nt-lede" class="nt-lede">Say what you want. A planner talks it through with you and writes the plan.</p>
+          </div>
+          <button id="nt-cancel" type="button" class="btn">Cancel</button>
         </div>
-        <button id="nt-cancel" type="button" class="btn">Cancel</button>
-      </div>
-      <div class="nt-body">
-        <form id="ticket-form" class="form nt-form" novalidate>
+        <div class="nt-fields">
           <div class="nt-row">
             <div class="field">
               <label for="ticket-workspace">Workspace</label>
               <select id="ticket-workspace"></select>
-              <p id="new-ticket-checker" class="hint"></p>
             </div>
             <div class="field" id="ticket-issue-field" hidden>
               <label for="ticket-issue">Jira issue</label>
@@ -508,14 +509,15 @@
             <div class="field" id="ticket-key-field">
               <label for="ticket-key">Key</label>
               <input id="ticket-key" type="text" required autocomplete="off" spellcheck="false" placeholder="ABC-123" aria-describedby="ticket-key-hint ticket-key-error">
-              <p id="ticket-key-hint" class="hint">The next free key.</p>
+              <p id="ticket-key-hint" class="hint"></p>
               <p id="ticket-key-error" class="nt-err" hidden></p>
             </div>
           </div>
-          <fieldset id="ticket-workflow" class="nt-planner nt-workflows" tabindex="-1" aria-describedby="ticket-workflow-error ticket-workflow-status">
+          <fieldset id="ticket-workflow" class="nt-planner nt-workflows" tabindex="-1" aria-describedby="ticket-workflow-error ticket-workflow-status ticket-workflow-about">
             <legend>Workflow</legend>
             <div id="ticket-workflows"></div>
-            <div>
+            <p id="ticket-workflow-about" class="hint"></p>
+            <div class="nt-reading">
               <span id="ticket-workflow-status" class="hint" role="status" hidden></span>
               <button id="ticket-workflow-retry" type="button" class="linkbtn" hidden>Try again</button>
             </div>
@@ -530,9 +532,8 @@
           <div class="field" id="ticket-request-field">
             <label for="ticket-request">What you want <span id="ticket-request-opt" class="nt-opt">in your words</span></label>
             <p id="ticket-goal-hint" class="hint" hidden>What this ticket is about. The steps of the workflow read it.</p>
-            <textarea id="ticket-request" rows="6" placeholder="What is wrong today, what you want instead, anything the planner should know…" aria-describedby="ticket-request-error"></textarea>
+            <textarea id="ticket-request" rows="4" placeholder="What is wrong today, what you want instead, anything the planner should know…" aria-describedby="ticket-request-error"></textarea>
             <p id="ticket-request-error" class="nt-err" hidden></p>
-            <p id="ticket-request-hint" class="hint">The planner starts the conversation from these words. The plan is written from that conversation, not copied from here.</p>
           </div>
           <div class="field" id="ticket-done-field" hidden>
             <label for="ticket-done">How you will see that it is done</label>
@@ -553,26 +554,27 @@
           </div>
           <fieldset class="nt-planner" id="ticket-planner">
             <legend>Who plans it</legend>
-            <label class="nt-choice"><input id="owner-chatgpt" type="radio" name="owner" value="chatgpt" checked><span><b>ChatGPT</b><span>You talk to it in your browser. It opens in a new tab.</span></span></label>
-            <label class="nt-choice"><input id="owner-claude" type="radio" name="owner" value="claude_code"><span><b>Claude</b><span>A planner session on the factory. You talk to it on the ticket's page.</span></span></label>
+            <label class="nt-choice"><input id="owner-chatgpt" type="radio" name="owner" value="chatgpt" checked><span><b>ChatGPT</b> <span id="owner-chatgpt-line">You talk to it in your browser. It opens in a new tab.</span></span></label>
+            <label class="nt-choice"><input id="owner-claude" type="radio" name="owner" value="claude_code"><span><b>Claude</b> <span id="owner-claude-line" hidden>A planner session on the factory. You talk to it on the ticket's page.</span></span></label>
           </fieldset>
-          <div class="nt-actions">
-            <button id="ticket-plan" type="button" class="btn btn-primary">Create and plan</button>
-            <button id="ticket-create" type="button" class="btn">Create only</button>
-            <button id="ticket-check" type="button" class="btn btn-primary" hidden>Create and check</button>
-            <span id="ticket-kbd" class="nt-kbd">Ctrl+Enter: create and plan</span>
-          </div>
-          <p id="ticket-actions-hint" class="hint"></p>
-          <div id="ticket-status" class="status" role="status" aria-live="polite"></div>
-        </form>
+        </div>
         <aside class="nt-next" aria-labelledby="nt-next-title">
           <h3 id="nt-next-title">What happens next</h3>
           <p id="nt-next-for" class="hint"></p>
           <ol id="nt-rail" class="nt-rail"></ol>
-          <p class="nt-links">The workspace's settings decide the check and the approval: <button id="nt-open-workspaces" type="button" class="linkbtn">Workspaces</button>.<span id="nt-code-path"> The whole path: <button id="nt-open-workflow" type="button" class="linkbtn">Workflow settings</button>.</span></p>
+          <p id="nt-flow" class="nt-links" hidden>Who does each step, and what it runs on: <a id="nt-flow-link"></a>.</p>
         </aside>
       </div>
-    </div>
+      <div id="nt-foot" class="nt-foot">
+        <div class="nt-actions">
+          <button id="ticket-plan" type="button" class="btn btn-primary">Create and plan</button>
+          <button id="ticket-create" type="button" class="btn">Create only</button>
+          <button id="ticket-check" type="button" class="btn btn-primary" hidden>Create and check</button>
+          <p id="ticket-actions-hint" class="hint"></p>
+        </div>
+        <div id="ticket-status" class="status" role="status" aria-live="polite"></div>
+      </div>
+    </form>
   </section>
 
   <div id="toast" hidden role="status"><span id="toast-text"></span><button id="toast-close" type="button" class="toast-x" aria-label="Close the message">×</button></div>

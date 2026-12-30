@@ -351,7 +351,59 @@ function ntFieldError(id: string, text: string | null): void {
     byId(id).removeAttribute('aria-invalid');
   } else {
     byId(id).setAttribute('aria-invalid', 'true');
+    // Once the caller has set the status and the focus.
+    void Promise.resolve().then(() => ntShowField(ntFocusedField()));
   }
+}
+
+// What stands above the lower edge and has the focus, with its hint and its error.
+const ntFocusedField = (): HTMLElement | null => document.activeElement?.closest<HTMLElement>('.nt-fields .field, .nt-fields fieldset') ?? null;
+
+// Of a list of workflows that is higher than the room above the buttons, the end with the error is shown.
+function ntShowField(field: HTMLElement | null): void {
+  field?.scrollIntoView({ block: 'nearest' });
+  field?.querySelector('.nt-err:not([hidden])')?.scrollIntoView({ block: 'nearest' });
+}
+
+// How many pixels of a field stand between the upper edge of what scrolls and the buttons, and how many do
+// not. On a wide window the fields scroll, on a narrow one the part around them.
+function ntSeen(field: HTMLElement): { shown: number; cut: number } {
+  const edge = (selector: string): number => byId('new-ticket').querySelector(selector)?.getBoundingClientRect().top ?? 0;
+  const { top, bottom } = field.getBoundingClientRect();
+  const shown = Math.max(0, Math.min(bottom, edge('.nt-foot')) - Math.max(top, edge('.nt-fields'), edge('.nt-scroll')));
+  return { shown, cut: bottom - top - shown };
+}
+
+// Makes a change that can move or enlarge the field with the focus. When more of it is cut off afterwards, it
+// comes back into sight, unless the user had scrolled away from it.
+function ntKeepSight(change: () => void): void {
+  const field = ntFocusedField();
+  const before = field === null ? null : ntSeen(field);
+  change();
+  // A pixel for the rounding of the places.
+  if (field !== null && before !== null && before.shown > 0 && ntSeen(field).cut > before.cut + 1) {
+    ntShowField(field);
+  }
+}
+
+// A status that grows takes room from the fields above it. A field with the focus that was in sight stays
+// in sight; one that the user scrolled away from stays where it is.
+function watchTicketFoot(): void {
+  if (typeof ResizeObserver !== 'function') {
+    return;
+  }
+  const foot = byId('nt-foot');
+  let height = 0;
+  new ResizeObserver(() => {
+    const { top, height: now } = foot.getBoundingClientRect();
+    const grown = now - height;
+    height = now;
+    const field = ntFocusedField();
+    const place = field?.getBoundingClientRect();
+    if (grown > 0 && place !== undefined && place.bottom > top && place.top < top + grown) {
+      ntShowField(field);
+    }
+  }).observe(foot);
 }
 
 // Match src/setup.ts. Title length uses trimmed UTF-16 code units. Request length uses UTF-8 bytes.
@@ -394,7 +446,7 @@ function ntInput(): { workspace: string; ticket: string; title: string; request:
   if (ticket === '') {
     problems.push([source, 'Add a key: the ticket\'s name, such as ABC-123.']);
   } else if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(ticket)) {
-    problems.push([source, 'A key is 1 to 64 letters, digits, ".", "_" or "-", starting with a letter or a digit.']);
+    problems.push([source, NT_KEY_SYNTAX]);
   }
   if (title === '') {
     problems.push(['ticket-title', ntDirect() ? 'Enter a title.' : 'Add a title: one line that says what changes.']);
@@ -470,6 +522,25 @@ function ntEndFill(): void {
   }
 }
 
+const NT_KEY_SYNTAX = 'A key is 1 to 64 letters, digits, ".", "_" or "-", starting with a letter or a digit.';
+
+function renderNtKeyHint(): void {
+  const key = ntValue('ticket-key');
+  byId('ticket-key-hint').textContent = key !== '' && key === ticketFormRow()?.suggested_key ? 'The ticket\'s short name, also of its branch. This is the next free one.' : NT_KEY_SYNTAX;
+}
+
+// The line beside the buttons.
+function ntActionsLine(claude: boolean): string {
+  if (ntDirect()) {
+    return 'Saves the plan and adds the ticket to the queue.';
+  }
+  if (ntJiraPlan()) {
+    return 'Saves the issue as the plan and asks for its check.';
+  }
+  return !claude ? 'ChatGPT opens in a new tab. Create only: you plan it later.'
+    : `A Claude session starts on the factory. ${ticketFormRow()?.auto_planner === true ? 'Create only does the same here.' : 'Create only: you plan it later.'}`;
+}
+
 function renderNewTicket(): void {
   const rows = state.workspaces ?? [];
   const select = byIdAs('ticket-workspace', 'select');
@@ -497,30 +568,27 @@ function renderNewTicket(): void {
     key.value = row?.suggested_key ?? '';
   }
   byId('ticket-key-field').hidden = plan || (jira && ntValue('ticket-issue') !== '');
-  byId('ticket-key-hint').hidden = nt.keyEdited || key.value === '';
+  renderNtKeyHint();
   byId('ticket-issue-field').hidden = !plan && !jira;
   byId('ticket-fill').hidden = plan;
   byId('ticket-issue-hint').textContent = plan ? 'The Jira issue is the plan.' : 'Its key becomes the ticket\'s key. Fill from Jira reads its title and text into the form.';
   for (const id of ['ticket-title-field', 'ticket-request-field', 'ticket-plan']) {
     byId(id).hidden = plan;
   }
-  for (const id of ['ticket-request-opt', 'ticket-image-hint', 'ticket-request-hint', 'ticket-kbd']) {
-    byId(id).hidden = direct;
-  }
-  for (const id of ['ticket-planner', 'ticket-create']) {
+  byId('ticket-request-opt').hidden = direct;
+  for (const id of ['ticket-planner', 'ticket-create', 'ticket-image-hint']) {
     byId(id).hidden = plan || direct;
   }
   byId('ticket-done-field').hidden = !direct;
-  byId('nt-code-path').hidden = direct;
   byId('ticket-goal-hint').hidden = !direct;
   byId('ticket-check').hidden = !plan;
   byId('ticket-plan').textContent = direct ? 'Create and start' : 'Create and plan';
   byIdAs('ticket-title', 'input').placeholder = direct ? 'What this ticket is about, in one line…' : 'What changes, in one line…';
   const request = byIdAs('ticket-request', 'textarea');
   request.required = direct;
-  request.rows = direct ? 3 : 6;
+  request.rows = direct ? 3 : 4;
   request.placeholder = direct ? 'Review the setup guide for steps that no longer work.' : 'What is wrong today, what you want instead, anything the planner should know…';
-  request.setAttribute('aria-describedby', direct ? 'ticket-goal-hint ticket-request-error' : 'ticket-request-hint ticket-request-error');
+  request.setAttribute('aria-describedby', direct ? 'ticket-goal-hint ticket-request-error' : 'ticket-request-error');
   byIdAs('ticket-done', 'textarea').required = direct;
   byIdAs('ticket-done', 'textarea').placeholder = 'A revised guide with each setup step checked.';
   const lede = byId('nt-lede');
@@ -531,13 +599,10 @@ function renderNewTicket(): void {
   for (const id of ['ticket-plan', 'ticket-create', 'ticket-check', 'ticket-fill']) {
     byIdAs(id, 'button').disabled = off;
   }
-  byId('ticket-kbd').textContent = plan ? 'Ctrl+Enter: create and check' : 'Ctrl+Enter: create and plan';
   const claude = byIdAs('owner-claude', 'input').checked;
-  byId('ticket-actions-hint').textContent = direct ? 'Saves the plan and adds the ticket to the queue.' : plan
-    ? 'Create and check saves the Jira issue as the plan and starts its check. Refresh on the ticket\'s page reads the issue again.'
-    : !claude ? 'Create and plan opens ChatGPT in a new tab. Create only saves the ticket; you plan it later from its page.'
-      : row?.auto_planner === true ? 'Create and plan starts a Claude planner session and opens the ticket\'s page. Create only does the same here: this workspace starts its planner on its own.'
-        : 'Create and plan starts a Claude planner session and opens the ticket\'s page. Create only saves the ticket; you plan it later from its page.';
+  byId('owner-chatgpt-line').hidden = claude;
+  byId('owner-claude-line').hidden = !claude;
+  byId('ticket-actions-hint').textContent = ntActionsLine(claude);
   const source = direct || row === undefined || row.planning_problem === null ? '' : `This workspace's workflow does not load, so New ticket plans with a planner session: ${row.planning_problem}`;
   byId('ticket-source').textContent = source;
   byId('ticket-source').hidden = source === '';
@@ -557,7 +622,8 @@ function ntKey(event: KeyboardEvent, target: HTMLElement | null): boolean {
   if (ui.screen !== 'new-ticket') {
     return false;
   }
-  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.altKey && state.drawer === null && state.ticketConfirm === null) {
+  // On a link it is the browser's key for a new tab.
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.altKey && (target?.closest('a') ?? null) === null && state.drawer === null && state.ticketConfirm === null) {
     event.preventDefault();
     void submitTicket(true);
     return true;
@@ -603,7 +669,7 @@ function initNewTicket(): void {
   byId('ticket-key').addEventListener('input', () => {
     nt.keyEdited = true;
     ntFieldError('ticket-key', null);
-    byId('ticket-key-hint').hidden = true;
+    renderNtKeyHint();
   });
   byId('ticket-issue').addEventListener('input', () => {
     const issue = ntValue('ticket-issue');
@@ -622,10 +688,9 @@ function initNewTicket(): void {
     byId(id).addEventListener('change', renderNewTicket);
   }
   byId('nt-cancel').addEventListener('click', ntCancel);
-  byId('nt-open-workspaces').addEventListener('click', () => ntGuard(openSettings));
-  byId('nt-open-workflow').addEventListener('click', () => ntGuard(openWorkflow));
   byId('nt-keep').addEventListener('click', ntKeep);
   byId('nt-discard-ok').addEventListener('click', ntDiscard);
+  watchTicketFoot();
 }
 
 function tkSourceCard(key: string, source: string, s: TicketEditor): HTMLElement {

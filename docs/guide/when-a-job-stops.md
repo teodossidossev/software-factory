@@ -34,6 +34,10 @@ needed ("1. Fix it on this machine.", then "2. Go on"), and what each choice doe
 words, their field stands with the choices. *Restart…* and *Abort…* are in **Job ▾**. A stop of the past
 stays in the Stream with its words and what became of it, and has no buttons.
 
+When the card offers findings with ticks, you read and tick them there. The verdict above it keeps its
+summary, its count and the findings that the card does not offer, and says "Its 2 findings stand in the
+decision below." To read the whole verdict in one place, turn on **Show everything** above the Stream.
+
 **The factory's message** at the end of the card is closed at first. It holds the recorded message and the
 code. Read it when the card does not say enough: it names the findings, the files, the limit or Git's own
 words.
@@ -167,7 +171,7 @@ the reason below, for example "Count letters failed".
 
 | Code | Card says | What it means | What to do |
 | --- | --- | --- | --- |
-| `own_step_failed` | Workflow step failed · Decide | The step gave no answer that fits, ended with an error or reached its time limit, or its answer could not be saved, and its workflow names no step to go on with. Or the step asks for changes (`findings: fail`) and the workflow names no step that makes them; the headline then says how many, and the comments stand in Review results. | Read the message, then Retry (`sf retry`) or Abort…. |
+| `own_step_failed` | Workflow step failed · Decide | The step gave no answer that fits, ended with an error or reached its time limit, or its answer could not be saved, and its workflow names no step to go on with. Or the step asks for changes (`findings: fail`) and the workflow names no step that makes them; the headline then says how many, and the comments are in **Reviews** above the Stream. | Read the message, then Retry (`sf retry`) or Abort…. |
 | `own_command_failed` | Workflow command failed · Decide | The step's command ended with an exit code other than 0, or did not leave the files that the step names, and the workflow names no step to go on with. Or it did not start, because a file that an earlier step left is missing or was changed; the message names it. | Read the message and the lines of the step on the job's page, then Retry (`sf retry`) or Abort…. |
 | `own_command_unknown` | Workflow command has no result · Decide | The command was killed, reached its time limit or was cut off, by a pause or a restart of the machine for example. Nobody knows what it did. | Check first what it did. Retry (`sf retry`) runs it again from the start. **It passed** and **It failed** (`sf answer <workspace> <ticket> yes` or `no`) go on without running it. Or Abort…. |
 | `workflow_question` | The first sentence of the question · Answer | A step of the workflow asks you something. | **Yes** or **No**, with words if you like, on the job's page or with `sf answer`. Yes goes on. No goes where the workflow says, or the step asks again. With drafts to tick there are [three answers](#a-question-that-offers-drafts). Or Abort…. |

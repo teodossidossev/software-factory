@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, draftFile, DRAFTS_ASKED_AT, DRAFTS_OFFER, DRAFTS_QUESTION, DRAFTS_STREAM, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, ownResults, ownStepOf, ownStepsView, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT, WORKING_STREAM } from './dashboard-fixture-streams.js';
+import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, draftFile, DRAFTS_ASKED_AT, DRAFTS_OFFER, DRAFTS_QUESTION, DRAFTS_STREAM, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, ownResults, ownStepOf, ownStepsView, QUESTION, QUESTION_STREAM, QUEUE_HOLD_FILES, RUNNING_STEP_STREAM, SESSION_COST, STOP_ITEMS, STOP_STREAM, STOP_SUMMARY, STREAM, TONE_JUDGED_AT, WORKING_STREAM } from './dashboard-fixture-streams.js';
 import { ARCHIVED_RESULTS, archivedFile, RESULTS_FILE_PATH } from './dashboard-fixture-archive.js';
 import { PUSHED_CAUSES, PUSHED_EXPLANATION, STOPPED_CAUSES } from './dashboard-fixture-causes.js';
 import { CHECKS } from './dashboard-fixture-checks.js';
@@ -54,7 +54,7 @@ const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
   mr: { host: 'github', number: 42, url: 'https://example.invalid/fixture/pull/42', state: 'merged', merge_commit: BASE, merged_at: at('16:00', '2026-12-09') },
 });
 const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'needs_human', {
-  gate_tokens: 2_100_000, unusual: 'Out of the usual for its size: 2.1M Codex gate tokens (usual 600k) · 2 review findings', updated_at: STOP_STREAM.at(-1)!.ts!, iteration: 3, claude_review: true, review: null, error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_kind: 'decision', stop_group: 'gate',
+  gate_tokens: 2_100_000, unusual: 'Out of the usual for its size: 2.1M Codex gate tokens (usual 600k) · 2 review findings', updated_at: STOP_STREAM.at(-1)!.ts!, iteration: 3, files: QUEUE_HOLD_FILES.length, claude_review: true, review: null, error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_kind: 'decision', stop_group: 'gate',
   actions: [
     { action: 'accept', label: 'Accept and prepare MR', primary: true, danger: false }, { action: 'goon', label: 'Tell it to go on', primary: false, danger: false },
     { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true },
@@ -349,24 +349,17 @@ const LAST_REVIEW: LastReviewView = {
   ],
 };
 
-const QUEUE_HOLD = 'src/queue-hold.ts';
-const STOP_ITEMS: ReviewItem[] = [
-  { severity: 'major', path: QUEUE_HOLD, problem: 'A finish that stops between writing the record and releasing the hold leaves the run queue held.', expected: 'Release the hold before the record says finished, so a replay always ends with the release.' },
-];
+const [CARRIED, UNRELEASED] = STOP_ITEMS;
 const STOPPED_ITERATION: IterationRow = {
-  number: 3, files: [{ additions: 40, deletions: 12 }], review: { verdict: 'clean', summary: 'The change does what the Task asks.', items: [] },
-  gate: { verdict: 'fix', summary: 'Two findings remain.', items: STOP_ITEMS, model: null }, gate_override: null, simplify: null,
+  number: 3, files: [{ additions: 34, deletions: 10 }, { additions: 6, deletions: 2 }], review: { verdict: 'clean', summary: 'The change does what the Task asks.', items: [] },
+  gate: { verdict: 'fix', summary: STOP_SUMMARY, items: STOP_ITEMS.map(({ id: _id, ...item }): ReviewItem => item), model: null }, gate_override: null, simplify: null,
 };
-const STOP_LEDGER: LedgerEntry[] = [{
-  id: 'R4', iteration: 2, severity: 'major', path: QUEUE_HOLD, reviewer: 'codex', status: 'open', response: '', evidence: '', dispute: null, settled: null,
-  problem: 'After a restart a failed smoke check releases the landing\'s hold before taking the failure hold, so a queued job can start in the gap.',
-  expected: 'Replace the landing\'s hold with the failure hold in one step under the queue lock.',
-}];
+const STOP_LEDGER: LedgerEntry[] = [{ ...CARRIED, id: 'R4', iteration: 2, reviewer: 'codex', status: 'open', response: '', evidence: '', dispute: null, settled: null }];
 const STOP_FINDINGS: StopFindings = {
-  stop_id: '5f0c2d9e8a7b6c5d4e3f2a1b', offer_id: '9e8d7c6b5a4f3e2d1c0b9a8f', accept_unapplied: 1, earlier_fixes: false, saved_fix: false,
+  stop_id: '5f0c2d9e8a7b6c5d4e3f2a1b', offer_id: '9e8d7c6b5a4f3e2d1c0b9a8f', accept_unapplied: 3, earlier_fixes: false, saved_fix: false,
   findings: [
-    { id: 'R4', severity: 'major', path: QUEUE_HOLD, problem: STOP_LEDGER[0]!.problem, expected: STOP_LEDGER[0]!.expected, reviewers: ['codex'], question: null, dispute: null, initially_ticked: true },
-    { id: 'F3c1a7b9d2e4f', ...STOP_ITEMS[0]!, reviewers: ['claude', 'codex'], question: null, dispute: null, initially_ticked: true },
+    { ...CARRIED, id: 'R4', reviewers: ['codex'], question: null, dispute: null, initially_ticked: true },
+    { ...UNRELEASED, id: 'F3c1a7b9d2e4f', reviewers: ['claude', 'codex'], question: null, dispute: null, initially_ticked: true },
     { id: 'F8b2e6d4a0c1f', severity: 'nit', path: 'test/queue-hold.test.ts', problem: 'The test is named "releases the hold" but checks that the hold stays.', expected: 'Name the test for what it checks.', reviewers: ['claude'], question: null, dispute: null, initially_ticked: false },
   ],
 };
@@ -462,7 +455,12 @@ const LANDING_MR_VIEW: MrView = {
 const CHANGES_INDEX: ChangesIndex = { base: { ref: 'main', commit: BASE }, iterations: [{ n: 1, base_commit: BASE }] };
 const EMPTY_CHANGES: ChangesIndex = { base: { ref: 'main', commit: null }, iterations: [] };
 const CHANGES_LIST: ChangesList = { files: [{ path: 'src/greeting.ts', status: 'modified', additions: 1, deletions: 1, binary: false, unavailable: false }], more: false };
-const FILE_BEFORE: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' };
+// The stopped job has three rounds of the same two files.
+const STOP_CHANGES_INDEX: ChangesIndex = { ...CHANGES_INDEX, iterations: [1, 2, 3].map((n) => ({ n, base_commit: BASE })) };
+const STOP_CHANGES_LIST: ChangesList = { files: QUEUE_HOLD_FILES.map((path) => ({ path, status: 'modified', additions: 1, deletions: 1, binary: false, unavailable: false })), more: false };
+const HOLD_BEFORE: FileVersion = { kind: 'text', text: '// The hold of the run queue.\nexport const holder = (record: Hold): string => record.at;\n' };
+const HOLD_AFTER: FileVersion = { kind: 'text', text: '// The hold of the run queue.\nexport const holder = (record: Hold): string => record.ticket;\n' };
+const FILE_BEFORE: FileVersion ={ kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' };
 const FILE_AFTER: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello, whole world";\n' };
 
 const TICKET_PAGE: TicketPage = {
@@ -623,7 +621,8 @@ export function streamEvents(job: string | null): FixtureEvent[] {
 const REPORTS: Readonly<Record<string, string>> = {
   [`/api/jobs/${WS}/${READY.ticket}/iterations/1/report`]: '# Report: SF-1, iteration 1\n\n## Done\n\n- **Greeting:** `greeting()` names the whole world.\n- The page shows it in two places:\n  - the header of each screen\n- The old text is gone.\n\n## Checks\n\nnpm test: pass\n',
   [`/api/jobs/${WS}/${E2E_RUNNING.ticket}/iterations/1/report`]: '# Report: SF-6, iteration 1\n\n## Done\n\n- **Progress:** the card counts the specs with `specsDone()`.\n- The note shows in two places:\n  - the card on the board\n- The old text is gone.\n\n## Checks\n\nnpm test: pass\n',
-  [`/api/jobs/${WS}/${STOPPED.ticket}/iterations/3/report`]: '# Report: SF-5, iteration 3\n\n## Done\n\nThe landing holds the run queue while it updates.\n\n## Checks\n\nnpm test: pass\n',
+  ...Object.fromEntries(['The landing holds the run queue while it updates.', 'The record of the hold names its holder, and a job that starts meanwhile waits.', 'A failed smoke check takes the failure hold before the landing\'s hold goes.']
+    .map((done, index) => [`/api/jobs/${WS}/${STOPPED.ticket}/iterations/${index + 1}/report`, `# Report: SF-5, iteration ${index + 1}\n\n## Done\n\n${done}\n\n## Checks\n\nnpm test: pass\n`])),
 };
 
 export type FixtureReply = { kind: 'json'; body: unknown } | { kind: 'text'; body: string; contentType: string };
@@ -652,13 +651,14 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       return undefined;
     }
     const ready = row.ticket === READY.ticket;
-    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : row === E2E_RUNNING ? E2E_STREAM : row === WORKING ? WORKING_STREAM
+    const stopped = row === STOPPED;
+    const stream = ready ? STREAM : stopped ? STOP_STREAM : row === E2E_RUNNING ? E2E_STREAM : row === WORKING ? WORKING_STREAM
       : OWN_STREAMS.get(row) ?? HELD_STREAMS[row.ticket] ?? [];
     switch (job[3]) {
       case undefined: return detail(row);
       case 'stream': return { entries: query.get('from') === '0' ? stream : [], next: stream.length, end: true } satisfies StreamPage;
-      case 'changes': return query.has('from') ? (ready ? CHANGES_LIST : { files: [], more: false }) : row.iteration === 0 ? EMPTY_CHANGES : CHANGES_INDEX;
-      case 'file': return query.get('at') === 'base' ? FILE_BEFORE : FILE_AFTER;
+      case 'changes': return query.has('from') ? (ready ? CHANGES_LIST : stopped ? STOP_CHANGES_LIST : { files: [], more: false }) : stopped ? STOP_CHANGES_INDEX : row.iteration === 0 ? EMPTY_CHANGES : CHANGES_INDEX;
+      case 'file': return query.get('at') === 'base' ? (stopped ? HOLD_BEFORE : FILE_BEFORE) : stopped ? HOLD_AFTER : FILE_AFTER;
       default: return ready ? MR_VIEW : row === LANDING ? LANDING_MR_VIEW : previewedJob(row) ? { ...MR_VIEW, branch: row.branch, branch_editable: false, editable: false, readonly_reason: 'The branch is in your checkout.' } : undefined;
     }
   }

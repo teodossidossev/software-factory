@@ -209,11 +209,11 @@ test('stream client: the entries in rounds, oldest first: each round one row (it
   // A closed round shows no entry; its row opens it.
   assert.deepEqual(nodes(page).map((node) => node.dataset.k), ['14']);
   headOf(page, 'Round 1').click();
-  // The Task, the messages, the changes, the verdict's blocker and major findings, the notes: no
-  // state change, tool call, turn result or reviewer's chatter.
+  // The plan, the messages, the changes, the verdict's blocker and major findings, the notes: no
+  // plain state change, tool call, turn result or reviewer's chatter.
   assert.deepEqual([headOf(page, 'Round 1').getAttribute('aria-expanded'), keysIn(page, 'Round 1')], ['true', ['2', '3.0', '6.1', '7', '9']]);
   const parts = (k: string): string[] => (entryOf(page, k).children as FakeElement[]).map((child) => child.textContent);
-  assert.equal(parts('2')[2], 'The Implementer got the Task file /implement .software-factory/T-1.md Task');
+  assert.deepEqual(parts('2').slice(1), ['Factory', 'The Implementer got the plan Open the plan']);
   assert.deepEqual([(entryOf(page, '2').children[1] as FakeElement).className, (entryOf(page, '3.0').children[1] as FakeElement).className], ['who', 'who']);
   // Text as prose: `code` and **bold** as elements, never HTML.
   const prose = byClass(entryOf(page, '3.0'), 'prose')[0]!;
@@ -225,7 +225,8 @@ test('stream client: the entries in rounds, oldest first: each round one row (it
   assert.deepEqual(byClass(changes, 'd').map((part) => part.textContent), ['src/']);
   // The verdict: who and the round, the pill, the count, the summary's first line, the major finding; the nit behind Show the notes.
   const verdict = (): FakeElement => entryOf(page, '7');
-  assert.deepEqual([byClass(verdict(), 'bh')[0]!.textContent, byClass(verdict(), 'summary')[0]!.textContent], ['Claude review · round 1 asks for fixes2 findings', 'Two things.']);
+  assert.deepEqual([byClass(verdict(), 'bh')[0]!.textContent, byClass(verdict(), 'summary')[0]!.textContent], ["Claude's review · round 1 asks for fixes2 findings", 'Two things.']);
+  assert.equal(parts('7')[1], "Claude's review");
   const findings = (): string[][] => byClass(verdict(), 'finding').map((finding) => (finding.children as FakeElement[]).map((child) => `${child.className}:${child.textContent}`));
   assert.deepEqual(findings(), [['fid:R1', 'sev sev-major:major', 'pathlink:src/a.ts', 'problem:Wrong.', 'expected:Expected: Right.']]);
   buttonIn(verdict(), 'Show the notes (1)').click();
@@ -236,7 +237,7 @@ test('stream client: the entries in rounds, oldest first: each round one row (it
   headOf(page, 'Round 2').click();
   assert.deepEqual(keysIn(page, 'Round 2'), ['10', '11', '12']);
   const fix = byClass(entryOf(page, '10'), 'fixsec')[0]!;
-  assert.match(byClass(fix, 'bh')[0]!.textContent, /^Fix 1 sent to the Implementer 2 items with the Task file's change$/);
+  assert.match(byClass(fix, 'bh')[0]!.textContent, /^Fix 1 sent to the Implementer 2 items with the plan's change$/);
   assert.equal(byClass(fix, 'summary')[0]!.textContent, "## Fix 1\n\nReview by Claude: Two things.");
   assert.deepEqual(byClass(fix, 'finding').map((finding) => (finding.children as FakeElement[]).map((child) => child.textContent)), [
     ['R1', 'major', 'src/a.ts', 'Wrong.', 'Expected: Right.'], ['R2', 'nit', 'README.md', 'Typo.', 'Expected: Fixed.'],
@@ -275,11 +276,11 @@ test('stream client: Show everything (off by default, kept in localStorage) show
   ]);
   // Each entry: the local hh:mm, who (hidden for the same author's tool, text and result), the body.
   const parts = (k: string): string[] => (entryOf(page, k).children as FakeElement[]).map((child) => child.textContent);
-  assert.deepEqual(parts('0'), ['12:00', 'State', 'Starting– → starting']);
-  assert.deepEqual(parts('1'), ['12:00', 'State', 'The Implementer starts' + 'starting → working']);
+  assert.deepEqual(parts('0'), ['12:00', 'Factory', 'Starting– → starting']);
+  assert.deepEqual(parts('1'), ['12:00', 'Factory','The Implementer starts' + 'starting → working']);
   assert.deepEqual((entryOf(page, '3.1').children[1] as FakeElement).className, 'who cont');
   assert.deepEqual((entryOf(page, '5').children[1] as FakeElement).className, 'who cont');
-  assert.equal(parts('2')[2], 'The Implementer got the Task file /implement .software-factory/T-1.md prompt Task');
+  assert.equal(parts('2')[2], 'The Implementer got the plan /implement .software-factory/T-1.md Open the plan prompt');
   // The tool line: its verb, the rest and its joined result.
   const line = entryOf(page, '3.1').querySelector('button.line')!;
   assert.deepEqual([line.textContent, line.querySelector('.verb')!.textContent, line.querySelector('.out')!.className, line.getAttribute('title')], [
@@ -289,7 +290,7 @@ test('stream client: Show everything (off by default, kept in localStorage) show
   assert.equal(parts('6.0')[2], 'The Implementer finished; the reviews startworking → awaiting_review');
   // The verdict as the reviewer wrote it: the summary clamped, every finding.
   const verdict = entryOf(page, '7');
-  assert.deepEqual([byClass(verdict, 'block')[0]!.className, byClass(verdict, 'bh')[0]!.textContent, byClass(verdict, 'finding').length], ['block clamp', 'Claude review · round 1 asks for fixes2 notes', 2]);
+  assert.deepEqual([byClass(verdict, 'block')[0]!.className, byClass(verdict, 'bh')[0]!.textContent, byClass(verdict, 'finding').length], ['block clamp', "Claude's review · round 1 asks for fixes2 notes", 2]);
   assert.equal(parts('8')[2], '(message withheld by the factory)');
   assert.ok(buttonIn(byClass(entryOf(page, '10'), 'fixsec')[0]!, 'Show the full prompt') !== undefined);
   assert.equal(parts('13')[2], 'Continue where you stopped.');
@@ -419,7 +420,7 @@ test('stream client: the entries from before the first Implementer prompt are th
   assert.equal(byClass(entryOf(both, 's'), 'bh')[0]!.textContent, 'StoppedStoppedworkflow_edge_cap');
   // The group tells who speaks, not the iteration of the entry.
   showEverything(both);
-  assert.deepEqual(['b', 'c', 'v'].map((k) => whoOf(both, k)), ['Workflow step', 'Workflow step', 'Claude review']);
+  assert.deepEqual(['b', 'c', 'v'].map((k) => whoOf(both, k)), ['Workflow step', 'Workflow step', "Claude's review"]);
 });
 
 // A saved comment as it is drawn: the tag of its kind or its severity, and its text.
@@ -500,7 +501,7 @@ test('stream client (SF-528): a workspace\'s own step is a block in the round it
   assert.deepEqual([keysIn(page, 'Round 1'), keysIn(page, 'Round 2')], [['a', 'b', 'd', 'e', 'f', 'g', 'h', 'i'], ['c']]);
   const check = (): void => {
     const block = byClass(entryOf(page, 'd'), 'block')[0]!;
-    assert.equal(entryOf(page, 'd').children[1]!.textContent, 'Claude review');
+    assert.equal(entryOf(page, 'd').children[1]!.textContent, "Claude's review");
     assert.deepEqual([block.children[0]!.textContent, byClass(block, 'light')[0]!.className, byClass(block, 'summary')[0]!.textContent], ['Human review · iteration 1 3 comments, 2 go to a fix', 'muted light', 'Two things.']);
     assert.deepEqual(block.querySelectorAll('li.finding').map((item) => [...commentParts(item), item.querySelector('.pathlink')?.dataset.cfile ?? null, item.querySelector('.pathlink')?.dataset.cline ?? null]), [
       ['Change', undefined, 'Say why.', 'src/a.ts', '3'], ['Change', undefined, 'Shorter.', null, null], ['Question', undefined, 'Why here?', 'README.md', '1'], [undefined, 'nit', 'A [change] later in the text is no mark.', 'README.md', '2'],
@@ -529,10 +530,10 @@ test('stream client: a stop in a round marks its row (waiting for you while it i
   await page.flush();
   assert.deepEqual([headOf(page, 'Round 1').querySelector('.rsum')!.textContent, headOf(page, 'Round 2').querySelector('.rchips')!.textContent], ['The greeting names the reader.', 'waiting for you']);
   assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '2 rounds · 1 stop · 0 messages to the job');
-  // The Report is read once, and the round shows the Done section's first paragraph under its changes.
+  // The Report is read once. The card of the round's end offers it and does not repeat what it says.
   assert.equal(page.requests.filter((request) => request.path === 'api/jobs/app/T-1/iterations/1/report').length, 1);
   headOf(page, 'Round 1').click();
-  assert.equal(byClass(entryOf(page, '3'), 'rdone')[0]!.textContent, 'The greeting names the reader. It also says hello.');
+  assert.equal(byClass(entryOf(page, '3'), 'body')[0]!.textContent, 'Round 1 ended: 1 file changedOpen these changes cREADME.mdReport');
   // The job goes on: the stop is history, the row says stopped; the resolution shows in the round.
   page.streams.at(-1)!.emit('entries', { line: 4, entries: [state('6', 'needs_human', 'working', null, null, 10)] });
   await update(page, job('working', { iteration: 1 }));
@@ -540,40 +541,29 @@ test('stream client: a stop in a round marks its row (waiting for you while it i
   assert.equal((entryOf(page, '6').children[2] as FakeElement).textContent, 'After the stop: The Implementer starts');
 });
 
-// The page of a published round 1 whose Report's Done section is the text `done`, with Round 1 open:
-// its row's line, and the texts under "Round 1 ended", each with its classes.
-async function doneOf(done: string): Promise<{ page: Page; line: string; block: FakeElement; shown: Array<[string, string]> }> {
+// The line in the row of a published round 1 whose Report's Done section is the text `done`. The card of
+// the round's end says none of it.
+async function doneLineOf(done: string): Promise<string> {
   const row = job('awaiting_review', { iteration: 1 });
   const entries: Entry[] = [IMPLEMENT, { k: '3', ts: at(5), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['README.md'] }];
   const page = await withEntries(row, detail(row), entries, (path) => (path === 'api/jobs/app/T-1/iterations/1/report' ? `# Report: T-1, iteration 1\n\n## Done\n\n${done}\n\n## Checks\n\nnpm test: pass` : undefined));
   await page.flush();
-  const block = byClass(entryOf(page, '3'), 'rdone')[0]!;
-  return { page, line: headOf(page, 'Round 1').querySelector('.rsum')!.textContent, block, shown: (block.children as FakeElement[]).map((child) => [child.className, child.textContent]) };
+  assert.equal(byClass(entryOf(page, '3'), 'body')[0]!.textContent, 'Round 1 ended: 1 file changedOpen these changes cREADME.mdReport');
+  return headOf(page, 'Round 1').querySelector('.rsum')!.textContent;
 }
 
-test('stream client (SF-550): a Report\'s Done list: the row is its first sentence without a mark, each item stands on its own line with code and bold, a sub-item further in, at most six and how many more', async () => {
-  const list = await doneOf([
-    '- **Team page:** `team(team)` in `src/**/*.ts` reads', '  SF_TEAM_NAME once. It <b>caches</b> it.', '* The second.', '  - A sub-item,', '    wrapped.', '+ The third.', '1. The fourth.', '12. The sixth.', '- The seventh.', '  - The eighth.',
-  ].join('\n'));
-  assert.equal(list.line, 'Team page: team(team) in src/**/*.ts reads SF_TEAM_NAME once.');
-  assert.deepEqual(list.shown, [
-    ['ritem', '• Team page: team(team) in src/**/*.ts reads SF_TEAM_NAME once. It <b>caches</b> it.'], ['ritem', '• The second.'], ['ritem sub', '• A sub-item, wrapped.'],
-    ['ritem', '• The third.'], ['ritem', '• The fourth.'], ['ritem', '• The sixth.'], ['muted', 'and 2 more in the Report'],
-  ]);
-  // Code and bold as elements; HTML in the Report is text.
-  assert.deepEqual((list.block.children[0] as FakeElement).all().map((node) => `${node.tagName}:${node.textContent}`), ['B:Team page:', 'CODE:team(team)', 'CODE:src/**/*.ts']);
-  // Six items: nothing more to tell.
-  const six = await doneOf('- a\n- b\n- c\n- d\n- e\n- f');
-  assert.deepEqual([six.shown.length, six.shown.at(-1)], [6, ['ritem', '• f']]);
-});
-
-test('stream client (SF-550): the Done section\'s first text that ends with a colon goes on with the next in the row; a text before the items stands above them; a paragraph is one text, also one wrapped over two lines', async () => {
-  assert.equal((await doneOf('- **Changes:** \n  - `a.ts` is new. It greets.\n- More.')).line, 'Changes: a.ts is new.');
-  assert.equal((await doneOf('- Only this:')).line, 'Only this:');
-  const lead = await doneOf('**Changed:**\n- The greeting. It is new.\n- The page.');
-  assert.deepEqual([lead.line, lead.shown], ['Changed: The greeting.', [['', 'Changed:'], ['ritem', '• The greeting. It is new.'], ['ritem', '• The page.']]]);
-  const plain = await doneOf('The greeting names\nthe reader. It also says hello.\n\n- Not in the first paragraph.');
-  assert.deepEqual([plain.line, plain.shown], ['The greeting names the reader.', [['', 'The greeting names the reader. It also says hello.']]]);
+test('stream client (SF-550): a round\'s row is the first sentence of its Report\'s Done section without a mark, of a list and of a paragraph, also one wrapped over two lines; a first text that ends with a colon goes on with the next', async () => {
+  const lines: Array<[string, string]> = [
+    ['- **Team page:** `team(team)` in `src/**/*.ts` reads\n  SF_TEAM_NAME once. It <b>caches</b> it.\n* The second.\n  - A sub-item.', 'Team page: team(team) in src/**/*.ts reads SF_TEAM_NAME once.'],
+    ['12. The <b>sixth</b>.\n- The seventh.', 'The <b>sixth</b>.'],
+    ['- **Changes:** \n  - `a.ts` is new. It greets.\n- More.', 'Changes: a.ts is new.'],
+    ['- Only this:', 'Only this:'],
+    ['**Changed:**\n- The greeting. It is new.\n- The page.', 'Changed: The greeting.'],
+    ['The greeting names\nthe reader. It also says hello.\n\n- Not in the first paragraph.', 'The greeting names the reader.'],
+  ];
+  for (const [done, line] of lines) {
+    assert.equal(await doneLineOf(done), line);
+  }
 });
 
 test('stream client (SF-550): without a Report the row is the first line of the latest message that is neither empty nor a heading, plain; a message of headings alone gives its first', async () => {
@@ -1293,6 +1283,14 @@ test('stream client: a path link opens Changes at its file and iteration; Open t
   assert.deepEqual([page.$('scrChanges').hidden, page.$('scrStream').hidden, page.location.hash], [false, true, '#app/T-1/changes']);
   assert.deepEqual([page.$('cxview').value, shownFile()], ['1', 'src/a.ts']);
   assert.deepEqual(page.$('tlist').querySelectorAll('.trow.sel').map((row) => row.dataset.trow), ['f:src/a.ts']);
+  // The card of the round's end leads to a file of the same round.
+  page.key('s');
+  byClass(entryOf(page, '6.1'), 'pathlink')[1]!.click();
+  await page.flush();
+  assert.deepEqual([page.$('scrChanges').hidden, page.$('cxview').value, shownFile()], [false, '1', 'README.md']);
+  byClass(entryOf(page, '6.1'), 'pathlink')[0]!.click();
+  await page.flush();
+  assert.deepEqual([page.$('cxview').value, shownFile()], ['1', 'src/a.ts']);
   // s back to the Stream; Open these changes: Changes at that iteration, its first file.
   page.key('s');
   buttonIn(entryOf(page, '6.1'), 'Open these changes c').click();
@@ -1305,12 +1303,17 @@ test('stream client: a path link opens Changes at its file and iteration; Open t
   assert.deepEqual([page.$('cxview').value, shownFile()], ['all', 'README.md']);
 });
 
-test("stream client: the implement prompt's Task toggle shows the Task text, read once, without the Task check", async () => {
+test("stream client: Open the plan in the first message shows the ticket's text, read once, without the plan check; it works while the raw message is closed, which Show everything alone has", async () => {
   const task = '---\nticket: T-1\n---\n# T-1: Demo\n<script>alert(1)</script>\n';
-  const get = (path: string): unknown => (path === 'api/tickets/app/T-1/task' ? task : undefined);
-  const page = await withEntries(job('working'), detail(job('working')), [IMPLEMENT], get);
+  const page = await withEntries(job('working'), detail(job('working')), [IMPLEMENT]);
   assert.equal(page.requests.filter((request) => request.path.startsWith('api/tickets/')).length, 0);
-  buttonIn(entryOf(page, '2'), 'Task').click();
+  // A round with this message alone says the same in its row.
+  assert.equal(headOf(page, 'Round 1').querySelector('.rsum')!.textContent, 'The Implementer got the plan');
+  assert.deepEqual([entryOf(page, '2').querySelectorAll('button').map((node) => node.textContent), entryOf(page, '2').textContent.includes('/implement')], [['Open the plan'], false]);
+  buttonIn(entryOf(page, '2'), 'Open the plan').click();
+  await page.flush();
+  assert.match(entryOf(page, '2').textContent, /Loading the plan…$/);
+  page.requests.find((request) => request.path === 'api/tickets/app/T-1/task')!.respond(200, task);
   await page.flush();
   const entry = entryOf(page, '2');
   // The check is the progress strip's Plan step: neither read nor shown here.
@@ -1319,9 +1322,17 @@ test("stream client: the implement prompt's Task toggle shows the Task text, rea
   assert.equal(text.textContent, `${task}\n`);
   assert.deepEqual(text.all().filter((node) => node.className === 'heading').map((node) => node.textContent), ['# T-1: Demo\n']);
   assert.ok(text.all().every((node) => node.tagName === 'SPAN'));
-  buttonIn(entryOf(page, '2'), 'hide Task').click();
-  buttonIn(entryOf(page, '2'), 'Task').click();
+  // The full view keeps the plan open and adds the command and the raw message, each with its own toggle.
+  showEverything(page);
+  assert.deepEqual([entryOf(page, '2').querySelectorAll('button').map((node) => node.textContent), byClass(entryOf(page, '2'), 'mono')[0]!.textContent], [['Close the plan', 'prompt'], '/implement .software-factory/T-1.md']);
+  buttonIn(entryOf(page, '2'), 'prompt').click();
+  assert.deepEqual(entryOf(page, '2').querySelectorAll('pre').map((pre) => pre.textContent), ['/implement .software-factory/T-1.md', `${task}\n`]);
+  buttonIn(entryOf(page, '2'), 'hide prompt').click();
+  buttonIn(entryOf(page, '2'), 'Close the plan').click();
+  assert.equal(entryOf(page, '2').querySelectorAll('pre').length, 0);
+  buttonIn(entryOf(page, '2'), 'Open the plan').click();
   await page.flush();
+  assert.deepEqual(entryOf(page, '2').querySelectorAll('pre').map((pre) => pre.textContent), [`${task}\n`]);
   assert.equal(page.requests.filter((request) => request.path === 'api/tickets/app/T-1/task').length, 1);
 });
 
@@ -1431,7 +1442,7 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, To
   ['own_command_failed', { ...EARLY, message: 'The step launch failed: exit code 3.\nThe pad is cold.' }, {}, { headline: 'Workflow command failed', sentence: 'The step launch failed: exit code 3.\nThe pad is cold.', choices: [EARLY_AGAIN] }],
   ['own_step_failed', EARLY, {}, { headline: 'Workflow step failed', sentence: 'The first line.', choices: [EARLY_AGAIN] }],
   ['own_step_failed', { ...EARLY, message: 'The step idea asks for 2 changes. The comments are in Review results. Run sf retry to let it judge again.' }, {}, {
-    headline: 'Idea asks for 2 changes', sentence: 'Idea asks for 2 changes. The comments are in Review results.', choices: [['Retry', 'Lets the step judge again.']],
+    headline: 'Idea asks for 2 changes', sentence: 'Idea asks for 2 changes. The comments are in Reviews.', choices: [['Retry', 'Lets the step judge again.']],
   }],
   ['workflow_auth_refresh_required', EARLY, {}, { headline: 'Agent sign-in required', first: 'Sign in to the agent on this machine.', choices: [EARLY_AGAIN] }],
   ['workflow_auth_refresh_required', {}, {}, { headline: 'Agent sign-in required', first: 'Sign in to the agent on this machine.', choices: [GO_ON] }],
@@ -2836,4 +2847,291 @@ test('stream client (SF-072): the park on a usage limit and the resume from it s
   assert.deepEqual(nodes(page).map((node) => [node.dataset.k, node.querySelector('.body')!.textContent]), [
     ['0', 'Parked: usage limit reachedworking → waiting_limit'], ['1', 'Resumed after the usage limit resetwaiting_limit → working'],
   ]);
+});
+
+// ---------- The factory's own notes ----------
+
+const noted = (k: string, text: string, extra: Record<string, unknown> = {}): Entry => ({ k, ts: at(6), it: 1, who: 'factory', t: 'note', text, ...extra });
+const prompted = (k: string, text: string, extra: Record<string, unknown> = {}): Entry => ({ k, ts: at(6), it: 1, who: 'factory', t: 'prompt', kind: 'continue', text, first: text, task_changed: false, ...extra });
+const spoken = (k: string, who: string): Entry => ({ k, ts: at(6), it: 1, who, t: 'text', text: 'Reading.' });
+const HUNG = 'The factory ended your last command because it hung: npm test (no output for 20 min). Give a long command a timeout.';
+
+// Entries of older records, without the server's mark: what only Show everything shows, and what stays.
+const OLD_SERVICE: ReadonlyArray<(k: string) => Entry> = [
+  (k) => state(k, null, 'starting'), (k) => state(k, 'starting', 'working'), (k) => state(k, 'working', 'awaiting_review'), (k) => state(k, 'awaiting_review', 'preparing_mr'),
+  (k) => tool(k, `t${k}`, 'Bash npm test'), (k) => ({ k, ts: at(4), it: 1, who: 'implementer', t: 'result', turns: 3, ms: 120000, cost: 0.5 }),
+  (k) => spoken(k, 'claude'), (k) => spoken(k, 'codex'), (k) => prompted(k, 'Continue where you stopped.'),
+  (k) => noted(k, 'Codex gate: none, skipped (docs only)'), (k) => noted(k, 'Codex gate: full, runs (a new module)'), (k) => noted(k, 'placeholders removed: .bashrc'),
+  (k) => noted(k, 'session s1 (permission mode default, model opus)'), (k) => noted(k, 'Skills: implement 4804b46, tdd 667dbdd.'), (k) => noted(k, 'Skills: none.'),
+  (k) => noted(k, 'reasoning: Thinking', { who: 'codex' }), (k) => noted(k, 'turn completed (5 in, 6 out tokens)', { who: 'codex' }),
+];
+const OLD_VISIBLE: ReadonlyArray<(k: string) => Entry> = [
+  (k) => noted(k, 'notify failed: no webhook'), (k) => noted(k, 'notification via ntfy failed: down'), (k) => noted(k, 'A line that no list knows.'),
+  (k) => noted(k, 'Skills: tdd 667dbdd; missing in the source: tdd (kept the copy).'), (k) => noted(k, 'Skills: none; the sync failed (EACCES: permission denied), the snapshot as it was.'),
+  (k) => noted(k, 'The implement skill is missing: /implement was read as plain text.'), (k) => noted(k, 'session s1 could not start'), (k) => noted(k, 'turn completed late', { who: 'codex' }),
+  // The wording of a Codex note counts for Codex alone.
+  (k) => noted(k, 'reasoning: the owner asked for it'),
+  (k) => ({ ...testRunEnd(k), run: k, outcome: 'failed', exit_code: 1 }), (k) => ({ ...state(k, 'working', 'waiting_limit'), text: 'Parked: usage limit reached' }),
+  (k) => ({ ...state(k, 'waiting_limit', 'working'), text: 'Resumed after the usage limit reset' }), (k) => state(k, 'working', 'needs_human', 'max_turns', 'Turns.'), (k) => state(k, 'needs_human', 'working'),
+  (k) => state(k, 'working', 'paused'), (k) => state(k, 'awaiting_review', 'working', null, 'The review found something.'), (k) => spoken(k, 'implementer'), (k) => spoken(k, 'mr'), (k) => prompted(k, HUNG),
+  // The server's mark counts before the wording and the kind.
+  (k) => noted(k, 'placeholders removed: .bashrc', { service: false }), (k) => ({ ...state(k, 'starting', 'working'), service: false }), (k) => prompted(k, HUNG, { service: false }),
+];
+const MARKED: ReadonlyArray<(k: string) => Entry> = [(k) => noted(k, 'A line that no list knows.', { service: true }), (k) => prompted(k, 'Go on.', { service: true })];
+
+test('stream client (SF-750): the notes of the factory, the calls and their output and what a reviewer said to itself show only with Show everything, from the pages as live; warnings, failures, waits and an unknown note stay', async () => {
+  // The same mix twice: once in a page, then live. A key says which group its entry is of.
+  const mix = (from: number): Entry[] => [...[...OLD_SERVICE, ...MARKED].map((make) => ({ make, name: 's' })), ...OLD_VISIBLE.map((make) => ({ make, name: 'v' }))].map(({ make, name }, index) => make(`${from + index}${name}`));
+  const first = [{ ...IMPLEMENT, k: '0v' }, ...mix(1)];
+  const row = job('working');
+  const page = await withEntries(row, detail(row), first);
+  const shown = (): string[] => nodes(page).map((node) => node.dataset.k!);
+  const keys = (entries: Entry[], visible: boolean): string[] => entries.filter(({ k }) => !visible || k.endsWith('v')).map(({ k }) => k);
+  page.$('rounds-bar').querySelector('[data-rounds]')!.click();
+  if (rounds(page).some((round) => !round.classList.contains('open'))) {
+    page.$('rounds-bar').querySelector('[data-rounds]')!.click();
+  }
+  assert.deepEqual(shown(), keys(first, true));
+  const second = mix(first.length);
+  second.forEach((entry, index) => live(page, first.length + index, entry));
+  assert.deepEqual(shown(), keys([...first, ...second], true));
+  showEverything(page);
+  assert.deepEqual(shown(), keys([...first, ...second], false));
+  showEverything(page);
+  assert.deepEqual(shown(), keys([...first, ...second], true));
+});
+
+test('stream client (SF-750): the prompt after a hung command says its warning and what to do instead in both views, with and without the mark; an ordinary continuation is one line of the full view', async () => {
+  const row = job('working');
+  const page = await withEntries(row, detail(row), [{ ...IMPLEMENT, k: '0' }, prompted('1', HUNG), prompted('2', HUNG, { service: false }), prompted('3', 'Continue.\nMore words.'), prompted('4', 'Go on.', { service: true })]);
+  const bodies = (): string[] => nodes(page).slice(1).map((node) => byClass(node, 'body')[0]!.textContent);
+  assert.deepEqual(bodies(), [HUNG, HUNG]);
+  showEverything(page);
+  assert.deepEqual(bodies(), [HUNG, HUNG, 'Continue where you stopped.', 'Continue where you stopped.']);
+});
+
+test('stream client (SF-750): a service line that comes live leaves the place, the focus and New entries alone while Show everything is off, and follows as any entry with it on', async () => {
+  const row = job('working');
+  const page = await openJob(row, detail(row), onePage([{ ...IMPLEMENT, k: '0' }, said('1')]), () => undefined, undefined, undefined, longScroll);
+  const scroll = page.$('job-scroll');
+  const plan = (): FakeElement => buttonIn(entryOf(page, '0'), 'Open the plan');
+  scrollTo(page, 200);
+  plan().focus();
+  live(page, 2, noted('2', 'placeholders removed: .bashrc'));
+  assert.deepEqual([scroll.scrollTop, page.$('new-entries').hidden, page.document.activeElement === plan(), nodes(page).length], [200, true, true, 2]);
+  live(page, 3, noted('3', 'A line of its own.', { service: true }));
+  assert.deepEqual([scroll.scrollTop, page.$('new-entries').hidden, nodes(page).length], [200, true, 2]);
+  live(page, 4, noted('4', 'A line of its own.'));
+  assert.deepEqual([scroll.scrollTop, page.$('new-entries').hidden], [200, false]);
+  page.$('new-entries').click();
+  assert.deepEqual([scroll.scrollTop, page.$('new-entries').hidden], [LONG, true]);
+  showEverything(page);
+  scrollTo(page, 200);
+  live(page, 5, noted('5', 'placeholders removed: .idea'));
+  assert.deepEqual([scroll.scrollTop, page.$('new-entries').hidden, entryOf(page, '5') !== undefined], [200, false, true]);
+});
+
+// ---------- The findings of a verdict and the decision ----------
+
+type Offered = Record<string, unknown> & { id: string };
+const offeredFinding = (id: string, path: string, problem: string, extra: Record<string, unknown> = {}): Offered =>
+  ({ id, severity: 'major', reviewers: ['codex'], path, problem, expected: 'Better.', question: null, dispute: null, initially_ticked: true, ...extra });
+const readItem = (id: string | null, path: string, problem: string, extra: Record<string, unknown> = {}) => ({ severity: 'major', path, problem, expected: 'Better.', id, ...extra });
+const verdictOf = (k: string, items: unknown[], extra: Record<string, unknown> = {}): Entry => ({ k, ts: at(7), it: 1, who: 'codex', t: 'verdict', verdict: 'fix', effective: 'fix', summary: 'Three things.', items, ...extra });
+const THREE = [readItem('R1', 'a.ts', 'One.'), readItem(null, 'b.ts', 'Two.'), readItem(null, 'c.ts', 'Three.')];
+const TWO = [offeredFinding('R1', 'a.ts', 'One.'), offeredFinding('F2', 'b.ts', 'Two.')];
+const BEGUN = [{ ...IMPLEMENT, k: '0' }, { k: '1', ts: at(5), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['a.ts'] }];
+// A stop at the round limit of the Codex check whose card offers these findings.
+const offering = (findings: Offered[], { code = 'gate_rounds', minute = 9, saved_fix = false, ...extra }: { code?: string; minute?: number; saved_fix?: boolean } & Record<string, unknown> = {}) => {
+  const row = stopped(code, { gate_fixes: 3, updated_at: at(minute), ...extra });
+  return { row, shown: detail(row, { stop_findings: { stop_id: `s${minute}`, offer_id: `o${minute}`, accept_unapplied: findings.length, earlier_fixes: false, saved_fix, findings } }) };
+};
+const stopOf = (k: string, code = 'gate_rounds', minute = 9): Entry => state(k, 'awaiting_review', 'needs_human', code, 'x', minute);
+// What a verdict shows: the problems it lists and the line that leads to the decision.
+const verdictShows = (page: Page, k: string): [string[], string | undefined] => {
+  const node = entryOf(page, k);
+  return [node.querySelectorAll('li.finding .problem').map((problem) => problem.textContent), byClass(node, 'muted').map((each) => each.textContent).find((text) => text.includes('in the decision below'))];
+};
+const OPEN_ALL: [string[], undefined] = [['One.', 'Two.', 'Three.'], undefined];
+const REFERS: [string[], string] = [['Three.'], 'Its 2 findings stand in the decision below.'];
+const openRounds = (page: Page): void => rounds(page).filter((round) => !round.classList.contains('open')).forEach((round) => round.querySelector('.rhead')!.click());
+
+test('stream client (SF-750): a verdict refers to the findings that the decision below offers with ticks and lists the rest; its count and summary stay, a tick changes nothing there, and Show everything lists all', async () => {
+  const { row, shown } = offering(TWO);
+  const page = await withEntries(row, shown, [...BEGUN, verdictOf('2', THREE), stopOf('3')]);
+  const words = (): string => byClass(entryOf(page, '2'), 'block')[0]!.textContent;
+  assert.deepEqual(verdictShows(page, '2'), REFERS);
+  assert.match(words(), /^Codex check · round 1 asks for fixes3 findingsThree things\.Its 2 findings stand in the decision below\.#3majorc\.ts/);
+  assert.deepEqual(findingRows(page).map(([, ticked]) => ticked), [true, true]);
+  const before = words();
+  const [box] = card(page).querySelectorAll('input[type="checkbox"]');
+  box!.checked = false;
+  box!.click();
+  await page.flush();
+  assert.deepEqual([findingRows(page).map(([, ticked]) => ticked), words()], [[false, true], before]);
+  showEverything(page);
+  assert.deepEqual(verdictShows(page, '2'), OPEN_ALL);
+  showEverything(page);
+  assert.deepEqual(verdictShows(page, '2'), REFERS);
+  // One finding has the singular, and a nit that is not offered keeps its toggle.
+  const one = offering([TWO[0]!]);
+  const single = await withEntries(one.row, one.shown, [...BEGUN, verdictOf('2', [THREE[0], readItem(null, 'n.ts', 'A nit.', { severity: 'nit' })]), stopOf('3')]);
+  assert.deepEqual([verdictShows(single, '2'), buttonIn(entryOf(single, '2'), 'Show the notes (1)') !== undefined], [[[], 'Its finding stands in the decision below.'], true]);
+});
+
+test('stream client (SF-750): only an offer that is surely the same finding is left out of a verdict: the reviewer, the ID or the exact words and the severity, and one match', async () => {
+  const cases: Array<[string, unknown[], Offered[], [string[], string | undefined]]> = [
+    ['another reviewer', [THREE[0]], [offeredFinding('R1', 'a.ts', 'One.', { reviewers: ['claude'] })], [['One.'], undefined]],
+    ['the same ID with another problem', [THREE[0]], [offeredFinding('R1', 'a.ts', 'Else.')], [['One.'], undefined]],
+    ['the same ID with another expected change', [THREE[0]], [offeredFinding('R1', 'a.ts', 'One.', { expected: 'Else.' })], [['One.'], undefined]],
+    ['another recorded ID with the same words', [THREE[0]], [offeredFinding('R9', 'a.ts', 'One.')], [['One.'], undefined]],
+    ['the same ID with a severity that the offer raised', [readItem('R1', 'a.ts', 'One.', { severity: 'nit' })], [TWO[0]!], [[], 'Its finding stands in the decision below.']],
+    ['the same words with another severity', [THREE[1]], [offeredFinding('F2', 'b.ts', 'Two.', { severity: 'blocker' })], [['Two.'], undefined]],
+    ['another path', [THREE[1]], [offeredFinding('F2', 'z.ts', 'Two.')], [['Two.'], undefined]],
+    ['two items with the same words', [THREE[1], THREE[1]], [TWO[1]!], [['Two.', 'Two.'], undefined]],
+    ['two offers with the same words', [THREE[1]], [TWO[1]!, offeredFinding('R7', 'b.ts', 'Two.')], [['Two.'], undefined]],
+    ['nothing in common', THREE, [offeredFinding('R8', 'z.ts', 'Else.')], OPEN_ALL],
+  ];
+  for (const [name, items, findings, expected] of cases) {
+    const { row, shown } = offering(findings);
+    assert.deepEqual(verdictShows(await withEntries(row, shown, [...BEGUN, verdictOf('2', items), stopOf('3')]), '2'), expected, name);
+  }
+});
+
+test('stream client (SF-750): in a joint review a shared finding is left out of both verdicts, a different one at the same path of none, and an ambiguous one of the verdict where it is ambiguous', async () => {
+  const both = { reviewers: ['claude', 'codex'] };
+  const { row, shown } = offering([offeredFinding('F1', 'a.ts', 'Shared.', both), offeredFinding('F2', 'b.ts', 'Twice.', both)], { code: 'iteration_limit' });
+  const page = await withEntries(row, shown, [
+    ...BEGUN, verdictOf('2', [readItem('R1', 'a.ts', 'Shared.'), readItem(null, 'b.ts', 'Twice.'), readItem(null, 'b.ts', 'Twice.')], { who: 'claude' }),
+    verdictOf('3', [readItem(null, 'a.ts', 'Shared.'), readItem(null, 'a.ts', 'Another one.'), readItem(null, 'b.ts', 'Twice.')]), stopOf('4', 'iteration_limit'),
+  ]);
+  assert.deepEqual([verdictShows(page, '2'), verdictShows(page, '3')], [[['Twice.', 'Twice.'], 'Its finding stands in the decision below.'], [['Another one.'], 'Its 2 findings stand in the decision below.']]);
+});
+
+test('stream client (SF-750): the verdict keeps its findings until the detail brings the ticks, whether or not the stop\'s entry is there; a new offer replaces the old one, and without ticks they come back', async () => {
+  const record = [...BEGUN, verdictOf('2', THREE)];
+  for (const entries of [record, [...record, stopOf('3')]]) {
+    const { row, shown } = offering(TWO);
+    const page = await openJob(row, shown, onePage(entries), () => undefined, { held: true }, undefined, (each) => {
+      // The live stream has no detail until the test sends one.
+      each.location.hash = '#board';
+    });
+    page.location.hash = '#app/T-1';
+    page.window.dispatch('hashchange');
+    await page.flush();
+    assert.deepEqual(verdictShows(page, '2'), OPEN_ALL, `${entries.length} before the detail`);
+    page.streams.at(-1)!.emit('job', shown);
+    await page.flush();
+    assert.deepEqual(verdictShows(page, '2'), REFERS, `${entries.length} with the detail`);
+    // Another stop of the same round offers one of them, then the job goes on.
+    const next = offering([TWO[1]!], { minute: 12 });
+    await update(page, next.row, next.shown);
+    assert.deepEqual(verdictShows(page, '2'), [['One.', 'Three.'], 'Its finding stands in the decision below.'], String(entries.length));
+    await update(page, job('working'));
+    openRounds(page);
+    assert.deepEqual(verdictShows(page, '2'), OPEN_ALL, `${entries.length} resumed`);
+  }
+  // A saved Fix has no ticks, a settlement has its own buttons, and a later round's stop is no offer for this one.
+  for (const [name, given] of [['a saved Fix', offering(TWO, { saved_fix: true })], ['a settlement', offering(TWO, { code: 'review_churn' })], ['another round', offering(TWO, { iteration: 2 })]] as const) {
+    const page = await withEntries(given.row, given.shown, [...record, stopOf('3', (given.row.error as { code: string }).code)]);
+    assert.equal(card(page).querySelectorAll('.sf-finding').length, 2, name);
+    assert.deepEqual(verdictShows(page, '2'), OPEN_ALL, name);
+  }
+});
+
+test('stream client (SF-750): the focus in a verdict stays on its finding and on the button of the notes when an offer comes late, changes and is withdrawn; when they go, the head of the verdict takes it', async () => {
+  // The first and the third finding have the same file, so only the finding itself tells their buttons apart.
+  const found = [THREE[0], THREE[1], readItem(null, 'a.ts', 'Three.'), readItem(null, 'n.ts', 'A nit.', { severity: 'nit' }), readItem(null, 'm.ts', 'Another nit.', { severity: 'nit' })];
+  const nit = offeredFinding('F4', 'n.ts', 'A nit.', { severity: 'nit' });
+  const otherNit = offeredFinding('F5', 'm.ts', 'Another nit.', { severity: 'nit' });
+  const plain = job('working', { iteration: 1 });
+  const begin = (): Promise<Page> => withEntries(plain, detail(plain), [...BEGUN, verdictOf('2', found)]);
+  // Where the focus is: the problem of its finding, the text of the button of the notes, or the head.
+  const focused = (page: Page): string => {
+    const active = page.document.activeElement;
+    if (active?.closest('li.e') !== entryOf(page, '2')) {
+      return 'not in the verdict';
+    }
+    return active!.closest('li.finding')?.querySelector('.problem')!.textContent ?? (active!.classList.contains('bh') ? 'the head' : active!.textContent);
+  };
+  const file = (page: Page, problem: string): FakeElement =>
+    entryOf(page, '2').querySelectorAll('li.finding').find((node) => node.querySelector('.problem')!.textContent === problem)!.querySelector('.pathlink')!;
+  const notes = (page: Page): FakeElement => entryOf(page, '2').querySelector('[data-toggle]')!;
+  const offers: Array<[string, Offered[] | null]> = [['two offered', TWO], ['one offered', [TWO[1]!]], ['two and a nit offered', [...TWO, nit]], ['two and both nits offered', [...TWO, nit, otherNit]], ['withdrawn', null]];
+  const cases: Array<[string, (page: Page) => FakeElement, string[]]> = [
+    ['a finding that stays', (page) => file(page, 'Three.'), ['Three.', 'Three.', 'Three.', 'Three.', 'Three.']],
+    ['a finding that goes', (page) => file(page, 'One.'), ['the head', 'the head', 'the head', 'the head', 'the head']],
+    ['a finding that goes with a later offer', (page) => {
+      notes(page).click();
+      return file(page, 'A nit.');
+    }, ['A nit.', 'A nit.', 'the head', 'the head', 'the head']],
+    ['a note that stays longer', (page) => {
+      notes(page).click();
+      return file(page, 'Another nit.');
+    }, ['Another nit.', 'Another nit.', 'Another nit.', 'the head', 'the head']],
+    ['the button of the notes', notes, ['Show the notes (2)', 'Show the notes (2)', 'Show the notes (1)', 'the head', 'the head']],
+  ];
+  for (const [name, target, expected] of cases) {
+    const page = await begin();
+    target(page).focus();
+    const seen: string[] = [];
+    for (const [index, [, findings]] of offers.entries()) {
+      const next = findings === null ? { row: plain, shown: detail(plain) } : offering(findings, { minute: 9 + index });
+      await update(page, next.row, next.shown);
+      seen.push(focused(page));
+    }
+    assert.deepEqual(seen, expected, `${name}: ${offers.map(([offer]) => offer).join(', ')}`);
+    // The head keeps it over a live entry too.
+    live(page, 3, noted('3', 'A line of its own.'));
+    assert.equal(focused(page), expected.at(-1), name);
+  }
+});
+
+test('stream client (SF-750): of two verdicts of a reviewer in one round only the last refers to the decision, and only once the record is read to its end', async () => {
+  const { row, shown } = offering(TWO);
+  const first = verdictOf('2', THREE);
+  const again = verdictOf('3', THREE);
+  const pages = onePage([...BEGUN, first]);
+  const page = await openJob(row, shown, pages);
+  page.$('sf-batch').click();
+  await page.flush();
+  const go = (hash: string): void => {
+    page.location.hash = hash;
+    page.window.dispatch('hashchange');
+  };
+  go('#board');
+  const held = new HeldPage();
+  Object.assign(pages, { 0: { entries: [...BEGUN, first], next: 3, end: false }, 3: held });
+  go('#app/T-1');
+  await page.flush();
+  // The answer to the action brings the detail while a page is still to come, which may hold a retry.
+  posts(page)[0]!.respond(409, { error: { code: 'busy', message: 'Busy.' } });
+  await page.flush();
+  openRounds(page);
+  assert.equal(card(page).querySelectorAll('input[type="checkbox"]').length, 2);
+  assert.deepEqual(verdictShows(page, '2'), OPEN_ALL);
+  held.release([again]);
+  await page.flush();
+  page.streams.at(-1)!.emit('job', shown);
+  assert.deepEqual([verdictShows(page, '2'), verdictShows(page, '3')], [OPEN_ALL, REFERS]);
+  // A retry that comes live takes the reference with it.
+  live(page, 4, verdictOf('4', THREE));
+  assert.deepEqual(['2', '3', '4'].map((k) => verdictShows(page, k)), [OPEN_ALL, OPEN_ALL, REFERS]);
+
+  // The read breaks off between the pages: the second verdict comes live, and both keep their findings,
+  // also after a reconnect, until a fresh read reaches the end.
+  const cut = await openJob(row, shown, { 0: { entries: [...BEGUN, first], next: 3, end: false }, 3: { not: 'a page' } });
+  assert.equal(cut.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=3');
+  live(cut, 3, again);
+  cut.streams.at(-1)!.emit('job', shown);
+  openRounds(cut);
+  const both = (from: Page): unknown => [verdictShows(from, '2'), verdictShows(from, '3')];
+  assert.deepEqual(both(cut), [OPEN_ALL, OPEN_ALL]);
+  cut.streams.at(-1)!.emit('error');
+  cut.tick(3000);
+  assert.equal(cut.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=4');
+  cut.streams.at(-1)!.emit('job', shown);
+  assert.deepEqual(both(cut), [OPEN_ALL, OPEN_ALL]);
+  const fresh = await openJob(row, shown, onePage([...BEGUN, first, again]));
+  assert.deepEqual(both(fresh), [OPEN_ALL, REFERS]);
 });

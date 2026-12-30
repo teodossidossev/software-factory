@@ -761,7 +761,9 @@ interface StreamItem {
   expected: string;
   id: string | null;
 }
-type StreamEntry = { k: string; ts: string | null; it: number; who: StreamWho } & (
+// service: true hides the entry until Show everything is on, false keeps it visible. Without it the kind and
+// the wording decide (isService in job-rounds.ts).
+type StreamEntry = { k: string; ts: string | null; it: number; who: StreamWho; service?: boolean } & (
   | { t: 'prompt'; kind: 'implement' | 'fix' | 'mr' | 'conflict' | 'continue'; text: string; first: string; task_changed: boolean; fix_n?: number; fix?: string; images?: string[] }
   | { t: 'user'; text: string; task_changed: boolean; images?: string[] }
   | { t: 'text'; text: string }

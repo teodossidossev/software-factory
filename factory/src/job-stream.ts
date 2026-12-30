@@ -87,7 +87,10 @@ type Body =
 type Draft = { who: Who } & Body;
 // The key uses the zero-based log line and adds a zero-based suffix for multiple entries.
 // Iteration numbers shown here start at 1, except for an own step before the first change (0).
-export type StreamEntry = { k: string; ts: string | null; it: number } & Draft;
+// `service` is true for what the factory notes for itself, which the page shows only with Show
+// everything, and false where the page would take an entry for such a note. Without it the page goes
+// by the kind and the wording.
+export type StreamEntry = { k: string; ts: string | null; it: number; service?: boolean } & Draft;
 
 // Use one context per page or per live line so cached reads stay local to that build.
 export interface StreamContext {
@@ -679,7 +682,50 @@ async function recordEntries(raw: string, record: Record<string, unknown>, line:
   const it = Math.max(ownStep ? 0 : 1, typeof record.iteration === 'number' ? record.iteration : 1);
   const ts = typeof record.ts === 'string' ? record.ts : null;
   const entries = await drafts(raw, record, it, ctx);
-  return entries.map((entry, index) => ({ ...entry, k: entries.length === 1 ? String(line) : `${line}.${index}`, ts, it }));
+  return entries.map((entry, index) => {
+    const service = serviceMark(record, entry);
+    return { ...entry, k: entries.length === 1 ? String(line) : `${line}.${index}`, ts, it, ...(service === undefined ? {} : { service }) };
+  });
+}
+
+const PLAIN_STATES = ['starting', 'working', 'awaiting_review', 'preparing_mr'];
+
+function serviceMark(record: Record<string, unknown>, entry: Draft): boolean | undefined {
+  const service = isService(record, entry);
+  // The prompt after a hung command has the kind of an ordinary continuation and holds a warning.
+  return service ? true : entry.t === 'prompt' && entry.kind === 'continue' ? false : undefined;
+}
+
+// A leaving of a stop is its outcome, and a state with a reason, a code or a message tells something.
+function isService(record: Record<string, unknown>, entry: Draft): boolean {
+  switch (entry.t) {
+    case 'tool':
+    case 'tool_result':
+    case 'result':
+      return true;
+    case 'text':
+      return entry.who !== 'implementer' && entry.who !== 'mr';
+    case 'prompt':
+      return entry.kind === 'continue' && !entry.text.startsWith(STALL_LEAD);
+    case 'state':
+      return PLAIN_STATES.includes(entry.to) && entry.from !== 'needs_human' && entry.code === null && entry.msg === null && entry.text === undefined;
+    case 'note':
+      return isServiceNote(record);
+    default:
+      return false;
+  }
+}
+
+function isServiceNote(record: Record<string, unknown>): boolean {
+  if (record.type === 'gate_event') {
+    const event = asRecord(record.event);
+    return event.type === 'turn.completed' || asRecord(event.item).type === 'reasoning';
+  }
+  if (record.type === 'skills') {
+    return typeof record.error !== 'string' && !(Array.isArray(record.missing) && record.missing.length > 0);
+  }
+  const { type, subtype } = asRecord(record.message);
+  return record.type === 'gate_level' || record.type === 'placeholders_removed' || (record.type === undefined && type === 'system' && subtype === 'init');
 }
 
 export interface UserMessage {

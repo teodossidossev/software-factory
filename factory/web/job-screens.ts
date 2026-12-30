@@ -1317,7 +1317,7 @@ type ShownEntry = Exclude<StreamEntry, { t: 'tool' | 'tool_result' | 'tests' }> 
 type StateEntry = Extract<ShownEntry, { t: 'state' }>;
 type PromptEntry = Extract<ShownEntry, { t: 'prompt' }>;
 
-const WHO: Readonly<Record<StreamWho, string>> = { implementer: 'Implementer', claude: 'Claude review', codex: 'Codex check', mr: 'MR writer', factory: 'Factory', you: 'You' };
+const WHO: Readonly<Record<StreamWho, string>> = { implementer: 'Implementer', claude: "Claude's review", codex: 'Codex check', mr: 'MR writer', factory: 'Factory', you: 'You' };
 const STATE_WORD: Readonly<Record<string, string>> = {
   starting: 'Starting', working: 'Implementing', running_step: 'Running a workflow step', awaiting_review: 'In review', preparing_mr: 'Writing the MR', needs_human: 'Waiting for you',
   completed: 'Workflow completed', ready_for_human_review: 'Ready for you', handed_over: 'Handed over to your checkout', paused: 'Paused by you', waiting_limit: 'Waiting for limits', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
@@ -1348,7 +1348,6 @@ const STATE_TEXT = (entry: StateEntry): string => {
   return STATE_WORD[entry.to] ?? entry.to;
 };
 const CLAMP_LINES = 8;
-const SHOWN_FILES = 14;
 
 const splitPath = (path: string): [string, string] => {
   const at = path.lastIndexOf('/');
@@ -1415,6 +1414,7 @@ interface FindingLike {
 }
 function findingHtml(item: FindingLike, index: number, it: unknown): HTMLElement {
   const node = el('li', 'finding');
+  node.dataset.finding = String(index);
   node.append(el('span', 'fid', typeof item.id === 'string' && item.id !== '' ? item.id : `#${index + 1}`), severityTag(item.severity), pathLink(item.path, it));
   const problem = el('div', 'problem');
   problem.append(...prose(item.problem));
@@ -1441,32 +1441,6 @@ function fixItems(text: unknown): FindingLike[] {
 }
 
 const toggleButton = (key: string, text: string): HTMLButtonElement => button('linkish', text, { toggle: key });
-
-function changesEntry(entry: Extract<ShownEntry, { t: 'changes' }>): HTMLElement {
-  const block = el('div', 'block');
-  const paths = Array.isArray(entry.paths) ? entry.paths : [];
-  const head = el('div', 'bh', `Round ${entry.it} ended: ${counted(typeof entry.files === 'number' ? entry.files : paths.length, 'file')} changed`);
-  const open = button('btn small', 'Open these changes ', { changes: String(entry.it) });
-  open.append(el('span', 'kbd', 'c'));
-  head.append(el('span', 'grow'), open);
-  const links = el('div', 'flinks');
-  links.append(...paths.slice(0, SHOWN_FILES).map((path) => pathLink(path, entry.it)));
-  if (paths.length > SHOWN_FILES) {
-    links.append(button('linkish', `and ${paths.length - SHOWN_FILES} more`, { changes: String(entry.it) }));
-  }
-  const report = `${entry.k}/report`;
-  const shown = ui.open.has(report);
-  const toggleRow = el('div');
-  toggleRow.append(toggleButton(report, shown ? 'Hide the Report' : 'Report'));
-  block.append(head, links, toggleRow);
-  if (shown) {
-    const text = state.cache.get(`${entry.it}/report`);
-    const pre = el('pre', 'raw doc');
-    pre.append(...(text === undefined ? [document.createTextNode('Loading the Report…')] : renderReport(text)));
-    block.append(pre);
-  }
-  return block;
-}
 
 // Cache the Task view by job, Fix count and iteration. Try the archive if the live read fails.
 async function loadTaskView(): Promise<void> {
@@ -1504,11 +1478,15 @@ function promptBody(entry: PromptEntry, open: boolean): HTMLElement[] {
   return [...promptNodes(entry, open), ...imagesLine(entry)];
 }
 
-// Set raw to false to hide the full prompt toggle and text.
+const PLAN_CHANGED = "with the plan's change";
+const GOT_PLAN = 'The Implementer got the plan';
+
+// Set raw to false to hide the full prompt toggle and text, and the command that brought the plan.
 function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement[] {
-  const changed = entry.task_changed === true ? [document.createTextNode(' '), el('span', 'muted fs12', "with the Task file's change")] : [];
+  const changed = entry.task_changed === true ? [document.createTextNode(' '), el('span', 'muted fs12', PLAN_CHANGED)] : [];
   if (entry.kind === 'continue') {
-    const line = el('div', '', 'Continue where you stopped.');
+    // The one after a hung command holds the warning and what to do instead.
+    const line = el('div', '', isService(entry) ? 'Continue where you stopped.' : entry.text);
     line.append(...changed);
     return [line];
   }
@@ -1530,19 +1508,20 @@ function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement
     }
     return [block];
   }
-  const what = { implement: 'The Implementer got the Task file', mr: 'MR preparation started', conflict: 'The Implementer is asked to resolve the merge conflict' }[entry.kind] ?? 'Prompt';
+  const what = { implement: GOT_PLAN, mr: 'MR preparation started', conflict: 'The Implementer is asked to resolve the merge conflict' }[entry.kind] ?? 'Prompt';
   const line = el('div');
   line.append(el('b', '', what));
-  // Hide the MR prompt's first line because it addresses the Implementer.
-  if (entry.kind !== 'mr') {
+  // Hide the MR prompt's first line because it addresses the Implementer. That of the first prompt is a
+  // command, which says nothing beside the plan.
+  if (entry.kind !== 'mr' && (raw || entry.kind !== 'implement')) {
     line.append(' ', el('span', 'mono muted fs12', entry.first ?? ''));
-  }
-  if (raw) {
-    line.append(' ', toggleButton(entry.k, open ? 'hide prompt' : 'prompt'));
   }
   const task = `${entry.k}/task`;
   if (entry.kind === 'implement') {
-    line.append(' ', toggleButton(task, ui.open.has(task) ? 'hide Task' : 'Task'));
+    line.append(' ', toggleButton(task, ui.open.has(task) ? 'Close the plan' : 'Open the plan'));
+  }
+  if (raw) {
+    line.append(' ', toggleButton(entry.k, open ? 'hide prompt' : 'prompt'));
   }
   line.append(...changed);
   const nodes: HTMLElement[] = [line];
@@ -1552,7 +1531,7 @@ function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement
   if (entry.kind === 'implement' && ui.open.has(task)) {
     const view = state.taskView;
     if (view === null || view.text === null) {
-      nodes.push(el('div', 'muted', 'Loading the Task file…'));
+      nodes.push(el('div', 'muted', 'Loading the plan…'));
     } else {
       const text = el('pre', 'raw doc');
       text.append(...renderReport(view.text));
@@ -1566,7 +1545,7 @@ function verdictBody(entry: Extract<ShownEntry, { t: 'verdict' }>, open: boolean
   const items = Array.isArray(entry.items) ? entry.items : [];
   const effective = entry.effective ?? entry.verdict;
   const block = el('div', open ? 'block' : 'block clamp');
-  const head = el('div', 'bh', `${entry.who === 'codex' ? 'Codex check' : 'Claude review'} · round ${entry.it} `);
+  const head = el('div', 'bh', `${WHO[entry.who]} · round ${entry.it} `);
   head.append(el('span', `verdict ${effective === 'clean' ? 'clean' : 'fix'}`, effective === 'clean' ? 'clean' : 'asks for fixes'),
     el('span', 'muted light', items.length > 0 ? counted(items.length, entry.who === 'codex' ? 'finding' : 'note') : 'no findings'));
   block.append(head);
@@ -1702,7 +1681,7 @@ function entryBody(entry: ShownEntry, open: boolean): Array<Node | string> {
       text.append(...prose(entry.text));
       block.append(text);
       if (entry.task_changed === true) {
-        block.append(el('span', 'muted fs12', "with the Task file's change"));
+        block.append(el('span', 'muted fs12', PLAN_CHANGED));
       }
       block.append(...imagesLine(entry));
       return [block];
@@ -1719,7 +1698,7 @@ const isWho = (value: unknown): value is StreamWho => typeof value === 'string' 
 function entryHtml(entry: ShownEntry, prevWho: string | null, inSteps: boolean): { node: HTMLElement; label: string } {
   const open = ui.open.has(entry.k);
   const who = isWho(entry.who) ? entry.who : 'factory';
-  const label = entry.t === 'state' ? 'State' : entry.t === 'prompt' ? 'Factory' : inSteps && who === 'claude' ? 'Workflow step'
+  const label = entry.t === 'state' || entry.t === 'prompt' ? WHO.factory : inSteps && who === 'claude' ? 'Workflow step'
     : entry.t === 'own_step' && entry.executor === 'codex' ? 'Codex' : WHO[who];
   const cont = prevWho === label && ['tool', 'text', 'result'].includes(entry.t);
   const lines = entry.t === 'text' ? String(entry.text ?? '').split('\n').length : 0;
@@ -1829,7 +1808,9 @@ function showEntries(list: unknown, live = true): void {
   if (added.length === 0 && joined.length === 0) {
     return;
   }
-  renderRounds(live ? 'follow' : 'keep');
+  // What the short view does not show brings nothing that a reader could go on to.
+  const visible = everythingShown() || [...added, ...joined].some((entry) => !isService(entry));
+  renderRounds(!live ? 'keep' : visible ? 'follow' : 'stick');
   if (live) {
     noteNewEntries(added);
   }

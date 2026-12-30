@@ -188,7 +188,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // A question's words are the card's own, with drafts and without.
     ['job-stop.ts', [S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, DRAFTS, JUDGED, CAPPED, ANSWER_SAVED]],
     ['job-drafts.ts', [QUESTION, DRAFTS]],
-    ['composer.ts', [J, S2, S5, UNTESTED, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, DRAFTS, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, DRAFTS, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, DRAFTS, RESULTS]],
+    ['composer.ts', [J, S2, S5, UNTESTED, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, DRAFTS, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, DRAFTS, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, DRAFTS, RESULTS]],
     // What an archived run of own steps left, on the page that the script of the merge request opens.
     ['archived-results.ts', [RESULTS]],
     // The preparing job's strip shows how far the e2e run is (SF-6), and the job at work a long record
@@ -206,8 +206,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The confirmation of workflow proposals: the stopped job's pending batch above its composer.
     ['workflow-confirmation.ts', [S5]],
     // Rounds and waiting: the pushed job, whose explanation opens it, and the stopped job, which has
-    // rounds and an open stop. The explanations also on Stats.
-    ['round-causes.ts', [S3, S5]], ['watcher.ts', ['#stats', S3]],
+    // rounds and an open stop. The explanations also on Stats. The script draws the line and the card at
+    // the end of each round too, so it has the pages of the rounds.
+    ['round-causes.ts', [J, S2, S3, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]],['watcher.ts', ['#stats', S3]],
     // The test runs in the Stream: the preparing job's, which has the ones on GitHub.
     ['test-entries.ts', [S6]],
     ['job-rounds.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, RESULTS, ...PREVIEW_MR]], ['landing-messages.ts', ['#workflow/tell_team', LANDING_MR[1]!]], ['push-approval.ts', [J, `${J}/mr`]],
@@ -825,11 +826,19 @@ test('Stats is ready once the count of the recurring findings, its fourth read, 
   // The job at work and the stopped one: drawn once the Stream has moved to where it opens, and not
   // while the same record stands at its top.
   const { text: lastWords } = PAGES.get(S2)! as { text: string };
-  for (const [hash, part, text] of [[S2, '#stream li.e:last-child', lastWords], [S5, '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding):has(#sf-batch):has(#stop-message)', 'Claude and Codex'],
+  for (const [hash, part, text] of [[S2, '#stream li.e:last-child', lastWords],
     [UNTESTED, '#stopblock:has(.stop-parts #retry-button):has(#msg:enabled):has(#say-button):has(#stop-message:not([open]))', '1 more ticket of fixture waits for the same line.']] as const) {
     assert.equal(holds(PAGES.get(hash)!, [{ selectors: [part, `#streamwrap[data-stream-opened] ${part}`], text }]), true, hash);
     assert.equal(holds(PAGES.get(hash)!, [{ selectors: [part], text }]), false, `${hash} before its opening`);
   }
+  // The stopped job: its verdict and its card come with two reads, so one selector asks for both, and for
+  // the line that the verdict has only beside the card.
+  const stoppedPage = PAGES.get(S5)! as { selector: string; text: string };
+  for (const needed of ['[data-stream-opened]', ':has(#stopblock .sf-finding ~ .sf-finding ~ .sf-finding)', ':has(#stopblock #sf-batch)', ':has(#stopblock #stop-message)', ':has(li.e-changes [data-changes="3"])', ' li.e-verdict ']) {
+    assert.ok(stoppedPage.selector.includes(needed), needed);
+  }
+  assert.equal(holds(stoppedPage, [{ selectors: [stoppedPage.selector], text: 'Its 2 findings stand in the decision below.' }]), true);
+  assert.equal(holds(stoppedPage, [{ selectors: [stoppedPage.selector], text: 'The record names the holder.' }]), false);
   // The preparing job's page: its running Tests step with how far the specs are.
   const strip = PAGES.get('#fixture/SF-6')!;
   const step: Modelled = { selectors: ['#jhead .strip .step.current'], text: 'Tests\n34 of 81, about 34 min left' };
@@ -1260,8 +1269,7 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 async function openSample(ticket: string): Promise<Page> {
   const page = await loadPage(new URL('../../static/', import.meta.url), (path) => {
     const url = new URL(path, 'http://sample/');
-    const reply = fixtureReply(url.pathname, url.searchParams);
-    return reply?.kind === 'json' ? reply.body : undefined;
+    return fixtureReply(url.pathname, url.searchParams)?.body;
   });
   page.location.hash = `#fixture/${ticket}`;
   page.document.dispatch('DOMContentLoaded');
@@ -1471,6 +1479,27 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     assert.deepEqual([page.$('stream').querySelectorAll('.stop-card').length, page.$('stream').querySelectorAll('li.e').filter((node) => node.dataset.k === waits[0]!.k).length], [1, 1], ticket);
     assert.equal(page.$('stopblock').closest('li.e')!.dataset.k, waits[0]!.k, ticket);
   }
+  // The stopped sample with findings has three rounds, each with a Report that its line quotes and with the
+  // same two files in Changes. The verdict of the last one counts three findings, and the card below offers
+  // two of them.
+  const three = await openSample('SF-5');
+  const rounds = three.$('stream').querySelectorAll('.round');
+  assert.deepEqual(rounds.map((round) => ['.rname', '.rsum'].map((part) => round.querySelector(part)!.textContent)), [
+    ['Round 1', 'The landing holds the run queue while it updates.'], ['Round 2', 'The record of the hold names its holder, and a job that starts meanwhile waits.'],
+    ['Round 3', 'A failed smoke check takes the failure hold before the landing\'s hold goes.'],
+  ]);
+  for (const n of [1, 2, 3]) {
+    const report = fixtureReply(`/api/jobs/fixture/SF-5/iterations/${n}/report`, new URLSearchParams());
+    assert.deepEqual(report?.kind === 'text' ? [report.contentType, report.body.split('\n')[0]] : [], ['text/markdown; charset=utf-8', `# Report: SF-5, iteration ${n}`]);
+  }
+  assert.deepEqual((jsonOf('/api/jobs/fixture/SF-5/changes') as { iterations: Array<{ n: number }> }).iterations.map(({ n }) => n), [1, 2, 3]);
+  assert.deepEqual((jsonOf('/api/jobs/fixture/SF-5/changes', 'from=2&to=3') as { files: Array<{ path: string }> }).files.map(({ path }) => path), ['src/queue-hold.ts', 'test/queue-hold.test.ts']);
+  const words = (selector: string): Array<string | undefined> => three.$('stream').querySelectorAll(selector).map((node) => node.textContent);
+  assert.deepEqual([words('.e-changes .bh'), words('.e-changes .pathlink'), words('.e-verdict .bh'), words('.e-verdict .muted').slice(1), words('.e-verdict .finding'), words('.e-verdict .linkish')], [
+    ['Round 3 ended: 2 files changedOpen these changes c'], ['src/queue-hold.ts', 'test/queue-hold.test.ts'], ['Codex check · round 3 asks for fixes3 findings'],
+    ['Its 2 findings stand in the decision below.'], [], ['Show the notes (1)'],
+  ]);
+  assert.deepEqual(three.$('stopblock').querySelectorAll('[data-sfpick]').map((box) => box.checked), [true, true, false]);
   // Each of their steps has its result beside the entry, which the parser of a saved result reads
   // whole: its step, status, end and cost, the words, the count of changes and the comments of the entry,
   // and the time it took.

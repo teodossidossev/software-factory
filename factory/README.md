@@ -4769,7 +4769,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      pin read back from `job.json`, the run's bound result and the comparison's bytes); one whose
      proof does not stays unapplied, and the job stops at `workflow_recovery_invalid`. The comparison is kept beside the job's run as `baseline-comparison.txt` (the
      target commit, the times, the verdict, its reason and each spec's two outcomes, its labels
-     redacted), shown as "Baseline comparison" in its Review results; it never counts for the
+     redacted), shown as "Baseline comparison" in its Reviews; it never counts for the
      quality floor, and the target run's output is not kept.
 3. When that turn ends, the factory checks the MR text. If preparation reaches an enabled last
    review, it waits for it to pass (section Jobs). The factory then works in the worktree under the
@@ -6162,7 +6162,7 @@ button: the job's other actions are on its page. The board is drawn again every 
 focus is on it, so the times move.
 
 - A job before its end that is far above the usual, by the rule of the warning on Stats, says so in a
-  line under its state, and on its page above **Rounds and waiting**: `Out of the usual for its size:
+  line under its state, and on its page above the row with **Rounds**: `Out of the usual for its size:
   $64.10 so far (usual $19.00) · 4 your message, 2 review findings` (SF-727, `src/dashboard-usual.ts`;
   `unusual` of `api/jobs` and of the job in the detail). "For its workspace" stands there when it was
   compared with jobs of every size. It stops and asks nothing. The jobs to compare with are read at
@@ -6811,33 +6811,60 @@ a header, then one scroll with all that the job has to read, then the composer a
   "Workflow steps" and puts the focus on the entry. When no step has words, the card is called "Result" and
   has the lines and the note. Without the verified workflow it shows how long the workflow took, the result
   if there is one, and the note.
-  "Workflow steps" is folded when such a job is opened, and Review results stand in it. Turning Show
-  everything on opens it, turning it off leaves it as it is, and a redraw keeps the choice.
+  "Workflow steps" is folded when such a job is opened. Reviews stands in it, not in the row above the
+  Stream, and shows only while it is open. Turning Show everything on opens it, turning it off leaves it as
+  it is, and a redraw keeps the choice.
 - **The kind of a comment**: a saved comment of a workflow step or of the last review that begins with
   `[change]`, `[question]` or `[follow_up]` shows the tag Change, Question or Follow-up in place of its
-  severity, and its text without the mark: in the Result, the Stream, Review results and an archived run.
+  severity, and its text without the mark: in the Result, the Stream, Reviews and an archived run.
 - **Stream**: one chronological list of the job, from SF-082's entries: the page reads
   `api/jobs/<ws>/<ticket>/stream?from=0`, then each `next` until `end`, and then follows the
   stream's `entries` events from the last `next`; a reconnect resumes at the next line to read, and
   an entry already shown is never shown twice. A separator comes before each round ("Round N",
   with the *Fix N* tag, or "MR preparation"); the workflow steps before the first prompt stand under
-  "Workflow steps". Each entry has its local time, who (Implementer, Claude review, Workflow step
-  before the first change, Codex gate, MR writer, Factory, You, State; left out when the same author
-  goes on) and its body: the Implementer's text (clamped at 8 lines with *Show all N lines*); each tool call
-  as one line, its result after it (`Bash npm test → 12 lines`, red when it failed; a click or
-  Enter shows its Input and Output; a result joins its call by id, across pages and live, and one
-  whose call the page has not seen is dropped); the end of a turn; the user's messages; the
-  prompts (*prompt* shows the text; the implement prompt's *Task* shows the Task file and its last
-  Task check; the turn limit's continuation as "Continue where you stopped."; "with the Task file's
-  change" when the prompt carried one); each Fix section with its items as findings and *Show the
-  full prompt*; the Claude review's and the Codex gate's verdicts (clean or asks for fixes, the
-  count, the summary clamped with *Show the whole summary*, the findings with their ledger id or
-  `#n`, severity, path, problem and what is expected); the state changes (`from → to`); the end of
-  an iteration with its files, *Open these changes* (`c`) and its *Report*; the simplification
-  pass's suggestions; the factory's notes. Every path is a link to Changes at that file and
-  iteration, except in the results of a workflow step before the first change.
-- **The scroll** (`#job-scroll`) holds the last review or the Result, Review results, the line of an
-  unusual job, Rounds and waiting, the Stream, the proposals of a workflow and the open confirmation.
+  "Workflow steps". Each entry has its local time, who (Implementer, Claude's review, Workflow step
+  before the first change, Codex check, Codex for a workflow step that it read, MR writer, Factory, You;
+  left out when the same author goes on) and its body. An agent's text is clamped at 8 lines with *Show all
+  N lines*. Every path is a link to Changes at that file and
+  iteration, except in the results of a workflow step before the first change. The Stream has two views, and
+  the switch *Show everything* is kept in the browser.
+  - **The short view** (the switch is off, as at first) has the work, the decisions and the outcomes: the
+    Implementer's and the MR writer's text; the user's messages; the first prompt as "The Implementer got
+    the plan", whose *Open the plan* shows the ticket's text and becomes *Close the plan*; each Fix section
+    with its items as findings ("with the plan's change" when the prompt carried one); the end of a round
+    ("Round 3 ended: 2 files changed") with its files, *Open these changes* (`c`) and its *Report*; the
+    verdicts (clean or asks for fixes, the count, the first line of the summary, the blockers and majors
+    with their ledger id or `#n`, severity, path, problem and what is expected, the nits behind *Show the
+    notes (n)*); the simplification pass's suggestions; the results of workflow steps; tests; waits, stops
+    and what became of them; and every warning, failure and unknown note. The prompt after a hung command
+    stands with its warning and what to do instead.
+  - **The full view** adds the service entries: each tool call as one line, its result after it (`Bash npm
+    test → 12 lines`, red when it failed; a click or Enter shows its Input and Output; a result joins its
+    call by id, across pages and live, and one whose call the page has not seen is dropped); the end of a
+    turn; what a reviewer said to itself; plain changes of state (`from → to`); an ordinary continuation as
+    "Continue where you stopped."; and the notes about the gate level, removed placeholders, sessions, skills
+    and Codex's turns and reasoning. The prompts have their command and *prompt* with the raw text, a Fix has
+    *Show the full prompt*, and a verdict has every finding and its summary clamped with *Show the whole
+    summary*.
+  - The server marks a service entry (`service` in the table of the endpoints below). An entry without the
+    mark, from an older `sf serve` for example, goes by its kind, and a note by its wording.
+  - **A verdict above the decision**: in the short view the findings of a verdict that the decision card
+    offers with ticks are left out, and "Its 2 findings stand in the decision below." stands in their place.
+    The count stays that of the whole verdict. This holds only for the last verdict of its reviewer in the
+    round of the stop, once the pages are read to the end, and for a finding that matches exactly one
+    offered finding of that reviewer: by the ledger id with the same path, problem and expected change, or
+    without one by these three and the severity. A card with a saved Fix or with settlements alone offers no
+    ticks, so the verdict keeps its findings.
+- **The row above the Stream**: **Reviews (N)**, with the number of saved results and "· screenshots to
+  confirm" while they wait; **Rounds (N), K stops**, with what began the later rounds and the waits beside
+  it; the counts of the Stream, *Open all rounds* or *Close all rounds*, and *Show everything*. It wraps
+  where it does not fit. Both parts are closed at first, except Reviews with screenshots to confirm and
+  Rounds with a successful explanation of the watcher, and a redraw keeps what the reader chose. Rounds
+  counts published rounds and stops because of a problem; the counts beside it are the rounds that the
+  Stream shows and every wait for a person.
+- **The scroll** (`#job-scroll`) holds the last review or the Result, the line of an unusual job, the row of
+  Reviews, Rounds and the switches, the Stream, the proposals of a workflow and the open confirmation. In a
+  finished workflow without an Implementer Reviews stands in its opened "Workflow steps".
   It opens once for each opening of the job, when the pages of the record are read and the Stream is
   seen for the first time: at the end while the job works or is parked, at the decision card when the
   job waits on it, and at the top for a job that is ready, handed over, paused, pushed or ended. When
@@ -7079,7 +7106,7 @@ the `attempt` of its visit when it shows files or saved comments.
 | `api/jobs/<ws>/<ticket>/changes` | the Changes screen's iterations (SF-079): `{base: {ref, commit}, iterations: [{n, ended_at, truncated, base_commit}]}`; `base.ref` is the job's base branch, `base.commit` the last published iteration's base; an iteration's `base_commit` is `null` when it is not known (section Changes) |
 | `api/jobs/<ws>/<ticket>/changes?from=base\|<N>&to=<N>` | the files of a view: `{files: [{path, status, additions, deletions, binary, unavailable}], more}`, `status` `added`, `modified` or `deleted`, sorted by path, at most 3000 files (`more: true` beyond). Only two pairs: `from=base` with a published `to` (the base of iteration `to` against `to`) and `from=<to − 1>` with `to` ≥ 2; any other pair, a half pair or another parameter is an empty 404 |
 | `api/jobs/<ws>/<ticket>/file?at=base\|<N>&path=<path>` | one side of one file (SF-079): `{kind: "text", text}`, `{kind: "absent"}`, `{kind: "binary", bytes}` (the blob's size, `null` at an iteration whose Patch holds no content), `{kind: "too_large", bytes}` above 1 MiB, or `{kind: "unavailable", reason}`; `at=base` takes `&of=<N>`, the iteration whose base is meant (the last one when left out). Only a path of a `changes` list of a view that shows that side is served (for `at=base&of=N` the list of `from=base&to=N`; for `at=N` those of `from=base&to=N`, `from=N−1&to=N` and `from=N&to=N+1`); any other path, `..`, `.software-factory/`, an iteration not published or another parameter is an empty 404 |
-| `api/jobs/<ws>/<ticket>/stream?from=<line>` | the job's Stream (SF-082) for the v3 job page: `{entries, next, end}`, the entries of at most 2000 lines of `events.jsonl` from the 0-based `from` (default 0, at most 9 digits, else 404), in line order; `next` is the first line not read, `end` whether the file has no more lines (a `from` past the last line: `{entries: [], next: from, end: true}`; a job without `events.jsonl`: `{entries: [], next: 0, end: true}`). Each entry has `t`, `k` (`"<line>"`, or `"<line>.<n>"` when the line gives several), `ts`, `it` (the record's iteration, at least 1) and `who` (`implementer`, `claude`, `codex`, `you`, `factory` or `mr`). Types: `prompt` (`kind` `implement`, `fix` with `fix_n` and the `## Fix N` section of `task.md` as `fix`, `mr`, `conflict` or `continue`; `text` without the factory's rules block, `first`, `task_changed` when the Task-change note was cut from `text`; the first `/implement` prompt, with kept files too, is an `implement` prompt, and the turn-limit continuation is a `continue` prompt; the job's `<recurring_findings>` block is cut from `text`, and so is the `<rules>` block of a recorded prompt that carries one, so it shows as one without it), `user` (the user's message, `text`, `task_changed`; the same blocks before a Resume's message are cut from its `text`), `text`, `tool` (`id`, `line`, `detail`: the input as JSON, at most 16384 characters), `tool_result` (`id`, `out`, `result` at most 16384 characters, `err`; never merged into its `tool`: the client joins them by `id`), `result` (`turns`, `ms`, `cost`), `state` (`from`, `to`, `code`, `msg`; with a code also `stop_code` and `stop_kind`, its canonical row of `src/stops.ts`, SF-129, so an earlier stop of the job resolves without aliases on the page), `verdict` (`verdict`, `effective`, and `summary` and `items` with their ledger `id` only when the iteration's `review.json` or `gate.json` matches the record's verdict and item count), `changes` (after a published iteration: `files`, `paths` from `meta.json`), `simplify` (`suggestions`, `saves_lines`), `tests` (a run of the test command or of the e2e command started: `run`, `command`, `check` `e2e` for the e2e command, and `github` with its `url` for a run on GitHub's machines), `tests_result` (how it ended, or your Accept of it: `run`, `command`, `outcome`, `exit_code`, `timed_out`, `ms`, `reason`, `tail`, `tail_truncated`, for the e2e command `check` and `failing`, and for a run on GitHub `github`: `url`, `failed`, the jobs that failed, and, of a run that counts for nothing while the tests go on, `no_result` with why, `replaced`, or `moved` with the branch; never merged into its `tests`: the client joins them by `run` and `check`; both of `src/test-entries.ts`) and `note` (every other record, as one `sf watch` line without its time and prefix; the wait for GitHub, `tests_waiting` with the holder `GitHub`, and `tests_github_skipped` have words of their own). An entry depends only on its line and the job's files when it is built (`src/job-stream.ts`); a live `verdict` can lack the ledger ids a later page load has |
+| `api/jobs/<ws>/<ticket>/stream?from=<line>` | the job's Stream (SF-082) for the v3 job page: `{entries, next, end}`, the entries of at most 2000 lines of `events.jsonl` from the 0-based `from` (default 0, at most 9 digits, else 404), in line order; `next` is the first line not read, `end` whether the file has no more lines (a `from` past the last line: `{entries: [], next: from, end: true}`; a job without `events.jsonl`: `{entries: [], next: 0, end: true}`). Each entry has `t`, `k` (`"<line>"`, or `"<line>.<n>"` when the line gives several), `ts`, `it` (the record's iteration, at least 1) and `who` (`implementer`, `claude`, `codex`, `you`, `factory` or `mr`). `service` is there on some: `true` on what the factory notes for itself, which the page shows only with Show everything (tool calls and results, `result`, a reviewer's text, plain changes of state, an ordinary `continue` prompt, and the notes about the gate level, removed placeholders, a session's start, skills without a missing one or a failed sync, and Codex's turns and reasoning), `false` on the `continue` prompt after a hung command, which stays in sight. Types: `prompt` (`kind` `implement`, `fix` with `fix_n` and the `## Fix N` section of `task.md` as `fix`, `mr`, `conflict` or `continue`; `text` without the factory's rules block, `first`, `task_changed` when the Task-change note was cut from `text`; the first `/implement` prompt, with kept files too, is an `implement` prompt, and the turn-limit continuation is a `continue` prompt; the job's `<recurring_findings>` block is cut from `text`, and so is the `<rules>` block of a recorded prompt that carries one, so it shows as one without it), `user` (the user's message, `text`, `task_changed`; the same blocks before a Resume's message are cut from its `text`), `text`, `tool` (`id`, `line`, `detail`: the input as JSON, at most 16384 characters), `tool_result` (`id`, `out`, `result` at most 16384 characters, `err`; never merged into its `tool`: the client joins them by `id`), `result` (`turns`, `ms`, `cost`), `state` (`from`, `to`, `code`, `msg`; with a code also `stop_code` and `stop_kind`, its canonical row of `src/stops.ts`, SF-129, so an earlier stop of the job resolves without aliases on the page), `verdict` (`verdict`, `effective`, and `summary` and `items` with their ledger `id` only when the iteration's `review.json` or `gate.json` matches the record's verdict and item count), `changes` (after a published iteration: `files`, `paths` from `meta.json`), `simplify` (`suggestions`, `saves_lines`), `tests` (a run of the test command or of the e2e command started: `run`, `command`, `check` `e2e` for the e2e command, and `github` with its `url` for a run on GitHub's machines), `tests_result` (how it ended, or your Accept of it: `run`, `command`, `outcome`, `exit_code`, `timed_out`, `ms`, `reason`, `tail`, `tail_truncated`, for the e2e command `check` and `failing`, and for a run on GitHub `github`: `url`, `failed`, the jobs that failed, and, of a run that counts for nothing while the tests go on, `no_result` with why, `replaced`, or `moved` with the branch; never merged into its `tests`: the client joins them by `run` and `check`; both of `src/test-entries.ts`) and `note` (every other record, as one `sf watch` line without its time and prefix; the wait for GitHub, `tests_waiting` with the holder `GitHub`, and `tests_github_skipped` have words of their own). An entry depends only on its line and the job's files when it is built (`src/job-stream.ts`); a live `verdict` can lack the ledger ids a later page load has |
 | `api/tickets/<ws>/<ticket>/task` | the ticket's Task file, `text/markdown`, read through the Task file reader (a regular file of valid Task content); `?archived=1` reads `.software-factory/archive/<ticket>.md` instead (any other `archived` value is 404); an unknown workspace or a missing file is an empty 404, a file the reader refuses its refusal (`400 invalid_content`) |
 | `api/tickets/<ws>/<ticket>/attachments/<name>` | one image of the ticket (SF-064), with the content type its bytes tell and `x-content-type-options: nosniff`; a missing workspace, Task file or image (or any query) is an empty 404, a bad name `400 invalid_name`, a file that is not the image its name says `400 attachment_type` |
 | `api/tickets/<ws>/<ticket>/planner` | the ticket's planner session as it runs now (section MCP endpoint, The planner session): `{session, prototypes}`, `session` `{name, started_at, link, result_of}` (its name in Claude Code, when it started, its `https://claude.ai/code/<id>` link once the session's hook recorded it, else `null`, and the job's iteration it was started on by `.../planner/discuss`, else `null`) or `null` when none runs; `prototypes` as in the page payload; read through `plannerSession`, which removes the record of a session that ended; `POST` on it starts the session (below; `Allow: GET, POST`); a name that is not a workspace's and a ticket's, or any query, is an empty 404, and so is every planner path without the dashboard's planner (`startDashboard`'s `planner` option) |
@@ -7943,9 +7970,10 @@ end), in a browser:
    that tries `fetch('/api/jobs')`, `localStorage`, `location = 'https://example.com'` and
    `window.open('https://example.com')` gets none of them (the console names each refusal).
 15. Stream: a running job opens at its end; its entries arrive live and the view follows them while
-   it is there (scroll up: it stays where you are, and *New entries* leads to the end). Each tool call is one line with its result;
-   `j`, `k`, `G` and Enter select and open entries; long texts say *Show all N lines*; the implement
-   prompt's *Task* shows the Task file with its Fix sections and its Task check. A path in a
+   it is there (scroll up: it stays where you are, and *New entries* leads to the end). With *Show everything* each
+   tool call is one line with its result; long texts say *Show all N lines*;
+   `j`, `k`, `G` and Enter select and open entries; *Open the plan* in the first
+   message shows the ticket's text with its Fix sections. A path in a
    verdict opens Changes at that iteration with its file selected (All changes when the file did
    not change in that iteration). Stop `sf serve` and start it again
    (open the new URL): the Stream reads again and shows no entry twice. Merge request says there
@@ -8277,7 +8305,7 @@ job was expensive or had stopped, what it had cost by then, the model, the summa
 their quotes, or the error, and every attempt with its end and its price. It goes into the archive
 with the job. A new reading of the same run takes the place of the old one and keeps its attempts.
 
-**The pages**: an explanation stands at the top of **Rounds and waiting** on the job's page (the field
+**The pages**: an explanation stands at the top of **Rounds** on the job's page (the field
 `watcher` of `GET api/jobs/<ws>/<ticket>`) and opens it. Stats has the card **Expensive and stopped
 tickets** with a closed row for each job, also for one whose reading failed, and under the rows what
 the readings of the period cost.

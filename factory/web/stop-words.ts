@@ -577,7 +577,8 @@ function workflowSandboxOf(code: unknown, message: unknown): keyof typeof WORKFL
   return !refused ? undefined : code === 'sandbox_unavailable' ? 'native' : code === 'decision_requested' ? 'request' : undefined;
 }
 
-// The three messages of judgementStop in src/own-step-result.ts. One of them has no count.
+// The three messages of judgementStop in src/own-step-result.ts. One of them has no count. The record
+// calls the part Reviews of the page “Review results”.
 const JUDGEMENT_STOP = /^The step ([a-z][a-z0-9_-]*) asks for (?:([1-9]\d*) changes?|changes)(?:\. The comments are in Review results|(, but the comments cannot be read))\. Run sf retry to let it judge again\.$/u;
 // The words of the judgement that a job stands at. Undefined for every other stop, also for another
 // failure of a step. An entry of an earlier stop does not ask for them.
@@ -590,7 +591,7 @@ function judgedStop(job: JobSummary): StopWords | undefined {
   const reason = `${wpHuman(step!)} asks for ${count === undefined ? 'changes' : counted(Number(count), 'change')}`;
   return {
     reason, button: STOPS.own_step_failed.button,
-    sentence: () => `${reason}${gone ?? '. The comments are in Review results'}. Retry to let it judge again.`,
+    sentence: () => `${reason}${gone ?? '. The comments are in Reviews'}. Retry to let it judge again.`,
   };
 }
 

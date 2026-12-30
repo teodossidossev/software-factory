@@ -154,15 +154,21 @@ and stays in sight:
 
 The code of a stop stands in the card of the stop, not in the head.
 
-- **Stream** (`s`): one chronological list of everything: the prompts (with *Task* to see the Task
-  file and its check), the Implementer's text and each tool call with its result (Enter or a click
-  shows input and output), your messages, each Fix section, the Claude review's and the Codex gate's
-  verdicts with their findings (ledger id, severity, path, problem, what is expected), the state
-  changes, the end of each iteration with its files and its *Report*, and the factory's notes. It
-  opens at its end while the job works or waits for a usage limit, at the card of the stop when the
+- **Stream** (`s`): the record of the job in one chronological list, round by round. At first it shows
+  the work, the decisions and the outcomes: "The Implementer got the plan", with **Open the plan** for
+  the text of the ticket, the Implementer's words, your messages, each Fix section, the end of each round
+  with its files, **Open these changes** and its **Report**, the verdicts of Claude's review and the
+  Codex check with their findings (ledger id, severity, path, problem, what is expected), the results of
+  tests and of workflow steps, waits, stops and what became of them, and every warning or failure.
+  **Show everything** above the Stream adds what the factory notes for itself: the tool calls with their
+  output (Enter or a click shows both), the prompts as they were sent, plain changes of state, sessions
+  and their tokens, lists of skills and what the reviewers said to themselves. The browser remembers this
+  switch.
+  The Stream opens at its end while the job works or waits for a usage limit, at the card of the stop when the
   job waits for your answer or decision, and at the top otherwise. New entries come in live: at the
   end you follow them, and further up you keep your place and the button **New entries** at the
-  lower edge leads to them. Changes and Merge request and back keeps your place too.
+  lower edge leads to them. A line that only Show everything shows does not bring that button while the
+  switch is off. Changes and Merge request and back keeps your place too.
   While the job waits on a stop, the **decision card** at the end of the Stream says why and holds every
   way to answer: the choices with what each does, the findings with their ticks and buttons, and the field
   for words ([When a job stops](when-a-job-stops.md#reading-a-stop)). While no part of the card is in
@@ -194,12 +200,21 @@ behind. All the steps are folded under **Workflow steps**; open it for the whole
 bottom says how much there is to read and has **Archive…**, which asks first and takes the job off the
 Board. Its results stay in **Stats**, under Tickets.
 
-**Rounds and waiting**, a closed line above the Stream once the job has a round or a stop, says how
-many rounds there were, what began the later ones (review findings, failed tests, your message or
-something else), how many times the job stopped because of a problem and how long it waited for you. Open,
-it shows the cause and the cost of each round and the list of the stops. A round is a published
-iteration here; the bar above the Stream counts what the Stream shows and every wait, so the two may
-differ. What Codex did has no price and is not in the amounts.
+Above the Stream stands one row with two closed parts and the switches **Close all rounds** (or **Open all
+rounds**) and **Show everything**. In a narrow window the row takes several lines.
+
+- **Reviews (4)** holds the results of the reviews and checks, each with its findings, its log and what it
+  cost. The number counts the results. While screenshots wait for your confirmation it says so and opens
+  by itself. When a workflow without code has completed, Reviews stands inside its opened **Workflow
+  steps**.
+- **Rounds (2), 1 stop** is there once the job has a round or a stop. Beside its name stand what began the
+  later rounds (review findings, failed tests, your message or something else) and how long the job waited
+  for you. Open, it shows the cause and the cost of each round and the list of the stops. What Codex did
+  has no price and is not in the amounts.
+
+There are two counts. Rounds counts the published rounds and the stops because of a problem. The words
+beside it, such as "3 rounds · 2 stops · 1 message to the job", count the rounds that the Stream shows and every
+wait for you, so the two may differ.
 
 When a job is far above the usual before its end, its card on the Board and its page say so, with what
 began its later rounds: "Out of the usual for its size: $64.10 so far (usual $19.00) · 4 your message, 2

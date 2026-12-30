@@ -2,10 +2,12 @@
 // weekly delivery, the runs with their warnings, and why tickets were expensive or had stopped apart, so each
 // part shows when it comes and fails alone. goals.js draws the first part, reports.js the second, watcher.js
 // the third with the proposals that come in the same answer. The tile of the period's cost comes from the
-// runs and stands first among the weekly tiles, also before any answer.
+// runs and stands first among the weekly tiles, also before any answer. checks.js reads the recurring findings
+// and draws the row that counts them: it follows neither the period nor the workspace, so the page reads them
+// only when it opens and on Refresh.
 'use strict';
 
-// One of the three reads. data and error belong to key, what the read asks for. reading: an answer is
+// One of the three reads that follow the workspace. data and error belong to key, what the read asks for. reading: an answer is
 // awaited. auto: the page started the last read by itself, because its part was of an older week.
 interface StPart<T> {
   key: string | null;
@@ -68,7 +70,7 @@ function openStats(): void {
   byId('stats').hidden = false;
   st.jobsAll = false;
   st.watcherAll = false;
-  loadStats();
+  stRefresh();
   setHash();
   focusHeading('stats');
 }
@@ -147,6 +149,11 @@ function loadStats(): void {
   renderStats();
 }
 
+function stRefresh(): void {
+  loadStats();
+  void loadChecks();
+}
+
 // The delivery answer has the weeks of both periods, so only the jobs and the explanations are read
 // again.
 function stChoosePeriod(weeks: 6 | 12): void {
@@ -210,7 +217,7 @@ const stLandingKey = (row: LandingRow): string => JSON.stringify([row.workspace,
 const stShows = (workspace: string): boolean => state.filter === '' || state.filter === workspace;
 
 // The first landing list seeds deduplication. Replays can redraw chips without a read.
-// While Stats is open, new landings in the filter read all parts again, at most once per minute.
+// While Stats is open, new landings in the filter read its three parts again, at most once per minute.
 function stLanded(text: string): void {
   const rows = payload<JobsPayload>(text).landings;
   const now = new Set((Array.isArray(rows) ? rows : []).map(stLandingKey));
@@ -238,7 +245,7 @@ function stLanded(text: string): void {
   }
 }
 
-// Read all parts immediately and start a one-minute window. At the end,
+// Read the three parts immediately and start a one-minute window. At the end,
 // read again if Stats is open and a queued landing matches the workspace filter.
 function stLandingRead(): void {
   stLand.queued.clear();
@@ -344,7 +351,7 @@ function stHead(): HTMLElement {
     period.append(node);
   }
   const refresh = button('btn', 'Refresh', { st: 'refresh' });
-  refresh.addEventListener('click', loadStats);
+  refresh.addEventListener('click', stRefresh);
   const tools = el('div', 'st-tools');
   tools.append(el('span', 'st-dates', [stDates(), stReadTimes()].filter((text) => text !== '').join(' · ')), period, refresh);
   head.append(title, tools);
@@ -644,7 +651,7 @@ function renderStats(): void {
       ...(jobs === null || warnings.length > 0 ? [] : stWarningFolds(jobs)),
     ));
   }
-  body.append(...wtCards(), ...(jobs === null ? [] : [stJobs(jobs), ...stNotes(jobs)]));
+  body.append(...wtCards(), ckStatsRow(), ...(jobs === null ? [] : [stJobs(jobs), ...stNotes(jobs)]));
   const week = stPanelWeek(shown);
   if (week === undefined) {
     st.panel = null;

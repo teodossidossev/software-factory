@@ -189,7 +189,7 @@ browserTest('phone (SF-119, SF-160, SF-421): at 390 px every top-bar button and 
   assert.deepEqual(await sideScroll(fx, ['#cols', '#qctl']), []);
 });
 
-browserTest('phone (SF-421): at 360 px the page select lists the pages and the parts of Settings, each opens its page and keeps the focus but Workflows; Checks with a long ticket and a long example stays inside the screen', async (fx) => {
+browserTest('phone (SF-421): at 360 px the page select lists the pages and the parts of Settings, each opens its page and keeps the focus but Workflows; Recurring findings, a line there that cannot be chosen, stays inside the screen with a long ticket, a long example and a long workspace name', async (fx) => {
   // The worklog on: its destination is offered.
   const configDir = process.env.SF_CONFIG_DIR!;
   const registry = await loadRegistry(configDir);
@@ -202,12 +202,12 @@ browserTest('phone (SF-421): at 360 px the page select lists the pages and the p
     // Worklog with its count of open days; the parts of Settings as a group at the end.
     await eventually(() => select.locator('option:not([disabled])').evaluateAll((options) => options.map((option) => [option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : '', (option as HTMLOptionElement).value, option.textContent?.trim()])), [
       ['', 'board', 'Board'], ['', 'stats', 'Stats'], ['', 'digest', 'Digest'], ['', 'worklog', 'Worklog (0)'],
-      ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflows', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/checks', 'Checks'],['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
+      ['Settings', 'settings/workspaces', 'Workspaces'], ['Settings', 'workflows', 'Workflows'], ['Settings', 'settings/skills', 'Skills'], ['Settings', 'settings/digest', 'Digest settings'], ['Settings', 'settings/worklog', 'Worklog settings'],
     ]);
     // Each choice opens its page under the bar and leaves the focus on the select, but for Workflows,
     // which takes it.
     for (const [value, page] of [
-      ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['settings/checks', '#set-checks'], ['workflows', '#workflows'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
+      ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['board', '#cols'], ['settings/skills', '#set-skills'], ['workflows', '#workflows'], ['settings/worklog', '#set-worklog'], ['settings/digest', '#set-digest'], ['settings/workspaces', '#set-workspaces'],
     ] as const) {
       await select.focus();
       await select.selectOption(value);
@@ -245,16 +245,10 @@ browserTest('phone (SF-421): at 360 px the page select lists the pages and the p
     });
     for (const [part, action, scrollers] of [
       ['digest', '#settings-open-digest', ['#digest-form', '#digest-follows']], ['worklog', '#settings-open-worklog', ['#worklog-form']],
-      ['skills', '#skills-refresh', ['#set-skills-body']], ['checks', '#checks-refresh', ['#set-checks-body', '.ck-sec', '.ck-sec code', '.ck-kind', '.ck-kind h4', '.ck-examples', '.ck-examples li']], ['workspaces', '#workspace-add-open', ['#workspace-list']],
+      ['skills', '#skills-refresh', ['#set-skills-body']], ['workspaces', '#workspace-add-open', ['#workspace-list']],
     ] as const) {
       await select.selectOption(`settings/${part}`);
       await fx.page.locator(`#set-${part}`).waitFor();
-      if (part === 'checks') {
-        // Read anew when the page opens: the workspace that had none has its kinds, and the other one none.
-        await fx.page.locator('.ck-examples li').first().waitFor();
-        assert.deepEqual(await fx.page.locator('.ck-examples b').allInnerTexts(), [longTicket, 'SF-2']);
-        assert.equal(await fx.page.locator('.ck-sec code').innerText(), `sf findings distill ${bare}`);
-      }
       const settings = await box(fx, '#settings .set-wrap');
       assert.ok(settings.x >= 0 && settings.x + settings.width <= 360, JSON.stringify(settings));
       assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings .set-wrap', `#set-${part}`, `#set-${part} .set-sec`, ...scrollers]), [], part);
@@ -283,6 +277,24 @@ browserTest('phone (SF-421): at 360 px the page select lists the pages and the p
     assert.ok(question.x >= 0 && question.x + question.width <= 360, JSON.stringify(question));
     await fx.page.locator('#nt-keep').click();
     assert.deepEqual([await select.inputValue(), await fx.page.evaluate(() => document.activeElement?.id)], ['settings/workspaces', 'page-select']);
+    await select.selectOption('stats');
+    await fx.page.locator('#nt-discard-ok').click();
+
+    // Stats counts the one kind; its link opens the page, which the select has only as its line.
+    await eventually(() => fx.page.locator('.st-findings-count').allInnerTexts(), ['1 kind that the reviews keep finding']);
+    assert.deepEqual(await sideScroll(fx, ['#stats', '.st-findings']), []);
+    assert.ok((await box(fx, '.st-findings a')).height >= 44);
+    await fx.page.locator('.st-findings a').click();
+    await fx.page.locator('#checks .ck-examples li').first().waitFor();
+    assert.deepEqual([await select.inputValue(), await select.locator('option:checked').evaluate((option) => [option.textContent, (option as HTMLOptionElement).disabled])], ['', ['Stats › Recurring findings', true]]);
+    assert.deepEqual(await fx.page.locator('.ck-examples b').allInnerTexts(), [longTicket, 'SF-2']);
+    assert.equal(await fx.page.locator('.ck-none').innerText(), `Nothing recurring yet in ${bare}. It takes 10 fixed findings in 30 days.`);
+    await fx.page.locator('.ck-help summary').click();
+    await fx.page.locator('.ck-help code').waitFor();
+    assert.deepEqual(await sideScroll(fx, ['#checks', '#checks-scroll', '.ck-wrap', '.ck-head', '#checks-body', '.ck-sec', '.ck-kind', '.ck-kind h4', '.ck-examples', '.ck-examples li', '.ck-none', '.ck-help']), []);
+    await within('#checks');
+    const [title, refresh] = [await box(fx, '#checks .ck-name'), await box(fx, '#checks-refresh')];
+    assert.ok(refresh.y >= title.y + title.height, JSON.stringify([title, refresh]));
   } finally {
     await saveRegistry(registry, configDir);
   }
@@ -427,7 +439,7 @@ browserTest('top bar: at 1280, 1100, 1099, 768, 767 and 360 px it fits every kin
     await fx.open('board');
     for (const [address, page] of [
       ['board', '#board'], ['stats', '#stats'], ['digest', '#digest'], ['worklog', '#worklog'], ['workflows', '#workflows'], ['workflow', '#workflow'],
-      ['settings/workspaces', '#settings'], ['settings/skills', '#settings'], ['settings/checks', '#settings'], ['settings/digest', '#settings'], ['settings/worklog', '#settings'], ['new-ticket', '#new-ticket'],
+      ['settings/workspaces', '#settings'], ['settings/skills', '#settings'], ['settings/checks', '#checks'], ['settings/digest', '#settings'], ['settings/worklog', '#settings'], ['new-ticket', '#new-ticket'],
       [`${WS}/${JOBS.ready}`, '#job'], [`${WS}/${JOBS.ready}/changes`, '#job'], [`${WS}/${JOBS.ready}/mr`, '#job'], [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket'],
     ] as const) {
       await fx.open(address);

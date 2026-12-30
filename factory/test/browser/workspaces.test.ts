@@ -16,7 +16,7 @@ const entries = (fx: Fixture): Promise<number> => fx.page.evaluate(() => history
 // The pages of Settings that are drawn.
 const shown = (fx: Fixture): Promise<string[]> => fx.page.locator('#settings .set-page').evaluateAll((nodes) => nodes.filter((node) => node.getClientRects().length > 0).map((node) => node.id));
 const PAGES: ReadonlyArray<readonly [string, string, string | null]> = [
-  ['workspaces', 'Workspaces', 'Add a workspace'], ['skills', 'Skills', 'Refresh'], ['checks', 'Checks', 'Refresh'], ['digest', 'Digest settings', 'Open the Digest'],['worklog', 'Worklog settings', 'Open the Worklog'],
+  ['workspaces', 'Workspaces', 'Add a workspace'], ['skills', 'Skills', 'Refresh'], ['digest', 'Digest settings', 'Open the Digest'],['worklog', 'Worklog settings', 'Open the Worklog'],
 ];
 async function openMenu(fx: Fixture, name: string): Promise<void> {
   await fx.page.locator('#open-settings').click();
@@ -132,11 +132,7 @@ browserTest('settings: each page of the menu stands alone under its heading and 
   await eventually(async () => [hash(fx), await shown(fx), await focus(fx)], ['#settings/digest', ['set-digest'], 'set-digest-title']);
   assert.equal(await fx.page.locator('#digest-at').inputValue(), '08:00');
   await fx.page.goBack();
-  await eventually(async () => [hash(fx), await shown(fx), await focus(fx)], ['#settings/checks', ['set-checks'], 'set-checks-title']);
-  await fx.page.goBack();
-  await eventually(async () => [hash(fx), await shown(fx)], ['#settings/skills', ['set-skills']]);
-  await fx.page.goForward();
-  await eventually(async () => [hash(fx), await shown(fx)], ['#settings/checks', ['set-checks']]);
+  await eventually(async () => [hash(fx), await shown(fx), await focus(fx)], ['#settings/skills', ['set-skills'], 'set-skills-title']);
   await fx.page.goForward();
   await eventually(async () => [hash(fx), await shown(fx)], ['#settings/digest', ['set-digest']]);
   // A reload opens the same page (the reload aborts the old page's requests still out, such as its

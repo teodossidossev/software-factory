@@ -1,5 +1,5 @@
 // The recurring kinds of finding of a workspace in <state>/findings/<workspace>.json: how they are
-// saved and read, and what the page Checks gets. findings-checklist.ts groups them and writes them
+// saved and read, and what the page Recurring findings gets. findings-checklist.ts groups them and writes them
 // together with the developer's list.
 import { createHash } from 'node:crypto';
 import { constants, open } from 'node:fs/promises';

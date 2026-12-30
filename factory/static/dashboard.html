@@ -86,7 +86,6 @@
           <a role="menuitem" tabindex="-1" href="#settings/workspaces" data-page="settings/workspaces"><b>Workspaces</b><span id="menu-workspaces"></span></a>
           <a role="menuitem" tabindex="-1" href="#workflows" data-page="workflows"><b>Workflows</b><span id="menu-workflows"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/skills" data-page="settings/skills"><b>Skills</b><span id="menu-skills"></span></a>
-          <a role="menuitem" tabindex="-1" href="#settings/checks" data-page="settings/checks"><b>Checks</b><span id="menu-checks"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/digest" data-page="settings/digest"><b>Digest settings</b><span id="menu-digest"></span></a>
           <a role="menuitem" tabindex="-1" href="#settings/worklog" data-page="settings/worklog"><b>Worklog settings</b><span id="menu-worklog"></span></a>
         </span>
@@ -105,7 +104,6 @@
         <option value="settings/workspaces">Workspaces</option>
         <option value="workflows">Workflows</option>
         <option value="settings/skills">Skills</option>
-        <option value="settings/checks">Checks</option>
         <option value="settings/digest">Digest settings</option>
         <option value="settings/worklog">Worklog settings</option>
       </optgroup>
@@ -246,8 +244,27 @@
 
   <!-- The Stats page (stats-page.js), for the workspace of the bar and one period of weeks: the weekly
        delivery in tiles, charts and tables with a week's Tasks in a side panel (goals.js), the
-       warnings and the jobs (reports.js). -->
+       warnings and the jobs (reports.js), and the row that opens the recurring findings (checks.js). -->
   <section id="stats" hidden aria-label="Stats"><div id="stats-view" class="st-view"></div></section>
+
+  <!-- Recurring findings (checks.js), a page that belongs to Stats, at #settings/checks: a card for each
+       workspace with recurring kinds of review finding, one for each that could not be read, a line for
+       those without a grouping, and how the findings are grouped. -->
+  <section id="checks" hidden aria-labelledby="checks-title">
+    <div id="checks-scroll" class="form2">
+      <div class="ck-wrap">
+        <div class="ck-head">
+          <div class="ck-name">
+            <nav class="crumbs" aria-label="Breadcrumb"><button id="checks-back" type="button" class="linkish back">Stats</button> <span aria-hidden="true">›</span></nav>
+            <h2 id="checks-title" tabindex="-1">Recurring findings</h2>
+            <p class="ck-lede">What the reviews keep finding, and whether a check without a model could find it.</p>
+          </div>
+          <button id="checks-refresh" type="button" class="btn">Refresh</button>
+        </div>
+        <div id="checks-body" class="ck-body"></div>
+      </div>
+    </div>
+  </section>
 
   <!-- The page Workflows (workflows.js), for the workspace of the bar: the ways to a new workflow and to
        the shared settings, the user's own workflows by workspace, then each one of the factory once. -->
@@ -278,8 +295,8 @@
   <section id="workflow" hidden></section>
 
   <!-- The pages of the menu Settings that settings.js shows, one at a time, each from its own heading:
-       Workspaces (the rows, Add and Edit), Skills (skills.js), Checks (checks.js), Digest settings
-       (digest-brief.js) and Worklog settings (worklog.js), at #settings/<page>. Workflows, the menu's other page, is
+       Workspaces (the rows, Add and Edit), Skills (skills.js), Digest settings (digest-brief.js) and
+       Worklog settings (worklog.js), at #settings/<page>. Workflows, the menu's other page, is
        #workflows above. -->
   <section id="settings" hidden>
     <div id="settings-scroll" class="form2 set-scroll">
@@ -465,18 +482,6 @@
           <div class="set-sec">
             <div id="set-skills-body"></div>
           </div>
-        </section>
-
-        <!-- The recurring kinds of review finding, a card for each workspace (checks.js). -->
-        <section id="set-checks" class="set-page" aria-labelledby="set-checks-title" hidden>
-          <div class="set-head">
-            <div class="set-name">
-              <h2 id="set-checks-title" tabindex="-1">Checks</h2>
-              <p class="set-lede">What the reviews keep finding, and whether a check without a model could find it.</p>
-            </div>
-            <button id="checks-refresh" type="button" class="btn">Refresh</button>
-          </div>
-          <div id="set-checks-body" class="ck-body"></div>
         </section>
       </div>
     </div>

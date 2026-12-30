@@ -114,16 +114,17 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // The choices, why one of them is off, and the step of the plan check.
   ['#new-ticket', { selector: '#new-ticket form:has(#ticket-workflows .nt-choice):has(#ticket-workflow-about .nt-off) #nt-rail .nt-step b', text: 'Claude checks the plan' }],
   // Wait for both comment groups and the design rationales in the opened Review results.
-  // Pending screenshot confirmation opens Review results automatically.
-  [J, { selector: '#scrStream:has(#stream li.e):has(#last-review .findings ~ .findings) #review-results[open] [data-step="design_review"] .problem li.finding', text: 'src/greeting.ts', min: 2 }],
+  // Pending screenshot confirmation opens Review results automatically. The row at the lower edge has the
+  // ready state, the three ways forward and why the change is not in the checkout.
+  [J, { selector: '#scrStream:has(#stream li.e):has(#last-review .findings ~ .findings):has(.ready-chip ~ #mr-screen-button ~ #ask-button ~ .rd-why ~ #ready-handover-button) #review-results[open] [data-step="design_review"] .problem li.finding', text: 'src/greeting.ts', min: 2 }],
   // The record and a stop card are drawn before the Stream has moved to where it opens.
   [S2, { selector: '#streamwrap[data-stream-opened] #stream li.e:last-child', text: WORKING_LAST }],
   [S3, { selector: '#round-causes[open] .wt:has(.wt-quote) p', text: 'Read by claude-sonnet-5-5 after round 2' }],
   [S5, { selector: '#streamwrap[data-stream-opened] #stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding):has(#sf-batch):has(#stop-message)', text: 'Claude and Codex' }],
   [UNTESTED_PAGE, { selector: '#streamwrap[data-stream-opened] #stopblock:has(.stop-parts #retry-button):has(#msg:enabled):has(#say-button):has(#stop-message:not([open]))', text: '1 more ticket of fixture waits for the same line.' }],
   [S6, { selector: '#jhead .strip .step.current', text: E2E_CELL }],
-  // Either the approved commit label or the filled title satisfies this check.
-  [`${J}/mr`, [{ selector: '#mrActions .approved-commit', text: BASE.slice(0, 12) }, { selector: '#mrTitle', value: true }]],
+  // The text, "Before you push" and the actions stand there together, with the refusal beside the hand-over.
+  [`${J}/mr`, { selector: '#scrMr:has(#mrTitle):has(#mrAttention) #mrActions:has(#mr-open-button ~ .approved-commit):has(#handover-button ~ .mr-why) #merged-archive-button', text: 'Archive as merged…' }],
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
   [`#${WS}/SF-9`, { selector: '#stopblock:has(#goon-button)', text: 'Agent sign-in required' }],
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],

@@ -297,7 +297,7 @@ counts: the run queue then waits for it to be `ready`.
 (review comments, a small extension) that belongs in that same merge request: the job starts from
 `origin/<continues>`, is rebased onto it at Clean, and Approve pushes its commit onto that branch
 (never forced; the job's own branch is not pushed), so the open merge request shows the change and
-keeps its title and description. Approve (and Create merge request, which pushes the same way)
+keeps its title and description. Approve (and Open merge request, which pushes the same way)
 pushes only while an open merge request from that branch into `base` exists in the same project;
 without one, or with merge requests off for the workspace, it is refused and nothing is pushed.
 `base:` stays the merge request's target. Refused when it equals `base`, is `main` or `master`, or
@@ -514,7 +514,7 @@ with every iteration. The Context owner does not review.
   the resolution and sends it to review. If the worktree cannot move, the job stops with `mr_conflict`.
 - The factory pushes `origin <branch>` once its checks pass. Nobody else pushes, except the user,
   who may push a branch the factory handed over to their checkout. The user opens the merge
-  request, or has the factory open it on GitHub or GitLab (`sf mr create`, the dashboard's Create
+  request, or has the factory open it on GitHub or GitLab (`sf mr create`, the dashboard's Open
   merge request); the factory merges it through the host's API only on the
   user's command (`sf mr merge`, the dashboard's Merge), as a merge commit, never by a push. A
   merge request the host says cannot be merged (conflicts, failing required checks, a draft) is

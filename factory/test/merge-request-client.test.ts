@@ -148,16 +148,17 @@ test('mr client: the composer of a pushed job and the cards lead to the Merge re
 test('mr screen: a pushed job without a merge request opens one without pushing again: confirmed on the screen, Cancel sends nothing, one POST, the outcome by the actions', async () => {
   const { page } = await openMr(job('T-1', 'pushed'), PUSHED_VIEW);
   assert.deepEqual(actions(page)[0], ['Open merge request', false, 'The branch is pushed; this opens the merge request into main without pushing it again.', '']);
-  assert.deepEqual(actions(page).map((row) => row[0]), ['Open merge request', 'Refresh MR status', 'Merged — archive']);
+  assert.deepEqual(actions(page).map((row) => row[0]), ['Open merge request', 'Refresh MR status', 'Archive as merged…']);
   // Nothing is pushed any more: no commit beside it.
   assert.equal(page.$('mrActions').querySelector('.approved-commit'), null);
   action(page, 'Open merge request').click();
   await page.flush();
   assert.equal(confirmInSlot(page), true);
-  assert.equal(page.$('confirm-title').textContent, 'Create merge request app/T-1?');
+  assert.equal(page.$('confirm-title').textContent, 'Open merge request app/T-1?');
+  assert.equal(page.$('confirm-ok').textContent, 'Open merge request');
   assert.equal(page.$('confirm-text').textContent, `Opens a merge request on GitHub from T-1-demo into main, titled “${TITLE}”, with the rest of the MR text as its description. One already open for the branch is reused.`);
-  // While it is open the screen's actions wait.
-  assert.equal(action(page, 'Open merge request').disabled, true);
+  // While it is open it has the card to itself.
+  assert.deepEqual([actions(page), page.$('mrActions').children.length], [[], 1]);
   page.$('confirm-cancel').click();
   await page.flush();
   assert.deepEqual([posts(page, 'mr-create').length, page.$('confirm').hidden, page.$('confirm').parentNode === page.$('composer')], [0, true, true]);
@@ -207,8 +208,8 @@ test('mr screen: Open merge request saves unsaved text first and opens the confi
   const { page, set, commit } = await openMr(job('T-1', 'ready_for_human_review'), mrView());
   assert.deepEqual(actions(page), [
     ['Open merge request', false, 'Pushes T-1-demo and opens a merge request into main with this text.', ''],
-    ['Hand over to the IDE', false, "Puts the branch in your IDE's checkout instead; you push from there.", ''],
-    ['Merged — archive', false, 'Its changes are merged another way: the job is archived.', ''],
+    ['Hand over to my checkout', false, "Puts the branch in your IDE's checkout instead; you push from there.", ''],
+    ['Archive as merged…', false, 'Its changes are merged another way: the job is archived.', ''],
   ]);
   assert.equal(action(page, 'Open merge request').className, 'btn primary wide');
   // The commit it approves beside it: 12 hex digits in monospace, the full OID as its title.
@@ -232,7 +233,11 @@ test('mr screen: Open merge request saves unsaved text first and opens the confi
   assert.equal(confirmInSlot(page), true);
   assert.match(page.$('confirm-text').textContent, /^Pushes branch T-1-demo to origin as Approve does, then opens a merge request on GitHub from T-1-demo into main/);
   assert.equal(page.$('confirm-commit').textContent, ' Approves commit bbbbbbbbbbbb');
+  page.$('confirm-cancel').click();
+  await page.flush();
   assert.deepEqual(commitTag(page), ['bbbbbbbbbbbb', 'b'.repeat(40)]);
+  action(page, 'Open merge request').click();
+  await page.flush();
   // Text typed while the confirmation is open is not sent with it.
   type(page, 'mrTitle', 'feat(T-1): Typed meanwhile');
   page.$('confirm-ok').click();
@@ -249,6 +254,75 @@ test('mr screen: Open merge request saves unsaved text first and opens the confi
   posts(page, 'mr-create')[0]!.respond(409, { ok: false, error: { code: 'mr_host_unreachable', message: 'GitHub did not answer.' } });
   await page.flush();
   assert.equal(page.$('mrOutcome').textContent, 'mr_host_unreachable: GitHub did not answer.');
+});
+
+test('mr screen: each question of the actions card stands there alone with the focus on Cancel; Cancel and Escape send nothing, bring the actions back and give the focus to the button that asked', async () => {
+  const noHost = { mr_host: { host: null, reason: 'SF_GITHUB_TOKEN is not set' } };
+  const mr = { host: 'github', number: 4, url: URL_1, state: 'open' };
+  const changed = async (page: Page): Promise<void> => {
+    action(page, 'Push branch only').click();
+    await page.flush();
+    page.$('confirm-ok').click();
+    await page.flush();
+    posts(page, 'approve')[0]!.respond(409, { ok: false, error: { code: 'branch_changed', message: 'The tip of T-1-demo was edited by hand.' } });
+    await page.flush();
+  };
+  const mergeable = async (page: Page): Promise<void> => {
+    posts(page, 'mr-status')[0]!.respond(200, { ok: true, result: { state: 'pushed', branch: 'T-1-demo', mr, status: { number: 4, url: URL_1, state: 'open', draft: false, mergeable: true } } });
+    await page.flush();
+  };
+  const cases: Array<{ label: string; row: Job; view: Record<string, unknown>; ok: string; post: string; before?: (page: Page) => Promise<void> }> = [
+    { label: 'Open merge request', row: job('T-1', 'ready_for_human_review'), view: mrView(), ok: 'Open merge request', post: 'mr-create' },
+    { label: 'Push branch only', row: job('T-1', 'ready_for_human_review', noHost), view: mrView(), ok: 'Approve: push the branch', post: 'approve' },
+    { label: 'Push it as it is', row: job('T-1', 'ready_for_human_review', noHost), view: mrView(), ok: 'Approve: push as it is', post: 'approve', before: changed },
+    { label: 'Merge…', row: job('T-1', 'pushed', { mr }), view: PUSHED_VIEW, ok: 'Merge #4 into main', post: 'mr-merge', before: mergeable },
+    { label: 'Archive', row: job('T-1', 'pushed', { mr: { ...mr, state: 'merged' } }), view: PUSHED_VIEW, ok: 'Archive', post: 'archive' },
+  ];
+  for (const { label, row, view, ok, post, before } of cases) {
+    const { page } = await openMr(row, view);
+    await before?.(page);
+    const shown = actions(page).map(([name]) => name);
+    const sent = posts(page, post).length;
+    // Only the question of a push has a checkbox.
+    for (const end of ['Cancel', 'Escape', ...(post === 'approve' ? ['Escape on the checkbox'] : [])]) {
+      action(page, label).focus();
+      action(page, label).click();
+      await page.flush();
+      const visible = page.$('mrActions').querySelectorAll('button').filter((node) => !node.hidden).map((node) => node.textContent);
+      assert.deepEqual([confirmInSlot(page), page.$('mrActions').children.length, visible], [true, 1, [ok, 'Cancel']], label);
+      assert.equal(page.document.activeElement, page.$('confirm-cancel'), label);
+      // The text and "Before you push" stay beside it.
+      assert.notEqual(page.document.getElementById('mrTitle'), null, label);
+      assert.notEqual(page.document.getElementById('mrAttention'), null, label);
+      if (end === 'Cancel') {
+        page.$('confirm-cancel').click();
+      } else {
+        if (end !== 'Escape') {
+          page.$('as-is').focus();
+        }
+        page.key('Escape');
+      }
+      await page.flush();
+      assert.deepEqual([page.$('confirm').hidden, actions(page).map(([name]) => name), page.location.hash], [true, shown, '#app/T-1/mr'], `${label}, ${end}`);
+      assert.equal(page.document.activeElement, action(page, label), `${label}, ${end}`);
+    }
+    assert.equal(posts(page, post).length, sent, label);
+  }
+});
+
+test('mr screen: from another device Open merge request asks for the ticket under the name of its button', async () => {
+  const { page } = await openMr(job('T-1', 'ready_for_human_review'), mrView(), { remote: true });
+  action(page, 'Open merge request').click();
+  await page.flush();
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.equal(posts(page, 'mr-create').length, 0);
+  assert.match(page.$('remote-confirm-text').textContent, /^Open merge request from another device:/);
+  assert.equal(page.$('remote-confirm-ok').textContent, 'Open merge request');
+  type(page, 'remote-confirm-input', 'T-1');
+  page.$('remote-confirm-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), [pushBody({ confirm: 'T-1' })]);
 });
 
 test('mr screen: without a Git host to open it on, Push branch only is the main action with the reason; branch_changed offers Push it as it is (as_is), each confirmed', async () => {
@@ -590,7 +664,7 @@ test('mr screen: the fields with their hints and the tall monospace description;
   assert.equal(page.location.hash, '#app/T-1/changes');
 });
 
-test('mr screen: Before you push lists the skipped hand-over, the one reason, missing proof, an accepted failure and the accepted findings once each; the factory\'s notes stay verbatim under the text', async () => {
+test('mr screen: Before you push lists the one reason, missing proof, an accepted failure and the accepted findings once each, and leaves the skipped hand-over to its action; the factory\'s notes stay verbatim under the text', async () => {
   const notes = '### Review findings not fixed\n- R1 [major, accepted risk] `a.ts`: Problem of R1. — Known risk.';
   const ledger = [
     { id: 'R1', status: 'accepted_risk', reviewer: 'codex', path: 'a.ts', problem: 'Problem of R1.' },
@@ -603,13 +677,14 @@ test('mr screen: Before you push lists the skipped hand-over, the one reason, mi
     extra: { ledger, iterations, delivery: delivery({ auto_land: true, reason: 'A required earlier ticket has neither merged nor completed without a change.', evidence: { tests: 'accepted_failure', e2e: 'missing' }, test_passed_at: null }) },
   });
   const items = page.$('mrAttention').querySelector('ul.attention')!.children as FakeElement[];
-  assert.deepEqual(items.slice(0, 4).map((item) => item.textContent), [
-    'Not handed over to your IDE: Your checkout has uncommitted changes.',
+  const why = (action(page, 'Hand over to my checkout').parentNode as FakeElement).querySelector('.mr-why')!;
+  assert.deepEqual([why.textContent, page.$('mrAttention').textContent.includes('Your checkout has uncommitted changes.')], ['Your checkout has uncommitted changes.', false]);
+  assert.deepEqual(items.slice(0, 3).map((item) => item.textContent), [
     'The factory leaves this one to you: A required earlier ticket has neither merged nor completed without a change.',
     'Tests failed; you accepted the failure.',
     'No passing e2e run proves the change as it is now.',
   ]);
-  const findings = items[4]!;
+  const findings = items[3]!;
   assert.match(findings.textContent, /^You accepted 2 findings:/);
   assert.deepEqual(findings.querySelectorAll('li').map((item) => item.textContent), ['R1 a.ts: Problem of R1.', 'd.ts: Gate item.']);
   assert.equal(page.$('mrAttention').querySelector('p.calm'), null);
@@ -722,16 +797,15 @@ test('mr screen: read-only when pushed (the tag and the time beside Save), when 
   assert.equal(kept.page.document.getElementById('mrBar'), null);
 });
 
-test('mr screen: before Clean the tab opens the screen and says when the text comes; the ready panel leads to it; the draft is kept across screens; leaving the page unsaved asks first', async () => {
+test('mr screen: before Clean the tab opens the screen and says when the text comes; the ready row leads to it; the draft is kept across screens; leaving the page unsaved asks first', async () => {
   const { page: early } = await openMr(job('T-1', 'working'), mrView(), { extra: { mr: false } });
   assert.match(early.$('scrMr').querySelector('.mr-none')!.textContent, /^No merge request yet/);
   assert.equal(gets(early, 'api/jobs/app/T-1/mr-view').length, 0);
 
   const { page } = await openMr(job('T-1', 'ready_for_human_review'), mrView(), { hash: '#app/T-1' });
-  const row = page.$('ready-panel').querySelector('.rd-row')!.children as FakeElement[];
-  assert.deepEqual(row.slice(0, 2).map((node) => node.textContent), ['Review the merge request', 'Ask for a change']);
-  assert.deepEqual(page.$('ready-panel').querySelectorAll('.ho-menu [role="menuitem"]').map((node) => node.id).filter((id) => ['approve-button', 'mr-create-button', 'mr-status-button'].includes(id)), []);
-  row[0]!.click();
+  const row = page.$('ready-panel').children as FakeElement[];
+  assert.deepEqual(row.map((node) => node.textContent), ['Ready to push', 'Review the merge request', 'Ask for a change', 'Hand over to my checkout']);
+  row[1]!.click();
   await page.flush();
   assert.deepEqual([page.location.hash, page.$('scrMr').hidden], ['#app/T-1/mr', false]);
   type(page, 'mrTitle', 'feat(T-1): A draft');
@@ -1431,7 +1505,7 @@ test('mr client: from another device Merge… on the screen asks "Type <ticket> 
   assert.deepEqual(posts(asking, 'mr-status').map((request) => request.body), ['{"confirm":"T-1"}']);
 });
 
-test('mr client (SF-443): from another device Archive and Merged — archive submit on their own confirmation, as locally: no ticket typed, one POST with {}', async () => {
+test('mr client (SF-443): from another device Archive and Archive as merged… submit on their own confirmation, as locally: no ticket typed, one POST with {}', async () => {
   // The server asks for the ticket from another device for these only.
   assert.deepEqual(CONFIRM_ACTIONS, ['approve', 'retry', 'mr-create', 'mr-merge', 'screenshots-confirm']);
   const pushed = job('T-1', 'pushed');
@@ -1445,7 +1519,7 @@ test('mr client (SF-443): from another device Archive and Merged — archive sub
   assert.deepEqual(posts(archive, 'archive').map((request) => request.body), ['{}']);
   assert.equal(archive.document.getElementById('remote-confirm'), null);
 
-  // Merged — archive (the Merge request screen's): the first click arms it, the second within four seconds posts.
+  // Archive as merged… (the Merge request screen's): the first click asks, the second within four seconds posts.
   const { page: merged } = await openMr(pushed, PUSHED_VIEW, { remote: true });
   merged.$('merged-archive-button').click();
   await merged.flush();

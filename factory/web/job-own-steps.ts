@@ -188,12 +188,14 @@ window.addEventListener('resize', () => {
 
 type StripState = 'done' | 'current' | 'waiting' | 'stopped';
 // hint is the full sentence behind a note that says less. A note with wrap takes the lines that it needs.
+// link is the address that the name of the step opens.
 interface StripStep {
   name: string;
   state: StripState;
   note: string;
   hint?: string;
   wrap?: true;
+  link?: string;
 }
 // These groups use canonical stop codes from src/stops.ts.
 const TURN_STOPS: readonly string[] = ['max_turns', 'session_failed', 'usage_limit', 'serve_restarted', 'sandbox_unavailable', 'tool_stalled', 'implementer_question', 'publish_failed', 'unreviewed_change'];
@@ -437,7 +439,8 @@ function lastStep(job: JobRow, detail: JobDetail | null): StripStep {
   if (job.state === 'needs_human' && PUSH_STOPS.includes(job.stop_code ?? '')) {
     return { name, state: 'stopped', note: 'push failed' };
   }
-  return ['ready_for_human_review', 'handed_over', 'pushed'].includes(job.state) ? { name, state: 'current', note: job.state === 'pushed' ? 'pushed, no MR yet' : 'yours to open' } : { name, state: 'waiting', note: 'not yet' };
+  return ['ready_for_human_review', 'handed_over', 'pushed'].includes(job.state)
+    ? { name, state: 'current', note: job.state === 'pushed' ? 'pushed, no MR yet' : 'yours to open', link: `#${jobPath(keyOf(job))}/mr` } : { name, state: 'waiting', note: 'not yet' };
 }
 
 function stripSteps(job: JobRow, detail: JobDetail | null): StripStep[] {
@@ -450,7 +453,15 @@ function progressStrip(job: JobRow, detail: JobDetail | null): HTMLElement {
   strip.setAttribute('aria-label', 'Progress');
   for (const step of stripSteps(job, detail)) {
     const cell = el('li', `step ${step.state}`);
-    cell.append(el('b', '', step.name), el('span', step.wrap === true ? 'wrap' : '', step.note));
+    const name = el('b', '', step.link === undefined ? step.name : '');
+    if (step.link !== undefined) {
+      const link = el('a', 'step-link', step.name);
+      // The ID keeps the focus over a redraw of the head.
+      link.id = 'mr-step-link';
+      link.setAttribute('href', step.link);
+      name.append(link);
+    }
+    cell.append(name, el('span', step.wrap === true ? 'wrap' : '', step.note));
     cell.setAttribute('title', `${step.name}: ${step.hint ?? step.note} (${step.state})`);
     if (step.state === 'current') {
       cell.setAttribute('aria-current', 'step');

@@ -355,7 +355,8 @@ vision, so the copy says whether there is one. To move it into the workspace's r
 - **Jobs**: `sf reset my-app APP-12`, or *Archive* on a Done card or a finished job's page,
   archives the job directory as `jobs/my-app/APP-12.<timestamp>/` (they stay for `sf metrics` and
   the ticket's history); *Archive* also moves the ticket's active Task file to the archive, and so
-  does *Merged — archive* (`sf handed-done --merged`) for a handed-over or pushed job you merged. A
+  does `sf handed-done --merged` for a job you merged (*Merged — archive* on a handed-over job,
+  *Archive as merged…* on one that is ready or pushed). A
   pushed or handed-over job found merged is archived by `sf serve` itself, checked every 10
   minutes: its merge request merged on the Git host (with a host token; `GET` requests only), or,
   for a pushed job, its commit in `origin/<base>` after a fetch of the base. There is no prune command:
@@ -431,7 +432,7 @@ What the phone gets:
 - Only requests that Tailscale marks with a listed login (`Tailscale-User-Login`) are served.
   A tagged device or a Funnel request has no login and gets a 403; `sf serve`'s log names the
   login refused (or `none`), never the path.
-- Approve, Retry (which pushes again after a failed push), Create merge request and Merge ask a
+- Approve, Retry (which pushes again after a failed push), Open merge request and Merge ask a
   second time: "Type <ticket> to continue", and the button works only with the ticket typed
   exactly. The other actions work as on the PC.
 - The local dashboard (`http://127.0.0.1:8788`) is as before: it refuses the Tailscale address and
@@ -474,7 +475,7 @@ Use `tailscale serve`, never `tailscale funnel`: Funnel puts the address on the 
 | a 403 on the phone, the log naming your login | the login is not in `SF_DASHBOARD_REMOTE_LOGINS` | add it as the log shows it, restart `sf serve` |
 | a 403 on the phone, no log line | the address is not in `SF_DASHBOARD_REMOTE_ORIGINS`, or `sf serve` was not restarted after adding it | add exactly the `https://<machine>.<tailnet>.ts.net` that `tailscale serve status` shows, restart `sf serve` ([The dashboard on your phone](#the-dashboard-on-your-phone-tailscale)) |
 | the phone's address gives a 403 or nothing, and `tailscale serve status` shows `8788` | `tailscale serve` points at the local port, which refuses the Tailscale address | `tailscale serve reset`, then `tailscale serve --bg 8789` |
-| `confirm_required` on the phone | Approve, Retry, Create merge request or Merge was sent from the remote port without the ticket typed | use the dialog: type the ticket exactly as shown |
+| `confirm_required` on the phone | Approve, Retry, Open merge request or Merge was sent from the remote port without the ticket typed | use the dialog: type the ticket exactly as shown |
 | `invalid_config` naming `SF_DASHBOARD_REMOTE_ORIGINS` at `sf serve`'s start | an entry is not `https://<machine>.<tailnet>.ts.net` (http, another domain, a port, a path or a trailing part) | write each origin as `tailscale serve status` shows it, comma-separated, then start `sf serve` again |
 | `invalid_config` naming `SF_DASHBOARD_REMOTE_LOGINS` or `SF_DASHBOARD_REMOTE_PORT` at `sf serve`'s start | remote origins without logins, or the remote port equal to `SF_DASHBOARD_PORT` | set `SF_DASHBOARD_REMOTE_LOGINS`; give the remote port another number |
 | the hand-over or your own `git config` fails with "could not lock config file … File exists" | a stale `.git/config.lock` in the checkout: Claude Code's sandbox leaves an empty read-only one, which the factory removes when no job of the workspace runs; a lock that is not the sandbox's is never touched (`handover_failed`) | wait for the workspace's running jobs to end (`config_locked` hands over by itself); if no job and no Git command runs, delete `.git/config.lock` by hand |

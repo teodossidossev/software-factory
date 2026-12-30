@@ -568,7 +568,7 @@ refused), and the factory's test command passed in a sandbox without network on 
   - It listens on loopback only.
   - From another device it opens only through Tailscale, for the logins in
     `SF_DASHBOARD_REMOTE_LOGINS`.
-  - Approve, Retry, Create merge request and Merge from there need the ticket typed again.
+  - Approve, Retry, Open merge request and Merge from there need the ticket typed again.
   - A foreign web page cannot act on it, nor show it inside a frame to trick a click
     (`frame-ancestors 'none'`, `X-Frame-Options: DENY`).
   - No token is written to a log.
@@ -727,9 +727,9 @@ refused), and the factory's test command passed in a sandbox without network on 
   but a browser has channels a page's policy does not close everywhere (a WebRTC connection where
   `webrtc 'block'` is unknown, a DNS lookup). Open a company ticket's prototypes only in a browser
   you trust.
-- **A phone that is lost unlocked** opens the dashboard. Archive and Merged — archive can run from
-  it without typing the ticket. Archive removes any kept worktree together with its uncommitted
-  changes. Restore brings back only the Task files. Only Approve, Retry, Create merge request and
-  Merge still need the job’s ticket typed. Keep the QR code with the token private.
+- **A phone that is lost unlocked** opens the dashboard. Archive, Archive as merged… and Merged —
+  archive can run from it without typing the ticket. Archive removes any kept worktree together with
+  its uncommitted changes. Restore brings back only the Task files. Only Approve, Retry, Open merge
+  request and Merge still need the job’s ticket typed. Keep the QR code with the token private.
 
 The full list of limits is in [The trust model: The limits](guide/trust-model.md#the-limits).

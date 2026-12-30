@@ -13,7 +13,7 @@ const ON_LIMIT_RULES: readonly OnLimitRule[] = ['resume-then-queue', 'resume-onl
 // A server action without an entry yields undefined.
 const ACTION_LABELS: Readonly<Record<string, string>> = {
   approve: 'Approve', abort: 'Abort', say: 'Send', review: 'Retry review', retry: 'Retry', answer: 'Answer', accept: 'Accept and prepare MR', settle: 'Settle', archive: 'Archive',
-  'mr-create': 'Create merge request', 'mr-merge': 'Merge', 'mr-status': 'Refresh MR status', pause: 'Pause', resume: 'Resume', restart: 'Restart',
+  'mr-create': 'Open merge request', 'mr-merge': 'Merge', 'mr-status': 'Refresh MR status', pause: 'Pause', resume: 'Resume', restart: 'Restart',
   handover: 'Hand over to my checkout', takeback: 'Take it back', 'handed-done': 'I opened the MR myself',
   'merged-archive': 'Merged — archive', 'screenshots-confirm': 'Confirm screenshots',
   'review-mr': 'Review the MR and push',
@@ -68,7 +68,7 @@ const pendingReason = (action: string, earlyStep: boolean): string => (action ==
 const pendingText = (action: string, earlyStep: boolean): string => (action === 'retry' && earlyStep ? 'Starting the workflow step again…' : PENDING_TEXT[action] ?? '');
 const ARM_MS = 4000;
 const ARMED_TITLES: Readonly<Record<string, string>> = {
-  'merged-archive': 'Marks the job merged and archives it: the worktree is removed and the Task file archived; no branch is checked or deleted. Click twice.',
+  'merged-archive': 'The factory marks this ticket merged, archives its record and tries to remove its worktree. It archives the plan file when available. The branch stays.',
 };
 let armTimer: ReturnType<typeof setTimeout> | null = null;
 const $ = (id: string): HTMLElement | null => document.getElementById(id);
@@ -134,7 +134,8 @@ interface PageState {
   doubts: Map<string, string>;
   // Confirm risk against the displayed stop offer and push against the displayed run and commit.
   confirm: { action: string; key: string; offer?: string; approval?: { run: string; commit: string } | null } | null;
-  armed: { action: string; key: string } | null;
+  // The run stands here while the archive question of a ready or pushed job is open (job-delivery.js).
+  armed: { action: string; key: string; run?: string } | null;
   // On the remote port, actions in confirm_actions require the user to type the ticket.
   remote: boolean;
   ticketAsk: { ticket: string; resolve: (confirmed: boolean) => void } | null;
@@ -422,7 +423,7 @@ function armable(node: HTMLButtonElement, action: string, key: string): HTMLButt
 
 // The confirming click must match both the armed action and its job.
 function armOrRun(action: string, key: string): void {
-  const confirmed = ARMED_TITLES[action] === undefined || (state.armed?.action === action && state.armed.key === key);
+  const confirmed = ARMED_TITLES[action] === undefined || (state.armed?.action === action && state.armed.key === key && state.armed.run === undefined);
   setArmed(confirmed ? null : { action, key }, !confirmed || state.armed !== null);
   if (confirmed) {
     void run(action, key, {});
@@ -432,11 +433,73 @@ function armOrRun(action: string, key: string): void {
 function setArmed(armed: PageState['armed'], redraw = true): void {
   clearTimeout(armTimer ?? undefined);
   state.armed = armed;
-  armTimer = armed === null ? null : setTimeout(() => setArmed(null), ARM_MS);
+  armTimer = armed === null ? null : setTimeout(() => (armed.run === undefined ? setArmed(null) : closeArchiveQuestion()), ARM_MS);
   if (redraw) {
     renderComposer();
     renderBoard();
   }
+}
+
+// A ready and a pushed job ask in the actions card of the Merge request screen before “Archive as merged…”
+// archives them (job-delivery.js places and closes the question). A handed-over job has only the second click.
+const asksToArchive = (job: JobRow): boolean => job.state === 'ready_for_human_review' || job.state === 'pushed';
+const archiveAsked = (): { key: string; run: string } | null => (state.armed?.run === undefined ? null : { key: state.armed.key, run: state.armed.run });
+
+// The run that the question was asked for is still the job's, and the card would still offer the action. Of
+// the Board and the detail, equally new, each can take the offer away.
+function archiveStands({ key, run }: { key: string; run: string }): boolean {
+  const newest = latestJobs(key);
+  return newest.length > 0 && newest.every((job) => job.created_at === run && asksToArchive(job)
+    && !(job.state === 'pushed' && hasMr(job) && job.mr.state === 'merged') && availability('merged-archive', job) === '');
+}
+
+// The button of the card is off for the same reason that takes its question away.
+function archiveAsMerged(job: JobRow): HTMLButtonElement {
+  const node = actionButton(job, 'merged-archive', 'Archive as merged…', 'btn');
+  const off = latestJobs(keyOf(job)).map((known) => availability('merged-archive', known)).find((reason) => reason !== '');
+  return off === undefined ? node : offButton(node, off);
+}
+
+// The first activation asks, the second one of the same button posts.
+function archiveMerged(job: JobRow): void {
+  const key = keyOf(job);
+  const asked = archiveAsked();
+  if (asked === null) {
+    const question = { action: 'merged-archive', key, run: job.created_at };
+    if (state.confirm === null && archiveStands(question)) {
+      noteMrOpener('merged-archive');
+      setArmed(question);
+      $('merged-archive-cancel')?.focus();
+    }
+    return;
+  }
+  if (!archiveStands(asked)) {
+    closeArchiveQuestion();
+    return;
+  }
+  setArmed(null);
+  void run('merged-archive', key, {});
+  // The button that opened the question is off while the action runs.
+  $('mrActions')?.focus();
+}
+
+function archiveQuestion(job: JobRow): HTMLElement {
+  const box = el('div', 'confirm');
+  box.id = 'archive-question';
+  box.setAttribute('role', 'group');
+  const title = el('b', '', `Archive ${job.ticket} as merged?`);
+  title.id = 'archive-question-title';
+  const text = el('span', '', ARMED_TITLES['merged-archive']);
+  text.id = 'archive-question-text';
+  box.setAttribute('aria-labelledby', title.id);
+  box.setAttribute('aria-describedby', text.id);
+  const cancel = button('btn small', 'Cancel', { mr: 'archive-cancel' });
+  cancel.id = 'merged-archive-cancel';
+  const again = actionButton(job, 'merged-archive', 'Archive as merged…', 'btn small');
+  // Its text stands above it.
+  again.removeAttribute('title');
+  box.append(title, text, again, cancel);
+  return box;
 }
 
 function svgEl(tag: string, attributes: Readonly<Record<string, string | number>> = {}, text: string | undefined = undefined): SVGElement {
@@ -477,6 +540,19 @@ function mrReadLines(job: JobRow): string[] {
   }
   const shown = read !== undefined && read.number === job.mr.number && read.state === job.mr.state;
   return shown ? [...(found?.number === job.mr.number && found.line !== '' ? [found.line] : []), mrStatusText(read)] : [];
+}
+
+// The recorded merge request in the actions card, with what the host said of it for this run.
+function mrHost(job: JobRow & { mr: JobMr }): HTMLElement {
+  const head = el('div', 'mr-host');
+  head.id = 'mrHost';
+  head.append(mrLink(job.mr), ...hostWords(state.mrStatus.get(`${keyOf(job)}@${job.created_at}`), job.mr).map((text) => el('div', '', text)));
+  return head;
+}
+
+// What is known of the merge request of a ready job. The host was asked while the job was handed over.
+function readyMr(job: JobRow): HTMLElement[] {
+  return hasMr(job) ? [mrHost(job)] : mrReadLines(job).map((line) => el('p', 'muted', line));
 }
 
 // Display times in the browser's timezone. Missing or invalid values render empty.

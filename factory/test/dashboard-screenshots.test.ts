@@ -831,10 +831,16 @@ test('Stats is ready once the count of the recurring findings, its fourth read, 
   const step: Modelled = { selectors: ['#jhead .strip .step.current'], text: 'Tests\n34 of 81, about 34 min left' };
   assert.equal(holds(strip, [step]), true);
   assert.equal(holds(strip, [{ ...step, text: 'Tests\ne2e running' }]), false);
-  // The ready job's Merge request screen: drawn once its bar shows the commit its push buttons approve.
-  const mr = PAGES.get('#fixture/SF-1/mr')!;
-  assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6' }]), true);
-  assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6', drawn: false }]), false);
+  // The ready job's Merge request screen: drawn once the text, "Before you push" and the actions card stand
+  // there, the card with the commit that its push approves and why the job is not in the checkout.
+  const mr = PAGES.get('#fixture/SF-1/mr')! as { selector: string; text: string };
+  assert.equal(mr.text, 'Archive as merged…');
+  for (const needed of ['#mrTitle', '#mrAttention', '#mr-open-button ~ .approved-commit', '#handover-button ~ .mr-why']) {
+    assert.ok(mr.selector.includes(`:has(${needed})`), needed);
+  }
+  assert.equal(holds(mr, [{ selectors: [mr.selector], text: mr.text }]), true);
+  assert.equal(holds(mr, [{ selectors: [mr.selector], text: 'Merged — archive' }]), false);
+  assert.equal(holds(mr, [{ selectors: [mr.selector], text: mr.text, drawn: false }]), false);
   // The Digest: once Waits on you has the links of both waiting tickets and the Worklog's row, which come
   // with three reads; a page from before it, once its Brief's first section is drawn.
   const digest = PAGES.get('#digest')! as ReadonlyArray<{ selector: string; text?: string }>;

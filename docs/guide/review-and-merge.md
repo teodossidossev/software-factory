@@ -77,9 +77,9 @@ It is read when the job is ready, so a change applies to running jobs too.
 | You want to … | Button | Command | What happens |
 | --- | --- | --- | --- |
 | push it yourself | *I opened the MR myself* (after your push) | `sf handed-done my-app APP-12` | Commit (edit the message as you like), push from your IDE, open the merge request on the host. The factory marks the job `pushed` once `origin` has the branch with a commit that descends from the base; the job's page also notices your push by itself (it asks `origin` at most once a minute). Refused with `not_pushed` until then. |
-| say you merged it | **Merged — archive** (on the card and in the job's panel; also on a pushed job's Done card and page) | `sf handed-done my-app APP-12 --merged` | You merged the changes, any way: a merge request on the host, another branch name, straight into the main branch; the branch may already be deleted. Press it twice: the first click arms it ("Click again to archive"), a second click within 4 seconds runs it. The job is marked merged and archived in one step, without the factory asking `origin` or the host: the commit template and the prefilled message go from your checkout as after a push, the worktree goes and the Task file moves to the archive. Your branch, commits and edits stay, and no branch is deleted anywhere. From another device the same two clicks confirm it; no ticket is typed. |
+| say you merged it | **Merged — archive** (on the Merge request screen; on a ready and on a pushed job it is **Archive as merged…**, below) | `sf handed-done my-app APP-12 --merged` | You merged the changes, any way: a merge request on the host, another branch name, straight into the main branch; the branch may already be deleted. Press it twice: the first click arms it ("Click again to archive"), a second click within 4 seconds runs it. The job is marked merged and archived in one step, without the factory asking `origin` or the host: the commit template and the prefilled message go from your checkout as after a push, the worktree goes and the Task file moves to the archive. Your branch, commits and edits stay, and no branch is deleted anywhere. From another device the same two clicks confirm it; no ticket is typed. |
 | let the factory push | **Approve…** | `sf approve my-app APP-12 --commit <full OID>` | Without a commit of yours, the factory pushes its own commit and moves your branch to it ("Pushed the factory's commit …"); your uncommitted edits stay local and are not pushed. With your own commits on top of the base, it pushes the branch as it is ("Pushed your commit …"). |
-| have the factory push and open the MR | **Create merge request** | `sf mr create my-app APP-12 --commit <full OID>` | The push, then the merge request on GitHub or GitLab (below). |
+| have the factory push and open the MR | **Open merge request** (on the Merge request screen) | `sf mr create my-app APP-12 --commit <full OID>` | The push, then the merge request on GitHub or GitLab (below). |
 | ask the Implementer for changes | **Ask for changes** (the composer's Send) | `sf say my-app APP-12 "<message>"` | Your edits go back into the job (below), and a new turn starts. |
 | have a small fix made quickly | in the terminal alone | `sf quickfix my-app APP-12 "<message>"` | Ask for changes, one turn, then MR preparation with no review round while the change stays small; the job comes back to your checkout (Quick fix, below). |
 | give the job back to the factory | **Take it back** | `sf takeback my-app APP-12` | Your checkout returns to the branch it was on, the job goes back to `ready_for_human_review` with its worktree. Only while your checkout is as the factory left it (`takeback_changed` otherwise). |
@@ -128,12 +128,19 @@ From `ready_for_human_review` (and from `handed_over`) the factory can push for 
 "Ready to push" and when it says "In your checkout", also with comments not sent): the
 branch, the base, the MR title and the description, with a side panel showing the commit message,
 what the change carries (files, the last verdicts, the gate's tokens, the fix rounds, the target),
-the lines under `Not checked:` and the checks of the MR rules. The bar has:
+the lines under `Not checked:` and the checks of the MR rules. It offers:
 
-- *Push branch only*: Approve, the push of the prepared commit;
-- *Push and open MR ↗*: the push, then the merge request (hidden, with the reason, when the
-  workspace's host has no token);
+- *Open merge request*: the push, then the merge request;
+- *Push branch only*: Approve, the push of the prepared commit, in place of *Open merge request* when
+  the factory cannot open one (it says why, for example a missing token of the host);
+- *Hand over to my checkout* on a ready job, with the reason beside it when that did not happen;
+- *Archive as merged…* on a ready or a pushed job whose changes were merged another way. It asks
+  "Archive APP-12 as merged?" and says what goes; press the same button again within 4 seconds. A pushed
+  job whose merge is recorded has *Archive* instead, and a handed-over one *Merged — archive* (above);
 - *Save* (Ctrl+S) and *Reset to factory text* for the MR text.
+
+A question before one of these takes the place of the other actions until you answer it; Cancel and
+Escape send nothing.
 
 When the dashboard pushes, it sends the job's run and the full OID of the commit you chose.
 That may be the prepared commit, an edited tip or your own commit on a handed-over branch.
@@ -159,7 +166,7 @@ sf mr merge my-app APP-12           # merge it through the host's API (a merge c
   (`mr_push_protected`). After the push the job is `pushed`, the worktree is removed, and the answer
   gives a link to open the merge request (GitHub's compare page, GitLab's new merge request form).
   A failed push stops the job (`mr_push_failed`): Push again.
-- **Create merge request** opens a pull request (GitHub) or merge request (GitLab) from the branch
+- **Open merge request** opens a pull request (GitHub) or merge request (GitLab) from the branch
   into the base, with the MR title and description; an open one for the branch is reused. It needs
   `SF_GITHUB_TOKEN` or `SF_GITLAB_TOKEN` ([Configuration](configuration.md#push-and-merge-request-providers));
   the host is chosen from `origin`'s URL: `github.com` is GitHub; the host of `SF_GITLAB_URL` when
@@ -175,7 +182,7 @@ Approve stays for those who open merge requests themselves: push with Approve, t
 
 When you pushed the branch and opened its merge request yourself (from the IDE, after a
 hand-over), the job has no merge request recorded. *Refresh MR status* finds it: in
-`handed_over` (the hand-over panel's **More ▾**), `ready_for_human_review` and `pushed`, the
+`handed_over`, `ready_for_human_review` and `pushed`, the
 factory asks the host for an **open** merge request from the job's branch into its base.
 
 - One found: it is recorded as the job's merge request (a `merge_request` event, action `found`),
@@ -187,7 +194,7 @@ factory asks the host for an **open** merge request from the job's branch into i
 Later refreshes read the recorded one by its number, and a merge or close on the host is
 recorded as for any other. The lookup only reads (`GET`): a **read-only token** (GitLab:
 `read_api`; GitHub: Pull requests read, Checks read) is enough for the state, the pipeline and
-the review comments (`sf mr comments`). Create merge request and Merge still need a token that may
+the review comments (`sf mr comments`). Open merge request and Merge still need a token that may
 write, and your action.
 
 ## Editing the MR text
@@ -264,7 +271,8 @@ text"); edit the commit message in your IDE instead. After the push it is read-o
     a branch or a file). A fetch that fails leaves the jobs alone and is logged once.
 
   A squash or rebase merge leaves no commit of the job in the base, so only the host finds it; in a
-  workspace without a host token, press **Merged — archive**. A handed-over job is archived only on
+  workspace without a host token, press **Archive as merged…** (on a handed-over job **Merged —
+  archive**). A handed-over job is archived only on
   the host's word (no ref of your checkout is read for it, nothing fetched), after the same first
   step as Merged — archive. A job that continues an existing branch (`continues`) is never looked up
   on the host. This pass deletes no branch and no commit.

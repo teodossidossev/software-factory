@@ -49,16 +49,6 @@ function showMr(): void {
   void loadMr(key);
 }
 
-function noMr(job: JobRow): HTMLElement {
-  const box = el('div', 'dempty mr-none');
-  if (job.state === 'completed') {
-    box.append(el('b', '', 'No merge request'), el('p', '', 'This workflow ended without one. Its results are in the Stream.'));
-    return box;
-  }
-  box.append(el('b', '', 'No merge request yet'), el('p', '', 'The factory writes the merge request text at Clean, once the reviews are clean or you accept the iteration. It shows here then.'));
-  return box;
-}
-
 function renderMr(): void {
   const key = state.key;
   const detail = state.detail;
@@ -101,8 +91,11 @@ function renderMr(): void {
   form.append(grid);
   node.dataset.key = key;
   node.dataset.mode = delivery.mode;
-  keepField(() => node.replaceChildren(form));
-  renderMrChecks();
+  // The actions come back only with the checks, and a question in them can have the focus.
+  keepField(() => {
+    node.replaceChildren(form);
+    renderMrChecks();
+  });
 }
 
 function notesCard(notes: string): HTMLElement {
@@ -123,6 +116,7 @@ function readOnlyText(title: string, body: string, branch: string, base: string)
 }
 
 function renderMrChecks(): void {
+  syncArchiveQuestion();
   const key = state.key;
   const detail = state.detail;
   const m = key === null ? undefined : MR.get(key);
@@ -144,56 +138,90 @@ function renderMrChecks(): void {
   });
 }
 
-function beforeYouPush(detail: JobDetail, delivery: DeliveryView, m: LoadedMr): HTMLElement {
-  const j = detail.job;
-  const card = mrCard('Before you push');
-  card.id = 'mrAttention';
-  const lines: HTMLElement[] = [];
-  if (j.handoff_skipped !== null && typeof j.handoff_skipped === 'object') {
-    lines.push(el('li', '', `Not handed over to your IDE: ${j.handoff_skipped.message}`));
+// The question of the actions card
+
+const MR_CONFIRMS: readonly string[] = ['approve', 'mr-create', 'mr-merge', 'archive'];
+const MR_OPENERS: Readonly<Record<string, string>> = { approve: 'mr-push-button', 'mr-create': 'mr-open-button', 'mr-merge': 'mr-merge-button', archive: 'archive-button', 'merged-archive': 'merged-archive-button' };
+// The ID of the control that opened the question of the card. Null for Job ▾, whose entries go when it closes.
+let mrOpener: string | null = null;
+function noteMrOpener(action: string): void {
+  mrOpener = closestOf(document.activeElement, '.job-more') !== null ? null : MR_OPENERS[action] ?? null;
+}
+
+// A question that is gone gives the focus back on its own screen only. Another page places the focus itself.
+function focusMrOpener(asked: { action: string; key: string }): void {
+  if (ui.screen !== 'mr' || ui.job !== asked.key || state.key !== asked.key || !(MR_CONFIRMS.includes(asked.action) || asked.action === 'merged-archive')) {
+    return;
   }
-  if (delivery.reason !== null) {
-    lines.push(el('li', '', delivery.auto_land ? `The factory leaves this one to you: ${delivery.reason}` : delivery.reason));
-  }
-  for (const check of ['tests', 'e2e'] as const) {
-    const words = PROOF_WORDS[check][delivery.evidence[check]];
-    if (words !== '') {
-      lines.push(el('li', delivery.evidence[check] === 'accepted_failure' ? 'proof accepted' : 'proof', words));
+  // The Board can have a newer state than the drawn card, whose button then goes with the next detail.
+  const gone = asked.action === 'merged-archive' && !archiveStands({ key: asked.key, run: latestJob(asked.key)?.created_at ?? '' });
+  const opener = gone ? null : mrOpener === null ? jobMenuToggle() : $(mrOpener);
+  (opener !== null && !isDisabled(opener) ? opener : $('mrActions') ?? byId('jhead').querySelector<HTMLElement>('[data-goto="mr"]'))?.focus();
+}
+
+// An open confirmation stands in the slot of the Merge request screen when that screen asks, otherwise at
+// the end of the record, right above the message row. Closed, it waits in the composer. Keep the element,
+// because a redraw of the Merge request screen detaches it before it can be placed again.
+let confirmBox: HTMLElement | null = null;
+function placeConfirm(): void {
+  const confirm = (confirmBox ??= byId('confirm'));
+  if (state.confirm === null) {
+    if (confirm.parentNode !== byId('composer')) {
+      byId('planner-copy-text').after(confirm);
     }
+    return;
   }
-  const accepted = acceptedFindings(detail);
-  if (accepted.length > 0) {
-    const item = el('li', '', `You accepted ${counted(accepted.length, 'finding')}:`);
-    const list = el('ol', 'review-items');
-    list.append(...accepted.map((finding) => itemEntry({ ...finding, expected: '' }, false)));
-    item.append(list);
-    lines.push(item);
+  const slot = (ui.screen === 'mr' && MR_CONFIRMS.includes(state.confirm.action) ? $('mrConfirmSlot') : null) ?? byId('stream-confirm-slot');
+  if (confirm.parentNode === slot) {
+    return;
   }
-  if (lines.length > 0) {
-    const list = el('ul', 'attention');
-    list.append(...lines);
-    card.append(list);
+  slot.append(confirm);
+  // A question that waits for its answer comes into sight, also after a change of tabs.
+  if (streamShown()) {
+    endOpening();
+    bringToView(confirm);
+  }
+}
+
+function closeArchiveQuestion(back = false): void {
+  const asked = archiveAsked();
+  if (asked === null) {
+    return;
+  }
+  const held = back || holdsFocus($('archive-question'));
+  setArmed(null);
+  if (held) {
+    focusMrOpener({ action: 'merged-archive', key: asked.key });
+  }
+}
+
+function syncArchiveQuestion(): void {
+  const asked = archiveAsked();
+  if (asked !== null && !archiveStands(asked)) {
+    closeArchiveQuestion();
+  }
+}
+
+// The page of a destination takes the focus.
+function leaveMrQuestion(): void {
+  const asked = archiveAsked();
+  if (asked !== null && (ui.screen !== 'mr' || ui.job !== asked.key)) {
+    setArmed(null, false);
+  }
+}
+
+// Escape answers an open question before it leaves the screen.
+function escapeQuestion(): boolean {
+  const { confirm } = state;
+  if (confirm !== null) {
+    closeConfirm();
+    focusMrOpener(confirm);
+  } else if (archiveAsked() !== null) {
+    closeArchiveQuestion(true);
   } else {
-    card.append(reviewsParagraph(detail, delivery.test_passed_at));
+    return false;
   }
-  const testing = testingSection(m.view.rules, m.body);
-  const claim = manualClaim(m.view.rules);
-  for (const line of testing.filter((entry) => NOT_CHECKED.test(entry))) {
-    const n = el('div', 'notline');
-    n.append(...inl(line.replace(/^\s*[-*+]\s+/, '')));
-    card.append(n);
-  }
-  for (const line of testing.filter((entry) => claim.test(entry) && !/not/i.test(entry))) {
-    const n = el('div', 'notline bad');
-    n.append(el('b', '', 'Testing claim:'), document.createTextNode(' '), ...inl(line.replace(/^\s*[-*+]\s+/, '')));
-    card.append(n);
-  }
-  const files = el('div', 'muted fs13', `${typeof j.files === 'number' ? j.files : 0} files changed · `);
-  const open = button('linkish', 'Open Changes ', { goto: 'changes' });
-  open.append(el('span', 'kbd', 'c'));
-  files.append(open);
-  card.append(files);
-  return card;
+  return true;
 }
 
 // Show the commit the push request will approve, when known and before the branch is pushed.
@@ -234,7 +262,7 @@ function deliverReason(j: JobRow, m: LoadedMr, probs: readonly MrProblem[], acti
     return 'wait for the save to end.';
   }
   if (state.confirm !== null) {
-    return 'a confirmation is open: confirm or cancel it first.';
+    return CONFIRM_OPEN;
   }
   return availability(action, j);
 }
@@ -244,9 +272,18 @@ function actionsCard(detail: JobDetail, m: LoadedMr, probs: readonly MrProblem[]
   const key = keyOf(j);
   const card = el('div', 'card2 mr-actions');
   card.id = 'mrActions';
+  card.setAttribute('tabindex', '-1');
   const slot = el('div', 'mr-confirm');
   slot.id = 'mrConfirmSlot';
   card.append(slot);
+  // A question has the card to itself. placeConfirm puts a confirmation into the slot.
+  if (archiveAsked()?.key === key) {
+    slot.append(archiveQuestion(j));
+    return card;
+  }
+  if (state.confirm?.key === key && MR_CONFIRMS.includes(state.confirm.action)) {
+    return card;
+  }
   const off = mrOff(j);
   const outcome = state.outcomes.get(key) ?? null;
   const pushedBranch = typeof j.continues === 'string' ? j.continues : m.saved.branch;
@@ -264,8 +301,13 @@ function actionsCard(detail: JobDetail, m: LoadedMr, probs: readonly MrProblem[]
     }
   }
   if (j.state === 'ready_for_human_review') {
-    card.append(el('hr'), mrActionBlock(actionButton(j, 'handover', 'Hand over to the IDE', 'btn'), "Puts the branch in your IDE's checkout instead; you push from there."),
-      mrActionBlock(actionButton(j, 'merged-archive', ACTION_LABELS['merged-archive']!, 'btn'), 'Its changes are merged another way: the job is archived.'));
+    const handover = actionButton(j, 'handover', ACTION_LABELS.handover!, 'btn');
+    const block = mrActionBlock(handover, "Puts the branch in your IDE's checkout instead; you push from there.");
+    const refusal = handover.disabled ? '' : handoverReason(j);
+    if (refusal !== '') {
+      block.append(el('span', 'hint mr-why', refusal));
+    }
+    card.append(...readyMr(j), el('hr'), block, mrActionBlock(archiveAsMerged(j), 'Its changes are merged another way: the job is archived.'));
   }
   if (j.state === 'handed_over') {
     card.append(el('hr'));
@@ -306,7 +348,7 @@ function pushedActions(j: JobRow, m: LoadedMr, probs: readonly MrProblem[]): HTM
   } else {
     parts.push(...recordedMr(j));
   }
-  parts.push(el('hr'), mrActionBlock(actionButton(j, 'merged-archive', ACTION_LABELS['merged-archive']!, 'btn'), 'Its changes are on the target already: the job is archived.'));
+  parts.push(el('hr'), mrActionBlock(archiveAsMerged(j), 'Its changes are on the target already: the job is archived.'));
   return parts;
 }
 
@@ -314,10 +356,7 @@ function recordedMr(j: JobRow & { mr: JobMr }): HTMLElement[] {
   const key = keyOf(j);
   // Include the run start so a restarted job cannot inherit its predecessor’s status.
   const status = state.mrStatus.get(`${key}@${j.created_at}`);
-  const head = el('div', 'mr-host');
-  head.id = 'mrHost';
-  head.append(mrLink(j.mr), ...hostWords(status, j.mr).map((text) => el('div', '', text)));
-  const parts: HTMLElement[] = [head];
+  const parts: HTMLElement[] = [mrHost(j)];
   if (j.mr.state === 'merged') {
     if (j.state === 'pushed') {
       parts.push(mrActionBlock(actionButton(j, 'archive', 'Archive', 'btn primary wide'), 'The merge request is merged: the job leaves the board, the branch stays.'));
@@ -396,7 +435,7 @@ const confirmOpened = (): string | null => state.confirm?.action ?? null;
 async function mrDeliver(key: string, action: 'approve' | 'mr-create', asIs = false): Promise<void> {
   const m = mrState(key);
   const job = state.detail?.job ?? null;
-  if (job === null || keyOf(job) !== key || !mrLoaded(m) || m.busy !== null || state.confirm !== null) {
+  if (job === null || keyOf(job) !== key || !mrLoaded(m) || m.busy !== null || state.confirm !== null || archiveAsked() !== null) {
     return;
   }
   if (m.view.editable && mrDirty(m) && !(await mrSave(key))) {
@@ -409,6 +448,7 @@ async function mrDeliver(key: string, action: 'approve' | 'mr-create', asIs = fa
   openConfirm(action);
   if (asIs && confirmOpened() === 'approve') {
     byIdAs('as-is', 'input').checked = true;
+    mrOpener = 'mr-push-as-is-button';
     renderConfirmButton();
   }
 }
@@ -428,6 +468,8 @@ function mrAction(a: string | undefined): void {
     void mrDeliver(key, 'approve', a === 'push-as-is');
   } else if (a === 'refresh') {
     refreshMrStatus(key);
+  } else if (a === 'archive-cancel') {
+    closeArchiveQuestion(true);
   }
 }
 

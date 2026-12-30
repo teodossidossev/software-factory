@@ -171,14 +171,14 @@ const part = (page: Page, className: string): string | undefined => page.$('stop
 // The decision's own buttons: those of the card, and those of the row below the Stream.
 const acts = (page: Page): FakeElement[] => [...inCard(page), ...page.$('acts').children as FakeElement[]];
 const labels = (page: Page): string[] => acts(page).map((node) => node.textContent);
-// An action's button: in the card or in #acts by its exact text, else in the ready panel by the start of its text
-// (a menu item's text holds its second line), else in the header (Job ▾'s items, Resume beside it).
+// An action's button: in the card or in #acts by its exact text, else in the row of a ready job by the start of its
+// text, else in the header (Job ▾'s items, Resume beside it).
 const act = (page: Page, label: string): FakeElement => acts(page).find((node) => node.textContent === label)
   ?? page.document.getElementById('ready-panel')?.all().find((node) => node.tagName === 'BUTTON' && node.textContent.startsWith(label))
   ?? page.$('jhead').all().find((node) => node.tagName === 'BUTTON' && node.textContent === label)!;
 // Job ▾'s items.
 const jobItems = (page: Page): string[] => page.$('jhead').querySelectorAll('.job-menu [role="menuitem"]').map((item) => item.textContent);
-// The ready panel's buttons with an action, Ask for a change aside.
+// The buttons of a ready job's row with an action, Ask for a change aside.
 const readyActions = (page: Page): FakeElement[] => page.$('ready-panel').all().filter((node) => node.tagName === 'BUTTON' && node.dataset.act !== undefined && node.dataset.act !== 'ask');
 const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'POST');
 const sent = (page: Page): Array<[string, unknown]> => posts(page).map((request) => [request.path.replace('api/jobs/app/T-1/', ''), JSON.parse(request.body!)]);
@@ -2193,16 +2193,15 @@ test('stream client: the composer per state: its sentence, its message box and i
   page.streams.at(-1)!.emit('job', detail(e2e));
   await page.flush();
   assert.equal(page.$('composer-sentence').children[0]!.textContent, 'Waiting for SF-438\'s end-to-end run.');
-  // A job ready for review: the chip and its line in place of the bold sentence; #acts holds Send
-  // only, in .crow, hidden until Ask for a change; the ready panel's row, its one primary first.
+  // A job ready for review: its state stands in the row in place of a sentence; #acts holds Send
+  // only, in .crow, hidden until Ask for a change; the row has one primary.
   await update(page, job('ready_for_human_review'));
   assert.deepEqual(acts(page).map((node) => [node.textContent, node.className]), [['Send', 'btn']]);
-  const status = page.$('composer-sentence').children[0] as FakeElement;
-  assert.deepEqual([status.className, (status.children as FakeElement[]).map((node) => [node.className, node.textContent])],
-    ['ready-status', [['ready-chip', 'Ready to push'], ['', 'Reviews are clean and the MR text is written.']]]);
+  assert.deepEqual([page.$('composer-sentence').hidden, page.$('composer-sentence').children.length], [true, 0]);
   assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, page.$('composer').querySelector('.crow')!.hidden], [false, false, true]);
-  const row = page.$('ready-panel').querySelector('.rd-row')!.children as FakeElement[];
-  assert.deepEqual([row[0]!.textContent, row[0]!.className, row[0]!.dataset.goto], ['Review the merge request', 'btn primary', 'mr']);
+  const row = page.$('ready-panel').children as FakeElement[];
+  assert.deepEqual([row[0]!.className, row[0]!.textContent], ['ready-chip', 'Ready to push']);
+  assert.deepEqual([row[1]!.textContent, row[1]!.className, row[1]!.dataset.goto], ['Review the merge request', 'btn primary', 'mr']);
   assert.equal(page.$('ready-panel').all().filter((node) => node.classList.contains('primary')).length, 1);
   // SF-107: a handed-over job's actions are in its hand-over panel; the bar's row is empty and hidden.
   await update(page, job('handed_over', { prepared_commit: 'a'.repeat(40), worktree: null }));
@@ -2302,7 +2301,7 @@ test('stream client: each confirmation opens at the end of the record, immediate
     assert.ok(acts(page).filter((node) => node.tagName === 'BUTTON').every((node) => node.disabled), name);
     const approved = posted[0]![0] === 'approve' || posted[0]![0] === 'mr-create' ? (posted[0]![1] as { commit: string }).commit : null;
     assert.equal(page.$('confirm-commit').textContent, approved === null ? '' : ` Approves commit ${approved.slice(0, 12)}`, name);
-    // A ready job's actions in its panel too, each with its reason (Ask for a change aside).
+    // A ready job's actions in its row too, each with its reason (Ask for a change aside).
     if (row.state === 'ready_for_human_review') {
       assert.ok(readyActions(page).length > 0 && readyActions(page).every((node) => node.disabled && node.getAttribute('title') !== null), name);
     }

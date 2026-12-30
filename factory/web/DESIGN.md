@@ -419,8 +419,11 @@ Label example:
   files, then the earlier steps folded. The kind of a comment is a tag. Such a workflow has no tabs, because it has
   no changes and no merge request.
 - A job that is ready has one row at the lower edge: “Ready to push”, “Review the merge request”, “Ask for a
-  change” and “Hand over to my checkout”, with the reason beside it when the hand-over did not happen. The cell
-  “Merge request” is a link while it is the present step.
+  change” and “Hand over to my checkout”, with the reason beside it when the hand-over did not happen. The action
+  that the workspace prefers is the primary one; while its hand-over cannot be used, the review is. The row stays on
+  one line at every width. The state and the three buttons keep their whole words, and a reason that is too long
+  ends with “…” there and stands whole beside the hand-over on Merge request. On a phone the reason is not cut and
+  the row scrolls sideways by itself. The cell “Merge request” is a link while it is the present step.
 - A question in the Actions of the merge request stands alone there. “Open merge request” has this name on the
   button, in the question and in its answer. “Archive as merged…” asks first and says what goes.
 - Job ▾ holds what is no answer to the present state: the planning chat and its link, Restart…, Abort….

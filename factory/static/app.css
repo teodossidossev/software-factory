@@ -191,7 +191,12 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .strip .step b, .strip .step span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .strip .step span.wrap { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .strip .step.done { border-top-color: var(--s-ready); }
-.strip .step.current { border-top-color: var(--s-working); background: var(--selected); }
+.strip .step.current { position: relative; border-top-color: var(--s-working); background: var(--selected); }
+/* The link of a step takes clicks on its whole cell, which carries the focus ring too: the name cuts off what leaves it. */
+.strip .step-link { color: var(--accent); text-decoration: underline; }
+.strip .step-link::after { content: ""; position: absolute; inset: 0; }
+.strip .step-link:focus-visible { outline: none; }
+.strip .step-link:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
 .strip .step.stopped { border-top-color: var(--s-human); }
 .strip .step.stopped span { color: var(--s-human); }
 .jhead .switch.tabs { grid-column: 1 / -1; margin-top: -8px; display: flex; gap: 4px; }
@@ -617,8 +622,9 @@ pre.cm { margin: 0; background: var(--panel-2); border: 1px solid var(--border);
 /* The planning conversation's first message: long, so it scrolls inside its card. */
 #ticket pre.cm { max-height: 22em; overflow: auto; }
 .notline { background: var(--warn-bg); color: var(--fg); border-left: 3px solid var(--warn); padding: 3px 8px; font-size: 12.5px; border-radius: 3px; }
-/* The Merge request screen (job-delivery.js): the text, Save's row, "Before you push", the actions
-   with their hints and reasons, the automatic landing's rail; the archived run's page. */
+/* The Merge request screen: the text, Save's row and "Before you push" (job-screens.js), the actions
+   with their hints and reasons, a question that has their card to itself, the automatic landing's rail
+   and the archived run's page (job-delivery.js). */
 .mr-branch { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .mr-branch code { font: 11.5px var(--mono); background: var(--panel-2); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; }
 .mr-title { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
@@ -633,7 +639,9 @@ pre.cm { margin: 0; background: var(--panel-2); border: 1px solid var(--border);
 .mr-off { font-size: 12px; color: var(--del); overflow-wrap: anywhere; }
 .btn.wide { width: 100%; justify-content: center; }
 .mr-confirm:empty { display: none; }
-.mr-confirm .confirm { margin: 0; }
+.mr-confirm .confirm { margin: 0; color: var(--fg); line-height: 1.5; overflow-wrap: anywhere; }
+.mr-confirm .confirm > :not(.btn):not([hidden]) { flex: 1 1 100%; min-width: 0; }
+#mrActions:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .mr-host { display: grid; gap: 2px; font-size: 13px; overflow-wrap: anywhere; }
 ul.attention { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13px; overflow-wrap: anywhere; }
 ul.attention .proof { color: var(--del); }
@@ -944,32 +952,30 @@ button.tag:hover { border-color: var(--accent); }
 .handover .ho-ask { display: grid; gap: 6px; }
 .handover .ho-ask textarea { width: 100%; }
 .handover .ho-askrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-:is(.handover, .ready) .ho-more { position: relative; flex: none; }
-:is(.handover, .ready) .ho-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(300px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
-:is(.handover, .ready, .tk-menu, .job-more) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
-:is(.handover, .ready, .tk-menu, .job-more) .ho-item .muted { font-size: 12px; }
-:is(.handover, .ready, .tk-menu, .job-more) .ho-item:hover, :is(.handover, .ready, .tk-menu, .job-more) .ho-item:focus-visible { background: var(--selected); }
-:is(.handover, .ready, .tk-menu, .job-more) .ho-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-:is(.handover, .ready, .tk-menu, .job-more) .ho-item.danger { color: var(--del); }
-:is(.handover, .ready, .tk-menu, .job-more) .ho-item[disabled] { opacity: .5; cursor: not-allowed; }
-:is(.handover, .ready, .job-more) .ho-sep { height: 1px; margin: 4px 0; background: var(--border); }
+.handover .ho-more { position: relative; flex: none; }
+.handover .ho-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(300px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
+:is(.handover, .tk-menu, .job-more) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
+:is(.handover, .tk-menu, .job-more) .ho-item .muted { font-size: 12px; }
+:is(.handover, .tk-menu, .job-more) .ho-item:hover, :is(.handover, .tk-menu, .job-more) .ho-item:focus-visible { background: var(--selected); }
+:is(.handover, .tk-menu, .job-more) .ho-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:is(.handover, .tk-menu, .job-more) .ho-item.danger { color: var(--del); }
+:is(.handover, .tk-menu, .job-more) .ho-item[disabled] { opacity: .5; cursor: not-allowed; }
+:is(.handover, .job-more) .ho-sep { height: 1px; margin: 4px 0; background: var(--border); }
 .handover .status.dismissable, .handover .status.earlier { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .handover .status.earlier { background: var(--panel); border: 1px dashed var(--border-strong); }
 .handover .ho-x { all: unset; flex: none; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 4px; cursor: pointer; font-size: 16px; color: inherit; }
 .handover .ho-x:hover { background: var(--panel); }
 .handover .ho-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-/* The ready panel of a job ready to push (variant A of its prototype): one row with the primary
-   action, Ask for a change, More ▾ (opening upward: the composer is pinned at the bottom) and
-   Abort…, quiet at the far right; the chip "Ready to push" in the sentence above it. */
-.composer .ready { display: grid; gap: 8px; min-width: 0; }
-.ready .rd-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; }
-.ready .rd-abort { margin-left: auto; border-color: transparent; background: transparent; }
-.ready .rd-abort:hover { border-color: var(--del); }
-.ready .ho-menu { top: auto; bottom: calc(100% + 4px); left: 0; right: auto; }
-.composer .cs .ready-status { display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
-.composer .cs .ready-chip { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--add); background: var(--add-bg); }
-.composer .cs .ready-chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.composer .cs .ready-note { flex-basis: 100%; }
+/* The row of a job ready to push: the state, Review the merge request and Ask for a change at the left,
+   the hand-over at the right with the reason before it. It stays one line. A long reason is cut at the
+   width that is left, and where even that is too narrow the row scrolls sideways, not the page. The
+   padding keeps the focus rings inside the part that scrolls. */
+.composer .ready { display: flex; gap: 8px; align-items: center; min-width: 0; margin: -4px; padding: 4px; overflow-x: auto; }
+.composer .ready > * { flex: none; max-width: none; white-space: nowrap; }
+.ready .rd-hand { margin-left: auto; }
+.ready .rd-why { flex: 1 1 10rem; min-width: 10rem; overflow: hidden; text-overflow: ellipsis; text-align: right; font-size: 13px; color: var(--muted); }
+.ready .ready-chip { display: inline-flex; align-items: center; gap: 6px; margin-right: 4px; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--add); background: var(--add-bg); }
+.ready .ready-chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .finding .decide input.note { flex: 1 1 180px; min-width: 0; height: 26px; padding: 0 8px; font: 12px var(--sans); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg); color: var(--fg); }
 pre.raw.doc .heading { font-weight: 700; }
 #stream .task-check { margin: 6px 0; font-size: 13px; }
@@ -1938,8 +1944,8 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   #jhead .t1 { order: 2; flex: 1 1 100%; }
   #jhead .sentence { order: 3; }
   #jhead > :is(.strip, .job-own-strip, .views) { order: 4; }
-  /* The composer scrolls inside itself here, which would cut a menu off: a sheet instead. */
-  .ready .ho-menu { position: fixed; top: auto; left: max(16px, env(safe-area-inset-left, 0px)); right: max(16px, env(safe-area-inset-right, 0px)); bottom: max(16px, env(safe-area-inset-bottom, 0px)); width: auto; max-height: 70vh; overflow-y: auto; }
+  /* The row of a ready job scrolls sideways here, so the whole reason can be read in it. */
+  .ready .rd-why { flex: none; min-width: 0; overflow: visible; }
   .composer textarea { flex: 1 1 100%; }
   .tree { max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--border); }
   .dtool .dpath { flex: 1 1 100%; max-width: 100%; }
@@ -1952,7 +1958,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .stepper button { width: 44px; line-height: 44px; }
   .step-file .linkish, #search-line .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
   .card .member { min-height: 44px; align-content: center; }
-  .grphead, .qsum, .trow, .stop-message > summary, :is(.handover, .ready, .job-more) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
+  .grphead, .qsum, .trow, .stop-message > summary, :is(.handover, .job-more) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
   .composer.one-line #msg:placeholder-shown:not(:focus) { height: 44px; max-height: 44px; padding-block: 9px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }

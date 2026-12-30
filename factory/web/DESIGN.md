@@ -124,9 +124,12 @@ Label example:
   workspaces by their names alone. On the Board the search stands beside it: `/` goes to it and Escape
   clears it.
 - Workflows opens at `#workflows` and follows the workspace choice of the bar. Above the list stand "New
-  workflow" and "Import" once, with the workspace that they are for, and the link "Shared settings". Then come
-  "Your own", the workflows of the user under their workspaces, and "Comes with the factory", where a workflow
-  stands once with one description and a link for each workspace that offers it.
+  workflow" and "Import" once, with the workspace that they are for, and the link "Shared settings". That
+  workspace is the one of the bar. While the bar shows all of them it is the first of the list, and another one can
+  be chosen there without a change of the bar. Then come "Your own", the workflows of the user under their
+  workspaces, and "Comes with the factory", where a workflow stands once with one description, the first that the
+  list gives, and a link for each workspace that offers it. A workspace that describes it in other words has them
+  beside its link.
 - A row shows the workflow's name, its description, and the same mark of the default and the same reason as
   New ticket. A default opens its settings in that workspace. The other names open the page of that workflow. A
   workflow that can be used offers New ticket with that workflow chosen and the draft kept as on a choice by
@@ -344,12 +347,14 @@ Label example:
 ## Worklog and Digest
 
 - Days of the Worklog have the same cause when their saved reason and their saved log are the same. They are told
-  once: one card with the days, the cause and what
-  to do, and the log folded. It can run all of these days again or dismiss them together, one after the other,
-  or do either with the chosen day alone, and it says what became of each day. Dismiss asks for a reason. While such an action runs, no other run or dismissal starts
-  from the page, and what became of the days stays above the chosen day until another action begins or the page is
-  left. A
-  failed day shows its table and its other cards only when they have something in them.
+  once: one card with the days, the cause and what to do, and the log folded. The cause is the last line of the
+  log that says something. The card knows one of them, a server that needs a sign-in, and says how to sign in.
+- That card can run all of these days again or dismiss them together, one after the other, or do either with the
+  chosen day alone. Dismiss asks for a reason. While such an action runs, no other run or dismissal starts from the
+  page. A day that the server refuses is named with the reason, and the next one goes on. When it cannot be known
+  what became of a day, nothing more is sent. What became of the days stays above the chosen day until another
+  action begins or the page is left.
+- A failed day shows its table and its other cards only when they have something in them.
 - In the Digest the key of a ticket is a link where its page is known, and a row that leads to one place opens
   from everywhere on it. What did not fit into the Digest stands folded at its end, in plain words. A read that
   failed stays in sight. The row of the Worklog says “Open Worklog”.

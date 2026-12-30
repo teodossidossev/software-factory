@@ -11,7 +11,9 @@ interface WdRow extends WlTyped {
   deleted: boolean;
   leftOut: WlMade | null;
 }
-type WdConfirm = { kind: 'approve' | 'dismiss'; text: string; reason: WorklogDismissReason };
+// days are the failed days that 'dismiss-all' is about: those of the card when the question opened.
+// failed says whether the chosen day was a failed one then.
+type WdConfirm = { kind: 'approve' | 'dismiss' | 'dismiss-all'; text: string; reason: WorklogDismissReason; days: readonly string[]; failed: boolean };
 type WdUnsure = { sent: WdRow[]; body: Array<Record<string, unknown>>; ids: string[]; edits: number; why: string };
 
 // In next, undefined means no switch is queued and null means clear the day.
@@ -19,7 +21,8 @@ type WdUnsure = { sent: WdRow[]; body: Array<Record<string, unknown>>; ids: stri
 const wd = {
   date: null as string | null, day: null as WorklogDay | null, error: null as string | null, load: 0, rows: [] as WdRow[], edits: 0, saved: 0, changed: false, typed: false,
   timer: null as ReturnType<typeof setTimeout> | null, sending: null as number | null, next: undefined as string | null | undefined, saveError: null as string | null, nextKey: 0,
-  unsure: null as WdUnsure | null, confirm: null as WdConfirm | null, acting: null as 'approve' | 'dismiss' | 'run' | null, actionError: null as string | null, focus: null as string | null,
+  unsure: null as WdUnsure | null, confirm: null as WdConfirm | null, acting: null as WdConfirm['kind'] | 'run' | 'run-all' | null, actionError: null as string | null, focus: null as string | null,
+  logOpen: false,
   drafts: new Map<string, { rows: WdRow[]; error: string | null; unsure: WdUnsure | null }>(),
 };
 
@@ -48,6 +51,8 @@ function wdBody(): { rows: Array<Record<string, unknown>> } {
 
 const wdPending = (): boolean => wd.edits !== wd.saved || wd.changed || wd.timer !== null || wd.sending !== null;
 const wdRunning = (): boolean => wd.date !== null && wl.list?.running?.date === wd.date;
+// The list says it until the day itself is read.
+const wdFailed = (): boolean => !wdRunning() && (wd.day?.date === wd.date ? wd.day?.state : wl.list?.open.find((day) => day.date === wd.date)?.state) === 'failed';
 const wdEditable = (): boolean => (wd.day?.state === 'pending' || wd.day?.state === 'partly_logged') && !wdRunning() && wd.acting === null;
 
 function wdShow(date: string | null): void {
@@ -71,7 +76,7 @@ function wdShow(date: string | null): void {
   }
   Object.assign(wd, {
     date, day: null, error: null, rows: draft?.rows ?? [], edits: draft === undefined ? 0 : 1, saved: 0, changed: draft !== undefined, typed: false, timer: null, sending: null,
-    saveError: draft?.error ?? null, unsure: draft?.unsure ?? null, confirm: null, actionError: null, focus: null,
+    saveError: draft?.error ?? null, unsure: draft?.unsure ?? null, confirm: null, actionError: null, focus: null, logOpen: false,
   });
   void wdRead();
 }
@@ -225,7 +230,8 @@ function wdSaveEnd(): void {
   renderWorklog();
 }
 
-// Remote approval requires the day's date as confirmation.
+// Remote approval requires the day's date as confirmation. The dismissal of a failed day does not take
+// a proposal that its run has made meanwhile.
 async function wdAction(kind: 'approve' | 'dismiss' | 'run'): Promise<void> {
   const date = wd.date;
   if (wd.acting !== null || wdPending()) {
@@ -233,10 +239,11 @@ async function wdAction(kind: 'approve' | 'dismiss' | 'run'): Promise<void> {
   }
   const confirm = wd.confirm;
   const path = kind === 'run' ? 'api/worklog/run' : `api/worklog/${encodeURIComponent(date ?? '')}/${kind}`;
-  const body = kind === 'run' ? (date === null ? {} : { date }) : kind === 'dismiss' ? { reason: confirm?.reason ?? 'other' } : state.remote ? { confirm: confirm?.text ?? '' } : {};
+  const body = kind === 'run' ? (date === null ? {} : { date }) : kind === 'dismiss' ? { reason: confirm?.reason ?? 'other', ...(confirm?.failed === true ? { failed: true } : {}) } : state.remote ? { confirm: confirm?.text ?? '' } : {};
   if (kind !== 'run' && date === null) {
     return;
   }
+  const failed = wdFailed();
   wd.acting = kind;
   wd.actionError = null;
   renderWorklog();
@@ -257,15 +264,102 @@ async function wdAction(kind: 'approve' | 'dismiss' | 'run'): Promise<void> {
       wdShow(wl.selected);
     }
   } catch (error) {
-    wd.actionError = error instanceof ActionError ? `${error.code}: ${error.message}` : `The request failed (${errorMessage(error)}); it may have taken effect.`;
+    wd.actionError = wdActionError(error);
   }
+  wdActed(failed ? kind : null);
+}
+
+const wdActionError = (error: unknown): string => (error instanceof ActionError ? `${error.code}: ${error.message}` : `The request failed (${errorMessage(error)}); it may have taken effect.`);
+
+// opener is the button of a failed day that was pressed. It is gone or off after a success, so the
+// focus goes to the chosen day in the list then.
+function wdActed(opener: string | null): void {
   wd.acting = null;
+  if (opener !== null && ui.screen === 'worklog') {
+    wd.focus = wd.actionError === null ? `day:${wd.date}` : opener;
+  }
   renderWorklog();
   void refreshWorklog();
 }
 
-const worklogConfirmShown = (): boolean => ui.screen === 'worklog' && wd.confirm !== null;
+async function wdRunAll(days: readonly string[]): Promise<void> {
+  if (wd.acting !== null || wlHeld()) {
+    return;
+  }
+  const date = wd.date;
+  Object.assign(wd, { acting: 'run-all', actionError: null });
+  renderWorklog();
+  try {
+    const started = String(fieldOf(await post('api/worklog/run', { dates: days }), 'date'));
+    wd.confirm = null;
+    if (wl.list !== null) {
+      wl.list = { ...wl.list, running: { date: started, started_at: new Date().toISOString() }, waiting: days.slice(days.indexOf(started) + 1) };
+    }
+  } catch (error) {
+    wd.actionError = wdActionError(error);
+  }
+  wdActed(date === wd.date ? 'run-all' : null);
+}
+
+// The server dismisses each day only while it is failed. A refused day stays, and the others go on.
+async function wdDismissAll(confirm: WdConfirm): Promise<void> {
+  if (wd.acting !== null) {
+    return;
+  }
+  const { days, reason } = confirm;
+  const chosen = wd.date;
+  Object.assign(wd, { acting: 'dismiss-all', actionError: null });
+  renderWorklog();
+  const gone = new Map<string, WorklogDay>();
+  const left: string[] = [];
+  for (const date of days) {
+    try {
+      gone.set(date, (await post(`api/worklog/${encodeURIComponent(date)}/dismiss`, { reason, failed: true })) as WorklogDay);
+    } catch (error) {
+      left.push(`${wlShortDate(date)}: ${wdActionError(error)}`);
+    }
+  }
+  if (wd.confirm === confirm) {
+    wd.confirm = null;
+  }
+  // A day picked meanwhile keeps the focus that the user gave it.
+  const here = wd.date === chosen;
+  const own = wd.date === null ? undefined : gone.get(wd.date);
+  if (own !== undefined) {
+    Object.assign(wd, { load: wd.load + 1, day: own, rows: wdRowsOf(own) });
+    wl.selected = wl.list?.open.find((day) => !gone.has(day.date))?.date ?? own.date;
+    wdShow(wl.selected);
+  }
+  wd.actionError = left.length === 0 ? null : `${left.length === 1 ? 'One day was' : `${left.length} days were`} not dismissed. ${left.join(' ')}`;
+  wdActed(here ? 'dismiss-all' : null);
+}
+
+function wdAsk(kind: WdConfirm['kind'], days: readonly string[] = []): void {
+  wd.confirm = { kind, text: '', reason: kind === 'approve' ? 'other' : 'vacation', days, failed: wdFailed() };
+  wd.focus = kind === 'approve' ? 'confirm-date' : 'reason:vacation';
+  renderWorklog();
+}
+
+// A question about the chosen day ends when that day fails or is no longer failed: it was asked about
+// another state. The focus inside it goes to the day in the list.
+function wdDropStaleConfirm(failed: boolean): void {
+  if (wd.confirm === null || wd.confirm.kind === 'dismiss-all' || wd.confirm.failed === failed) {
+    return;
+  }
+  wd.confirm = null;
+  if (byId('worklog').querySelector('.wl-confirm')?.contains(document.activeElement) === true) {
+    wd.focus = `day:${wd.date}`;
+  }
+}
+
+const worklogConfirmShown =(): boolean => ui.screen === 'worklog' && wd.confirm !== null;
+// The focus goes back to the button that opened the question. The requests of 'dismiss-all' are not
+// taken back, so its question stays until they are answered.
 function closeWorklogConfirm(): void {
+  if (wd.acting === 'dismiss-all') {
+    return;
+  }
+  wd.focus = wd.confirm?.kind ?? null;
   wd.confirm = null;
   renderWorklog();
 }
@@ -387,42 +481,133 @@ function wdActs(): HTMLElement {
   const bar = el('div', 'wl-acts');
   bar.dataset.wl = 'acts';
   const day = wd.day;
-  if (day === null || !wlIsOpen(day.state)) {
+  if (day === null || (day.state !== 'pending' && day.state !== 'partly_logged')) {
     return bar;
   }
-  const busy = wdPending() || wd.acting !== null || wdRunning();
+  const busy = wdBusy();
   const confirm = wd.confirm;
-  if (day.state === 'pending' || day.state === 'partly_logged') {
-    const why = !wdValid() ? 'Correct the rows marked: nothing is saved until every row is valid'
-      : wd.sending !== null || wd.timer !== null ? 'Saving the rows…' : wd.saveError !== null ? 'Not saved: change a field to send the rows again' : 'Unsaved change: leave the field to save it';
-    bar.append(el('span', 'wl-plan fs13', wdPending() ? why : wlPlan(day)));
-    const approve = button('btn primary', wd.acting === 'approve' ? 'Approving…' : day.state === 'partly_logged' ? 'Retry' : 'Approve and log', { wl: 'approve' });
-    const blocked = busy || !wl.portKnown || !wdValid() || wd.saveError !== null;
-    approve.disabled = blocked || (state.remote && confirm?.kind === 'approve' && confirm.text !== day.date);
-    approve.setAttribute('title', !wl.portKnown ? 'Waiting for the dashboard to learn which port it is on' : !wdValid() ? 'Correct the rows marked first' : wd.saveError !== null ? 'The rows were not saved; change a field to send them again' : 'Approve the day as shown');
-    approve.addEventListener('click', () => {
-      if (state.remote && wd.confirm?.kind !== 'approve') {
-        wd.confirm = { kind: 'approve', text: '', reason: 'other' };
-        wd.focus = 'confirm-date';
-        renderWorklog();
-      } else {
-        void wdAction('approve');
-      }
-    });
-    bar.append(approve);
-  }
-  const dismiss = button('btn', 'Dismiss day', { wl: 'dismiss' });
-  dismiss.disabled = busy;
-  dismiss.addEventListener('click', () => {
-    wd.confirm = { kind: 'dismiss', text: '', reason: 'vacation' };
-    wd.focus = 'reason:vacation';
-    renderWorklog();
+  const why = !wdValid() ? 'Correct the rows marked: nothing is saved until every row is valid'
+    : wd.sending !== null || wd.timer !== null ? 'Saving the rows…' : wd.saveError !== null ? 'Not saved: change a field to send the rows again' : 'Unsaved change: leave the field to save it';
+  bar.append(el('span', 'wl-plan fs13', wdPending() ? why : wlPlan(day)));
+  const approve = button('btn primary', wd.acting === 'approve' ? 'Approving…' : day.state === 'partly_logged' ? 'Retry' : 'Approve and log', { wl: 'approve' });
+  const blocked = busy || !wl.portKnown || !wdValid() || wd.saveError !== null;
+  approve.disabled = blocked || (state.remote && confirm?.kind === 'approve' && confirm.text !== day.date);
+  approve.setAttribute('title', !wl.portKnown ? 'Waiting for the dashboard to learn which port it is on' : !wdValid() ? 'Correct the rows marked first' : wd.saveError !== null ? 'The rows were not saved; change a field to send them again' : 'Approve the day as shown');
+  approve.addEventListener('click', () => {
+    if (state.remote && wd.confirm?.kind !== 'approve') {
+      wdAsk('approve');
+    } else {
+      void wdAction('approve');
+    }
   });
-  bar.append(dismiss);
-  if (confirm !== null) {
-    bar.append(confirm.kind === 'approve' ? wlApproveConfirm(day.date, confirm, busy) : wlDismissConfirm(confirm, busy));
+  bar.append(approve, wdButton('btn', 'Dismiss day', 'dismiss', busy, () => wdAsk('dismiss')));
+  if (confirm?.kind === 'approve') {
+    bar.append(wlApproveConfirm(day.date, confirm, busy));
+  } else if (confirm?.kind === 'dismiss') {
+    bar.append(wdDismissConfirm(confirm, busy));
   }
   return bar;
+}
+
+const wdBusy = (): boolean => wdPending() || wd.acting !== null || wdRunning();
+
+function wdButton(className: string, text: string, key: string, disabled: boolean, click: () => void): HTMLButtonElement {
+  const node = button(className, text, { wl: key });
+  node.disabled = disabled;
+  node.addEventListener('click', click);
+  return node;
+}
+
+function wdDismissConfirm(confirm: WdConfirm, busy: boolean): HTMLElement {
+  const all = confirm.kind === 'dismiss-all' ? `${confirm.days.length} days` : null;
+  const box = wlConfirmBox(all === null ? 'Dismiss the day' : `Dismiss ${all}`);
+  // The page's own Escape only leaves a field, and the question opens on its first choice.
+  box.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeWorklogConfirm();
+    }
+  });
+  const reasons = el('div', 'wl-reasons');
+  for (const [reason, text] of WL_REASONS) {
+    const label = el('label', 'choice');
+    const radio = el('input');
+    radio.type = 'radio';
+    radio.name = 'wl-reason';
+    radio.value = reason;
+    radio.checked = confirm.reason === reason;
+    radio.dataset.wl = `reason:${reason}`;
+    radio.addEventListener('change', () => {
+      confirm.reason = reason;
+    });
+    label.append(radio, document.createTextNode(` ${text}`));
+    reasons.append(label);
+  }
+  const ok = wdButton('btn small danger', wd.acting === confirm.kind ? 'Dismissing…' : `Dismiss ${all ?? 'day'}`, 'dismiss-ok', busy, () => void (all === null ? wdAction('dismiss') : wdDismissAll(confirm)));
+  const cancel = wdButton('btn small', 'Cancel', 'confirm-cancel', wd.acting === 'dismiss-all', closeWorklogConfirm);
+  box.append(el('b', '', all === null ? 'Dismiss the day?' : `Dismiss these ${all}?`), ...(all === null ? [] : [el('span', 'fs13', wlDayNames(confirm.days))]),
+    reasons, el('span', 'muted fs13', 'Nothing is written to Jira.'), ok, cancel);
+  return box;
+}
+
+// The open days that failed for the reason of this one, which is always among them.
+function wdSameCause(day: WorklogDay): { line: string; server: string | null; days: readonly string[] } {
+  const open = wl.list?.open.filter((each) => each.date !== wl.list?.running?.date) ?? [];
+  const cause = open.find((each) => each.date === day.date)?.cause;
+  return cause === undefined ? { line: day.failure?.reason ?? 'no reason was saved.', server: null, days: [day.date] }
+    : { line: cause.line, server: cause.server, days: open.filter((each) => each.cause?.id === cause.id).map((each) => each.date) };
+}
+
+// The buttons for the chosen day alone stand in the card when no other day failed for its reason.
+function wdOwnButtons(className: string, main: string): HTMLElement[] {
+  return [
+    wdButton(`${className} ${main}`.trim(), wd.acting === 'run' ? 'Starting…' : 'Run it again', 'run', wdBusy() || wlHeld(), () => void wdAction('run')),
+    wdButton(className, 'Dismiss it…', 'dismiss', wdBusy(), () => wdAsk('dismiss')),
+  ];
+}
+
+function wdCauseCard(day: WorklogDay): HTMLElement {
+  const { line, server, days } = wdSameCause(day);
+  const all = days.length > 1;
+  const why = server === null ? line : `the factory is signed out of ${/atlassian/i.test(server) ? 'Jira' : `“${server}”`}.`;
+  const step = server === null ? 'Fix it, then' : `Sign in once: on the factory’s machine start claude, type /mcp and choose “${server}”. Then`;
+  const text = el('div', 'wl-cause-text');
+  text.append(
+    el('h3', '', all ? `${days.length} days failed for one reason: ${why}` : `${wlDayName(day.date)} failed: ${why}`),
+    el('p', '', `${step} run the ${all ? 'days' : 'day'} again.`),
+    el('p', 'muted', all ? `${wlDayNames(days)}. Nothing is written to Jira for them yet.` : 'Nothing is written to Jira for it yet.'),
+  );
+  const acts = el('div', 'wl-cause-acts');
+  acts.append(...(all ? [
+    wdButton('btn primary', wd.acting === 'run-all' ? 'Starting…' : `Run all ${days.length} again`, 'run-all', wd.acting !== null || wlHeld(), () => void wdRunAll(days)),
+    wdButton('btn', 'Dismiss all…', 'dismiss-all', wd.acting !== null, () => wdAsk('dismiss-all', days)),
+  ] : wdOwnButtons('btn', 'primary')));
+  const card = el('div', 'wl-cause');
+  card.dataset.wl = 'cause';
+  card.append(text, acts);
+  return card;
+}
+
+// The saved reason stands above the log: two causes can end with the same line.
+function wdUnderCause(day: WorklogDay): HTMLElement[] {
+  const fold = el('details', 'wl-logfold');
+  fold.open = wd.logOpen;
+  fold.addEventListener('toggle', () => {
+    wd.logOpen = fold.open;
+  });
+  const summary = el('summary', '', 'What the log says');
+  summary.dataset.wl = 'log';
+  const lines = (day.failure?.log ?? '').trimEnd().split('\n');
+  const cut = lines.length > WD_LOG_LINES ? ` The last ${WD_LOG_LINES} lines of the log:` : '';
+  fold.append(summary, el('p', 'muted fs13', `${day.failure?.reason ?? ''}${cut}`.trim()), el('pre', 'wl-log', lines.slice(-WD_LOG_LINES).join('\n')));
+  const own = [
+    ...(wdSameCause(day).days.length > 1 ? [el('span', '', `Only ${wlDayName(day.date)}:`), ...wdOwnButtons('btn small', '')] : []),
+    ...(wd.confirm?.kind === 'dismiss' ? [wdDismissConfirm(wd.confirm, wdBusy())] : []),
+  ];
+  const line = el('div', 'wl-acts');
+  line.append(...own);
+  return own.length === 0 ? [fold] : [fold, line];
 }
 
 // Redraw the buttons without replacing the field being typed in.
@@ -435,7 +620,8 @@ function wdRenderActs(): void {
   wlControl('generate')?.replaceWith(wlGenerateButton());
 }
 
-function wdBoxes(day: WorklogDay, editable: boolean): HTMLElement {
+// A failed day leaves out a card that has nothing in it.
+function wdBoxes(day: WorklogDay, editable: boolean, failed: boolean): HTMLElement {
   const boxes = el('div', 'wl-boxes');
   const used = new Set(wdPlaces(day.left_out));
   const left = el('div', 'card2');
@@ -457,7 +643,7 @@ function wdBoxes(day: WorklogDay, editable: boolean): HTMLElement {
     }
     left.append(line);
   }
-  boxes.append(left, wlCalendar(day));
+  boxes.append(...(failed && items.length === 0 ? [] : [left]), ...(failed && (day.proposal?.meetings ?? []).length === 0 ? [] : [wlCalendar(day)]));
   return boxes;
 }
 
@@ -476,20 +662,25 @@ function wdPane(): HTMLElement {
     pane.append(el('p', 'muted fs13', wd.error === null ? 'Loading the day…' : ''));
     return pane;
   }
-  const running = wdRunning() || day.state === 'proposing';
-  const head = el('div', 'wl-dayhead');
-  head.append(el('h2', '', wlLongDate(day.date)), wlChip(running ? 'proposing' : day.state), el('span', 'wl-total', `${wlOfTarget(day.total_minutes, wlTarget())} · ${wlGap(day.total_minutes, wlTarget())}`));
-  if (day.dismiss_reason !== null) {
-    head.append(el('span', 'muted', wlReasonText(day.dismiss_reason)));
+  const failed = wdFailed();
+  wdDropStaleConfirm(failed);
+  if (failed) {
+    pane.append(wdCauseCard(day));
+  } else {
+    const running = wdRunning() || day.state === 'proposing';
+    const head = el('div', 'wl-dayhead');
+    head.append(el('h2', '', wlLongDate(day.date)), wlChip(running ? 'proposing' : day.state), el('span', 'wl-total', `${wlOfTarget(day.total_minutes, wlTarget())} · ${wlGap(day.total_minutes, wlTarget())}`));
+    if (day.dismiss_reason !== null) {
+      head.append(el('span', 'muted', wlReasonText(day.dismiss_reason)));
+    }
+    pane.append(head);
+    if (running) {
+      pane.append(el('p', 'notline', 'Generating the proposal… The day is read again when the run ends.'));
+    }
   }
-  pane.append(head);
-  if (running) {
-    pane.append(el('p', 'notline', 'Generating the proposal… The day is read again when the run ends.'));
-  }
-  if (day.failure !== null && day.state === 'failed' && !running) {
-    const notice = el('div', 'notline bad wl-failure');
-    notice.append(el('div', '', `The proposal failed: ${day.failure.reason}`), el('pre', 'wl-log', day.failure.log.trimEnd().split('\n').slice(-WD_LOG_LINES).join('\n')), el('div', 'fs12', 'Generate now runs it again.'));
-    pane.append(notice);
+  // The question about several days stays when the chosen one is no longer failed.
+  if (wd.confirm?.kind === 'dismiss-all') {
+    pane.append(wdDismissConfirm(wd.confirm, wd.acting !== null));
   }
   for (const text of [wd.saveError, wd.actionError]) {
     if (text !== null) {
@@ -498,6 +689,9 @@ function wdPane(): HTMLElement {
       notice.textContent = text;
       pane.append(notice);
     }
+  }
+  if (failed) {
+    pane.append(...wdUnderCause(day));
   }
   if (day.proposal?.note) {
     pane.append(el('p', 'muted fs13', day.proposal.note));
@@ -517,8 +711,10 @@ function wdPane(): HTMLElement {
   table.append(thead, tbody);
   const scroll = el('div', 'sk-scroll');
   scroll.append(table);
-  pane.append(scroll);
-  if (wd.rows.length === 0) {
+  if (!failed || wd.rows.length > 0) {
+    pane.append(scroll);
+  }
+  if (!failed && wd.rows.length === 0) {
     pane.append(el('p', 'muted fs13', 'No row.'));
   }
   if (editable) {
@@ -526,7 +722,7 @@ function wdPane(): HTMLElement {
     add.addEventListener('click', () => wdAdd(null));
     pane.append(add);
   }
-  pane.append(wdActs(), wdBoxes(day, editable));
+  pane.append(wdActs(), wdBoxes(day, editable, failed));
   const focus = wd.focus;
   if (focus !== null) {
     wd.focus = null;

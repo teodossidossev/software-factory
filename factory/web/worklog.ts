@@ -44,6 +44,8 @@ function wlDateOf(date: string): Date {
 }
 const wlLongDate = (date: string): string => wlDateOf(date).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 const wlShortDate = (date: string): string => wlDateOf(date).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+const wlDayName = (date: string): string => wlLongDate(date).replace(/ \d+$/, '');
+const wlDayNames = (dates: readonly string[]): string => new Intl.ListFormat('en-GB').format(dates.map(wlShortDate));
 
 const wlOfTarget = (minutes: number, target: number): string => `${wlTime(minutes)} of ${wlTime(target)}`;
 function wlGap(minutes: number, target: number): string {
@@ -74,32 +76,6 @@ function wlApproveConfirm(date: string, confirm: WdConfirm, busy: boolean): HTML
   cancel.addEventListener('click', closeWorklogConfirm);
   box.append(el('b', '', `Type ${date} to approve from another device`), input, cancel);
   input.disabled = busy;
-  return box;
-}
-
-function wlDismissConfirm(confirm: WdConfirm, busy: boolean): HTMLElement {
-  const box = wlConfirmBox('Dismiss the day');
-  const reasons = el('div', 'wl-reasons');
-  for (const [reason, text] of WL_REASONS) {
-    const label = el('label', 'choice');
-    const radio = el('input');
-    radio.type = 'radio';
-    radio.name = 'wl-reason';
-    radio.value = reason;
-    radio.checked = confirm.reason === reason;
-    radio.dataset.wl = `reason:${reason}`;
-    radio.addEventListener('change', () => {
-      confirm.reason = reason;
-    });
-    label.append(radio, document.createTextNode(` ${text}`));
-    reasons.append(label);
-  }
-  const ok = button('btn small danger', wd.acting === 'dismiss' ? 'Dismissing…' : 'Dismiss day', { wl: 'dismiss-ok' });
-  ok.disabled = busy;
-  ok.addEventListener('click', () => void wdAction('dismiss'));
-  const cancel = button('btn small', 'Cancel', { wl: 'confirm-cancel' });
-  cancel.addEventListener('click', closeWorklogConfirm);
-  box.append(el('b', '', 'Dismiss the day?'), reasons, el('span', 'muted fs13', 'Nothing is written to Jira.'), ok, cancel);
   return box;
 }
 
@@ -213,6 +189,9 @@ const wlOn = (): boolean => wl.list?.settings.on === true;
 const wlIsOpen = (dayState: WorklogDayState): boolean => dayState === 'pending' || dayState === 'failed' || dayState === 'partly_logged';
 const wlControl = (key: string): HTMLElement | undefined => [...byId('worklog').querySelectorAll<HTMLElement>('[data-wl]')].find((node) => node.dataset.wl === key);
 const wlTarget = (): number => wl.list?.settings.day_minutes ?? 480;
+const wlWaiting = (): readonly string[] => wl.list?.waiting ?? [];
+// While a run is at work or a day waits for its turn, no other run starts.
+const wlHeld = (): boolean => wl.list === null || wl.list.running !== null || wlWaiting().length > 0;
 
 async function refreshWorklog(): Promise<void> {
   wl.load += 1;
@@ -338,19 +317,35 @@ function wlSync(): void {
   }
 }
 
-function wlDayItem(day: WorklogDaySummary, selected: string | null): HTMLElement {
+// The day at work has no summary, because the list gives its date alone.
+function wlDayItem(date: string, day: WorklogDaySummary | null): HTMLElement {
   const item = el('li');
-  const pick = button(`wl-dayitem${day.date === selected ? ' on' : ''}`, undefined, { wl: `day:${day.date}` });
-  if (day.date === selected) {
+  const pick = button(`wl-dayitem${date === wl.selected ? ' on' : ''}`, undefined, { wl: `day:${date}` });
+  if (date === wl.selected) {
     pick.setAttribute('aria-current', 'true');
   }
-  pick.append(el('span', 'wl-date', wlShortDate(day.date)), el('span', 'wl-total', wlOfTarget(day.total_minutes, wlTarget())), wlChip(day.state));
-  if (day.dismiss_reason !== null) {
-    pick.append(el('span', 'wl-reason muted', wlReasonText(day.dismiss_reason)));
+  pick.append(el('span', 'wl-date', wlShortDate(date)));
+  if (day === null) {
+    pick.append(wlChip('proposing'));
+  } else {
+    pick.append(el('span', 'wl-total', wlOfTarget(day.total_minutes, wlTarget())), wlWaiting().includes(date) ? el('span', 'wl-chip', 'waits its turn') : wlChip(day.state));
+    if (day.dismiss_reason !== null) {
+      pick.append(el('span', 'wl-reason muted', wlReasonText(day.dismiss_reason)));
+    }
   }
-  pick.addEventListener('click', () => wlSelect(day.date));
+  pick.addEventListener('click', () => wlSelect(date));
   item.append(pick);
   return item;
+}
+
+// The day at work stands among the open days in its place by date, and does not count with them.
+function wlOpenItems(list: WorklogList): HTMLElement[] {
+  const running = list.running?.date;
+  const days = list.open.filter((day) => day.date !== running).map((day): [string, WorklogDaySummary | null] => [day.date, day]);
+  if (running !== undefined) {
+    days.push([running, null]);
+  }
+  return days.sort(([a], [b]) => (a < b ? -1 : 1)).map(([date, day]) => wlDayItem(date, day));
 }
 
 function wlSelect(date: string): void {
@@ -368,12 +363,8 @@ function wlSide(list: WorklogList): HTMLElement {
   title.append(el('span', 'n', String(list.open.length)));
   const days = el('ul', 'wl-days');
   days.dataset.wl = 'open';
-  if (list.open.length === 0) {
-    days.append(el('li', 'muted fs13', 'No day waits for approval.'));
-  }
-  for (const day of list.open) {
-    days.append(wlDayItem(day, wl.selected));
-  }
+  const items = wlOpenItems(list);
+  days.append(...(items.length === 0 ? [el('li', 'muted fs13', 'No day waits for approval.')] : items));
   const fold = button('linkish wl-fold', `${wl.historyOpen ? '▾' : '▸'} History (${list.history.length})`, { wl: 'history' });
   fold.setAttribute('aria-expanded', String(wl.historyOpen));
   fold.addEventListener('click', () => {
@@ -387,7 +378,7 @@ function wlSide(list: WorklogList): HTMLElement {
     history.append(el('li', 'muted fs13', 'No closed day in the last 30 days.'));
   }
   for (const day of list.history) {
-    history.append(wlDayItem(day, wl.selected));
+    history.append(wlDayItem(day.date, day));
   }
   side.append(title, days, fold, history);
   return side;
@@ -396,10 +387,9 @@ function wlSide(list: WorklogList): HTMLElement {
 // An omitted date lets the server pick the previous working day.
 // The server accepts a run for a pending, failed or missing day.
 function wlGenerateButton(): HTMLButtonElement {
-  const list = wl.list;
   const node = button('btn', wdRunning() ? 'Generating…' : 'Generate now', { wl: 'generate' });
   const closed = wd.day !== null && wd.date === wd.day.date && !wlIsOpen(wd.day.state);
-  node.disabled = list === null || !list.settings.on || list.running !== null || wdPending() || wd.acting !== null || closed;
+  node.disabled = !wlOn() || wlHeld() || wdPending() || wd.acting !== null || closed;
   node.setAttribute('title', closed ? 'A closed day is not proposed again' : wd.date === null ? 'Propose the previous working day' : `Propose ${wd.date} again; the rows you edited or added and those in Jira stay`);
   node.addEventListener('click', () => void wdAction('run'));
   return node;
@@ -455,7 +445,10 @@ function renderWorklog(): void {
     card.append(el('h3', '', 'The worklog is off'), words);
     body.append(card);
   } else {
-    tools.append(wlGenerateButton());
+    // A failed day has its own buttons for a run.
+    if (!wdFailed()) {
+      tools.append(wlGenerateButton());
+    }
     body.append(wlSide(list), wdPane());
   }
   tools.append(settingsLink('settings'));

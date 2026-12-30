@@ -517,9 +517,21 @@ const SKILLS: SkillsPayload = {
 const SKILL_TEXT: SkillText ={ name: 'fixture-skill', text: '# Fixture skill\n\nWhat the fixture skill says.\n', truncated: false };
 
 const WORKLOG_DAY_SUMMARY: WorklogDaySummary = { date: '2026-12-09', state: 'pending', total_minutes: 480, rows: 2, dismiss_reason: null, failure_reason: null };
+// The days before it failed because the factory is signed out of Jira.
+const SIGNED_OUT = 'The MCP server "atlassian" is not connected (needs-auth): sign in to it in Claude Code (/mcp in an interactive session), then run again.';
+const WORKLOG_FAILURE = { reason: 'The command exited with code 1; its log says why. Fix it and run the day again.', log: `${SIGNED_OUT}\n[exit code 1]\n` };
+const WORKLOG_FAILED_DAYS: readonly WorklogDay[] = ['2026-12-03', '2026-12-04', '2026-12-07', '2026-12-08'].map((date) => ({
+  date, state: 'failed', proposal: null, rows: [], left_out: [], dismiss_reason: null, failure: WORKLOG_FAILURE, corrections: [], total_minutes: 0,
+}));
 const WORKLOG: WorklogList = {
   settings: { on: true, command: 'propose.sh', command_default: true, day_minutes: 480, site: null, hook: null, jira_account_id: null, command_ok: true, command_problem: null },
-  open: [WORKLOG_DAY_SUMMARY], history: [], running: null,
+  open: [
+    ...WORKLOG_FAILED_DAYS.map(({ date, state }): WorklogDaySummary => ({
+      date, state, total_minutes: 0, rows: 0, dismiss_reason: null, failure_reason: WORKLOG_FAILURE.reason, cause: { id: '5a0c1f7e2b9d4c36', line: SIGNED_OUT, server: 'atlassian' },
+    })),
+    WORKLOG_DAY_SUMMARY,
+  ],
+  history: [], running: null, waiting: [],
 };
 const WORKLOG_DAY: WorklogDay = {
   date: '2026-12-09', state: 'pending', proposal: { meetings: [{ start: at('10:00', '2026-12-09'), end: at('10:30', '2026-12-09'), title: 'Stand-up', issue: 'FIX-2', status: 'not_logged' }], note: null },
@@ -625,7 +637,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/skills/fixture-skill': () => SKILL_TEXT,
     '/api/checks': () => CHECKS,
     '/api/worklog': () => WORKLOG,
-    [`/api/worklog/${WORKLOG_DAY.date}`]: () => WORKLOG_DAY,
+    ...Object.fromEntries([...WORKLOG_FAILED_DAYS, WORKLOG_DAY].map((day) => [`/api/worklog/${day.date}`, () => day])),
     [`/api/tickets/${WS}/SF-4/page`]: () => TICKET_PAGE,
     [`/api/tickets/${WS}/SF-4/planner`]: () => ({ session: null, prototypes: [] }),
   };

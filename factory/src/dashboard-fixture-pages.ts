@@ -85,7 +85,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [SYMPHONY_EDIT_PAGE, { selector: '#workflow-file:has(.wy-layer li[data-line="2"] .ln):has([data-wfe="check"]):has([data-wfe="save"]) .fm-bar .acts p', text: 'Running jobs keep the workflow they started with.' }],
   [NEW_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name):has(legend) .nt-choice', min: 4 }],
   [IMPORT_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' }],
-  ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Approve' }, { selector: '.dg-brief .dg-sec' }]],
+  ['#digest', [{ selector: '#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]', text: 'Open Worklog' }, { selector: '.dg-brief .dg-sec' }]],
   // The three reads come apart, so one selector asks for the charts of the first beside both parts of the second and a row of the third.
   ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn):has(.wt-rows > li) .st-jobtable tbody tr', min: 2 }],
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
@@ -95,7 +95,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#settings/checks', { selector: '#set-checks-body:has(.ck-sec + .ck-sec code) .ck-kind', min: 3 }],
   ['#settings/digest', { selector: '#set-digest #digest-at', value: true }],
   ['#settings/worklog', { selector: '#set-worklog #worklog-hours', value: true }],
-  ['#worklog', { selector: '.wl-dayitem' }],
+  // The card comes with the list and the chosen day, and its button for all of them with the days of one cause.
+  ['#worklog', { selector: '#worklog .wl-cause:has([data-wl="run-all"]) h3', text: 'the factory is signed out of Jira' }],
   [`#${WS}/SF-4/ticket`, { selector: '#tk-check p.muted', text: 'gpt-5.6-codex · 2 min' }],
   ['#new-ticket', { selector: '#new-ticket form:has(#ticket-workflows .nt-err) #new-ticket-checker', text: 'Claude' }],
   // Wait for both comment groups and the design rationales in the opened Review results.

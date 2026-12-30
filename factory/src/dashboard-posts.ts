@@ -111,14 +111,18 @@ const BODIES = {
       on: z.boolean().optional(), command: z.string().optional(), day_minutes: z.number().optional(), site: z.string().optional(), hook: z.string().optional(),
       jira_account_id: z.string().optional(),
     }).refine((body) => Object.keys(body).length > 0) },
-  'worklog-run': { shape: '{"date"?: "YYYY-MM-DD"}', schema: z.strictObject({ date: z.string().optional() }) },
+  'worklog-run': {
+    shape: '{"date"?: "YYYY-MM-DD"} | {"dates": ["YYYY-MM-DD", ...]} with at least one day and none twice',
+    schema: z.union([z.strictObject({ date: z.string().optional() }), z.strictObject({ dates: z.array(z.string()).min(1).refine((dates) => new Set(dates).size === dates.length) })]),
+  },
   // Let the worklog service validate row values so it can name the row and field.
   'worklog-rows': {
     shape: '{"rows": [{"id"?: string, "issue": string, "minutes": number, "comment": string, "kind": "task" | "meeting", "deleted"?: boolean, "from_left_out"?: number}, ...]}',
     schema: z.strictObject({ rows: z.array(z.strictObject(Object.fromEntries(['id', 'issue', 'minutes', 'comment', 'kind', 'deleted', 'from_left_out'].map((key) => [key, z.unknown().optional()])))) }),
   },
   'worklog-approve': { shape: '{"confirm"?: string}', schema: z.strictObject({ confirm: z.string().optional() }) },
-  'worklog-dismiss': { shape: `{"reason": ${DISMISS_REASONS.map((reason) => `"${reason}"`).join(' | ')}}`, schema: z.strictObject({ reason: z.enum(DISMISS_REASONS) }) },
+  // With failed, the day is dismissed only while it is failed.
+  'worklog-dismiss': { shape: `{"reason": ${DISMISS_REASONS.map((reason) => `"${reason}"`).join(' | ')}, "failed"?: true}`, schema: z.strictObject({ reason: z.enum(DISMISS_REASONS), failed: z.literal(true).optional() }) },
 };
 type SetupRoute = keyof typeof BODIES;
 const setupBody = (route: SetupRoute): { route: SetupRoute; shape: string } => ({ route, shape: BODIES[route].shape });
@@ -311,10 +315,10 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       ((parsed) => (parsed.success ? () => then(parsed.data) : undefined))(schema.safeParse(data));
     const calls = {
       settings: (data: unknown, remote: boolean) => checked(BODIES['worklog-settings'].schema, (body) => log.saveSettings(body, remote))(data),
-      run: checked(BODIES['worklog-run'].schema, (body) => log.start(body.date)),
+      run: checked(BODIES['worklog-run'].schema, (body) => log.start('dates' in body ? body.dates : body.date)),
       rows: checked(BODIES['worklog-rows'].schema, (body) => log.rows(date, body.rows)),
       approve: checked(BODIES['worklog-approve'].schema, () => log.approve(date)),
-      dismiss: checked(BODIES['worklog-dismiss'].schema, (body) => log.dismiss(date, body.reason)),
+      dismiss: checked(BODIES['worklog-dismiss'].schema, (body) => log.dismiss(date, body.reason, body.failed)),
     };
     return {
       ...setupBody(`worklog-${action}`), refreshSetup: true, call: calls[action],

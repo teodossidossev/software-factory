@@ -2049,6 +2049,8 @@ interface WorklogDaySummary {
   rows: number;
   dismiss_reason: WorklogDismissReason | null;
   failure_reason: string | null;
+  // Only on a failed day. Days with the same id failed for the same reason. server needs a sign-in.
+  cause?: { id: string; line: string; server: string | null };
 }
 interface WorklogRunning {
   date: string;
@@ -2059,6 +2061,8 @@ interface WorklogList {
   open: WorklogDaySummary[];
   history: WorklogDaySummary[];
   running: WorklogRunning | null;
+  // The failed days of open whose turn to run has not come.
+  waiting?: string[];
 }
 interface WorklogJira {
   issue: string;

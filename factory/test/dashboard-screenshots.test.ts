@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { PACKAGE_ROOT } from '../src/package-root.js';
 import {
-  browserMount, CaptureAborted, capturedSince, captureSandboxArgs, changedPathsOf, chromePath, dashboardEligiblePaths, dashboardHashes, dashboardLabels, INSTALLED_MAPPING, PAGE_TIMEOUT_MS, type PageReadiness, PAGES,
+  browserMount, CaptureAborted, capturedSince, captureSandboxArgs, changedPathsOf, chromePath, dashboardEligiblePaths, dashboardHashes, dashboardLabels, INSTALLED_MAPPING, PAGE_TIMEOUT_MS, type PageReadiness, PAGES, type Readiness,
   publishedSince, screenshotsApply, installMount, screenshotsReady, sweepScratch, verifiedScreenshots,
 } from '../src/dashboard-screenshots.js';
 import { captureDashboard } from '../src/dashboard-capture-host.js';
@@ -786,14 +786,19 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   const mr = PAGES.get('#fixture/SF-1/mr')!;
   assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6' }]), true);
   assert.equal(holds(mr, [{ selectors: ['#mrActions .approved-commit'], text: 'a1b2c3d4e5f6', drawn: false }]), false);
-  // The Digest: once the Worklog's Approve is in Waits on you (the worklog read after the digest);
-  // a page from before it, once its Brief's first section is drawn.
+  // The Digest: once the Worklog's row with its failed days is in Waits on you (the worklog read after
+  // the digest); a page from before it, once its Brief's first section is drawn.
   const digest = PAGES.get('#digest')!;
-  const approve: Modelled = { selectors: ['#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]'], text: 'Approve' };
-  assert.equal(holds(digest, [approve]), true);
-  assert.equal(holds(digest, [{ ...approve, text: 'Open Worklog' }]), false);
+  const worklogRow: Modelled = { selectors: ['#digest .dg-waits .dg-wait-worklog [data-wl="digest-link"]'], text: 'Open Worklog' };
+  assert.equal(holds(digest, [worklogRow]), true);
+  assert.equal(holds(digest, [{ ...worklogRow, text: 'Approve' }]), false);
   assert.equal(holds(digest, []), false);
   assert.equal(holds(digest, [{ selectors: ['.dg-brief .dg-sec'], text: 'Yesterday' }]), true);
+  // The Worklog: once the card of the failed days says their cause.
+  const worklog = PAGES.get('#worklog') as Readiness;
+  const cause = (text: string): Modelled => ({ selectors: [worklog.selector], text });
+  assert.equal(holds(worklog, [cause('4 days failed for one reason: the factory is signed out of Jira.')]), true);
+  assert.equal(holds(worklog, [cause('4 days failed for one reason: no calendar today')]), false);
 });
 
 // Why the real capture test skips.
@@ -1214,6 +1219,14 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual(board.filter((row) => row.title?.includes('garden')).map((row) => [row.workspace, row.state, row.home_user_only]).sort(), [
     ['fixture', 'handed_over', false], ['fixture', 'ready_for_human_review', false], ['software-factory', 'needs_human', false], ['software-factory', 'needs_human', true],
   ]);
+  // The Worklog: each open day can be read, the four that failed for one reason before the one that waits.
+  const { open } = jsonOf('/api/worklog') as WorklogList;
+  assert.deepEqual(open.map((day) => [day.state, day.cause?.server]), [...Array.from({ length: 4 }, () => ['failed', 'atlassian']), ['pending', undefined]]);
+  assert.equal(new Set(open.slice(0, 4).map((day) => day.cause!.id)).size, 1);
+  for (const { date, state } of open) {
+    const read = jsonOf(`/api/worklog/${date}`) as WorklogDay;
+    assert.deepEqual([read.date, read.state], [date, state]);
+  }
   const plans = (streamEvents(null).find(({ event }) => event === 'tickets')!.data as TicketsPayload).tickets;
   assert.deepEqual(plans.filter((row) => row.planner_waiting_since !== null).map((row) => row.title.includes('garden')), [true]);
   assert.deepEqual(['paused', 'failed', 'completed', 'pushed'].filter((state) => !board.some((row) => row.state === state)), []);

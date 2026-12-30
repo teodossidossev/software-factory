@@ -1709,7 +1709,16 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 .wl-dayhead { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
 .wl-dayhead h2 { margin: 0; font-size: 18px; }
 .wl-dayhead .wl-total { color: var(--muted); font-variant-numeric: tabular-nums; }
-.wl-failure { display: grid; gap: 4px; }
+/* Why the chosen day failed, once for every day with this cause. The buttons go under the words where
+   both do not fit in one row. */
+.wl-cause { display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center; min-width: 0; padding: 12px 14px; background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--del); border-radius: var(--radius); }
+.wl-cause-text { flex: 1 1 320px; min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
+.wl-cause-text h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.wl-cause-text p { margin: 0; }
+.wl-cause-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.wl-logfold { margin-block: 8px; min-width: 0; }
+.wl-logfold summary { width: fit-content; cursor: pointer; font-size: 13px; color: var(--accent); }
+.wl-logfold p { margin: 6px 0; overflow-wrap: anywhere; }
 .wl-log { margin: 0; max-height: 240px; overflow: auto; font: 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .wl-table { border-collapse: collapse; width: 100%; font-size: 13px; }
 .wl-table th, .wl-table td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
@@ -1791,7 +1800,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   :is(input, select, textarea) { font-size: 16px !important; }
   /* The layer behind such a field has the same letters. */
   .wy-text { font-size: 16px; }
-  .wy-fold > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
+  :is(.wy-fold, .wl-logfold) > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
 }
 
 /* What stands in the top bar (web/header.ts): the name, the pages as links, Settings and its menu,

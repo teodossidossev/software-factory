@@ -1,6 +1,7 @@
 // Runs daily worklog proposals and approves Jira writes for sf serve.
 // Proposals run in the background. Approval answers after it saves the write results.
 // Recovery marks writes from an interrupted approval as uncertain so a retry checks Jira first.
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -48,6 +49,9 @@ export interface DaySummary {
   rows: number;
   dismiss_reason: DismissReason | null;
   failure_reason: string | null;
+  // Only on a failed day. Days with the same saved reason and log have the same id. line is the text to
+  // show, and server names an MCP server that needs a sign-in.
+  cause?: { id: string; line: string; server: string | null };
 }
 
 export interface WorklogList {
@@ -55,6 +59,8 @@ export interface WorklogList {
   open: DaySummary[];
   history: DaySummary[];
   running: { date: string; started_at: string } | null;
+  // The failed days whose turn to run has not come, in their order. They are among the open days too.
+  waiting: string[];
 }
 
 export interface SettingsInput {
@@ -66,10 +72,24 @@ export interface SettingsInput {
   jira_account_id?: string | undefined;
 }
 
+// The lines that runProposal adds to a command's log.
+const FACTORY_LOG_LINE = /^\[(?:exit code \d+|ended by \w+|not started: .*|a process of the command's group did not end after SIGKILL|the log's start is cut: .*)\]$/;
+// The line of checkServers in scripts/worklog/activity.mjs for a server that needs a sign-in.
+const SIGN_IN_LINE = /^The MCP server "([\w-]+)" is not connected \(needs-auth\): sign in to it in Claude Code \(\/mcp in an interactive session\), then run again\.$/;
+
+function failureCause({ reason, log }: NonNullable<Day['failure']>): NonNullable<DaySummary['cause']> {
+  const line = log.split('\n').map((each) => each.trim()).findLast((each) => each !== '' && !FACTORY_LOG_LINE.test(each)) ?? reason;
+  return { id: createHash('sha256').update(JSON.stringify([reason, log])).digest('hex').slice(0, 16), line, server: SIGN_IN_LINE.exec(line)?.[1] ?? null };
+}
+
 const summary = (day: Day): DaySummary => ({
   date: day.date, state: day.state, total_minutes: totalMinutes(day), rows: day.rows.filter((row) => !row.deleted).length,
   dismiss_reason: day.dismiss_reason, failure_reason: day.failure?.reason ?? null,
+  ...(day.state === 'failed' && day.failure !== null ? { cause: failureCause(day.failure) } : {}),
 });
+
+// Whether the error concerns one day alone: a run of several days leaves that day as it is and goes on.
+const refusesDay = (error: unknown): boolean => error instanceof FactoryError && ['invalid_date', 'day_not_found', 'day_not_open', 'day_busy'].includes(error.code);
 
 async function commandProblem(path: string): Promise<string | null> {
   try {
@@ -109,6 +129,16 @@ export function checkRunDate(date: string, now: Date): string {
   return date;
 }
 
+// The one place for a run. It is taken before the day's record says proposing and given back after the
+// day ended, so no other run gets in. turn changes in the queue step that writes the record.
+interface RunSlot {
+  date: string;
+  started_at: string;
+  turn: 'next' | 'now' | 'over';
+  abort: AbortController;
+  done: Promise<void>;
+}
+
 export class Worklog {
   readonly store: WorklogStore;
   readonly #stateDir: string;
@@ -118,7 +148,9 @@ export class Worklog {
   readonly #onChange: (() => void) | undefined;
   readonly #run: RunCommand;
   readonly #write: Pick<WorklogOptions, 'claudePath' | 'model' | 'writeSession'>;
-  #running: { date: string; started_at: string; abort: AbortController; done: Promise<void> } | null = null;
+  #running: RunSlot | null = null;
+  // The days of one request whose turn has not come. No other run starts while it holds one.
+  #waiting: string[] = [];
   // Change only inside the store queue so recovery can tell which writes are active.
   readonly #writing = new Map<string, AbortController>();
 
@@ -134,16 +166,18 @@ export class Worklog {
   }
 
   get running(): boolean {
-    return this.#running !== null;
+    return this.#running !== null || this.#waiting.length > 0;
   }
 
   get writing(): boolean {
     return this.#writing.size > 0;
   }
 
-  // Waits for the active proposal, if any.
+  // Waits until no proposal is at work and no day waits for its turn.
   async settled(): Promise<void> {
-    await this.#running?.done;
+    while (this.running) {
+      await this.#running?.done;
+    }
   }
 
   #changed(): void {
@@ -174,13 +208,20 @@ export class Worklog {
 
   async list(): Promise<WorklogList> {
     const now = this.#now();
-    const days = await this.store.list();
-    const running = this.#running;
+    // In the queue no record changes between the days and the turns that are read here.
+    const { days, running, turns } = await this.store.serial(async () => {
+      const saved = await this.store.list();
+      const slot = this.#running;
+      return { days: saved, running: slot?.turn === 'now' ? slot : null, turns: [...(slot?.turn === 'next' ? [slot.date] : []), ...this.#waiting] };
+    });
+    // A day dismissed while it waits keeps its place until its turn, which then passes it over.
+    const waiting = turns.filter((date) => days.some((day) => day.date === date && day.state === 'failed'));
     return {
       settings: await this.settings(),
       open: days.filter((day) => OPEN_STATES.includes(day.state)).map(summary),
       history: days.filter((day) => !OPEN_STATES.includes(day.state) && day.state !== 'proposing' && daysBetween(dateOf(day.date)!, now) <= HISTORY_DAYS).reverse().map(summary),
       running: running === null ? null : { date: running.date, started_at: running.started_at },
+      waiting,
     };
   }
 
@@ -237,38 +278,72 @@ export class Worklog {
   }
 
   // Returns when proposing is saved. The command runs in the background.
-  async start(date?: string): Promise<{ date: string; state: 'proposing' }> {
-    return (await this.#start(date, false))!;
+  // Several days run one after the other, and the answer names the first that started. Each must be failed.
+  async start(days?: string | readonly string[]): Promise<{ date: string; state: 'proposing' }> {
+    this.#requireFree();
+    if (days === undefined || typeof days === 'string') {
+      return (await this.#start(days, 'open'))!;
+    }
+    this.#waiting = [...days];
+    return this.#startWaiting();
   }
 
   // Return null for a recorded day. Check for the record inside the same queue step as the claim.
-  startNew(date: string): Promise<{ date: string; state: 'proposing' } | null> {
-    return this.#start(date, true);
+  async startNew(date: string): Promise<{ date: string; state: 'proposing' } | null> {
+    this.#requireFree();
+    return this.#start(date, 'new');
   }
 
-  async #start(date: string | undefined, newOnly: boolean): Promise<{ date: string; state: 'proposing' } | null> {
-    if (this.#running !== null) {
-      throw new FactoryError('run_busy', `The worklog of ${this.#running.date} is being proposed; one run at a time. Wait for it to end.`);
+  #requireFree(): void {
+    const busy = this.#running?.date ?? this.#waiting[0];
+    if (busy !== undefined) {
+      throw new FactoryError('run_busy', `The worklog of ${busy} is being proposed; one run at a time. Wait for it to end.`);
     }
+  }
+
+  // Starts the first waiting day that is still failed and fit for a run, and passes over the others.
+  // Throws the first refusal when there is none. Any other error ends the waiting of the rest.
+  // The slot is claimed before the first await, so no other run gets between two days.
+  async #startWaiting(): Promise<{ date: string; state: 'proposing' }> {
+    const waiting = this.#waiting;
+    let refusal: unknown;
+    for (let date = waiting.shift(); date !== undefined; date = waiting.shift()) {
+      try {
+        return (await this.#start(date, 'failed'))!;
+      } catch (error) {
+        if (!refusesDay(error)) {
+          waiting.length = 0;
+          throw error;
+        }
+        refusal ??= error;
+      }
+    }
+    throw refusal;
+  }
+
+  // Call through requireFree or startWaiting, in the same step.
+  async #start(date: string | undefined, takes: 'open' | 'new' | 'failed'): Promise<{ date: string; state: 'proposing' } | null> {
     const now = this.#now();
     const target = date ?? localDate(workdayBefore(now));
-    const abort = new AbortController();
     let finish!: () => void;
-    const claim = { date: target, started_at: now.toISOString(), abort, done: new Promise<void>((resolve) => { finish = resolve; }) };
-    this.#running = claim;
+    const slot: RunSlot = { date: target, started_at: now.toISOString(), turn: 'next', abort: new AbortController(), done: new Promise<void>((resolve) => { finish = resolve; }) };
+    this.#running = slot;
     let command: string;
     try {
       checkRunDate(target, now);
       command = (await this.#requireOn()).command;
       const claimed = await this.store.serial(async () => {
         const day = await this.store.read(target);
-        if (newOnly && day !== undefined) {
+        if (takes === 'new' && day !== undefined) {
           return false;
         }
-        if (day !== undefined) {
+        if (takes === 'failed') {
+          await this.#openDay(target, ['failed'], 'a run of several days takes', true);
+        } else if (day !== undefined) {
           await this.#openDay(target, RUN_STATES, 'a run takes', true);
         }
         await this.store.writeDay(day === undefined ? newDay(target, now) : { ...day, state: 'proposing', run_started_at: now.toISOString(), updated_at: now.toISOString() });
+        slot.turn = 'now';
         return true;
       });
       if (!claimed) {
@@ -282,18 +357,27 @@ export class Worklog {
       throw error;
     }
     this.#changed();
-    void this.#propose(command, target, abort.signal).catch((error: unknown) => console.error(error)).finally(() => {
+    void this.#propose(command, slot).catch((error: unknown) => console.error(error)).finally(() => {
       this.#running = null;
+      if (this.#waiting.length > 0) {
+        void this.#startWaiting().catch((error: unknown) => {
+          if (!refusesDay(error)) {
+            console.error(error);
+          }
+          this.#changed();
+        });
+      }
       finish();
       this.#changed();
     });
     return { date: target, state: 'proposing' };
   }
 
-  async #propose(command: string, date: string, signal: AbortSignal): Promise<void> {
+  async #propose(command: string, slot: RunSlot): Promise<void> {
+    const { date } = slot;
     let outcome: RunOutcome;
     try {
-      outcome = await this.#run(command, date, { stateDir: this.#stateDir, configDir: this.#configDir, signal });
+      outcome = await this.#run(command, date, { stateDir: this.#stateDir, configDir: this.#configDir, signal: slot.abort.signal });
     } catch (error) {
       outcome = { ok: false, reason: `The run failed inside the factory: ${error instanceof Error ? error.message : String(error)}`, log: '' };
     }
@@ -303,6 +387,7 @@ export class Worklog {
       await this.store.writeDay(outcome.ok
         ? { ...withProposal(day, outcome.proposal, now), run_log: outcome.log }
         : { ...day, state: 'failed', run_started_at: null, failure: { reason: outcome.reason, log: outcome.log }, run_log: outcome.log, updated_at: now.toISOString() });
+      slot.turn = 'over';
     });
   }
 
@@ -391,11 +476,12 @@ export class Worklog {
     return dayView(day);
   }
 
-  async dismiss(date: string, reason: string): Promise<DayView> {
+  // onlyFailed refuses a day that is no longer failed.
+  async dismiss(date: string, reason: string, onlyFailed = false): Promise<DayView> {
     if (!(DISMISS_REASONS as readonly string[]).includes(reason)) {
       throw new FactoryError('invalid_request', `The reason must be ${DISMISS_REASONS.join(', ')}.`);
     }
-    return this.#close(date, OPEN_STATES, 'dismiss takes', { state: 'dismissed', dismiss_reason: reason as DismissReason });
+    return this.#close(date, onlyFailed ? ['failed'] : OPEN_STATES, onlyFailed ? 'this request dismisses' : 'dismiss takes', { state: 'dismissed', dismiss_reason: reason as DismissReason });
   }
 
   async #close(date: string, states: readonly DayState[], what: string, change: Pick<Day, 'state' | 'dismiss_reason'>): Promise<DayView> {
@@ -455,8 +541,9 @@ export class Worklog {
     });
   }
 
-  // Signals active work. A later recovery handles any state left on disk.
+  // Signals active work. A later recovery handles any state left on disk. The waiting days stay failed.
   close(): void {
+    this.#waiting.length = 0;
     this.#running?.abort.abort();
     for (const stop of this.#writing.values()) {
       stop.abort();

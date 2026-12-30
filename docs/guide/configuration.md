@@ -410,10 +410,12 @@ An unknown key makes the whole file invalid, as everywhere in this file.
 whether or not a workspace follows the digest, it proposes the previous working day (Monday's run
 proposes Friday). A day missed (the machine was off) is caught up: each check proposes the oldest
 working day without a record, from the working day before the switch-on date or 10 working days
-back, whichever is later, up to the previous working day. One run at a time. **Generate now**
-(`sf worklog run [YYYY-MM-DD]`, a Monday to Friday before today and at most 60 days ago) proposes a
-pending or failed day again: the rows you edited or added and the rows already in Jira stay, the
-untouched proposed rows, the left out items and the meetings are replaced.
+back, whichever is later, up to the previous working day. One run at a time. **Generate now** proposes
+a pending day again. A failed day has **Run it again** instead, and **Run all** for the days that
+failed for the same reason ([Failed days](worklog.md#failed-days)). `sf worklog run [YYYY-MM-DD]`
+takes both, one day at a time. The day is a Monday to Friday before today and at most 60 days ago. The
+rows you edited or added and the rows already in Jira stay, the untouched proposed rows, the left out
+items and the meetings are replaced.
 
 **The command.** The factory runs `<command> <YYYY-MM-DD>` without a shell, in
 `<state dir>/worklog/`, with the agents' session environment plus `HOME`, `PATH` and the factory's

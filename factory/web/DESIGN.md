@@ -396,9 +396,12 @@ Label example:
 - The job view stays full width with one chronological Stream. All that stands between the head and the row for
   messages scrolls as one page. It opens at its end while the job works, at the decision when the job waits for
   one, otherwise at the top. A reader who scrolled away keeps the place, and a button “New entries” leads to what
-  came since. The row for messages is one line at the lower edge and opens for writing. What the reader does
-  first, a scroll, a key or a click into a field, cancels the move at the opening. Below 768 px only the first row
-  of the head and the tabs stay in sight, and the steps and the facts scroll away with the record.
+  came since. The opening is the first time that the Stream is seen. Going to another tab and back keeps the
+  place, also at the end, and what came meanwhile stands behind the button. When the record could not be read,
+  what comes afterwards counts as new. The row for messages is one line at the lower edge and opens for writing.
+  What the reader does first, a scroll, a key or a click into a field, cancels the move at the opening. Below
+  768 px only the first row of the head and the tabs stay in sight on the Stream, and the steps and the facts
+  scroll away with the record. Changes and Merge request keep the whole head in sight at that width.
 - The Stream shows the work, the decisions and the outcomes. What the factory notes for itself shows only with
   “Show everything”: the tools and their output, tokens, sessions, lists of skills, notifications and plain
   changes of state.

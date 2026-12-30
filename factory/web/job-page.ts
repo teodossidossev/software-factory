@@ -13,16 +13,19 @@ function byIdAs<K extends keyof HTMLElementTagNameMap>(id: string, tag: K): HTML
 // Check for dataset by property because tests do not provide the browser's element classes.
 const hasDataset = (node: Element): node is HTMLElement => 'dataset' in node;
 
-function keepFocus(container: HTMLElement, work: () => void): void {
+// beside is a second container that the same work draws, and that a control can move to.
+function keepFocus(container: HTMLElement, work: () => void, beside: HTMLElement | null = null): void {
   const active = document.activeElement;
-  const data: Readonly<DOMStringMap> = active !== null && active !== undefined && container.contains(active) && hasDataset(active) ? active.dataset ?? {} : {};
+  const inside = active !== null && active !== undefined && (container.contains(active) || beside?.contains(active) === true);
+  const data: Readonly<DOMStringMap> = inside && hasDataset(active) ? active.dataset ?? {} : {};
   const name = ['act', 'goto', 'back', 'tk', 'tktab', 'homenu', 'jobmenu', 'ownSteps', 'ownJump'].find((key) => data[key] !== undefined);
   work();
   if (name !== undefined) {
+    const all = (selector: string): HTMLElement[] => [container, beside].flatMap((node) => (node === null ? [] : [...node.querySelectorAll<HTMLElement>(selector)]));
     const attribute = name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
-    const same = [...container.querySelectorAll<HTMLElement>(`[data-${attribute}]`)].find((node) => node.dataset[name] === data[name]);
+    const same = all(`[data-${attribute}]`).find((node) => node.dataset[name] === data[name]);
     // A step can leave the folded row while its link has the focus.
-    (same ?? (name === 'ownJump' ? container.querySelector<HTMLElement>('[data-own-steps]') : null))?.focus();
+    (same ?? (name === 'ownJump' ? all('[data-own-steps]')[0] : undefined))?.focus({ preventScroll: true });
   }
 }
 
@@ -31,18 +34,67 @@ const STATE_HEAD: Readonly<Record<JobState, string>> = {
   ready_for_human_review: 'Ready for you', handed_over: 'In your checkout', preparing_mr: 'Writing the MR', pushed: 'Pushed', completed: 'Workflow completed', aborted: 'Aborted', failed: 'Failed',
 };
 
-function roundLine(job: JobRow): string {
-  const change = [...(shownDetail()?.history ?? [])].reverse().find((entry) => 'to' in entry && entry.to === job.state);
-  const since = clock(change?.ts ?? job.updated_at);
-  if (outsideRounds(job)) return since === '' ? '' : `Since ${since}`;
-  return `Round ${shownIteration(job)}${since === '' ? '' : `, since ${since}`}`;
+// The stops that ask something. The person decides at every other one. The codes are the canonical ones of
+// src/stops.ts.
+const ASKING_STOPS: readonly string[] = ['workflow_question', 'workflow_edge_question', 'implementer_question', 'escalated'];
+
+// The state in the words of the Board's groups, for a job that the user has to do something about or that
+// has its results. The step in place and its visit stand in the row of steps.
+function groupWords(job: JobRow): string | undefined {
+  switch (job.state) {
+    case 'needs_human':
+      return ASKING_STOPS.includes(job.stop_code ?? '') ? 'Answer: a question for you' : `Decide: ${jobStop(job).reason}`;
+    case 'ready_for_human_review':
+      return 'Review: ready to push';
+    case 'handed_over':
+      return 'Review: in your checkout';
+    case 'completed':
+      return 'Results';
+    default:
+      return undefined;
+  }
 }
 
+const ENDED_STATES: readonly JobState[] = ['completed', 'aborted', 'failed'];
+// An age in one unit. The duration is in milliseconds.
+function ageText(ms: number): string {
+  const minutes = Math.max(0, Math.floor(ms / 60_000));
+  return minutes < 60 ? `${minutes} min` : minutes < 24 * 60 ? `${Math.floor(minutes / 60)} h` : counted(Math.floor(minutes / (24 * 60)), 'day');
+}
+
+// The round with the time that belongs to it: how long a job waits for the user, how long ago one ended,
+// and for every other job since when it is in its state.
+function roundLine(job: JobRow): string {
+  const change = [...(shownDetail()?.history ?? [])].reverse().find((entry) => 'to' in entry && entry.to === job.state && !Number.isNaN(Date.parse(entry.ts)));
+  const at = change?.ts ?? job.updated_at;
+  const round = outsideRounds(job) ? '' : `Round ${shownIteration(job)}`;
+  const waits = WAITING_STATES.includes(job.state);
+  if (waits || ENDED_STATES.includes(job.state)) {
+    const age = Date.now() - Date.parse(at);
+    return [round, Number.isNaN(age) ? '' : waits ? `waits ${ageText(age)}` : `ended ${ageText(age)} ago`].filter((part) => part !== '').join(' · ');
+  }
+  const since = clock(at);
+  return since === '' ? round : round === '' ? `Since ${since}` : `${round}, since ${since}`;
+}
+
+// How long the job has taken, up to its last update when nothing of it runs.
+function elapsedLine(job: JobRow): string {
+  const elapsed = (RUNNING.includes(job.state) ? Date.now() : Date.parse(job.updated_at)) - Date.parse(job.created_at);
+  return Number.isNaN(elapsed) ? ''
+    : WAITING_STATES.includes(job.state) || ENDED_STATES.includes(job.state) ? `took ${dur(elapsed).replace(/ h 0 min$/, ' h')}` : `${dur(elapsed)} since the start`;
+}
+
+// On a phone the steps and the facts scroll away with the record, so there they stand at its beginning.
+const headInRecord = (): boolean => ui.screen === 'stream' && media(NARROW_QUERY);
+let headDrawnInRecord = false;
+
 function renderHead(): void {
-  renderReviewResults();
-  renderRoundCauses();
-  // Until the detail of a job arrives, the panel of the job before it would stand there.
-  renderLastReview();
+  keepPlace(() => {
+    renderReviewResults();
+    renderRoundCauses();
+    // Until the detail of a job arrives, the panel of the job before it would stand there.
+    renderLastReview();
+  });
   const job = shownJob();
   if (job === null) {
     return;
@@ -52,14 +104,11 @@ function renderHead(): void {
   crumbs.setAttribute('aria-label', 'Breadcrumb');
   const backButton = button('linkish back', 'Board', { back: '' });
   backButton.setAttribute('title', 'Back to the board (Esc)');
-  crumbs.append(backButton, el('span', 'muted', '›'), el('span', '', job.ticket));
+  crumbs.append(backButton, el('span', 'muted', '›'), el('span', 'key', job.ticket));
   const t1 = el('div', 't1');
   const title = el('span', 'title', titleOf(job));
   title.setAttribute('title', titleOf(job));
-  t1.append(el('span', 'key', job.ticket), title);
-  if (job.state === 'needs_human' && typeof job.error?.code === 'string') {
-    t1.append(el('span', 'tag', job.error.code));
-  }
+  t1.append(title);
   const switcher = el('div', 'switch tabs');
   switcher.setAttribute('role', 'tablist');
   switcher.setAttribute('aria-label', 'Job screens');
@@ -75,8 +124,6 @@ function renderHead(): void {
   }
   const tools = el('div', 'tools');
   tools.append(...jobMenuControls(shownDetail()?.job ?? null));
-  const running = RUNNING.includes(job.state);
-  const t2 = el('div', 't2');
   const line = el('span', 'sentence');
   // During MR preparation, prefer the detail's label because it can be newer than the board's.
   const followed = shownDetail()?.job;
@@ -86,28 +133,54 @@ function renderHead(): void {
   const newest = followed !== undefined && followed.updated_at >= job.updated_at ? followed : job;
   const named = ownStepSentence(newest);
   line.setAttribute('title', headSentence(named !== undefined ? newest : label === undefined ? job : { ...job, preparation_label: label }, reviewersNow(job, shownDetail())));
-  line.append(el('span', 'dot'), el('b', '', named ?? label ?? STATE_HEAD[job.state] ?? job.state));
-  t2.append(line, el('span', '', roundLine(job)));
-  const [from, to] = [clock(job.progress?.ready_from), clock(job.progress?.ready_to)];
-  if (running && from !== '' && to !== '') {
-    t2.append(el('span', '', `Ready around ${from === to ? from : `${from}–${to}`}`));
-  }
-  if (typeof job.cost_usd === 'number') {
-    t2.append(el('span', '', costWords(job, running)));
-  }
-  const end = running ? Date.now() : Date.parse(job.updated_at);
-  t2.append(el('span', '', `${dur(end - Date.parse(job.created_at))} since the start`), wsChip(job.workspace));
-  t2.append(...dependencyLines(keyOf(job), dependencyGraph(), 'span').lines);
+  line.append(el('span', 'dot'), el('b', '', groupWords(named === undefined ? job : newest) ?? named ?? label ?? STATE_HEAD[job.state] ?? job.state));
   const ownSteps = shownDetail()?.own_steps;
   const strip = ownSteps !== undefined ? [ownStepStrip(ownSteps, newest)] : outsideRounds(job) ? [] : [progressStrip(job, shownDetail())];
-  // The list of steps scrolls in its own frame.
-  const scrolled = $('job-own-steps')?.scrollTop ?? 0;
-  keepFocus(byId('jhead'), () => byId('jhead').replaceChildren(crumbs, t1, tools, t2, ...strip, switcher));
-  const list = $('job-own-steps');
-  if (list !== null) {
-    list.scrollTop = scrolled;
+  const facts = headFacts(job);
+  const views = el('div', 'views');
+  const [head, record] = [byId('jhead'), byId('jhead-record')];
+  headDrawnInRecord = headInRecord();
+  const inRecord = headDrawnInRecord ? [...strip, facts] : [];
+  views.append(switcher, ...(headDrawnInRecord ? [] : [facts]));
+  const draw = (): void => {
+    // The list of steps scrolls in its own frame.
+    const scrolled = $('job-own-steps')?.scrollTop ?? 0;
+    keepFocus(head, () => {
+      head.replaceChildren(crumbs, t1, line, tools, ...(headDrawnInRecord ? [] : strip), views);
+      record.replaceChildren(...inRecord);
+      record.hidden = !headDrawnInRecord;
+    }, record);
+    const list = $('job-own-steps');
+    if (list !== null) {
+      list.scrollTop = scrolled;
+    }
+  };
+  if (headDrawnInRecord || !record.hidden) {
+    keepPlace(draw);
+  } else {
+    draw();
   }
 }
+
+// The facts beside the tabs, with the workspace at the end.
+function headFacts(job: JobRow): HTMLElement {
+  const running = RUNNING.includes(job.state);
+  const [from, to] = [clock(job.progress?.ready_from), clock(job.progress?.ready_to)];
+  const facts = el('div', 't2');
+  facts.append(...[
+    roundLine(job),
+    running && from !== '' && to !== '' ? `Ready around ${from === to ? from : `${from}–${to}`}` : '',
+    typeof job.cost_usd === 'number' ? costWords(job, running) : '',
+    elapsedLine(job),
+  ].filter((text) => text !== '').map((text) => el('span', '', text)), ...dependencyLines(keyOf(job), dependencyGraph(), 'span').lines, wsChip(job.workspace));
+  return facts;
+}
+
+window.addEventListener('resize', () => {
+  if (shownJob() !== null && headInRecord() !== headDrawnInRecord) {
+    renderHead();
+  }
+});
 
 const mrAvailable = (): boolean => shownDetail()?.mr === true;
 
@@ -532,6 +605,31 @@ async function settleUnknown(key: string): Promise<void> {
     renderComposer();
   }
   renderBoard();
+}
+
+const MR_CONFIRMS: readonly string[] = ['approve', 'mr-create', 'mr-merge', 'archive'];
+// An open confirmation stands in the slot of the Merge request screen when that screen asks, otherwise at
+// the end of the record, right above the message row. Closed, it waits in the composer. Keep the element,
+// because a redraw of the Merge request screen detaches it before it can be placed again.
+let confirmBox: HTMLElement | null = null;
+function placeConfirm(): void {
+  const confirm = (confirmBox ??= byId('confirm'));
+  if (state.confirm === null) {
+    if (confirm.parentNode !== byId('composer')) {
+      byId('planner-copy-text').after(confirm);
+    }
+    return;
+  }
+  const slot = (ui.screen === 'mr' && MR_CONFIRMS.includes(state.confirm.action) ? $('mrConfirmSlot') : null) ?? byId('stream-confirm-slot');
+  if (confirm.parentNode === slot) {
+    return;
+  }
+  slot.append(confirm);
+  // A question that waits for its answer comes into sight, also after a change of tabs.
+  if (streamShown()) {
+    endOpening();
+    bringToView(confirm);
+  }
 }
 
 function openConfirm(action: string): void {

@@ -3,7 +3,7 @@
 // The fixture builds the Workflow page's data from the package's workflows/classic.yaml.
 // The fixture worker requires WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
-import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT } from './dashboard-fixture-streams.js';
+import { ANSWER_SAVED_AT, ANSWER_SAVED_MESSAGE, at, CAP_ASKED_AT, CAP_QUESTION, CAP_STREAM, COMMAND_FAILED_STOP, COMMAND_UNKNOWN_STOP, type CommandStop, commandStream, COMPLETED_STREAM, DAY, E2E_STREAM, GATE_ROUNDS_MESSAGE, heldStream, JUDGED_AT, JUDGED_MESSAGE, JUDGED_STREAM, latestFiles, letterFile, OWN_STEPS, ownResults, ownStepOf, QUESTION, QUESTION_STREAM, RUNNING_STEP_STREAM, SESSION_COST, STOP_STREAM, STREAM, TONE_JUDGED_AT, WORKING_STREAM } from './dashboard-fixture-streams.js';
 import { ARCHIVED_RESULTS, archivedFile, RESULTS_FILE_PATH } from './dashboard-fixture-archive.js';
 import { PUSHED_CAUSES, PUSHED_EXPLANATION, STOPPED_CAUSES } from './dashboard-fixture-causes.js';
 import { CHECKS } from './dashboard-fixture-checks.js';
@@ -38,8 +38,10 @@ const READY = jobRow('SF-1', 'Greet the whole world', 'ready_for_human_review', 
   availability: { approve: '', abort: '', say: '' },
 });
 const WORKING = jobRow('SF-2', 'Show the greeting on the start page', 'working', {
-  review: null, cost_usd: 12.4, unusual: 'Out of the usual for its size: $12.40 so far (usual $4.00)', now: { who: 'Implementer', what: 'Run the tests of the greeting, the start page and the footer, and list only the ones that fail with their first message', ts: at('11:05') },
+  iteration: 0, files: undefined, review: null, cost_usd: 12.4, unusual: 'Out of the usual for its size: $12.40 so far (usual $4.00)', now: { who: 'Implementer', what: 'Run the tests of the greeting, the start page and the footer, and list only the ones that fail with their first message', ts: at('11:05') },
   progress: { steps: [{ text: 'Code', done: false }, { text: 'Review', done: false }], phase: 'code', fix_round: 0, ready_from: at('11:40'), ready_to: at('12:10') },
+  actions: [{ action: 'say', label: 'Send', primary: true, danger: false }, { action: 'pause', label: 'Pause', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  availability: { say: '', pause: '', abort: '' },
 });
 const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
   updated_at: at('16:00', '2026-12-09'), created_at: at('10:00', '2026-12-09'), iteration: 2, cost_usd: 4.5,
@@ -622,7 +624,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       return undefined;
     }
     const ready = row.ticket === READY.ticket;
-    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : row === E2E_RUNNING ? E2E_STREAM
+    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : row === E2E_RUNNING ? E2E_STREAM : row === WORKING ? WORKING_STREAM
       : OWN_STREAMS.get(row) ?? HELD_STREAMS[row.ticket] ?? [];
     switch (job[3]) {
       case undefined: return detail(row);

@@ -175,7 +175,7 @@ function workflowResultBlock(job: JobSummary, { result }: OwnWorkflowView): HTML
 }
 
 // False when the shown job has no such result. The panel then belongs to the last review again, with
-// its label and without the tab stop that lets the keyboard scroll a long result.
+// its label and without the tab stop that leads the keyboard to a long result.
 function renderWorkflowResult(panel: HTMLElement): boolean {
   const job = shownDetail()?.job;
   if (job?.state !== 'completed' || job.own_workflow === undefined) {
@@ -234,17 +234,17 @@ function renderLastReview(): void {
   }
   const active = document.activeElement;
   const focused = active !== null && panel.contains(active) && hasDataset(active) ? active.dataset : {};
-  const top = panel.scrollTop;
-  panel.replaceChildren(lastReviewBlock(shown.key, shown.job, shown.view));
-  // The Stream's review link focuses the panel.
-  panel.setAttribute('tabindex', '-1');
-  panel.hidden = false;
-  panel.scrollTop = top;
+  keepPlace(() => {
+    panel.replaceChildren(lastReviewBlock(shown.key, shown.job, shown.view));
+    // The Stream's review link focuses the panel.
+    panel.setAttribute('tabindex', '-1');
+    panel.hidden = false;
+  });
   lrDrawn = signature;
   lrDrawnKey = shown.key;
   const { lr, lrpick } = focused;
   [...panel.querySelectorAll<HTMLElement>('[data-lr],[data-lrpick]')]
-    .find((node) => (lr !== undefined && node.dataset.lr === lr) || (lrpick !== undefined && node.dataset.lrpick === lrpick))?.focus();
+    .find((node) => (lr !== undefined && node.dataset.lr === lr) || (lrpick !== undefined && node.dataset.lrpick === lrpick))?.focus({ preventScroll: true });
 }
 
 function lastReviewCardLine(job: JobRow): HTMLElement[] {
@@ -262,8 +262,9 @@ function lastReviewJump(iteration: string): void {
     toast({ level: 'info', text: "The last review's comments are no longer shown: the job moved on." });
     return;
   }
-  panel.scrollIntoView({ block: 'nearest' });
-  panel.focus();
+  endOpening();
+  bringToView(panel);
+  panel.focus({ preventScroll: true });
 }
 
 // Send includes all shown IDs so the server can dismiss the unchosen ones after sending.

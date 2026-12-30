@@ -153,11 +153,15 @@ function readBoardQuery(query: string): void {
 }
 
 function renderJobScreen(): void {
+  streamLeft();
   renderHead();
   renderWorkflowConfirmation();
   byId('scrStream').hidden = ui.screen !== 'stream';
   byId('scrChanges').hidden = ui.screen !== 'changes';
   byId('scrMr').hidden = ui.screen !== 'mr';
+  if (ui.screen === 'stream') {
+    streamSeen();
+  }
   if (state.detail === null || keyOf(state.detail.job) !== ui.job) {
     return;
   }
@@ -205,7 +209,7 @@ function go(key: string, screen = 'stream', focus: WantedFocus | undefined = und
   state.wantFocus = focus ?? null;
   applyWantedFocus();
   if (screen === 'stream' && state.wantFocus === null && state.confirm === null) {
-    byId('streamwrap').focus();
+    byId('streamwrap').focus({ preventScroll: true });
   } else if (screen === 'changes') {
     // If the tree has not loaded, ask it to focus the selected row when it arrives.
     const row = document.querySelector<HTMLElement>('#tlist .trow.sel');
@@ -224,6 +228,10 @@ function openFrom(node: HTMLElement): void {
 }
 
 function applyWantedFocus(): void {
+  // A scroll of the reader takes the wish for the stop away, also one whose event is still to come.
+  if (streamShown()) {
+    checkScroll();
+  }
   const focus = state.wantFocus;
   if (focus === null || state.detail === null || keyOf(state.detail.job) !== ui.job) {
     return;
@@ -254,6 +262,7 @@ function applyWantedFocus(): void {
     // Keep the request pending if the Stream has yet to render the stop block.
     const stop = $('stopblock');
     if (stop !== null) {
+      endOpening();
       stop.scrollIntoView({ block: 'center' });
     } else {
       state.wantFocus = focus;

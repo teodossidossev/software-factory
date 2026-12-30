@@ -6281,7 +6281,7 @@ search sits above one list, Needs you first, then Working, Waiting and Landed to
 **The stop table.** A stop is a **decision** (the factory needs the user's choice; nothing failed:
 never red, never "Stopped") or an **error** (its reason in red). The board's Needs you card shows
 the reason, without the code, with *Answer* on a question and *Decide* on any other stop. The job's
-page (SF-078) says the sentence in its header, its stop block and its composer.
+page (SF-078) says the reason in its head, and the sentence in its stop block and its composer.
 One table on the server decides each stop (SF-129, `STOPS` in `src/stops.ts`, section Jobs): its
 kind, the codes that share it, its group, its settlement and its actions; the page renders what
 the payloads send (`stop_code`, `stop_kind`, `stop_group`, `actions`, `availability`, the
@@ -6672,16 +6672,29 @@ from a page, or a reload). The ChatGPT reviewer of SF-031 to SF-035 is gone with
 event and no Subscriptions.
 
 **The job's page (SF-078).** A job opens as a full page, the prototype's (`docs/design/dashboard-v3/`):
-a header, then the Stream with the composer pinned at the bottom.
+a header, then one scroll with all that the job has to read, then the composer at the lower edge.
 
-- **Header**: *Board* (Escape), the key, the title and, while the job waits on a stop, its code as
-  a tag; the switch **Stream** (`s`), **Changes N** (`c`; N is the `files` of `api/jobs`, left out
+- **Header**, three rows that stay in sight. The first: *Board* (Escape) › the key, the title, the
+  state's dot with its words, and Job ▾. The words are "Answer: a question for you" at the codes
+  `workflow_question`, `workflow_edge_question`, `implementer_question` and `escalated`, "Decide: "
+  with the stop's headline at every other `needs_human`, "Review: ready to push", "Review: in your
+  checkout" and, at a completed workflow, "Results"; every other state has a short name of its own. A
+  stop's code is not here: the stop block has it.
+  The second: the steps, each with its name and how it stands. A step that is off has no cell, one
+  that was skipped keeps it. The cell of the browser tests says "34 of 81, about 34 min left" when
+  the estimate is known, with the whole sentence as its title. A workflow without an Implementer has
+  its own steps here, whose conditions and routes show only at a step still to come.
+  The third: the switch **Stream** (`s`), **Changes N** (`c`; N is the `files` of `api/jobs`, left out
   when it is not a number) and **Merge request** (`m`; its title says when the text comes until it
-  is written, or that a completed workflow made none); then the state's dot with a short name of the
-  state, "Round N, since <time>" (numbered as on the card), "$X so far" ("$X" once it stopped running; "at
-  least $X so far" and "at least $X" when a part of the cost is not known), "<time> since the start"
-  (of the job: to now while it runs, to its last update otherwise) and the workspace. The title of
-  the state's name and the composer have the whole sentence: for a stop, the stop table's; else "The Implementer is working on iteration N", "Claude
+  is written, or that a completed workflow made none), and the facts, with the workspace last. Those of a
+  job that runs, is parked, paused or pushed: "Round N, since <time>" (numbered as on the card), "$X so far"
+  ("$X" once it stopped running; "at least $X so far" and "at least $X" when a part of the cost is
+  not known) and "<time> since the start" (of the job: to now while it runs, to its last update
+  otherwise). A job that waits for the user (a stop, ready, handed over) has "Round N · waits 3
+  days", one that was completed, aborted or failed "ended 3 days ago", and both "took 1 h" in place
+  of "since the start". That age has one unit and counts from the last recorded change into the
+  state, or from the last update without one; "took" goes from the start to the last update. The title of
+  the state's words and the composer have the whole sentence: for a stop, the stop table's; else "The Implementer is working on iteration N", "Claude
   and Codex are reviewing iteration N", "Writing the MR text", "Reviews are clean and the MR text is
   written. Push when you are happy", "Pushed at 14:05", "Aborted by you. The branch stays"; for a
   paused job "Paused by you during iteration N", or "during a workflow step", and what Resume and
@@ -6709,15 +6722,29 @@ a header, then the Stream with the composer pinned at the bottom.
   `#n`, severity, path, problem and what is expected); the state changes (`from → to`); the end of
   an iteration with its files, *Open these changes* (`c`) and its *Report*; the simplification
   pass's suggestions; the factory's notes. Every path is a link to Changes at that file and
-  iteration, except in the results of a workflow step before the first change. New entries are added at the end; the view follows them only when it was at the
-  bottom.
+  iteration, except in the results of a workflow step before the first change.
+- **The scroll** (`#job-scroll`) holds the last review or the Result, Review results, the line of an
+  unusual job, Rounds and waiting, the Stream, the proposals of a workflow and the open confirmation.
+  It opens once for each opening of the job, when the pages of the record are read and the Stream is
+  seen for the first time: at the end while the job works or is parked, at the stop block when the
+  job waits on it, and at the top for a job that is ready, handed over, paused, pushed or ended. When
+  the record cannot be read, or the stop is not among its entries, it opens at the end. A link to a
+  place goes before this, and so does a reader who scrolls, presses a key or clicks into a field first.
+- **New entries**: an entry is new when it comes live and is drawn, so not one of an older page, one
+  that the switch filters out, one of a folded round or a result that joins a call already shown. At
+  the end the view follows it. Away from the end the place holds, and the button *New entries* at the
+  lower edge leads to the end, with the focus on the record. A new round leaves the one open in which
+  the reader stands. Changes or Merge request and back keeps the place, also at the end: what came
+  meanwhile stands behind the button. When the record could not be read, what comes afterwards is new.
 - **The stop block**: the last `needs_human` state change, while the job waits on it: "Your
-  decision" (a decision) or "Stopped" (an error, in red), the reason and the code, the sentence,
+  decision" (a decision) or "Stopped" (an error, in red), the reason and the code (in the card of
+  findings a small line at its end), the sentence,
   and what the code needs (the second stop table above). An earlier stop stays in the Stream as a
   plain block with its message.
 - **Composer**, at the bottom: the sentence in bold, the message box (with a hint per state; Enter
   adds a line, Ctrl+Enter or Send sends) and the actions that apply now, the primary first; one that
-  is off says why in its title. Job ▾ holds Pause, Stop… (Abort… at a stop), Resume and Restart…
+  is off says why in its title. In `working` the sentence is left out, and the box is one line beside
+  Send that opens while it has the focus or holds text. Job ▾ holds Pause, Stop… (Abort… at a stop), Resume and Restart…
   when available. The composer takes messages in `working`, but waits through `awaiting_review`
   and `preparing_mr`. Job ▾ offers Pause and Stop… during preparation. Pause succeeds only when
   preparation can resume. If an Implementer turn was paused, Resume takes the box's text.
@@ -6749,8 +6776,9 @@ a header, then the Stream with the composer pinned at the bottom.
   status), *Merged — archive* (confirmed in place by a second click) and Archive (it asks first); `aborted`,
   `failed`: no message box, Restart… and Archive; `completed`: Archive… in Job ▾. A workflow without code also
   shows its actions below the Stream. Before the first change the message box appears only for an answer. A confirmation opens
-  inline in the composer, before anything is sent;
-  under it the outcome line and the warning of an unknown outcome, with *Refresh state* when the
+  at the end of the scroll, right above the composer (one of the Merge request screen in that
+  screen), before anything is sent;
+  under the composer's row the outcome line and the warning of an unknown outcome, with *Refresh state* when the
   read after it failed.
 - **Planner block** (SF-208), in the composer right after its sentence (the planner proposes no
   change to the job here: SF-427): while the job waits for the user, *Discuss the result ↗*: a new
@@ -7542,10 +7570,12 @@ and the other pages keep their desktop layout, which fits there; from 1024 px no
   end, and the workspace select when shown; on the Board a third row holds the search. On a phone
   the bar scrolls away with the Board, and the health details open across the screen under it below 560 px.
 - **Job page.** The header shows the whole title on its own line and the Stream / Changes / Merge
-  request switch across the row (the key hints are hidden on a phone; the keys work). A Stream
+  request switch across the row (the key hints are hidden on a phone; the keys work). Below 768 px
+  on the Stream only the header's first row and the switch stay in sight: the steps and the facts
+  begin the scroll and go away with it. Changes and Merge request keep the whole header. A Stream
   row's time and actor sit above its text, which takes the whole width (a stop panel and its
   explanation too). The composer's message box is the row's full width with the buttons under it,
-  primary first; the composer scrolls inside itself (at most 60 % of the screen's height). A ready
+  primary first, and while the Implementer works one line beside Send; the composer scrolls inside itself (at most 60 % of the screen's height). A ready
   job's row wraps, *Abort…* at the right end of its last line, and More ▾ opens as a sheet across
   the bottom of the screen.
 - **Changes.** Below 768 px the diff is unified, whatever layout was chosen (the stored choice,
@@ -7687,9 +7717,9 @@ end), in a browser:
    dialog says "Task check: stale" (and what the ticket lands after) and starts once confirmed;
    the page moves to the job's Stream.
 4. Job page: click a job card: the job opens as a full page next to the prototype's job page
-   (`prototype-full.html`, SF-053, SF-054 and SF-040 there), in light and dark: the header (*←
-   Board*, the key, the title, the switch, the sentence with its dot, the iteration, the cost, the
-   elapsed time and the branch), the Stream and the composer at the bottom. The URL ends in
+   (`prototype-full.html`, SF-053, SF-054 and SF-040 there), in light and dark: the header (*Board ›*
+   and the key, the title, the state and Job ▾; the steps; the switch, the round, the cost, the times
+   and the workspace), the Stream and the composer at the bottom. The URL ends in
    `#<workspace>/<ticket>`; reload: the same page opens, the Stream read again. `c`, `m` and `s`
    switch the screens (`m` says "No MR text yet" before MR preparation); add `/changes` or `/mr` to
    the URL: that screen opens. Escape on Changes goes to the Stream, Escape again to the board with
@@ -7700,7 +7730,7 @@ end), in a browser:
 6. Say: on the page of a job in `awaiting_review` type two lines (Enter adds a line and submits
    nothing), click Send: "Sent" and an empty box, and the message appears in the Stream; while
    that turn runs, send another with Ctrl+Enter: "Queued"; `sf watch` shows both prompts as typed.
-7. Abort: click Abort…; the confirmation opens inside the composer, names the job and the branch
+7. Abort: click Abort…; the confirmation opens right above the composer, names the job and the branch
    and says the files stay; Cancel: `sf status` is unchanged. Open it again: the discard box is
    unchecked; tick it: the button reads "Abort and discard the branch"; Cancel and reopen:
    unchecked again. Confirm a plain abort on a job you can lose: "Aborted; the branch … stays";
@@ -7753,8 +7783,8 @@ end), in a browser:
    frame's address (`prototype-frames/…`) opened in a tab of its own answers 404. A test prototype
    that tries `fetch('/api/jobs')`, `localStorage`, `location = 'https://example.com'` and
    `window.open('https://example.com')` gets none of them (the console names each refusal).
-15. Stream: a running job's entries arrive live at the bottom and the view follows them while it is
-   at the bottom (scroll up: it stays where you are). Each tool call is one line with its result;
+15. Stream: a running job opens at its end; its entries arrive live and the view follows them while
+   it is there (scroll up: it stays where you are, and *New entries* leads to the end). Each tool call is one line with its result;
    `j`, `k`, `G` and Enter select and open entries; long texts say *Show all N lines*; the implement
    prompt's *Task* shows the Task file with its Fix sections and its Task check. A path in a
    verdict opens Changes at that iteration with its file selected (All changes when the file did

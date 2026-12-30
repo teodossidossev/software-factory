@@ -5,7 +5,8 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { resultConversation } from '../../src/conversation.js';
-import type { Job } from '../../src/jobs.js';
+import { fixtureReply, streamEvents } from '../../src/dashboard-fixtures.js';
+import type { EventRecord, Job } from '../../src/jobs.js';
 import { recordLaunchedResult } from '../../src/review-result-store.js';
 import { skillResult } from '../../src/review-results.js';
 import { CHECKPOINT_FILE,type WorkflowCheckpointV1 } from '../../src/workflow-checkpoint-schema.js';
@@ -257,7 +258,8 @@ browserTest('job page (SF-308-3): Claude Code plans the ticket: Discuss the resu
 // back to the step `here`, which is in place. Each visit has its entry in the Stream.
 const OWN_TICKET = 'SF-O1';
 const OWN_IDS = Array.from({ length: 20 }, (_, index) => (index === 19 ? 'compare_translations_of_greeting' : `read_part_${index + 1}`));
-interface OwnSteps { ids: readonly string[]; here: string; when: Readonly<Record<string, Predicate>>; transitions: NonNullable<Template['transitions']> }
+// With seen only so many of the first steps have run, and the last of these sent it back.
+interface OwnSteps { ids: readonly string[]; here: string; when: Readonly<Record<string, Predicate>>; transitions: NonNullable<Template['transitions']>; seen?: number }
 const TWENTY_STEPS: OwnSteps = {
   ids: OWN_IDS, here: OWN_IDS[2]!, when: { [OWN_IDS[3]!]: { result: OWN_IDS[1]!, status: 'pass' } },
   transitions: [{ id: 'again', from: { node: OWN_IDS[19]!, status: 'fail' }, to: OWN_IDS[2]!, cap: 3 }],
@@ -267,9 +269,10 @@ const TWENTY_STEPS: OwnSteps = {
 const longName = (index: number): string => `compare${'translations'.repeat(5)}${String.fromCharCode(97 + index)}`;
 function longSteps(count: number): OwnSteps {
   const ids = Array.from({ length: count }, (_, index) => longName(index));
-  const here = ids[Math.min(2, count - 2)]!;
+  const seen = Math.min(4, count - 1);
+  const here = ids[seen - 1]!;
   return {
-    ids, here, when:Object.fromEntries(ids.slice(1).map((id): [string, Predicate] => [id, { result: ids[0]!, status: 'pass' }])),
+    ids, here, seen, when:Object.fromEntries(ids.slice(1).map((id): [string, Predicate] => [id, { result: ids[0]!, status: 'pass' }])),
     transitions: [
       ...ids.flatMap((node, index) => ids.slice(index + 1, index + 3).flatMap((to, step) => (['pass', 'fail'] as const).map((status) => ({ id: `edge_${index}_${step}_${status}`, from: { node, status }, to })))),
       { id: 'again', from: { node: ids[count - 1]!, status: 'fail' as const }, to: here, cap: 3 },
@@ -277,8 +280,9 @@ function longSteps(count: number): OwnSteps {
   };
 }
 // With said the workflow has completed after its last step, which said that.
-async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions }: OwnSteps = TWENTY_STEPS, said?: string): Promise<void> {
-  const lastId = ids.at(-1)!;
+async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions, seen = ids.length }: OwnSteps = TWENTY_STEPS, said?: string): Promise<void> {
+  const ran = ids.slice(0, seen);
+  const lastId = ran.at(-1)!;
   const at = (minutes: number): string => new Date(Date.parse('2026-11-01T10:00:00.000Z') + minutes * 60_000).toISOString();
   const start = at(0);
   const job: Job = {
@@ -301,11 +305,11 @@ async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions }: OwnS
   await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest, payload })));
   const attempt = (n: number): string => `20261101T100000000Z-${String(n).padStart(8, '0')}`;
   const status = (id: string): 'pass' | 'fail' => (id === lastId && said === undefined ? 'fail' : 'pass');
-  const visits = said === undefined ? [...ids, here] : ids;
+  const visits = said === undefined ? [...ran, here] : ran;
   const checkpoint: WorkflowCheckpointV1 = {
     schema_version: 1, workspace: WS, ticket: OWN_TICKET, created_at: start, snapshot_digest: digest, position: { stepId: visits.at(-1)!, attempt: attempt(visits.length) },
-    attempts: Object.fromEntries(visits.map((stepId, index) => [attempt(index + 1), { stepId, startedAt: start, usageKeys: [], disposition: index === ids.length ? 'active' as const : 'completed' as const, artifacts: [] }])),
-    results: Object.fromEntries(ids.map((stepId, index) => [stepId, { stepId, attempt: attempt(index + 1), status: status(stepId), findings: [] }])),
+    attempts: Object.fromEntries(visits.map((stepId, index) => [attempt(index + 1), { stepId, startedAt: start, usageKeys: [], disposition: index === ran.length ? 'active' as const : 'completed' as const, artifacts: [] }])),
+    results: Object.fromEntries(ran.map((stepId, index) => [stepId, { stepId, attempt: attempt(index + 1), status: status(stepId), findings: [] }])),
     counters: { iterations: 0, edgeUses: {} }, context: { facts: {}, edgeCapSettings: {} }, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } },
     decisions: { pending: null, last: null, applied: [] }, effects: {}, sessions: {},
   };
@@ -323,7 +327,7 @@ async function writeOwnSteps(fx: Fixture, { ids, here, when, transitions }: OwnS
   }
   await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(checkpoint));
   await fx.jobs.appendEvent(WS, OWN_TICKET, { ts: start, iteration: 0, state: { from: 'starting', to: 'running_step' } });
-  for (const [index, step] of ids.entries()) {
+  for (const [index, step] of ran.entries()) {
     await fx.jobs.appendEvent(WS, OWN_TICKET, {
       ts: at(index + 1), iteration: 0, type: 'own_step', step, attempt: null, summary: `What ${step} read.`, comments: 0, to_fix: 0, ...(status(step) === 'fail' ? { error: 'The translations differ.' } : {}),
     });
@@ -362,22 +366,26 @@ browserTest('job page: the steps of a workflow without an Implementer stand in o
     assert.equal(new Set(await cells.evaluateAll((items) => items.map((item) => Math.round(item.getBoundingClientRect().top)))).size, 1);
     assert.match(await list.locator('[aria-current="step"]').innerText(), /^Read part 3\s+running, 2nd time$/);
     assert.deepEqual(await fits(), [true, true, true, true], `folded at ${width}`);
+    // In the head, or on a phone at the beginning of the record.
+    assert.equal(await page.locator(width < 768 ? '#jhead-record #job-own-steps' : '#jhead #job-own-steps').count(), 1, `at ${width}`);
     const row = await box('#job-own-steps');
-    assert.ok(row.y + row.height <= (await box('#streamwrap')).y, `the row stands above the Stream at ${width}`);
+    assert.ok(row.y + row.height <= (await box(width < 768 ? '#streamwrap' : '#job-scroll')).y, `the row stands above the Stream at ${width}`);
 
     await page.getByRole('button', { name: 'Show all 20 steps' }).click();
     assert.equal(await cells.count(), 20);
     assert.deepEqual(await fits(), [true, true, true, true], `open at ${width}`);
-    assert.ok((await box('#job-own-steps')).height <= height * 0.36 + 1, `the open list keeps its frame at ${width}`);
-    // The switch of the screens and a part of the Stream stay in the window.
-    const [tabs, stream] = [await box('#jhead .switch'), await box('#streamwrap')];
-    assert.ok(tabs.y + tabs.height <= height && stream.y + 100 <= height && stream.height >= 100, `tabs ${JSON.stringify(tabs)}, Stream ${JSON.stringify(stream)} at ${width}`);
+    if (width >= 768) {
+      assert.ok((await box('#job-own-steps')).height <= height * 0.36 + 1, `the open list keeps its frame at ${width}`);
+    }
+    // The switch of the screens and a part of the record stay in the window.
+    const [tabs, record] = [await box('#jhead .switch'), await box('#job-scroll')];
+    assert.ok(tabs.y + tabs.height <= record.y + 1 && record.y + record.height <= height && record.height >= 100, `tabs ${JSON.stringify(tabs)}, record ${JSON.stringify(record)} at ${width}`);
     await buttonsInReach(fx, ['Pause', 'Stop…'], `at ${width}`);
     assert.equal(await page.locator('#pause-note').innerText(), PAUSE_LINE);
     await list.getByRole('link', { name: 'Compare translations of greeting' }).click();
     await eventually(() => page.evaluate(() => document.activeElement?.querySelector('[data-own-step]')?.getAttribute('data-own-step') ?? ''), OWN_IDS[19]!);
     const entry = (await page.locator('#stream li.e:focus').boundingBox())!;
-    assert.ok(entry.y >= stream.y - 1 && entry.y < height, `the entry is in sight at ${width}`);
+    assert.ok(entry.y >= record.y - 1 && entry.y + entry.height <= record.y + record.height + 1, `the entry is in sight at ${width}: ${JSON.stringify([entry, record])}`);
     await page.getByRole('button', { name: 'Show fewer steps' }).click();
     assert.equal(await cells.count(), room);
   }
@@ -395,7 +403,7 @@ browserTest('job page: the steps of a workflow without an Implementer stand in o
   }));
   fx.dashboard.refreshJob(WS, OWN_TICKET);
   await eventually(() => page.locator('#jhead .sentence').innerText(), 'Read part 4 is running, 2nd time');
-  assert.match(await list.locator('[aria-current="step"]').innerText(), /^Read part 4\s+running, 2nd time\s+Only when Read part 2 passes$/);
+  assert.match(await list.locator('[aria-current="step"]').innerText(), /^Read part 4\s+running, 2nd time$/);
   assert.deepEqual(fx.problems, []);
 });
 
@@ -404,32 +412,43 @@ const tooWide = (fx: Fixture, selector: string): Promise<string[]> => fx.page.lo
   .filter((node) => node.clientWidth > 0 && node.scrollWidth > node.clientWidth).map((node) => `${node.className}: ${node.scrollWidth} in ${node.clientWidth}`));
 
 for (const count of [3, 20]) {
-  browserTest(`job page: ${count} steps with long names, conditions and edges scroll in the frame of their row, with the tabs and the Stream in reach`, async (fx) => {
+  browserTest(`job page: ${count} steps with long names, conditions and edges scroll in the frame of their row, or on a phone with the record, with the tabs and the record in reach`, async (fx) => {
     await writeOwnSteps(fx, longSteps(count));
     const { page } = fx;
     const row = page.locator('#job-own-steps');
     for (const [width, height] of [[1280, 900], [1280, 720], [1000, 900], [390, 900], [390, 800]] as const) {
       await page.setViewportSize({ width, height });
       await fx.open(`${WS}/${OWN_TICKET}`);
-      // The row has its room, and the links of its steps, once the entries are there.
+      // The row has its room, and the links of the steps that ran, once the entries are there.
       const room = width >= 1160 ? 7 : width >= 768 ? 5 : 3;
-      await eventually(() => row.evaluate((node) => [node.children.length, node.querySelectorAll('li:not(.hidden-steps)').length - node.querySelectorAll('a').length]), [Math.min(count, room), 0]);
-      assert.deepEqual(await tooWide(fx, '#jhead .job-own-strip, #jhead .sentence, #composer-sentence'), [], `at ${width}`);
+      const drawn = (): Promise<[number, number]> => row.evaluate((node) => [node.children.length, [...node.querySelectorAll('li:not(.hidden-steps)')].filter((step) => step.querySelector('a') === null && step.querySelector('span')?.textContent !== 'not yet').length]);
+      await eventually(drawn, [Math.min(count, room), 0]);
+      const phone = width < 768;
+      const steps = phone ? '#jhead-record .job-own-strip' : '#jhead .job-own-strip';
+      assert.deepEqual(await tooWide(fx, `${steps}, #jhead .sentence, #composer-sentence`), [], `at ${width}`);
+      if (count === 20) {
+        await page.getByRole('button', { name: 'Show all 20 steps' }).click();
+        assert.deepEqual([await row.locator(':scope > li').count(), await tooWide(fx, steps)], [20, []], `open at ${width}`);
+      }
       // Scrolled to its end, the row shows its last line. It is measured in one go, as news draws it again.
       const at = await row.evaluate((node) => {
+        document.getElementById('job-scroll')!.scrollTop = 0;
         node.scrollTop = node.scrollHeight;
         const edges = (part: Element): { top: number; bottom: number } => (({ top, bottom }) => ({ top, bottom }))(part.getBoundingClientRect());
         return {
           whole: node.scrollHeight, frame: edges(node), end: Math.max(...[...node.querySelectorAll('li > :last-child')].map((line) => edges(line).bottom)),
-          tabs: edges(document.querySelector('#jhead .switch')!), stream: edges(document.getElementById('streamwrap')!),
+          tabs: edges(document.querySelector('#jhead .switch')!), record: edges(document.getElementById('job-scroll')!),
         };
       });
-      const { whole, frame, end, tabs, stream } = at;
+      const { whole, frame, end, tabs, record } = at;
       const where = `${JSON.stringify(at)} at ${width} x ${height}`;
-      assert.ok(whole > frame.bottom - frame.top && frame.bottom - frame.top <= height * 0.36 + 1, `the row scrolls in its frame: ${where}`);
+      const high = frame.bottom - frame.top;
+      assert.ok(phone ? Math.abs(whole - high) <= 1 && frame.top >= record.top : high <= height * 0.36 + 1 && tabs.top >= frame.bottom, `the row in its place: ${where}`);
+      if (count === 20) {
+        assert.ok(phone ? frame.bottom > record.bottom : whole > high + 1, `the open list scrolls: ${where}`);
+      }
       assert.ok(end <= frame.bottom, `its last line: ${where}`);
-      assert.ok(tabs.top >= frame.bottom && tabs.bottom <= stream.top + 1, `the tabs: ${where}`);
-      assert.ok(stream.bottom <= height && stream.bottom - stream.top >= 100, `the Stream: ${where}`);
+      assert.ok(tabs.bottom <= record.top + 1 && record.bottom <= height && record.bottom - record.top >= 100, `the tabs and the record: ${where}`);
       await buttonsInReach(fx, ['Pause', 'Stop…'], where);
       assert.equal(await page.locator('#pause-note').innerText(), PAUSE_LINE);
       // Both take a click: the other screen, and from there the entry of a step.
@@ -438,7 +457,10 @@ for (const count of [3, 20]) {
       await row.getByRole('link').first().click();
       await eventually(() => page.evaluate(() => document.activeElement?.id.startsWith('workflow-entry-') ?? false), true);
       const entry = (await page.locator('#stream li.e:focus').boundingBox())!;
-      assert.ok(entry.y < stream.bottom && entry.y + entry.height > stream.top, `the entry is in sight: ${where}`);
+      assert.ok(entry.y < record.bottom && entry.y + entry.height > record.top, `the entry is in sight: ${where}`);
+      if (count === 20) {
+        await page.getByRole('button', { name: 'Show fewer steps' }).click();
+      }
     }
     assert.deepEqual(fx.problems, []);
   });
@@ -448,46 +470,61 @@ for (const count of [3, 20]) {
 const LAST_LINE = `The second greeting is the warmest of the three, ${'and it is as short as the first one '.repeat(8)}with ${'translations'.repeat(8)}.`;
 const LONG_RESULT = `${'What the three greetings say to a reader who is new here. '.repeat(40).slice(0, 1998 - LAST_LINE.length)}\n\n${LAST_LINE}`;
 
-browserTest('job page: a completed workflow of 20 steps shows its Result above the Stream, with the tabs, the Stream and Archive in reach beside 2,000 characters; its card on the Board says the last line on one line', async (fx) => {
+browserTest('job page: a completed workflow of 20 steps opens at its Result of 2,000 characters; one scroll reaches its end by keyboard, the Stream and the question before Archive; its card on the Board says the last line on one line', async (fx) => {
   assert.equal(LONG_RESULT.length, 2000);
   await writeOwnSteps(fx, TWENTY_STEPS, LONG_RESULT);
   const { page } = fx;
   const panel = page.getByRole('region', { name: 'Result' });
-  const box = async (selector: string) => (await page.locator(selector).boundingBox())!;
   for (const [width, height] of [[1280, 900], [1280, 720], [390, 800], [360, 800]] as const) {
     await page.setViewportSize({ width, height });
+    // From the Board each time: an opening of its own.
+    await fx.open('board');
     await fx.open(`${WS}/${OWN_TICKET}`);
     await panel.waitFor();
     assert.deepEqual([await panel.locator('.bh').innerText(), await panel.locator('.summary').allInnerTexts()].flat().map((text) => text.replace(/\s+/g, ' ')), [
       'Result Workflow completed in 21 min.', LONG_RESULT.replace(/\s+/g, ' '), 'The branch stays: it has settings of its own.',
     ]);
+    // The Result is what the reader sees first, whole in the scroll that the Stream shares.
+    await page.locator('#streamwrap[data-stream-opened]').waitFor();
+    const scroll = page.locator('#job-scroll');
+    assert.equal(await scroll.evaluate((node) => node.scrollTop), 0);
+    const whole = await panel.evaluate((node) => [node.scrollHeight - node.clientHeight, getComputedStyle(node).overflowY]);
+    assert.deepEqual(whole, [0, 'visible'], `the Result has no scroll of its own at ${width} x ${height}`);
     for (const steps of ['folded', 'open']) {
       if (steps === 'open') {
         await page.getByRole('button', { name: 'Show all 20 steps' }).click();
       }
-      const at = await page.evaluate(() => Object.fromEntries(['#job-own-steps', '#jhead .switch', '#last-review', '#streamwrap', '#composer'].map((selector) => {
+      const at = await page.evaluate(() => Object.fromEntries(['#jhead', '#jhead .switch', '#last-review', '#streamwrap', '#job-scroll', '#composer'].map((selector) => {
         const { top, bottom } = document.querySelector(selector)!.getBoundingClientRect();
         return [selector, [top, bottom] as [number, number]];
       })));
       const where = `${JSON.stringify(at)} ${steps} at ${width} x ${height}`;
-      const [tabs, result, stream, composer] = [at['#jhead .switch']!, at['#last-review']!, at['#streamwrap']!, at['#composer']!];
-      assert.ok(tabs[0] >= at['#job-own-steps']![1] && tabs[1] <= result[0] + 1, `the tabs: ${where}`);
-      // Its head and the first lines at the least.
-      assert.ok(result[1] <= stream[0] + 1 && result[1] - result[0] >= 70, `the Result: ${where}`);
-      assert.ok(stream[1] - stream[0] >= 100 && stream[1] <= composer[0] + 1 && composer[1] <= height, `the Stream: ${where}`);
+      const record = at['#job-scroll']!;
+      assert.ok(at['#jhead .switch']![1] <= at['#jhead']![1] + 1 && at['#jhead']![1] <= record[0] + 1, `the tabs: ${where}`);
+      assert.ok(record[1] - record[0] >= 100 && record[1] <= at['#composer']![0] + 1 && at['#composer']![1] <= height, `the record: ${where}`);
+      assert.ok(at['#last-review']![1] <= at['#streamwrap']![0] + 1, `the Result above the Stream: ${where}`);
       assert.deepEqual(await tooWide(fx, '#last-review'), [], where);
       await buttonsInReach(fx, ['Archive…'], where);
     }
-    // The end of a long result is reached with the keyboard.
+    // Whether the lower edge of the element stands in the scroll's window.
+    const endsInSight = (selector: string): Promise<boolean> => page.evaluate((target) => {
+      const [node, box] = [document.querySelector(target)!.getBoundingClientRect(), document.getElementById('job-scroll')!.getBoundingClientRect()];
+      return node.bottom > box.top && node.bottom <= box.bottom + 1;
+    }, selector);
+    // The keyboard goes on from the Result to its end, and to the end of the Stream.
     await panel.focus();
-    await page.keyboard.press('End');
-    await eventually(() => panel.evaluate((node) => node.scrollTop > 0 && node.scrollTop + node.clientHeight >= node.scrollHeight - 1), true);
-    // The question before Archive makes the part below the Stream higher, with its buttons in the window.
-    await page.locator('#archive-button').click();
-    for (const id of ['#confirm-ok', '#confirm-cancel']) {
-      const [answer, stream] = [await box(id), await box('#streamwrap')];
-      assert.ok(answer.y >= stream.y + stream.height && answer.y + answer.height <= height, `${id} ${JSON.stringify(answer)} at ${width} x ${height}`);
+    for (let presses = 0; presses < 30 && !(await endsInSight('#last-review .summary:last-child')); presses += 1) {
+      await page.keyboard.press('ArrowDown');
+      await page.waitForTimeout(150);
     }
+    assert.equal(await endsInSight('#last-review .summary:last-child'), true, `the end of the Result at ${width} x ${height}`);
+    await page.keyboard.press('End');
+    await eventually(() => endsInSight('#stream li.e:last-child'), true);
+    // The question before Archive stands at the end of the record, with both answers in its window.
+    await page.locator('#archive-button').click();
+    await eventually(() => endsInSight('#confirm-ok'), true);
+    await eventually(() => endsInSight('#confirm-cancel'), true);
+    assert.equal(await page.locator('#job-scroll > #stream-confirm-slot > #confirm').count(), 1);
     await page.locator('#confirm-cancel').click();
     // The list stays open for the next size otherwise.
     await page.getByRole('button', { name: 'Show fewer steps' }).click();
@@ -511,6 +548,437 @@ browserTest('job page: a completed workflow of 20 steps shows its Result above t
     await card.getByRole('button', { name: 'Results' }).waitFor();
   }
   assert.deepEqual(fx.problems, []);
+});
+
+// ---------- The place in a long record ----------
+
+const LONG = 60;
+const textEvent = (ts: string, text: string, iteration = 0): EventRecord => ({ ts, iteration, message: { type: 'assistant', message: { content: [{ type: 'text', text }] } } });
+const partName = (n: number): string => `The work goes on, part ${n}.`;
+// A job with a record of 60 messages, far longer than the window, before what happened last.
+async function writeLong(fx: Fixture, ticket: string, from: string, patch: Partial<Job> = {}, last: readonly EventRecord[] = []): Promise<void> {
+  const job = (await fx.jobs.read(WS, from))!;
+  await fx.jobs.write({ ...job, ticket, branch: `${ticket}-work`, iteration: 0, ...patch });
+  await fx.jobs.appendEvent(WS, ticket, { ts: '2026-11-01T10:10:00.000Z', iteration: 0, state: { from: 'starting', to: 'working' } });
+  await fx.jobs.appendEvent(WS, ticket, { ts: '2026-11-01T10:11:00.000Z', iteration: 0, prompt: `/implement .software-factory/${ticket}.md` });
+  await addParts(fx, ticket, 1, LONG);
+  for (const event of last) {
+    await fx.jobs.appendEvent(WS, ticket, event);
+  }
+}
+async function addParts(fx: Fixture, ticket: string, first: number, last: number, iteration = 0): Promise<void> {
+  for (let n = first; n <= last; n += 1) {
+    await fx.jobs.appendEvent(WS, ticket, textEvent(`2026-11-01T1${2 + Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}:00.000Z`, partName(n), iteration));
+  }
+}
+const opened = (fx: Fixture): Promise<void> => fx.page.locator('#streamwrap[data-stream-opened]').waitFor();
+const scrollTop = (fx: Fixture): Promise<number> => fx.page.locator('#job-scroll').evaluate((node) => node.scrollTop);
+const fromEnd = (fx: Fixture): Promise<number> => fx.page.locator('#job-scroll').evaluate((node) => Math.round(node.scrollHeight - node.clientHeight - node.scrollTop));
+const atEnd = async (fx: Fixture): Promise<boolean> => (await fromEnd(fx)) <= 1;
+const newEntries = (fx: Fixture) => fx.page.getByRole('button', { name: 'New entries' });
+const part = (fx: Fixture, n: number) => fx.page.locator('#stream li.e', { hasText: partName(n) });
+// The wheel is the reader's own scroll: it moves the record by so many pixels.
+async function wheel(fx: Fixture, by: number): Promise<void> {
+  const box = (await fx.page.locator('#job-scroll').boundingBox())!;
+  const before = await scrollTop(fx);
+  await fx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await fx.page.mouse.wheel(0, by);
+  await eventually(async () => Math.abs((await scrollTop(fx)) - before - by) <= 1, true);
+}
+
+browserTest('job page: a long record opens at its end while the job works, at the decision when it stopped, at the top when it is paused, and at the step that a link names', async (fx) => {
+  const { page } = fx;
+  await writeLong(fx, 'SF-L1', JOBS.working);
+  await writeLong(fx, 'SF-L2', JOBS.gate, {}, [{ ts: '2026-11-01T14:00:00.000Z', iteration: 0, state: { from: 'awaiting_review', to: 'needs_human', error: { code: 'gate_rounds', message: 'Codex asked for fixes 2 times, the limit.' } } }]);
+  await writeLong(fx, 'SF-L3', JOBS.working, { state: 'paused' }, [{ ts: '2026-11-01T14:00:00.000Z', iteration: 0, state: { from: 'working', to: 'paused' } }]);
+  await writeOwnSteps(fx);
+  await fx.open(`${WS}/SF-L1`);
+  await opened(fx);
+  assert.deepEqual([await atEnd(fx), await scrollTop(fx) > 0, await newEntries(fx).isVisible()], [true, true, false]);
+  await fx.open(`${WS}/SF-L2`);
+  await opened(fx);
+  // The detail of the job draws the record again right after the opening, so both are measured in one step.
+  const beginsInSight = (selector: string): Promise<boolean> => page.evaluate((target) => {
+    const [node, frame] = [document.querySelector(target)?.getBoundingClientRect(), document.getElementById('job-scroll')!.getBoundingClientRect()];
+    return node !== undefined && node.top >= frame.top - 1 && node.top < frame.bottom;
+  }, selector);
+  await eventually(() => beginsInSight('#stopblock'), true);
+  assert.ok(await scrollTop(fx) > 0);
+  await fx.open(`${WS}/SF-L3`);
+  await opened(fx);
+  assert.deepEqual([await scrollTop(fx), await atEnd(fx)], [0, false]);
+
+  // From Changes, before the Stream was seen: the link's step counts, and not the end of the running job.
+  await fx.open(`${WS}/${OWN_TICKET}/changes`);
+  await page.getByRole('button', { name: 'Show all 20 steps' }).click();
+  await page.locator('#job-own-steps').getByRole('link', { name: 'Read part 1', exact: true }).click();
+  await eventually(() => page.evaluate(() => document.activeElement?.querySelector('[data-own-step]')?.getAttribute('data-own-step') ?? ''), OWN_IDS[0]!);
+  await eventually(() => beginsInSight('#stream li.e:focus'), true);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: a new entry is followed at the end; away from it the place holds and New entries leads to the end and goes', async (fx) => {
+  await writeLong(fx, 'SF-L1', JOBS.working);
+  await fx.open(`${WS}/SF-L1`);
+  await opened(fx);
+  await addParts(fx, 'SF-L1', 61, 62);
+  await part(fx, 62).waitFor();
+  await eventually(() => atEnd(fx), true);
+  assert.equal(await newEntries(fx).isVisible(), false);
+  await wheel(fx, -500);
+  const place = await scrollTop(fx);
+  await addParts(fx, 'SF-L1', 63, 63);
+  await newEntries(fx).waitFor();
+  assert.equal(await scrollTop(fx), place);
+  // The button stands in the window, over the record's lower edge.
+  const [at, record] = [(await newEntries(fx).boundingBox())!, (await fx.page.locator('#job-scroll').boundingBox())!];
+  assert.ok(at.y >= record.y && at.y + at.height <= record.y + record.height + 1, JSON.stringify([at, record]));
+  await newEntries(fx).click();
+  await eventually(() => atEnd(fx), true);
+  await eventually(() => newEntries(fx).isVisible(), false);
+  assert.equal(await activeId(fx), 'streamwrap');
+  // The reader's own way to the end takes the button away too.
+  await wheel(fx, -500);
+  await addParts(fx, 'SF-L1', 64, 64);
+  await newEntries(fx).waitFor();
+  await fx.page.locator('#job-scroll').evaluate((node) => node.scrollTo(0, node.scrollHeight));
+  await eventually(() => newEntries(fx).isVisible(), false);
+  assert.deepEqual(fx.problems, []);
+});
+
+for (const [screen, name] of [['changes', 'Changes'], ['mr', 'Merge request']] as const) {
+  browserTest(`job page: ${name} and back keeps the place in the Stream, at the end and earlier, and what came meanwhile stands behind New entries`, async (fx) => {
+    const { page } = fx;
+    await writeLong(fx, 'SF-L1', JOBS.working);
+    await fx.open(`${WS}/SF-L1`);
+    await opened(fx);
+    // The message row grows when the detail comes and takes its one line a moment later. The end moves with it,
+    // so the place is read after that.
+    await eventually(() => page.locator('#msg').isEnabled(), true);
+    await page.waitForTimeout(400);
+    let next = LONG + 1;
+    for (const by of [0, -700]) {
+      await eventually(() => atEnd(fx), true);
+      if (by !== 0) {
+        await wheel(fx, by);
+      }
+      const place = await scrollTop(fx);
+      await page.locator(`#jhead [data-goto="${screen}"]`).click();
+      await page.locator('#scrStream').waitFor({ state: 'hidden' });
+      await addParts(fx, 'SF-L1', next, next + 1);
+      // The page has them while the other tab is in sight.
+      await part(fx, next + 1).waitFor({ state: 'attached' });
+      await page.locator('#jhead [data-goto="stream"]').click();
+      await newEntries(fx).waitFor();
+      assert.deepEqual([await scrollTop(fx), await atEnd(fx)], [place, false], `from ${by}`);
+      await newEntries(fx).click();
+      await eventually(() => atEnd(fx), true);
+      await eventually(() => newEntries(fx).isVisible(), false);
+      next += 2;
+    }
+    assert.deepEqual(fx.problems, []);
+  });
+}
+
+browserTest('job page: a job at work that is opened on Changes shows the end of its Stream at the first visit, and keeps the place at the next', async (fx) => {
+  const { page } = fx;
+  await writeLong(fx, 'SF-L1', JOBS.working);
+  await fx.open(`${WS}/SF-L1/changes`);
+  await part(fx, LONG).waitFor({ state: 'attached' });
+  await addParts(fx, 'SF-L1', 61, 62);
+  await part(fx, 62).waitFor({ state: 'attached' });
+  await page.locator('#jhead [data-goto="stream"]').click();
+  await opened(fx);
+  await eventually(() => atEnd(fx), true);
+  assert.equal(await newEntries(fx).isVisible(), false);
+  const place = await scrollTop(fx);
+  await page.locator('#jhead [data-goto="changes"]').click();
+  await addParts(fx, 'SF-L1', 63, 64);
+  await part(fx, 64).waitFor({ state: 'attached' });
+  await page.locator('#jhead [data-goto="stream"]').click();
+  await newEntries(fx).waitFor();
+  assert.deepEqual([await scrollTop(fx), await atEnd(fx)], [place, false]);
+  assert.deepEqual(fx.problems, []);
+});
+
+// The first round is published: its reviews run, and the next Fix begins the second one.
+const publishFirst = (fx: Fixture, ticket: string): Promise<void> => fx.jobs.writeIteration(WS, ticket, {
+  report: `# Report: ${ticket}, iteration 1\n## Done\nThe change.\n`, patch: Buffer.from(''),
+  meta: {
+    iteration: 1, started_at: '2026-11-01T10:10:00.000Z', ended_at: '2026-11-01T13:30:00.000Z', denials: [], changed_files: [], files: [], patch_truncated: false,
+    submodule_changed: [], cost_usd: 0.4, cost_usd_total: 0.4, duration_ms: 180_000,
+  },
+});
+
+browserTest('job page: a round that the reader opens or folds keeps its header in its place, with its first entries under it, also while entries of the next round are in sight', async (fx) => {
+  const { page } = fx;
+  await publishFirst(fx, 'SF-L1');
+  await writeLong(fx, 'SF-L1', JOBS.working, { iteration: 1 }, [
+    { ts: '2026-11-01T13:30:00.000Z', iteration: 1, state: { from: 'working', to: 'awaiting_review' } },
+    { ts: '2026-11-01T14:00:00.000Z', iteration: 1, state: { from: 'awaiting_review', to: 'working' } },
+    { ts: '2026-11-01T14:00:01.000Z', iteration: 1, prompt: '## Fix 1\n\n1. Escape the greeting.' },
+  ]);
+  await addParts(fx, 'SF-L1', LONG + 1, 2 * LONG, 1);
+  await fx.open(`${WS}/SF-L1`);
+  await opened(fx);
+  await part(fx, 2 * LONG).waitFor();
+  const record = (await page.locator('#job-scroll').boundingBox())!;
+  const first = page.locator('#stream > li.round .rhead').first();
+  const bar = page.locator('#rounds-bar');
+  const top = async (node: typeof first): Promise<number> => Math.round((await node.boundingBox())!.y);
+  const inSight = async (node: typeof first): Promise<boolean> => {
+    const box = (await node.boundingBox())!;
+    return box.y >= record.y - 1 && box.y + box.height <= record.y + record.height + 1;
+  };
+  // The record is scrolled: the line above the rounds crosses the upper edge, and the second round begins below.
+  await wheel(fx, await top(bar) - Math.round(record.y) + 10);
+  assert.deepEqual([await first.getAttribute('aria-expanded'), await part(fx, LONG + 1).count(), await inSight(part(fx, LONG + 1))], ['false', 1, true]);
+  const stood = await top(first);
+  const holds = async (expanded: string, way: string): Promise<void> => {
+    await eventually(() => first.getAttribute('aria-expanded'), expanded);
+    assert.ok(Math.abs((await top(first)) - stood) <= 1, `${way}: ${await top(first)} and ${stood}`);
+    assert.equal(await inSight(part(fx, expanded === 'true' ? 1 : LONG + 1)), true, way);
+  };
+  await first.click();
+  await holds('true', 'opened by a click');
+  await first.click();
+  await holds('false', 'folded by a click');
+  await page.keyboard.press('Enter');
+  await holds('true', 'opened by a key');
+  assert.equal(await first.evaluate((node) => node === document.activeElement), true);
+  await page.keyboard.press('Enter');
+  await holds('false', 'folded by a key');
+  // The controls above the rounds stay in sight too, with the first round under them.
+  await page.getByRole('button', { name: 'Open all rounds' }).click();
+  await eventually(() => first.getAttribute('aria-expanded'), 'true');
+  assert.deepEqual([await inSight(bar), await inSight(first), await inSight(part(fx, 1))], [true, true, true]);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: a round that begins while the reader is in the one before it leaves that round open and the entry where it stands', async (fx) => {
+  await publishFirst(fx, 'SF-L1');
+  await writeLong(fx, 'SF-L1', JOBS.reviewing, { iteration: 1 }, [{ ts: '2026-11-01T13:30:00.000Z', iteration: 1, state: { from: 'working', to: 'awaiting_review' } }]);
+  await fx.open(`${WS}/SF-L1`);
+  await opened(fx);
+  await part(fx, LONG).waitFor();
+  const record = (await fx.page.locator('#job-scroll').boundingBox())!;
+  const top = async (): Promise<number> => Math.round((await part(fx, 45).boundingBox())!.y);
+  await wheel(fx, await top() - Math.round(record.y) - 200);
+  const rounds = fx.page.locator('#stream > li.round');
+  const before = await rounds.count();
+  const stood = await top();
+  assert.ok(stood > record.y - 40 && stood < record.y + record.height, `the entry is being read: ${stood} in ${JSON.stringify(record)}`);
+  const job = (await fx.jobs.read(WS, 'SF-L1'))!;
+  await fx.jobs.write({ ...job, state: 'working' });
+  await fx.jobs.appendEvent(WS, 'SF-L1', { ts: '2026-11-01T14:00:00.000Z', iteration: 1, state: { from: 'awaiting_review', to: 'working' } });
+  await fx.jobs.appendEvent(WS, 'SF-L1', { ts: '2026-11-01T14:00:01.000Z', iteration: 1, prompt: '## Fix 1\n\n1. Escape the greeting.' });
+  fx.dashboard.refreshJob(WS, 'SF-L1');
+  await eventually(() => rounds.count(), before + 1);
+  await newEntries(fx).waitFor();
+  assert.ok(Math.abs((await top()) - stood) <= 1, `${await top()} and ${stood}`);
+  assert.deepEqual(await rounds.evaluateAll((nodes) => nodes.slice(-2).map((node) => node.classList.contains('open'))), [true, true]);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: while a job works its message row is one line beside Send; it opens for writing, keeps the text, and Send and Ctrl+Enter send it', async (fx) => {
+  const { page } = fx;
+  await fx.open(`${WS}/${JOBS.working}`);
+  await opened(fx);
+  const [field, send] = [page.locator('#msg'), page.locator('#composer').getByRole('button', { name: 'Send', exact: true })];
+  const boxes = async () => [(await field.boundingBox())!, (await send.boundingBox())!] as const;
+  const high = async (): Promise<number> => (await field.boundingBox())!.height;
+  await eventually(() => field.isEnabled(), true);
+  // An empty field takes its one line a quarter of a second after the job came or the focus went.
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('#composer-sentence').isVisible(), false);
+  const [low, beside] = await boxes();
+  assert.ok(low.height <= 44 && beside.x >= low.x + low.width - 1 && beside.y < low.y + low.height && low.y < beside.y + beside.height, JSON.stringify([low, beside]));
+  await field.focus();
+  await eventually(async () => (await high()) > low.height + 10, true);
+  await field.fill('Use the short greeting.');
+  await page.locator('#streamwrap').focus();
+  // One with words stays open.
+  await page.waitForTimeout(400);
+  assert.deepEqual([await field.inputValue(), await high() > low.height + 10], ['Use the short greeting.', true]);
+  const said = () => fx.actions.calls.filter(({ method }) => method === 'say').map(({ args }) => (args[2] as string | { text?: string }));
+  await send.click();
+  await eventually(async () => said().length, 1);
+  await eventually(() => field.inputValue(), '');
+  await field.fill('And the long one too.');
+  await field.press('Control+Enter');
+  await eventually(async () => said().length, 2);
+  assert.match(JSON.stringify(said()), /Use the short greeting\..*And the long one too\./);
+  await eventually(() => field.inputValue(), '');
+  await page.locator('#streamwrap').focus();
+  await eventually(high, low.height);
+  // A press on a button above the field, which moves when the field closes, is a click all the same.
+  await page.locator('#planner input').fill('https://claude.ai/code/session_01Ab');
+  await field.focus();
+  await eventually(async () => (await high()) > low.height + 10, true);
+  const save = (await page.locator('#planner').getByRole('button', { name: 'Save' }).boundingBox())!;
+  const sent = page.waitForRequest((request) => request.method() === 'POST');
+  await page.mouse.move(save.x + save.width / 2, save.y + save.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(100);
+  await page.mouse.up();
+  assert.match((await sent).postData() ?? '', /session_01Ab/);
+});
+
+// A job of the dashboard's fixtures. Each live stream ends at once, and the browser asks for the next one,
+// which draws the page again. From the second one of the job on, mayRedraw holds them back.
+const atOnce = (): Promise<void> => Promise.resolve();
+async function openFixtureJob(fx: Fixture, ticket: string, size: { width: number; height: number }, mayRedraw = atOnce): Promise<void> {
+  const { page } = fx;
+  await page.setViewportSize(size);
+  await page.route((url) => url.pathname.includes('/api/') && !url.pathname.endsWith('/api/stream'), (route) => {
+    const url = new URL(route.request().url());
+    const reply = fixtureReply(url.pathname.slice(url.pathname.indexOf('/api/')), url.searchParams);
+    return reply?.kind === 'json' ? route.fulfill({ json: reply.body }) : reply === undefined ? route.fulfill({ status: 404 }) : route.fulfill({ body: reply.body, contentType: reply.contentType });
+  });
+  let drawn = false;
+  await page.route('**/api/stream*', async (route) => {
+    const job = new URL(route.request().url()).searchParams.get('job');
+    if (drawn) {
+      await mayRedraw();
+    }
+    drawn ||= job !== null;
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: streamEvents(job).map(({ event, data }) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(''),
+    });
+  });
+  await page.goto(`${fx.url}#fixture/${ticket}`);
+  await opened(fx);
+}
+
+browserTest('job page: on a phone a long question is answered with Yes below the record without a scroll; when the job asks again later, the first question stays where it is and New entries leads to the new one', async (fx) => {
+  const { page } = fx;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await writeOwnSteps(fx);
+  const running = (await fx.jobs.read(WS, OWN_TICKET))!;
+  const time = (minute: number): string => `2026-11-01T11:${String(minute).padStart(2, '0')}:00.000Z`;
+  const ask = async (minute: number, message: string): Promise<void> => {
+    const error = { code: 'workflow_question', message };
+    await fx.jobs.write({ ...running, state: 'needs_human', error, updated_at: time(minute) });
+    await fx.jobs.appendEvent(WS, OWN_TICKET, { ts: time(minute), iteration: 0, state: { from: 'running_step', to: 'needs_human', error } });
+    fx.dashboard.refreshJob(WS, OWN_TICKET);
+  };
+  const [first, second] = [`The step asks: ${'Is this greeting the right one for a reader who is new here? '.repeat(40)}`, 'The step asks: Shall the second greeting go out too?'];
+  await ask(1, first);
+  await fx.open(`${WS}/${OWN_TICKET}`);
+  await opened(fx);
+  const yes = page.locator('#acts').getByRole('button', { name: 'Yes', exact: true });
+  await yes.waitFor();
+  await page.waitForTimeout(400);
+  const asked = page.locator('#stream li.e', { hasText: 'Is this greeting the right one' });
+  const top = async (): Promise<number> => (await asked.boundingBox())!.y;
+  const stood = await top();
+  const record = (await page.locator('#job-scroll').boundingBox())!;
+  assert.ok(Math.abs(stood - record.y) <= 20 && await fromEnd(fx) > 100, `the question fills the window from its first line: ${stood} in ${JSON.stringify(record)}`);
+
+  // The browser fixture has no engine, so the answer is taken here and the job goes on by itself.
+  await page.route('**/answer', (route) => route.fulfill({ json: { state: 'running_step' } }));
+  const sent = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/answer'));
+  await yes.click();
+  assert.match((await sent).postData() ?? '', /"answer":"yes"/);
+  await fx.jobs.write({ ...running, updated_at: time(2) });
+  await fx.jobs.appendEvent(WS, OWN_TICKET, { ts: time(2), iteration: 0, state: { from: 'needs_human', to: 'running_step' } });
+  for (let minute = 3; minute < 15; minute += 1) {
+    await fx.jobs.appendEvent(WS, OWN_TICKET, { ts: time(minute), iteration: 0, type: 'own_step', step: OWN_IDS[3]!, attempt: null, summary: `Reading ${minute}.`, comments: 0, to_fix: 0 });
+  }
+  fx.dashboard.refreshJob(WS, OWN_TICKET);
+  await page.locator('#stream li.e', { hasText: 'Reading 14.' }).waitFor({ state: 'attached' });
+  await eventually(() => page.locator('#stopblock').count(), 0);
+  await ask(20, second);
+  await page.locator('#stopblock', { hasText: 'Shall the second greeting go out too?' }).waitFor({ state: 'attached' });
+  await yes.waitFor();
+  // The page keeps a place when the new sizes come too, so some frames pass first.
+  await page.waitForTimeout(400);
+  assert.ok(Math.abs((await top()) - stood) <= 1, `the first question moved: ${await top()} and ${stood}`);
+  await newEntries(fx).click();
+  await eventually(() => atEnd(fx), true);
+  assert.equal(await page.locator('#stopblock').isVisible(), true);
+  await eventually(() => newEntries(fx).isVisible(), false);
+  assert.deepEqual(fx.problems, []);
+});
+
+// The stopped one in a short window: a long review above the stop, and under it the proposals of the workflow.
+const openStoppedFixture = (fx: Fixture, mayRedraw = atOnce): Promise<void> => openFixtureJob(fx, 'SF-5', { width: 1280, height: 520 }, mayRedraw);
+
+// The record is short: until the hand-over panel takes its room, the whole of it is in sight, so its top is its
+// end too.
+browserTest('job page: on a phone the short record of a handed-over job opens at its top and stays there when the hand-over panel takes the room', async (fx) => {
+  const { page } = fx;
+  await openFixtureJob(fx, 'SF-11', { width: 390, height: 844 });
+  await page.locator('#handover-panel').waitFor();
+  // The page keeps a place when the new sizes come, so some frames pass first.
+  await page.waitForTimeout(400);
+  const range = await page.locator('#job-scroll').evaluate((node) => node.scrollHeight - node.clientHeight);
+  assert.deepEqual([await scrollTop(fx), range > 0], [0, true]);
+});
+
+browserTest('job page: a reader who goes from the decision to the end of the record in one movement of the wheel keeps the proposals in sight when the page is drawn again', async (fx) => {
+  const { page } = fx;
+  let release = (): void => undefined;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  await openStoppedFixture(fx, () => released);
+  const answer = page.locator('#job-scroll > #workflow-confirmation button').last();
+  await answer.waitFor();
+  const answerInSight = async (): Promise<boolean> => {
+    const [at, frame] = [(await answer.boundingBox())!, (await page.locator('#job-scroll').boundingBox())!];
+    return at.y >= frame.y && at.y + at.height <= frame.y + frame.height + 1;
+  };
+  assert.deepEqual([await answerInSight(), await atEnd(fx)], [false, false], 'the page opens at the decision, with the proposals below');
+  await wheel(fx, await fromEnd(fx));
+  assert.deepEqual([await answerInSight(), await atEnd(fx)], [true, true]);
+  const place = await scrollTop(fx);
+  const title = (await page.locator('#jhead .t1').elementHandle())!;
+  release();
+  await eventually(() => title.evaluate((node) => node.isConnected), false);
+  // The page keeps a place when the new sizes come too, so a frame passes first.
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual([await answerInSight(), await scrollTop(fx)], [true, place]);
+});
+
+browserTest('job page: in a short window the long review and the open question are read and answered by scrolling the record, with the head in sight', async (fx) => {
+  const { page } = fx;
+  await openStoppedFixture(fx);
+  const inSight = (selector: string): Promise<boolean> => page.evaluate((target) => {
+    const [node, frame] = [document.querySelector(target)!.getBoundingClientRect(), document.getElementById('job-scroll')!.getBoundingClientRect()];
+    return node.bottom > frame.top && node.bottom <= frame.bottom + 1;
+  }, selector);
+  const head = (await page.locator('#jhead').boundingBox())!;
+  const record = page.locator('#job-scroll');
+  assert.ok(await record.evaluate((node) => node.scrollHeight > node.clientHeight));
+  // The proposals of the workflow with their two answers, at the end of the record.
+  const answers = page.locator('#job-scroll > #workflow-confirmation button');
+  assert.ok(await answers.count() >= 2);
+  for (const answer of await answers.all()) {
+    await answer.scrollIntoViewIfNeeded();
+    const [at, frame] = [(await answer.boundingBox())!, (await record.boundingBox())!];
+    assert.ok(at.y >= frame.y - 1 && at.y + at.height <= frame.y + frame.height + 1, JSON.stringify([at, frame]));
+  }
+  await page.locator('#jhead [data-jobmenu]').click();
+  await page.locator('#jhead .job-menu').getByRole('menuitem', { name: /Abort/ }).click();
+  await eventually(() => inSight('#confirm-ok'), true);
+  assert.equal(await page.locator('#job-scroll #confirm').count(), 1);
+  // From the question up to the first line of the record and down again.
+  await record.evaluate((node) => node.scrollTo(0, 0));
+  await eventually(() => inSight('#confirm-ok'), false);
+  assert.equal(await scrollTop(fx), 0);
+  await record.evaluate((node) => node.scrollTo(0, node.scrollHeight));
+  await eventually(() => inSight('#confirm-ok'), true);
+  assert.deepEqual(await page.locator('#jhead').boundingBox(), head);
+  // The keyboard brings its target into view from anywhere: from Cancel, which has the focus, and back to it.
+  await record.evaluate((node) => node.scrollTo(0, 0));
+  assert.equal(await activeId(fx), 'confirm-cancel');
+  await page.keyboard.press('Shift+Tab');
+  await eventually(() => inSight(':focus'), true);
+  assert.equal(await page.locator('#confirm :focus').count(), 1);
+  await page.keyboard.press('Tab');
+  await eventually(() => inSight('#confirm-cancel:focus'), true);
+  await page.keyboard.press('Enter');
+  await page.locator('#confirm').waitFor({ state: 'hidden' });
 });
 
 browserTest('job page: a sound that a command left plays on, and its time advances, after a new entry draws the Stream again; leaving for the Board stops it. A picture opens whole in a new tab, and a download has its own name', async (fx) => {

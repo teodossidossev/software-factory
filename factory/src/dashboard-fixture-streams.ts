@@ -46,8 +46,7 @@ export function letterFile(query: URLSearchParams): { info: StepFileInfo } | { p
   return file === undefined ? undefined : query.get('view') === 'info' ? { info: file.info } : query.get('view') === 'preview' && file.preview !== undefined ? { preview: file.preview } : undefined;
 }
 
-// The Stream opens at its end, before the files' rows have grown to their full height. So many lines
-// after them leave all three of them in sight at 1280 by 900.
+// An answer of several lines, as a user writes one with a list.
 const GO_ON_WORDS = [
   'Look at the shortest one first. Then say for each one:', '- who would greet a reader like this', '- whether it sounds warm', '- whether it fits a letter', '- whether it fits the front page',
   '- what it says when the name is missing', '- how it reads on a phone', '- how it sounds read aloud', 'The chart is clear, so leave the numbers out.', 'Keep the answer to one sentence.', 'The other two stay in the list for later.',
@@ -194,6 +193,31 @@ export const STREAM: StreamEntry[] = [
   { k: '8', ts: at('10:10'), it: 1, who: 'factory', t: 'tests_result', run: at('09:50'), command: 'npm run e2e', outcome: 'passed', exit_code: 0, timed_out: false, ms: 1_200_000, reason: null, tail: '12 specs, 12 passed', tail_truncated: true, check: 'e2e', failing: 0 },
   { k: '9', ts: at('10:12'), it: 1, who: 'mr', t: 'prompt', kind: 'mr', text: 'MR preparation for SF-1.', first: 'MR preparation for SF-1.', task_changed: false },
   { k: '10', ts: at('10:20'), it: 1, who: 'factory', t: 'state', from: 'preparing_mr', to: 'ready_for_human_review', code: null, msg: null },
+];
+
+// A job at work: a record longer than the window, so that its page shows where the Stream opens.
+export const WORKING_LAST = 'The page shows the greeting. A test for an empty greeting fails still: the title moves up by one line. I give the line its own height.';
+const WORKING_WORDS: ReadonlyArray<readonly [time: string, text: string]> = [
+  ['09:04', 'I read the start page, the card of the greeting and the store that both can use.'],
+  ['09:09', 'The start page has no place for the greeting yet. I put it under the title, where the reader looks first, and read it from the same store as the card does.'],
+  ['09:16', 'The store gives the greeting only after its first read. Until then the line keeps its height and stays empty, so that nothing on the page moves.'],
+  ['09:24', 'The greeting stands on the page. Next come the three sorts of it: a formal one, a casual one and one with the name of the reader.'],
+  ['09:31', 'The name can be missing. Then the page shows the casual greeting, as the card does.'],
+  ['09:38', 'I wrote a test for each sort. The one with the name fails: the page asks for it before the reader is known.'],
+  ['09:45', 'The page waits for the reader with the greeting alone. The title and the rest of the page do not wait. The three tests pass.'],
+  ['09:52', 'A long name ran under the picture on a phone. The line breaks before it.'],
+  ['10:01', 'The footer took its text from the old greeting. I read it from the store too, so that both say the same.'],
+  ['10:08', 'The greeting changes at midnight on a page that stays open. A test with a clock of its own shows it.'],
+  ['10:17', 'In the dark theme the greeting was too pale. It has the colour of the title.'],
+  ['10:26', 'I looked at the page in both themes, on a wide window and on a phone. The greeting is easy to read in all four.'],
+  ['10:34', 'A reader who works with the keyboard comes to the title first, then to the greeting. That is the order of the page.'],
+  ['10:42', 'The tests of the start page ran twice as long as before. Each one read the store anew. They share one read.'],
+  ['10:51', 'I took the old greeting and its two helpers away. Nothing else used them.'],
+  ['11:04', WORKING_LAST],
+];
+export const WORKING_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-2.', first: 'Implement SF-2.', task_changed: false },
+  ...WORKING_WORDS.map(([time, text], index): StreamEntry => ({ k: String(index + 1), ts: at(time), it: 0, who: 'implementer', t: 'text', text })),
 ];
 
 const MOVED_RUN = 'https://github.com/fixture/fixture/actions/runs/1001';

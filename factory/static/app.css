@@ -141,8 +141,7 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .todo .m { width: 12px; flex: none; font: 11px var(--mono); }
 
 /* Job view: a full page */
-#job { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6;
-  padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#job { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: env(safe-area-inset-bottom, 0px); }
 .jhead { background: var(--panel); border-bottom: 1px solid var(--border); padding-block: 10px 0; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
   display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; align-items: center; }
 .jhead .crumbs { grid-column: 1 / -1; display: flex; gap: 6px; align-items: baseline; font-size: 12px; color: var(--muted); }
@@ -161,6 +160,22 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .jhead .tools { grid-column: 2; grid-row: 2; display: flex; gap: 8px; align-items: center; }
 .jhead .t2 { grid-column: 1 / -1; }
 .jhead .t1 .title { font-size: 18px; }
+/* The head of a job (job-page.js): the crumb with the ticket, the title, the state and Job ▾; the steps;
+   the tabs with the facts. The rows wrap where the window is narrow. The facts then stand over the tabs,
+   so that the line of the active tab always lies on the lower edge. */
+#jhead { display: flex; flex-wrap: wrap; gap: 6px 14px; padding-top: 8px; }
+#jhead .crumbs { flex: none; }
+#jhead .crumbs .key { font: 600 13px var(--mono); color: var(--fg); }
+#jhead .t1 { flex: 1 1 240px; }
+#jhead .sentence { flex: 0 1 auto; padding: 1px 10px; border: 1px solid var(--border); border-radius: 999px; font-size: 13px; }
+#job.st-needs_human #jhead .sentence { background: var(--warn-bg); border-color: transparent; }
+#jhead .tools { flex: none; }
+#jhead .views { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap-reverse; justify-content: space-between; gap: 0 16px; }
+#jhead .views .switch.tabs { margin-top: 0; }
+#jhead .views .t2 { flex: 0 1 auto; min-width: 0; align-self: center; padding-block: 4px; }
+:is(#jhead, #jhead-record) > .strip { flex: 1 1 100%; margin-top: 0; grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+#jhead-record { padding: 8px max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); }
+#jhead-record .t2 { display: flex; flex-wrap: wrap; gap: 4px 14px; padding-block: 8px 2px; font-size: 13px; color: var(--muted); align-items: center; font-variant-numeric: tabular-nums; }
 /* The Job ▾ menu: the composer's menu look, opened under its toggle at the right. */
 .job-more { position: relative; }
 .job-more .job-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(240px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
@@ -181,16 +196,16 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .jhead .switch.tabs button.on { background: none; color: var(--fg); border-bottom-color: var(--accent); }
 /* The steps of a workflow without an Implementer. The columns hold the cells of one row and stay in
    sync with ownStepRoom in web/job-own-steps.ts. The open list wraps over more lines, and long names
-   and edges make one row high too, so the list always scrolls in its own frame. --own-rest is what the
-   bar, the rest of the head, the message box or the buttons with the line beside Pause, and a part of
-   the Stream take of the window's height. A completed job has the Result there too, for which it
-   leaves 18vh. In a low window the list keeps --own-floor, a step's name and how it went, and the
-   Result takes what is left (.lastreview.result). */
+   and edges make one row high too, so in the head the list scrolls in its own frame. --own-rest is what
+   the bar, the rest of the head, the message box or the buttons with the line beside Pause, and a part
+   of the record take of the window's height. In a low window the list keeps --own-floor, a step's name
+   and how it went. On a phone the list stands in the record and scrolls with it. */
 .jhead .sentence { min-width: 0; overflow-wrap: anywhere; }
 .jhead .sentence .dot { flex: none; }
 .job-own-strip { grid-column: 1 / -1; min-width: 0; display: grid; gap: 6px; justify-items: start; }
-.job-own-strip .strip { --own-rest: 540px; --own-floor: 64px; width: 100%; max-height: min(36vh, max(var(--own-floor), 100vh - var(--own-rest))); margin: 0 0 8px; border-top: 0; row-gap: 4px; overflow-y: auto; }
-.st-completed .job-own-strip .strip { --own-rest: calc(560px + 18vh); }
+#jhead > .job-own-strip { flex: 1 1 100%; }
+.job-own-strip .strip { --own-rest: 440px; --own-floor: 64px; width: 100%; max-height: min(36vh, max(var(--own-floor), 100vh - var(--own-rest))); margin: 0; border-top: 0; row-gap: 4px; overflow-y: auto; }
+#jhead-record .job-own-strip .strip { max-height: none; }
 .job-own-strip .step { margin-top: 0; align-content: start; }
 .job-own-strip .step b, .job-own-strip .step-jump { white-space: normal; overflow-wrap: anywhere; }
 .job-own-strip .step-jump { font-size: 13px; font-weight: 600; color: var(--accent); }
@@ -200,7 +215,7 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .job-own-strip .step.stopped span.fact { color: var(--muted); }
 .job-own-strip .step.left-out { border-top-style: dashed; }
 @media (max-width: 1159px) { .job-own-strip .strip { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
-@media (max-width: 767px) { .job-own-strip .strip { --own-rest: 736px; grid-template-columns: repeat(3, minmax(0, 1fr)); } .st-completed .job-own-strip .strip { --own-rest: calc(680px + 18vh); --own-floor: 48px; } }
+@media (max-width: 767px) { .job-own-strip .strip { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 /* The Stream's rounds: the line of counts and switches, then one row per round, opened below it. */
 .rounds-bar { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; justify-content: space-between; font-size: 13px; color: var(--muted); padding: 4px 0 10px; }
 .rounds-bar .rtools { display: inline-flex; gap: 16px; align-items: center; }
@@ -227,16 +242,24 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .rbody .rdone { margin-top: 4px; }
 .rdone .ritem { padding-left: 12px; text-indent: -12px; }
 .rdone .ritem.sub { margin-left: 16px; }
-@media (max-width: 767px) { .strip { grid-template-columns: repeat(4, minmax(0, 1fr)); } .rhead { grid-template-columns: auto minmax(0, 1fr); } .rhead .rchips, .rhead .rtime { grid-column: 1 / -1; justify-content: flex-start; } }
+@media (max-width: 767px) { .strip { grid-template-columns: repeat(4, minmax(0, 1fr)); } :is(#jhead, #jhead-record) > .strip { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); } .rhead { grid-template-columns: auto minmax(0, 1fr); } .rhead .rchips, .rhead .rtime { grid-column: 1 / -1; justify-content: flex-start; } }
 .scr { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-/* The parts of the Stream's screen keep their height. Where the window is too low for all of them
-   together, the screen scrolls, so that every control stays in reach. The Stream keeps a few lines at
-   the least, and not more, to push the message box out of a phone's window as little as it can. With a
-   part open, or with proposals to confirm, a phone has to scroll anyway, so the Stream keeps more
-   there (.lastreview[open] below). */
+/* All that stands between the head and the message row scrolls as one, in .job-scroll. While the page
+   holds a place there after its opening, the browser does not move it too (.held, job-rounds.js). Where
+   the window is too low for a high message row, the screen scrolls, so that every control stays in reach. */
 #scrStream { overflow-y: auto; }
 #scrStream > .composer { flex: none; }
-.streamwrap { flex: 1; overflow-y: auto; min-height: 72px; padding-block: 8px 24px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+.job-scroll { flex: 1; min-height: 140px; overflow-y: auto; }
+.job-scroll.held { overflow-anchor: none; }
+.streamwrap { padding-block: 8px 24px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+/* It takes the focus so that the keys scroll the record. It is no control. */
+#streamwrap:focus-visible { outline: none; }
+#stopblock { scroll-margin-block: 12px; }
+/* The last entry brings the end of the record with it. */
+#stream > li:last-child li.e:last-child { scroll-margin-bottom: 48px; }
+/* Over the lower edge of the record, without a height of its own. */
+.new-entries { position: relative; flex: none; height: 0; z-index: 2; }
+.new-entries .btn { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); border-color: var(--accent); color: var(--accent); font-weight: 600; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
 
 /* Stream */
 #stream { list-style: none; margin: 0; padding: 0; font-size: 13px; }
@@ -301,14 +324,9 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .step-file pre.raw { width: 100%; max-height: 40vh; overflow-y: auto; color: var(--fg); }
 .finding .decide { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
 .finding .decided { font-size: 12px; font-weight: 600; }
-/* The last review's panel, above the Stream: it scrolls inside itself, so the Stream keeps room. */
-.lastreview { flex: none; min-width: 0; max-height: 45vh; overflow-y: auto; margin-top: 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-/* The Result of a completed workflow is lower: the row of its steps stands above it. Where the window
-   is low it gives way, down to its head and first line, so that the Stream keeps its part. */
-.lastreview.result { flex: 0 1 auto; min-height: 72px; max-height: 25vh; }
+/* The last review's panel and the folded parts, above the Stream in the same scroll. */
+.lastreview { min-width: 0; margin-top: 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 .lastreview.result .block { margin: 0; }
-.lastreview.result ~ .streamwrap { min-height: 100px; }
-.lastreview[open] ~ .streamwrap, #scrStream:has(> .wconfirm:not([hidden])) > .streamwrap { min-height: 140px; }
 .lastreview .summary { overflow-wrap: anywhere; }
 .lastreview > summary { padding-bottom: 4px; }
 .lastreview .lr-note { font-weight: 400; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
@@ -366,9 +384,9 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .wt-answered { list-style: none; margin: 0; padding: 0; }
 .wt-of { display: inline-flex; gap: 4px; align-items: baseline; min-width: 0; }
 .wt-tried { overflow-wrap: anywhere; }
-/* The workflow's proposals the user confirms (workflow-confirmation.js), above the composer: the
+/* The workflow's proposals the user confirms (workflow-confirmation.js), at the end of the record: the
    user's ring dot and You tag in --a-you, the proposals in order, Yes and No; History folded. */
-.wconfirm { flex: none; min-width: 0; max-height: 45vh; overflow-y: auto; margin: 8px max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); padding: 8px 12px; border: 1px solid var(--a-you); border-radius: var(--radius-sm); background: var(--panel); }
+.wconfirm { min-width: 0; margin: 0 max(16px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); padding: 8px 12px; border: 1px solid var(--a-you); border-radius: var(--radius-sm); background: var(--panel); }
 .wconfirm .wc-head { display: flex; align-items: center; gap: 8px; }
 .wconfirm .wc-title { margin: 0; font-size: 14px; }
 .wc-you { color: var(--a-you); border: 1px solid var(--a-you); border-radius: 999px; padding: 0 7px; font: 600 11px/16px var(--sans); }
@@ -593,7 +611,7 @@ ul.attention .proof.accepted { color: var(--fg); }
 .rdetail { font-size: 12px; color: var(--muted); }
 .rconflicts { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .handover .ho-next { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-#archived-mr { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#archived-mr { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: env(safe-area-inset-bottom, 0px); }
 #archived-mr .arc-head { max-width: 1280px; margin: 0 auto 12px; display: grid; gap: 4px; }
 #archived-mr .arc-head h2 { margin: 0; font-size: 18px; }
 #archived-mr .lede { margin: 0; color: var(--muted); font-size: 13px; }
@@ -614,7 +632,7 @@ ul.attention .proof.accepted { color: var(--fg); }
 .hist .t { color: var(--muted); font-variant-numeric: tabular-nums; }
 .dep { display: flex; gap: 8px; align-items: baseline; font-size: 13px; }
 .dep .ok { color: var(--add); } .dep .wait { color: var(--warn); }
-#ticket { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#ticket { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: env(safe-area-inset-bottom, 0px); }
 
 /* Board: queue, concurrency */
 .stepper { display: inline-flex; align-items: center; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden; }
@@ -702,6 +720,14 @@ ul.attention .proof.accepted { color: var(--fg); }
 /* On a phone the line wraps between Pause and Stop…, so that it takes no row of its own. */
 .composer .pause-note { flex: 1 1 11rem; min-width: 0; max-width: max-content; font-size: 12px; }
 .confirm { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--del); }
+.confirm-slot > .confirm { margin: 0 max(16px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); scroll-margin-block: 12px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); }
+/* While the Implementer works, the field and Send are one line. The field opens when it has the focus or
+   holds text. An empty one closes a moment after it lost the focus: the press that takes the focus
+   away is a click only when what it hit has not moved before the button is let go. */
+.composer.one-line .crow { flex-wrap: nowrap; }
+.composer.one-line #msg { flex: 1 1 0; min-height: 96px; }
+.composer.one-line #msg:placeholder-shown:not(:focus) { min-height: 0; height: var(--control); max-height: var(--control); padding-block: 5px; resize: none; overflow: hidden; transition: min-height 0s .25s; }
+.composer.one-line #msg:placeholder-shown:not(:focus)::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 #toast { position: fixed; z-index: 40; top: calc(var(--topbar-h) + 12px); left: 50%; transform: translateX(-50%); background: var(--bar); color: var(--bar-fg); padding: 6px 14px; border-radius: 999px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.25); max-width: calc(100vw - 32px); }
 
@@ -857,9 +883,9 @@ button.tag:hover { border-color: var(--accent); }
 .card.rel { border-color: var(--accent); border-left-color: var(--ws, var(--accent)); box-shadow: 0 0 0 2px var(--accent); }
 .card.dim { opacity: .45; }
 .card .act { position: relative; flex-wrap: wrap; }
-.composer .confirm .confirm-items, .composer .confirm .choice { flex-basis: 100%; color: var(--fg); }
-.composer .confirm ol { margin: 4px 0 0; padding-left: 22px; font-size: 12px; overflow-wrap: anywhere; }
-.composer .confirm #confirm-text { color: var(--fg); }
+.confirm-slot .confirm .confirm-items, .confirm-slot .confirm .choice { flex-basis: 100%; color: var(--fg); }
+.confirm-slot .confirm ol { margin: 4px 0 0; padding-left: 22px; font-size: 12px; overflow-wrap: anywhere; }
+.confirm-slot .confirm #confirm-text { color: var(--fg); }
 .composer .status { padding: 4px 10px; }
 .composer .doubt { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .composer .doubt:has(#action-doubt:empty):has(#refresh-button[hidden]) { display: none; }
@@ -952,7 +978,7 @@ pre.raw.doc .heading { font-weight: 700; }
 @media (max-width: 560px) {
   #drawer .field-row { grid-template-columns: minmax(0, 1fr); }
 }
-:is(#drawer, #composer) .choice { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+:is(#drawer, .confirm-slot) .choice { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 #drawer .choice.is-off { color: var(--muted); cursor: default; }
 #drawer .owner { margin: 0; padding: 8px 12px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); display: flex; flex-direction: column; gap: 4px; }
 #drawer .owner legend { font-size: 13px; font-weight: 500; padding: 0 4px; }
@@ -1150,7 +1176,7 @@ pre.raw.doc .heading { font-weight: 700; }
 /* Stats, Workflows with the pages that belong to it, and Settings: full pages like the digest's; tiles in a grid, the charts two
    per row from 900 px and one below, tables that scroll in their own box. The charts are inline SVG
    whose colours are classes over the theme tokens (no style attribute: the CSP has no unsafe-inline). */
-#stats, #workflows, #workflow, #workflow-file, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#stats, #workflows, #workflow, #workflow-file, #settings { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: env(safe-area-inset-bottom, 0px); }
 :is(#workflows, #workflow, #workflow-file) .jhead .t1 .title { margin: 0; font-size: 16px; font-weight: 600; }
 #workflow .jhead .tools { flex-wrap: wrap; }
 /* Workflows: the ways to a new workflow and to the shared settings, then a card for the user's own
@@ -1737,7 +1763,7 @@ a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: un
 
 /* The Worklog page (worklog.js, worklog-day.js): a full page like #stats, the open days and History
    in a left column, the selected day beside it; the board's tokens, chips, cards and notices. */
-#worklog { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#worklog { position: fixed; inset: var(--topbar-h) 0 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-bottom: env(safe-area-inset-bottom, 0px); }
 #worklog .jhead .t1 .title { font-size: 16px; font-weight: 600; margin: 0; }
 .wl-body { max-width: 1280px; margin: 0 auto; display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
 .wl-body > .wl-wide { grid-column: 1 / -1; margin: 0; }
@@ -1812,7 +1838,6 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 /* A phone: one list, the top bar scrolls away, the header's whole title and full-width switch, the
    Stream's time and actor above the text, the composer's full-width box, Changes stacked. */
 @media (max-width: 767px) {
-  #job, #ticket, #digest, #workflows, #workflow, #workflow-file, #settings, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
   .kbd { display: none; }
   /* One list that does not wrap: each column is as high as what stands in it. */
   .cols { flex-flow: column nowrap; align-items: stretch; }
@@ -1831,7 +1856,11 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .e > .who.cont { display: none; }
   .e > .body { grid-column: 1 / -1; grid-row: 2; }
   .composer { max-height: 60vh; overflow-y: auto; }
-  .lastreview { max-height: 30vh; }
+  /* The state and the title take a line of their own under the crumb and Job ▾. */
+  #jhead .tools { order: 1; margin-left: auto; }
+  #jhead .t1 { order: 2; flex: 1 1 100%; }
+  #jhead .sentence { order: 3; }
+  #jhead > :is(.strip, .job-own-strip, .views) { order: 4; }
   /* The composer scrolls inside itself here, which would cut a menu off: a sheet instead. */
   .ready .ho-menu { position: fixed; top: auto; left: max(16px, env(safe-area-inset-left, 0px)); right: max(16px, env(safe-area-inset-right, 0px)); bottom: max(16px, env(safe-area-inset-bottom, 0px)); width: auto; max-height: 70vh; overflow-y: auto; }
   .composer textarea { flex: 1 1 100%; }
@@ -1847,6 +1876,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .step-file .linkish, #search-line .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
   .card .member { min-height: 44px; align-content: center; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"], .wfl-more .navmenu [role="menuitem"] { min-height: 44px; }
+  .composer.one-line #msg:placeholder-shown:not(:focus) { height: 44px; max-height: 44px; padding-block: 9px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }
   /* iOS zooms into a field whose text is smaller than 16 px. */

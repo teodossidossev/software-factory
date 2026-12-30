@@ -33,15 +33,19 @@ async function box(fx: Fixture, selector: string): Promise<{ x: number; y: numbe
 }
 
 // The job's three tabs stand in one row inside the window, and the line under the active one lies on
-// the header's lower edge.
+// the header's lower edge. Both are measured in one step, because a live update draws the header again.
 async function jobTabsFit(fx: Fixture, width: number): Promise<void> {
-  const rows = await fx.page.locator('#jhead').getByRole('tab').evaluateAll((nodes) => nodes.map((node) => {
-    const { top, right, bottom } = node.getBoundingClientRect();
-    return { text: node.textContent!.trim().split(' ')[0], top, right, bottom };
-  }));
+  const { rows, edge } = await fx.page.evaluate(() => {
+    const head = document.getElementById('jhead')!;
+    return {
+      rows: [...head.querySelectorAll('[role="tab"]')].map((node) => {
+        const { top, right, bottom } = node.getBoundingClientRect();
+        return { text: node.textContent!.trim().split(' ')[0], top, right, bottom };
+      }),
+      edge: head.getBoundingClientRect().bottom,
+    };
+  });
   assert.deepEqual(rows.map(({ text }) => text), ['Stream', 'Changes', 'Merge']);
-  const head = await box(fx, '#jhead');
-  const edge = head.y + head.height;
   assert.ok(rows.every(({ top, right, bottom }) => top === rows[0]!.top && right <= width && bottom <= edge && edge - bottom <= 2), JSON.stringify({ rows, edge }));
 }
 
@@ -75,7 +79,7 @@ for (const width of [360, 390, 768] as const) {
 
     await fx.open(`${WS}/${JOBS.gate}`);
     await fx.page.locator('#stopblock .explain').waitFor();
-    assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#streamwrap', '#stream', '#stopblock', '#stopblock .explain', '#composer']), []);
+    assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#jhead-record', '#job-scroll', '#streamwrap', '#stream', '#stopblock', '#stopblock .explain', '#composer']), []);
 
     await fx.open(`${WS}/${JOBS.ready}/changes`);
     await eventually(() => fx.page.locator('#tlist .trow').count(), 3);
@@ -441,8 +445,10 @@ browserTest('top bar: at 360 px it scrolls away with the Board and stays in sigh
   await fx.page.locator(`#cols .card[data-key="${WS}/${JOBS.ready}"] .title`).click();
   await fx.page.locator('#job').waitFor();
   await eventually(barTop, 0);
-  await fx.page.locator('#streamwrap').evaluate((node) => node.scrollTo(0, 500));
-  assert.equal(await barTop(), 0);
+  const headTop = (await box(fx, '#jhead')).y;
+  await fx.page.locator('#job-scroll').evaluate((node) => node.scrollTo(0, 500));
+  await eventually(() => fx.page.locator('#job-scroll').evaluate((node) => node.scrollTop > 0), true);
+  assert.deepEqual([await barTop(), (await box(fx, '#jhead')).y], [0, headTop]);
 
   await fx.page.setViewportSize({ width: 1280, height: 400 });
   await fx.open('board');
@@ -646,13 +652,61 @@ browserTest('phone (SF-119, SF-432): Changes is unified below 768 px with no lay
 browserTest('phone (SF-432): at 390 px a click on the job header\'s workspace chip or its title shows no toast, their titles stay', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
   await fx.open(`${WS}/${JOBS.working}`);
-  const chip = fx.page.locator('#jhead .t2 .wschip');
+  // On the Stream the facts are a part of the record on a phone.
+  const chip = fx.page.locator('#jhead-record .t2 .wschip');
   await chip.click();
   await fx.page.locator('#jhead .t1 .title').click();
   assert.equal(await chip.getAttribute('title'), 'Workspace app');
   assert.equal(await fx.page.locator('#toast').isHidden(), true);
   assert.equal(await fx.page.locator('#job').isVisible(), true);
 });
+
+for (const width of [360, 767] as const) {
+  browserTest(`phone: at ${width} px the first row and the tabs of a job stay in sight on the Stream while the steps and the facts scroll away; Changes and Merge request keep the whole head; every control is in reach`, async (fx) => {
+    const height = 740;
+    for (let index = 0; index < 60; index += 1) {
+      await fx.jobs.appendEvent(WS, JOBS.ready, {
+        ts: `2026-11-01T11:${String(index).padStart(2, '0')}:00.000Z`, iteration: 1, message: { type: 'assistant', message: { content: [{ type: 'text', text: `The work goes on, part ${index + 1}.` }] } },
+      });
+    }
+    await fx.page.setViewportSize({ width, height });
+    await fx.open(`${WS}/${JOBS.ready}`);
+    await fx.page.locator('#streamwrap[data-stream-opened]').waitFor();
+    const inSight = (selector: string): Promise<boolean> => fx.page.locator(selector).evaluate((node) => {
+      const { top, bottom } = node.getBoundingClientRect();
+      const scroll = document.getElementById('job-scroll')!;
+      const frame = scroll.contains(node) ? scroll.getBoundingClientRect() : { top: 0, bottom: innerHeight };
+      return bottom > frame.top + 1 && top < frame.bottom - 1;
+    });
+    const FIRST = ['#jhead .crumbs', '#jhead .t1', '#jhead .sentence', '#jhead .tools', '#jhead .switch'];
+    const all = async (selectors: readonly string[]): Promise<boolean[]> => Promise.all(selectors.map(inSight));
+    // A ready job opens at the top of its record, which the steps and the facts begin.
+    await eventually(async () => [await all(FIRST), await all(['#jhead-record .strip', '#jhead-record .t2'])], [FIRST.map(() => true), [true, true]]);
+    await jobTabsFit(fx, width);
+    await fx.page.locator('#job-scroll').evaluate((node) => node.scrollTo(0, node.scrollHeight));
+    await eventually(() => all(['#jhead-record .strip', '#jhead-record .t2']), [false, false]);
+    assert.deepEqual(await all(FIRST), FIRST.map(() => true));
+    // Job ▾ opens from the fixed head, and the row at the lower edge takes a click.
+    await fx.page.locator('#jhead [data-jobmenu]').click();
+    await fx.page.locator('#jhead .job-menu').waitFor();
+    await fx.page.keyboard.press('Escape');
+    const row = await box(fx, '#composer');
+    assert.ok(row.y > height / 4 && row.y + row.height <= height + 1, JSON.stringify(row));
+    for (const screen of ['changes', 'mr'] as const) {
+      await fx.page.locator(`#jhead [data-goto="${screen}"]`).click();
+      await fx.page.locator('#jhead .strip').waitFor();
+      assert.deepEqual([await all([...FIRST, '#jhead .strip', '#jhead .t2']), await fx.page.locator('#jhead-record').isVisible()], [[...FIRST, '', ''].map(() => true), false], screen);
+      await jobTabsFit(fx, width);
+      const scroller = screen === 'mr' ? '#scrMr' : '#scrChanges';
+      const [head, body] = [await box(fx, '#jhead'), await box(fx, scroller)];
+      assert.ok(body.y >= head.y + head.height - 1 && body.y + body.height <= height + 1, `${screen}: ${JSON.stringify([head, body])}`);
+    }
+    // Back on the Stream the place is the one that was left.
+    await fx.page.locator('#jhead [data-goto="stream"]').click();
+    await eventually(() => all(['#jhead-record .strip', '#stream li.e:last-child']), [false, true]);
+    assert.deepEqual(fx.problems, []);
+  });
+}
 
 browserTest('phone (SF-119): the viewport meta lets the page use the whole screen', async (fx) => {
   await fx.open('');

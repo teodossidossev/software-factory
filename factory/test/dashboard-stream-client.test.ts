@@ -16,7 +16,7 @@ import { ownStepFailed } from '../src/own-step-result.js';
 import { budgetMessage, gateRoundsMessage, overBudgetMessage } from '../src/round.js';
 import { ACTION_IDS, canonicalStop, STOPS as STOP_ROWS } from '../src/stops.js';
 import { served as asServed, servedDetail } from './support/dashboard-client.js';
-import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
+import { FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 // Local times: Sofia is UTC+2 in November.
@@ -76,6 +76,9 @@ const state = (k: string, from: string | null, to: string, code: string | null =
 };
 const tool = (k: string, id: string, line: string, who = 'implementer'): Entry => ({ k, ts: at(2), it: 1, who, t: 'tool', id, line, detail: `{\n  "command": "${line}"\n}` });
 const result = (k: string, id: string, out: string, err = false, who = 'implementer'): Entry => ({ k, ts: at(3), it: 1, who, t: 'tool_result', id, out, result: `output of ${id}`, err });
+// A test run shows also with Show everything off, and its result joins it.
+const testRun = (k: string, it = 1): Entry => ({ k, ts: at(2), it, who: 'factory', t: 'tests', run: at(2), command: 'npm test' });
+const testRunEnd = (k: string, it = 1): Entry => ({ ...testRun(k, it), ts: at(4), t: 'tests_result', outcome: 'passed', exit_code: 0, timed_out: false, ms: 120_000, reason: null, tail: '', tail_truncated: false });
 const IMPLEMENT: Entry = { k: '2', ts: at(1), it: 1, who: 'factory', t: 'prompt', kind: 'implement', text: '/implement .software-factory/T-1.md', first: '/implement .software-factory/T-1.md', task_changed: false };
 
 // One entry of each type, in order, as SF-082 sends them.
@@ -107,9 +110,10 @@ const served = new Map<Page, { detail: unknown }>();
 
 // The job page of row with its Stream: pages answers api/jobs/app/T-1/stream?from=<n> (an empty last
 // page when it has none), get any other GET (undefined leaves it pending); control.held leaves the
-// detail's reads to the test; globals: names added to the page's context (a localStorage).
+// detail's reads to the test; globals: names added to the page's context (a localStorage); prepare
+// works on the page before it opens the job.
 async function openJob(row: Row, shown: ReturnType<typeof detail> = detail(row), pages: Record<number, unknown> = {}, get: (path: string) => unknown = () => undefined,
-  control = { held: false }, globals: Record<string, unknown> = {}): Promise<Page> {
+  control = { held: false }, globals: Record<string, unknown> = {}, prepare: (page: Page) => unknown = () => undefined): Promise<Page> {
   const current = { detail: shown as unknown };
   const page = await loadPage(STATIC_DIR, (path) => {
     if (path === 'api/jobs') {
@@ -126,6 +130,7 @@ async function openJob(row: Row, shown: ReturnType<typeof detail> = detail(row),
   }, undefined, globals);
   served.set(page, current);
   page.location.hash = '#app/T-1';
+  prepare(page);
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
   const live = page.streams.at(-1)!;
@@ -689,12 +694,337 @@ test('stream client: the pages are read from line 0 until the end, then the live
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=8');
 });
 
+// ---------- The place in the record ----------
+
+// A page of the Stream that is read once the test releases it.
+class HeldPage extends Blob {
+  #resolve: (text: string) => void = () => undefined;
+  readonly #text = new Promise<string>((resolve) => (this.#resolve = resolve));
+  override text(): Promise<string> {
+    return this.#text;
+  }
+  release(entries: Entry[]): void {
+    this.#resolve(JSON.stringify({ entries, next: entries.length, end: true }));
+  }
+}
+const LONG = 1000;
+const WINDOW = 100;
+// The shared scroll with a record higher than the window. A scroll as the reader makes it.
+const longScroll = (page: Page): FakeElement => Object.assign(page.$('job-scroll'), { scrollHeight: LONG, clientHeight: WINDOW });
+function scrollTo(page: Page, top: number): void {
+  page.$('job-scroll').scrollTop = top;
+  page.$('job-scroll').dispatch('scroll');
+}
+const opened = (page: Page): boolean => page.$('streamwrap').dataset.streamOpened !== undefined;
+const said = (k: string, it = 1, text = `Text ${k}.`): Entry => ({ k, ts: at(Number(k)), it, who: 'implementer', t: 'text', text });
+const live = (page: Page, line: number, ...entries: Entry[]): void => page.streams.at(-1)!.emit('entries', { line, entries });
+
+test('stream client: the Stream opens at its end while the job works or waits for a limit, at the card of the present stop, and at the top otherwise; a record that cannot be read opens at its end', async () => {
+  const limit = { limit: { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' }, paused: { from: 'working', step: 'turn', at: at(4) } };
+  const moved = [state('0', null, 'starting'), state('1', 'starting', 'working'), said('2')];
+  const stop = [...moved, state('3', 'working', 'needs_human', 'max_turns', 'x', 5)];
+  const STOP = 'the stop';
+  for (const [row, entries, expected] of [
+    [job('working'), moved, LONG], [job('awaiting_review'), moved, LONG], [job('waiting_limit', limit), moved, LONG],
+    [stopped('max_turns', {}), stop, STOP], [stopped('implementer_question', {}), [...moved, state('3', 'working', 'needs_human', 'implementer_question', 'Which one?', 5)], STOP],
+    // The present stop is not among the pages, or they could not be read.
+    [stopped('max_turns', {}), moved, LONG], [stopped('max_turns', {}), null, LONG], [job('paused', { paused: limit.paused }), null, LONG],
+    [job('paused', { paused: limit.paused }), moved, 0], [job('ready_for_human_review'), moved, 0], [job('handed_over'), moved, 0], [job('pushed'), moved, 0], [job('aborted'), moved, 0], [job('failed'), moved, 0],
+  ] as Array<[Row, Entry[] | null, number | string]>) {
+    const held = new HeldPage();
+    const page = await openJob(row, detail(row), entries === null ? { 0: { not: 'a page' } } : { 0: held }, () => undefined, undefined, undefined, longScroll);
+    const name = `${row.state} ${String(row.stop_code)} ${entries?.length}`;
+    if (entries !== null) {
+      // Nothing moves before the record is read. The page's own first focus is on the record.
+      assert.deepEqual([page.$('job-scroll').scrollTop, opened(page), page.document.activeElement === page.$('streamwrap')], [0, false, true], name);
+      held.release(entries);
+      await page.flush();
+    }
+    assert.equal(opened(page), true, name);
+    if (expected === STOP) {
+      assert.deepEqual([page.$('stopblock').scrolledIntoView > 0, page.$('job-scroll').scrollTop], [true, 0], name);
+    } else {
+      assert.equal(page.$('job-scroll').scrollTop, expected, name);
+    }
+    assert.equal(page.$('new-entries').hidden, true, name);
+  }
+});
+
+test('stream client: a reader who scrolls, presses a key or clicks into a field before the record is read stays where he is', async () => {
+  const row = job('working');
+  const ways: Array<[string, number, (page: Page) => void]> = [
+    ['a scroll', 40, (page) => scrollTo(page, 40)],
+    ['a key that types nothing', 0, (page) => page.key('Shift')],
+    ['a press in the message field', 0, (page) => page.$('msg').dispatch('pointerdown')],
+    ['a click into the message field', 0, (page) => page.$('msg').dispatch('click')],
+  ];
+  for (const [name, top, act] of ways) {
+    const held = new HeldPage();
+    const page = await openJob(row, detail(row), { 0: held }, () => undefined, undefined, undefined, longScroll);
+    act(page);
+    held.release([state('0', null, 'starting'), said('1')]);
+    await page.flush();
+    assert.deepEqual([page.$('job-scroll').scrollTop, opened(page), nodes(page).length > 0], [top, true, true], name);
+    // The entries of the pages are no new ones, and what comes live is.
+    assert.equal(page.$('new-entries').hidden, true, name);
+    live(page, 2, said('2'));
+    assert.deepEqual([page.$('job-scroll').scrollTop, page.$('new-entries').hidden], [top, false], name);
+  }
+  // A click elsewhere is no reason to stay.
+  const held = new HeldPage();
+  const page = await openJob(row, detail(row), { 0: held }, () => undefined, undefined, undefined, longScroll);
+  page.$('job-unusual').click();
+  held.release([state('0', null, 'starting'), said('1')]);
+  await page.flush();
+  assert.equal(page.$('job-scroll').scrollTop, LONG);
+});
+
+test('stream client: Decide on the Board leads to a stop that comes late, from the record, live or with the job\'s detail; a reader who scrolls, presses a key or clicks into a field before it comes stays where he is', async (t) => {
+  const jumps = t.mock.method(FakeElement.prototype, 'scrollIntoView');
+  const row = stopped('gate_rounds', { gate_fixes: 3, stop: { items: [{}], saves_lines: null } });
+  const shown = detail(row, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] });
+  const before = [state('0', null, 'starting'), state('1', 'starting', 'working'), said('2')];
+  const stop = state('3', 'working', 'needs_human', 'gate_rounds', 'x', 5);
+  // The click on the Board, and then what the stop waits for.
+  const press = (page: Page): void => page.$('cols').querySelector('[data-focus="stop"]')!.click();
+  const board = (page: Page): void => {
+    longScroll(page);
+    page.location.hash = '#board';
+  };
+  const lates: Array<[string, () => Promise<[Page, () => unknown]>]> = [
+    ['the record', async () => {
+      const held = new HeldPage();
+      const page = await openJob(row, shown, { 0: held }, () => undefined, undefined, undefined, board);
+      press(page);
+      await page.flush();
+      // The job's own live stream, which brings its detail, opens when the record is read.
+      return [page, async () => {
+        held.release([...before, stop]);
+        await page.flush();
+        page.streams.at(-1)!.emit('job', shown);
+      }];
+    }],
+    ['the live stream', async () => {
+      const page = await openJob(row, shown, { 0: { entries: before, next: 3, end: true } }, () => undefined, undefined, undefined, board);
+      press(page);
+      await page.flush();
+      page.streams.at(-1)!.emit('job', shown);
+      assert.equal(page.$('job-scroll').scrollTop, LONG, 'without the stop the page opens at the end');
+      return [page, () => live(page, 3, stop)];
+    }],
+    ['the detail', async () => {
+      const page = await openJob(row, shown, { 0: { entries: [...before, stop], next: 4, end: true } }, () => undefined, { held: true }, undefined, board);
+      press(page);
+      await page.flush();
+      return [page, () => page.streams.at(-1)!.emit('job', shown)];
+    }],
+  ];
+  const ways: Array<[string, (page: Page) => void]> = [
+    ['nothing', () => undefined],
+    ['a scroll', (page) => scrollTo(page, 40)],
+    ['a scroll without its event yet', (page) => (page.$('job-scroll').scrollTop = 40)],
+    ['a key that types nothing', (page) => page.key('Shift')],
+    ['a press in a field', (page) => page.$('msg').dispatch('pointerdown')],
+  ];
+  for (const [late, open] of lates) {
+    for (const [way, act] of ways) {
+      const [page, come] = await open();
+      const name = `${way}, then ${late}`;
+      assert.equal(page.location.hash, '#app/T-1', name);
+      act(page);
+      const top = page.$('job-scroll').scrollTop;
+      jumps.mock.resetCalls();
+      await come();
+      await page.flush();
+      // A redraw makes the stop's block again, so the jumps are counted over all of them.
+      const jumped = jumps.mock.calls.some((call) => (call.this as FakeElement).id === 'stopblock');
+      assert.deepEqual([jumped, page.$('job-scroll').scrollTop], [way === 'nothing', top], name);
+    }
+  }
+});
+
+test('stream client: a redraw keeps the decision in sight after its opening, also when the record became shorter; a reader who went on to the end in one movement stays there', async (t) => {
+  const STOP_TOP = 500;
+  const row = stopped('gate_rounds', { gate_fixes: 3, stop: { items: [{}], saves_lines: null } });
+  const shown = detail(row, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] });
+  const entries = [state('0', null, 'starting'), state('1', 'starting', 'working'), said('2'), state('3', 'working', 'needs_human', 'gate_rounds', 'x', 5)];
+  const ways: Array<[string, (page: Page) => void, number]> = [
+    ['nothing', () => undefined, STOP_TOP],
+    // The browser puts the scroll at the new end by itself.
+    ['a shorter record', (page) => {
+      page.$('job-scroll').scrollHeight = 400;
+      scrollTo(page, 400 - WINDOW);
+      page.$('job-scroll').scrollHeight = LONG;
+    }, STOP_TOP],
+    ['a scroll down to the end', (page) => scrollTo(page, LONG - WINDOW), LONG - WINDOW],
+    ['a scroll down to the end without its event yet', (page) => (page.$('job-scroll').scrollTop = LONG - WINDOW), LONG - WINDOW],
+  ];
+  for (const [way, act, top] of ways) {
+    const page = await openJob(row, shown, { 0: { entries, next: 4, end: true } }, () => undefined, undefined, undefined, longScroll);
+    const scroll = page.$('job-scroll');
+    const jumps = t.mock.method(FakeElement.prototype, 'scrollIntoView', function (this: FakeElement) {
+      if (this.id === 'stopblock') {
+        scroll.scrollTop = STOP_TOP;
+      }
+    });
+    // The page itself brings the card into view.
+    page.streams.at(-1)!.emit('job', shown);
+    assert.equal(scroll.scrollTop, STOP_TOP, way);
+    act(page);
+    page.streams.at(-1)!.emit('job', shown);
+    assert.equal(scroll.scrollTop, top, way);
+    jumps.mock.restore();
+  }
+});
+
+test('stream client: the page holds the stop of its opening alone: when the job goes on and stops again, a reader away from the end keeps the place and New entries leads on, and one at the end follows', async (t) => {
+  const asks = (updated: number): Row => stopped('workflow_question', { message: 'Shall it go out?', updated_at: at(updated) });
+  const question = (k: string): Entry => state(k, 'running_step', 'needs_human', 'workflow_question', 'Shall it go out?', Number(k));
+  const goesOn = [state('3', 'needs_human', 'running_step'), said('4')];
+  const entries = [state('0', null, 'starting'), said('1'), question('2')];
+  const tell = (page: Page, row: Row): void => {
+    page.streams.at(-1)!.emit('jobs', { jobs: [row] });
+    page.streams.at(-1)!.emit('job', detail(row));
+  };
+  const ways: Array<[string, (page: Page) => void]> = [
+    ['the job is seen at work between the stops', (page) => {
+      tell(page, job('running_step'));
+      live(page, 3, ...goesOn);
+      // The job stops before the entry of its new stop is there.
+      tell(page, asks(5));
+      live(page, 5, question('5'));
+    }],
+    ['all of it comes at once', (page) => live(page, 3, ...goesOn, question('5'))],
+  ];
+  for (const [way, goOn] of ways) {
+    for (const [top, expected] of [[500, 500], [LONG - WINDOW, LONG]] as const) {
+      const name = `${way}, from ${top}`;
+      const page = await openJob(asks(2), detail(asks(2)), { 0: { entries, next: 3, end: true } }, () => undefined, undefined, undefined, longScroll);
+      const scroll = page.$('job-scroll');
+      let stopTop: number = top;
+      const jumps = t.mock.method(FakeElement.prototype, 'scrollIntoView', function (this: FakeElement) {
+        if (this.id === 'stopblock') {
+          scroll.scrollTop = stopTop;
+        }
+      });
+      tell(page, asks(2));
+      assert.equal(scroll.scrollTop, top, `the page holds the first stop: ${name}`);
+      // The new stop stands elsewhere, and the reader has touched nothing.
+      stopTop = 700;
+      goOn(page);
+      assert.equal(page.$('stream').querySelector('#stopblock')!.closest('li.e')!.dataset.k, '5', name);
+      assert.deepEqual([scroll.scrollTop, page.$('new-entries').hidden], [expected, expected === LONG], name);
+      tell(page, asks(5));
+      assert.equal(scroll.scrollTop, expected, `drawn again: ${name}`);
+      page.$('new-entries').click();
+      assert.deepEqual([scroll.scrollTop, page.$('new-entries').hidden], [LONG, true], name);
+      jumps.mock.restore();
+    }
+  }
+});
+
+test('stream client: a reader at the end follows new entries; away from it the place is kept and New entries leads to the end, goes there, and leaves the focus on the record; a joined result, a hidden entry and one of a folded round are none', async () => {
+  const row = job('working', { iteration: 2 });
+  const changes: Entry = { k: '1', ts: at(1), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['src/a.ts'] };
+  const entries = [{ ...IMPLEMENT, k: '0' }, changes, { ...IMPLEMENT, k: '2', kind: 'fix', fix_n: 1, fix: '## Fix 1' }, testRun('3', 2), said('4', 2)];
+  const page = await openJob(row, detail(row), { 0: { entries, next: 5, end: true } }, () => undefined, undefined, undefined, longScroll);
+  const button = page.$('new-entries');
+  const scroll = page.$('job-scroll');
+  live(page, 5, said('5', 2));
+  assert.deepEqual([scroll.scrollTop, button.hidden], [LONG, true]);
+  scrollTo(page, 200);
+  // A tool call shows with Show everything only; the result of the tests joins their run; Round 1 is folded.
+  live(page, 6, tool('6', 'b', 'Bash npm run lint'));
+  live(page, 7, testRunEnd('7', 2));
+  assert.equal(entryOf(page, '3').querySelector('.line')!.textContent, 'Tests passed after 2 min');
+  assert.equal(headOf(page, 'Round 1').getAttribute('aria-expanded'), 'false');
+  live(page, 8, { k: '8', ts: at(8), it: 1, who: 'codex', t: 'verdict', verdict: 'clean', effective: 'clean', summary: 'Fine.', items: [] });
+  assert.match(headOf(page, 'Round 1').textContent, /Codex/);
+  assert.deepEqual([scroll.scrollTop, button.hidden, headOf(page, 'Round 1').getAttribute('aria-expanded')], [200, true, 'false']);
+  live(page, 9, said('9', 2));
+  assert.deepEqual([scroll.scrollTop, button.hidden, button.textContent], [200, false, 'New entries']);
+  button.focus();
+  button.click();
+  assert.deepEqual([scroll.scrollTop, button.hidden, page.document.activeElement === page.$('streamwrap')], [LONG, true, true]);
+  // It goes away too for a reader who scrolls there.
+  scrollTo(page, 200);
+  live(page, 10, said('10', 2));
+  assert.equal(button.hidden, false);
+  scrollTo(page, LONG - WINDOW);
+  assert.equal(button.hidden, true);
+});
+
+test('stream client: after a later page that cannot be read, what the live stream brings from there counts as new, a hidden entry and a joined result aside', async () => {
+  const row = job('working');
+  const page = await openJob(row, detail(row), { 0: { entries: [testRun('0'), said('1')], next: 2, end: false }, 2: { not: 'a page' } }, () => undefined, undefined, undefined, longScroll);
+  const shown = (): string[] => nodes(page).map((node) => node.dataset.k!);
+  const run = (): string => entryOf(page, '0').querySelector('.line')!.textContent;
+  assert.equal(page.$('job-scroll').scrollTop, LONG, 'the record that could not be read opens at its end');
+  assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=2');
+  assert.deepEqual([shown(), run()], [['0', '1'], 'Tests running']);
+  const button = page.$('new-entries');
+  scrollTo(page, 200);
+  live(page, 2, tool('2', 'b', 'Bash npm run lint'));
+  assert.deepEqual([shown(), button.hidden], [['0', '1'], true], 'an entry that the Stream does not show');
+  live(page, 3, testRunEnd('3'));
+  assert.deepEqual([shown(), run(), button.hidden], [['0', '1'], 'Tests passed after 2 min', true], 'a result that joins an entry already shown');
+  live(page, 4, said('4'));
+  assert.deepEqual([shown(), button.hidden, page.$('job-scroll').scrollTop], [['0', '1', '4'], false, 200]);
+});
+
+test('stream client: the place of the Stream stays while another tab is open, also at the end, and what comes meanwhile stands behind New entries; the first visit is the opening', async () => {
+  const row = job('working');
+  const goto = async (page: Page, screen: string): Promise<void> => {
+    page.$('jhead').querySelector(`[data-goto="${screen}"]`)!.click();
+    await page.flush();
+  };
+  for (const top of [200, LONG - WINDOW]) {
+    const page = await openJob(row, detail(row), { 0: { entries: [said('0')], next: 1, end: true } }, () => undefined, undefined, undefined, longScroll);
+    scrollTo(page, top);
+    await goto(page, 'changes');
+    live(page, 1, said('1'));
+    // The tab that is hidden loses its scroll in a browser.
+    page.$('job-scroll').scrollTop = 0;
+    Object.assign(page.$('job-scroll'), { scrollHeight: 1300 });
+    await goto(page, 'stream');
+    assert.deepEqual([page.$('job-scroll').scrollTop, page.$('new-entries').hidden], [top, false]);
+    page.$('new-entries').click();
+    assert.deepEqual([page.$('job-scroll').scrollTop, page.$('new-entries').hidden], [1300, true]);
+  }
+  const page = await openJob(row, detail(row), { 0: { entries: [said('0')], next: 1, end: true } }, () => undefined, undefined, undefined, (made) => {
+    longScroll(made);
+    made.location.hash = '#app/T-1/changes';
+  });
+  live(page, 1, said('1'));
+  assert.deepEqual([opened(page), page.$('new-entries').hidden], [false, true]);
+  await goto(page, 'stream');
+  assert.deepEqual([page.$('job-scroll').scrollTop, opened(page), page.$('new-entries').hidden], [LONG, true, true]);
+});
+
+test('stream client: while the Implementer works the message row stands alone in one line; it keeps its placeholder and its words, and other states have their sentence', async () => {
+  const page = await openJob(job('working'));
+  const msg = page.$('msg') as FakeElement & { placeholder: string };
+  const composer = (): [boolean, boolean] => [page.$('composer').classList.contains('one-line'), page.$('composer-sentence').hidden];
+  assert.deepEqual([composer(), msg.placeholder], [[true, true], 'Message the Implementer; it reads it after the command it runs now, and nothing is stopped (Ctrl+Enter sends)']);
+  msg.focus();
+  msg.value = 'Mind the footer.';
+  msg.dispatch('input');
+  page.$('streamwrap').focus();
+  await update(page, job('working', { cost_usd: 2 }));
+  assert.deepEqual([composer(), msg.value, act(page, 'Send').disabled], [[true, true], 'Mind the footer.', false]);
+  act(page, 'Send').click();
+  await page.flush();
+  assert.deepEqual(sent(page), [['say', { message: 'Mind the footer.' }]]);
+  await update(page, job('awaiting_review'));
+  assert.deepEqual(composer(), [false, false]);
+});
+
 test('stream client: a page that cannot be read leaves the rest to the live stream, the counts "loaded"; the view follows new entries only when it was at the bottom', async () => {
   const page = await openJob(job('working'), detail(job('working')), {}, (path) => (path.includes('/stream?') ? { not: 'a page' } : undefined));
   // A page without next: the live stream from line 0, every line from there.
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=0');
   showEverything(page);
-  const wrap = page.$('streamwrap');
+  const wrap = page.$('job-scroll');
   Object.assign(wrap, { scrollHeight: 1000, clientHeight: 100, scrollTop: 900 });
   page.streams.at(-1)!.emit('entries', { line: 0, entries: [state('0', null, 'starting')] });
   assert.equal(wrap.scrollTop, 1000);
@@ -1719,7 +2049,7 @@ test('stream client: Ctrl+Enter sends the message to a working job', async () =>
   assert.deepEqual(sent(page), [['say', { message: 'Hi' }]]);
 });
 
-test('stream client: each confirmation opens inline in the composer before it posts; Cancel posts nothing; Confirm posts its body once', async () => {
+test('stream client: each confirmation opens at the end of the record, immediately before the message row, before it posts; Cancel posts nothing and takes it back to the composer, hidden; Confirm posts its body once', async () => {
   const cases: Array<[Row, Record<string, unknown>, string, string, string, Array<[string, unknown]>, (page: Page) => void]> = [
     [job('working'), {}, 'Stop…', 'Stop app/T-1?', 'Stop, keep the worktree', [['abort', { discard: false }]], () => undefined],
     [job('working'), {}, 'Stop…', 'Stop app/T-1?', 'Stop and discard the branch', [['abort', { discard: true }]], (page) => {
@@ -1761,7 +2091,9 @@ test('stream client: each confirmation opens inline in the composer before it po
     act(page, button).click();
     const name = `${row.state} ${button}`;
     assert.deepEqual([page.$('confirm').hidden, page.$('confirm').className, page.$('confirm-title').textContent, posts(page).length], [false, 'confirm', title, 0], name);
-    assert.equal(page.$('confirm').parentNode, page.$('composer'), name);
+    const slot = page.$('confirm').parentNode!;
+    assert.deepEqual([slot.id, (page.$('job-scroll').children as FakeElement[]).at(-1) === slot, slot.parentNode === page.$('job-scroll')], ['stream-confirm-slot', true, true], name);
+    assert.deepEqual((page.$('scrStream').children as FakeElement[]).map((node) => node.id || node.className), ['job-scroll', 'new-entries', 'composer'], name);
     // While it is open, the other actions wait; Approve and Create MR name the commit they approve.
     assert.ok(acts(page).filter((node) => node.tagName === 'BUTTON').every((node) => node.disabled), name);
     const approved = posted[0]![0] === 'approve' || posted[0]![0] === 'mr-create' ? (posted[0]![1] as { commit: string }).commit : null;
@@ -1771,7 +2103,7 @@ test('stream client: each confirmation opens inline in the composer before it po
       assert.ok(readyActions(page).length > 0 && readyActions(page).every((node) => node.disabled && node.getAttribute('title') !== null), name);
     }
     page.$('confirm-cancel').click();
-    assert.deepEqual([page.$('confirm').hidden, posts(page).length], [true, 0], name);
+    assert.deepEqual([page.$('confirm').hidden, page.$('confirm').parentNode === page.$('composer'), posts(page).length], [true, true, 0], name);
     act(page, button).click();
     during(page);
     assert.equal(page.$('confirm-ok').textContent, ok, name);

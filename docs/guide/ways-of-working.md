@@ -17,9 +17,9 @@ ticket while you do something else, then review the result in your IDE and push 
    Implementer, such as **Classic**. Enter key `APP-12`, the title "Export the report as CSV", and
    what you want in your own words. Paste a screenshot if it helps, then use **Create only** with
    **ChatGPT** selected.
-3. Plan it: open the ticket's page and write the Task file in *Edit* (the [example in
-   Planning](planning.md#4-writing-the-task-file-by-hand)), or press *Open the ChatGPT
-   conversation ↗* and let ChatGPT write it ([recipe 4](#4-planning-with-chatgpt-and-running-locally)).
+3. Plan it: open the ticket's page. In the card at the top press *Write it here* and write the Task
+   file (the [example in Planning](planning.md#4-writing-the-task-file-by-hand)), or press *Plan ↗*
+   and let ChatGPT write it ([recipe 4](#4-planning-with-chatgpt-and-running-locally)).
    Include `scope:` and a `## Review brief`. *Save*.
 4. Wait a minute for the automatic Task check (the card shows `checking…`, then `check: ready` or
    `not ready: …`). Read its findings on the Plan check card, fix the Task file, save again.
@@ -149,7 +149,7 @@ You like to think a ticket through in ChatGPT; the factory runs locally.
    `sf info`: `tunnel` should say `ready`.
 3. In **New ticket** choose the workspace and a workflow with an Implementer. Enter the key,
    title and your words, add any screenshots, then choose **ChatGPT** and press **Create only**.
-4. On the ticket's page press **Plan ↗** in the Planning block. ChatGPT gets the first message
+4. On the ticket's page press **Plan ↗** in the card at the top. ChatGPT gets the first message
    with your words and the instructions; press Enter if it is not sent. (When the message is too
    long for a link, **Plan** copies it: paste it into a new ChatGPT conversation.)
 5. Discuss. ChatGPT reads the repository and the images through the connector, proposes the plan,

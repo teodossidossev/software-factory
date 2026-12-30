@@ -100,8 +100,20 @@ for (const width of [360, 390, 768] as const) {
     assert.ok(Math.abs(side.x - text.x) < 1, `same left: ${text.x} and ${side.x}`);
 
     await fx.open(`${WS}/${PLANNED.unqueued}/ticket`);
-    await fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'The Task' }) }).getByRole('tab', { name: 'Edit' }).waitFor();
-    assert.deepEqual(await sideScroll(fx, ['#ticket', '#ticket .jhead', '#ticket .form2']), []);
+    await fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'The plan' }) }).getByRole('tab', { name: 'Edit' }).waitFor();
+    assert.deepEqual(await sideScroll(fx, ['#ticket', '#ticket .jhead', '#ticket .form2', '#ticket .tk-stages .step', '#tkDrop']), []);
+    // The four cells stand in one row inside the window, each with all of its words and its button.
+    const cells = await fx.page.locator('#ticket .tk-stages .step').evaluateAll((nodes) => nodes.map((node) => {
+      const { top, left, right } = node.getBoundingClientRect();
+      return { name: node.querySelector('b')!.textContent, top, inside: left >= 0 && right <= window.innerWidth && [...node.querySelectorAll('*')].every((part) => part.getBoundingClientRect().right <= right + 0.5) };
+    }));
+    assert.deepEqual(cells.map(({ name, top, inside }) => [name, top === cells[0]!.top, inside]), ['Draft', 'Checked', 'Waiting', 'Working'].map((name) => [name, true, true]));
+    await fx.page.locator('#ticket .tk-stages').getByRole('button', { name: 'Add to queue' }).click();
+    const remove = fx.page.locator('#ticket .tk-stages').getByRole('button', { name: 'Remove from queue…' });
+    await remove.waitFor();
+    assert.deepEqual(await sideScroll(fx, ['#ticket', '#ticket .jhead', '#ticket .tk-stages .step']), []);
+    const [picker] = await Promise.all([fx.page.waitForEvent('filechooser'), fx.page.locator('#tkDrop').getByRole('button', { name: 'choose a file' }).click()]);
+    assert.equal(picker.isMultiple(), true);
   });
 }
 

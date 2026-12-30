@@ -12,6 +12,7 @@ import { FIXTURE_WORKSPACE, goalsAnswer, statsAnswer, watcherAnswer } from './da
 import { lastMessages, messageRuns, sentMessage, workflowFile, workflowFilePage, workflowView } from './dashboard-fixture-workflow.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule, titleTypes } from './mr-form.js';
 import { MAX_HEADER_CHARS } from './rules.js';
+import { DRAFT_MARKER } from './task-file.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 export { PAGE_TIMEOUT_MS, type PageReadiness, PAGES, type Readiness, SHARED, THEMES, type Theme, WEB_PAGES } from './dashboard-fixture-pages.js';
@@ -255,8 +256,14 @@ const GARDEN_DRAFT: TicketRow = {
   ...PLANNED, ticket: 'SF-44', title: 'Plant a rose in the garden', draft: true, conversation: { message: 'Plan SF-44.', url: null }, check: null,
 };
 
+// A draft with a text of its own and a saved conversation: its page says what moves it on.
+const WRITTEN_DRAFT: TicketRow = {
+  ...PLANNED, ticket: 'SF-52', title: 'Show on Stats what each check catches and costs', draft: true, owner: 'chatgpt', planning_chat: 'https://chatgpt.com/c/fixture-52',
+  conversation: { message: 'Plan SF-52.', url: 'https://chatgpt.com/?q=Plan%20SF-52.' }, check: null,
+};
+
 const TICKETS: TicketsPayload = {
-  tickets: [NEEDS_YOU, QUEUED, WAITING_PLAN, GARDEN_DRAFT], archived: [], job_lands_after: [], chains: [],
+  tickets: [NEEDS_YOU, QUEUED, WAITING_PLAN, GARDEN_DRAFT, WRITTEN_DRAFT], archived: [], job_lands_after: [], chains: [],
   queue: { max_running: 3, running: 1, queued_total: 2, held: false, hold_reason: null, next: { workspace: WS, ticket: QUEUED.ticket }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
 };
 
@@ -460,6 +467,18 @@ const TICKET_PAGE: TicketPage = {
   check_rounds: 1, check_usd: 0.4, check_usd_complete: true, check_round_list: [{ ended_at: at('08:30'), mode: 'full', verdict: 'not_ready', cost_usd: 0.4 }],
   history: [{ ts: at('08:30'), kind: 'checked', by: 'factory', text: 'Checked: not ready' }, { ts: at('08:00'), kind: 'created', by: 'context_owner', text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
 };
+const DRAFT_TEXT = [
+  '---', 'ticket: SF-52', `title: ${WRITTEN_DRAFT.title}`, 'base: main', 'points: 3', '---', '', `# SF-52: ${WRITTEN_DRAFT.title}`, '', DRAFT_MARKER, '', '## Goal', '',
+  '“Reviews and checks” on Stats shows the reviews of the code and the readers of a plan. Afterwards it also has a row for each own step of a job, for the last review and for the tests.', '',
+  '## Decisions', '', '1. The new rows stand after those of the plan: one for each own step by its name, then “Last review” and “Tests”.', '2. An own step has a row only where a model reads.', '',
+  '## Files', '', '- Modify `src/stats-checks.ts`', '',
+].join('\n');
+const DRAFT_PAGE: TicketPage = {
+  ...TICKET_PAGE, ticket: WRITTEN_DRAFT, task: { text: DRAFT_TEXT, sha256: 'd'.repeat(64), mtime: at('09:40'), jira_source: null },
+  plan: { ...TICKET_PAGE.plan, files: [], scoped: false, points: 3 }, check: { check: null, stale: false, running: false, check_reason: null },
+  check_rounds: 0, check_usd: 0, check_round_list: [],
+  history: [{ ts: at('09:40'), kind: 'written', by: 'context_owner', text: 'Plan written by the planner' }, { ts: at('09:10'), kind: 'created', by: 'you', text: 'Created by you' }],
+};
 
 const en = (text: string): { text: string; en: string } => ({ text, en: text });
 const theme = (topic: string, text: string, tickets: string[]): DigestItem => ({ topic: en(topic), text: en(text), tickets });
@@ -659,6 +678,8 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     ...Object.fromEntries([...WORKLOG_FAILED_DAYS, WORKLOG_DAY].map((day) => [`/api/worklog/${day.date}`, () => day])),
     [`/api/tickets/${WS}/SF-4/page`]: () => TICKET_PAGE,
     [`/api/tickets/${WS}/SF-4/planner`]: () => ({ session: null, prototypes: [] }),
+    [`/api/tickets/${WS}/SF-52/page`]: () => DRAFT_PAGE,
+    [`/api/tickets/${WS}/SF-52/planner`]: () => ({ session: null, prototypes: [] }),
   };
   return Object.hasOwn(replies, path) ? replies[path]!() : undefined;
 }

@@ -2265,12 +2265,13 @@ until the missing images and links are saved and the draft line is removed on it
 The planned ticket page's **Screenshots** card shows each image (a click on its
 thumbnail opens it whole in the page's dialog, closed by Close or Escape), × to remove it and
 **Copy image** (`navigator.clipboard.write` with an `image/png` item; JPEG, WebP and GIF are drawn
-on a canvas and copied as PNG), **Add a screenshot** (a file picker) and the area "Paste a
-screenshot here (Ctrl+V) or drop one.": a pick, a paste anywhere on the page while it is shown, or
-a drop of one or more files on the area, uploads each at once without a name, after the page's own
-check of each file (a PNG, JPEG, WebP or GIF by its first bytes, at most 5 MB, at most 10 per
-ticket counting those it has; the server checks again). A text paste (into the Task file editor,
-the request) goes on as usual: only clipboard files are taken.
+on a canvas and copied as PNG), and one place to add more, "Paste with Ctrl+V, drop one here, or
+choose a file", whose *choose a file* opens the file picker: a pick, a paste anywhere on the page
+while it is shown, or a drop of one or more files there, uploads each at once without a name, after
+the page's own check of each file (a PNG, JPEG, WebP or GIF by its first bytes, at most 5 MB, at
+most 10 per ticket counting those it has; the server checks again). The line under it gives these
+limits. A text paste (into the plan's editor, the request) goes on as usual: only clipboard files
+are taken.
 
 ### The job's images
 
@@ -6411,49 +6412,70 @@ dashboard's planner), and `prototypes`, the ticket's prototypes, `[{name, modifi
 without the dashboard's prototypes folder); a ticket that is not in
 the tickets list, a live job's included, is an empty 404, and the page goes back to the board).
 
-The **header** says where the ticket is. *Board › <key>* (Board, or Escape, goes back), the key and
-the title; on the right **Start now…** and **Ticket ▾**. Its line: the queue dot with *Waiting in
-the queue*, *Not in the queue* or *Draft*, the place in the global queue ("20th of 22", from the
-row's `queue_position` and the queue's `queued_total`), what it lands after and is not merged yet
-("Lands after SF-418, which is running"), the plan's readiness ("Plan not ready: N to fix", the
-blockers and majors; "Plan ready", "Plan not checked yet", "Checking the plan…", "Plan check
-failed", "Plan check not needed", "Plan not written yet") and the workspace. Without a run queue
-(`queue: null` in the tickets payload) neither the dot nor the place shows. Under it four stages:
-**Written** (the file's last edit and its versions: the History's `created`, `written`, `edited`,
-`fix_added` and `revised`), **Checked** (the check's time and verdict, in the warning colour while
-not ready or failed; a click goes to the Plan check), **Queued** (the enqueue time,
-`queue_queued_at`, and the global place; "No run queue." without one) and **Job** (what it starts
-after: a planned ticket links its page `#<ws>/<ticket>/ticket`, a running or pushed one its Stream
-`#<ws>/<ticket>`, any other is plain text; with nothing outstanding the ticket's own last job state,
-or "No job yet.").
+The **header** says where the plan is. *Board › <key>* (Board, or Escape, goes back) and the title;
+on the right **Start now…** (not on a draft), the state and **Ticket ▾**. The state is one word:
+*Answer* while the planner waits for you, else *Draft*, *Waiting* (in the queue) or *Not in the
+queue*. Without a run queue (`queue: null` in the tickets payload) only *Answer* and *Draft* show.
+Under it four steps in one row: **Draft** (the last edit and the versions: the History's `created`,
+`written`, `edited`, `fix_added` and `revised`; "no text yet" for a draft that holds only its
+generated frame), **Checked** (the check's time and verdict, in the warning colour while not ready
+or failed; a click goes to the Plan check, which a draft does not have), **Waiting** (the enqueue
+time, `queue_queued_at`, the place in the global queue, "20th of 22", from the row's
+`queue_position` and the queue's `queued_total`, and the queue's action; "No run queue." without
+one) and **Working** (what it starts after: a planned ticket links its page
+`#<ws>/<ticket>/ticket`, a running or pushed one its Stream `#<ws>/<ticket>`, any other is plain
+text; with nothing outstanding the state of the ticket's last run, or "No run yet"). Below the steps
+the saved points, when there are some, and the workspace.
 
-**Start now…** asks with the board's Start now… confirmation (the ticket, the workspace, the base,
-the check's note, what it lands after that is not merged, and for a queued ticket how many tickets
-of the global queue it passes), queued or not, then posts `api/tickets/<ws>/<ticket>/start` once
-and the page moves to the new job's Stream (whether the job or the answer comes first). Forcing a
-queued ticket past its plan check stays `sf queue force`. **Ticket ▾** has **Remove from queue…**
-for a queued ticket (asks first; Cancel, which has the focus, sends nothing; the confirmation checks
-again that there is a queue and the ticket is in it before it posts `api/queue/remove` once) or
-**Add to queue** otherwise (one post to `api/queue/add`, no question; off for a draft and while a
-queue request of the ticket is out), and **Archive…** ("Archive {ticket}?", "The Task moves to the
-archive. Board search can still find it.", **Archive**). Escape closes the menu.
+The action in **Waiting** is **Remove from queue…** for a queued ticket (asks first; Cancel, which
+has the focus, sends nothing; the confirmation checks again that there is a queue and the ticket is
+in it before it posts `api/queue/remove` once) or **Add to queue** for one that is no draft (one
+post to `api/queue/add`, no question; off while a queue request of the ticket is out).
+**Start now…** asks with the board's facts (the ticket, the workspace, the base, the check's note,
+what it lands after that is not merged, and for a queued ticket how many tickets of the global queue
+it passes), queued or not, then posts `api/tickets/<ws>/<ticket>/start` once and the page moves to
+the new job's Stream (whether the job or the answer comes first). Forcing a queued ticket past its
+plan check stays `sf queue force`. **Ticket ▾** has **Archive…** alone ("Archive {ticket}?", "The
+plan moves to the archive. Board search can still find it.", **Archive**). Escape closes the menu.
 
-On the left **The Task** (`.software-factory/<ticket>.md`): *Preview* (the default)
-renders the body without the front matter as Markdown (headings, lists and task lists, code
-fences, tables, `code`, bold, italic; DOM nodes, never HTML from the file, links only to http(s)
-URLs), *Edit* is the whole file, front matter included, with *Unsaved changes* and **Save**
-(Ctrl+S while editing; on only with unsaved changes), and the approval of the saved revision
-(*Approve plan*, *Approve plan and N points*) with its time. "edited by you" marks a file saved
-from the page; a background refresh keeps unsaved text.
+A **draft** begins with one card that says how the plan stands and what moves it on. The first of
+these that applies:
+
+| The draft | What the card says and offers |
+| --- | --- |
+| Its planner waits for an answer | "The planner asks you something." with **Answer ↗**, the link of the planner's session. Without a valid link it says where to find the session. |
+| Only the generated frame | "The plan has no text yet." with **Plan** (below; the Planning block leaves it out meanwhile) and **Write it here**, which opens *Edit*. |
+| Text and the older mark `## Status: draft`, which a workflow without an Implementer keeps until its screenshots are there | "Add any missing screenshots. In Edit, link the screenshots, remove the draft mark and save." with **Edit** |
+| Text, and a `sf serve` without plan checks | "Plan checks are unavailable. To finish the draft, remove its draft mark in Edit and save." with **Edit** |
+| Text | "Say that it is ready, and the factory checks it against the code." with **It is ready: check it** |
+
+The last three also offer **Go on in ChatGPT ↗** when the ticket's stored planning chat is a
+conversation on chatgpt.com (`/c/<id>` or `/g/<project>/c/<id>`). **It is ready: check it** posts the
+text that the page read, without its draft-mark lines, as **Save** does, and asks for the plan check
+once the save is confirmed. A line takes its place while the editor has unsaved text, while pictures
+are being added and until the saved plan is read. From the press on, the editor takes no typing. A
+save that is refused or whose outcome is unknown opens it again with its text and asks for no check;
+after a confirmed one it opens once the page has read the saved plan, and a failed read has
+**Retry**, which reads again and sends nothing else. When the check then does not start, the message
+says that the plan is saved and why. A draft has no Start now…, no approval, no Add to queue and no
+Plan check block.
+
+On the left **The plan**: *Preview* (the default) renders the body without the front matter as
+Markdown (headings, lists and task lists, code fences, tables, `code`, bold, italic; DOM nodes,
+never HTML from the file, links only to http(s) URLs), also without the draft mark and the
+instructions of the generated frame. *Edit* is the whole file, front matter included, with *Unsaved
+changes* and **Save** (Ctrl+S while editing; on only with unsaved changes), and the approval of the
+saved revision (*Approve plan*, *Approve plan and N points*) with its time. "edited by you" marks a
+file saved from the page; a background refresh keeps unsaved text.
 
 On the right, one under the other:
 
 | Block | What it shows |
 | --- | --- |
 | **Plan check** | The verdict (Ready, Not ready, Failed, Not checked, Checking…, Not needed, and *stale* when the last check no longer counts), "N to fix · M notes", who checked and when, what it spent; the start guidance that applies ("It starts on its own once the check says ready. Start now starts it anyway."); **Check again** (also before the first check; `POST api/tickets/<ws>/<ticket>/check`). The blockers and majors numbered, each with its severity, its kind in words (Needs a decision, Contradicts itself, Something is missing, Does more than asked, Unclear), where, the problem and the expected result; *What the check understood* and *Notes (N)* folded. The current revision's points proposal or split advice with its reason. It only advises. |
-| **Planning** | *Plan with: ChatGPT · Claude Code*; **Plan** (below) and one *Open the conversation ↗*; "The planner's new version replaces this Task. The factory checks it automatically when a check is due." (with the automatic checks off: "… Use Check again to check it."); the planner session's line and **End**; the prototypes, newest first, each its time and `<name> ↗`, which opens it full-screen in a new tab (`/prototypes/<ws>/<ticket>/<name>`, at the root, through the cookie); *First message* folded, with Copy and the field *Planning chat link* (SF-208) with Save and Remove. A Jira plan shows its **Jira source** card here instead (section A Jira issue as the plan). |
-| **Screenshots** | The ticket's images (SF-064, section Ticket images): a thumbnail opens the image whole in the page's dialog (Close or Escape closes it), with **Copy image** and ×; **Add a screenshot** (a file picker), and "Paste a screenshot here (Ctrl+V) or drop one.". |
-| **Details** (folded) | Size, kind and points; Starts from (`base`); Files it will change (`scope` and `may_touch`, by folder, 🔒 on a `may_touch` entry, or "No list: the job may change any file, and nothing is checked."); the files the check expects to change, by folder, with + create, ~ modify, − delete; Lands after (`lands_after`, each with its state in words and the Job stage's link) and Needed by; History (below, with the current enqueue time); the plan checks and their cost. |
+| **Planning** | *Plan with: ChatGPT · Claude Code*; **Plan** (below) and one *Open the conversation ↗*; "The planner's new version replaces this plan. The factory checks it automatically when a check is due." (with the automatic checks off: "… Use Check again to check it."); the planner session's line and **End**; the prototypes, newest first, each its time and `<name> ↗`, which opens it full-screen in a new tab (`/prototypes/<ws>/<ticket>/<name>`, at the root, through the cookie); *First message* folded, with Copy and the field *Planning chat link* (SF-208) with Save and Remove. A Jira plan shows its **Jira source** card here instead (section A Jira issue as the plan). |
+| **Screenshots** | The ticket's images (SF-064, section Ticket images): a thumbnail opens the image whole in the page's dialog (Close or Escape closes it), with **Copy image** and ×; one place to add more, "Paste with Ctrl+V, drop one here, or choose a file"; "PNG, JPEG, WebP or GIF, at most 5 MB each and 10 for a ticket.". |
+| **Details** (folded) | Size, kind and points; Starts from (`base`); Files it will change (`scope` and `may_touch`, by folder, 🔒 on a `may_touch` entry, or "No list: the job may change any file, and nothing is checked."); the files the check expects to change, by folder, with + create, ~ modify, − delete; Lands after (`lands_after`, each with its state in words and the link of the step Working, or "No dependencies.") and Needed by; History (below, with the current enqueue time); the plan checks and their cost. |
 
 The check is read again (`GET api/tickets/<ws>/<ticket>/check`) on every tickets refresh of the
 stream that may concern the ticket (SF-140: one without `changed`, or one that names it), so a
@@ -6482,7 +6504,7 @@ while the last word on the text is the planner's): `created` by `you`
 stop, "Fix N added by the factory for your Must fix"). The page's History merges them, newest first, with what
 the state directory already has: every Task check (`<state dir>/checks/…`) and every job of the
 ticket, current and archived (`<state dir>/jobs/<ws>/<ticket>/job.json` and
-`<ticket>.<stamp>/job.json`): "Created by you", "Plan written by the Context owner",
+`<ticket>.<stamp>/job.json`): "Created by you", "Plan written by the planner",
 "Edited by you", "Fix N added by the factory", "Checked: ready · $0.45", "Checked: not ready (2
 blockers, 1 major) · $0.48", "Check failed · $0.12", "Started as a job (ended: pushed)". When the
 Task file is not the version the last recorded write left, it says "Changed outside the factory"
@@ -6611,7 +6633,8 @@ The ticket's **Planning** block on its page, per Context owner. It starts with t
 *Plan with: ChatGPT · Claude Code*: the owner in use is pressed, the other posts `POST
 api/tickets/<ws>/<ticket>/owner`, which rewrites the `.owner` file, and the block is redrawn from
 the answer (every other page gets the tickets again); a ticket whose Task file is already written
-keeps the switch. For **ChatGPT**, **Plan ↗** is a link (`target=_blank`, opened only by the user's
+keeps the switch. **Plan** stands in the block, and on a draft without text in the draft's card
+instead. For **ChatGPT**, **Plan ↗** is a link (`target=_blank`, opened only by the user's
 click) to `https://chatgpt.com/?q=` plus the message of `ticketConversation` URL-encoded; when the
 message is too long for a link, **Plan** copies it (the first message opens with its copy box) to
 paste into a new ChatGPT conversation. For **Claude Code** the payload has no link
@@ -6625,7 +6648,7 @@ server (see the planning guide)." for a session of your own, set up as section 2
 without either. Nothing of the planning is in the header.
 
 **The planner session** of a ticket Claude Code plans (`planner.js`; section MCP endpoint, The
-planner session) comes in the block under Plan. None running: "No planner session runs.", with
+planner session) comes in the block under its actions. None running: "No planner session runs.", with
 "Starting the planner in the planning copy of <workspace>…" while Plan's start is out. Running:
 "Planner session "Planner <workspace> <ticket>" runs since <day, time>.", until its hook recorded
 its link followed by "Its link shows here once it first waits for you; until then find it under
@@ -7684,37 +7707,42 @@ end), in a browser:
    row: the page opens full width, the URL ends in `/ticket`;
    compare it with the approved ticket page prototype (`.software-factory/SF-427/ticket-page.png`
    in the SF-427 change), in light and dark, at 1280 px with no sideways scroll. The header: *Board
-   › key*, the key and title, **Start now…** and **Ticket ▾**; the line with the queue dot
-   (*Waiting in the queue* with "Nth of M" for a queued ticket, *Not in the queue*, *Draft*), what
-   it lands after, "Plan not ready: N to fix" (or the other readiness words) and the workspace; the
-   stages Written, Checked, Queued and Job. Click Checked: the page goes to the Plan check. A
-   ticket that lands after a planned ticket links that ticket's page in Job; after a running one,
-   its Stream. Ticket ▾: *Add to queue* on a ticket out of the queue queues it at once; on a queued
-   one *Remove from queue…* asks, Cancel sends nothing, Confirm removes it; *Archive…* asks, then
-   the ticket leaves the board and the page goes back to it. Escape closes the menu.
-   Preview shows the Task body as Markdown without the front matter; a line
+   › key* with the key once, the title, **Start now…** (not on a draft), one state (*Waiting*, *Not
+   in the queue*, *Draft*, or *Answer* while the planner waits) and **Ticket ▾**; the steps Draft,
+   Checked, Waiting and Working in one row; the saved points and the workspace below them. Click
+   Checked on a plan that is no draft: the page goes to the Plan check. A ticket that lands after a
+   planned ticket links that ticket's page in Working; after a running one, its Stream. Waiting says
+   "Nth of M" with the time for a queued ticket: *Remove from queue…* asks, Cancel sends nothing,
+   Confirm removes it; *Add to queue* on a ticket out of the queue queues it at once. Ticket ▾ has
+   *Archive…* alone: it asks, then the ticket leaves the board and the page goes back to it. Escape
+   closes the menu.
+   A draft begins with one card. On a new ticket it says "The plan has no text yet.": *Write it here*
+   opens Edit. Write a line under the draft mark and save: "The plan has text and is still a draft."
+   *It is ready: check it* saves the plan without its mark and starts the check; type in Edit and it
+   is gone, undo and it is back.
+   Preview shows the plan as Markdown without the front matter; a line
    `<script>alert(1)</script>` shows as that text, nothing runs; a link `[x](javascript:alert(1))`
    is not a link. On the right: Plan check (verdict, "N to fix · M notes", the numbered blockers
    and majors, *What the check understood* and *Notes* folded, **Check again**), Planning,
    Screenshots and the folded **Details** (size, kind, points; Starts from; files by folder with 🔒
    on `may_touch` entries; Lands after; Needed by; History; the plan checks). Edit, change a line:
    "Unsaved changes", Ctrl+S saves, "edited by you" and "Edited by you" in History. Edit again,
-   then rewrite the file with `write_task` (or by hand) and Save: "Not saved: the Task file
+   then rewrite the file with `write_task` (or by hand) and Save: "Not saved: the plan
    changed…", Reload shows the new file; History says "Changed outside the factory" for a change by
    hand. Escape goes back to the board, the focus on the card. Search for an archived ticket: its
    row under From the archive shows the archived file in the drawer, with Restore and Delete….
    Screenshots (SF-064): take a screenshot and press Ctrl+V on the page (not in a text field): it
    uploads, the toast says "Attached 1.png.", and the Screenshots card shows it; a click opens it
-   whole in the page's dialog, Close or Escape closes it. **Add a screenshot** picks a file the
-   same way. Drop a JPEG and a text file renamed `.png` on the area: the JPEG is attached, the text
-   file refused ("not a PNG, JPEG, WebP or GIF image"). Paste text into the Task file editor: it
+   whole in the page's dialog, Close or Escape closes it. *choose a file* in the card's one place for
+   screenshots picks a file the same way. Drop a JPEG and a text file renamed `.png` on it: the JPEG
+   is attached, the text file refused ("not a PNG, JPEG, WebP or GIF image"). Paste text into Edit: it
    goes in as text. Copy image, then paste into a ChatGPT conversation: the image arrives (a JPEG
    as PNG). × removes one. In New ticket choose a workflow with an Implementer and paste two
    screenshots into "What you want". Two thumbnails `1.png`, `2.png` appear with ×. After
    *Create only*, both images are in `.software-factory/<ticket>/` and the first message names them.
    Check: on the page click Check again: "Checking…", then the verdict a few minutes later without
    a reload. Save a change. The card says "This check is stale. Check again." Start now…'s
-   dialog says "Task check: stale" (and what the ticket lands after) and starts once confirmed;
+   dialog says "Plan check: stale" (and what the ticket lands after) and starts once confirmed;
    the page moves to the job's Stream.
 4. Job page: click a job card: the job opens as a full page next to the prototype's job page
    (`prototype-full.html`, SF-053, SF-054 and SF-040 there), in light and dark: the header (*Board ›*
@@ -7763,7 +7791,7 @@ end), in a browser:
    two lines of request. This writes
    `.software-factory/<key>.md` as a skeleton (`## Status: waiting for the Context owner`, no
    request text). The page returns to the board and highlights the new row under Drafts. Open the
-   ticket's page. **Plan ↗** in the Planning block opens a new tab on chatgpt.com with your words
+   ticket's page. **Plan ↗** in the draft's card opens a new tab on chatgpt.com with your words
    in the first message (press Enter if it stays there); the
    folded First message's Copy puts it on the clipboard; History (in Details) says "Created by
    you". Once ChatGPT wrote the Task file, the row leaves Drafts. *Plan with: Claude Code* on the
@@ -7773,8 +7801,9 @@ end), in a browser:
    `sf planner trust app`), its *Create and plan* shows "Starting the planner…", then the running
    session with End, and once the planner first waits for you *Open the conversation ↗* in the
    Planning block opens it on claude.ai, from the phone too (nothing of it in the header), and the
-   plan is under the board's Answer with "The planner asks" until you write to the planner; End asks, then the block says "The planner session ended.". Under Plan the block
-   says the planner's new version replaces the Task and how it is checked (automatically, or
+   plan is under the board's Answer with "The planner asks" until you write to
+   the planner; End asks, then the block says "The planner session ended.". The block also
+   says that the planner's new version replaces the plan and how it is checked (automatically, or
    "Use Check again to check it." with the workspace's automatic checks off). Remove on a workspace with a live job is off with the reason. Nowhere on
    the page is there a Reviewer line, a reviewer setup, Nudge, Send test event or Subscriptions.
 14. With a prototype in `<planning folder>/prototypes/<ws>/<ticket>/` (any single HTML file named

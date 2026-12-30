@@ -536,9 +536,15 @@ function onInput(event: Event): void {
   if (target?.id === 'tkText' && ui.screen === 'ticket') {
     if (ui.ticket !== null) {
       const s = tkState(ui.ticket);
-      s.text = target.value;
+      if (tkHolds.has(ui.ticket)) {
+        target.value = s.text;
+        return;
+      }
+      // A textarea has LF line ends alone, so an undone change of a text with CRLF gives the saved text back.
+      s.text = target.value === s.saved.replace(/\r\n?/g, '\n') ? s.saved : target.value;
       const bar = byId('ticket').querySelector('.edtabs');
       bar?.replaceWith(tkTabs(ui.ticket, s));
+      tkDraftTyped(ui.ticket);
     }
     return;
   }

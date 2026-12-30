@@ -95,7 +95,7 @@ test('ticket history: the timeline merges the recorded writes, every check and e
     ['2026-11-02T10:00:00.000Z', 'checked', 'factory', 'Checked: ready · by Claude m, effort unknown · $0.50'],
     ['2026-11-02T09:00:00.000Z', 'edited', 'you', 'Edited by you'],
     ['2026-11-01T11:00:00.000Z', 'checked', 'factory', 'Checked: not ready (2 blockers, 1 major) · by Claude m, effort unknown · $0.48'],
-    ['2026-11-01T10:00:00.000Z', 'written', 'context_owner', 'Plan written by the Context owner'],
+    ['2026-11-01T10:00:00.000Z', 'written', 'context_owner', 'Plan written by the planner'],
     ['2026-11-01T09:00:00.000Z', 'created', 'you', 'Created by you'],
   ]);
 });
@@ -105,16 +105,16 @@ test('ticket history: "Changed outside the factory" when the file is not the ver
   const history = new TicketHistory(state, clock('2026-11-01T09:00:00.000Z', '2026-11-01T10:00:00.000Z', '2026-11-05T08:00:00.000Z'));
   await history.append('app', 'T-1', { kind: 'created', by: 'you', sha256: sha('0') });
   await history.append('app', 'T-1', { kind: 'written', by: 'context_owner', sha256: sha('a') });
-  assert.deepEqual(texts(await history.timeline('app', 'T-1', { sha256: sha('a'), mtime: '2026-11-01T10:00:00.000Z' })), ['Plan written by the Context owner', 'Created by you']);
+  assert.deepEqual(texts(await history.timeline('app', 'T-1', { sha256: sha('a'), mtime: '2026-11-01T10:00:00.000Z' })), ['Plan written by the planner', 'Created by you']);
   const outside = await history.timeline('app', 'T-1', { sha256: sha('b'), mtime: '2026-11-04T08:30:00.000Z' });
   assert.deepEqual(outside.map((entry) => [entry.ts, entry.kind, entry.text]), [
     ['2026-11-04T08:30:00.000Z', 'changed_outside', 'Changed outside the factory'],
-    ['2026-11-01T10:00:00.000Z', 'written', 'Plan written by the Context owner'],
+    ['2026-11-01T10:00:00.000Z', 'written', 'Plan written by the planner'],
     ['2026-11-01T09:00:00.000Z', 'created', 'Created by you'],
   ]);
   // The factory's Fix section records the sha256 it left: the file is that version, nothing outside.
   await history.append('app', 'T-1', { kind: 'fix_added', by: 'factory', sha256: sha('c'), fix: 1 });
-  assert.deepEqual(texts(await history.timeline('app', 'T-1', { sha256: sha('c'), mtime: '2026-11-05T08:30:00.000Z' })), ['Fix 1 added by the factory', 'Plan written by the Context owner', 'Created by you']);
+  assert.deepEqual(texts(await history.timeline('app', 'T-1', { sha256: sha('c'), mtime: '2026-11-05T08:30:00.000Z' })), ['Fix 1 added by the factory', 'Plan written by the planner', 'Created by you']);
 });
 
 test('ticket history (SF-234): queued_by_itself is the factory\'s, labelled "Queued by itself after a ready check", and with the Task text\'s sha256 it is no change outside the factory', async () => {
@@ -127,7 +127,7 @@ test('ticket history (SF-234): queued_by_itself is the factory\'s, labelled "Que
   const timeline = await history.timeline('app', 'T-1', { sha256: sha('a'), mtime: '2026-11-01T10:00:00.000Z' });
   assert.deepEqual(timeline.map((entry) => [entry.kind, entry.by, entry.text]), [
     ['queued_by_itself', 'factory', 'Queued by itself after a ready check'],
-    ['written', 'context_owner', 'Plan written by the Context owner'],
+    ['written', 'context_owner', 'Plan written by the planner'],
     ['created', 'you', 'Created by you'],
   ]);
 });
@@ -142,7 +142,7 @@ test('ticket history: revised is the factory\'s write, labelled "Plan revised by
   const timeline = await history.timeline('app', 'T-1', { sha256: sha('b'), mtime: '2026-11-01T10:05:00.000Z' });
   assert.deepEqual(timeline.map((entry) => [entry.kind, entry.by, entry.text]), [
     ['revised', 'factory', 'Plan revised by the factory'],
-    ['written', 'context_owner', 'Plan written by the Context owner'],
+    ['written', 'context_owner', 'Plan written by the planner'],
     ['created', 'you', 'Created by you'],
   ]);
   const edited = await history.timeline('app', 'T-1', { sha256: sha('c'), mtime: '2026-11-01T11:00:00.000Z' });
@@ -174,12 +174,12 @@ test('ticket history: a ticket older than the recording says so once, last: noth
   assert.deepEqual(await fresh.read('app', 'T-4'), []);
   // Fix 1, R2: a ticket made before the recording, without a check or a job, whose first recorded
   // write is the Context owner's (or the user's Save): no creation recorded, so the note, once.
-  for (const [kind, by, text] of [['written', 'context_owner', 'Plan written by the Context owner'], ['edited', 'you', 'Edited by you'], ['fix_added', 'factory', 'Fix 3 added by the factory']] as const) {
+  for (const [kind, by, text] of [['written', 'context_owner', 'Plan written by the planner'], ['edited', 'you', 'Edited by you'], ['fix_added', 'factory', 'Fix 3 added by the factory']] as const) {
     const ticket = `T-old-${kind}`;
     const later = new TicketHistory(state, clock('2026-11-05T09:00:00.000Z', '2026-11-05T10:00:00.000Z'));
     await later.append('app', ticket, { kind, by, sha256: sha('d'), ...(kind === 'fix_added' ? { fix: 3 } : {}) });
     await later.append('app', ticket, { kind: 'written', by: 'context_owner', sha256: sha('e') });
-    assert.deepEqual(texts(await later.timeline('app', ticket, { sha256: sha('e'), mtime: '2026-11-05T09:00:00.000Z' })), ['Plan written by the Context owner', text, OLDER_NOTE], kind);
+    assert.deepEqual(texts(await later.timeline('app', ticket, { sha256: sha('e'), mtime: '2026-11-05T09:00:00.000Z' })), ['Plan written by the planner', text, OLDER_NOTE], kind);
   }
   // SF-203: the Fix of the user's Must fix is recorded as the user's.
   const decided = new TicketHistory(state, clock('2026-11-05T09:00:00.000Z'));
@@ -200,7 +200,7 @@ test('ticket history: an approval of the plan is shown, by you, and is never the
   assert.deepEqual(timeline.map((entry) => [entry.ts, entry.kind, entry.by, entry.text]), [
     ['2026-11-02T11:00:00.000Z', 'plan_approved', 'you', `Plan approved by you (${'b'.repeat(12)})`],
     ['2026-11-02T08:00:00.000Z', 'changed_outside', null, 'Changed outside the factory'],
-    ['2026-11-01T10:00:00.000Z', 'written', 'context_owner', 'Plan written by the Context owner'],
+    ['2026-11-01T10:00:00.000Z', 'written', 'context_owner', 'Plan written by the planner'],
     ['2026-11-01T09:00:00.000Z', 'created', 'you', 'Created by you'],
   ]);
   // approvedAt: the first approval of that sha256 only.

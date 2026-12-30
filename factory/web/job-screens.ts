@@ -136,10 +136,24 @@ async function readCheck(key: string): Promise<CheckView | null> {
   }
 }
 
-async function checkTicket(row: { workspace: string; ticket: string }): Promise<void> {
+// After a save the message says first that the plan is saved, whatever became of the check. A reply
+// that does not confirm the start leaves the check uncertain, as a lost reply does.
+async function checkTicket(row: { workspace: string; ticket: string }, saved = false): Promise<void> {
   const key = `${row.workspace}/${row.ticket}`;
-  await setupRequest(`check:${key}`, `api/tickets/${jobPath(key)}/check`, {}, 'toast', () =>
-    ({ level: 'ok', text: `Checking ${key}: a read-only Claude session reads the Task file and the repository; the card shows the verdict when it ends. It only advises: Start stays yours.` }));
+  await setupRequestSaying(saved ? checkAfterSaveFailure : requestFailure, `check:${key}`, `api/tickets/${jobPath(key)}/check`, {}, 'toast', (result) => {
+    if (saved && fieldOf(result, 'started') !== true) {
+      throw new Error('the reply does not say that the check started');
+    }
+    return { level: 'ok', text: `${saved ? 'Plan saved. ' : ''}Checking ${key}: a read-only session reads the plan and the repository; Plan check shows the verdict when it ends. It only advises: Start stays yours.` };
+  });
+}
+
+function checkAfterSaveFailure(error: unknown): string {
+  if (!(error instanceof ActionError)) {
+    return 'Plan saved. The check may have started. Reload to see its state.';
+  }
+  return error.code === 'check_running' ? 'Plan saved. A check of this ticket is already running.'
+    : `Plan saved. The check did not start: ${error.message.replace(/\.$/, '')}.`;
 }
 
 // Changes

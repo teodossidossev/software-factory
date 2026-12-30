@@ -1,13 +1,15 @@
-// The planned ticket page in a real browser (SF-091, SF-427): the Task file shown, Edit and Save,
-// Ctrl+S while editing, the history read from the state directory in the folded Details, and the
-// header's stages and Ticket ▾ menu.
+// The planned ticket page in a real browser (SF-091, SF-427): the plan shown, Edit and Save,
+// Ctrl+S while editing, the history read from the state directory in the folded Details, the
+// header's steps with the queue's actions, the Ticket ▾ menu, and where the focus goes from the
+// ready action of a draft.
 import assert from 'node:assert/strict';
-import { taskSha256 as sha256 } from '../../src/task-file.js';
+import type { Route } from 'playwright';
+import { DRAFT_MARKER, taskSha256 as sha256 } from '../../src/task-file.js';
 import { browserTest, eventually, type Fixture, PLANNED, WS } from './support.js';
 
-const fileCard = (fx: Fixture) => fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'The Task' }) });
+const fileCard = (fx: Fixture) => fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'The plan' }) });
 
-// The page of a planned ticket, its Task file read.
+// The page of a planned ticket, its plan read.
 async function openTicket(fx: Fixture, ticket: string): Promise<void> {
   await fx.open(`${WS}/${ticket}/ticket`);
   await fileCard(fx).getByRole('tab', { name: 'Edit' }).waitFor();
@@ -25,12 +27,13 @@ async function editTask(fx: Fixture, ticket: string): Promise<string> {
   return `${before}One more line.\n`;
 }
 
-browserTest('ticket page: the Task file is shown', async (fx) => {
+browserTest('ticket page: the plan is shown, the ticket once in the header and no path', async (fx) => {
   await openTicket(fx, PLANNED.unqueued);
-  assert.equal(await fx.page.locator('#ticket .t1 .key').innerText(), PLANNED.unqueued);
+  assert.equal((await fx.page.locator('#ticket .tkhead').innerText()).split(PLANNED.unqueued).length, 2);
+  assert.equal(await fx.page.locator('#ticket .crumbs .mono').innerText(), PLANNED.unqueued);
   assert.equal(await fx.page.locator('#ticket .t1 .title').innerText(), 'Show the user menu');
   const card = fileCard(fx);
-  assert.equal(await card.locator('.mono').first().innerText(), `.software-factory/${PLANNED.unqueued}.md`);
+  assert.equal(await card.getByText('.software-factory/').count(), 0);
   assert.equal(await card.getByRole('heading', { name: `${PLANNED.unqueued}: Show the user menu` }).isVisible(), true);
   assert.equal(await card.getByText(`The goal of ${PLANNED.unqueued}.`).isVisible(), true);
   // The preview shows the body, not the front matter.
@@ -49,7 +52,7 @@ browserTest('ticket page: the history lists the recorded writes, newest first, i
     ['2026-11-01T10:40:00.000Z', '2026-11-01T10:35:00.000Z', '2026-11-01T10:30:00.000Z']);
 });
 
-browserTest('ticket page: Edit and Save post the Task file over the version read', async (fx) => {
+browserTest('ticket page: Edit and Save post the plan over the version read', async (fx) => {
   await openTicket(fx, PLANNED.unqueued);
   const read = fx.setup.tasks.get(PLANNED.unqueued)!.text;
   const text = await editTask(fx, PLANNED.unqueued);
@@ -57,23 +60,110 @@ browserTest('ticket page: Edit and Save post the Task file over the version read
   const request = fx.posted(`api/tickets/${WS}/${PLANNED.unqueued}/task`);
   await fileCard(fx).getByRole('button', { name: 'Save' }).click();
   assert.deepEqual((await request).postDataJSON(), { content: text, sha256: sha256(read) });
-  await eventually(() => fx.page.locator('#toast-text').innerText(), `Saved .software-factory/${PLANNED.unqueued}.md.`);
+  await eventually(() => fx.page.locator('#toast-text').innerText(), `Saved the plan of ${WS}/${PLANNED.unqueued}.`);
   assert.deepEqual(fx.setup.calls, [{ method: 'saveTask', args: [WS, PLANNED.unqueued, text, sha256(read)] }]);
   await eventually(() => fileCard(fx).getByText('Unsaved changes').count(), 0);
 });
 
-browserTest('ticket page: the header\'s four stages, and Ticket ▾ opens its menu, closed by Escape with the focus back on it', async (fx) => {
+const focused = (fx: Fixture): Promise<string> => fx.page.evaluate(() => document.activeElement?.getAttribute('data-tk') ?? '');
+
+browserTest('ticket page: the header\'s four steps, and Ticket ▾ opens its menu with Archive… alone, closed by Escape with the focus back on it', async (fx) => {
   await openTicket(fx, PLANNED.unqueued);
-  assert.deepEqual(await fx.page.locator('#ticket .tk-stages .step b').allInnerTexts(), ['Written', 'Checked', 'Queued', 'Job']);
+  assert.deepEqual(await fx.page.locator('#ticket .tk-stages .step b').allInnerTexts(), ['Draft', 'Checked', 'Waiting', 'Working']);
   const toggle = fx.page.locator('#ticket [data-tk="menu"]');
   await toggle.click();
   const menu = fx.page.locator('#ticket .tk-menu');
   assert.equal(await menu.isVisible(), true);
-  assert.equal(await menu.getByRole('menuitem', { name: 'Archive…' }).isVisible(), true);
+  assert.deepEqual(await menu.getByRole('menuitem').allInnerTexts(), ['Archive…']);
   await fx.page.keyboard.press('Escape');
   assert.equal(await menu.isVisible(), false);
-  assert.equal(await fx.page.evaluate(() => document.activeElement?.getAttribute('data-tk') ?? ''), 'menu');
+  assert.equal(await focused(fx), 'menu');
   assert.equal(await fx.page.locator('#ticket').isVisible(), true);
+});
+
+browserTest('ticket page: Waiting adds the plan to the queue without a question and removes it after one; Cancel sends nothing', async (fx) => {
+  await openTicket(fx, PLANNED.unqueued);
+  const waiting = fx.page.locator('#ticket .tk-stages .step').nth(2);
+  const word = fx.page.locator('#ticket .tk-state');
+  assert.deepEqual([await word.innerText(), await waiting.locator('.wrap').innerText()], ['Not in the queue', 'not in the queue']);
+  await waiting.getByRole('button', { name: 'Add to queue' }).click();
+  await eventually(() => word.innerText(), 'Waiting');
+  assert.match(await waiting.locator('.wrap').innerText(), /^\w{3} \d+, \d{2}:\d{2} · 3rd of 3$/);
+  const remove = waiting.getByRole('button', { name: 'Remove from queue…' });
+  const question = fx.page.locator('#ticket-confirm');
+  await remove.click();
+  assert.equal(await question.locator('h4').innerText(), `Remove ${PLANNED.unqueued} from the queue?`);
+  await question.getByRole('button', { name: 'Cancel' }).click();
+  await question.waitFor({ state: 'hidden' });
+  assert.equal(fx.queue.calls.length, 1);
+  await remove.click();
+  await question.getByRole('button', { name: 'Remove from queue' }).click();
+  await eventually(() => word.innerText(), 'Not in the queue');
+  assert.deepEqual(fx.queue.calls, [{ method: 'add', args: [WS, PLANNED.unqueued, undefined] }, { method: 'remove', args: [WS, PLANNED.unqueued] }]);
+});
+
+// The page of a draft that has text, on a server with a check service. Each check asked for is counted,
+// and save() decides when a save goes on to the server.
+async function openDraft(fx: Fixture, save: (route: Route) => Promise<void> = (route) => route.continue()): Promise<{ text: string; checks: () => number }> {
+  const plan = fx.setup.tasks.get(PLANNED.skeleton)!;
+  plan.text += '\n## Goal\n\nSay hello.\n';
+  let checks = 0;
+  // The field that a check service adds to the tickets of the list, of the stream and of the page.
+  const tickets = fx.setup.tickets.bind(fx.setup);
+  fx.setup.tickets = async () => (await tickets()).map((row) => ({ ...row, check: null }));
+  const path = `**/api/tickets/${WS}/${PLANNED.skeleton}`;
+  await fx.page.route(`${path}/check`, async (route) => {
+    checks += 1;
+    await route.fulfill({ status: 202, json: { ok: true, result: { started: true, sha256: 'd'.repeat(64) } } });
+  });
+  await fx.page.route(`${path}/task`, save);
+  await openTicket(fx, PLANNED.skeleton);
+  await fx.page.getByRole('button', { name: 'It is ready: check it' }).focus();
+  return { text: plan.text, checks: () => checks };
+}
+
+browserTest('ticket page: It is ready, pressed with Enter, saves the draft without its mark, asks for one check and moves the focus to The plan', async (fx) => {
+  const { text, checks } = await openDraft(fx);
+  await fx.page.keyboard.press('Enter');
+  await eventually(() => focused(fx), 'plan-title');
+  await eventually(() => fx.page.locator('#ticket .tk-next').count(), 0);
+  await eventually(async () => checks(), 1);
+  assert.deepEqual(fx.setup.calls, [{ method: 'saveTask', args: [WS, PLANNED.skeleton, text.replace(`${DRAFT_MARKER}\n`, ''), sha256(text)] }]);
+  await fileCard(fx).getByRole('tab', { name: 'Edit' }).click();
+  await eventually(() => fx.page.locator('#tkText').evaluate((node) => [(node as HTMLTextAreaElement).readOnly, (node as HTMLTextAreaElement).value]), [false, fx.setup.tasks.get(PLANNED.skeleton)!.text]);
+  assert.equal(await fileCard(fx).getByText('Unsaved changes').count(), 0);
+});
+
+browserTest('ticket page: It is ready over a version that changed moves the focus to Reload and asks for no check', async (fx) => {
+  const { checks } = await openDraft(fx);
+  fx.setup.tasks.get(PLANNED.skeleton)!.text += 'One more line of the planner.\n';
+  await fx.page.keyboard.press('Space');
+  await eventually(() => focused(fx), 'reload');
+  await fx.page.keyboard.press('Enter');
+  await fileCard(fx).getByText('One more line of the planner.').waitFor();
+  assert.equal(await fx.page.getByRole('button', { name: 'It is ready: check it' }).isVisible(), true);
+  assert.equal(checks(), 0);
+});
+
+browserTest('ticket page: a page opened while It is ready still saves keeps its focus when the save is answered', async (fx) => {
+  let answer = (): void => {};
+  const held = new Promise<void>((resolve) => { answer = resolve; });
+  const { checks } = await openDraft(fx, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await fx.page.keyboard.press('Enter');
+  await eventually(() => fx.page.locator('#ticket [data-tk="ready"]').innerText(), 'Saving…');
+  assert.equal(await focused(fx), 'ready');
+  await fx.page.evaluate((hash) => { location.hash = hash; }, `${WS}/${PLANNED.first}/ticket`);
+  await eventually(() => fx.page.locator('#ticket .t1 .title').innerText(), 'Add the login form');
+  const at = (): Promise<string> => fx.page.evaluate(() => `${document.activeElement?.tagName} ${document.activeElement?.textContent}`);
+  await eventually(at, 'BUTTON Board');
+  answer();
+  await eventually(async () => checks(), 1);
+  await eventually(() => fx.page.locator('#toast-text').innerText().then((text) => text.startsWith('Plan saved. Checking ')), true);
+  assert.equal(await at(), 'BUTTON Board');
+  assert.equal(await fx.page.locator('#ticket .t1 .title').innerText(), 'Add the login form');
 });
 
 browserTest('Ctrl+S on the planned ticket page\'s Edit tab posts the write', async (fx) => {
@@ -83,7 +173,7 @@ browserTest('Ctrl+S on the planned ticket page\'s Edit tab posts the write', asy
   const request = fx.posted(`api/tickets/${WS}/${PLANNED.unqueued}/task`);
   await fx.page.keyboard.press('Control+s');
   assert.deepEqual((await request).postDataJSON(), { content: text, sha256: sha256(read) });
-  await eventually(() => fx.page.locator('#toast-text').innerText(), `Saved .software-factory/${PLANNED.unqueued}.md.`);
+  await eventually(() => fx.page.locator('#toast-text').innerText(), `Saved the plan of ${WS}/${PLANNED.unqueued}.`);
   assert.deepEqual(fx.setup.calls, [{ method: 'saveTask', args: [WS, PLANNED.unqueued, text, sha256(read)] }]);
 });
 

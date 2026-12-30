@@ -65,10 +65,10 @@ plan ─► Task file ─► Task check ─► Start / queue ─► iteration �
 | Term (code, `CONTEXT.md`) | Dashboard label | What it is |
 | --- | --- | --- |
 | **Workspace** | Workspaces | A registered repository: a name and the path of your local checkout (the one open in your IDE). Task files live in it; every job's worktree is created from it. |
-| **Task file** | Task | `.software-factory/<ticket>.md` in the workspace's checkout: front matter, the task, the `## Review brief`, and the `## Fix N` sections the factory appends. The complete instruction for the Implementer and the brief for the reviewers. |
+| **Task file** | plan | `.software-factory/<ticket>.md` in the workspace's checkout: front matter, the task, the `## Review brief`, and the `## Fix N` sections the factory appends. The complete instruction for the Implementer and the brief for the reviewers. |
 | **Important ticket** | | A ticket whose Task file says `important: true`: none of the three loop limits (`SF_MAX_ITERATIONS`, `SF_GATE_MAX_ROUNDS`, the gate's token budget) stops its job; churn, disputes, escalations, the turn limit, failed tests, failures, usage limits and you still do. |
 | **Ticket draft** | `draft` | A Task file with a draft status line. New ticket writes one for a planner to fill in or while it is attaching screenshots to a Task without an Implementer. A draft cannot be started or queued. |
-| **Context owner** | Context owner, Plan with (ChatGPT or Claude Code) | The model you plan with. It only plans: reads the repository, writes the Task file. It never starts, reviews or approves. |
+| **Context owner** | planner, Plan with (ChatGPT or Claude Code) | The model you plan with. It only plans: reads the repository, writes the Task file. It never starts, reviews or approves. |
 | **Task check** (`sf check-task`) | Check, Check again, Plan check | A fresh read-only Claude session that reads the Task file, the Tasks it builds on and the repository before Start and gives `ready`, `not_ready` or `failed`, with findings. Only advises; the queue waits for `ready`. |
 | **Queue** (`sf queue`) | the Queue column, "Run up to N jobs at once" | One ordered list of planned tickets over all workspaces and the limit `max_running`; `sf serve` starts the next one by itself when a slot is free. |
 | **Job** | a card in Implementing, Reviewing, Your turn or Done | One ticket being implemented on one branch. Its state is one of the states below. |

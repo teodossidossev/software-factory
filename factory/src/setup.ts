@@ -1,5 +1,6 @@
 // Server-side workspace and ticket actions for the dashboard.
 // Use the Execution lock for changes that could race a job start.
+import type { Stats } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { addAttachment, type Attachment, canHaveAttachments, listAttachments, readAttachment, removeAttachment } from './attachments.js';
@@ -167,6 +168,18 @@ async function exists(path: string): Promise<boolean> {
     return true;
   } catch { // lstat failed, so treat the path as absent.
     return false;
+  }
+}
+
+// Only a path that is not there counts as absent. Any other failure is the caller's to refuse.
+async function lstatOrMissing(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return undefined;
+    }
+    throw error;
   }
 }
 
@@ -636,6 +649,41 @@ export class Setup {
     });
   }
 
+  // The dashboard's delete: only a plan that stands in the archive alone. What stands outside the archive
+  // stays, the merge request text and the images too. The Task file goes last, so that a delete that
+  // failed on the way can be asked for again.
+  deleteArchivedTicket(name: string, ticket: string): Promise<{ workspace: string; ticket: string; deleted: string[]; jobArchived: boolean }> {
+    return this.#exclusive(async (scope) => {
+      checkNames(name, ticket);
+      const missing = (): FactoryError => new FactoryError('task_not_found', `${TASK_DIR}/${ARCHIVE_DIR}/${ticket}.md does not exist in workspace "${name}".`);
+      // The name of a merge request text is no ticket.
+      if (taskFileTicket(`${ticket}.md`) === undefined) {
+        throw missing();
+      }
+      const target = await this.#ticketTarget(name, ticket);
+      if ((await lstatOrMissing(join(target.dir, `${ticket}.md`))) !== undefined) {
+        throw new FactoryError('ticket_exists', `${TASK_DIR}/${ticket}.md exists in workspace "${name}": only a plan that stands in the archive alone is deleted.`);
+      }
+      const archive = join(target.dir, ARCHIVE_DIR);
+      if ((await lstatOrMissing(join(archive, `${ticket}.md`)))?.isFile() !== true) {
+        throw missing();
+      }
+      const text = (await lstatOrMissing(join(archive, `${ticket}.mr.md`)))?.isFile() === true;
+      const images = canHaveAttachments(ticket) && (await lstatOrMissing(join(archive, ticket)))?.isDirectory() === true;
+      const jobArchived = (await this.#retire(scope, name, ticket, target.jobEnded)) !== undefined;
+      if (images) {
+        await rm(join(archive, ticket), { recursive: true, force: true });
+      }
+      if (text) {
+        await rm(join(archive, `${ticket}.mr.md`));
+      }
+      await Promise.all(['md', 'owner', 'chat'].map((ext) => rm(this.#requestPath(name, ticket, ext), { force: true })));
+      await rm(join(archive, `${ticket}.md`));
+      const deleted = [`${ticket}.md`, ...(text ? [`${ticket}.mr.md`] : []), ...(images ? [`${ticket}/`] : [])];
+      return { workspace: name, ticket, deleted: deleted.map((path) => `${TASK_DIR}/${ARCHIVE_DIR}/${path}`), jobArchived };
+    });
+  }
+
   async taskText(name: string, ticket: string, archived = false): Promise<string> {
     checkNames(name, ticket);
     return readTask(await resolveWorkspace(name, this.#configDir), ticket, archived);
@@ -689,26 +737,49 @@ export class Setup {
   async archivedTickets(reads?: SetupReads): Promise<ArchivedRow[]> {
     const rows: ArchivedRow[] = [];
     for (const { name, workspace } of await usableOf(this.#configDir, reads)) {
-      const dir = join(workspace.workCheckout, TASK_DIR, ARCHIVE_DIR);
       let names: string[];
       try {
         names = await taskFolderFiles(workspace, true, reads);
       } catch { // Skip missing, unreadable or linked archive folders.
         continue;
       }
-      for (const file of names) {
-        const ticket = taskFileTicket(file);
-        if (ticket === undefined) {
-          continue;
-        }
-        // Read oversized archived Tasks in full because the display cache skips parsing them.
-        const shown = await displayOf(this.display, workspace, ticket, true, reads);
-        const text = shown.bytes <= MAX_TASK_BYTES ? undefined : reads === undefined ? await readFile(join(dir, file), 'utf8') : (await reads.taskVersion(workspace, ticket, true)).bytes.toString('utf8');
-        const fields = text === undefined ? shown.fields : parseFrontMatter(text);
-        rows.push({ workspace: name, ticket, title: fields?.get('title') || ticket });
+      for (const ticket of names.map(taskFileTicket).filter((each) => each !== undefined)) {
+        rows.push(await this.#archivedRow(name, workspace, ticket, reads));
       }
     }
     return rows;
+  }
+
+  // The archived plans of one workspace, or of all with null. A workspace that cannot be used has none.
+  // An archive that is not there is empty, and one that cannot be read fails the search.
+  async searchArchivedTickets(only: string | null): Promise<ArchivedRow[]> {
+    const absent = (error: NodeJS.ErrnoException): undefined => {
+      if (error.code !== 'ENOENT') {
+        throw error;
+      }
+      return undefined;
+    };
+    const rows: ArchivedRow[] = [];
+    for (const { name, workspace } of await usableOf(this.#configDir)) {
+      const names = only === null || only === name ? (await taskFolderFiles(workspace, true).catch(absent)) ?? [] : [];
+      for (const ticket of names.map(taskFileTicket).filter((each) => each !== undefined)) {
+        // A plan restored or deleted since the folder was listed is not in the archive.
+        const row = await this.#archivedRow(name, workspace, ticket).catch(absent);
+        if (row !== undefined) {
+          rows.push(row);
+        }
+      }
+    }
+    return rows;
+  }
+
+  // Reads an oversized archived Task in full because the display cache skips parsing it.
+  async #archivedRow(name: string, workspace: Workspace, ticket: string, reads?: SetupReads): Promise<ArchivedRow> {
+    const shown = await displayOf(this.display, workspace, ticket, true, reads);
+    const text = shown.bytes <= MAX_TASK_BYTES ? undefined
+      : reads === undefined ? await readFile(join(workspace.workCheckout, TASK_DIR, ARCHIVE_DIR, `${ticket}.md`), 'utf8') : (await reads.taskVersion(workspace, ticket, true)).bytes.toString('utf8');
+    const fields = text === undefined ? shown.fields : parseFrontMatter(text);
+    return { workspace: name, ticket, title: fields?.get('title') || ticket };
   }
 
   #ticketDeps(): TicketDeps {

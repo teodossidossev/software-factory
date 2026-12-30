@@ -770,9 +770,15 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   // each and with none of them missing. Without " of " the search is not applied yet.
   const garden = PAGES.get(GARDEN)! as { selector: string; text: string };
   const asked = [...garden.selector.matchAll(/:has\(\.grp-([a-z]+) \.card\)/gu)].map((match) => match[1]!);
-  assert.deepEqual([asked, garden.selector.replace(/:has\(\.grp-[a-z]+ \.card\)/gu, '')], [['answer', 'decide', 'review', 'checkout', 'coordinator'], '#cols #count-you']);
-  const heading = (groups: readonly string[], text = '5 of 17'): Modelled[] => [{ selectors: asked.every((name) => groups.includes(name)) ? [garden.selector] : [], text }];
+  // It asks for the closed Drafts in a narrow Waiting, too.
+  const drafts = ':has(#col-waiting.narrow [data-group="waiting:drafts"][aria-expanded="false"])';
+  assert.deepEqual([asked, garden.selector.replace(/:has\(\.grp-[a-z]+ \.card\)/gu, '')], [['answer', 'decide', 'review', 'checkout', 'coordinator'], `#cols${drafts} #count-you`]);
+  const heading = (groups: readonly string[], text = '5 of 17', closed = true): Modelled[] => {
+    const drawn = `#cols${closed ? drafts : ''}${groups.map((name) => `:has(.grp-${name} .card)`).join('')} #count-you`;
+    return [{ selectors: [drawn], text }];
+  };
   assert.equal(holds(garden, heading(asked)), true);
+  assert.equal(holds(garden, heading(asked, '5 of 17', false)), false, 'no closed Drafts in a narrow Waiting');
   for (const missing of asked) {
     assert.equal(holds(garden, heading(asked.filter((name) => name !== missing))), false, `no card in ${missing}`);
   }
@@ -1365,12 +1371,14 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual(completed.map(({ workspace, ticket, title, at }) => [workspace, ticket, title, at]), [['fixture', 'SF-18', 'Compare three ways to greet', end]]);
   assert.ok(completed.every(({ at }) => at > digest.daily_days!.today.from && at <= digest.daily_days!.today.to));
   // The board's first queued Task lands after the completed workflow, and is the next one to start. The
-  // second one waits for a person. The third plan is outside the queue.
+  // second one waits for a person. The third plan is outside the queue, and the last one is the draft that the
+  // search for "garden" finds.
   const tickets = streamEvents(null).find(({ event }) => event === 'tickets')!.data as TicketsPayload;
   const needsYou = 'plan needs you: [major] Decision 1: a decision is missing: whether the greeting names the reader';
   assert.deepEqual(tickets.tickets.map((row) => [row.ticket, row.queue_position, row.queue_reason, row.lands_after]), [
-    ['SF-4', 2, needsYou, []], ['SF-24', 1, null, [{ workspace: 'fixture', ticket: 'SF-18', state: 'completed' }]], ['SF-29', null, null, []],
+    ['SF-4', 2, needsYou, []], ['SF-24', 1, null, [{ workspace: 'fixture', ticket: 'SF-18', state: 'completed' }]], ['SF-29', null, null, []], ['SF-44', null, null, []],
   ]);
+  assert.deepEqual(tickets.tickets.filter((row) => row.draft).map((row) => [row.ticket, row.job, /garden/i.test(row.title)]), [['SF-44', null, true]]);
   assert.deepEqual([tickets.queue?.queued_total, tickets.queue?.next], [2, { workspace: 'fixture', ticket: 'SF-24' }]);
   // Its page has the same row. The row and the check are stale and not ready with one major finding; the round and the history say not ready.
   const waiting = jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage;

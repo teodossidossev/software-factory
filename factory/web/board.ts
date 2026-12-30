@@ -116,9 +116,10 @@ interface DependencyGraph {
 }
 // A dependency chip can temporarily open a folded group so its target card can be focused.
 // waiting counts what waits for the user in every workspace, whatever the search: null until the jobs
-// and the tickets are known. folded has the group of each card that the last drawing left out.
-const board: { graph: DependencyGraph; reveal: string | null; waiting: number | null; folded: Map<string, string> } = {
-  graph: { deps: new Map(), needed: new Map() }, reveal: null, waiting: null, folded: new Map(),
+// and the tickets are known. folded has the group of each card that the last drawing left out. noPlans
+// says that the last drawing of Waiting showed no card and no group but closed Drafts.
+const board: { graph: DependencyGraph; reveal: string | null; waiting: number | null; folded: Map<string, string>; noPlans: boolean } = {
+  graph: { deps: new Map(), needed: new Map() }, reveal: null, waiting: null, folded: new Map(), noPlans: false,
 };
 
 // These names match the workspace color tokens in app.css.
@@ -698,6 +699,12 @@ function fillColumn(column: BoardColumn, count: number, parts: HTMLElement[], kn
   byId(`col-${column}`).classList.toggle('empty', known && count === 0 && parts.length === 0);
 }
 
+// Where the columns stand side by side, Waiting is narrow while it shows closed Drafts at most. The
+// open Queue needs the usual width.
+function sizeWaiting(): void {
+  byId('col-waiting').classList.toggle('narrow', board.noPlans && byId('qctl').hidden !== false);
+}
+
 // Wait for the first landings payload before showing Zen or the count to avoid a flash of zero.
 function renderLanded(): void {
   const rows = landedRows();
@@ -711,14 +718,14 @@ function renderLanded(): void {
   const q = state.search.trim();
   if (q !== '') {
     const seen = new Set(shown.map(keyOf));
-    const found = state.found !== null && state.found.workspace === state.filter && state.found.q === q ? state.found.data : null;
+    const found = state.found?.data ?? null;
     const earlier = landedRows(found?.landings ?? []).filter((row) => !landedToday(row) && !seen.has(keyOf(row)))
       .filter((row) => visible(row.workspace) && searched(row.workspace, row.ticket, row.title))
       .sort((a, b) => (b.merged_at ?? '').localeCompare(a.merged_at ?? ''));
     earlier.forEach((row) => seen.add(keyOf(row)));
     parts.push(groupOf('landed', 'earlier', 'Earlier landings', earlier.map((row) => landedCard(row, false)), false));
     if (found === null) {
-      parts.push(el('p', 'muted grpnote', 'Searching the older landings and the archive…'));
+      parts.push(searchLine());
     } else {
       const archived = found.archived.filter((row) => {
         const fresh = !seen.has(keyOf(row));
@@ -731,27 +738,65 @@ function renderLanded(): void {
   fillColumn('landed', shown.length, parts, state.landingsLoaded);
 }
 
-// Drop responses from older reads or a workspace or search that the user has left.
+// What the server was asked last, null when the next drawing asks it, and whether that read failed.
+const lookup: { asked: { workspace: string; q: string } | null; failed: boolean } = { asked: null, failed: false };
+
+// Forgets the answer and any read on its way, so that the next drawing asks for the current search again.
+function dropSearchAnswer(): void {
+  state.searchSeq += 1;
+  state.found = null;
+  lookup.asked = null;
+  lookup.failed = false;
+}
+
+// Asks once for a text and a workspace, however often the Board is drawn. A newer read drops this one's answer.
 function searchLandings(): void {
   const q = state.search.trim();
   const workspace = state.filter;
-  if (q === '' || (state.found !== null && state.found.workspace === workspace && state.found.q === q)) {
+  if (lookup.asked?.workspace === workspace && lookup.asked.q === q) {
     return;
   }
-  state.searchSeq += 1;
+  dropSearchAnswer();
+  if (q === '') {
+    return;
+  }
+  lookup.asked = { workspace, q };
   const seq = state.searchSeq;
   const params = new URLSearchParams();
   params.set('ws', workspace);
   params.set('q', q);
   getJson(`api/landings?${params}`).then((data) => {
-    if (seq !== state.searchSeq || state.search.trim() !== q || state.filter !== workspace || !isRecord(data)) {
+    if (seq !== state.searchSeq) {
       return;
     }
-    const landings = Array.isArray(data.landings) ? data.landings as LandingRow[] : [];
-    const archived = Array.isArray(data.archived) ? data.archived as ArchivedRow[] : [];
-    state.found = { workspace, q, data: { landings, archived } };
+    if (isRecord(data) && Array.isArray(data.landings) && Array.isArray(data.archived)) {
+      state.found = { workspace, q, data: { landings: data.landings as LandingRow[], archived: data.archived as ArchivedRow[] } };
+    } else {
+      lookup.failed = true;
+    }
     renderBoard();
-  }, () => undefined);
+  }, () => {
+    if (seq === state.searchSeq) {
+      lookup.failed = true;
+      renderBoard();
+    }
+  });
+}
+
+// Stands in for the answer of the search until it is there. It can hold the focus while Retry reads.
+function searchLine(): HTMLElement {
+  const line = el('p', lookup.failed ? 'err-text grpnote' : 'muted grpnote', lookup.failed ? 'Could not read the older landings and the archive. ' : 'Searching the older landings and the archive…');
+  line.id = 'search-line';
+  line.setAttribute('tabindex', '-1');
+  if (lookup.failed) {
+    const retry = button('linkish', 'Retry');
+    retry.addEventListener('click', () => {
+      dropSearchAnswer();
+      renderBoard();
+    });
+    line.append(retry);
+  }
+  return line;
 }
 
 function setSearch(text: string): void {
@@ -765,17 +810,24 @@ function setSearch(text: string): void {
 
 // Notes what has the focus on the Board before a redraw and returns what gives it back: to the same
 // card, to the button of the group that has the card folded now, or to the same group's button. A
-// question also keeps it on its chat link. Its card takes it when only the link is gone, and the
-// Board's heading when the question is.
+// question also keeps it on its chat link and a queued row on its ticket number. The card takes it when
+// only the link is gone, and the Board's heading when the question is. From the line of the search it
+// goes to that line's Retry, or to the archive's group once the answer is there.
 function keepBoardFocus(): () => void {
   const active = document.activeElement;
   const group = closestOf(active, '#cols [data-group]')?.dataset.group;
   if (group !== undefined) {
     return () => groupButton(group)?.focus();
   }
+  if (closestOf(active, '#search-line') !== null) {
+    return () => {
+      const line = $('search-line');
+      (line?.querySelector<HTMLElement>('button') ?? line ?? groupButton('landed:archive'))?.focus();
+    };
+  }
   const card = closestOf(active, '#cols .card');
   const question = card?.dataset.question !== undefined;
-  if (card === null || (card !== active && !question)) {
+  if (card === null || (card !== active && !question && closestOf(active, 'a.key') === null)) {
     return () => undefined;
   }
   const id = cardId(card);
@@ -827,11 +879,16 @@ function renderBoard(): void {
   if (placed.drafts.length > 0) {
     waiting.push(groupOf('waiting', 'drafts', 'Drafts', placed.drafts.map(waitingRow), true));
   }
-  fillColumn('waiting', placed.next.length + placed.blocked.length + placed.unqueued.length + placed.drafts.length, waiting, ticketsKnown);
+  const plans = placed.next.length + placed.blocked.length + placed.unqueued.length;
+  fillColumn('waiting', plans, waiting, ticketsKnown);
+  board.noPlans = ticketsKnown && plans === 0 && byId('list-waiting').querySelector('.card') === null;
+  sizeWaiting();
   fillColumn('working', placed.working.length + placed.coordinator.length + placed.paused.length, workingGroups(placed), state.jobsLoaded);
   // The column keeps its room while a choice or a search hides all that waits.
   const shown = waitingCount(placed);
   fillColumn('you', waitingNow, youGroups(placed), ticketsKnown, shown === waitingNow ? String(waitingNow) : `${shown} of ${waitingNow}`);
+  // First, so that the column shows no answer of an earlier search.
+  searchLandings();
   renderLanded();
   renderTitle();
   const loading = loadLine();
@@ -846,7 +903,6 @@ function renderBoard(): void {
   giveFocusBack();
   showRelated();
   showHighlight();
-  searchLandings();
   scheduleRefresh();
   scheduleMidnight();
   scheduleCutoff(now);

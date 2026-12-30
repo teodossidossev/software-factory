@@ -95,8 +95,10 @@ test('check client: the Waiting row\'s check note; no Check on the board; the pl
     ticket('T-9', { check: summary({ state: 'not_ready', stale: true, blockers: 1, majors: 0, start_note: 'stale' }) }),
   ];
   const page = await openBoard(rows);
-  assert.deepEqual(['T-1', 'T-2', 'T-3', 'T-4', 'T-5', 'T-6', 'T-7', 'T-8', 'T-9'].map((name) => note(card(page, `app/${name}`))),
-    ['not checked', 'not ready: 2 blocker, 1 major', 'check: ready · stale', 'checking…', 'draft', 'not checked', 'check: ready', 'check failed', 'not ready: 1 blocker, 0 major · stale']);
+  assert.deepEqual(['T-1', 'T-2', 'T-3', 'T-4', 'T-6', 'T-7', 'T-8', 'T-9'].map((name) => note(card(page, `app/${name}`))),
+    ['not checked', 'not ready: 2 blocker, 1 major', 'check: ready · stale', 'checking…', 'not checked', 'check: ready', 'check failed', 'not ready: 1 blocker, 0 major · stale']);
+  // A draft has no badge and no line for buttons.
+  assert.deepEqual(['.cnote', '.act'].map((selector) => ['T-5', 'T-6'].map((name) => card(page, `app/${name}`).querySelectorAll(selector).length)), [[0, 1], [0, 1]]);
   // Check lives on the planned ticket page, not on the board.
   assert.equal(page.$('list-waiting').all().some((element) => element.tagName === 'BUTTON' && /^Check/.test(element.textContent)), false);
   // The queue toggle is on every row but the skeleton's.

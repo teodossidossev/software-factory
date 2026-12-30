@@ -764,10 +764,6 @@ function queueAction(action: string, key: string): void {
     openTicketConfirm('start', row, startNowText(row));
   } else if (action === 'remove' && isQueued(row)) {
     openTicketConfirm('queue-remove', row);
-  } else if (action === 'archive') {
-    void ticketAction('archive', row);
-  } else if (action === 'delete') {
-    openTicketConfirm('delete', row);
   }
 }
 

@@ -366,9 +366,6 @@ function cardOutcome(key: string, doubts: boolean): HTMLElement[] {
 }
 
 function checkNote(row: TicketRow): string {
-  if (row.draft) {
-    return 'draft';
-  }
   const check = row.check;
   if (check !== null && typeof check === 'object' && check.running === true) {
     return 'checking…';
@@ -415,12 +412,22 @@ function waitingRow(row: TicketRow): HTMLLIElement {
     pos.title = 'Position in the queue: drag, or Alt+Up / Alt+Down';
     head.append(pos);
   }
-  head.append(el('span', 'key', row.ticket), wsChip(row.workspace));
-  const note = el('span', 'tag cnote', checkNote(row));
-  if (checkNote(row) === 'check not needed' && typeof row.check?.check_reason === 'string') {
-    note.title = row.check.check_reason;
+  // A click on a queued row expands it, so its ticket number is the way to its plan.
+  const ticket = el(queued ? 'a' : 'span', 'key', row.ticket);
+  if (queued) {
+    ticket.setAttribute('href', `#${jobPath(key)}/ticket`);
+    ticket.title = 'Open the plan';
+    // A drag that begins on the link moves the row.
+    ticket.setAttribute('draggable', 'false');
   }
-  head.append(note);
+  head.append(ticket, wsChip(row.workspace));
+  if (!row.draft) {
+    const note = el('span', 'tag cnote', checkNote(row));
+    if (checkNote(row) === 'check not needed' && typeof row.check?.check_reason === 'string') {
+      note.title = row.check.check_reason;
+    }
+    head.append(note);
+  }
   item.append(head, el('div', 'title', row.title));
   const short = depsShort(row);
   if (short !== null && !(queued && state.expanded.has(key))) {
@@ -448,36 +455,37 @@ function waitingRow(row: TicketRow): HTMLLIElement {
       item.append(el('div', 'waits qreason', 'plan check forced'));
     }
   }
-  const act = el('div', 'act');
-  const busy = state.setupPending.has(`ticket:${key}`) || state.ticketConfirm !== null;
-  const openPlan = button('btn small', 'Open the plan', { ticket: key });
+  if (queued && state.expanded.has(key)) {
+    item.append(...dependencyLines(key, board.graph, 'div').lines, ...chainLinesOf(key));
+  }
+  const buttons = waitingButtons(row, queued);
+  if (buttons.length > 0) {
+    const act = el('div', 'act');
+    act.append(...buttons);
+    item.append(act);
+  }
+  return item;
+}
+
+// Only what moves the plan on. The rest stands on the plan's page.
+function waitingButtons(row: TicketRow, queued: boolean): HTMLElement[] {
+  const key = keyOf(row);
   if (queued) {
     if (!state.expanded.has(key)) {
-      return item;
+      return [];
     }
-    item.append(...dependencyLines(key, board.graph, 'div').lines, ...chainLinesOf(key));
+    const busy = state.setupPending.has(`ticket:${key}`) || state.ticketConfirm !== null;
     const start = button('btn small', 'Start now…', { qact: 'start', key });
     start.disabled = busy || state.startHolds.has(key);
     const remove = button('btn small', 'Remove from queue…', { qact: 'remove', key });
     remove.disabled = busy || state.setupPending.has(`queue:${key}`);
-    act.append(openPlan, start, remove);
-  } else if (row.draft) {
-    act.append(openPlan);
-  } else {
-    act.append(openPlan);
-    if (state.queue !== null) {
-      const add = button('btn small', 'Add to queue', { qtoggle: key });
-      add.disabled = state.setupPending.has(`queue:${key}`);
-      add.title = 'The factory starts it by itself when a slot is free, what it waits for is merged or completed without a change and its plan check is ready';
-      act.append(add);
-    }
+    return [start, remove];
   }
-  const archive = button('btn small', 'Archive', { qact: 'archive', key });
-  archive.title = 'Move the Task file to .software-factory/archive/';
-  const remove = button('btn small danger', 'Delete…', { qact: 'delete', key });
-  archive.disabled = busy;
-  remove.disabled = busy;
-  act.append(archive, remove);
-  item.append(act);
-  return item;
+  if (row.draft || state.queue === null) {
+    return [];
+  }
+  const add = button('btn small', 'Add to queue', { qtoggle: key });
+  add.disabled = state.setupPending.has(`queue:${key}`);
+  add.title = 'The factory starts it by itself when a slot is free, what it waits for is merged or completed without a change and its plan check is ready';
+  return [add];
 }

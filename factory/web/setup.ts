@@ -2,7 +2,8 @@
 // A ticket can be created even if its image uploads fail.
 'use strict';
 
-type ConfirmedTicket = (TicketEntry & { archivedRow?: false }) | (ArchivedRow & { archivedRow: true; check?: undefined; base?: undefined });
+// Only the question about deleting is asked of an archived Task.
+type ConfirmedTicket = TicketEntry | (ArchivedRow & { check?: undefined; base?: undefined });
 type TicketConfirmAction = 'start' | 'delete' | 'planner-stop' | 'queue-remove' | 'archive';
 interface TicketKey {
   workspace: string;
@@ -104,7 +105,7 @@ async function restoreShownTask(): Promise<void> {
 function deleteShownTask(): void {
   const task = state.task;
   if (task !== null) {
-    openTicketConfirm('delete', { ...task.row, archivedRow: true });
+    openTicketConfirm('delete', task.row);
   }
 }
 
@@ -437,7 +438,7 @@ function openTicketConfirm(action: TicketConfirmAction, row: ConfirmedTicket, ex
     'queue-remove': [`Remove ${row.ticket} from the queue?`, `The Task “${row.title}” of workspace ${row.workspace} leaves the run queue: the factory does not start it by itself. Its Task file stays; Add to queue puts it back at the end.`, 'Remove from queue', 'btn btn-danger'],
     archive: [`Archive ${row.ticket}?`, 'The Task moves to the archive. Board search can still find it.', 'Archive', 'btn btn-primary'],
     'planner-stop': [`End the planner of ${row.ticket}?`, `Ends the Claude Code session that plans ${row.ticket} in the planning copy of ${row.workspace}, even in the middle of an answer. What it already wrote, such as the Task file, stays; Plan then begins a new session.`, 'End the session', 'btn btn-danger'],
-    delete: [`Delete ${key}?`, `Deletes .software-factory/${row.ticket}.md and its MR text${row.archivedRow ? ' from the archive' : ''}. Cannot be undone; Archive keeps the file instead. A finished job of the ticket leaves the board (its history stays in the state directory).`, 'Delete the ticket', 'btn btn-danger'],
+    delete: [`Delete ${key}?`, `Deletes .software-factory/${row.ticket}.md and its MR text from the archive. Cannot be undone; Archive keeps the file instead. A finished job of the ticket leaves the board (its history stays in the state directory).`, 'Delete the ticket', 'btn btn-danger'],
   };
   const [title, text, ok, look] = asks[action];
   byId('ticket-confirm-title').textContent = title;

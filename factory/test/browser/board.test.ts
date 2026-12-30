@@ -36,8 +36,9 @@ browserTest('board: the four columns show the cards by state, each job card with
   // The pushed job, not merged yet, waits folded in Needs you; nothing landed today.
   assert.equal(await fx.page.locator('#list-you [data-group="you:pushed"]').innerText().then((text) => text.replace(/\s+/g, ' ').trim()), 'Pushed, waiting for merge 1');
   assert.equal(await fx.page.locator('#col-landed').evaluate((node) => node.classList.contains('empty')), true);
+  // The draft counts at Drafts alone.
   const headings = await fx.page.locator('#cols .col h2').allTextContents();
-  assert.deepEqual(headings.map((text) => text.replace(/\s+/g, ' ').trim()), ['Waiting 4', 'Working 2', 'Needs you 3', 'Landed today 0']);
+  assert.deepEqual(headings.map((text) => text.replace(/\s+/g, ' ').trim()), ['Waiting 3', 'Working 2', 'Needs you 3', 'Landed today 0']);
   // Zen at the right end of Landed today's header spells today's count.
   assert.equal(await fx.page.locator('#col-landed .colhead #zen-slot .coord-zen').getAttribute('aria-label'), 'Zen: 0 landed today');
   const working = card(fx, JOBS.working);
@@ -332,21 +333,103 @@ browserTest('board: nothing of Point is left: Shift+P does nothing, and no page 
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('queue: Waiting\'s "2 of 2 running" opens the run queue; its stepper posts api/queue/limit and shows the new limit', async (fx) => {
+browserTest('board: at 1280 px Waiting is narrow with closed Drafts alone and Needs you gets the room, or Working and Landed today when it is empty; the search stands in the bar beside the workspace', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 900 });
+  // One job landed today, so that no column is narrow for want of cards.
+  const pushed = (await fx.jobs.read(WS, JOBS.pushed))!;
+  await fx.jobs.write({ ...pushed, mr: { ...pushed.mr!, state: 'merged', merged_at: new Date().toISOString() } });
+  await fx.open('board');
+  await eventually(async () => (await keysIn(fx, '#list-landed')).length, 1);
+  await card(fx, PLANNED.first).waitFor();
+  const widths = (): Promise<number[]> => fx.page.locator('#cols .col').evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().width)));
+  const [waiting, working, you, landed] = await widths() as [number, number, number, number];
+  const same = (now: number[], then: number[]): boolean => now.every((value, index) => Math.abs(value - then[index]!) <= 1);
+  assert.ok(waiting > 200 && same([working, landed], [waiting, waiting]) && you > working, JSON.stringify([waiting, working, you, landed]));
+  // The draft is left alone. Any change of the queue sends the tickets again.
+  fx.queue.entries.length = 0;
+  for (const ticket of [PLANNED.first, PLANNED.second, PLANNED.unqueued]) {
+    fx.setup.tasks.delete(ticket);
+  }
+  await fx.page.evaluate(() => fetch('api/queue/limit', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"max_running":3}' }).then((answer) => answer.text()));
+  await eventually(() => waitingColumn(fx), ['Drafts 1']);
+  const narrow = await widths();
+  assert.ok(narrow[0]! < 150 && same(narrow, [narrow[0]!, working, you + waiting - narrow[0]!, landed]), JSON.stringify([narrow, [waiting, working, you, landed]]));
+  // Its heading, its button and its group fit in.
+  assert.deepEqual(await fx.page.locator('#col-waiting').evaluate((node) => [node.scrollWidth <= node.clientWidth, document.documentElement.scrollWidth <= window.innerWidth]), [true, true]);
+  for (const button of [fx.page.locator('[data-group="waiting:drafts"]'), fx.page.locator('#queue-toggle')]) {
+    await button.click();
+    assert.ok(same(await widths(), [waiting, working, you, landed]), JSON.stringify(await widths()));
+    await button.click();
+    assert.ok(same(await widths(), narrow), JSON.stringify(await widths()));
+  }
+  // A search that hides all of Needs you leaves it wide.
+  await fx.page.locator('#board-search').fill('a new idea');
+  await eventually(async () => [(await keysIn(fx, '#list-you')).length, await fx.page.locator('#count-you').innerText()], [0, '0 of 3']);
+  assert.ok((await widths())[2]! > you, JSON.stringify(await widths()));
+  await fx.page.locator('#board-search').fill('');
+  // Nothing waits for the user: the other two share the room.
+  for (const ticket of [JOBS.gate, JOBS.ready, JOBS.simplify]) {
+    const { error: _stop, ...job } = (await fx.jobs.read(WS, ticket))!;
+    await fx.jobs.write({ ...job, state: 'working' });
+  }
+  await fx.page.reload();
+  await eventually(() => fx.page.locator('#col-you').evaluate((node) => node.classList.contains('empty')), true);
+  const quiet = await widths();
+  assert.ok(quiet[0]! < 150 && quiet[2]! < 200 && quiet[1]! > you - 60 && Math.abs(quiet[1]! - quiet[3]!) <= 1, JSON.stringify(quiet));
+
+  // The bar: one row, the search right before the workspace.
+  const [bar, search, choice] = await Promise.all(['.topbar', '#board-search', '#workspace-filter'].map(async (selector) => (await fx.page.locator(selector).boundingBox())!));
+  assert.ok(bar!.height <= 49 && Math.abs(search!.y + search!.height / 2 - choice!.y - choice!.height / 2) <= 1 && choice!.x - search!.x - search!.width <= 12 && choice!.x > search!.x, JSON.stringify([bar, search, choice]));
+  assert.deepEqual([await fx.page.locator('#board-search').getAttribute('placeholder'), await fx.page.getByRole('searchbox', { name: 'Search the board by key or title (/)' }).isVisible()], ['Search', true]);
+  assert.deepEqual(await fx.page.locator('#workspace-filter option').allTextContents(), ['All workspaces', WS]);
+  await fx.page.locator('#open-stats').click();
+  await fx.page.locator('#stats').waitFor();
+  assert.deepEqual([await fx.page.locator('#board-search').isVisible(), await fx.page.locator('#workspace-filter').isVisible()], [false, true]);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('board: the ticket number of a folded queued row opens its plan by a click and by Enter, and Back leads to the row; a click and Enter on the row expand and fold it', async (fx) => {
+  await fx.open('board');
+  const row = card(fx, PLANNED.first);
+  const link = row.getByRole('link', { name: PLANNED.first });
+  const at = (): Promise<string | null> => fx.page.evaluate(() => document.activeElement?.getAttribute('data-key') ?? null);
+  await row.waitFor();
+  for (const open of [() => link.click(), () => link.press('Enter')]) {
+    assert.equal(await row.getAttribute('aria-expanded'), 'false');
+    await open();
+    await fx.page.locator('#ticket').waitFor();
+    assert.equal(hash(fx), `#${WS}/${PLANNED.first}/ticket`);
+    await fx.page.goBack();
+    await row.waitFor();
+    await eventually(at, `${WS}/${PLANNED.first}`);
+  }
+  await fx.page.keyboard.press('Enter');
+  assert.equal(await row.getAttribute('aria-expanded'), 'true');
+  await fx.page.keyboard.press('Enter');
+  assert.equal(await row.getAttribute('aria-expanded'), 'false');
+  await row.locator('.title').click();
+  assert.deepEqual([await row.getAttribute('aria-expanded'), await row.getByRole('button').allTextContents()], ['true', ['Start now…', 'Remove from queue…']]);
+  await link.click();
+  await fx.page.locator('#ticket').waitFor();
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('queue: Waiting\'s "Queue" opens the run queue with "2 of 2 running" and the next ticket; its stepper posts api/queue/limit and shows the new limit', async (fx) => {
   await fx.open();
   const toggle = fx.page.locator('#col-waiting .colhead #queue-toggle');
-  await eventually(() => toggle.innerText(), '2 of 2 running');
+  await eventually(() => toggle.innerText(), 'Queue');
   assert.equal(await fx.page.locator('#qctl').isVisible(), false);
   await toggle.click();
   await fx.page.locator('#qctl').waitFor();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   // Two jobs run at the limit of 2; one fewer starts nothing, as the real queue would.
-  assert.equal(await fx.page.locator('#limVal').innerText(), '2');
+  assert.deepEqual([await fx.page.locator('#limVal').innerText(), await fx.page.locator('#qrunning').innerText()], ['2', `2 of 2 running · next: ${PLANNED.first}`]);
   const request = fx.posted('api/queue/limit');
   await fx.page.getByRole('button', { name: 'One job fewer' }).click();
   assert.deepEqual((await request).postDataJSON(), { max_running: 1 });
   await eventually(() => fx.page.locator('#limVal').innerText(), '1');
-  await eventually(() => toggle.innerText(), '2 of 1 running');
+  await eventually(() => fx.page.locator('#qrunning').innerText(), `2 of 1 running · next: ${PLANNED.first}`);
+  assert.equal(await toggle.innerText(), 'Queue');
   assert.deepEqual(fx.queue.calls, [{ method: 'limit', args: [1] }]);
 });
 
@@ -842,6 +925,11 @@ browserTest('top bar: a begun New ticket asks before the bar, the menu Settings 
     window.scrollTo(0, window.scrollY + under.getBoundingClientRect().top + 10);
   });
   await deaf('the confirmation above the Board', '#ticket-confirm');
+  // The search in the bar takes no focus and no text, also not by its key.
+  await fx.page.evaluate(() => document.getElementById('board-search')!.focus());
+  await fx.page.keyboard.press('/');
+  await fx.page.keyboard.type('x');
+  assert.deepEqual([await focus(fx) === 'board-search', await fx.page.locator('#board-search').inputValue()], [false, '']);
   await fx.page.locator('#ticket-cancel').click();
   await fx.page.locator('#open-stats').click();
   await eventually(async () => hash(fx), '#stats');

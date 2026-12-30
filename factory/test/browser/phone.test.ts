@@ -1,7 +1,7 @@
 // The dashboard on a phone and a tablet in a real browser (SF-119): no screen scrolls sideways at
 // 360, 390 and 768 px; the board as the search above one list with folding groups, two columns at
 // 768 px; the top bar's 44 px controls, the health popover and the run queue inside the screen, its
-// rows at 1100 px and below, every page at its lower edge, nothing sideways at 420 px; the page
+// rows at 1100 px, also on a touchscreen, and below, every page at its lower edge, nothing sideways at 420 px; the page
 // select's pages and parts of Settings; the rows of Workflows with their actions; no sideways scroll of the board with a search, a long question
 // of the coordinator and every group open at 1280 px and on a phone; the composer's full-width box and its 44 px buttons; the Stream rows' time above the
 // text; Changes unified with its tree and filter always shown (SF-432: no fold); a click showing no
@@ -121,6 +121,11 @@ browserTest('phone (SF-119, SF-421): at 390 px the board is the search above one
   assert.ok(heights.find(({ name }) => name === 'working')!.height < 300 && heights.every(({ spare }) => spare <= 1), JSON.stringify(heights));
   const search = await box(fx, '#board-search');
   assert.ok(search.y + search.height <= sorted[0]!.top && search.height >= 44, JSON.stringify(search));
+  // The search has the row under the two selects to itself, and the bar around it.
+  const [bar, pages, workspaces] = await Promise.all(['.topbar', '#page-select', '#workspace-filter'].map((selector) => box(fx, selector)));
+  assert.deepEqual([search.y >= pages!.y + pages!.height, search.x === pages!.x, Math.abs(search.x + search.width - workspaces!.x - workspaces!.width) <= 1, search.y + search.height <= bar!.y + bar!.height],
+    [true, true, true, true], JSON.stringify([bar, pages, workspaces, search]));
+  assert.deepEqual(await sideScroll(fx, ['.topbar', '#cols']), []);
 
   const fold = fx.page.locator('[data-group="you:pushed"]');
   assert.equal(await fold.getAttribute('aria-expanded'), 'false');
@@ -425,7 +430,7 @@ browserTest('top bar: at 360 px it scrolls away with the Board and stays in sigh
   }
 });
 
-browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all five with the counts of Board and Worklog; below, a second row with the page and workspace selects half the width each; at 420 px nothing scrolls sideways and below it the name keeps its icon only', (fx) => withWorklog(async () => {
+browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all five with the counts of Board and Worklog; below, a second row with the page and workspace selects half the width each and a third with the search; at 420 px nothing scrolls sideways and below it the name keeps its icon only', (fx) => withWorklog(async () => {
   await fx.page.setViewportSize({ width: 1100, height: 800 });
   await fx.open('board');
   await fx.page.locator('#cols .card').first().waitFor();
@@ -434,10 +439,12 @@ browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all fiv
   assert.deepEqual(await fx.page.locator('.topbar .tab:visible').evaluateAll((nodes) => nodes.map((node) => node.textContent!.replace(/\s+/g, ' ').trim())), ['Board 3', 'Stats', 'Digest', 'Worklog (0)', 'Settings ▾']);
   const bar = await box(fx, '.topbar');
   assert.ok(bar.height <= 49, `top bar ${bar.height} px high`);
+  const beside = await Promise.all([box(fx, '#board-search'), box(fx, '#workspace-filter')]);
+  assert.ok(beside[0].width >= 60 && beside[0].x + beside[0].width <= beside[1].x && beside[0].y + beside[0].height <= bar.y + bar.height, JSON.stringify(beside));
   // A long workspace name and the pill's longest words keep the one row: they shrink.
   await fx.page.evaluate(() => {
     const option = document.createElement('option');
-    option.textContent = 'a-workspace-with-a-very-long-name-that-goes-on-and-on-and-on (12)';
+    option.textContent = 'a-workspace-with-a-very-long-name-that-goes-on-and-on-and-on';
     document.getElementById('workspace-filter')!.append(option);
     document.getElementById('health-words')!.textContent = 'sf serve does not answer';
   });
@@ -447,8 +454,9 @@ browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all fiv
   await fx.page.setViewportSize({ width: 1099, height: 800 });
   await eventually(() => fx.page.locator('#page-select').isVisible(), true);
   assert.equal(await fx.page.locator('.topbar .tabs').isVisible(), false);
-  const [pages, filter] = await Promise.all([box(fx, '#page-select'), box(fx, '#workspace-filter')]);
+  const [pages, filter, search] = await Promise.all([box(fx, '#page-select'), box(fx, '#workspace-filter'), box(fx, '#board-search')]);
   assert.ok(Math.abs(pages.y - filter.y) <= 1 && Math.abs(pages.width - filter.width) <= 1 && pages.y > bar.y + 30, JSON.stringify([pages, filter]));
+  assert.ok(search.y >= pages.y + pages.height && search.width >= pages.width + filter.width, JSON.stringify([pages, filter, search]));
   await fx.page.setViewportSize({ width: 420, height: 800 });
   await eventually(() => sideScroll(fx, ['.topbar']), []);
   assert.equal(await fx.page.locator('.topbar .bname').isVisible(), true);
@@ -458,6 +466,47 @@ browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px, all fiv
   await fx.page.setViewportSize({ width: 400, height: 800 });
   await eventually(() => fx.page.locator('.topbar .bname').isVisible(), false);
   assert.equal(await fx.page.locator('.topbar .brand img').isVisible(), true);
+}));
+
+browserTest('top bar: on a touchscreen of 1100 px and more it stays one row of at most 49 px, with targets at least 44 px high inside it and the page at its lower edge', (fx) => withWorklog(async () => {
+  // A touchscreen is a matter of the whole context, so the page opens in one of its own.
+  const context = await fx.page.context().browser()!.newContext({ viewport: { width: 1100, height: 800 }, hasTouch: true, isMobile: true });
+  try {
+    const page = await context.newPage();
+    const touch: Fixture = { ...fx, page };
+    for (const width of [1100, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(`${fx.url}#board`);
+      await page.locator('#cols .card').first().waitFor();
+      await page.locator('#open-worklog').waitFor();
+      assert.equal(await page.evaluate(() => window.matchMedia('(hover: none)').matches), true);
+      const targets = page.locator('.topbar .tab:visible, #health-light, #board-search, #workspace-filter, #open-new-ticket');
+      const fits = async (what: string): Promise<void> => {
+        const bar = await box(touch, '.topbar');
+        const boxes = await targets.evaluateAll((nodes) => nodes.map((node) => {
+          const { top, bottom, height } = node.getBoundingClientRect();
+          return { id: node.id, top, bottom, height };
+        }));
+        assert.equal(boxes.length, 9, JSON.stringify(boxes));
+        assert.ok(bar.height <= 49 && boxes.every(({ top, bottom, height }) => height >= 44 && top >= bar.y && bottom <= bar.y + bar.height), `${what} at ${width} px: ${JSON.stringify([bar, boxes])}`);
+        assert.deepEqual(await sideScroll(touch, ['.topbar']), [], `${what} at ${width} px`);
+      };
+      await fits('the Board');
+      await page.evaluate(() => {
+        const option = document.createElement('option');
+        option.textContent = 'a-workspace-with-a-very-long-name-that-goes-on-and-on-and-on';
+        document.getElementById('workspace-filter')!.append(option);
+        document.getElementById('health-words')!.textContent = 'sf serve does not answer';
+      });
+      await fits('long names');
+      await page.locator('#open-stats').tap();
+      await page.locator('#stats').waitFor();
+      const [bar, stats] = [await box(touch, '.topbar'), await box(touch, '#stats')];
+      assert.deepEqual([bar.height <= 49, Math.round(stats.y - bar.height)], [true, 0], JSON.stringify([bar, stats]));
+    }
+  } finally {
+    await context.close();
+  }
 }));
 
 browserTest('phone (SF-119, SF-432): at 390 px the composer\'s box is full width with the buttons under it, primary first, each at least 44 x 44; an open confirmation\'s buttons too; a disabled button keeps its reason as its title, no reasons line', async (fx) => {

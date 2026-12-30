@@ -69,9 +69,10 @@
   <a id="skip" class="skip" href="#">Skip to the content</a>
   <!-- The top bar (web/header.ts), above every page and never moved: the pages as links, the Board with
        the count of what waits for you, Worklog while the daily worklog is on (worklog.js), then Settings, a menu of
-       its parts whose second lines settings.js writes; the health dot (web/health.ts), the workspace
-       filter on the pages it filters, and New ticket. One row from 1100 px; below, a second row with
-       the page select in the place of the links, beside the workspace filter. -->
+       its parts whose second lines settings.js writes; the health dot (web/health.ts), the search on the
+       Board, the workspace filter on the pages it filters, and New ticket. One row from 1100 px; below, a
+       second row with the page select in the place of the links, beside the workspace filter, and on the
+       Board a third one with the search. -->
   <header class="topbar" id="topbar">
     <h1 class="brand"><img src="favicon.svg" alt="" width="20" height="20"><span class="bname">Software Factory</span></h1>
     <nav class="tabs" aria-label="Pages">
@@ -117,6 +118,7 @@
         <ul id="health-list"></ul>
       </div>
     </div>
+    <input id="board-search" type="search" class="bsearch" placeholder="Search" aria-label="Search the board by key or title (/)" autocomplete="off" spellcheck="false" hidden>
     <select id="workspace-filter" class="hselect" aria-label="Workspace"></select>
     <button id="open-new-ticket" type="button" class="btn primary">New ticket</button>
   </header>
@@ -124,20 +126,17 @@
     <!-- A card's Copy the message for the planner, where the clipboard cannot be written: the text to select. -->
     <textarea id="card-copy-text" class="copy-fallback" rows="1" readonly aria-label="The message for the planner" hidden></textarea>
     <p id="board-hint" class="bhint" hidden></p>
-    <!-- The board (board.js), the page of an empty hash: the search, then Waiting, Working, Needs you
-         and Landed today. -->
+    <!-- The board (board.js), the page of an empty hash: Waiting, Working, Needs you and Landed today. -->
     <div id="cols">
       <h2 id="board-title" class="sr-only" tabindex="-1">Board</h2>
-      <div class="bbar">
-        <input id="board-search" type="search" class="bsearch" placeholder="Search keys and titles" aria-label="Search the board by key or title (/)" autocomplete="off" spellcheck="false">
-      </div>
       <div class="cols">
         <section class="col waiting" id="col-waiting" aria-labelledby="col-waiting-title">
           <div class="colhead"><h2 id="col-waiting-title">Waiting <span class="n" id="count-waiting"></span></h2><button id="queue-toggle" type="button" class="qsum" aria-expanded="false" aria-controls="qctl" hidden></button></div>
           <!-- The run queue: shown when the tickets payload carries the queue. -->
           <div class="qctl" id="qctl" hidden>
             <div class="qrow"><span>Run up to</span><span class="stepper"><button id="limDown" type="button" aria-label="One job fewer">−</button><output id="limVal"></output><button id="limUp" type="button" aria-label="One job more">+</button></span><span>jobs at once</span></div>
-            <div class="qrow"><button id="queue-hold" type="button" class="btn small"></button><span class="qstatus" id="qstatus"></span></div>
+            <div class="qstatus" id="qrunning"></div>
+            <div class="qrow"><button id="queue-hold" type="button" class="btn small"></button><span class="qstatus held" id="qstatus" hidden></span></div>
             <div class="qstatus held" id="qlimit" hidden></div>
             <!-- The rule at a usage limit's reset -->
             <fieldset class="rules" id="rules"><legend>When the usage limit resets</legend><label><input type="radio" name="rule" value="resume-then-queue" id="rule-resume-then-queue"> Resume parked jobs, then go on with the queue</label><label><input type="radio" name="rule" value="resume-only" id="rule-resume-only"> Resume parked jobs only</label><label><input type="radio" name="rule" value="wait" id="rule-wait"> Wait for me</label></fieldset>

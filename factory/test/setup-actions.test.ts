@@ -2,9 +2,10 @@
 // finished job leaves the Jobs list through the lock's retireFinished; the HTTP routes with the
 // action checks; the archived Task's drawer with Restore and Delete… and the delete confirmation.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
@@ -149,6 +150,139 @@ test('setup: a .software-factory/archive, then a .software-factory, linked out o
   await assert.rejects(setup.taskText('app', 'P-4', true), forbidden);
 });
 
+// Two workspaces with an archive each and a Setup whose lock runs held first, once.
+async function archives(name: string): Promise<{ setup: Setup; jobs: JobStore; state: string; app: string; web: string; held: { work: (() => Promise<unknown>) | undefined }; retired: string[] }> {
+  const env = await newEnv(name);
+  const [app, web] = [await newRepo(env, `${name}-app`, false), await newRepo(env, `${name}-web`, false)];
+  await saveRegistry({ workspaces: { app: { read_checkout: app, work_checkout: app }, web: { read_checkout: web, work_checkout: web } } }, env.config);
+  const jobs = new JobStore(env.state);
+  const retired: string[] = [];
+  const held: { work: (() => Promise<unknown>) | undefined } = { work: undefined };
+  const setup = new Setup({
+    configDir: env.config, jobs,
+    exclusive: async (work) => {
+      const { work: first } = held;
+      held.work = undefined;
+      await first?.();
+      return work({
+        retireFinished: async (workspace, ticket) => {
+          retired.push(`${workspace}/${ticket}`);
+          return { archived: `jobs/${workspace}/${await jobs.archive(workspace, ticket)}`, branch: `${ticket}-x` };
+        },
+      });
+    },
+  });
+  return { setup, jobs, state: env.state, app: join(app, '.software-factory'), web: join(web, '.software-factory'), held, retired };
+}
+
+const taskText = (ticket: string, title: string): string => `---\nticket: ${ticket}\ntitle: ${title}\nbase: main\n---\n\n# ${ticket}\n`;
+
+// Writes files with their folders, by their path in a .software-factory folder.
+async function put(dir: string, files: Readonly<Record<string, string>>): Promise<void> {
+  for (const [path, text] of Object.entries(files)) {
+    await mkdir(join(dir, path, '..'), { recursive: true });
+    await writeFile(join(dir, path), text);
+  }
+}
+
+const filesOf = async (dir: string): Promise<string[]> => (await readdir(dir, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name).slice(dir.length + 1)).sort();
+
+test('setup: deleteArchivedTicket deletes the plan, its MR text and its images in the archive with the saved request, retires its finished job, and leaves the MR text and the images outside the archive', async () => {
+  const w = await archives('delete-archived');
+  await put(w.app, {
+    'archive/T-1.md': taskText('T-1', 'One'), 'archive/T-1.mr.md': 'feat(T-1): One\n', 'archive/T-1/1.png': 'png', 'archive/T-2.md': taskText('T-2', 'Two'), 'T-1.mr.md': 'kept\n', 'T-1/2.png': 'kept',
+  });
+  await put(join(w.state, 'requests', 'app'), { 'T-1.md': 'words', 'T-1.owner': 'chatgpt', 'T-2.md': 'words' });
+  await w.jobs.write(job('T-1', 'pushed'));
+  assert.deepEqual(await w.setup.deleteArchivedTicket('app', 'T-1'), {
+    workspace: 'app', ticket: 'T-1', deleted: ['T-1.md', 'T-1.mr.md', 'T-1/'].map((path) => `.software-factory/archive/${path}`), jobArchived: true,
+  });
+  assert.deepEqual(await filesOf(w.app), ['T-1.mr.md', 'T-1/2.png', 'archive/T-2.md']);
+  assert.equal(await exists(join(w.app, 'archive', 'T-1')), false);
+  assert.deepEqual([await readdir(join(w.state, 'requests', 'app')), w.retired], [['T-2.md'], ['app/T-1']]);
+  await assert.rejects(w.setup.deleteArchivedTicket('app', 'T-1'), { code: 'task_not_found' });
+});
+
+test('setup: deleteArchivedTicket refuses and changes nothing while a plan of this number stands outside the archive, also one restored before its turn, or anything else at that path, or when the path cannot be looked at; without a plan in the archive, or for an MR text, it is task_not_found', async () => {
+  const w = await archives('delete-archived-refused');
+  const both = { 'T-1.md': taskText('T-1', 'Active'), 'T-1.mr.md': 'active\n', 'T-1/1.png': 'active', 'archive/T-1.md': taskText('T-1', 'Old'), 'archive/T-1.mr.md': 'old\n', 'archive/T-1/1.png': 'old' };
+  await put(w.app, { ...both, 'archive/T-2.md': taskText('T-2', 'Two'), 'archive/T-2/1.png': 'png', 'archive/T-3.md': taskText('T-3', 'Three') });
+  await put(join(w.state, 'requests', 'app'), { 'T-1.md': 'words', 'T-2.md': 'words', 'T-3.md': 'words' });
+  await w.jobs.write(job('T-1', 'pushed'));
+  await w.jobs.write(job('T-3', 'pushed'));
+  let before = await filesOf(w.app);
+  const refused = async (ticket: string, code: string): Promise<void> => {
+    await assert.rejects(w.setup.deleteArchivedTicket('app', ticket), { code }, ticket);
+    assert.deepEqual([await filesOf(w.app), w.retired, (await readdir(join(w.state, 'requests', 'app'))).sort()], [before, [], ['T-1.md', 'T-2.md', 'T-3.md']], ticket);
+  };
+
+  await refused('T-1', 'ticket_exists');
+  assert.deepEqual([await readFile(join(w.app, 'T-1.md'), 'utf8'), await readFile(join(w.app, 'T-1', '1.png'), 'utf8')], [both['T-1.md'], 'active']);
+
+  // Restored after the request came, before it has the lock.
+  w.held.work = async () => {
+    await rename(join(w.app, 'archive', 'T-2.md'), join(w.app, 'T-2.md'));
+    await rename(join(w.app, 'archive', 'T-2'), join(w.app, 'T-2'));
+    before = await filesOf(w.app);
+  };
+  await refused('T-2', 'ticket_exists');
+  assert.ok(before.includes('T-2.md') && before.includes('T-2/1.png'));
+
+  // A folder, then a link to nowhere, at the path of the active plan.
+  await mkdir(join(w.app, 'T-3.md'));
+  await refused('T-3', 'ticket_exists');
+  await rm(join(w.app, 'T-3.md'), { recursive: true });
+  await symlink(join(w.app, 'nowhere'), join(w.app, 'T-3.md'));
+  await refused('T-3', 'ticket_exists');
+  await rm(join(w.app, 'T-3.md'));
+
+  // The path cannot be looked at.
+  const { lstat } = fsPromises;
+  const failing = mock.method(fsPromises, 'lstat', (path: string, ...rest: []) => (String(path) === join(w.app, 'T-3.md') ? Promise.reject(Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })) : lstat(path, ...rest)));
+  syncBuiltinESMExports();
+  try {
+    await refused('T-3', 'EIO');
+  } finally {
+    failing.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  // No plan in the archive, a folder in its place, and an MR text, with and without an active one.
+  await refused('T-9', 'task_not_found');
+  await mkdir(join(w.app, 'archive', 'T-8.md'));
+  await refused('T-8', 'task_not_found');
+  await refused('T-1.mr', 'task_not_found');
+  await rm(join(w.app, 'T-1.mr.md'));
+  before = await filesOf(w.app);
+  await refused('T-1.mr', 'task_not_found');
+  assert.equal(await readFile(join(w.app, 'archive', 'T-1.mr.md'), 'utf8'), 'old\n');
+
+  // The way is free: the finished job is retired with the plan.
+  assert.equal((await w.setup.deleteArchivedTicket('app', 'T-3')).jobArchived, true);
+  assert.deepEqual(w.retired, ['app/T-3']);
+});
+
+test('setup: searchArchivedTickets reads the archive of one workspace or of all: a missing one is empty, a workspace that cannot be used has none, and an invalid one fails the search there and in all until it is repaired, while the live listing skips it', async () => {
+  const w = await archives('search-archived');
+  const [one, two] = [{ workspace: 'app', ticket: 'A-1', title: 'App one' }, { workspace: 'web', ticket: 'W-1', title: 'Web one' }];
+  await put(w.web, { 'archive/W-1.md': taskText('W-1', 'Web one'), 'archive/W-1.mr.md': 'feat(W-1): One\n' });
+  assert.deepEqual([await w.setup.searchArchivedTickets('app'), await w.setup.searchArchivedTickets('web'), await w.setup.searchArchivedTickets(null)], [[], [two], [two]]);
+
+  // A file stands where the folder belongs.
+  await put(w.app, { archive: 'no folder' });
+  for (const only of ['app', null]) {
+    await assert.rejects(w.setup.searchArchivedTickets(only), { code: 'forbidden_path' }, String(only));
+  }
+  assert.deepEqual([await w.setup.searchArchivedTickets('web'), await w.setup.archivedTickets()], [[two], [two]]);
+  await rm(join(w.app, 'archive'));
+  await put(w.app, { 'archive/A-1.md': taskText('A-1', 'App one') });
+  assert.deepEqual([await w.setup.searchArchivedTickets('app'), await w.setup.searchArchivedTickets(null)], [[one], [one, two]]);
+
+  // A checkout that is gone.
+  await rm(join(w.app, '..'), { recursive: true });
+  assert.deepEqual([await w.setup.searchArchivedTickets('app'), await w.setup.searchArchivedTickets('web'), await w.setup.searchArchivedTickets(null)], [[], [two], [two]]);
+});
+
 test('dashboard: the ticket action routes are POST only with the action checks, dispatch exactly, map the errors and refresh the jobs and tickets of every page', async () => {
   const setup = fakeSetup([workspaceRow('app')], [ticketRow('app', 'T-5')], [{ workspace: 'app', ticket: 'T-4', title: 'Old' }]);
   await withDashboard('dash-ticket-actions', fakeActions(), async (dashboard) => {
@@ -177,7 +311,7 @@ test('dashboard: the ticket action routes are POST only with the action checks, 
     await stream.next('tickets');
     assert.equal((await act(base, 'api/tickets/app/T-4/delete', {})).status, 200);
     await stream.next('jobs');
-    assert.deepEqual(setup.calls, [['archiveTicket', 'app', 'T-5'], ['restoreTicket', 'app', 'T-4'], ['deleteTicket', 'app', 'T-4']]);
+    assert.deepEqual(setup.calls, [['archiveTicket', 'app', 'T-5'], ['restoreTicket', 'app', 'T-4'], ['deleteArchivedTicket', 'app', 'T-4']]);
     for (const [code, status] of [['job_active', 409], ['task_not_found', 404], ['ticket_exists', 409]] as const) {
       setup.answer = new FactoryError(code, `The ${code} message.`);
       assert.deepEqual(error(await act(base, 'api/tickets/app/T-5/delete', {})), { status, code });

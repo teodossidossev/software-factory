@@ -1218,8 +1218,14 @@ test('dashboard setup end to end: a workspace from the page, a ticket draft, the
     assert.equal(blank.request, '');
     assert.doesNotMatch(blank.conversation.message, /Here is what I want/);
     assert.deepEqual(error(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-3', title: 'Bad', request: 'a\0b' })), { status: 400, code: 'invalid_content' });
-    assert.deepEqual(result(await act(base, 'api/tickets/app/T-2/delete', {})).deleted.length > 0, true);
+    // Only a plan that stands in the archive alone is deleted.
+    assert.deepEqual(error(await act(base, 'api/tickets/app/T-2/delete', {})), { status: 409, code: 'ticket_exists' });
+    assert.equal(result(await act(base, 'api/tickets/app/T-2/archive', {})).path, '.software-factory/archive/T-2.md');
     await stream.next('tickets', (data) => data.tickets.length === 1);
+    assert.deepEqual(result(await act(base, 'api/tickets/app/T-2/delete', {})).deleted, ['.software-factory/archive/T-2.md']);
+    await assert.rejects(readFile(join(env.state, 'requests', 'app', 'T-2.md')), { code: 'ENOENT' });
+    assert.deepEqual((await stream.next('tickets', (data) => data.archived.length === 0)).tickets.map((row: { ticket: string }) => row.ticket), ['T-1']);
+    assert.deepEqual(error(await act(base, 'api/tickets/app/T-2/delete', {})), { status: 404, code: 'task_not_found' });
 
     // The User cannot start the skeleton; the planner writes the Task file over MCP (no token),
     // then the User starts it from the page. The ticket leaves the list, the workspace counts a

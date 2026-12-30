@@ -405,7 +405,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         };
       }
       const route = `ticket-${target.action}` as const;
-      const methods = { archive: setup.archiveTicket, restore: setup.restoreTicket, delete: setup.deleteTicket };
+      const methods = { archive: setup.archiveTicket, restore: setup.restoreTicket, delete: setup.deleteArchivedTicket };
       const method = methods[target.action].bind(setup);
       return { ...setupBody(route), call: (data) => (BODIES[route].schema.safeParse(data).success ? () => method(workspace, ticket) : undefined), refreshSetup: true, refreshJobs: target.action !== 'restore' };
     }

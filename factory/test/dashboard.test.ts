@@ -5580,6 +5580,40 @@ test('dashboard api/landings: older and undated landings and archived Task files
   }
 });
 
+test('dashboard api/landings: without an archive the search has no archived plans; an archive that cannot be read fails the whole search with 500 and an empty body, its landings too, and the next search after the repair has the plans', async () => {
+  const store = await fixture('dash-landings-unreadable');
+  const older = new Date(Date.now() - 5 * 24 * 60 * 60_000).toISOString();
+  await landedRun(store.jobs, store.job, 'app', 'O-1', { created_at: older, merged_at: older });
+  const setup = fakeSetup([workspaceRow('app'), workspaceRow('web')]);
+  setup.texts.set('app/O-1', '---\ntitle: Older CSV export\n---\n');
+  const logged = mock.method(console, 'error', () => undefined);
+  const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), setup);
+  try {
+    const search = (query: string): ReturnType<typeof fetchRaw> => fetchRaw(new URL(`api/landings${query}`, dashboard.url));
+    const found = async (query: string): Promise<[string[], string[]]> => {
+      const reply = await search(query);
+      assert.equal(reply.status, 200, query);
+      const { landings, archived } = JSON.parse(reply.body) as Record<'landings' | 'archived', Array<{ ticket: string }>>;
+      return [landings.map((row) => row.ticket), archived.map((row) => row.ticket)];
+    };
+    // Without an archive.
+    assert.deepEqual(await found('?q=csv'), [['O-1'], []]);
+    setup.archiveFailure = Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    for (const query of ['?ws=app&q=csv', '?q=csv']) {
+      const reply = await search(query);
+      assert.deepEqual([reply.status, reply.body], [500, ''], query);
+    }
+    // The live listing still answers.
+    assert.equal((await fetchRaw(new URL('api/tickets', dashboard.url))).status, 200);
+    setup.archiveFailure = null;
+    setup.rows.archived = [{ workspace: 'app', ticket: 'A-1', title: 'CSV app' }, { workspace: 'web', ticket: 'W-1', title: 'csv web' }];
+    assert.deepEqual([await found('?q=csv'), await found('?ws=web&q=csv')], [[['O-1'], ['A-1', 'W-1']], [[], ['W-1']]]);
+  } finally {
+    await dashboard.close();
+    logged.mock.restore();
+  }
+});
+
 test('dashboard: the strip credits a reused pass only when its source is proved: the same command and tree, a pass of its own (no reuse), the start it names; an unproved reuse earns none, unified or classic', async () => {
   const logged = mock.method(console, 'error', () => undefined);
   try {

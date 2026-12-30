@@ -60,8 +60,9 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // One selector asks for the judgement on the running step's card, the queued Task's fulfilled chip and
   // the card of the saved answer too, because any one check of a list is enough.
   ['#board', { selector: `#cols:has(.card[data-open="${WS}/SF-17"] .judgement):has(.grp-next .card[data-ticket="${WS}/${QUEUED_TICKET}"] .dchip.dep-completed):has(.card[data-open="${WS}/SF-43"]) .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
-  // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once.
-  ['#board?q=garden', { selector: '#cols:has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
+  // The search leaves a card in each group of Needs you and one with the coordinator, all in sight at once,
+  // and closed Drafts alone in Waiting.
+  ['#board?q=garden', { selector: '#cols:has(#col-waiting.narrow [data-group="waiting:drafts"][aria-expanded="false"]):has(.grp-answer .card):has(.grp-decide .card):has(.grp-review .card):has(.grp-checkout .card):has(.grp-coordinator .card) #count-you', text: ' of ' }],
   // The shared link, the sections of both workspaces, "Make default" of a usable workflow and "Delete" of
   // both own ones stand beside the workflow with a problem.
   ['#workflows', { selector: `#workflows:has([data-wfl="shared"]):has([data-wfl="default ${WS} symphony"]):has([data-wfl="delete ${WS} symphony"]):has([data-wfl="delete ${WS} read-guide"]):has([data-wfl="settings ${WS} classic"]):has([data-wfl="settings ${FACTORY_WORKSPACE} classic"]) .wfl-row .nt-err`, text: 'names a skill that is not installed' }],

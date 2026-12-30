@@ -307,6 +307,10 @@ export class FakeSetup implements DashboardSetup {
     return [...this.archived].map(([ticket, entry]) => ({ workspace: WS, ticket, title: entry.title }));
   }
 
+  async searchArchivedTickets(only: string | null) {
+    return only === null || only === WS ? this.archivedTickets() : [];
+  }
+
   async taskTitle(name: string, ticket: string) {
     return name === WS ? (this.tasks.get(ticket) ?? this.archived.get(ticket))?.title ?? null : null;
   }
@@ -379,7 +383,7 @@ export class FakeSetup implements DashboardSetup {
     return refuse('setup_unavailable', 'Not in the browser fixture.');
   }
 
-  async deleteTicket(): Promise<never> {
+  async deleteArchivedTicket(): Promise<never> {
     return refuse('setup_unavailable', 'Not in the browser fixture.');
   }
 

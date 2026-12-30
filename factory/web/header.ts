@@ -60,7 +60,7 @@ function renderBoardCount(): void {
   setAttr(byId('open-board'), 'title', n === null ? null : n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
 }
 
-// Options that stay keep their elements, so an open list is not closed by a new count. Returns true
+// Options that stay keep their elements, so a redraw does not close an open list. Returns true
 // when the chosen workspace is no longer registered and the choice went to All workspaces.
 function renderFilter(): boolean {
   const names = (state.workspaces ?? []).map((row) => row.name);
@@ -69,7 +69,6 @@ function renderFilter(): boolean {
     state.filter = '';
   }
   const node = byIdAs('workspace-filter', 'select');
-  const count = (name: string): number => state.jobs.filter((job) => name === '' || job.workspace === name).length;
   const values = ['', ...names];
   const kept = new Map([...node.querySelectorAll('option')].map((option) => [option.value, option]));
   for (const [value, option] of kept) {
@@ -87,7 +86,7 @@ function renderFilter(): boolean {
       option.value = value;
       there.before(option);
     }
-    setText(option, `${value === '' ? 'All workspaces' : value} (${count(value)})`);
+    setText(option, value === '' ? 'All workspaces' : value);
   });
   if (node.value !== state.filter) {
     node.value = state.filter;
@@ -172,6 +171,7 @@ function renderPlace(): void {
   if (pages.value !== place.value) {
     pages.value = place.value;
   }
+  byId('board-search').hidden = ui.screen !== 'board';
   byId('workspace-filter').hidden = (state.workspaces ?? []).length === 0 || !FILTERED_PAGES.includes(ui.screen);
   for (const id of ['topbar', 'skip']) {
     setAttr(byId(id), 'inert', questionOpen() ? '' : null);
@@ -382,10 +382,6 @@ function settingsMenuKey(event: KeyboardEvent): boolean {
   return true;
 }
 
-function runningText(queue: QueueView): string {
-  return `${queue.running} of ${queue.max_running} running`;
-}
-
 // Keep the queue controls’ open state in page memory.
 let queueOpen = false;
 
@@ -398,7 +394,7 @@ function renderRunQueue(): void {
     return;
   }
   const limitHold = queue.limit_hold !== null && typeof queue.limit_hold === 'object' ? queue.limit_hold : null;
-  toggle.textContent = `${runningText(queue)}${queue.held ? ' · held' : limitHold !== null ? ' · held by a usage limit' : ''}`;
+  toggle.textContent = `Queue${queue.held ? ' · held' : limitHold !== null ? ' · held by a usage limit' : ''}`;
   toggle.classList.toggle('held', queue.held || limitHold !== null);
   toggle.setAttribute('aria-expanded', String(queueOpen));
   const busy = state.setupPending.has('queue:limit');
@@ -409,13 +405,11 @@ function renderRunQueue(): void {
   hold.textContent = queue.held ? 'Release the queue' : 'Hold the queue';
   hold.title = queue.held ? 'The queue starts tickets again; a usage limit hold stays until its jobs resume' : 'The queue starts nothing until you release it; running jobs go on';
   hold.disabled = state.setupPending.has('queue:hold');
-  const free = Math.max(0, queue.max_running - queue.running);
+  byId('qrunning').textContent = `${queue.running} of ${queue.max_running} running · next: ${queue.next?.ticket ?? 'nothing ready'}`;
   const status = byId('qstatus');
-  status.className = queue.held ? 'qstatus held' : 'qstatus';
+  status.hidden = !queue.held;
   // An explicit false marks an automatic hold. An omitted flag uses the manual label.
-  status.textContent = queue.held
-    ? `${queue.manual_hold === false ? 'Held' : 'Held by you'}${queue.hold_reason ? `: ${queue.hold_reason}` : ''}`
-    : `${free} slot${free === 1 ? '' : 's'} free · next: ${queue.next?.ticket ?? 'nothing ready'}`;
+  status.textContent = !queue.held ? '' : `${queue.manual_hold === false ? 'Held' : 'Held by you'}${queue.hold_reason ? `: ${queue.hold_reason}` : ''}`;
   const limit = byId('qlimit');
   limit.hidden = limitHold === null;
   limit.textContent = limitHold === null ? ''
@@ -432,6 +426,7 @@ function renderRunQueue(): void {
 function toggleRunQueue(): void {
   queueOpen = !queueOpen;
   renderRunQueue();
+  sizeWaiting();
 }
 
 // Release clears the queue hold. Parked jobs can keep the separate usage limit hold in effect.

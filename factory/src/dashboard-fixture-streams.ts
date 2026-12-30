@@ -288,8 +288,33 @@ export const E2E_STREAM: StreamEntry[] = [
   { k: '8', ts: at('10:14'), it: 1, who: 'factory', t: 'tests', run: at('10:14'), command: 'npm run e2e', check: 'e2e' },
   { k: '9', ts: at('10:26'), it: 1, who: 'factory', t: 'tests_result', run: at('10:14'), command: 'npm test', outcome: 'passed', exit_code: 0, timed_out: false, ms: 720_000, reason: null, tail: '# pass 214\n# fail 0', tail_truncated: true },
 ];
+
+// The stopped job: three rounds, then a verdict whose first two findings the card of the stop offers. The
+// third is not in that offer, so the verdict keeps it.
+export const QUEUE_HOLD_FILES = ['src/queue-hold.ts', 'test/queue-hold.test.ts'] as const;
+const [HOLD, HOLD_TEST] = QUEUE_HOLD_FILES;
+type StopItem = StreamItem & { severity: 'major' | 'nit' };
+export const STOP_ITEMS: readonly [StopItem, StopItem, StopItem] = [
+  { id: 'R4', severity: 'major', path: HOLD, problem: 'After a restart a failed smoke check releases the landing\'s hold before taking the failure hold, so a queued job can start in the gap.', expected: 'Replace the landing\'s hold with the failure hold in one step under the queue lock.' },
+  { id: null, severity: 'major', path: HOLD, problem: 'A finish that stops between writing the record and releasing the hold leaves the run queue held.', expected: 'Release the hold before the record says finished, so a replay always ends with the release.' },
+  { id: null, severity: 'nit', path: HOLD, problem: 'The record names the ticket alone, which two workspaces can share.', expected: 'Name the workspace beside the ticket.' },
+];
+export const STOP_SUMMARY = 'The record names the holder. Two moments between two writes are still open.';
+const stopFix = (n: number, summary: string, items: readonly Pick<StopItem, 'id' | 'severity' | 'path' | 'problem' | 'expected'>[]): Extract<StreamEntry, { t: 'prompt' }> => {
+  const text = `/implement .software-factory/SF-5.md Fix ${n}`;
+  const list = items.map((item, index) => `${index + 1}. [${item.id}, ${item.severity}] \`${item.path}\`: ${item.problem} Expected: ${item.expected}`);
+  return { k: '', ts: null, it: n, who: 'factory', t: 'prompt', kind: 'fix', text, first: text, task_changed: false, fix_n: n, fix: [`## Fix ${n}`, '', `Review by Codex: ${summary}`, '', ...list].join('\n') };
+};
 export const STOP_STREAM: StreamEntry[] = [
-  { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-5.', first: 'Implement SF-5.', task_changed: false },
-  { k: '1', ts: at('10:40'), it: 3, who: 'codex', t: 'verdict', verdict: 'fix', effective: null, summary: 'Two findings remain.', items: [] },
-  { k: '2', ts: at('10:41'), it: 3, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: 'gate_rounds', msg: GATE_ROUNDS_MESSAGE, stop_code: 'gate_rounds', stop_kind: 'decision' },
+  { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: '/implement .software-factory/SF-5.md', first: '/implement .software-factory/SF-5.md', task_changed: false },
+  { k: '1', ts: at('09:22'), it: 1, who: 'factory', t: 'changes', files: 2, paths: [...QUEUE_HOLD_FILES] },
+  { ...stopFix(1, 'The hold does not say who holds it.', [
+    { id: 'R1', severity: 'major', path: HOLD, problem: 'The hold does not say who holds it.', expected: 'Write the ticket of the landing into the record.' },
+    { id: 'R2', severity: 'major', path: HOLD_TEST, problem: 'No test starts a job while a landing holds the queue.', expected: 'A test that starts one and sees it wait.' },
+  ]), k: '2', ts: at('09:30') },
+  { k: '3', ts: at('09:48'), it: 2, who: 'factory', t: 'changes', files: 2, paths: [...QUEUE_HOLD_FILES] },
+  { ...stopFix(2, 'A failed smoke check leaves a gap.', [STOP_ITEMS[0]]), k: '4', ts: at('10:05') },
+  { k: '5', ts: at('10:34'), it: 3, who: 'factory', t: 'changes', files: 2, paths: [...QUEUE_HOLD_FILES] },
+  { k: '6', ts: at('10:40'), it: 3, who: 'codex', t: 'verdict', verdict: 'fix', effective: null, summary: STOP_SUMMARY, items: [...STOP_ITEMS] },
+  { k: '7', ts: at('10:41'), it: 3, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: 'gate_rounds', msg: GATE_ROUNDS_MESSAGE, stop_code: 'gate_rounds', stop_kind: 'decision' },
 ];

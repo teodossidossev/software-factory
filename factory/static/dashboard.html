@@ -167,19 +167,25 @@
         <!-- On a phone, the steps and the facts of the head (job-page.js). -->
         <div class="jhead-record" id="jhead-record" hidden></div>
         <div class="lastreview" id="last-review" aria-label="Last review" hidden></div>
-        <!-- The unified results of the review steps' attempts (review-results.js), folded by default. -->
-        <details class="lastreview" id="review-results" aria-label="Review results" hidden>
-          <summary class="lr-kind" id="review-results-title">Review results</summary>
-          <div id="review-results-body"></div>
-        </details>
         <!-- How far the job is above the usual before its end (round-causes.js). -->
         <p class="unusual" id="job-unusual" hidden></p>
-        <!-- What opened each round, its cost and the stops (round-causes.js), folded by default. -->
-        <details class="lastreview" id="round-causes" aria-label="Rounds and waiting" hidden>
-          <summary class="lr-kind" id="round-causes-title">Rounds and waiting</summary>
-          <div id="round-causes-body"></div>
-        </details>
-        <div class="streamwrap" id="streamwrap" tabindex="-1"><div class="rounds-bar" id="rounds-bar"></div><ol id="stream" aria-label="Stream"></ol></div>
+        <div class="streamwrap" id="streamwrap" tabindex="-1">
+          <div class="record-row">
+            <!-- The unified results of the review steps' attempts (review-results.js), folded by default. -->
+            <details class="lastreview" id="review-results" aria-label="Reviews" hidden>
+              <summary class="lr-kind" id="review-results-title">Reviews</summary>
+              <div id="review-results-body"></div>
+            </details>
+            <!-- What opened each round, its cost and the stops (round-causes.js), folded by default. -->
+            <details class="lastreview" id="round-causes" aria-label="Rounds" hidden>
+              <summary class="lr-kind" id="round-causes-title">Rounds</summary>
+              <div id="round-causes-body"></div>
+            </details>
+            <!-- The counts and the switches of the Stream (job-rounds.js), which it draws anew each time. -->
+            <div class="rounds-bar" id="rounds-bar"></div>
+          </div>
+          <ol id="stream" aria-label="Stream"></ol>
+        </div>
         <!-- The workflow's proposals the user confirms (workflow-confirmation.js), at the end of the record. -->
         <div class="wconfirm" id="workflow-confirmation" aria-label="Confirm workflow proposals" hidden></div>
         <!-- The open confirmation of an action stands here (job-page.js); closed, it waits in the composer. -->

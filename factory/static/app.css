@@ -224,8 +224,14 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .job-own-strip .step.left-out { border-top-style: dashed; }
 @media (max-width: 1159px) { .job-own-strip .strip { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
 @media (max-width: 767px) { .job-own-strip .strip { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-/* The Stream's rounds: the line of counts and switches, then one row per round, opened below it. */
-.rounds-bar { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; justify-content: space-between; font-size: 13px; color: var(--muted); padding: 4px 0 10px; }
+/* Above the Stream: Reviews, Rounds, and the counts with the switches, in one row where they fit. An open
+   part takes a line of its own, so its contents have the whole width. */
+.record-row { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: baseline; padding: 4px 0 10px; }
+.record-row > .lastreview { margin: 0; padding: 0; }
+.record-row > .lastreview[open] { flex: 1 1 100%; }
+.record-row > .lastreview > summary { width: fit-content; max-width: 100%; margin: 0; padding: 2px 0; font-size: 13px; cursor: pointer; overflow-wrap: anywhere; }
+/* The Stream's rounds: the counts and switches, then one row per round, opened below it. */
+.rounds-bar { display: flex; flex: 1 1 auto; flex-wrap: wrap; gap: 6px 16px; align-items: center; justify-content: space-between; min-width: 0; font-size: 13px; color: var(--muted); }
 .rounds-bar .rtools { display: inline-flex; gap: 16px; align-items: center; }
 .rounds-bar .linkish { font-size: 13px; }
 .switchbtn { all: unset; cursor: pointer; display: inline-flex; gap: 8px; align-items: center; font-size: 13px; color: var(--fg); }
@@ -250,9 +256,6 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .round.open:has(> .rbody:empty) > .rhead { border-bottom: 0; }
 .rbody:empty { display: none; }
 .rbody .rempty { padding: 4px 6px; font-size: 13px; }
-.rbody .rdone { margin-top: 4px; }
-.rdone .ritem { padding-left: 12px; text-indent: -12px; }
-.rdone .ritem.sub { margin-left: 16px; }
 @media (max-width: 767px) { .strip { grid-template-columns: repeat(4, minmax(0, 1fr)); } :is(#jhead, #jhead-record) > .strip { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); } .rhead { grid-template-columns: auto minmax(0, 1fr); } .rhead .rchips, .rhead .rtime { grid-column: 1 / -1; justify-content: flex-start; } }
 .scr { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 /* All that stands between the head and the message row scrolls as one, in .job-scroll. While the page
@@ -335,7 +338,7 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .step-file pre.raw { width: 100%; max-height: 40vh; overflow-y: auto; color: var(--fg); }
 .finding .decide { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
 .finding .decided { font-size: 12px; font-weight: 600; }
-/* The last review's panel and the folded parts, above the Stream in the same scroll. */
+/* The last review's panel, and Reviews and Rounds in the row above the Stream, all in the same scroll. */
 .lastreview { min-width: 0; margin-top: 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 .lastreview.result .block { margin: 0; }
 .lastreview .summary { overflow-wrap: anywhere; }
@@ -343,18 +346,18 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 .lastreview .lr-note { font-weight: 400; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .lastreview .lr-acts { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; }
 .lastreview .lr-kind { margin: 4px 0 0; font-size: 12px; font-weight: 600; }
-/* The Result of a finished workflow (last-review.js): a line for each other step with comments. Review
-   results then stand in the opened steps (job-own-steps.js), and out of sight while these are folded. */
+/* The Result of a finished workflow (last-review.js): a line for each other step with comments. Reviews
+   then stands in the opened steps (job-own-steps.js), and out of sight while these are folded. */
 .lastreview .also { font-size: 13px; }
 .lastreview .also .step-jump { display: inline; color: var(--accent); }
 .lastreview .also .step-jump:hover { text-decoration: underline; }
 .lastreview.folded { display: none; }
 .round > .lastreview { padding: 0 14px; }
-/* The line of a job that is out of the usual before its end, on its card (board-cards.js) and above Rounds
-   and waiting (round-causes.js). It wraps inside both. */
+/* The line of a job that is out of the usual before its end, on its card (board-cards.js) and above the
+   row of Reviews and Rounds (round-causes.js). It wraps inside both. */
 .unusual { min-width: 0; margin: 0; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--warn); overflow-wrap: anywhere; }
 #job-unusual { flex: none; margin-top: 8px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-/* Rounds and waiting (round-causes.js): the table of the rounds, then the list of the stops. */
+/* Rounds (round-causes.js): the table of the rounds, then the list of the stops. */
 #round-causes-body { display: grid; gap: 8px; padding-bottom: 8px; font-size: 13px; }
 #round-causes-body p { margin: 0; font-size: 12px; }
 .rc-table { justify-self: start; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -2006,7 +2009,8 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   /* The layer behind such a field has the same letters. */
   .wy-text { font-size: 16px; }
   .st-findings > a, .ck-wrap .crumbs .back, .lastreview .also .step-jump { display: inline-flex; align-items: center; min-height: 44px; }
-  :is(.wy-fold, .wl-logfold, .sk-help, .ck-help) > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
+  .rounds-bar :is(.linkish, .switchbtn) { display: inline-flex; align-items: center; min-height: 44px; }
+  :is(.wy-fold, .wl-logfold, .sk-help, .ck-help, .record-row > .lastreview) > summary { min-height: 44px; box-sizing: border-box; padding-block: 11px; }
 }
 
 /* What stands in the top bar (web/header.ts): the name, the pages as links, Settings and its menu,

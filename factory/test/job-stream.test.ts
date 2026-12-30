@@ -342,7 +342,7 @@ test('lineEntries: text of the Implementer, the Claude review and Codex; Codex J
 test('lineEntries: tools and their results with the same id, errors, Codex commands, Bash lines, Claude review tools, cuts at 16384', async () => {
   const [text, tool] = await build({ message: assistant([{ type: 'text', text: 'Now.' }, { type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: 'factory/src/jobs.ts' } }]) });
   assert.equal(text!.t, 'text');
-  assert.deepEqual(tool, { t: 'tool', who: 'implementer', id: 'tu1', line: 'Read factory/src/jobs.ts', detail: '{\n  "file_path": "factory/src/jobs.ts"\n}', k: '7.1', ts: TS, it: 2 });
+  assert.deepEqual(tool, { t: 'tool', who: 'implementer', id: 'tu1', line: 'Read factory/src/jobs.ts', detail: '{\n  "file_path": "factory/src/jobs.ts"\n}', k: '7.1', ts: TS, it: 2, service: true });
   const bash = await one({ message: assistant([{ type: 'tool_use', id: 'tu2', name: 'Bash', input: { command: 'npm test', description: 'Run the tests' } }]) });
   assert.equal(bash.line, 'Bash npm test');
   const other = await one({ message: assistant([{ type: 'tool_use', id: 'tu3', name: 'TodoWrite', input: { todos: [] } }]) });
@@ -352,7 +352,7 @@ test('lineEntries: tools and their results with the same id, errors, Codex comma
   assert.ok(long.line.endsWith('…'));
 
   const result = await one({ message: user([{ type: 'tool_result', tool_use_id: 'tu1', content: 'a\nb\nc\n' }]) });
-  assert.deepEqual(result, { t: 'tool_result', who: 'implementer', id: 'tu1', out: '3 lines', result: 'a\nb\nc\n', err: false, k: '7', ts: TS, it: 2 });
+  assert.deepEqual(result, { t: 'tool_result', who: 'implementer', id: 'tu1', out: '3 lines', result: 'a\nb\nc\n', err: false, k: '7', ts: TS, it: 2, service: true });
   const parts = await one({ message: user([{ type: 'tool_result', tool_use_id: 'tu5', content: [{ type: 'text', text: 'only' }] }]) });
   assert.deepEqual([parts.out, parts.result], ['1 line', 'only']);
   const failed = await one({ message: user([{ type: 'tool_result', tool_use_id: 'tu2', is_error: true, content: 'Exit code 1\nnpm ERR!' }]) });
@@ -391,7 +391,7 @@ test('lineEntries: tools and their results with the same id, errors, Codex comma
 
 test('lineEntries: results of the Implementer and inside a review_message; a system message there gives nothing', async () => {
   const result = await one({ message: { type: 'result', subtype: 'success', num_turns: 12, duration_ms: 34000, total_cost_usd: 0.42 } });
-  assert.deepEqual(result, { t: 'result', who: 'implementer', turns: 12, ms: 34000, cost: 0.42, k: '7', ts: TS, it: 2 });
+  assert.deepEqual(result, { t: 'result', who: 'implementer', turns: 12, ms: 34000, cost: 0.42, k: '7', ts: TS, it: 2, service: true });
   const review = await one({ type: 'review_message', reviewer: 'claude', message: { type: 'result', subtype: 'success', num_turns: 3 } });
   assert.deepEqual([review.t, review.who, review.turns, review.ms, review.cost], ['result', 'claude', 3, null, null]);
   const simplify = await one({ type: 'review_message', reviewer: 'simplify', message: { type: 'result', subtype: 'success', num_turns: 2, total_cost_usd: 0.01 } });
@@ -452,7 +452,7 @@ test('lineEntries: changes after a publish (working or preparing_mr to awaiting_
   };
   const published = await build({ state: { from: 'working', to: 'awaiting_review' } }, files);
   assert.deepEqual(published, [
-    { t: 'state', who: 'factory', from: 'working', to: 'awaiting_review', code: null, msg: null, k: '7.0', ts: TS, it: 2 },
+    { t: 'state', who: 'factory', from: 'working', to: 'awaiting_review', code: null, msg: null, k: '7.0', ts: TS, it: 2, service: true },
     { t: 'changes', who: 'factory', files: 2, paths: ['a.ts', 'b.ts'], k: '7.1', ts: TS, it: 2 },
   ]);
   const conflict = await build({ state: { from: 'preparing_mr', to: 'awaiting_review' } }, files);
@@ -664,13 +664,14 @@ test('lineEntries: simplify with its suggestions and saves; notes with their who
     suggestions: [{ path: 'a.ts', what: 'Drop x.', why: 'Unused.', saves_lines: 12 }, { path: 'b.ts', what: 'Inline y.', why: 'Once.', saves_lines: 3 }],
   });
 
-  const notes: Array<[Record<string, unknown>, string, string]> = [
+  // The last field marks what the page shows only with Show everything.
+  const notes: Array<[Record<string, unknown>, string, string, 'service'?]> = [
     [{ type: 'simplify', reviewer: 'simplify', suggestions: 0, dropped: 0, error: 'timed out' }, 'factory', 'simplification pass failed: timed out'],
     [{ type: 'simplify', reviewer: 'simplify', suggestions: 1, dropped: 0, ignored: true }, 'claude', 'simplification pass: 1 suggestion (ignored: the job had moved on)'],
     [{ type: 'review', reviewer: 'codex', verdict: 'clean', items: 0, ignored: true }, 'codex', 'review by codex: clean (ignored: the job had moved on)'],
     [{ type: 'review_failed', reviewer: 'claude', error: 'boom' }, 'claude', 'review by claude failed: boom'],
     [{ type: 'review_failed', reviewer: 'codex', error: 'exit 2' }, 'codex', 'review by codex failed: exit 2'],
-    [{ type: 'placeholders_removed', paths: ['.bashrc'] }, 'factory', 'placeholders removed: .bashrc'],
+    [{ type: 'placeholders_removed', paths: ['.bashrc'] }, 'factory', 'placeholders removed: .bashrc', 'service'],
     [{ type: 'sandbox_lock_removed', path: '/repo/.git/config.lock' }, 'factory', 'removed the config lock the sandbox left: /repo/.git/config.lock'],
     // SF-448: a sandbox start that began again on a denied entry gone since.
     [{ type: 'sandbox_restarted', what: "The gate's sandbox", entry: '~/.gone', restart: 1, of: 2 }, 'factory', "The gate's sandbox did not start: \"~/.gone\", a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart 1 of 2)."],
@@ -687,21 +688,21 @@ test('lineEntries: simplify with its suggestions and saves; notes with their who
     [{ type: 'gate_overridden', code: 'gate_rounds', unapplied: 2 }, 'factory', 'gate overridden by the user (gate_rounds): 2 Codex items not applied'],
     [{ type: 'simplify_chosen', choice: 'skip', suggestions: 2 }, 'factory', 'simplification skipped by the user: 2 suggestions'],
     // The gate level (SF-092): the watch line as a note of the factory.
-    [{ type: 'gate_level', level: 'none', ran: false, reasons: ['docs only'] }, 'factory', 'Codex gate: none, skipped (docs only)'],
+    [{ type: 'gate_level', level: 'none', ran: false, reasons: ['docs only'] }, 'factory', 'Codex gate: none, skipped (docs only)', 'service'],
     [{ type: 'notify_failed', channel: 'ntfy', message: 'down' }, 'factory', 'notification via ntfy failed: down'],
     // The implement skill missing from the Implementer's session.
     [{ type: 'skill_missing', skill: 'implement' }, 'factory', 'The implement skill is missing: /implement was read as plain text.'],
     // The skills a job used, recorded at its start.
     [{ type: 'skills', versions: { implement: '4804b466ab26', tdd: '667dbdd00c09' }, missing: ['tdd', 'grilling'] }, 'factory', 'Skills: implement 4804b46, tdd 667dbdd; missing in the source: tdd (kept the copy), grilling (not available).'],
-    [{ type: 'skills', versions: { tdd: '667dbdd00c09' }, steps: { fix: ['tdd'], claude_review: [], polish: ['tdd'] } }, 'factory', 'Skills: tdd 667dbdd; the workflow\'s own, by step: fix tdd; claude_review none.'],
+    [{ type: 'skills', versions: { tdd: '667dbdd00c09' }, steps: { fix: ['tdd'], claude_review: [], polish: ['tdd'] } }, 'factory', 'Skills: tdd 667dbdd; the workflow\'s own, by step: fix tdd; claude_review none.', 'service'],
     [{ type: 'skills', versions: {}, error: 'EACCES: permission denied' }, 'factory', 'Skills: none; the sync failed (EACCES: permission denied), the snapshot as it was.'],
-    [{ message: { type: 'system', subtype: 'init', session_id: 's1', permissionMode: 'default', model: 'opus' } }, 'factory', 'session s1 (permission mode default, model opus)'],
-    [{ type: 'gate_event', reviewer: 'codex', event: { type: 'item.completed', item: { id: 'r', type: 'reasoning', text: 'Thinking\nmore' } } }, 'codex', 'reasoning: Thinking'],
-    [{ type: 'gate_event', reviewer: 'codex', event: { type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 6 } } }, 'codex', 'turn completed (5 in, 6 out tokens)'],
+    [{ message: { type: 'system', subtype: 'init', session_id: 's1', permissionMode: 'default', model: 'opus' } }, 'factory', 'session s1 (permission mode default, model opus)', 'service'],
+    [{ type: 'gate_event', reviewer: 'codex', event: { type: 'item.completed', item: { id: 'r', type: 'reasoning', text: 'Thinking\nmore' } } }, 'codex', 'reasoning: Thinking', 'service'],
+    [{ type: 'gate_event', reviewer: 'codex', event: { type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 6 } } }, 'codex', 'turn completed (5 in, 6 out tokens)', 'service'],
     [{ type: 'gate_event', reviewer: 'codex', event: { type: 'error', message: 'stream broke' } }, 'codex', 'error: stream broke'],
   ];
-  for (const [record, who, text] of notes) {
-    assert.deepEqual(await one(record), { t: 'note', who, text, k: '7', ts: TS, it: 2 }, JSON.stringify(record));
+  for (const [record, who, text, service] of notes) {
+    assert.deepEqual(await one(record), { t: 'note', who, text, k: '7', ts: TS, it: 2, ...(service === undefined ? {} : { service: true }) }, JSON.stringify(record));
   }
   // Records that describeEvent shows nothing of give nothing.
   for (const record of [
@@ -719,6 +720,48 @@ test('lineEntries: simplify with its suggestions and saves; notes with their who
   assert.deepEqual(await lineEntries('not json', 0, fakeContext()), []);
   assert.deepEqual(await lineEntries('[1]', 0, fakeContext()), []);
   assert.deepEqual(await lineEntries('null', 0, fakeContext()), []);
+});
+
+test('lineEntries (SF-750): what the factory notes for itself carries service true, the prompt after a hung command false, and what the reader has to see no mark', async () => {
+  const mark = async (record: Record<string, unknown>, files?: Files): Promise<unknown> => {
+    const entry = await one(record, files);
+    return Object.hasOwn(entry, 'service') ? entry.service : 'none';
+  };
+  const codex = (event: Record<string, unknown>) => ({ type: 'gate_event', reviewer: 'codex', event });
+  const says = assistant([{ type: 'text', text: 'Reading.' }]);
+  const service: Array<Record<string, unknown>> = [
+    { state: { from: null, to: 'starting' } }, { state: { from: 'starting', to: 'working' } },
+    { state: { from: 'working', to: 'awaiting_review' } }, { state: { from: 'awaiting_review', to: 'preparing_mr' } },
+    { prompt: factoryPrompt('Go on.', 'T-1', 2), by: 'factory' }, { prompt: CONTINUE_PROMPT },
+    { type: 'review_message', reviewer: 'claude', message: says }, { type: 'review_message', reviewer: 'simplify', message: says },
+    codex({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'Checking the tests.' } }),
+    { message: user([{ type: 'tool_result', tool_use_id: 'tu2', is_error: true, content: 'Exit code 1' }]) },
+  ];
+  for (const record of service) {
+    assert.equal(await mark(record), true, JSON.stringify(record));
+  }
+
+  // The retry puts its note after the rules.
+  const hung = `${factoryPrompt('Go on.', 'T-1', 2)}\n\n${STALL_LEAD} npm test (no output for 20 min).`;
+  for (const by of ['factory', undefined]) {
+    assert.equal(await mark({ prompt: hung, ...(by === undefined ? {} : { by }) }), false, String(by));
+  }
+
+  const visible: Array<Record<string, unknown>> = [
+    { message: says }, { prompt: factoryPrompt(firstPrompt('T-1', []), 'T-1', 1), by: 'factory' }, { prompt: 'Go on, please.', by: 'user' },
+    // A state that tells a reason, comes from a stop, or is one of its own.
+    { state: { from: 'needs_human', to: 'working' } }, { state: { from: 'needs_human', to: 'awaiting_review' } },
+    { state: { from: 'working', to: 'needs_human', error: { code: 'escalated', message: 'R3 asks.' } } },
+    { state: { from: 'awaiting_review', to: 'working', error: { code: 'usage_limit', message: 'It waits.' } } },
+    { state: { from: 'working', to: 'paused' } }, { state: { from: 'paused', to: 'aborted' } }, { state: { from: 'preparing_mr', to: 'ready_for_human_review' } },
+    { state: { from: 'starting', to: 'running_step' } }, { state: { from: 'running_step', to: 'completed' } },
+    { type: 'tests_started', run: TS, command: 'npm test' }, { type: 'review', reviewer: 'codex', verdict: 'clean', items: 0 },
+    // Notes that tell a failure.
+    { type: 'notify_failed', channel: 'ntfy', message: 'down' }, codex({ type: 'error', message: 'stream broke' }),
+  ];
+  for (const record of visible) {
+    assert.equal(await mark(record), 'none', JSON.stringify(record));
+  }
 });
 
 test("jobUserMessages: the user's messages of events.jsonl, oldest first; none without the file", async () => {

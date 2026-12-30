@@ -296,14 +296,29 @@ function choiceNodes(job: JobRow): HTMLElement[] {
 
 // Findings with their own controls
 
+const settlesOnly = (job: JobRow): boolean => job.stop_code === 'review_churn';
+const ticksOffered = (job: JobRow, offer: StopFindings): boolean => !settlesOnly(job) && !offer.saved_fix;
+
+// The findings that the card shows with tick boxes and the round that they were found in, also while the
+// record does not have the entry of the stop yet. Null where the card has none: at another stop, where it
+// settles alone, with a saved Fix, and at a question that shows drafts.
+function tickOffer(): { it: number; findings: StopFindings['findings'] } | null {
+  const live = liveStop();
+  const offer = live?.detail.stop_findings ?? null;
+  if (live === null || offer === null || !ticksOffered(live.job, offer) || (live.detail.question?.source !== undefined && takesAnswer(live.job))) {
+    return null;
+  }
+  return { it: live.job.iteration, findings: offer.findings };
+}
+
 function findingsNodes({ job, detail }: LiveStop, offer: StopFindings): HTMLElement[] {
   const card = cardState(offer);
-  const fixes = job.stop_code !== 'review_churn';
+  const fixes = !settlesOnly(job);
   const review = iterationOf(detail, job.iteration)?.review;
   const clean = claudeOn(job) && review?.verdict === 'clean' && !(review.items ?? []).some((item) => item.severity !== 'nit');
   const list = el('ul', 'sf-findings');
   const settleOff = availability('settle', job) || (state.confirm === null ? '' : CONFIRM_OPEN);
-  list.append(...offer.findings.map((finding) => cardFinding(finding, job.iteration, fixes && !offer.saved_fix ? card.ticked.has(finding.id) : null,
+  list.append(...offer.findings.map((finding) => cardFinding(finding, job.iteration, ticksOffered(job, offer) ? card.ticked.has(finding.id) : null,
     !fixes && detail.settle_ids.includes(finding.id) ? settleOff : null)));
   const label = el('label', 'stop-label', fixes ? 'How to fix them, or a message for Send' : 'A note for the settlement, or a message for Send');
   label.htmlFor = 'sf-note';

@@ -254,10 +254,10 @@ async function openJobPage(results: unknown[] = []): Promise<Page> {
   return page;
 }
 
-test('check client: the Task toggle of the job\'s implement prompt shows the Task file alone; the check is neither read nor shown there', async () => {
+test('check client: Open the plan in the job\'s first message shows the ticket\'s text alone; the check is neither read nor shown there', async () => {
   const page = await openJobPage();
   const entry = page.$('stream').querySelectorAll('li.e').find((child) => child.dataset.k === '2')!;
-  button(entry, 'Task')!.click();
+  button(entry, 'Open the plan')!.click();
   await page.flush();
   assert.equal(page.$('stream').all().some((element) => element.className === 'task-check'), false);
   assert.equal(page.requests.filter((request) => request.path === 'api/tickets/app/T-1/check').length, 0);

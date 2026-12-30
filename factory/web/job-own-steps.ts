@@ -35,7 +35,7 @@ function ownStepPosition(job: JobSummary): string | undefined {
 const HELD_WORDS: Readonly<Partial<Record<JobState, string>>> = { paused: 'paused', waiting_limit: 'waiting for limits', aborted: 'aborted', needs_human: 'stopped' };
 
 // A command can fail with exit code 0, when it did not write its file: the code is no reason then, and
-// Review results says why.
+// Reviews says why.
 function ownStepNote(step: OwnStepView, held: string | undefined): string {
   const said = step.answer === undefined ? undefined : `you said ${step.answer === 'yes' ? 'Yes' : 'No'}`;
   const notes: Readonly<Record<OwnStepView['state'], string>> = {
@@ -302,11 +302,12 @@ function historyAct({ round, rounds }: DOMStringMap): void {
 // A finished workflow without a stop has nothing to count above its steps.
 const stepStops = (stops: number): string => (stops === 0 && finishedOwn() !== null ? '' : counted(stops, 'stop'));
 
-// Draws the Stream. Review results of a finished workflow stand in its opened steps and are out of sight
-// while these are folded. Without such a group they stand in their usual place. The element is the same,
-// so what is open in it stays open.
+// Draws the Stream. Reviews of a finished workflow stand in its opened steps and are out of sight while
+// these are folded. Without such a group they stand before Rounds in the row above the Stream. The element
+// is the same, so what is open in it stays open.
 function drawHistory(draw: () => void): void {
   const panel = byId('review-results');
+  const rounds = byId('round-causes');
   const active = document.activeElement;
   const inside = active !== null && panel.contains(active);
   draw();
@@ -314,8 +315,8 @@ function drawHistory(draw: () => void): void {
   const body = group?.querySelector<HTMLElement>('.rbody') ?? null;
   if (body !== null) {
     body.before(panel);
-  } else if (panel.parentElement !== jobScroll()) {
-    byId('last-review').after(panel);
+  } else if (panel.parentElement !== rounds.parentElement) {
+    rounds.before(panel);
   }
   panel.classList.toggle('folded', group !== null && body === null);
   if (inside && document.activeElement !== active) {

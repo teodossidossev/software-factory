@@ -1,4 +1,5 @@
-// review-results.js, render the Stream's review results and the Merge request screen's ready-to-test card.
+// review-results.js, render the part Reviews above the Stream, a verdict in the short view of the Stream and
+// the Merge request screen's ready-to-test card.
 // Keep this a classic script so its top-level names are shared with the job page.
 'use strict';
 
@@ -151,7 +152,7 @@ const RR_VISUAL_FAILURES: Readonly<Record<NonNullable<VisualCaseRow['reason']>, 
   dimension_mismatch: 'the screenshots are not the same size',
 };
 
-// Open Review results once per job and capture digest when screenshots need confirmation.
+// Open Reviews once per job and capture digest when screenshots need confirmation.
 // After that, honor the user's choice to close it.
 const rrOpenedFor = new Set<string>();
 
@@ -306,8 +307,7 @@ function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
   }
 }
 
-// How a workflow step without a session ended, in the words of Review results. Undefined for a
-// session. Keep these words in sync with the own_step lines of src/watch.ts.
+// How a workflow step without a session ended, in the words of Reviews. Undefined for a session. Keep these words in sync with the own_step lines of src/watch.ts.
 function ownEnd({ exit_code: code, answer }: { exit_code?: number | null; answer?: 'yes' | 'no' }): string | undefined {
   if (answer !== undefined) {
     return `the answer is ${answer === 'yes' ? 'Yes' : 'No'}`;
@@ -315,7 +315,7 @@ function ownEnd({ exit_code: code, answer }: { exit_code?: number | null; answer
   return code === undefined ? undefined : code === null ? 'no exit code' : `exit code ${code}`;
 }
 
-// In Review results and in the Result the files stand on the last visit of their step alone, which the
+// In Reviews and in the Result the files stand on the last visit of their step alone, which the
 // detail names. An earlier visit keeps its result and shows none.
 function latestFileRows(result: ReviewResultRow, list: StepFileList = 'results'): HTMLElement[] {
   const latest = shownDetail()?.step_files?.latest ?? {};
@@ -384,6 +384,71 @@ function reviewResultBlocks(results: readonly ReviewResultRow[]): HTMLElement[] 
   ]);
 }
 
+// A verdict in the short view of the Stream
+
+type VerdictEntry = Extract<ShownEntry, { t: 'verdict' }>;
+type OfferedFinding = StopFindings['findings'][number];
+
+// The findings of a verdict that the card of the stop offers with tick boxes. Only the latest verdict of a
+// reviewer in the round of the stop can have some, and a page of the record that is not read yet can hold
+// a later one. The same recorded ID leads, with the same words. Without one the words and the severity must
+// be the same. What fits more than once stays in the verdict.
+function offeredItems(entry: VerdictEntry): ReadonlySet<StreamItem> {
+  const offer = tickOffer();
+  const latest = shownEntries().findLast((each) => each.t === 'verdict' && each.who === entry.who && each.it === entry.it);
+  if (offer === null || !state.streamEnd || offer.it !== entry.it || latest !== entry) {
+    return new Set();
+  }
+  const recorded = (id: string | null): boolean => typeof id === 'string' && /^R\d+$/.test(id);
+  const pairs = (items: readonly StreamItem[], findings: readonly OfferedFinding[], same: (item: StreamItem, finding: OfferedFinding) => boolean): Array<readonly [StreamItem, OfferedFinding]> =>
+    items.flatMap((item) => findings.filter((finding) => item.path === finding.path && item.problem === finding.problem && (item.expected ?? '') === finding.expected && same(item, finding))
+      .map((finding) => [item, finding] as const));
+  const items = verdictItems(entry);
+  const findings = offer.findings.filter((finding) => finding.reviewers.includes(entry.who));
+  const byId = pairs(items, findings, (item, finding) => recorded(item.id) && item.id === finding.id);
+  const byWords = pairs(items.filter((item) => !byId.some(([each]) => each === item)), findings.filter((finding) => !byId.some(([, each]) => each === finding)),
+    (item, finding) => item.severity === finding.severity && !(recorded(item.id) && recorded(finding.id)));
+  return new Set([byId, byWords].flatMap((found) => found.filter(([item, finding]) => found.filter(([a, b]) => a === item || b === finding).length === 1).map(([item]) => item)));
+}
+
+function readVerdict(entry: VerdictEntry): HTMLElement {
+  const items = verdictItems(entry);
+  const effective = entry.effective ?? entry.verdict;
+  const block = el('div', 'block');
+  const head = el('div', 'bh', `${WHO[entry.who]} · round ${entry.it} `);
+  head.append(el('span', `verdict ${effective === 'clean' ? 'clean' : 'fix'}`, effective === 'clean' ? 'clean' : 'asks for fixes'),
+    el('span', 'muted light', items.length > 0 ? counted(items.length, 'finding') : 'no findings'));
+  block.append(head);
+  if (typeof entry.summary === 'string' && entry.summary !== '') {
+    const summary = el('div', 'summary');
+    summary.append(...prose(firstLine(entry.summary)));
+    block.append(summary);
+  }
+  const offered = offeredItems(entry);
+  if (offered.size > 0) {
+    block.append(el('div', 'muted', offered.size === 1 ? 'Its finding stands in the decision below.' : `Its ${offered.size} findings stand in the decision below.`));
+  }
+  const listed = items.map((item, index) => ({ item, index })).filter(({ item }) => !offered.has(item));
+  const serious = listed.filter(({ item }) => isSerious(item));
+  const notes = listed.filter(({ item }) => !isSerious(item));
+  if (serious.length > 0) {
+    const list = el('ul', 'findings');
+    list.append(...serious.map(({ item, index }) => findingHtml(item, index, entry.it)));
+    block.append(list);
+  }
+  if (notes.length > 0) {
+    const key = `${entry.k}/notes`;
+    const open = ui.open.has(key);
+    block.append(toggleButton(key, open ? 'Hide the notes' : `Show the notes (${notes.length})`));
+    if (open) {
+      const list = el('ul', 'findings');
+      list.append(...notes.map(({ item, index }) => findingHtml(item, index, entry.it)));
+      block.append(list);
+    }
+  }
+  return block;
+}
+
 // Keep these words in sync with ownStepCounts in src/watch.ts.
 function ownStepCounts(comments: number, toFix: number): string {
   const lead = comments === 0 ? 'no comments' : counted(comments, 'comment');
@@ -441,7 +506,7 @@ function ownStepBlock(entry: Extract<ShownEntry, { t: 'own_step' }>, { inArchive
   return block;
 }
 
-// Skip redraws when the Review results content is unchanged to preserve its open state and scroll.
+// Skip redraws when the content of Reviews is unchanged to preserve its open state and scroll.
 // Every draw first says which job and run the page shows, for the files of its steps. A detail can come
 // late from a run before the shown one, by any way that sets it: that draw changes nothing. While the
 // page of an archived run is open, the files are that run's, and a late draw of the hidden job page
@@ -457,6 +522,10 @@ function renderReviewResults(): void {
     return;
   }
   const another = showStepFilesOf(ui.job, run);
+  // Another job or run begins with the part closed.
+  if (another) {
+    byIdAs('review-results', 'details').open = false;
+  }
   const results = reviewResultsShown();
   const confirmation = detail?.visual_confirmation ?? null;
   const pending = detail !== null && state.pending.has(pendingId('screenshots-confirm', keyOf(detail.job)));
@@ -475,7 +544,7 @@ function renderReviewResults(): void {
   }
   const blocks = reviewResultBlocks(results);
   const asked = confirmation !== null && confirmation.confirmed === null && results.some((result) => result.step === 'visual' && rrConfirmationOf(result) !== undefined);
-  byId('review-results-title').textContent = `Review results (${counted(results.length, 'attempt')})${asked ? ' · screenshots to confirm' : ''}`;
+  byId('review-results-title').textContent = `Reviews (${results.length})${asked ? ' · screenshots to confirm' : ''}`;
   body.replaceChildren(...blocks);
   const opened = `${ui.job ?? ''} ${confirmation?.sha256 ?? ''}`;
   if (asked && !rrOpenedFor.has(opened)) {

@@ -51,11 +51,12 @@ browserTest('job page: the Stream shows the job round by round, the current roun
     return line.startsWith(`${kind}: `) && line.includes(text) ? `${kind}: ${text}` : line;
   });
   const lines = (expected: Array<[string, string]>): string[] => expected.map(([kind, text]) => `${kind}: ${text}`);
-  // By default: Round 1, open, with the Task and the Implementer's message, no tool call.
-  const read: Array<[string, string]> = [['prompt', 'The Implementer got the Task file'], ['text', 'Reading the Task file first.']];
+  // By default: Round 1, open, with the plan and the Implementer's message, no tool call and no plain state.
+  const read: Array<[string, string]> = [['prompt', 'The Implementer got the plan Open the plan'], ['text', 'Reading the Task file first.']];
   await eventually(normalised(read), lines(read));
-  assert.deepEqual(await roundNames(fx), ['Round 1']);
-  await fx.page.locator('#rounds-bar [data-everything]').click();
+  assert.deepEqual([await roundNames(fx), (await streamLines(fx)).length], [['Round 1'], read.length]);
+  const everything = fx.page.locator('#rounds-bar [data-everything]');
+  await everything.click();
   const before: Array<[string, string]> = [
     ['prompt', `/implement .software-factory/${JOBS.working}.md`],
     ['text', 'Reading the Task file first.'],
@@ -71,6 +72,18 @@ browserTest('job page: the Stream shows the job round by round, the current roun
   const after: Array<[string, string]> = [...before, ['text', 'The tests pass now.']];
   await eventually(normalised(after), lines(after));
   assert.equal((await shown()).at(-1), 'text: The tests pass now.');
+
+  // Back in the short view a service line that comes live is not there, and a warning after it is. The full
+  // view has both, in the order of the record.
+  await everything.click();
+  await fx.jobs.appendEvent(WS, JOBS.working, { ts: '2026-11-01T10:21:00.000Z', iteration: 0, type: 'placeholders_removed', paths: ['.bashrc'] });
+  await fx.jobs.appendEvent(WS, JOBS.working, { ts: '2026-11-01T10:22:00.000Z', iteration: 0, type: 'notify_failed', channel: 'ntfy', message: 'down' });
+  const warned: [string, string] = ['note', 'notification via ntfy failed: down'];
+  const short: Array<[string, string]> = [...read, ['text', 'The tests pass now.'], warned];
+  await eventually(normalised(short), lines(short));
+  await everything.click();
+  const full: Array<[string, string]> = [...after, ['note', 'placeholders removed: .bashrc'], warned];
+  await eventually(normalised(full), lines(full));
 });
 
 browserTest('job page: Changes shows the file tree with its folder and a file\'s diff', async (fx) => {
@@ -1139,6 +1152,67 @@ browserTest('job page: on a phone the short record of a handed-over job opens at
   await page.waitForTimeout(400);
   const range = await page.locator('#job-scroll').evaluate((node) => node.scrollHeight - node.clientHeight);
   assert.deepEqual([await scrollTop(fx), range > 0], [0, true]);
+});
+
+browserTest('job page: on a phone Tab reaches Reviews, Rounds and both switches above the Stream, each opens or switches with a key, and nothing is wider than the page', async (fx) => {
+  const { page } = fx;
+  await openFixtureJob(fx, 'SF-5', { width: 390, height: 844 });
+  // The next detail brings the results of the reviews too.
+  const detailOf = (ticket: string): Record<string, unknown> => (fixtureReply(`/api/jobs/fixture/${ticket}`, new URLSearchParams()) as { body: Record<string, unknown> }).body;
+  const { review_results } = detailOf('SF-1');
+  await page.route('**/api/stream*', (route) => route.fulfill({
+    contentType: 'text/event-stream',
+    body: streamEvents('fixture/SF-5').map(({ event, data }) => `event: ${event}\ndata: ${JSON.stringify(event === 'job' ? { ...(data as Record<string, unknown>), review_results } : data)}\n\n`).join(''),
+  }));
+  await page.locator('#review-results > summary').waitFor();
+  const focused = (): Promise<string> => page.evaluate(() => {
+    const active = document.activeElement as HTMLElement | null;
+    return active?.closest('.record-row') == null ? '' : active.tagName === 'SUMMARY' ? active.parentElement!.id : active.dataset.everything !== undefined ? 'everything' : active.dataset.rounds !== undefined ? 'rounds' : '';
+  });
+  const isOpen = (id: string): Promise<boolean> => page.locator(`#${id}`).evaluate((node) => (node as HTMLDetailsElement).open);
+  const fits = (): Promise<boolean> => page.evaluate(() => [document.documentElement, document.getElementById('job-scroll')!].every((node) => node.scrollWidth <= node.clientWidth));
+  await page.locator('#streamwrap').evaluate((node) => (node as HTMLElement).focus());
+  for (const id of ['review-results', 'round-causes']) {
+    await page.keyboard.press('Tab');
+    assert.deepEqual([await focused(), await isOpen(id)], [id, false]);
+    await page.keyboard.press('Enter');
+    await eventually(() => isOpen(id), true);
+    assert.equal(await fits(), true, id);
+    await page.keyboard.press('Enter');
+    await eventually(() => isOpen(id), false);
+  }
+  await page.keyboard.press('Tab');
+  assert.equal(await focused(), 'rounds');
+  await page.keyboard.press('Enter');
+  await eventually(() => page.locator('#rounds-bar [data-rounds]').innerText(), 'Close all rounds');
+  assert.equal(await focused(), 'rounds');
+  await page.keyboard.press('Tab');
+  assert.equal(await focused(), 'everything');
+  await page.keyboard.press('Space');
+  await eventually(() => page.locator('#rounds-bar [data-everything]').getAttribute('aria-checked'), 'true');
+  assert.deepEqual([await focused(), await fits()], ['everything', true]);
+});
+
+browserTest('job page: with Show everything off a service line that comes live leaves the reader\'s place and the focus alone, and New entries stays away until a line that shows', async (fx) => {
+  const { page } = fx;
+  await writeLong(fx, 'SF-L9', JOBS.working);
+  await fx.open(`${WS}/SF-L9`);
+  await opened(fx);
+  await wheel(fx, -400);
+  await page.locator('#streamwrap').evaluate((node) => (node as HTMLElement).focus({ preventScroll: true }));
+  const stood = await scrollTop(fx);
+  const append = (second: number, event: Record<string, unknown>): Promise<void> => fx.jobs.appendEvent(WS, 'SF-L9', { ts: `2026-11-01T13:00:0${second}.000Z`, iteration: 0, ...event } as EventRecord);
+  // A line that is not shown leaves nothing to wait for. The full view at the end tells that it came.
+  await append(1, { type: 'placeholders_removed', paths: ['.bashrc'] });
+  await page.waitForTimeout(1_500);
+  assert.deepEqual([await scrollTop(fx), await activeId(fx), await newEntries(fx).isVisible()], [stood, 'streamwrap', false]);
+  await append(2, { type: 'notify_failed', channel: 'ntfy', message: 'down' });
+  await newEntries(fx).waitFor();
+  assert.deepEqual([await scrollTop(fx), await page.locator('#stream li.e', { hasText: 'placeholders removed' }).count()], [stood, 0]);
+  await newEntries(fx).click();
+  await eventually(() => atEnd(fx), true);
+  await page.locator('#rounds-bar [data-everything]').click();
+  await eventually(() => page.locator('#stream li.e', { hasText: 'placeholders removed' }).count(), 1);
 });
 
 browserTest('job page: a reader who goes from the decision to the end of the record in one movement of the wheel keeps the proposals in sight when the page is drawn again', async (fx) => {

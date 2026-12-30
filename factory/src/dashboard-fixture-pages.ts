@@ -115,14 +115,16 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`#${WS}/SF-52/ticket`, { selector: '#ticket .form2:has(.tk-next [data-tk="ready"]) .tk-task .md p', text: '“Reviews and checks” on Stats' }],
   // The choices, why one of them is off, and the step of the plan check.
   ['#new-ticket', { selector: '#new-ticket form:has(#ticket-workflows .nt-choice):has(#ticket-workflow-about .nt-off) #nt-rail .nt-step b', text: 'Claude checks the plan' }],
-  // Wait for both comment groups and the design rationales in the opened Review results.
-  // Pending screenshot confirmation opens Review results automatically. The row at the lower edge has the
+  // Wait for both comment groups and the design rationales in the opened Reviews.
+  // Pending screenshot confirmation opens Reviews automatically. The row at the lower edge has the
   // ready state, the three ways forward and why the change is not in the checkout.
   [J, { selector: '#scrStream:has(#stream li.e):has(#last-review .findings ~ .findings):has(.ready-chip ~ #mr-screen-button ~ #ask-button ~ .rd-why ~ #ready-handover-button) #review-results[open] [data-step="design_review"] .problem li.finding', text: 'src/greeting.ts', min: 2 }],
   // The record and a stop card are drawn before the Stream has moved to where it opens.
   [S2, { selector: '#streamwrap[data-stream-opened] #stream li.e:last-child', text: WORKING_LAST }],
   [S3, { selector: '#round-causes[open] .wt:has(.wt-quote) p', text: 'Read by claude-sonnet-5-5 after round 2' }],
-  [S5, { selector: '#streamwrap[data-stream-opened] #stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding):has(#sf-batch):has(#stop-message)', text: 'Claude and Codex' }],
+  // The verdict comes with the record and the card with the detail. Once both are there the verdict has the
+  // line about its offered findings under its summary, in place of their list.
+  [S5, { selector: '#streamwrap[data-stream-opened]:has(#stopblock .sf-finding ~ .sf-finding ~ .sf-finding):has(#stopblock #sf-batch):has(#stopblock #stop-message):has(li.e-changes [data-changes="3"]) #stream li.e-verdict .summary + .muted', text: 'Its 2 findings stand in the decision below.' }],
   [UNTESTED_PAGE, { selector: '#streamwrap[data-stream-opened] #stopblock:has(.stop-parts #retry-button):has(#msg:enabled):has(#say-button):has(#stop-message:not([open]))', text: '1 more ticket of fixture waits for the same line.' }],
   [S6, { selector: '#jhead .strip .step.current', text: E2E_CELL }],
   // The text, "Before you push" and the actions stand there together, with the refusal beside the hand-over.
@@ -168,6 +170,7 @@ const STOP_PAGES = [...HELD_PAGES, ...COMMAND_STOP_PAGES, QUESTION_PAGE, DRAFTS_
 // Use SHARED for unmapped web files and every static file. All hashes must be in PAGES.
 export const SHARED: readonly string[] = ['#board', '#workflow', '#stats', J, S2, S5, S6, `${J}/changes`, `${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
+const ROUND_PAGES = [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board', '#board?q=garden'], 'board-cards.ts': ['#board', '#board?q=garden'], 'coordinator.ts': ['#board', '#board?q=garden'],
   // A change that deletes the script still asks for its pages.
@@ -184,9 +187,9 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'ticket-page.ts': PLAN_PAGES, 'ticket-images.ts': [...PLAN_PAGES, '#new-ticket'], 'planner.ts': PLAN_PAGES,
   'composer.ts': [J, S2, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, DRAFTS_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, UNTESTED_PAGE, HANDED_OVER_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...STOP_PAGES],
   'job-stop.ts': [S5, ...STOP_PAGES], 'job-drafts.ts': [QUESTION_PAGE, DRAFTS_PAGE],
-  'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, DRAFTS_PAGE, RESULTS_PAGE], 'job-page.ts': [J, S2, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES, DRAFTS_PAGE], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE, ...PLAN_PAGES],
+  'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, S5, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, DRAFTS_PAGE, RESULTS_PAGE], 'job-page.ts': [J, S2, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES, DRAFTS_PAGE], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE, ...PLAN_PAGES],
   'job-own-steps.ts': ['#board', J, S6, `${J}/changes`, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, DRAFTS_PAGE, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
-  'job-rounds.ts': [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [S3, S5], 'watcher.ts': ['#stats', S3], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
+  'job-rounds.ts': ROUND_PAGES,'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [...ROUND_PAGES, S3], 'watcher.ts': ['#stats', S3], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,
   'push-approval.ts': [J, `${J}/mr`],
 };
 

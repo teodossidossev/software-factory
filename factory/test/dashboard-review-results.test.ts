@@ -326,7 +326,7 @@ test('the Review results section: folded by default, the steps in the pipeline\'
   const panel = section(page);
   assert.deepEqual([panel.tagName, panel.hidden, panel.hasAttribute('open'), panel.className], ['DETAILS', false, false, 'lastreview']);
   // The Task check of the ticket is the progress strip's Plan step, not a result of the job.
-  assert.equal(page.$('review-results-title').textContent, 'Review results (3 attempts)');
+  assert.equal(page.$('review-results-title').textContent, 'Reviews (3)');
   const blocks = page.$('review-results-body').children as FakeElement[];
   assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
     ['claude_review', 'Claude review2 attempts'], ['codex_gate', 'Codex gate1 attempt'],
@@ -379,7 +379,7 @@ test('a workspace\'s own steps (SF-528): a group per step before the Claude revi
   ]);
   // The heading names the step in words; its id is not written anywhere in the group.
   assert.ok(!blocks[0]!.textContent.includes('human_review'));
-  assert.equal(page.$('review-results-title').textContent, 'Review results (5 attempts)');
+  assert.equal(page.$('review-results-title').textContent, 'Reviews (5)');
 });
 
 test('a workflow step\'s result from before the first change says so in the place of its iteration, and its comment\'s path opens nothing; the same step\'s result after a change keeps both', async () => {
@@ -610,7 +610,7 @@ test('the command steps\' groups after the review steps: each attempt with its i
   assert.deepEqual([link.href, link.target, link.rel, link.textContent], [
     `api/jobs/app/T-1/evidence?attempt=${tests}&path=${encodeURIComponent(`evidence/tests/${tests}/output.log`)}`, '_blank', 'noopener noreferrer', 'output.log',
   ]);
-  assert.equal(page.$('review-results-title').textContent, 'Review results (5 attempts)');
+  assert.equal(page.$('review-results-title').textContent, 'Reviews (5)');
 });
 
 test('an e2e attempt shows its Summary link, each failed spec\'s screenshot one click away under its label, its excluded known failures and each omission with why; a pass without exclusions shows none', async () => {
@@ -882,7 +882,7 @@ test('Paired screenshots\' confirmation: Confirm screenshots on the current resu
   const open = { ...detail([older, VISUAL_ROW]), visual_confirmation: { sha256, confirmed: null } };
   const page = await openJob(open);
   const panel = section(page);
-  assert.deepEqual([panel.hasAttribute('open'), page.$('review-results-title').textContent], [true, 'Review results (2 attempts) · screenshots to confirm']);
+  assert.deepEqual([panel.hasAttribute('open'), page.$('review-results-title').textContent], [true, 'Reviews (2) · screenshots to confirm']);
   const confirmations = () => page.$('review-results-body').querySelectorAll('.expected').filter((line) => line.dataset.confirmation !== undefined);
   assert.deepEqual(confirmations().map((line) => [line.dataset.confirmation, line.closest('li')?.dataset.attempt ?? null]), [['open', VISUAL]]);
   const go = confirmations()[0]!.querySelector('button')!;
@@ -890,7 +890,7 @@ test('Paired screenshots\' confirmation: Confirm screenshots on the current resu
   // The user folds it: a redraw (a new attempt of another step) keeps the fold for the same result.
   panel.open = false;
   await emit(page, { ...detail([older, VISUAL_ROW, result('tests', '20261211T121000000Z-00000059', 2, 'pass', [])]), visual_confirmation: { sha256, confirmed: null } });
-  assert.deepEqual([section(page).hasAttribute('open'), page.$('review-results-title').textContent], [false, 'Review results (3 attempts) · screenshots to confirm']);
+  assert.deepEqual([section(page).hasAttribute('open'), page.$('review-results-title').textContent], [false, 'Reviews (3) · screenshots to confirm']);
   confirmations()[0]!.querySelector('button')!.click();
   await page.flush();
   const posted = page.requests.filter((request) => request.method === 'POST');
@@ -903,9 +903,29 @@ test('Paired screenshots\' confirmation: Confirm screenshots on the current resu
   // The detail with the confirmation: Confirmed with its local time and who confirmed, no button.
   await emit(page, { ...open, visual_confirmation: { sha256, confirmed: { at: END, actor: 'dashboard' } } });
   assert.deepEqual(confirmations().map((line) => [line.dataset.confirmation, line.textContent, line.querySelector('button')]), [['confirmed', 'Confirmed 2026-12-11 12:16:30 (on the job page)', null]]);
-  assert.equal(page.$('review-results-title').textContent, 'Review results (2 attempts)');
+  assert.equal(page.$('review-results-title').textContent, 'Reviews (2)');
   await emit(page, { ...open, visual_confirmation: { sha256, confirmed: { at: END, actor: 'cli' } } });
   assert.equal(confirmations()[0]!.textContent, 'Confirmed 2026-12-11 12:16:30 (from sf)');
+});
+
+test('Reviews with screenshots to confirm opens beside a closed Rounds, each with its own count, and both stay as the reader left them on a redraw', async () => {
+  const causes = {
+    rounds: [{ number: 1, cause: 'first', note: null, usd: 1, complete: true }, { number: 2, cause: 'message', note: null, usd: 1, complete: true }], before: null, outside: null,
+    stops: [{ code: 'review_churn', message: null, at: '2026-12-11T10:00:00.000Z', until: '2026-12-11T10:12:00.000Z' }],
+  };
+  const shown = (files: number) => {
+    const base = detail([...RESULTS.slice(1), VISUAL_ROW]);
+    return { ...base, job: { ...base.job, files }, visual_confirmation: { sha256: 'e'.repeat(64), confirmed: null }, round_causes: causes };
+  };
+  const page = await openJob(shown(1));
+  const rounds = page.$('round-causes') as FakeElement & { open: boolean };
+  const state = (): unknown[] => [section(page).hasAttribute('open'), page.$('review-results-title').textContent, rounds.hasAttribute('open'), page.$('round-causes-title').textContent];
+  const [reviews, counted] = ['Reviews (4) · screenshots to confirm', 'Rounds (2), 1 stop · 1 from your message · waited 12 min'];
+  assert.deepEqual(state(), [true, reviews, false, counted]);
+  section(page).open = false;
+  rounds.open = true;
+  await emit(page, shown(2));
+  assert.deepEqual(state(), [false, reviews, true, counted]);
 });
 
 test('Paired screenshots\' confirmation is left out without one in the detail, on a result of an earlier iteration and on a capture without differences', async () => {

@@ -77,95 +77,41 @@ function groupRounds(list: readonly ShownEntry[]): Round[] {
 // Match severityTag's default of major for findings without a severity.
 const isSerious = (item: { severity?: unknown }): boolean => item.severity === undefined || item.severity === null || item.severity === 'blocker' || item.severity === 'major';
 const verdictItems = (entry: Extract<ShownEntry, { t: 'verdict' }>): StreamItem[] => (Array.isArray(entry.items) ? entry.items : []);
-// Match the note formats in src/watch.ts so housekeeping stays out of the default Stream.
 const isGateLevelNote = (entry: ShownEntry): boolean => entry.t === 'note' && /^Codex gate: [a-z]+, (?:runs|skipped) /.test(String(entry.text ?? ''));
-const isHousekeeping = (entry: ShownEntry): boolean => isGateLevelNote(entry) || (entry.t === 'note' && /^placeholders removed: /.test(String(entry.text ?? '')));
 
-// Keep underscores in file and setting names and preserve glob stars inside code spans.
-const LIST_MARK = /^(\s*)(?:[-*+]|\d+\.)\s/;
-const HEADING = /^#{1,6}(?:\s|$)/;
-const plainText = (line: string): string => line.trim().replace(LIST_MARK, '').trim().replace(HEADING, '')
-  .split(/(`[^`]+`)/).map((part) => (/^`[^`]+`$/.test(part) ? part.slice(1, -1) : part.replace(/\*\*|`/g, ''))).join('').trim();
-
-interface DoneItem {
-  kind: 'lead' | 'item' | 'sub';
-  text: string;
+// What the factory notes for itself, which only Show everything shows. The server marks it. An entry
+// without the mark goes by its kind, and a note by its wording: that of describeEvent in src/watch.ts and
+// of skillsText in src/skills.ts. A wording that is not known stays in sight.
+const PLAIN_STATES: readonly string[] = ['starting', 'working', 'awaiting_review', 'preparing_mr'];
+// The start of the prompt after a hung command (STALL_LEAD in src/tool-stall.ts), which holds a warning.
+const HUNG_LEAD = 'The factory ended your last command because it hung:';
+function isServiceNote(entry: Extract<ShownEntry, { t: 'note' }>): boolean {
+  const text = String(entry.text ?? '');
+  if (entry.who === 'codex') {
+    return /^reasoning: /.test(text) || /^turn completed \(\d+ in, \d+ out tokens\)$/.test(text);
+  }
+  return isGateLevelNote(entry) || /^placeholders removed: /.test(text) || /^session \S+ \(permission mode \S+, model .+\)$/.test(text)
+    || (/^Skills: /.test(text) && !/; (?:missing in the source: |the sync failed \()/.test(text));
 }
-
-// Read the first paragraph of ## Done. Unmarked lines form the lead or continue a list item.
-function doneItems(text: string | undefined): DoneItem[] {
-  const lines = (text ?? '').split('\n');
-  const at = lines.findIndex((line) => /^##\s+Done\b/.test(line));
-  const items: DoneItem[] = [];
-  for (const line of at < 0 ? [] : lines.slice(at + 1)) {
-    if (HEADING.test(line) || (line.trim() === '' && items.length > 0)) {
-      break;
-    }
-    if (line.trim() === '') {
-      continue;
-    }
-    const mark = LIST_MARK.exec(line);
-    const last = items.at(-1);
-    if (mark !== null) {
-      items.push({ kind: mark[1] === '' ? 'item' : 'sub', text: line.slice(mark[0].length).trim() });
-    } else if (last !== undefined) {
-      last.text = `${last.text} ${line.trim()}`.trim();
-    } else {
-      items.push({ kind: 'lead', text: line.trim() });
-    }
+function isService(entry: ShownEntry): boolean {
+  if (typeof entry.service === 'boolean') {
+    return entry.service;
   }
-  return items.filter((item) => item.text !== '');
-}
-
-const DONE_SHOWN = 6;
-function doneNode(done: readonly DoneItem[]): HTMLElement {
-  const block = el('div', 'summary rdone prose');
-  const add = (line: HTMLElement, text: string): void => {
-    line.append(...prose(text));
-    block.append(line);
-  };
-  const lead = done[0]?.kind === 'lead' ? done[0] : undefined;
-  if (lead !== undefined) {
-    add(el('div'), lead.text);
+  switch (entry.t) {
+    case 'tool':
+    case 'result':
+      return true;
+    case 'text':
+      return entry.who !== 'implementer' && entry.who !== 'mr';
+    case 'prompt':
+      return entry.kind === 'continue' && !String(entry.text ?? '').startsWith(HUNG_LEAD);
+    case 'state':
+      return PLAIN_STATES.includes(entry.to) && entry.from !== 'needs_human' && !entry.code && !entry.msg && !entry.text;
+    case 'note':
+      return isServiceNote(entry);
+    default:
+      return false;
   }
-  const items = lead === undefined ? done : done.slice(1);
-  for (const { kind, text } of items.slice(0, DONE_SHOWN)) {
-    add(el('div', kind === 'sub' ? 'ritem sub' : 'ritem', '• '), text);
-  }
-  if (items.length > DONE_SHOWN) {
-    block.append(el('div', 'muted', `and ${items.length - DONE_SHOWN} more in the Report`));
-  }
-  return block;
-}
-
-function doneLine(done: readonly DoneItem[]): string {
-  const [first = '', next = ''] = done.map((item) => plainText(item.text));
-  const line = first.endsWith(':') ? `${first} ${next}`.trim() : first;
-  return line.split(/(?<=[.!?])\s+/)[0] ?? line;
-}
-
-function messageLine(text: unknown): string {
-  const lines = String(text ?? '').split('\n').map((line) => line.trim()).filter((line) => plainText(line) !== '');
-  return plainText(lines.find((line) => !HEADING.test(line)) ?? lines[0] ?? '');
-}
-
-// The workflow steps say how many are done. A round prefers the Report's Done section over the latest
-// Implementer or MR writer message.
-function roundSummary(round: Round): string {
-  const ownSteps = round.n === 0 ? shownDetail()?.own_steps : undefined;
-  if (ownSteps !== undefined) {
-    return ownStepsDone(ownSteps);
-  }
-  const done = round.it === null ? [] : doneItems(state.cache.get(`${round.it}/report`));
-  if (done.length > 0) {
-    return doneLine(done);
-  }
-  const text = [...round.entries].reverse().find((entry) => entry.t === 'text' && (entry.who === 'implementer' || entry.who === 'mr'));
-  if (text?.t === 'text') {
-    return messageLine(text.text);
-  }
-  const prompt = round.entries.find((entry) => entry.t === 'prompt');
-  return prompt?.t === 'prompt' && prompt.kind !== 'mr' ? firstLine(prompt.first) : '';
 }
 
 function roundChips(round: Round, current: boolean): HTMLElement[] {
@@ -201,67 +147,23 @@ function roundTime(round: Round, current: boolean): string {
 
 // With Show everything off, null hides the entry and 'same' keeps its full Stream rendering.
 function readBody(entry: ShownEntry): Array<Node | string> | 'same' | null {
+  if (isService(entry)) {
+    return null;
+  }
   switch (entry.t) {
     case 'prompt':
-      return entry.kind === 'continue' ? null : [...promptNodes(entry, false, false), ...imagesLine(entry)];
-    case 'user':
-    case 'simplify':
-    case 'last_review':
-    case 'own_step':
-      return 'same';
-    case 'text':
-      return entry.who === 'implementer' || entry.who === 'mr' ? 'same' : null;
+      return [...promptNodes(entry, false, false), ...imagesLine(entry)];
     case 'state':
-      return ['needs_human', 'running_step', 'completed'].includes(entry.to) || (typeof entry.text === 'string' && entry.text !== '') ? 'same'
-        : entry.from === 'needs_human' ? [el('b', '', `After the stop: ${STATE_TEXT(entry)}`)] : null;
+      return entry.from !== 'needs_human' || ['needs_human', 'running_step', 'completed'].includes(entry.to) || entry.text ? 'same'
+        : [el('b', '', `After the stop: ${STATE_TEXT(entry)}`), ...(entry.msg ? [' ', el('span', '', entry.msg)] : [])];
     case 'verdict':
       return [readVerdict(entry)];
-    case 'changes': {
-      const done = doneItems(state.cache.get(`${entry.it}/report`));
-      return [changesEntry(entry), ...(done.length === 0 ? [] : [doneNode(done)])];
-    }
     case 'tests':
     case 'tests_result':
       return [el('div', 'line', testsLine(entry)), ...testsUnder(entry)];
-    case 'tool':
-    case 'result':
-      return null;
     default:
-      return isHousekeeping(entry) ? null : 'same';
+      return 'same';
   }
-}
-
-function readVerdict(entry: Extract<ShownEntry, { t: 'verdict' }>): HTMLElement {
-  const items = verdictItems(entry);
-  const effective = entry.effective ?? entry.verdict;
-  const block = el('div', 'block');
-  const head = el('div', 'bh', `${entry.who === 'codex' ? 'Codex check' : 'Claude review'} · round ${entry.it} `);
-  head.append(el('span', `verdict ${effective === 'clean' ? 'clean' : 'fix'}`, effective === 'clean' ? 'clean' : 'asks for fixes'),
-    el('span', 'muted light', items.length > 0 ? counted(items.length, 'finding') : 'no findings'));
-  block.append(head);
-  if (typeof entry.summary === 'string' && entry.summary !== '') {
-    const summary = el('div', 'summary');
-    summary.append(...prose(firstLine(entry.summary)));
-    block.append(summary);
-  }
-  const serious = items.map((item, index) => ({ item, index })).filter(({ item }) => isSerious(item));
-  const notes = items.map((item, index) => ({ item, index })).filter(({ item }) => !isSerious(item));
-  if (serious.length > 0) {
-    const list = el('ul', 'findings');
-    list.append(...serious.map(({ item, index }) => findingHtml(item, index, entry.it)));
-    block.append(list);
-  }
-  if (notes.length > 0) {
-    const key = `${entry.k}/notes`;
-    const open = ui.open.has(key);
-    block.append(toggleButton(key, open ? 'Hide the notes' : `Show the notes (${notes.length})`));
-    if (open) {
-      const list = el('ul', 'findings');
-      list.append(...notes.map(({ item, index }) => findingHtml(item, index, entry.it)));
-      block.append(list);
-    }
-  }
-  return block;
 }
 
 function roundEntries(round: Round, everything: boolean): HTMLElement[] {
@@ -366,7 +268,9 @@ const STREAM_CONTROLS = 'button, input, textarea, select, a[href]';
 const STREAM_HOLDERS = 'li.e[data-k], li.round[data-id], #rounds-bar';
 
 // Restore focus to the same entry, round or toolbar control, with its text selection. The card of a stop
-// keeps its own.
+// keeps its own. A verdict shows more or fewer findings when the offer of the card changes, so a control of
+// a finding is found by the index of the finding, and a toggle by its key. When it went, the head of the
+// verdict takes the focus and keeps it.
 function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
   const active = document.activeElement;
   const holder = active !== null && active !== undefined && isElement(active) && wrap.contains(active) && !inStopCard(active) ? active.closest<HTMLElement>(STREAM_HOLDERS) : null;
@@ -374,7 +278,10 @@ function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
     work();
     return;
   }
-  const place = [...holder.querySelectorAll(STREAM_CONTROLS)].indexOf(active);
+  const finding = active.closest<HTMLElement>('li.finding[data-finding]');
+  const index = finding?.dataset.finding;
+  const place = [...(finding ?? holder).querySelectorAll(STREAM_CONTROLS)].indexOf(active);
+  const toggleKey = active.closest<HTMLElement>('[data-toggle]')?.dataset.toggle;
   const href = active.getAttribute('href');
   const box = active as Partial<HTMLInputElement>;
   const selection = typeof box.selectionStart === 'number' && typeof box.selectionEnd === 'number' ? [box.selectionStart, box.selectionEnd] as const : null;
@@ -388,11 +295,19 @@ function keepStreamFocus(wrap: HTMLElement, work: () => void): void {
     again?.focus({ preventScroll: true });
     return;
   }
-  const controls = [...(again?.querySelectorAll<HTMLElement>(STREAM_CONTROLS) ?? [])];
+  const verdict = again?.classList.contains('e-verdict') === true;
+  const part = index === undefined ? again : [...(again?.querySelectorAll<HTMLElement>('li.finding[data-finding]') ?? [])].find((node) => node.dataset.finding === index);
+  const controls = [...(part?.querySelectorAll<HTMLElement>(STREAM_CONTROLS) ?? [])];
   // Match a link by href first because a test result can insert a button before it.
-  const control = (href === null ? undefined : controls.find((node) => node.getAttribute('href') === href)) ?? controls[place];
-  if (control === undefined || control === document.activeElement) {
+  const same = toggleKey !== undefined ? controls.find((node) => node.dataset.toggle === toggleKey)
+    : href !== null ? controls.find((node) => node.getAttribute('href') === href) : undefined;
+  const head = verdict ? again.querySelector<HTMLElement>('.bh') : null;
+  const control = same ?? (verdict && toggleKey !== undefined ? undefined : controls[place]) ?? head;
+  if (control === null || control === document.activeElement) {
     return;
+  }
+  if (control === head) {
+    control.tabIndex = -1;
   }
   control.focus({ preventScroll: true });
   const input = control as Partial<HTMLInputElement>;
@@ -557,10 +472,10 @@ function placeNow(): Place {
 // The rounds in the window. The card stands after the last one, which holds the entry of its stop.
 const roundsIn = ({ marks }: Place, last: string | null): string[] => marks.flatMap(({ of, name }) => (of === 'id' ? [name] : of === 'stop' && last !== null ? [last] : []));
 
-// At the very top, and while a part above the Stream crosses the upper edge, the reader is not in the
-// Stream yet, and the scroll itself is the place.
+// At the very top, and while a part above the Stream crosses the upper edge, an open Reviews or Rounds
+// among them, the reader is not in the Stream yet, and the scroll itself is the place.
 function placeToKeep(place: Place): Place {
-  const inStream = place.top > 0 && byId('streamwrap').getBoundingClientRect().top <= jobScroll().getBoundingClientRect().top;
+  const inStream = place.top > 0 && byId('stream').getBoundingClientRect().top <= jobScroll().getBoundingClientRect().top;
   return inStream ? place : { top: place.top, marks: [] };
 }
 

@@ -450,7 +450,7 @@ const SETTINGS_HEADINGS: Readonly<Record<string, string>> = {
 };
 // What shows that a page has its data. On Stats the first tile stands before any answer, and the second
 // comes with the weeks.
-const DRAWN: Readonly<Record<string, string>> = { stats: '#stats .gl-tiles .st-tile:nth-child(2) .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-table' };
+const DRAWN: Readonly<Record<string, string>> = { stats: '#stats .gl-tiles .st-tile:nth-child(2) .st-tile-value', digest: '#digest .dg-waits', worklog: '#worklog .wl-cause' };
 const menuItem = (fx: Fixture, part: string) => fx.page.locator('#settings-menu').getByRole('menuitem', { name: part });
 async function openPart(fx: Fixture, part: string): Promise<void> {
   await fx.page.locator('#open-settings').click();
@@ -864,7 +864,7 @@ browserTest('top bar: the menu Settings by mouse and by keys, its lines, and the
   await fx.open('board');
   await fx.page.locator('#open-worklog').waitFor();
   assert.deepEqual(await fx.page.locator('.topbar .tabs > a:visible, .topbar .tabs button').allTextContents().then((texts) => texts.map((text) => text.replace(/\s+/g, ' ').trim())),
-    ['Board 3', 'Stats', 'Digest', 'Worklog (1)', 'Settings ▾']);
+    ['Board 3', 'Stats', 'Digest', 'Worklog (5)', 'Settings ▾']);
   const button = fx.page.locator('#open-settings');
   const menu = fx.page.locator('#settings-menu');
   await button.click();

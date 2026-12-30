@@ -9,7 +9,8 @@
 // again; a field typed in and drawn anew still sends when left, on a day switch and on leaving
 // the page; the plan line; Approve
 // disabled with an invalid row or an unsaved edit; Approve on the remote port with the date typed,
-// Dismiss with its reason, Generate now; a failed day read only; a workspaces event reads the
+// Dismiss with its reason; the card of the failed days with one cause, its log folded, Run all and
+// Dismiss all, and a failed day alone; a workspaces event reads the
 // list and the day again unless a save is pending; the page Worklog settings with its
 // question before unsaved changes are left. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
@@ -701,17 +702,46 @@ test('worklog client: Dismiss day asks for the reason inline, says nothing is wr
   assert.equal(posts(page, 'api/worklog/2026-11-24/dismiss')[0]!.body, '{"reason":"by_hand"}');
 });
 
-test('worklog client: a failed day shows its reason, the last lines of its log and its rows read only, with Generate now and Dismiss only; Generate now runs it and shows Generating…', async () => {
+const cause = (id: string, line: string, server: string | null = null) => ({ id, line, server });
+const failedSummary = (date: string, why: ReturnType<typeof cause>) => summary(date, 'failed', 0, { rows: 0, failure_reason: 'The command exited with code 1.', cause: why });
+const failedDay = (date: string, extra: Record<string, unknown> = {}) =>
+  day(date, { state: 'failed', proposal: null, rows: [], left_out: [], corrections: [], total_minutes: 0, failure: { reason: 'The command exited with code 1.', log: 'one\ntwo\n[exit code 1]\n' }, ...extra });
+const card = (page: Page): string[] => {
+  const box = wl(page, 'cause')!;
+  return [...box.querySelectorAll('h3'), ...box.querySelectorAll('p'), ...box.querySelectorAll('button')].map((node) => node.textContent);
+};
+
+test('worklog client: a failed day that is alone with its cause has one card with the day, the last line of its log and its two actions, the log folded, and its rows read only; Run it again runs it and shows Generating…', async () => {
   const log = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join('\n');
   const failed = day('2026-11-25', { state: 'failed', failure: { reason: 'The command exited with 1.', log: `${log}\n` } });
-  const page = await openPage('#worklog', { list: list(), days: new Map<string, unknown>([['2026-11-24', day()], ['2026-11-25', failed]]) });
+  const open = [summary('2026-11-24', 'pending', 180), failedSummary('2026-11-25', cause('a', 'line 30'))];
+  const page = await openPage('#worklog', { list: list({ open }), days: new Map<string, unknown>([['2026-11-24', day()], ['2026-11-25', failed]]) });
+  assert.equal(wl(page, 'generate')!.disabled, false);
   wl(page, 'day:2026-11-25')!.click();
   await page.flush();
-  const notice = root(page).querySelector('.wl-failure')!;
-  assert.match(notice.textContent, /The proposal failed: The command exited with 1\./);
-  assert.equal(notice.querySelector('pre')!.textContent, Array.from({ length: 20 }, (_, index) => `line ${index + 11}`).join('\n'));
-  assert.deepEqual([wl(page, 'r:r1:time')!.disabled, wl(page, 'r:r1:delete'), wl(page, 'add-row'), wl(page, 'approve'), wl(page, 'dismiss')!.disabled, wl(page, 'generate')!.disabled], [true, undefined, undefined, undefined, false, false]);
-  wl(page, 'generate')!.click();
+  assert.deepEqual(card(page), ['Wednesday, 25 November failed: line 30', 'Fix it, then run the day again.', 'Nothing is written to Jira for it yet.', 'Run it again', 'Dismiss it…']);
+  assert.deepEqual([root(page).querySelector('.wl-dayhead'), wl(page, 'generate'), root(page).textContent.includes('Only Wednesday')], [null, undefined, false]);
+  const fold = root(page).querySelector('.wl-logfold')!;
+  assert.deepEqual([fold.open, fold.querySelector('summary')!.textContent, fold.querySelector('p')!.textContent], [false, 'What the log says', 'The command exited with 1. The last 20 lines of the log:']);
+  assert.equal(fold.querySelector('pre')!.textContent, Array.from({ length: 20 }, (_, index) => `line ${index + 11}`).join('\n'));
+  // Opened, it stays open when the page is drawn again.
+  fold.open = true;
+  fold.dispatch('toggle');
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.equal(root(page).querySelector('.wl-logfold')!.open, true);
+  // The rows of an earlier run, and what else that run left.
+  assert.deepEqual([wl(page, 'r:r1:time')!.disabled, wl(page, 'r:r1:delete'), wl(page, 'add-row'), wl(page, 'approve'), wl(page, 'dismiss')!.disabled, wl(page, 'run')!.disabled], [true, undefined, undefined, undefined, false, false]);
+  assert.deepEqual([rowKeys(page).length, wl(page, 'left-out') !== undefined, wl(page, 'calendar') !== undefined], [3, true, true]);
+
+  // Dismiss it asks for the reason of this day alone.
+  wl(page, 'dismiss')!.click();
+  assert.match(root(page).querySelector('.wl-confirm')!.textContent, /^Dismiss the day\?/);
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([root(page).querySelector('.wl-confirm'), page.document.activeElement === wl(page, 'dismiss')], [null, true]);
+
+  wl(page, 'run')!.click();
   await page.flush();
   const [run] = posts(page, 'api/worklog/run');
   assert.equal(run!.body, '{"date":"2026-11-25"}');
@@ -727,6 +757,195 @@ test('worklog client: a failed day shows its reason, the last lines of its log a
   await page.flush();
   assert.equal(gets(page, 'api/worklog/2026-11-25'), reads + 1);
   assert.deepEqual([wl(page, 'generate')!.textContent, wl(page, 'r:r1:time')!.disabled, wl(page, 'approve')!.disabled], ['Generate now', false, false]);
+});
+
+// Five days signed out of Jira, three with another log and one alone, in the order of the list.
+const SIGNED_OUT = ['2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20'] as const;
+const NO_CALENDAR = ['2026-11-23', '2026-11-24', '2026-11-25'] as const;
+const ALONE = '2026-11-26';
+const JIRA = cause('jira', 'The MCP server "atlassian" is not connected (needs-auth): …', 'atlassian');
+function failedList(gone: readonly string[] = [], extra: Record<string, unknown> = {}) {
+  const days = [...SIGNED_OUT.map((date) => failedSummary(date, JIRA)), ...NO_CALENDAR.map((date) => failedSummary(date, cause('calendar', 'no calendar today'))), failedSummary(ALONE, cause('alone', JIRA.line, 'atlassian'))];
+  return list({ open: days.filter(({ date }) => !gone.includes(date)), history: [], waiting: [], ...extra });
+}
+const openFailed = (): Promise<Page & { server: Server }> =>
+  openPage('#worklog', { list: failedList(), days: new Map<string, unknown>([...SIGNED_OUT, ...NO_CALENDAR, ALONE].map((date) => [date, failedDay(date)])) });
+const pick = async (page: Page, date: string): Promise<void> => {
+  wl(page, `day:${date}`)!.click();
+  await page.flush();
+};
+const chips = (page: Page): string[] => root(page).querySelector('[data-wl="open"]')!.querySelectorAll('.wl-dayitem').map((item) => `${item.dataset.wl!.slice(-5)} ${item.querySelector('.wl-chip')!.textContent}`);
+
+test('worklog client: failed days with one cause share one card with what to do and their names; a failed day without rows has no table and no empty card', async () => {
+  const page = await openFailed();
+  assert.deepEqual(card(page), [
+    '5 days failed for one reason: the factory is signed out of Jira.',
+    'Sign in once: on the factory’s machine start claude, type /mcp and choose “atlassian”. Then run the days again.',
+    'Mon 16 Nov, Tue 17 Nov, Wed 18 Nov, Thu 19 Nov and Fri 20 Nov. Nothing is written to Jira for them yet.',
+    'Run all 5 again', 'Dismiss all…',
+  ]);
+  const only = root(page).querySelector('.wl-day .wl-acts')!;
+  assert.deepEqual([only.querySelector('span')!.textContent, ...only.querySelectorAll('button').map((node) => node.textContent)], ['Only Monday, 16 November:', 'Run it again', 'Dismiss it…']);
+  assert.deepEqual([root(page).querySelector('.wl-table'), wl(page, 'left-out'), wl(page, 'calendar'), wl(page, 'generate')], [null, undefined, undefined, undefined]);
+  assert.equal(root(page).textContent.includes('No row.'), false);
+
+  await pick(page, NO_CALENDAR[0]);
+  assert.deepEqual(card(page).slice(0, 4), ['3 days failed for one reason: no calendar today', 'Fix it, then run the days again.', 'Mon 23 Nov, Tue 24 Nov and Wed 25 Nov. Nothing is written to Jira for them yet.', 'Run all 3 again']);
+  await pick(page, ALONE);
+  assert.deepEqual(card(page).slice(0, 2), ['Thursday, 26 November failed: the factory is signed out of Jira.', 'Sign in once: on the factory’s machine start claude, type /mcp and choose “atlassian”. Then run the day again.']);
+
+  // Another server is called by its name. A list without the new fields shows the saved reason.
+  page.server.list = list({ open: [failedSummary(ALONE, cause('google', '…', 'claude_ai_Google_Calendar'))] });
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.equal(card(page)[0], 'Thursday, 26 November failed: the factory is signed out of “claude_ai_Google_Calendar”.');
+  assert.match(card(page)[1]!, /choose “claude_ai_Google_Calendar”\./);
+  page.server.list = list({ open: [summary(ALONE, 'failed', 0, { failure_reason: 'exit 1' })] });
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.deepEqual([card(page)[0], wl(page, 'run')!.disabled], ['Thursday, 26 November failed: The command exited with code 1.', false]);
+});
+
+test('worklog client: Run all sends one request with the days; the day at work says generating in its place, the others wait their turn, and every button that starts a run is off until the server says that no day waits', async () => {
+  const page = await openFailed();
+  await pick(page, SIGNED_OUT[1]);
+  wl(page, 'run-all')!.click();
+  await page.flush();
+  assert.deepEqual(posts(page).map(({ path, body }) => [path, JSON.parse(body!)]), [['api/worklog/run', { dates: SIGNED_OUT }]]);
+  assert.deepEqual([wl(page, 'run-all')!.textContent, ...disabled(page, 'run-all', 'dismiss-all', 'run', 'dismiss')], ['Starting…', true, true, true, true]);
+  page.server.list = failedList([SIGNED_OUT[0]], { running: { date: SIGNED_OUT[0], started_at: '2026-11-27T08:00:00.000Z' }, waiting: SIGNED_OUT.slice(1) });
+  posts(page)[0]!.respond(200, ok({ date: SIGNED_OUT[0], state: 'proposing' }));
+  await page.flush();
+  const atWork = ['11-16 generating', '11-17 waits its turn', '11-18 waits its turn', '11-19 waits its turn', '11-20 waits its turn', '11-23 failed', '11-24 failed', '11-25 failed', '11-26 failed'];
+  assert.deepEqual(chips(page), atWork);
+  assert.deepEqual([wl(page, 'day:2026-11-16')!.querySelector('.wl-total'), page.$('worklog-count').textContent, wl(page, `day:${SIGNED_OUT[1]}`)!.getAttribute('aria-current')], [null, '(8)', 'true']);
+  // Both groups: no run starts, and what waits can be dismissed.
+  assert.deepEqual([card(page)[0]!.slice(0, 6), ...disabled(page, 'run-all', 'run', 'dismiss-all', 'dismiss')], ['4 days', true, true, false, false]);
+  await pick(page, NO_CALENDAR[0]);
+  assert.deepEqual(disabled(page, 'run-all', 'run', 'dismiss-all', 'dismiss'), [true, true, false, false]);
+
+  // Left and opened again: the same, from the server.
+  page.location.hash = '#digest';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  page.location.hash = '#worklog';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([chips(page), wl(page, 'run-all')!.disabled], [atWork, true]);
+
+  // Between two days nothing is at work, and a day still waits.
+  page.server.list = failedList([SIGNED_OUT[0]], { waiting: [SIGNED_OUT[4]] });
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.deepEqual([chips(page)[3], ...disabled(page, 'run-all', 'run')], ['11-20 waits its turn', true, true]);
+  page.server.list = failedList([SIGNED_OUT[0]]);
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.deepEqual(disabled(page, 'run-all', 'run'), [false, false]);
+
+  // A refusal says why, and the days can be sent again.
+  wl(page, 'run-all')!.click();
+  await page.flush();
+  posts(page).at(-1)!.respond(409, { ok: false, error: { code: 'run_busy', message: 'One run at a time.' } });
+  await page.flush();
+  assert.deepEqual([root(page).querySelector('.wl-day [role="alert"]')!.textContent, wl(page, 'run-all')!.disabled], ['run_busy: One run at a time.', false]);
+});
+
+test('worklog client: Dismiss all asks once for the reason and sends one request after the other for the days that the card had; a day that is no longer failed stays and is named with the reason; Escape sends nothing', async () => {
+  const page = await openFailed();
+  wl(page, 'dismiss-all')!.click();
+  await page.flush();
+  assert.equal(page.document.activeElement, wl(page, 'reason:vacation'));
+  assert.match(root(page).querySelector('.wl-confirm')!.textContent, /^Dismiss these 5 days\?Mon 16 Nov, Tue 17 Nov, Wed 18 Nov, Thu 19 Nov and Fri 20 Nov Vacation or sick day Logged by hand OtherNothing is written to Jira\.Dismiss 5 daysCancel$/);
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([root(page).querySelector('.wl-confirm'), posts(page).length, page.document.activeElement === wl(page, 'dismiss-all'), root(page).hidden], [null, 0, true, false]);
+
+  wl(page, 'dismiss-all')!.click();
+  const byHand = wl(page, 'reason:by_hand')!;
+  byHand.checked = true;
+  byHand.dispatch('change');
+  // A sixth day gets the cause while the question is open.
+  const sixth = failedList();
+  sixth.open.push(failedSummary('2026-11-27', JIRA));
+  page.server.list = sixth;
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.deepEqual([card(page)[0]!.slice(0, 6), wl(page, 'reason:by_hand')!.checked, wl(page, 'dismiss-ok')!.textContent], ['6 days', true, 'Dismiss 5 days']);
+
+  wl(page, 'dismiss-ok')!.click();
+  await page.flush();
+  for (const [index, date] of SIGNED_OUT.entries()) {
+    assert.equal(posts(page).length, index + 1, 'one request at a time');
+    const { path, body } = posts(page)[index]!;
+    assert.deepEqual([path, JSON.parse(body!)], [`api/worklog/${date}/dismiss`, { reason: 'by_hand', failed: true }]);
+    // What was sent is not taken back, so the question stays until the last answer.
+    page.key('Escape');
+    assert.deepEqual([root(page).querySelector('.wl-confirm') !== null, ...disabled(page, 'dismiss-ok', 'confirm-cancel', 'dismiss-all', 'run-all')], [true, true, true, true, true]);
+    if (index === 4) {
+      page.server.list = list({ open: [summary(SIGNED_OUT[1], 'pending', 60), ...sixth.open.slice(5)], history: [] });
+    }
+    if (index === 1) {
+      posts(page)[index]!.respond(409, { ok: false, error: { code: 'day_not_open', message: `The worklog of ${date} is pending.` } });
+    } else {
+      posts(page)[index]!.respond(200, ok(failedDay(date, { state: 'dismissed', dismiss_reason: 'by_hand' })));
+    }
+    await page.flush();
+  }
+  assert.equal(posts(page).length, 5);
+  assert.equal(root(page).querySelector('.wl-confirm'), null);
+  assert.equal(root(page).querySelector('.wl-day [role="alert"]')!.textContent, 'One day was not dismissed. Tue 17 Nov: day_not_open: The worklog of 2026-11-17 is pending.');
+  assert.equal(wl(page, `day:${SIGNED_OUT[1]}`)!.getAttribute('aria-current'), 'true');
+  assert.deepEqual(chips(page).slice(0, 2), ['11-17 waiting', '11-23 failed']);
+});
+
+test('worklog client: Dismiss it of a day that waits its turn takes only the failed day: once it has run, the request is refused, the proposal stays for approval, and its question is gone', async () => {
+  const [first, second] = SIGNED_OUT;
+  const event = async (page: Page): Promise<void> => {
+    page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+    await page.flush();
+  };
+  const waits = failedList([first], { running: { date: first, started_at: '2026-11-27T08:00:00.000Z' }, waiting: SIGNED_OUT.slice(1) });
+  const ran = failedList([first, second]);
+  ran.open.unshift(summary(second, 'pending', 180));
+  for (const sent of [true, false]) {
+    const page = await openFailed();
+    page.server.list = waits;
+    await event(page);
+    await pick(page, second);
+    wl(page, 'dismiss')!.click();
+    await page.flush();
+    assert.equal(page.document.activeElement, wl(page, 'reason:vacation'));
+    if (sent) {
+      wl(page, 'dismiss-ok')!.click();
+      await page.flush();
+      const [request] = posts(page);
+      assert.deepEqual([request!.path, JSON.parse(request!.body!)], [`api/worklog/${second}/dismiss`, { reason: 'vacation', failed: true }]);
+      page.server.list = ran;
+      page.server.days.set(second, day(second));
+      request!.respond(409, { ok: false, error: { code: 'day_not_open', message: `The worklog of ${second} is pending.` } });
+      await page.flush();
+      assert.equal(root(page).querySelector('.wl-day [role="alert"]')!.textContent, `day_not_open: The worklog of ${second} is pending.`);
+    } else {
+      // The day is at work, then waits for approval, while the question is open.
+      page.server.list = failedList([second], { running: { date: second, started_at: '2026-11-27T08:01:00.000Z' }, waiting: SIGNED_OUT.slice(2) });
+      page.server.days.set(second, day(second, { state: 'proposing' }));
+      await event(page);
+      assert.deepEqual([root(page).querySelector('.wl-confirm'), page.document.activeElement === wl(page, `day:${second}`)], [null, true]);
+      page.server.list = ran;
+      page.server.days.set(second, day(second));
+      await event(page);
+      assert.equal(posts(page).length, 0);
+    }
+    assert.deepEqual([root(page).querySelector('.wl-confirm'), root(page).querySelector('.wl-dayhead .wl-chip')!.textContent, ...disabled(page, 'approve', 'dismiss')], [null, 'waiting', false, false]);
+
+    // Asked about the day that waits for approval, the dismissal takes that one.
+    wl(page, 'dismiss')!.click();
+    await event(page);
+    wl(page, 'dismiss-ok')!.click();
+    await page.flush();
+    assert.deepEqual(JSON.parse(posts(page).at(-1)!.body!), { reason: 'vacation' });
+  }
 });
 
 test('worklog client: a workspaces event reads the list and the day again, unless a save is pending; with none pending the server\'s rows win', async () => {

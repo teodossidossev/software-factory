@@ -355,8 +355,10 @@ Label example:
 - That card can run all of these days again or dismiss them together, or do either with the chosen day alone.
   Dismiss asks for a reason. The factory runs the days one after the other, also when the page is left, and a day
   whose turn has not come yet says so in the list. While a run is at work or a day waits for its turn, no other run
-  starts from the page. A day that is no longer failed when its turn comes is left alone. What became of a day
-  stands at the day itself.
+  starts from the page. A day that is no longer failed when its turn comes is left alone. So is one that is too old
+  for a run. The factory keeps the days that wait in memory. After its restart, and when it cannot begin the next
+  day, for example because the Worklog is off, they are failed days as before. A day whose command does not start has
+  failed, and the next one runs. What became of a day stands at the day itself.
 - A failed day shows its table and its other cards only when they have something in them.
 - In the Digest the key of a ticket is a link where its page is known, and a row that leads to one place opens
   from everywhere on it. What did not fit into the Digest stands folded at its end, in plain words. A read that

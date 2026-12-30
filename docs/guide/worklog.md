@@ -38,6 +38,21 @@ non-zero with one line saying what is missing and how to fix it; the Worklog pag
 It also fails before using any answer when its session has the Atlassian server or the calendar's
 server not connected; the line names the server.
 
+### Failed days
+
+The Worklog page shows a failed day with one card: why it failed, what to do, and what the log says,
+folded. Days that failed for the same reason, with the same log, share the card. When a server needs
+a sign-in, the card says which one and how to sign in.
+
+- **Run all 5 again** runs these days one after the other, also when you leave the page. In the list
+  the day at work says "generating" and the others "waits its turn". No other run starts meanwhile.
+  A day that you dismiss while it waits is left alone, and so is one of more than 60 days ago.
+- **Dismiss all…** asks once for the reason and dismisses these days with it.
+- **Run it again** and **Dismiss it…** do the same with the chosen day alone.
+
+A day that ran waits for your approval, or it failed again and shows its new cause. If `sf serve`
+stops, or the worklog is turned off, while days wait, they stay failed: run them again.
+
 ## What to connect first
 
 On the machine where the factory runs:

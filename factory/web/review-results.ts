@@ -22,7 +22,7 @@ type ReviewResultMetricsRow = NonNullable<ReviewResultRow['metrics']['codex']>;
 
 // Use a fixed display order across workflows.
 const RR_STEPS: ReadonlyArray<readonly [ReviewResultRow['step'], string]> = [
-  ['task_check', 'Task check (ticket-level)'], ['claude_review', 'Claude review'], ['codex_gate', 'Codex gate'], ['simplify', 'Simplification pass'], ['last_review', 'Last review'],
+  ['task_check', 'Plan check (ticket-level)'], ['claude_review', 'Claude\'s review'], ['codex_gate', 'Codex check'], ['simplify', 'Simplification pass'], ['last_review', 'Last review'],
   ['visual', 'Paired screenshots'], ['tests', 'Workspace tests'], ['e2e', 'E2E specs'], ['dashboard_screenshots', 'Dashboard screenshots'], ['merge_check', 'Merge check'],
   ['design_review', 'Design review'],
 ];
@@ -78,7 +78,7 @@ function rrCounts(findings: readonly ReviewResultFindingRow[]): string {
 }
 
 // Only a workflow step before the first change leaves a result in iteration 0.
-const rrIteration = (iteration: number): string => (iteration === 0 ? 'before the first change' : `iteration ${iteration}`);
+const rrIteration = (iteration: number): string => (iteration === 0 ? 'before the first change' : `round ${iteration}`);
 
 // The mark that commentFindings of src/review-results.ts puts before the text of a comment.
 const RR_KIND = /^\[(change|question|follow_up)\]\s*/u;
@@ -102,7 +102,7 @@ function rrFinding(finding: ReviewResultFindingRow, iteration: number | null, sh
     // Beside a tag the text itself takes the free place.
     node.append(...(kind === undefined ? [el('span', 'muted', '—')] : []));
   } else if (iteration === null || iteration === 0) {
-    // A Task check is ticket-level and iteration 0 has no changes, so there is no Changes view to link to.
+    // A plan check is ticket-level and iteration 0 has no changes, so there is no Changes view to link to.
     node.append(el('span', 'path', finding.line === null ? finding.path : `${finding.path}:${finding.line}`));
   } else {
     const link = pathLink(finding.path, iteration, finding.line ?? undefined);
@@ -227,7 +227,7 @@ function rrConfirmation(confirmation: NonNullable<JobDetail['visual_confirmation
   line.dataset.confirmation = confirmation.confirmed === null ? 'open' : 'confirmed';
   if (confirmation.confirmed !== null) {
     line.append(el('span', 'verdict clean', 'Confirmed'), el('span', 'muted', ' '), timeEl(confirmation.confirmed.at),
-      el('span', 'muted', confirmation.confirmed.actor === 'cli' ? ' (from sf)' : ' (on the job page)'));
+      el('span', 'muted', confirmation.confirmed.actor === 'cli' ? ' (from sf)' : ' (on the ticket page)'));
     return line;
   }
   const action = 'screenshots-confirm';
@@ -245,7 +245,7 @@ function rrConfirmation(confirmation: NonNullable<JobDetail['visual_confirmation
       renderReviewResults();
     });
   });
-  line.append(el('span', 'muted', 'The screenshots differ: judge them against the Task\'s [visual] criteria. Automatic landing waits until you confirm them. '), go);
+  line.append(el('span', 'muted', 'The screenshots differ: judge them against the plan\'s [visual] criteria. Automatic landing waits until you confirm them. '), go);
   return line;
 }
 
@@ -275,7 +275,7 @@ function rrVisualFacts(node: HTMLElement, result: ReviewResultRow): void {
 function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
   const facts = [result.metrics.seconds === null ? 'duration unknown' : rrSeconds(result.metrics.seconds)];
   if (result.reused_from !== null) {
-    facts.push(`reused the pass of iteration ${result.reused_from}`);
+    facts.push(`reused the pass of round ${result.reused_from}`);
   }
   node.append(el('span', 'muted', facts.join(' · ')));
   if (result.step === 'visual') {
@@ -368,7 +368,7 @@ function rrStepBlock(step: ReviewResultRow['step'], label: string, attempts: rea
   const block = el('div', 'block');
   block.dataset.step = step;
   const head = el('div', 'bh');
-  head.append(el('span', '', label), el('span', 'muted', counted(attempts.length, 'attempt')));
+  head.append(el('span', '', label), el('span', 'muted', counted(attempts.length, 'run')));
   const list = el('ul', 'findings');
   list.append(...attempts.map(rrAttempt));
   block.append(head, list);
@@ -566,12 +566,12 @@ const RT_GAPS: Readonly<Record<ReadyGapRow['code'], string>> = {
   command_failed: 'Required command failed.',
   proof_missing: 'Command proof is missing.',
   tree_changed: 'The checked tree differs from the delivered snapshot.',
-  proof_ambiguous: 'More than one command attempt matches.',
+  proof_ambiguous: 'More than one command run matches.',
   tree_unavailable: 'The delivered tree could not be resolved.',
   evidence_unavailable: 'Evidence file unavailable.',
-  no_approval: 'No approval for this Task revision.',
+  no_approval: 'No approval for this version of the plan.',
   history_unreadable: 'Approval history could not be read.',
-  no_criteria: 'The approved Task has no acceptance criteria.',
+  no_criteria: 'The approved plan has no acceptance criteria.',
   checklist_unavailable: 'The saved checklist is unavailable.',
   package_unavailable: 'The saved delivery package is unavailable.',
 };

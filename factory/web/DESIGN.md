@@ -28,7 +28,8 @@ decision counts: the picture was drawn before the code was read.
 
 - A ticket is what the user orders and follows. Its text is the plan, and who writes it is the planner. One turn of
   the Implementer with its reviews is a round, and one execution of a step or a check is a run. “Task” does not
-  stand on a page, and “job” only where runs are counted or in the menu Job ▾.
+  stand on a page, and “job” only where runs are counted or in the menu Job ▾. “Task file” stands only for the
+  file on disk, for example in the question before Archive.
 - A state has the word of the Board on every page: Draft, Waiting, Working, Answer, Decide, Review, In your
   checkout, Results, Landed.
 - Codex reads a change in the “Codex check” and Claude in “Claude's review”.
@@ -36,7 +37,7 @@ decision counts: the picture was drawn before the code was read.
 ## Who acts
 
 - Mark who acts in a step with a small tag in the actor's colour: `--a-you` (the user),
-  `--a-impl` (Implementer), `--a-claude` (Claude review), `--a-codex` (Codex gate) and
+  `--a-impl` (Implementer), `--a-claude` (Claude's review), `--a-codex` (Codex check) and
   `--a-factory` (the factory itself). ChatGPT uses `--ws-teal`.
 - Mark the user's own steps so they stand out, for example with the prototype's ring dot.
 
@@ -420,7 +421,7 @@ Label example:
   no changes and no merge request. Between the result and the folded steps each other step with comments has one
   line, “Usability: 3 comments”. It is a link that opens the steps and leads to that visit, and plain text while
   the Stream does not have the visit.
-- A job that is ready has one row at the lower edge: “Ready to push”, “Review the merge request”, “Ask for a
+- A job that is ready has one row at the lower edge: “Review”, “Review the merge request”, “Ask for a
   change” and “Hand over to my checkout”, with the reason beside it when the hand-over did not happen. The action
   that the workspace prefers is the primary one; while its hand-over cannot be used, the review is. The row stays on
   one line at every width. The state and the three buttons keep their whole words, and a reason that is too long

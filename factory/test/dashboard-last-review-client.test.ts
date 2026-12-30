@@ -154,7 +154,7 @@ test('last review panel (LR4-2): Send chosen posts the ticked ids in the panel\'
   assert.deepEqual(posted(page), [['api/jobs/app/T-1/last-review-send', { iteration: 1, ids: ['C1', 'C3'], shown_ids: ['C1', 'C2', 'C3'] }]]);
   posts(page)[0]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
   await page.flush();
-  assert.match(page.$('action-status').textContent, /Sent: the Implementer is working on it \(state working\)\./);
+  assert.equal(page.$('action-status').textContent, 'Sent: the Implementer is working on it (state Working).');
   assert.equal(page.$('toast-text').textContent, 'Comments sent');
 
   // A stale page: the server's review_changed, as it comes; nothing else is posted.

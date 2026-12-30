@@ -5,7 +5,7 @@
 // the page title, the bar's badge), the Working and Needs you cards with their one button, the plans
 // whose planner waits, the coordinator's questions, the stops a connected coordinator owns in an
 // auto_land workspace and the user-only ones it does not, the age cutoffs, the registry's minute read,
-// Waiting's groups (Next, After other Tasks land with Show N more, Not in the queue, Drafts), a
+// Waiting's groups (Next, After other tickets land with Show N more, Not in the queue, Drafts), a
 // queued row's expansion with Start now… and Remove from queue… and their confirmations, no Start
 // anyway, drag and drop and Alt+Up / Alt+Down with the global positions under a filter or a search,
 // the run queue in Waiting's header (the stepper, Hold / Release, the manual and the usage limit
@@ -271,7 +271,7 @@ test('board client: the four columns place every state, one card per ticket; Nee
   assert.deepEqual(COLUMNS.map((column) => page.$(`count-${column}`).textContent), ['4', '7', '5', '1']);
   assert.deepEqual(youCounts(page), ['5', '5', '(5) Board · Software Factory']);
   // The step of each Working card.
-  for (const [key, step] of [['app/S-1', 'Starting'], ['app/W-1', 'Implementing'], ['app/A-1', 'Reviewing'], ['app/P-1', 'Preparing merge request'], ['app/L-1', 'Waiting for limits'], ['app/G-1', 'Landing']] as const) {
+  for (const [key, step] of [['app/S-1', 'Starting'], ['app/W-1', 'Working'], ['app/A-1', 'In review'], ['app/P-1', 'Writing the MR'], ['app/L-1', 'Waiting for limits'], ['app/G-1', 'Landing']] as const) {
     assert.equal(part(card(page, key), 'step')!.children[0]!.textContent, step, key);
   }
   // The folded groups open on their heading; every ticket has one card, and no card more than one button.
@@ -336,7 +336,7 @@ test('board client: a job at a workflow step before the first change works or is
   groupHead(page, 'you:completed').click();
   assert.deepEqual(keys(page, 'you').sort(), ['app/C-1', 'app/C-2']);
   assert.deepEqual(['app/C-1', 'app/C-2'].map((key) => [part(card(page, key), 'say')!.textContent, part(card(page, key), 'note')?.textContent, actions(card(page, key))]), [
-    [said, note, ['Results']], ['Workflow completed.', undefined, ['Results']],
+    [said, note, ['Results']], ['Results', undefined, ['Results']],
   ]);
   // The last line that is not blank stands as text, on one line of the card.
   assert.deepEqual(['app/C-1', 'app/C-2'].map((key) => part(card(page, key), 'say')!.classList.contains('result')), [true, false]);
@@ -371,7 +371,7 @@ test('board client: a job at a workflow step before the first change works or is
   const stops = await openBoard(stopped, []);
   // Those before the first change have no place in a workflow here, so they say neither it nor a round.
   assert.deepEqual(stopped.filter((row) => !['E-3', 'E-5'].includes(row.ticket)).map((row) => [part(card(stops, `app/${row.ticket}`), 'say')!.textContent, ...actions(card(stops, `app/${row.ticket}`)), facts(card(stops, `app/${row.ticket}`))]), [
-    ['Workflow step failed', 'Decide', undefined], ['Claude review could not run', 'Decide', '1 round'], ['Waiting for a decision', 'Decide', undefined], ['Workflow command failed', 'Decide', undefined], ['Workflow command has no result', 'Decide', undefined],
+    ['Workflow step failed', 'Decide', undefined], ['Claude\'s review could not run', 'Decide', '1 round'], ['Waiting for a decision', 'Decide', undefined], ['Workflow command failed', 'Decide', undefined], ['Workflow command has no result', 'Decide', undefined],
   ]);
   // The two at the cap have the same code and message, but each its own words: the card takes those of the code.
   const [both] = sharedCards(stops);
@@ -404,18 +404,18 @@ test('board client: a Working card says the step, the thin progress, the ready e
   const bar = part(w, 'thin')!;
   const value = bar as unknown as { value: number; max: number };
   assert.deepEqual([bar.tagName, value.value, value.max, bar.getAttribute('aria-label')], ['PROGRESS', 2, 4, '2 of 4 steps']);
-  assert.deepEqual([part(w, 'step')!.textContent, part(w, 'money')!.textContent, part(w, 'now')!.textContent], ['Implementing · ready around 15:04–15:28', '$1.23 so far', 'Implementer Read factory/src/jobs.ts']);
+  assert.deepEqual([part(w, 'step')!.textContent, part(w, 'money')!.textContent, part(w, 'now')!.textContent], ['Working · ready around 15:04–15:28', '$1.23 so far', 'Implementer Read factory/src/jobs.ts']);
   // No cost and no steps: neither shows. A running card says no rounds, and no cost of zero anywhere.
-  assert.deepEqual([part(card(page, 'app/Z'), 'money'), part(card(page, 'app/Z'), 'thin'), part(card(page, 'app/Z'), 'step')!.textContent], [undefined, undefined, 'Implementing']);
+  assert.deepEqual([part(card(page, 'app/Z'), 'money'), part(card(page, 'app/Z'), 'thin'), part(card(page, 'app/Z'), 'step')!.textContent], [undefined, undefined, 'Working']);
   assert.doesNotMatch(card(page, 'app/Z').textContent, /round|\$0/);
   // A cost with a part that is not known says so; when it is zero it still does not show.
   assert.deepEqual(['app/I', 'app/J', 'app/C'].map((key) => part(card(page, key), 'money')?.textContent), ['at least $1.23 so far', undefined, '$1.23 so far']);
-  // Before the log names the reviewer: the Codex gate without the Claude review, else Claude.
-  assert.deepEqual(['app/G', 'app/K'].map((key) => part(card(page, key), 'now')!.textContent), ['Codex gate reviewing iteration 1', 'Claude review reviewing iteration 1']);
+  // Before the log names the reviewer: the Codex check without Claude's review, else Claude.
+  assert.deepEqual(['app/G', 'app/K'].map((key) => part(card(page, key), 'now')!.textContent), ['Codex check reviewing round 1', 'Claude\'s review reviewing round 1']);
   // A parked job: its limit in words by kind, and once reset, the job page to resume it.
   assert.deepEqual(['app/L-1', 'app/L-2', 'app/L-3', 'app/L-4'].map((key) => part(card(page, key), 'parked')!.textContent), [
-    'The Claude usage limit resets at 03:00; the job holds its slot.', 'The usage limit reset. Open the job to resume.',
-    'The Claude login expired; the factory retries at 03:02.', 'The Claude login retry is due. Open the job to resume.',
+    'The Claude usage limit resets at 03:00; the ticket holds its slot.', 'The usage limit reset. Open the ticket to resume.',
+    'The Claude login expired; the factory retries at 03:02.', 'The Claude login retry is due. Open the ticket to resume.',
   ]);
   assert.deepEqual(['app/L-1', 'app/L-2', 'app/L-3', 'app/L-4'].map((key) => actions(card(page, key))), [[], [], [], []]);
   // The factory lands D: Landing, no progress, its cost without "so far".
@@ -425,7 +425,7 @@ test('board client: a Working card says the step, the thin progress, the ready e
   // Paused: folded; its card says so with Resume, posted at once, once, without opening the job.
   groupHead(page, 'working:paused').click();
   const p = card(page, 'app/P');
-  assert.deepEqual(p.all().filter((element) => element.classList.contains('meta')).map((element) => element.textContent), ['Paused by you during iteration 2', 'Task file changed since the job started']);
+  assert.deepEqual(p.all().filter((element) => element.classList.contains('meta')).map((element) => element.textContent), ['Paused by you during round 2', 'The plan changed since the ticket started']);
   assert.deepEqual(actions(p), ['Resume']);
   button(p, 'Resume')!.click();
   button(card(page, 'app/P'), 'Resume')!.click();
@@ -470,7 +470,7 @@ test('board client: the card names who works in bold and what they do in a span 
   const long = `Editing ${'src/deep/'.repeat(20)}greeting.ts`;
   const page = await openBoard([
     job('W', 'working', { now: { who: 'Implementer', what: long, ts: minutesAgo(1) } }),
-    job('R', 'awaiting_review', { now: { who: 'Claude review', what: 'reviewing iteration 1', ts: minutesAgo(1) } }),
+    job('R', 'awaiting_review', { now: { who: 'Claude\'s review', what: 'reviewing round 1', ts: minutesAgo(1) } }),
     job('F', 'preparing_mr', { now: { who: 'Factory', what: 'running the tests', ts: minutesAgo(1) } }),
   ], []);
   const lineOf = (key: string): unknown => {
@@ -479,25 +479,25 @@ test('board client: the card names who works in bold and what they do in a span 
   };
   assert.deepEqual(['app/W', 'app/R', 'app/F'].map(lineOf), [
     [long, [['B', 'Implementer'], ['SPAN', long]]],
-    ['reviewing iteration 1', [['B', 'Claude review'], ['SPAN', 'reviewing iteration 1']]],
+    ['reviewing round 1', [['B', 'Claude\'s review'], ['SPAN', 'reviewing round 1']]],
     ['running the tests', [['B', 'Factory'], ['SPAN', 'running the tests']]],
   ]);
 });
 
-test('board client: a preparing card keeps "Preparing merge request", names who acts in its colour and shows the Cypress progress below, redrawn by a jobs event', async () => {
+test('board client: a preparing card keeps "Writing the MR", names who acts in its colour and shows the Cypress progress below, redrawn by a jobs event', async () => {
   const e2eNow = { who: 'Factory', what: 'running the end-to-end tests', ts: minutesAgo(23) };
   const jobs = [
     job('E', 'preparing_mr', { now: e2eNow, preparation_label: 'Running the end-to-end tests', cypress_progress: 'Cypress: 3 of 81 specs' }),
     job('C', 'preparing_mr', { now: { who: 'Factory', what: 'running the tests', ts: minutesAgo(1) }, preparation_label: 'Running the tests' }),
     job('M', 'preparing_mr', { now: { who: 'MR writer', what: 'writing the MR text', ts: minutesAgo(1) }, preparation_label: 'Writing the MR text' }),
     // A progress on another state is not shown.
-    job('R', 'awaiting_review', { now: { who: 'Claude review', what: 'reviewing iteration 1', ts: minutesAgo(1) }, cypress_progress: 'Cypress: 1 of 2 specs' }),
+    job('R', 'awaiting_review', { now: { who: 'Claude\'s review', what: 'reviewing round 1', ts: minutesAgo(1) }, cypress_progress: 'Cypress: 1 of 2 specs' }),
   ];
   const page = await openBoard(jobs, []);
   const whoOf = (key: string): FakeElement => part(card(page, key), 'now')!.all().find((element) => element.tagName === 'B')!;
   const e = card(page, 'app/E');
   assert.deepEqual([part(e, 'step')!.textContent, part(e, 'now')!.textContent, part(e, 'progress')!.textContent], [
-    'Preparing merge request', 'Factory running the end-to-end tests', 'Cypress: 3 of 81 specs',
+    'Writing the MR', 'Factory running the end-to-end tests', 'Cypress: 3 of 81 specs',
   ]);
   // The progress line comes right below the Now line.
   const metas = e.all().filter((element) => element.classList.contains('meta'));
@@ -509,7 +509,7 @@ test('board client: a preparing card keeps "Preparing merge request", names who 
   assert.equal(part(card(page, 'app/E'), 'progress')!.textContent, 'Cypress: 34 of 81 specs, about 34 min left');
   const { cypress_progress: _gone, ...ended } = jobs[0]! as typeof jobs[0] & { cypress_progress?: string };
   page.streams.at(-1)!.emit('jobs', { jobs: [{ ...ended, now: { who: 'MR writer', what: 'writing the MR text', ts: minutesAgo(0) }, preparation_label: 'Writing the MR text' }, ...jobs.slice(1)], landings: [] });
-  assert.deepEqual([part(card(page, 'app/E'), 'progress'), part(card(page, 'app/E'), 'step')!.textContent, part(card(page, 'app/E'), 'now')!.textContent], [undefined, 'Preparing merge request', 'MR writer writing the MR text']);
+  assert.deepEqual([part(card(page, 'app/E'), 'progress'), part(card(page, 'app/E'), 'step')!.textContent, part(card(page, 'app/E'), 'now')!.textContent], [undefined, 'Writing the MR', 'MR writer writing the MR text']);
 });
 
 test('board client: the job page\'s sentence of a job parked on a usage limit or on the Claude login', async () => {
@@ -521,9 +521,9 @@ test('board client: the job page\'s sentence of a job parked on a usage limit or
     return sentence.getAttribute('title')!;
   };
   assert.equal(await sentenceOf(parkedJob('T-1')),
-    'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 1). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)');
-  assert.equal(await sentenceOf(parkedJob('L-1', { limit: LOGIN_LIMIT })), 'Waiting for the Claude login to renew (retry at 03:02, iteration 1). Resume now goes on (with your message, if you write one below)');
-  assert.equal(await sentenceOf(parkedJob('L-2', { limit: { ...LOGIN_LIMIT, reset_seen: true, notified_at: PARK_AT } })), 'The Claude login retry is due (iteration 1). Resume now goes on (with your message, if you write one below)');
+    'Waiting for limits: the Claude usage limit resets at 03:00 (round 1). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)');
+  assert.equal(await sentenceOf(parkedJob('L-1', { limit: LOGIN_LIMIT })), 'Waiting for the Claude login to renew (retry at 03:02, round 1). Resume now goes on (with your message, if you write one below)');
+  assert.equal(await sentenceOf(parkedJob('L-2', { limit: { ...LOGIN_LIMIT, reset_seen: true, notified_at: PARK_AT } })), 'The Claude login retry is due (round 1). Resume now goes on (with your message, if you write one below)');
 });
 
 test('board client: a Needs you card: the ring dot, how long it waits, what it waits for, the notices, and one button pointing where the next step is', async () => {
@@ -558,9 +558,9 @@ test('board client: a Needs you card: the ring dot, how long it waits, what it w
     return [say.className, say.textContent, actions(item), { open: action?.dataset.open, focus: action?.dataset.focus, screen: action?.dataset.screen }];
   };
   assert.deepEqual(next('app/C'), ['say ask', 'Fixes keep making findings', ['Decide'], { open: 'app/C', focus: 'stop', screen: undefined }]);
-  assert.deepEqual(next('app/E'), ['say err', 'Codex gate gave no verdict', ['Decide'], { open: 'app/E', focus: 'composer', screen: undefined }]);
+  assert.deepEqual(next('app/E'), ['say err', 'Codex check gave no verdict', ['Decide'], { open: 'app/E', focus: 'composer', screen: undefined }]);
   assert.deepEqual(next('app/Q'), ['say ask', 'The Implementer waits for your answer.', ['Answer'], { open: 'app/Q', focus: 'composer', screen: undefined }]);
-  assert.deepEqual(next('app/R'), ['say ready', 'Ready to push', ['Review'], { open: 'app/R', focus: undefined, screen: 'mr' }]);
+  assert.deepEqual(next('app/R'), ['say ready', 'Review', ['Review'], { open: 'app/R', focus: undefined, screen: 'mr' }]);
   assert.deepEqual(next('app/H'), ['say ready', 'In your checkout', ['Review'], { open: 'app/H', focus: undefined, screen: 'mr' }]);
   assert.deepEqual(next('app/F'), ['say err', 'Failed: it broke', ['Restart or archive'], { open: 'app/F', focus: 'composer', screen: undefined }]);
   // An abort promises its branch only with its worktree, in Decide and in the folded group alike.
@@ -664,8 +664,8 @@ const STOP_CARDS: Array<[string, 'decision' | 'error', string, string, Record<st
   ['gate_budget', 'decision', 'Codex token budget used up', 'Decide'],
   ['iteration_limit', 'decision', 'Fix round limit reached', 'Give a direction'],
   ['max_turns', 'decision', 'Turn limit reached', 'Tell it to go on'],
-  ['gate_failed', 'error', 'Codex gate gave no verdict', 'Decide'],
-  ['review_failed', 'error', 'Claude review could not run', 'Retry review'],
+  ['gate_failed', 'error', 'Codex check gave no verdict', 'Decide'],
+  ['review_failed', 'error', 'Claude\'s review could not run', 'Retry review'],
   ['serve_restarted', 'error', 'Interrupted by a restart', 'Tell it to go on'],
   ['mr_serve_restarted', 'error', 'MR preparation interrupted', 'Retry'],
   ['mr_interrupted', 'error', 'MR preparation interrupted', 'Retry'],
@@ -678,7 +678,7 @@ const STOP_CARDS: Array<[string, 'decision' | 'error', string, string, Record<st
   ['skill_unavailable', 'error', 'Pinned skill unavailable', 'Open the job'],
   ['workflow_route_unsupported', 'error', 'Workflow cannot go on', 'Restart or abort'],
   ['workflow_setting_unsupported', 'error', 'Workflow cannot go on', 'Restart or abort'],
-  ['publish_failed', 'error', 'Iteration not published', 'Tell it to go on'],
+  ['publish_failed', 'error', 'Round not published', 'Tell it to go on'],
   ['mr_conflict', 'error', 'Rebase conflict', 'Tell it how'],
   ['implementer_question', 'decision', 'Question for you before any change', 'Answer'],
   ['mr_text_missing', 'error', 'MR text missing or invalid', 'Tell it to fix it'],
@@ -769,9 +769,9 @@ test('board client: a review_failed after Implement has the headline of what hap
   const unknown = 'The step count_letters has no result. What its command did is not known.';
   const stops: Array<[Job, string, string]> = [
     ...NEXT_STOPS.map(([message, reason], index): [Job, string, string] => [job(`N-${index}`, 'needs_human', { error: { code: 'review_failed', message } }), reason, message.split('\n').at(-1)!.replace(/\.$/, '')]),
-    ...REVIEW_STOPS.map((message, index): [Job, string, string] => [job(`R-${index}`, 'needs_human', { iteration: 2, error: { code: 'review_failed', message } }), 'Claude review could not run', 'The Claude review of iteration 2 could not run. Retry it']),
+    ...REVIEW_STOPS.map((message, index): [Job, string, string] => [job(`R-${index}`, 'needs_human', { iteration: 2, error: { code: 'review_failed', message } }), 'Claude\'s review could not run', 'Claude\'s review of round 2 could not run. Retry it']),
     // Cut before its end, a failure that stands at the beginning still says which step it was.
-    [job('C-1', 'needs_human', { iteration: 2, error: { code: 'review_failed', message: ownStepFailed('human_review', 'It timed out.').slice(0, -20) } }), 'Human review could not run', 'The step Human review could not run on iteration 2. Retry it, or send a message to go on without it'],
+    [job('C-1', 'needs_human', { iteration: 2, error: { code: 'review_failed', message: ownStepFailed('human_review', 'It timed out.').slice(0, -20) } }), 'Human review could not run', 'The step Human review could not run on round 2. Retry it, or send a message to go on without it'],
     [job('Q-1', 'needs_human', { error: { code: 'workflow_question', message: asked } }), 'Shall it go out?', asked],
     [job('U-1', 'needs_human', { error: { code: 'own_command_unknown', message: unknown } }), 'Workflow command has no result', unknown.replace(/\.$/, '')],
   ];
@@ -790,9 +790,9 @@ test('board client: a stop of a workspace\'s own step (the message ownStepFailed
   const messages: Array<[string, string, string, string]> = [
     ['review_failed', ownStepFailed('human_review', 'The session ended: no answer.'), 'Human review could not run', 'Retry review'],
     ['review_failed', ownStepFailed('ui-check', 'x').slice(0, -1), 'Ui check could not run', 'Retry step'],
-    ['review_failed', 'Overloaded.', 'Claude review could not run', 'Retry review'],
-    ['review_failed', 'It says: The step human_review failed: x', 'Claude review could not run', 'Retry review'],
-    ['gate_failed', ownStepFailed('human_review', 'x'), 'Codex gate gave no verdict', 'Decide'],
+    ['review_failed', 'Overloaded.', 'Claude\'s review could not run', 'Retry review'],
+    ['review_failed', 'It says: The step human_review failed: x', 'Claude\'s review could not run', 'Retry review'],
+    ['gate_failed', ownStepFailed('human_review', 'x'), 'Codex check gave no verdict', 'Decide'],
   ];
   const page = await openBoard(messages.map(([code, message], index) => job(`O-${index}`, 'needs_human', { error: { code, message } })), []);
   // The card shows the reason; the words of the button, which the board does not draw, come from the script itself.
@@ -834,7 +834,7 @@ test('board client: a plan whose planner waits for the user is in Needs you once
   assert.deepEqual([keys(page, 'you'), keys(page, 'waiting'), youCounts(page).slice(0, 2)], [[], ['web/P-2'], ['0', null]]);
 });
 
-test('board client: Waiting\'s groups: Next once all a ticket lands after is merged, After other Tasks land with eight rows then Show N more, folded Not in the queue (Add to queue) and Drafts (no badge, no button); the heading counts without the drafts; positions, check notes and two dependencies then "+ N more"', async () => {
+test('board client: Waiting\'s groups: Next once all a ticket lands after is merged, After other tickets land with eight rows then Show N more, folded Not in the queue (Add to queue) and Drafts (no badge, no button); the heading counts without the drafts; positions, check notes and two dependencies then "+ N more"', async () => {
   const check = (extra: Record<string, unknown>) => ({ state: 'none', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, start_note: null, ...extra });
   const blocked = Array.from({ length: 10 }, (_, index) => ticket(`app/B-${String(index + 3).padStart(2, '0')}`, { queue_position: index + 3, lands_after: [dep('app/N-1', 'planned')] }));
   blocked[0]!.lands_after = [dep('app/N-1', 'planned'), dep('app/X-1', 'running'), dep('app/Y-1', 'pushed')];
@@ -851,7 +851,7 @@ test('board client: Waiting\'s groups: Next once all a ticket lands after is mer
   ];
   const page = await openBoard([], tickets, { queue: QUEUE });
   // The heading counts all ten waiting rows; eight are shown. The column counts without the draft.
-  assert.deepEqual(groups(page, 'waiting'), ['Next 2', 'After other Tasks land 10', 'Not in the queue 1 (folded)', 'Drafts 1 (folded)']);
+  assert.deepEqual(groups(page, 'waiting'), ['Next 2', 'After other tickets land 10', 'Not in the queue 1 (folded)', 'Drafts 1 (folded)']);
   assert.equal(page.$('count-waiting').textContent, '13');
   assert.deepEqual(keys(page, 'waiting'), ['app/Q-01', 'app/Q-02', ...blocked.slice(0, 8).map((row) => `app/${row.ticket}`)]);
   assert.deepEqual(cards(page, 'waiting').map((item) => [part(item, 'pos')!.textContent, item.dataset.q, item.getAttribute('draggable'), item.dataset.expand]).slice(0, 3),
@@ -1680,7 +1680,7 @@ test('board client: a job card opens the job as a full page, following it on the
   page.streams.at(-1)!.emit('job', detail(job('T-1', 'working')));
   // While the Implementer works the lower edge has the message row alone: the head says the rest.
   assert.deepEqual([page.$('composer-sentence').hidden, page.$('composer').classList.contains('one-line')], [true, true]);
-  assert.equal(head.querySelector('.sentence')!.getAttribute('title'), 'The Implementer is working on iteration 2');
+  assert.equal(head.querySelector('.sentence')!.getAttribute('title'), 'The Implementer is working on round 2');
   assert.equal(page.$('job').className, 'st-working');
   // The header was drawn again by the detail: its Board now.
   page.$('jhead').querySelector('[data-back]')!.click();
@@ -1824,7 +1824,7 @@ test('board client: Waits for with a chip per dependency and its state mark; not
   ]);
   // Never colour alone: the mark, and the state in words as the chip's title.
   assert.deepEqual(waits.all().filter((element) => element.classList.contains('dchip')).map((element) => element.getAttribute('title')),
-    ['app/M-1: merged', 'app/B-1: running', 'app/P-1: pushed, not merged yet', 'app/N-1: planned, not started', 'web/X-1: no Task file and no job']);
+    ['app/M-1: merged', 'app/B-1: running', 'app/P-1: pushed, not merged yet', 'app/N-1: planned, not started', 'web/X-1: no plan and not started']);
   button(card(page, 'app/Q-1'), 'Start now…')!.click();
   assert.match(page.$('ticket-confirm-text').textContent, / It lands after B-1, P-1, N-1, web\/X-1, not merged yet: a start by hand does not wait for them\./);
   page.$('ticket-cancel').click();
@@ -1896,7 +1896,7 @@ test('board client: a chip scrolls to its card and focuses it, lifting a filter 
   chip('app/Q-2', 'Z-1').click();
   assert.equal(page.document.activeElement!.dataset.key, 'app/Z-1');
   chip('app/Q-1', 'GONE').click();
-  assert.equal(page.$('toast-text').textContent, 'app/GONE has no card on the board: no Task file and no job.');
+  assert.equal(page.$('toast-text').textContent, 'app/GONE has no card on the board: no plan and not started.');
   assert.deepEqual([onJobPage(page), page.$('ticket').hidden], [false, true]);
 });
 
@@ -2094,22 +2094,22 @@ test('board client: the job page says the sentence of the stop with the numbers 
     [{ error: { code: 'simplify_offered', message: 'x' } }, 'The simplification pass suggests changes. Skip here, or run sf simplify'],
     [{ error: { code: 'escalated', message: 'x' }, stop: { items: [{}, {}], saves_lines: null } }, 'The Implementer asks you about 2 findings. Answer each: Accept risk or Must fix'],
     [{ error: { code: 'gate_rounds', message: 'x' }, gate_fixes: 3, stop: { items: [{}, {}], saves_lines: null } }, 'Codex kept asking for fixes that did not bring the open findings down. Tell it to go on (a new count), accept the change without its 2 open findings, or tell the Implementer what to fix'],
-    [{ error: { code: 'gate_budget', message: 'x' } }, "The Codex gate used the token budget of this change. Tell it to go on (a new budget), accept the change with Claude's clean review, or tell the Implementer what to do"],
-    [{ error: { code: 'gate_budget', message: 'x' }, claude_review: false }, 'The Codex gate used the token budget of this change. Tell it to go on (a new budget), accept the change, which no reviewer passed, or tell the Implementer what to do'],
+    [{ error: { code: 'gate_budget', message: 'x' } }, "The Codex check used the token budget of this change. Tell it to go on (a new budget), accept the change with Claude's clean review, or tell the Implementer what to do"],
+    [{ error: { code: 'gate_budget', message: 'x' }, claude_review: false }, 'The Codex check used the token budget of this change. Tell it to go on (a new budget), accept the change, which no reviewer passed, or tell the Implementer what to do'],
     [{ error: { code: 'iteration_limit', message: 'x' }, fixes: 5 }, 'The last Fix rounds did not bring the open findings down. Tell it to go on (it gets the held-back findings and a new count), accept the change with its open findings listed on the Merge request screen, or give a direction'],
-    [{ error: { code: 'max_turns', message: 'x' }, iteration: 2 }, 'The Implementer used all its turns on iteration 3. Tell it to go on'],
-    [{ error: { code: 'review_failed', message: 'x' }, iteration: 2 }, 'The Claude review of iteration 2 could not run. Retry it'],
+    [{ error: { code: 'max_turns', message: 'x' }, iteration: 2 }, 'The Implementer used all its turns on round 3. Tell it to go on'],
+    [{ error: { code: 'review_failed', message: 'x' }, iteration: 2 }, 'Claude\'s review of round 2 could not run. Retry it'],
     [{ error: { code: 'review_failed', message: ownStepFailed('human_review', 'It timed out.') }, iteration: 2 }, 'Retry review runs it again. A message goes to the Implementer, and the reviews follow without the step'],
     [{ error: { code: 'session_failed', message: "You've hit your limit · resets 3am (Europe/Sofia)" } }, 'The Claude usage limit was reached; it resets at 3am (Europe/Sofia). Tell the Implementer to go on after that'],
     [{ error: { code: 'turn_failed', message: 'The turn ended with error_during_execution.\nstack' } }, "The Implementer's session failed: The turn ended with error_during_execution. Tell it to go on, or restart"],
     [{ error: { code: 'mr_conflict', message: 'x' }, base: 'develop' }, 'The change conflicts with develop. Tell the Implementer how to go on, or abort'],
     [{ error: { code: 'mr_push_failed', message: 'rejected\nhint' } }, 'The push of S-demo failed: rejected. Fix the cause, then push again'],
-    [{ error: { code: 'odd_code', message: 'Something odd.' } }, 'The job stopped: Something odd. Tell the Implementer what to do, or abort'],
+    [{ error: { code: 'odd_code', message: 'Something odd.' } }, 'The ticket stopped: Something odd. Tell the Implementer what to do, or abort'],
   ];
   for (const [extra, text] of sentences) {
     const page = await openBoard([job('S', 'needs_human', extra)], [], { hash: '#app/S' });
     const sentence = page.$('jhead').all().find((element) => element.className === 'sentence')!;
-    assert.match(sentence.textContent, extra.error.code === 'escalated' ? /^Answer: a question for you$/ : /^Decide: \S/, text);
+    assert.match(sentence.textContent, extra.error.code === 'escalated' ? /^Decide: Question for you$/ : /^Decide: \S/, text);
     assert.equal(sentence.getAttribute('title'), text);
   }
 });
@@ -2150,7 +2150,7 @@ test('board client: Waiting rows show check, approval and unavailable-plan holds
   const lines = (key: string): Array<[string, string | undefined]> => card(page, key).all()
     .filter((element) => element.classList.contains('qreason'))
     .map((element) => [element.textContent, titleOf(element)]);
-  const checkHelp = 'The queue starts a ticket once the Task check of its current Task file is ready';
+  const checkHelp = 'The queue starts a ticket once the plan check of its current plan is ready';
   groupHead(page, 'waiting:unqueued').click();
   assert.deepEqual(tickets.map((row) => lines(`app/${row.ticket}`)), [
     [['plan not ready: 2 blocker, 1 major', checkHelp]], [['plan being checked', checkHelp]], [], [], [],
@@ -2168,8 +2168,8 @@ test('board client: Waiting rows show check, approval and unavailable-plan holds
   ];
   page.streams.at(-1)!.emit('tickets', ticketsEvent(held, { queue: QUEUE }));
   await page.flush();
-  const help = 'Approve the saved Task revision to start.';
-  const unreadable = 'The queue could not read the saved Task file or its workflow; open the ticket to see why';
+  const help = 'Approve the saved plan to start.';
+  const unreadable = 'The queue could not read the saved plan or its workflow; open the ticket to see why';
   const keys = held.map((row) => `app/${row.ticket}`);
   assert.deepEqual(keys.map(lines), [
     [['plan approval required', help]], [['plan approval required', help], ['plan check forced', undefined]],
@@ -2515,14 +2515,14 @@ test('board client: Needs you groups what waits by the action it needs, oldest f
   ]);
   const r = card(page, 'app/R');
   assert.deepEqual([r.dataset.open, part(r, 'key')!.textContent, part(r, 'wschip')!.textContent, part(r, 'age')!.textContent, part(r, 'title')!.textContent, part(r, 'say')!.textContent],
-    ['app/R', 'R', 'app', '1 h', 'Title of R', 'Ready to push']);
+    ['app/R', 'R', 'app', '1 h', 'Title of R', 'Review']);
   assert.deepEqual([facts(r), metas(r)], ['2 comments not sent · 2 rounds · $1.50', ['Not handed over to your checkout: The checkout has changes.']]);
   // Zero rounds and a zero cost are shown; a cost not known is left out, and so is a count without comments.
   assert.deepEqual(['app/Z', 'app/X', 'app/S', 'web/H'].map((key) => [facts(card(page, key)), metas(card(page, key))]), [['1 comment not sent · 0 rounds · $0.00', []], ['1 round', []], ['$0.25', []], ['1 round', []]]);
   // The folded cards say none of these.
   groupHead(page, 'you:stopped').click();
   groupHead(page, 'working:paused').click();
-  assert.deepEqual(['app/F', 'app/Y', 'app/P'].map((key) => [facts(card(page, key)), metas(card(page, key))]), [[undefined, []], [undefined, []], [undefined, ['Paused by you during iteration 1']]]);
+  assert.deepEqual(['app/F', 'app/Y', 'app/P'].map((key) => [facts(card(page, key)), metas(card(page, key))]), [[undefined, []], [undefined, []], [undefined, ['Paused by you during round 1']]]);
   assert.deepEqual(groupKeys(page, 'you:stopped'), ['app/F', 'app/Y'], 'the newest first in a folded group');
   // A cost with a part that is not known says so; one not known at all is still left out.
   page.streams.at(-1)!.emit('jobs', { jobs: jobs.map((row) => (row.ticket === 'R' || row.ticket === 'X' ? { ...row, cost_complete: false } : row)), landings: [] });
@@ -2720,10 +2720,10 @@ test('board client: with the coordinator a job\'s card keeps each thing on a lin
     sf('C', { updated_at: minutesAgo(7), iteration: 0, early_step: true, error: { code: 'own_step_failed', message: 'y' } }),
     sf('D', { updated_at: minutesAgo(6), iteration: 1, cost_usd: 1.5, cost_complete: false }),
   ];
-  const notes = ['Not handed over to your checkout: The checkout has changes.', 'Task file changed since the job started'];
+  const notes = ['Not handed over to your checkout: The checkout has changes.', 'The plan changed since the ticket started'];
   const own = [
-    ['waiting 9 min', undefined, ['2 rounds · $0.00', ...notes, '2 review comments not sent'], ['Open the decision']], ['waiting 8 min', undefined, ['step 3 of 7 · $0.50'], ['Open the job']],
-    ['waiting 7 min', undefined, [], ['Open the job']], ['waiting 6 min', undefined, ['1 round · at least $1.50'], ['Open the decision']],
+    ['waiting 9 min', undefined, ['2 rounds · $0.00', ...notes, '2 review comments not sent'], ['Open the decision']], ['waiting 8 min', undefined, ['step 3 of 7 · $0.50'], ['Open the ticket']],
+    ['waiting 7 min', undefined, [], ['Open the ticket']], ['waiting 6 min', undefined, ['1 round · at least $1.50'], ['Open the decision']],
   ];
   const yours = [
     ['9 min', '2 comments not sent · 2 rounds · $0.00', notes, ['Decide']], ['8 min', 'step 3 of 7 · $0.50', [], ['Decide']], ['7 min', undefined, [], ['Decide']], ['6 min', '1 round · at least $1.50', [], ['Decide']],
@@ -2851,7 +2851,7 @@ test('board client: stops with one workspace, code and message share a card: the
     ['S-1', 'Title of S-1', '1 round · at least $1.50'], ['S-2', 'Title of S-2', '1 comment not sent · 3 rounds · $2.00'], ['S-3', 'Title of S-3', '1 round · $0.00'],
   ]);
   // The line of the unusual cost and the notices stand in the row of their ticket.
-  assert.deepEqual(same!.querySelectorAll('.member').map((row) => [part(row, 'unusual')?.textContent, metas(row)]), [[unusual, []], [undefined, ['Task file changed since the job started']], [undefined, []]]);
+  assert.deepEqual(same!.querySelectorAll('.member').map((row) => [part(row, 'unusual')?.textContent, metas(row)]), [[unusual, []], [undefined, ['The plan changed since the ticket started']], [undefined, []]]);
   assert.deepEqual([part(failed!, 'say')!.textContent, membersShown(failed!)], ['Workflow step failed', [['F-1', 'Title of F-1', 'step 2 of 7 · $0.25'], ['F-2', 'Title of F-2', 'step 4 of 7 · $0.25']]]);
   // A search and the choice of a workspace apply to each ticket: one that is left has its usual card.
   search(page, 'S-2');
@@ -2863,6 +2863,17 @@ test('board client: stops with one workspace, code and message share a card: the
   search(page, '');
   choose(page, 'web');
   assert.deepEqual([waits(page)[1], sharedCards(page).length], [['web/W-1'], 0]);
+});
+
+test('board client: stops of one code whose headlines differ share the words of the code, with the reviewers\' names of the page', async () => {
+  const shown = async (code: string): Promise<string[]> => {
+    const page = await openBoard([['F-1', 'score'], ['F-2', 'listen']].map(([ticket, id], index) => job(ticket!, 'needs_human', {
+      own_step: { id, kind: 'skill', state: 'failed', visits: 1, number: index + 1, total: 7 }, error: { code, message: 'It ended.' },
+    })), []);
+    return sharedCards(page).map((shared) => part(shared, 'say')!.textContent);
+  };
+  assert.deepEqual(await shown('gate_failed'), ['Codex check gave no verdict']);
+  assert.deepEqual(await shown('review_failed'), ['Claude\'s review could not run']);
 });
 
 test('board client: a shared card: rows by key with numbers as numbers, Decide and the common area lead to the first; j and k stop at it once, also from a row; a row marks its own dependencies, a chip reaches it; the way back and a redraw keep the ticket', async () => {

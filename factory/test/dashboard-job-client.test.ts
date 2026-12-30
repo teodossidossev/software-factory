@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { preparationOf } from '../src/dashboard-preparation.js';
+import { SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE } from '../src/execution/workflow-skill-launch.js';
 import { DEFAULT_MR_FORM, shownTitle, titleRule } from '../src/mr-form.js';
 import { judgementStop, ownStepFailed } from '../src/own-step-result.js';
 import type { RoundCauses } from '../src/round-causes.js';
@@ -123,32 +124,32 @@ test('job client: the header for each state: the state in a word beside its dot 
   const cases: Array<[Job, string, string[]]> = [
     [job('starting', { iteration: 0, cost_usd: null, created_at: minutesAgo(3) }), 'The worktree is being created and the Implementer starts',
       ['Starting', 'Round 1, since 12:00', '3 min since the start', 'app']],
-    [job('working', { iteration: 1, cost_usd: 1.234, created_at: minutesAgo(65) }), 'The Implementer is working on iteration 2',
+    [job('working', { iteration: 1, cost_usd: 1.234, created_at: minutesAgo(65) }), 'The Implementer is working on round 2',
       ['Working', 'Round 2, since 12:05', '$1.23 so far', '1 h 5 min since the start', 'app']],
-    [job('awaiting_review', { iteration: 1, cost_usd: 2, created_at: minutesAgo(10) }), 'Claude and Codex are reviewing iteration 1',
+    [job('awaiting_review', { iteration: 1, cost_usd: 2, created_at: minutesAgo(10) }), 'Claude and Codex are reviewing round 1',
       ['In review', 'Round 1, since 12:05', '$2.00 so far', '10 min since the start', 'app']],
     // Without the Claude review (SF-131) the gate alone reviews.
-    [job('awaiting_review', { iteration: 1, cost_usd: 2, created_at: minutesAgo(10), claude_review: false }), 'The Codex gate is reviewing iteration 1',
+    [job('awaiting_review', { iteration: 1, cost_usd: 2, created_at: minutesAgo(10), claude_review: false }), 'The Codex check is reviewing round 1',
       ['In review', 'Round 1, since 12:05', '$2.00 so far', '10 min since the start', 'app']],
     [job('preparing_mr', { iteration: 2, created_at: minutesAgo(10) }), 'Writing the MR text', ['Writing the MR', 'Round 2, since 12:05', '10 min since the start', 'app']],
     [job('ready_for_human_review', { iteration: 2, cost_usd: 3.5 }), 'Reviews are clean and the MR text is written. Push when you are happy',
-      ['Review: ready to push', `Round 2 · waits ${age}`, '$3.50', 'took 5 min', 'app']],
+      ['Review',`Round 2 · waits ${age}`, '$3.50', 'took 5 min', 'app']],
     // A cost with a part that is not known, on a running and on a ready job; the cases around have no such field.
-    [job('working', { iteration: 1, cost_usd: 1.234, cost_complete: false, created_at: minutesAgo(65) }), 'The Implementer is working on iteration 2',
+    [job('working', { iteration: 1, cost_usd: 1.234, cost_complete: false, created_at: minutesAgo(65) }), 'The Implementer is working on round 2',
       ['Working', 'Round 2, since 12:05', 'at least $1.23 so far', '1 h 5 min since the start', 'app']],
     [job('ready_for_human_review', { iteration: 2, cost_usd: 3.5, cost_complete: false }), 'Reviews are clean and the MR text is written. Push when you are happy',
-      ['Review: ready to push', `Round 2 · waits ${age}`, 'at least $3.50', 'took 5 min', 'app']],
-    [job('handed_over', { iteration: 2, created_at: '2026-11-01T08:05:00.000Z' }), 'In your checkout on T-1-demo', ['Review: in your checkout', `Round 2 · waits ${age}`, 'took 2 h', 'app']],
+      ['Review',`Round 2 · waits ${age}`, 'at least $3.50', 'took 5 min', 'app']],
+    [job('handed_over', { iteration: 2, created_at: '2026-11-01T08:05:00.000Z' }), 'In your checkout on T-1-demo', ['In your checkout',`Round 2 · waits ${age}`, 'took 2 h', 'app']],
     [job('pushed', { iteration: 2, cost_usd: 3.5 }), 'Pushed at 12:05', ['Pushed', 'Round 2, since 12:05', '$3.50', '5 min since the start', 'app']],
     [job('aborted'), 'Aborted by you. The branch stays', ['Aborted', `Round 1 · ended ${age} ago`, 'took 5 min', 'app']],
     [job('waiting_limit', { created_at: minutesAgo(65), limit: { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' }, paused: { from: 'awaiting_review', step: 'gate', at: '2026-11-01T10:04:00.000Z' } }),
-      'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 1). The factory resumes it then; Resume now goes on before the reset', ['Waiting for limits', 'Round 1, since 12:05', '1 h 5 min since the start', 'app']],
+      'Waiting for limits: the Claude usage limit resets at 03:00 (round 1). The factory resumes it then; Resume now goes on before the reset', ['Waiting for limits', 'Round 1, since 12:05', '1 h 5 min since the start', 'app']],
     [job('paused', { paused: { from: 'working', step: 'turn', at: '2026-11-01T10:04:00.000Z' } }),
-      'Paused by you during iteration 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current Task file',
+      'Paused by you during round 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current plan',
       ['Paused', 'Round 2, since 12:05', '5 min since the start', 'app']],
     [job('paused', { paused: { from: 'awaiting_review', step: 'gate', at: '2026-11-01T10:04:00.000Z' } }),
-      'Paused by you during iteration 1. Resume runs it again; Restart starts the ticket again from its current Task file', ['Paused', 'Round 1, since 12:05', '5 min since the start', 'app']],
-    [job('needs_human', { iteration: 2, error: { code: 'max_turns', message: 'x' } }), 'The Implementer used all its turns on iteration 3. Tell it to go on',
+      'Paused by you during round 1. Resume runs it again; Restart starts the ticket again from its current plan', ['Paused', 'Round 1, since 12:05', '5 min since the start', 'app']],
+    [job('needs_human', { iteration: 2, error: { code: 'max_turns', message: 'x' } }), 'The Implementer used all its turns on round 3. Tell it to go on',
       ['Decide: Turn limit reached', `Round 3 · waits ${age}`, 'took 5 min', 'app']],
   ];
   for (const [row, title, expected] of cases) {
@@ -194,12 +195,12 @@ test('job client: a job that waits says how long since its last change into that
   }
 });
 
-test('job client: four stops ask something and the head says Answer; every other one says Decide and its headline, also one whose ledger has an escalated finding', async () => {
+test('job client: three stops ask something and the head says Answer; every other one says Decide and its headline, also the stop for an escalated finding and one whose ledger has such a finding', async () => {
   const stop = (code: string, message = 'What now?'): Job => job('needs_human', { error: { code, message } });
   const page = await openJob(detail(stop('escalated')));
   for (const [code, words] of [
-    ['workflow_question', 'Answer: a question for you'], ['workflow_edge_question', 'Answer: a question for you'], ['implementer_question', 'Answer: a question for you'], ['escalated', 'Answer: a question for you'],
-    ['gate_rounds', 'Decide: Codex round limit reached'], ['gate_failed', 'Decide: Codex gate gave no verdict'],['max_turns', 'Decide: Turn limit reached'],
+    ['workflow_question', 'Answer: a question for you'], ['workflow_edge_question', 'Answer: a question for you'], ['implementer_question', 'Answer: a question for you'], ['escalated', 'Decide: Question for you'],
+    ['gate_rounds', 'Decide: Codex round limit reached'], ['gate_failed', 'Decide: Codex check gave no verdict'], ['review_failed', "Decide: Claude's review could not run"], ['max_turns', 'Decide: Turn limit reached'],
   ] as const) {
     await follow(page, stop(code));
     assert.equal(headWord(page), words, code);
@@ -253,7 +254,7 @@ test('job client: at a workflow step before the first change there is no message
   for (const [code, message, sentence, acts, menu] of [
     ['own_step_failed', 'The step read failed: no answer.', 'The step read failed: no answer', ['Retry'], ['Abort…']],
     ['own_command_failed', 'The step launch failed. It ended with exit code 3. Run sf retry to run its command again.', 'The step launch failed. It ended with exit code 3. Run sf retry to run its command again', ['Retry'], ['Abort…']],
-    ['own_command_failed', '', 'The step\'s command failed. Retry or abort the job', ['Retry'], ['Abort…']],
+    ['own_command_failed', '', 'The step\'s command failed. Retry or abort the ticket', ['Retry'], ['Abort…']],
     ['own_command_failed', 'The step launch failed. Is the pad free?', 'The step launch failed. Is the pad free?', ['Retry'], ['Abort…']],
     ['own_command_failed', 'The step launch failed. Clear the pad!', 'The step launch failed. Clear the pad!', ['Retry'], ['Abort…']],
     ['workflow_auth_refresh_required', 'The sign-in expired.', 'Sign in to the agent on this machine, then retry the step', ['Retry'], ['Abort…']],
@@ -270,8 +271,8 @@ test('job client: at a workflow step before the first change there is no message
   }
   // A pending decision: its words, Yes and No, and no way on but Abort.
   await follow(page, earlyStop('decision_requested', 'Waiting for a decision: sf decision list app T-1'), { workflow_confirmation: { batches: [batchView(`app/T-1@${BATCH}`, 'pending')], manual_follow_up: [] } });
-  assert.deepEqual(shown(), ['Waiting for a decision: sf decision list app T-1. Answer it with sf decision resolve, or abort the job', true, [], ['Abort…']]);
-  assert.deepEqual([said(page, 'stop-sentence'), said(page, 'stop-first'), said(page, 'stop-parts')], ['Waiting for a decision: sf decision list app T-1.', 'Answer it with sf decision resolve, or abort the job.', null]);
+  assert.deepEqual(shown(), ['Waiting for a decision: sf decision list app T-1. Answer it with sf decision resolve, or abort the ticket', true, [], ['Abort…']]);
+  assert.deepEqual([said(page, 'stop-sentence'), said(page, 'stop-first'), said(page, 'stop-parts')], ['Waiting for a decision: sf decision list app T-1.', 'Answer it with sf decision resolve, or abort the ticket.', null]);
   assert.deepEqual(page.$('workflow-confirmation').querySelectorAll('[data-wc]').map((node) => node.textContent), ['Yes', 'No']);
   // Before a stop: no box either, and Abort is the menu's Stop.
   const limit = { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' };
@@ -288,6 +289,13 @@ test('job client: at a workflow step before the first change there is no message
     await follow(page, job('needs_human', { error: { code, message } }));
     assert.deepEqual([headTitle(page), page.$('msg').hidden, choiceLabels(page).includes('Tell it to go on'), page.$('composer-sentence').textContent.includes(noBox)], [sentence, false, true, false], code);
   }
+});
+
+test('job client: at a pinned skill that is gone the hint of the head and the card say "this ticket", and the factory\'s message stays as it was recorded', async () => {
+  const page = await openJob(detail(job('needs_human', { error: { code: SKILL_UNAVAILABLE, message: SKILL_UNAVAILABLE_MESSAGE } })));
+  assert.deepEqual([headWord(page), headTitle(page)], ['Decide: Pinned skill unavailable', 'A skill pinned to this ticket is missing or corrupt. Restart with the current selection, or abort']);
+  assert.equal(said(page, 'stop-sentence'), 'A skill pinned to this ticket is missing or corrupt.');
+  assert.deepEqual(texts(page.$('stop-message')), ['The factory’s message', SKILL_UNAVAILABLE_MESSAGE, SKILL_UNAVAILABLE]);
 });
 
 test('job client: an early stop that only Restart leads on from keeps its cause and says without a number what has to be done first, then the ways of Job ▾', async () => {
@@ -307,7 +315,7 @@ test('job client: an early stop that only Restart leads on from keeps its cause 
     await follow(page, earlyStop(code, message));
     const block = page.$('stopblock');
     assert.deepEqual([said(page, 'stop-head'), said(page, 'stop-sentence'), said(page, 'stop-first'), said(page, 'stop-note')],
-      ['Workflow stopped', sentence, first, 'In Job ▾: restart the job from the beginning, or abort it.'], code);
+      ['Workflow stopped', sentence, first, 'In Job ▾: restart the ticket from the beginning, or abort it.'], code);
     assert.deepEqual([said(page, 'stop-parts'), choiceLabels(page), menuLabels(page)], [null, [], ['Restart…', 'Abort…']], code);
     // The instruction comes before the way on.
     const order = block.children.map((child) => (child as FakeElement).className).filter((name) => name === 'stop-first' || name === 'stop-note');
@@ -490,9 +498,9 @@ test('job client: a job at a workflow step before the first change and a complet
   const age = daysSince('2026-11-01T10:05:00.000Z');
   for (const [row, word, sentence, since = 'Since 12:05'] of [
     [job('running_step', EARLY), 'Running a workflow step', 'Running a workflow step'],
-    [job('paused', { ...EARLY, paused: CUT_STEP }), 'Paused', 'Paused by you during a workflow step. Resume goes on; Restart starts the ticket again from its current Task file'],
+    [job('paused', { ...EARLY, paused: CUT_STEP }), 'Paused', 'Paused by you during a workflow step. Resume goes on; Restart starts the ticket again from its current plan'],
     [parked({}), 'Waiting for limits', 'Waiting for limits: the Claude usage limit resets at 03:00 (workflow step). The factory resumes it then; Resume now goes on before the reset'],
-    [parked({ reset_seen: true }), 'Waiting for limits', 'The Claude usage limit reset during a workflow step; the job waits for you. Resume now goes on'],
+    [parked({ reset_seen: true }), 'Waiting for limits', 'The Claude usage limit reset during a workflow step; the ticket waits for you. Resume now goes on'],
     [parked({ kind: 'login' }), 'Waiting for limits', 'Waiting for the Claude login to renew (retry at 03:00, workflow step). Resume now goes on'],
     [parked({ kind: 'login', reset_seen: true }), 'Waiting for limits', 'The Claude login retry is due (workflow step). Resume now goes on'],
     [earlyStop('own_step_failed', 'The step read failed.'), 'Decide: Workflow step failed', 'The step read failed', `waits ${age}`],
@@ -504,8 +512,8 @@ test('job client: a job at a workflow step before the first change and a complet
     assert.equal(page.$('job').className, `st-${row.state}`);
   }
   await follow(page, job('working', { iteration: 0 }));
-  assert.deepEqual([headTitle(page), headWord(page), facts(page)[0], page.$('jhead').querySelectorAll('.strip').length], ['The Implementer is working on iteration 1', 'Working', 'Round 1, since 12:05', 1]);
-  assert.match(page.$('scrChanges').textContent, /^No iteration has ended yet\. The changes appear here when the Implementer finishes iteration 1;/);
+  assert.deepEqual([headTitle(page), headWord(page), facts(page)[0], page.$('jhead').querySelectorAll('.strip').length], ['The Implementer is working on round 1', 'Working', 'Round 1, since 12:05', 1]);
+  assert.match(page.$('scrChanges').textContent, /^No round has ended yet\. The changes appear here when the Implementer finishes round 1;/);
   // The Merge request view: a step may still lead to a change, a completed workflow has ended.
   tabOf(page, 'mr').click();
   await page.flush();
@@ -624,13 +632,13 @@ test('job client: Retry, Pause and Resume of a workflow step say what they do to
   assert.equal(await answer('retry', { state: 'completed' }), 'The workflow step runs again.');
 
   await follow(page, job('running_step', EARLY));
-  assert.equal(asked('abort'), 'Ends the job on branch T-1-demo: its workflow step stops. The branch and its worktree stay as they are.');
+  assert.equal(asked('abort'), 'Ends the work on branch T-1-demo: its workflow step stops. The branch and its worktree stay as they are.');
   jobMenuOf(page).click();
   await press('job-pause');
-  assert.equal(await answer('pause', { state: 'paused', step: 'workflow_step' }), 'Paused during the workflow step: nothing of the job runs; the worktree and the branch T-1-demo stay. Resume goes on from there.');
+  assert.equal(await answer('pause', { state: 'paused', step: 'workflow_step' }), 'Paused during the workflow step: nothing of the ticket runs; the worktree and the branch T-1-demo stay. Resume goes on from there.');
 
   await follow(page, job('paused', { ...EARLY, paused: CUT_STEP }));
-  assert.match(asked('restart'), /^Starts T-1 again from its current Task file, as a new job on a fresh worktree and branch from main\. Thrown away: the worktree \/wt\/T-1 with its uncommitted changes \(unless kept below\) and the branch T-1-demo, /);
+  assert.match(asked('restart'), /^Starts T-1 again from its current plan, on a fresh worktree and branch from main\. Thrown away: the worktree \/wt\/T-1 with its uncommitted changes \(unless kept below\) and the branch T-1-demo, /);
   await press('resume-button');
   assert.equal(await answer('resume', { state: 'running_step', step: 'workflow_step', task_changed: false }), 'Resumed the workflow step.');
 
@@ -648,7 +656,7 @@ test('job client: Retry, Pause and Resume of a workflow step say what they do to
   assert.match(asked('abort'), /: the Implementer session stops and queued messages are dropped\./);
   await press('retry-button');
   assert.deepEqual([status(), page.$('retry-button').getAttribute('title')], ['Preparing the MR again…', 'the MR preparation is being started again.']);
-  assert.equal(await answer('retry', { state: 'preparing_mr' }), 'MR preparation runs again (state preparing_mr).');
+  assert.equal(await answer('retry', { state: 'preparing_mr' }), 'MR preparation runs again (state Writing the MR).');
 });
 
 // The detail's steps_facts (src/dashboard-payloads.ts stepsFacts), with a test's changes.
@@ -711,7 +719,7 @@ test('job client: the progress strip shows the seven steps from the detail: Test
   assert.deepEqual(strip(page)[6], ['Merge request', 'current', 'yours to open']);
 });
 
-test('job client: in MR preparation the chip and the title say what runs, the followed detail\'s label first; the Tests step shows how far Cypress is and about how long it still takes, with the whole note as its hint, and the whole note where one of the two is missing; all clear after the e2e run', async () => {
+test('job client: in MR preparation the chip and the title say what runs or what it waits for, the followed detail\'s label first, and the chip says “Writing the MR” while the text is written; the Tests step shows how far Cypress is and about how long it still takes, with the whole note as its hint, and the whole note where one of the two is missing; all clear after the e2e run', async () => {
   // The notes as the server builds them (src/dashboard-preparation.ts) from a log: the run started
   // 30.9 minutes ago and reached spec 34 of 81 after 23 minutes.
   const at = Date.parse('2026-11-01T11:00:00.000Z');
@@ -755,12 +763,17 @@ test('job client: in MR preparation the chip and the title say what runs, the fo
     await show(page, shown(first.label, { ...running, cypress_progress: cypress }));
     assert.deepEqual(testsCell(page).slice(0, 3), [cypress, 'step current', 'wrap']);
   }
+  // The tests and a wait are named in the chip word for word, as in the title.
+  for (const label of ['Running the tests', 'Waiting for app/T-9 to land']) {
+    await show(page, shown(label, { ...running, cypress_progress: first.cypress }));
+    assert.deepEqual([chipText(page), testsCell(page)[0]], [[label, label], '34 of 81, about 34 min left']);
+  }
   // A detail of another state does not lend its label: the board's.
   await show(page, detail(job('needs_human', { preparation_label: 'Running the end-to-end tests' })));
-  assert.deepEqual(chipText(page), ['Writing the MR text', 'Writing the MR text']);
+  assert.deepEqual(chipText(page), ['Writing the MR', 'Writing the MR text']);
   // The run ended: the MR writer, the plain Tests note; without any label the state's word and sentence.
   await show(page, shown('Writing the MR text', { ...running, checks: { tests: 'passed', e2e: 'passed' }, active: [] }));
-  assert.deepEqual(chipText(page), ['Writing the MR text', 'Writing the MR text']);
+  assert.deepEqual(chipText(page), ['Writing the MR', 'Writing the MR text']);
   assert.deepEqual(strip(page)[4], ['Tests', 'done', 'passed']);
   assert.equal(((page.$('jhead').querySelector('.strip')!.children[4] as FakeElement).children[1] as FakeElement).className, '');
   page.streams.at(-1)!.emit('jobs', { jobs: [job('preparing_mr')] });
@@ -882,7 +895,7 @@ test('job client: while the reviews are awaited, the header\'s tooltip and the c
     await show(page, detail(read, (facts === null ? {} : { steps_facts: stepsFacts(facts) }) as unknown as Partial<Omit<Detail, 'job'>>));
     return { tooltip: page.$('jhead').querySelector('.sentence')!.getAttribute('title'), composer: page.$('composer-sentence').textContent, notes: strip(page).filter(([name]) => name === "Claude's review" || name === 'Codex check').map((step) => step[2]!) };
   };
-  const [both, claude, gate, awaiting] = ['Claude and Codex are reviewing iteration 2', 'Claude is reviewing iteration 2', 'The Codex gate is reviewing iteration 2', 'Awaiting review of iteration 2'];
+  const [both, claude, gate, awaiting] = ['Claude and Codex are reviewing round 2', 'Claude is reviewing round 2', 'The Codex check is reviewing round 2', 'Awaiting review of round 2'];
   const cases: Array<[string, Record<string, unknown> | null, string, string[]]> = [
     ['both', {}, both, ['not yet', 'not yet']],
     ['one handler active', { active: ['claude_review'] }, both, ['round 2', 'not yet']],
@@ -909,7 +922,7 @@ test('job client: while the reviews are awaited, the header\'s tooltip and the c
   assert.equal((await said(withoutClaude, earlier, { gate_level: 'none' })).tooltip, gate);
 });
 
-test('job client: the Stream says what a change of state is, and names no review: after an accepted stop the merge request is being prepared; with Show everything a round that goes back to work goes back to the Implementer', async () => {
+test('job client: the Stream says what a change of state is, and names no review: after an accepted stop the merge request is written; with Show everything a round that goes back to work goes back to the Implementer', async () => {
   const change = (k: string, from: string, to: string, extra: Record<string, unknown> = {}) => ({ k, ts: `2026-11-01T10:0${k}:00.000Z`, it: 2, who: 'factory', t: 'state', from, to, ...extra });
   const entries = [
     { k: '1', ts: '2026-11-01T10:01:00.000Z', it: 1, who: 'factory', t: 'prompt', kind: 'implement', text: '/implement', first: '/implement', task_changed: false },
@@ -917,9 +930,9 @@ test('job client: the Stream says what a change of state is, and names no review
   ];
   const page = await openJob(detail(job('preparing_mr', { iteration: 2 })), (path) => (/\/stream\?from=0$/.test(path) ? { entries, next: 5, end: true } : undefined));
   const line = (k: string): string | undefined => page.$('stream').querySelectorAll('li.e').find((entry) => entry.dataset.k === k)?.querySelector('b')?.textContent;
-  assert.deepEqual([line('2'), line('4')], [undefined, 'After the stop: The merge request is being prepared']);
+  assert.deepEqual([line('2'), line('4')], [undefined, 'After the stop: Writing the MR']);
   page.$('rounds-bar').querySelector('[data-everything]')!.click();
-  assert.deepEqual([line('2'), line('4')], ['Back to the Implementer', 'The merge request is being prepared']);
+  assert.deepEqual([line('2'), line('4')], ['Working · back to the Implementer', 'Writing the MR']);
 });
 
 // The header's Job ▾ menu and its items.
@@ -978,7 +991,7 @@ test('job client: a paused job has Resume beside Job ▾ and in it; Resume from 
 });
 
 test('job client: Archive of a run completed without a change: the question says what is put away, the outcome where the record is and the toast that it is there, and both where its results stay; each adds what the job saved about its worktree and branch, and nothing without it', async () => {
-  const question = "Archives the job's record and, if the Task file is still in the workspace, the file with its merge request text and pictures.";
+  const question = "Archives the ticket's record and, if the Task file is still in the workspace, the file with its merge request text and pictures.";
   const where = 'jobs/app/T-1.20261101T110000Z';
   // What the factory itself writes: both stay, and the branch alone.
   const both = completedStays('/wt/T-1', 'T-1-demo', 'the worktree has local files or changes');
@@ -1001,8 +1014,8 @@ test('job client: Archive of a run completed without a change: the question says
     page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/archive').at(-1)!
       .respond(200, { ok: true, result: { branch: 'T-1-demo', completed: true, ...(archived === undefined ? {} : { archived }), ...saved } });
     await page.flush();
-    assert.equal(page.$('action-status').textContent, `Archived the job's record in ${archived ?? 'the state directory'}. Its results stay in Stats, under Tickets.${added}`);
-    assert.equal(page.$('toast-text').textContent, `Archived the job's record. Its results stay in Stats, under Tickets.${added}`);
+    assert.equal(page.$('action-status').textContent, `Archived the ticket's record in ${archived ?? 'the state directory'}. Its results stay in Stats, under Tickets.${added}`);
+    assert.equal(page.$('toast-text').textContent, `Archived the ticket's record. Its results stay in Stats, under Tickets.${added}`);
     assert.equal(page.location.hash.startsWith('#archive/'), false);
   }
 });
@@ -1014,7 +1027,7 @@ test('job client: Stop…, Restart… and Archive… of Job ▾ ask first with t
   page.$('job-abort').click();
   assert.deepEqual(shownScreens(page), ['scrStream']);
   assert.deepEqual([page.$('confirm').hidden, page.$('confirm-title').textContent, page.$('confirm-ok').textContent], [false, 'Stop app/T-1?', 'Stop, keep the worktree']);
-  assert.match(page.$('confirm-text').textContent, /^Ends the job on branch T-1-demo: the Implementer session stops/);
+  assert.match(page.$('confirm-text').textContent, /^Ends the work on branch T-1-demo: the Implementer session stops/);
   page.$('confirm-cancel').click();
   assert.deepEqual([page.$('confirm').hidden, posted(page)], [true, []]);
   // The job ended meanwhile: the confirmed Stop is not posted and the line says why.
@@ -1030,7 +1043,7 @@ test('job client: Stop…, Restart… and Archive… of Job ▾ ask first with t
   assert.deepEqual(jobItems(page).map((item) => item.textContent), ['Restart…', 'Archive…']);
   page.$('job-archive').click();
   assert.deepEqual([page.$('confirm-title').textContent, page.$('confirm-text').textContent, page.$('confirm-ok').textContent],
-    ['Archive app/T-1?', 'Archives the job: its worktree is removed and T-1 leaves the board. The branch T-1-demo and its commits stay.', 'Archive']);
+    ['Archive app/T-1?', 'Archives the ticket: its worktree is removed and T-1 leaves the board. The branch T-1-demo and its commits stay.', 'Archive']);
   page.$('confirm-ok').click();
   await page.flush();
   assert.deepEqual(posted(page), [['api/jobs/app/T-1/archive', {}]]);
@@ -1053,6 +1066,11 @@ test('job client: the switch: Stream (s), Changes (N) (c), Merge request (m), ar
   const page = await openJob(shown, (path) => (path.endsWith('/report') || path.endsWith('/patch') || path.endsWith('/mr') ? 'text' : undefined));
   assert.deepEqual(tabs(page).map((tab) => [tab.textContent, tab.getAttribute('aria-selected')]), [['Stream s', 'true'], ['Changes 3 c', 'false'], ['Merge request m', 'false']]);
   assert.deepEqual([tabOf(page, 'mr').getAttribute('aria-disabled'), tabOf(page, 'mr').disabled, tabOf(page, 'mr').getAttribute('title')], [null, false, 'No merge request yet: the text is written at Clean']);
+  // The page and its switch are named after the ticket; the menu Job ▾ keeps its own name.
+  jobMenuOf(page).click();
+  const nameOf = (element: FakeElement | null): string | null | undefined => element?.getAttribute('aria-label');
+  assert.deepEqual([nameOf(page.$('job')), nameOf(page.$('jhead').querySelector('[role="tablist"]')), nameOf(page.$('job').querySelector('.job-menu'))], ['Ticket', 'Ticket screens', 'Job']);
+  jobMenuOf(page).click();
   // c opens Changes; s goes back to the Stream; a click on Changes as well.
   page.key('c');
   await page.flush();
@@ -1164,7 +1182,7 @@ const typeMessage = (page: Page, text: string): void => {
 };
 // The one row of a ready job: the texts of its parts, those that are primary, and .crow with the message field.
 const readyOf = (page: Page): FakeElement => page.$('ready-panel');
-const READY_ROW = ['Ready to push', 'Review the merge request', 'Ask for a change', 'Hand over to my checkout'];
+const READY_ROW = ['Review', 'Review the merge request', 'Ask for a change', 'Hand over to my checkout'];
 const primaries = (page: Page): string[] => readyOf(page).all().filter((node) => node.classList.contains('primary')).map((node) => node.id);
 const DIRTY = 'Not in your checkout: it has changes of its own.';
 const crowOf = (page: Page): FakeElement => page.$('composer').querySelector('.crow')!;
@@ -1176,7 +1194,7 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   const page = await openJob(detail(handed, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
   const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];
   const posted = (action: string): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/jobs/app/T-1/${action}`);
-  assert.deepEqual([headWord(page), headTitle(page)], ['Review: in your checkout', 'In your checkout on T-1-demo']);
+  assert.deepEqual([headWord(page), headTitle(page)], ['In your checkout','In your checkout on T-1-demo']);
   // Only the bold sentence stays above the panel; the bar's row is empty.
   assert.deepEqual(texts(page.$('composer-sentence')), ['In your checkout on T-1-demo.']);
   assert.deepEqual([acts().length, page.$('msg').disabled, panelOf(page).contains(page.$('msg'))], [0, false, true]);
@@ -1359,7 +1377,7 @@ test('job client: Merged — archive of a handed-over job is the Merge request s
   assert.equal(page.$('merged-archive-button').textContent, 'Merged — archive');
   posts(page, 'merged-archive')[0]!.respond(200, { ok: true, result: { state: 'pushed', branch: 'T-1-demo', archived: 'jobs/app/T-1.20261113T100000Z' } });
   await page.flush();
-  assert.match(page.document.body.textContent, /Merged and archived: the job left the board \(its history is in jobs\/app\/T-1\.20261113T100000Z\); the branch T-1-demo is untouched\./);
+  assert.match(page.document.body.textContent, /Merged and archived: the ticket left the board \(its history is in jobs\/app\/T-1\.20261113T100000Z\); the branch T-1-demo is untouched\./);
 
   const pushedRow = job('pushed', { prepared_commit: 'a'.repeat(40), worktree: null, mr_host: { host: 'github', reason: null } });
   const pushed = await openJob(detail(pushedRow, { mr: true }), (path) => (path === 'api/jobs/app/T-1/mr-view' ? MR_VIEW : undefined));
@@ -1381,7 +1399,7 @@ test('job client (SF-107): an outcome from before the hand-over is the "Earlier,
   await page.flush();
   posts(page, 'say')[0]!.respond(200, { ok: true, result: { state: 'working' } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, 'Sent: the Implementer is working on it (state working).');
+  assert.equal(page.$('action-status').textContent, 'Sent: the Implementer is working on it (state Working).');
 
   // Handed over after it: the outcome is a muted note, not the current line.
   await new Promise((resolve) => setTimeout(resolve, 5));
@@ -1392,7 +1410,7 @@ test('job client (SF-107): an outcome from before the hand-over is the "Earlier,
   const status = page.$('action-status');
   assert.equal(panelOf(page).contains(status), true);
   assert.equal(status.className, 'status earlier');
-  assert.match(status.textContent, /^Earlier, at \d\d:\d\d \(before the hand-over\): Sent: the Implementer is working on it \(state working\)\.Dismiss$/);
+  assert.match(status.textContent, /^Earlier, at \d\d:\d\d \(before the hand-over\): Sent: the Implementer is working on it \(state Working\)\.Dismiss$/);
   (status.querySelector('button') as FakeElement).click();
   assert.deepEqual([status.textContent, status.className], ['', 'status']);
   // It does not come back with the next event.
@@ -1407,7 +1425,7 @@ test('job client (SF-107): an outcome from before the hand-over is the "Earlier,
   posts(page, 'takeback')[0]!.respond(200, { ok: true, result: { state: 'ready_for_human_review', branch: 'T-1-demo' } });
   await page.flush();
   assert.equal(page.$('action-status').className, 'status ok dismissable');
-  assert.match(page.$('action-status').textContent, /^Taken back: your checkout is back where it was; T-1-demo waits for you to approve \(state ready_for_human_review\)\.×$/);
+  assert.match(page.$('action-status').textContent, /^Taken back: your checkout is back where it was; T-1-demo waits for you to approve \(state Review\)\.×$/);
   const close = page.$('action-status').querySelector('button')!;
   assert.deepEqual([close.textContent, close.getAttribute('aria-label')], ['×', 'Dismiss']);
   close.click();
@@ -1468,7 +1486,7 @@ test('job client (SF-286): a ready job shows one row in place of the box and its
   const composer = page.$('composer');
   const panel = readyOf(page);
   assert.equal(composer.children.indexOf(panel), composer.children.indexOf(crowOf(page)) + 1);
-  assert.deepEqual([panel.getAttribute('role'), panel.getAttribute('aria-label'), panel.dataset.key], ['group', 'Ready to push', 'app/T-1']);
+  assert.deepEqual([panel.getAttribute('role'), panel.getAttribute('aria-label'), panel.dataset.key], ['group', 'Review', 'app/T-1']);
   assert.deepEqual([texts(panel), panel.querySelector('[data-homenu]')], [READY_ROW, null]);
   assert.deepEqual([primaries(page), page.$('mr-screen-button').dataset.goto], [['mr-screen-button'], 'mr']);
   assert.deepEqual([page.document.getElementById('abort-button') === null, page.$('job-abort').textContent], [true, 'Stop…']);
@@ -1892,7 +1910,7 @@ test('job client (SF-072): a job waiting for limits offers Resume now beside Job
   const posted = (): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/resume');
   const placeholder = (): string => (page.$('msg') as unknown as { placeholder: string }).placeholder;
   assert.deepEqual([headWord(page), facts(page)[0], headTitle(page)], ['Waiting for limits', 'Round 2, since 12:05',
-    'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 2). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)']);
+    'Waiting for limits: the Claude usage limit resets at 03:00 (round 2). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)']);
   assert.equal(page.$('job').className, 'st-waiting_limit');
   assert.deepEqual([page.$('acts').children.length, page.$('resume-button').textContent, page.$('resume-button').className], [0, 'Resume now', 'btn small primary']);
   page.$('jhead').querySelector('[data-jobmenu]')!.click();
@@ -1906,13 +1924,13 @@ test('job client (SF-072): a job waiting for limits offers Resume now beside Job
   assert.deepEqual(posted().map((request) => request.body), ['{"message":"Go on with the tests."}']);
   posted()[0]!.respond(200, { ok: true, result: { state: 'working', iteration: 1, step: 'turn', task_changed: false } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, 'Resumed: the Implementer goes on with iteration 2.');
+  assert.equal(page.$('action-status').textContent, 'Resumed: the Implementer goes on with round 2.');
 
   // Parked in the gate: no message goes with Resume now.
   const gate = job('waiting_limit', { iteration: 1, paused: { from: 'awaiting_review', step: 'gate', at: '2026-11-01T10:04:00.000Z' }, limit: { provider: 'codex', resets_at: '2026-11-05T01:00:00.000Z', reset_seen: true, notified_at: '2026-11-05T01:00:01.000Z' } });
   page.streams.at(-1)!.emit('jobs', { jobs: [gate] });
   await show(page, detail(gate));
-  assert.equal(page.$('jhead').querySelector('.sentence')!.getAttribute('title'), 'The Codex usage limit reset during iteration 1; the job waits for you. Resume now goes on');
+  assert.equal(page.$('jhead').querySelector('.sentence')!.getAttribute('title'), 'The Codex usage limit reset during round 1; the ticket waits for you. Resume now goes on');
   assert.deepEqual([page.$('msg').disabled, placeholder()], [true, 'Resume now, then message the Implementer']);
   page.$('resume-button').click();
   await page.flush();
@@ -1929,12 +1947,12 @@ test('job client: a parked MR preparation\'s Resume now posts no message and say
   assert.deepEqual(posted().map((request) => request.body), ['{}']);
   posted()[0]!.respond(200, { ok: true, result: { state: 'preparing_mr', iteration: 1, step: 'mr_text', task_changed: true } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, 'Resumed: the MR text turn runs again. The Task file changed while the job was parked; MR preparation uses the previous copy.');
+  assert.equal(page.$('action-status').textContent, 'Resumed: the MR text turn runs again. The plan changed while the ticket was parked; MR preparation uses the previous copy.');
   page.$('resume-button').click();
   await page.flush();
   posted().at(-1)!.respond(200, { ok: true, result: { state: 'needs_human', iteration: 1, step: 'mr_rebase', task_changed: false } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, 'Resumed, but the rebase of MR preparation stopped again; the job is needs_human.');
+  assert.equal(page.$('action-status').textContent, 'Resumed, but the rebase of MR preparation stopped again (state Waiting for you).');
   // A move's replay that went on to its saved Fix: the Implementer works, nothing stopped.
   page.$('resume-button').click();
   await page.flush();
@@ -1947,14 +1965,14 @@ test('job client: a paused MR preparation\'s Resume says that it goes on at the 
   const page = await openJob(detail(job('paused', { iteration: 1, paused: { from: 'preparing_mr', step: null, at: '2026-11-01T10:04:00.000Z' } })));
   const posted = (): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/resume');
   const goesOn = 'Resumed: MR preparation goes on at the step that was cut off.';
-  const stoppedAgain = (state: string): string => `Resumed, but MR preparation stopped again; the job is ${state}.`;
-  const previousCopy = ' The Task file changed while the job was paused; MR preparation uses the previous copy.';
+  const stoppedAgain = (state: string): string => `Resumed, but MR preparation stopped again (state ${state}).`;
+  const previousCopy = ' The plan changed while the ticket was paused; MR preparation uses the previous copy.';
   for (const [state, changed, text, level] of [
     ['preparing_mr', false, goesOn, 'ok'], ['preparing_mr', true, `${goesOn}${previousCopy}`, 'ok'],
     ['ready_for_human_review', false, goesOn, 'ok'], ['handed_over', true, `${goesOn}${previousCopy}`, 'ok'],
-    ['needs_human', false, stoppedAgain('needs_human'), 'warn'], ['waiting_limit', true, `${stoppedAgain('waiting_limit')}${previousCopy}`, 'warn'],
-    ['awaiting_review', false, 'Resumed: the job awaits review of iteration 1.', 'ok'], ['awaiting_review', true, 'Resumed: the job awaits review of iteration 1. The changed Task file went with it.', 'ok'],
-    ['working', false, 'Resumed: the Implementer goes on with iteration 2.', 'ok'], ['working', true, 'Resumed: the Implementer goes on with iteration 2. The changed Task file went with it.', 'ok'],
+    ['needs_human', false, stoppedAgain('Waiting for you'), 'warn'], ['waiting_limit', true, `${stoppedAgain('Waiting for limits')}${previousCopy}`, 'warn'],
+    ['awaiting_review', false, 'Resumed: the ticket awaits review of round 1.', 'ok'], ['awaiting_review', true, 'Resumed: the ticket awaits review of round 1. The changed plan went with it.', 'ok'],
+    ['working', false, 'Resumed: the Implementer goes on with round 2.', 'ok'], ['working', true, 'Resumed: the Implementer goes on with round 2. The changed plan went with it.', 'ok'],
   ] as const) {
     page.$('resume-button').click();
     await page.flush();
@@ -1968,17 +1986,17 @@ test('job client: a paused MR preparation\'s Resume says that it goes on at the 
 
 test('job client: a paused job whose Task file changed says what Resume does with it: a paused MR preparation keeps the previous copy, a paused turn or review is given the change, a paused workflow step reads it', async () => {
   const at = '2026-11-01T10:04:00.000Z';
-  const handed = 'Task file changed since the job started: Resume hands the change to the Implementer and the reviewers.';
-  const kept = 'Task file changed since the job started: MR preparation goes on with the previous copy.';
+  const handed = 'The plan changed since the ticket started: Resume hands the change to the Implementer and the reviewers.';
+  const kept = 'The plan changed since the ticket started: MR preparation goes on with the previous copy.';
   const page = await openJob(detail(job('paused', { iteration: 1, task_changed: true, paused: { from: 'preparing_mr', step: null, at } })));
-  const notices = (): string[] => texts(page.$('composer-sentence')).filter((text) => text.startsWith('Task file changed'));
+  const notices = (): string[] => texts(page.$('composer-sentence')).filter((text) => text.startsWith('The plan changed'));
   assert.deepEqual(notices(), [kept]);
   for (const [from, step] of [['working', 'turn'], ['awaiting_review', 'review'], ['awaiting_review', null]] as const) {
     await show(page, detail(job('paused', { iteration: 1, task_changed: true, paused: { from, step, at } })));
     assert.deepEqual(notices(), [handed], `${from} ${step}`);
   }
   await show(page, detail(job('paused', { ...EARLY, task_changed: true, paused: CUT_STEP })));
-  assert.deepEqual(notices(), ['Task file changed since the job started: the workflow step reads the new copy on Resume.']);
+  assert.deepEqual(notices(), ['The plan changed since the ticket started: the workflow step reads the new copy on Resume.']);
   await show(page, detail(job('paused', { iteration: 1, task_changed: false, paused: { from: 'preparing_mr', step: null, at } })));
   assert.deepEqual(notices(), []);
 });
@@ -1998,7 +2016,7 @@ test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr
   assert.deepEqual(posted().map((request) => request.body), ['{}']);
   posted()[0]!.respond(200, { ok: true, result: { state: 'preparing_mr', iteration: 1, branch: 'T-1-demo' } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, 'MR preparation runs again (state preparing_mr).');
+  assert.equal(page.$('action-status').textContent, 'MR preparation runs again (state Writing the MR).');
 
   // mr_rebase_failed (an alias of mr_failed): Retry, then Tell it to go on; after a conflict turn no Retry.
   const rebase = job('needs_human', { error: { code: 'mr_rebase_failed', message: 'git rebase failed.' } });
@@ -2795,7 +2813,7 @@ test('job client (SF-738): a ready and a handed-over job have one button for a c
       posts(page, 'say')[index]!.respond(200, { ok: true, result: { state: 'working' } });
       await page.flush();
       assert.deepEqual([page.$('msg').value, page.$('toast-text').textContent], ['', 'Message sent'], label);
-      assert.match(page.$('action-status').textContent, /^Sent: the Implementer is working on it \(state working\)\./, label);
+      assert.match(page.$('action-status').textContent, /^Sent: the Implementer is working on it \(state Working\)\./, label);
       assert.deepEqual(texts(row(page)), [label]);
     }
   }
@@ -3358,7 +3376,7 @@ test('job client: the head says the step in one sentence and the row what holds 
     ['running_step', ownStep('score', 'skill', 'running', { visits: 3 }), {}, 'Score is running, 3rd time', 'running, 3rd time', /^Score is running, 3rd time\.$/],
     ['paused', ownStep('score', 'skill', 'running'), { paused: cut }, 'Paused at Score', 'paused', /^Paused by you during Score\. Resume goes on; Restart /],
     ['waiting_limit', ownStep('score', 'skill', 'running'), { paused: cut, limit }, 'Waiting for limits at Score', 'waiting for limits', /^Waiting for limits: the Claude usage limit resets at .*03:00.* \(Score\)\. The factory resumes it then/],
-    ['waiting_limit', ownStep('score', 'skill', 'running'), { paused: cut, limit: { ...limit, reset_seen: true } }, 'Waiting for limits at Score', 'waiting for limits', /^The Claude usage limit reset during Score; the job waits for you\. Resume now goes on/],
+    ['waiting_limit', ownStep('score', 'skill', 'running'), { paused: cut, limit: { ...limit, reset_seen: true } }, 'Waiting for limits at Score', 'waiting for limits', /^The Claude usage limit reset during Score; the ticket waits for you\. Resume now goes on/],
     ['waiting_limit', ownStep('score', 'skill', 'running'), { paused: cut, limit: { ...limit, kind: 'login' } }, 'Waiting for limits at Score', 'waiting for limits', /^Waiting for the Claude login to renew \(retry at .*03:00.*, Score\)\. Resume now goes on/],
     ['aborted', ownStep('score', 'skill', 'running'), {}, 'Aborted at Score', 'aborted', /^Aborted by you\. The branch stays/],
     ['needs_human', ownStep('launch', 'command', 'asks'), stop('own_command_unknown', 'The step launch has no result. Check that first.'), 'Decide: Workflow command has no result', 'no result', /^The step launch has no result\. Check that first\./],
@@ -3552,7 +3570,7 @@ test('job client: the row of a finished workflow says what there is to read and 
   assert.equal(posts(page, 'archive').length, 1);
   posts(page, 'archive')[0]!.respond(200, { ok: true, result: { branch: 'T-1-demo', completed: true, archived: 'jobs/app/T-1.20261101T110000Z' } });
   await page.flush();
-  assert.equal(page.$('action-status').textContent, "Archived the job's record in jobs/app/T-1.20261101T110000Z. Its results stay in Stats, under Tickets.");
+  assert.equal(page.$('action-status').textContent, "Archived the ticket's record in jobs/app/T-1.20261101T110000Z. Its results stay in Stats, under Tickets.");
   assert.equal(page.location.hash.startsWith('#archive/'), false);
   // A job in any other state has its own row.
   const running = await openJob(aloneDetail('running_step', visits, null));
@@ -3777,7 +3795,7 @@ test('job client: Rounds stands closed in the row above the Stream, after Review
     ['11', 'Other · conflict', '$1.00'], ['12', 'Other · checks', '$1.00'], ['13', 'Other', '$1.00'],
     ['Everything else outside the rounds', 'at least $0.40'],
   ]);
-  assert.deepEqual(causesStops(page), ['Claude review could not run 08:00, waited 12 min', 'Fixes keep making findings 10:00, waited 2 h 30 min', 'Implementer session failed waiting since 17:00']);
+  assert.deepEqual(causesStops(page), ["Claude's review could not run 08:00, waited 12 min", 'Fixes keep making findings 10:00, waited 2 h 30 min', 'Implementer session failed waiting since 17:00']);
   assert.deepEqual(causesNotes(page), [CODEX_NOTE, COUNT_NOTE]);
   assert.equal((page.$('round-causes-body').children as FakeElement[]).at(-1)!.textContent, COUNT_NOTE);
 });
@@ -3839,7 +3857,7 @@ test('job client: Rounds and waiting without a round is the list of the stops al
 
 test('job client: two stops of one code, of the Claude review and of a reader, have each its own reason in Rounds and waiting', async () => {
   const page = await openJob(withCauses({ stops: [stopOf(hourOf(8), hourOf(9), 'review_failed', 'The review ended with exit code 1.'), stopOf(hourOf(10), hourOf(11), 'review_failed', ownStepFailed('check_tone', 'It gave no answer.'))] }));
-  assert.deepEqual(page.$('round-causes-body').querySelectorAll('.rc-reason').map((node) => node.textContent), ['Claude review could not run', 'Check tone could not run']);
+  assert.deepEqual(page.$('round-causes-body').querySelectorAll('.rc-reason').map((node) => node.textContent), ["Claude's review could not run", 'Check tone could not run']);
 });
 
 test('job client: Rounds and waiting counts published rounds and problems, the bar above the Stream the rounds it shows and every wait, and the opened part says so', async () => {
@@ -3853,7 +3871,7 @@ test('job client: Rounds and waiting counts published rounds and problems, the b
   ];
   const page = await openJob(withCauses({ rounds: roundsOf(['first'], ['message']), stops: [stopOf(hourOf(10), hourOf(10, 12), 'implementer_question')] }, job('working', { iteration: 2 })), (path) => (/\/stream\?from=0$/.test(path) ? { entries, next: entries.length, end: true } : undefined));
   assert.equal(causesLine(page), 'Rounds (2), 1 stop · 1 from your message · waited 12 min');
-  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '3 rounds · 2 stops · 2 messages to the job');
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '3 rounds · 2 stops · 2 messages to the ticket');
   assert.equal(causesNotes(page).at(-1), COUNT_NOTE);
 });
 

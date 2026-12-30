@@ -94,7 +94,7 @@ for (const width of [360, 390, 768] as const) {
     await eventually(() => fx.page.locator('#mrTitle').inputValue(), MR_TITLE);
     assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#scrMr .form2', '#mrMain', '#mrSide', '#mrActions']), []);
     await jobTabsFit(fx, width);
-    const tabs = fx.page.locator('#jhead').getByRole('tablist', { name: 'Job screens' });
+    const tabs = fx.page.locator('#jhead').getByRole('tablist', { name: 'Ticket screens' });
     await tabs.getByRole('tab', { name: 'Changes' }).click();
     await eventually(() => fx.page.locator('#tlist .trow').count(), 3);
     await tabs.getByRole('tab', { name: 'Merge request' }).click();
@@ -792,7 +792,7 @@ for (const width of [360, 390, 768, 1200] as const) {
     await fx.open(`${WS}/${JOBS.ready}`);
     await fx.page.locator('#ready-handover-why').waitFor();
     const parts = fx.page.locator('#ready-panel > *');
-    assert.deepEqual(await parts.allTextContents(), ['Ready to push', 'Review the merge request', 'Ask for a change', reason, 'Hand over to my checkout']);
+    assert.deepEqual(await parts.allTextContents(), ['Review', 'Review the merge request', 'Ask for a change', reason, 'Hand over to my checkout']);
     const boxes = await parts.evaluateAll((nodes) => nodes.map((node) => {
       const { y, height } = node.getBoundingClientRect();
       return { middle: y + height / 2, height, button: node.classList.contains('btn'), cut: node.scrollWidth > node.clientWidth && getComputedStyle(node).overflowX !== 'visible' };

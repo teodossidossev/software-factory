@@ -49,7 +49,7 @@ const SETTLE_CHOICE = `${SETTLE_LABELS.accept} or ${SETTLE_LABELS.fix}`;
 const STOPS = {
   decision_requested: {
     reason: 'Waiting for a decision', button: () => 'Decide in the CLI',
-    sentence: (job: JobRow) => `Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}. Answer it with sf decision resolve, or abort the job.`,
+    sentence: (job: JobRow) => `Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}. Answer it with sf decision resolve, or abort the ticket.`,
   },
   simplify_offered: {
     reason: 'Simplification offered', button: () => 'Skip',
@@ -79,7 +79,7 @@ const STOPS = {
   },
   gate_budget: {
     reason: 'Codex token budget used up', button: () => 'Decide',
-    sentence: (job: JobRow) => `The Codex gate used the token budget of this change. Tell it to go on (a new budget), ${claudeOn(job) ? "accept the change with Claude's clean review" : 'accept the change, which no reviewer passed'}, or tell the Implementer what to do.`,
+    sentence: (job: JobRow) => `The Codex check used the token budget of this change. Tell it to go on (a new budget), ${claudeOn(job) ? "accept the change with Claude's clean review" : 'accept the change, which no reviewer passed'}, or tell the Implementer what to do.`,
   },
   iteration_limit: {
     reason: 'Fix round limit reached', button: () => 'Give a direction',
@@ -107,37 +107,37 @@ const STOPS = {
   },
   max_turns: {
     reason: 'Turn limit reached', button: () => 'Tell it to go on',
-    sentence: (job: JobRow) => `The Implementer used all its turns on iteration ${shownIteration(job)}. Tell it to go on.`,
+    sentence: (job: JobRow) => `The Implementer used all its turns on round ${shownIteration(job)}. Tell it to go on.`,
   },
   gate_failed: {
     reason: 'Codex gate gave no verdict', button: () => 'Decide',
-    sentence: (job: JobRow) => `The Codex gate stopped without a verdict. ${claudeOn(job) ? "Accept with Claude's clean review" : 'Accept the change, which no reviewer passed'}, or tell the Implementer to go on.`,
+    sentence: (job: JobRow) => `The Codex check stopped without a verdict. ${claudeOn(job) ? "Accept with Claude's clean review" : 'Accept the change, which no reviewer passed'}, or tell the Implementer to go on.`,
   },
   review_failed: {
     reason: 'Claude review could not run', button: () => 'Retry review',
-    sentence: (job: JobRow) => `The Claude review of iteration ${shownIteration(job)} could not run. Retry it.`,
+    sentence: (job: JobRow) => `Claude's review of round ${shownIteration(job)} could not run. Retry it.`,
   },
   own_step_failed: {
     reason: 'Workflow step failed', button: () => 'Retry',
-    sentence: (job: JobRow) => firstLine(job.error?.message) || 'The workflow step failed. Retry it, or abort the job.',
+    sentence: (job: JobRow) => firstLine(job.error?.message) || 'The workflow step failed. Retry it, or abort the ticket.',
   },
   own_command_failed: {
     reason: 'Workflow command failed', button: () => 'Retry',
-    sentence: (job: JobRow) => job.error?.message || 'The step\'s command failed. Retry or abort the job.',
+    sentence: (job: JobRow) => job.error?.message || 'The step\'s command failed. Retry or abort the ticket.',
   },
   own_command_unknown: {
     reason: 'Workflow command has no result', button: () => 'Retry',
-    sentence: (job: JobRow) => job.error?.message || 'Nobody knows what the step\'s command did. Check that, then retry or abort the job.',
+    sentence: (job: JobRow) => job.error?.message || 'Nobody knows what the step\'s command did. Check that, then retry or abort the ticket.',
   },
   serve_restarted: {
     reason: 'Interrupted by a restart', button: () => 'Tell it to go on',
-    sentence: (job: JobRow) => `sf serve restarted while iteration ${shownIteration(job)} ran. Tell the Implementer to go on.`,
+    sentence: (job: JobRow) => `sf serve restarted while round ${shownIteration(job)} ran. Tell the Implementer to go on.`,
   },
   mr_serve_restarted: {
     reason: 'MR preparation interrupted', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),
     sentence: (job: JobRow) => (retryOn(job)
-      ? 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.'
-      : 'The MR preparation was interrupted. Tell the Implementer to go on: the iteration is reviewed again and the MR is prepared again.'),
+      ? 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the round again.'
+      : 'The MR preparation was interrupted. Tell the Implementer to go on: the round is reviewed again and the MR is prepared again.'),
   },
   usage_limit: {
     reason: 'Usage limit reached', button: () => 'Tell it to go on',
@@ -163,10 +163,10 @@ const STOPS = {
     reason: 'Agent sign-in required', button: (job: JobRow) => (job.early_step === true ? 'Retry' : 'Tell it to go on'),
     sentence: (job: JobRow) => (job.early_step === true ? 'Sign in to the agent on this machine, then retry the step.' : 'Sign in to the agent on this machine, then tell it to go on.'),
   },
-  // Match the labels and message in src/execution/workflow-skill-launch.ts.
+  // Match the labels in src/execution/workflow-skill-launch.ts, and its message but for the page's word "ticket".
   skill_unavailable: {
     reason: 'Pinned skill unavailable', button: () => 'Open the job',
-    sentence: () => 'A skill pinned to this job is missing or corrupt. Restart with the current selection, or abort.',
+    sentence: () => 'A skill pinned to this ticket is missing or corrupt. Restart with the current selection, or abort.',
   },
   workflow_route_unsupported: {
     reason: 'Workflow cannot go on', button: () => 'Restart or abort',
@@ -195,11 +195,11 @@ const STOPS = {
   },
   design_proof_required: {
     reason: 'Design proof required', button: () => 'Restart or abort',
-    sentence: (job: JobRow) => firstLine(job.error?.message) || 'The delivery needs a passing design review of its exact change. Restart or abort the job.',
+    sentence: (job: JobRow) => firstLine(job.error?.message) || 'The delivery needs a passing design review of its exact change. Restart or abort the ticket.',
   },
   publish_failed: {
     reason: 'Iteration not published', button: () => 'Tell it to go on',
-    sentence: (job: JobRow) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}. Tell it to go on to try again.`,
+    sentence: (job: JobRow) => `The factory could not publish the Report and Patch of round ${shownIteration(job)}. Tell it to go on to try again.`,
   },
   mr_conflict: {
     reason: 'Rebase conflict', button: () => 'Tell it how',
@@ -207,7 +207,7 @@ const STOPS = {
   },
   tool_stalled: {
     reason: 'Command hung', button: () => 'Tell it how',
-    sentence: (job: JobRow) => `A command of the Implementer hung twice in iteration ${shownIteration(job)}. Tell it how to go on, or abort.`,
+    sentence: (job: JobRow) => `A command of the Implementer hung twice in round ${shownIteration(job)}. Tell it how to go on, or abort.`,
   },
   implementer_question: {
     reason: 'Question for you before any change', button: () => 'Answer',
@@ -228,12 +228,12 @@ const STOPS = {
   mr_failed: {
     reason: 'MR preparation failed', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),
     sentence: (job: JobRow) => (retryOn(job)
-      ? `The MR preparation failed${said(job)}. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.`
-      : `The MR preparation failed${said(job)}. Tell the Implementer to go on (the iteration is reviewed again), or abort.`),
+      ? `The MR preparation failed${said(job)}. Retry prepares the MR again without a new review; Tell it to go on reviews the round again.`
+      : `The MR preparation failed${said(job)}. Tell the Implementer to go on (the round is reviewed again), or abort.`),
   },
   fetch_failed: {
     reason: 'Fetch failed', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),
-    sentence: (job: JobRow) => `Git could not fetch ${job.base} from origin after the clean review. ${retryOn(job) ? 'Retry when the network is back.' : 'Tell the Implementer to go on when the network is back (the iteration is reviewed again).'}`,
+    sentence: (job: JobRow) => `Git could not fetch ${job.base} from origin after the clean review. ${retryOn(job) ? 'Retry when the network is back.' : 'Tell the Implementer to go on when the network is back (the round is reviewed again).'}`,
   },
   guard_hit: {
     reason: 'Guard stopped the MR', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it how'),
@@ -253,7 +253,7 @@ const STOPS = {
   },
   other: {
     reason: 'Stopped', button: () => 'Open the job',
-    sentence: (job: JobRow) => `The job stopped${said(job)}. Tell the Implementer what to do, or abort.`,
+    sentence: (job: JobRow) => `The ticket stopped${said(job)}. Tell the Implementer what to do, or abort.`,
   },
 };
 interface StopWords {
@@ -285,18 +285,18 @@ const orNothing = (text: string): string => (text === '' ? '' : `${text}.`);
 const headlineSays = (): string => '';
 const FIX_HERE = (): string => 'Fix it on this machine.';
 const PREPARE_AGAIN = (): string => 'Prepares the MR again without a new review.';
-const REVIEW_AGAIN = (): string => 'The Implementer works on from here, and the iteration is reviewed again.';
+const REVIEW_AGAIN = (): string => 'The Implementer works on from here, and the round is reviewed again.';
 const ACCEPT_UNREVIEWED = (job: JobRow): string => (claudeOn(job) ? "Goes on to the merge request with Claude's clean review." : 'Goes on to the merge request with the change, which no reviewer passed.');
 // Restart and Abort are in the Job menu, so the card names only the ones that are there.
 function jobMenuWays(job: JobRow, how = ''): string {
-  const ways = [offers(job, 'restart') ? `restart the job${how}` : '', offers(job, 'abort') ? 'abort it' : ''].filter((way) => way !== '').join(', or ');
+  const ways = [offers(job, 'restart') ? `restart the ticket${how}` : '', offers(job, 'abort') ? 'abort it' : ''].filter((way) => way !== '').join(', or ');
   return ways === '' ? '' : `In Job ▾: ${ways}.`;
 }
 
 const CARD_WORDS = {
   decision_requested: {
     happened: (job) => `Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}.`,
-    first: () => 'Answer it with sf decision resolve, or abort the job.',
+    first: () => 'Answer it with sf decision resolve, or abort the ticket.',
   },
   simplify_offered: {
     happened: (job) => (stopCount(job) !== null && typeof job.stop?.saves_lines === 'number'
@@ -317,7 +317,7 @@ const CARD_WORDS = {
     },
   },
   gate_budget: {
-    happened: () => 'The Codex gate used the token budget of this change.',
+    happened: () => 'The Codex check used the token budget of this change.',
     effects: { accept: ACCEPT_UNREVIEWED, goon: () => 'The Implementer works on from here, with a new budget.' },
   },
   iteration_limit: {
@@ -344,13 +344,13 @@ const CARD_WORDS = {
     effects: { accept: () => 'Goes on to the merge request without e2e specs.' },
   },
   builds_on_not_ready: { happened: (job) => `The MR preparation waits for the part this one builds on${said(job)}.` },
-  max_turns: { happened: (job) => `The Implementer used all its turns on iteration ${shownIteration(job)}.` },
-  gate_failed: { happened: () => 'The Codex gate stopped without a verdict.', effects: { accept: ACCEPT_UNREVIEWED } },
-  review_failed: { happened: (job) => `The Claude review of iteration ${shownIteration(job)} could not run.` },
+  max_turns: { happened: (job) => `The Implementer used all its turns on round ${shownIteration(job)}.` },
+  gate_failed: { happened: () => 'The Codex check stopped without a verdict.', effects: { accept: ACCEPT_UNREVIEWED } },
+  review_failed: { happened: (job) => `Claude's review of round ${shownIteration(job)} could not run.` },
   own_step_failed: { happened: (job) => firstLine(job.error?.message) || 'The workflow step failed.' },
   own_command_failed: { happened: (job) => job.error?.message || "The step's command failed." },
   own_command_unknown: { happened: (job) => job.error?.message || 'Nobody knows what the step’s command did.', first: () => 'Check what the command did.' },
-  serve_restarted: { happened: (job) => `sf serve restarted while iteration ${shownIteration(job)} ran.` },
+  serve_restarted: { happened: (job) => `sf serve restarted while round ${shownIteration(job)} ran.` },
   mr_serve_restarted: { happened: () => 'The MR preparation was interrupted.', effects: { retry: PREPARE_AGAIN, goon: REVIEW_AGAIN } },
   usage_limit: {
     happened: (job) => `The Claude usage limit was reached${resetTime(job) !== null ? `; it resets at ${resetTime(job)}` : ''}.`,
@@ -358,13 +358,13 @@ const CARD_WORDS = {
   },
   session_failed: {
     happened: (job) => `The Implementer's session failed${said(job)}.`,
-    aside: (job) => (offers(job, 'restart') ? 'You can also restart the job in Job ▾.' : ''),
+    aside: (job) => (offers(job, 'restart') ? 'You can also restart the ticket in Job ▾.' : ''),
   },
   sandbox_unavailable: { happened: (job) => `The Implementer's sandbox could not start${said(job)}.`, first: FIX_HERE },
   workflow_question: { happened: (job) => STOPS.workflow_question.sentence(job) },
   workflow_edge_question: { happened: (job) => STOPS.workflow_edge_question.sentence(job) },
   workflow_auth_refresh_required: { happened: headlineSays, first: () => 'Sign in to the agent on this machine.' },
-  skill_unavailable: { happened: () => 'A skill pinned to this job is missing or corrupt.', aside: (job) => jobMenuWays(job, ' with the current selection') },
+  skill_unavailable: { happened: () => 'A skill pinned to this ticket is missing or corrupt.', aside: (job) => jobMenuWays(job, ' with the current selection') },
   workflow_route_unsupported: { happened: (job) => firstLine(job.error?.message), aside: (job) => jobMenuWays(job) },
   workflow_sandbox_unavailable: { happened: () => 'The workflow command sandbox could not start.', first: FIX_HERE },
   sandbox_integrity_changed: {
@@ -375,11 +375,11 @@ const CARD_WORDS = {
   hook_failed: { happened: headlineSays, first: () => 'Check the hook configuration.', aside: (job) => jobMenuWays(job) },
   design_proof_required: { happened: (job) => firstLine(job.error?.message) || 'The delivery needs a passing design review of its exact change.', aside: (job) => jobMenuWays(job) },
   publish_failed: {
-    happened: (job) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}.`,
+    happened: (job) => `The factory could not publish the Report and Patch of round ${shownIteration(job)}.`,
     effects: { goon: () => 'The Implementer works on from here, and the factory tries to publish again.' },
   },
   mr_conflict: { happened: (job) => `The change conflicts with ${job.base}.` },
-  tool_stalled: { happened: (job) => `A command of the Implementer hung twice in iteration ${shownIteration(job)}.` },
+  tool_stalled: { happened: (job) => `A command of the Implementer hung twice in round ${shownIteration(job)}.` },
   // The message is the question, so all of it stands there.
   implementer_question: { happened: (job) => job.error?.message?.trim() || STOPS.implementer_question.sentence() },
   mr_text_missing: { happened: (job) => `The Implementer's MR text is missing or breaks a rule${said(job)}.`, aside: () => 'Tell the Implementer to write it again.' },
@@ -401,7 +401,7 @@ const CARD_WORDS = {
   worktree_remove_failed: { happened: (job) => `The branch is prepared, but its worktree could not be removed${said(job)}.`, first: () => 'Remove it by hand.' },
   mr_push_failed: { happened: (job) => `The push of ${job.branch} failed${said(job)}.`, first: () => 'Fix the cause.' },
   mr_push_protected: { happened: (job) => `The factory never pushes to ${job.branch}.`, first: () => 'Rename the branch on the Merge request screen, or abort.' },
-  other: { happened: (job) => `The job stopped${said(job)}.` },
+  other: { happened: (job) => `The ticket stopped${said(job)}.` },
 } satisfies Readonly<Record<keyof typeof STOPS, CardWords>>;
 
 // The usual line of a choice. Buttons of one action can have different labels, so the label decides first.
@@ -448,7 +448,7 @@ const REFUSED_LAUNCHES: ReadonlyArray<{ cause: string; fixHere: boolean }> = [
   { cause: 'The workflow command sandbox could not start.', fixHere: true },
   { cause: 'The workflow builtin lacks the required capability.', fixHere: false },
 ];
-const RETRY_OR_STOP = (job: JobRow): string => `the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the job.`;
+const RETRY_OR_STOP = (job: JobRow): string => `the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the ticket.`;
 
 // The words of the recorded code and message, wherever the job stands.
 function codeWords(job: JobRow): CardWords {
@@ -460,7 +460,7 @@ function codeWords(job: JobRow): CardWords {
   const step = ownStepOf(job.stop_code, message);
   if (step !== undefined) {
     return {
-      happened: () => `The step ${wpHuman(step)} could not run on iteration ${shownIteration(job)}.`,
+      happened: () => `The step ${wpHuman(step)} could not run on round ${shownIteration(job)}.`,
       effects: { say: () => 'The Implementer gets your words and works on, and the reviews follow without the step.' },
     };
   }
@@ -492,10 +492,10 @@ const WORKFLOW_SANDBOX: Readonly<Record<'native' | 'request', StopWords>> = {
   },
   request: {
     reason: 'Workflow agent sandbox could not start', button: () => 'Decide in the CLI',
-    sentence: (job: JobRow) => `${WORKFLOW_SANDBOX_STOP}. Answer the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the job.`,
+    sentence: (job: JobRow) => `${WORKFLOW_SANDBOX_STOP}. Answer the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the ticket.`,
   },
 };
-// The stops at a step after Implement share review_failed with the Claude review. Their messages end with
+// The stops at a step after Implement share review_failed with Claude's review. Their messages end with
 // what Retry review and a message do there, and an error can stand before that on lines of its own. Keep
 // the first one in sync with ownStepFailed in src/own-step-result.ts, and the others with answerNext in
 // src/execution/reader-fix.ts.
@@ -554,7 +554,7 @@ function ownStepWords(code: unknown, message: unknown): StopWords | undefined {
   const name = wpHuman(id);
   return {
     reason: `${name} could not run`, button: () => 'Retry step',
-    sentence: (job: JobRow) => `The step ${name} could not run on iteration ${shownIteration(job)}. Retry it, or send a message to go on without it.`,
+    sentence: (job: JobRow) => `The step ${name} could not run on round ${shownIteration(job)}. Retry it, or send a message to go on without it.`,
   };
 }
 // When stop codes are shared, use the message to identify own-step and workflow sandbox stops.
@@ -570,8 +570,16 @@ function stopEntry(code: unknown, message?: unknown): StopWords {
   if (code === 'tests_unavailable' && typeof message === 'string' && isNoTestCommand(message)) {
     return NO_TEST_WORDS;
   }
-  return isStopCode(code) ? STOPS[code] : STOPS.other;
+  const words = isStopCode(code) ? STOPS[code] : STOPS.other;
+  const reason = typeof code === 'string' && Object.hasOwn(PAGE_REASONS, code) ? PAGE_REASONS[code] : undefined;
+  return reason === undefined ? words : { ...words, reason };
 }
+// The reasons that the Board and a ticket's page say in their own words. Workflows shows those of STOPS.
+const PAGE_REASONS: Readonly<Record<string, string>> = {
+  gate_failed: 'Codex check gave no verdict', review_failed: "Claude's review could not run", publish_failed: 'Round not published',
+};
+// The reason of a code alone, for stops whose messages differ.
+const stopReason = (code: unknown): string => stopEntry(code).reason;
 function workflowSandboxOf(code: unknown, message: unknown): keyof typeof WORKFLOW_SANDBOX | undefined {
   const refused = typeof message === 'string' && message.startsWith(WORKFLOW_SANDBOX_STOP);
   return !refused ? undefined : code === 'sandbox_unavailable' ? 'native' : code === 'decision_requested' ? 'request' : undefined;
@@ -614,15 +622,26 @@ const actionResult = (result: unknown): ActionResult => (result !== null && type
 const withNote = (text: string, note: string | undefined): string => (typeof note === 'string' && note.trim() !== '' ? `${text} ${note}` : text);
 const RESULTS_STAY = 'Its results stay in Stats, under Tickets.';
 
+// The state that an action left, in the words of the head. The answer's own error tells a question from
+// another stop. Without one a stop only says that it waits: the stop before the action is not this one.
+function stateWords({ state: left, error }: ActionResult): string {
+  if (left === 'needs_human' && error) {
+    return QUESTION_STOPS.includes(error.code) ? 'Answer' : 'Decide';
+  }
+  return left === undefined ? 'not known' : STATE_HEAD[left] ?? left;
+}
+const STEP_WORDS: Readonly<Record<string, string>> = { review: "Claude's review", gate: 'the Codex check' };
+const stepWords = (step: string): string => STEP_WORDS[step] ?? `the ${step}`;
+
 // A successful HTTP response can report a failed job action.
 function describeOutcome(action: string, result: unknown, earlyStep: boolean): Outcome {
   const data = actionResult(result);
   const detail = data.error ? `${data.error.code}: ${data.error.message}` : '';
   if (action === 'archive' && data.completed === true) {
-    return { level: 'ok', text: withNote(`Archived the job's record in ${data.archived ?? 'the state directory'}. ${RESULTS_STAY}`, data.completion_note) };
+    return { level: 'ok', text: withNote(`Archived the ticket's record in ${data.archived ?? 'the state directory'}. ${RESULTS_STAY}`, data.completion_note) };
   }
   if (action === 'archive') {
-    return { level: 'ok', text: `Archived: the job left the list (its history is in ${data.archived ?? 'the state directory'}); the branch ${data.branch ?? ''} is untouched.` };
+    return { level: 'ok', text: `Archived: the ticket left the board (its history is in ${data.archived ?? 'the state directory'}); the branch ${data.branch ?? ''} is untouched.` };
   }
   if (action === 'approve') {
     if (data.state === 'pushed') {
@@ -634,19 +653,19 @@ function describeOutcome(action: string, result: unknown, earlyStep: boolean): O
     if (data.state === 'needs_human' || (data.state === 'handed_over' && data.error)) {
       return { level: 'error', text: `Not pushed: the push failed (${detail || 'no details'}). Fix it, then approve again.` };
     }
-    return { level: 'warn', text: `Not pushed: the job is ${data.state}${detail ? ` (${detail})` : ''}.` };
+    return { level: 'warn', text: `Not pushed: the state is ${stateWords(data)}${detail ? ` (${detail})` : ''}.` };
   }
   if (action === 'handover') {
-    return { level: 'ok', text: `Handed over: ${data.branch} is checked out in your checkout with the job's changes as Local Changes and the commit message prefilled.` };
+    return { level: 'ok', text: `Handed over: ${data.branch} is checked out in your checkout with the ticket's changes as Local Changes and the commit message prefilled.` };
   }
   if (action === 'takeback') {
-    return { level: 'ok', text: `Taken back: your checkout is back where it was; ${data.branch} waits for you to approve (state ${data.state}).` };
+    return { level: 'ok', text: `Taken back: your checkout is back where it was; ${data.branch} waits for you to approve (state ${stateWords(data)}).` };
   }
   if (action === 'handed-done') {
-    return { level: 'ok', text: `Pushed by you: ${data.branch} is on origin${typeof data.commit === 'string' ? ` at ${data.commit.slice(0, 12)}` : ''}; the job is ${data.state}.` };
+    return { level: 'ok', text: `Pushed by you: ${data.branch} is on origin${typeof data.commit === 'string' ? ` at ${data.commit.slice(0, 12)}` : ''} (state ${stateWords(data)}).` };
   }
   if (action === 'merged-archive') {
-    return { level: 'ok', text: `Merged and archived: the job left the board (its history is in ${data.archived ?? 'the state directory'}); the branch ${data.branch ?? ''} is untouched.` };
+    return { level: 'ok', text: `Merged and archived: the ticket left the board (its history is in ${data.archived ?? 'the state directory'}); the branch ${data.branch ?? ''} is untouched.` };
   }
   if (action === 'mr-create') {
     if (data.mr !== null && typeof data.mr === 'object') {
@@ -654,12 +673,12 @@ function describeOutcome(action: string, result: unknown, earlyStep: boolean): O
       return { level: 'ok', text: `${pushed}Merge request #${data.mr.number} ${data.mr.reused === true ? 'was already open; reused' : 'opened'}:`, link: data.mr.url };
     }
     if (data.state === 'pushed' && data.error) {
-      return { level: 'error', text: `Pushed ${data.branch}, but the merge request was not opened (${detail}). Fix it, then create the merge request again.` };
+      return { level: 'error', text: `Pushed ${data.branch}, but the merge request was not opened (${detail}). Fix it, then use Open merge request again.` };
     }
     if (data.state === 'needs_human' || (data.state === 'handed_over' && data.error)) {
       return { level: 'error', text: `Not pushed: the push failed (${detail || 'no details'}). Fix it, then try again.` };
     }
-    return { level: 'warn', text: `No merge request: the job is ${data.state}${detail ? ` (${detail})` : ''}.` };
+    return { level: 'warn', text: `No merge request: the state is ${stateWords(data)}${detail ? ` (${detail})` : ''}.` };
   }
   if (action === 'mr-merge') {
     const commit = typeof data.mr?.merge_commit === 'string' ? ` (merge commit ${data.mr.merge_commit.slice(0, 12)})` : '';
@@ -670,71 +689,71 @@ function describeOutcome(action: string, result: unknown, earlyStep: boolean): O
     return text !== '' ? { level: 'ok', text } : { level: 'warn', text: 'The host said nothing of the merge request.' };
   }
   if (action === 'review') {
-    return { level: 'ok', text: `The review of iteration ${data.iteration} runs again (state ${data.state}).` };
+    return { level: 'ok', text: `The review of round ${data.iteration} runs again (state ${stateWords(data)}).` };
   }
   if (action === 'last-review-dismiss' && typeof data.dismissed === 'number') {
     return { level: 'ok', text: `Dismissed ${counted(data.dismissed, 'comment')} of the last review.` };
   }
   if (action === 'screenshots-confirm') {
-    return { level: 'ok', text: 'Screenshots confirmed: automatic landing may merge this job once nothing else holds it.' };
+    return { level: 'ok', text: 'Screenshots confirmed: automatic landing may merge this ticket once nothing else holds it.' };
   }
   if (action === 'retry') {
-    return { level: 'ok', text: earlyStep ? 'The workflow step runs again.' : `MR preparation runs again (state ${data.state}).` };
+    return { level: 'ok', text: earlyStep ? 'The workflow step runs again.' : `MR preparation runs again (state ${stateWords(data)}).` };
   }
   if (action === 'answer') {
     return { level: 'ok', text: data.state === 'needs_human' ? 'Answered. The workflow waits for you again.' : 'Answered. The workflow goes on.' };
   }
   if (action === 'accept') {
-    return { level: 'ok', text: `Accepted over the gate: the factory prepares the MR of iteration ${data.iteration} (state ${data.state}).` };
+    return { level: 'ok', text: `Accepted: the factory prepares the MR of round ${data.iteration} (state ${stateWords(data)}).` };
   }
   if (action === 'settle' && data.id === undefined) {
     // A batch settlement omits the finding ID.
-    return { level: 'ok', text: data.state === 'working' ? 'Sent: the Implementer works on the fixes you chose; the findings left are accepted risks.' : `Settled: the findings left are accepted risks (state ${data.state}).` };
+    return { level: 'ok', text: data.state === 'working' ? 'Sent: the Implementer works on the fixes you chose; the findings left are accepted risks.' : `Settled: the findings left are accepted risks (state ${stateWords(data)}).` };
   }
   if (action === 'settle') {
     const status = data.status === 'accepted_risk' ? 'accepted as a risk' : data.status === 'user_fix' ? 'to be fixed' : data.status;
     const waiting = Array.isArray(data.waiting) ? data.waiting : [];
     return waiting.length > 0
       ? { level: 'ok', text: `Settled ${data.id}: ${status}. Still to settle: ${waiting.join(', ')}.` }
-      : { level: 'ok', text: `Settled ${data.id}: ${status} (state ${data.state}).` };
+      : { level: 'ok', text: `Settled ${data.id}: ${status} (state ${stateWords(data)}).` };
   }
   if (action === 'pause') {
     if (data.state === 'paused' && data.step === 'workflow_step') {
-      return { level: 'ok', text: `Paused during the workflow step: nothing of the job runs; the worktree and the branch ${data.branch} stay. Resume goes on from there.` };
+      return { level: 'ok', text: `Paused during the workflow step: nothing of the ticket runs; the worktree and the branch ${data.branch} stay. Resume goes on from there.` };
     }
     return data.state === 'paused'
-      ? { level: 'ok', text: `Paused${data.step ? ` during the ${data.step}` : ''}: nothing of the job runs; the worktree, the branch ${data.branch} and the session stay.` }
-      : { level: 'warn', text: `Not paused: the step had ended as the job stopped; the job is ${data.state}.` };
+      ? { level: 'ok', text: `Paused${data.step ? ` during ${stepWords(data.step)}` : ''}: nothing of the ticket runs; the worktree, the branch ${data.branch} and the session stay.` }
+      : { level: 'warn', text: `Not paused: the step had ended as the ticket stopped (state ${stateWords(data)}).` };
   }
   if (action === 'resume') {
     if (data.step === 'workflow_step' || data.state === 'running_step') return { level: 'ok', text: 'Resumed the workflow step.' };
     // Paused MR preparation returns no step name. A usage-limit park returns the interrupted step.
-    // Both replay with the saved Task copy and report any edits without applying them.
+    // Both replay with the saved copy of the plan and report any edits without applying them.
     // Recovery can stop the job again before the reply.
     const paused = data.step === null && !['awaiting_review', 'working'].includes(String(data.state));
     const mrStep = paused ? 'MR preparation' : ({ mr_text: 'the MR text turn', mr_rebase: 'the rebase of MR preparation', move_rebase: 'the move onto the base' } as Record<string, string>)[String(data.step)];
-    const changed = data.task_changed !== true ? '' : mrStep !== undefined ? ` The Task file changed while the job was ${paused ? 'paused' : 'parked'}; MR preparation uses the previous copy.` : ' The changed Task file went with it.';
-    if (mrStep !== undefined) return data.state === 'working' ? { level: 'ok', text: `Resumed: ${mrStep} went on, and the Implementer works on the Fix saved for it.${changed}` } : ['preparing_mr', 'awaiting_review', 'ready_for_human_review', 'handed_over'].includes(String(data.state)) ? { level: 'ok', text: `Resumed: ${mrStep} ${paused ? 'goes on at the step that was cut off' : 'runs again'}.${changed}` } : { level: 'warn', text: `Resumed, but ${mrStep} stopped again; the job is ${data.state}.${changed}` };
+    const changed = data.task_changed !== true ? '' : mrStep !== undefined ? ` The plan changed while the ticket was ${paused ? 'paused' : 'parked'}; MR preparation uses the previous copy.` : ' The changed plan went with it.';
+    if (mrStep !== undefined) return data.state === 'working' ? { level: 'ok', text: `Resumed: ${mrStep} went on, and the Implementer works on the Fix saved for it.${changed}` } : ['preparing_mr', 'awaiting_review', 'ready_for_human_review', 'handed_over'].includes(String(data.state)) ? { level: 'ok', text: `Resumed: ${mrStep} ${paused ? 'goes on at the step that was cut off' : 'runs again'}.${changed}` } : { level: 'warn', text: `Resumed, but ${mrStep} stopped again (state ${stateWords(data)}).${changed}` };
     return data.step === 'turn' || data.state === 'working'
-      ? { level: 'ok', text: `Resumed: the Implementer goes on with iteration ${Number(data.iteration) + 1}.${changed}` }
-      : { level: 'ok', text: `Resumed: ${data.step ? `the ${data.step} of iteration ${data.iteration} runs again` : `the job awaits review of iteration ${data.iteration}`}.${changed}` };
+      ? { level: 'ok', text: `Resumed: the Implementer goes on with round ${Number(data.iteration) + 1}.${changed}` }
+      : { level: 'ok', text: `Resumed: ${data.step ? `${stepWords(data.step)} of round ${data.iteration} runs again` : `the ticket awaits review of round ${data.iteration}`}.${changed}` };
   }
   if (action === 'restart') {
     const kept = Array.isArray(data.kept) && data.kept.length > 0 ? ` ${data.kept.length === 1 ? '1 file' : `${data.kept.length} files`} of the old worktree ${data.kept.length === 1 ? 'was' : 'were'} copied in.` : '';
     const branch = typeof data.branch_deleted === 'string' ? ` The old branch ${data.branch_deleted} was deleted.` : '';
-    return { level: 'ok', text: `Restarted on ${data.branch} from the current Task file (the old job is in ${data.archived}).${branch}${kept}` };
+    return { level: 'ok', text: `Restarted on ${data.branch} from the current plan (the old record is in ${data.archived}).${branch}${kept}` };
   }
   if (action === 'abort') {
     if (data.error) {
-      return { level: 'error', text: `The job ended (${data.state}), but discard failed: ${detail} The discard may be partial: look at the branch ${data.branch} and the worktree by hand before relying on either.` };
+      return { level: 'error', text: `The ticket ended (state ${stateWords(data)}), but discard failed: ${detail} The discard may be partial: look at the branch ${data.branch} and the worktree by hand before relying on either.` };
     }
     return data.discarded === true
       ? { level: 'ok', text: `Aborted; the branch ${data.branch}, its worktree and its changes were removed.` }
       : { level: 'ok', text: `Aborted; the branch ${data.branch} stays${typeof data.worktree === 'string' ? ` with its worktree ${data.worktree}` : ''}.` };
   }
   return data.queued === true
-    ? { level: 'ok', text: `Queued: the message runs after the current turn ends (state ${data.state}); it has not run yet.` }
-    : { level: 'ok', text: `Sent: the Implementer is working on it (state ${data.state}).` };
+    ? { level: 'ok', text: `Queued: the message runs after the current turn ends (state ${stateWords(data)}); it has not run yet.` }
+    : { level: 'ok', text: `Sent: the Implementer is working on it (state ${stateWords(data)}).` };
 }
 
 const DONE_TEXT: Readonly<Record<string, string>> = {
@@ -747,5 +766,5 @@ const DONE_TEXT: Readonly<Record<string, string>> = {
 
 function doneText(action: string, result: unknown): string {
   const data = actionResult(result);
-  return action === 'archive' && data.completed === true ? withNote(`Archived the job's record. ${RESULTS_STAY}`, data.completion_note) : DONE_TEXT[action] ?? 'Done';
+  return action === 'archive' && data.completed === true ? withNote(`Archived the ticket's record. ${RESULTS_STAY}`, data.completion_note) : DONE_TEXT[action] ?? 'Done';
 }

@@ -323,9 +323,9 @@ test('the dashboard\'s card splits the words of the login hold, the sandbox refu
     [WORKFLOW_AUTH_REFRESH_REQUIRED, 'x', ['goon', 'abort'], AUTH_REFRESH_REASON, '', 'Sign in to the agent on this machine.', null],
     ['sandbox_unavailable', native, ['goon', 'abort'], 'Workflow agent sandbox could not start', native, 'Fix it on this machine.', null],
     ['decision_requested', native, ['abort'], 'Workflow agent sandbox could not start', `${WORKFLOW_SANDBOX_STOP}.`,
-      'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the job.', null],
+      'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the ticket.', null],
     ['sandbox_unavailable', 'bwrap was not found.', ['goon', 'abort'], 'Sandbox unavailable', 'The Implementer\'s sandbox could not start: bwrap was not found.', 'Fix it on this machine.', null],
-    [SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE, ['restart', 'abort'], SKILL_UNAVAILABLE_REASON, 'A skill pinned to this job is missing or corrupt.', null, 'In Job ▾: restart the job with the current selection, or abort it.'],
+    [SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE, ['restart', 'abort'], SKILL_UNAVAILABLE_REASON, 'A skill pinned to this ticket is missing or corrupt.', null, 'In Job ▾: restart the ticket with the current selection, or abort it.'],
   ];
   for (const [code, message, actions, ...said] of rows) {
     assert.deepEqual([...parts(code, message, actions)], said, `${code}: ${message}`);
@@ -1359,7 +1359,7 @@ test('the skill hold publishes its native stop (Restart or Abort, ungrouped, no 
   const source = await readFile(new URL('../../web/stop-words.ts', import.meta.url), 'utf8');
   const entry = /^ {2}skill_unavailable: \{\n {4}reason: '([^']+)', button: \(\) => '([^']+)',\n {4}sentence: \(\) => '([^']+)',$/m.exec(source);
   assert.ok(entry !== null, 'web/stop-words.ts has the skill hold\'s words');
-  assert.deepEqual(entry.slice(1), [SKILL_UNAVAILABLE_REASON, SKILL_UNAVAILABLE_BUTTON, SKILL_UNAVAILABLE_MESSAGE]);
+  assert.deepEqual(entry.slice(1), [SKILL_UNAVAILABLE_REASON, SKILL_UNAVAILABLE_BUTTON, SKILL_UNAVAILABLE_MESSAGE.replace('this job', 'this ticket')]);
   assert.deepEqual([SKILL_UNAVAILABLE_REASON, SKILL_UNAVAILABLE_BUTTON], ['Pinned skill unavailable', 'Open the job']);
   // Every command a runner applies is refused at the hold, before the workflow routes it.
   const applied: string[] = [];

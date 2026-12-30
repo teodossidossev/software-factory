@@ -232,8 +232,8 @@ test('changes client: keys: Up and Down move, Left and Right close, open and go 
 test('changes client: side-by-side and unified rows with the changed words, Before and After, the fold and unfold, Collapse unchanged; the layout is kept', async () => {
   const stored = new Map<string, string>();
   const page = await openChanges(job('awaiting_review'), (path) => api(path), '/changes', { localStorage: storageOf(stored) });
-  // README.md, side by side: Before (main), After (iteration 3); the changed word highlighted.
-  assert.deepEqual(notes(page), ['Before (main)After (iteration 3)']);
+  // README.md, side by side: Before (main), After (round 3); the changed word highlighted.
+  assert.deepEqual(notes(page), ['Before (main)After (round 3)']);
   assert.deepEqual(page.$('dbody').querySelectorAll('.dnote span').length, 2);
   const [same, changed] = diffRows(page);
   assert.deepEqual(same!.children.map((cell) => [(cell as FakeElement).className, cell.textContent]), [['ln', '1'], ['c', '# Demo'], ['ln', '1'], ['c', '# Demo']]);
@@ -308,10 +308,10 @@ test('changes client: new, deleted, binary, too large and unavailable files say 
   assert.match(empty(failing), /^Could not load the file: .*HTTP 404$/);
 });
 
-test('changes client: the iteration selector: All changes and each iteration with its Fix; Iteration N reads N − 1 against N; the base moved note', async () => {
+test('changes client: the round selector: All changes, Round 1 and each later round with its fixes; Round N reads N − 1 against N; the base moved note', async () => {
   const page = await openChanges();
   const options = page.$('cxview').children.map((option) => [(option as FakeElement).value, option.textContent]);
-  assert.deepEqual(options, [['all', 'All changes (final, after iteration 3)'], ['1', 'Iteration 1'], ['2', 'Iteration 2 (Fix 1)'], ['3', 'Iteration 3 (Fix 2)']]);
+  assert.deepEqual(options, [['all', 'All changes'], ['1', 'Round 1'], ['2', 'Round 2 (fixes)'], ['3', 'Round 3 (fixes)']]);
   assert.equal(page.$('cxview').value, 'all');
   const choose = async (value: string): Promise<void> => {
     page.$('cxview').value = value;
@@ -319,15 +319,15 @@ test('changes client: the iteration selector: All changes and each iteration wit
     await page.flush();
   };
   await choose('1');
-  assert.deepEqual([rowTexts(page), dpath(page), notes(page)], [['▾▤src/app1', 'Mmain.ts+1 −1', 'MREADME.md+1 −1'], 'README.md', ['Before (main)After (iteration 1)']]);
+  assert.deepEqual([rowTexts(page), dpath(page), notes(page)], [['▾▤src/app1', 'Mmain.ts+1 −1', 'MREADME.md+1 −1'], 'README.md', ['Before (main)After (round 1)']]);
   assert.equal(gets(page, 'api/jobs/app/T-1/changes?from=base&to=1').length, 1);
   await choose('2');
-  assert.deepEqual([dpath(page), notes(page)], ['src/app/main.ts', ['Before (iteration 1)After (iteration 2)']]);
+  assert.deepEqual([dpath(page), notes(page)], ['src/app/main.ts', ['Before (round 1)After (round 2)']]);
   assert.deepEqual(diffRows(page).map((row) => row.textContent), ['1two1two', '2three']);
   assert.ok(gets(page, 'api/jobs/app/T-1/file?at=1&path=src%2Fapp%2Fmain.ts').length === 1);
   // Iteration 3 came after a rebase: its base moved, the note says so.
   await choose('3');
-  assert.deepEqual(notes(page)[0], `The base moved from ${BASE1.slice(0, 12)} to ${BASE3.slice(0, 12)} before iteration 3: this view also shows those upstream changes.`);
+  assert.deepEqual(notes(page)[0], `The base moved from ${BASE1.slice(0, 12)} to ${BASE3.slice(0, 12)} before round 3: this view also shows those upstream changes.`);
   // Each list is read once.
   await choose('1');
   await choose('all');
@@ -369,7 +369,7 @@ test('changes client (LR6-3): a path link without a line opens its file at the t
   const entries = [{ k: '1', ts: '2026-11-01T10:01:00.000Z', it: 3, who: 'factory', t: 'changes', files: 1, paths: ['src/app/main.ts'] }];
   const page = await openChanges(job('awaiting_review'), (path) => (path === 'api/jobs/app/T-1/stream?from=0' ? { entries, next: 1, end: true } : api(path)), '');
   const link = page.$('stream').querySelector('.pathlink')!;
-  assert.deepEqual([link.dataset.cline, link.getAttribute('title')], [undefined, 'Open src/app/main.ts in Changes at iteration 3']);
+  assert.deepEqual([link.dataset.cline, link.getAttribute('title')], [undefined, 'Open src/app/main.ts in Changes at round 3']);
   link.click();
   await page.flush();
   assert.deepEqual([page.$('cxview').value, dpath(page)], ['3', 'src/app/main.ts']);
@@ -381,7 +381,7 @@ test('changes client (LR6-3): a path link without a line opens its file at the t
 test('changes client: no iteration yet says when the changes come; the index is read again when the first one ends', async () => {
   const waiting = await openChanges(job('working', { iteration: 0, files: 0 }), (path) => (path === 'api/jobs/app/T-1/changes' ? { base: { ref: 'main', commit: null }, iterations: [] } : api(path)));
   assert.deepEqual([waiting.$('scrChanges').textContent, waiting.$('scrChanges').children.map((child) => (child as FakeElement).className)], [
-    'No iteration has ended yet. The changes appear here when the Implementer finishes iteration 1; until then its edits are in the stream.', ['dempty span'],
+    'No round has ended yet. The changes appear here when the Implementer finishes round 1; until then its edits are in the stream.', ['dempty span'],
   ]);
   // The first iteration ends: the index is read again and the tree appears.
   const row = job('awaiting_review', { iteration: 1 });

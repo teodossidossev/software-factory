@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MAX_ACTION_BODY_BYTES, NOW_TAIL_BYTES, ToolCallCounter } from '../src/dashboard.js';
-import { jobDetail, jobsPayload } from '../src/dashboard-payloads.js';
+import { jobDetail, jobsPayload, withoutSimplify } from '../src/dashboard-payloads.js';
 import type { Job } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { FactoryError } from '../src/errors.js';
@@ -17,6 +17,7 @@ import { lastWords, ownStepSummary, type OwnStepsView, projectOwnSteps, readOwnS
 import { recordLaunchedResult } from '../src/review-result-store.js';
 import { type OwnResultDetails, type ReviewResult, skillResult } from '../src/review-results.js';
 import { followJobs } from '../src/runner.js';
+import { jobActions, NO_FACTS } from '../src/stops.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { loadPage } from './support/fake-dom.js';
@@ -211,6 +212,22 @@ test('board jobs (SF-067): a paused job carries what the pause interrupted and w
   }, setup);
 });
 
+test('board jobs: a ready job\'s row and detail name the review and the merge request by the page\'s words; nothing else of its actions differs from what the rules give', async () => {
+  await withDashboard('dash-board-labels', fakeActions(), async (dashboard, store) => {
+    const ready: Job = { ...store.job, state: 'ready_for_human_review', prepared_commit: 'a'.repeat(40) };
+    await store.jobs.write(ready);
+    const read = async (path: string): Promise<any> => JSON.parse((await fetchRaw(new URL(path, dashboard.url))).body);
+    const row = (await read('api/jobs')).jobs.find((job: { ticket: string }) => job.ticket === 'T-1');
+    const plain = withoutSimplify(jobActions(ready, { ...NO_FACTS, mrHost: row.mr_host, handsOver: true }, new Date()));
+    assert.deepEqual(plain.actions.filter(({ action }) => action === 'review-mr' || action === 'mr-create').map(({ label }) => label), ['Review the MR and push', 'Create merge request'], 'the rules have other words');
+    const named: Record<string, string> = { 'review-mr': 'Review the merge request', 'mr-create': 'Open merge request' };
+    for (const shown of [row, (await read('api/jobs/app/T-1')).job]) {
+      assert.deepEqual(shown.actions, plain.actions.map((action) => ({ ...action, label: named[action.action] ?? action.label })));
+      assert.deepEqual(shown.availability, plain.availability);
+    }
+  });
+});
+
 // An SDK assistant message of the Implementer, as the session logs it.
 const said = (ts: string, ...content: Array<Record<string, unknown>>) => ({ ts, iteration: 1, message: { type: 'assistant', message: { content } } });
 const tool = (name: string, input: Record<string, unknown>) => ({ type: 'tool_use', name, input });
@@ -220,22 +237,25 @@ test('board jobs (SF-077): now is the Implementer\'s last step from the tail of 
   await withDashboard('dash-board-now', fakeActions(), async (dashboard, store) => {
     const rows = async (): Promise<Record<string, any>> =>
       Object.fromEntries((JSON.parse((await fetchRaw(new URL('api/jobs', dashboard.url))).body).jobs as Array<Record<string, any>>).map((row) => [row.ticket, row]));
-    // awaiting_review without a Claude verdict: the Claude review; once its verdict is stored, clean
-    // or fix, the gate of the joint round.
-    assert.deepEqual((await rows())['T-1'].now, { who: 'Claude review', what: 'reviewing iteration 1', ts: '2026-11-01T10:05:00.000Z' });
+    // awaiting_review without a Claude verdict: Claude's review; once its verdict is stored, clean
+    // or fix, the Codex check of the joint round.
+    assert.deepEqual((await rows())['T-1'].now, { who: 'Claude\'s review', what: 'reviewing round 1', ts: '2026-11-01T10:05:00.000Z' });
     assert.equal((await rows())['T-0'].now, null);
     await store.jobs.writeReview('app', 'T-1', 1, { reviewer: 'claude', error: 'It failed.' });
-    assert.deepEqual((await rows())['T-1'].now, { who: 'Claude review', what: 'reviewing iteration 1', ts: '2026-11-01T10:05:00.000Z' });
+    assert.deepEqual((await rows())['T-1'].now, { who: 'Claude\'s review', what: 'reviewing round 1', ts: '2026-11-01T10:05:00.000Z' });
     await store.jobs.writeReview('app', 'T-1', 1, {
       reviewer: 'claude', verdict: 'fix', summary: 'Broken.', items: [{ path: 'a.ts', problem: 'Broken.', expected: 'Fixed.', severity: 'major' }], accepted_sensitive: [], cost_usd: 0.25,
       started_at: '2026-11-01T10:05:01.000Z', ended_at: '2026-11-01T10:05:30.000Z',
     });
-    assert.deepEqual((await rows())['T-1'].now, { who: 'Codex gate', what: 'reviewing iteration 1', ts: '2026-11-01T10:05:30.000Z' });
+    assert.deepEqual((await rows())['T-1'].now, { who: 'Codex check', what: 'reviewing round 1', ts: '2026-11-01T10:05:30.000Z' });
     await store.jobs.writeReview('app', 'T-1', 1, {
       reviewer: 'claude', verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [], cost_usd: 0.25,
       started_at: '2026-11-01T10:05:01.000Z', ended_at: '2026-11-01T10:06:00.000Z',
     });
-    assert.deepEqual((await rows())['T-1'].now, { who: 'Codex gate', what: 'reviewing iteration 1', ts: '2026-11-01T10:06:00.000Z' });
+    assert.deepEqual((await rows())['T-1'].now, { who: 'Codex check', what: 'reviewing round 1', ts: '2026-11-01T10:06:00.000Z' });
+    // Without Claude's review the Codex check reads the change alone.
+    await store.jobs.write({ ...store.job, claude_review: false });
+    assert.deepEqual((await rows())['T-1'].now, { who: 'Codex check', what: 'reviewing round 1', ts: '2026-11-01T10:05:00.000Z' });
     await store.jobs.write({ ...store.job, state: 'preparing_mr' });
     assert.deepEqual((await rows())['T-1'].now, { who: 'MR writer', what: 'writing the MR text', ts: '2026-11-01T10:05:00.000Z' });
 

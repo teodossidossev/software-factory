@@ -804,10 +804,12 @@ test('mr screen: before Clean the tab opens the screen and says when the text co
 
   const { page } = await openMr(job('T-1', 'ready_for_human_review'), mrView(), { hash: '#app/T-1' });
   const row = page.$('ready-panel').children as FakeElement[];
-  assert.deepEqual(row.map((node) => node.textContent), ['Ready to push', 'Review the merge request', 'Ask for a change', 'Hand over to my checkout']);
+  assert.deepEqual(row.map((node) => node.textContent), ['Review', 'Review the merge request', 'Ask for a change', 'Hand over to my checkout']);
+  assert.equal(page.$('ready-panel').getAttribute('aria-label'), 'Review');
   row[1]!.click();
   await page.flush();
   assert.deepEqual([page.location.hash, page.$('scrMr').hidden], ['#app/T-1/mr', false]);
+  assert.deepEqual(page.requests.filter((request) => request.method === 'POST'), []);
   type(page, 'mrTitle', 'feat(T-1): A draft');
   page.$('mrTitle').blur();
   page.key('s');
@@ -817,6 +819,27 @@ test('mr screen: before Clean the tab opens the screen and says when the text co
   let prevented = false;
   const event = page.window.dispatch('beforeunload', { preventDefault: () => { prevented = true; } }) as { returnValue?: unknown };
   assert.deepEqual([event.returnValue, prevented], ['', true]);
+});
+
+test('mr screen: a job that arrives with older labels of its merge request actions has the same words, opens the review without a request and sends the same request', async () => {
+  const older: Record<string, string> = { 'review-mr': 'Review the MR and push', 'mr-create': 'Create merge request' };
+  const row = job('T-1', 'ready_for_human_review') as Job & { actions: Array<{ action: string; label: string }> };
+  const labelled = { ...row, actions: row.actions.map((shown) => ({ ...shown, label: older[shown.action] ?? shown.label })) };
+  assert.deepEqual(labelled.actions.map(({ label }) => label).filter((label) => Object.values(older).includes(label)).sort(), Object.values(older).sort());
+  const { page } = await openMr(labelled, mrView(), { hash: '#app/T-1' });
+  assert.deepEqual((page.$('ready-panel').children as FakeElement[]).map((node) => node.textContent), ['Review', 'Review the merge request', 'Ask for a change', 'Hand over to my checkout']);
+  page.$('mr-screen-button').click();
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('scrMr').hidden, page.requests.filter((request) => request.method === 'POST').length], ['#app/T-1/mr', false, 0]);
+  for (const label of Object.values(older)) {
+    assert.doesNotMatch(page.document.body.textContent, new RegExp(label), label);
+  }
+  action(page, 'Open merge request').click();
+  await page.flush();
+  assert.deepEqual([confirmInSlot(page), page.$('confirm-title').textContent, page.$('confirm-ok').textContent, page.document.activeElement === page.$('confirm-cancel')], [true, 'Open merge request app/T-1?', 'Open merge request', true]);
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), [pushBody()]);
 });
 
 test('mr screen: an open merge request is read at once and every 30 seconds while the screen shows: Open, its checks, Merge… off while the host says it cannot merge; Refresh joins the read under way; a new answer replaces the last; hiding or leaving stops it', async () => {

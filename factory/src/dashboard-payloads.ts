@@ -133,7 +133,7 @@ function jobSummary(job: Job, counts: { files: number; undeclared: number; delet
     mr: job.mr, mr_host: mrHost, paused: job.paused ?? null, limit: job.limit ?? null, task_changed: taskChanged, turn_limit: ownAttempt ?? turnLimitLine(job) ?? null,
     handover: job.handover ?? null, handoff_skipped: job.handoff_skipped ?? null, claude_review: claudeReviews(job), progress,
     ...(ownStep === undefined ? {} : { own_step: ownStep }),
-    ...stop, ...withoutSimplify(jobActions(job, facts, now)), home_user_only: homeUserOnly(job, stop.stop_code, facts, now),
+    ...stop, ...withPageLabels(withoutSimplify(jobActions(job, facts, now))), home_user_only: homeUserOnly(job, stop.stop_code, facts, now),
   };
 }
 
@@ -143,6 +143,12 @@ export function withoutSimplify({ actions, availability }: JobActions) {
   const listed = actions.filter((shown) => shown !== dropped);
   const { simplify: _simplify, ...kept } = availability;
   return { actions: listed.map((shown, index) => (dropped?.primary === true && index === 0 && !shown.danger ? { ...shown, primary: true } : shown)), availability: kept };
+}
+
+// The page's names of the merge request actions, by action ID. stops.ts has other labels for them.
+const PAGE_LABELS: Readonly<Record<string, string>> = { 'review-mr': 'Review the merge request', 'mr-create': 'Open merge request' };
+export function withPageLabels<T extends { actions: JobActions['actions'] }>(shown: T): T {
+  return { ...shown, actions: shown.actions.map((row) => ({ ...row, label: PAGE_LABELS[row.action] ?? row.label })) };
 }
 
 // These stops are the user's even while a coordinator owns the workspace's stops. ADR 0006, Standing
@@ -290,11 +296,11 @@ async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_
         return { who: command.stepId, what: 'running its command', ts: command.since ?? job.updated_at };
       }
       if (!claudeReviews(job)) {
-        return { who: 'Codex gate', what: `reviewing iteration ${job.iteration}`, ts: job.updated_at };
+        return { who: 'Codex check', what: `reviewing round ${job.iteration}`, ts: job.updated_at };
       }
       return facts.review === 'clean' || facts.review === 'fix'
-        ? { who: 'Codex gate', what: `reviewing iteration ${job.iteration}`, ts: facts.review_ended_at }
-        : { who: 'Claude review', what: `reviewing iteration ${job.iteration}`, ts: job.updated_at };
+        ? { who: 'Codex check', what: `reviewing round ${job.iteration}`, ts: facts.review_ended_at }
+        : { who: 'Claude\'s review', what: `reviewing round ${job.iteration}`, ts: job.updated_at };
     }
     case 'preparing_mr':
       return preparation?.now ?? null;

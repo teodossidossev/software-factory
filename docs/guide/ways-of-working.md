@@ -24,7 +24,7 @@ ticket while you do something else, then review the result in your IDE and push 
 4. Wait a minute for the automatic Task check (the card shows `checking…`, then `check: ready` or
    `not ready: …`). Read its findings on the Plan check card, fix the Task file, save again.
 5. Open the ticket's row in Waiting, press **Start now…**, confirm. The card moves to Working
-   (Implementing, then Reviewing); you get a notification only when you are needed. Keep your checkout clean of uncommitted changes to tracked files by the
+   (Working, then In review); you get a notification only when you are needed. Keep your checkout clean of uncommitted changes to tracked files by the
    time the job finishes (or commit your own work on another branch), so the hand-over can switch
    it.
 6. If the job stops (Needs you, with a reason), do what its button says

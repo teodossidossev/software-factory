@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import type { ChainRow } from '../../src/chains.js';
 import type { TicketOwner } from '../../src/conversation.js';
 import type { DashboardActions, DashboardSetup } from '../../src/dashboard.js';
-import { withoutSimplify } from '../../src/dashboard-payloads.js';
+import { withoutSimplify, withPageLabels } from '../../src/dashboard-payloads.js';
 import { FactoryError } from '../../src/errors.js';
 import type { MrInput } from '../../src/execution.js';
 import { recordOwnStep } from '../../src/execution/review-result-hooks.js';
@@ -569,15 +569,16 @@ export function wav(seconds: number): Buffer {
 // A job of a test's payload as the server sends it (SF-129): with its stop's canonical row
 // (stop_code, stop_kind, stop_group), its actions and every action's availability, computed by
 // src/stops.ts from the job and the facts (the ledger, the last iteration's review and gate; the
-// Git host is the job's mr_host, a workflow step before the first change its early_step), without Simplify as the payloads send them (withoutSimplify), over
-// whatever the job carried. A test that feeds its own actions and availability builds the job without it.
+// Git host is the job's mr_host, a workflow step before the first change its early_step), as the payloads
+// send them: without Simplify (withoutSimplify), then with the page's names of the merge request actions
+// (withPageLabels), over whatever the job carried. A test that feeds its own actions and availability builds the job without it.
 export function served<T extends object>(job: T, facts: Partial<JobFacts> = {}): T {
   const shape = job as Record<string, unknown>;
   const real = { mr: null, mr_conflict_turn: false, ...shape, error: shape.error ?? undefined, paused: shape.paused ?? undefined } as unknown as Job;
   const now = new Date();
   const host = shape.mr_host;
   const earlyStep = shape.early_step === true;
-  return { ...job, ...stopFields(real, now), ...withoutSimplify(jobActions(real, { ledger: [], review: undefined, mrHost: host === undefined ? null : (host as JobFacts['mrHost']), earlyStep, ...facts }, now)) };
+  return { ...job, ...stopFields(real, now), ...withPageLabels(withoutSimplify(jobActions(real, { ledger: [], review: undefined, mrHost: host === undefined ? null : (host as JobFacts['mrHost']), earlyStep, ...facts }, now))) };
 }
 
 // A job detail of a test as the server sends it (SF-129): its job served with the detail's facts

@@ -39,32 +39,6 @@ function holdsFocus(box: HTMLElement | null): boolean {
   return active === null || active === undefined || active === document.body || box?.contains(active) === true;
 }
 
-const STATE_HEAD: Readonly<Record<JobState, string>> = {
-  starting: 'Starting', working: 'Working', running_step: 'Running a workflow step', awaiting_review: 'In review', needs_human: 'Waiting for you', paused: 'Paused', waiting_limit: 'Waiting for limits',
-  ready_for_human_review: 'Ready for you', handed_over: 'In your checkout', preparing_mr: 'Writing the MR', pushed: 'Pushed', completed: 'Workflow completed', aborted: 'Aborted', failed: 'Failed',
-};
-
-// The stops that ask something. The person decides at every other one. The codes are the canonical ones of
-// src/stops.ts.
-const ASKING_STOPS: readonly string[] = ['workflow_question', 'workflow_edge_question', 'implementer_question', 'escalated'];
-
-// The state in the words of the Board's groups, for a job that the user has to do something about or that
-// has its results. The step in place and its visit stand in the row of steps.
-function groupWords(job: JobRow): string | undefined {
-  switch (job.state) {
-    case 'needs_human':
-      return ASKING_STOPS.includes(job.stop_code ?? '') ? 'Answer: a question for you' : `Decide: ${jobStop(job).reason}`;
-    case 'ready_for_human_review':
-      return 'Review: ready to push';
-    case 'handed_over':
-      return 'Review: in your checkout';
-    case 'completed':
-      return 'Results';
-    default:
-      return undefined;
-  }
-}
-
 const ENDED_STATES: readonly JobState[] = ['completed', 'aborted', 'failed'];
 // An age in one unit. The duration is in milliseconds.
 function ageText(ms: number): string {
@@ -124,12 +98,14 @@ function renderHead(): void {
   // During MR preparation, prefer the detail's label because it can be newer than the board's.
   const followed = shownDetail()?.job;
   const label = job.state === 'preparing_mr' ? (followed?.state === 'preparing_mr' ? followed.preparation_label : undefined) ?? job.preparation_label : undefined;
+  // The tests of the preparation and what it waits for are named as they are, its writing by the state.
+  const activity = label === 'Writing the MR text' || label === '' ? undefined : label;
   // The next step of a workflow can begin without a write of the job, so of two equally new the detail,
   // which has the row of steps too, says the step.
   const newest = followed !== undefined && followed.updated_at >= job.updated_at ? followed : job;
   const named = ownStepSentence(newest);
   line.setAttribute('title', headSentence(named !== undefined ? newest : label === undefined ? job : { ...job, preparation_label: label }, reviewersNow(job, shownDetail())));
-  line.append(el('span', 'dot'), el('b', '', groupWords(named === undefined ? job : newest) ?? named ?? label ?? STATE_HEAD[job.state] ?? job.state));
+  line.append(el('span', 'dot'), el('b', '', groupWords(named === undefined ? job : newest) ?? named ?? activity ?? STATE_HEAD[job.state] ?? job.state));
   const ownSteps = shownDetail()?.own_steps;
   const strip = ownSteps !== undefined ? (ownSteps.steps.length === 0 ? [] : [ownStepStrip(ownSteps, newest)]) : outsideRounds(job) ? [] : [progressStrip(job, shownDetail())];
   const facts = headFacts(job);
@@ -215,7 +191,7 @@ const preparationKnown = (job: JobRow): boolean => job.state === 'preparing_mr' 
 
 // The page’s availability is guidance. The server checks the action again.
 function availability(action: string, job: JobRow | null): string {
-  if (job === null) return 'the job is loading.';
+  if (job === null) return 'the ticket is loading.';
   if (action === 'review-mr') return mrAvailable() ? '' : 'no MR text yet: written at Clean.';
   // Yes and No are one request.
   const sent = action === 'answer-yes' || action === 'answer-no' ? 'answer' : action;
@@ -230,7 +206,7 @@ function availability(action: string, job: JobRow | null): string {
       : "the last action's outcome is unknown; waiting for the current state.";
   }
   const given = job.availability?.[action];
-  return typeof given === 'string' ? given : "the job's actions are not known yet.";
+  return typeof given === 'string' ? given : "the ticket's actions are not known yet.";
 }
 
 const pausedTurn = (job: JobRow): boolean => job.availability?.resume === '' && job.paused?.from === 'working';
@@ -304,7 +280,7 @@ const REMOTE_CONFIRM_TEXT: Readonly<Record<string, string>> = {
   retry: 'it runs the MR preparation again, and pushes again after a failed push.',
   'mr-create': 'it opens the merge request on the Git host, pushing the branch first when it is not pushed yet.',
   'mr-merge': 'it merges the merge request on the Git host.',
-  'screenshots-confirm': 'it lets automatic landing merge this job.',
+  'screenshots-confirm': 'it lets automatic landing merge this ticket.',
 };
 
 function ticketDialog(): HTMLDialogElement {
@@ -628,29 +604,29 @@ function openConfirm(action: string): void {
       ? `Merges merge request #${job.mr.number} (${pushed}) into ${job.base} on ${host} through its API, as a merge commit. Nothing is pushed or forced; the host refuses a merge request it cannot merge (conflicts, failing required checks, a draft) and says why.`
       : '',
     approve: job.state === 'handed_over'
-      ? `Pushes branch ${pushed} to origin from your checkout: the factory's commit when you did not commit on the branch, else your commits on the job's base. Your uncommitted changes stay in your checkout and are not pushed.`
+      ? `Pushes branch ${pushed} to origin from your checkout: the factory's commit when you did not commit on the branch, else your commits on the ticket's base. Your uncommitted changes stay in your checkout and are not pushed.`
       : `Pushes branch ${pushed} to origin: the one commit the factory prepared at Clean, rebased onto ${onto}. Nothing is committed or rebased now; a tip edited by hand is refused unless pushed as it is.`,
-    abort: `Ends the job on branch ${job.branch}: ${job.early_step === true ? 'its workflow step stops' : 'the Implementer session stops and queued messages are dropped'}. The branch and its worktree stay as they are.`,
+    abort: `Ends the work on branch ${job.branch}: ${job.early_step === true ? 'its workflow step stops' : 'the Implementer session stops and queued messages are dropped'}. The branch and its worktree stay as they are.`,
     archive: job.state === 'completed'
-      ? withNote('Archives the job\'s record and, if the Task file is still in the workspace, the file with its merge request text and pictures.', job.completion_note)
-      : `Archives the job: its worktree is removed and ${job.ticket} leaves the board. The branch ${job.branch} and its commits stay.`,
-    restart: `Starts ${job.ticket} again from its current Task file, as a new job on a fresh worktree and branch from ${job.base}. Thrown away: ${job.early_step === true ? '' : `the Implementer session${job.state === 'paused' || job.state === 'needs_human' ? ' and its queued messages' : ''}, `}the worktree${typeof job.worktree === 'string' ? ` ${job.worktree}` : ''} with its uncommitted changes (unless kept below) and the branch ${job.branch}, deleted only when it has no commit beyond the base and was never pushed: otherwise nothing is touched and the restart is refused. The job's history is archived as sf reset does.`,
+      ? withNote('Archives the ticket\'s record and, if the Task file is still in the workspace, the file with its merge request text and pictures.', job.completion_note)
+      : `Archives the ticket: its worktree is removed and ${job.ticket} leaves the board. The branch ${job.branch} and its commits stay.`,
+    restart: `Starts ${job.ticket} again from its current plan, on a fresh worktree and branch from ${job.base}. Thrown away: ${job.early_step === true ? '' : `the Implementer session${job.state === 'paused' || job.state === 'needs_human' ? ' and its queued messages' : ''}, `}the worktree${typeof job.worktree === 'string' ? ` ${job.worktree}` : ''} with its uncommitted changes (unless kept below) and the branch ${job.branch}, deleted only when it has no commit beyond the base and was never pushed: otherwise nothing is touched and the restart is refused. The ticket's history is archived as sf reset does.`,
     accept: job.stop_code === 'e2e_failed' || job.stop_code === 'e2e_unavailable'
-      ? `Accepts iteration ${job.iteration} without passing e2e specs; the job records it, and so does the merge request's text where it lists the checks.`
+      ? `Accepts round ${job.iteration} without passing e2e specs; the ticket records it, and so does the merge request's text where it lists the checks.`
       : job.stop_group === 'tests'
-      ? `Accepts iteration ${job.iteration} without passing tests (${testsCommand(key)}); the job records it, and so does the merge request's text where it lists the checks.`
+      ? `Accepts round ${job.iteration} without passing tests (${testsCommand(key)}); the ticket records it, and so does the merge request's text where it lists the checks.`
       : job.stop_group === 'simplify'
-      ? `Skips the simplification: iteration ${job.iteration}, which the reviewers found clean, goes on to MR preparation as it is. The suggestions are listed on the Merge request screen, under the MR text, for a follow-up ticket.`
+      ? `Skips the simplification: round ${job.iteration}, which the reviewers found clean, goes on to MR preparation as it is. The suggestions are listed on the Merge request screen, under the MR text, for a follow-up ticket.`
       : job.stop_group === 'limit'
-      ? `Accepts iteration ${job.iteration} at the Fix round limit with its open findings unapplied (listed on the Merge request screen). The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The override is recorded in the job's history.`
+      ? `Accepts round ${job.iteration} at the Fix round limit with its open findings unapplied (listed on the Merge request screen). The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The override is recorded in the ticket's history.`
       : !claudeOn(job)
-      ? `Accepts iteration ${job.iteration}, which only the Codex gate reviewed, over ${job.error?.code}. The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. ${job.stop_group === 'ledger' ? 'The open findings are recorded as accepted risks for the rest of the job; the override' : 'The override'} is recorded in the job's history.`
+      ? `Accepts round ${job.iteration}, which only the Codex check reviewed, over ${job.error?.code}. The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. ${job.stop_group === 'ledger' ? 'The open findings are recorded as accepted risks for the rest of the ticket; the override' : 'The override'} is recorded in the ticket's history.`
       : job.stop_group === 'ledger'
-      ? `Accepts iteration ${job.iteration} over the ledger's stop (${job.error?.code}). The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The open findings are recorded as accepted risks for the rest of the job; the override is recorded in the job's history.`
-      : `Overrides the Codex gate (${job.error?.code}): iteration ${job.iteration} goes on as after a clean gate. The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The override is recorded in the job's history.`,
+      ? `Accepts round ${job.iteration} over the ledger's stop (${job.error?.code}). The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The open findings are recorded as accepted risks for the rest of the ticket; the override is recorded in the ticket's history.`
+      : `Overrides the Codex check (${job.error?.code}): round ${job.iteration} goes on as after a clean check. The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The override is recorded in the ticket's history.`,
   };
   byId('confirm-text').textContent = offer !== null
-    ? `Continue with ${counted(offer.accept_unapplied, 'unapplied finding')}? The job will continue to tests and prepare the merge request text.` : texts[action] ?? null;
+    ? `Continue with ${counted(offer.accept_unapplied, 'unapplied finding')}? The ticket will continue to tests and prepare the merge request text.` : texts[action] ?? null;
   renderConfirmItems(offer !== null ? null : action === 'accept' && job.stop_group === 'simplify' ? offeredSuggestions(detail)
     : action === 'accept' ? gateLeftovers(detail) : null);
   byIdAs('discard', 'input').checked = false;
@@ -688,9 +664,9 @@ function renderConfirmItems(leftovers: Leftovers | ReturnType<typeof offeredSugg
     : leftovers.ledger === true
     ? (leftovers.items.length === 0 ? 'No open finding is left in the ledger.' : `Open findings of the ledger that will not be applied (${leftovers.items.length}):`)
     : leftovers.error !== null
-    ? `The gate failed, so no Codex item is known: ${leftovers.error}`
-    : !leftovers.ran ? 'Codex did not review this iteration (its token budget was used up before it ran), so what it would ask for is not known.'
-      : leftovers.items.length === 0 ? 'The gate left no Codex item on this iteration.' : `Codex items that will not be applied (${leftovers.items.length}):`;
+    ? `The Codex check failed, so none of its items is known: ${leftovers.error}`
+    : !leftovers.ran ? 'Codex did not review this round (its token budget was used up before it ran), so what it would ask for is not known.'
+      : leftovers.items.length === 0 ? 'The Codex check left no item on this round.' : `Codex items that will not be applied (${leftovers.items.length}):`;
   byId('confirm-items-list').replaceChildren(...leftovers.items.map((item) => itemEntry(item, false)));
 }
 
@@ -747,7 +723,7 @@ function submitConfirm(): void {
   }
   // The job may have moved on during confirmation. Check the current offer and availability.
   const job = state.detail?.job ?? null;
-  const off = job === null || keyOf(job) !== confirm.key ? 'the job is not loaded.'
+  const off = job === null || keyOf(job) !== confirm.key ? 'the ticket is not loaded.'
     : confirmOutdated(confirm) || (confirm.offer !== undefined && cardOffer()?.offer_id !== confirm.offer) ? STOP_CHANGED
       // Push and MR creation use the saved text.
       : (confirm.action === 'approve' || confirm.action === 'mr-create') && mrUnsaved(confirm.key) ? 'the MR text has unsaved changes: save them first.'

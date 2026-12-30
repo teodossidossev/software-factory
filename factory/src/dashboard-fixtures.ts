@@ -33,7 +33,8 @@ function jobRow(ticket: string, title: string, state: JobState, extra: Partial<J
 }
 
 const READY = jobRow('SF-1', 'Greet the whole world', 'ready_for_human_review', {
-  prepared_commit: BASE, actions: [{ action: 'approve', label: 'Approve', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  prepared_commit: BASE,
+  actions: [{ action: 'approve', label: 'Approve', primary: true, danger: false }, { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
   availability: { approve: '', abort: '', say: '' },
 });
 const WORKING = jobRow('SF-2', 'Show the greeting on the start page', 'working', {
@@ -147,7 +148,7 @@ const PREVIEW_READY: NonNullable<JobDetail['ready_to_test']> = {
 const previewedJob = (row: JobRow): boolean => row.workspace === WS && Object.hasOwn(PREVIEWS, row.ticket);
 // Disable MR polling here because it would POST mr-status to the read-only fixture server.
 const PREVIEW_JOBS = PREVIEW_CASES.map(({ ticket, title }) => jobRow(ticket, title, 'handed_over', {
-  prepared_commit: BASE, handover: { at: PREVIEW_OF.at }, mr_host: { host: 'github', reason: 'the fixture reads no Git host' },
+  prepared_commit: BASE, handover: { at: PREVIEW_OF.at }, mr_host: { host: 'github', reason: 'the fixture reads no Git host' }, availability: { say: '' },
 }));
 // The search for "garden" leaves one card in each group of Needs you, with the handed-over job and the
 // waiting plan below, and one with the coordinator. In the software-factory workspace the coordinator takes a stop,

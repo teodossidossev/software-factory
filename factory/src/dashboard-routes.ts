@@ -74,11 +74,6 @@ export const POST_ROUTES = {
     shape: '{"message": string}', body: z.strictObject({ message: z.string() }), command: 'say',
     call: (actions, _queue, [w, t], body) => actions.say(w, t, body.message),
   }),
-  // A new Quick fix needs the commit it will measure the change against.
-  quickfix: job({
-    shape: '{"message": string}', body: z.strictObject({ message: z.string() }), command: 'quickfix',
-    call: (actions, _queue, [w, t], body) => actions.quickFix(w, t, body.message),
-  }),
   // Send turns the selected comments into the user's message.
   'last-review-send': job({
     shape: '{"iteration": number, "ids": string[], "shown_ids": string[]}', body: LAST_REVIEW_SEND_BODY, refresh: 'job',
@@ -214,4 +209,4 @@ export function openWhileUpdating(route: PostRoute): boolean {
 export const CONFIRM_ACTIONS: readonly RouteName[] = (Object.keys(POST_ROUTES) as RouteName[]).filter((name) => POST_ROUTES[name].confirm === true);
 
 // Return an empty 404 for these job actions before checking the method.
-export const RETIRED_JOB_ACTIONS: readonly string[] = ['simplify', 'suggestion-send', 'suggestion-dismiss'];
+export const RETIRED_JOB_ACTIONS: readonly string[] = ['simplify', 'suggestion-send', 'suggestion-dismiss', 'quickfix'];

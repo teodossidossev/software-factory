@@ -848,7 +848,6 @@ button.tag:hover { border-color: var(--accent); }
 .handover .ho-ask { display: grid; gap: 6px; }
 .handover .ho-ask textarea { width: 100%; }
 .handover .ho-askrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.handover .ho-askrow .muted { font-size: 12px; }
 :is(.handover, .ready) .ho-more { position: relative; flex: none; }
 :is(.handover, .ready) .ho-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(300px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
 :is(.handover, .ready, .tk-menu) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }

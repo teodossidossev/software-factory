@@ -85,7 +85,7 @@ function renderComposer(): void {
   msg.placeholder = answers ? 'Words with your answer, if you write any' : job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
     : (msg.disabled ? PLACEHOLDER_OFF[job.state] : undefined) ?? PLACEHOLDER[job.state] ?? 'Message';
   const offered = listedActions(job).filter((shown) => !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''));
-  const shownHere = offered.filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action)));
+  const shownHere = offered.filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || shown.action === 'say'));
   const delivery = own ? undefined : shownHere.find((shown) => MR_SCREEN_ACTIONS.includes(shown.action));
   // The server's label stands at a step before the first change, and on Retry review at a step after
   // Implement, where the sentence names the button by it.
@@ -118,7 +118,7 @@ const PAUSE_NOTES: Readonly<Partial<Record<OwnStepView['kind'], string>>> = {
 // which lead on without starting again. No session is there to read a message.
 function ownWorkflowActs(job: JobSummary, offered: readonly ShownAction[], answers: boolean): HTMLElement[] {
   const rank = ({ action }: ShownAction): number => (action === 'abort' ? 2 : job.state === 'needs_human' && (action === 'retry' || (action === 'restart' && !answers)) ? 0 : 1);
-  const shown = offered.filter(({ action }) => answers || (action !== 'goon' && !MESSAGE_ACTIONS.includes(action))).sort((a, b) => rank(a) - rank(b));
+  const shown = offered.filter(({ action }) => answers || (action !== 'goon' && action !== 'say')).sort((a, b) => rank(a) - rank(b));
   const lead = shown.find(({ danger }) => !danger);
   const note = job.state === 'running_step' && job.own_step !== undefined ? PAUSE_NOTES[job.own_step.kind] : undefined;
   return shown.flatMap((each) => {
@@ -191,8 +191,6 @@ function composerRow(): HTMLElement {
   return crow;
 }
 
-const MESSAGE_ACTIONS: readonly string[] = ['say', 'quickfix'];
-
 const listedActions = (job: JobRow): readonly ShownAction[] => (Array.isArray(job.actions) ? job.actions : []);
 
 const MR_SCREEN_ACTIONS: readonly string[] = ['review-mr', 'approve', 'mr-create', 'mr-merge', 'mr-status', 'merged-archive', 'handed-done'];
@@ -212,7 +210,7 @@ function actionButton(job: JobRow, action: string, label: string, className: str
     reason = 'a confirmation is open: confirm or cancel it first.';
   }
   // Send may use an empty box only when it means “Go on.”
-  if (reason === '' && MESSAGE_ACTIONS.includes(action) && byIdAs('msg', 'textarea').value.trim() === '' && !(action === 'say' && goOnOffered(job))) {
+  if (reason === '' && action === 'say' && byIdAs('msg', 'textarea').value.trim() === '' && !goOnOffered(job)) {
     reason = 'write a message first.';
   }
   node.disabled = reason !== '';
@@ -282,8 +280,7 @@ function renderHandoverPanel(job: JobRow, detail: JobDetail | null): void {
   next.append(mrLinkButton(job, 'btn primary'), el('span', 'muted', 'Review and run it in the IDE, then push it from there or have the factory push it from the Merge request screen.'));
   parts.push(next);
   keepFocus(top, () => top.replaceChildren(...parts));
-  keepFocus(row, () => row.replaceChildren(actionButton(job, 'say', 'Ask for changes', 'btn'), actionButton(job, 'quickfix', 'Quick fix', 'btn'),
-    el('span', 'muted', 'Ask for changes: the full loop. Quick fix: one turn and the checks, no review while the change stays small.')));
+  keepFocus(row, () => row.replaceChildren(actionButton(job, 'say', 'Ask for changes', 'btn')));
 }
 
 function handoverFacts(job: JobRow, detail: JobDetail | null): HTMLElement {
@@ -424,7 +421,7 @@ function renderReadyPanel(job: JobRow | null): void {
 function readyMenuItems(job: JobRow): HTMLElement[] {
   const items: HTMLElement[] = [];
   for (const shown of listedActions(job)) {
-    if (shown.danger || MESSAGE_ACTIONS.includes(shown.action) || JOB_MENU_ACTIONS.includes(shown.action) || MR_SCREEN_ACTIONS.includes(shown.action)) {
+    if (shown.danger || shown.action === 'say' || JOB_MENU_ACTIONS.includes(shown.action) || MR_SCREEN_ACTIONS.includes(shown.action)) {
       continue;
     }
     const item = actionButton(job, shown.action, shown.label, 'ho-item');

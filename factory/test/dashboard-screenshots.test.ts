@@ -99,6 +99,8 @@ const CAPPED = '#fixture/SF-31';
 // The stop after Implement whose step has saved its answer.
 const ANSWER_SAVED = '#fixture/SF-43';
 const OWN_WORKFLOW = [RUNNING_STEP, COMPLETED, `${COMPLETED}/changes`, `${COMPLETED}/mr`];
+// The Stream of a handed-over job, whose panel takes a message.
+const HANDED_OVER = '#fixture/SF-11';
 // The Merge request screens of the four managed previews, in PAGES order.
 const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixture/${ticket}/mr`);
 // The shared pages: the preparing job's page (S6) too, as app.css wraps its strip's Cypress note, and
@@ -168,8 +170,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // screen: the ready job's, the landing job's and the archived run's.
     // The composer's also those of a workflow without an Implementer, which has its actions there: the
     // running step's, the completed job's, a command's two stops and the question's. All three also the
-    // stop after Implement, whose words, block and button they draw.
-    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, RESULTS]],
+    // stop after Implement, whose words, block and button they draw. The composer also draws the panel of
+    // a handed-over job.
+    ['composer.ts', [J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, RESULTS]],
     // What an archived run of own steps left, on the page that the script of the merge request opens.
     ['archived-results.ts', [RESULTS]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
@@ -488,7 +491,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', GARDEN, J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR];
+  const hashes = ['#board', GARDEN, J, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -1188,6 +1191,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     '/api/jobs/fixture/SF-19', '/api/jobs/fixture/SF-19/stream', '/api/jobs/fixture/SF-20', '/api/jobs/fixture/SF-20/stream',
     '/api/jobs/fixture/SF-23', '/api/jobs/fixture/SF-23/stream', '/api/jobs/fixture/SF-30', '/api/jobs/fixture/SF-30/stream',
     '/api/jobs/fixture/SF-31', '/api/jobs/fixture/SF-31/stream', '/api/jobs/fixture/SF-43', '/api/jobs/fixture/SF-43/stream',
+    '/api/jobs/fixture/SF-11', '/api/jobs/fixture/SF-11/stream',
   ];
   for (const path of reads) {
     assert.equal(fixtureReply(path, new URLSearchParams())?.kind, 'json', path);
@@ -1213,6 +1217,11 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const plans = (streamEvents(null).find(({ event }) => event === 'tickets')!.data as TicketsPayload).tickets;
   assert.deepEqual(plans.filter((row) => row.planner_waiting_since !== null).map((row) => row.title.includes('garden')), [true]);
   assert.deepEqual(['paused', 'failed', 'completed', 'pushed'].filter((state) => !board.some((row) => row.state === state)), []);
+  // The ready job offers Send, and the handed-over one takes a message: its page is ready once "Ask for
+  // changes" is the only thing under a field that is on.
+  const asking = ['SF-1', 'SF-11'].map((ticket) => (jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail).job);
+  assert.deepEqual(asking.map((row) => [row.state, row.availability.say, row.actions.filter(({ action }) => action === 'say').map(({ label }) => label)]), [['ready_for_human_review', '', ['Send']], ['handed_over', '', []]]);
+  assert.deepEqual(PAGES.get(HANDED_OVER), { selector: '#handover-panel:has(#msg:enabled) .ho-askrow > #say-button:only-child', text: 'Ask for changes' });
   // The two jobs of own steps as the server sends them: early_step at the running one alone, its
   // choices, the note of the completed one, their results from before the first change, no changes.
   const own = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => row.state === 'running_step' || row.state === 'completed');

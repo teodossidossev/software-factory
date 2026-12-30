@@ -19,10 +19,12 @@
 // matter, the claude -p call with its fixed tool lists, and the checks of the model's answer.
 // propose.sh also gives the model what each ticket's signals say (collectWork), for the comments.
 // Plain Node 20+, an ES module without dependencies.
+import { constants } from 'node:buffer';
 import { execFileSync, spawn } from 'node:child_process';
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -282,10 +284,71 @@ function changedSince(path, since) {
   }
 }
 
-// The JSON values of a JSON Lines text whose line contains marker; a line that is not JSON (one
-// being written, or torn by a crash) is skipped, the others still count.
-function* jsonLines(text, marker) {
-  for (const line of text.split('\n')) {
+// How much of a JSON Lines file is read at a time.
+export const PIECE_BYTES = 64 * 1024;
+
+// A file's lines, one after the other, holding no more than one line and one piece of the file;
+// none when the file does not exist. A line longer than a string can be is left out.
+function* fileLines(path) {
+  const unreadable = (error) => new WorklogError(`${path} cannot be read (${error.code ?? error.message}).`);
+  let file;
+  try {
+    file = openSync(path, 'r');
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return;
+    }
+    throw unreadable(error);
+  }
+  try {
+    const piece = Buffer.allocUnsafe(PIECE_BYTES);
+    // Keeps the first bytes of a character that a piece cuts until the next piece brings the rest.
+    const decoder = new StringDecoder('utf8');
+    let line = '';
+    let tooLong = false;
+    const append = (part) => {
+      if (tooLong || line.length + part.length > constants.MAX_STRING_LENGTH) {
+        tooLong = true;
+        line = '';
+      } else {
+        line += part;
+      }
+    };
+    for (;;) {
+      let bytes;
+      try {
+        bytes = readSync(file, piece, 0, PIECE_BYTES, null);
+      } catch (error) {
+        throw unreadable(error);
+      }
+      const text = bytes === 0 ? decoder.end() : decoder.write(piece.subarray(0, bytes));
+      let start = 0;
+      for (let end = text.indexOf('\n'); end >= 0; end = text.indexOf('\n', start)) {
+        append(text.slice(start, end));
+        if (!tooLong) {
+          yield line;
+        }
+        line = '';
+        tooLong = false;
+        start = end + 1;
+      }
+      append(text.slice(start));
+      if (bytes === 0) {
+        break;
+      }
+    }
+    if (!tooLong) {
+      yield line;
+    }
+  } finally {
+    closeSync(file);
+  }
+}
+
+// The JSON values of the lines of a JSON Lines file that contain marker; a line that is not JSON
+// (one being written, or torn by a crash) is skipped, the others still count.
+function* jsonLines(path, marker) {
+  for (const line of fileLines(path)) {
     if (!line.includes(marker)) {
       continue;
     }
@@ -328,7 +391,7 @@ function jobSignals(env, range, add) {
       }
       const ticket = typeof job.ticket === 'string' ? job.ticket : name.replace(/\.\d{8}T\d{6}Z$/, '');
       const keys = ticketKeys([ticket, job.branch], range.projects);
-      for (const record of jsonLines(readText(events) ?? '', '"state"')) {
+      for (const record of jsonLines(events, '"state"')) {
         if (record.state !== null && typeof record.state === 'object' && typeof record.state.to === 'string') {
           const from = typeof record.state.from === 'string' ? record.state.from : 'new';
           add('jobs', Date.parse(record.ts), keys, `factory job ${name} in ${workspace}: ${from} → ${record.state.to}`);
@@ -611,7 +674,7 @@ function chatSignals(env, range, add) {
     if (!changedSince(path, range.start)) {
       continue;
     }
-    for (const entry of jsonLines(readText(path) ?? '', '"user"')) {
+    for (const entry of jsonLines(path, '"user"')) {
       const text = typedText(entry, worktrees);
       if (text === undefined) {
         continue;

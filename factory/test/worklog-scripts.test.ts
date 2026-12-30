@@ -4,7 +4,7 @@
 // scan of the scripts and the guide for personal paths and ticket keys.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -371,6 +371,98 @@ test('activity.mjs: a commit keeps the key of the branch it was made on, whateve
   for (const key of ['XYZ-50', 'XYZ-90']) {
     assert.ok(!tickets.some((entry) => entry.key === key), `${key}: a branch without a commit of its own claims nothing`);
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// The JSON Lines files the activity reads: the sessions' records and the jobs' events.jsonl.
+
+// A line longer than a string can be, as a hole between before and after: it takes no room on the disk.
+const HOLE_BYTES = 600 * 1024 * 1024;
+function writeWithHole(path: string, before: string, after: string): void {
+  writeFileSync(path, before);
+  truncateSync(path, Buffer.byteLength(before) + HOLE_BYTES);
+  appendFileSync(path, after);
+}
+
+// The path of the one session record of a new home.
+function recordPath(home: Home): string {
+  const project = join(home.claude, 'projects', '-repo');
+  mkdirSync(project, { recursive: true });
+  return join(project, 'a.jsonl');
+}
+
+const typed = (uuid: string, content: string, fields: Record<string, unknown> = {}): string =>
+  transcriptLine({ uuid, entrypoint: 'cli', ...fields, message: { role: 'user', content } });
+
+// The signals of ABC-12 on DAY, from a run that must succeed.
+function abcSignals(home: Home): unknown {
+  const result = run(ACTIVITY, [DAY, '--json'], home.env);
+  assert.equal(result.stderr, '');
+  assert.equal(result.status, 0);
+  return JSON.parse(result.stdout).days[0].tickets.find((entry: { key: string }) => entry.key === 'ABC-12')?.signals;
+}
+
+test('activity.mjs: a line of a session record longer than a string can be is left out, the messages before and after it count', () => {
+  const home = newHome();
+  writeWithHole(recordPath(home), `${typed('u1', 'Start on ABC-12')}\n`, `\n${typed('u2', 'Go on with ABC-12')}\n`);
+  assert.deepEqual(abcSignals(home), { commits: 0, messages: 2, jobs: 0, reflog: 0 });
+});
+
+test('activity.mjs: a line of a job\'s events.jsonl longer than a string can be is left out, the state changes before and after it count', () => {
+  const home = newHome();
+  const job = join(home.state, 'jobs', 'demo', 'ABC-12');
+  mkdirSync(job, { recursive: true });
+  writeWithHole(
+    join(job, 'events.jsonl'),
+    `${JSON.stringify({ ts: at('2026-03-03T10:00:00'), state: { from: null, to: 'running' } })}\n`,
+    `\n${JSON.stringify({ ts: at('2026-03-03T10:10:00'), state: { from: 'running', to: 'reviewing' } })}\n`,
+  );
+  assert.deepEqual(abcSignals(home), { commits: 0, messages: 0, jobs: 2, reflog: 0 });
+});
+
+test('collectWork: a character that two pieces of a record cut stays whole', async () => {
+  const { collectWork, PIECE_BYTES } = await import(pathToFileURL(ACTIVITY).href);
+  const home = newHome();
+  const message = 'ABC-12 поправи входа';
+  // collectWork runs in this process, so the day is one of its time zone: noon there.
+  const timestamp = new Date(`${DAY}T12:00:00`).toISOString();
+  const line = (filler: number): string => typed('u1', message, { timestamp, filler: 'x'.repeat(filler) });
+  const bytesBefore = (text: string): number => Buffer.byteLength(text.slice(0, text.indexOf('п')));
+  // The first of the two bytes of п is the last byte of the first piece.
+  const record = line(PIECE_BYTES - 1 - bytesBefore(line(0)));
+  assert.equal(bytesBefore(record), PIECE_BYTES - 1);
+  writeFileSync(recordPath(home), `${record}\n`);
+  const { details } = collectWork({ from: DAY, env: home.env });
+  assert.deepEqual(details.days[0].tickets, [{ key: 'ABC-12', signals: [{ at: '12:00', kind: 'message', text: message }] }]);
+});
+
+test('activity.mjs: a line break as the last or the first byte of a piece ends its line', async () => {
+  const { PIECE_BYTES } = await import(pathToFileURL(ACTIVITY).href);
+  for (const position of [PIECE_BYTES - 1, PIECE_BYTES]) {
+    const home = newHome();
+    const line = (filler: number): string => typed('u1', 'Start on ABC-12', { filler: 'x'.repeat(filler) });
+    const first = line(position - Buffer.byteLength(line(0)));
+    assert.equal(Buffer.byteLength(first), position);
+    writeFileSync(recordPath(home), `${first}\n${typed('u2', 'Go on with ABC-12')}\n`);
+    assert.deepEqual(abcSignals(home), { commits: 0, messages: 2, jobs: 0, reflog: 0 }, `line break at byte ${position}`);
+  }
+});
+
+test('activity.mjs: the last line of a session record counts without a line break at its end', () => {
+  const home = newHome();
+  writeFileSync(recordPath(home), `${typed('u1', 'Start on ABC-12')}\n${typed('u2', 'Go on with ABC-12')}`);
+  assert.deepEqual(abcSignals(home), { commits: 0, messages: 2, jobs: 0, reflog: 0 });
+});
+
+test('activity.mjs: a session record that cannot be read ends the run with one line naming it', { skip: process.getuid?.() === 0 && 'root reads every file' }, () => {
+  const home = newHome();
+  const path = recordPath(home);
+  writeFileSync(path, `${typed('u1', 'Start on ABC-12')}\n`);
+  chmodSync(path, 0o000);
+  const result = run(ACTIVITY, [DAY, '--json'], home.env);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `${path} cannot be read (EACCES).\n`);
 });
 
 // ---------------------------------------------------------------------------------------------

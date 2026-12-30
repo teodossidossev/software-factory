@@ -6518,13 +6518,20 @@ default the one the last ticket was created in, in this browser, kept in localSt
 `sf-ticket-workspace`; when that one is not registered any more, or the browser keeps nothing, the
 board filter's, else the first). **Workflow** lists the workspace's default workflow first, then
 Classic and the workspace's other workflows, with each choice shown once. The form selects the
-default when it is available and marks it "default". A row shows the workflow's description
-or its enabled step names, limited to 160 characters. Unavailable workflows show the reason and
-cannot be selected. A form opened without a workflow can submit while the choices load, if the
-read fails, or if it offers no usable choice. A form opened from a workflow waits for a usable
-choice. If the read fails, choose **Try again**. If the workflow is unavailable, choose another.
+default when it is available and marks it "default". The choices are names in a row. The paragraph
+below them has the description of the chosen workflow or its enabled step names, limited to 160
+characters, and then why each unavailable workflow is off. Those cannot be selected. The only
+workflow of a workspace stands there as text once it is chosen. A form opened without a workflow can
+submit while the choices load, if the read fails, or if it offers no usable choice. A form opened
+from a workflow waits for a usable choice. If the read fails, choose **Try again**. If the workflow is unavailable, choose another.
 From a row's form, Cancel or Escape returns to Workflows. If creation refuses a choice with
 `ticket_workflow_changed`, the form keeps the draft, reloads the list and requires a new choice.
+
+The hint of the key says "This is the next free one." while the field holds the suggested key, and
+otherwise how a key looks. The fields scroll above the buttons, which stay at the lower edge of the
+form with the live status. One link under **What happens next** opens the settings of the
+workspace's default workflow, or the page of another workflow that is chosen. With a draft it asks
+first.
 
 For a workflow with an Implementer, also one of the workspace's own, the form takes the ticket key, a one-line title, the user's
 request and the planner (*ChatGPT*, the default, or *Claude*), and writes a

@@ -101,7 +101,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // The card comes with the list and the chosen day, and its button for all of them with the days of one cause.
   ['#worklog', { selector: '#worklog .wl-cause:has([data-wl="run-all"]) h3', text: 'the factory is signed out of Jira' }],
   [`#${WS}/SF-4/ticket`, { selector: '#tk-check p.muted', text: 'gpt-5.6-codex · 2 min' }],
-  ['#new-ticket', { selector: '#new-ticket form:has(#ticket-workflows .nt-err) #new-ticket-checker', text: 'Claude' }],
+  // The choices, why one of them is off, and the step of the plan check.
+  ['#new-ticket', { selector: '#new-ticket form:has(#ticket-workflows .nt-choice):has(#ticket-workflow-about .nt-off) #nt-rail .nt-step b', text: 'Claude checks the plan' }],
   // Wait for both comment groups and the design rationales in the opened Review results.
   // Pending screenshot confirmation opens Review results automatically.
   [J, { selector: '#scrStream:has(#stream li.e):has(#last-review .findings ~ .findings) #review-results[open] [data-step="design_review"] .problem li.finding', text: 'src/greeting.ts', min: 2 }],

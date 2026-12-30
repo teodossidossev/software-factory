@@ -1521,6 +1521,13 @@ test('setup client: a workspace with a vision has a Vision ↗ link before Edit,
   assert.equal(link(wsRow(page, 'bookshop')), undefined);
 });
 
+const NEXT_KEY = 'The ticket\'s short name, also of its branch. This is the next free one.';
+const KEY_SYNTAX = 'A key is 1 to 64 letters, digits, ".", "_" or "-", starting with a letter or a digit.';
+const keyHint = (page: Page): string | null => (page.$('ticket-key-hint').hidden ? null : page.$('ticket-key-hint').textContent);
+const rowsOf = (textarea: FakeElement): number => (textarea as unknown as { rows: number }).rows;
+// The line that stands in the choice of each planner, null where it is hidden.
+const plannerLines = (page: Page): Array<string | null> => ['owner-chatgpt-line', 'owner-claude-line'].map((id) => (page.$(id).hidden ? null : page.$(id).textContent));
+
 test('setup client: New ticket checks the key and the title before anything is sent, focusing the first invalid field; Create only posts the exact fields once, a blank request included; a taken key says so under the key and keeps the draft; created, the page goes back where it came from', async () => {
   const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-4' }), workspace('web', 0, null, null, { suggested_key: null })], []);
   page.$('open-new-ticket').click();
@@ -1528,13 +1535,14 @@ test('setup client: New ticket checks the key and the title before anything is s
   assert.deepEqual([page.$('nt-title').textContent, page.$('new-ticket').querySelector('.nt-lede')!.textContent], ['New ticket', 'Say what you want. A planner talks it through with you and writes the plan.']);
   assert.deepEqual([page.$('ticket-title').getAttribute('placeholder'), page.$('ticket-plan').textContent, page.$('ticket-create').textContent, page.$('ticket-check').hidden], ['What changes, in one line…', 'Create and plan', 'Create only', true]);
   assert.deepEqual([page.$('owner-chatgpt').checked, page.$('owner-claude').checked, page.$('owner-claude').value], [true, false, 'claude_code']);
-  assert.equal(page.$('ticket-actions-hint').textContent, 'Create and plan opens ChatGPT in a new tab. Create only saves the ticket; you plan it later from its page.');
+  assert.deepEqual([page.$('ticket-actions-hint').textContent, plannerLines(page)], ['ChatGPT opens in a new tab. Create only: you plan it later.', ['You talk to it in your browser. It opens in a new tab.', null]]);
+  assert.deepEqual([rowsOf(page.$('ticket-request')), page.$('ticket-image-hint').hidden], [4, false]);
   assert.equal(page.document.activeElement, page.$('ticket-title'));
   // The key: the workspace's suggestion, said so; another workspace without one leaves it empty and required.
-  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-key-hint').hidden, page.$('ticket-key-hint').textContent, page.$('ticket-key-field').hidden, page.$('ticket-issue-field').hidden], ['APP-4', false, 'The next free key.', false, true]);
+  assert.deepEqual([page.$('ticket-key').value, keyHint(page), page.$('ticket-key-field').hidden, page.$('ticket-issue-field').hidden], ['APP-4', NEXT_KEY, false, true]);
   page.$('ticket-workspace').value = 'web';
   page.$('ticket-workspace').dispatch('change');
-  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-key-hint').hidden, page.$('ticket-key').getAttribute('required')], ['', true, '']);
+  assert.deepEqual([page.$('ticket-key').value, keyHint(page), page.$('ticket-key').getAttribute('required')], ['', KEY_SYNTAX, '']);
   // Nothing filled: no POST; the key says what it needs, the title too, and the key has the focus.
   page.$('ticket-create').click();
   await page.flush();
@@ -1552,7 +1560,7 @@ test('setup client: New ticket checks the key and the title before anything is s
   page.$('ticket-title').value = 'Seven';
   page.$('ticket-create').click();
   await page.flush();
-  assert.deepEqual([posts(page).length, page.document.activeElement, page.$('ticket-key-error').textContent], [0, page.$('ticket-key'), 'A key is 1 to 64 letters, digits, ".", "_" or "-", starting with a letter or a digit.']);
+  assert.deepEqual([posts(page).length, page.document.activeElement, page.$('ticket-key-error').textContent], [0, page.$('ticket-key'), KEY_SYNTAX]);
   // The words are optional: a blank request is sent as it is; a second click sends nothing more.
   page.$('ticket-key').value = ' W-7 ';
   page.$('ticket-title').value = ' Seven ';
@@ -1614,7 +1622,8 @@ test('setup client: New ticket checks the key and the title before anything is s
   page.$('owner-chatgpt').checked = false;
   page.$('owner-claude').checked = true;
   page.$('owner-claude').dispatch('change');
-  assert.equal(page.$('ticket-actions-hint').textContent, 'Create and plan starts a Claude planner session and opens the ticket\'s page. Create only saves the ticket; you plan it later from its page.');
+  assert.deepEqual([page.$('ticket-actions-hint').textContent, plannerLines(page)],
+    ['A Claude session starts on the factory. Create only: you plan it later.', [null, 'A planner session on the factory. You talk to it on the ticket\'s page.']]);
   fill(page, 'W-8');
   page.$('ticket-create').click();
   await page.flush();
@@ -1889,24 +1898,27 @@ test('setup client: with a draft, Back to the board entry the page loaded at, or
   }
 });
 
-test('setup client: an untouched key follows each workspaces payload, a typed one stays; plain Enter creates nothing, Ctrl+Enter is Create and plan', async () => {
+test('setup client: an untouched key follows each workspaces payload, a typed one stays; its hint says the next free key only while the field holds it; plain Enter creates nothing, Ctrl+Enter is Create and plan', async () => {
   const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-4' })], []);
   page.$('open-new-ticket').click();
   const stream = page.streams.at(-1)!;
   stream.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-5' })] });
   assert.equal(page.$('ticket-key').value, 'APP-5');
-  page.$('ticket-key').value = 'APP-9';
-  page.$('ticket-key').dispatch('input');
-  assert.equal(page.$('ticket-key-hint').hidden, true);
+  for (const [typed, says] of [['', KEY_SYNTAX], ['APP-5', NEXT_KEY], ['APP-9', KEY_SYNTAX]] as const) {
+    page.$('ticket-key').value = typed;
+    page.$('ticket-key').dispatch('input');
+    assert.equal(keyHint(page), says, typed);
+  }
   stream.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-6' })] });
-  assert.deepEqual([page.$('ticket-key').value, page.$('ticket-key-hint').hidden], ['APP-9', true]);
+  assert.deepEqual([page.$('ticket-key').value, keyHint(page)], ['APP-9', KEY_SYNTAX]);
   page.$('ticket-title').value = 'Nine';
   // The form's submit (Enter in a field) is not an action.
   const submit = page.$('ticket-form').dispatch('submit');
   await page.flush();
   assert.deepEqual([submit.defaultPrevented, posts(page).length], [true, 0]);
-  // On a link of the bar and on the skip link Ctrl+Enter is the browser's, which opens a tab.
-  for (const id of ['open-stats', 'skip']) {
+  // On a link of the bar, on the skip link and on the link under the steps Ctrl+Enter is the browser's,
+  // which opens a tab.
+  for (const id of ['open-stats', 'skip', 'nt-flow-link']) {
     page.$(id).focus();
     assert.equal(page.key('Enter', { ctrlKey: true }).defaultPrevented, false, id);
   }
@@ -1924,6 +1936,12 @@ test('setup client: an untouched key follows each workspaces payload, a typed on
   assert.equal(page.$('ticket-key').value, 'APP-6');
   stream.emit('workspaces', { workspaces: [workspace('app', 0, null, null, { suggested_key: 'APP-10' })] });
   assert.equal(page.$('ticket-key').value, 'APP-10');
+  // Cmd+Enter is Create and plan too.
+  page.$('open-new-ticket').click();
+  page.$('ticket-title').value = 'Ten';
+  assert.equal(page.key('Enter', { metaKey: true }).defaultPrevented, true);
+  await page.flush();
+  assert.deepEqual(sentTickets(page).map(({ ticket: key }) => key), ['APP-9', 'APP-10']);
 });
 
 test('setup client: Fill from Jira posts {} for the typed issue once, says Reading the issue…, keeps the actions off meanwhile, fills an empty title and appends the issue after the typed words; a refusal changes no field', async () => {
@@ -2289,7 +2307,7 @@ test('setup client: a cleared Jira issue shows an empty, required Key; the issue
   type('ticket-issue', 'ABC-9');
   assert.equal(page.$('ticket-key-field').hidden, true);
   type('ticket-issue', '');
-  assert.deepEqual([page.$('ticket-key-field').hidden, page.$('ticket-key').value, page.$('ticket-key-hint').hidden], [false, '', true]);
+  assert.deepEqual([page.$('ticket-key-field').hidden, page.$('ticket-key').value, keyHint(page)], [false, '', KEY_SYNTAX]);
   // The cleared key stays empty over a payload: it is required now.
   page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('web', 0, null, null, { jira_available: true, suggested_key: 'WEB-4' })] });
   assert.equal(page.$('ticket-key').value, '');
@@ -3649,7 +3667,7 @@ test('setup client: Create only with Claude, answered with auto_planner, is Crea
   page.$('owner-claude').checked = true;
   page.$('owner-claude').dispatch('change');
   // The page says so before anything is sent.
-  assert.equal(page.$('ticket-actions-hint').textContent, 'Create and plan starts a Claude planner session and opens the ticket\'s page. Create only does the same here: this workspace starts its planner on its own.');
+  assert.equal(page.$('ticket-actions-hint').textContent, 'A Claude session starts on the factory. Create only does the same here.');
   const create = async (key: string): Promise<FetchRequest> => {
     page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'shot.png')) });
     await page.flush();
@@ -3924,8 +3942,9 @@ test('setup client: a workspace whose plans are Jira issues asks only for the is
   await choose('jira');
   // The Jira plan's form: the issue, "The Jira issue is the plan.", Create and check; no key, no planner fields or actions.
   assert.deepEqual(shown('ticket-issue-field', 'ticket-check', 'ticket-key-field', 'ticket-title-field', 'ticket-request-field', 'ticket-planner', 'ticket-plan', 'ticket-create', 'ticket-fill'), [true, true, false, false, false, false, false, false, false]);
-  assert.deepEqual([page.$('ticket-issue-hint').textContent, page.$('ticket-check').textContent, page.$('ticket-kbd').textContent], ['The Jira issue is the plan.', 'Create and check', 'Ctrl+Enter: create and check']);
-  assert.equal(page.$('nt-rail').querySelector('li b')!.textContent, 'The Jira issue is the plan');
+  assert.deepEqual([page.$('ticket-issue-hint').textContent, page.$('ticket-check').textContent, page.$('ticket-actions-hint').textContent, page.$('ticket-image-hint').hidden],
+    ['The Jira issue is the plan.', 'Create and check', 'Saves the issue as the plan and asks for its check.', true]);
+  assert.equal(rail(page)[0], 'The Jira issue is the plan: Create and check saves the issue as the plan. Refresh on its page reads it again.');
   // No issue: nothing sent, the issue says so and has the focus.
   page.$('ticket-check').click();
   await page.flush();
@@ -4161,27 +4180,31 @@ function flowOf(name: string, policy: { executor: string; beside?: string; enabl
   };
 }
 
-test('setup client: What happens next follows the workspace\'s workflow: who checks, automatic checks, the plan revision and the approval, under Workspace and on the rail; the planner chosen; the landing; an older or another workspace\'s answer is ignored', async () => {
+// The steps of What happens next, each with its title and its words, and the link under them with its address.
+const rail = (page: Page): string[] => page.$('nt-rail').querySelectorAll('li').map((item) => `${item.querySelector('b')!.textContent}: ${item.querySelector('p')!.textContent}`);
+const flowLink = (page: Page): string[] | null => (page.$('nt-flow').hidden ? null : [page.$('nt-flow-link').textContent, page.$('nt-flow-link').getAttribute('href')!]);
+const ABOUT = 'ticket-workflow-about';
+const QUEUE_STARTS = 'It starts on its own when a slot is free and the tickets it needs have landed or completed without a change.';
+
+test('setup client: What happens next follows the workspace\'s workflow: who checks, automatic checks, the plan revision and the approval; the planner chosen; the landing; an older or another workspace\'s answer is ignored', async () => {
   const page = await openPage([], [workspace('app'), workspace('web', 0, null, null, { auto_land: true })], []);
   const reads = (name: string): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === `api/workflows?workspace=${name}`);
-  const checker = (): string => page.$('new-ticket-checker').textContent;
-  const rail = (): string[] => page.$('nt-rail').querySelectorAll('li').map((item) => `${item.querySelector('b')!.textContent}: ${item.querySelector('p')!.textContent}`);
+  const READING = 'Reading the workspace\'s workflow…';
   const choose = (name: string): void => {
     page.$('ticket-workspace').value = name;
     page.$('ticket-workspace').dispatch('change');
   };
   page.$('open-new-ticket').click();
   assert.equal(reads('app').length, 1);
-  assert.equal(checker(), 'Reading the workspace\'s workflow…');
-  // Claude checks, revision and approval: both places say it; the rail's five steps.
+  assert.deepEqual(rail(page).slice(1, 3), [`The plan is checked: ${READING}`, `It waits in the queue: ${READING} ${QUEUE_STARTS}`]);
+  // Claude checks, revision and approval: the rail's five steps.
   reads('app')[0]!.respond(200, flowOf('app', { executor: 'claude' }));
   await page.flush();
   assert.equal(page.$('ticket-workflow-status').textContent, 'Workflows could not be read.');
-  assert.equal(checker(), 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.');
-  assert.deepEqual(rail(), [
+  assert.deepEqual(rail(page), [
     'You and ChatGPT talk it through: ChatGPT asks you questions then writes the plan.',
     'Claude checks the plan: Codex revises queued plans, up to 2 rounds.',
-    'It waits in the queue: Approval is optional. The queue can start without it. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.',
+    `It waits in the queue: Approval is optional. The queue can start without it. ${QUEUE_STARTS}`,
     'The factory builds it: The Implementer writes the change, Claude and Codex review it, and the factory writes the MR text.',
     'You review and push: The branch comes back to you to approve and push.',
   ]);
@@ -4191,7 +4214,7 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   page.$('owner-chatgpt').checked = false;
   page.$('owner-claude').checked = true;
   page.$('owner-claude').dispatch('change');
-  assert.equal(rail()[0], 'You and Claude talk it through: Claude asks you questions, may build a prototype, then writes the plan.');
+  assert.equal(rail(page)[0], 'You and Claude talk it through: Claude asks you questions, may build a prototype, then writes the plan.');
   // Another workspace: read once; an answer for the first workspace arriving later is ignored; auto_land lands it.
   choose('web');
   choose('app');
@@ -4201,53 +4224,49 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   reads('app')[1]!.respond(200, flowOf('app', { executor: 'both' }));
   reads('web')[0]!.respond(200, flowOf('web', { executor: 'both' }));
   await page.flush();
-  assert.equal(checker(), 'Codex checks its plans. Codex revises queued plans, up to 2 rounds. Approval required before Start or Force.');
-  assert.equal(rail()[4], 'It lands on main: The factory lands it after the checks pass.');
+  // The words of the two steps that follow the policy: the plan check and the queue.
+  const REVISES = 'Codex revises queued plans, up to 2 rounds.';
+  const NO_REVISION = 'Automatic plan revision is off.';
+  const BY_HAND = `Automatic checks are off. You can check manually. ${NO_REVISION}`;
+  const OPTIONAL = 'Approval is optional. The queue can start without it.';
+  const REQUIRED = 'Approval required before Start or Force.';
+  const UNKNOWN_CHECK = 'The plan is checked: Who checks it is not known here: see Workflow settings.';
+  const UNKNOWN_APPROVAL = 'Whether it needs approval is not known here: see Workflow settings.';
+  const says = (check: string, approval: string): string[] => [check, `It waits in the queue: ${approval} ${QUEUE_STARTS}`];
+  assert.deepEqual(rail(page).slice(1, 3), says(`Codex checks the plan: ${REVISES}`, REQUIRED));
+  assert.equal(rail(page)[4], 'It lands on main: The factory lands it after the checks pass.');
   // Each variant of the policy, read afresh on each opening.
-  const variants: Array<[Parameters<typeof flowOf>[1], string]> = [
-    [{ executor: 'both' }, 'Claude and Codex checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.'],
-    [{ executor: 'default', beside: 'auto' }, 'Claude, with Codex when due checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.'],
-    [{ executor: 'default', beside: 'off' }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Approval is optional. The queue can start without it.'],
-    [{ executor: 'claude', automatic: 'off' }, 'Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
-    [{ executor: 'claude', enabled: 'off' }, 'Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
-    [{ executor: 'claude', automatic: 'off', approval: 'required' }, 'Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval required before Start or Force.'],
-    [{ executor: 'claude', revision: false }, 'Claude checks its plans. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
-    [{ executor: 'claude', rounds: null }, 'Claude checks its plans. Automatic plan revision is off. Approval is optional. The queue can start without it.'],
-    [{ executor: 'claude', rounds: 1 }, 'Claude checks its plans. Codex revises queued plans, up to 1 round. Approval is optional. The queue can start without it.'],
+  const variants: Array<[Parameters<typeof flowOf>[1], string, string]> = [
+    [{ executor: 'both' }, `Claude and Codex checks the plan: ${REVISES}`, OPTIONAL],
+    [{ executor: 'default', beside: 'auto' }, `Claude, with Codex when due checks the plan: ${REVISES}`, OPTIONAL],
+    [{ executor: 'default', beside: 'off' }, `Claude checks the plan: ${REVISES}`, OPTIONAL],
+    [{ executor: 'claude', automatic: 'off' }, `Claude checks the plan: ${BY_HAND}`, OPTIONAL],
+    [{ executor: 'codex', automatic: 'off' }, `Codex checks the plan: ${BY_HAND}`, OPTIONAL],
+    [{ executor: 'claude', enabled: 'off' }, `Claude checks the plan: ${BY_HAND}`, OPTIONAL],
+    [{ executor: 'claude', automatic: 'off', approval: 'required' }, `Claude checks the plan: ${BY_HAND}`, REQUIRED],
+    [{ executor: 'claude', revision: false }, `Claude checks the plan: ${NO_REVISION}`, OPTIONAL],
+    [{ executor: 'claude', rounds: null }, `Claude checks the plan: ${NO_REVISION}`, OPTIONAL],
+    [{ executor: 'claude', rounds: 1 }, 'Claude checks the plan: Codex revises queued plans, up to 1 round.', OPTIONAL],
     // The approval is said only as the workflow states it: no approval stage, or a mode it does not name.
-    [{ executor: 'claude', approval: null }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see Workflow settings.'],
-    [{ executor: 'claude', approval: 'strict' }, 'Claude checks its plans. Codex revises queued plans, up to 2 rounds. Whether it needs approval is not known here: see Workflow settings.'],
-    [{ executor: 'nobody', approval: 'required' }, 'Who checks its plans is not known here: see Workflow settings. Approval required before Start or Force.'],
-    [{ executor: 'nobody', approval: null }, 'Who checks its plans and whether it needs approval are not known here: see Workflow settings.'],
-    [null, 'Who checks its plans and whether it needs approval are not known here: see Workflow settings.'],
+    [{ executor: 'claude', approval: null }, `Claude checks the plan: ${REVISES}`, UNKNOWN_APPROVAL],
+    [{ executor: 'claude', approval: 'strict' }, `Claude checks the plan: ${REVISES}`, UNKNOWN_APPROVAL],
+    [{ executor: 'nobody', approval: 'required' }, UNKNOWN_CHECK, REQUIRED],
+    [{ executor: 'nobody', approval: null }, UNKNOWN_CHECK, UNKNOWN_APPROVAL],
+    [null, UNKNOWN_CHECK, UNKNOWN_APPROVAL],
   ];
-  for (const [policy, words] of variants) {
+  for (const [policy, check, approval] of variants) {
     page.$('nt-cancel').click();
     page.$('open-new-ticket').click();
     reads('web').at(-1)!.respond(200, flowOf('web', policy));
     await page.flush();
-    assert.equal(checker(), words, JSON.stringify(policy));
+    assert.deepEqual(rail(page).slice(1, 3), says(check, approval), JSON.stringify(policy));
   }
-  // Automatic checks off: the rail's check step says so, and that the revision is off.
-  page.$('nt-cancel').click();
-  page.$('open-new-ticket').click();
-  reads('web').at(-1)!.respond(200, flowOf('web', { executor: 'codex', automatic: 'off' }));
-  await page.flush();
-  assert.equal(rail()[1], 'Codex checks the plan: Automatic checks are off. You can check manually. Automatic plan revision is off.');
-  // No approval stage: the queue step says the approval is not known, never that it is optional.
-  page.$('nt-cancel').click();
-  page.$('open-new-ticket').click();
-  reads('web').at(-1)!.respond(200, flowOf('web', { executor: 'claude', approval: null }));
-  await page.flush();
-  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflow settings. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.');
   // A read that fails: where to look, for the check and for the approval.
   page.$('nt-cancel').click();
   page.$('open-new-ticket').click();
   reads('web').at(-1)!.fail();
   await page.flush();
-  assert.equal(checker(), 'Who checks its plans and whether it needs approval are not known here: see Workflow settings.');
-  assert.equal(rail()[1], 'The plan is checked: Who checks it is not known here: see Workflow settings.');
-  assert.equal(rail()[2], 'It waits in the queue: Whether it needs approval is not known here: see Workflow settings. It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.');
+  assert.deepEqual(rail(page).slice(1, 3), says(UNKNOWN_CHECK, UNKNOWN_APPROVAL));
   assert.equal(page.$('ticket-workflow-retry').hidden, false);
   page.$('ticket-title').value = 'Keep this draft';
   page.$('ticket-workflow-retry').click();
@@ -4258,6 +4277,7 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   await page.flush();
   // None can be used: the form goes on as it does without a choice.
   assert.equal(page.$('ticket-workflows').querySelector('input')!.disabled, true);
+  assert.equal(page.$(ABOUT).textContent, 'Classic is off: this workflow could not be loaded.');
   assert.equal(page.$('ticket-plan').disabled, false);
   choose('app');
   choose('web');
@@ -4267,22 +4287,99 @@ test('setup client: What happens next follows the workspace\'s workflow: who che
   });
   await page.flush();
   assert.equal(page.$('ticket-workflow-retry').hidden, true);
-  assert.match(page.$('ticket-workflows').textContent, /My review defaultRead it\./);
-  assert.equal(page.$('ticket-workflows').querySelector('input')!.checked, true);
+  assert.deepEqual([page.$('ticket-workflows').textContent, page.$('ticket-workflows').querySelector('input'), page.$(ABOUT).textContent], ['My review', null, 'Read it.']);
   assert.equal(page.$('ticket-title').value, 'Keep this draft');
-  page.$('ticket-title').value = '';
-  // The links of What happens next: Workflow settings, a click away; Workspaces, after the discard
-  // question when there is a draft.
-  assert.deepEqual(['nt-open-workflow', 'nt-open-workspaces'].map((id) => page.$(id).textContent), ['Workflow settings', 'Workspaces']);
-  page.$('nt-open-workflow').click();
-  assert.equal(page.location.hash, '#workflow');
+});
+
+test('setup client: the workflows of New ticket are short choices with the default marked; the paragraph below says what the chosen one does, then why each other one is off; the link under the steps leads to the default\'s settings or to another one\'s page, and asks when there is a draft', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-1' })], []);
+  const reads = (): FetchRequest[] => page.requests.filter(({ path }) => path === 'api/workflows?workspace=app');
+  const rows = (): FakeElement[] => page.$('ticket-workflows').querySelectorAll('input');
+  const choice = (id: string, more: Record<string, unknown> = {}) => ({ id, description: '', code: true, default: false, problem: null as string | null, ...more });
+  const list = [
+    choice('classic', { description: 'Implement, Review round', default: true }), choice('symphony', { description: 'Writes a symphony.' }),
+    choice('read_guide', { description: 'Read the guide.', problem: 'This workflow names a skill that is not installed.' }), choice('Bad name.yaml', { problem: 'This workflow file has an invalid name.' }),
+  ];
+  const pick = (radio: FakeElement): void => {
+    radio.checked = true;
+    radio.dispatch('change');
+  };
+  const DEFAULT = '#workflow?ws=app';
+  const off = 'Read guide is off: this workflow names a skill that is not installed. Bad name.yaml is off: this workflow file has an invalid name.';
   page.$('open-new-ticket').click();
+  // The name of the default comes with the choices: before them, and after a read that failed, it is not known.
+  assert.deepEqual(flowLink(page), ['Default workflow in app', DEFAULT]);
+  reads()[0]!.fail();
+  await page.flush();
+  assert.deepEqual(flowLink(page), ['Default workflow in app', DEFAULT]);
+  page.$('ticket-workflow-retry').click();
+  reads()[1]!.respond(200, { ...flowOf('app', { executor: 'claude' }), ticket_workflows: list });
+  await page.flush();
+  assert.deepEqual(page.$('ticket-workflows').querySelectorAll('label').map((label) => label.textContent), ['Classic default', 'Symphony', 'Read guide', 'Bad name.yaml']);
+  assert.deepEqual(rows().map((radio) => [radio.checked, radio.disabled]), [[true, false], [false, false], [false, true], [false, true]]);
+  assert.equal(page.$(ABOUT).textContent, `Implement, Review round. ${off}`);
+  assert.deepEqual(flowLink(page), ['Classic in app', DEFAULT]);
+  pick(rows()[1]!);
+  assert.equal(page.$(ABOUT).textContent, `Writes a symphony. ${off}`);
+  assert.deepEqual(flowLink(page), ['Symphony', '#workflows?ws=app&id=symphony']);
+
+  // A clean form leaves the click to the browser, and so does a click for a new tab over a draft.
+  const link = page.$('nt-flow-link');
+  const follow = (how: Record<string, unknown> = {}): boolean => link.dispatch('click', { button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...how }).defaultPrevented;
+  assert.deepEqual([follow(), page.$('nt-discard').hidden], [false, true]);
   page.$('ticket-title').value = 'A draft';
-  page.$('ticket-title').dispatch('input');
-  page.$('nt-open-workspaces').click();
-  assert.deepEqual([page.$('nt-discard').hidden, page.$('settings').hidden], [false, true]);
+  assert.deepEqual([follow({ ctrlKey: true }), page.$('nt-discard').hidden], [false, true]);
+  assert.deepEqual([follow(), page.$('nt-discard').hidden], [true, false]);
+  page.$('nt-keep').click();
+  assert.deepEqual([page.document.activeElement, page.$('ticket-title').value, page.location.hash], [link, 'A draft', '#new-ticket']);
+
+  // A refused choice: none is chosen until the person chooses, and the link is the default's.
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.equal(sentTickets(page)[0]!.workflow, 'symphony');
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_workflow_changed', message: CHOICE_GONE } });
+  await page.flush();
+  assert.deepEqual(flowLink(page), ['Default workflow in app', DEFAULT]);
+  reads()[2]!.respond(200, { ...flowOf('app', { executor: 'claude' }), ticket_workflows: list });
+  await page.flush();
+  assert.deepEqual([rows().some((radio) => radio.checked), page.$(ABOUT).textContent, flowLink(page)], [false, off, ['Classic in app', DEFAULT]]);
+  follow();
   page.$('nt-discard-ok').click();
-  assert.deepEqual([page.$('settings').hidden, page.location.hash, page.$('set-workspaces').hidden, page.document.activeElement], [false, '#settings/workspaces', false, page.$('set-workspaces-title')]);
+  assert.equal(page.location.hash, DEFAULT);
+
+  // Without a workspace there is nothing to open.
+  const empty = await openPage([], [], []);
+  empty.$('open-new-ticket').click();
+  assert.equal(flowLink(empty), null);
+});
+
+test('setup client: the only workflow of a workspace stands as text and is sent as ever; after a refusal it is a choice that nobody took, and text again once it is taken', async () => {
+  const page = await openPage([], [workspace('app', 0, null, null, { suggested_key: 'APP-1' })], []);
+  const answer = async (problem: string | null = null): Promise<void> => {
+    page.requests.findLast(({ path }) => path === 'api/workflows?workspace=app')!.respond(200, {
+      ...flowOf('app', { executor: 'claude' }), ticket_workflows: [{ id: 'classic', description: 'Changes the code.', code: true, default: true, problem }],
+    });
+    await page.flush();
+  };
+  const shown = (): unknown[] => [page.$('ticket-workflows').textContent, page.$('ticket-workflows').querySelectorAll('input').map((radio) => radio.checked), page.$(ABOUT).textContent, page.$('ticket-create').disabled];
+  page.$('open-new-ticket').click();
+  await answer();
+  assert.deepEqual(shown(), ['Classic', [], 'Changes the code.', false]);
+  page.$('ticket-title').value = 'One';
+  page.$('ticket-create').click();
+  await page.flush();
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_workflow_changed', message: CHOICE_GONE } });
+  await page.flush();
+  await answer();
+  assert.deepEqual([...shown(), page.$('ticket-title').value], ['Classic default', [false], '', true, 'One']);
+  const radio = page.$('ticket-workflows').querySelector('input')!;
+  radio.checked = true;
+  radio.dispatch('change');
+  // The focus was on the radio button that went.
+  assert.deepEqual([...shown(), page.document.activeElement], ['Classic', [], 'Changes the code.', false, page.$('ticket-workflow')]);
+  page.$('ticket-create').click();
+  await page.flush();
+  assert.deepEqual(sentTickets(page).map(({ workflow, title }) => [workflow, title]), [['classic', 'One'], ['classic', 'One']]);
 });
 
 // New ticket opened from a row of Workflows, whose two workspaces have a workflow read_guide each.
@@ -4319,8 +4416,10 @@ async function openRow(id = 'read_guide', opened?: Page) {
       await page.flush();
     },
     // The workspace, the selected workflow, whether the form can create, and what it says of its workflows.
+    // The only workflow, once it is selected, stands as text: its name is "Classic".
     form: () => [
-      page.$('ticket-workspace').value, page.$('ticket-workflows').querySelectorAll('input').find((radio) => radio.checked)?.value ?? null, !page.$('ticket-plan').disabled,
+      page.$('ticket-workspace').value,
+      page.$('ticket-workflows').textContent === 'Classic' ? 'classic' : page.$('ticket-workflows').querySelectorAll('input').find((radio) => radio.checked)?.value ?? null, !page.$('ticket-plan').disabled,
       ['ticket-workflow-status', 'ticket-workflow-error'].filter((name) => !page.$(name).hidden).map((name) => page.$(name).textContent).join(' '),
     ],
     // A send by key while the button is off, or by the button itself: whether a ticket went out.
@@ -4698,6 +4797,8 @@ test('New ticket shows complete-plan fields in a Jira workspace and opens the sa
   notes!.dispatch('change');
   assert.deepEqual(['ticket-key-field', 'ticket-issue-field', 'ticket-title-field', 'ticket-request-field', 'ticket-done-field', 'ticket-planner', 'ticket-image-hint'].map((id) => page.$(id).hidden), [false, true, false, false, false, true, true]);
   assert.equal(page.$('ticket-plan').textContent, 'Create and start');
+  assert.deepEqual([rowsOf(page.$('ticket-request')), page.$('ticket-actions-hint').textContent, flowLink(page)], [3, 'Saves the plan and adds the ticket to the queue.', ['Notes', '#workflows?ws=jira&id=notes']]);
+  assert.deepEqual(rail(page).map((step) => step.split(':')[0]), ['Claude checks the plan', 'It waits in the queue', 'The workflow runs']);
   page.$('ticket-key').value = 'T-42';
   page.$('ticket-key').dispatch('input');
   page.$('ticket-title').value = 'Read the guide';
@@ -4894,7 +4995,7 @@ test('New ticket: a refusal that comes after another workspace was chosen leaves
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_workflow_changed', message: 'Choose a workflow again.' } });
   await page.flush();
   assert.deepEqual([page.$('ticket-status').textContent, page.$('ticket-workflow-error').textContent, page.$('ticket-create').disabled], ['Not created: Choose a workflow again.', '', false]);
-  assert.equal(page.$('ticket-workflows').querySelector('input')!.checked, true);
+  assert.deepEqual([page.$('ticket-workflows').textContent, page.$('ticket-workflows').querySelector('input')], ['Classic', null]);
 });
 
 const DRAFT_SAYS = 'Add what is missing on its page, then delete the line “## Status: draft” there.';
@@ -5236,6 +5337,11 @@ test('setup client: the ticket that is created from the filled form names the pr
   page.$('ticket-workspace').dispatch('change');
   page.$('ticket-title').value = 'My own title';
   const first = await create(page);
+  // Again while it is sent, by the button and by key: one request, and the status beside the buttons.
+  page.$('ticket-create').dispatch('click');
+  page.key('Enter', { metaKey: true });
+  await page.flush();
+  assert.deepEqual([page.$('ticket-status').textContent, page.$('nt-foot').querySelector('#ticket-status') === page.$('ticket-status')], ['Creating the ticket…', true]);
   assert.deepEqual(sentTickets(page), [{ workspace: 'web', ticket: 'WEB-9', title: 'My own title', request: 'Change of One.\n\nProof:\n- P-1, round 1: “Quote 1.”', owner: 'chatgpt', planning_source: 'planner', proposal: YES_ID }]);
   first.respond(200, created('web', 'WEB-9'));
   await page.flush();

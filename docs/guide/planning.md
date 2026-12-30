@@ -95,10 +95,12 @@ Then, for every ticket:
    `tunnel | `.
 2. On the dashboard press **New ticket**. The form is on the left and **What happens next** is on
    the right. Choose the workspace (`my-app`; the form starts on the one you last created a ticket
-   in), then choose **Workflow**. The workspace's default is selected when available. For
+   in), then choose **Workflow**. The workspace's default is selected when available. The text below
+   the choices says what the chosen workflow does and why another one is off. For
    this walkthrough choose one with an Implementer, such as **Classic**. **Key** is required
-   (`APP-12` in this example). The factory fills in "The next free key." of the workspace, and a
-   key you type stays. A key any Task file, archived Task file or job of the workspace still
+   (`APP-12` in this example). The factory fills in the workspace's next free key, and the hint says
+   "This is the next free one." as long as that key stands there. A key you type stays, and the hint
+   then says how a key looks. A key any Task file, archived Task file or job of the workspace still
    holds is refused under the key ("APP-12 exists: choose another key."), and your draft stays.
    Then a one-line **Title**; **What you want** in your words
    is optional and opens the conversation. Paste screenshots anywhere in the form if they help
@@ -111,7 +113,9 @@ Then, for every ticket:
    issue's own text, with its Jira estimate for the create. The issue's images are listed by name
    with their links: paste them into the form yourself. An issue your hook or the workspace does not
    allow is refused with the reason. **Who plans it**: ChatGPT (in your browser) or Claude (a
-   planner session on the factory, see section 2). **Create and plan** (Ctrl+Enter) creates the
+   planner session on the factory, see section 2). The buttons stay at the lower edge of the form
+   while the fields scroll, with a line beside them that says what they do and with the status of
+   what you sent. **Create and plan** (Ctrl+Enter) creates the
    ticket (step 3) and does step 4 for you: a new tab opens the ChatGPT conversation with the first
    message filled in, and the dashboard shows the ticket's page once it is listed. (When the message
    is too long for a link, or the browser blocks the tab, the dashboard says so: open the
@@ -445,9 +449,9 @@ flow:
 ```
 
 The optional `description:` is one line of up to 160 characters. **New ticket** shows it below
-the workflow's name. If you leave it out, the form shows the enabled steps in order, separated
-by commas. It uses their titles or IDs and shortens the list to 160 characters with an ellipsis
-if needed. A workflow you cannot choose is shown with the reason.
+the choices while the workflow is chosen. If you leave it out, the form shows the enabled steps in
+order, separated by commas. It uses their titles or IDs and shortens the list to 160 characters with
+an ellipsis if needed. The same text says why a workflow that you cannot choose is off.
 
 A step can run a command instead, whose text stands in `shell`:
 

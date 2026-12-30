@@ -468,7 +468,30 @@ function ntReadChoice(): string | null {
   return null;
 }
 
+// The only workflow that the workspace offers, once it is chosen: there is nothing to choose. One that
+// was refused or cannot be used stays a choice.
+const ntOnly = (): TicketWorkflowChoice | null => {
+  const [first, ...more] = ntPicker.choices ?? [];
+  return first !== undefined && more.length === 0 && first.id === ntPicker.id ? first : null;
+};
+
+// One paragraph: what the chosen workflow does, then why each of the others that cannot be used is off.
+function drawTicketWorkflowAbout(): void {
+  const choices = ntPicker.choices ?? [];
+  const description = choices.find(({ id }) => id === ntPicker.id)?.description ?? '';
+  const off = choices.flatMap((choice) => (choice.problem === null ? []
+    : [el('span', 'nt-off', `${workflowName(choice)} is off: ${choice.problem.replace(/^This\b/, 'this')}`)]));
+  const sentence = off.length === 0 || description === '' || /[.!?…]$/.test(description) ? description : `${description}.`;
+  byId('ticket-workflow-about').replaceChildren(...[...(sentence === '' ? [] : [sentence]), ...off].flatMap((part, index) => (index === 0 ? [part] : [' ', part])));
+}
+
 function drawTicketWorkflows(): void {
+  drawTicketWorkflowAbout();
+  const only = ntOnly();
+  if (only !== null) {
+    byId('ticket-workflows').replaceChildren(el('b', '', workflowName(only)));
+    return;
+  }
   byId('ticket-workflows').replaceChildren(...(ntPicker.choices ?? []).map((choice) => {
     const card = el('label', 'nt-choice');
     const radio = el('input');
@@ -488,13 +511,15 @@ function drawTicketWorkflows(): void {
       for (const id of [...NT_SENT_FIELDS, 'ticket-workflow']) {
         ntFieldError(id, null);
       }
+      drawTicketWorkflowAbout();
       renderNewTicket();
+      if (ntOnly() !== null) {
+        // The text takes the place of the radio button that has the focus.
+        drawTicketWorkflows();
+        byId('ticket-workflow').focus();
+      }
     });
-    const text = el('span');
-    text.append(workflowTitle(choice, workflowName(choice)));
-    if (choice.description !== '') text.append(el('span', '', choice.description));
-    if (choice.problem !== null) text.append(el('span', 'nt-err', choice.problem));
-    card.append(radio, text);
+    card.append(radio, workflowTitle(choice, workflowName(choice)));
     return card;
   }));
 }
@@ -512,7 +537,7 @@ function ntFlowReading(workspace: string, again: boolean): void {
 }
 
 async function ntLoadFlow(name: string, again = false): Promise<void> {
-  ntFlowReading(name, again);
+  ntKeepSight(() => ntFlowReading(name, again));
   const read = nt.flow.reads;
   const status = byId('ticket-workflow-status');
   let data: WorkflowViewSelection | 'failed' = 'failed';
@@ -528,16 +553,18 @@ async function ntLoadFlow(name: string, again = false): Promise<void> {
   } catch { // A fetch or JSON error offers another read. Only a form that a row opened waits for it.
   }
   if (read !== nt.flow.reads || ticketFormRow()?.name !== name) return;
-  nt.flow.data = data;
-  ntPicker.choices = choices;
-  ntPicker.id = ntReadChoice();
-  ntEndFill();
-  status.textContent = choices === null ? 'Workflows could not be read.' : '';
-  status.hidden = choices !== null;
-  byId('ticket-workflow-retry').hidden = choices !== null && (ntCanCreate() || !ntNoChoice());
   const focused = document.activeElement;
-  drawTicketWorkflows();
-  renderNewTicket();
+  ntKeepSight(() => {
+    nt.flow.data = data;
+    ntPicker.choices = choices;
+    ntPicker.id = ntReadChoice();
+    ntEndFill();
+    status.textContent = choices === null ? 'Workflows could not be read.' : '';
+    status.hidden = choices !== null;
+    byId('ticket-workflow-retry').hidden = choices !== null && (ntCanCreate() || !ntNoChoice());
+    drawTicketWorkflows();
+    renderNewTicket();
+  });
   if (ui.screen === 'new-ticket' && nt.ask === null && focused !== null && focused.closest('#ticket-form') !== null && !ntInSight(focused)) {
     ntFirstField().focus();
   }
@@ -579,27 +606,37 @@ function ntStages(): WorkflowViewPlanningStage[] {
   return typeof flow === 'object' && flow.state === 'ok' ? flow.planning?.stages ?? [] : [];
 }
 
+// The link under the steps: the settings of the workspace's default, or the page of another workflow that
+// is chosen. While none is chosen it is the one of the default, whose name the choices bring.
+function renderNtLink(workspace: string | undefined): void {
+  byId('nt-flow').hidden = workspace === undefined;
+  if (workspace === undefined) {
+    return;
+  }
+  const usual = ntPicker.choices?.find((choice) => choice.default);
+  const { id } = ntPicker;
+  const other = id === null || id === usual?.id ? null : id;
+  const link = byId('nt-flow-link');
+  link.setAttribute('href', other === null ? wflSettings(workspace) : wflFile(workspace, other));
+  setText(link, other === null ? `${usual === undefined ? 'Default workflow' : workflowName(usual)} in ${workspace}` : workflowName({ id: other }));
+}
+
 function renderNtNext(): void {
   const row = ticketFormRow();
+  renderNtLink(row?.name);
   const policy = ntPolicy();
-  const known = ntApproval();
   const plan = ntJiraPlan();
   const planner = byIdAs('owner-claude', 'input').checked ? 'Claude' : 'ChatGPT';
   const direct = ntDirect();
   const reading = nt.flow.data === 'reading';
-  const approval = reading ? 'Reading the workspace\'s workflow…' : known ?? 'Whether it needs approval is not known here: see Workflow settings.';
-  const checker = reading ? 'Reading the workspace\'s workflow…'
-    : policy === null ? (known === null ? 'Who checks its plans and whether it needs approval are not known here: see Workflow settings.' : `Who checks its plans is not known here: see Workflow settings. ${known}`)
-      : policy.automatic ? `${policy.checker} checks its plans. ${policy.revision} ${approval}`
-        : `${policy.checker} checks its plans. Automatic checks are off. You can check manually. ${policy.revision} ${approval}`;
-  byId('new-ticket-checker').textContent = row === undefined ? '' : checker;
+  const approval = reading ? 'Reading the workspace\'s workflow…' : ntApproval() ?? 'Whether it needs approval is not known here: see Workflow settings.';
   byId('nt-next-for').textContent = state.workspaces === null ? '' : row === undefined ? 'Register a workspace first, under Settings.' : `For ${row.name}, ${direct ? wpHuman(ntPicker.id!) : plan ? 'planned in Jira' : `planned by ${planner}`}.`;
   const steps: Array<{ title: string; text: string; tokens: WpToken[]; you: boolean }> = [
-    plan ? { title: 'The Jira issue is the plan', text: 'Create and check saves the issue as the Task file. Refresh on its page reads it again.', tokens: ['you'], you: true }
+    plan ? { title: 'The Jira issue is the plan', text: 'Create and check saves the issue as the plan. Refresh on its page reads it again.', tokens: ['you'], you: true }
       : { title: `You and ${planner} talk it through`, text: `${planner} asks you questions${planner === 'Claude' ? ', may build a prototype,' : ''} then writes the plan.`, tokens: ['you', planner === 'Claude' ? 'claude' : 'chatgpt'], you: true },
     policy === null ? { title: 'The plan is checked', text: reading ? 'Reading the workspace\'s workflow…' : 'Who checks it is not known here: see Workflow settings.', tokens: ['factory'], you: false }
       : { title: `${policy.checker} checks the plan`, text: policy.automatic ? policy.revision : `Automatic checks are off. You can check manually. ${policy.revision}`, tokens: policy.tokens, you: false },
-    { title: 'It waits in the queue', text: `${approval} It starts on its own when a slot is free and the Tasks it needs have landed or completed without a change.`, tokens: ['factory'], you: false },
+    { title: 'It waits in the queue', text: `${approval} It starts on its own when a slot is free and the tickets it needs have landed or completed without a change.`, tokens: ['factory'], you: false },
     { title: 'The factory builds it', text: 'The Implementer writes the change, Claude and Codex review it, and the factory writes the MR text.', tokens: ['impl', 'claude', 'codex'], you: false },
     row?.auto_land === true ? { title: 'It lands on main', text: 'The factory lands it after the checks pass.', tokens: ['factory'], you: false }
       : { title: 'You review and push', text: 'The branch comes back to you to approve and push.', tokens: ['you'], you: true },

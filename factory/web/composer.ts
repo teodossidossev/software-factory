@@ -14,12 +14,8 @@ const PLACEHOLDER_OFF: Readonly<Partial<Record<JobState, string>>> = {
   awaiting_review: 'Write here when the reviews end',
 };
 
+// The ready jobs whose message field is open.
 const readyAsk = new Set<string>();
-const readyChat = new Set<string>();
-
-const READY_NOTES: Readonly<Record<string, string>> = {
-  handover: "Puts the branch in your IDE's checkout; you push from there.",
-};
 
 function renderComposer(): void {
   const job = state.detail?.job ?? null;
@@ -40,8 +36,8 @@ function renderComposer(): void {
   byId('composer').classList.toggle('bare', false);
   byId('composer-sentence').hidden = working;
   if (job === null) {
-    renderReadyPanel(null);
     placeHandoverPanel(null);
+    renderReadyPanel(null);
     composerRow().hidden = false;
     renderPlanner(null);
     byId('composer-sentence').replaceChildren(el('span', 'muted', 'Loading the job…'));
@@ -53,21 +49,19 @@ function renderComposer(): void {
   // Detail takes precedence. The jobs row supplies stop counts missing from detail.
   const whole = { ...(shownJob() ?? {}), ...job };
   const said = headSentence(whole, reviewersNow(whole, state.detail));
-  // The card of a stop says what happened.
-  const cs = live !== null ? [] : [ready ? readyStatus() : el('b', '', /[?!]$/.test(said) ? said : `${said}.`)];
+  // The card of a stop says what happened. The row of a ready job has its state, and nothing stands above it:
+  // what is known of its merge request is on the Merge request screen.
+  const cs = live !== null || ready ? [] : [el('b', '', /[?!]$/.test(said) ? said : `${said}.`)];
   if (job.state === 'paused' && job.task_changed === true) {
     cs.push(el('span', 'muted', TASK_CHANGED(job)));
   }
-  if (ready && skippedNote(job) !== '') {
-    cs.push(el('span', 'muted ready-note', skippedNote(job).trim()));
-  }
-  if (hasMr(job)) {
+  if (hasMr(job) && !ready) {
     const line = el('span', 'mr-line');
     line.id = 'mr-line';
     line.append(document.createTextNode(`Merge request #${job.mr.number} (${job.mr.state}): `), mrLink(job.mr));
     cs.push(line);
   }
-  const read = mrReadLines(job);
+  const read = ready ? [] : mrReadLines(job);
   if (read.length > 0) {
     const status = el('span', 'muted', read.join(' '));
     status.id = 'mr-status-line';
@@ -105,16 +99,18 @@ function renderComposer(): void {
     buttons.unshift(mrLinkButton(job, `btn${delivery.primary ? ' primary' : ''}`));
   }
   keepFocus(byId('acts'), () => byId('acts').replaceChildren(...buttons));
-  // Remove the ready panel first so its open More menu cannot carry over to hand-over.
-  renderReadyPanel(job);
+  // The hand-over panel gives the message field back to its row before the ready row takes its place below it.
   if (job.state === 'handed_over') {
     renderHandoverPanel(job, state.detail);
   } else {
     placeHandoverPanel(null);
   }
+  renderReadyPanel(job);
   composerRow().hidden = job.state === 'handed_over' || (ready && !readyAsk.has(keyOf(job))) || (live !== null && buttons.length === 0);
-  if (live !== null) {
+  if (live !== null || ready) {
     byId('composer-sentence').hidden = cs.length === 0;
+  }
+  if (live !== null) {
     byId('composer').classList.toggle('bare', cs.length === 0 && buttons.length === 0);
   }
   renderJobTools();
@@ -180,7 +176,6 @@ function renderPlanner(job: JobRow | null): void {
   const content: HTMLElement[] = [];
   const links = el('div', 'planner-links');
   const discuss = planner.discuss;
-  const ready = job.state === 'ready_for_human_review';
   const claude = planner.owner === 'claude_code' && discuss !== null;
   if (claude) {
     jobPlannerWatch(job);
@@ -192,9 +187,9 @@ function renderPlanner(job: JobRow | null): void {
     block.hidden = true;
     return;
   }
-  if (claude && !ready) {
+  if (claude) {
     links.append(...jobPlannerControls(job, false));
-  } else if (!ready && discuss !== null && typeof discuss.message === 'string') {
+  } else if (discuss !== null && typeof discuss.message === 'string') {
     if (typeof discuss.url === 'string' && discuss.url.startsWith(CHATGPT_PREFILL_URL)) {
       links.append(tabLink('fs13', 'Discuss the result ↗', discuss.url));
     } else {
@@ -208,11 +203,9 @@ function renderPlanner(job: JobRow | null): void {
   if (links.children.length > 0) {
     content.push(links);
   }
-  if (!ready) {
-    content.push(chatLinkField('job', key, typeof planner.chat === 'string' ? planner.chat : null, (what) => ({ act: `chat-${what}` })));
-  }
+  content.push(chatLinkField('job', key, typeof planner.chat === 'string' ? planner.chat : null, (what) => ({ act: `chat-${what}` })));
   withChatFocus(() => keepFocus(block, () => block.replaceChildren(...content)));
-  block.hidden = content.length === 0;
+  block.hidden = false;
 }
 
 function composerRow(): HTMLElement {
@@ -334,9 +327,9 @@ function handoverFacts(job: JobRow, detail: JobDetail | null): HTMLElement {
   return facts;
 }
 
-function moreMenu(items: readonly HTMLElement[], toggleClass = 'btn small'): HTMLElement {
+function moreMenu(items: readonly HTMLElement[]): HTMLElement {
   const wrap = el('div', 'ho-more');
-  const toggle = button(toggleClass, 'More ▾', { homenu: '' });
+  const toggle = button('btn small', 'More ▾', { homenu: '' });
   toggle.setAttribute('aria-haspopup', 'menu');
   toggle.setAttribute('aria-expanded', String(state.moreMenu));
   const menu = el('div', 'ho-menu');
@@ -382,10 +375,25 @@ function moreMenuKey(event: KeyboardEvent): void {
   items[at < 0 ? (step === 1 ? 0 : items.length - 1) : (at + step + items.length) % items.length]?.focus();
 }
 
-function readyStatus(): HTMLElement {
-  const status = el('span', 'ready-status');
-  status.append(el('span', 'ready-chip', 'Ready to push'), el('span', '', 'Reviews are clean and the MR text is written.'));
-  return status;
+// The last refusal of a hand-over that this page asked for, with the ready run that it was asked for.
+const handoverRefusals = new Map<string, { run: string; code: string; message: string }>();
+
+function dropHandoverRefusal(job: JobRow): void {
+  const held = handoverRefusals.get(keyOf(job));
+  if (held !== undefined && (job.created_at > held.run || (job.created_at === held.run && job.state !== 'ready_for_human_review'))) {
+    handoverRefusals.delete(keyOf(job));
+  }
+}
+
+// Why a ready job is not in the checkout: what stands in the way now, else the last refusal. Empty when there is neither.
+function handoverReason(job: JobRow): string {
+  const off = choiceOff(job, 'handover', '');
+  if (off !== '') {
+    return `Off: ${off}`;
+  }
+  const held = handoverRefusals.get(keyOf(job));
+  const refusal = held?.run === job.created_at ? held : job.handoff_skipped;
+  return typeof refusal?.message !== 'string' ? '' : refusal.code === 'checkout_dirty' ? 'Not in your checkout: it has changes of its own.' : refusal.message;
 }
 
 function chatGptLink(job: JobRow): string | null {
@@ -393,54 +401,57 @@ function chatGptLink(job: JobRow): string | null {
   return typeof url === 'string' && url.startsWith(CHATGPT_PREFILL_URL) ? url : null;
 }
 
-// Offer the empty planning chat field for Claude Code or a result with a ChatGPT prefill link.
-// Long ChatGPT messages have to be copied because they would make the prefill URL too long.
-const takesChatLink = (job: JobRow): boolean => (chatGptLink(job) !== null || job.planner?.owner === 'claude_code') && job.planner?.chat === null;
-
-// Open Ask for a change before a pending focus request tries to reach the message box.
+// The one row of a ready job, under its message field. Open Ask for a change before a pending focus
+// request tries to reach the message box.
 function renderReadyPanel(job: JobRow | null): void {
   const key = job === null ? null : keyOf(job);
   const ready = job !== null && job.state === 'ready_for_human_review';
   if (key !== null && !ready) {
     readyAsk.delete(key);
-    readyChat.delete(key);
   }
-  let panel = $('ready-panel');
-  if (panel !== null && (!ready || panel.dataset.key !== key)) {
-    panel.remove();
-    panel = null;
-    state.moreMenu = false;
+  let row = $('ready-panel');
+  if (row !== null && (!ready || row.dataset.key !== key)) {
+    row.remove();
+    row = null;
   }
   if (!ready || key === null) {
     return;
   }
-  if (panel === null) {
-    panel = el('div', 'ready');
-    panel.id = 'ready-panel';
-    panel.dataset.key = key;
-    panel.setAttribute('role', 'group');
-    panel.setAttribute('aria-label', 'Ready to push');
-    composerRow().before(panel);
+  // The row stays over a redraw, and with it how far it is scrolled.
+  if (row === null) {
+    row = el('div', 'ready');
+    row.id = 'ready-panel';
+    row.dataset.key = key;
+    row.setAttribute('role', 'group');
+    row.setAttribute('aria-label', 'Ready to push');
+    composerRow().after(row);
   }
   if (state.wantFocus === 'composer') {
     readyAsk.add(key);
   }
-  const row = el('div', 'rd-row');
-  row.append(mrLinkButton(job, 'btn primary'));
+  const handover = listedActions(job).find((shown) => shown.action === 'handover');
+  // The server names the action that the workspace prefers. The review leads while the button of the hand-over is off.
+  const leads = handover?.primary === true && choiceOff(job, 'handover', '') === '';
   const ask = button('btn', 'Ask for a change', { act: 'ask' });
   ask.id = 'ask-button';
   ask.setAttribute('aria-expanded', String(readyAsk.has(key)));
-  row.append(ask, moreMenu(readyMenuItems(job), 'btn'));
-  const parts: HTMLElement[] = [row];
-  if (readyChat.has(key) && takesChatLink(job)) {
-    const chat = el('div', 'rd-chat');
-    chat.append(chatLinkField('job', key, null, (what) => ({ act: `chat-${what}` })));
-    parts.push(chat);
-  } else {
-    readyChat.delete(key);
+  const parts: HTMLElement[] = [el('span', 'ready-chip', 'Ready to push'), mrLinkButton(job, `btn${leads ? '' : ' primary'}`), ask];
+  if (handover !== undefined) {
+    const node = actionButton(job, 'handover', ACTION_LABELS.handover!, `btn rd-hand${leads ? ' primary' : ''}`);
+    // The actions card has the other button of this action.
+    node.id = 'ready-handover-button';
+    const reason = handoverReason(job);
+    if (reason !== '') {
+      const why = el('span', 'rd-why', reason);
+      why.id = 'ready-handover-why';
+      why.setAttribute('title', reason);
+      node.setAttribute('aria-describedby', why.id);
+      parts.push(why);
+    }
+    parts.push(node);
   }
-  const drawn = panel;
-  withChatFocus(() => keepFocus(drawn, () => drawn.replaceChildren(...parts)));
+  const drawn = row;
+  keepFocus(drawn, () => drawn.replaceChildren(...parts));
 }
 
 // The ways to discuss the result, as entries of a menu.
@@ -455,37 +466,15 @@ function discussItems(job: JobRow): HTMLElement[] {
   return [url !== null ? Object.assign(tabLink('ho-item', 'Discuss the result ↗', url), { id: 'planner-chatgpt-link' }) : button('ho-item', 'Copy the message for the planner', { act: 'planner-copy' })];
 }
 
-function readyMenuItems(job: JobRow): HTMLElement[] {
-  const items: HTMLElement[] = [];
-  for (const shown of listedActions(job)) {
-    if (shown.danger || shown.action === 'say' || JOB_MENU_ACTIONS.includes(shown.action) || MR_SCREEN_ACTIONS.includes(shown.action)) {
-      continue;
-    }
-    const item = actionButton(job, shown.action, shown.label, 'ho-item');
-    const note = item.disabled ? item.getAttribute('title') ?? '' : READY_NOTES[shown.action] ?? '';
-    if (note !== '') {
-      item.append(el('span', 'muted', note));
-    }
-    items.push(item);
-  }
-  items.push(...discussItems(job));
-  if (takesChatLink(job)) {
-    const open = button('ho-item', 'Planning chat link…', { act: 'chat-open' });
-    open.id = 'chat-open-button';
-    items.push(open);
-  }
-  return items;
-}
-
 const JOB_MENU_ACTIONS: readonly string[] = ['pause', 'resume', 'abort', 'restart', 'archive'];
 
 // The words of the Job menu, also for the buttons below the Stream.
 const jobActionLabel = (job: JobSummary | null, { action, label }: ShownAction): string =>
   (action === 'abort' && job?.state !== 'needs_human' ? 'Stop…' : action === 'archive' ? 'Archive…' : label);
 
-// A working and a stopped job have the planning chat in Job ▾. In every other state it stands where the
-// state has its controls.
-const plansInMenu = (job: JobRow): boolean => job.state === 'working' || job.state === 'needs_human';
+// A working, a stopped and a ready job have the planning chat in Job ▾. In every other state it stands where
+// the state has its controls.
+const plansInMenu = (job: JobRow): boolean => job.state === 'working' || job.state === 'needs_human' || job.state === 'ready_for_human_review';
 // The job whose link editor stands open beside Job ▾.
 let jobChat: string | null = null;
 
@@ -559,9 +548,9 @@ function jobMenuControls(job: JobRow | null): HTMLElement[] {
     const entry = button(`ho-item${item.action === 'abort' ? ' danger' : ''}`, jobActionLabel(job, item), { act: item.action });
     entry.id = `job-${item.action}`;
     entry.setAttribute('role', 'menuitem');
-    if (state.confirm !== null) {
+    if (state.confirm !== null || archiveAsked() !== null) {
       entry.disabled = true;
-      entry.setAttribute('title', 'a confirmation is open: confirm or cancel it first.');
+      entry.setAttribute('title', CONFIRM_OPEN);
     }
     menu.append(entry);
   }
@@ -671,7 +660,7 @@ function focusDiscuss(job: JobRow): boolean {
   return true;
 }
 
-const COMPOSER_ACTS: readonly string[] = ['planner-copy', 'planner-discuss', 'chat-save', 'chat-remove', 'ask', 'chat-open', 'job-chat', 'job-chat-close'];
+const COMPOSER_ACTS: readonly string[] = ['planner-copy', 'planner-discuss', 'chat-save', 'chat-remove', 'ask', 'job-chat', 'job-chat-close'];
 
 function composerAct(action: string, job: JobRow): void {
   const key = keyOf(job);
@@ -682,16 +671,13 @@ function composerAct(action: string, job: JobRow): void {
     jobChat = key;
     renderJobTools();
     $('job-chat-input')?.focus();
-  } else if (action === 'ask' || action === 'chat-open') {
-    const open = action === 'ask' ? readyAsk : readyChat;
-    const opened = !open.delete(key);
+  } else if (action === 'ask') {
+    const opened = !readyAsk.delete(key);
     if (opened) {
-      open.add(key);
+      readyAsk.add(key);
     }
     renderComposer();
-    const focus = action === 'ask' ? $(opened ? 'msg' : 'ask-button')
-      : opened ? $('job-chat-input') : document.querySelector<HTMLElement>('#ready-panel [data-homenu]');
-    focus?.focus();
+    $(opened ? 'msg' : 'ask-button')?.focus();
   } else if (action === 'planner-copy') {
     const message = planner?.discuss?.message;
     if (typeof message === 'string') {

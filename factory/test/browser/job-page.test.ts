@@ -129,6 +129,117 @@ browserTest('job page: the Merge request screen shows the title and the body of 
   assert.equal(await fx.page.locator('#scrMr [data-err="title"]').innerText(), '');
 });
 
+for (const width of [1280, 900] as const) {
+  browserTest(`job page: at ${width} px a refusal of 300 characters leaves the row of a ready job on one line with its state and its controls whole; Merge request shows all of it beside the action`, async (fx) => {
+    const { page } = fx;
+    const refusal = 'The branch of this ticket cannot come into your checkout. '.repeat(6).slice(0, 300);
+    await page.route('**/handover', (route) => route.fulfill({ status: 409, json: { ok: false, error: { code: 'checkout_busy', message: refusal } } }));
+    await page.setViewportSize({ width, height: 900 });
+    await fx.open(`${WS}/${JOBS.ready}`);
+    const hand = page.locator('#ready-handover-button');
+    await hand.waitFor();
+    const low = (await page.locator('#ready-panel').boundingBox())!.height;
+    await hand.click();
+    const why = page.locator('#ready-handover-why');
+    await eventually(() => why.textContent(), refusal);
+    assert.equal((await page.locator('#ready-panel').boundingBox())!.height, low);
+    const parts = await page.locator('#ready-panel > *').evaluateAll((nodes) => nodes.map((node) => {
+      const { left, right, top, bottom } = node.getBoundingClientRect();
+      return { id: node.id || node.className, left, right, middle: (top + bottom) / 2, whole: node.scrollWidth <= node.clientWidth + 1 };
+    }));
+    assert.deepEqual(parts.map(({ id, whole }) => [id, whole]), [['ready-chip', true], ['mr-screen-button', true], ['ask-button', true], ['ready-handover-why', false], ['ready-handover-button', true]]);
+    assert.ok(parts.every(({ left, right, middle }) => left >= 0 && right <= width && Math.abs(middle - parts[0]!.middle) <= 1), JSON.stringify(parts));
+    assert.equal(await why.evaluate((node) => getComputedStyle(node).textOverflow), 'ellipsis');
+    const pageScrolls = (): Promise<boolean> => page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+    assert.equal(await pageScrolls(), false);
+
+    await page.locator('#mr-screen-button').click();
+    const beside = page.locator('#handover-button ~ .mr-why');
+    await eventually(() => beside.textContent(), refusal);
+    assert.deepEqual(await beside.evaluate((node) => [node.scrollWidth <= node.clientWidth + 1, node.getClientRects().length > 1 || node.getBoundingClientRect().height > 30]), [true, true]);
+    assert.equal(await pageScrolls(), false);
+  });
+}
+
+browserTest('job page: the current Merge request step leads by keyboard to the tab of its ready job, keeps the focus over a redraw and posts nothing', async (fx) => {
+  const { page } = fx;
+  const posted: string[] = [];
+  page.on('request', (request) => {
+    if (request.method() === 'POST') {
+      posted.push(request.url());
+    }
+  });
+  await fx.open(`${WS}/${JOBS.ready}`);
+  const link = page.locator('#mr-step-link');
+  await link.waitFor();
+  assert.equal(await page.locator('#jhead .strip a').count(), 1);
+  await link.focus();
+  const drawn = await link.elementHandle();
+  await fx.jobs.write({ ...(await fx.jobs.read(WS, JOBS.ready))!, updated_at: '2026-11-01T18:00:00.000Z' });
+  fx.dashboard.refreshJob(WS, JOBS.ready);
+  await eventually(() => drawn!.evaluate((node) => node.isConnected), false);
+  await eventually(() => activeId(fx), 'mr-step-link');
+  await page.keyboard.press('Enter');
+  await eventually(() => page.locator('#mrTitle').inputValue(), MR_TITLE);
+  assert.equal(new URL(page.url()).hash, `#${WS}/${JOBS.ready}/mr`);
+  assert.deepEqual(posted, []);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: the questions of Merge request begin with the focus on Cancel and give it back: Open merge request, and Archive as merged… also after its four seconds and when a new state takes its button away', async (fx) => {
+  const { page } = fx;
+  fx.actions.mrHost = { host: 'github', reason: null } as typeof fx.actions.mrHost;
+  const ready = (await fx.jobs.read(WS, JOBS.ready))!;
+  await fx.open(`${WS}/${JOBS.ready}/mr`);
+  await eventually(() => page.locator('#mrTitle').inputValue(), MR_TITLE);
+  const visible = (): Promise<string[]> => page.locator('#mrActions button:visible').allInnerTexts();
+  const before = await visible();
+  assert.deepEqual(before, ['Open merge request', 'Hand over to my checkout', 'Archive as merged…']);
+  const ask = async (id: string, cancel: string, asked: string[]): Promise<void> => {
+    await page.locator(`#${id}`).focus();
+    await page.keyboard.press('Enter');
+    await eventually(() => activeId(fx), cancel);
+    assert.deepEqual(await visible(), asked);
+    assert.deepEqual([await page.locator('#mrTitle').isVisible(), await page.locator('#mrAttention').isVisible()], [true, true]);
+  };
+  const [OPEN, ARCHIVE] = [['mr-open-button', 'confirm-cancel', ['Open merge request', 'Cancel']], ['merged-archive-button', 'merged-archive-cancel', ['Click again to archive', 'Cancel']]] as const;
+  for (const [id, cancel, asked] of [OPEN, ARCHIVE]) {
+    for (const key of ['Enter', 'Escape']) {
+      await ask(id, cancel, [...asked]);
+      await page.keyboard.press(key);
+      await eventually(() => activeId(fx), id);
+      assert.deepEqual([await visible(), new URL(page.url()).hash], [before, `#${WS}/${JOBS.ready}/mr`]);
+    }
+  }
+  await ask(ARCHIVE[0], ARCHIVE[1], [...ARCHIVE[2]]);
+  await page.locator('#archive-question').waitFor({ state: 'detached', timeout: 8_000 });
+  await eventually(() => activeId(fx), ARCHIVE[0]);
+  // The job goes back to work from elsewhere: the button that asked is gone, so the card has the focus.
+  await ask(ARCHIVE[0], ARCHIVE[1], [...ARCHIVE[2]]);
+  await fx.jobs.write({ ...ready, state: 'working', updated_at: '2026-11-01T18:00:00.000Z' });
+  fx.dashboard.refreshJob(WS, JOBS.ready);
+  await page.locator('#archive-question').waitFor({ state: 'detached', timeout: 3_000 });
+  await eventually(() => activeId(fx), 'mrActions');
+  assert.deepEqual(fx.actions.calls.filter(({ method }) => ['createMergeRequest', 'markMerged'].includes(method)), []);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('job page: Escape on the checkbox of Push branch only closes the question and gives the focus back to its button', async (fx) => {
+  const { page } = fx;
+  fx.actions.mrHost = { host: null, reason: 'SF_GITHUB_TOKEN is not set' } as unknown as typeof fx.actions.mrHost;
+  await fx.open(`${WS}/${JOBS.ready}/mr`);
+  await eventually(() => page.locator('#mrTitle').inputValue(), MR_TITLE);
+  await page.locator('#mr-push-button').focus();
+  await page.keyboard.press('Enter');
+  await eventually(() => activeId(fx), 'confirm-cancel');
+  await page.locator('#as-is').focus();
+  await page.keyboard.press('Escape');
+  await eventually(() => activeId(fx), 'mr-push-button');
+  assert.deepEqual([await page.locator('#confirm').isVisible(), new URL(page.url()).hash], [false, `#${WS}/${JOBS.ready}/mr`]);
+  assert.deepEqual(fx.actions.calls.filter(({ method }) => method === 'approve'), []);
+  assert.deepEqual(fx.problems, []);
+});
+
 browserTest('job page: an invalid MR title shows its problem', async (fx) => {
   await fx.open(`${WS}/${JOBS.ready}/mr`);
   const title = fx.page.locator('#mrTitle');

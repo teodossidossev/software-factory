@@ -1161,17 +1161,16 @@ const typeMessage = (page: Page, text: string): void => {
   page.$('msg').value = text;
   page.$('msg').dispatch('input');
 };
-// The ready panel (SF-286): its row's labels (More ▾ by its toggle), its menu, its toggle, .crow.
+// The one row of a ready job: the texts of its parts, those that are primary, and .crow with the message field.
 const readyOf = (page: Page): FakeElement => page.$('ready-panel');
-const rowLabels = (page: Page): string[] => (readyOf(page).querySelector('.rd-row')!.children as FakeElement[])
-  .map((node) => (node.classList.contains('ho-more') ? (node.children[0] as FakeElement).textContent : node.textContent));
-const readyMenu = (page: Page): FakeElement => readyOf(page).querySelector('.ho-menu')!;
-const moreOf = (page: Page): FakeElement => readyOf(page).querySelector('[data-homenu]')!;
+const READY_ROW = ['Ready to push', 'Review the merge request', 'Ask for a change', 'Hand over to my checkout'];
+const primaries = (page: Page): string[] => readyOf(page).all().filter((node) => node.classList.contains('primary')).map((node) => node.id);
+const DIRTY = 'Not in your checkout: it has changes of its own.';
 const crowOf = (page: Page): FakeElement => page.$('composer').querySelector('.crow')!;
 
 // The hand-over (SF-073) in the composer: a handed-over job's hand-over panel (SF-107) and a ready
 // one the hand-over skipped, each action posted at once.
-test('job client (SF-073): a handed-over job says "In your checkout on <branch>" and shows its hand-over panel; a ready one with handoff_skipped offers Hand over to my checkout with the skip message', async () => {
+test('job client (SF-073): a handed-over job says "In your checkout on <branch>" and shows its hand-over panel; a ready one with handoff_skipped says why beside Hand over to my checkout', async () => {
   const handed = handedOver();
   const page = await openJob(detail(handed, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
   const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];
@@ -1195,16 +1194,13 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   await page.flush();
   assert.match(page.$('action-status').textContent, /^Taken back: /);
 
-  // Ready for review, not handed over: the skip message and Hand over to my checkout.
+  // Ready for review, not handed over: the reason in the row, and Hand over to my checkout after it.
   const skipped = job('ready_for_human_review', { worktree: '/wt/T-1', handoff_skipped: { code: 'checkout_dirty', message: 'T-1: ready, but your checkout has changes; hand it over when you are ready' }, handover: null, mr_host: { host: 'github', reason: null } });
   page.streams.at(-1)!.emit('jobs', { jobs: [skipped] });
   await show(page, detail(skipped));
-  const note = page.$('composer-sentence').children[1] as FakeElement;
-  assert.deepEqual([note.textContent, note.className], ['Not handed over to your checkout: T-1: ready, but your checkout has changes; hand it over when you are ready', 'muted ready-note']);
-  // Review the merge request leads the ready panel's row, Hand over is in More.
-  assert.deepEqual(rowLabels(page), ['Review the merge request', 'Ask for a change', 'More ▾']);
-  assert.equal(page.$('handover-button').getAttribute('role'), 'menuitem');
-  page.$('handover-button').click();
+  assert.deepEqual(texts(readyOf(page)), [...READY_ROW.slice(0, 3), DIRTY, READY_ROW[3]]);
+  assert.deepEqual([page.$('composer-sentence').hidden, page.$('ready-handover-button').disabled, page.$('ready-handover-button').getAttribute('aria-describedby')], [true, false, 'ready-handover-why']);
+  page.$('ready-handover-button').click();
   await page.flush();
   assert.deepEqual(posted('handover').map((request) => request.body), ['{}']);
 });
@@ -1238,7 +1234,7 @@ test('job client (SF-107): a handed-over job shows the hand-over panel: the head
   assert.deepEqual(texts(ask.querySelector('.ho-askrow')!), ['Ask for changes']);
   // No muted SF-073 sentence and none of the old row's buttons.
   assert.deepEqual(texts(page.$('composer-sentence')), ['In your checkout on T-1-demo.']);
-  for (const label of ['Approve…', 'I opened the MR', 'I opened the MR myself', 'Create merge request', 'Push and open the MR…', 'Push…', 'Merged — archive', 'Refresh MR status', 'Abort…']) {
+  for (const label of ['Approve…', 'I opened the MR', 'I opened the MR myself', 'Create merge request', 'Open merge request', 'Push and open the MR…', 'Push…', 'Merged — archive', 'Refresh MR status', 'Abort…']) {
     assert.equal(page.$('composer').all().some((node) => node.tagName === 'BUTTON' && node.textContent === label), false, label);
   }
 
@@ -1343,7 +1339,7 @@ test('job client (SF-200): the Merge request screen reads a handed-over job\'s m
   assert.equal(page.$('mr-status-line').textContent, 'On the host: #7 open, mergeable, checks: pipeline success.');
 });
 
-test('job client: Merged — archive is the Merge request screen\'s, confirmed in place: a first click arms it (no dialog, nothing posted), a second posts merged-archive once and the outcome says the job left the board; a pushed job\'s row leads there, Archive is Job ▾\'s', async () => {
+test('job client: Merged — archive of a handed-over job is the Merge request screen\'s, confirmed in place: a first click arms it (no dialog, nothing posted), a second posts merged-archive once and the outcome says the job left the board; a pushed job\'s row leads to Archive as merged…, Archive is Job ▾\'s', async () => {
   // The hand-over panel has none; the screen of the handed-over job holds it beside I opened the MR.
   const handedPage = await openJob(detail(handedOver(), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
   assert.equal(handedPage.document.getElementById('merged-archive-button'), null);
@@ -1351,7 +1347,7 @@ test('job client: Merged — archive is the Merge request screen\'s, confirmed i
     (path) => (path === 'api/jobs/app/T-1/mr-view' ? MR_VIEW : undefined), undefined, [], '/mr');
   assert.deepEqual(page.$('mrActions').querySelectorAll('button').map((node) => node.textContent), ['Open merge request', 'I opened the MR', 'Refresh MR status', 'Merged — archive']);
   const merged = page.$('merged-archive-button');
-  assert.deepEqual([merged.className, merged.getAttribute('title')], ['btn', 'Marks the job merged and archives it: the worktree is removed and the Task file archived; no branch is checked or deleted. Click twice.']);
+  assert.deepEqual([merged.className, merged.getAttribute('title')], ['btn', 'The factory marks this ticket merged, archives its record and tries to remove its worktree. It archives the plan file when available. The branch stays.']);
   merged.click();
   await page.flush();
   assert.deepEqual([page.$('merged-archive-button').textContent, page.$('merged-archive-button').className, page.$('confirm').hidden], ['Click again to archive', 'btn primary', true]);
@@ -1372,13 +1368,7 @@ test('job client: Merged — archive is the Merge request screen\'s, confirmed i
   pushed.$('mr-screen-button').click();
   await pushed.flush();
   assert.equal(pushed.location.hash, '#app/T-1/mr');
-  pushed.$('merged-archive-button').click();
-  await pushed.flush();
-  assert.equal(pushed.$('merged-archive-button').textContent, 'Click again to archive');
-  assert.equal(pushed.tick(4000), 1);
-  await pushed.flush();
-  assert.equal(pushed.$('merged-archive-button').textContent, 'Merged — archive');
-  assert.equal(posts(pushed, 'merged-archive').length, 0);
+  assert.equal(pushed.$('merged-archive-button').textContent, 'Archive as merged…');
 });
 
 test('job client (SF-107): an outcome from before the hand-over is the "Earlier, at …" note and Dismiss hides it for good; an action on the panel shows as current, with a ×', async () => {
@@ -1434,8 +1424,8 @@ test('job client (SF-107): an outcome from before the hand-over is the "Earlier,
   assert.equal(crow.hidden, true);
   page.$('ask-button').click();
   assert.deepEqual([crow.hidden, crow.children.indexOf(page.$('msg')), crow.children.indexOf(page.$('acts'))], [false, 0, 1]);
-  assert.equal(composer.children.indexOf(page.$('action-status')), composer.children.indexOf(crow) + 1);
-  assert.equal((composer.children[composer.children.indexOf(crow) + 2] as FakeElement).className, 'doubt');
+  // The field opens above the ready row, and the outcome stands under both.
+  assert.deepEqual((composer.children as FakeElement[]).slice(composer.children.indexOf(crow) + 1).map((node) => node.id || node.className), ['ready-panel', 'action-status', 'doubt']);
   typeMessage(page, 'And one more.');
   page.$('say-button').click();
   await page.flush();
@@ -1468,20 +1458,18 @@ test('job client (SF-107): a handed-over job with an error shows its code and me
 // The ready panel (SF-286): a job ready for review, its workspace not handing over unless said.
 const readyJob = (extra: Record<string, unknown> = {}) => job('ready_for_human_review', { worktree: '/wt/T-1', mr_host: { host: 'github', reason: null }, ...extra });
 
-test('job client (SF-286): a ready job shows the chip and the ready panel in place of the box and the row; Ask for a change opens the box with Send and closes it, the draft and its state kept per job; another state takes the panel away', async () => {
+test('job client (SF-286): a ready job shows one row in place of the box and its sentence; Ask for a change opens the box with Send above the row and closes it, the draft and its state kept per job; another state takes the row away', async () => {
   const other = { ...job('working'), ticket: 'T-2', branch: 'T-2-demo', title: 'Other' };
   const page = await openJob(detail(readyJob(), { mr: true }), () => undefined, undefined, [other]);
-  // The chip and its line in place of the bold sentence; no hand-over note without handoff_skipped.
-  const status = page.$('composer-sentence').children[0] as FakeElement;
-  assert.deepEqual([status.className, texts(status)], ['ready-status', ['Ready to push', 'Reviews are clean and the MR text is written.']]);
-  assert.equal(page.$('composer-sentence').querySelector('.ready-note'), null);
-  // The panel right after #confirm; the row's primary first; Abort is the header's Job ▾ (Stop…); .crow hidden with Send alone in #acts.
+  // The state stands in the row, so no sentence is above it.
+  assert.deepEqual([page.$('composer-sentence').hidden, texts(page.$('composer-sentence'))], [true, []]);
+  // The row under .crow; Abort is the header's Job ▾ (Stop…); .crow hidden with Send alone in #acts.
   const composer = page.$('composer');
   const panel = readyOf(page);
-  assert.equal(composer.children.indexOf(panel), composer.children.indexOf(page.$('confirm')) + 1);
+  assert.equal(composer.children.indexOf(panel), composer.children.indexOf(crowOf(page)) + 1);
   assert.deepEqual([panel.getAttribute('role'), panel.getAttribute('aria-label'), panel.dataset.key], ['group', 'Ready to push', 'app/T-1']);
-  assert.deepEqual(rowLabels(page), ['Review the merge request', 'Ask for a change', 'More ▾']);
-  assert.deepEqual(panel.all().filter((node) => node.classList.contains('primary')).map((node) => [node.id, node.dataset.goto]), [['mr-screen-button', 'mr']]);
+  assert.deepEqual([texts(panel), panel.querySelector('[data-homenu]')], [READY_ROW, null]);
+  assert.deepEqual([primaries(page), page.$('mr-screen-button').dataset.goto], [['mr-screen-button'], 'mr']);
   assert.deepEqual([page.document.getElementById('abort-button') === null, page.$('job-abort').textContent], [true, 'Stop…']);
   assert.deepEqual([crowOf(page).hidden, texts(page.$('acts'))], [true, ['Send']]);
 
@@ -1528,58 +1516,298 @@ test('job client (SF-286): a ready job shows the chip and the ready panel in pla
   assert.deepEqual([crowOf(page).hidden, page.$('ask-button').getAttribute('aria-expanded')], [true, 'false']);
 });
 
-test('job client (SF-286): with the hand-over on or off, Review the merge request leads the row; More ▾ holds Hand over with its second line and none of the Merge request screen\'s actions, moves with the arrows, closes on Escape, a click outside and a choice; its item runs its action as before', async () => {
-  const shown = detail(readyJob(), { mr: true });
-  shown.job = served(readyJob(), { handsOver: true });
-  const page = await openJob(shown);
-  assert.deepEqual(rowLabels(page), ['Review the merge request', 'Ask for a change', 'More ▾']);
-  assert.equal(page.$('mr-screen-button').className, 'btn primary');
-  const more = moreOf(page);
-  assert.deepEqual([more.className, more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded'), readyMenu(page).hidden], ['btn', 'menu', 'false', true]);
-  more.click();
-  assert.deepEqual([readyMenu(page).hidden, moreOf(page).getAttribute('aria-expanded')], [false, 'true']);
-  const items = (): FakeElement[] => readyMenu(page).children as FakeElement[];
-  // The push, the merge request and its status are the Merge request screen's: none of them here, no separator.
-  assert.deepEqual(items().map((node) => [node.getAttribute('role'), node.textContent]), [
-    ['menuitem', "Hand over to my checkoutPuts the branch in your IDE's checkout; you push from there."],
-  ]);
+// The ready job as the server sends it for a workspace that hands over, or for one that does not.
+const readyDetail = (extra: Record<string, unknown> = {}, handsOver = false): Detail => {
+  const shown = detail(readyJob(extra), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>);
+  shown.job = served(readyJob(extra), { handsOver });
+  return shown;
+};
+const mrText = (path: string): unknown => (path === 'api/jobs/app/T-1/mr-view' ? MR_VIEW : undefined);
+// What stands beside the hand-over: in the row, and in the actions card under its hint.
+const rowReason = (page: Page): string | undefined => page.document.getElementById('ready-handover-why')?.textContent;
+const cardReason = (page: Page): string | undefined => (page.$('handover-button').parentNode as FakeElement).children.slice(2).map((node) => node.textContent)[0];
+
+test('job client: the row of a ready job has one primary action, the one that its workspace prefers; Review the merge request takes its place while the hand-over is not to be had', async () => {
+  const page = await openJob(readyDetail());
+  assert.deepEqual([texts(readyOf(page)), primaries(page)], [READY_ROW, ['mr-screen-button']]);
+  const preferred = readyDetail({}, true);
+  await show(page, preferred);
+  assert.deepEqual([texts(readyOf(page)), primaries(page)], [READY_ROW, ['ready-handover-button']]);
+  // The push, the merge request and its status are the Merge request screen's.
   for (const id of ['review-mr-button', 'approve-button', 'mr-create-button', 'mr-status-button', 'merged-archive-button']) {
     assert.equal(page.document.getElementById(id), null, id);
   }
-  assert.equal(page.document.activeElement, items()[0]);
-  page.key('ArrowDown');
-  assert.equal(page.document.activeElement, items()[0]);
-  page.key('ArrowUp');
-  assert.equal(page.document.activeElement, items()[0]);
-  // Escape closes the menu only: the page stays, the focus on More ▾.
-  page.key('Escape');
-  assert.deepEqual([readyMenu(page).hidden, page.$('job').hidden, page.document.activeElement, moreOf(page).getAttribute('aria-expanded')], [true, false, moreOf(page), 'false']);
-  // A click outside closes it.
-  moreOf(page).click();
-  page.$('composer-sentence').click();
-  assert.equal(readyMenu(page).hidden, true);
+  const off = 'the design proof of this change is missing.';
+  await show(page, { ...preferred, job: { ...preferred.job, availability: { ...(preferred.job as unknown as { availability: Record<string, string> }).availability, handover: off } } as unknown as Job });
+  assert.deepEqual([texts(readyOf(page)), primaries(page)], [[...READY_ROW.slice(0, 3), `Off: ${off}`, READY_ROW[3]], ['mr-screen-button']]);
+  assert.deepEqual([page.$('ready-handover-button').disabled, page.$('ready-handover-button').getAttribute('title')], [true, off]);
 
-  // While a confirmation (Job ▾'s Stop…) is open the menu's action is off with the reason, as its second line; Ask for a change and More ▾ aside.
-  page.$('jhead').querySelector('[data-jobmenu]')!.click();
+  // While a confirmation (Job ▾'s Stop…) is open the hand-over is off with the reason; Ask for a change is not.
+  await show(page, preferred);
+  jobMenuOf(page).click();
   page.$('job-abort').click();
   assert.equal(page.$('confirm-title').textContent, 'Stop app/T-1?');
-  const actions = readyOf(page).all().filter((node) => node.tagName === 'BUTTON' && node.dataset.act !== undefined && node.dataset.act !== 'ask');
-  assert.deepEqual(actions.map((node) => [node.id, node.disabled, node.getAttribute('title')]), [['handover-button', true, 'a confirmation is open: confirm or cancel it first.']]);
-  assert.deepEqual([page.$('ask-button').disabled, moreOf(page).disabled], [false, false]);
-  moreOf(page).click();
-  assert.equal(page.$('handover-button').textContent, 'Hand over to my checkouta confirmation is open: confirm or cancel it first.');
-  page.key('Escape');
+  assert.deepEqual([page.$('ready-handover-button').disabled, page.$('ready-handover-button').getAttribute('title'), page.$('ask-button').disabled], [true, 'a confirmation is open: confirm or cancel it first.', false]);
+  // The button is off for now, so the review leads, and that reason goes before a refusal of the past.
+  const refused = readyDetail({ handoff_skipped: { code: 'checkout_dirty', message: 'dirty' } }, true);
+  await show(page, refused);
+  assert.deepEqual([primaries(page), rowReason(page)], [['mr-screen-button'], 'Off: a confirmation is open: confirm or cancel it first.']);
   page.$('confirm-cancel').click();
-  // Hand over posts at once and closes the menu.
-  moreOf(page).click();
-  page.$('handover-button').click();
+  assert.deepEqual([primaries(page), rowReason(page)], [['ready-handover-button'], DIRTY]);
+  // The hand-over posts at once and is off while its request is out, and while its outcome is not known.
+  page.$('ready-handover-button').click();
   await page.flush();
-  assert.deepEqual([readyMenu(page).hidden, posts(page, 'handover').map((request) => request.body)], [true, ['{}']]);
-  // Review the merge request opens the Merge request screen and posts nothing more.
+  assert.deepEqual(posts(page, 'handover').map((request) => request.body), ['{}']);
+  assert.deepEqual([page.$('ready-handover-button').disabled, primaries(page), rowReason(page)], [true, ['mr-screen-button'], `Off: ${page.$('ready-handover-button').getAttribute('title')}`]);
+  posts(page, 'handover')[0]!.fail();
+  assert.deepEqual([page.$('ready-handover-button').disabled, primaries(page)], [true, ['mr-screen-button']]);
+  await page.flush();
+  await show(page, refused);
+  assert.deepEqual([page.$('ready-handover-button').disabled, primaries(page)], [false, ['ready-handover-button']]);
+  // Review the merge request opens its screen and posts nothing more.
   page.$('mr-screen-button').click();
   await page.flush();
   assert.deepEqual([page.location.hash, shownScreens(page)], ['#app/T-1/mr', ['scrMr']]);
   assert.equal(page.requests.filter((request) => request.method === 'POST').length, 1);
+});
+
+test('job client: why a ready job is not in the checkout stands beside the hand-over in the row and in the actions card: the recorded refusal, then the one of the last try, which a new try clears and no later stay of the run at ready brings back', async () => {
+  const recorded = readyDetail({ handoff_skipped: { code: 'checkout_dirty', message: 'T-1: ready, but your checkout has changes; hand it over when you are ready' } });
+  const page = await openJob(recorded, mrText);
+  assert.deepEqual([rowReason(page), page.$('ready-handover-button').disabled], [DIRTY, false]);
+  page.key('m');
+  await page.flush();
+  assert.deepEqual([cardReason(page), page.$('handover-button').disabled, page.$('handover-button').textContent], [DIRTY, false, 'Hand over to my checkout']);
+  assert.equal(page.$('mrAttention').textContent.includes('Not handed over'), false);
+
+  // A try by hand is refused for another reason: both screens say that one, and what the action answered stays.
+  const busy = 'T-1: T-9 of this workspace is in your checkout.';
+  page.$('handover-button').click();
+  await page.flush();
+  assert.equal(cardReason(page), `Off: ${page.$('handover-button').getAttribute('title')}`);
+  posts(page, 'handover')[0]!.respond(409, { ok: false, error: { code: 'checkout_busy', message: busy } });
+  await page.flush();
+  assert.deepEqual([cardReason(page), page.$('mrOutcome').textContent], [busy, `checkout_busy: ${busy}`]);
+  await show(page, recorded);
+  assert.deepEqual([cardReason(page), rowReason(page)], [busy, busy]);
+
+  // The next try takes the refusal away at once.
+  page.key('s');
+  await page.flush();
+  page.$('ready-handover-button').click();
+  await page.flush();
+  assert.match(rowReason(page)!, /^Off: /);
+  posts(page, 'handover')[1]!.respond(200, { ok: true, result: { state: 'handed_over', branch: 'T-1-demo' } });
+  await page.flush();
+  assert.equal(rowReason(page), DIRTY);
+  await show(page, detail(handedOver()));
+  assert.equal(page.document.body.textContent.includes(busy), false);
+
+  // A refusal goes with the ready state too: handed over by another way and taken back, the row has no reason.
+  const plain = readyDetail();
+  await show(page, plain);
+  page.$('ready-handover-button').click();
+  await page.flush();
+  posts(page, 'handover')[2]!.respond(409, { ok: false, error: { code: 'checkout_busy', message: busy } });
+  await page.flush();
+  assert.equal(rowReason(page), busy);
+  await show(page, detail(handedOver()));
+  await show(page, plain);
+  assert.equal(rowReason(page), undefined);
+});
+
+test('job client: a refused hand-over belongs to the run whose button asked for it, whichever of the Board and the detail has the newer run', async () => {
+  const later = { created_at: '2026-11-02T10:00:00.000Z', updated_at: '2026-11-02T10:30:00.000Z' };
+  const busy = 'T-1: T-9 of this workspace is in your checkout.';
+  const refuse = async (page: Page): Promise<void> => {
+    page.$('ready-handover-button').click();
+    await page.flush();
+    posts(page, 'handover')[0]!.respond(409, { ok: false, error: { code: 'checkout_busy', message: busy } });
+    await page.flush();
+  };
+  // The detail has the new run already, the Board still the one before: the refusal is the new run's and stays.
+  const ahead = await openJob(readyDetail());
+  await show(ahead, readyDetail(later));
+  await refuse(ahead);
+  assert.equal(rowReason(ahead), busy);
+  ahead.streams.at(-1)!.emit('jobs', { jobs: [readyDetail(later).job] });
+  await ahead.flush();
+  assert.equal(rowReason(ahead), busy);
+
+  // The Board has the new run, the row was drawn from the one before: the new run takes over no refusal.
+  const behind = await openJob(readyDetail());
+  behind.streams.at(-1)!.emit('jobs', { jobs: [readyDetail(later).job] });
+  await behind.flush();
+  await refuse(behind);
+  await show(behind, readyDetail(later));
+  assert.deepEqual(texts(readyOf(behind)), READY_ROW);
+});
+
+test('job client: a job taken back after the host was asked has its row alone; what the host said of its merge request stands on the Merge request screen', async () => {
+  const mr = { host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', state: 'open' };
+  const status = { number: 7, url: mr.url, state: 'open', draft: false, mergeable: false, reason: 'it has conflicts' };
+  for (const found of [null, mr]) {
+    const page = await openJob(detail(handedOver(), { mr: true }), mrText, undefined, [], '/mr');
+    posts(page, 'mr-status')[0]!.respond(200, { ok: true, result: { state: 'handed_over', branch: 'T-1-demo', mr: found, ...(found === null ? {} : { status }), found: { count: found === null ? 0 : 1 } } });
+    await page.flush();
+    page.key('s');
+    await page.flush();
+    if (found === null) {
+      assert.equal(page.$('mr-status-line').textContent, 'No open merge request for branch T-1-demo.');
+    }
+    const back = readyDetail({ mr: found });
+    assert.equal(back.job.created_at, handedOver().created_at);
+    page.streams.at(-1)!.emit('jobs', { jobs: [back.job] });
+    await show(page, back);
+    assert.deepEqual([page.$('composer-sentence').hidden, texts(page.$('composer-sentence')), texts(readyOf(page))], [true, [], READY_ROW]);
+    page.key('m');
+    await page.flush();
+    const card = page.$('mrActions');
+    if (found === null) {
+      assert.deepEqual(card.querySelectorAll('p').map((node) => node.textContent), ['No open merge request for branch T-1-demo.']);
+    } else {
+      assert.deepEqual(texts(page.$('mrHost')), [mr.url, 'Merge request #7 is Open.', 'It cannot be merged: it has conflicts.']);
+    }
+    // It adds nothing to press.
+    assert.deepEqual(card.querySelectorAll('button').map((node) => node.textContent), ['Open merge request', 'Hand over to my checkout', 'Archive as merged…']);
+  }
+});
+
+test('job client: a recorded refusal of an unexpected shape puts no reason beside the hand-over', async () => {
+  for (const value of [{ code: 'checkout_dirty' }, { code: 'checkout_busy', message: 7 }, null, undefined]) {
+    const page = await openJob(readyDetail({ handoff_skipped: value }));
+    assert.deepEqual(texts(readyOf(page)), READY_ROW, JSON.stringify(value));
+  }
+});
+
+// The question of “Archive as merged…”: its texts, or null while the card has its actions.
+const ARCHIVE_TEXT = 'The factory marks this ticket merged, archives its record and tries to remove its worktree. It archives the plan file when available. The branch stays.';
+const archiveAsk = (page: Page): string[] | null => {
+  const box = page.document.getElementById('archive-question');
+  return box === null ? null : texts(box);
+};
+const pushedDetail = (extra: Record<string, unknown> = {}): Detail =>
+  detail(job('pushed', { prepared_commit: 'a'.repeat(40), worktree: null, mr_host: { host: 'github', reason: null }, ...extra }), { mr: true });
+
+test('job client: Archive as merged… asks in the actions card: the first activation posts nothing and puts the focus on Cancel, the second one of the same button posts {} once, on the local and on the remote port', async () => {
+  for (const [name, shown] of [['ready', readyDetail()], ['pushed', pushedDetail()]] as const) {
+    for (const remote of [false, true]) {
+      const page = await openJob({ ...shown, confirm_actions: ['mr-create', 'approve', 'mr-status'] } as Detail, mrText, undefined, [], '/mr');
+      page.streams.at(-1)!.emit('jobs', { jobs: [shown.job], remote });
+      await page.flush();
+      const where = `${name}, ${remote ? 'remote' : 'local'}`;
+      const before = page.$('mrActions').querySelectorAll('button').map((node) => node.textContent);
+      assert.equal(before.at(-1), 'Archive as merged…', where);
+      page.$('merged-archive-button').focus();
+      page.$('merged-archive-button').click();
+      await page.flush();
+      assert.deepEqual(archiveAsk(page), ['Archive T-1 as merged?', ARCHIVE_TEXT, 'Click again to archive', 'Cancel'], where);
+      // The question has the card to itself; the text and "Before you push" stay.
+      assert.deepEqual(page.$('mrActions').querySelectorAll('button').map((node) => node.textContent), ['Click again to archive', 'Cancel'], where);
+      assert.deepEqual([page.document.getElementById('mrAttention') === null, page.document.getElementById('mrMain') === null, page.document.activeElement], [false, false, page.$('merged-archive-cancel')], where);
+      assert.equal(posts(page, 'merged-archive').length, 0, where);
+      page.$('merged-archive-button').click();
+      await page.flush();
+      assert.deepEqual(posts(page, 'merged-archive').map((request) => request.body), ['{}'], where);
+      assert.deepEqual([archiveAsk(page), page.$('merged-archive-button').disabled, page.document.activeElement], [null, true, page.$('mrActions')], where);
+    }
+  }
+});
+
+test('job client: the archive question ends with Cancel, Escape, after 4 s, when the tab is left, when the action is no longer offered and when a new run takes the ticket; a later single activation posts nothing', async () => {
+  const shown = readyDetail();
+  const cancelled = (page: Page): void => page.$('merged-archive-cancel').click();
+  const newRun = readyDetail({ created_at: '2026-11-02T10:00:00.000Z', updated_at: '2026-11-02T10:30:00.000Z' });
+  const { job: offered } = shown as unknown as { job: { availability: Record<string, string> } };
+  const ways: Array<[string, (page: Page) => unknown, 'opener' | 'elsewhere']> = [
+    ['Cancel', cancelled, 'opener'],
+    ['Escape', (page) => page.key('Escape'), 'opener'],
+    ['4 s', (page) => page.tick(4000), 'opener'],
+    ['the Stream', (page) => page.key('s'), 'elsewhere'],
+    ['the Board', (page) => page.$('jhead').querySelector('[data-back]')!.click(), 'elsewhere'],
+    ['no longer offered', (page) => show(page, { ...shown, job: { ...shown.job, availability: { ...offered.availability, 'merged-archive': 'the job is busy.' } } as unknown as Job }), 'elsewhere'],
+    // A landing takes the offer away without a write of the job, so the times of the job stay.
+    ['no longer offered on the Board alone', (page) => page.streams.at(-1)!.emit('jobs', { jobs: [{ ...shown.job, availability: { ...offered.availability, 'merged-archive': 'the landing owns it.' } }] }), 'elsewhere'],
+    ['a new run in the detail', (page) => show(page, newRun), 'opener'],
+    ['a new run on the Board', (page) => page.streams.at(-1)!.emit('jobs', { jobs: [newRun.job] }), 'opener'],
+  ];
+  for (const [name, end, focus] of ways) {
+    const page = await openJob(shown, mrText, undefined, [], '/mr');
+    page.$('merged-archive-button').focus();
+    page.$('merged-archive-button').click();
+    await page.flush();
+    assert.notEqual(archiveAsk(page), null, name);
+    await end(page);
+    await page.flush();
+    // A page that was left is drawn again when it opens.
+    assert.equal(archiveAsk(page) !== null && !page.$('job').hidden && !page.$('scrMr').hidden, false, name);
+    if (focus === 'opener') {
+      assert.deepEqual([page.location.hash, page.document.activeElement], ['#app/T-1/mr', page.$('merged-archive-button')], name);
+    } else if (name.startsWith('no longer offered')) {
+      // The opener is off, so the card has the focus.
+      assert.deepEqual([page.document.activeElement, page.$('merged-archive-button').disabled], [page.$('mrActions'), true], name);
+    } else {
+      assert.notEqual(page.document.activeElement?.id, 'merged-archive-button', name);
+    }
+    // Back on the tab one activation only asks again, or is off.
+    if (page.location.hash !== '#app/T-1/mr') {
+      page.location.hash = '#app/T-1/mr';
+      page.window.dispatch('hashchange');
+      await page.flush();
+      await show(page, shown);
+    }
+    assert.equal(archiveAsk(page), null, name);
+    page.$('merged-archive-button').click();
+    await page.flush();
+    assert.equal(posts(page, 'merged-archive').length, 0, name);
+  }
+});
+
+test('job client: no other question opens over the archive question, and none of its keys leaves the tab', async () => {
+  const page = await openJob(readyDetail(), mrText, undefined, [], '/mr');
+  page.$('merged-archive-button').click();
+  await page.flush();
+  // The controls of the card are gone; Job ▾ has its Stop… off with the reason.
+  assert.equal(page.document.getElementById('mr-open-button'), null);
+  jobMenuOf(page).click();
+  assert.deepEqual([page.$('job-abort').disabled, page.$('job-abort').getAttribute('title')], [true, 'a confirmation is open: confirm or cancel it first.']);
+  page.$('job-abort').click();
+  await page.flush();
+  assert.deepEqual([page.$('confirm').hidden, page.location.hash], [true, '#app/T-1/mr']);
+  assert.notEqual(archiveAsk(page), null);
+  // The first Escape closes the menu, the second the question, the third leaves the tab.
+  if (!jobMenuOf(page).getAttribute('aria-expanded')!.startsWith('f')) {
+    page.key('Escape');
+  }
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual([archiveAsk(page), page.location.hash], [null, '#app/T-1/mr']);
+  page.key('Escape');
+  await page.flush();
+  assert.equal(page.location.hash, '#app/T-1');
+  assert.deepEqual(page.requests.filter((request) => request.method === 'POST'), []);
+});
+
+test('job client: the current Merge request step links to the tab of its job and posts nothing; a step that waits or is done has no link, and each step keeps its two parts', async () => {
+  const mrStep = (page: Page): FakeElement => page.$('jhead').querySelectorAll('.strip .step').at(-1)!;
+  const linkOf = (page: Page): Array<[string, string | null, string]> => mrStep(page).querySelectorAll('a').map((node) => [node.textContent, node.getAttribute('href'), node.id]);
+  const page = await openJob(readyDetail(), mrText);
+  assert.deepEqual([linkOf(page), mrStep(page).getAttribute('aria-current')], [[['Merge request', '#app/T-1/mr', 'mr-step-link']], 'step']);
+  assert.deepEqual((mrStep(page).children as FakeElement[]).map((node) => [node.tagName, node.textContent]), [['B', 'Merge request'], ['SPAN', 'yours to open']]);
+  page.location.hash = '#app/T-1/mr';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([shownScreens(page), page.requests.filter((request) => request.method === 'POST')], [['scrMr'], []]);
+  // A handed-over and a pushed job wait at the same step.
+  for (const shown of [detail(handedOver(), { mr: true }), pushedDetail()]) {
+    await show(page, shown);
+    assert.equal(linkOf(page).length, 1, shown.job.state);
+  }
+  const open = { host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', state: 'open' };
+  for (const shown of [detail(job('working')), pushedDetail({ mr: open })]) {
+    const other = await openJob(shown);
+    assert.deepEqual([linkOf(other), (mrStep(other).children as FakeElement[]).map((node) => node.tagName), mrStep(other).children[0]!.textContent], [[], ['B', 'SPAN'], 'Merge request'], shown.job.state);
+  }
 });
 
 test('job client (SF-286): the ready panel\'s primary leads to the Merge request screen in every case: without a token and without the MR text too (the screen says why)', async () => {
@@ -2153,19 +2381,18 @@ test('job client: Job ▾ of a stopped job shows Discuss the result and Open the
 test('job client: without a link Discuss is a Copy of the message; a stored link that is not a https://chatgpt.com/ one is never linked', async () => {
   const written: string[] = [];
   const page = await openJob(detail(planned('ready_for_human_review', { chat: 'https://evil.example/c/abc', discuss: { message: 'Use the software-factory MCP server.', url: null } })), () => undefined, { writeText: async (text) => void written.push(text) });
-  const block = page.$('planner');
   assert.equal(page.document.getElementById('planner-suggestion'), null);
-  assert.deepEqual([links(block), links(readyOf(page))], [[], []]);
-  // A ready job's Copy is in its panel's More ▾; no ChatGPT link, no Planning chat link….
-  const copy = readyOf(page).querySelector('[data-act="planner-copy"]')!;
+  // A ready job has all of it in Job ▾: the Copy, and the editor that shows the stored link.
+  assert.deepEqual([page.$('planner').hidden, links(jobMenu(page))], [true, []]);
+  jobMenuOf(page).click();
+  const copy = jobMenu(page).querySelector('[data-act="planner-copy"]')!;
   assert.equal(copy.textContent, 'Copy the message for the planner');
-  assert.equal(page.document.getElementById('chat-open-button'), null);
   copy.click();
   await page.flush();
   assert.deepEqual(written, ['Use the software-factory MCP server.']);
   // A discuss URL that is not ChatGPT's prefill is not linked either.
   await show(page, detail(planned('ready_for_human_review', { discuss: { message: 'm', url: 'https://evil.example/?q=m' } })));
-  assert.deepEqual([links(page.$('planner')), links(readyOf(page)), page.document.getElementById('chat-open-button')], [[], [], null]);
+  assert.deepEqual([page.$('planner').hidden, links(jobMenu(page))], [true, []]);
   // A working job: no Discuss, the editor only, and it opens from Job ▾.
   await show(page, detail(planned('working', {})));
   assert.deepEqual([page.$('planner').hidden, links(jobMenu(page)), jobMenu(page).querySelector('[data-act="planner-copy"]')], [true, [], null]);
@@ -2269,51 +2496,26 @@ test('job client: leaving the job closes the link editor and Job ▾: the first 
   }
 });
 
-test('job client (SF-286): a ready job ChatGPT plans: More ▾ ends with Discuss the result ↗ and Planning chat link…, which opens the field under the row; Save posts, a refusal shows next to it, a saved link closes it and shows in the planner block', async () => {
-  const shown = detail(planned('ready_for_human_review', { discuss: DISCUSS }, { worktree: '/wt/T-1', mr_host: { host: 'github', reason: null } }), { mr: true });
-  shown.job = served(shown.job, { handsOver: true });
+test('job client: a ready job with a planning chat has it in Job ▾: Discuss the result ↗, the saved link and its editor, which saves; the row at the lower edge has no menu', async () => {
+  const shown = detail(planned('ready_for_human_review', { discuss: DISCUSS, chat: 'https://chatgpt.com/c/abc' }, { worktree: '/wt/T-1', mr_host: { host: 'github', reason: null } }), { mr: true });
   const page = await openJob(shown);
-  // The planner block holds neither Discuss nor the field: they are in the panel.
-  assert.deepEqual([links(page.$('planner')), page.$('planner').querySelector('.chat-field')], [[], null]);
-  moreOf(page).click();
-  assert.deepEqual(readyMenu(page).children.map((node) => [(node as FakeElement).getAttribute('role'), (node as FakeElement).textContent]), [
-    ['menuitem', "Hand over to my checkoutPuts the branch in your IDE's checkout; you push from there."],
-    ['menuitem', 'Discuss the result ↗'],
-    ['menuitem', 'Planning chat link…'],
+  // Neither the block below the Stream nor the row has any of it.
+  assert.deepEqual([page.$('planner').hidden, links(page.$('planner')), readyOf(page).querySelector('[data-homenu]'), texts(readyOf(page))], [true, [], null, READY_ROW]);
+  jobMenuOf(page).click();
+  assert.deepEqual(jobItems(page).map((node) => node.textContent), ['Stop…', 'Discuss the result ↗', 'Open the planning chat ↗', 'Planning chat link…']);
+  assert.deepEqual(links(jobMenu(page)), [
+    ['Discuss the result ↗', DISCUSS.url, '_blank', 'noopener noreferrer'],
+    ['Open the planning chat ↗', 'https://chatgpt.com/c/abc', '_blank', 'noopener noreferrer'],
   ]);
-  assert.deepEqual(links(readyMenu(page)), [['Discuss the result ↗', DISCUSS.url, '_blank', 'noopener noreferrer']]);
-
-  // Planning chat link… opens the field under the row, the focus in its box; again, it closes, the focus on More ▾.
-  page.$('chat-open-button').click();
-  const chat = readyOf(page).querySelector('.rd-chat')!;
-  assert.deepEqual([readyOf(page).children.indexOf(chat), readyMenu(page).hidden, page.document.activeElement], [1, true, page.$('job-chat-input')]);
-  moreOf(page).click();
-  page.$('chat-open-button').click();
-  assert.deepEqual([readyOf(page).querySelector('.rd-chat'), page.document.activeElement], [null, moreOf(page)]);
-  moreOf(page).click();
-  page.$('chat-open-button').click();
-
-  // Save posts; a refusal shows next to the field, which stays open with what was typed.
-  page.$('job-chat-input').value = 'https://evil.example/c/1';
-  readyOf(page).querySelector('[data-act="chat-save"]')!.click();
-  await page.flush();
-  assert.deepEqual(posted(page), [['api/tickets/app/T-1/chat', { url: 'https://evil.example/c/1' }]]);
-  page.requests.filter((request) => request.method === 'POST')[0]!.respond(400, { ok: false, error: { code: 'invalid_chat_link', message: 'Only a https://chatgpt.com/ conversation link can be saved.' } });
-  await page.flush();
-  assert.deepEqual([readyOf(page).querySelector('.rd-chat .err-text')!.textContent, page.$('job-chat-input').value], ['Only a https://chatgpt.com/ conversation link can be saved.', 'https://evil.example/c/1']);
-  // A saved link closes the field and the item; Open the planning chat ↗ shows in the planner block.
+  page.$('job-chat-edit').click();
+  assert.deepEqual([page.document.activeElement, page.$('job-chat-input').value], [page.$('job-chat-input'), 'https://chatgpt.com/c/abc']);
   page.$('job-chat-input').value = 'https://chatgpt.com/c/ok';
-  readyOf(page).querySelector('[data-act="chat-save"]')!.click();
+  chatEditor(page)!.querySelector('[data-act="chat-save"]')!.click();
   await page.flush();
-  page.requests.filter((request) => request.method === 'POST')[1]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-1', planning_chat: 'https://chatgpt.com/c/ok' } });
+  assert.deepEqual(posted(page), [['api/tickets/app/T-1/chat', { url: 'https://chatgpt.com/c/ok' }]]);
+  page.requests.filter((request) => request.method === 'POST')[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-1', planning_chat: 'https://chatgpt.com/c/ok' } });
   await page.flush();
-  assert.deepEqual([readyOf(page).querySelector('.rd-chat'), page.document.getElementById('chat-open-button')], [null, null]);
-  assert.deepEqual(links(page.$('planner')), [['Open the planning chat ↗', 'https://chatgpt.com/c/ok', '_blank', 'noopener noreferrer']]);
-  // Shown again with the stored link: still no item, Discuss stays in More.
-  const stored = detail(planned('ready_for_human_review', { discuss: DISCUSS, chat: 'https://chatgpt.com/c/abc' }));
-  await show(page, stored);
-  assert.deepEqual([page.document.getElementById('chat-open-button'), links(readyMenu(page)).map(([text]) => text)], [null, ['Discuss the result ↗']]);
-  assert.deepEqual(links(page.$('planner')).map(([text, href]) => [text, href]), [['Open the planning chat ↗', 'https://chatgpt.com/c/abc']]);
+  assert.deepEqual(links(jobMenu(page)).at(-1)!.slice(0, 2), ['Open the planning chat ↗', 'https://chatgpt.com/c/ok']);
 });
 
 test('job client (SF-286, SF-421, SF-427): a ready job\'s card says no planner suggestion, and holds one button, Review, which opens the job\'s Merge request screen', async () => {
@@ -2521,16 +2723,16 @@ test('job client (SF-308-3): left before its timer fires, the job reads at once 
   assert.deepEqual([page.$('planner-discuss-link').href, armed(page).length], [SESSION_LINK, 1]);
 });
 
-test('job client (SF-308-3): a ready job Claude Code plans: More ▾ holds Discuss the result by case, then Planning chat link… (none once a link is stored); a ready ChatGPT job whose message is too long has none', async () => {
+test('job client (SF-308-3): a ready job Claude Code plans: Job ▾ holds Discuss the result by case, the stored link and Planning chat link…; a ready ChatGPT job reads no planner session', async () => {
   const written: string[] = [];
   const page = await openJob(detail(claudeJob('ready_for_human_review')), () => undefined, { writeText: async (text) => void written.push(text) });
   // The items from Discuss the result (or its pending label) on: [tag, text, disabled].
   const tail = (): Array<[string, string, boolean]> => {
-    const items = (readyMenu(page).children as FakeElement[]).map((node): [string, string, boolean] => [node.tagName, node.textContent, node.disabled === true]);
+    const items = (jobMenu(page).children as FakeElement[]).map((node): [string, string, boolean] => [node.tagName, node.textContent, node.disabled === true]);
     return items.slice(items.findIndex(([, text]) => text.startsWith('Discuss the result') || text === 'Starting the planner…'));
   };
   await answerRead(page, null);
-  // The planner block holds no Discuss: it is in the panel.
+  // The planner block holds no Discuss.
   assert.equal(page.$('planner').querySelector('[data-act="planner-discuss"]'), null);
   assert.deepEqual(tail(), [['BUTTON', 'Discuss the result', false], ['BUTTON', 'Planning chat link…', false]]);
   page.$('planner-discuss-button').click();
@@ -2540,21 +2742,20 @@ test('job client (SF-308-3): a ready job Claude Code plans: More ▾ holds Discu
   await page.flush();
   // A session without a link: the disabled item with the line as its note, then Copy.
   assert.deepEqual(tail(), [['BUTTON', `Discuss the result${sessionLine('sf-plan-app-T-1')}`, true], ['BUTTON', 'Copy the message for the planner', false], ['BUTTON', 'Planning chat link…', false]]);
-  assert.equal(readyMenu(page).querySelector('[data-act="planner-copy"]')!.className, 'ho-item');
+  assert.equal(jobMenu(page).querySelector('[data-act="planner-copy"]')!.className, 'ho-item');
   // With a link: the link, whose click copies the message.
   page.tick(POLL_MS);
   await answerRead(page, plannerSession({ link: SESSION_LINK }));
   assert.deepEqual(tail(), [['A', 'Discuss the result ↗', false], ['BUTTON', 'Planning chat link…', false]]);
-  assert.deepEqual(links(readyMenu(page)), [['Discuss the result ↗', SESSION_LINK, '_blank', 'noopener noreferrer']]);
+  assert.deepEqual(links(jobMenu(page)), [['Discuss the result ↗', SESSION_LINK, '_blank', 'noopener noreferrer']]);
   page.$('planner-discuss-link').click();
   await page.flush();
   assert.deepEqual([written, page.$('toast-text').textContent], [[CLAUDE_DISCUSS.message], 'Copied. The message for the planner: paste it into the session.']);
-  // A stored link: no Planning chat link….
+  // A stored link stands between them.
   await show(page, detail(claudeJob('ready_for_human_review', { chat: 'https://claude.ai/code/session_09' })));
-  assert.deepEqual([tail(), page.document.getElementById('chat-open-button')], [[['A', 'Discuss the result ↗', false]], null]);
-  // ChatGPT plans a ready job whose message is too long for its link: no Planning chat link….
+  assert.deepEqual(tail(), [['A', 'Discuss the result ↗', false], ['A', 'Open the planning chat ↗', false], ['BUTTON', 'Planning chat link…', false]]);
   const chatgpt = await openJob(detail(planned('ready_for_human_review', { discuss: { message: 'm', url: null } })));
-  assert.deepEqual([chatgpt.document.getElementById('chat-open-button'), plannerReads(chatgpt).length], [null, 0]);
+  assert.equal(plannerReads(chatgpt).length, 0);
 });
 
 test('job client (SF-738): a ready and a handed-over job have one button for a change, off while the field is empty; a click and Ctrl+Enter each post one message with the text of the field, and nothing else', async () => {

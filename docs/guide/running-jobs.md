@@ -202,7 +202,11 @@ At the bottom, the **composer**: the message box and the actions that apply now 
 the primary action; one that is off says why when you hover it). While the Implementer works, the box
 is one line beside **Send** and opens when you click into it. While the job waits on a stop, the box and
 the choices are in the decision card and not here, and *Restart…* and *Abort…* are in **Job ▾**. A
-workflow of your own without code has these two below the Stream as well. All that stands between the head
+workflow of your own without code has these two below the Stream as well. A job that is ready has one row
+here: **Ready to push**, **Review the merge request**, **Ask for a change** and, at the right, **Hand over
+to my checkout**, with the reason beside it while the job is not in your checkout because of one. *Ask for
+a change* opens the message box above the row, where **Send** starts the next turn; press it again to
+close the box, which keeps your text. All that stands between the head
 and the composer scrolls together, also the question before an action, which opens at the end. On a phone the
 steps and the facts scroll away with the Stream, and the first row of the head and the tabs stay.
 

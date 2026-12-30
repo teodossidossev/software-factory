@@ -782,44 +782,39 @@ for (const width of [360, 390] as const) {
   });
 }
 
-// The ready panel (SF-286) of the ready job, the same with the workspace's hand-over on and off: the
-// row with its first action, More ▾ a sheet across the bottom of a phone's screen and above its
-// toggle from 768 px; Escape closes it.
+// The one row of a ready job. A phone cuts nothing of the reason, so the row scrolls there by itself.
 for (const width of [360, 390, 768, 1200] as const) {
-  browserTest(`phone (SF-286): at ${width} px the ready panel's row fits the screen, More ▾ at the end of its last line (Abort is Job ▾'s), and More ▾ opens inside the screen`, async (fx) => {
-    const height = 800;
-    await fx.page.setViewportSize({ width, height });
+  browserTest(`phone: at ${width} px the state, the reason and the three controls of a ready job stand on one line; each can be reached whole without a sideways scroll of the page`, async (fx) => {
+    const reason = 'T-9 of this workspace is in your checkout: give it back first, then hand this one over.';
+    const ready = (await fx.jobs.read(WS, JOBS.ready))!;
+    await fx.jobs.write({ ...ready, handoff_skipped: { code: 'checkout_busy', message: reason } });
+    await fx.page.setViewportSize({ width, height: 800 });
     await fx.open(`${WS}/${JOBS.ready}`);
-    await fx.page.locator('#ready-panel .rd-row').waitFor();
-    const buttons = await fx.page.locator('#ready-panel .rd-row > .btn, #ready-panel .rd-row > .ho-more > .btn').evaluateAll((nodes) => nodes
-      .map((node) => {
+    await fx.page.locator('#ready-handover-why').waitFor();
+    const parts = fx.page.locator('#ready-panel > *');
+    assert.deepEqual(await parts.allTextContents(), ['Ready to push', 'Review the merge request', 'Ask for a change', reason, 'Hand over to my checkout']);
+    const boxes = await parts.evaluateAll((nodes) => nodes.map((node) => {
+      const { y, height } = node.getBoundingClientRect();
+      return { middle: y + height / 2, height, button: node.classList.contains('btn'), cut: node.scrollWidth > node.clientWidth && getComputedStyle(node).overflowX !== 'visible' };
+    }));
+    assert.ok(boxes.every(({ middle }) => Math.abs(middle - boxes[0]!.middle) <= 1), JSON.stringify(boxes));
+    assert.deepEqual(boxes.filter(({ button, height, cut }) => width < 768 && ((button && height < 44) || cut)), []);
+    for (let index = 0; index < boxes.length; index += 1) {
+      const part = parts.nth(index);
+      await part.scrollIntoViewIfNeeded();
+      const { left, right } = await part.evaluate((node) => {
         const rect = node.getBoundingClientRect();
-        return { text: (node as HTMLElement).innerText.trim(), x: rect.x, y: rect.y, right: rect.right, height: rect.height };
-      }));
-    assert.deepEqual(buttons.map((button) => button.text), ['Review the merge request', 'Ask for a change', 'More ▾']);
-    assert.deepEqual(buttons.filter((button) => button.x < 0 || button.right > width || (width < 768 && button.height < 44)), [], JSON.stringify(buttons));
-    // More ▾ on the last line.
-    const last = buttons.at(-1)!;
-    assert.ok(buttons.every((button) => button.y <= last.y), JSON.stringify(buttons));
-    assert.deepEqual(await sideScroll(fx, ['#job', '#composer', '#ready-panel']), []);
-
-    const more = fx.page.locator('#ready-panel [data-homenu]');
-    await more.click();
-    const menu = await box(fx, '#ready-panel .ho-menu');
-    assert.ok(menu.x >= 0 && menu.x + menu.width <= width && menu.y >= 0 && menu.y + menu.height <= height, JSON.stringify(menu));
-    if (width < 768) {
-      // A sheet across the bottom of the screen, with 44 px items.
-      assert.ok(menu.x <= 16 && menu.x + menu.width >= width - 16 && menu.y + menu.height >= height - 16, JSON.stringify(menu));
-      const low = await fx.page.locator('#ready-panel .ho-item').evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().height).filter((each) => each < 44));
-      assert.deepEqual(low, []);
-    } else {
-      const toggle = await box(fx, '#ready-panel [data-homenu]');
-      assert.ok(menu.y + menu.height <= toggle.y, JSON.stringify({ menu, toggle }));
+        return { left: rect.left, right: rect.right };
+      });
+      // The reason can be wider than a phone; its end is then reached by the row's own scroll.
+      assert.ok(right - left > width || (left >= -1 && right <= width + 1), `${index}: ${left} to ${right}`);
     }
-    assert.equal(await fx.page.evaluate(() => document.activeElement?.getAttribute('role')), 'menuitem');
-    await fx.page.keyboard.press('Escape');
-    assert.equal(await fx.page.locator('#ready-panel .ho-menu').isVisible(), false);
-    assert.deepEqual(await fx.page.evaluate(() => [document.activeElement?.hasAttribute('data-homenu'), document.activeElement?.getAttribute('aria-expanded')]), [true, 'false']);
-    assert.equal(await fx.page.locator('#job').isVisible(), true);
+    assert.deepEqual(await sideScroll(fx, ['#job', '#composer']), []);
+    assert.equal(await fx.page.evaluate(() => scrollX), 0);
+    await fx.page.locator('#ask-button').click();
+    await fx.page.locator('#msg').waitFor();
+    assert.deepEqual(await sideScroll(fx, ['#job', '#composer']), []);
+    await fx.page.locator('#ready-handover-button').click();
+    await eventually(async () => fx.actions.calls.filter(({ method }) => method === 'handover').length, 1);
   });
 }

@@ -46,8 +46,8 @@ When a job waits for you (`needs_human`, `ready_for_human_review`, `handed_over`
 result over with the planner, then send the Implementer the change you agree on yourself, with the
 job page's message box.
 
-- **Discuss the result ↗** on the job's page (in **Job ▾** of a stopped job, in **More ▾** of a ready
-  one, else in the composer) and on its card opens a new ChatGPT
+- **Discuss the result ↗** on the job's page (in **Job ▾** of a stopped or a ready job,
+  else in the composer) and on its card opens a new ChatGPT
   conversation prefilled with a message that has the planner read the Task file and the job's
   latest Report and reviews (`read_job`), sum them up and discuss what should change with you.
   When the link would be too long, the page offers the message
@@ -59,7 +59,7 @@ job page's message box.
   The card's *Discuss the result* opens the job's page where it stands.
 - **The planning chat link**: paste the link of the conversation the ticket was planned in into the
   field *Planning chat link* (the ticket's page, under Planning's folded *First message*; or the
-  job's page) and Save. For a job that works or has stopped, **Planning chat link…** in **Job ▾** opens
+  job's page) and Save. For a job that works, has stopped or is ready, **Planning chat link…** in **Job ▾** opens
   the field beside the menu. There you also change the link or remove it. Escape closes the field, and so
   does leaving the job's page; both keep what you typed. Two kinds of link are kept: a `https://chatgpt.com/` conversation, and a
   Claude planner session `https://claude.ai/code/<session>` (the one its notification carries).
@@ -799,11 +799,12 @@ of its own to send several; they go out in the file's order.
 
 A message goes out when the merged job goes to the archive:
 
-- At once after an automatic landing and after **Merged — archive**.
+- At once after an automatic landing and after **Merged — archive** (**Archive as merged…** on a job that is
+  ready or pushed).
 - At most ten minutes after any other merge, with the **Merge** button or at your Git host, because the
   factory looks for merged jobs every ten minutes. After a squash merge without a token for the Git host
   it finds the merge only when the commit names the ticket and changes a file of the job; otherwise
-  choose **Merged — archive**.
+  choose **Archive as merged…**, or **Merged — archive** on a handed-over job.
 - Not after an Archive, a Restart or a Reset without a merge, and not for what was in the archive before
   you added the message.
 

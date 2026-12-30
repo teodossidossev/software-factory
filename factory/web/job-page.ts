@@ -33,6 +33,12 @@ function keepFocus(container: HTMLElement, work: () => void, beside: HTMLElement
   }
 }
 
+// The page has the focus on its body when no control holds it, as after a click in a browser that focuses no button.
+function holdsFocus(box: HTMLElement | null): boolean {
+  const active = document.activeElement;
+  return active === null || active === undefined || active === document.body || box?.contains(active) === true;
+}
+
 const STATE_HEAD: Readonly<Record<JobState, string>> = {
   starting: 'Starting', working: 'Working', running_step: 'Running a workflow step', awaiting_review: 'In review', needs_human: 'Waiting for you', paused: 'Paused', waiting_limit: 'Waiting for limits',
   ready_for_human_review: 'Ready for you', handed_over: 'In your checkout', preparing_mr: 'Writing the MR', pushed: 'Pushed', completed: 'Workflow completed', aborted: 'Aborted', failed: 'Failed',
@@ -202,6 +208,7 @@ function renderDetail(detail: JobDetail): void {
   }
   const before = shownDetail();
   state.detail = detail;
+  dropHandoverRefusal(detail.job);
   renderHead();
   // The head of the group "Workflow steps" counts the steps that are done, and the entries of a
   // workflow without an Implementer have words of their own.
@@ -308,6 +315,7 @@ function jobsOf(text: string): JobRow[] {
   if (typeof data.remote === 'boolean') {
     state.remote = data.remote;
   }
+  data.jobs.forEach(dropHandoverRefusal);
   return data.jobs;
 }
 
@@ -447,6 +455,8 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
     return;
   }
   const earlyStep = jobByKey(key)?.early_step === true;
+  // The button of the hand-over was drawn from the detail, which can be of another run than the Board's row.
+  const askedRun = state.detail !== null && keyOf(state.detail.job) === key ? state.detail.job.created_at : undefined;
   const sent = wordsSent(action, key, body);
   const stop = boundStop(key);
   if (state.remote && (await confirmActions(key)).includes(action)) {
@@ -475,6 +485,9 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   let unknownReason: string | undefined;
   // Capture the run before awaiting MR status so a restart cannot inherit the result.
   const runAt = jobByKey(key)?.created_at ?? '';
+  if (action === 'handover') {
+    handoverRefusals.delete(key);
+  }
   try {
     const result = await post(`api/jobs/${jobPath(key)}/${action}`, body);
     outcome = describeOutcome(action, result, earlyStep);
@@ -490,6 +503,10 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
     }
     if (error instanceof ActionError) {
       outcome = { level: 'error', text: `${error.code}: ${error.message}` };
+      const now = latestJob(key);
+      if (action === 'handover' && askedRun !== undefined && now?.created_at === askedRun && now.state === 'ready_for_human_review') {
+        handoverRefusals.set(key, { run: askedRun, code: error.code, message: error.message });
+      }
     } else {
       unknownReason = errorMessage(error);
     }
@@ -608,38 +625,14 @@ async function settleUnknown(key: string): Promise<void> {
   renderBoard();
 }
 
-const MR_CONFIRMS: readonly string[] = ['approve', 'mr-create', 'mr-merge', 'archive'];
-// An open confirmation stands in the slot of the Merge request screen when that screen asks, otherwise at
-// the end of the record, right above the message row. Closed, it waits in the composer. Keep the element,
-// because a redraw of the Merge request screen detaches it before it can be placed again.
-let confirmBox: HTMLElement | null = null;
-function placeConfirm(): void {
-  const confirm = (confirmBox ??= byId('confirm'));
-  if (state.confirm === null) {
-    if (confirm.parentNode !== byId('composer')) {
-      byId('planner-copy-text').after(confirm);
-    }
-    return;
-  }
-  const slot = (ui.screen === 'mr' && MR_CONFIRMS.includes(state.confirm.action) ? $('mrConfirmSlot') : null) ?? byId('stream-confirm-slot');
-  if (confirm.parentNode === slot) {
-    return;
-  }
-  slot.append(confirm);
-  // A question that waits for its answer comes into sight, also after a change of tabs.
-  if (streamShown()) {
-    endOpening();
-    bringToView(confirm);
-  }
-}
-
 function openConfirm(action: string): void {
   const detail = state.detail;
   const job = detail?.job ?? null;
-  if (detail === null || job === null || availability(action, job) !== '' || state.confirm !== null) {
+  if (detail === null || job === null || availability(action, job) !== '' || state.confirm !== null || archiveAsked() !== null) {
     return;
   }
   const key = keyOf(job);
+  noteMrOpener(action);
   // Bind Accept to the offer shown so it cannot accept a replacement offer.
   const offer = action === 'accept' ? cardOffer() : null;
   bindConfirm(action, key);
@@ -737,9 +730,8 @@ function renderConfirmButton(): void {
   const ok = byId('confirm-ok');
   const job = state.detail?.job;
   const word = job === undefined ? 'Abort' : confirmWord('abort', job);
-  ok.textContent = confirm.action === 'mr-create' ? 'Create the merge request'
-    : confirm.action === 'mr-merge' ? `Merge #${job?.mr?.number} into ${job?.base}`
-    : confirm.action === 'archive' ? ACTION_LABELS[confirm.action]!
+  ok.textContent = confirm.action === 'mr-merge' ? `Merge #${job?.mr?.number} into ${job?.base}`
+    : confirm.action === 'mr-create' || confirm.action === 'archive' ? ACTION_LABELS[confirm.action]!
     : confirm.action === 'accept' ? (confirm.offer !== undefined ? 'Accept the risk' : job?.stop_group === 'simplify' ? 'Skip and prepare the MR' : 'Accept and prepare the MR')
     : confirm.action === 'restart' ? (byIdAs('keep-files', 'input').checked ? 'Restart, keep the files' : 'Restart')
     : confirm.action === 'approve' ? (byIdAs('as-is', 'input').checked ? 'Approve: push as it is' : 'Approve: push the branch') : discard ? `${word} and discard the branch` : `${word}, keep the worktree`;
@@ -749,6 +741,8 @@ function renderConfirmButton(): void {
 const confirmWord = (action: string, job: JobRow): string => (action === 'abort' ? (job.state === 'needs_human' ? 'Abort' : 'Stop') : ACTION_LABELS[action] ?? action);
 
 function closeConfirm(): void {
+  const closed = state.confirm;
+  const held = holdsFocus(confirmBox);
   state.confirm = null;
   byId('confirm').hidden = true;
   renderConfirmItems(null);
@@ -759,6 +753,9 @@ function closeConfirm(): void {
   renderComposer();
   refreshStop();
   renderMrChecks();
+  if (held && closed !== null) {
+    focusMrOpener(closed);
+  }
 }
 
 function submitConfirm(): void {
@@ -787,9 +784,14 @@ function submitConfirm(): void {
   }
   // Send the run and commit captured in the confirmation. A newer tip needs new approval.
   void run(confirm.action, confirm.key, confirm.action === 'abort' ? { discard } : confirm.action === 'restart' ? { keep_files: keepFiles } : { ...(confirm.approval ?? {}), ...(asIs ? { as_is: true } : {}) });
+  // The control that opened the question is off while the request is out.
+  if (holdsFocus(null)) {
+    focusMrOpener(confirm);
+  }
 }
 
-// Merged — archive uses a second click on the same action and job.
+// “Merged — archive” of a handed-over job takes a second click on the same button. A ready and a pushed job ask
+// in the actions card instead.
 const POSTED_AT_ONCE: readonly string[] = ['pause', 'review', 'retry', 'mr-status', 'handover', 'takeback', 'handed-done', 'merged-archive'];
 
 function act(action: string): void {
@@ -810,7 +812,12 @@ function act(action: string): void {
     composerAct(action, job);
   } else if (action === 'review-mr') {
     go(key, 'mr');
+  } else if (action === 'merged-archive' && asksToArchive(job)) {
+    archiveMerged(job);
   } else if (['abort', 'restart', 'approve', 'accept', 'mr-create', 'mr-merge', 'archive'].includes(action)) {
+    if (archiveAsked() !== null) {
+      return;
+    }
     // Open the composer for confirmation unless the Merge request screen has its own slot.
     if (ui.screen !== 'stream' && !(ui.screen === 'mr' && MR_CONFIRMS.includes(action) && $('mrConfirmSlot') !== null)) {
       go(key, 'stream');

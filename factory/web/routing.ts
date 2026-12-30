@@ -123,6 +123,7 @@ function boardQuery(): string {
 function setHash(replace = false): void {
   syncArchivedPage();
   leaveJobTools();
+  leaveMrQuestion();
   let h: string;
   if (ui.screen === 'board') {
     h = `board${boardQuery()}`;
@@ -740,9 +741,10 @@ function onKey(event: KeyboardEvent): void {
   }
   if (event.key === 'Escape') {
     event.preventDefault();
-    if (state.confirm !== null) {
-      closeConfirm();
-    } else if (skillTextShown()) {
+    if (escapeQuestion()) {
+      return;
+    }
+    if (skillTextShown()) {
       closeSkillText();
     } else if (worklogConfirmShown()) {
       closeWorklogConfirm();

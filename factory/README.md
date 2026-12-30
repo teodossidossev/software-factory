@@ -91,7 +91,7 @@ bin/sf resume <workspace> <ticket> [message...]   # go on with a paused job wher
 bin/sf restart <workspace> <ticket> [--keep-files] # start the ticket again from its current Task file on a fresh worktree and branch (paused, waiting_limit, aborted, failed, needs_human); needs sf serve
 bin/sf handover <workspace> <ticket>           # Hand over to my checkout: the job's branch in the workspace's checkout with its changes as Local Changes (ready_for_human_review); needs sf serve
 bin/sf takeback <workspace> <ticket>           # Take it back: the branch back from your checkout into the job (handed_over); needs sf serve
-bin/sf handed-done <workspace> <ticket> [--merged] # I opened the MR myself: pushed once origin has the branch with your changes (handed_over); --merged (Merged — archive): you merged the changes (any way, the branch may be gone): the job (handed_over or pushed) is marked merged and archived without asking origin; needs sf serve
+bin/sf handed-done <workspace> <ticket> [--merged] # I opened the MR myself: pushed once origin has the branch with your changes (handed_over); --merged (Merged — archive): you merged the changes (any way, the branch may be gone): the job (ready_for_human_review, handed_over or pushed) is marked merged and archived without asking origin; needs sf serve
 bin/sf abort <workspace> <ticket> [--discard]  # end the job; the worktree stays (its path printed); --discard removes the worktree and the branch; needs sf serve
 bin/sf reset <workspace> <ticket>              # end the session, remove the worktree and archive the job; the branch stays; needs sf serve
 bin/sf notify-test                             # one test notification on every channel; works without sf serve
@@ -857,7 +857,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_NTFY_URL` | unset | Full ntfy topic URL, e.g. `https://ntfy.sh/<topic>`; unset disables ntfy. |
 | `SF_NTFY_TOKEN` | unset | Sent as `Authorization: Bearer <token>` to a server that needs it. |
 | `SF_GITHUB_TOKEN` | unset | The GitHub token of the merge request actions (SF-048): a fine-grained token on the repository with Pull requests read and write, Contents read and write (write for `sf mr merge` and the deletion of the merged branch), Checks read for `sf mr status`; with `run_on: github` in the workspace's workflow file, Actions read too for a private repository. Sent only as `Authorization: Bearer <token>` to `https://api.github.com`. Unset turns the actions off for workspaces on `github.com`, saying so. |
-| `SF_GITLAB_TOKEN` | unset | The GitLab token (scope `api`) of the merge request actions, sent only as `Authorization: Bearer <token>` to the GitLab API of `gitlab.com` or of the host of `SF_GITLAB_URL`, never to another host. A read-only token (`read_api`) is enough for `sf mr status` (Refresh MR status, which also finds a merge request you opened yourself), `sf mr list` and `sf mr comments`; Create merge request and Merge need `api`. Unset turns the actions off for GitLab workspaces. |
+| `SF_GITLAB_TOKEN` | unset | The GitLab token (scope `api`) of the merge request actions, sent only as `Authorization: Bearer <token>` to the GitLab API of `gitlab.com` or of the host of `SF_GITLAB_URL`, never to another host. A read-only token (`read_api`) is enough for `sf mr status` (Refresh MR status, which also finds a merge request you opened yourself), `sf mr list` and `sf mr comments`; Open merge request and Merge need `api`. Unset turns the actions off for GitLab workspaces. |
 | `SF_GITLAB_URL` | unset (`https://gitlab.com/api/v4` for `gitlab.com`) | Required for a self-hosted GitLab: its API base, such as `https://git.example.com/api/v4` (`http` only on loopback, so the token never travels in cleartext: any other `http` URL is refused at start). Without it, a host other than `github.com` and `gitlab.com` is refused (`mr_host_unsupported`, naming the URL to set). Set, the GitLab token goes to this URL only, and only for workspaces whose origin is on its host name; other hosts, `gitlab.com` included, are refused (`mr_host_unsupported`). |
 | `SF_GITHUB_API` | `https://api.github.com` | Tests only: the fake GitHub on loopback (`127.0.0.1`, `localhost` or `[::1]`); any other host is refused at start. |
 | `SF_TEST_HOOKS` | off | Tests only. `on` makes `sf serve` answer the socket commands `check`, `fix` and `clean` (the reviewers' verdict paths without a review session) for the end-to-end tests. Never set it in real use. |
@@ -5009,7 +5009,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `mr_push_protected` | the branch is `main`, `master` or the job's base: nothing is pushed there directly, every change goes through a merge request |
    | `mr_push_failed` | `git push origin <branch>:<branch>` failed (120 s; stderr in the message), or the job's Git LFS objects could not be pushed: git-lfs missing, `.lfsconfig` changed by the job or not the base's in the checkout, `git lfs push` failed; or a push address of `origin` is neither of its fetch address's project nor a folder on this machine, or cannot be read: nothing is sent, and the message names host and path of both where they can be read |
 
-8. `sf mr create` (or the dashboard's Create merge request, SF-048): for a `pushed` job, opens a
+8. `sf mr create` (or the dashboard's Open merge request, SF-048): for a `pushed` job, opens a
    pull request (GitHub) or merge request (GitLab) from the branch (`<continues>` for a job with
    `continues`, whose open merge request is reused as it is, title and description unchanged)
    into the base, with the title
@@ -5111,7 +5111,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
     one by number. In any other state without a record it stays `invalid_state` ("No merge request
     is recorded …"). Nothing is written to the host, so a read-only token is enough for the state,
     the pipeline and the review comments (GitLab: `read_api`; GitHub: Pull requests read and Checks
-    read); Create merge request and Merge still need a token that may write.
+    read); Open merge request and Merge still need a token that may write.
 
    | Code | Meaning |
    |---|---|
@@ -5275,7 +5275,7 @@ action, the same on the board and in the CLI:
 | none, in the terminal alone | `sf quickfix <ws> <ticket> <message>` | `ready_for_human_review`, `handed_over` |
 | Take it back | `sf takeback <ws> <ticket>` | `handed_over` |
 | I opened the MR myself | `sf handed-done <ws> <ticket>` | `handed_over` |
-| Merged — archive | `sf handed-done <ws> <ticket> --merged` | `handed_over`, `pushed` |
+| Merged — archive (Archive as merged… on a ready and on a pushed job) | `sf handed-done <ws> <ticket> --merged` | `handed_over`, `pushed`, `ready_for_human_review` |
 | Approve | `sf approve <ws> <ticket> --commit <full OID>` | `handed_over` too |
 
 The board shows "In your checkout" for a `handed_over` job, `sf status` and the notification
@@ -5290,18 +5290,16 @@ same actions, confirmations and availability rules as before:
   iteration's files and lines ("<N> files, +A −D as Local Changes"; left out without a file list)
   and "Accepted risks:" with one chip per ledger entry accepted as a risk (simplifications aside).
   A stop of a hand-over step (the job's `error`) shows at the top, above the heading.
-- **Two paths** side by side (stacked below 720 px), neither preferred: **I push it myself**
-  (review and run it in the IDE, commit with the prefilled message and push, open the MR on the
-  forge; its button **I opened the MR** is `sf handed-done`, and **Merged — archive** under it
-  is `sf handed-done --merged`, confirmed in place by a second click) and **The factory pushes it** (its
-  commit, or your own commits; your uncommitted edits stay in the checkout). Its button is **Push
-  and open the MR…** (Create merge request, with its confirmation) when the workspace's Git host
-  takes merge requests, else **Push…** (Approve, with its confirmation).
-- **Ask for changes** under the paths: the message box and its button (off while the box is empty);
+- **View merge request**, which opens the Merge request screen. The card of the actions there has **Open
+  merge request** (the factory pushes its commit, or your own commits, and opens it; your uncommitted
+  edits stay in the checkout) when the workspace's Git host takes merge requests, else **Push branch
+  only** (Approve), each with its question. **I opened the MR** (`sf handed-done`) is for your own push,
+  and **Merged — archive** (`sf handed-done --merged`) takes a second click in place.
+- **Ask for changes** under it: the message box and its button (off while the box is empty);
   the job takes your checkout's edits back with the message.
-- **More ▾**: **Take it back** (your checkout returns to how it was; the job stays ready) and
-  **Abort the job…**. It opens with Enter or Space, the arrow keys move between its items, and a
-  choice, a click outside or Esc closes it (Esc only closes it; the focus goes back to More).
+- **More ▾**: **Take it back** (your checkout returns to how it was; the job stays ready). It opens
+  with Enter or Space, and a choice, a click outside or Esc closes it (Esc only closes it; the focus
+  goes back to More).
 
 The outcome of an action shows at the bottom of the panel with a × that dismisses it. An outcome
 from before the hand-over (for example "Settled R4") is never shown as current: it is a muted note
@@ -5413,8 +5411,8 @@ both on and the step `handover` off in the job's workflow, "hand-over off
 (the job's workflow turns it off)".
 `sf status` and the board show it; the notification leaves it out (a setting is not news) and keeps
 the MR title and the file lines. `sf handover` still hands the job over by hand. On the job's page
-the setting also picks a ready job's first action (SF-286): *Hand over to my checkout* when it is
-on, *Review the MR and push* when it is off. Use `off` for a
+the setting also picks a ready job's primary action (SF-286): *Hand over to my checkout* when it is
+on and the hand-over can be used, else *Review the merge request*. Use `off` for a
 workspace whose checkout must not be switched to every job's branch, such as the factory's own,
 where a coordinating session opens and merges the merge requests with `sf mr create` and
 `sf mr merge`.
@@ -5465,7 +5463,7 @@ are as before.
 The factory takes a handed-over part back by itself to move it onto its base once the part it
 builds on is merged (section MR preparation, The move onto the base), with the same checks.
 
-**Approve on a handed-over job** (`sf approve --commit <full OID>`, the board's Approve, or Create merge request) reads the
+**Approve on a handed-over job** (`sf approve --commit <full OID>`, the board's Approve, or Open merge request) reads the
 branch's tip T in the checkout: T is B (the user did not commit): `git push origin
 refs/factory/<ticket>:refs/heads/<branch>`, then the branch moves to S in the checkout (only while
 it is still at B), so the IDE shows only the user's own edits: "Pushed the factory's commit <S>."
@@ -5493,19 +5491,22 @@ the board in one request. Neither origin nor the Git host is asked, and no branc
 anywhere. On a `handed_over` job, first: the factory's `commit.template`, `commit.cleanup` and
 `core.commentChar` and the prefilled message go back as on a push (a worktree left over goes too), the event
 `handover_marked_done` is logged, and the job moves to `pushed` (`marked_done`) with its
-`prepared_commit` as it was (refused as before with `runner_active` or a cut-off hand-over step).
+`prepared_commit` as it was (refused as before with `runner_active` or a cut-off hand-over step). A
+`ready_for_human_review` job moves to `pushed` (`marked_done`) too, refused with a cut-off hand-over step.
 Then, for the `pushed` job (or a job that was `pushed`), under the lock and only while the ticket's
 job is still that one: the event `{type: "merged_on_target", commit: null, target: <base>, how:
 "user"}` (once: a log that has one gets no second), then the Archive (the job and its active Task
 file). The result is `{state, branch, archived}` (`state` `pushed`). Any other state is
-`invalid_state` ("Merged — archive needs a handed-over or pushed job; it is <state>."). The user's
+`invalid_state` ("Merged — archive needs a job ready for review, handed over or pushed; it is <state>."). The user's
 branch, commits and edits in the checkout are not touched, nor any branch or commit, local or on
 origin. When the Archive fails after the mark, the job stays `pushed` with its `merged_on_target`,
-the error is the answer, and a second Merged — archive archives it. The job page's hand-over
-panel shows **Merged — archive**, and a pushed job's action row too; the button is confirmed in place: a first click arms it
+the error is the answer, and a second Merged — archive archives it. The Merge request screen of a
+handed-over job shows **Merged — archive**, confirmed in place: a first click arms it
 ("Click again to archive", primary), a second click on it posts; 4 s after the first click it is
-disarmed. One button is armed at a time. On the remote port the second click posts too, as
-locally: no ticket is typed.
+disarmed. One button is armed at a time. On the Merge request screen of a ready and of a pushed job it
+is **Archive as merged…**. Its first click asks "Archive <ticket> as merged?" in the card of the actions
+and says what goes; a second click on the same button, within the same 4 s, posts. On the remote port the
+second click posts too, as locally: no ticket is typed.
 
 **Interrupted** (`recover()` when `sf serve` starts, for a job with `handover.step` set and no
 live runner): `handing_over` is undone when it is safe (the checkout on the branch with exactly S,
@@ -6757,7 +6758,8 @@ a header, then one scroll with all that the job has to read, then the composer a
   checkout" and, at a completed workflow, "Results"; every other state has a short name of its own. A
   stop's code is not here: the decision card has it.
   The second: the steps, each with its name and how it stands. A step that is off has no cell, one
-  that was skipped keeps it. The cell of the browser tests says "34 of 81, about 34 min left" when
+  that was skipped keeps it. While *Merge request* is the present step, its name is a link to that
+  screen of the job. The cell of the browser tests says "34 of 81, about 34 min left" when
   the estimate is known, with the whole sentence as its title. A workflow without an Implementer has
   its own steps here, whose conditions and routes show only at a step still to come.
   The third: the switch **Stream** (`s`), **Changes N** (`c`; N is the `files` of `api/jobs`, left out
@@ -6832,29 +6834,25 @@ a header, then one scroll with all that the job has to read, then the composer a
   `waiting_limit`
   (SF-072): *Resume now* (with the box's text when the job was parked in a turn; no message waits for
   a parked job), Abort…;
-  `ready_for_human_review` (SF-286): the ready panel instead of the box and the row: the chip
-  *Ready to push* with "Reviews are clean and the MR text is written." and, on a line under it, why
-  the automatic hand-over did not happen, when it did not; then one row: *Hand over to my checkout*
-  (SF-073) first when the workspace's hand-over is on (its `handoff`, else `SF_HANDOFF`), else
-  *Review the MR and push* (SF-080: the Merge request screen); *Ask for a change*, which opens the
-  message box with Send under the row and closes it again; *More ▾*; and *Abort…*, quiet, at the
-  far right. More ▾ holds the other of the two, *Approve without review…*, Create merge request
-  (when it can be created), Refresh MR status (SF-200), *Discuss the result ↗* (or *Copy the
-  message for the planner*; for a ticket Claude Code plans, SF-308-3, the items of the planner
-  block's Discuss below: *Discuss the result ↗* to its session, *Discuss the result* that starts
-  one, or a disabled *Discuss the result* whose note says the session runs, then *Copy the message
-  for the planner* unless it was started on this result) and, for a ticket without a stored link
-  that Claude Code plans or ChatGPT plans with a link of the result, *Planning chat link…*, which
-  opens the field under the row; an item that is off says why under its label. It
-  opens upward, below 768 px as a sheet across the bottom of the screen; the arrows move through
-  it and Esc closes it, the focus back on More ▾; `handed_over` (SF-073): Approve… (primary), *Ask for changes*
-  (the message, with the edits in the user's checkout), *I opened the MR myself*, *Merged — archive* (confirmed in place by a second click), *Take it back*,
-  Refresh MR status (in the hand-over panel's More ▾, SF-200), Create merge request, Abort…;
+  `ready_for_human_review` (SF-286): one row instead of the box and the sentence: *Ready to push*,
+  *Review the merge request* (SF-080: the Merge request screen), *Ask for a change* and, at the right,
+  *Hand over to my checkout* (SF-073). The hand-over is the primary button when the workspace's
+  hand-over is on (its `handoff`, else `SF_HANDOFF`) and can be used now, otherwise the review. Why the
+  job is not in the checkout stands beside the hand-over: why it is off, else the refusal of your last try
+  since the job is ready, else the one that the job recorded. It is cut with "…" where the row has no
+  room for all of it, and whole on the Merge request screen; on a phone the row scrolls sideways
+  instead. What is known of its merge request, for example after *Take it back*, stands on that screen
+  alone. *Ask for a change* opens the message box with Send above the row, with the focus in it, and
+  closes it again; the text stays. Job ▾ holds the planning chat and *Discuss the result*, as for a job
+  that has stopped; `handed_over` (SF-073): *View merge request* (primary), *Ask for changes*
+  (the message, with the edits in the user's checkout) and *Take it back*, and on the Merge request screen
+  Open merge request or *Push branch only*, *I opened the MR*, Refresh MR status (SF-200) and
+  *Merged — archive* (confirmed in place by a second click);
   `needs_human`: the decision card; `pushed`: no message box, the merge request (`#N`, its
-  state and link) and its status last read, Create merge request (no merge request yet, or a closed
+  state and link) and its status last read, Open merge request (no merge request yet, or a closed
   one), Merge… (an open one), Refresh MR status (always: without a record it finds the open one of
   the branch, SF-200; the found line, or "No open merge request for branch …" alone, shows with the
-  status), *Merged — archive* (confirmed in place by a second click) and Archive (it asks first); `aborted`,
+  status), *Archive as merged…* and Archive (each asks first); `aborted`,
   `failed`: no message box, Restart… and Archive; `completed`: Archive… in Job ▾. A workflow without code also
   shows its actions below the Stream. Before the first change the message box appears only for an answer. A confirmation opens
   at the end of the scroll, right above the composer (one of the Merge request screen in that
@@ -6877,8 +6875,7 @@ a header, then one scroll with all that the job has to read, then the composer a
   whose link is not recorded yet, the line "Planner session "…" runs; its link shows here once it
   first waits for you, …" and *Copy the message for the planner* unless it was started on this
   result. Then *Open the planning chat ↗* with a stored link, and the field *Planning chat link*.
-  On a ready job, Discuss and the field are in the ready panel's More ▾; the block keeps
-  *Open the planning chat ↗*. In Job ▾, *Planning chat link…* opens the field beside the menu with the
+  On a ready job all of this is in Job ▾ too. There, *Planning chat link…* opens the field beside the menu with the
   focus in it, and with Save, Remove (with a stored link) and Close. Its keys are those of a form. Escape
   closes it, gives the focus back to Job ▾ and keeps what was typed. Leaving the job's page closes it too and
   keeps the text. A pushed job's card offers *Discuss the result* (section Dashboard,
@@ -6901,14 +6898,14 @@ message, and *Tell it to go on* sends “Go on.” if the box is empty. Retry an
 appear as *Try again* in the decision card when available; at a workflow step before the first change
 Retry keeps its name, and there is no message box. Retry can prepare the MR again without
 a new review. Accept and prepare MR asks first and names the job and the findings or error
-you are accepting. The merge request (SF-048) has Create merge request
+you are accepting. The merge request (SF-048) has Open merge request
 (`sf mr create`; its confirmation shows the title, the host and the target branch, and from
 `ready_for_human_review` says the branch is pushed first), Merge (`sf mr merge`; its confirmation
 names the number and the target branch) and Refresh MR status (`sf mr status`) in the composer,
 with the merge request's link. Without the
 token for the workspace's host the buttons stay off and the reason names the missing variable.
 Approve stays for users who open merge requests themselves. Approve, Push again, Abort, Restart,
-Accept, Skip, Create merge request, Merge and Archive ask first. From another device, Retry asks
+Accept, Skip, Open merge request, Merge and Archive ask first. From another device, Retry asks
 for the ticket before sending. Send and Accept appear only when the stop and workflow offer them.
 Accept can cover a proved test or e2e failure. Where Claude reviewed the job it must be clean,
 except at the Fix round limit. The factory checks the action again and shows any refusal, such
@@ -7101,7 +7098,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/jobs/<ws>/<ticket>/mr-save` | `{"title": string, "body": string, "branch"?: string, "base"?: string}` | `Execution.saveMr(ws, ticket, input)` (SF-080): the MR text saved, the prepared commit's message rewritten, the branch renamed and the base changed when given and different; result `{state, branch, base, edited, prepared_commit}`; `400 mr_text_invalid`, `409` for `invalid_state`, `runner_active`, `branch_changed`, `branch_locked`, `base_unrelated`, `mr_text_missing`; its body may be up to 6 × 64 KiB + 1 KiB (an MR text of 64 KiB, escaped); the pages that show the job get its detail |
 | `POST api/jobs/<ws>/<ticket>/mr-reset` | `{}` | `Execution.resetMr(ws, ticket)` (SF-080): the factory's text back and the commit message with it; result as `mr-save`; `409 invalid_state` "The MR text is already the factory's." |
 | `POST api/jobs/<ws>/<ticket>/handover`, `.../takeback`, `.../handed-done` | `{}` | `Execution.handover`, `takeback`, `handedDone` (`sf handover`, `sf takeback`, `sf handed-done`, SF-073); `409` for `invalid_state`, `runner_active` and the hand-over's codes (section Hand-over to your checkout). `GET api/jobs/<ws>/<ticket>` of a `handed_over` job also starts `Execution.checkHandedOver` (at most once a minute), whose push reaches the page through the job's events |
-| `POST api/jobs/<ws>/<ticket>/merged-archive` | `{"confirm"?: string}` | `Execution.markMerged` (`sf handed-done --merged`, Merged — archive): a `handed_over` or `pushed` job marked merged (`merged_on_target`, `how: "user"`) and archived; result `{state, branch, archived, checkout?}`; neither origin nor the host is asked; every page gets the jobs again; `confirm`, when sent, is accepted and ignored on both ports; `409` for `invalid_state` and `runner_active` |
+| `POST api/jobs/<ws>/<ticket>/merged-archive` | `{"confirm"?: string}` | `Execution.markMerged` (`sf handed-done --merged`, Merged — archive): a `ready_for_human_review`, `handed_over` or `pushed` job marked merged (`merged_on_target`, `how: "user"`) and archived; result `{state, branch, archived, checkout?}`; neither origin nor the host is asked; every page gets the jobs again; `confirm`, when sent, is accepted and ignored on both ports; `409` for `invalid_state` and `runner_active` |
 | `POST api/jobs/<ws>/<ticket>/mr-merge` | `{}` | `Execution.mergeMergeRequest(ws, ticket)` (`sf mr merge`): result `{state, branch, mr, remote_branch}` (`remote_branch`: `{name, outcome: deleted|gone|kept, reason?}`); `409 mr_not_mergeable` with the host's reason, `409 mr_not_open`, `409 mr_check_failed` (the merge check), `409 runner_stopping` (the check was cancelled), and the codes above |
 | `POST api/jobs/<ws>/<ticket>/archive` | `{"confirm"?: string}` | `Execution.archiveFinished(ws, ticket)` (Archive of the job's page): `sf reset` for a `pushed`, `completed`, `aborted` or `failed` job, its active Task file archived with it (`Setup.archiveTicket`); result `{archived, branch, checkout?, nothing_made?, completed?, completion_note?}`; `409 invalid_state` for a live job; `confirm`, when sent, is accepted and ignored on both ports; every page gets the jobs again |
 | `POST api/jobs/<ws>/<ticket>/mr-status` | `{}` | `Execution.mergeRequestStatus(ws, ticket)` (`sf mr status`): result `{state, branch, mr, status?: {number, url, state, draft, mergeable, reason?, checks?, merge_commit?}, found?: {count}}` (`found` and a null `mr` without `status` for a job without a record looked up by its branch, SF-200); every page gets the jobs again, and the pages that show the job its detail (a merge request merged or closed on the host shows so at once) |
@@ -7272,11 +7269,17 @@ The job page's Merge request screen (SF-080, the prototype's `renderMr`, `render
   a refusal shows in the bar and the view is read again.
 - **Bar.** "Unsaved changes", "Saved, edited by you" or "The factory's text", the problem count,
   *Save* (Ctrl+S), *Reset to factory text*, *Push branch only* (approve; `branch_changed` offers
-  *Push it as it is*) and *Push and open MR ↗* (one `mr-create`: the push, then the merge request;
+  *Push it as it is*) and *Open merge request* (one `mr-create`: the push, then the merge request;
   never one after a failed push; hidden with its reason next to Push branch only while the
   workspace's merge request actions are off). The push buttons are off while there are problems; with
   unsaved changes a push saves first and pushes only when the save succeeded. Switching screens
   keeps the draft; leaving the page with it unsaved asks first.
+- **Questions.** The question of *Open merge request*, *Push branch only*, *Push it as it is*, *Merge…*,
+  *Archive* and *Archive as merged…* stands alone in the card of the actions, and the text and *Before
+  you push* stay beside it. The focus is on Cancel. Cancel and Escape bring the actions back with the
+  focus on the button that asked, or on the card when that button is gone or off. The question of
+  *Archive as merged…* also goes after 4 s, when the screen is left, when the action is no longer
+  offered and when another run of the ticket takes its place.
 
 **When it can be edited.** In `ready_for_human_review`, and in `needs_human` after a failed or
 refused push (`mr_push_failed`, `mr_push_protected`). Read-only otherwise, with a line saying why:
@@ -7685,8 +7688,7 @@ and the other pages keep their desktop layout, which fits there; from 1024 px no
   row's time and actor sit above its text, which takes the whole width (a stop panel and its
   explanation too). The composer's message box is the row's full width with the buttons under it,
   primary first, and while the Implementer works one line beside Send; the composer scrolls inside itself (at most 60 % of the screen's height). A ready
-  job's row wraps, *Abort…* at the right end of its last line, and More ▾ opens as a sheet across
-  the bottom of the screen.
+  job's row stays on one line and scrolls sideways by itself, with why it is not in the checkout uncut.
 - **Changes.** Below 768 px the diff is unified, whatever layout was chosen (the stored choice,
   `sf-diff-mode`, stays for a wider window, and the layout switch is hidden); the file tree, with
   its filter, sits above the diff (at most 45 % of the screen's height) and stays shown: choosing a
@@ -7732,9 +7734,8 @@ least 4.5:1, and a 390 x 844 window, and the job page's Stream at 600, 1200 and 
 width, long tool rows cut with an ellipsis, long outputs wrapped, no sideways scroll), and the phone
 and tablet layout at 360, 390 and 768 px (no sideways scroll on any screen, also with a search and
 every group open, the board as one list and two by two at 768 px, 44 px buttons, the page select
-with its Settings group, Changes unified, SF-119), the ready panel at 360 and 390 px (its row wraps with 44 px
-buttons and no sideways scroll; More ▾ a sheet inside the screen that Escape closes) and at 768 and
-1200 px (More ▾ above its toggle). In `test/browser/board.test.ts`, the empty hash and `#home`
+with its Settings group, Changes unified, SF-119), the ready row at 360 and 390 px (one line with 44 px
+buttons, every part in reach and no sideways scroll of the page) and at 768 and 1200 px. In `test/browser/board.test.ts`, the empty hash and `#home`
 open the Board in the same history entry, with Decide and Review. *Review* opens the Merge request
 screen of a ready and of a handed-over job. A Board crumb, Escape and Back return to the opening
 card, the opening row of a shared card or the heading, and the bar's Board focuses the heading. The entry keeps the workspace and search, and
@@ -7853,8 +7854,7 @@ end), in a browser:
 8. Approve: on the board's Review card of a job in `ready_for_human_review` click *Review*.
    The job's Merge request screen opens.
    *Push branch only*: "Pushed …" with the title and the merge request link (or the note to open it
-   by hand); the card moves to Pushed, waits for the merge, and once merged to Landed today. In the
-   ready panel's More ▾ *Approve without review…* opens the approve dialog. On the In your checkout
+   by hand); the card moves to Pushed, waits for the merge, and once merged to Landed today. On the In your checkout
    card of a `handed_over` job *Review* opens the job's Merge request screen.
 9. Retry review (a fake review scripted to fail): the job is under Decide with "Claude review
    could not run" in red and *Decide* on its card. Open the job and click
@@ -7929,8 +7929,8 @@ end), in a browser:
 17. Layout: Tab reaches each card, its buttons, the job page's *Board* crumb, the switch, the Stream's
    toggles and path links, the composer's message box and buttons and a confirmation's buttons.
    On a phone the header wraps and the composer's buttons go under the message box, each at
-   least 44 px high. On a phone a ready job's row wraps with *Abort…* at the right end of its last
-   line; More ▾ opens as a sheet and Esc closes it.
+   least 44 px high. On a phone a ready job's row stays on one line and scrolls sideways by
+   itself.
 18. Accept and prepare MR (a fake Codex scripted to ask for fixes past `SF_GATE_MAX_ROUNDS=1`): the
    job is under Decide with "Codex round limit reached" and *Decide*, without its code.
    Its page's decision card has the same headline and the last gate's findings with their ticks, and

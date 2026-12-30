@@ -34,9 +34,14 @@ function jobRow(ticket: string, title: string, state: JobState, extra: Partial<J
 }
 
 const READY = jobRow('SF-1', 'Greet the whole world', 'ready_for_human_review', {
-  prepared_commit: BASE,
-  actions: [{ action: 'approve', label: 'Approve', primary: true, danger: false }, { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
-  availability: { approve: '', abort: '', say: '' },
+  prepared_commit: BASE, handoff_skipped: { code: 'checkout_dirty', message: 'SF-1: ready, but your checkout has changes; hand it over when you are ready' },
+  actions: [
+    { action: 'review-mr', label: 'Review the MR and push', primary: true, danger: false }, { action: 'handover', label: 'Hand over to my checkout', primary: false, danger: false },
+    { action: 'approve', label: 'Approve without review…', primary: false, danger: false }, { action: 'mr-create', label: 'Create merge request', primary: false, danger: false },
+    { action: 'mr-status', label: 'Refresh MR status', primary: false, danger: false }, { action: 'say', label: 'Send', primary: false, danger: false },
+    { action: 'merged-archive', label: 'Merged — archive', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true },
+  ],
+  availability: { 'review-mr': '', handover: '', approve: '', 'mr-create': '', 'mr-status': '', say: '', 'merged-archive': '', abort: '' },
 });
 const WORKING = jobRow('SF-2', 'Show the greeting on the start page', 'working', {
   iteration: 0, files: undefined, review: null, cost_usd: 12.4, unusual: 'Out of the usual for its size: $12.40 so far (usual $4.00)', now: { who: 'Implementer', what: 'Run the tests of the greeting, the start page and the footer, and list only the ones that fail with their first message', ts: at('11:05') },

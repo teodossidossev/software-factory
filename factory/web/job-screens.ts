@@ -1106,6 +1106,16 @@ function branchLine(branch: string, base: string): HTMLElement {
   return line;
 }
 
+function noMr(job: JobRow): HTMLElement {
+  const box = el('div', 'dempty mr-none');
+  if (job.state === 'completed') {
+    box.append(el('b', '', 'No merge request'), el('p', '', 'This workflow ended without one. Its results are in the Stream.'));
+    return box;
+  }
+  box.append(el('b', '', 'No merge request yet'), el('p', '', 'The factory writes the merge request text at Clean, once the reviews are clean or you accept the iteration. It shows here then.'));
+  return box;
+}
+
 function hostWords(status: MergeRequestStatus | undefined, mr: JobMr): string[] {
   const words = [`Merge request #${mr.number} is ${mr.state === 'open' ? 'Open' : mr.state === 'closed' ? 'Closed' : mr.state === 'merged' ? 'Merged' : mr.state}.`];
   if (status !== undefined && status.number === mr.number) {
@@ -1148,6 +1158,59 @@ function acceptedFindings(detail: JobDetail): Array<{ id: string | null; path: s
     add(typeof item.id === 'string' ? item.id : null, item.path, item.problem);
   }
   return found;
+}
+
+function beforeYouPush(detail: JobDetail, delivery: DeliveryView, m: LoadedMr): HTMLElement {
+  const j = detail.job;
+  const card = mrCard('Before you push');
+  card.id = 'mrAttention';
+  const lines: HTMLElement[] = [];
+  // A ready job has the reason beside its hand-over in the actions card.
+  if (j.state !== 'ready_for_human_review' && j.handoff_skipped !== null && typeof j.handoff_skipped === 'object') {
+    lines.push(el('li', '', `Not handed over to your IDE: ${j.handoff_skipped.message}`));
+  }
+  if (delivery.reason !== null) {
+    lines.push(el('li', '', delivery.auto_land ? `The factory leaves this one to you: ${delivery.reason}` : delivery.reason));
+  }
+  for (const check of ['tests', 'e2e'] as const) {
+    const words = PROOF_WORDS[check][delivery.evidence[check]];
+    if (words !== '') {
+      lines.push(el('li', delivery.evidence[check] === 'accepted_failure' ? 'proof accepted' : 'proof', words));
+    }
+  }
+  const accepted = acceptedFindings(detail);
+  if (accepted.length > 0) {
+    const item = el('li', '', `You accepted ${counted(accepted.length, 'finding')}:`);
+    const list = el('ol', 'review-items');
+    list.append(...accepted.map((finding) => itemEntry({ ...finding, expected: '' }, false)));
+    item.append(list);
+    lines.push(item);
+  }
+  if (lines.length > 0) {
+    const list = el('ul', 'attention');
+    list.append(...lines);
+    card.append(list);
+  } else {
+    card.append(reviewsParagraph(detail, delivery.test_passed_at));
+  }
+  const testing = testingSection(m.view.rules, m.body);
+  const claim = manualClaim(m.view.rules);
+  for (const line of testing.filter((entry) => NOT_CHECKED.test(entry))) {
+    const n = el('div', 'notline');
+    n.append(...inl(line.replace(/^\s*[-*+]\s+/, '')));
+    card.append(n);
+  }
+  for (const line of testing.filter((entry) => claim.test(entry) && !/not/i.test(entry))) {
+    const n = el('div', 'notline bad');
+    n.append(el('b', '', 'Testing claim:'), document.createTextNode(' '), ...inl(line.replace(/^\s*[-*+]\s+/, '')));
+    card.append(n);
+  }
+  const files = el('div', 'muted fs13', `${counted(typeof j.files === 'number' ? j.files : 0, 'file')} changed · `);
+  const open = button('linkish', 'Open Changes ', { goto: 'changes' });
+  open.append(el('span', 'kbd', 'c'));
+  files.append(open);
+  card.append(files);
+  return card;
 }
 
 // A failed response can follow a successful write, so re-read the saved state either way.
@@ -1688,6 +1751,16 @@ function shownJob(): JobRow | null {
   }
   return jobByKey(ui.job) ?? shownDetail()?.job ?? null;
 }
+
+// The newest that the page knows of a job, its detail first. Its row of the Board and its detail come by
+// different reads. They can be equally new and still differ in what is offered, because a landing changes
+// that without a write of the job.
+function latestJobs(key: string): JobRow[] {
+  const known = [state.detail !== null && keyOf(state.detail.job) === key ? state.detail.job : null, jobByKey(key)].filter((job) => job !== null);
+  const older = (job: JobRow, than: JobRow): boolean => job.created_at < than.created_at || (job.created_at === than.created_at && job.updated_at < than.updated_at);
+  return known.filter((job) => !known.some((other) => older(job, other)));
+}
+const latestJob = (key: string): JobRow | null => latestJobs(key)[0] ?? null;
 
 function shownDetail(): JobDetail | null {
   return ui.job !== null && state.detail !== null && keyOf(state.detail.job) === ui.job ? state.detail : null;

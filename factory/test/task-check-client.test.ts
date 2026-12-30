@@ -69,7 +69,8 @@ const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => 
 // The planned ticket page's answer (api/tickets/<ws>/<ticket>/page) with its check view.
 const ticketPage = (row: ReturnType<typeof ticket>, check: unknown) => ({
   ticket: row, task: { text: `---\nticket: ${row.ticket}\ntitle: ${row.title}\nbase: main\n---\n# ${row.ticket}\n`, sha256: 'b'.repeat(64), mtime: '2026-11-05T09:00:00.000Z', jira_source: null },
-  check_automatic: true, plan: { starts_from: 'main', files: [], scoped: false, waits_for: [], size: 'medium', kind: 'change', points: null }, check, history: [], queue: null,
+  check_automatic: true, plan: { starts_from: 'main', files: [], scoped: false, waits_for: [], size: 'medium', kind: 'change', points: null }, check,
+  check_rounds: 0, check_usd: 0, check_usd_complete: true, check_round_list: [], history: [], queue: null,
 });
 const noCheck = { check: null, stale: false, running: false, current_sha256: 'b'.repeat(64) };
 // The planned ticket page's buttons: Check (data-tk check) and Start now (data-tk start).
@@ -189,7 +190,7 @@ test('check client: the planned ticket page shows the check in its Plan check ca
   const expected = page.$('ticket').querySelectorAll('.tk-sec').find((sec) => sec.querySelector('b')!.textContent === 'Files the check expects to change (1)')!;
   assert.deepEqual(expected.querySelectorAll('ul.flist li').map((item) => item.textContent), ['~ README.md']);
   // The header's line and the card's button say it too.
-  assert.match(page.$('ticket').querySelector('.t2')!.textContent, /Plan not ready: 1 to fix · stale/);
+  assert.match(page.$('ticket').querySelectorAll('.tk-stages li')[1]!.textContent, /^Checked.* · not ready: 1 to fix · stale$/);
   assert.equal(page.$('ticket').querySelectorAll('button').find((node) => node.dataset.tk === 'check')!.textContent, 'Check again');
 
   // A check that ends while the page is open: the tickets refresh, the check is read again at once.
@@ -218,7 +219,7 @@ test('check client (SF-130): a Task that needs no check: the row\'s note "check 
   assert.deepEqual(posts(page).map((request) => request.path), ['api/tickets/app/T-1/check']);
   tkButton(page, 'start')!.click();
   await page.flush();
-  assert.equal(page.$('ticket-ok').textContent, 'Start the job');
+  assert.equal(page.$('ticket-ok').textContent, 'Start');
   assert.match(page.$('ticket-confirm-text').textContent, /comes back to you to approve\.$/);
 });
 

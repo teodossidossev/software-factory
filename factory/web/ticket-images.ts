@@ -74,18 +74,15 @@ function tkImagesCard(key: string, row: TicketEntry): HTMLElement {
       thumbs.append(item);
     }
     content.push(thumbs);
-  } else {
-    content.push(el('span', 'muted fs13', 'No screenshot yet.'));
   }
   const uploading = state.tk.uploading;
-  const pick = tkPicker();
-  const add = button('btn small', 'Add a screenshot', { tk: 'pick' });
-  const drop = el('div', 'drop', uploading > 0 ? `Attaching ${counted(uploading, 'image')}…` : 'Paste a screenshot here (Ctrl+V) or drop one.');
+  const drop = el('div', 'drop', 'Paste with Ctrl+V, drop one here, or ');
   drop.id = 'tkDrop';
-  const status = el('span', 'muted fs12', state.tk.imageStatus ?? '');
+  drop.append(button('linkish', 'choose a file', { tk: 'pick' }));
+  const status = el('span', 'muted fs12', uploading > 0 ? `Attaching ${counted(uploading, 'image')}…` : state.tk.imageStatus ?? '');
   status.setAttribute('role', 'status');
-  content.push(add, pick, drop, status);
-  return tkCard('Screenshots', TK_HELP.images(row.ticket), ...content);
+  content.push(drop, tkPicker(), status);
+  return tkCard('Screenshots', TK_HELP.images, ...content);
 }
 
 // Reuse the input across redraws so an open picker can finish.
@@ -164,11 +161,21 @@ function tkImageDialog(key: string): HTMLElement | null {
 
 // Queue uploads in selection order. The server names each image from its number and type.
 let tkUploads: Promise<void> = Promise.resolve();
+// How many images of each ticket are on their way. An upload goes on when its page is left.
+const tkAttaching = new Map<string, number>();
+function tkAttach(key: string, more: number): void {
+  const count = Math.max(0, (tkAttaching.get(key) ?? 0) + more);
+  tkAttaching.set(key, count);
+  if (state.tk.key === key) {
+    state.tk.uploading = count;
+  }
+}
+
 function tkAddImages(key: string, files: File[]): Promise<void> {
   if (files.length === 0) {
     return tkUploads;
   }
-  state.tk.uploading += files.length;
+  tkAttach(key, files.length);
   renderTicket();
   tkUploads = tkUploads.then(() => tkUpload(key, files)).catch((error: unknown) => console.error(error));
   return tkUploads;
@@ -193,9 +200,7 @@ async function tkUpload(key: string, files: File[]): Promise<void> {
         failed.push(`${fileLabel(file)} (${refusalText(error)})`);
       }
     }
-    if (state.tk.key === key) {
-      state.tk.uploading = Math.max(0, state.tk.uploading - 1);
-    }
+    tkAttach(key, -1);
   }
   const attached = done.length > 0 ? `Attached ${done.join(', ')}.` : '';
   toast(failed.length === 0 ? { level: 'ok', text: attached } : { level: 'error', text: `${attached}${attached !== '' ? ' ' : ''}Not attached: ${failed.join('; ')}.` });

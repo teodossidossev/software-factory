@@ -696,7 +696,7 @@ function initNewTicket(): void {
 function tkSourceCard(key: string, source: string, s: TicketEditor): HTMLElement {
   const refreshing = state.setupPending.has(`refresh:${key}`);
   const refresh = button('btn small', refreshing ? 'Refreshing…' : 'Refresh', { tk: 'refresh' });
-  refresh.disabled = refreshing || s.conflict;
+  refresh.disabled = refreshing || s.conflict || tkHolds.has(key);
   refresh.setAttribute('title', 'Read the Jira issue again and save what changed');
   const link = el('div', 'md');
   link.append(tabLink('fs13 mono', source, source));
@@ -710,7 +710,7 @@ function tkSourceCard(key: string, source: string, s: TicketEditor): HTMLElement
 async function tkRefresh(key: string): Promise<void> {
   const s = tkState(key);
   const id = `refresh:${key}`;
-  if (state.setupPending.has(id)) {
+  if (state.setupPending.has(id) || tkHolds.has(key)) {
     return;
   }
   state.setupPending.add(id);
@@ -719,7 +719,7 @@ async function tkRefresh(key: string): Promise<void> {
   try {
     const result = await post(`api/tickets/${jobPath(key)}/import`, { refresh: true, sha256: s.sha256 });
     if (fieldOf(result, 'changed') !== true) {
-      outcome = { level: 'ok', text: 'The Jira issue has not changed: the Task file stays as it is.' };
+      outcome = { level: 'ok', text: 'The Jira issue has not changed: the plan stays as it is.' };
     } else {
       const saved = fieldOf(result, 'sha256');
       s.refreshSha = typeof saved === 'string' ? saved : null;
@@ -732,7 +732,7 @@ async function tkRefresh(key: string): Promise<void> {
     if (error instanceof ActionError && error.code === 'task_changed') {
       s.conflict = true;
     }
-    outcome = { level: 'error', text: error instanceof ActionError ? `${error.code}: ${error.message}` : `The refresh failed (${errorMessage(error)}). Reload the page to see the file as it is.` };
+    outcome = { level: 'error', text: error instanceof ActionError ? `${error.code}: ${error.message}` : `The refresh failed (${errorMessage(error)}). Reload the page to see the plan as it is.` };
   }
   state.setupPending.delete(id);
   toast(outcome);
@@ -741,7 +741,7 @@ async function tkRefresh(key: string): Promise<void> {
 
 function tkRefreshedNotice(): HTMLElement {
   const line = el('div', 'notline bad');
-  line.append(el('span', 'err-text fs13', 'The Jira issue was refreshed: Preview shows the refreshed Task file, and Save is off until you Reload. Copy your edits from Edit first: Reload replaces them. '),
+  line.append(el('span', 'err-text fs13', 'The Jira issue was refreshed: Preview shows the refreshed plan, and Save is off until you Reload. Copy your edits from Edit first: Reload replaces them. '),
     button('btn small', 'Reload', { tk: 'reload' }));
   return line;
 }

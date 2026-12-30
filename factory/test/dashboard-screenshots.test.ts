@@ -36,6 +36,7 @@ import { fixtureReply, streamEvents, THEMES } from '../src/dashboard-fixtures.js
 import { FIRST_FILE } from '../src/dashboard-fixture-workflow.js';
 import { kindId } from '../src/findings-kinds.js';
 import { chatLink } from '../src/coordinator.js';
+import { isDraft } from '../src/task-file.js';
 import type { DeliveryView } from '../src/dashboard-delivery.js';
 import type { MessageView } from '../src/dashboard-messages.js';
 import { workflowFileProblem } from '../src/dashboard-own-workflow-editor.js';
@@ -129,6 +130,9 @@ const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
 const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
 
+// The page of a checked plan and that of a draft.
+const PLANS = ['#fixture/SF-4/ticket', '#fixture/SF-52/ticket'];
+
 test('each file of factory/web/ shows its pages; every other file there and every file of factory/static/ the shared ones; other paths none; each page once, in PAGES order', () => {
   const cases: Array<[string, string[]]> = [
     // A change that deletes home.ts still asks for its page.
@@ -164,7 +168,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The pages of Settings: the script that shows them, and those that draw Skills and Checks;
     // setup.ts and worklog.ts keep New ticket and Worklog; worklog.ts draws the Digest's Worklog row too.
     ['settings.ts', SETTINGS], ['skills.ts', ['#settings/skills']], ['checks.ts', ['#settings/checks']],
-    ['worklog.ts', ['#digest', '#settings/worklog', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['ticket-images.ts', ['#fixture/SF-4/ticket', '#new-ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings/workspaces', '#settings/digest', '#new-ticket']],
+    ['worklog.ts', ['#digest', '#settings/worklog', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', PLANS], ['ticket-images.ts', [...PLANS, '#new-ticket']], ['planner.ts', PLANS], ['setup.ts', ['#settings/workspaces', '#settings/digest', ...PLANS, '#new-ticket']],
     // New ticket's form, and a ticket's plan with its source.
     ['planning-source.ts', ['#fixture/SF-4/ticket', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
@@ -184,7 +188,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // (SF-11 to SF-14). The page's head, its screens, its rounds and its Merge request view each show
     // what they draw of the jobs of own steps.
     ['job-page.ts', [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]],
-    ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ANSWER_SAVED, ...LANDING_MR, ...PREVIEW_MR]],
+    ['job-screens.ts', [...PLANS, J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...OWN_WORKFLOW, ANSWER_SAVED, ...LANDING_MR, ...PREVIEW_MR]],
     // The row of steps in the head of every job, those of a workflow without an Implementer, and the
     // Board, whose cards say the step.
     ['job-own-steps.ts', ['#board', J, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP, COMPLETED, ...COMMANDS, JUDGED, CAPPED]],
@@ -214,7 +218,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   // A change of the scripts that open the pages under the top bar shows every kind of page.
   const pages = ['header', 'routing', 'board', 'job-page', 'planning-source', 'reports', 'stats-page', 'worklog', 'settings'].map((name) => `factory/web/${name}.ts`);
   assert.equal(ALL.includes('#home'), false);
-  const kinds = ['#board', GARDEN, J, `${J}/changes`, `${J}/mr`, '#fixture/SF-4/ticket', LANDING_MR[1]!, '#stats', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
+  const kinds = ['#board', GARDEN, J, `${J}/changes`, `${J}/mr`, PLANS[0]!, LANDING_MR[1]!, '#stats', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
   assert.deepEqual(kinds.filter((hash) => !dashboardHashesOf(pages).includes(hash)), []);
   // Each page once, in PAGES order, whatever the order of the files.
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', GARDEN, '#stats', J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
@@ -755,6 +759,15 @@ test('Stats is ready once the charts of its first read stand beside the warnings
   assert.equal(holds(planned, [body]), false);
   assert.equal(holds(planned, [body, { ...small, text: '2 min' }]), false);
   assert.equal(holds(planned, [body, { ...small, drawn: false }]), false);
+  // The draft: its text is there beside the card with the ready action, in one selector.
+  const draft = PAGES.get('#fixture/SF-52/ticket')!;
+  const PLAN_TEXT = '#ticket .form2:has(.tk-next [data-tk="ready"]) .tk-task .md p';
+  assert.deepEqual(draft, { selector: PLAN_TEXT, text: '“Reviews and checks” on Stats' });
+  const words: Modelled = { selectors: [PLAN_TEXT], text: '“Reviews and checks” on Stats shows the reviews of the code.' };
+  assert.equal(holds(draft, [words]), true);
+  assert.equal(holds(draft, [{ ...words, selectors: ['#ticket .form2 .tk-task .md p'] }]), false, 'no card yet');
+  assert.equal(holds(draft, [{ ...words, text: 'Loading the ticket…' }]), false);
+  assert.equal(holds(draft, [{ ...words, drawn: false }]), false);
   // A page of one check: the board, whose one selector asks for the judgement on the card of the running
   // workflow step, for the queued Task under Next with the chip of the completed workflow, for the card of
   // the stop after Implement, whatever it says, and for the Cypress progress. With any of them missing it
@@ -1224,7 +1237,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const reads = [
     '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/watcher', '/api/workflows', '/api/workflow-list', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/checks', '/api/worklog',
     '/api/workspaces', '/api/workspaces/fixture/workflow-overlay',
-    '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
+    '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/tickets/fixture/SF-52/page', '/api/tickets/fixture/SF-52/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-3', '/api/jobs/fixture/SF-3/stream', '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
     '/api/jobs/fixture/SF-17', '/api/jobs/fixture/SF-17/stream', '/api/jobs/fixture/SF-18', '/api/jobs/fixture/SF-18/stream', '/api/jobs/fixture/SF-18/changes',
     '/api/jobs/fixture/SF-19', '/api/jobs/fixture/SF-19/stream', '/api/jobs/fixture/SF-20', '/api/jobs/fixture/SF-20/stream',
@@ -1405,14 +1418,19 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual(completed.map(({ workspace, ticket, title, at }) => [workspace, ticket, title, at]), [['fixture', 'SF-18', 'Compare three ways to greet', end]]);
   assert.ok(completed.every(({ at }) => at > digest.daily_days!.today.from && at <= digest.daily_days!.today.to));
   // The board's first queued Task lands after the completed workflow, and is the next one to start. The
-  // second one waits for a person. The third plan is outside the queue, and the last one is the draft that the
-  // search for "garden" finds.
+  // second one waits for a person. The third plan is outside the queue, and the last two are the drafts, of which
+  // the search for "garden" finds the first one alone.
   const tickets = streamEvents(null).find(({ event }) => event === 'tickets')!.data as TicketsPayload;
   const needsYou = 'plan needs you: [major] Decision 1: a decision is missing: whether the greeting names the reader';
   assert.deepEqual(tickets.tickets.map((row) => [row.ticket, row.queue_position, row.queue_reason, row.lands_after]), [
-    ['SF-4', 2, needsYou, []], ['SF-24', 1, null, [{ workspace: 'fixture', ticket: 'SF-18', state: 'completed' }]], ['SF-29', null, null, []], ['SF-44', null, null, []],
+    ['SF-4', 2, needsYou, []], ['SF-24', 1, null, [{ workspace: 'fixture', ticket: 'SF-18', state: 'completed' }]], ['SF-29', null, null, []], ['SF-44', null, null, []], ['SF-52', null, null, []],
   ]);
-  assert.deepEqual(tickets.tickets.filter((row) => row.draft).map((row) => [row.ticket, row.job, /garden/i.test(row.title)]), [['SF-44', null, true]]);
+  assert.deepEqual(tickets.tickets.filter((row) => row.draft).map((row) => [row.ticket, row.job, /garden/i.test(row.title)]), [['SF-44', null, true], ['SF-52', null, false]]);
+  // The draft's page has the same row, its text under the mark, the saved points and a saved conversation of ChatGPT.
+  const written = jsonOf('/api/tickets/fixture/SF-52/page') as TicketPage;
+  assert.deepEqual(written.ticket, tickets.tickets.at(-1));
+  assert.deepEqual([isDraft(written.task.text), written.plan.points, written.ticket.planning_chat], [true, 3, 'https://chatgpt.com/c/fixture-52']);
+  assert.match(written.task.text, /\npoints: 3\n[\s\S]*\n## Goal\n/);
   assert.deepEqual([tickets.queue?.queued_total, tickets.queue?.next], [2, { workspace: 'fixture', ticket: 'SF-24' }]);
   // Its page has the same row. The row and the check are stale and not ready with one major finding; the round and the history say not ready.
   const waiting = jsonOf('/api/tickets/fixture/SF-4/page') as TicketPage;

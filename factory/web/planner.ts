@@ -190,6 +190,221 @@ function tkPlannerStop(key: string): Promise<void> {
   }, 'Ending the planner failed');
 }
 
+// The draft of a plan
+
+// Match DRAFT_MARKER, OLD_DRAFT_MARKER and DRAFT_NOTE in src/task-file.ts, and splitAdvice and the
+// estimate comment in src/jira-plan.ts.
+const TK_OLD_MARK = '## Status: draft';
+const TK_MARKS: readonly string[] = ['## Status: waiting for the Context owner', TK_OLD_MARK];
+const TK_DRAFT_NOTE = 'Created from the dashboard. The Context owner writes the Task here with write_task after discussing the ticket with the User; the User starts the job on the dashboard.';
+const TK_SPLIT_ADVICE = /^Split this ticket because its Jira estimate of \S+ points exceeds \d+\.$/;
+const TK_ESTIMATE = /^# Jira estimate \S+: [\d.]+(?:[eE][+-]?\d+)?$/;
+const tkFrameHeading = (ticket: string): string => `# ${ticket}:`;
+const TK_CHAT_PATH = /^\/(?:g\/[^/]+\/)?c\/[^/]+\/?$/;
+
+const tkIsMark = (line: string): boolean => TK_MARKS.includes(line.trim());
+
+// Keep every other byte, so the lines keep their CRLF or LF ends.
+const tkWithoutMarks = (text: string): string => text.split(/(?<=\n)/).filter((line) => !tkIsMark(line)).join('');
+
+// The text under the front matter without the draft marks and the instructions of the generated frame.
+// The server takes a mark for a mark inside a code block too. Any other line of a code block stays.
+function tkPlanText(text: string): string {
+  let fenced = false;
+  return fmParse(text).body.split(/\r?\n/).filter((line) => {
+    if (tkIsMark(line)) {
+      return false;
+    }
+    fenced = line.startsWith('```') ? !fenced : fenced;
+    const plain = line.trim();
+    return fenced || !(plain === TK_DRAFT_NOTE || TK_SPLIT_ADVICE.test(plain) || TK_ESTIMATE.test(plain));
+  }).join('\n');
+}
+
+// The generated heading alone is no text of the plan.
+function tkHasText(text: string, ticket: string): boolean {
+  const lines = tkPlanText(text).split('\n').filter((line) => line.trim() !== '');
+  return lines.length > (lines[0]?.startsWith(tkFrameHeading(ticket)) === true ? 1 : 0);
+}
+
+// From the press on "It is ready" until the page has read the saved plan, nobody types in the editor,
+// because the save can change the text under it. The entry outlives a visit of the page.
+interface TkHold { phase: 'saving' | 'reading' | 'failed'; error: string }
+const tkHolds = new Map<string, TkHold>();
+const tkVisits = { count: 0 };
+
+// The row of the ticket can lose its draft before the reply to the save arrives.
+const tkDraft = (key: string, row: TicketEntry): boolean => row.draft || tkHolds.get(key)?.phase === 'saving';
+
+function tkChatGptHref(row: TicketEntry): string | null {
+  const href = planningChatHref(row.planning_chat);
+  if (href === null || !URL.canParse(href)) {
+    return null;
+  }
+  const url = new URL(href);
+  return url.origin === 'https://chatgpt.com' && url.username === '' && url.password === '' && TK_CHAT_PATH.test(url.pathname) ? url.href : null;
+}
+
+// Only the rows of the list of tickets say it.
+const tkPlannerWaits = (row: TicketEntry): boolean => 'planner_waiting_since' in row && typeof row.planner_waiting_since === 'string';
+
+const tkOffersPlanning = (key: string, row: TicketEntry, s: TicketEditor): boolean =>
+  tkDraft(key, row) && !tkPlannerWaits(row) && !tkHasText(s.saved, row.ticket);
+
+// Why the ready action is absent: null when it can be pressed, otherwise what has to end first.
+function tkReadyWaits(key: string, s: TicketEditor): string | null {
+  if (tkDirty(s)) {
+    return 'Save or undo your changes first.';
+  }
+  if (state.tk.uploading > 0) {
+    return 'Wait until the screenshots are attached.';
+  }
+  if (s.conflict) {
+    return 'Reload the plan first.';
+  }
+  const unread = tkHolds.has(key) || ['save', 'refresh'].some((what) => state.setupPending.has(`${what}:${key}`));
+  // A text without a mark is no draft. The list of tickets has yet to say so.
+  return unread || tkWithoutMarks(s.saved) === s.saved ? 'Wait until the page has read the saved plan.' : null;
+}
+
+function tkDraftCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement {
+  const saving = tkHolds.get(key)?.phase === 'saving';
+  const acts = el('div', 'tk-next-acts');
+  const said = el('div', 'tk-next-text');
+  const say = (title: string, text: string | null): void => {
+    said.append(el('b', '', title), ...(text === null ? [] : [el('span', 'fs13', text)]));
+  };
+  const goOn = (): void => {
+    const href = tkChatGptHref(row);
+    if (href !== null) {
+      acts.append(tabLink('btn linkbtn', 'Go on in ChatGPT ↗', href));
+    }
+  };
+  const session = tkPlanner.key === key ? tkPlanner.session : null;
+  if (!saving && tkPlannerWaits(row)) {
+    const href = tkPlannerHref(session);
+    say('The planner asks you something.', href !== null ? null
+      : session === null ? 'Find its session in the Claude app or on claude.ai/code.' : `Find its session under the name "${session.name}" in the Claude app or on claude.ai/code.`);
+    if (href !== null) {
+      acts.append(tabLink('btn primary linkbtn', 'Answer ↗', href));
+    }
+  } else if (tkOffersPlanning(key, row, s)) {
+    say('The plan has no text yet.', null);
+    // The text of a plan from Jira comes with its Refresh and has no planner.
+    acts.append(...(typeof tkData()?.task.jira_source === 'string' ? [] : [tkPlanButton(key, row)]), button('btn', 'Write it here', { tk: 'write' }));
+  } else if (s.saved.split('\n').some((line) => line.trim() === TK_OLD_MARK)) {
+    // This mark can protect screenshots that are not attached or not linked yet.
+    say('The plan has text and is still a draft.', 'Add any missing screenshots. In Edit, link the screenshots, remove the draft mark and save.');
+    acts.append(button('btn primary', 'Edit', { tk: 'write' }));
+    goOn();
+  } else if (tkData()?.ticket.check === undefined) {
+    say('The plan has text and is still a draft.', 'Plan checks are unavailable. To finish the draft, remove its draft mark in Edit and save.');
+    acts.append(button('btn primary', 'Edit', { tk: 'write' }));
+    goOn();
+  } else {
+    say('The plan has text and is still a draft.', 'Say that it is ready, and the factory checks it against the code.');
+    const waits = saving ? null : tkReadyWaits(key, s);
+    if (waits === null) {
+      // A disabled button would lose the focus, which moves on when the save is answered.
+      const ready = button('btn primary', saving ? 'Saving…' : 'It is ready: check it', { tk: 'ready' });
+      ready.setAttribute('aria-disabled', String(saving));
+      acts.append(ready);
+    } else {
+      acts.append(el('span', 'muted fs12', waits));
+    }
+    goOn();
+  }
+  const card = el('section', 'card2 tk-next');
+  card.setAttribute('aria-label', 'Next step');
+  card.append(said, acts);
+  return card;
+}
+
+// Typing changes only the card, so the textarea keeps its caret and its undo history.
+function tkDraftTyped(key: string): void {
+  const row = tkRow();
+  const card = byId('ticket').querySelector('.tk-next');
+  if (row !== null && card !== null) {
+    card.replaceWith(tkDraftCard(key, row, tkState(key)));
+  }
+}
+
+function tkHoldNote(key: string): HTMLElement[] {
+  const hold = tkHolds.get(key);
+  if (hold === undefined || hold.phase === 'saving') {
+    return [];
+  }
+  if (hold.phase === 'reading') {
+    return [el('span', 'muted fs12', 'Reading the saved plan…')];
+  }
+  const line = el('div', 'notline bad');
+  line.append(el('span', 'err-text fs13', `The plan is saved, but the page could not read it back. ${hold.error} You can edit it again once it is read. `), button('btn small', 'Retry', { tk: 'read-again' }));
+  return [line];
+}
+
+const tkFocus = (action: string): void => byId('ticket').querySelector<HTMLElement>(`[data-tk="${action}"]`)?.focus();
+const tkFocused = (action: string): boolean => {
+  const active = document.activeElement;
+  return active !== null && active !== undefined && hasDataset(active) && active.dataset.tk === action;
+};
+
+function tkReadAgain(key: string): void {
+  const hold = tkHolds.get(key);
+  if (hold?.phase !== 'failed') {
+    return;
+  }
+  const focused = tkFocused('read-again');
+  hold.phase = 'reading';
+  renderTicket();
+  if (focused) {
+    tkFocus('plan-title');
+  }
+  void loadTicket(key, false);
+}
+
+// Take the draft mark out of the text that the page read, save it, then ask for the check.
+// The confirmed save, the check and the read stand on their own: none of them is sent twice.
+async function tkSayReady(key: string, row: TicketEntry): Promise<void> {
+  const s = tkState(key);
+  if (tkReadyWaits(key, s) !== null) {
+    return;
+  }
+  const text = tkWithoutMarks(s.saved);
+  const visit = tkVisits.count;
+  const id = `save:${key}`;
+  tkHolds.set(key, { phase: 'saving', error: '' });
+  state.setupPending.add(id);
+  renderTicket();
+  const refused = await tkSendText(key, s, text);
+  const focused = tkVisits.count === visit && tkPlannerShows(key) && tkFocused('ready');
+  state.setupPending.delete(id);
+  if (refused !== null) {
+    tkHolds.delete(key);
+    toast(refused);
+    renderTicket();
+    if (focused && s.conflict) {
+      tkFocus('reload');
+    }
+    return;
+  }
+  s.text = text;
+  tkHolds.set(key, { phase: 'reading', error: '' });
+  // The saved text has no draft mark, so the plan is no draft before the next list of tickets says so.
+  for (const entry of [ticketByKey(key), tkData()?.ticket]) {
+    if (entry !== null && entry !== undefined && keyOf(entry) === key) {
+      entry.draft = false;
+    }
+  }
+  renderTicket();
+  if (focused) {
+    tkFocus('plan-title');
+  }
+  if (tkPlannerShows(key)) {
+    void loadTicket(key, false);
+  }
+  await checkTicket(row, true);
+}
+
 // Discussing a job result
 
 const jobPlanner: { key: string | null; iteration: number | null; session: PlannerSessionView | null; reading: boolean; timer: ReturnType<typeof setTimeout> | null; answers: Map<string, number>; visits: number } = {
@@ -340,14 +555,16 @@ function tkConversation(row: TicketEntry): HTMLElement {
   const owners = el('div', 'tk-owner');
   owners.append(el('span', 'muted fs12', 'Plan with:'), choice('chatgpt', 'ChatGPT'), el('span', 'muted', '·'), choice('claude_code', 'Claude Code'));
   const acts = el('div', 'planner-acts');
-  acts.append(tkPlanButton(key, row));
+  if (!tkOffersPlanning(key, row, tkState(key))) {
+    acts.append(tkPlanButton(key, row));
+  }
   const href = tkConversationHref(key, row);
   if (href !== null) {
     acts.append(tabLink('btn small linkbtn', 'Open the conversation ↗', href));
   }
   const automatic = tkData()?.check_automatic === true;
-  const content: HTMLElement[] = [owners, acts,
-    el('p', 'muted fs12', `The planner's new version replaces this Task. ${automatic ? 'The factory checks it automatically when a check is due.' : 'Use Check again to check it.'}`),
+  const content: HTMLElement[] = [owners, ...(acts.children.length > 0 ? [acts] : []),
+    el('p', 'muted fs12', `The planner's new version replaces this plan. ${automatic ? 'The factory checks it automatically when a check is due.' : 'Use Check again to check it.'}`),
     ...tkPlannerLines(key, row), ...tkProtoLines(key)];
   if (row.owner !== 'claude_code' && url === null) {
     content.push(el('span', 'fs13', 'The first message is too long for a link: Plan copies it; paste it into a new ChatGPT conversation of this project.'));

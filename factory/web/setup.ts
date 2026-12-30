@@ -135,8 +135,16 @@ function setSetupStatus(id: string, outcome: Outcome | null): void {
   node.textContent = outcome === null ? '' : outcome.text;
 }
 
+const requestFailure = (error: unknown): string => (error instanceof ActionError ? `${error.code}: ${error.message}`
+  : `The request failed (${errorMessage(error)}); it may have taken effect. The board refreshes on the next change; reload the page to see the current state.`);
+
 // Return the result for an OK outcome, or undefined for a pending duplicate or any other outcome.
 async function setupRequest(what: string, path: string, body: unknown, statusId: string, describe: (result: unknown) => Outcome): Promise<unknown> {
+  return await setupRequestSaying(requestFailure, what, path, body, statusId, describe);
+}
+
+// As setupRequest, with the caller's own words for a request that fails.
+async function setupRequestSaying(failure: (error: unknown) => string, what: string, path: string, body: unknown, statusId: string, describe: (result: unknown) => Outcome): Promise<unknown> {
   if (state.setupPending.has(what)) {
     return undefined;
   }
@@ -149,9 +157,7 @@ async function setupRequest(what: string, path: string, body: unknown, statusId:
     result = await post(path, body);
     outcome = describe(result);
   } catch (error) {
-    outcome = error instanceof ActionError
-      ? { level: 'error', text: `${error.code}: ${error.message}` }
-      : { level: 'error', text: `The request failed (${errorMessage(error)}); it may have taken effect. The board refreshes on the next change; reload the page to see the current state.` };
+    outcome = { level: 'error', text: failure(error) };
   }
   state.setupPending.delete(what);
   setSetupStatus(statusId, outcome);
@@ -425,19 +431,21 @@ async function ticketAction(action: 'archive' | 'restore' | 'delete', row: Ticke
   return (await setupRequest(id, `api/tickets/${jobPath(key)}/${action}`, {}, 'toast', (data) => ({ level: 'ok', text: texts[action](data ?? {}) }))) !== undefined;
 }
 
-function openTicketConfirm(action: TicketConfirmAction, row: ConfirmedTicket, extra = ''): void {
+// The page of a plan calls the document the plan. The Board and the archive keep their words.
+function openTicketConfirm(action: TicketConfirmAction, row: ConfirmedTicket, extra = '', onPlan = false): void {
   const key = `${row.workspace}/${row.ticket}`;
   if (state.ticketConfirm !== null) {
     return;
   }
   state.ticketConfirm = { action, key, row };
   // The check note advises. The server enforces plan approval separately.
-  const note = typeof row.check?.start_note === 'string' ? ` Task check: ${row.check.start_note}.` : '';
+  const note = typeof row.check?.start_note === 'string' ? ` ${onPlan ? 'Plan' : 'Task'} check: ${row.check.start_note}.` : '';
+  const named = onPlan ? `plan “${row.title}”` : `Task “${row.title}”`;
   const asks: Readonly<Record<TicketConfirmAction, readonly [string, string, string, string]>> = {
-    start: [`Start ${row.ticket} in ${row.workspace}?`, `Starts a job on the Task “${row.title}” (.software-factory/${row.ticket}.md) of workspace ${row.workspace}: a new branch from ${row.base} in its own worktree, where the Implementer runs iteration 1. Claude reviews it, the Codex gate checks it, and the branch comes back to you to approve.${note}${extra}`, 'Start the job', 'btn btn-primary'],
-    'queue-remove': [`Remove ${row.ticket} from the queue?`, `The Task “${row.title}” of workspace ${row.workspace} leaves the run queue: the factory does not start it by itself. Its Task file stays; Add to queue puts it back at the end.`, 'Remove from queue', 'btn btn-danger'],
-    archive: [`Archive ${row.ticket}?`, 'The Task moves to the archive. Board search can still find it.', 'Archive', 'btn btn-primary'],
-    'planner-stop': [`End the planner of ${row.ticket}?`, `Ends the Claude Code session that plans ${row.ticket} in the planning copy of ${row.workspace}, even in the middle of an answer. What it already wrote, such as the Task file, stays; Plan then begins a new session.`, 'End the session', 'btn btn-danger'],
+    start: [`Start ${row.ticket} in ${row.workspace}?`, `Starts a job on the ${named}${onPlan ? '' : ` (.software-factory/${row.ticket}.md)`} of workspace ${row.workspace}: a new branch from ${row.base} in its own worktree, where the Implementer runs iteration 1. Claude reviews it, the Codex gate checks it, and the branch comes back to you to approve.${note}${extra}`, onPlan ? 'Start' : 'Start the job', 'btn btn-primary'],
+    'queue-remove': [`Remove ${row.ticket} from the queue?`, `The ${named} of workspace ${row.workspace} leaves the run queue: the factory does not start it by itself. ${onPlan ? 'The plan' : 'Its Task file'} stays; Add to queue puts it back at the end.`, 'Remove from queue', 'btn btn-danger'],
+    archive: [`Archive ${row.ticket}?`, `The ${onPlan ? 'plan' : 'Task'} moves to the archive. Board search can still find it.`, 'Archive', 'btn btn-primary'],
+    'planner-stop': [`End the planner of ${row.ticket}?`, `Ends the Claude Code session that plans ${row.ticket} in the planning copy of ${row.workspace}, even in the middle of an answer. What it already wrote, such as the ${onPlan ? 'plan' : 'Task file'}, stays; Plan then begins a new session.`, 'End the session', 'btn btn-danger'],
     delete: [`Delete ${key}?`, `Deletes .software-factory/${row.ticket}.md and its MR text from the archive. Cannot be undone; Archive keeps the file instead. A finished job of the ticket leaves the board (its history stays in the state directory).`, 'Delete the ticket', 'btn btn-danger'],
   };
   const [title, text, ok, look] = asks[action];

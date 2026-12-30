@@ -78,7 +78,7 @@ function recordedText(event: HistoryEvent): string {
     case 'created':
       return 'Created by you';
     case 'written':
-      return event.by === 'file' ? 'Plan written outside the factory' : 'Plan written by the Context owner';
+      return event.by === 'file' ? 'Plan written outside the factory' : 'Plan written by the planner';
     case 'edited':
       return event.by === 'file' ? 'Edited outside the factory' : 'Edited by you';
     case 'fix_added':

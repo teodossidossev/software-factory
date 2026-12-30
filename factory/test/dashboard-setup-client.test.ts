@@ -2589,7 +2589,8 @@ function pagePayload(row: ReturnType<typeof ticket>, session: SessionView | null
   const text = `---\nticket: ${row.ticket}\ntitle: ${row.title}\nbase: main\n---\n`;
   return {
     ticket: row, task: { text, sha256: 'a'.repeat(64), mtime: '2026-11-16T10:00:00.000Z', jira_source: null }, check_automatic: false,
-    plan: { starts_from: 'main', files: [], scoped: false, waits_for: [], size: 'medium', kind: 'change', points: null }, check: null, history: [], queue: null, planner_session: session,
+    plan: { starts_from: 'main', files: [], scoped: false, waits_for: [], size: 'medium', kind: 'change', points: null }, check: null,
+    check_rounds: 0, check_usd: 0, check_usd_complete: true, check_round_list: [], history: [], queue: null, planner_session: session,
     ...(prototypes !== undefined ? { prototypes } : {}),
   };
 }
@@ -2605,6 +2606,8 @@ async function openTaskOf(page: Page, key: string, row: ReturnType<typeof ticket
 
 // The page's Planning block (SF-427).
 const conversationCard = (page: Page): FakeElement => page.$('ticket').querySelectorAll('.card2').find((card) => card.querySelector('h3')?.textContent === 'Planning')!;
+// The card with the next step of a draft, which has the planning action while the plan has no text.
+const nextStep = (page: Page): FakeElement => page.$('ticket').querySelector('.tk-next')!;
 
 test('setup client: the planned ticket page\'s Plan opens the ticket\'s conversation, a click away, and its first message is folded to copy; only the server\'s ChatGPT URL becomes a link', async () => {
   const written: string[] = [];
@@ -2616,9 +2619,10 @@ test('setup client: the planned ticket page\'s Plan opens the ticket\'s conversa
   await openTaskOf(page, 'app/T-5', rows[0]!);
   const url = `${PREFIX}${encodeURIComponent('Use the Software Factory connector for T-5.')}`;
   const card = conversationCard(page);
-  const open = link(card)!;
+  const open = link(nextStep(page))!;
   assert.deepEqual([open.textContent, open.href, open.target, open.rel], ['Plan ↗', url, '_blank', 'noopener noreferrer']);
-  // SF-427: the header links nothing; the launch is the Planning block's.
+  // The header links nothing, and the Planning block has no second one.
+  assert.equal(link(card), undefined);
   assert.equal(link(page.$('ticket').querySelector('header.jhead')!), undefined);
   assert.equal(card.querySelector('pre.cm')!.textContent, 'Use the Software Factory connector for T-5.');
   // Nothing opened by itself: no request but the page, no navigation.
@@ -2826,7 +2830,8 @@ test('setup client: a ticket Claude Code plans offers Plan; Plan posts the plann
   await openTaskOf(page, 'app/T-5', row);
   const card = conversationCard(page);
   assert.deepEqual([plannerLine(page)!.textContent, plannerLine(page)!.getAttribute('role')], ['No planner session runs.', 'status']);
-  const start = named(card, 'Plan');
+  assert.equal(named(card, 'Plan'), undefined);
+  const start = named(nextStep(page), 'Plan');
   assert.equal(start.getAttribute('title'), 'Starts Claude Code with Remote Control in the planning copy of app, with /planning-tasks workspace app, ticket T-5; a running session is reused');
   // The paste line and the first message with its Copy stay, folded.
   assert.match(card.textContent, /Or paste it into a Claude Code session that has the software-factory MCP server \(see the planning guide\)/);
@@ -2838,7 +2843,7 @@ test('setup client: a ticket Claude Code plans offers Plan; Plan posts the plann
   assert.deepEqual([posts(page)[0]!.path, posts(page)[0]!.body], ['api/tickets/app/T-5/planner', '{}']);
   // While it is out: the line, Plan off, no End.
   assert.equal(plannerLine(page)!.textContent, 'Starting the planner in the planning copy of app…');
-  assert.deepEqual([named(conversationCard(page), 'Starting…').disabled, named(conversationCard(page), 'End')], [true, undefined]);
+  assert.deepEqual([named(nextStep(page), 'Starting…').disabled, named(conversationCard(page), 'End')], [true, undefined]);
   posts(page)[0]!.respond(200, { ok: true, result: { started: false, session: SESSION } });
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'The planner of app/T-5 runs already.');
@@ -2846,20 +2851,20 @@ test('setup client: a ticket Claude Code plans offers Plan; Plan posts the plann
   const end = named(conversationCard(page), 'End');
   assert.deepEqual([end.className, end.getAttribute('title'), end.disabled], ['btn small', 'End this Claude Code session (asks first)', false]);
   // Plan stays: a running session is reused.
-  assert.equal(named(conversationCard(page), 'Plan').disabled, false);
+  assert.equal(named(nextStep(page), 'Plan').disabled, false);
   assert.equal(posts(page).length, 1);
 
   // A refusal: its code and message in the toast; the card offers Plan again.
   const refused = await openPage([], [workspace('app')], [row]);
   await openTaskOf(refused, 'app/T-5', row);
-  named(conversationCard(refused), 'Plan').click();
+  named(nextStep(refused), 'Plan').click();
   await refused.flush();
   const message = 'Claude Code does not trust the planning copy of app yet: run sf planner trust app, accept its trust dialog, then start the planner again.';
   posts(refused)[0]!.respond(409, { ok: false, error: { code: 'planning_copy_untrusted', message } });
   await refused.flush();
   assert.equal(refused.$('toast-text').textContent, `planning_copy_untrusted: ${message}`);
   assert.equal(plannerLine(refused)!.textContent, 'No planner session runs.');
-  assert.equal(named(conversationCard(refused), 'Plan').disabled, false);
+  assert.equal(named(nextStep(refused), 'Plan').disabled, false);
   assert.equal(posts(refused).length, 1);
 });
 
@@ -2911,7 +2916,7 @@ test('setup client: a running planner session: its link as the one Open the conv
   await page.flush();
   assert.equal(plannerLine(page)!.textContent, 'The planner session ended.');
   assert.equal(named(conversationCard(page), 'End'), undefined);
-  assert.equal(named(conversationCard(page), 'Plan').disabled, false);
+  assert.equal(named(nextStep(page), 'Plan').disabled, false);
   assert.equal(page.tick(10000), 0);
   assert.equal(sessionReads(page).length, 4);
 
@@ -2933,7 +2938,7 @@ test('setup client: End asks first, then posts the stop route once and shows the
   assert.equal(page.$('ticket-confirm').hidden, false);
   assert.deepEqual([page.$('ticket-confirm-title').textContent, page.$('ticket-confirm-text').textContent, page.$('ticket-ok').textContent, page.$('ticket-ok').className], [
     'End the planner of T-5?',
-    'Ends the Claude Code session that plans T-5 in the planning copy of app, even in the middle of an answer. What it already wrote, such as the Task file, stays; Plan then begins a new session.',
+    'Ends the Claude Code session that plans T-5 in the planning copy of app, even in the middle of an answer. What it already wrote, such as the plan, stays; Plan then begins a new session.',
     'End the session', 'btn btn-danger',
   ]);
   // Cancel posts nothing.
@@ -2953,7 +2958,7 @@ test('setup client: End asks first, then posts the stop route once and shows the
   await page.flush();
   assert.equal(plannerLine(page)!.textContent, 'The planner session ended.');
   assert.equal(page.$('toast-text').textContent, 'Ended the planner of app/T-5.');
-  assert.equal(named(conversationCard(page), 'Plan').disabled, false);
+  assert.equal(named(nextStep(page), 'Plan').disabled, false);
   // No read is due any more.
   assert.equal(page.tick(10000), 0);
   assert.equal(posts(page).length, 1);
@@ -2969,7 +2974,7 @@ test('setup client: an answer of Plan for a ticket the page left changes nothing
   // Start on T-5; T-6, whose session runs, opened before the answer.
   const page = await openPage([], [workspace('app')], [left, shown]);
   await openTaskOf(page, 'app/T-5', left);
-  named(conversationCard(page), 'Plan').click();
+  named(nextStep(page), 'Plan').click();
   await page.flush();
   page.$('ticket').querySelector('[data-back]')!.click();
   await openTaskOf(page, 'app/T-6', shown, running);
@@ -3027,14 +3032,14 @@ test('setup client: a ticket ChatGPT plans has no planner line unless its sessio
   await openTaskOf(page, 'app/T-7', row);
   assert.equal(plannerLine(page), null);
   assert.deepEqual(buttons(conversationCard(page)).filter((button) => ['Plan', 'End'].includes(button.textContent)), []);
-  assert.equal(pageLinks(conversationCard(page))[0]!.textContent, 'Plan ↗');
+  assert.equal(pageLinks(nextStep(page))[0]!.textContent, 'Plan ↗');
 
   // Its session runs: the running line and End; Plan stays ChatGPT's link.
   const running = await openPage([], [workspace('app')], [row]);
   await openTaskOf(running, 'app/T-7', row, { ...SESSION, name: 'Planner app T-7' });
   assert.equal(plannerLine(running)!.textContent, `Planner session "Planner app T-7" runs since ${SESSION_DAY}.${HINT}`);
   assert.equal(named(conversationCard(running), 'End').disabled, false);
-  assert.equal(pageLinks(conversationCard(running))[0]!.textContent, 'Plan ↗');
+  assert.equal(pageLinks(nextStep(running))[0]!.textContent, 'Plan ↗');
 });
 
 // A ticket's prototypes as the server lists them (the payload's prototypes, GET .../planner's), newest first.
@@ -3061,7 +3066,7 @@ test('setup client: a ticket\'s prototypes in the Planning block, newest first, 
   const page = await openPage([], [workspace('app')], [row]);
   const href = 'https://claude.ai/code/session_01Ab';
   await openTaskOf(page, 'app/T-5', row, { ...SESSION, link: href }, PROTOS);
-  // The block's children: its title, Plan with, Plan and Open the conversation, the policy line,
+  // The block's children: its title, Plan with, Open the conversation, the policy line,
   // the session's line and its End, the words and the list, then the folded first message.
   const [, , launch, , line, acts, words, list] = conversationCard(page).children as FakeElement[];
   assert.deepEqual(pageLinks(launch!).map((link) => link.textContent), ['Open the conversation ↗']);
@@ -3082,7 +3087,7 @@ test('setup client: a ChatGPT ticket lists its prototypes too', async () => {
   assert.equal(conversationCard(page).all().find((element) => element.textContent === LISTED)?.tagName, 'DIV');
   assert.deepEqual(protoRows(page), [protoRow(PROTOS[1]!, 'app/T-7')]);
   assert.equal(headProto(page), null);
-  assert.ok(pageLinks(conversationCard(page)).some((link) => link.textContent === 'Plan ↗'));
+  assert.ok(pageLinks(nextStep(page)).some((link) => link.textContent === 'Plan ↗'));
 });
 
 test('setup client: prototypes with a bad name or time are left out; none draws nothing', async () => {
@@ -3478,7 +3483,7 @@ const createdAutoPlanner = (workspaceName: string, name: string) => ({ ok: true,
 const createdText = (workspaceName: string, name: string, planned = false): string => `Ticket created: .software-factory/${name}.md in ${workspaceName} (base main).${planned ? '' : ' Plan it from its page.'}`;
 const pageReads = (page: Page, key: string): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === `api/tickets/${key}/page`);
 // The ticket's planned page as the server answers it: only its row matters to Create & plan.
-const answerPage = (request: FetchRequest, row: ReturnType<typeof ticket>): void => request.respond(200, { ticket: row, task: { text: '---\n---\n', sha256: 'a'.repeat(64) }, plan: null, check: null, history: [], queue: null });
+const answerPage = (request: FetchRequest, row: ReturnType<typeof ticket>): void => request.respond(200, pagePayload(row));
 const LINKLESS = 'Open the conversation on the ticket\'s page.';
 const BLOCKED = 'The browser blocked the new tab: open the conversation on the ticket\'s page.';
 
@@ -4716,7 +4721,7 @@ test('setup client: a Jira plan\'s page shows its source with Refresh instead of
   assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets/app/ABC-9/import', { refresh: true, sha256: 'a'.repeat(64) }]);
   posts(page)[0]!.respond(200, { ok: true, result: { changed: false, sha256: 'a'.repeat(64), jira_points: null } });
   await page.flush();
-  assert.equal(page.$('toast-text').textContent, 'The Jira issue has not changed: the Task file stays as it is.');
+  assert.equal(page.$('toast-text').textContent, 'The Jira issue has not changed: the plan stays as it is.');
   // Changed, no edits: the page is read again and follows the new revision.
   tk('refresh').click();
   await page.flush();
@@ -4739,7 +4744,7 @@ test('setup client: a Jira plan\'s page shows its source with Refresh instead of
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'Refreshed from Jira, and your unsaved edits are kept but start from the old version: copy them, then Reload.');
   assert.match(page.$('ticket').textContent, /Three\./);
-  assert.match(page.$('ticket').textContent, /Copy your edits from Edit first: Reload replaces them\./);
+  assert.match(page.$('ticket').textContent, /Preview shows the refreshed plan, and Save is off until you Reload\. Copy your edits from Edit first: Reload replaces them\./);
   assert.equal(tk('save').disabled, true);
   page.$('ticket').querySelectorAll('.edtabs button').find((node) => node.textContent === 'Edit')!.click();
   assert.equal(page.$('tkText').value, `${text('Two.')}Mine.\n`);
@@ -5035,6 +5040,18 @@ for (const [save, said] of [[200, 'attach screenshots. 2.png (invalid_attachment
     posts(page)[4]!.respond(save, save === 200 ? { ok: true, result: {} } : { ok: false, error: { code: 'task_changed', message: 'The Task changed.' } });
     await page.flush();
     assert.deepEqual([posts(page).length, page.$('toast-text').textContent], [5, `Saved T-9 as a draft. Could not ${said} ${DRAFT_SAYS}`]);
+    // The page of the plan comes with the list. It says what is missing and does not offer to end the draft.
+    const row = ticket('app/T-9');
+    const saved = JSON.parse(posts(page)[save === 200 ? 4 : 0]!.body!) as { content?: string };
+    const text = saved.content ?? taskText('## Status: draft', '', '## Goal', '');
+    page.streams.at(-1)!.emit('tickets', { tickets: [row], archived: [], queue: null });
+    await page.flush();
+    assert.equal(page.location.hash, '#app/T-9/ticket');
+    page.requests.find(({ path }) => path === 'api/tickets/app/T-9/page')!.respond(200, { ...pagePayload(row), task: { ...pagePayload(row).task, text } });
+    await page.flush();
+    assert.equal(nextStep(page).textContent, 'The plan has text and is still a draft.Add any missing screenshots. In Edit, link the screenshots, remove the draft mark and save.Edit');
+    named(nextStep(page), 'Edit').click();
+    assert.equal(page.$('tkText').value, text);
   });
 }
 

@@ -139,8 +139,8 @@ Then, for every ticket:
    under Drafts. If you choose a workflow other than the workspace's default, the skeleton names
    it in `workflow:`. That choice carries into the finished Task unless the planner writes a
    different one.
-4. Open Drafts and click its row: the planned ticket's page opens. Press **Plan ↗** in its
-   Planning block: a new tab opens ChatGPT with the first message filled in (the connector,
+4. Open Drafts and click its row: the planned ticket's page opens and says "The plan has no text
+   yet." Press **Plan ↗** beside it: a new tab opens ChatGPT with the first message filled in (the connector,
    `guide`, the ticket, the workspace, your words, the names of the images, and what to do). Press
    Enter if it is not sent by itself. (When the message is too long for a link, **Plan** copies it
    instead: paste it into a new ChatGPT conversation of the project.)
@@ -222,10 +222,12 @@ Then, with `sf serve` running, start from the dashboard:
    then since when it runs, with **End**. Once the planner first waits for you, **Open the
    conversation ↗** in the block opens it on claude.ai; until then find it as "Planner my-app
    APP-12" in the Claude app. A refused start says why in the message at the top of the page, with
-   the command to run, for example `sf planner trust my-app`. **Plan** in the block starts it for a
+   the command to run, for example `sf planner trust my-app`. **Plan** starts it for a
    ticket made with *Create only*, after a refusal or after the session ended (a running
-   session is kept, not started twice); **End** asks first, then ends it. Under Plan the block says
-   what happens next: the planner's new version replaces the Task, and the factory checks it
+   session is kept, not started twice); it stands in the card at the top while the plan has no text,
+   and in the block afterwards. While the planner of a draft waits for your answer, the card at the
+   top has **Answer ↗**, which opens the session. **End** asks first, then ends it. The block also says
+   what happens next: the planner's new version replaces the plan, and the factory checks it
    automatically when a check is due (with the workspace's automatic checks off: use **Check
    again**).
 3. Or plan in a Claude Code session of your own: open the block's folded **First message**, which
@@ -289,26 +291,36 @@ its planning tools need `sf serve`.
 
 New ticket writes a skeleton when you choose a planner. It writes the plan at creation when you
 take it from Jira or supply the goal and outcome for a workflow without an Implementer. The
-ticket's page shows its state (Waiting in the queue with its place in the global queue, Not in the
-queue, or Draft), what it lands after, the plan's readiness ("Plan not ready: N to fix") and four
-stages, Written, Checked, Queued and Job. From the page you can:
+ticket's page shows its state once, at the top right (Draft, Answer while the planner waits for
+you, Waiting or Not in the queue), and four steps, Draft, Checked, Waiting and Working: when the plan
+was written, what the check said, its place in the global queue, and what it lands after. A draft
+begins with a card that says what moves it on. From the page you can:
 
-- **add screenshots**: **Add a screenshot** on the Screenshots card picks files, Ctrl+V anywhere
-  on the page pastes one, or drop files on the card ("Paste a screenshot here (Ctrl+V) or drop
-  one."): PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket, named `1.png`, `2.png`, …
+- **open a conversation**: on a draft without text, **Plan** in the card at the top (**Plan ↗** for
+  ChatGPT); afterwards **Plan** in the Planning block. **Go on in ChatGPT ↗** in the card opens the
+  conversation whose link you saved as the *Planning chat link*;
+- **add screenshots**: the Screenshots card has one place for them, "Paste with Ctrl+V, drop one
+  here, or choose a file". Ctrl+V works anywhere on the page, and **choose a file** opens the file
+  picker: PNG, JPEG, WebP or GIF, at most 5 MB each and 10 for a ticket, named `1.png`, `2.png`, …
   A thumbnail opens the screenshot whole (Close or Esc closes it). They live in
   `.software-factory/APP-12/`. `sf attach my-app APP-12 shot.png` does the same from a terminal
   (`--remove 1.png` removes one);
-- **write the Task file yourself**: *Edit*, replace the skeleton with the whole Task file (front
-  matter included), *Save* (Ctrl+S). Keep the `workflow:` line to keep that choice. A save that
-  would overwrite a newer version (ChatGPT wrote meanwhile) is refused with `task_changed` and
-  your text is kept; *Reload* loads the file;
+- **write the plan yourself**: *Write it here* on a draft without text, or *Edit*: replace the
+  skeleton with the whole Task file (front matter included), *Save* (Ctrl+S). Keep the `workflow:`
+  line to keep that choice. A save that would overwrite a newer version (ChatGPT wrote meanwhile) is
+  refused and your text is kept; *Reload* loads the plan as it is;
+- **finish a draft**: when the plan has text and is still a draft, **It is ready: check it** saves it
+  without its draft mark and asks for the plan check. Save or undo your changes in *Edit* first. If
+  the draft waits for screenshots, or `sf serve` runs without plan checks, the card says so and
+  offers *Edit*: remove the draft mark there and save;
 - **check the plan**: **Check again** on the Plan check card (the Task check, below), also before
-  the first check;
-- **start it**: **Start now…** in the header asks first, then starts a job at once, in the queue or
-  not;
-- **queue or archive it**: the header's **Ticket ▾** menu has **Add to queue** (no question asked)
-  or **Remove from queue…**, and **Archive…** (both ask first);
+  the first check, once the plan is no draft;
+- **start it**: **Start now…** in the header of a plan that is no draft asks first, then starts a job
+  at once, in the queue or not. If the workspace requires your approval of a plan, an unapproved
+  one is still refused;
+- **queue it**: the step Waiting has **Add to queue** (no question asked; not for a draft) or
+  **Remove from queue…** (asks first);
+- **archive it**: the header's **Ticket ▾** menu has only **Archive…**, which asks first;
 - **open the planner's prototypes**: the Planning block lists them, newest first; each opens
   full-screen in a new tab, on the phone too. A prototype runs in a sandbox: it can use nothing of
   the dashboard and loads nothing from the network;

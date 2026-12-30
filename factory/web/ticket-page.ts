@@ -185,9 +185,9 @@ const TK_HELP = {
   noList: 'No list: the job may change any file, and nothing is checked.',
   lock: '🔒 marks a sensitive file (build, CI, packages, credentials) the ticket is allowed to change.',
   check: 'A read-only session (Claude, Codex or both, as the workspace\'s Workflow chooses) reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50 when Claude checks. It only advises.',
-  images: (ticket: string): string => `PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket. The Context owner reads them with read_attachment; the Task file refers to one as ![what it shows](${ticket}/<name>).`,
+  images: 'PNG, JPEG, WebP or GIF, at most 5 MB each and 10 for a ticket.',
 };
-// These history events count toward the Written stage's version total.
+// These history events count toward the version total under Draft.
 const TK_VERSION_KINDS: readonly string[] = ['created', 'written', 'edited', 'fix_added', 'revised'];
 const day = (ts: unknown): string => (typeof ts === 'string' && !Number.isNaN(Date.parse(ts))
   ? new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '');
@@ -235,8 +235,9 @@ function openTicket(key: string): void {
     hideDrawer();
   }
   if (state.tk.key !== key) {
-    state.tk = { key, data: null, check: null, error: null, load: null, textarea: null, copied: null, imageStatus: null, uploading: 0, menu: false, open: new Set(), viewing: null };
+    state.tk = { key, data: null, check: null, error: null, load: null, textarea: null, copied: null, imageStatus: null, uploading: tkAttaching.get(key) ?? 0, menu: false, open: new Set(), viewing: null };
   }
+  tkVisits.count += 1;
   ui.screen = 'ticket';
   ui.ticket = key;
   ui.job = null;
@@ -253,9 +254,50 @@ function openTicket(key: string): void {
   void loadTicket(key, false);
 }
 
-const isTicketPage = (data: unknown): data is TicketPage => isRecord(data) && isRecord(data.task) && typeof data.task.text === 'string';
+const tkEvery = (value: unknown, test: (item: unknown) => boolean): boolean => Array.isArray(value) && value.every(test);
+const tkHasPath = (file: unknown): boolean => isRecord(file) && typeof file.path === 'string';
 
-// Keep the text and starting digest of unsaved edits unless the user reloads.
+function tkIsOutput(value: unknown): boolean {
+  return value === null || (isRecord(value) && (value.verdict === 'ready' || value.verdict === 'not_ready') && typeof value.paraphrase === 'string'
+    && tkEvery(value.findings, isRecord) && tkEvery(value.files, tkHasPath));
+}
+
+const tkIsSteps = (value: unknown): boolean => value === undefined || tkEvery(value, (step) =>
+  isRecord(step) && typeof step.id === 'string' && (step.output === null || (isRecord(step.output) && tkEvery(step.output.findings, isRecord))));
+
+function tkIsCheck(view: unknown): boolean {
+  if (!isRecord(view)) {
+    return view === null;
+  }
+  const { check: record, step_lines: lines, points_proposal: proposal } = view;
+  return tkIsSteps(view.own_steps) && (proposal === undefined || isRecord(proposal))
+    && (lines === undefined || tkEvery(lines, (line) => isRecord(line) && (line.run === undefined || isRecord(line.run))))
+    && (record === null || (isRecord(record) && tkIsOutput(record.output) && tkIsSteps(record.own_steps)
+      && (record.codex_tokens === undefined || isRecord(record.codex_tokens)) && (record.codex === undefined || (isRecord(record.codex) && tkIsOutput(record.codex.output)))));
+}
+
+const tkIsRound = (round: unknown): boolean => isRecord(round) && typeof round.ended_at === 'string' && (round.cost_usd === null || typeof round.cost_usd === 'number')
+  && typeof round.mode === 'string' && Object.hasOwn(TK_ROUND_MODES, round.mode) && typeof round.verdict === 'string' && Object.hasOwn(TK_ROUND_VERDICTS, round.verdict);
+const tkIsDependency = (dep: unknown): boolean => isRecord(dep) && [dep.workspace, dep.ticket, dep.state].every((value) => typeof value === 'string');
+const tkHasName = (image: unknown): boolean => isRecord(image) && typeof image.name === 'string';
+
+// The saved version and all that the page cannot be drawn without. An answer that lacks any of it is a
+// failed read: it replaces nothing and opens no editor.
+function isTicketPage(data: unknown, key: string): data is TicketPage {
+  if (!isRecord(data) || !isRecord(data.ticket) || !isRecord(data.task) || !isRecord(data.plan)) {
+    return false;
+  }
+  const { ticket, task, plan } = data;
+  return `${String(ticket.workspace)}/${String(ticket.ticket)}` === key && typeof ticket.title === 'string'
+    && tkEvery(ticket.lands_after, tkIsDependency) && tkEvery(ticket.attachments, tkHasName)
+    && typeof data.check_rounds === 'number' && typeof data.check_usd === 'number' && typeof data.check_usd_complete === 'boolean' && tkEvery(data.check_round_list, tkIsRound)
+    && typeof task.text === 'string' && wfdIsDigest(task.sha256) && (task.jira_source === null || typeof task.jira_source === 'string')
+    && [plan.starts_from, plan.size, plan.kind].every((value) => typeof value === 'string') && (plan.points === null || typeof plan.points === 'number') && tkEvery(plan.files, tkHasPath)
+    && tkIsCheck(data.check) && tkEvery(data.history, isRecord);
+}
+
+// Keep the text and starting digest of unsaved edits, and of a text refused because the plan changed,
+// unless the user reloads.
 async function loadTicket(key: string, reset: boolean): Promise<void> {
   const load = {};
   state.tk.load = load;
@@ -275,21 +317,32 @@ async function loadTicket(key: string, reset: boolean): Promise<void> {
   state.tk.load = null;
   if (response?.status === 404) {
     toast({ level: 'info', text: `${key} is not a planned ticket any more.` });
+    tkHolds.delete(key);
     back();
     return;
   }
-  if (failure !== null || !isTicketPage(data)) {
-    state.tk.error = failure !== null || response === null ? `The ticket could not be read (${failure}).` : `The ticket could not be read (HTTP ${response.status}).`;
+  const hold = tkHolds.get(key);
+  if (failure !== null || !isTicketPage(data, key)) {
+    state.tk.error = `The ticket could not be read (${failure ?? (response?.ok === true ? 'the answer is incomplete' : `HTTP ${response?.status}`)}).`;
+    if (hold !== undefined && hold.phase !== 'saving') {
+      Object.assign(hold, { phase: 'failed', error: state.tk.error });
+    }
     renderTicket();
     return;
   }
   state.tk.error = null;
   state.tk.data = data;
-  state.tk.check = data.check ?? null;
+  state.tk.check = data.check;
   tkPlannerSeen(key, tkPlannerSession(data.planner_session), answers);
   tkProtosSeen(key, data.prototypes);
   const s = tkState(key);
-  if (reset || !tkDirty(s)) {
+  if (hold?.phase === 'saving') {
+    // This read can be older than the save on its way, whose refusal gives the same text back.
+    renderTicket();
+    return;
+  }
+  tkHolds.delete(key);
+  if (reset || !(tkDirty(s) || s.conflict)) {
     Object.assign(s, { text: data.task.text, saved: data.task.text, sha256: data.task.sha256, conflict: false, approveConflict: false, refreshed: null, refreshSha: null });
   } else if (s.refreshSha !== null && data.task.sha256 === s.refreshSha) {
     // Any read matching Refresh's digest can update Preview while keeping unsaved edits.
@@ -329,7 +382,8 @@ async function tkReadCheck(key: string): Promise<void> {
     return;
   }
   const view = await readCheck(key);
-  if (view !== null && ui.screen === 'ticket' && ui.ticket === key && tkData() !== null) {
+  // A view that the page cannot draw is a failed read: the last one stays.
+  if (view !== null && tkIsCheck(view) && ui.screen === 'ticket' && ui.ticket === key && tkData() !== null) {
     state.tk.check = view;
     renderTicket();
   }
@@ -387,7 +441,7 @@ function tkCheckState(row: TicketEntry, view: CheckView | null): { state: 'draft
   const record = view.check;
   const at = record?.ended_at ?? null;
   const base = { toFix: 0, at, stale: record !== null && view.stale };
-  if (row.draft) {
+  if (tkDraft(keyOf(row), row)) {
     return { ...base, state: 'draft' };
   }
   if (tkChecking(keyOf(row), view)) {
@@ -401,18 +455,6 @@ function tkCheckState(row: TicketEntry, view: CheckView | null): { state: 'draft
   }
   const verdict = tkVerdict(record);
   return verdict === 'not_ready' ? { ...base, state: 'not_ready', toFix: tkToFix(record) } : { ...base, state: verdict };
-}
-
-function tkReadiness(row: TicketEntry, view: CheckView | null): string {
-  const check = tkCheckState(row, view);
-  if (check === null) {
-    return '';
-  }
-  const words = {
-    draft: 'Plan not written yet', checking: 'Checking the plan…', not_needed: 'Plan check not needed', none: 'Plan not checked yet',
-    failed: 'Plan check failed', ready: 'Plan ready', not_ready: `Plan not ready: ${check.toFix} to fix`,
-  };
-  return `${words[check.state]}${check.stale ? ' · stale' : ''}`;
 }
 
 function tkDepTarget(dep: DependencyRow, workspace: string): HTMLElement {
@@ -430,14 +472,23 @@ function tkDepTarget(dep: DependencyRow, workspace: string): HTMLElement {
   return link;
 }
 
-function tkLandsAfter(row: TicketEntry, open: DependencyRow[]): HTMLElement | null {
-  const [first] = open;
-  if (first === undefined) {
+// The state of the plan in the Board's words. Without a run queue only a waiting planner and a draft have one.
+function tkStateWord(key: string, row: TicketEntry): string | null {
+  const queue = tkQueue(key);
+  return tkPlannerWaits(row) ? 'Answer' : tkDraft(key, row) ? 'Draft'
+    : queue.row !== null ? 'Waiting' : queue.on ? 'Not in the queue' : null;
+}
+
+function tkQueueButton(key: string, row: TicketEntry): HTMLElement | null {
+  const queue = tkQueue(key);
+  if (!queue.on || (queue.row === null && tkDraft(key, row))) {
     return null;
   }
-  const label = (dep: DependencyRow): string => depLabel(keyOf(dep), row.workspace);
-  return el('span', '', open.length === 1 ? `Lands after ${label(first)}, which is ${waitWord(first.state)}`
-    : `Lands after ${open.map((dep) => `${label(dep)} (${waitWord(dep.state)})`).join(', ')}`);
+  const node = queue.row !== null ? button('btn small', 'Remove from queue…', { tk: 'queue-remove' }) : button('btn small', 'Add to queue', { tk: 'queue-add' });
+  node.setAttribute('title', queue.row !== null ? 'The factory no longer starts it by itself (asks first)'
+    : 'The factory starts it by itself when a slot is free, what it lands after is merged or completed without a change and its plan check is ready');
+  node.disabled = state.ticketConfirm !== null || state.setupPending.has(`queue:${key}`);
+  return node;
 }
 
 function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLElement {
@@ -452,16 +503,18 @@ function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLEl
   };
   const versions = tkHistory().filter((entry) => TK_VERSION_KINDS.includes(entry.kind)).length;
   const edited = day(data?.task.mtime);
-  list.append(stage('Written', row.draft ? 'Not written yet: the Context owner writes the plan.'
-    : `${edited !== '' ? `last edit ${edited}` : 'written'}${versions > 0 ? ` · ${counted(versions, 'version')}` : ''}`, row.draft ? 'current' : 'done'));
+  const draft = tkDraft(key, row);
+  list.append(stage('Draft', draft && data === null ? '' : draft && !tkHasText(tkState(key).saved, row.ticket) ? 'no text yet'
+    : `${edited !== '' ? `last edit ${edited}` : 'written'}${versions > 0 ? ` · ${counted(versions, 'version')}` : ''}`, draft ? 'current' : 'done'));
   const check = tkCheckState(row, view);
   const notes = {
-    draft: 'after the plan is written', checking: 'checking now…', not_needed: 'not needed', none: 'not checked yet',
+    draft: 'once the plan is ready', checking: 'checking now…', not_needed: 'not needed', none: 'not checked yet',
     failed: 'failed: Check again', ready: 'ready', not_ready: check === null ? '' : `not ready: ${check.toFix} to fix`,
   };
   const checkNote = check === null ? 'Plan checks are off in sf serve.' : `${check.at !== null && check.state !== 'none' && check.state !== 'draft' ? `${day(check.at)} · ` : ''}${notes[check.state]}${check.stale ? ' · stale' : ''}`;
   const checked = stage('Checked', checkNote, check?.state === 'ready' ? 'done' : check?.state === 'not_ready' || check?.state === 'failed' ? 'stopped' : check?.state === 'checking' ? 'current' : '');
-  if (check !== null) {
+  // A draft has its next step in place of the Plan check card.
+  if (check !== null && check.state !== 'draft') {
     const jump = button('step-jump', undefined, { tk: 'goto-check' });
     jump.setAttribute('title', 'Go to the Plan check');
     jump.append(...Array.from(checked.children));
@@ -470,8 +523,13 @@ function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLEl
   list.append(checked);
   const queue = tkQueue(key);
   const queuedAt = day(queue.row?.queue_queued_at ?? null);
-  list.append(stage('Queued', !queue.on ? 'No run queue.' : queue.row === null ? 'not in the queue'
-    : `${queuedAt !== '' ? `${queuedAt} · ` : ''}${ordinal(queue.row.queue_position)} of ${queue.total}`, queue.row !== null ? 'done' : ''));
+  const waiting = stage('Waiting', !queue.on ? 'No run queue.' : queue.row === null ? 'not in the queue'
+    : `${queuedAt !== '' ? `${queuedAt} · ` : ''}${ordinal(queue.row.queue_position)} of ${queue.total}`, queue.row !== null ? 'current' : '');
+  const move = tkQueueButton(key, row);
+  if (move !== null) {
+    waiting.append(move);
+  }
+  list.append(waiting);
   const open = tkOutstanding(row);
   let jobNote: string | Node[];
   if (open.length > 0) {
@@ -480,13 +538,13 @@ function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLEl
     nodes.push(document.createTextNode(open.length === 1 ? ' lands' : ' land'));
     jobNote = nodes;
   } else {
-    jobNote = row.job !== null ? `last job ${row.job}` : 'No job yet.';
+    jobNote = row.job !== null ? `last run ${row.job}` : 'No run yet';
   }
-  list.append(stage('Job', jobNote, ''));
+  list.append(stage('Working', jobNote, ''));
   return list;
 }
 
-function tkMenu(key: string, row: TicketEntry): HTMLElement {
+function tkMenu(key: string): HTMLElement {
   const wrap = el('div', 'job-more tk-more');
   const toggle = button('btn', 'Ticket ▾', { tk: 'menu' });
   toggle.setAttribute('aria-haspopup', 'menu');
@@ -495,23 +553,11 @@ function tkMenu(key: string, row: TicketEntry): HTMLElement {
   menu.setAttribute('role', 'menu');
   menu.setAttribute('aria-label', 'Ticket');
   menu.hidden = !state.tk.menu;
-  const busy = state.ticketConfirm !== null;
-  const item = (text: string, action: string, disabled: boolean, title: string): HTMLButtonElement => {
-    const entry = button('ho-item', text, { tk: action });
-    entry.setAttribute('role', 'menuitem');
-    entry.setAttribute('title', title);
-    entry.disabled = disabled;
-    return entry;
-  };
-  const queue = tkQueue(key);
-  const queuing = state.setupPending.has(`queue:${key}`);
-  if (queue.on && queue.row !== null) {
-    menu.append(item('Remove from queue…', 'queue-remove', busy || queuing, 'The factory no longer starts it by itself (asks first)'));
-  } else if (queue.on) {
-    menu.append(item('Add to queue', 'queue-add', busy || queuing || row.draft,
-      row.draft ? 'The plan is not written yet' : 'The factory starts it by itself when a slot is free, what it lands after is merged or completed without a change and its plan check is ready'));
-  }
-  menu.append(item('Archive…', 'archive', busy || state.setupPending.has(`ticket:${key}`), 'Move the Task file to .software-factory/archive/ (asks first)'));
+  const archive = button('ho-item', 'Archive…', { tk: 'archive' });
+  archive.setAttribute('role', 'menuitem');
+  archive.setAttribute('title', 'Move the plan to the archive (asks first)');
+  archive.disabled = state.ticketConfirm !== null || state.setupPending.has(`ticket:${key}`);
+  menu.append(archive);
   wrap.append(toggle, menu);
   return wrap;
 }
@@ -524,33 +570,27 @@ function tkHead(key: string, row: TicketEntry, view: CheckView | null): HTMLElem
   const t1 = el('div', 't1');
   const title = el('span', 'title', row.title);
   title.setAttribute('title', row.title);
-  t1.append(el('span', 'key', row.ticket), title);
+  t1.append(title);
   const tools = el('div', 'tools');
-  const start = button('btn primary', 'Start now…', { tk: 'start' });
-  start.disabled = row.draft || state.setupPending.has(`ticket:${key}`) || state.startHolds.has(key) || state.ticketConfirm !== null;
-  start.setAttribute('title', row.draft ? 'Waiting for the plan: the Context owner has not written the Task file yet' : 'Starts a job now; asks first');
-  tools.append(start, tkMenu(key, row));
+  if (!tkDraft(key, row)) {
+    const start = button('btn primary', 'Start now…', { tk: 'start' });
+    start.disabled = state.setupPending.has(`ticket:${key}`) || state.startHolds.has(key) || state.ticketConfirm !== null;
+    start.setAttribute('title', 'Starts a job now; asks first');
+    tools.append(start);
+  }
+  const word = tkStateWord(key, row);
+  if (word !== null) {
+    tools.append(el('span', 'sentence tk-state', word));
+  }
+  tools.append(tkMenu(key));
   const t2 = el('div', 't2');
-  const queue = tkQueue(key);
-  if (queue.on) {
-    const status = el('span', `sentence tk-status ${row.draft ? 'draft' : queue.row !== null ? 'queued' : 'unqueued'}`);
-    status.append(el('i', 'dot'), document.createTextNode(row.draft ? 'Draft' : queue.row !== null ? 'Waiting in the queue' : 'Not in the queue'));
-    t2.append(status);
-  }
-  if (queue.row !== null) {
-    t2.append(el('span', '', `${ordinal(queue.row.queue_position)} of ${queue.total}`));
-  }
-  const lands = tkLandsAfter(row, tkOutstanding(row));
-  if (lands !== null) {
-    t2.append(lands);
-  }
-  const word = tkReadiness(row, view);
-  if (word !== '') {
-    t2.append(el('span', '', word));
+  const points = tkData()?.plan.points;
+  if (typeof points === 'number') {
+    t2.append(el('span', '', counted(points, 'point')));
   }
   t2.append(wsChip(row.workspace));
   const head = el('header', 'jhead tkhead');
-  head.append(crumbs, t1, tools, t2, tkStages(key, row, view));
+  head.append(crumbs, t1, tools, tkStages(key, row, view), t2);
   return head;
 }
 
@@ -560,10 +600,11 @@ function tkTextarea(key: string, s: TicketEditor): HTMLTextAreaElement {
   if (box === null || box === undefined) {
     box = el('textarea', 'mdedit fld');
     box.id = 'tkText';
-    box.setAttribute('aria-label', `The Task file of ${key}, front matter included`);
+    box.setAttribute('aria-label', `The plan of ${key}, front matter included`);
     box.setAttribute('spellcheck', 'false');
     state.tk.textarea = box;
   }
+  box.readOnly = tkHolds.has(key);
   if (box.value !== s.text) {
     box.value = s.text;
   }
@@ -587,16 +628,20 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   const saving = state.setupPending.has(`save:${key}`);
   const save = button('btn small', saving ? 'Saving…' : 'Save', { tk: 'save' });
   save.disabled = !tkDirty(s) || saving || s.refreshed !== null;
-  save.setAttribute('title', 'Write the Task file (Ctrl+S while editing)');
+  save.setAttribute('title', 'Save the plan (Ctrl+S while editing)');
   bar.append(save);
+  const row = tkRow();
+  if (row !== null && tkDraft(key, row)) {
+    return bar;
+  }
   const approvedAt = tkData()?.plan_approved_at;
   if (typeof approvedAt === 'string' && !tkDirty(s) && s.sha256 === tkData()?.task.sha256) {
     bar.append(el('span', 'muted fs12 self-center', `Approved ${day(approvedAt)}`));
   }
   const approving = state.setupPending.has(`approve:${key}`);
   const approve = button('btn small', approving ? 'Approving…' : 'Approve plan', { tk: 'approve' });
-  approve.disabled = tkData() === null || tkRow()?.draft !== false || approving || tkDirty(s) || s.conflict || s.approveConflict !== false;
-  approve.setAttribute('title', tkDirty(s) ? 'Save or drop your changes first: only the saved Task file is approved' : 'Approve this revision of the Task file (recorded in the History)');
+  approve.disabled = tkData() === null || row === null || approving || tkHolds.has(key) || tkDirty(s) || s.conflict || s.approveConflict !== false;
+  approve.setAttribute('title', tkDirty(s) ? 'Save or drop your changes first: only the saved plan is approved' : 'Approve this revision of the plan (recorded in the History)');
   bar.append(approve);
   // A proposal can belong to the editor's saved revision even when the last check is stale.
   const proposal = tkCheckView()?.points_proposal;
@@ -606,16 +651,21 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   return bar;
 }
 
-function tkFileCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement {
+function tkFileCard(key: string, s: TicketEditor): HTMLElement {
   const card = el('div', 'card2 tk-task');
-  const h3 = el('h3', '', 'The Task');
+  const h3 = el('h3');
+  // The focus comes here when the action that had it is gone.
+  const title = el('span', '', 'The plan');
+  title.dataset.tk = 'plan-title';
+  title.tabIndex = -1;
+  h3.append(title);
   if (s.edited) {
     h3.append(el('span', 'edited', 'edited by you'));
   }
-  card.append(h3, el('span', 'mono muted fs12', `.software-factory/${row.ticket}.md`), tkTabs(key, s));
+  card.append(h3, tkTabs(key, s), ...tkHoldNote(key));
   if (s.conflict) {
     const conflict = el('div', 'notline bad');
-    conflict.append(el('span', 'err-text fs13', 'Not saved: the Task file changed since this page read it (the Context owner or the factory wrote it). Reload it to edit the current version; your changes here are replaced, so copy them first to keep them. '),
+    conflict.append(el('span', 'err-text fs13', 'Not saved: the plan changed since this page read it (its planner or the factory wrote it). Reload it to edit the current version; your changes here are replaced, so copy them first to keep them. '),
       button('btn small', 'Reload', { tk: 'reload' }));
     card.append(conflict);
   } else if (s.refreshed !== null) {
@@ -625,7 +675,7 @@ function tkFileCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement
     conflict.append(el('span', 'err-text fs13', `${s.approveConflict} `), button('btn small', 'Reload', { tk: 'reload' }));
     card.append(conflict);
   }
-  card.append(s.tab === 'edit' ? tkTextarea(key, s) : md(fmParse(s.refreshed ?? s.text).body));
+  card.append(s.tab === 'edit' ? tkTextarea(key, s) : md(tkPlanText(s.refreshed ?? s.text)));
   return card;
 }
 
@@ -809,10 +859,10 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
   card.append(el('h3', '', 'Plan check'));
   const line = el('div', 'tk-verdict');
   const tags = {
-    draft: ['tag', 'Not written'], checking: ['tag', 'Checking…'], not_needed: ['tag', 'Not needed'], none: ['tag', 'Not checked'],
+    checking: ['tag', 'Checking…'], not_needed: ['tag', 'Not needed'], none: ['tag', 'Not checked'],
     failed: ['verdict stop', 'Failed'], ready: ['verdict clean', 'Ready'], not_ready: ['verdict fix', 'Not ready'],
   } as const;
-  const phase = check?.state ?? 'none';
+  const phase = check === null || check.state === 'draft' ? 'none' : check.state;
   line.append(el('span', tags[phase][0], tags[phase][1]));
   if (view.stale && record !== null) {
     const stale = el('span', 'tag', 'stale');
@@ -843,8 +893,8 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
     card.append(el('p', 'fs13', 'Checking… a read-only session reads the plan and the code.'));
   } else if (phase === 'not_needed') {
     card.append(el('p', 'fs13', `Not needed: ${row.check?.check_reason ?? ''}. ${tkNeedsYou(key) === null ? 'It starts from the queue without a check; ' : ''}Check again runs one anyway.`));
-  } else if (phase === 'none' || phase === 'draft') {
-    card.append(el('p', 'fs13', row.draft ? 'Not checked yet. The plan is checked once the Context owner has written it.' : 'Not checked yet.'));
+  } else if (phase === 'none') {
+    card.append(el('p', 'fs13', 'Not checked yet.'));
   } else if (phase === 'failed' && record !== null) {
     card.append(el('p', 'fs13', `The check failed: ${record.error ?? 'unknown error'}`));
   }
@@ -857,8 +907,8 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElemen
     acts.append(el('span', 'muted fs12', guidance));
   }
   const again = button('btn small', phase === 'checking' ? 'Checking…' : 'Check again', { tk: 'check' });
-  again.disabled = phase === 'checking' || row.draft;
-  again.setAttribute('title', row.draft ? 'The plan is not written yet' : 'A read-only session reads the plan and the code and says whether it is ready; it only advises');
+  again.disabled = phase === 'checking';
+  again.setAttribute('title', 'A read-only session reads the plan and the code and says whether it is ready; it only advises');
   acts.append(again);
   card.append(acts);
   if (understood !== null) {
@@ -941,7 +991,7 @@ function tkDetails(key: string, row: TicketEntry, data: TicketPage, view: CheckV
   const deps = graph.deps.get(key) ?? (Array.isArray(row.lands_after) ? row.lands_after : []);
   const lands = el('div', 'deps');
   if (deps.length === 0) {
-    lands.append(el('span', 'fs13', 'Nothing: it can start now.'));
+    lands.append(el('span', 'fs13', 'No dependencies.'));
   }
   for (const dep of deps) {
     const line = el('div', 'dep');
@@ -983,6 +1033,7 @@ function renderTicket(): void {
   const caret: [number, number, number] | null = typing && typeof box.selectionStart === 'number' ? [box.selectionStart, box.selectionEnd, box.scrollTop] : null;
   const view = data === null ? null : tkCheckView();
   const grid = el('div', 'grid');
+  const form = el('div', 'form2');
   if (data === null) {
     const waiting = el('div', 'card2');
     waiting.append(el('p', state.tk.error === null ? 'muted fs13' : 'err-text fs13', state.tk.error ?? 'Loading the ticket…'));
@@ -993,13 +1044,14 @@ function renderTicket(): void {
   } else {
     const s = tkState(key);
     const side = el('div', 'stack');
-    if (view !== null) {
+    if (tkDraft(key, row)) {
+      form.append(tkDraftCard(key, row, s));
+    } else if (view !== null) {
       side.append(tkCheckCard(key, row, view));
     }
     side.append(typeof data.task.jira_source === 'string' ? tkSourceCard(key, data.task.jira_source, s) : tkConversation(row), tkImagesCard(key, row), tkDetails(key, row, data, view));
-    grid.append(tkFileCard(key, row, s), side);
+    grid.append(tkFileCard(key, s), side);
   }
-  const form = el('div', 'form2');
   form.append(grid);
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
   const viewer = tkImageDialog(key);
@@ -1084,6 +1136,12 @@ function tkAction(action: string | undefined): void {
     void tkSave(key);
   } else if (action === 'approve' || action?.startsWith('approve:') === true) {
     void tkApprove(key, action === 'approve' ? undefined : action.slice('approve:'.length));
+  } else if (action === 'ready') {
+    void tkSayReady(key, row);
+  } else if (action === 'read-again') {
+    tkReadAgain(key);
+  } else if (action === 'write') {
+    tkTab('edit');
   } else if (action === 'check') {
     if (!row.draft && !tkChecking(key, tkCheckView())) {
       void checkTicket(row);
@@ -1092,19 +1150,19 @@ function tkAction(action: string | undefined): void {
     // Manual starts can bypass the queue and open dependencies. Warn in the confirmation.
     const fresh = ticketByKey(key);
     if (!row.draft && state.ticketConfirm === null) {
-      openTicketConfirm('start', row, fresh === null ? '' : startNowText(fresh));
+      openTicketConfirm('start', row, fresh === null ? '' : startNowText(fresh), true);
     }
   } else if (action === 'queue-add') {
     tkQueueAdd(key, row);
   } else if (action === 'queue-remove') {
     if (tkQueue(key).row !== null && state.ticketConfirm === null) {
-      openTicketConfirm('queue-remove', row);
+      openTicketConfirm('queue-remove', row, '', true);
     } else {
       renderTicket();
     }
   } else if (action === 'archive') {
     if (state.ticketConfirm === null) {
-      openTicketConfirm('archive', row);
+      openTicketConfirm('archive', row, '', true);
     }
   } else if (action === 'goto-check') {
     renderTicket();
@@ -1136,7 +1194,7 @@ function tkAction(action: string | undefined): void {
   } else if (action === 'planner-start') {
     void tkPlannerStart(key);
   } else if (action === 'planner-stop') {
-    openTicketConfirm('planner-stop', row);
+    openTicketConfirm('planner-stop', row, '', true);
   } else if (action === 'owner-chatgpt' || action === 'owner-claude_code') {
     void tkOwner(key, action === 'owner-claude_code' ? 'claude_code' : 'chatgpt');
   } else if (action === 'chat-save' || action === 'chat-remove') {
@@ -1173,8 +1231,27 @@ function tkTab(tab: string | undefined): void {
   }
 }
 
-// Compare against the starting digest so a concurrent write cannot be overwritten.
-// Record only the submitted text as saved because the editor can change during the request.
+// Compare against the starting digest so a concurrent write cannot be overwritten. Return null for a
+// confirmed save, which names the saved version, otherwise what to say. The save sets the version.
+async function tkSendText(key: string, s: TicketEditor, text: string): Promise<Outcome | null> {
+  try {
+    const sha256 = fieldOf(await post(`api/tickets/${jobPath(key)}/task`, { content: text, sha256: s.sha256 }), 'sha256');
+    if (!wfdIsDigest(sha256)) {
+      throw new Error('the reply names no saved version');
+    }
+    Object.assign(s, { saved: text, sha256, conflict: false });
+    return null;
+  } catch (error) {
+    if (error instanceof ActionError && error.code === 'task_changed') {
+      s.conflict = true;
+      return { level: 'error', text: 'Not saved: the plan changed since this page read it. Reload it to edit the current version.' };
+    }
+    return { level: 'error', text: error instanceof ActionError ? `${error.code}: ${error.message}`
+      : `The save failed (${errorMessage(error)}); it may have been written. Reload the page to see the plan as it is.` };
+  }
+}
+
+// Only the submitted text counts as saved because the editor can change during the request.
 async function tkSave(key: string): Promise<void> {
   const s = tkState(key);
   const id = `save:${key}`;
@@ -1183,46 +1260,29 @@ async function tkSave(key: string): Promise<void> {
   }
   state.setupPending.add(id);
   renderTicket();
-  const text = s.text;
-  let outcome: Outcome;
-  let saved = false;
-  try {
-    const result = await post(`api/tickets/${jobPath(key)}/task`, { content: text, sha256: s.sha256 });
-    s.saved = text;
-    s.sha256 = isRecord(result) && typeof result.sha256 === 'string' ? result.sha256 : s.sha256;
+  const refused = await tkSendText(key, s, s.text);
+  if (refused === null) {
     s.edited = true;
-    s.conflict = false;
-    saved = true;
-    const view = tkCheckView();
-    const checked = view !== null && view.check !== null;
-    outcome = { level: 'ok', text: `Saved .software-factory/${key.slice(key.indexOf('/') + 1)}.md.${checked ? ' The last plan check is of the version before: check it again.' : ''}` };
-  } catch (error) {
-    if (error instanceof ActionError && error.code === 'task_changed') {
-      s.conflict = true;
-      outcome = { level: 'error', text: 'Not saved: the Task file changed since this page read it. Reload it to edit the current version.' };
-    } else if (error instanceof ActionError) {
-      outcome = { level: 'error', text: `${error.code}: ${error.message}` };
-    } else {
-      outcome = { level: 'error', text: `The save failed (${errorMessage(error)}); it may have been written. Reload the page to see the file as it is.` };
-    }
   }
+  const view = tkCheckView();
+  const checked = view !== null && view.check !== null && tkRow()?.draft !== true;
   state.setupPending.delete(id);
-  toast(outcome);
+  toast(refused ?? { level: 'ok', text: `Saved the plan of ${key}.${checked ? ' The last plan check is of the version before: check it again.' : ''}` });
   renderTicket();
-  if (saved && ui.screen === 'ticket' && ui.ticket === key) {
+  if (refused === null && ui.screen === 'ticket' && ui.ticket === key) {
     void loadTicket(key, false);
   }
 }
 
-const TK_NOT_APPROVED = 'Not approved: the Task file changed since this page read it. Reload it, read it, then approve it again.';
-const TK_NOT_APPROVED_POINTS = 'Not approved: the Task file or its points estimate changed since this page read them. Reload, read them, then approve again.';
+const TK_NOT_APPROVED = 'Not approved: the plan changed since this page read it. Reload it, read it, then approve it again.';
+const TK_NOT_APPROVED_POINTS = 'Not approved: the plan or its points estimate changed since this page read them. Reload, read them, then approve again.';
 
 // The server writes accepted points first so the approval names the resulting revision.
 // If the approval receipt fails, the points are already saved.
 async function tkApprove(key: string, proposalId?: string): Promise<void> {
   const s = tkState(key);
   const id = `approve:${key}`;
-  if (tkData() === null || tkDirty(s) || s.conflict || s.approveConflict || state.setupPending.has(id)) {
+  if (tkData() === null || tkHolds.has(key) || tkDirty(s) || s.conflict || s.approveConflict || state.setupPending.has(id)) {
     return;
   }
   state.setupPending.add(id);

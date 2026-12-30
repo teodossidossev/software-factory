@@ -352,11 +352,11 @@ Label example:
 - Days of the Worklog have the same cause when their saved reason and their saved log are the same. They are told
   once: one card with the days, the cause and what to do, and the log folded. The cause is the last line of the
   log that says something. The card knows one of them, a server that needs a sign-in, and says how to sign in.
-- That card can run all of these days again or dismiss them together, one after the other, or do either with the
-  chosen day alone. Dismiss asks for a reason. While such an action runs, no other run or dismissal starts from the
-  page. A day that the server refuses is named with the reason, and the next one goes on. When it cannot be known
-  what became of a day, nothing more is sent. What became of the days stays above the chosen day until another
-  action begins or the page is left.
+- That card can run all of these days again or dismiss them together, or do either with the chosen day alone.
+  Dismiss asks for a reason. The factory runs the days one after the other, also when the page is left, and a day
+  whose turn has not come yet says so in the list. While a run is at work or a day waits for its turn, no other run
+  starts from the page. A day that is no longer failed when its turn comes is left alone. What became of a day
+  stands at the day itself.
 - A failed day shows its table and its other cards only when they have something in them.
 - In the Digest the key of a ticket is a link where its page is known, and a row that leads to one place opens
   from everywhere on it. What did not fit into the Digest stands folded at its end, in plain words. A read that

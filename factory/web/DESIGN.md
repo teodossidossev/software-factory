@@ -6,6 +6,8 @@ change against them; a screen that breaks one is a finding.
 The prototype that the owner approved on 30 December 2026 changes most pages. Its rules stand here before
 their code: Changes comes with SF-732, the Board with SF-733 and SF-734, and the other pages follow one by
 one, each with its own ticket. Until its ticket lands, a page keeps what it shows, and that is no finding.
+The picture in such a ticket shows the approved look. What it shows is decided, its words too, apart from the
+sample names, tickets and numbers.
 
 ## Colour and themes
 
@@ -128,7 +130,8 @@ Label example:
 - A row shows the workflow's name, its description, and the same mark of the default and the same reason as
   New ticket. A default opens its settings in that workspace. The other names open the page of that workflow. A
   workflow that can be used offers New ticket with that workflow chosen and the draft kept as on a choice by
-  hand. What else its row can do stands behind "More": Export, Make default, Delete. A workspace's own file can
+  hand. What else its row can do stands behind "More": Export, Make default, Delete. One of these alone, in a
+  row without New ticket, stands in the row itself. A workspace's own file can
   be exported, also when it fails its checks. An invalid name is plain text with no actions. On a phone the row
   stacks.
 - `#workflow` and the addresses under it open the settings of a workspace's default and the shared
@@ -213,7 +216,7 @@ Label example:
 - A row of Waiting has only the buttons that move the plan on: Add to queue, Start now, Remove from queue. The
   row of a draft opens its plan, and in the row of a queued plan the ticket's number does. Archive stands on the
   plan's page. To delete a plan, archive it first: the search of the Board finds it in the archive, and there is
-  Delete.
+  Delete. When the archive cannot be read, the search shows none of its plans and says so with Retry.
 - What waits for the user stands on the Board under Needs you, in groups named after what they have
   to do: Answer, Decide, Review, In your checkout. Answer holds every question: of the coordinator, of a
   planner, of a step of a workflow, at a used-up edge cap, and of the Implementer. A stop that the connected
@@ -340,9 +343,12 @@ Label example:
 
 ## Worklog and Digest
 
-- Days of the Worklog that failed for the same cause are told once: one card with the days, the cause and what
+- Days of the Worklog have the same cause when their saved reason and their saved log are the same. They are told
+  once: one card with the days, the cause and what
   to do, and the log folded. It can run all of these days again or dismiss them together, one after the other,
-  or do either with the chosen day alone, and it says what became of each day. Dismiss asks for a reason. A
+  or do either with the chosen day alone, and it says what became of each day. Dismiss asks for a reason. While such an action runs, no other run or dismissal starts
+  from the page, and what became of the days stays above the chosen day until another action begins or the page is
+  left. A
   failed day shows its table and its other cards only when they have something in them.
 - In the Digest the key of a ticket is a link where its page is known, and a row that leads to one place opens
   from everywhere on it. What did not fit into the Digest stands folded at its end, in plain words. A read that
@@ -373,7 +379,8 @@ Label example:
   the plan's start. A required approval, a draft and a running check go before it, a stale check after it.
 - The head of a job has three rows and stays in sight: the ticket behind its crumb with the title, the state and
   Job ▾; the steps; the tabs with the facts. A step that is switched off has no cell, and a condition stands only
-  in the cell of a step that is still to come.
+  in the cell of a step that is still to come. A job that waits for the user says how long it waits, one that ended
+  how long ago, and both how long they took.
 - The job view stays full width with one chronological Stream. All that stands between the head and the row for
   messages scrolls as one page. It opens at its end while the job works, at the decision when the job waits for
   one, otherwise at the top. A reader who scrolled away keeps the place, and a button “New entries” leads to what

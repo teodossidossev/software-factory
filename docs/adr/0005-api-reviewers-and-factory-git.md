@@ -352,7 +352,8 @@ for at a job ready for review or handed over takes the whole round, as `sf say` 
 Implementer, the reviews, the tests and the preparation. First every way to ask for a quick fix
 goes (SF-738): the button on the job's page, the request of the dashboard and `sf quickfix`. The
 part of the engine that carries one out goes after them, with its two limits in the settings.
-Until then nothing starts it. What old jobs recorded about their quick fixes stays readable: in
+Until then no new one can be asked for,
+and one that was accepted before is carried out. What old jobs recorded about their quick fixes stays readable: in
 their Stream, in Stats and in their saved settings.
 
 Why: the user's decision. From 25 November to 10 December 2026 a quick fix was asked for 14

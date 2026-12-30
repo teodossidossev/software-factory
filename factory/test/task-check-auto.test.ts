@@ -4024,7 +4024,7 @@ test('targeted revision, through the real run: the edits of the same answer are 
   await takeSlot(rig);
   await writeFile(join(rig.env.state, 'mcp-token'), `${token}\n`, { mode: 0o600 });
   const line = `Show “${'the revised plan '.repeat(8)}”.`;
-  await planned(rig, `Change the README.\n\n${line}`);
+  await planned(rig, `Change the README.\n\n## Decisions\n\n${line}`);
   await rig.queue.add('app', 'W-1');
   await rig.check('W-1', ['nit', 'major', 'blocker', 'major', 'major', 'major', 'major', 'blocker', 'nit', 'major', 'major', 'major']);
   const long = `${'a'.repeat(70)} ${token} ${'b'.repeat(900)}`;
@@ -4038,7 +4038,7 @@ test('targeted revision, through the real run: the edits of the same answer are 
   }));
   await rig.settle();
   const saved = await taskOf(rig);
-  assert.equal(saved, planText('W-1', `Change README.md.\n\n${line}`));
+  assert.equal(saved, planText('W-1', `Change README.md.\n\n## Decisions\n\n${line}`));
   const piece = (text: string, limit: number): string => `${[...text].slice(0, limit - 1).join('')}…`;
   const reason = long.replace(token, '[redacted]');
   const row = `plan needs you: [blocker] ## Part 2: the line "${piece(line, 80)}" would have to change: ${piece(reason, 80)} (and 2 more)`;

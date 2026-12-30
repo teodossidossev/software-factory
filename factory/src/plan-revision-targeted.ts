@@ -4,7 +4,7 @@
 // line where an operation changes it.
 import * as z from 'zod/v4';
 import type { CodexTask } from './gate.js';
-import { keptIndexes, PROTECTED_KINDS, staysProtected } from './plan-protection.js';
+import { commonPlaces, DECIDED_WORDS, indentOf, isOpenDecision, keptIndexes, PLANNER_KINDS, type PlannerText, type PlanUnit, planUnits, PROTECTED_KINDS, readPlannerText, type RevisedLine, showsNothing, staysProtected, unitsStand } from './plan-protection.js';
 import { changedScopeLine, type ScopeGrounds, scopePrompt } from './plan-revision-scope.js';
 import { issues } from './review.js';
 import { SKILL_BLOCKS_LINE } from './skills.js';
@@ -14,7 +14,9 @@ import type { LastWord } from './ticket-history.js';
 export const ANSWER_RESULTS = ['fixed', 'dropped', 'waits'] as const;
 
 // Findings are numbered from one, as the prompt lists them.
-const editSchema = z.strictObject({ findings: z.array(z.int()), old: z.string(), new: z.string() });
+// decision says what is decided in place of a decision that the edit changes. An answer without the
+// field counts as null.
+const editSchema = z.strictObject({ findings: z.array(z.int()), old: z.string(), new: z.string(), decision: z.string().nullable().default(null) });
 const scopeAddSchema = z.strictObject({ findings: z.array(z.int()), path: z.string() });
 const scopeRemoveSchema = z.strictObject({ findings: z.array(z.int()), entry: z.string() });
 const answerSchema = z.strictObject({ finding: z.int(), result: z.enum(ANSWER_RESULTS), reason: z.string(), line: z.string().nullable() });
@@ -26,7 +28,7 @@ type Edit = z.infer<typeof editSchema>;
 const closed = (properties: Record<string, unknown>): Record<string, unknown> => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
 const NUMBERS = { type: 'array', items: { type: 'integer' } };
 export const TARGETED_SCHEMA: Record<string, unknown> = closed({
-  edits: { type: 'array', items: closed({ findings: NUMBERS, old: { type: 'string' }, new: { type: 'string' } }) },
+  edits: { type: 'array', items: closed({ findings: NUMBERS, old: { type: 'string' }, new: { type: 'string' }, decision: { type: ['string', 'null'] } }) },
   scope_add: { type: 'array', items: closed({ findings: NUMBERS, path: { type: 'string' } }) },
   scope_remove: { type: 'array', items: closed({ findings: NUMBERS, entry: { type: 'string' } }) },
   answers: { type: 'array', items: closed({ finding: { type: 'integer' }, result: { type: 'string', enum: [...ANSWER_RESULTS] }, reason: { type: 'string' }, line: { type: ['string', 'null'] } }) },
@@ -49,8 +51,10 @@ const OWN_LIST = 'list under a heading whose whole text is “Decisions taken wi
 // What the edits may change, in the case of the text's last word.
 const MAY_CHANGE: Record<LastWord, readonly string[]> = {
   planner: [
-    `- The planner had the last word on this text. So where a finding needs it, you may correct the planner's own technical choices: the items of the ${OWN_LIST}. An item is all that stands under its marker, nested items and indented paragraphs included. One that holds a quotation or a word of approval, waiver or grant anywhere in it is protected as a whole.`,
-    `- The protected lines may not change. Apart from those items they are ${DECIDED} The list's heading and the text before and after the list are protected too. ${HELD}`,
+    '- The planner had the last word on this text. A decisions section goes from a heading that holds the word decision to the next heading of the same or a higher level. A paragraph with a line of = or - right under it is a heading too, of level 1 or 2, and a line in a code block or an HTML block is none. One in an item or a block quote ends no section outside it. A decision is one list item or one paragraph in it. An item holds, as in Markdown, what is indented as far as its text, nested items and paragraphs included, and the lines that go on with its last paragraph. A marker or a paragraph after a blank line that is indented less is a decision of its own. In a block quote that stands in no item, each list item and each paragraph is one too. So is a code block, fenced or indented, or an HTML block that stands in no item.',
+    `- Where a finding needs it, you may correct the planner's own choices: the items of the ${OWN_LIST}. Their edits have the decision null. A paragraph, a block quote, a code block or an HTML block that stands in none of these items is another decision. After the first item it ends the list, and so does a rule (---): the items below it are other decisions too.`,
+    '- Another decision that goes against a recorded rule, change so far that it agrees with the rule, and no further. Give each such decision an edit of its own. Its field decision holds one line, without a list marker: what is decided now, and which rule the old decision went against, with its file and section. The factory adds this line to that list, so do not add it yourself.',
+    `- The protected lines may not change, also not with a decision. They are: each decision, items of that list included, that holds the word user or owner and also one of these: ${DECIDED_WORDS.join(', ')}; or that names the user's or the owner's yes; each list item, paragraph, code block or HTML block of the Task with a word of approval, waiver or grant anywhere in it; and every heading in a decisions section, with the line of = or - under it. What is indented deeper than the marker of a protected item is protected with it, except for the next item of its list, and so is a block quote, a code block or an HTML block right under a protected item or paragraph. Where the words that protect stand in such a part, the item or paragraph above it is protected too. A paragraph with such words stays also where a line of = or - under it makes it a heading. A quotation alone protects nothing. ${HELD}`,
     '- Take no other decision back and reword none.',
   ],
   other: [
@@ -65,10 +69,12 @@ const MAY_CHANGE: Record<LastWord, readonly string[]> = {
 };
 
 // The caller supplies the sentence about the tools and the numbered findings, which both modes share.
-export function targetedPrompt(ticket: string, task: string, { lastWord, tools, findings, scope: grounds, skills = '' }: {
-  lastWord: LastWord; tools: string; findings: readonly string[]; scope: Pick<ScopeGrounds, 'expected' | 'sensitive'>; skills?: string | undefined;
+// rules is the block with the user's own rule files, which lie outside the checkout, or empty.
+export function targetedPrompt(ticket: string, task: string, { lastWord, tools, findings, scope: grounds, skills = '', rules = '' }: {
+  lastWord: LastWord; tools: string; findings: readonly string[]; scope: Pick<ScopeGrounds, 'expected' | 'sensitive'>; skills?: string | undefined; rules?: string;
 }): string {
   const scope = scopePrompt(task, lastWord, grounds);
+  const planners = lastWord === 'planner';
   return [
     `You revise the Task file of ticket ${ticket}: you answer each finding of its plan check below (the Claude check and the Codex check), and you change only what a finding names. An Implementer, or the steps of its workflow where it has none, carries the Task out afterwards without a design decision of their own.`,
     tools,
@@ -79,6 +85,7 @@ export function targetedPrompt(ticket: string, task: string, { lastWord, tools, 
     '- Join the lines of old and of new with \\n, with no \\n at the end. An empty new deletes the lines. To insert a line, repeat a neighboring line in old and in new.',
     '- Keep old as short as it can be and still stand there once. Edits do not overlap, and each one changes something.',
     '- findings holds the numbers of the findings that the edit answers: at least one, each once. Several edits may name one finding.',
+    `- decision is null${planners ? ', except in an edit that changes or removes a line of a decision that may change only with it (see “What you may change”). An edit that only adds a line has null' : ' in every edit'}.`,
     '',
     'The scope: line of the front matter:',
     ...scope.rules,
@@ -86,16 +93,20 @@ export function targetedPrompt(ticket: string, task: string, { lastWord, tools, 
     'Answers: give every finding exactly one, with its number, a result, a reason of one line, and a line.',
     '- fixed: your edits, scope_add or scope_remove resolve it. At least one item of these arrays names it. None names a finding with another result.',
     '- dropped: the finding does not hold. What it misses stands in the Task already, or the code shows otherwise. The reason says where. Never drop a finding that holds.',
-    '- waits: the finding holds, and a person decides it. That is so when its answer would change what the user sees or does, would split the Task, or needs a change to a protected line or to the front matter that is not allowed here. It is also so when a choice is missing that neither the code nor a recorded rule settles, also where you could guess it, and when you cannot tell whose a decision is. The reason says what is to decide.',
-    `- line is null, except for a finding that waits because of a protected line or a line of the front matter: then it is that line, word for word. ${scope.waitsOn}${lastWord === 'unknown' ? ' For a blank line it is the nearest line of the body above it that is not blank, or below it where none stands above.' : ''}`,
+    '- waits: the finding holds, and a person decides it. That is so when its answer can lose or delete data, touches security, permissions or money, changes the steps of a workflow or who reviews and decides, or splits the Task, whatever the three sources below say. It is also so when recorded rules contradict each other, when none of the three sources settles the question, also where you could guess it, and when the answer needs a change of a protected line, or of the front matter where the rules for scope: do not answer it. That a user sees or does something else is alone no reason to wait. The reason says what is to decide.',
+    `- line is null, except for a finding that waits because of a protected line${planners ? ', another line of a decisions section' : ''} or a line of the front matter: then it is that line, word for word. ${scope.waitsOn}${lastWord === 'unknown' ? ' For a blank line it is the nearest line of the body above it that is not blank, or below it where none stands above.' : ''}`,
     '',
     'What you may change:',
     `- The front matter (the leading block between the --- lines) may not change${scope.allowed ? ', except for its scope: line through scope_add and scope_remove' : ''}.`,
     ...MAY_CHANGE[lastWord],
-    '- After the edits every protected line still stands where it is protected. So add no heading, list marker or blank line that takes one out of its section, its paragraph or its item.',
+    `- After the edits every protected line${planners ? ', and every decision that you do not change,' : ''} still stands where it ${planners ? 'stood' : 'is protected'}. So add no heading, list marker or blank line that takes one out of its section, its paragraph or its item.${planners ? ' Add no line of = or - right under one, and put no such line of the Task into a code block or an HTML block. Give every code block and HTML block that you write or change its end: without it the block goes on over the decisions below it and over the line that the factory adds. Put no line between two lines of a protected item or paragraph, and leave out no blank line or marker that keeps two decisions apart.' : ''}`,
     '',
-    'A missing technical choice, when the code or a recorded rule gives the answer:',
-    `- Write the choice and its reason as a new item of the first ${OWN_LIST}: directly under the last line of its last item, before any blank line that follows, and indented as the first item is.`,
+    'A missing choice, a technical one or one about what the user sees or does. The first of these three sources that settles it gives the answer:',
+    `1. A recorded rule: an ADR, factory/HANDBOOK.md, the rules of the workspace, and for the dashboard factory/web/DESIGN.md. Read those that the repository has, its AGENTS.md or CLAUDE.md with the files it links to among them.${rules === '' ? '' : ' The user\'s own rule files stand in the <rules> block below.'}`,
+    '2. The picture of the Task.',
+    '3. What the product does today, as the code shows it.',
+    'Then:',
+    `- Write the choice, its reason and the place that the answer comes from as a new item of the first ${OWN_LIST}: directly under the last line of its last item, before any blank line that follows, and indented as the first item is. The edit has the decision null.`,
     '- Without such a list, add the heading ## Decisions taken without asking with the item under it at the end of the Task.',
     '- The finding is then fixed. Add no other decision.',
     '',
@@ -105,6 +116,7 @@ export function targetedPrompt(ticket: string, task: string, { lastWord, tools, 
     '- Answer with JSON matching the output schema: edits, scope_add, scope_remove and answers.',
     '',
     ...(skills === '' ? [] : [SKILL_BLOCKS_LINE, skills, '']),
+    ...(rules === '' ? [] : [rules, '']),
     'Findings:',
     ...findings,
     '',
@@ -125,8 +137,7 @@ const refuse = (fault: string): never => {
   throw new UnusableAnswer(fault);
 };
 
-interface Line {
-  text: string;
+interface Line extends RevisedLine {
   eol: string;
 }
 
@@ -134,7 +145,7 @@ function linesOf(task: string): Line[] {
   const parts = task.split(/(\r?\n)/);
   const lines: Line[] = [];
   for (let index = 0; index < parts.length; index += 2) {
-    lines.push({ text: parts[index]!, eol: parts[index + 1] ?? '' });
+    lines.push({ text: parts[index]!, eol: parts[index + 1] ?? '', from: index / 2 });
   }
   return lines.at(-1)!.text === '' ? lines.slice(0, -1) : lines;
 }
@@ -145,6 +156,7 @@ function bodyStart(lines: readonly Line[]): number {
 }
 
 const isBlank = (text: string): boolean => text.trim() === '';
+const isOneLine = (text: string): boolean => !isBlank(text) && !/[\r\n]/.test(text);
 
 export function hasBody(task: string): boolean {
   const lines = linesOf(task);
@@ -160,7 +172,7 @@ function checkAnswers({ edits, scope_add: add, scope_remove: remove, answers }: 
     if (given.has(finding)) {
       refuse(`finding ${finding} has more than one answer.`);
     }
-    if (isBlank(reason) || /[\r\n]/.test(reason)) {
+    if (!isOneLine(reason)) {
       refuse(`the reason of finding ${finding} is not one line of text.`);
     }
     if (line !== null && result !== 'waits') {
@@ -174,6 +186,11 @@ function checkAnswers({ edits, scope_add: add, scope_remove: remove, answers }: 
   for (let finding = 1; finding <= count; finding += 1) {
     if (!given.has(finding)) {
       refuse(`finding ${finding} has no answer.`);
+    }
+  }
+  for (const [index, { decision }] of edits.entries()) {
+    if (decision !== null && !isOneLine(decision)) {
+      refuse(`the decision of edit ${index + 1} is not one line of text.`);
     }
   }
   const named = new Set<number>();
@@ -237,10 +254,85 @@ function place(lines: readonly Line[], from: number, edit: Edit, number: number)
   return { edit, number, start: starts[0]!, end: starts[0]! + old.length };
 }
 
+// The lines that an edit keeps: the fixed ones, and those of open decisions that it only repeats. And
+// the open decision of a planner's text of which it changes or removes a line.
+interface Kept {
+  kept: ReadonlySet<number>;
+  changed?: PlanUnit;
+}
+
+function keptBy(lines: readonly Line[], units: readonly PlanUnit[], fixed: ReadonlySet<number>, { edit, number, start, end }: Placed): Kept {
+  const openAt = new Map(units.filter(isOpenDecision).flatMap((unit) => unit.lines.filter((index) => index >= start && index < end).map((index) => [index, unit] as const)));
+  if (openAt.size === 0) {
+    return { kept: fixed };
+  }
+  const held = lines.slice(start, end).map((line, index) => ({ place: start + index, text: line.text.trim(), fixed: fixed.has(start + index) })).filter((line) => line.fixed || openAt.has(line.place));
+  const common = commonPlaces(held, edit.new === '' ? [] : edit.new.split('\n').map((text) => text.trim())) ?? refuse(`edit ${number} moves too many lines of the Task's decisions to compare them.`);
+  if (held.some((line) => line.fixed && !common.has(line.place))) {
+    // The fixed lines do not stand in the new text in their order, so replaced() refuses the edit.
+    return { kept: fixed };
+  }
+  const changed = new Set([...openAt].filter(([index]) => !common.has(index)).map(([, unit]) => unit));
+  if (changed.size > 1) {
+    refuse(`edit ${number} changes ${changed.size} decisions of the Task. Each needs an edit of its own.`);
+  }
+  const [one] = changed;
+  if (one !== undefined && edit.decision === null) {
+    refuse(`edit ${number} changes a decision of the Task, and its field decision does not say what is decided now.`);
+  }
+  return { kept: new Set([...fixed, ...common]), ...(one === undefined ? {} : { changed: one }) };
+}
+
+const NO_ITEM = 'the correction of a decision would not show as a list item, because a code block or an HTML block without its end takes it in, or because of its own text.';
+
+// Adds the items under the last item of the planner's first list, indented as its first one, or under a
+// new heading at the end. A last item that is indented less gives the indentation, because the new ones
+// would be nested in it otherwise. What has to stay with the last item stays above them, with a blank line
+// between, because an HTML block goes on to one. What else stands below it becomes no part of them: their
+// text begins further in than the line below does, and where that line is right below and begins a unit
+// that is no item, a blank line comes before it. An answer with an item that would still not show is refused.
+function withItems(lines: readonly Line[], items: readonly string[]): Line[] {
+  if (items.length === 0) {
+    return [...lines];
+  }
+  const units = planUnits(lines.map((line) => line.text));
+  const first = units.find((unit) => unit.list !== undefined);
+  const last = first && units.findLast((unit) => unit.list === first.list);
+  if (last !== undefined && units.some((unit) => unit.form === 'heading' && last.beside.has(unit.lines[0]!))) {
+    refuse('a heading is kept with the last item of the planner\'s list, so the correction of a decision has no place under that item.');
+  }
+  const at = last === undefined ? lines.length : last.lines.at(-1)! + 1;
+  const eol = lines[at - 1]?.eol || lines[at - 2]?.eol || '\n';
+  const [start = '', end = ''] = [first, last].map((unit) => unit && lines[unit.lines[0]!]!.text);
+  const model = indentOf(end) < indentOf(start) ? end : start;
+  const below = lines.slice(at).find((line) => !isBlank(line.text))?.text ?? '';
+  const gap = Math.max(1, indentOf(below) - indentOf(model));
+  if (gap > 4) {
+    // Behind more than four spaces the text of an item would not begin further in.
+    refuse('the line below the last item of the planner\'s list is indented too far to add the correction of a decision above it.');
+  }
+  const head = last !== undefined ? (last.beside.size > 0 ? [''] : []) : [...(isBlank(lines.at(-1)?.text ?? '') ? [] : ['']), '## Decisions taken without asking', ''];
+  const foot = units.some((unit) => unit.lines[0] === at && unit.form !== 'item') ? [''] : [];
+  const added = [...head, ...items.map((item) => `${/^\s*/.exec(model)![0]}-${' '.repeat(gap)}${item}`), ...foot];
+  const result = [...lines.slice(0, at), ...added.map((text) => ({ text, eol })), ...lines.slice(at)];
+  const { units: after, swallowed } = readPlannerText(result.map((line) => line.text));
+  const begun = new Set(after.filter((unit) => unit.form === 'item').map((unit) => unit.lines[0]!));
+  const stands = (item: string, index: number): boolean => {
+    const own = at + head.length + index;
+    return begun.has(own) && !swallowed.has(own) && !showsNothing(item);
+  };
+  if (!items.every(stands)) {
+    refuse(NO_ITEM);
+  }
+  return result;
+}
+
 // Protected lines take their places first. The ordinary lines then reuse the bytes of an equal
-// original, each original once. What is left is fresh text, redacted run by run.
-function replaced(lines: readonly Line[], guarded: ReadonlySet<number>, what: string, { edit, number, start, end }: Placed, redact: (text: string) => string): Line[] {
+// original, each original once. What is left is fresh text, redacted run by run. It names the decision
+// that the edit corrects.
+function replaced(lines: readonly Line[], { kept: guarded, changed: corrects }: Kept, what: string, { edit, number, start, end }: Placed, redact: (text: string) => string): Line[] {
   const texts = edit.new === '' ? [] : edit.new.split('\n');
+  const trimmed = texts.map((text) => text.trim());
   const reused = new Map<number, Line>();
   const ordinary: Line[] = [];
   let from = 0;
@@ -250,17 +342,27 @@ function replaced(lines: readonly Line[], guarded: ReadonlySet<number>, what: st
       ordinary.push(line);
       continue;
     }
-    const at = texts.findIndex((text, place) => place >= from && text.trim() === line.text.trim());
+    const at = trimmed.indexOf(line.text.trim(), from);
     if (at < 0) {
       refuse(`edit ${number} drops, changes or moves a protected line of the Task (${what}).`);
     }
     reused.set(at, line);
     from = at + 1;
   }
+  // Equal lines are together, and the last of them is the first in the Task.
+  const equal = new Map<string, Line[]>();
+  for (const line of ordinary.toReversed()) {
+    const others = equal.get(line.text);
+    if (others === undefined) {
+      equal.set(line.text, [line]);
+    } else {
+      others.push(line);
+    }
+  }
   for (const [at, text] of texts.entries()) {
-    const same = reused.has(at) ? -1 : ordinary.findIndex((line) => line.text === text);
-    if (same >= 0) {
-      reused.set(at, ordinary.splice(same, 1)[0]!);
+    const same = reused.has(at) ? undefined : equal.get(text)?.pop();
+    if (same !== undefined) {
+      reused.set(at, same);
     }
   }
   const eol = lines[start]!.eol || lines[start - 1]?.eol || '\n';
@@ -275,7 +377,7 @@ function replaced(lines: readonly Line[], guarded: ReadonlySet<number>, what: st
     while (at + 1 < texts.length && !reused.has(at + 1)) {
       at += 1;
     }
-    result.push(...redact(texts.slice(first, at + 1).join('\n')).split('\n').map((text) => ({ text, eol })));
+    result.push(...redact(texts.slice(first, at + 1).join('\n')).split('\n').map((text) => ({ text, eol, ...(corrects === undefined ? {} : { corrects }) })));
   }
   return result;
 }
@@ -285,32 +387,50 @@ export interface TargetedRevision {
   answers: RevisionAnswer[];
 }
 
-// lastWord picks the protected lines, before the edits and after them. Throws UnusableAnswer on the
-// first fault. Redaction comes after matching, so an edit can name a line that redaction changes.
+// lastWord picks the protected lines, before the edits and after them. In a planner's text each edit that
+// changes another decision gives an item of the planner's list, in the order of the decisions.
+// Throws UnusableAnswer on the first fault. Redaction comes after matching, so an edit can name a line
+// that redaction changes.
 export async function applyTargeted(task: string, lastWord: LastWord, output: TargetedOutput, grounds: ScopeGrounds, redact: (text: string) => string): Promise<TargetedRevision> {
   const lines = linesOf(task);
   const from = bodyStart(lines);
   const guarded = keptIndexes(task, lastWord);
-  const what = lastWord === 'unknown' ? 'every line, because no planner is known to have written it' : PROTECTED_KINDS;
-  const mayWaitOn = new Set([...lines.slice(1, Math.max(1, from - 1)), ...guarded.map((index) => lines[index]!)].map((line) => line.text.trim()).filter((text) => text !== ''));
+  const before: PlannerText = lastWord === 'planner' ? readPlannerText(lines.map((line) => line.text)) : { units: [], swallowed: new Map() };
+  const { units } = before;
+  const what = { planner: PLANNER_KINDS, other: PROTECTED_KINDS, unknown: 'every line, because no planner is known to have written it' }[lastWord];
+  const nameable = [...guarded, ...units.filter((unit) => unit.decision).flatMap((unit) => unit.lines)];
+  const mayWaitOn = new Set([...lines.slice(1, Math.max(1, from - 1)), ...nameable.map((index) => lines[index]!)].map((line) => line.text.trim()).filter((text) => text !== ''));
   checkAnswers(output, grounds.findings.length, mayWaitOn);
   const scope = await changedScopeLine(task, lastWord, output, grounds);
   if (scope !== undefined && 'fault' in scope) {
     throw new UnusableAnswer(scope.fault);
   }
+  // In Markdown a carriage return ends a line, also without LF, so what follows it would escape planUnits.
+  const broken = lastWord === 'planner' ? output.edits.findIndex((edit) => /\r[^\n]/.test(edit.new)) : -1;
+  if (broken >= 0) {
+    refuse(`the new text of edit ${broken + 1} is not whole lines joined with LF.`);
+  }
   const placed = output.edits.map((edit, index) => place(lines, from, edit, index + 1)).sort((a, b) => a.start - b.start);
-  const kept = new Set(guarded);
-  const result: Line[] = [];
+  const fixed = new Set(guarded);
+  const changed = new Set<PlanUnit>();
+  const items: string[] = [];
+  const edited: Line[] = [];
   let next = 0;
   for (const [index, item] of placed.entries()) {
-    const before = placed[index - 1];
-    if (before !== undefined && item.start < before.end) {
-      refuse(`edits ${Math.min(before.number, item.number)} and ${Math.max(before.number, item.number)} overlap.`);
+    const above = placed[index - 1];
+    if (above !== undefined && item.start < above.end) {
+      refuse(`edits ${Math.min(above.number, item.number)} and ${Math.max(above.number, item.number)} overlap.`);
     }
-    result.push(...lines.slice(next, item.start), ...replaced(lines, kept, what, item, redact));
+    const by = keptBy(lines, units, fixed, item);
+    edited.push(...lines.slice(next, item.start), ...replaced(lines, by, what, item, redact));
+    if (by.changed !== undefined) {
+      changed.add(by.changed);
+      items.push(redact(item.edit.decision!.trim()));
+    }
     next = item.end;
   }
-  result.push(...lines.slice(next));
+  edited.push(...lines.slice(next));
+  const result = withItems(edited, items);
   // Only the source's last line can lack an ending. Followed by another line, it takes that one's.
   const ended = result.map((line, index) => (line.eol === '' && index < result.length - 1 ? { ...line, eol: result[index + 1]!.eol } : line));
   // The Task ends as before: with an ending, or without one when its last line had none.
@@ -322,7 +442,7 @@ export async function applyTargeted(task: string, lastWord: LastWord, output: Ta
     ended[at] = { ...ended[at]!, text: scope.after };
   }
   const revised = ended.map((line) => line.text + line.eol).join('');
-  if (!staysProtected(task, revised, lastWord)) {
+  if (!(lastWord === 'planner' ? unitsStand(before, changed, ended) : staysProtected(task, revised, lastWord))) {
     refuse('a protected line of the Task is free after the edits.');
   }
   // A finding that waits on the scope: line shows it as the saved Task has it.

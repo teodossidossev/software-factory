@@ -2153,7 +2153,10 @@ the Report, the Fix sections, the tools).
   `[cut at the budget: N of M bytes given]`; `sf rules` ends its line with `(cut from M bytes)`,
   and the `rules.json` of a job started before SF-325 gives its cut size and sha256 and its full
   size as `cut_from`. The files left out are named in a closing line `Not included, read them if
-  relevant: …`. The block keeps the order repository, workspace, global.
+  relevant: …`. The block keeps the order repository, workspace, global. A targeted plan revision
+  gets the user's two files alone, with this budget and these cuts (`collectUserRules`); one that is
+  left out is named too, although the revision cannot open it. When a file or the budget cannot be
+  read, the revision fails with the reason before its checkout and Codex.
 - **The block**: `<rules>`, the sentence "These are the repository's and the user's rules for
   the work, such as …", each file under `### <source>: <path>` (`repository` with its repository path, `workspace`
   as `rules/<workspace>.md`, `global` as `rules/global.md`), the closing line when files were left
@@ -2180,7 +2183,9 @@ the Report, the Fix sections, the tools).
     starts; without rules the option is left out;
   - every Claude review and Codex gate prompt (`reviewBody`), before the Task file, with the line
     "A review item that is a rule violation names the rule's file (and heading) in `problem`";
-  - the Task check's prompt (section Task check), collected at the commit of its checkout.
+  - the Task check's prompt (section Task check), collected at the commit of its checkout;
+  - the prompt of a targeted plan revision, with the user's two files as they are when it runs. Codex
+    reads the repository's files in the checkout itself. A revision without `targeted` gets no block.
 - **`sf rules <workspace> [ticket]`** lists the files that would be given (paths, sources, sizes,
   the files left out by the budget and by `rules_skip`), never their text. When a Start would be
   refused, a last line says so: `A Start would be refused (rules_over_budget): the rule files need

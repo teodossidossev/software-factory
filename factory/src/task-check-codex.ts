@@ -4,7 +4,7 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import * as z from 'zod/v4';
 import { codexReaderPrompt, codexToolsSentence, readOnlyCodexWrapper, runCodexReader } from './codex-reader.js';
-import type { CodexEffort, Gate } from './config.js';
+import { type CodexEffort, type Gate, rulesMaxBytes } from './config.js';
 import { ownerOf } from './conversation.js';
 import { answerQuestion, askQuestion, type CoordinatorState, MAX_QUESTION_CHARS, readCoordinator } from './coordinator.js';
 import { FactoryError } from './errors.js';
@@ -18,12 +18,14 @@ import { listSkills, type SkillBlocks, type SkillList } from './planning-skills.
 import { Redactor } from './redact.js';
 import type { Workspace } from './registry.js';
 import { issues, SEVERITIES, type Severity } from './review.js';
+import { collectUserRules } from './rules-docs.js';
 import { factoryTokens } from './secrets.js';
 import { requestFile } from './setup.js';
 import { guardJiraWrite } from './jira-plan.js';
 import { SKILL_BLOCKS_LINE, type SkillNames } from './skills.js';
 import { checkTaskContent, TASK_DIR, taskSha256, type TicketRef, withFrontMatterOf } from './task-file.js';
 import type { CheckFinding, CheckOutput, CheckRecord } from './task-check.js';
+import { rulesBudget } from './task-check-settings.js';
 import { type LastWord, type RecordedKind, TicketHistory } from './ticket-history.js';
 
 export { CHECK_TOOLS_SENTENCE, codexCheckSchema, withTaskFolderHidden } from './codex-reader.js';
@@ -343,6 +345,15 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     }
     skills = listed;
   }
+  let rules = '';
+  if (run.targeted === true) {
+    try {
+      const { maxBytes } = await rulesBudget(run.workspace.name, run.configDir, rulesMaxBytes());
+      rules = await collectUserRules({ workspace: run.workspace.name, configDir: run.configDir, maxBytes });
+    } catch (error) {
+      return fail('failed', `The plan revision could not read its rules: ${errorText(error)}`);
+    }
+  }
   let checkout: RevisionCheckout;
   try {
     checkout = await run.prepare();
@@ -366,7 +377,7 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     }
     const lastWord = run.lastWord ?? 'unknown';
     const scope: ScopeGrounds = { findings: run.findings, expected: expectedFiles(run.record), sensitive: settings.sensitivePaths ?? [], root: checkout.root, commit: run.record.commit, signal: run.signal };
-    const prompt = run.targeted === true ? targetedPrompt(run.ticket, run.task, { lastWord, tools: REVISION_TOOLS_SENTENCE, findings: promptFindings(run.findings), scope, skills: skills?.text })
+    const prompt = run.targeted === true ? targetedPrompt(run.ticket, run.task, { lastWord, tools: REVISION_TOOLS_SENTENCE, findings: promptFindings(run.findings), scope, skills: skills?.text, rules })
       : revisionPrompt(run.ticket, run.task, run.findings, skills?.text);
     const outcome = await (deps.runCodex ?? runCodex)<{ task: string } | TargetedOutput>(prompt, {
       codexPath: settings.gate.codexPath, cwd: checkout.root, dir, model: settings.model, effort: settings.effort, timeoutMs: settings.timeoutMs,

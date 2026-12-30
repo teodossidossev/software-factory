@@ -7030,13 +7030,11 @@ a second approve of a pushed job is refused (`invalid_state`).
 The job page's Changes screen (SF-079, the prototype's `renderChanges`) shows a job's files the way
 IntelliJ does: the file tree on the left, the diff of the selected file on the right, read-only.
 
-- **Tree.** The filter (`/`), *Group by directory* or *Flat list*, the summary "N files: a modified,
-  b added, c deleted · +x −y" (with "· k match" while filtering), and one row per file: M, A or D,
-  the name (in the flat list its folder after it), `+a −d`; modified blue, added green, deleted grey
-  and struck through; a `binary` or `unavailable` tag. A folder that holds one folder only is shown
-  as one row (`a/b/c`), with ▾/▸ and its file count. The divider between tree and diff is dragged
-  with the pointer, or moved with Arrow Left and Right when focused; the width stays while the page
-  is open.
+- **Tree.** The filter (`/`), the summary "N files: a modified, b added, c deleted · +x −y" (with
+  "· k match" while filtering), and one row per file: M, A or D, the name, `+a −d`; modified blue,
+  added green, deleted grey and struck through; a `binary` or `unavailable` tag. A folder that holds
+  one folder only is shown as one row (`a/b/c`), with ▾/▸ and its file count. The tree keeps one
+  width. The full path of a file stands in the hint of its row and above the diff.
 - **Diff.** The toolbar: ◀ Shift+F7 and F7 ▶, the path, "i/n · status", the view, *Side-by-side* or
   *Unified* (kept in the browser's localStorage), *Collapse unchanged* (on: unchanged runs fold to
   "⋯ N unchanged lines" with 3 lines of context around each change, none at the file's edges; a
@@ -7703,11 +7701,10 @@ end), in a browser:
    blank line and the body on the clipboard.
 16. Changes: open Changes of a real finished job next to `prototype-full.html` (branch
    `prototype-dashboard-v3`) and compare, in light and dark: the tree (folders compacted, M/A/D in
-   blue, green and grey struck through, the counts, the filter, the flat list), both diff layouts
+   blue, green and grey struck through, the counts, the filter), both diff layouts
    (side by side with Before/After, unified, the changed words, *Collapse unchanged* and a click on
    "⋯ N unchanged lines"), the view selector (All changes, each iteration with its Fix) and the keys
-   (`/`, the arrows and Enter in the tree, F7 / Shift+F7, `n` / `p`, Escape). Drag the divider and
-   move it with Arrow Left and Right; switch to the Stream and back: the width stays. Reload: the
+   (`/`, the arrows and Enter in the tree, F7 / Shift+F7, `n` / `p`, Escape). Reload: the
    layout chosen stays. A binary file, a file above 1 MiB and, on a job whose Patch was cut, a
    file after the cut say so instead of a diff. List each difference from the prototype with its
    reason.

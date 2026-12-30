@@ -355,6 +355,8 @@ Label example:
   cell that counts it (“2 earlier”, “14 more”). The middle step always shows, then the one before
   it, then up to three after it, as many as fit; a cell that stays free stays free. A button shows
   every step and folds them again.
+- Changes shows the changed files as one tree by folder beside the diff. There is no list without folders, and
+  the tree keeps one width: the full path of a file stands in the hint of its row and above the diff.
 - A job's tabs (Stream, Changes, Merge request) show at every width, from 360 px in one row. The line
   under the active tab lies on the header's lower edge.
 

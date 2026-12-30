@@ -148,6 +148,8 @@ const button = (item: FakeElement, label: string): FakeElement | undefined => bu
 // A card's action buttons (its dependency chips are buttons too).
 const actions = (item: FakeElement): string[] => buttons(item).filter((element) => element.classList.contains('btn')).map((element) => element.textContent);
 const part = (item: FakeElement, className: string): FakeElement | undefined => item.all().find((element) => element.classList.contains(className));
+// The ticket number of a queued row, a link to its plan; undefined where it is plain text.
+const planLink = (page: Page, key: string): FakeElement | undefined => card(page, key).all().find((element) => element.tagName === 'A' && element.classList.contains('key'));
 const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'POST');
 const sent = (page: Page): Array<[string, string | undefined]> => posts(page).map((request) => [request.path, request.body]);
 const jobReads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === 'api/jobs');
@@ -255,8 +257,9 @@ test('board client: the four columns place every state, one card per ticket; Nee
   assert.deepEqual(keys(page, 'working').sort(), ['app/A-1', 'app/G-1', 'app/L-1', 'app/P-1', 'app/S-1', 'app/W-1']);
   assert.deepEqual(waits(page), [['app/PL-1'], ['app/N-1', 'web/N-2'], ['app/R-1'], ['app/H-1']]);
   assert.deepEqual(keys(page, 'landed'), ['app/M-1']);
-  // Needs you counts the three waiting states and the waiting plan, not the landing job, Stopped or Pushed.
-  assert.deepEqual(COLUMNS.map((column) => page.$(`count-${column}`).textContent), ['5', '7', '5', '1']);
+  // Waiting counts without the draft; Needs you counts the three waiting states and the waiting plan, not
+  // the landing job, Stopped or Pushed.
+  assert.deepEqual(COLUMNS.map((column) => page.$(`count-${column}`).textContent), ['4', '7', '5', '1']);
   assert.deepEqual(youCounts(page), ['5', '5', '(5) Board · Software Factory']);
   // The step of each Working card.
   for (const [key, step] of [['app/S-1', 'Starting'], ['app/W-1', 'Implementing'], ['app/A-1', 'Reviewing'], ['app/P-1', 'Preparing merge request'], ['app/L-1', 'Waiting for limits'], ['app/G-1', 'Landing']] as const) {
@@ -340,10 +343,7 @@ test('board client: a job at a workflow step before the first change works or is
   const tickets = (extra: Record<string, unknown>): void => page.streams.at(-1)!.emit('tickets', ticketsEvent([ticket('app/C-1', { job: 'completed', ...extra })], { queue: QUEUE }));
   tickets({ queue_position: 1 });
   assert.deepEqual([keys(page, 'waiting'), keys(page, 'you'), groups(page, 'you')[1]], [['app/C-1'], ['app/C-2'], 'Results to read 1']);
-  card(page, 'app/C-1').click();
-  button(card(page, 'app/C-1'), 'Open the plan')!.click();
-  await page.flush();
-  assert.deepEqual([page.$('ticket').hidden, page.location.hash], [false, '#app/C-1/ticket']);
+  assert.equal(planLink(page, 'app/C-1')!.getAttribute('href'), '#app/C-1/ticket');
   // Its planner waits for an answer: the plan stands in Needs you and counts there.
   tickets({ queue_position: 1, planner_waiting_since: minutesAgo(8) });
   assert.deepEqual([keys(page, 'waiting'), keys(page, 'you'), page.$('count-you').textContent], [[], ['app/C-1', 'app/C-2'], '1']);
@@ -804,7 +804,7 @@ test('board client: a plan whose planner waits for the user is in Needs you once
   assert.deepEqual([keys(page, 'you'), keys(page, 'waiting'), youCounts(page).slice(0, 2)], [[], ['web/P-2'], ['0', null]]);
 });
 
-test('board client: Waiting\'s groups: Next once all a ticket lands after is merged, After other Tasks land with eight rows then Show N more, folded Not in the queue (Open the plan, Add to queue) and Drafts (Open the plan); positions, check notes and two dependencies then "+ N more"', async () => {
+test('board client: Waiting\'s groups: Next once all a ticket lands after is merged, After other Tasks land with eight rows then Show N more, folded Not in the queue (Add to queue) and Drafts (no badge, no button); the heading counts without the drafts; positions, check notes and two dependencies then "+ N more"', async () => {
   const check = (extra: Record<string, unknown>) => ({ state: 'none', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, start_note: null, ...extra });
   const blocked = Array.from({ length: 10 }, (_, index) => ticket(`app/B-${String(index + 3).padStart(2, '0')}`, { queue_position: index + 3, lands_after: [dep('app/N-1', 'planned')] }));
   blocked[0]!.lands_after = [dep('app/N-1', 'planned'), dep('app/X-1', 'running'), dep('app/Y-1', 'pushed')];
@@ -820,9 +820,9 @@ test('board client: Waiting\'s groups: Next once all a ticket lands after is mer
     ticket('app/D-1', { draft: true }),
   ];
   const page = await openBoard([], tickets, { queue: QUEUE });
-  // The heading counts all ten waiting rows; eight are shown.
+  // The heading counts all ten waiting rows; eight are shown. The column counts without the draft.
   assert.deepEqual(groups(page, 'waiting'), ['Next 2', 'After other Tasks land 10', 'Not in the queue 1 (folded)', 'Drafts 1 (folded)']);
-  assert.equal(page.$('count-waiting').textContent, '14');
+  assert.equal(page.$('count-waiting').textContent, '13');
   assert.deepEqual(keys(page, 'waiting'), ['app/Q-01', 'app/Q-02', ...blocked.slice(0, 8).map((row) => `app/${row.ticket}`)]);
   assert.deepEqual(cards(page, 'waiting').map((item) => [part(item, 'pos')!.textContent, item.dataset.q, item.getAttribute('draggable'), item.dataset.expand]).slice(0, 3),
     [['1', '0', 'true', 'app/Q-01'], ['2', '1', 'true', 'app/Q-02'], ['3', '2', 'true', 'app/B-03']]);
@@ -847,12 +847,13 @@ test('board client: Waiting\'s groups: Next once all a ticket lands after is mer
   assert.equal(page.document.activeElement!.textContent, 'Show fewer');
   page.document.activeElement!.click();
   assert.equal(keys(page, 'waiting').length, 10);
-  // Not in the queue: Open the plan and Add to queue, posted once; Drafts: Open the plan; each then
-  // Archive and Delete….
+  // Not in the queue: Add to queue alone, posted once; Drafts: no badge and no line for buttons. Their
+  // whole row opens the plan, so the ticket number is plain text.
   groupHead(page, 'waiting:unqueued').click();
   groupHead(page, 'waiting:drafts').click();
-  assert.deepEqual([note('app/N-1'), actions(card(page, 'app/N-1')), card(page, 'app/N-1').dataset.q], ['not ready: 2 blocker, 1 major · stale', ['Open the plan', 'Add to queue', 'Archive', 'Delete…'], undefined]);
-  assert.deepEqual([note('app/D-1'), actions(card(page, 'app/D-1'))], ['draft', ['Open the plan', 'Archive', 'Delete…']]);
+  assert.deepEqual([note('app/N-1'), actions(card(page, 'app/N-1')), card(page, 'app/N-1').dataset.q], ['not ready: 2 blocker, 1 major · stale', ['Add to queue'], undefined]);
+  assert.deepEqual(['cnote', 'act'].map((name) => part(card(page, 'app/D-1'), name)), [undefined, undefined]);
+  assert.deepEqual([actions(card(page, 'app/D-1')), planLink(page, 'app/D-1'), planLink(page, 'app/N-1')], [[], undefined, undefined]);
   button(card(page, 'app/N-1'), 'Add to queue')!.click();
   button(card(page, 'app/N-1'), 'Add to queue')!.click();
   await page.flush();
@@ -865,14 +866,23 @@ test('board client: Waiting\'s groups: Next once all a ticket lands after is mer
   card(page, 'app/D-1').click();
   await page.flush();
   assert.deepEqual([page.$('ticket').hidden, page.location.hash], [false, '#app/D-1/ticket']);
+  // The first Escape closes the message about the queue.
+  page.key('Escape');
+  page.key('Escape');
+  assert.equal(page.location.hash, '#board');
+  // Enter on one opens it, too.
+  card(page, 'app/N-1').focus();
+  page.key('Enter');
+  await page.flush();
+  assert.deepEqual([page.$('ticket').hidden, page.location.hash], [false, '#app/N-1/ticket']);
   page.key('Escape');
   // Without the run queue: every planned ticket is out of the queue, with no position and no Add to queue.
   page.streams.at(-1)!.emit('tickets', ticketsEvent(tickets));
   assert.deepEqual([groups(page, 'waiting'), page.$('list-waiting').querySelectorAll('.pos, [data-q], [draggable]').length], [['Not in the queue 13', 'Drafts 1'], 0]);
-  assert.deepEqual(actions(card(page, 'app/N-1')), ['Open the plan', 'Archive', 'Delete…']);
+  assert.deepEqual([actions(card(page, 'app/N-1')), part(card(page, 'app/N-1'), 'act')], [[], undefined]);
 });
 
-test('board client: a queued row expands on a click or Enter: Waits for and Needed by, its chain, Open the plan, Start now… and Remove from queue…, each confirmed first; Start now… says the Task, workspace, base, check and how many queued tickets it passes; no Start anyway', async () => {
+test('board client: a queued row expands on a click or Enter: Waits for and Needed by, its chain, Start now… and Remove from queue…, each confirmed first; its ticket number is a link to the plan, folded and open, that does not expand it; Start now… says the Task, workspace, base, check and how many queued tickets it passes; no Start anyway', async () => {
   const tickets = [
     ticket('app/T-1', { queue_position: 1, check: { state: 'ready', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, start_note: null } }),
     ticket('app/T-2', { queue_position: 2, base: 'develop', lands_after: [dep('app/N-1', 'planned'), dep('app/M-1', 'merged')], check: { state: 'none', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, start_note: 'not checked' } }),
@@ -882,18 +892,35 @@ test('board client: a queued row expands on a click or Enter: Waits for and Need
   const chains = [{ workspace: 'app', ticket: 'C', count: 2, parts: [{ ticket: 'T-2', n: 1, base: 'main', state: 'planned' }] }];
   const page = await openBoard([], tickets, { queue: QUEUE, chains });
   const t2 = (): FakeElement => card(page, 'app/T-2');
-  assert.deepEqual([t2().getAttribute('aria-expanded'), actions(t2()), part(t2(), 'chain')], ['false', [], undefined]);
+  assert.deepEqual([t2().getAttribute('aria-expanded'), actions(t2()), part(t2(), 'act'), part(t2(), 'chain')], ['false', [], undefined, undefined]);
+  // The link is the browser's: its click leaves the row as it is.
+  const link = (): Array<string | null> => [planLink(page, 'app/T-2')!.textContent, planLink(page, 'app/T-2')!.getAttribute('href')];
+  assert.deepEqual(link(), ['T-2', '#app/T-2/ticket']);
+  planLink(page, 'app/T-2')!.click();
+  assert.equal(t2().getAttribute('aria-expanded'), 'false');
   t2().click();
+  assert.deepEqual(link(), ['T-2', '#app/T-2/ticket']);
   assert.deepEqual([t2().getAttribute('aria-expanded'), page.document.activeElement], ['true', t2()]);
   assert.deepEqual(t2().all().filter((element) => element.classList.contains('deps')).map((element) => element.className), ['deps waits', 'deps needed']);
   assert.deepEqual([chips(lineOf(t2(), 'waits')), chips(lineOf(t2(), 'needed'))], [[['⧗ N-1', 'dchip dep-planned'], ['✓ M-1', 'dchip dep-merged']], [['T-3', 'dchip']]]);
-  assert.deepEqual([part(t2(), 'chain')!.textContent, actions(t2())], ['C: 0/2 merged, 1st planned', ['Open the plan', 'Start now…', 'Remove from queue…', 'Archive', 'Delete…']]);
+  assert.deepEqual([part(t2(), 'chain')!.textContent, actions(t2())], ['C: 0/2 merged, 1st planned', ['Start now…', 'Remove from queue…']]);
   // A second click folds it; Enter on the focused row expands it again.
   t2().click();
   assert.deepEqual([t2().getAttribute('aria-expanded'), actions(t2())], ['false', []]);
   t2().focus();
   page.key('Enter');
-  assert.deepEqual(actions(t2()), ['Open the plan', 'Start now…', 'Remove from queue…', 'Archive', 'Delete…']);
+  assert.deepEqual(actions(t2()), ['Start now…', 'Remove from queue…']);
+  // A redraw keeps the focus on the link, and on the row once it is out of the queue and has none.
+  planLink(page, 'app/T-2')!.focus();
+  const live = (rows: Ticket[]): void => page.streams.at(-1)!.emit('tickets', ticketsEvent(rows, { queue: QUEUE, chains }));
+  live(tickets);
+  assert.equal(page.document.activeElement, planLink(page, 'app/T-2'));
+  groupHead(page, 'waiting:unqueued').click();
+  planLink(page, 'app/T-2')!.focus();
+  live(tickets.map((row) => (row === tickets[1] ? { ...row, queue_position: null } : row)));
+  assert.deepEqual([page.document.activeElement, planLink(page, 'app/T-2')], [t2(), undefined]);
+  groupHead(page, 'waiting:unqueued').click();
+  live(tickets);
 
   // Start now…: the confirmation names everything; the focus on Cancel, which sends nothing.
   button(t2(), 'Start now…')!.click();
@@ -938,37 +965,75 @@ test('board client: a queued row expands on a click or Enter: Waits for and Need
   // No Start anyway on the board: nothing ever posts api/queue/force.
   assert.doesNotMatch(page.document.documentElement.textContent, /Start anyway/);
   assert.deepEqual(page.requests.filter((request) => request.path === 'api/queue/force'), []);
-  assert.deepEqual(page.$('cols').querySelectorAll('[data-qact]').map((element) => element.dataset.qact).sort(), ['archive', 'archive', 'archive', 'delete', 'delete', 'delete', 'remove', 'remove', 'remove', 'start', 'start', 'start']);
+  assert.deepEqual(page.$('cols').querySelectorAll('[data-qact]').map((element) => element.dataset.qact).sort(), ['remove', 'remove', 'remove', 'start', 'start', 'start']);
 });
 
-test('board client: a Waiting row\'s Archive posts {} once at once with the outcome in the toast; its Delete… asks first, Cancel sends nothing, confirmed one POST', async () => {
-  const page = await openBoard([], [ticket('app/T-1', { queue_position: 1 }), ticket('app/N-1')], { queue: QUEUE });
-  groupHead(page, 'waiting:unqueued').click();
-  // Archive: one request of {}, no question; the toast says where the file went.
-  button(card(page, 'app/N-1'), 'Archive')!.click();
-  button(card(page, 'app/N-1'), 'Archive')!.click();
+test('board client: Waiting counts its plans and Drafts its own; it is narrow with nothing but closed Drafts and Queue closed, and has its usual width with a plan, an open Drafts, a draft shown for a chip or an open Queue; Needs you is an empty column once nothing waits, not when a search hides it', async () => {
+  const drafts = [ticket('app/D-1', { draft: true }), ticket('app/D-2', { draft: true })];
+  const plans = [ticket('app/N-1', { queue_position: 1 }), ticket('app/B-1', { queue_position: 2, lands_after: [dep('app/N-1', 'planned')] }), ticket('app/U-1')];
+  const working = job('W-1', 'working');
+  const page = await openBoard([working], [...plans, ...drafts], { queue: QUEUE, jobLandsAfter: [{ workspace: 'app', ticket: 'W-1', lands_after: [dep('app/D-1', 'planned')] }] });
+  const stream = page.streams.at(-1)!;
+  const tickets = (rows: Ticket[], extra: BoardOptions = {}): void => stream.emit('tickets', ticketsEvent(rows, { queue: QUEUE, jobLandsAfter: [{ workspace: 'app', ticket: 'W-1', lands_after: [dep('app/D-1', 'planned')] }], ...extra }));
+  const narrow = (): boolean => page.$('col-waiting').classList.contains('narrow');
+  assert.deepEqual([page.$('count-waiting').textContent, groups(page, 'waiting').at(-1), narrow()], ['3', 'Drafts 2 (folded)', false]);
+  // Each kind of plan alone keeps the usual width, a folded group too.
+  for (const plan of plans) {
+    tickets([plan, ...drafts]);
+    assert.deepEqual([page.$('count-waiting').textContent, narrow()], ['1', false], plan.ticket);
+  }
+  tickets(drafts);
+  assert.deepEqual([page.$('count-waiting').textContent, groups(page, 'waiting'), narrow()], ['0', ['Drafts 2 (folded)'], true]);
+  // Drafts open and closed.
+  groupHead(page, 'waiting:drafts').click();
+  assert.deepEqual([keys(page, 'waiting'), page.$('count-waiting').textContent, narrow()], [['app/D-1', 'app/D-2'], '0', false]);
+  groupHead(page, 'waiting:drafts').click();
+  assert.equal(narrow(), true);
+  // A chip of the job's page shows its draft until the Board is drawn again.
+  await visit(page, '#app/W-1');
+  lineOf(page.$('jhead'), 'waits')!.all().find((element) => element.classList.contains('dchip'))!.click();
   await page.flush();
-  assert.equal(page.$('ticket-confirm').hidden, true);
-  assert.deepEqual(sent(page), [['api/tickets/app/N-1/archive', '{}']]);
-  posts(page)[0]!.respond(200, { ok: true, result: { path: '.software-factory/archive/N-1.md', jobArchived: false } });
+  assert.deepEqual([page.document.activeElement!.dataset.key, narrow()], ['app/D-1', false]);
+  tickets(drafts);
+  assert.deepEqual([keys(page, 'waiting'), page.document.activeElement, narrow()], [[], groupHead(page, 'waiting:drafts'), true]);
+  // Queue open: also over a redraw. Closed again, and gone while it is open.
+  page.$('queue-toggle').click();
+  assert.equal(narrow(), false);
+  tickets(drafts);
+  assert.equal(narrow(), false);
+  page.$('queue-toggle').click();
+  assert.equal(narrow(), true);
+  page.$('queue-toggle').click();
+  tickets(drafts, { queue: null });
+  assert.deepEqual([page.$('qctl').hidden, narrow()], [true, true]);
+  // Nothing at all is narrow, too.
+  tickets([]);
+  page.$('queue-toggle').click();
+  assert.deepEqual([page.$('list-waiting').querySelectorAll('.grp').length, narrow()], [0, true]);
+  // Needs you is an empty column only once nothing waits.
+  const empty = (): boolean => page.$('col-you').classList.contains('empty');
+  assert.equal(empty(), true);
+  stream.emit('jobs', { jobs: [working, job('R-1', 'ready_for_human_review')], landings: [] });
+  assert.equal(empty(), false);
+  search(page, 'nothing matches');
+  assert.deepEqual([keys(page, 'you'), page.$('count-you').textContent, empty()], [[], '0 of 1', false]);
+});
+
+test('board client: before the tickets are known Waiting keeps its usual width, and before the coordinator\'s questions are Needs you keeps its room', async () => {
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: [], landings: [] } : path === 'api/coordinator' ? coordinatorState() : undefined));
+  page.location.hash = '#board';
+  page.document.dispatch('DOMContentLoaded');
   await page.flush();
-  assert.equal(page.$('toast-text').textContent, 'Archived app/N-1: .software-factory/archive/N-1.md.');
-  // Delete… of an expanded queued row: the confirmation, the focus on Cancel, which sends nothing.
-  card(page, 'app/T-1').click();
-  button(card(page, 'app/T-1'), 'Delete…')!.click();
-  const [hidden, title, text, ok] = confirmShown(page);
-  assert.deepEqual([hidden, title, ok], [false, 'Delete app/T-1?', 'Delete the ticket']);
-  assert.match(text, /^Deletes \.software-factory\/T-1\.md and its MR text\. Cannot be undone/);
-  assert.equal(page.document.activeElement, page.$('ticket-cancel'));
-  page.$('ticket-cancel').click();
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  stream.emit('jobs', { jobs: [], landings: [] });
+  const sizes = (): boolean[] => [page.$('col-waiting').classList.contains('narrow'), page.$('col-you').classList.contains('empty')];
+  assert.deepEqual(sizes(), [false, false]);
+  stream.emit('tickets', ticketsEvent([]));
+  assert.deepEqual(sizes(), [true, false]);
+  stream.emit('coordinator', {});
   await page.flush();
-  assert.deepEqual([page.$('ticket-confirm').hidden, posts(page).length], [true, 1]);
-  // Confirmed: one POST.
-  button(card(page, 'app/T-1'), 'Delete…')!.click();
-  page.$('ticket-ok').click();
-  page.$('ticket-ok').click();
-  await page.flush();
-  assert.deepEqual(sent(page).slice(1), [['api/tickets/app/T-1/delete', '{}']]);
+  assert.deepEqual(sizes(), [true, true]);
 });
 
 test('board client: Alt+Up / Alt+Down and drag and drop keep the global queue positions; under a filter or a search Alt moves a row to the position of the queued row shown above or below it', async () => {
@@ -1054,7 +1119,7 @@ test('board client: drag and drop posts api/queue/move once, before the row it l
   assert.equal(page.document.querySelectorAll('.dragging, .dropbefore').length, 0);
 });
 
-test('board client: the run queue in Waiting\'s header: "N of M running" opens the stepper, Hold or Release posting {} once without a question, the manual hold and the usage limit hold each on its own line, and the rules; all hidden without the queue', async () => {
+test('board client: the run queue in Waiting\'s header: "Queue" opens "N of M running" with the next ticket, the stepper, Hold or Release posting {} once without a question, the manual hold and the usage limit hold each on its own line, and the rules; all hidden without the queue', async () => {
   const tickets = [ticket('app/T-3', { queue_position: 1 })];
   const page = await openBoard([job('J-1', 'working')], tickets);
   const toggle = page.$('queue-toggle');
@@ -1067,10 +1132,14 @@ test('board client: the run queue in Waiting\'s header: "N of M running" opens t
   const stream = page.streams.at(-1)!;
   const queue = (extra: Record<string, unknown>): void => stream.emit('tickets', ticketsEvent(tickets, { queue: { ...QUEUE, ...extra } }));
   queue({});
-  assert.deepEqual([toggle.hidden, toggle.textContent, toggle.getAttribute('aria-expanded'), page.$('qctl').hidden], [false, '1 of 2 running', 'false', true]);
+  assert.deepEqual([toggle.hidden, toggle.textContent, toggle.getAttribute('aria-expanded'), page.$('qctl').hidden], [false, 'Queue', 'false', true]);
   toggle.click();
   assert.deepEqual([toggle.getAttribute('aria-expanded'), page.$('qctl').hidden, page.$('limVal').textContent], ['true', false, '2']);
-  assert.deepEqual([page.$('queue-hold').textContent, page.$('qstatus').className, page.$('qstatus').textContent, page.$('qlimit').hidden], ['Hold the queue', 'qstatus', '1 slot free · next: T-3', true]);
+  const running = (): string => page.$('qrunning').textContent;
+  assert.deepEqual([page.$('queue-hold').textContent, running(), page.$('qstatus').hidden, page.$('qlimit').hidden], ['Hold the queue', '1 of 2 running · next: T-3', true, true]);
+  queue({ max_running: 12, running: 2, next: { workspace: 'app', ticket: 'SF-12' } });
+  assert.deepEqual([toggle.textContent, running()], ['Queue', '2 of 12 running · next: SF-12']);
+  queue({});
   // The stepper: posted once, off until the answer.
   page.$('limUp').click();
   page.$('limUp').click();
@@ -1096,8 +1165,8 @@ test('board client: the run queue in Waiting\'s header: "N of M running" opens t
   assert.equal(page.$('toast-text').textContent, 'The queue is held: it starts nothing until you release it.');
   // Held by hand: its reason on the status line; the usage limit line stays hidden; Release posts once.
   queue({ held: true, hold_reason: 'checking the box' });
-  assert.deepEqual([toggle.textContent, page.$('queue-hold').textContent, page.$('qstatus').className, page.$('qstatus').textContent, page.$('qlimit').hidden],
-    ['1 of 2 running · held', 'Release the queue', 'qstatus held', 'Held by you: checking the box', true]);
+  assert.deepEqual([toggle.textContent, page.$('queue-hold').textContent, page.$('qstatus').hidden, page.$('qstatus').textContent, page.$('qlimit').hidden, running()],
+    ['Queue · held', 'Release the queue', false, 'Held by you: checking the box', true, '1 of 2 running · next: T-3']);
   page.$('queue-hold').click();
   page.$('queue-hold').click();
   await page.flush();
@@ -1107,13 +1176,13 @@ test('board client: the run queue in Waiting\'s header: "N of M running" opens t
   assert.equal(page.$('toast-text').textContent, 'The queue is released: it starts tickets again.');
   // Held by a usage limit only: its own line with the reset; the queue itself is not held by hand.
   queue({ limit_hold: { parked: 1, resets_at: '2026-11-05T01:00:00.000Z' } });
-  assert.deepEqual([toggle.textContent, page.$('queue-hold').textContent, page.$('qstatus').textContent, page.$('qlimit').hidden, page.$('qlimit').textContent],
-    ['1 of 2 running · held by a usage limit', 'Hold the queue', '1 slot free · next: T-3', false, 'Held by a usage limit until 03:00 (1 job parked)']);
+  assert.deepEqual([toggle.textContent, page.$('queue-hold').textContent, page.$('qstatus').hidden, running(), page.$('qlimit').hidden, page.$('qlimit').textContent],
+    ['Queue · held by a usage limit', 'Hold the queue', true, '1 of 2 running · next: T-3', false, 'Held by a usage limit until 03:00 (1 job parked)']);
   // Both holds, the limit reset: each line says its own.
   queue({ held: true, hold_reason: null, limit_hold: { parked: 2, resets_at: null } });
   assert.deepEqual([page.$('queue-hold').textContent, page.$('qstatus').textContent, page.$('qlimit').textContent], ['Release the queue', 'Held by you', 'The usage limit reset: Resume the parked jobs']);
   queue({ running: 2, next: null });
-  assert.equal(page.$('qstatus').textContent, '0 slots free · next: nothing ready');
+  assert.equal(running(), '2 of 2 running · next: nothing ready');
   // The rules: the queue's checked; a choice posts once; the same one nothing.
   queue({ on_limit: 'resume-only' });
   const rules = (): Array<[string, boolean]> => ['resume-then-queue', 'resume-only', 'wait'].map((rule) => [rule, page.$(`rule-${rule}`).checked]);
@@ -1317,6 +1386,88 @@ test('board client: the search finds keys and titles in any case; with a text, E
   assert.deepEqual([loaded.$('workspace-filter').value, loaded.$('board-search').value, keys(loaded, 'working')], ['', 'alpha', ['app/A-1']]);
 });
 
+const landingReads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/landings'));
+const SEARCHING = 'Searching the older landings and the archive…';
+const NOT_READ = 'Could not read the older landings and the archive. Retry';
+// The line that stands in for the search's answer, null once the answer is there.
+const searchLine = (page: Page): string | null => page.$('list-landed').all().find((element) => element.id === 'search-line')?.textContent ?? null;
+
+test('board client: a change of the archived plans drops the search\'s answer at once and asks again: a plan just archived is found and one just restored is gone, a late answer brings nothing back; a tickets event with the same archive and a redraw ask nothing', async () => {
+  const archived = (ticket: string) => ({ workspace: 'app', ticket, title: `Rose ${ticket}` });
+  const page = await openBoard([], [ticket('app/D-1', { draft: true, title: 'Rose D-1' })], { archived: [archived('A-1')], landings: [landing('app/L-1', new Date().toISOString(), { title: 'Rose L-1' })] });
+  const live = (rows: Ticket[], archive: string[]): void => page.streams.at(-1)!.emit('tickets', ticketsEvent(rows, { archived: archive.map(archived) }));
+  search(page, 'rose');
+  landingReads(page)[0]!.respond(200, { landings: [], archived: [archived('A-1')] });
+  await page.flush();
+  groupHead(page, 'landed:archive').click();
+  assert.deepEqual([keys(page, 'landed'), searchLine(page)], [['app/L-1', 'app/A-1'], null]);
+  live([ticket('app/D-1', { draft: true, title: 'Rose D-1' })], ['A-1']);
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app')] });
+  assert.deepEqual([landingReads(page).length, keys(page, 'landed')], [1, ['app/L-1', 'app/A-1']]);
+  // D-1 archived: the answer goes, the landings of today stay, and the same search is read again.
+  live([], ['A-1', 'D-1']);
+  assert.deepEqual([keys(page, 'landed'), searchLine(page), landingReads(page).map((request) => request.path)], [['app/L-1'], SEARCHING, ['api/landings?ws=&q=rose', 'api/landings?ws=&q=rose']]);
+  // A-1 restored before that answer comes: it is older than the change and brings A-1 back no more.
+  live([ticket('app/A-1', { title: 'Rose A-1' })], ['D-1']);
+  landingReads(page)[1]!.respond(200, { landings: [], archived: [archived('A-1'), archived('D-1')] });
+  await page.flush();
+  assert.deepEqual([keys(page, 'landed'), searchLine(page), landingReads(page).length], [['app/L-1'], SEARCHING, 3]);
+  landingReads(page)[2]!.respond(200, { landings: [], archived: [archived('D-1')] });
+  await page.flush();
+  assert.deepEqual([keys(page, 'landed'), searchLine(page)], [['app/L-1', 'app/D-1'], null]);
+  // Without a text there is nothing to ask.
+  search(page, '');
+  live([], []);
+  assert.equal(landingReads(page).length, 3);
+});
+
+test('board client: a failed read of the search shows nothing of its answer and one line with Retry, the Board\'s own landings stay; a redraw keeps the line and reads nothing; Retry asks for the same search and workspace; a late failure or answer of another text or workspace changes nothing', async () => {
+  const landings = [landing('app/L-1', new Date().toISOString(), { title: 'Rose L-1' }), landing('app/L-2', '2026-11-01T10:00:00.000Z', { title: 'Rose L-2' })];
+  const page = await openBoard([], [], { workspaces: [workspace('app'), workspace('web')], landings });
+  const answer = (ticket: string) => ({ landings: [], archived: [{ workspace: 'app', ticket, title: `Rose ${ticket}` }] });
+  const paths = (): string[] => landingReads(page).map((request) => request.path);
+  choose(page, 'app');
+  search(page, 'rose');
+  landingReads(page)[0]!.respond(500, '');
+  await page.flush();
+  assert.deepEqual([searchLine(page), keys(page, 'landed'), groups(page, 'landed')], [NOT_READ, ['app/L-1', 'app/L-2'], ['-', 'Earlier landings 1']]);
+  page.streams.at(-1)!.emit('jobs', { jobs: [job('W-1', 'working')], landings });
+  page.streams.at(-1)!.emit('tickets', ticketsEvent([]));
+  await page.flush();
+  assert.deepEqual([searchLine(page), paths()], [NOT_READ, ['api/landings?ws=app&q=rose']]);
+  // Retry: the line says that it reads and keeps the focus, which goes to the archive once it is found.
+  const retry = (): FakeElement => page.$('search-line').querySelector('button')!;
+  retry().focus();
+  retry().click();
+  assert.deepEqual([searchLine(page), paths(), page.document.activeElement], [SEARCHING, ['api/landings?ws=app&q=rose', 'api/landings?ws=app&q=rose'], page.$('search-line')]);
+  // An answer without its lists is no answer.
+  landingReads(page)[1]!.respond(200, { landings: [] });
+  await page.flush();
+  assert.deepEqual([searchLine(page), page.document.activeElement], [NOT_READ, retry()]);
+  retry().click();
+  landingReads(page)[2]!.respond(200, answer('A-1'));
+  await page.flush();
+  assert.deepEqual([searchLine(page), groups(page, 'landed').at(-1), page.document.activeElement], [null, 'From the archive 1 (folded)', groupHead(page, 'landed:archive')]);
+  groupHead(page, 'landed:archive').click();
+
+  // Another workspace, then another text, while a read is out: only the newest one counts.
+  choose(page, '');
+  search(page, 'rose a');
+  assert.deepEqual(paths().slice(3), ['api/landings?ws=&q=rose', 'api/landings?ws=&q=rose+a']);
+  landingReads(page)[3]!.respond(500, '');
+  await page.flush();
+  assert.equal(searchLine(page), SEARCHING);
+  landingReads(page)[4]!.respond(200, answer('A-2'));
+  await page.flush();
+  assert.deepEqual([searchLine(page), keys(page, 'landed')], [null, ['app/A-2']]);
+  // Another text after a failure asks by itself.
+  search(page, 'rose');
+  landingReads(page)[5]!.respond(500, '');
+  await page.flush();
+  search(page, 'rose l');
+  assert.deepEqual([searchLine(page), paths().length], [SEARCHING, 7]);
+});
+
 // A Date whose now the test moves (offset ms ahead of the real clock).
 function shiftedDate(clock: { offset: number }): DateConstructor {
   return class ShiftedDate extends Date {
@@ -1478,10 +1629,6 @@ test('board client: a row out of the queue opens its plan as a full page, read f
   page.$('ticket').querySelector('[data-back]')!.click();
   assert.deepEqual([page.$('ticket').hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
   assert.equal(page.document.activeElement, card(page, 'app/T-2'));
-  // Open the plan does the same.
-  button(card(page, 'app/T-2'), 'Open the plan')!.click();
-  await page.flush();
-  assert.deepEqual([page.$('ticket').hidden, page.location.hash], [false, '#app/T-2/ticket']);
 });
 
 test('board client: a job card opens the job as a full page, following it on the stream; its crumb Board and Escape go back, the focus on the card', async () => {
@@ -1615,8 +1762,7 @@ test('board client: Escape on a job screen goes to its Stream, from the Stream t
   assert.equal(page.document.activeElement, card(page, 'app/T-2'));
   page.key('Enter');
   assert.deepEqual([card(page, 'app/T-2').getAttribute('aria-expanded'), page.document.activeElement], ['true', card(page, 'app/T-2')]);
-  button(card(page, 'app/T-2'), 'Open the plan')!.click();
-  await page.flush();
+  await visit(page, planLink(page, 'app/T-2')!.getAttribute('href')!);
   assert.deepEqual([page.$('ticket').hidden, page.location.hash], [false, '#app/T-2/ticket']);
   // Escape on the planned ticket page: the board again, the focus on the row.
   page.key('Escape');
@@ -2057,7 +2203,7 @@ const visit = async (page: Page, hash: string): Promise<void> => {
 };
 const WORKLOG = (on: boolean) => ({ open: [], history: [], settings: { on, command: '/opt/propose.sh', day_minutes: 450, command_ok: true, command_problem: null } });
 
-test('board client: every page is named in the top bar, the page select and the browser\'s tab: its entry marked, or none; a page without an entry of its own is a line that cannot be chosen; the choice of a workspace stands on the Board, Stats and Workflows only; the menu marks Workflows also for Workflow settings', async () => {
+test('board client: every page is named in the top bar, the page select and the browser\'s tab: its entry marked, or none; a page without an entry of its own is a line that cannot be chosen; the choice of a workspace stands on the Board, Stats and Workflows only, the search on the Board alone; the menu marks Workflows also for Workflow settings', async () => {
   const jobs = [job('T-1', 'ready_for_human_review')];
   const page = await openBoard(jobs, [ticket('app/T-2')], { answers: { 'api/worklog': () => WORKLOG(true) } });
   const pages = page.$('page-select');
@@ -2080,6 +2226,7 @@ test('board client: every page is named in the top bar, the page select and the 
   ] as const) {
     await visit(page, hash);
     assert.deepEqual([page.location.hash, marked(), selectShown(page), page.document.title, page.$('workspace-filter').hidden, page.$('board-count').textContent], [hash, [entry], shown, `(1) ${name} · Software Factory`, !filter, '1'], hash);
+    assert.equal(page.$('board-search').hidden, hash !== '#board', hash);
     assert.equal(bar.parentElement, page.document.body, hash);
     const items = page.$('settings-menu').querySelectorAll('[aria-current]').map((item) => [item.dataset.page, item.getAttribute('aria-current')]);
     assert.deepEqual(items, entry !== 'open-settings' ? [] : [[hash === '#workflow' ? 'workflows' : hash.slice(1), 'true']], hash);
@@ -2183,7 +2330,8 @@ test('board client: a redraw keeps the open menu, its focus and the options of b
   await redraw();
   assert.deepEqual([page.$('settings-menu').hidden, page.document.activeElement], [false, menuItem(page, 'worklog')]);
   assert.deepEqual(options().map((option, index) => option === before[index]), before.map(() => true));
-  assert.equal(page.$('workspace-filter').children[1]!.textContent, 'app (2)');
+  // The workspaces stand there by their names alone.
+  assert.deepEqual(page.$('workspace-filter').children.map((option) => option.textContent), ['All workspaces', 'app', 'web']);
   for (const id of ['workspace-filter', 'page-select']) {
     page.$(id).focus();
     await redraw();

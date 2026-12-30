@@ -82,7 +82,7 @@ export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | '
   | 'handover' | 'takeback' | 'handedDone' | 'markMerged' | 'checkHandedOver' | 'mergeRequestView' | 'saveMr' | 'resetMr'
   | 'sendLastReview' | 'dismissLastReview' | 'confirmScreenshots' | 'confirmDecisionBatch'>;
 
-export type DashboardSetup = Pick<Setup, 'workspaces' | 'addWorkspace' | 'editWorkspace' | 'workspaceSettings' | 'handoffOf' | 'saveDigestSettings' | 'removeWorkspace' | 'tickets' | 'jobDependencies' | 'chains' | 'createTicket' | 'archiveTicket' | 'restoreTicket' | 'deleteTicket' | 'setTicketOwner' | 'archivedTickets' | 'taskText' | 'taskTitle'
+export type DashboardSetup = Pick<Setup, 'workspaces' | 'addWorkspace' | 'editWorkspace' | 'workspaceSettings' | 'handoffOf' | 'saveDigestSettings' | 'removeWorkspace' | 'tickets' | 'jobDependencies' | 'chains' | 'createTicket' | 'archiveTicket' | 'restoreTicket' | 'deleteArchivedTicket' | 'setTicketOwner' | 'archivedTickets' | 'searchArchivedTickets' | 'taskText' | 'taskTitle'
   | 'taskFile' | 'saveTask' | 'addAttachment' | 'removeAttachment' | 'readAttachment' | 'setPlanningChat' | 'planningOf' | 'approvePlan' | 'refreshPlan'
   | 'deliveryWorkspace' | 'dependencyStates'>;
 
@@ -118,6 +118,7 @@ const NO_SETUP: DashboardSetup = {
   jobDependencies: async () => [],
   chains: async () => [],
   archivedTickets: async () => [],
+  searchArchivedTickets: async () => [],
   taskTitle: async () => null,
   taskText: unavailable,
   taskFile: unavailable,
@@ -126,7 +127,7 @@ const NO_SETUP: DashboardSetup = {
   refreshPlan: unavailable,
   archiveTicket: unavailable,
   restoreTicket: unavailable,
-  deleteTicket: unavailable,
+  deleteArchivedTicket: unavailable,
   setTicketOwner: unavailable,
   setPlanningChat: unavailable,
   planningOf: async () => ({ owner: 'chatgpt', planning_chat: null }),

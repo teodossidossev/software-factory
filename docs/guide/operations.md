@@ -352,9 +352,11 @@ vision, so the copy says whether there is one. To move it into the workspace's r
   minutes: its merge request merged on the Git host (with a host token; `GET` requests only), or,
   for a pushed job, its commit in `origin/<base>` after a fetch of the base. There is no prune command:
   delete old archived job directories by hand when you no longer want them.
-- **Tickets**: *Archive* in a Queue card's ⋯ menu (or on a Done card) moves the Task file and its
-  images to `.software-factory/archive/`; *Delete…* (in the card's ⋯ menu or the Archived drawer)
-  removes them.
+- **Tickets**: *Archive…* in the menu Ticket ▾ on the plan's own page moves the Task file and its
+  images to `.software-factory/archive/`, and so does Archive on a Done card. To delete a plan that never
+  landed, archive it, find it with the Board's search under *From the archive*, open it and press
+  *Delete…*. It removes what stands in the archive, and only while no plan with this number stands
+  outside it.
 - **Branches**: `sf mr merge` and *Merge…* delete the merged branch on `origin`. Delete merged
   branches in your checkout, and on `origin` after a merge on the host, as usual. Restart deletes
   the old job's branch only when it has no commits and was never pushed.

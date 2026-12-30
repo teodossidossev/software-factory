@@ -295,7 +295,7 @@ The queue never stops a job, but a queued ticket may wait. Its card says why:
 | Queue held: `<reason>` | `sf queue release`, or the board. |
 | Queue held: usage limit, resets at 03:00 | Wait, or resume or abort the parked jobs; `sf queue release` does not end this hold. |
 | Queue held: usage limit reset, resume the parked jobs | Resume them (*Resume*), then release the queue. |
-| N running · 0 slots free | Wait, or `sf queue limit <N>`. |
+| N of N running · next: `APP-12` (inside Waiting's *Queue* on the Board) | Every slot is taken. Wait, or raise the limit there or with `sf queue limit <N>`. |
 | start failed (fetch_failed); next try HH:MM | Nothing: the queue's start could not fetch the base, and the ticket keeps its place; the queue tries again 5 minutes later, then 10, then every 15. `sf queue remove` stops it. |
 | Start failed: `<message>` | The queue's start was refused (`task_draft`, `branch_exists`, `base_not_found`, …); the ticket left the queue. Fix the cause and add it again. |
 

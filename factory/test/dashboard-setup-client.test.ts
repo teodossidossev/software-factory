@@ -2696,6 +2696,54 @@ test('setup client: an archived Task opens from the board search in the drawer, 
   assert.equal(posts(page).length, 3);
 });
 
+test('setup client: a draft that never ran is found by the search, archived from its page and found again under From the archive by the same search; Delete… there asks first and sends one request; its refusal shows and the panel stays with both buttons on', async () => {
+  const row = ticket('app/T-4', { draft: true, title: 'Plant a rose' });
+  const page = await openPage([], [workspace('app')], [row]);
+  const reads = (): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/landings?'));
+  page.$('board-search').value = 'rose';
+  page.$('board-search').dispatch('input');
+  await page.flush();
+  reads()[0]!.respond(200, { landings: [], archived: [] });
+  await openTaskOf(page, 'app/T-4', row);
+  assert.deepEqual([page.$('ticket').hidden, page.location.hash], [false, '#app/T-4/ticket']);
+  page.$('ticket').querySelector('[data-tk="menu"]')!.click();
+  named(page.$('ticket').querySelector('.tk-menu')!, 'Archive…').click();
+  assert.deepEqual([page.$('ticket-confirm-title').textContent, posts(page).length], ['Archive T-4?', 0]);
+  page.$('ticket-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page).map((request) => [request.path, request.body]), [['api/tickets/app/T-4/archive', '{}']]);
+  posts(page)[0]!.respond(200, { ok: true, result: { path: '.software-factory/archive/T-4.md', jobArchived: false } });
+  // The archive in the live list: the search in the field is read again and finds it.
+  const archived = { workspace: 'app', ticket: 'T-4', title: 'Plant a rose' };
+  page.streams.at(-1)!.emit('tickets', { tickets: [], archived: [archived] });
+  await page.flush();
+  assert.deepEqual([page.$('board').hidden, page.$('board-search').value], [false, 'rose']);
+  assert.deepEqual(reads().map((request) => request.path), ['api/landings?ws=&q=rose', 'api/landings?ws=&q=rose']);
+  reads()[1]!.respond(200, { landings: [], archived: [archived] });
+  await page.flush();
+  page.$('list-landed').querySelector('[data-group="landed:archive"]')!.click();
+  page.$('list-landed').querySelectorAll('.card').find((card) => card.dataset.task === 'app/T-4')!.click();
+  await page.flush();
+  assert.equal(page.$('drawer').hidden, false);
+
+  // Cancel sends nothing.
+  page.$('task-delete').click();
+  assert.deepEqual([page.$('ticket-confirm').hidden, page.$('ticket-confirm-title').textContent], [false, 'Delete app/T-4?']);
+  page.$('ticket-cancel').click();
+  await page.flush();
+  assert.deepEqual([page.$('ticket-confirm').hidden, posts(page).length, page.$('drawer').hidden], [true, 1, false]);
+  // Confirmed: one request, which the server refuses.
+  page.$('task-delete').click();
+  page.$('ticket-ok').click();
+  page.$('ticket-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page).slice(1).map((request) => [request.path, request.body]), [['api/tickets/app/T-4/delete', '{}']]);
+  posts(page)[1]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'The plan was restored.' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'ticket_exists: The plan was restored.');
+  assert.deepEqual([page.$('drawer').hidden, page.$('task-restore').disabled, page.$('task-delete').disabled], [false, false, false]);
+});
+
 // The tickets payload's run queue, two slots and nothing running.
 const QUEUE = { max_running: 2, running: 0, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null };
 
@@ -2720,9 +2768,8 @@ test('setup client: a queued ticket\'s Start now… posts {} once for its ticket
   assert.equal(posts(page).length, 1);
   assert.deepEqual([posts(page)[0]!.path, posts(page)[0]!.body, posts(page)[0]!.headers['content-type']], ['api/tickets/app/T-6/start', '{}', 'application/json']);
   assert.match(page.$('toast-text').textContent, /^Starting app\/T-6/);
-  // The ticket's action buttons are off while its request is out (Open the plan, a read, still
-  // opens its page); another ticket's are not.
-  assert.deepEqual(buttons(card('app/T-6')).filter((button) => !button.disabled).map((button) => button.textContent), ['Open the plan']);
+  // The ticket's action buttons are off while its request is out; another ticket's are not.
+  assert.deepEqual(buttons(card('app/T-6')).map((button) => [button.textContent, button.disabled]), [['Start now…', true], ['Remove from queue…', true]]);
   assert.equal(start('app/T-7').disabled, false);
   posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-6', branch: 'T-6-demo', state: 'starting' } });
   await page.flush();

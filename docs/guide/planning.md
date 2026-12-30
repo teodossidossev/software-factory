@@ -135,7 +135,7 @@ Then, for every ticket:
    under Drafts. If you choose a workflow other than the workspace's default, the skeleton names
    it in `workflow:`. That choice carries into the finished Task unless the planner writes a
    different one.
-4. Open Drafts and press its **Open the plan**: the planned ticket's page. Press **Plan ↗** in its
+4. Open Drafts and click its row: the planned ticket's page opens. Press **Plan ↗** in its
    Planning block: a new tab opens ChatGPT with the first message filled in (the connector,
    `guide`, the ticket, the workspace, your words, the names of the images, and what to do). Press
    Enter if it is not sent by itself. (When the message is too long for a link, **Plan** copies it

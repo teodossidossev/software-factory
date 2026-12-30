@@ -78,10 +78,11 @@ body:has(> .topbar[inert])::after { content: ""; position: fixed; inset: 0 0 aut
 
 /* Board */
 #board { padding-block: 0 72px; }
-/* The board's four columns side by side; an empty one shrinks to its name and 0. */
+/* The board's four columns side by side; an empty one shrinks to its name and 0, and Waiting to a
+   narrow column while it shows closed Drafts at most. */
 .cols { display: flex; gap: 12px; padding-block: 12px 16px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); align-items: flex-start; }
 .col { min-width: 0; flex: 1 1 0; display: grid; gap: 8px; }
-.col.empty { flex: 0 0 auto; }
+.col.empty:not(.waiting) { flex: 0 0 auto; }
 .colhead { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-height: 30px; }
 .col h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0; display: flex; gap: 6px; align-items: baseline; white-space: nowrap; }
 .col h2 .n { font-variant-numeric: tabular-nums; text-transform: none; }
@@ -627,12 +628,11 @@ ul.attention .proof.accepted { color: var(--fg); }
 .card.dragging { opacity: .4; }
 .card.dropbefore { box-shadow: 0 -3px 0 var(--accent); }
 .card .waits { font-size: 12px; color: var(--warn); }
-/* The board's search above the columns, the groups of a column (a folding heading with its count,
+/* The board's search in the bar, the groups of a column (a folding heading with its count,
    or a plain label), Show N more, the Waiting header's run queue, the cards' step and thin
    progress, the Needs you cards (the user's ring dot, the waiting age, what the card says) and the
    Landed today header with Zen at its right end. */
-.bbar { display: flex; gap: 8px; align-items: center; padding: 12px max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); }
-.bsearch { height: 32px; width: min(420px, 100%); min-width: 0; padding: 0 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--panel); color: var(--fg); font: 13px var(--sans); }
+.bsearch { height: 32px; width: 200px; min-width: 0; padding: 0 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--panel); color: var(--fg); font: 13px var(--sans); }
 .bsearch:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .grp { display: grid; gap: 6px; min-width: 0; }
 .grphead { all: unset; cursor: pointer; display: inline-flex; gap: 6px; align-items: baseline; font-size: 12px; font-weight: 600; color: var(--muted); border-radius: 4px; }
@@ -650,6 +650,10 @@ ul.attention .proof.accepted { color: var(--fg); }
 .qsum:hover { color: var(--fg); border-color: var(--border-strong); }
 .qsum:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .qsum.held { color: var(--warn); border-color: var(--warn); }
+/* A queued row's ticket number leads to its plan. It has the look of a key until it is pointed at. */
+.card a.key { color: inherit; text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+.card a.key:hover { color: var(--accent); text-decoration-color: currentColor; }
+.card a.key:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 .card .step { font-size: 12px; color: var(--fg); overflow-wrap: anywhere; }
 .card .step b { color: var(--a-impl); }
 .card progress.thin { appearance: none; width: 100%; height: 3px; border: 0; border-radius: 2px; background: var(--border); overflow: hidden; }
@@ -784,6 +788,11 @@ button.tag:hover { border-color: var(--accent); }
 .card[data-question] { cursor: default; }
 @media (min-width: 1024px) {
   .col.you:not(.empty) { flex-grow: 1.5; }
+  /* Narrow, Waiting leaves its room to Needs you: Working and Landed today keep the width that they have
+     beside a wide one, a share of the row without its three gaps. An empty Needs you leaves it to them. */
+  .col.waiting.narrow { flex: 0 0 138px; }
+  .col.waiting.narrow .qsum { white-space: normal; border-radius: 12px; }
+  .cols:has(> .waiting.narrow):has(> .you:not(.empty)) > :is(.working, .landed):not(.empty) { flex: 0 0 calc((100% - 36px) / 4.5); }
 }
 
 /* Workspaces and dependencies on the board, and the cards that fit their column (the
@@ -1754,7 +1763,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 /* A tablet: the board's columns two by two, Needs you and Working first. */
 @media (max-width: 1023px) {
   .cols { flex-wrap: wrap; }
-  .col, .col.empty { flex: 1 1 calc(50% - 6px); }
+  .col, .col.empty:not(.waiting) { flex: 1 1 calc(50% - 6px); }
   .col.you { order: -2; } .col.working { order: -1; }
 }
 /* A phone: one list, the top bar scrolls away, the header's whole title and full-width switch, the
@@ -1764,7 +1773,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .kbd { display: none; }
   /* One list that does not wrap: each column is as high as what stands in it. */
   .cols { flex-flow: column nowrap; align-items: stretch; }
-  .col, .col.empty { flex: 0 0 auto; }
+  .col, .col.empty:not(.waiting) { flex: 0 0 auto; }
   /* Relative, not static: the bar's layer over the page holds here too. */
   .topbar { position: relative; }
   .seg2 { flex-wrap: wrap; max-width: 100%; }
@@ -1792,7 +1801,7 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .switch button, .seg2 button { display: inline-flex; align-items: center; min-height: 44px; }
   .st-warnline, .wp-value, .fm .fm-pick, .fm .fm-back, .fm-other input, .ws-skill { min-height: 44px; }
   .stepper button { width: 44px; line-height: 44px; }
-  .step-file .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+  .step-file .linkish, #search-line .linkish { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"] { min-height: 44px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }
@@ -1804,10 +1813,10 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 }
 
 /* What stands in the top bar (web/header.ts): the name, the pages as links, Settings and its menu,
-   the health dot, the workspace select and New ticket in one 48 px row; below 1100 px the links go
-   and a second row holds the page select and the workspace select, half the width each, or the page
-   select alone where the workspace is no choice; below 420 px the name keeps its icon only. Nothing
-   in it scrolls sideways. */
+   the health dot, the Board's search, the workspace select and New ticket in one 48 px row; below
+   1100 px the links go and a second row holds the page select and the workspace select, half the width
+   each, or the page select alone where the workspace is no choice, and the search has a third row;
+   below 420 px the name keeps its icon only. Nothing in it scrolls sideways. */
 /* New ticket while its page is open: marked like a chosen entry, with the line of the other entries. */
 .topbar .btn.primary[aria-current="page"] { background: var(--selected); color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
 .topbar .brand { margin: 0; display: inline-flex; gap: 8px; align-items: center; font-size: 15px; font-weight: 700; white-space: nowrap; }
@@ -1834,13 +1843,19 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .hbreak { display: block; flex-basis: 100%; height: 0; margin-bottom: -8px; order: 1; }
   #page-select { display: block; }
   .hselect { order: 2; flex: 1 1 0; max-width: none; }
+  .bsearch { order: 3; flex: 1 1 100%; }
 }
-/* From 1100 px one row whatever the names: the workspace select and the words about the factory's
-   health shrink. */
+/* From 1100 px one row whatever the names: the search, the workspace select and the words about the
+   factory's health shrink. */
 @media (min-width: 1100px) {
   .topbar { flex-wrap: nowrap; }
-  .topbar > :not(.hselect, .hwrap, .hgap) { flex: none; }
-  .hselect { flex: 0 1 auto; }
+  .topbar > :not(.hselect, .bsearch, .hwrap, .hgap) { flex: none; }
+  .hselect, .bsearch { flex: 0 1 auto; }
+}
+/* A wide touchscreen: less padding around the 44 px targets keeps the row at 48 px. */
+@media (min-width: 1100px) and (hover: none) {
+  .topbar { padding-block: calc(2px + env(safe-area-inset-top, 0px)) 2px; }
+  .topbar .tabs { margin-block: -2px; }
 }
 @media (max-width: 419px) { .topbar .brand .bname { display: none; } }
 

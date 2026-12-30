@@ -289,7 +289,7 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
 export type SetupCall = ['saveTask', string, string, string, string] | ['addWorkspace', string, string] | ['addWorkspace', string, string, AddWorkspaceOptions] | ['removeWorkspace', string] | ['createTicket', TicketInput]
   // The Workspaces dialog's Edit and the Morning digest section (SF-103).
   | ['editWorkspace', string, Omit<WorkspaceEdit, 'read_checkout'> & { path?: string }] | ['saveDigestSettings', { times?: string[]; weekdays_only?: boolean; language?: string }]
-  | ['archiveTicket', string, string] | ['restoreTicket', string, string] | ['deleteTicket', string, string] | ['setTicketOwner', string, string, TicketOwner]
+  | ['archiveTicket', string, string] | ['restoreTicket', string, string] | ['deleteArchivedTicket', string, string] | ['setTicketOwner', string, string, TicketOwner]
   // A ticket's planning chat link (SF-208).
   | ['setPlanningChat', string, string, string | null]
   // A ticket's images (SF-064): the upload's bytes as hex and its name (null without one).
@@ -313,6 +313,8 @@ export interface FakeSetup extends DashboardSetup {
   settings: Awaited<ReturnType<DashboardSetup['workspaceSettings']>>;
   // What the next change answers: a value, an error to throw, or a function.
   answer: unknown;
+  // Why the search cannot read the archive, null while it can. The live listing never fails.
+  archiveFailure: Error | null;
   // The images readAttachment serves (SF-064), by "<ws>/<ticket>/<name>"; a missing one is
   // attachment_missing.
   images: Map<string, { type: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; data: Buffer }>;
@@ -342,6 +344,7 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
     calls: [],
     settings: { handoff_default: 'checkout', digest: { times: ['08:00'], weekdays_only: true, language: 'English' } },
     answer: undefined,
+    archiveFailure: null,
     images: new Map(),
     chats: new Map(),
     addAttachment: (workspace, ticket, data, name) => reply(['addAttachment', workspace, ticket, Buffer.from(data).toString('hex'), name ?? null], { name: name ?? '1.png', bytes: data.byteLength, type: 'image/png' }),
@@ -389,9 +392,15 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
     jobDependencies: async () => fake.rows.jobDependencies,
     chains: async () => fake.rows.chains,
     archivedTickets: async () => fake.rows.archived,
+    searchArchivedTickets: async (only) => {
+      if (fake.archiveFailure !== null) {
+        throw fake.archiveFailure;
+      }
+      return fake.rows.archived.filter((row) => only === null || row.workspace === only);
+    },
     archiveTicket: (workspace, ticket) => reply(['archiveTicket', workspace, ticket], { workspace, ticket, path: `.software-factory/archive/${ticket}.md`, jobArchived: false }),
     restoreTicket: (workspace, ticket) => reply(['restoreTicket', workspace, ticket], { workspace, ticket, path: `.software-factory/${ticket}.md` }),
-    deleteTicket: (workspace, ticket) => reply(['deleteTicket', workspace, ticket], { workspace, ticket, deleted: [`.software-factory/${ticket}.md`], jobArchived: false }),
+    deleteArchivedTicket: (workspace, ticket) => reply(['deleteArchivedTicket', workspace, ticket], { workspace, ticket, deleted: [`.software-factory/archive/${ticket}.md`], jobArchived: false }),
     // The ticket page's switch: by default the listed row (or a new one) with the new owner.
     setTicketOwner: (workspace, ticket, owner) => {
       const row = fake.rows.tickets.find((each) => each.workspace === workspace && each.ticket === ticket) ?? ticketRow(workspace, ticket);

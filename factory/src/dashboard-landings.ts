@@ -64,7 +64,7 @@ interface Listing {
   finished: boolean;
 }
 
-type LandingsSetup = Pick<DashboardSetup, 'taskTitle' | 'archivedTickets'>;
+type LandingsSetup = Pick<DashboardSetup, 'taskTitle' | 'searchArchivedTickets'>;
 
 const parsed = (time: string | null): number => (time === null ? Number.NaN : Date.parse(time));
 
@@ -128,6 +128,7 @@ export class Landings {
 
   // Keep Tasks with landed runs out of the archived results, even if their landing is recent.
   // Search returns only older or undated landings because the Board already shows recent ones.
+  // An archive that cannot be read fails the whole search, so that no answer looks complete without it.
   async search(setup: LandingsSetup, workspace: string | null, q: string): Promise<LandingSearch> {
     if (q === '') {
       return { landings: [], archived: [] };
@@ -142,7 +143,7 @@ export class Landings {
     const found = titled.filter(({ run, title }) => matches(run.workspace, run.ticket, title));
     const landings = (await this.#rows(found.map(({ run }) => run), setup, new Map(found.map(({ run, title }) => [run, title])))).sort(newestFirst);
     const landed = new Set(runs.map((run) => `${run.workspace}/${run.ticket}`));
-    const archived = (await setup.archivedTickets()).filter((row) => !landed.has(`${row.workspace}/${row.ticket}`) && matches(row.workspace, row.ticket, row.title));
+    const archived = (await setup.searchArchivedTickets(workspace)).filter((row) => !landed.has(`${row.workspace}/${row.ticket}`) && matches(row.workspace, row.ticket, row.title));
     return { landings, archived };
   }
 

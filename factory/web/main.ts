@@ -64,7 +64,11 @@ function openStream(): void {
     const data = payload<TicketsPayload>(message.data);
     state.tickets = data.tickets;
     state.loadFailed.delete('tickets');
-    state.archived = Array.isArray(data.archived) ? data.archived : [];
+    const archived = Array.isArray(data.archived) ? data.archived : [];
+    if (JSON.stringify(archived) !== JSON.stringify(state.archived)) {
+      dropSearchAnswer();
+    }
+    state.archived = archived;
     state.jobLandsAfter = Array.isArray(data.job_lands_after) ? data.job_lands_after : [];
     state.chains = Array.isArray(data.chains) ? data.chains : [];
     state.queue = data.queue !== null && typeof data.queue === 'object' ? data.queue : null;

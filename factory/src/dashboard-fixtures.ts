@@ -237,8 +237,13 @@ const WAITING_PLAN: TicketRow = {
   workflow: 'symphony',
 };
 
+// The search for "garden" finds no other plan in Waiting, so the column is narrow there.
+const GARDEN_DRAFT: TicketRow = {
+  ...PLANNED, ticket: 'SF-44', title: 'Plant a rose in the garden', draft: true, conversation: { message: 'Plan SF-44.', url: null }, check: null,
+};
+
 const TICKETS: TicketsPayload = {
-  tickets: [NEEDS_YOU, QUEUED, WAITING_PLAN], archived: [], job_lands_after: [], chains: [],
+  tickets: [NEEDS_YOU, QUEUED, WAITING_PLAN, GARDEN_DRAFT], archived: [], job_lands_after: [], chains: [],
   queue: { max_running: 3, running: 1, queued_total: 2, held: false, hold_reason: null, next: { workspace: WS, ticket: QUEUED.ticket }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
 };
 

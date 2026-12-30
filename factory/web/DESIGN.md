@@ -140,8 +140,10 @@ Label example:
 - `#workflow` and the addresses under it open the settings of a workspace's default and the shared
   settings. That page belongs to Workflows. It is called by what it holds, "Classic in garden-app" or
   "Shared settings", in its title, its crumbs, the browser's tab, the select of the narrow bar and every link to
-  it. The entry Workflows is marked while it is open. Before the default is known the name is "Default workflow
-  in garden-app". Until a step is chosen, the panel beside the rail lists the steps where the user acts.
+  it. The entry Workflows is marked while it is open. The name follows the default that is saved, not one that
+  waits to be saved. Before the default is known the name is "Default workflow in garden-app", and before a
+  workspace is known "Workflow settings". Until a step is chosen, the panel beside the rail lists the steps where
+  the user acts.
 - `#workflows?ws=<workspace>&id=<id>` opens one workflow to read. That page belongs to Workflows too and
   changes nothing. Its title is the workflow's name, also in the browser's tab. Its crumbs are
   "Workflows › Symphony", and the select of the narrow bar shows that line. The workspace and the
@@ -365,6 +367,8 @@ Label example:
   the fields scroll.
 - The workflows and the planners are rows of short choices, and only the chosen one is described. One workflow
   that is the only one stands as plain text. A workflow that cannot be used says why.
+- The hint of the key says “This is the next free one.” while the suggested key stands in the field, otherwise how
+  a key looks.
 - What follows is explained once, under “What happens next”, with one link that has the name of the page it opens.
 - The page of a plan has its steps in one row at the head, in the Board's words: Draft, Checked, Waiting, Working.
   “Add to queue” and “Remove from queue” stand at Waiting. The saved points stand in the head.
@@ -389,7 +393,9 @@ Label example:
 - The job view stays full width with one chronological Stream. All that stands between the head and the row for
   messages scrolls as one page. It opens at its end while the job works, at the decision when the job waits for
   one, otherwise at the top. A reader who scrolled away keeps the place, and a button “New entries” leads to what
-  came since. The row for messages is one line at the lower edge and opens for writing.
+  came since. The row for messages is one line at the lower edge and opens for writing. What the reader does
+  first, a scroll, a key or a click into a field, cancels the move at the opening. Below 768 px only the first row
+  of the head and the tabs stay in sight, and the steps and the facts scroll away with the record.
 - The Stream shows the work, the decisions and the outcomes. What the factory notes for itself shows only with
   “Show everything”: the tools and their output, tokens, sessions, lists of skills, notifications and plain
   changes of state.

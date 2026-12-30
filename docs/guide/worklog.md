@@ -180,6 +180,10 @@ does (`SF_STATE_DIR`, `SF_CONFIG_DIR`, the XDG defaults).
   `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/**/*.jsonl`. Subagents, tool results, the factory's
   jobs and every `claude -p` run (the worklog scripts' own included) do not count.
 
+The records of the chats and of the jobs are read line by line, so their size does not matter. A single line that
+is longer than a string can be in Node (about 512 MB) is left out without a message, with what it holds; the lines
+before and after it count.
+
 A signal counts for each ticket key in its branch name, commit message, job or message. A commit
 keeps the key of the branch it was made on after that branch is merged, whatever other branches
 reach it; the commits a branch started from are not its own. This holds for remote branches too:

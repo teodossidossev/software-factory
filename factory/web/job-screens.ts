@@ -444,13 +444,12 @@ function diffHtml(f: DiffFile): HTMLElement {
 function visibleFiles(): { all: ListedFile[]; files: ListedFile[] } { const all = changeSet(ui.cx.view); const q = ui.cx.q.toLowerCase(); return { all, files: q ? all.filter((f) => f.path.toLowerCase().includes(q)) : all }; }
 type TreeRow =
   | { id: string; type: 'dir'; path: string; name: string; depth: number; count: number; parent: string | null; open: boolean }
-  | { id: string; type: 'file'; f: ListedFile; depth: number; parent?: string | null };
+  | { id: string; type: 'file'; f: ListedFile; depth: number; parent: string | null };
 interface TreeDir {
   dirs: Map<string, TreeDir>;
   files: ListedFile[];
 }
 function treeRows(files: ListedFile[]): TreeRow[] {
-  if (ui.cx.flat) return files.map((f): TreeRow => ({ id: 'f:' + f.path, type: 'file', f, depth: 0 }));
   const root: TreeDir = { dirs: new Map(), files: [] };
   for (const f of files) { const parts = f.path.split('/'); let n = root; for (const p of parts.slice(0, -1)) { let c = n.dirs.get(p); if (c === undefined) { c = { dirs: new Map(), files: [] }; n.dirs.set(p, c); } n = c; } n.files.push(f); }
   const count = (n: TreeDir): number => n.files.length + [...n.dirs.values()].reduce((s, c) => s + count(c), 0);
@@ -480,11 +479,10 @@ function rowHtml(r: TreeRow): HTMLElement {
     row.setAttribute('aria-expanded', String(r.open));
     row.append(el('span', 'tw', r.open ? '▾' : '▸'), el('span', 'ic', '▤'), el('span', 'nm', r.name), el('span', 'cnt', String(r.count)));
   } else {
-    const f = r.f, [dir, name] = splitPath(f.path);
+    const f = r.f, [, name] = splitPath(f.path);
     row = button(`trow vcs-${f.status}${cur ? ' sel' : ''}`, '', { trow: r.id });
     row.setAttribute('title', `${f.path} (${f.status})`);
     row.append(el('span', 'tw'), el('span', 'lt', LETTER[f.status] ?? 'M'), el('span', 'nm', name));
-    if (ui.cx.flat) row.append(el('span', 'dn', dir));
     if (f.unavailable) row.append(el('span', 'tag', 'unavailable'));
     else if (f.binary) row.append(el('span', 'tag', 'binary'));
     const cnt = el('span', 'cnt');
@@ -612,28 +610,16 @@ function renderChanges(focusTree?: boolean): void {
     q.type = 'search';
     q.setAttribute('placeholder', 'Filter files (/)');
     q.setAttribute('aria-label', 'Filter files');
-    const seg = el('span', 'seg2');
-    seg.setAttribute('role', 'group');
-    seg.setAttribute('aria-label', 'Tree layout');
-    seg.append(button('', 'Group by directory', { flat: '0' }), button('', 'Flat list', { flat: '1' }));
-    const row = el('div', 'row');
-    row.append(seg);
     const sum = el('div', 'sum');
     sum.id = 'cxsum';
     const tb = el('div', 'tb');
-    tb.append(q, row, sum);
+    tb.append(q, sum);
     const list = el('ul', 'tlist');
     list.id = 'tlist';
     list.setAttribute('role', 'tree');
     list.setAttribute('aria-label', 'Changed files');
     const tree = el('div', 'tree');
     tree.append(tb, list);
-    const vdiv = el('div', 'vdiv');
-    vdiv.id = 'vdiv';
-    vdiv.setAttribute('role', 'separator');
-    vdiv.setAttribute('aria-orientation', 'vertical');
-    vdiv.setAttribute('aria-label', 'Resize the file tree');
-    vdiv.setAttribute('tabindex', '0');
     const tool = el('div', 'dtool');
     tool.id = 'dtool';
     const body = el('div', 'dbody');
@@ -641,11 +627,10 @@ function renderChanges(focusTree?: boolean): void {
     body.setAttribute('tabindex', '-1');
     const pane = el('div', 'dpane');
     pane.append(tool, body);
-    node.replaceChildren(tree, vdiv, pane);
+    node.replaceChildren(tree, pane);
   }
   const q = byId('cxq');
   if (isTag(q, 'input')) q.value = ui.cx.q;
-  node.querySelectorAll<HTMLElement>('[data-flat]').forEach((b) => b.classList.toggle('on', (b.dataset.flat === '1') === ui.cx.flat));
   const list = listOf(ui.cx.view);
   if (list === 'loading' || isCxError(list)) {
     byId('cxsum').textContent = '';
@@ -703,26 +688,8 @@ function openChanges(path: string | null | undefined, it: string | null | undefi
   if (path) { ui.cx.sel = path; for (const p of [...ui.cx.collapsed]) if (path.startsWith(p + '/')) ui.cx.collapsed.delete(p); }
   go(ui.job, 'changes');
 }
-// The tree width is kept for the life of the page.
-let treeW = 320;
-function treeWidth(width: number): void {
-  treeW = Math.round(width);
-  document.documentElement.style.setProperty('--tree-w', `${treeW}px`);
-}
 // Check for closest because the test DOM has no element classes.
 const isElement = (target: EventTarget | null): target is Element => target !== null && 'closest' in target && typeof target.closest === 'function';
-function onDividerDown(ev: PointerEvent): void {
-  const d = isElement(ev.target) ? ev.target.closest<HTMLElement>('#vdiv') : null; if (!d) return;
-  d.setPointerCapture?.(ev.pointerId); d.classList.add('drag');
-  const move = (e: PointerEvent): void => { const r = byId('scrChanges').getBoundingClientRect(); treeWidth(Math.max(200, Math.min(r.width - 360, e.clientX - r.left))); };
-  const up = (): void => { d.classList.remove('drag'); d.removeEventListener('pointermove', move); d.removeEventListener('pointerup', up); };
-  d.addEventListener('pointermove', move); d.addEventListener('pointerup', up);
-}
-function dividerKey(ev: KeyboardEvent): void {
-  const tree = document.querySelector('#scrChanges .tree');
-  const w = typeof tree?.getBoundingClientRect === 'function' ? tree.getBoundingClientRect().width : treeW;
-  treeWidth(Math.max(200, w + (ev.key === 'ArrowLeft' ? -32 : 32)));
-}
 
 function itemEntry(item: { id?: string | null; path: string; problem: string; expected: string }, expected = true): HTMLElement {
   const entry = el('li');

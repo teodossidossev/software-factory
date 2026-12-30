@@ -2,9 +2,9 @@
 // pane and iteration selector), run under node:vm against the fake page of test/support/fake-dom.ts
 // with the changes and file routes answered by the test: the tree's rows (folders compacted, M/A/D
 // and their colours, the binary and unavailable tags, the counts), the summary, the filter, the
-// flat list, the keys in the tree, F7 / Shift+F7 and n / p, the iteration selector and its notes,
+// keys in the tree, F7 / Shift+F7 and n / p, the iteration selector and its notes,
 // side-by-side and unified rows with the changed words, folding, the binary, too large and
-// unavailable notes, the divider, a path link of the Stream (openChanges) and the empty states.
+// unavailable notes, a path link of the Stream (openChanges) and the empty states.
 // Script checks, not browser acceptance: the manual steps are in factory/README.md.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -119,12 +119,14 @@ const diffRows = (page: Page): FakeElement[] => page.$('dbody').querySelectorAll
 const notes = (page: Page): string[] => page.$('dbody').querySelectorAll('.dnote').map((note) => note.textContent);
 const empty = (page: Page): string => page.$('dbody').querySelector('.dempty')?.textContent ?? '';
 
-test('changes client: the tree: folders compacted with their counts, M/A/D in their colours, the tags, the summary; the filter and the flat list', async () => {
+test('changes client: the tree: folders compacted with their counts, M/A/D in their colours, the tags, the summary; the filter', async () => {
   const page = await openChanges();
   assert.equal(page.$('scrChanges').hidden, false);
-  // The screen as the prototype builds it: the tree, the divider, the diff pane.
-  assert.deepEqual((page.$('scrChanges').children as FakeElement[]).map((child) => child.className), ['tree', 'vdiv', 'dpane']);
-  assert.deepEqual([page.$('cxq').getAttribute('placeholder'), page.$('vdiv').getAttribute('role')], ['Filter files (/)', 'separator']);
+  // The screen is the tree and the diff pane alone; above the rows stand the filter and the summary, without a button.
+  assert.deepEqual((page.$('scrChanges').children as FakeElement[]).map((child) => child.className), ['tree', 'dpane']);
+  assert.deepEqual((page.$('scrChanges').querySelector('.tb')!.children as FakeElement[]).map((child) => child.id), ['cxq', 'cxsum']);
+  assert.equal(page.$('scrChanges').querySelectorAll('[role="separator"], .tb button').length, 0);
+  assert.equal(page.$('cxq').getAttribute('placeholder'), 'Filter files (/)');
   assert.deepEqual(rowTexts(page), [
     '▾▤docs1', 'Dold.md+0 −2', '▾▤img1', 'Mlogo.pngbinary+0 −0', '▾▤src/app2', 'Mmain.ts+2 −1', 'Autil.ts+3 −0', 'Mbig.txt+1 −1', 'Mgone.txtunavailable+0 −0', 'MREADME.md+1 −1',
   ]);
@@ -152,13 +154,6 @@ test('changes client: the tree: folders compacted with their counts, M/A/D in th
   assert.deepEqual([dpath(page), empty(page)], ['No file selected', 'Select a file on the left.']);
   page.$('cxq').value = '';
   page.$('cxq').dispatch('input');
-
-  // The flat list: every file with its folder, in the list's order.
-  const flat = page.$('scrChanges').querySelectorAll('[data-flat]');
-  flat[1]!.click();
-  assert.deepEqual(flat.map((button) => page.$('scrChanges').querySelectorAll('[data-flat]').find((b) => b.dataset.flat === button.dataset.flat)!.classList.contains('on')), [false, true]);
-  assert.deepEqual(rowTexts(page), ['MREADME.md+1 −1', 'Mbig.txt+1 −1', 'Dold.mddocs+0 −2', 'Mgone.txtunavailable+0 −0', 'Mlogo.pngimgbinary+0 −0', 'Mmain.tssrc/app+2 −1', 'Autil.tssrc/app+3 −0']);
-  page.$('scrChanges').querySelectorAll('[data-flat]')[0]!.click();
   assert.equal(rows(page).length, 10);
   // Every request is a read of the changes and file routes.
   assert.ok(page.requests.filter((request) => request.method !== 'GET').length === 0);
@@ -383,7 +378,7 @@ test('changes client (LR6-3): a path link without a line opens its file at the t
   assert.deepEqual([diffRows(page).length > 0, diffRows(page).filter((row) => row.scrolledIntoView > 0).length], [true, 0]);
 });
 
-test('changes client: no iteration yet says when the changes come; the divider resizes the tree with the pointer and the keyboard', async () => {
+test('changes client: no iteration yet says when the changes come; the index is read again when the first one ends', async () => {
   const waiting = await openChanges(job('working', { iteration: 0, files: 0 }), (path) => (path === 'api/jobs/app/T-1/changes' ? { base: { ref: 'main', commit: null }, iterations: [] } : api(path)));
   assert.deepEqual([waiting.$('scrChanges').textContent, waiting.$('scrChanges').children.map((child) => (child as FakeElement).className)], [
     'No iteration has ended yet. The changes appear here when the Implementer finishes iteration 1; until then its edits are in the stream.', ['dempty span'],
@@ -397,34 +392,6 @@ test('changes client: no iteration yet says when the changes come; the divider r
   stream.emit('job', detail(row));
   await waiting.flush();
   assert.equal(reads(), before + 1);
-
-  const page = await openChanges();
-  const html = page.document.documentElement;
-  // No layout here: without the tree's box the page counts from the width it set itself.
-  Object.assign(page.document.querySelector('#scrChanges .tree')!, { getBoundingClientRect: undefined });
-  page.$('vdiv').focus();
-  page.key('ArrowRight');
-  assert.equal(html.style.getPropertyValue('--tree-w'), '352px');
-  page.key('ArrowLeft');
-  page.key('ArrowLeft');
-  assert.equal(html.style.getPropertyValue('--tree-w'), '288px');
-  // The arrows on the divider never move the tree.
-  assert.deepEqual(selected(page), ['f:README.md']);
-  Object.assign(page.$('scrChanges'), { getBoundingClientRect: () => ({ left: 100, width: 1200 }) });
-  page.$('vdiv').dispatch('pointerdown', { pointerId: 1 });
-  assert.ok(page.$('vdiv').classList.contains('drag'));
-  page.$('vdiv').dispatch('pointermove', { clientX: 600 });
-  assert.equal(html.style.getPropertyValue('--tree-w'), '500px');
-  page.$('vdiv').dispatch('pointermove', { clientX: 120 });
-  assert.equal(html.style.getPropertyValue('--tree-w'), '200px');
-  page.$('vdiv').dispatch('pointerup');
-  assert.equal(page.$('vdiv').classList.contains('drag'), false);
-  // The width is kept: another screen and back.
-  page.$('vdiv').blur();
-  page.key('s');
-  page.key('c');
-  await page.flush();
-  assert.equal(html.style.getPropertyValue('--tree-w'), '200px');
 });
 
 // A browser's querySelectorAll returns a NodeList, which has forEach but none of the other array

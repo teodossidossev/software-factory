@@ -93,10 +93,16 @@ browserTest('narrow width: at 390 x 844 the board has no horizontal scroll', asy
 browserTest('narrow width: at 390 x 844 the job page has no horizontal scroll and the stopped job\'s Skip is in view, with no Simplify', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
   await fx.open(`${WS}/${JOBS.simplify}`);
-  const skip = fx.page.locator('#acts').getByRole('button', { name: 'Skip', exact: true });
+  const card = fx.page.locator('#stopblock');
+  const skip = card.getByRole('button', { name: 'Skip', exact: true });
   await skip.waitFor();
   await eventually(() => skip.isVisible(), true);
-  assert.equal(await fx.page.locator('#acts').getByRole('button', { name: 'Simplify', exact: true }).count(), 0);
+  assert.equal(await fx.page.getByRole('button', { name: 'Simplify', exact: true }).count(), 0);
+  // Skip and Send, each with its line under it, and nothing of them at the lower edge.
+  assert.deepEqual(await card.locator('.stop-choice').evaluateAll((rows) => rows.map((row) => [...row.children].map((node) => node.textContent))), [
+    ['Skip', 'Goes on without these changes.'], ['Send', 'The Implementer gets your words and works on.'],
+  ]);
+  assert.equal(await fx.page.locator('#composer .crow').isVisible(), false);
   const box = await skip.boundingBox();
   assert.ok(box !== null);
   assert.ok(box.x >= 0 && box.x + box.width <= 390, `Skip spans x ${box.x}-${box.x + box.width}`);

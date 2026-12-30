@@ -10,6 +10,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, 
 import { getPriority, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { authHold, claudeAuthFailed, codexAuthFailed, GuardedClaudeSpawn, runGuardedCodex, runGuardedStructured } from '../src/execution/agent-runs.js';
 import { atHeldStep, heldError, publishHold, skillHeld, workflowSandboxStop } from '../src/execution/agent-holds.js';
 import { firstPrompt, implementCommand } from '../src/execution/prompts.js';
@@ -17,6 +18,7 @@ import { jobSkills, turnSkills } from '../src/skills.js';
 import { frontMatter } from '../src/workflow-skills.js';
 import { pinnedLaunch, trustedLaunch, SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_BUTTON, SKILL_UNAVAILABLE_MESSAGE, SKILL_UNAVAILABLE_REASON, skillHold, withSkills } from '../src/execution/workflow-skill-launch.js';
 import { WorkflowDispatch } from '../src/execution/workflow-dispatch.js';
+import { isNoTestCommand, NO_TEST_COMMAND } from '../src/execution/workflow-dispatch-pickup.js';
 import { FactoryError } from '../src/errors.js';
 import { contentDigest, materializeSkillSource, openMirror, readSkillFiles } from '../src/skill-source-store.js';
 import {
@@ -46,6 +48,7 @@ import type { Group, Step } from '../src/workflow-schema.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/fake-bwrap.js';
+import { readScripts } from './support/fake-dom.js';
 import { assertRules, call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, script, serve, stop, waitFor, wholeFlow } from './support/harness.js';
 
 wholeFlow();
@@ -289,9 +292,58 @@ test('the dashboard\'s words: the login hold\'s reason, button and instruction a
     assert.match(page, /\bjobStop\(job\)/, file);
     assert.doesNotMatch(page, /\bstopEntry\(/, file);
   }
-  assert.match(await readFile(new URL('../../web/job-screens.ts', import.meta.url), 'utf8'), /stopEntry\(entry\.stop_code, entry\.msg\) : jobStop\(job\)/);
+  // The card of a stopped job says its own stop. Only a stop of the past reads its entry.
+  const card = await readFile(new URL('../../web/job-stop.ts', import.meta.url), 'utf8');
+  assert.match(card, /^function cardNodes\((?:(?!^\}).)*\bjobStop\(job\)\.reason/ms);
+  assert.match(card, /^function pastStop\((?:(?!^\}).)*\bstopEntry\(entry\.stop_code, entry\.msg\)\.reason/ms);
+  assert.equal(card.match(/\bstopEntry\(/g)!.length, 1);
   assert.equal(workflowSandboxStop({ code: 'sandbox_unavailable', message: `${WORKFLOW_SANDBOX_STOP}: bubblewrap (bwrap) is not installed.` }), true);
   assert.equal(workflowSandboxStop({ code: 'sandbox_unavailable', message: 'bwrap is required to run the Implementer and was not found.' }), false);
+});
+
+// The page's own words for a stop, from the scripts that hold them; listedActions is composer.js's and
+// firstLine is core.js's.
+async function pageWords(): Promise<{ parts: (code: string, message: string, actions?: string[]) => [string, string, string | null, string | null]; noTests: (message: string) => boolean }> {
+  const scripts = (await readScripts()).filter(({ file }) => file === 'workflow-planning.js' || file === 'stop-words.js').map(({ source }) => source.replace(/^\s*(['"])use strict\1;/mu, ''));
+  assert.equal(scripts.length, 2);
+  return runInNewContext(`const listedActions = (job) => job.actions;\nconst firstLine = (text) => text.split('\\n')[0].trim();\n${scripts.join('\n')}\n({
+    parts: (code, message, actions = []) => {
+      const job = { workspace: 'app', ticket: 'T-1', state: 'needs_human', stop_code: code, error: { code, message }, actions: actions.map((action) => ({ action, label: action })) };
+      const words = cardWords(job);
+      return [jobStop(job).reason, words.happened(job), words.first?.(job) ?? null, words.aside?.(job) ?? null];
+    },
+    noTests: isNoTestCommand,
+  })`, {}) as Awaited<ReturnType<typeof pageWords>>;
+}
+
+test('the dashboard\'s card splits the words of the login hold, the sandbox refusals and a missing pinned skill: what happened, what comes first, and what stands elsewhere', async () => {
+  const { parts } = await pageWords();
+  const native = `${WORKFLOW_SANDBOX_STOP}: bubblewrap (bwrap) is not installed.`;
+  const rows: Array<[code: string, message: string, actions: string[], reason: string, happened: string, first: string | null, aside: string | null]> = [
+    [WORKFLOW_AUTH_REFRESH_REQUIRED, 'x', ['goon', 'abort'], AUTH_REFRESH_REASON, '', 'Sign in to the agent on this machine.', null],
+    ['sandbox_unavailable', native, ['goon', 'abort'], 'Workflow agent sandbox could not start', native, 'Fix it on this machine.', null],
+    ['decision_requested', native, ['abort'], 'Workflow agent sandbox could not start', `${WORKFLOW_SANDBOX_STOP}.`,
+      'Answer the decision with sf decision resolve (Retry or Stop): sf decision list app T-1. Or abort the job.', null],
+    ['sandbox_unavailable', 'bwrap was not found.', ['goon', 'abort'], 'Sandbox unavailable', 'The Implementer\'s sandbox could not start: bwrap was not found.', 'Fix it on this machine.', null],
+    [SKILL_UNAVAILABLE, SKILL_UNAVAILABLE_MESSAGE, ['restart', 'abort'], SKILL_UNAVAILABLE_REASON, 'A skill pinned to this job is missing or corrupt.', null, 'In Job ▾: restart the job with the current selection, or abort it.'],
+  ];
+  for (const [code, message, actions, ...said] of rows) {
+    assert.deepEqual([...parts(code, message, actions)], said, `${code}: ${message}`);
+  }
+});
+
+test('the dashboard and the factory know the stop of a missing test command by the same beginning, also in the words of an older record', async () => {
+  const source = await readFile(new URL('../../web/stop-words.ts', import.meta.url), 'utf8');
+  const beginning = /^const NO_TEST_COMMAND_BEGINNING = '([^']+)';$/m.exec(source)?.[1];
+  assert.ok(beginning !== undefined, 'web/stop-words.ts has the beginning');
+  // The two older sentences are those of technical-retry.test.ts.
+  const older = ['.', ', or roll the workspace back to classic.'].map((end) => `The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry${end}`);
+  const { noTests } = await pageWords();
+  for (const message of [beginning, NO_TEST_COMMAND, ...older]) {
+    assert.equal(message.startsWith(beginning), true, message);
+    assert.deepEqual([noTests(message), isNoTestCommand(message)], [true, true], message);
+  }
+  assert.deepEqual([noTests('npm test: command not found'), isNoTestCommand('npm test: command not found')], [false, false]);
 });
 
 test('a parallel round\'s launch is bound to the refusing child: its own step and attempt, which stay current while the child is active', () => {

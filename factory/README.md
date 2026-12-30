@@ -6171,10 +6171,10 @@ focus is on it, so the times move.
   its title). The second has the title. The third has the reason in the colour of its kind, the
   facts, and at the right the one primary button, named after the group. On a decision stop the
   reason is the stop's ("The Implementer waits for your answer." for `implementer_question`), and
-  *Decide* opens the job's page at the stop block when the stop has findings or suggestions to
-  decide, else at the message box. A workflow step's question shows its first sentence, and the
+  *Decide* opens the job's page at the decision card when the stop has findings or suggestions to
+  decide, else at the message field of that card. A workflow step's question shows its first sentence, and the
   question at a used-up edge cap stands whole. On an error stop the reason is red, and *Decide* opens
-  the message box, or the job's Merge request screen after a failed or refused push. On an abort it is
+  the same field, or the first choice of a card without one, or the job's Merge request screen after a failed or refused push. On an abort it is
   the headline of its step, else "Aborted by you. The branch stays." while the job has its worktree
   and "Aborted by you." without one. `ready_for_human_review` says "Ready to push" and `handed_over`
   "In your checkout", both with *Review* (the job's Merge request screen). A plan whose planner waits
@@ -6282,7 +6282,7 @@ search sits above one list, Needs you first, then Working, Waiting and Landed to
 **The stop table.** A stop is a **decision** (the factory needs the user's choice; nothing failed:
 never red, never "Stopped") or an **error** (its reason in red). The board's Needs you card shows
 the reason, without the code, with *Answer* on a question and *Decide* on any other stop. The job's
-page (SF-078) says the reason in its head, and the sentence in its stop block and its composer.
+page (SF-078) says the reason in its head and in the decision card, and what happened in that card.
 One table on the server decides each stop (SF-129, `STOPS` in `src/stops.ts`, section Jobs): its
 kind, the codes that share it, its group, its settlement and its actions; the page renders what
 the payloads send (`stop_code`, `stop_kind`, `stop_group`, `actions`, `availability`, the
@@ -6300,7 +6300,7 @@ card's own button says *Answer* or *Decide*, as above:
 | `gate_budget` | decision | Codex token budget used up | Decide |
 | `iteration_limit` | decision | Fix round limit reached | Give a direction |
 | `tests_failed` | decision | Tests keep failing | Decide |
-| `tests_unavailable` | error | Tests could not run | Retry when available, otherwise Decide |
+| `tests_unavailable` | error | Tests could not run; "The tests could not run" when the workspace has no test command | Retry when available, otherwise Decide |
 | `e2e_failed` | decision | E2E specs keep failing | Decide |
 | `e2e_unavailable` | error | E2E specs could not run | Retry when available, otherwise Decide |
 | `command_unavailable` | error | A command could not run | Retry |
@@ -6330,50 +6330,103 @@ card's own button says *Answer* or *Decide*, as above:
 
 N is the number of findings or suggestions the job waits on (`stop` of `api/jobs`).
 
-On the job's page each stop says in its block what it waits on, and its composer offers what moves
-it on, the first one primary (every action is the API route the page already had, with its
-confirmation where it has one; *Tell it to go on* is a message, "Go on." when the box is empty):
+On the job's page the **decision card** at the end of the Stream holds the stop and every way to answer it.
+From top to bottom: the headline (the reason above; a workflow step's position beside it when the
+detail's `own_step` has one), the sentence about what happened, the plain explanation, the findings, the
+suggestions or the conflicting files, the choices, the outcome of the last action, and *The factory's
+message*, closed at first. That part holds the recorded message and code, at `gate_budget` the tokens the
+gate used, and at `gate_failed` and `review_failed` the reviewer's error when the message has other words.
+`CARD_WORDS` in `web/stop-words.ts` has the card's words of each stop, `web/job-stop.ts` draws it.
 
-| Code | The stop block shows | The composer's actions |
+The card takes its buttons from the job's `actions`, in the server's order, and each has one line about
+what it does. *Restart…* and *Abort…* stand in Job ▾. *Retry* and *Retry review* are called *Try again*,
+except at a workflow step before the first change, in a workflow without an Implementer, and *Retry review*
+at a step after Implement. A Retry that is not available is left out. Where the stop has no line of its own
+in the table below, the choice has its usual one:
+
+| Choice | Its usual line |
+|---|---|
+| Send, Tell it how | The Implementer gets your words and works on. |
+| Tell it to go on | The Implementer works on from here. |
+| Try again, Retry | Runs this step again. |
+| Retry review | Runs the review again. |
+| Accept and prepare MR | Goes on to the merge request with the results as they are. |
+| Skip | Goes on without these changes. |
+| Push again on the Merge request screen | Opens Merge request so you can review and push again. |
+
+The words' field stands with the choices that take words: *Send* or *Tell it how* sends it, and so does
+Ctrl+Enter. *Tell it to go on* sends it too, or "Go on." when it is empty. With an answer (*Yes*, *No*, *It
+passed*, *It failed*) the words are optional and go with the chosen answer, and there is no Send. What has
+to be done before the job can go on stands before the choices as "1.", beside "2. Go on"; without a choice
+in the card it stands alone and without a number.
+
+A stop before the first change that only *Restart…* leads on from has the headline "Workflow stopped". It
+keeps the instruction of its code in the table below, with that row's sentence, or the recorded message
+where the row has only a headline. A code without an instruction shows the recorded message. The ways in
+Job ▾ stand last.
+
+| Code | The sentence, and what comes first (**1.**) | The choices in the card, with their lines where they are not the usual ones |
 |---|---|---|
-| `simplify_offered` | each suggestion: its path, what, why and the lines it saves | Skip (Accept and prepare MR without them: they are listed on the Merge request screen), Send, Abort… |
-| `escalated` | each escalated finding with the Implementer's question, a note and *Accept risk* / *Must fix* (sent at once) | Send, Abort… |
-| `review_disputed` | each contested finding with the contest, its evidence and the reviewer's reason, a note and *Accept risk* / *Must fix* | Accept and prepare MR (with a clean Claude review), Send, Abort… |
-| `review_churn` | the open findings of the ledger (*Accept risk* / *Must fix* on those to settle: the settlement is only recorded, the job stays `needs_human`) | Accept and prepare MR (with a clean Claude review), Send, Abort… |
-| `gate_rounds` | the last gate's findings (nothing to settle one by one: the API settles only escalated and contested ones) | Accept and prepare MR (with a clean Claude review), Tell it to go on (the count starts again), Send, Abort… |
-| `gate_budget` | the gate's tokens used | Accept and prepare MR (with a clean Claude review), Tell it to go on (a new budget from the tokens used), Send, Abort… |
-| `iteration_limit` | the open blocker and major ledger entries | Accept and prepare MR (whatever the last verdict), Tell it to go on (the held-back findings and a new count), Send, Restart…, Abort… |
-| `tests_failed` | the whole message | Accept and prepare MR (with a clean Claude review; without passing tests), Send, Abort… |
-| `tests_unavailable` | the whole message | Retry (the test step again; no Retry after an unreviewed change), Send, Abort… |
-| `e2e_failed` | the whole message | Accept and prepare MR (with a clean Claude review; without passing e2e specs), Send, Abort… |
-| `e2e_unavailable` | the whole message | Retry (the e2e step again; no Retry after an unreviewed change), Send, Abort… |
-| `max_turns` | nothing | Tell it to go on, Abort… |
-| `gate_failed` | the gate's error | Accept and prepare MR (with a clean Claude review), Tell it to go on, Abort… |
-| `review_failed` | the review's error; at a step after Implement what its message says before its last line, which stands as the sentence instead | Retry review, Send, Abort… |
-| `serve_restarted` | nothing | Tell it to go on, Restart…, Abort… |
-| `mr_serve_restarted`, `mr_interrupted` | nothing | Retry (MR preparation again without a new review, SF-087), Tell it to go on (the iteration is reviewed again), Abort…; after an unreviewed change (`mr_conflict_turn`) no Retry |
-| `publish_failed` | nothing | Tell it to go on, Abort… |
-| `session_failed` with the usage-limit message (before SF-072), `sandbox_unavailable` | the message | Tell it to go on for an agent or a usage limit. Retry when offered for a command. Abort… |
-| `session_failed`, `turn_failed`, `permission_mode_mismatch` | the whole message | Tell it to go on, Restart…, Abort… |
-| `workflow_route_unsupported`, `workflow_setting_unsupported` | the whole message | Restart…, Abort… |
-| `mr_conflict` | the conflicting files; the whole message when the worktree may not move onto the target | Tell it how (Send), Abort… |
-| `tool_stalled` | the whole message (the hung command, how long it was open and why) | Tell it how (Send), Tell it to go on, Abort… |
-| `implementer_question` | the Implementer's open questions (the message) | Send, Abort… |
-| `mr_text_missing`, `mr_text_invalid` | the rule it breaks | Send, Abort… |
-| `mr_empty` | nothing | Send, Abort… |
-| `unreviewed_change` | the whole message | Send, Abort… |
-| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | the whole message | Retry, Tell it to go on, Abort…; after an unreviewed change no Retry |
-| `fetch_failed` | the whole message | Retry, Abort…; after an unreviewed change Tell it to go on, Abort… |
-| `guard_hit`, `guard_terms_invalid`, `guard_failed` | the whole message | Retry (as `sf retry`, SF-122), Send, Abort…; after an unreviewed change no Retry |
-| `worktree_remove_failed` | the worktree's path | Tell it to go on, Abort… |
-| `mr_push_failed` | the whole message | Push again (Approve, its confirmation), Abort… |
-| `mr_push_protected` | nothing | the Merge request screen (rename the branch, change the base, SF-080), then Approve; Abort… |
-| any other code | the whole message | Send, Abort… |
+| `simplify_offered` | "The simplification pass suggests N changes (saves about N lines).", each suggestion with its path, what, why and the lines it saves, and "To have them applied, run sf simplify." | Skip, Send |
+| `escalated` | how many findings the Implementer asks about; the findings with their questions | the findings' controls, Send |
+| `review_disputed` | how many contested findings a reviewer reopened; the findings with the reviewer's reason | the findings' controls, Accept the risk…, Send |
+| `review_churn` | how many findings are open; the findings, *Accept risk* / *Must fix* at those to settle (the settlement is only recorded, the job stays `needs_human`) | Accept the risk… ("Goes on to the merge request with the change as it is."), Send |
+| `gate_rounds` | "Codex kept asking for fixes that did not bring the open findings down."; the findings | the findings' controls, Accept the risk… (without the N open findings), Send, Tell it to go on (with a new count of rounds) |
+| `gate_budget` | "The Codex gate used the token budget of this change."; the findings | the findings' controls, Accept the risk… (with Claude's clean review, or with a change that no reviewer passed), Send, Tell it to go on (with a new budget) |
+| `iteration_limit` | "The last Fix rounds did not bring the open findings down."; the findings | the findings' controls, Accept the risk… (the open findings are listed on the Merge request screen), Send, Tell it to go on (with the held-back findings and a new count) |
+| `tests_failed`, `e2e_failed` | that the tests or e2e specs still fail after the Fix rounds, with the exit code | Accept and prepare MR (without passing tests or e2e specs), Send |
+| `tests_unavailable` | the cause; **1.** Fix it on this machine. | Try again, Send; after an unreviewed change no Retry |
+| `tests_unavailable` whose message begins with `NO_TEST_COMMAND_BEGINNING` | "The tests could not run" as the headline, and "\<workspace> has no test command, so the factory cannot check the change."; **1.** Give the workspace its test command, with the example line and *Copy the line* | Run the tests ("Runs the tests for this change.", and under it how many more tickets of the workspace wait for the same line), Send |
+| `e2e_unavailable`, `command_unavailable` | the cause; **1.** Fix it on this machine. | Try again; at the e2e specs also Send, and after an unreviewed change no Retry |
+| `builds_on_not_ready` | that the MR preparation waits for the part this one builds on, with the cause | Try again, Tell it to go on |
+| `max_turns` | that the Implementer used all its turns, with the iteration | Tell it to go on |
+| `gate_failed` | "The Codex gate stopped without a verdict." | Accept and prepare MR (as at `gate_budget`), Tell it to go on |
+| `review_failed` | which review could not run; at the workspace's own step beside the reviews that this step could not run; at a step after Implement the full last line of the message, and where the sandbox did not start its command **1.** Fix it on this machine., with the cause | Try again, Send. At a step after Implement Retry review instead, whose line follows the sentence: it goes on with what comes next, or sends the changes |
+| `own_step_failed`, `own_command_failed` | the recorded message, of a step its first line | Retry |
+| `own_command_unknown` | the recorded message, or "Nobody knows what the step's command did."; **1.** Check what the command did. | Retry, It passed, It failed ("Records that the command passed or failed, with your words if you add any.") |
+| `workflow_question` | the whole question | Yes ("The workflow goes on."), No ("The workflow goes where it sends a no, or the step asks again.") |
+| `workflow_edge_question` | the whole question | Yes ("Goes on with the last result as it is."), No ("Sends the work back once more.") |
+| `workflow_auth_refresh_required` | only the headline, "Agent sign-in required"; **1.** Sign in to the agent on this machine. | Tell it to go on, or Retry at a workflow step before the first change |
+| `skill_unavailable`, `workflow_route_unsupported`, `workflow_setting_unsupported`, `design_proof_required` | what is missing or unsupported, and which ways are in Job ▾ | none |
+| `sandbox_integrity_changed` | which kinds of protected files a command may have changed; **1.** Check the worktree. | Try again |
+| `builtin_unavailable` | "The workflow builtin lacks the required capability." | Try again |
+| `hook_failed` | only the headline; the instruction "Check the hook configuration." and the ways in Job ▾ | none |
+| `decision_requested` | how to list the decision in the terminal, and how to answer it there. When the sandbox of an agent or a command could not start, or a builtin lacks a capability, that cause is the sentence, and the instruction has both; at a command's sandbox it begins with "Fix it on this machine." | none |
+| `serve_restarted` | "sf serve restarted while iteration N ran." | Tell it to go on |
+| `mr_serve_restarted`, `mr_interrupted` | "The MR preparation was interrupted." | Try again ("Prepares the MR again without a new review."), Tell it to go on (the iteration is reviewed again); after an unreviewed change (`mr_conflict_turn`) no Retry |
+| `publish_failed` | which iteration's Report and Patch could not be published | Tell it to go on (the factory tries to publish again) |
+| `session_failed` with the usage-limit message (before SF-072) | that the Claude usage limit was reached and when it resets, and to go on after that | Tell it to go on |
+| `session_failed`, `turn_failed`, `permission_mode_mismatch` | the cause, and that Restart… is in Job ▾ | Tell it to go on |
+| `sandbox_unavailable` | the cause; **1.** Fix it on this machine. | Tell it to go on for an agent, Try again for a command |
+| `mr_conflict` | "The change conflicts with \<base>.", and the conflicting files | Tell it how |
+| `tool_stalled` | that a command hung twice, with the iteration | Tell it how, Tell it to go on |
+| `implementer_question` | the whole recorded message, which is the question | Send |
+| `mr_text_missing`, `mr_text_invalid` | the rule it breaks | Send |
+| `mr_empty` | that nothing is there to commit against the base | Send |
+| `unreviewed_change` | "The worktree changes at every MR preparation, after the review." | Send |
+| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | the cause | as at `mr_serve_restarted`; at `last_review_failed` the line of Try again is "Runs the last review again, then goes on with the MR preparation." |
+| `fetch_failed` | which branch could not be fetched; **1.** Wait until the network is back. | Try again ("Prepares the MR again without a new review."); after an unreviewed change Tell it to go on (the iteration is reviewed again) |
+| `guard_hit`, `guard_terms_invalid`, `guard_failed` | the cause | Try again (as `sf retry`, SF-122), Send; after an unreviewed change no Retry |
+| `worktree_remove_failed` | the cause; **1.** Remove it by hand., with the worktree's path | Tell it to go on |
+| `mr_push_failed` | the branch and the cause; **1.** Fix the cause. | Push again on the Merge request screen, which sends nothing by itself |
+| `mr_push_protected` | the branch; the instruction to rename it on the Merge request screen (or change the base, SF-080), or to abort | none |
+| any other code | the first line of the message; before the first change also which ways are in Job ▾, where only these lead on | Send, once the Implementer has begun |
 
-A settled finding shows its decision ("Accepted risk", "Must fix") instead of the buttons. The
-entries with *Accept risk* / *Must fix* are the detail's `settle_ids`: the escalated and contested
-ones (those `sf settle` takes) at a stop whose row has a settlement (`escalated`,
-`review_disputed`, `review_churn`).
+**The findings' controls** come from the detail's `stop_findings`: a tick at each finding, one field for a
+note or a message, and *Fix ticked (N)*, which sends the ticked ones as one Fix and accepts the rest as
+risks (*Apply the saved fix* when one was saved for this stop; at `escalated` without a tick *Accept all
+and review again* or *Accept remaining and apply earlier fixes*). At `review_churn` there are no ticks: the
+findings of the detail's `settle_ids` (those `sf settle` takes) have *Accept risk* / *Must fix*. The field's
+words and the ticks belong to this one stop. *Accept the risk…* stands there while the job allows it, and
+otherwise a line says why not. When the detail offers no findings at such a stop, the card has the usual
+field and *Accept and prepare MR*.
+
+The card is the stop of the open job's detail. The counts of `stop` come from the jobs row only while that
+row stands at the same stop. The Stream's entry of the stop is the one with its time and code; while the
+record does not have it, the card stands at the end without it. A confirmation is bound to the stop, the
+run and the action it was opened for. When the job stands at another stop by then, it sends nothing and
+says so. An answer clears only the words that it sent; words of a refused or unsaved one stay, and unsent
+words of the message field also survive the next stop.
 
 **Full pages.** The Board opens first. An empty hash and `#home` open `#board` in the same history
 entry. `#board?ws=<name>&q=<text>` keeps the workspace and search. One view shows at a time under
@@ -6702,7 +6755,7 @@ a header, then one scroll with all that the job has to read, then the composer a
   `workflow_question`, `workflow_edge_question`, `implementer_question` and `escalated`, "Decide: "
   with the stop's headline at every other `needs_human`, "Review: ready to push", "Review: in your
   checkout" and, at a completed workflow, "Results"; every other state has a short name of its own. A
-  stop's code is not here: the stop block has it.
+  stop's code is not here: the decision card has it.
   The second: the steps, each with its name and how it stands. A step that is off has no cell, one
   that was skipped keeps it. The cell of the browser tests says "34 of 81, about 34 min left" when
   the estimate is known, with the whole sentence as its title. A workflow without an Implementer has
@@ -6717,7 +6770,8 @@ a header, then one scroll with all that the job has to read, then the composer a
   days", one that was completed, aborted or failed "ended 3 days ago", and both "took 1 h" in place
   of "since the start". That age has one unit and counts from the last recorded change into the
   state, or from the last update without one; "took" goes from the start to the last update. The title of
-  the state's words and the composer have the whole sentence: for a stop, the stop table's; else "The Implementer is working on iteration N", "Claude
+  the state's words has the whole sentence, and so has the composer except at a stop: for a stop, the
+  sentence of `STOPS` in `web/stop-words.ts`; else "The Implementer is working on iteration N", "Claude
   and Codex are reviewing iteration N", "Writing the MR text", "Reviews are clean and the MR text is
   written. Push when you are happy", "Pushed at 14:05", "Aborted by you. The branch stays"; for a
   paused job "Paused by you during iteration N", or "during a workflow step", and what Resume and
@@ -6749,9 +6803,9 @@ a header, then one scroll with all that the job has to read, then the composer a
 - **The scroll** (`#job-scroll`) holds the last review or the Result, Review results, the line of an
   unusual job, Rounds and waiting, the Stream, the proposals of a workflow and the open confirmation.
   It opens once for each opening of the job, when the pages of the record are read and the Stream is
-  seen for the first time: at the end while the job works or is parked, at the stop block when the
+  seen for the first time: at the end while the job works or is parked, at the decision card when the
   job waits on it, and at the top for a job that is ready, handed over, paused, pushed or ended. When
-  the record cannot be read, or the stop is not among its entries, it opens at the end. A link to a
+  the record cannot be read, it opens at the end, a stopped job at its card there. A link to a
   place goes before this, and so does a reader who scrolls, presses a key or clicks into a field first.
 - **New entries**: an entry is new when it comes live and is drawn, so not one of an older page, one
   that the switch filters out, one of a folded round or a result that joins a call already shown. At
@@ -6759,14 +6813,18 @@ a header, then one scroll with all that the job has to read, then the composer a
   lower edge leads to the end, with the focus on the record. A new round leaves the one open in which
   the reader stands. Changes or Merge request and back keeps the place, also at the end: what came
   meanwhile stands behind the button. When the record could not be read, what comes afterwards is new.
-- **The stop block**: the last `needs_human` state change, while the job waits on it: "Your
-  decision" (a decision) or "Stopped" (an error, in red), the reason and the code (in the card of
-  findings a small line at its end), the sentence,
-  and what the code needs (the second stop table above). An earlier stop stays in the Stream as a
-  plain block with its message.
+- **The decision card** (`#stopblock`): the stop that the job waits on, always the last of the Stream,
+  after the rounds and outside them: the headline, what happened, what comes first, the choices and the
+  closed *The factory's message* (the second stop table above). It is the only place that answers a stop.
+  While no part of it is in sight, *Go to it ↓* stands at the lower edge beside *New entries* and leads to
+  it, with the focus on the card. An earlier stop stays in the Stream as a plain block, "Your decision" or
+  "Stopped", with its reason, its code, its message and what became of it, and has no buttons. A reader who
+  stands in the card, away from the end, stays at that stop when the job comes to the next one.
 - **Composer**, at the bottom: the sentence in bold, the message box (with a hint per state; Enter
   adds a line, Ctrl+Enter or Send sends) and the actions that apply now, the primary first; one that
-  is off says why in its title. In `working` the sentence is left out, and the box is one line beside
+  is off says why in its title. At a stop the box, the choices and the outcome line are in the decision
+  card, and the composer keeps only a merge request's lines and, in a workflow without an Implementer, the
+  buttons of Job ▾ with their questions. In `working` the sentence is left out, and the box is one line beside
   Send that opens while it has the focus or holds text. Job ▾ holds Pause, Stop… (Abort… at a stop), Resume and Restart…
   when available. The composer takes messages in `working`, but waits through `awaiting_review`
   and `preparing_mr`. Job ▾ offers Pause and Stop… during preparation. Pause succeeds only when
@@ -6792,7 +6850,7 @@ a header, then one scroll with all that the job has to read, then the composer a
   it and Esc closes it, the focus back on More ▾; `handed_over` (SF-073): Approve… (primary), *Ask for changes*
   (the message, with the edits in the user's checkout), *I opened the MR myself*, *Merged — archive* (confirmed in place by a second click), *Take it back*,
   Refresh MR status (in the hand-over panel's More ▾, SF-200), Create merge request, Abort…;
-  `needs_human`: the stop table; `pushed`: no message box, the merge request (`#N`, its
+  `needs_human`: the decision card; `pushed`: no message box, the merge request (`#N`, its
   state and link) and its status last read, Create merge request (no merge request yet, or a closed
   one), Merge… (an open one), Refresh MR status (always: without a record it finds the open one of
   the branch, SF-200; the found line, or "No open merge request for branch …" alone, shows with the
@@ -6801,10 +6859,10 @@ a header, then one scroll with all that the job has to read, then the composer a
   shows its actions below the Stream. Before the first change the message box appears only for an answer. A confirmation opens
   at the end of the scroll, right above the composer (one of the Merge request screen in that
   screen), before anything is sent;
-  under the composer's row the outcome line and the warning of an unknown outcome, with *Refresh state* when the
-  read after it failed.
-- **Planner block** (SF-208), in the composer right after its sentence (the planner proposes no
-  change to the job here: SF-427): while the job waits for the user, *Discuss the result ↗*: a new
+  under the composer's row, at a stop under the choices of the decision card, the outcome line and the warning
+  of an unknown outcome, with *Refresh state* when the read after it failed.
+- **Planner block** (SF-208), in the composer right after its sentence, for a job that works or has
+  stopped as entries of Job ▾ (the planner proposes no change to the job here: SF-427): while the job waits for the user, *Discuss the result ↗*: a new
   ChatGPT conversation prefilled with the message of `resultConversation` (read the Task file and
   the Report with `read_job`, sum up, discuss; the user then gives the Implementer the agreed
   change with the message box), or *Copy the message for the planner* when the link
@@ -6820,7 +6878,10 @@ a header, then one scroll with all that the job has to read, then the composer a
   first waits for you, …" and *Copy the message for the planner* unless it was started on this
   result. Then *Open the planning chat ↗* with a stored link, and the field *Planning chat link*.
   On a ready job, Discuss and the field are in the ready panel's More ▾; the block keeps
-  *Open the planning chat ↗*. A pushed job's card offers *Discuss the result* (section Dashboard,
+  *Open the planning chat ↗*. In Job ▾, *Planning chat link…* opens the field beside the menu with the
+  focus in it, and with Save, Remove (with a stored link) and Close. Its keys are those of a form. Escape
+  closes it, gives the focus back to Job ▾ and keeps what was typed. Leaving the job's page closes it too and
+  keeps the text. A pushed job's card offers *Discuss the result* (section Dashboard,
   the board).
 - **Changes** (SF-079): the file tree on the left and the diff of the selected file on the right,
   as IntelliJ shows them; see Changes below.
@@ -6837,7 +6898,7 @@ The dashboard's Approve sends the run and full commit OID, like `sf approve --co
 For a tip edited by hand, choose “as it is” (`sf approve --as-is --commit <full OID>`).
 Abort has a discard option (`sf abort --discard`), unchecked each time. Send takes a multiline
 message, and *Tell it to go on* sends “Go on.” if the box is empty. Retry and Retry review
-appear as *Try again* in the composer when available; at a workflow step before the first change
+appear as *Try again* in the decision card when available; at a workflow step before the first change
 Retry keeps its name, and there is no message box. Retry can prepare the MR again without
 a new review. Accept and prepare MR asks first and names the job and the findings or error
 you are accepting. The merge request (SF-048) has Create merge request
@@ -6903,7 +6964,10 @@ naming the type, when a type of `web/types.d.ts` has neither.
   command and the output.
 - `job-page.js`: the job page's header and the job's actions (availability, requests, confirmations).
 - `composer.js`: the job page's composer: its sentence, the planner block, the message box and the
-  actions' row, the hand-over panel and the composer's More ▾ menu.
+  actions' row of a job that is not stopped, the hand-over panel and the composer's More ▾ menu; Job ▾
+  with the planning chat, and the link editor beside it.
+- `job-stop.js`: the decision card of a stopped job (its choices, findings, drafts and the binding of its
+  confirmations), the stops of the past, the plain explanation and *Go to it ↓*.
 - `last-review.js`: the job page's last review panel at the top of the Stream (its note, its
   comments by kind, Send, Send chosen, Dismiss and Dismiss all), drawn again only when what it shows
   changed.
@@ -7780,7 +7844,7 @@ end), in a browser:
 6. Say: on the page of a job in `awaiting_review` type two lines (Enter adds a line and submits
    nothing), click Send: "Sent" and an empty box, and the message appears in the Stream; while
    that turn runs, send another with Ctrl+Enter: "Queued"; `sf watch` shows both prompts as typed.
-7. Abort: click Abort…; the confirmation opens right above the composer, names the job and the branch
+7. Abort: in Job ▾ click Abort…; the confirmation opens right above the composer, names the job and the branch
    and says the files stay; Cancel: `sf status` is unchanged. Open it again: the discard box is
    unchecked; tick it: the button reads "Abort and discard the branch"; Cancel and reopen:
    unchecked again. Confirm a plain abort on a job you can lose: "Aborted; the branch … stays";
@@ -7869,16 +7933,15 @@ end), in a browser:
    line; More ▾ opens as a sheet and Esc closes it.
 18. Accept and prepare MR (a fake Codex scripted to ask for fixes past `SF_GATE_MAX_ROUNDS=1`): the
    job is under Decide with "Codex round limit reached" and *Decide*, without its code.
-   Its page's stop block says "Your decision" (never red) with the last gate's findings, and the
-   composer offers *Accept and prepare MR* first; its confirmation lists the Codex items; Cancel
+   Its page's decision card has the same headline and the last gate's findings with their ticks, and
+   offers *Accept the risk…*; its confirmation lists the Codex items; Cancel
    sends nothing; confirm: the job goes to MR preparation and Needs you, the Stream shows the state
    changes, and Merge request lists the Codex items not applied.
-19. Simplification (a fake simplification pass scripted to suggest something): the stop block says
-   "Your decision" with each suggestion (its path, what, why and the lines it saves) and no error
-   marker anywhere. The composer offers Skip. An escalated finding (a fake Implementer that
-   escalates) shows its question, a
-   note field and *Accept risk* / *Must fix*: a click settles it at once and the entry then shows
-   the decision.
+19. Simplification (a fake simplification pass scripted to suggest something): the decision card says
+   "Simplification offered" with each suggestion (its path, what, why and the lines it saves) and no
+   error marker anywhere, and offers Skip. An escalated finding (a fake Implementer that escalates)
+   shows its question and a tick, with one note field under the list: *Fix ticked (N)* sends the
+   ticked ones and accepts the rest.
 
 ## Morning digest
 
@@ -8131,17 +8194,13 @@ ended_at, cost_usd, output, error}`, written atomically: pending first (`output`
 ended. It never changes the job: `job.json`, `job.error`, the ledger and the notifications stay
 as they are.
 
-**The job page**: the stop panel shows, above its content, a box with the headline in bold, the
+**The job page**: the decision card shows, under its sentence, a box with the headline in bold, the
 explanation, the choices (the recommended one marked "Recommended"), the recommendation and a small
 line "Explained by <model> · $<cost>". What you act on stays in sight under the box, never folded
-(SF-203): each ledger entry the stop lists (offered to settle in `settle_ids`, open at
-`review_churn`, or settled since the stop), in one line with
-its id, severity, file button, the problem's first line, the note and *Accept risk* / *Must fix*
-(or its decision); a `gate_rounds` or `iteration_limit` stop's findings, one line each with their
-file button; and a `simplify_offered` stop's suggestions. The composer keeps the stop's actions.
-The technical content (the sentence, the full finding texts without the settle buttons and the
-stop's raw message) is below it under Details, collapsed. While it is being written the box says "Explaining…" and the
-panel stays as it is; with no explanation (off, failed, another stop's) the page is as before. The
+(SF-203): the findings with their controls, a `simplify_offered` stop's suggestions, and the card's
+choices. The sentence stays above the box, and the stop's recorded message under *The factory's message*,
+collapsed. While it is being written the box says "Explaining…", and the rest of the card
+is the same; with no explanation (off, failed, another stop's) the card has no box. The
 job's detail (`GET api/jobs/<ws>/<ticket>`) carries the file only while it is the current stop's;
 after each write the explainer asks the dashboard to refresh the job (`RunningDashboard.refreshJob`),
 so an open page shows the box without a reload.

@@ -60,6 +60,7 @@ import { hiddenMounts } from '../src/test-command.js';
 import { testEntry } from '../src/test-entries.js';
 import { served } from './support/dashboard-client.js';
 import { fetchesIn, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
+import { loadPage, type Page } from './support/fake-dom.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/harness.js';
 
 const root = await mkdtemp(join(tmpdir(), 'sf-dashboard-shots-'));
@@ -83,6 +84,8 @@ const ALL = [...PAGES.keys()];
 const S2 = '#fixture/SF-2';
 const S3 = '#fixture/SF-3';
 const S5 = '#fixture/SF-5';
+// The stop of a workspace without a test command, which another ticket shares.
+const UNTESTED = '#fixture/SF-45';
 const S6 = '#fixture/SF-6';
 // The factory's landing job's Merge request screen and its archived run's, in PAGES order.
 const LANDING_MR = ['#software-factory/SF-6/mr', '#archive/software-factory/SF-6/2026-12-09T09%3A00%3A00.000Z/mr'];
@@ -179,8 +182,9 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // The composer's also those of a workflow without an Implementer, which has its actions there: the
     // running step's, the completed job's, a command's two stops and the question's. All three also the
     // stop after Implement, whose words, block and button they draw. The composer also draws the panel of
-    // a handed-over job.
-    ['composer.ts', [J, S2, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, RESULTS]],
+    // a handed-over job. The card of a stop is its own script's, on the page of each kind of stop.
+    ['job-stop.ts', [S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]],
+    ['composer.ts', [J, S2, S5, UNTESTED, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER]], ['last-review.ts', [J, COMPLETED]], ['stop-words.ts', ['#board', J, S5, UNTESTED, '#fixture/SF-9', '#fixture/SF-10', '#fixture/SF-15', '#fixture/SF-16', ...COMMANDS, QUESTION, JUDGED, CAPPED, ANSWER_SAVED]], ['review-results.ts', [J, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, RESULTS]],
     // What an archived run of own steps left, on the page that the script of the merge request opens.
     ['archived-results.ts', [RESULTS]],
     // The preparing job's strip shows how far the e2e run is (SF-6), and the job at work a long record
@@ -506,7 +510,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', GARDEN, J, S2, S5, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER];
+  const hashes = ['#board', GARDEN, J, S2, S5, UNTESTED, `${J}/mr`, RUNNING_STEP, COMPLETED, ...COMMANDS, QUESTION, CAPPED, ANSWER_SAVED, ...LANDING_MR, HANDED_OVER];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -817,7 +821,8 @@ test('Stats is ready once the count of the recurring findings, its fourth read, 
   // The job at work and the stopped one: drawn once the Stream has moved to where it opens, and not
   // while the same record stands at its top.
   const { text: lastWords } = PAGES.get(S2)! as { text: string };
-  for (const [hash, part, text] of [[S2, '#stream li.e:last-child', lastWords], [S5, '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', 'Claude and Codex']] as const) {
+  for (const [hash, part, text] of [[S2, '#stream li.e:last-child', lastWords], [S5, '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding):has(#sf-batch):has(#stop-message)', 'Claude and Codex'],
+    [UNTESTED, '#stopblock:has(.stop-parts #retry-button):has(#msg:enabled):has(#say-button):has(#stop-message:not([open]))', '1 more ticket of fixture waits for the same line.']] as const) {
     assert.equal(holds(PAGES.get(hash)!, [{ selectors: [part, `#streamwrap[data-stream-opened] ${part}`], text }]), true, hash);
     assert.equal(holds(PAGES.get(hash)!, [{ selectors: [part], text }]), false, `${hash} before its opening`);
   }
@@ -1241,7 +1246,22 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
   assert.deepEqual((await readdir(tmp)).sort(), ['other-old', 'sf-dashboard-new']);
 });
 
-test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
+// The job page of a sample, as the scripts draw it from the fixture's replies and events.
+async function openSample(ticket: string): Promise<Page> {
+  const page = await loadPage(new URL('../../static/', import.meta.url), (path) => {
+    const url = new URL(path, 'http://sample/');
+    const reply = fixtureReply(url.pathname, url.searchParams);
+    return reply?.kind === 'json' ? reply.body : undefined;
+  });
+  page.location.hash = `#fixture/${ticket}`;
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  streamEvents(`fixture/${ticket}`).forEach(({ event, data }) => page.streams.at(-1)!.emit(event, data));
+  await page.flush();
+  return page;
+}
+
+test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none; each stopped sample stands at the last entry of its Stream', async () => {
   const reads = [
     '/api/jobs', '/api/landings', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/watcher', '/api/workflows', '/api/workflow-list', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/checks', '/api/worklog',
     '/api/workspaces', '/api/workspaces/fixture/workflow-overlay',
@@ -1388,7 +1408,25 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   assert.deepEqual([held.stop_code, held.stop_kind, held.actions, held.iteration], [server.stop_code, server.stop_kind, server.actions, 1]);
   assert.deepEqual(board.filter((row) => row.state === 'needs_human' && row.workspace === 'fixture').sort((a, b) => a.updated_at.localeCompare(b.updated_at))[0]!.ticket, 'SF-43');
   assert.deepEqual((jsonOf('/api/jobs/fixture/SF-43/stream', 'from=0') as StreamPage).entries.map((entry) => entry.t === 'state' && [entry.to, entry.code, entry.msg, entry.ts]), [['needs_human', code, held.error!.message, held.updated_at]]);
-  assert.deepEqual(PAGES.get(ANSWER_SAVED), { selector: '#job:has(#msg:not([hidden])):has(#review-button) #stopblock', text: 'Retry review goes on with the next step.' });
+  assert.deepEqual(PAGES.get(ANSWER_SAVED), { selector: '#stopblock:has(#msg:enabled):has(#review-button)', text: 'Retry review goes on with the next step.' });
+  // The other stops are ready once their controls stand in the card.
+  assert.deepEqual(['#fixture/SF-9', ...COMMANDS, QUESTION, JUDGED, CAPPED].map((hash) => (PAGES.get(hash) as Readiness).selector), [
+    '#stopblock:has(#goon-button)', '#stopblock:has(#retry-button)', '#stopblock:has(#answer-yes-button):has(#answer-no-button)',
+    '#stopblock:has(#msg:enabled):has(#answer-yes-button.primary):has(#answer-no-button)',
+    '#job:has(#stream [data-own-step="idea"] .findings > li:nth-child(2)) #stopblock:has(#retry-button)',
+    '#job:has(#job-own-steps [aria-current="step"]) #stopblock:has(#msg:enabled):has(#answer-yes-button.primary):has(#answer-no-button)',
+  ]);
+  // Every stopped sample has its present stop at the end of its Stream, with the time and the code of the
+  // detail, so the card takes that entry's place and the stop stands there once.
+  for (const ticket of ['SF-5', 'SF-9', 'SF-10', 'SF-15', 'SF-16', 'SF-45', 'SF-46']) {
+    const { job: row } = jsonOf(`/api/jobs/fixture/${ticket}`) as JobDetail;
+    const { entries } = jsonOf(`/api/jobs/fixture/${ticket}/stream`, 'from=0') as StreamPage;
+    const waits = entries.filter((entry) => entry.t === 'state' && entry.to === 'needs_human' && entry.ts === row.updated_at);
+    assert.deepEqual([waits.length, waits[0] === entries.at(-1), waits[0]?.t === 'state' && waits[0].code], [1, true, row.error!.code], ticket);
+    const page = await openSample(ticket);
+    assert.deepEqual([page.$('stream').querySelectorAll('.stop-card').length, page.$('stream').querySelectorAll('li.e').filter((node) => node.dataset.k === waits[0]!.k).length], [1, 1], ticket);
+    assert.equal(page.$('stopblock').closest('li.e')!.dataset.k, waits[0]!.k, ticket);
+  }
   // Each of their steps has its result beside the entry, which the parser of a saved result reads
   // whole: its step, status, end and cost, the words, the count of changes and the comments of the entry,
   // and the time it took.

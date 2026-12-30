@@ -32,6 +32,8 @@ const QUESTION_PAGE = `#${WS}/SF-23`;
 const JUDGED_PAGE = `#${WS}/SF-30`;
 const CAP_PAGE = `#${WS}/SF-31`;
 const ANSWER_SAVED_PAGE = `#${WS}/SF-43`;
+// Its workspace has no test command, and another ticket waits for the same line.
+const UNTESTED_PAGE = `#${WS}/SF-45`;
 export const QUEUED_TICKET = 'SF-24';
 // The pages of two workflows of the list: one that can be used, and one that names a missing skill.
 const SYMPHONY_PAGE = `#workflows?ws=${WS}&id=symphony`;
@@ -117,12 +119,13 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   // The record and a stop card are drawn before the Stream has moved to where it opens.
   [S2, { selector: '#streamwrap[data-stream-opened] #stream li.e:last-child', text: WORKING_LAST }],
   [S3, { selector: '#round-causes[open] .wt:has(.wt-quote) p', text: 'Read by claude-sonnet-5-5 after round 2' }],
-  [S5, { selector: '#streamwrap[data-stream-opened] #stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', text: 'Claude and Codex' }],
+  [S5, { selector: '#streamwrap[data-stream-opened] #stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding):has(#sf-batch):has(#stop-message)', text: 'Claude and Codex' }],
+  [UNTESTED_PAGE, { selector: '#streamwrap[data-stream-opened] #stopblock:has(.stop-parts #retry-button):has(#msg:enabled):has(#say-button):has(#stop-message:not([open]))', text: '1 more ticket of fixture waits for the same line.' }],
   [S6, { selector: '#jhead .strip .step.current', text: E2E_CELL }],
   // Either the approved commit label or the filled title satisfies this check.
   [`${J}/mr`, [{ selector: '#mrActions .approved-commit', text: BASE.slice(0, 12) }, { selector: '#mrTitle', value: true }]],
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
-  [`#${WS}/SF-9`, { selector: '#stopblock', text: 'Agent sign-in required' }],
+  [`#${WS}/SF-9`, { selector: '#stopblock:has(#goon-button)', text: 'Agent sign-in required' }],
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
   [`#${WS}/SF-15`, { selector: '#stopblock', text: 'Pinned skill unavailable' }],
   [`#${WS}/SF-16`, { selector: '#stopblock', text: 'Workflow hook failed' }],
@@ -133,13 +136,13 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ].map((file) => `:has([data-own-step="count_letters"] ${file})`).join('')} li.e`, text: 'Workflow completed' }],
   [`${COMPLETED_PAGE}/changes`, { selector: '#scrChanges .dempty', text: 'There are no published changes. Workflow step results appear in the Stream.' }],
   [`${COMPLETED_PAGE}/mr`, { selector: '#scrMr .mr-none', text: 'This workflow ended without one. Its results are in the Stream.' }],
-  [COMMAND_STOP_PAGES[0]!, { selector: '#stopblock', text: 'Workflow command failed' }],
-  [COMMAND_STOP_PAGES[1]!, { selector: '#stopblock', text: 'Workflow command has no result' }],
-  [QUESTION_PAGE, { selector: '#stopblock', text: 'Shall we write it on the front page?' }],
-  [JUDGED_PAGE, { selector: '#job:has(#retry-button):has(#stream [data-own-step="idea"] .findings > li:nth-child(2)) #stopblock', text: 'Idea asks for 2 changes' }],
-  [CAP_PAGE, { selector: '#job:has(#msg:not([hidden])):has(#answer-yes-button.primary ~ #answer-no-button):has(#job-own-steps [aria-current="step"]) #stopblock', text: 'Is its result good enough to go on?' }],
+  [COMMAND_STOP_PAGES[0]!, { selector: '#stopblock:has(#retry-button)', text: 'Workflow command failed' }],
+  [COMMAND_STOP_PAGES[1]!, { selector: '#stopblock:has(#answer-yes-button):has(#answer-no-button)', text: 'Workflow command has no result' }],
+  [QUESTION_PAGE, { selector: '#stopblock:has(#msg:enabled):has(#answer-yes-button.primary):has(#answer-no-button)', text: 'Shall we write it on the front page?' }],
+  [JUDGED_PAGE, { selector: '#job:has(#stream [data-own-step="idea"] .findings > li:nth-child(2)) #stopblock:has(#retry-button)', text: 'Idea asks for 2 changes' }],
+  [CAP_PAGE, { selector: '#job:has(#job-own-steps [aria-current="step"]) #stopblock:has(#msg:enabled):has(#answer-yes-button.primary):has(#answer-no-button)', text: 'Is its result good enough to go on?' }],
   // The live stop stands with its way on and with the button that its sentence names.
-  [ANSWER_SAVED_PAGE, { selector: '#job:has(#msg:not([hidden])):has(#review-button) #stopblock', text: 'Retry review goes on with the next step.' }],
+  [ANSWER_SAVED_PAGE, { selector: '#stopblock:has(#msg:enabled):has(#review-button)', text: 'Retry review goes on with the next step.' }],
   [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
   [ARCHIVED_PAGE, { selector: '#archived-mr:has(#landingRail) .mr-host:has(> details)', text: 'Tell team: sent' }],
   // The files of its session and of its command are drawn after their reads.
@@ -156,7 +159,8 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
 const PLAN_PAGES = [`#${WS}/SF-4/ticket`, `#${WS}/SF-52/ticket`];
 const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`, `#${WS}/SF-15`, `#${WS}/SF-16`];
 const PREVIEW_PAGES = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#${WS}/${ticket}/mr`);
-const SKILL_HOLD_PAGE = `#${WS}/SF-15`;
+// The decision card of each kind of stop, beside the one with findings that S5 shows.
+const STOP_PAGES = [...HELD_PAGES, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, UNTESTED_PAGE];
 
 // Use SHARED for unmapped web files and every static file. All hashes must be in PAGES.
 export const SHARED: readonly string[] = ['#board', '#workflow', '#stats', J, S2, S5, S6, `${J}/changes`, `${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
@@ -175,7 +179,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'], 'checks.ts': ['#stats', '#settings/checks'],
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': PLAN_PAGES, 'ticket-images.ts': [...PLAN_PAGES, '#new-ticket'], 'planner.ts': PLAN_PAGES,
-  'composer.ts': [J, S2, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, HANDED_OVER_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE],
+  'composer.ts': [J, S2, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, UNTESTED_PAGE, HANDED_OVER_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...STOP_PAGES],
+  'job-stop.ts': [S5, ...STOP_PAGES],
   'archived-results.ts': [RESULTS_PAGE], 'review-results.ts': [J, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, RESULTS_PAGE], 'job-page.ts': [J, S2, S5, S6, `${J}/changes`, ...MR_PAGES, ...OWN_WORKFLOW_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES, ...PREVIEW_PAGES, ...OWN_WORKFLOW_PAGES, ANSWER_SAVED_PAGE, ...PLAN_PAGES],
   'job-own-steps.ts': ['#board', J, S6, `${J}/changes`, `${J}/mr`, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, JUDGED_PAGE, CAP_PAGE], 'step-files.ts': [COMPLETED_PAGE, RESULTS_PAGE],
   'job-rounds.ts': [J, S2, S5, S6, `${J}/mr`, `${J}/changes`, RUNNING_STEP_PAGE, COMPLETED_PAGE], 'test-entries.ts': [S6], 'workflow-confirmation.ts': [S5], 'round-causes.ts': [S3, S5], 'watcher.ts': ['#stats', S3], 'job-delivery.ts': [...MR_PAGES, ...PREVIEW_PAGES, `${COMPLETED_PAGE}/mr`, RESULTS_PAGE], 'landing-messages.ts': ['#workflow/tell_team', ARCHIVED_PAGE], 'routing.ts': SHARED,

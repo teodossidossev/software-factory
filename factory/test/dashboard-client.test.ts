@@ -171,6 +171,13 @@ test('client: the controls follow the state matrix and the pending action', asyn
     assert.equal(!control(page, 'job-abort').disabled, abort, `abort ${label}`);
     assert.equal(!page.$('msg').disabled, box, `message box ${label}`);
     assert.equal(!control(page, 'say-button').disabled, say, `say button ${label}`);
+    // The card of a stop has the field and its Send, and every other state has them below the Stream.
+    const inCard = (id: string): boolean => page.document.getElementById('stopblock')?.contains(page.$(id)) === true;
+    if (say) {
+      assert.deepEqual([inCard('msg'), inCard('say-button')], [state === 'needs_human', state === 'needs_human'], label);
+    } else {
+      assert.equal(inCard('msg'), false, label);
+    }
     // An action off has its reason as its title, or is not shown.
     assert.equal(reasonOf(page, APPROVE) !== '', !approve, label);
     assert.equal(reasonOf(page, 'job-abort') !== '', !abort, label);
@@ -795,8 +802,11 @@ test('client: Retry review shows only in needs_human after a failed review; one 
     assert.equal(button().hidden, true, JSON.stringify(shown.job.error));
   }
   stream.emit('job', stuck('review_failed'));
-  assert.deepEqual([button().hidden, button().disabled], [false, false]);
+  assert.deepEqual([button().hidden, button().disabled, page.$('stopblock').contains(button()), button().textContent], [false, false, true, 'Try again']);
   assert.equal(reasonOf(page, 'review-button'), '');
+  // Words that were typed at the stop are not sent with it.
+  page.$('msg').value = 'Look at a.ts.';
+  page.$('msg').dispatch('input');
 
   button().click();
   await page.flush();
@@ -811,7 +821,7 @@ test('client: Retry review shows only in needs_human after a failed review; one 
   sent.respond(200, { ok: true, result: { state: 'awaiting_review', iteration: 1 } });
   await page.flush();
   assert.equal(page.$('action-status').textContent, 'The review of iteration 1 runs again (state awaiting_review).');
-  assert.equal(page.$('action-status').className, 'status ok');
+  assert.deepEqual([page.$('action-status').className, page.$('msg').value], ['status ok', 'Look at a.ts.']);
   stream.emit('job', detail({ ...A, state: 'awaiting_review' }));
   assert.equal(button().hidden, true);
 

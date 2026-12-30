@@ -439,7 +439,8 @@ test('a step that Codex read: the Stream names Codex and the sum of its tokens, 
     const page = await openJob(detail([row]));
     page.streams.at(-1)!.emit('entries', { line: 2, entries: [shown, { k: '1', ts: END, it: 1, who: 'codex', t: 'verdict', verdict: 'clean', effective: 'clean', summary: 'Fine.', items: [] }] });
     await page.flush();
-    const senders = page.$('stream').querySelectorAll('.who').map((node) => node.textContent);
+    // The card of the stop stands after the rounds.
+    const senders = page.$('stream').querySelectorAll('.round .who').map((node) => node.textContent);
     return { page, senders, facts: page.$('review-results-body').querySelector('[data-attempt] .expected')!.textContent, stream: page.$('stream').textContent };
   };
   for (const [status, end, words] of [

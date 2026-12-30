@@ -162,7 +162,11 @@ The code of a stop stands in the card of the stop, not in the head.
   opens at its end while the job works or waits for a usage limit, at the card of the stop when the
   job waits for your answer or decision, and at the top otherwise. New entries come in live: at the
   end you follow them, and further up you keep your place and the button **New entries** at the
-  lower edge leads to them. Changes and Merge request and back keeps your place too. While the job waits on a stop, its **stop block** says what it waits on.
+  lower edge leads to them. Changes and Merge request and back keeps your place too.
+  While the job waits on a stop, the **decision card** at the end of the Stream says why and holds every
+  way to answer: the choices with what each does, the findings with their ticks and buttons, and the field
+  for words ([When a job stops](when-a-job-stops.md#reading-a-stop)). While no part of the card is in
+  sight, **Go to it ↓** at the lower edge leads back to it.
   While the job waits for you after a last review, the **last review's panel** is at the top of the
   Stream with its comments, Send and Dismiss; in the list the last review is one line ("Last
   review: 3 comments") that brings the panel into view, and the job's card says "Review: 3
@@ -196,8 +200,10 @@ workspace with the same points. It is only a sign for you: nothing stops and not
 
 At the bottom, the **composer**: the message box and the actions that apply now (the first one is
 the primary action; one that is off says why when you hover it). While the Implementer works, the box
-is one line beside **Send** and opens when you click into it. All that stands between the head and the
-composer scrolls together, also the question before an action, which opens at the end. On a phone the
+is one line beside **Send** and opens when you click into it. While the job waits on a stop, the box and
+the choices are in the decision card and not here, and *Restart…* and *Abort…* are in **Job ▾**. A
+workflow of your own without code has these two below the Stream as well. All that stands between the head
+and the composer scrolls together, also the question before an action, which opens at the end. On a phone the
 steps and the facts scroll away with the Stream, and the first row of the head and the tabs stay.
 
 **Keys.**
@@ -216,7 +222,7 @@ the job); `--once` prints what is there and exits.
 
 ## Talking to a running job
 
-Type in the composer and press **Send** (Ctrl+Enter), or:
+Type in the composer, or in the decision card of a stopped job, and press **Send** (Ctrl+Enter), or:
 
 ```sh
 sf say my-app APP-12 "Use the date helper in src/util/date.ts instead of a new one."

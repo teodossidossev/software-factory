@@ -122,6 +122,7 @@ function boardQuery(): string {
 // Every page that opens comes through here, so the bar and the browser's tab follow it.
 function setHash(replace = false): void {
   syncArchivedPage();
+  leaveJobTools();
   let h: string;
   if (ui.screen === 'board') {
     h = `board${boardQuery()}`;
@@ -210,7 +211,8 @@ function go(key: string, screen = 'stream', focus: WantedFocus | undefined = und
   openWantedConfirm();
   state.wantFocus = focus ?? null;
   applyWantedFocus();
-  if (screen === 'stream' && state.wantFocus === null && state.confirm === null) {
+  const placed = focus !== undefined && byId('job').contains(document.activeElement);
+  if (screen === 'stream' && state.wantFocus === null && state.confirm === null && !placed) {
     byId('streamwrap').focus({ preventScroll: true });
   } else if (screen === 'changes') {
     // If the tree has not loaded, ask it to focus the selected row when it arrives.
@@ -239,6 +241,9 @@ function applyWantedFocus(): void {
     return;
   }
   state.wantFocus = null;
+  if (focus === 'planner' && focusDiscuss(state.detail.job)) {
+    return;
+  }
   if (focus === 'handover' || focus === 'planner') {
     const panel = $(focus === 'handover' ? 'handover-panel' : 'planner');
     if (panel !== null && !panel.hidden) {
@@ -253,6 +258,9 @@ function applyWantedFocus(): void {
     applyWantedFocus();
     return;
   }
+  if (focusStop(focus)) {
+    return;
+  }
   if (focus === 'composer') {
     const box = byIdAs('msg', 'textarea');
     if (!box.disabled && !box.hidden) {
@@ -261,14 +269,8 @@ function applyWantedFocus(): void {
       byId('acts').querySelector<HTMLElement>('.btn.primary')?.focus();
     }
   } else {
-    // Keep the request pending if the Stream has yet to render the stop block.
-    const stop = $('stopblock');
-    if (stop !== null) {
-      endOpening();
-      stop.scrollIntoView({ block: 'center' });
-    } else {
-      state.wantFocus = focus;
-    }
+    // Keep the request pending while the job has no card.
+    state.wantFocus = focus;
   }
 }
 
@@ -563,6 +565,7 @@ function onInput(event: Event): void {
   if (target?.id === 'msg') {
     if (state.key !== null) {
       state.drafts.set(state.key, target.value);
+      noteDraft(state.key);
     }
     renderComposer();
   } else if (target?.id === 'sf-note') {
@@ -778,7 +781,8 @@ function onKey(event: KeyboardEvent): void {
       event.preventDefault();
       ui.sel = all.length - 1;
       markSel(true);
-    } else if (event.key === 'Enter' && ui.sel >= 0 && document.activeElement?.tagName !== 'BUTTON') {
+    } else if (event.key === 'Enter' && ui.sel >= 0 && closestOf(document.activeElement, 'button, summary, a[href]') === null) {
+      // On a control Enter is the control's own key, also after an entry was selected.
       const toggleOf = all[ui.sel]?.querySelector<HTMLElement>('[data-toggle]');
       if (toggleOf !== null && toggleOf !== undefined) {
         event.preventDefault();

@@ -7,7 +7,8 @@ The prototype that the owner approved on 30 December 2026 changes most pages. It
 their code: Changes comes with SF-732, the Board with SF-733 and SF-734, and the other pages follow one by
 one, each with its own ticket. Until its ticket lands, a page keeps what it shows, and that is no finding.
 The picture in such a ticket shows the approved look. What it shows is decided, its words too, apart from the
-sample names, tickets and numbers.
+sample names, tickets and numbers. Where a decision of the ticket says something else than its picture, the
+decision counts: the picture was drawn before the code was read.
 
 ## Colour and themes
 

@@ -152,8 +152,8 @@ that copies `git checkout <branch>`.
   Stream with its comments, Send and Dismiss; in the list the last review is one line ("Last
   review: 3 comments") that brings the panel into view, and the job's card says "Review: 3
   comments".
-- **Changes** (`c`): the changed files as a tree (or flat list) on the left, the diff of the selected
-  file on the right, per iteration; modified blue, added green, deleted grey. Every path in the
+- **Changes** (`c`): the changed files as a tree on the left, the diff of the selected file on the
+  right, per iteration; modified blue, added green, deleted grey. Every path in the
   Stream links here, and a last review comment's `file:line` links to its line.
 - **Merge request** (`m`): the branch, the base, the MR title and description, editable before the
   push; available once Clean wrote the MR text ([Review and merge](review-and-merge.md#editing-the-mr-text)).

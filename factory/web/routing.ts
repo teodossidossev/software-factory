@@ -48,6 +48,8 @@ function leavePages(): void {
   leaveDigest();
   byId('stats').hidden = true;
   leaveStats();
+  byId('checks').hidden = true;
+  leaveChecks();
   byId('workflows').hidden = true;
   leaveWorkflows();
   byId('workflow-file').hidden = true;
@@ -128,7 +130,7 @@ function setHash(replace = false): void {
   } else if (ui.screen === 'workflow-file') {
     h = workflowFileHash();
   } else {
-    const page = ['stats', 'worklog', 'workflows', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    const page = ['stats', 'worklog', 'workflows', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'checks' ? 'settings/checks' : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
   if (ui.screen === 'archive-mr' && archived !== null) {
@@ -321,6 +323,13 @@ function route(): void {
     return;
   }
   if (routeSettings(hash)) return;
+  // Recurring findings belongs to Stats and has the address that it had under Settings.
+  if (hash === 'settings/checks') {
+    if (ui.screen !== 'checks') {
+      openChecks();
+    }
+    return;
+  }
   if (hash === 'stats' || hash === 'worklog' || hash === 'workflows' || hash === 'new-ticket') {
     if (ui.screen !== hash) {
       ({ stats: openStats, worklog: openWorklog, workflows: openWorkflows, 'new-ticket': openNewTicket })[hash]();

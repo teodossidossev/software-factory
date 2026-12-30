@@ -5982,12 +5982,12 @@ menu. The Board's badge counts what waits in Answer, Decide, Review and In your 
 workspaces. The browser's tab shows "(N) Page · Software Factory", with the same total that waits
 for the user when it is above zero, and the ticket key in place of the page name on a job, a plan
 or an archived merge request. The bar marks the open page, with Board marked for its job, plan
-and archived merge request pages and Settings marked for its pages. It also holds the health dot
-(section Health checks), the search on the Board, the workspace filter on Board, Stats and Workflows
+and archived merge request pages, Stats for Recurring findings and Settings for its own pages. It also
+holds the health dot (section Health checks), the search on the Board, the workspace filter on Board, Stats and Workflows
 when there are workspaces ("All workspaces", then their names alone), and *New ticket*.
 
 The Settings menu links to *Workspaces* (`#settings/workspaces`), *Workflows* (`#workflows`), *Skills*
-(`#settings/skills`), *Checks* (`#settings/checks`), *Digest settings* (`#settings/digest`) and *Worklog
+(`#settings/skills`), *Digest settings* (`#settings/digest`) and *Worklog
 settings* (`#settings/worklog`). A second line on each entry shows its status. Arrow Down and Up move in the
 menu, and Escape or a click outside closes it. Below 1100 px a page select lists the same destinations
 with Board first and a Settings group at the end, beside the workspace filter, and on the Board the
@@ -7268,7 +7268,9 @@ this one, for the workspace chosen in the top bar or for all of them. A week sta
 warnings (`GET api/stats?weeks=6|12[&workspace=<name>]`) and the watcher's explanations
 (`GET api/watcher` with the same query, section Watcher), all under the dashboard token, and shows
 each as it arrives. A part that fails has its own Retry and keeps what it last read for that
-period and workspace. Refresh and new landings in the filter read all of them again. The head of the
+period and workspace. Refresh and new landings in the filter read all three again. The count of the
+recurring findings is a read of its own (`GET api/checks`, section Recurring findings), only when the
+page opens and on Refresh: another period, another workspace and new landings leave it alone. The head of the
 page says the period and when the weekly delivery and the tickets were read: one time when both were
 read in the same minute, otherwise each with its name, and with its day when the days differ.
 Everything is computed by `sf serve` from the state directory (`src/goals.ts`, `src/stats.ts`), which
@@ -7296,6 +7298,8 @@ The page stands in this order:
   days, for one workspace) and, closed in it, **What the cost went on**: Implement, the plan checks, the
   reviews with the own steps, and the other costs. Codex has no price and is not in it.
 - **Proposals** and **Expensive and stopped tickets** (section Watcher).
+- **Recurring findings**, a link to the page of that name with the number of kinds. It counts all
+  workspaces, whatever the page has chosen, and works while the other parts are read or have failed.
 - **Tickets**: the runs of the period, the eight newest and then "Show all N". A sort counts for all of
   them.
 
@@ -7501,17 +7505,24 @@ skills are in use.
   when a new list does not have it. A redraw keeps the text's scroll position, the open help and the
   focus.
 
-### Checks
+### Recurring findings
 
-The page Checks (`#settings/checks`, SF-718) shows for each registered workspace what the reviews keep
-finding, and whether a check without a model could find it. It reads `GET api/checks` when it opens and
-on *Refresh*. The Settings menu shows the number of kinds of all workspaces. The page turns nothing on:
-rules are written in `checks.json` (section Rule checks).
+The page Recurring findings (`#settings/checks`, SF-718) shows for each registered workspace what the
+reviews keep finding, and whether a check without a model could find it. It opens from its link on Stats,
+which is its crumb, and at its address. It reads `GET api/checks` when it opens and on *Refresh*. The page
+turns nothing on: rules are written in `checks.json` (section Rule checks).
 
+- **The page** has a card for each workspace with kinds, then one for each whose file cannot be read. The
+  workspaces without a grouping stand in one line, and how findings are grouped is closed under it. A
+  read that fails keeps what the last one showed, with the reason and Retry.
+- **The count on Stats** adds up the kinds of all workspaces, and a kind that two workspaces have counts
+  twice. "Count incomplete" says that a workspace could not be read, so there can be more. "Could not be
+  refreshed" says that the last read failed and the count is that of the read before. The 30 days end at
+  each workspace's last grouping, not today.
 - **A kind** has a sentence, its number of findings and of tickets, its 3 newest findings, and one of
-  three answers: a rule on added lines or added files can find it ("A rule can check it."), only code
-  can ("It needs a check in code. Open an ordinary ticket for it."), or neither ("Only a review can
-  find it."). The sentence and the answer are a model's.
+  three answers: a rule on added lines or added files can find it ("a rule can catch it"), only code can,
+  which takes an ordinary ticket ("a check in code can catch it"), or neither ("only a review can find
+  it"). The sentence and the answer are a model's.
 - **Where the kinds come from** (src/findings-checklist.ts; ADR 0006, the amendment of 2026-12-29 on
   SF-710). One grouping makes the developer's findings checklist and the kinds, at most once a day
   (`SF_FINDINGS_CHECKLIST` in the configuration guide) or with `sf findings distill <workspace>`. It

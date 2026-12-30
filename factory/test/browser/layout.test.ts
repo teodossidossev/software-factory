@@ -185,7 +185,7 @@ browserTest('page heads: at 320, 375, 767, 1440 and 2000 px the title and the to
 // The pages that lie under the top bar, each with what shows that it is drawn.
 const LOW_PAGES = [
   [`${WS}/${JOBS.working}`, '#job', '#stream li.e'], [`${WS}/${JOBS.ready}/changes`, '#job', '#tlist .trow'], [`${WS}/${JOBS.ready}/mr`, '#job', '#mrTitle'],
-  [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket', '#ticket h2'], ['stats', '#stats', '#stats h2'], ['digest', '#digest', '#digest h2'], ['worklog', '#worklog', '#worklog h2'],
+  [`${WS}/${PLANNED.unqueued}/ticket`, '#ticket', '#ticket h2'], ['stats', '#stats', '#stats h2'], ['settings/checks', '#checks', '#checks-title'], ['digest', '#digest', '#digest h2'], ['worklog', '#worklog', '#worklog h2'],
   ['workflows', '#workflows', '.wfl-row'], ['workflow', '#workflow', '[data-wfstep="implement"]'], [`workflows?ws=${WS}&mode=new`, '#workflow-file', '#wfs-name'],
   ['settings/workspaces', '#settings', '#set-workspaces'], [`archive/${WS}/SF-X/2026-11-01T10%3A00%3A00.000Z/mr`, '#archived-mr', '#archived-mr h2'],
 ] as const;

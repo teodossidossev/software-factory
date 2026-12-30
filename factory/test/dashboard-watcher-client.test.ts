@@ -263,15 +263,15 @@ test('watcher client: a row leads where the table Tickets leads: to the job, to 
   assert.deepEqual(rows(page).map((row) => row.querySelector('details')!.open), [true, false, false]);
 });
 
-test('watcher client: the card stands between the proposals, when one is open, and the tickets. A failed read of it leaves the weeks, the warnings and the jobs in use and keeps its rows with the time of their read; its Retry reads it alone', async () => {
+test('watcher client: the card stands between the proposals, when one is open, and the link of the recurring findings, which comes before the tickets.A failed read of it leaves the weeks, the warnings and the jobs in use and keeps its rows with the time of their read; its Retry reads it alone', async () => {
   const page = await openStats(viewOf(TWELVE.slice(0, 2)));
   // The weekly delivery of the page pictures: its charts stand from here on.
   await answer(page, 'api/goals', goalsAnswer(null));
   const charts = (): number => view(page).querySelectorAll('.gl-chart').length;
   assert.equal(charts(), 3);
-  const cards = (of: Page): string[] => view(of).querySelectorAll('.st-card').map((one) => one.querySelector('h3')!.textContent);
-  assert.deepEqual(cards(page), ['Warnings 1', 'Expensive and stopped tickets 2', 'Tickets 1']);
-  assert.deepEqual(cards(await openStats(viewOf(TWELVE.slice(0, 2), { proposals: proposalsOf([proposalOf('One')]) }))), ['Warnings 1', 'Proposals 1', 'Expensive and stopped tickets 2', 'Tickets 1']);
+  const cards = (of: Page): string[] => view(of).querySelectorAll('.st-card, .st-findings').map((one) => one.querySelector('h3, a')!.textContent);
+  assert.deepEqual(cards(page), ['Warnings 1', 'Expensive and stopped tickets 2', 'Recurring findings', 'Tickets 1']);
+  assert.deepEqual(cards(await openStats(viewOf(TWELVE.slice(0, 2), { proposals: proposalsOf([proposalOf('One')]) }))), ['Warnings 1', 'Proposals 1', 'Expensive and stopped tickets 2', 'Recurring findings', 'Tickets 1']);
   find(page, 'refresh')!.click();
   assert.equal(standing(page), `${READ} · Updating…`);
   await answer(page, 'api/stats', statsPayload());

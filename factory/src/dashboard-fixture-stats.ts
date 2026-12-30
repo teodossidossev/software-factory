@@ -1,6 +1,7 @@
-// The sample answers of the three reads of Stats: the weekly delivery (api/goals), the jobs with their
-// warnings (api/stats) and why jobs were expensive or had stopped, with what to change (api/watcher). They
-// follow the asked workspace, and the second and third also the asked weeks. The proposals follow neither.
+// The sample answers of three of the four reads of Stats: the weekly delivery (api/goals), the jobs with
+// their warnings (api/stats) and why jobs were expensive or had stopped, with what to change (api/watcher).
+// They follow the asked workspace, and the second and third also the asked weeks. The proposals follow
+// neither. The recurring findings (api/checks) are apart, in dashboard-fixture-checks.ts.
 /// <reference path="../web/types.d.ts" />
 import { PUSHED_EXPLANATION } from './dashboard-fixture-causes.js';
 import { at, DAY } from './dashboard-fixture-streams.js';

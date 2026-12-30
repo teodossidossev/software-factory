@@ -691,7 +691,6 @@ test('setup client: each digest switch carries its name in a label, shown on nar
 const SETTINGS_NAMES: ReadonlyArray<readonly [string, string, string]> = [
   ['workspaces', 'Workspaces', 'The repositories the factory works in, each job in a worktree of its own.'],
   ['skills', 'Skills', 'The skills the factory\'s agents read, and where each of them is used.'],
-  ['checks', 'Checks', 'What the reviews keep finding, and whether a check without a model could find it.'],
   ['digest', 'Digest settings', 'When the digest is made, in which language, and what it follows.'],
   ['worklog', 'Worklog settings', 'Whether each working day\'s worklog is proposed, and how long a day is.'],
 ];

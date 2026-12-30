@@ -15,7 +15,6 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   'settings/workspaces': () => openSettings('workspaces'),
   workflows: () => openWorkflows(),
   'settings/skills': () => openSettings('skills'),
-  'settings/checks': () => openSettings('checks'),
   'settings/digest': () => openSettings('digest'),
   'settings/worklog': () => openSettings('worklog'),
 };
@@ -24,8 +23,8 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
 // and an archived merge request have their ticket's, and the settings of a workflow and the page of one
 // their own.
 const PAGE_NAMES: Readonly<Record<string, string>> = {
-  board: 'Board', stats: 'Stats', digest: 'Digest', worklog: 'Worklog', workflows: 'Workflows', 'new-ticket': 'New ticket',
-  'settings/workspaces': 'Workspaces', 'settings/skills': 'Skills', 'settings/checks': 'Checks', 'settings/digest': 'Digest settings', 'settings/worklog': 'Worklog settings',
+  board: 'Board', stats: 'Stats', checks: 'Recurring findings', digest: 'Digest', worklog: 'Worklog', workflows: 'Workflows', 'new-ticket': 'New ticket',
+  'settings/workspaces': 'Workspaces', 'settings/skills': 'Skills', 'settings/digest': 'Digest settings', 'settings/worklog': 'Worklog settings',
 };
 const ENTRY_OF: Readonly<Record<string, string>> = {
   board: 'open-board', stats: 'open-stats', digest: 'open-digest', worklog: 'open-worklog', settings: 'open-settings', 'new-ticket': 'open-new-ticket',
@@ -118,6 +117,9 @@ function placeShown(): PlaceShown {
   const name = PAGE_NAMES[address] ?? '';
   if (screen === 'settings' || screen === 'workflows') {
     return { entry: 'settings', value: address, line: name, name };
+  }
+  if (screen === 'checks') {
+    return { entry: 'stats', value: '', line: `${PAGE_NAMES.stats} › ${name}`, name };
   }
   // The settings of a workflow and the page of one belong to the list, which is their entry. Each has the
   // name of what it holds.
@@ -295,7 +297,7 @@ function skipToContent(event: MouseEvent): void {
 // Where a page of one heading has the focus when it opens: its first crumb where it has crumbs, else
 // that heading. An address that is typed or opened names the page's own element, and the browser goes
 // there with the next frame, which takes the focus away: it comes back then.
-function focusHeading(page: 'digest' | 'worklog' | 'stats' | 'workflows' | 'workflow' | 'workflow-file' | `set-${SettingsPage}`): void {
+function focusHeading(page: 'digest' | 'worklog' | 'stats' | 'checks' |'workflows' | 'workflow' | 'workflow-file' | `set-${SettingsPage}`): void {
   const heading = (): HTMLElement | null => byId(page).querySelector<HTMLElement>('.crumbs .back') ?? byId(page).querySelector<HTMLElement>('h2');
   heading()?.focus();
   requestAnimationFrame(() => {

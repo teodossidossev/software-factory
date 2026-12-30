@@ -92,14 +92,16 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [IMPORT_WORKFLOW_PAGE, { selector: '#workflow-file form:has(#wfs-name) [data-wfe="choose"]', text: 'Choose YAML file' }],
   // The digest, the jobs and the worklog are three reads, so one selector asks for the linked tickets and the Worklog's row together.
   ['#digest', [{ selector: `#digest .dg-waits:has(a.dg-wkey[href="#${WS}/SF-5"]):has(a.dg-wkey[href="#${WS}/SF-1"]) .dg-wait-worklog [data-wl="digest-link"]`, text: 'Open Worklog' }, { selector: '.dg-brief .dg-sec' }]],
-  // The three reads come apart, so one selector asks for the charts of the first beside both parts of the second and a row of the third.
-  ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn):has(.wt-rows > li) .st-jobtable tbody tr', min: 2 }],
+  // The four reads come apart, so one selector asks for the charts of the first beside both parts of the second,
+  // a row of the third and the row of Recurring findings, whose words are the count of the fourth.
+  ['#stats', { selector: '#stats:has([data-chart="time"] svg):has(.st-warn):has(.wt-rows > li):has(.st-jobtable tbody tr + tr) .st-findings-count', text: '3 kinds that the reviews keep finding' }],
+  // The three chips, each at a kind with its examples, over the line of the workspace without a grouping and
+  // the closed explanation.
+  ['#settings/checks', { selector: '#checks-body:has(.ck-none ~ .ck-help:not([open])) .ck-sec .ck-facts:has(~ .ck-examples li) .st-chip', min: 3 }],
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-ws-edit]` }],
   ['#settings/workspaces', { selector: `#set-workspaces [data-workspace="${WS}"] [data-ws-edit]` }],
   // The rows of the skills in use, which show at first, over the closed help.
   ['#settings/skills', { selector: '#set-skills-body:has([data-sk="used:used"][aria-pressed="true"]):has(.sk-help:not([open])) .sk-use', text: WS, min: 2 }],
-  // The three sorts of kinds, and the second workspace, which has none.
-  ['#settings/checks', { selector: '#set-checks-body:has(.ck-sec + .ck-sec code) .ck-kind', min: 3 }],
   ['#settings/digest', { selector: '#set-digest #digest-at', value: true }],
   ['#settings/worklog', { selector: '#set-worklog #worklog-hours', value: true }],
   // The card comes with the list and the chosen day, and its button for all of them with the days of one cause.
@@ -167,10 +169,10 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'workflow-file-editor.ts': [SYMPHONY_EDIT_PAGE, ...START_PAGES], 'workflow-file-start.ts': START_PAGES,
   'workflow-view.ts': ['#workflow', '#workflow?view=compare', COMPARE_READER_PAGE, SYMPHONY_PAGE], 'workflow-compare.ts': ['#workflow?view=compare', COMPARE_READER_PAGE], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow', READER_PAGE, SYMPHONY_PAGE, `#${WS}/SF-4/ticket`], 'workflow-stops.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow', '#workflow?view=yaml', SYMPHONY_EDIT_PAGE], 'workflow-yaml.ts': ['#workflow?view=yaml', READ_GUIDE_PAGE, SYMPHONY_EDIT_PAGE], 'workflow-step.ts': ['#workflow', READER_PAGE],
   'workflow-landing.ts': ['#workflow', '#workflow/tell_team'], 'workflow-details.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', READER_PAGE, '#workflow?view=compare', COMPARE_READER_PAGE, SYMPHONY_PAGE], 'workflow-settings.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP_PAGE, READER_PAGE, '#workflow?view=compare', COMPARE_READER_PAGE, SYMPHONY_PAGE, QUICK_CHECK_PAGE],
-  'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', READER_PAGE], 'stats-page.ts': ['#stats'], 'goals.ts': ['#stats'],
+  'workflow-form.ts': ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', READER_PAGE], 'stats-page.ts': ['#stats', '#settings/checks'], 'goals.ts': ['#stats'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings/digest'], 'digest-cards.ts': ['#digest'],
   'setup.ts': ['#new-ticket', '#settings/workspaces', '#settings/digest', ...PLAN_PAGES], 'planning-source.ts': ['#new-ticket', `#${WS}/SF-4/ticket`],
-  'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/checks', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'], 'checks.ts': ['#settings/checks'],
+  'settings.ts': ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'], 'skills.ts': ['#settings/skills'], 'checks.ts': ['#stats', '#settings/checks'],
   'worklog.ts': ['#worklog', '#settings/worklog', '#digest'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': PLAN_PAGES, 'ticket-images.ts': [...PLAN_PAGES, '#new-ticket'], 'planner.ts': PLAN_PAGES,
   'composer.ts': [J, S2, S5, ...MR_PAGES, RUNNING_STEP_PAGE, COMPLETED_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE, HANDED_OVER_PAGE], 'last-review.ts': [J, COMPLETED_PAGE], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES, SKILL_HOLD_PAGE, ...COMMAND_STOP_PAGES, QUESTION_PAGE, JUDGED_PAGE, CAP_PAGE, ANSWER_SAVED_PAGE],

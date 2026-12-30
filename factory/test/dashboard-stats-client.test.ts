@@ -4,7 +4,8 @@
 // failing and read again apart, the older part read once more when the two are of different weeks, a
 // workspace removed while it shows, Escape, the reads a new landing causes (seeded, deduplicated, at
 // most one of each per 60 seconds with one at their end, dropped on leaving), the read times in the head,
-// the order of the page, the tile of the cost with its share and its states and the table of its parts, the
+// the order of the page, the row of the recurring findings in use and read apart from everything else (its
+// words: dashboard-checks-client.test.ts), the tile of the cost with its share and its states and the table of its parts, the
 // numbers of the jobs, the words of the reviews and the readers of plans, the warnings (a card for the open
 // ones alone, newest first, the ones about archived tickets and the rules folded, in the card or beside the
 // tables, labels and links), and the table of the runs (state chips with the landing proof, redrawn when
@@ -650,27 +651,74 @@ test('stats client: leaving the page drops the read waiting for the end of the 6
   assert.equal(statsReads(page).length, 3);
 });
 
-test('stats client: the order of the page: the tiles, the parts that wait, the open warnings, the charts, the closed tables, the explanations, Tickets, the notes; without an open warning no card and its closed lines beside the tables', async () => {
+test('stats client: the order of the page: the tiles, the parts that wait, the open warnings, the charts, the closed tables, the explanations, the row of the recurring findings, Tickets, the notes; without an open warning no card and its closed lines beside the tables', async () => {
   const page = await openPage('#stats', { landings: LANDINGS });
   const order = (of: Page): string[] => (body(of).children as FakeElement[]).map((node) => node.dataset.part ?? (node.querySelector('h3') === null || node.classList.contains('st-folds') ? node.className : node.querySelector('h3')!.textContent));
-  assert.deepEqual(order(page), ['st-head', 'st-tiles gl-tiles', 'delivery', 'jobs', 'watcher']);
+  assert.deepEqual(order(page), ['st-head', 'st-tiles gl-tiles', 'delivery', 'jobs', 'watcher', 'st-findings']);
   await answer(page, 'jobs', payload({ notes: { truncated: 1, unreadable: 0, events_skipped: 0, digest_excluded: false } }));
   await answer(page, 'delivery', delivery(4));
   // The words of the wait stand where the card comes.
-  assert.deepEqual(order(page), ['st-head', 'st-tiles gl-tiles', 'Warnings 5', 'st-charts gl-charts', 'st-folds', 'watcher', 'Tickets 9', 'Notes']);
+  assert.deepEqual(order(page), ['st-head', 'st-tiles gl-tiles', 'Warnings 5', 'st-charts gl-charts', 'st-folds', 'watcher', 'st-findings', 'Tickets 9', 'Notes']);
   const nothing = { usd: null, complete: true };
   page.requests.findLast(({ path }) => path.startsWith('api/watcher'))!.respond(200, { generated_at: payload().generated_at, period: payload().period, on: true, cost: nothing, job: nothing, readings: [], proposals: null });
   await page.flush();
-  assert.deepEqual(order(page), ['st-head', 'st-tiles gl-tiles', 'Warnings 5', 'st-charts gl-charts', 'st-folds', 'Expensive and stopped tickets 0', 'Tickets 9', 'Notes']);
+  assert.deepEqual(order(page), ['st-head', 'st-tiles gl-tiles', 'Warnings 5', 'st-charts gl-charts', 'st-folds', 'Expensive and stopped tickets 0', 'st-findings', 'Tickets 9', 'Notes']);
   assert.deepEqual([besideTables(page), body(page).querySelector('details.st-numbers')!.open], [['All the numbers as tables'], false]);
   // Nothing repeats the count of the open warnings.
   assert.doesNotMatch(body(page).textContent, /open warning/);
   for (const [warnings, folds] of [[FOLDED, ['2 more, about archived tickets', 'How warnings are found']], [FOLDED.slice(1), ['1 more, about an archived ticket', 'How warnings are found']], [[], ['How warnings are found']]] as const) {
     const calm = await openStats(payload({ warnings }));
     await answer(calm, 'delivery', delivery(4));
-    assert.deepEqual([order(calm), besideTables(calm)], [['st-head', 'st-tiles gl-tiles', 'st-charts gl-charts', 'st-folds', 'watcher', 'Tickets 9'], ['All the numbers as tables', ...folds]]);
+    assert.deepEqual([order(calm), besideTables(calm)], [['st-head', 'st-tiles gl-tiles', 'st-charts gl-charts', 'st-folds', 'watcher', 'st-findings', 'Tickets 9'], ['All the numbers as tables', ...folds]]);
     assert.equal(body(calm).querySelectorAll('details').some((details) => details.open), false);
   }
+});
+
+test('stats client: the row of the recurring findings leads to them while the other parts wait and after they failed; its count is that of all workspaces, whatever is chosen; it is read on entry and with Refresh, not for a period, a workspace, a Retry or a new landing', async () => {
+  const kind = { id: 'kind-1', sentence: 'One.', check: 'rule', findings: 3, tickets: 2, examples: [] };
+  const report = [
+    { workspace: 'app', state: 'kinds', date: '2026-11-07', findings: 12, tickets: 5, kinds: [kind, { ...kind, id: 'kind-2' }] },
+    { workspace: 'web', state: 'kinds', date: '2026-11-06', findings: 11, tickets: 4, kinds: [kind] },
+  ];
+  const page = await openPage('#stats', { landings: LANDINGS });
+  const findingsReads = (): FetchRequest[] => page.requests.filter(({ path }) => path.startsWith('api/checks'));
+  const row = (): Array<string | null> => {
+    const node = body(page).querySelector('.st-findings')!;
+    return [node.querySelector('a')!.getAttribute('href'), node.querySelector('.st-findings-count')!.textContent, node.querySelector('.st-findings-scope')!.textContent];
+  };
+  const shows = (count: string): string[] => ['#settings/checks', count, 'All workspaces · 30 days at each workspace’s last grouping'];
+  assert.deepEqual(row(), shows('Loading…'));
+  findingsReads()[0]!.respond(200, report);
+  await page.flush();
+  const counted = shows('3 kinds that the reviews keep finding');
+  assert.deepEqual(row(), counted);
+  // Each of the others fails in turn.
+  await answer(page, 'delivery', '', 500);
+  assert.deepEqual(row(), counted);
+  await answer(page, 'jobs', '', 500);
+  page.requests.findLast(({ path }) => path.startsWith('api/watcher'))!.respond(500, '');
+  await page.flush();
+  assert.deepEqual([row(), view(page).querySelectorAll('.st-failed').length], [counted, 3]);
+  find(page, 'retry-jobs').click();
+  await answer(page, 'jobs', payload());
+  assert.deepEqual([row(), findingsReads().length], [counted, 1]);
+
+  periodButton(page, 12).click();
+  await page.flush();
+  assert.deepEqual([row(), findingsReads().length], [counted, 1]);
+  await filterTo(page, 'web');
+  assert.deepEqual([row(), findingsReads().length], [counted, 1]);
+  const before = statsReads(page).length;
+  await emitJobs(page, [...LANDINGS, landing('web', 'N-1')]);
+  assert.deepEqual([statsReads(page).length, row(), findingsReads().length], [before + 1, counted, 1], 'the landing read the page');
+  find(page, 'refresh').click();
+  assert.deepEqual([row(), findingsReads().map(({ path }) => path)], [counted, ['api/checks', 'api/checks']]);
+  // The answer draws the row again with the focus on its link.
+  find(page, 'findings').focus();
+  findingsReads()[1]!.respond(200, report.slice(1));
+  await page.flush();
+  assert.deepEqual(row(), shows('1 kind that the reviews keep finding'));
+  hasFocus(page, 'findings');
 });
 
 // The roles of an answer: each that costs has a cost of its own, unless costs gives another.
@@ -1298,6 +1346,9 @@ test('stats client: the eight newest of nine runs, then "Show all 9", with the f
   const few = await openStats(payload({ jobs: many.slice(1) }));
   assert.deepEqual([tickets(few), find(few, 'jobs-all')], [newest, null]);
 
+  // The count of the recurring findings read too, so that its "Loading…" is not taken for the section "Load".
+  page.requests.findLast(({ path }) => path === 'api/checks')!.respond(200, []);
+  await page.flush();
   const text = body(page).textContent;
   for (const gone of ['Now', 'Does a second model pay?', 'Claude review on/off', 'Fix session', 'Recurring findings checklist', 'Review stages', 'Spend', 'Load', 'Codex tokens', 'Claude B/M/N', 'Cost per day']) {
     assert.equal(text.includes(gone), false, gone);

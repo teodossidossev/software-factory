@@ -2,8 +2,8 @@
 // workspace registrations. One page shows at a time.
 'use strict';
 
-type SettingsPage = 'workspaces' | 'skills' | 'checks' | 'digest' | 'worklog';
-const SETTINGS_PAGES: readonly SettingsPage[] = ['workspaces', 'skills', 'checks', 'digest', 'worklog'];
+type SettingsPage = 'workspaces' | 'skills' | 'digest' | 'worklog';
+const SETTINGS_PAGES: readonly SettingsPage[] = ['workspaces', 'skills', 'digest', 'worklog'];
 // The menu's entries: the pages here and Workflows (workflows.js).
 type SettingsEntry = SettingsPage | 'workflows';
 
@@ -66,9 +66,6 @@ function openSettings(page: SettingsPage = 'workspaces'): void {
   setHash();
   if (opens && page === 'skills') {
     void loadSkills();
-  }
-  if (opens && page === 'checks') {
-    void loadChecks();
   }
   focusHeading(`set-${page}`);
 }
@@ -162,7 +159,6 @@ function renderSettingsMenu(): void {
     workspaces: rows?.length === 0 ? 'None yet' : count,
     workflows: rows?.length === 0 ? 'None yet' : count === null ? null : `In ${count}`,
     skills: sk.data === null ? null : `${sk.data.skills.filter(skillInUse).length} in use`,
-    checks: checksLine(),
     digest: digest === null ? null : (digest.times ?? []).join(', ') || 'Not scheduled',
     worklog: worklog === null ? null : worklog.on ? `On, ${wlTime(worklog.day_minutes)} a day` : 'Off',
   };
@@ -171,7 +167,6 @@ function renderSettingsMenu(): void {
     workspaces: workspacesFailed,
     workflows: workspacesFailed,
     skills: sk.error !== null,
-    checks: ck.error !== null || checksUnread(),
     digest: digestUnread(),
     worklog: wl.error !== null,
   };
@@ -184,24 +179,14 @@ function renderSettingsMenu(): void {
   }
 }
 
-// The menu's own reads of the skills and of the kinds, while they run. Their pages read them each time
-// they open.
-const menuReads = new Set<'skills' | 'checks'>();
-function readForMenu(entry: 'skills' | 'checks', load: () => Promise<void>): void {
-  if (menuReads.has(entry)) {
+// Whether the menu's own read of the skills runs. Their page reads them each time it opens.
+let menuReads = false;
+function readMenuLines(): void {
+  if (sk.data !== null || menuReads) {
     return;
   }
-  menuReads.add(entry);
-  void load().finally(() => menuReads.delete(entry));
-}
-function readMenuLines(): void {
-  if (sk.data === null) {
-    readForMenu('skills', loadSkills);
-  }
-  // An answer that could read the kinds of no workspace gave the menu no line.
-  if (!menuLines.has('checks')) {
-    readForMenu('checks', loadChecks);
-  }
+  menuReads = true;
+  void loadSkills().finally(() => (menuReads = false));
 }
 
 function renderSettings(): void {
@@ -212,7 +197,6 @@ function renderSettings(): void {
   renderWorkspaceRows();
   renderFollows();
   renderSkills();
-  renderChecks();
 }
 
 function renderWorkspaces(): void {
@@ -229,6 +213,8 @@ function renderWorkspaces(): void {
   renderAddForm();
   renderDigestSettings();
   renderSettings();
+  // The dots of Recurring findings have the colours of the workspaces.
+  renderChecks();
   renderDigest();
   renderNewTicket();
 }
@@ -687,5 +673,6 @@ function initSettings(): void {
     byId(id).addEventListener('change', () => (state.digestDirty = true));
   }
   byId('skills-refresh').addEventListener('click', () => void loadSkills());
-  byId('checks-refresh').addEventListener('click', () => void loadChecks());
+  // Its page belongs to Stats and stands in the document like those of Settings.
+  initChecks();
 }

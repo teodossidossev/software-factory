@@ -125,7 +125,7 @@ const READER = '#workflow/software-factory:read_task';
 // The comparison at that step's rows.
 const COMPARE_READER = `${READER}?view=compare`;
 // The pages of Settings, in the order of its menu. Workflows, its other page, is #workflows.
-const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/checks', '#settings/digest', '#settings/worklog'];
+const SETTINGS = ['#settings/workspaces', '#settings/skills', '#settings/digest', '#settings/worklog'];
 const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
 const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
@@ -160,14 +160,15 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['workflow-landing.ts', ['#workflow', '#workflow/tell_team']],
     // The comparison has the words of the rows, and a panel of the details once a cell is open.
     ['workflow-details.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/tell_team', READER, '#workflow?view=compare', COMPARE_READER, SYMPHONY]], ['workflow-settings.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', '#workflow/codex_gate', CODEX_STEP, READER, '#workflow?view=compare', COMPARE_READER, SYMPHONY, QUICK_CHECK]], ['workflow-form.ts', ['#workflow/implement', '#workflow/plan:task_check', '#workflow/_shared:implement', READER]],
-    // The page of Stats, and what it draws of the weekly delivery; its warnings and jobs share a script with the Digest.
-    ['stats-page.ts', ['#stats']], ['goals.ts', ['#stats']], ['reports.ts', ['#digest', '#stats']],
+    // The page of Stats and Recurring findings, which it leads to and counts, and what Stats draws of the
+    // weekly delivery; its warnings and jobs share a script with the Digest.
+    ['stats-page.ts', ['#stats', '#settings/checks']], ['checks.ts', ['#stats', '#settings/checks']], ['goals.ts', ['#stats']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's words and Copy and the controls of Digest settings share one script; the
     // Digest's cards and footer have their own.
     ['digest-brief.ts', ['#digest', '#settings/digest']], ['digest-cards.ts', ['#digest']],
-    // The pages of Settings: the script that shows them, and those that draw Skills and Checks;
+    // The pages of Settings: the script that shows them, and the one that draws Skills;
     // setup.ts and worklog.ts keep New ticket and Worklog; worklog.ts draws the Digest's Worklog row too.
-    ['settings.ts', SETTINGS], ['skills.ts', ['#settings/skills']], ['checks.ts', ['#settings/checks']],
+    ['settings.ts', SETTINGS], ['skills.ts', ['#settings/skills']],
     ['worklog.ts', ['#digest', '#settings/worklog', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', PLANS], ['ticket-images.ts', [...PLANS, '#new-ticket']], ['planner.ts', PLANS], ['setup.ts', ['#settings/workspaces', '#settings/digest', ...PLANS, '#new-ticket']],
     // New ticket's form, and a ticket's plan with its source.
     ['planning-source.ts', ['#fixture/SF-4/ticket', '#new-ticket']],
@@ -218,24 +219,27 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   // A change of the scripts that open the pages under the top bar shows every kind of page.
   const pages = ['header', 'routing', 'board', 'job-page', 'planning-source', 'reports', 'stats-page', 'worklog', 'settings'].map((name) => `factory/web/${name}.ts`);
   assert.equal(ALL.includes('#home'), false);
-  const kinds = ['#board', GARDEN, J, `${J}/changes`, `${J}/mr`, PLANS[0]!, LANDING_MR[1]!, '#stats', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
+  const kinds = ['#board', GARDEN, J, `${J}/changes`, `${J}/mr`, PLANS[0]!, LANDING_MR[1]!, '#stats', '#settings/checks', '#digest', '#worklog', '#workflow', ...SETTINGS, '#new-ticket'];
   assert.deepEqual(kinds.filter((hash) => !dashboardHashesOf(pages).includes(hash)), []);
   // Each page once, in PAGES order, whatever the order of the files.
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', GARDEN, '#stats', J, S2, S5, S6, `${J}/mr`, `${J}/changes`, ...OWN_WORKFLOW, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared, '#settings/skills'].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
-  // #settings stands right after #stats in PAGES, ready once the fixture workspace's row has its Edit.
-  assert.deepEqual([ALL.includes('#skills') || ALL.includes('#goals'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')],
-    [false, true, { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' }]);
+  // Recurring findings stands right after #stats in PAGES, ready with the chips of its three kinds beside
+  // their examples, the line of the workspace without a grouping and the closed explanation under it; then
+  // #settings, ready once the fixture workspace's row has its Edit.
+  assert.deepEqual([ALL.includes('#skills') || ALL.includes('#goals'), ALL.slice(ALL.indexOf('#stats'), ALL.indexOf('#stats') + 3), PAGES.get('#settings/checks'), PAGES.get('#settings')], [
+    false, ['#stats', '#settings/checks', '#settings'],
+    { selector: '#checks-body:has(.ck-none ~ .ck-help:not([open])) .ck-sec .ck-facts:has(~ .ck-examples li) .st-chip', min: 3 },
+    { selector: '#settings [data-workspace="fixture"] [data-ws-edit]' },
+  ]);
   // Its pages right after it, in the menu's order: Workspaces ready with the fixture workspace's Edit,
   // Skills with the lines of the fixture's two skills in use, which it shows at first, and its help
-  // closed, Checks with its three kinds and the section without kinds, the two forms once a saved value
-  // fills them.
-  assert.deepEqual(ALL.slice(ALL.indexOf('#settings') + 1, ALL.indexOf('#settings') + 6), SETTINGS);
+  // closed, the two forms once a saved value fills them.
+  assert.deepEqual(ALL.slice(ALL.indexOf('#settings') + 1, ALL.indexOf('#settings') + 5), SETTINGS);
   assert.deepEqual(SETTINGS.map((hash) => PAGES.get(hash)), [
     { selector: '#set-workspaces [data-workspace="fixture"] [data-ws-edit]' },
     { selector: '#set-skills-body:has([data-sk="used:used"][aria-pressed="true"]):has(.sk-help:not([open])) .sk-use', text: 'fixture', min: 2 },
-    { selector: '#set-checks-body:has(.ck-sec + .ck-sec code) .ck-kind', min: 3 },
     { selector: '#set-digest #digest-at', value: true }, { selector: '#set-worklog #worklog-hours', value: true },
   ]);
 });
@@ -728,15 +732,17 @@ function holds(ready: PageReadiness, elements: Modelled[]): boolean {
   return runInNewContext(readinessScript(ready), { document, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) }) as boolean;
 }
 
-test('Stats is ready once the charts of its first read stand beside the warnings and the jobs of its second and a row of its third; the pushed job once its explanation is open; New ticket, the planned ticket, the Board, a job\'s screens and the Digest once what each check asks for is drawn', () => {
+test('Stats is ready once the count of the recurring findings, its fourth read, stands beside the charts of its first, the warnings and the jobs of its second and a row of its third; the pushed job once its explanation is open; New ticket, the planned ticket, the Board, a job\'s screens and the Digest once what each check asks for is drawn', () => {
   const stats = PAGES.get('#stats')!;
-  const FILLED = '#stats:has([data-chart="time"] svg):has(.st-warn):has(.wt-rows > li) .st-jobtable tbody tr';
-  assert.deepEqual(stats, { selector: FILLED, min: 2 });
-  const row: Modelled = { selectors: [FILLED], text: 'SF-3 Pushed' };
-  assert.equal(holds(stats, [row, row]), true);
-  for (const short of ['#stats .st-jobtable tbody tr', '#stats:has([data-chart="time"] svg):has(.st-warn) .st-jobtable tbody tr']) {
-    assert.equal(holds(stats, [{ ...row, selectors: [short] }, { ...row, selectors: [short] }]), false, 'no charts, no warnings or no explanations');
+  const READS = ['[data-chart="time"] svg', '.st-warn', '.wt-rows > li', '.st-jobtable tbody tr + tr'];
+  const filled = (parts: readonly string[]): string => `#stats${parts.map((part) => `:has(${part})`).join('')} .st-findings-count`;
+  const COUNT = '3 kinds that the reviews keep finding';
+  assert.deepEqual(stats, { selector: filled(READS), text: COUNT });
+  assert.equal(holds(stats, [{ selectors: [filled(READS)], text: COUNT }]), true);
+  for (const missing of READS) {
+    assert.equal(holds(stats, [{ selectors: [filled(READS.filter((part) => part !== missing))], text: COUNT }]), false, `without ${missing}`);
   }
+  assert.equal(holds(stats, [{ selectors: [filled(READS)], text: 'Loading…' }]), false, 'the first three reads alone');
   assert.equal(holds(stats, [{ selectors: ['#stats .st-tiles .st-tile-value'], text: '1' }]), false, 'the tiles alone');
   // The pushed job: drawn once its part of the rounds is open with the quotes and who read them.
   const READ_BY = '#round-causes[open] .wt:has(.wt-quote) p';

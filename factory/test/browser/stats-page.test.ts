@@ -4,7 +4,8 @@
 // bar opens it (the page select below 1100 px), the bar on top; at 1280 px the five tiles share one row,
 // at 900 px they take three and at 390 x 844 they stack, the cost first and in its place before the weeks
 // come; below them stand the open warnings with their closed lines, the charts, oldest week first, the
-// closed tables, the watcher's cards and the tickets, down to the lower edge of the window; without an
+// closed tables, the watcher's cards, the row that leads to the recurring findings, a page of its own with
+// Stats as its crumb, and the tickets, down to the lower edge of the window; without an
 // open warning its closed lines stand beside the tables and take the focus of the card, in sight, as Answered
 // does without an open proposal, while any other redraw leaves the page where it was scrolled; at 1280 and
 // 390 px, with twelve weeks, the tables and a week's tickets open, the page has no horizontal overflow
@@ -13,6 +14,7 @@
 // light and the dark scheme.
 import assert from 'node:assert/strict';
 import type { Page } from 'playwright';
+import { CHECKS } from '../../src/dashboard-fixture-checks.js';
 import { goalsAnswer, watcherAnswer } from '../../src/dashboard-fixture-stats.js';
 import { browserTest, contrast, eventually, type Fixture, WS } from './support.js';
 
@@ -69,7 +71,8 @@ const PAYLOAD = {
 };
 
 // Every read of the Stats answers PAYLOAD for the asked weeks. The weekly delivery, unless a test gives
-// its own, and the explanations with the proposals are those of the page pictures (src/dashboard-fixture-stats.ts); from 1100 px the top
+// its own, the recurring findings and the explanations with the proposals are those of the page pictures
+// (src/dashboard-fixture-checks.ts, src/dashboard-fixture-stats.ts); from 1100 px the top
 // bar's Stats opens the page, below it the page select. The tile of the cost is there from the start:
 // the second tile is the sign that the weeks have come. With hold they wait for it, and the page is
 // ready with its jobs alone.
@@ -80,6 +83,7 @@ async function openStats(fx: Fixture, weekly = goalsAnswer(null), hold: Promise<
     return route.fulfill({ json: twelve ? { ...PAYLOAD, weeks: 12, period: { ...PAYLOAD.period, from: '2026-09-21' } } : PAYLOAD });
   });
   await fx.page.route(/\/api\/watcher\?/, (route) => route.fulfill({ json: watcherAnswer(new URL(route.request().url()).searchParams.get('weeks') === '12' ? 12 : 6, null) }));
+  await fx.page.route(/\/api\/checks$/, (route) => route.fulfill({ json: CHECKS }));
   await fx.page.route(/\/api\/goals(\?|$)/, async (route) => {
     await hold;
     await route.fulfill({ json: { ...weekly, generated_at: PAYLOAD.generated_at, local_date: PAYLOAD.period.to } });
@@ -162,13 +166,13 @@ for (const [width, rows] of [[1280, 1], [900, 3], [400, 5]] as const) {
   });
 }
 
-browserTest('stats page: below the tiles stand the open warnings, the charts, the closed tables, the proposals, the explanations and the tickets, down to the lower edge; the two closed lines of the warnings open from the keyboard', async (fx) => {
+browserTest('stats page: below the tiles stand the open warnings, the charts, the closed tables, the proposals, the explanations, the row of the recurring findings and the tickets, down to the lower edge; the two closed lines of the warnings open from the keyboard', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await openStats(fx);
   const parts = await partsOf(fx.page);
   assert.deepEqual(parts.map(([name]) => name), [
     'Stats', 'Cost at API prices$4,037in', 'Warnings 4', 'Landed tickets per week', 'Your actions per landed tic', 'Median hours from Start',
-    'All the numbers as tables', 'Proposals 3', 'Expensive and stopped ticke', 'Tickets 30',
+    'All the numbers as tables', 'Proposals 3', 'Expensive and stopped ticke', 'Recurring findings 3 kinds', 'Tickets 30',
   ]);
   assert.deepEqual(await fx.page.locator('[data-chart="landed"] .gl-date').allTextContents(), ['2 Nov', '9 Nov', '16 Nov', '23 Nov', '30 Nov', '7 Dec']);
   assert.deepEqual([await fx.page.locator('#stats .gl-chart svg').count(), await clipped(fx.page), await crowded(fx.page)], [4, [], []]);
@@ -196,6 +200,41 @@ browserTest('stats page: below the tiles stand the open warnings, the charts, th
   await eventually(() => folds.nth(1).locator('li').first().isVisible(), true);
   assert.deepEqual(await overflow(fx.page), { page: 0, content: 0 });
 });
+
+for (const scheme of ['light', 'dark'] as const) {
+  browserTest(`stats page: in the ${scheme} scheme the link of the recurring findings opens them with the focus on the crumb, where Skip leads too; Back, Forward and the crumb go between the two pages; the words have a contrast of at least 4.5:1, and nothing overflows sideways`, async (fx) => {
+    await fx.page.emulateMedia({ colorScheme: scheme });
+    await fx.page.setViewportSize({ width: 1280, height: 900 });
+    await openStats(fx);
+    const at = (): Promise<Array<string | null>> => fx.page.evaluate(() => [location.hash, document.activeElement!.id === '' ? document.activeElement!.textContent! : document.activeElement!.id, document.getElementById('open-stats')!.getAttribute('aria-current'), document.title.replace(/^\(\d+\) /, '')]);
+    const [stats, report] = [['#stats', 'Stats', 'page', 'Stats · Software Factory'], ['#settings/checks', 'checks-back', 'page', 'Recurring findings · Software Factory']];
+    const back = fx.page.locator('#checks-back');
+    await fx.page.locator('.st-findings a').click();
+    await fx.page.locator('.ck-sec').first().waitFor();
+    await eventually(at, report);
+    await fx.page.locator('#checks-refresh').focus();
+    await fx.page.locator('#skip').focus();
+    await fx.page.keyboard.press('Enter');
+    await eventually(at, report);
+    await fx.page.goBack();
+    await eventually(at, stats);
+    await fx.page.goForward();
+    await eventually(at, report);
+    await back.click();
+    await eventually(at, stats);
+    await fx.page.goBack();
+    await eventually(at, report);
+
+    await fx.page.locator('.ck-help summary').click();
+    const words = await coloursOf(fx.page, '#checks :is(h2, h3, h4, p, b, code, summary, button, .st-chip, .muted, .ck-examples span)');
+    for (const said of ['Recurring findings', 'What the reviews keep finding,', 'a rule can catch it', 'a check in code can catch it', 'only a review can find it', 'Nothing recurring yet in', 'How findings are grouped', 'sf findings distill']) {
+      assert.ok(words.some(({ text }) => text.startsWith(said.slice(0, 30))), `"${said}" is not among the checked texts`);
+    }
+    assert.deepEqual(words.filter(({ color, background }) => contrast(color, background) < 4.5), []);
+    assert.deepEqual(await fx.page.evaluate(() => ['#checks-scroll', 'html'].map((one) => document.querySelector(one)!).filter((node) => node.scrollWidth > node.clientWidth).length), 0);
+    assert.deepEqual(fx.problems, []);
+  });
+}
 
 browserTest('stats page: when no warning is open any more, a refresh takes the card away; its lines stand beside the closed tables, and the focus goes from the card to the rules', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
@@ -537,11 +576,11 @@ for (const scheme of ['light', 'dark'] as const) {
       assert.equal(await shown.isVisible(), true);
     }
     const selector = ['[data-st="scroll-checks"] th', '[data-st="scroll-checks"] td', '.st-check', '.st-part', '.st-title', '.st-dates', '.st-status', '.st-folds summary', '.st-period button', '.st-legend', '.gl-chart h4', '.gl-chart h5', '.gl-lede', '.gl-list li', '.gl-list li span', '.st-numbers > summary', '.st-numbers-body h3', '.st-numbers-body p', '.st-tile-label', '.st-tile-value', '.st-tile-sub', '.st-card-head h3', '.st-card-head .muted', '.st-wlabel',
-      '.st-warn-text', '.st-when', '.st-link', '.st-more summary', '.st-table th button', '.st-tkey', '.st-jtitle', '.st-ws', '.st-chip', '.st-table td.num', '.st-table td:nth-child(3)', '.wt-title', '.wt-saving', '.wt-change', '.wt-place']
+      '.st-warn-text', '.st-when', '.st-link', '.st-more summary', '.st-table th button', '.st-tkey', '.st-jtitle', '.st-ws', '.st-chip', '.st-table td.num', '.st-table td:nth-child(3)', '.wt-title', '.wt-saving', '.wt-change', '.wt-place', '.st-findings > *']
       .map((one) => `#stats ${one}`).join(', ');
     const colours = await coloursOf(fx.page, selector);
     assert.ok(colours.length > 100, `${colours.length} elements`);
-    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared', 'Small tickets', 'What the cost went on', '1 more, about an archived', 'Week of 2 Nov', 'Defects found after a landing', 'Could have saved up to', 'A ticket in software-factory']) {
+    for (const words of ['Only this one saw', '118 to 163', 'Both reviews read 219 rounds.', 'Blast radius (plan)', 'Not compared', 'Small tickets', 'What the cost went on', '1 more, about an archived', 'Week of 2 Nov', 'Defects found after a landing', 'Could have saved up to', 'A ticket in software-factory', 'Recurring findings', '3 kinds that the reviews', 'All workspaces · 30 days']) {
       assert.ok(colours.some(({ text }) => text.startsWith(words)), `"${words}" is not among the checked texts`);
     }
     for (const { text, color, background } of colours) {
